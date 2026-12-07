@@ -416,7 +416,13 @@ impl RunError {
         })
     }
 
-    fn corrupt_reason(file: u64, unit: u32, first: Lsn, last: Lsn, reason: &'static str) -> Self {
+    pub(crate) fn corrupt_reason(
+        file: u64,
+        unit: u32,
+        first: Lsn,
+        last: Lsn,
+        reason: &'static str,
+    ) -> Self {
         Self::corrupt(file, unit, first, last, BlockError::new(reason))
     }
 }
@@ -1652,66 +1658,43 @@ impl RunReader {
         }
     }
 
-    fn read_ctx(&self, limit_unit: u32) -> BlockReadCtx {
-        BlockReadCtx {
-            run: self.run,
-            unit_bytes: self.unit_bytes,
-            limit_unit,
-            first: self.header.first_lsn,
-            last: self.header.last_lsn,
-        }
-    }
-
     /// Reads and validates a filter block at `(unit, units)`.
     pub fn read_filter_block(&self, unit: u32, units: u16) -> Result<FilterBlock, RunError> {
-        let raw = read_units(&*self.file, self.read_ctx(self.header.units), unit, units)?;
-        FilterBlock::decode(raw, self.run, unit, self.unit_bytes).map_err(|e| {
-            RunError::corrupt(
-                self.run,
-                unit,
-                self.header.first_lsn,
-                self.header.last_lsn,
-                e,
-            )
-        })
+        let raw = read_run_units(
+            &*self.file,
+            &self.header,
+            self.unit_bytes,
+            self.header.units,
+            unit,
+            units,
+        )?;
+        decode_filter_block(raw, &self.header, unit, self.unit_bytes)
     }
 
     /// Reads and validates an index block at `(unit, units)`.
     pub fn read_index_block(&self, unit: u32, units: u16) -> Result<IndexBlock, RunError> {
-        let raw = read_units(&*self.file, self.read_ctx(self.header.units), unit, units)?;
-        let block = IndexBlock::decode(raw, self.run, unit, self.unit_bytes).map_err(|e| {
-            RunError::corrupt(
-                self.run,
-                unit,
-                self.header.first_lsn,
-                self.header.last_lsn,
-                e,
-            )
-        })?;
-        if block.data_end_unit() > self.data_end_unit {
-            return Err(RunError::corrupt_reason(
-                self.run,
-                unit,
-                self.header.first_lsn,
-                self.header.last_lsn,
-                "index entry points past data block region",
-            ));
-        }
-        Ok(block)
+        let raw = read_run_units(
+            &*self.file,
+            &self.header,
+            self.unit_bytes,
+            self.header.units,
+            unit,
+            units,
+        )?;
+        decode_index_block(raw, &self.header, self.data_end_unit, unit, self.unit_bytes)
     }
 
     /// Reads and validates a data block at `(unit, units)`.
     pub fn read_data_block(&self, unit: u32, units: u16) -> Result<DataBlock, RunError> {
-        let raw = read_units(&*self.file, self.read_ctx(self.data_end_unit), unit, units)?;
-        DataBlock::decode(raw, self.run, unit, self.unit_bytes).map_err(|e| {
-            RunError::corrupt(
-                self.run,
-                unit,
-                self.header.first_lsn,
-                self.header.last_lsn,
-                e,
-            )
-        })
+        let raw = read_run_units(
+            &*self.file,
+            &self.header,
+            self.unit_bytes,
+            self.data_end_unit,
+            unit,
+            units,
+        )?;
+        decode_data_block(raw, &self.header, unit, self.unit_bytes)
     }
 
     /// Looks up `key` in this run using its filter (when present), index, and
@@ -1727,7 +1710,15 @@ impl RunReader {
         let Some(top_idx) = self.top.find_index(key) else {
             return Ok(None);
         };
-        let top_entry = self.top.entry(top_idx).expect("valid top index");
+        let top_entry = self.top.entry(top_idx).ok_or_else(|| {
+            RunError::corrupt_reason(
+                self.run,
+                self.header.top_unit,
+                self.header.first_lsn,
+                self.header.last_lsn,
+                "top index entry out of range",
+            )
+        })?;
         if top_entry.filter_units > 0 {
             let filter = self.read_filter_block(top_entry.filter_unit, top_entry.filter_units)?;
             if !filter.may_contain_hash(key_hash(filter_key, key)) {
@@ -1735,78 +1726,30 @@ impl RunReader {
             }
         }
         let index = self.read_index_block(top_entry.index_unit, top_entry.index_units)?;
-        let first_idx_entry = index.entry(0).expect("non-empty index block");
-        if first_idx_entry.key != top_entry.first_key {
-            return Err(RunError::corrupt_reason(
-                self.run,
-                top_entry.index_unit,
-                self.header.first_lsn,
-                self.header.last_lsn,
-                "index block first key does not match top index",
-            ));
-        }
-        if top_idx == 0 && first_idx_entry.unit != 1 {
-            return Err(RunError::corrupt_reason(
-                self.run,
-                top_entry.index_unit,
-                self.header.first_lsn,
-                self.header.last_lsn,
-                "first data block does not start at unit 1",
-            ));
-        }
+        validate_index_against_top(&self.header, top_idx, top_entry, &index)?;
         let Some(entry_idx) = index.find_index(key) else {
             return Ok(None);
         };
-        let ie = index.entry(entry_idx).expect("valid index entry");
+        let ie = index.entry(entry_idx).ok_or_else(|| {
+            RunError::corrupt_reason(
+                self.run,
+                top_entry.index_unit,
+                self.header.first_lsn,
+                self.header.last_lsn,
+                "index entry out of range",
+            )
+        })?;
         let data = self.read_data_block(ie.unit, ie.units)?;
-        if entry_idx == 0 {
-            if data.first_key() != ie.key {
-                return Err(RunError::corrupt_reason(
-                    self.run,
-                    ie.unit,
-                    self.header.first_lsn,
-                    self.header.last_lsn,
-                    "data block first key does not match index",
-                ));
-            }
-        } else if data.first_key() < ie.key {
-            return Err(RunError::corrupt_reason(
-                self.run,
-                ie.unit,
-                self.header.first_lsn,
-                self.header.last_lsn,
-                "data block first key precedes index separator",
-            ));
-        }
-        if let Some(next_ie) = index.entry(entry_idx + 1) {
-            if data.last_key() >= next_ie.key {
-                return Err(RunError::corrupt_reason(
-                    self.run,
-                    ie.unit,
-                    self.header.first_lsn,
-                    self.header.last_lsn,
-                    "data block last key reaches next index separator",
-                ));
-            }
-        } else if let Some(next_top) = self.top.entry(top_idx + 1) {
-            if data.last_key() >= next_top.first_key {
-                return Err(RunError::corrupt_reason(
-                    self.run,
-                    ie.unit,
-                    self.header.first_lsn,
-                    self.header.last_lsn,
-                    "data block last key reaches next index block",
-                ));
-            }
-        } else if data.last_key() != self.top.last_key() {
-            return Err(RunError::corrupt_reason(
-                self.run,
-                ie.unit,
-                self.header.first_lsn,
-                self.header.last_lsn,
-                "last data block key does not match run last key",
-            ));
-        }
+        let check_ctx = DataCheckCtx {
+            header: &self.header,
+            top: &self.top,
+            top_idx,
+            index: &index,
+            entry_idx,
+            sep: ie.key,
+            data_unit: ie.unit,
+        };
+        validate_data_against_index(&check_ctx, &data)?;
         Ok(data.get(key).map(|opt| opt.map(<[u8]>::to_vec)))
     }
 
@@ -1820,14 +1763,14 @@ impl RunReader {
     pub fn range(&self, from: Bound<&[u8]>, to: Bound<&[u8]>) -> RunIter<'_> {
         RunIter {
             reader: self,
-            core: RunIterCore::new(self, from, to),
+            core: RunIterCore::new(&self.top, from, to),
         }
     }
 
     /// Consumes this reader and returns an owned block-at-a-time iterator over
     /// entries whose keys fall within `(from, to)`.
     pub(crate) fn into_range(self, from: Bound<&[u8]>, to: Bound<&[u8]>) -> OwnedRunIter {
-        let core = RunIterCore::new(&self, from, to);
+        let core = RunIterCore::new(&self.top, from, to);
         OwnedRunIter { reader: self, core }
     }
 
@@ -1986,6 +1929,390 @@ impl RunReader {
     }
 }
 
+/// Block-loading interface shared by direct uncached [`RunReader`] iterators
+/// and cache-backed scan iterators.
+pub(crate) trait RunBlockSource {
+    fn header(&self) -> &RunHeader;
+    fn top(&self) -> &TopIndexBlock;
+    fn unit_bytes(&self) -> usize;
+    fn data_end_unit(&self) -> u32;
+    fn load_index(&self, unit: u32, units: u16) -> Result<Arc<IndexBlock>, RunError>;
+    fn load_data(&self, unit: u32, units: u16) -> Result<Arc<DataBlock>, RunError>;
+}
+
+impl RunBlockSource for RunReader {
+    #[inline]
+    fn header(&self) -> &RunHeader {
+        &self.header
+    }
+
+    #[inline]
+    fn top(&self) -> &TopIndexBlock {
+        &self.top
+    }
+
+    #[inline]
+    fn unit_bytes(&self) -> usize {
+        self.unit_bytes
+    }
+
+    #[inline]
+    fn data_end_unit(&self) -> u32 {
+        self.data_end_unit
+    }
+
+    fn load_index(&self, unit: u32, units: u16) -> Result<Arc<IndexBlock>, RunError> {
+        self.read_index_block(unit, units).map(Arc::new)
+    }
+
+    fn load_data(&self, unit: u32, units: u16) -> Result<Arc<DataBlock>, RunError> {
+        self.read_data_block(unit, units).map(Arc::new)
+    }
+}
+
+/// Validates that `file`'s byte length matches `expected.header.units * unit_bytes`.
+pub(crate) fn verify_run_file_len(
+    file: &dyn File,
+    expected: &RunMeta,
+    unit_bytes: usize,
+) -> Result<(), RunError> {
+    if !is_valid_unit(unit_bytes) {
+        return Err(RunError::Invalid(format!("invalid unit size {unit_bytes}")));
+    }
+    let run = expected.header.run;
+    if run == 0 {
+        return Err(RunError::Invalid("run number must be nonzero".into()));
+    }
+    let expected_len = u64::from(expected.header.units)
+        .checked_mul(unit_bytes as u64)
+        .ok_or_else(|| {
+            RunError::corrupt_reason(
+                run,
+                0,
+                expected.header.first_lsn,
+                expected.header.last_lsn,
+                "run file length does not match header",
+            )
+        })?;
+    let file_len = file.len()?;
+    if file_len != expected_len {
+        return Err(RunError::corrupt_reason(
+            run,
+            0,
+            expected.header.first_lsn,
+            expected.header.last_lsn,
+            "run file length does not match header",
+        ));
+    }
+    Ok(())
+}
+
+/// Reads and validates unit `0` (run header) and total file length against `expected`.
+pub(crate) fn verify_run_file_header(
+    file: &dyn File,
+    expected: &RunMeta,
+    unit_bytes: usize,
+) -> Result<(), RunError> {
+    if !is_valid_unit(unit_bytes) {
+        return Err(RunError::Invalid(format!("invalid unit size {unit_bytes}")));
+    }
+    let run = expected.header.run;
+    if run == 0 {
+        return Err(RunError::Invalid("run number must be nonzero".into()));
+    }
+    let exp_first = expected.header.first_lsn;
+    let exp_last = expected.header.last_lsn;
+    let file_len = file.len()?;
+    if file_len < unit_bytes as u64 {
+        return Err(RunError::corrupt_reason(
+            run,
+            0,
+            exp_first,
+            exp_last,
+            "run file shorter than header unit",
+        ));
+    }
+    let mut hdr_raw = alloc_buf(unit_bytes)?;
+    if !read_full(file, 0, &mut hdr_raw)? {
+        return Err(RunError::corrupt_reason(
+            run,
+            0,
+            exp_first,
+            exp_last,
+            "run file shorter than header unit",
+        ));
+    }
+    let header = RunHeader::decode(&hdr_raw, Some(run), unit_bytes)
+        .map_err(|e| RunError::corrupt(run, 0, exp_first, exp_last, e))?;
+    let expected_len = u64::from(header.units)
+        .checked_mul(unit_bytes as u64)
+        .ok_or_else(|| {
+            RunError::corrupt_reason(
+                run,
+                0,
+                header.first_lsn,
+                header.last_lsn,
+                "run file length does not match header",
+            )
+        })?;
+    if file_len != expected_len {
+        return Err(RunError::corrupt_reason(
+            run,
+            0,
+            header.first_lsn,
+            header.last_lsn,
+            "run file length does not match header",
+        ));
+    }
+    if header.crc != expected.header.crc {
+        return Err(RunError::corrupt(
+            run,
+            0,
+            exp_first,
+            exp_last,
+            BlockError::crc(
+                "run header checksum does not match manifest",
+                expected.header.crc,
+                header.crc,
+            ),
+        ));
+    }
+    if header != expected.header {
+        return Err(RunError::corrupt_reason(
+            run,
+            0,
+            exp_first,
+            exp_last,
+            "run header does not match manifest",
+        ));
+    }
+    Ok(())
+}
+
+/// Reads `units` aligned storage units starting at `unit` within `limit_unit`.
+pub(crate) fn read_run_units(
+    file: &dyn File,
+    header: &RunHeader,
+    unit_bytes: usize,
+    limit_unit: u32,
+    unit: u32,
+    units: u16,
+) -> Result<Vec<u8>, RunError> {
+    let ctx = BlockReadCtx {
+        run: header.run,
+        unit_bytes,
+        limit_unit,
+        first: header.first_lsn,
+        last: header.last_lsn,
+    };
+    read_units(file, ctx, unit, units)
+}
+
+/// Decodes and validates a top index block against its manifest [`RunMeta`].
+pub(crate) fn decode_top_block(
+    raw: Vec<u8>,
+    expected: &RunMeta,
+    unit_bytes: usize,
+) -> Result<TopIndexBlock, RunError> {
+    let header = &expected.header;
+    let top = TopIndexBlock::decode(raw, header.run, header.top_unit, unit_bytes).map_err(|e| {
+        RunError::corrupt(
+            header.run,
+            header.top_unit,
+            header.first_lsn,
+            header.last_lsn,
+            e,
+        )
+    })?;
+    let _ = top
+        .validate_against_header(
+            header.top_unit,
+            header.top_units,
+            header.units,
+            header.entries,
+            header.first_key_len,
+            header.last_key_len,
+        )
+        .map_err(|e| {
+            RunError::corrupt(
+                header.run,
+                header.top_unit,
+                header.first_lsn,
+                header.last_lsn,
+                e,
+            )
+        })?;
+    if top.first_key() != expected.first_key.as_slice() {
+        return Err(RunError::corrupt_reason(
+            header.run,
+            header.top_unit,
+            header.first_lsn,
+            header.last_lsn,
+            "run first key does not match manifest",
+        ));
+    }
+    if top.last_key() != expected.last_key.as_slice() {
+        return Err(RunError::corrupt_reason(
+            header.run,
+            header.top_unit,
+            header.first_lsn,
+            header.last_lsn,
+            "run last key does not match manifest",
+        ));
+    }
+    Ok(top)
+}
+
+/// Decodes and validates a raw filter block buffer.
+pub(crate) fn decode_filter_block(
+    raw: Vec<u8>,
+    header: &RunHeader,
+    unit: u32,
+    unit_bytes: usize,
+) -> Result<FilterBlock, RunError> {
+    FilterBlock::decode(raw, header.run, unit, unit_bytes)
+        .map_err(|e| RunError::corrupt(header.run, unit, header.first_lsn, header.last_lsn, e))
+}
+
+/// Decodes and validates a raw index block buffer against `data_end_unit`.
+pub(crate) fn decode_index_block(
+    raw: Vec<u8>,
+    header: &RunHeader,
+    data_end_unit: u32,
+    unit: u32,
+    unit_bytes: usize,
+) -> Result<IndexBlock, RunError> {
+    let block = IndexBlock::decode(raw, header.run, unit, unit_bytes)
+        .map_err(|e| RunError::corrupt(header.run, unit, header.first_lsn, header.last_lsn, e))?;
+    if block.data_end_unit() > data_end_unit {
+        return Err(RunError::corrupt_reason(
+            header.run,
+            unit,
+            header.first_lsn,
+            header.last_lsn,
+            "index entry points past data block region",
+        ));
+    }
+    Ok(block)
+}
+
+/// Decodes and validates a raw data block buffer.
+pub(crate) fn decode_data_block(
+    raw: Vec<u8>,
+    header: &RunHeader,
+    unit: u32,
+    unit_bytes: usize,
+) -> Result<DataBlock, RunError> {
+    DataBlock::decode(raw, header.run, unit, unit_bytes)
+        .map_err(|e| RunError::corrupt(header.run, unit, header.first_lsn, header.last_lsn, e))
+}
+
+/// Checks that `index`'s first entry matches its parent top-index entry (and
+/// starts at unit `1` when `top_idx == 0`).
+pub(crate) fn validate_index_against_top(
+    header: &RunHeader,
+    top_idx: usize,
+    te: TopEntry<'_>,
+    index: &IndexBlock,
+) -> Result<(), RunError> {
+    let first_ie = index.entry(0).ok_or_else(|| {
+        RunError::corrupt_reason(
+            header.run,
+            te.index_unit,
+            header.first_lsn,
+            header.last_lsn,
+            "index block is empty",
+        )
+    })?;
+    if first_ie.key != te.first_key {
+        return Err(RunError::corrupt_reason(
+            header.run,
+            te.index_unit,
+            header.first_lsn,
+            header.last_lsn,
+            "index block first key does not match top index",
+        ));
+    }
+    if top_idx == 0 && first_ie.unit != 1 {
+        return Err(RunError::corrupt_reason(
+            header.run,
+            te.index_unit,
+            header.first_lsn,
+            header.last_lsn,
+            "first data block does not start at unit 1",
+        ));
+    }
+    Ok(())
+}
+
+/// Parent index context for validating a data block's bounding keys.
+pub(crate) struct DataCheckCtx<'a> {
+    pub header: &'a RunHeader,
+    pub top: &'a TopIndexBlock,
+    pub top_idx: usize,
+    pub index: &'a IndexBlock,
+    pub entry_idx: usize,
+    pub sep: &'a [u8],
+    pub data_unit: u32,
+}
+
+/// Checks that `data`'s first and last keys respect its separator and neighbor bounds.
+pub(crate) fn validate_data_against_index(
+    ctx: &DataCheckCtx<'_>,
+    data: &DataBlock,
+) -> Result<(), RunError> {
+    let h = ctx.header;
+    if ctx.entry_idx == 0 {
+        if data.first_key() != ctx.sep {
+            return Err(RunError::corrupt_reason(
+                h.run,
+                ctx.data_unit,
+                h.first_lsn,
+                h.last_lsn,
+                "data block first key does not match index",
+            ));
+        }
+    } else if data.first_key() < ctx.sep {
+        return Err(RunError::corrupt_reason(
+            h.run,
+            ctx.data_unit,
+            h.first_lsn,
+            h.last_lsn,
+            "data block first key precedes index separator",
+        ));
+    }
+    if let Some(next_ie) = ctx.index.entry(ctx.entry_idx + 1) {
+        if data.last_key() >= next_ie.key {
+            return Err(RunError::corrupt_reason(
+                h.run,
+                ctx.data_unit,
+                h.first_lsn,
+                h.last_lsn,
+                "data block last key reaches next index separator",
+            ));
+        }
+    } else if let Some(next_top) = ctx.top.entry(ctx.top_idx + 1) {
+        if data.last_key() >= next_top.first_key {
+            return Err(RunError::corrupt_reason(
+                h.run,
+                ctx.data_unit,
+                h.first_lsn,
+                h.last_lsn,
+                "data block last key reaches next index block",
+            ));
+        }
+    } else if data.last_key() != ctx.top.last_key() {
+        return Err(RunError::corrupt_reason(
+            h.run,
+            ctx.data_unit,
+            h.first_lsn,
+            h.last_lsn,
+            "last data block key does not match run last key",
+        ));
+    }
+    Ok(())
+}
+
 enum StartBound {
     None,
     Included(Vec<u8>),
@@ -2010,13 +2337,30 @@ pub(crate) struct OwnedRunIter {
     core: RunIterCore,
 }
 
+/// Owned lending block-at-a-time iterator backed by any [`RunBlockSource`].
+pub(crate) struct SourcedRunIter<S> {
+    source: S,
+    core: RunIterCore,
+}
+
+impl<S: RunBlockSource> SourcedRunIter<S> {
+    pub(crate) fn new(source: S, from: Bound<&[u8]>, to: Bound<&[u8]>) -> Self {
+        let core = RunIterCore::new(source.top(), from, to);
+        Self { source, core }
+    }
+
+    pub(crate) fn next_entry(&mut self) -> Result<Option<RunEntry<'_>>, RunError> {
+        self.core.next_entry(&self.source)
+    }
+}
+
 struct RunIterCore {
     start: StartBound,
     end: EndBound,
     top_idx: usize,
-    index_block: Option<IndexBlock>,
+    index_block: Option<Arc<IndexBlock>>,
     index_entry_idx: usize,
-    data_block: Option<DataBlock>,
+    data_block: Option<Arc<DataBlock>>,
     data_entry_idx: usize,
     prev_block_last_key: Option<Vec<u8>>,
     expected_next_data_unit: Option<u32>,
@@ -2069,14 +2413,14 @@ impl OwnedRunIter {
 }
 
 impl RunIterCore {
-    fn new(reader: &RunReader, from: Bound<&[u8]>, to: Bound<&[u8]>) -> Self {
+    fn new(top: &TopIndexBlock, from: Bound<&[u8]>, to: Bound<&[u8]>) -> Self {
         let empty = match from {
-            Bound::Included(k) => k > reader.top.last_key(),
-            Bound::Excluded(k) => k >= reader.top.last_key(),
+            Bound::Included(k) => k > top.last_key(),
+            Bound::Excluded(k) => k >= top.last_key(),
             Bound::Unbounded => false,
         } || match to {
-            Bound::Included(k) => k < reader.top.first_key(),
-            Bound::Excluded(k) => k <= reader.top.first_key(),
+            Bound::Included(k) => k < top.first_key(),
+            Bound::Excluded(k) => k <= top.first_key(),
             Bound::Unbounded => false,
         } || match (from, to) {
             (Bound::Included(a), Bound::Included(b)) => a > b,
@@ -2108,19 +2452,22 @@ impl RunIterCore {
         }
     }
 
-    fn next_entry(&mut self, reader: &RunReader) -> Result<Option<RunEntry<'_>>, RunError> {
+    fn next_entry<'a, S: RunBlockSource>(
+        &'a mut self,
+        reader: &S,
+    ) -> Result<Option<RunEntry<'a>>, RunError> {
         match self.next_entry_budgeted(reader, u64::MAX, true)? {
             BudgetedEntry::Entry { entry, .. } => Ok(Some(entry)),
             BudgetedEntry::Paused { .. } | BudgetedEntry::Done { .. } => Ok(None),
         }
     }
 
-    fn next_entry_budgeted(
-        &mut self,
-        reader: &RunReader,
+    fn next_entry_budgeted<'a, S: RunBlockSource>(
+        &'a mut self,
+        reader: &S,
         remaining: u64,
         allow_oversized: bool,
-    ) -> Result<BudgetedEntry<'_>, RunError> {
+    ) -> Result<BudgetedEntry<'a>, RunError> {
         let mut read = 0u64;
         let mut allow = allow_oversized;
         loop {
@@ -2187,16 +2534,18 @@ impl RunIterCore {
         })
     }
 
-    fn load_step(
+    fn load_step<S: RunBlockSource>(
         &mut self,
-        reader: &RunReader,
+        reader: &S,
         remaining: u64,
         allow_oversized: bool,
     ) -> Result<LoadStep, RunError> {
         let can_read = |cost: u64, read: u64, allow: bool| -> bool {
             read.saturating_add(cost) <= remaining || (read == 0 && allow)
         };
-        let unit = reader.unit_bytes as u64;
+        let header = reader.header();
+        let top = reader.top();
+        let unit = reader.unit_bytes() as u64;
         let mut read = 0u64;
         let mut allow = allow_oversized;
 
@@ -2207,20 +2556,18 @@ impl RunIterCore {
                     StartBound::Included(k) | StartBound::Excluded(k) => Some(k.as_slice()),
                 };
                 let top_idx = match seek_key {
-                    Some(k) if k >= reader.top.first_key() => {
-                        reader.top.find_index(k).unwrap_or(reader.top.len())
-                    }
+                    Some(k) if k >= top.first_key() => top.find_index(k).unwrap_or(top.len()),
                     _ => 0,
                 };
-                if top_idx >= reader.top.len() {
+                if top_idx >= top.len() {
                     return Ok(LoadStep::Done(0));
                 }
-                let te = reader.top.entry(top_idx).ok_or_else(|| {
+                let te = top.entry(top_idx).ok_or_else(|| {
                     RunError::corrupt_reason(
-                        reader.run,
-                        reader.header.top_unit,
-                        reader.header.first_lsn,
-                        reader.header.last_lsn,
+                        header.run,
+                        header.top_unit,
+                        header.first_lsn,
+                        header.last_lsn,
                         "top index entry out of range",
                     )
                 })?;
@@ -2228,36 +2575,10 @@ impl RunIterCore {
                 if !can_read(idx_cost, read, allow) {
                     return Ok(LoadStep::Paused(0));
                 }
-                let index = reader.read_index_block(te.index_unit, te.index_units)?;
+                let index = reader.load_index(te.index_unit, te.index_units)?;
                 read = read.saturating_add(idx_cost);
                 allow = false;
-                let first_ie = index.entry(0).ok_or_else(|| {
-                    RunError::corrupt_reason(
-                        reader.run,
-                        te.index_unit,
-                        reader.header.first_lsn,
-                        reader.header.last_lsn,
-                        "index block is empty",
-                    )
-                })?;
-                if first_ie.key != te.first_key {
-                    return Err(RunError::corrupt_reason(
-                        reader.run,
-                        te.index_unit,
-                        reader.header.first_lsn,
-                        reader.header.last_lsn,
-                        "index block first key does not match top index",
-                    ));
-                }
-                if top_idx == 0 && first_ie.unit != 1 {
-                    return Err(RunError::corrupt_reason(
-                        reader.run,
-                        te.index_unit,
-                        reader.header.first_lsn,
-                        reader.header.last_lsn,
-                        "first data block does not start at unit 1",
-                    ));
-                }
+                validate_index_against_top(header, top_idx, te, &index)?;
                 let entry_idx = match seek_key {
                     Some(k) => index.find_index(k).unwrap_or(0),
                     None => 0,
@@ -2271,19 +2592,19 @@ impl RunIterCore {
             let loaded = {
                 let index = self.index_block.as_ref().ok_or_else(|| {
                     RunError::corrupt_reason(
-                        reader.run,
-                        reader.header.top_unit,
-                        reader.header.first_lsn,
-                        reader.header.last_lsn,
+                        header.run,
+                        header.top_unit,
+                        header.first_lsn,
+                        header.last_lsn,
                         "index block missing during seek",
                     )
                 })?;
                 let ie = index.entry(entry_idx).ok_or_else(|| {
                     RunError::corrupt_reason(
-                        reader.run,
-                        reader.header.top_unit,
-                        reader.header.first_lsn,
-                        reader.header.last_lsn,
+                        header.run,
+                        header.top_unit,
+                        header.first_lsn,
+                        header.last_lsn,
                         "index entry out of range",
                     )
                 })?;
@@ -2291,10 +2612,17 @@ impl RunIterCore {
                 if !can_read(data_cost, read, allow) {
                     None
                 } else {
-                    let data = reader.read_data_block(ie.unit, ie.units)?;
-                    self.check_data_against_index(
-                        reader, index, &data, entry_idx, ie.key, ie.unit,
-                    )?;
+                    let data = reader.load_data(ie.unit, ie.units)?;
+                    let check_ctx = DataCheckCtx {
+                        header,
+                        top,
+                        top_idx: self.top_idx,
+                        index,
+                        entry_idx,
+                        sep: ie.key,
+                        data_unit: ie.unit,
+                    };
+                    validate_data_against_index(&check_ctx, &data)?;
                     Some((data, ie.unit, ie.units, data_cost))
                 }
             };
@@ -2330,37 +2658,37 @@ impl RunIterCore {
             .is_none_or(|idx| self.index_entry_idx >= idx.len());
         if need_next_index {
             let next_top = self.top_idx + 1;
-            if next_top >= reader.top.len() {
+            if next_top >= top.len() {
                 if let Some(expected_unit) = self.expected_next_data_unit
-                    && expected_unit != reader.data_end_unit
+                    && expected_unit != reader.data_end_unit()
                 {
                     return Err(RunError::corrupt_reason(
-                        reader.run,
-                        reader.header.top_unit,
-                        reader.header.first_lsn,
-                        reader.header.last_lsn,
+                        header.run,
+                        header.top_unit,
+                        header.first_lsn,
+                        header.last_lsn,
                         "data blocks do not cover the run data region",
                     ));
                 }
                 if let Some(prev) = &self.prev_block_last_key
-                    && prev.as_slice() != reader.top.last_key()
+                    && prev.as_slice() != top.last_key()
                 {
                     return Err(RunError::corrupt_reason(
-                        reader.run,
-                        reader.header.top_unit,
-                        reader.header.first_lsn,
-                        reader.header.last_lsn,
+                        header.run,
+                        header.top_unit,
+                        header.first_lsn,
+                        header.last_lsn,
                         "last data block key does not match run last key",
                     ));
                 }
                 return Ok(LoadStep::Done(0));
             }
-            let te = reader.top.entry(next_top).ok_or_else(|| {
+            let te = top.entry(next_top).ok_or_else(|| {
                 RunError::corrupt_reason(
-                    reader.run,
-                    reader.header.top_unit,
-                    reader.header.first_lsn,
-                    reader.header.last_lsn,
+                    header.run,
+                    header.top_unit,
+                    header.first_lsn,
+                    header.last_lsn,
                     "top index entry out of range",
                 )
             })?;
@@ -2368,27 +2696,10 @@ impl RunIterCore {
             if !can_read(idx_cost, read, allow) {
                 return Ok(LoadStep::Paused(0));
             }
-            let index = reader.read_index_block(te.index_unit, te.index_units)?;
+            let index = reader.load_index(te.index_unit, te.index_units)?;
             read = read.saturating_add(idx_cost);
             allow = false;
-            let first_ie = index.entry(0).ok_or_else(|| {
-                RunError::corrupt_reason(
-                    reader.run,
-                    te.index_unit,
-                    reader.header.first_lsn,
-                    reader.header.last_lsn,
-                    "index block is empty",
-                )
-            })?;
-            if first_ie.key != te.first_key {
-                return Err(RunError::corrupt_reason(
-                    reader.run,
-                    te.index_unit,
-                    reader.header.first_lsn,
-                    reader.header.last_lsn,
-                    "index block first key does not match top index",
-                ));
-            }
+            validate_index_against_top(header, next_top, te, &index)?;
             self.top_idx = next_top;
             self.index_block = Some(index);
             self.index_entry_idx = 0;
@@ -2398,28 +2709,28 @@ impl RunIterCore {
         let loaded = {
             let index = self.index_block.as_ref().ok_or_else(|| {
                 RunError::corrupt_reason(
-                    reader.run,
-                    reader.header.top_unit,
-                    reader.header.first_lsn,
-                    reader.header.last_lsn,
+                    header.run,
+                    header.top_unit,
+                    header.first_lsn,
+                    header.last_lsn,
                     "index block missing during scan",
                 )
             })?;
             let ie = index.entry(entry_idx).ok_or_else(|| {
                 RunError::corrupt_reason(
-                    reader.run,
-                    reader.header.top_unit,
-                    reader.header.first_lsn,
-                    reader.header.last_lsn,
+                    header.run,
+                    header.top_unit,
+                    header.first_lsn,
+                    header.last_lsn,
                     "index entry out of range",
                 )
             })?;
-            let te = reader.top.entry(self.top_idx).ok_or_else(|| {
+            let te = top.entry(self.top_idx).ok_or_else(|| {
                 RunError::corrupt_reason(
-                    reader.run,
-                    reader.header.top_unit,
-                    reader.header.first_lsn,
-                    reader.header.last_lsn,
+                    header.run,
+                    header.top_unit,
+                    header.first_lsn,
+                    header.last_lsn,
                     "top index entry out of range",
                 )
             })?;
@@ -2427,10 +2738,10 @@ impl RunIterCore {
                 && ie.unit != expected_unit
             {
                 return Err(RunError::corrupt_reason(
-                    reader.run,
+                    header.run,
                     te.index_unit,
-                    reader.header.first_lsn,
-                    reader.header.last_lsn,
+                    header.first_lsn,
+                    header.last_lsn,
                     "data blocks are not contiguous from unit 1",
                 ));
             }
@@ -2438,16 +2749,25 @@ impl RunIterCore {
             if !can_read(data_cost, read, allow) {
                 None
             } else {
-                let data = reader.read_data_block(ie.unit, ie.units)?;
-                self.check_data_against_index(reader, index, &data, entry_idx, ie.key, ie.unit)?;
+                let data = reader.load_data(ie.unit, ie.units)?;
+                let check_ctx = DataCheckCtx {
+                    header,
+                    top,
+                    top_idx: self.top_idx,
+                    index,
+                    entry_idx,
+                    sep: ie.key,
+                    data_unit: ie.unit,
+                };
+                validate_data_against_index(&check_ctx, &data)?;
                 if let Some(prev) = &self.prev_block_last_key
                     && prev.as_slice() >= data.first_key()
                 {
                     return Err(RunError::corrupt_reason(
-                        reader.run,
+                        header.run,
                         ie.unit,
-                        reader.header.first_lsn,
-                        reader.header.last_lsn,
+                        header.first_lsn,
+                        header.last_lsn,
                         "data block keys are not strictly ascending across blocks",
                     ));
                 }
@@ -2456,10 +2776,10 @@ impl RunIterCore {
                     && prev.as_slice() >= ie.key
                 {
                     return Err(RunError::corrupt_reason(
-                        reader.run,
+                        header.run,
                         te.index_unit,
-                        reader.header.first_lsn,
-                        reader.header.last_lsn,
+                        header.first_lsn,
+                        header.last_lsn,
                         "index separator does not exceed prior data block",
                     ));
                 }
@@ -2474,66 +2794,6 @@ impl RunIterCore {
         self.data_block = Some(data);
         self.data_entry_idx = 0;
         Ok(LoadStep::Loaded(read.saturating_add(data_cost)))
-    }
-
-    fn check_data_against_index(
-        &self,
-        reader: &RunReader,
-        index: &IndexBlock,
-        data: &DataBlock,
-        entry_idx: usize,
-        sep: &[u8],
-        data_unit: u32,
-    ) -> Result<(), RunError> {
-        if entry_idx == 0 {
-            if data.first_key() != sep {
-                return Err(RunError::corrupt_reason(
-                    reader.run,
-                    data_unit,
-                    reader.header.first_lsn,
-                    reader.header.last_lsn,
-                    "data block first key does not match index",
-                ));
-            }
-        } else if data.first_key() < sep {
-            return Err(RunError::corrupt_reason(
-                reader.run,
-                data_unit,
-                reader.header.first_lsn,
-                reader.header.last_lsn,
-                "data block first key precedes index separator",
-            ));
-        }
-        if let Some(next_ie) = index.entry(entry_idx + 1) {
-            if data.last_key() >= next_ie.key {
-                return Err(RunError::corrupt_reason(
-                    reader.run,
-                    data_unit,
-                    reader.header.first_lsn,
-                    reader.header.last_lsn,
-                    "data block last key reaches next index separator",
-                ));
-            }
-        } else if let Some(next_top) = reader.top.entry(self.top_idx + 1) {
-            if data.last_key() >= next_top.first_key {
-                return Err(RunError::corrupt_reason(
-                    reader.run,
-                    data_unit,
-                    reader.header.first_lsn,
-                    reader.header.last_lsn,
-                    "data block last key reaches next index block",
-                ));
-            }
-        } else if data.last_key() != reader.top.last_key() {
-            return Err(RunError::corrupt_reason(
-                reader.run,
-                data_unit,
-                reader.header.first_lsn,
-                reader.header.last_lsn,
-                "last data block key does not match run last key",
-            ));
-        }
-        Ok(())
     }
 
     fn record_loaded_block(&mut self, data: &DataBlock, unit: u32, units: u16) {
