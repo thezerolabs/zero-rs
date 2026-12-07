@@ -44,7 +44,7 @@ use zr_core::{
 use crate::budget::{Budget, Charge};
 use crate::carrier::{Dispatch, SharedCredential};
 use crate::check::{CheckCtx, Checks, Ends, Grant, Hold, Revoke, Taken, Verdict};
-use crate::conn::{ConnInfo, VerifiedName};
+use crate::conn::{ConnInfo, Transport, VerifiedName};
 use crate::message::{BLOB_LOAD, BLOB_STORE, Kind, Message, Outbound, Reply, RequestId};
 
 /// Where admitted messages go: in a server, the queues to the partitions.
@@ -96,6 +96,28 @@ pub trait Backend {
         tenant: Bytes,
         blob: BlobRef,
     ) -> Result<(), Refusal>;
+
+    /// Requests that connection `conn` be handed over to `partition`'s serving
+    /// thread. The default refuses with [`RefusalCode::Unsupported`].
+    fn attach(&mut self, conn: u64, partition: PartitionId) -> Result<(), Refusal> {
+        let _ = (conn, partition);
+        Err(Refusal::new(
+            RefusalCode::Unsupported,
+            "partition-affine connections are not enabled",
+        ))
+    }
+
+    /// Number of partitions to advertise in a native hello when not already
+    /// configured on the carrier. The default returns `None`.
+    fn partitions(&self) -> Option<u32> {
+        None
+    }
+
+    /// Whether the host offers the partition-affine capability in the native
+    /// hello. The default returns `false`.
+    fn supports_attach(&self) -> bool {
+        false
+    }
 }
 
 /// The most bytes the checks may put in front of a routing key: room for a
@@ -494,6 +516,18 @@ impl ConnState {
     /// The connection's id.
     pub fn id(&self) -> u64 {
         self.info.id
+    }
+
+    /// Updates the connection's id after moving it onto another serving table
+    /// (for example, when a partition thread adopts an attached connection).
+    pub fn set_id(&mut self, id: u64) {
+        self.info.id = id;
+    }
+
+    /// Whether the connection is still open and has sent no request, holds no
+    /// subscription, and has nothing in flight.
+    pub fn is_pristine(&self) -> bool {
+        !self.closed && self.highest.is_none() && self.subs.is_empty() && self.in_flight == 0
     }
 
     /// How many subscriptions the connection holds.
@@ -1209,6 +1243,35 @@ impl<B: Backend> Gateway<B> {
             tenant: message.tenant,
         })
     }
+
+    /// Validates connection state and forwards a partition attach request to
+    /// the backend.
+    fn attach(&mut self, state: &mut ConnState, partition: PartitionId) -> Result<(), Refusal> {
+        if state.closed {
+            return Err(Refusal::new(
+                RefusalCode::BadMessage,
+                "the connection is closed",
+            ));
+        }
+        if !state.is_pristine() {
+            self.stats.bookkeeping += 1;
+            return Err(Refusal::new(
+                RefusalCode::BadMessage,
+                "attach must precede the connection's first request",
+            ));
+        }
+        if state.info.transport == Transport::Quic {
+            return Err(Refusal::new(
+                RefusalCode::Unsupported,
+                "only TCP connections may attach to a partition",
+            ));
+        }
+        if let Err(refusal) = self.backend.attach(state.info.id, partition) {
+            self.stats.backend += 1;
+            return Err(refusal);
+        }
+        Ok(())
+    }
 }
 
 /// One connection's view of the gateway: what its carrier is given as
@@ -1314,5 +1377,17 @@ impl<B: Backend> Dispatch for ConnGate<'_, B> {
         message: Message,
     ) -> Result<Option<crate::carrier::Judged>, Refusal> {
         self.gateway.judged(self.state, message).map(Some)
+    }
+
+    fn attach(&mut self, partition: PartitionId) -> Result<(), Refusal> {
+        self.gateway.attach(self.state, partition)
+    }
+
+    fn partitions(&self) -> Option<u32> {
+        self.gateway.backend.partitions()
+    }
+
+    fn supports_attach(&self) -> bool {
+        self.gateway.backend.supports_attach()
     }
 }

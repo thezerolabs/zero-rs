@@ -1,12 +1,49 @@
 //! The carrier interface: one protocol, spoken on one connection.
 
 use bytes::Bytes;
-use zr_core::{BlobRef, Nanos, Refusal, Timestamp};
+use zr_core::{BlobRef, Nanos, PartitionId, Refusal, RefusalCode, Timestamp};
 
 use crate::budget::Budget;
 use crate::check::Grant;
 use crate::conn::Connection;
 use crate::message::{Message, Outbound, RequestId};
+
+/// Default maximum `MESSAGE` frame length (64 KiB) enforced on an attached
+/// partition-affine native connection.
+pub const ATTACHED_MAX_FRAME: usize = 64 * 1024;
+
+/// Default maximum `MESSAGE_BATCH` frame length (64 KiB) enforced on an
+/// attached partition-affine native connection.
+pub const ATTACHED_MAX_BATCH_FRAME: usize = 64 * 1024;
+
+/// Default maximum messages per `MESSAGE_BATCH` enforced on an attached
+/// partition-affine native connection.
+pub const ATTACHED_MAX_BATCH: usize = 1024;
+
+/// Frame limits announced in `ATTACHED` and enforced on a partition-affine
+/// native connection after a partition thread adopts it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AttachedLimits {
+    /// Maximum length of a `MESSAGE` frame (and one more than a batch entry).
+    pub max_frame: usize,
+    /// Maximum length of a `STORE_BLOB` frame (`0` disallows blob frames).
+    pub max_blob_frame: usize,
+    /// Maximum length of a `MESSAGE_BATCH` frame.
+    pub max_batch_frame: usize,
+    /// Maximum messages in a `MESSAGE_BATCH` frame (at least `1`).
+    pub max_batch: usize,
+}
+
+impl Default for AttachedLimits {
+    fn default() -> AttachedLimits {
+        AttachedLimits {
+            max_frame: ATTACHED_MAX_FRAME,
+            max_blob_frame: 0,
+            max_batch_frame: ATTACHED_MAX_BATCH_FRAME,
+            max_batch: ATTACHED_MAX_BATCH,
+        }
+    }
+}
 
 /// A protocol adapter for one connection.
 ///
@@ -61,6 +98,36 @@ pub trait Carrier: Send {
     ) -> bool {
         let _ = (conn, gateway, now);
         false
+    }
+
+    /// Returns the partition id waiting for connection hand-over when the
+    /// carrier has accepted an attach request and is holding further input.
+    ///
+    /// Returns `None` for ordinary connections and for protocols that do not
+    /// support partition attachment.
+    fn pending_attach(&self) -> Option<PartitionId> {
+        None
+    }
+
+    /// Completes a pending partition hand-over reported by
+    /// [`Carrier::pending_attach`].
+    ///
+    /// `Ok(limits)` confirms adoption by the target partition thread, lowers
+    /// inbound frame limits to the intersection with `limits`, queues a
+    /// successful `ATTACHED` response, and resumes held input. `Err(code)`
+    /// rolls back a failed hand-over (for example, a dock that closed while
+    /// moving the connection), queues a refused `ATTACHED` response, keeps
+    /// ordinary limits, and resumes held input.
+    ///
+    /// The default does nothing.
+    fn finish_attach(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        outcome: Result<AttachedLimits, RefusalCode>,
+        now: Nanos,
+    ) {
+        let _ = (conn, gateway, outcome, now);
     }
 }
 
@@ -177,6 +244,54 @@ pub trait Dispatch {
     /// handed to the connection. The default ignores it.
     fn request_finished(&mut self, started: Nanos) {
         let _ = started;
+    }
+
+    /// Asks the host to attach this connection to `partition`'s serving thread.
+    ///
+    /// Called only before the connection's first request when both sides have
+    /// negotiated the partition-affine capability. Returning `Ok(())` instructs
+    /// the carrier to hold all following input until the host invokes
+    /// [`Carrier::finish_attach`]. Returning `Err(refusal)` leaves the
+    /// connection on its current thread as an ordinary connection.
+    ///
+    /// The default refuses with [`RefusalCode::Unsupported`].
+    fn attach(&mut self, partition: PartitionId) -> Result<(), Refusal> {
+        let _ = partition;
+        Err(Refusal::new(
+            RefusalCode::Unsupported,
+            "partition-affine connections are not enabled",
+        ))
+    }
+
+    /// The number of partitions announced in the native hello when not already
+    /// set directly on the carrier. The default returns `None`.
+    fn partitions(&self) -> Option<u32> {
+        None
+    }
+
+    /// Whether the host advertises the partition-affine capability in the
+    /// native hello. The default returns `false`.
+    fn supports_attach(&self) -> bool {
+        false
+    }
+
+    /// Whether the carrier must stop decoding further frames for the remainder
+    /// of the current turn (between frames, keeping unread bytes buffered).
+    ///
+    /// Evaluated per connection so a resident driver can pause frame intake
+    /// during hand-out steps or once a turn's decoded-frame allowance is spent,
+    /// while still reserving reads so continuous pushes cannot starve a
+    /// connection's next request. The default returns `false`.
+    fn input_paused(&self) -> bool {
+        false
+    }
+
+    /// Reports the wire length (type byte plus body) of a complete frame
+    /// decoded on this connection during the current turn, so a budgeted
+    /// caller can enforce a per-turn decoded-frame allowance via
+    /// [`Dispatch::input_paused`]. The default ignores it.
+    fn frame_decoded(&mut self, bytes: usize) {
+        let _ = bytes;
     }
 }
 
