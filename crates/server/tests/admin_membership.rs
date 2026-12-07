@@ -171,6 +171,7 @@ impl Ca {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn https_req(
     addr: SocketAddr,
     ca_der: &CertificateDer<'static>,
@@ -333,6 +334,7 @@ fn start_tcp_node(cluster_id: u64, me: u16, dir: &Path, listener: TcpListener) -
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_tls_node(
     cluster_id: u64,
     me: u16,
@@ -540,8 +542,8 @@ fn three_servers_tcp_admin_http_add_remove_to_two_replace_forget_and_non_blockin
     let client = AdminClient::Http;
 
     let mut nodes: Vec<Option<LiveNode>> = vec![None, None, None, None, None];
-    for i in 0..3 {
-        nodes[i] = Some(start_tcp_node(
+    for (i, slot) in nodes.iter_mut().enumerate().take(3) {
+        *slot = Some(start_tcp_node(
             cluster_id,
             i as u16,
             &dirs[i],
@@ -607,9 +609,9 @@ fn three_servers_tcp_admin_http_add_remove_to_two_replace_forget_and_non_blockin
         })
         .collect();
     let new_group_body = json!({ "partition": 0, "members": formation_members });
-    for i in 0..3 {
+    for slot in &nodes[..3] {
         let res = client.post_cmd(
-            nodes[i].as_ref().unwrap().admin_addr,
+            slot.as_ref().unwrap().admin_addr,
             "/admin/members/new-group",
             &new_group_body,
         );
@@ -775,8 +777,8 @@ fn three_servers_mutual_tls_with_suffix_certs_add_remove_replace_and_restart() {
     };
 
     let mut nodes: Vec<Option<LiveNode>> = vec![None, None, None, None, None];
-    for i in 0..3 {
-        nodes[i] = Some(start_tls_node(
+    for (i, slot) in nodes.iter_mut().enumerate().take(3) {
+        *slot = Some(start_tls_node(
             cluster_id,
             i as u16,
             &dirs[i],
@@ -819,9 +821,9 @@ fn three_servers_mutual_tls_with_suffix_certs_add_remove_replace_and_restart() {
         })
         .collect();
     let new_group_body = json!({ "partition": 0, "members": formation_members });
-    for i in 0..3 {
+    for slot in &nodes[..3] {
         let res = client.post_cmd(
-            nodes[i].as_ref().unwrap().admin_addr,
+            slot.as_ref().unwrap().admin_addr,
             "/admin/members/new-group",
             &new_group_body,
         );
