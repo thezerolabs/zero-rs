@@ -641,7 +641,6 @@ impl MockAffineFleet {
         for (node, listener) in listeners {
             let state = Arc::clone(&state);
             let stop = Arc::clone(&stop);
-            let hello = hello.clone();
             threads.push(thread::spawn(move || {
                 let mut workers = Vec::new();
                 while !stop.load(Ordering::Acquire) {
@@ -656,7 +655,6 @@ impl MockAffineFleet {
                             };
                             let state = Arc::clone(&state);
                             let stop = Arc::clone(&stop);
-                            let hello = hello.clone();
                             workers.push(thread::spawn(move || {
                                 if let Some(mut conn) = MockConn::open(stream, &hello, &stop) {
                                     let mut attached_partition = None;
@@ -1627,7 +1625,6 @@ mod tls_tests {
                             acc_ref.fetch_add(1, Ordering::AcqRel);
                             let conn_id = next_conn_id.fetch_add(1, Ordering::AcqRel);
                             let tls_cfg = Arc::clone(&tls_config);
-                            let hello = hello.clone();
                             let stop_w = Arc::clone(&stop_ref);
                             let att_w = Arc::clone(&att_ref);
                             let closed_w = Arc::clone(&closed_ref);
@@ -2012,16 +2009,10 @@ mod tls_tests {
                 }
             };
 
-            let n0 = TlsAffineNode::start(
-                ca.server_config(&["n0.fleet.test"]),
-                hello.clone(),
-                make_handler(0),
-            );
-            let n1 = TlsAffineNode::start(
-                ca.server_config(&["n1.fleet.test"]),
-                hello.clone(),
-                make_handler(1),
-            );
+            let n0 =
+                TlsAffineNode::start(ca.server_config(&["n0.fleet.test"]), hello, make_handler(0));
+            let n1 =
+                TlsAffineNode::start(ca.server_config(&["n1.fleet.test"]), hello, make_handler(1));
             let n2 =
                 TlsAffineNode::start(ca.server_config(&["n2.fleet.test"]), hello, make_handler(2));
             {
@@ -2109,21 +2100,12 @@ mod tls_tests {
                 body: Bytes::from_static(b"ok"),
             };
 
-        let untrusted_n1 = TlsAffineNode::start(
-            rogue_ca.server_config(&["n1.fleet.test"]),
-            hello.clone(),
-            answer_p0,
-        );
-        let wrong_name_n1 = TlsAffineNode::start(
-            good_ca.server_config(&["n9.fleet.test"]),
-            hello.clone(),
-            answer_p0,
-        );
-        let good_n1 = TlsAffineNode::start(
-            good_ca.server_config(&["n1.fleet.test"]),
-            hello.clone(),
-            answer_p0,
-        );
+        let untrusted_n1 =
+            TlsAffineNode::start(rogue_ca.server_config(&["n1.fleet.test"]), hello, answer_p0);
+        let wrong_name_n1 =
+            TlsAffineNode::start(good_ca.server_config(&["n9.fleet.test"]), hello, answer_p0);
+        let good_n1 =
+            TlsAffineNode::start(good_ca.server_config(&["n1.fleet.test"]), hello, answer_p0);
 
         // Plain-TCP listener that must fail closed under TLS (never downgrade).
         let plain_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
