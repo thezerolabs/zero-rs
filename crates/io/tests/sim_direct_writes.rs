@@ -13,6 +13,7 @@ fn taken_of_a_failed_write(seed: u64, align: usize, offset: usize, len: usize) -
     disk.set_direct_align(align);
     let dir = disk.dir("log");
     let mut file = dir.create("a").unwrap();
+    assert_eq!(file.direct_align(), align);
     file.write_at(0, &[7; 32_768]).unwrap();
     file.sync().unwrap();
     disk.fail_next_writes(1);

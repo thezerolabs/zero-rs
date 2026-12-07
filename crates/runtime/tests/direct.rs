@@ -212,6 +212,21 @@ impl Ran {
     fn wrote_direct(&self) -> bool {
         let Some(why) = self.direct_refused() else {
             assert!(self.stats.direct_writes > 0, "{:?}", self.stats);
+            assert_eq!(
+                self.stats.direct_staged, 0,
+                "copied first: {:?}",
+                self.stats
+            );
+            assert_eq!(
+                self.stats.paired_writes, 0,
+                "buffered paired write on direct path: {:?}",
+                self.stats
+            );
+            assert_eq!(
+                self.stats.thread_writes, 0,
+                "buffered thread write on direct path: {:?}",
+                self.stats
+            );
             return true;
         };
         assert!(!why.is_empty());

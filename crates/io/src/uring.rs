@@ -2740,6 +2740,7 @@ mod tests {
             assert_ne!(reports_direct(&base), Some(true), "direct writes expected");
             return;
         };
+        assert_direct_flag(&f.direct().unwrap().file);
         // One byte off the alignment of memory, so made from a copy.
         let mem = f.direct_mem_align();
         let mut buf: IoBuf = Vec::with_capacity(align + 2 * mem);
@@ -3016,6 +3017,7 @@ mod tests {
             assert_ne!(reports_direct(&base), Some(true), "direct writes expected");
             return;
         };
+        assert_direct_flag(&f.direct().unwrap().file);
         // What the page cache holds of the file's start is written again
         // past it, and a read sees the new bytes.
         f.write_at(0, &[9; 512]).unwrap();
@@ -3086,6 +3088,7 @@ mod tests {
             assert_eq!(f.direct_mem_align(), 1);
             return;
         };
+        assert_direct_flag(&f.direct().unwrap().file);
         let mem = f.direct_mem_align();
         assert!(mem >= 4096 && mem.is_power_of_two(), "{mem}");
         let mut want = Vec::new();
@@ -3111,6 +3114,7 @@ mod tests {
         assert_reads(&f, &want);
         let stats = f.counters.snapshot();
         assert_eq!((stats.direct_writes, stats.paired_writes), (3, 0));
+        assert_eq!(stats.direct_staged, 1, "only the unaligned round staged");
         assert_eq!(stats.padding_bytes, 3 * (align / 2) as u64);
         // A start, or padding, past the end of the buffer is refused, and
         // leaves nothing in flight.
@@ -3124,14 +3128,26 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    fn assert_direct_flag(file: &fs::File) {
+        // SAFETY: `fcntl` reads the flags of a descriptor open across the call.
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        assert!(
+            flags >= 0 && flags & libc::O_DIRECT != 0,
+            "opened past the page cache (flags={flags:#x})"
+        );
+    }
+
     #[test]
     fn a_direct_write_works_with_or_without_the_file_and_the_memory_registered() {
-        let Some((dir, mut f)) = file_under(&std::env::temp_dir(), "unregistered", true) else {
+        let base = std::env::temp_dir();
+        let Some((dir, mut f)) = file_under(&base, "unregistered", true) else {
             return;
         };
         let Some(align) = f.direct().map(|d| d.align) else {
+            assert_ne!(reports_direct(&base), Some(true), "direct writes expected");
             return;
         };
+        assert_direct_flag(&f.direct().unwrap().file);
         f.begin_write_sync(0, vec![1; align]).unwrap();
         wait_done(&mut f).unwrap();
         let (file_taken, buf_taken) = (f.fixed_file, f.fixed_buf);
@@ -3156,6 +3172,7 @@ mod tests {
         }
         assert_reads(&f, &want);
         let stats = f.counters.snapshot();
+        assert_eq!(stats.direct_refused, 0);
         assert_eq!(stats.paired_writes, 0);
         assert_eq!(stats.direct_writes as usize, want.len() / align);
         drop(f);
@@ -3164,12 +3181,15 @@ mod tests {
 
     #[test]
     fn a_failed_direct_write_is_reported_once_and_never_made_again() {
-        let Some((dir, mut f)) = file_under(&std::env::temp_dir(), "fails", true) else {
+        let base = std::env::temp_dir();
+        let Some((dir, mut f)) = file_under(&base, "fails", true) else {
             return;
         };
         let Some(align) = f.direct().map(|d| d.align) else {
+            assert_ne!(reports_direct(&base), Some(true), "direct writes expected");
             return;
         };
+        assert_direct_flag(&f.direct().unwrap().file);
         f.begin_write_sync(0, vec![1; align]).unwrap();
         wait_done(&mut f).unwrap();
         let pushed = f.pushed;
@@ -3187,6 +3207,10 @@ mod tests {
         f.wait_write_sync(Duration::from_millis(1));
         assert_eq!(f.pushed, pushed + 1);
         assert_reads(&f, &vec![1; align]);
+        let stats = f.counters.snapshot();
+        assert!(stats.direct_writes >= 1);
+        assert_eq!(stats.paired_writes, 0);
+        assert_eq!(stats.direct_refused, 0);
         drop(f);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -3870,6 +3894,7 @@ mod tests {
             assert_ne!(reports_direct(&base), Some(true), "direct writes expected");
             return;
         };
+        assert_direct_flag(&f.direct().unwrap().file);
         // From memory off the alignment, so that each is copied, into the
         // staging memory of its own slot, while the other is in flight.
         let mut one = vec![0; align + 1];
