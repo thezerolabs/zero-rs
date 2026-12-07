@@ -11,12 +11,14 @@ use zr_io::{Clock, Dir, SystemClock};
 use super::back::{Back, BackError, Damage, FoundBy, Identity, JournalMark};
 use super::config::DiskViewConfig;
 use super::journal::{self, AppendError, Journal, JournalSettings};
+use super::manifest::MAX_LEVELS;
 use super::mark::{self, Health};
 use super::mem_back::{MemBack, MemBackDisk, MemBackSettings};
+use super::pace::Pacer;
 use super::reader::{Reader, Shared, State};
 use super::runs::{RunBack, RunBackSettings, RunsUnderTest, TestRunBack, TestRunSettings};
 use super::table::{Account, Table, growth};
-use crate::util::{le_u32, le_u64, no_room as io_no_room, stopped};
+use crate::util::{le_u32, le_u64, stopped};
 
 /// The bytes of a record before its entries: the checkpoint and the two
 /// counts.
@@ -81,15 +83,6 @@ fn replay(record: &[u8], table: &mut Table) -> Option<Lsn> {
     rest.is_empty().then_some(Lsn(checkpoint))
 }
 
-/// Whether `e` says the disk has no room.
-fn no_room(e: &StoreError) -> bool {
-    match e {
-        StoreError::Full(_) => true,
-        StoreError::Io(e) => io_no_room(e),
-        _ => false,
-    }
-}
-
 /// The view as an error names it.
 fn view_name(config: &DiskViewConfig) -> String {
     format!(
@@ -133,6 +126,20 @@ pub struct DiskViewStats {
     /// The work the store behind owed after the last commit or the last
     /// [`DiskViewStore::step`], in bytes.
     pub owed_bytes: u64,
+    /// Number of durable sorted runs currently held in each level (`0..8`).
+    pub level_runs: [u64; MAX_LEVELS as usize],
+    /// Total on-disk bytes held by durable sorted runs in each level (`0..8`).
+    pub level_bytes: [u64; MAX_LEVELS as usize],
+    /// Completed rewriting merge jobs since the store was opened.
+    pub merges: u64,
+    /// Completed manifest-only level promotions since the store was opened.
+    pub moves: u64,
+    /// Cumulative sorted-run bytes read by merge jobs since the store was opened.
+    pub work_read_bytes: u64,
+    /// Cumulative sorted-run bytes written by flushes and merges since the store was opened.
+    pub work_written_bytes: u64,
+    /// Unpaid pacing work credit currently carried forward to subsequent commits.
+    pub carried_work_bytes: u64,
     /// The times damage was found in the view, a mark found at open
     /// counting as one. Only the first is written down.
     pub findings: u64,
@@ -201,6 +208,7 @@ struct Front {
     peak_table_bytes: u64,
     peak_journal_bytes: u64,
     owed_bytes: u64,
+    pacer: Pacer,
 }
 
 impl DiskViewStore {
@@ -395,6 +403,7 @@ impl DiskViewStore {
             checkpoint,
         };
         let shared = Arc::new(Shared::new(state, account, health, config.scan_page_bytes));
+        let pacer = Pacer::new(config.pace, config.step_cap_bytes);
         let mut front = Front {
             shared: Arc::clone(&shared),
             config,
@@ -409,6 +418,7 @@ impl DiskViewStore {
             peak_table_bytes: 0,
             peak_journal_bytes: 0,
             owed_bytes: 0,
+            pacer,
         };
         // A journal left longer than its bound is not left so: the table
         // it filled is handed on before the first commit.
@@ -421,6 +431,7 @@ impl DiskViewStore {
                 }
             }
         }
+        front.owed_bytes = front.back.stats().owed_bytes;
         front.note_peaks();
         Ok(DiskViewStore {
             shared,
@@ -570,6 +581,13 @@ impl Front {
             back_bytes: back.bytes,
             installs: back.installs,
             owed_bytes: self.owed_bytes,
+            level_runs: back.level_runs,
+            level_bytes: back.level_bytes,
+            merges: back.merges,
+            moves: back.moves,
+            work_read_bytes: back.work_read_bytes,
+            work_written_bytes: back.work_written_bytes,
+            carried_work_bytes: self.pacer.carried(),
             findings: 0,
         }
     }
@@ -746,19 +764,30 @@ impl Front {
     /// last look, in a wait or by work of its own between two calls: that
     /// table is let go of first. A table is never handed on while the one
     /// before it is owed, whatever the store behind says of itself.
-    fn maintain(&mut self, stepping: bool) -> Result<(), MaintainError> {
+    fn maintain(&mut self, stepping: bool, commit_bytes: Option<u64>) -> Result<(), MaintainError> {
         self.settle().map_err(MaintainError::Failed)?;
         if self.may_hand_on() {
             self.hand_on().map_err(MaintainError::from_fatal)?;
         }
-        let owed = match self.back.step(self.config.step_cap_bytes) {
-            Ok(owed) => owed,
-            Err(BackError::Store(e)) if no_room(&e) && !self.back.is_stopped() => {
-                return Err(MaintainError::NoRoom(e));
+        let budget = match commit_bytes {
+            Some(bytes) => self.pacer.credit_commit(bytes),
+            None => self.pacer.explicit_step_budget(),
+        };
+        match self.back.step(budget) {
+            Ok(owed) => {
+                self.owed_bytes = owed.bytes;
+                self.pacer.record_work(owed.spent, owed.bytes);
+            }
+            Err(BackError::Store(e))
+                if !self.back.is_stopped()
+                    && matches!(e, StoreError::Full(_) | StoreError::Io(_)) =>
+            {
+                self.settle().map_err(MaintainError::Failed)?;
+                self.owed_bytes = self.back.stats().owed_bytes.max(1);
+                return Err(MaintainError::Retryable(e));
             }
             Err(other) => return Err(MaintainError::from_fatal(other)),
-        };
-        self.owed_bytes = owed.bytes;
+        }
         self.settle().map_err(MaintainError::Failed)?;
         self.journal.tend(stepping).map_err(MaintainError::Failed)?;
         Ok(())
@@ -770,11 +799,11 @@ impl Front {
         if self.failed || self.back.is_stopped() {
             return Err(stopped("view"));
         }
-        let done = self.maintain(true);
+        let done = self.maintain(true, None);
         self.note_peaks();
         match done {
             Ok(()) => Ok(self.owed_bytes),
-            Err(MaintainError::NoRoom(e)) => Err(e),
+            Err(MaintainError::Retryable(e)) => Err(e),
             Err(MaintainError::Failed(e)) => {
                 self.failed = true;
                 Err(e)
@@ -819,13 +848,26 @@ impl Front {
         // The one place a commit waits for more than its own sync: the
         // table this batch would fill cannot be handed on while the one
         // before it is owed, and a second table is never frozen.
+        let batch_growth = growth(batch);
+        let record_bytes = self.journal.record_bytes(size);
         let blocked = self.owed.is_some() || !self.back.ready();
-        if blocked && self.would_fill(growth(batch), self.journal.record_bytes(size)) {
+        if blocked && self.would_fill(batch_growth, record_bytes) {
+            let before_work = {
+                let s = self.back.stats();
+                s.work_read_bytes.saturating_add(s.work_written_bytes)
+            };
             let began = Instant::now();
             let waited = self.back.wait();
             let nanos = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
             self.waits += 1;
             self.wait_nanos = self.wait_nanos.saturating_add(nanos);
+            let after = self.back.stats();
+            let delta = after
+                .work_read_bytes
+                .saturating_add(after.work_written_bytes)
+                .saturating_sub(before_work);
+            self.owed_bytes = after.owed_bytes;
+            self.pacer.record_work(delta, after.owed_bytes);
             let settled = match waited {
                 Ok(()) => self.settle().and_then(|()| match self.owed {
                     // The wait said the table it owed is durable, and the
@@ -837,10 +879,14 @@ impl Front {
                     ))),
                     None => Ok(()),
                 }),
-                // No room on the disk: nothing was written, and the store
+                // No room on the disk or transient merge read error while the
+                // backend stayed running: nothing was written, and the store
                 // goes on. The wait may have made the table it owed durable
-                // before it found no room; if so, it is let go of here.
-                Err(BackError::Store(e)) if no_room(&e) && !self.back.is_stopped() => {
+                // before the error; if so, it is let go of here.
+                Err(BackError::Store(e))
+                    if !self.back.is_stopped()
+                        && matches!(e, StoreError::Full(_) | StoreError::Io(_)) =>
+                {
                     match self.settle() {
                         Ok(()) => return Err(e),
                         Err(settle_error) => Err(settle_error),
@@ -881,8 +927,9 @@ impl Front {
         // returns an error has changed nothing. Damage the store behind
         // finds at its work is recorded before this returns, and every
         // call after this one is refused by its name.
-        match self.maintain(false) {
-            Ok(()) | Err(MaintainError::NoRoom(_)) => {}
+        let commit_bytes = batch_growth.max(record_bytes);
+        match self.maintain(false, Some(commit_bytes)) {
+            Ok(()) | Err(MaintainError::Retryable(_)) => {}
             Err(MaintainError::Failed(_)) => self.failed = true,
             Err(MaintainError::Damage(damage)) => {
                 self.shared.health.record(damage, checkpoint);
@@ -893,11 +940,12 @@ impl Front {
     }
 }
 
-/// Outcome distinguishing recoverable out-of-space errors reported strictly by
-/// `Back::step` (while the backend remains running) from fatal maintenance
-/// errors in `settle`, `hand_on`, `journal.tend`, or a stopped backend.
+/// Outcome distinguishing recoverable out-of-space or transient merge read
+/// errors reported strictly by `Back::step` (while the backend remains running)
+/// from fatal maintenance errors in `settle`, `hand_on`, `journal.tend`, or a
+/// stopped backend.
 enum MaintainError {
-    NoRoom(StoreError),
+    Retryable(StoreError),
     Failed(StoreError),
     Damage(Damage),
 }

@@ -19,6 +19,7 @@ use std::sync::Arc;
 use zr_core::{Lsn, PartitionId, StoreError};
 use zr_io::Dir;
 
+use super::manifest::MAX_LEVELS;
 use super::table::{Change, Table};
 use crate::util::le_u64;
 
@@ -74,11 +75,13 @@ pub(crate) struct Identity {
     pub declared: u8,
 }
 
-/// The work a back still owes after a step.
+/// The work a back performed during a step and what it still owes afterward.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Owed {
-    /// In bytes; 0 when nothing is owed.
+    /// Estimated work still owed in bytes; 0 when nothing is owed.
     pub bytes: u64,
+    /// Exact bytes of work (read plus written) performed in this step.
+    pub spent: u64,
 }
 
 /// Figures of a back, for health and for measurements.
@@ -98,6 +101,20 @@ pub(crate) struct BackStats {
     pub bytes: u64,
     /// The sets of changes it has made durable since it was opened.
     pub installs: u64,
+    /// Number of durable runs currently held in each level (`0..MAX_LEVELS`).
+    pub level_runs: [u64; MAX_LEVELS as usize],
+    /// Total on-disk bytes held by durable runs in each level (`0..MAX_LEVELS`).
+    pub level_bytes: [u64; MAX_LEVELS as usize],
+    /// Completed rewriting merge jobs since open.
+    pub merges: u64,
+    /// Completed manifest-only level promotions since open.
+    pub moves: u64,
+    /// Cumulative run bytes read by merge jobs since open.
+    pub work_read_bytes: u64,
+    /// Cumulative run bytes written by flushes and merges since open.
+    pub work_written_bytes: u64,
+    /// Estimated work bytes currently owed by the back.
+    pub owed_bytes: u64,
 }
 
 /// The batch of the log that holds a position: where a backup taken at

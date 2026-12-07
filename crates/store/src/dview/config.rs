@@ -5,6 +5,8 @@ use zr_io::MIN_WRITE_UNIT;
 
 use super::block::MAX_BLOCK_BYTES;
 use super::filter::{DEFAULT_FILTER_BITS, MAX_FILTER_BITS};
+use super::levels::{DEFAULT_LEVEL_RATIO, DEFAULT_LEVEL0_RUNS};
+use super::pace::DEFAULT_PACE;
 use super::run::{DEFAULT_BLOCK_BYTES, DEFAULT_RUN_BYTES, DEFAULT_WRITE_BUFFER_BYTES};
 use super::runs::DEFAULT_L0_STOP;
 use crate::view::MAX_BATCH_BYTES;
@@ -83,8 +85,23 @@ pub struct DiskViewConfig {
     /// Maximum number of runs allowed in level 0 before the next commit that
     /// would freeze a table waits for the backend. Default 12.
     pub l0_stop: usize,
-    /// Write batching buffer size for flushing sorted runs, in bytes (at least
-    /// the directory's write unit). Default 1 MiB.
+    /// Number of runs in level 0 that triggers a paced merge into level 1.
+    /// Level 1's target size is `level0_runs * run_bytes`. May exceed
+    /// `l0_stop`, in which case waits at `l0_stop` still force level-0 merges.
+    /// Default 4; must be at least 1.
+    pub level0_runs: usize,
+    /// Byte-size multiplier between consecutive levels (`1` to `7`).
+    /// Default 10; must be at least 2.
+    pub level_ratio: u32,
+    /// Bytes of flush and merge work (read plus written) credited per byte
+    /// committed, before capping at `step_cap_bytes`. Default 96 (above the
+    /// derived worst-case 74 bytes of work per changed byte at 100 GiB with
+    /// ratio 10). Setting `0` withholds commit-driven work credit while still
+    /// allowing explicit [`DiskViewStore::step`](super::DiskViewStore::step)
+    /// calls and hard-bound waits to progress.
+    pub pace: u32,
+    /// Write batching buffer size for flushing and merging sorted runs, in
+    /// bytes (at least the directory's write unit). Default 1 MiB.
     pub step_bytes: usize,
 }
 
@@ -109,6 +126,9 @@ impl Default for DiskViewConfig {
             filter_bits: DEFAULT_FILTER_BITS,
             filter_key: [0u8; 16],
             l0_stop: DEFAULT_L0_STOP,
+            level0_runs: DEFAULT_LEVEL0_RUNS,
+            level_ratio: DEFAULT_LEVEL_RATIO,
+            pace: DEFAULT_PACE,
             step_bytes: DEFAULT_WRITE_BUFFER_BYTES,
         }
     }
@@ -161,6 +181,17 @@ impl DiskViewConfig {
             return Err(StoreError::Invalid(
                 "l0_stop of 0 leaves no room for a level-0 run".into(),
             ));
+        }
+        if self.level0_runs == 0 {
+            return Err(StoreError::Invalid(
+                "level0_runs of 0 must be at least 1".into(),
+            ));
+        }
+        if self.level_ratio < 2 {
+            return Err(StoreError::Invalid(format!(
+                "level_ratio of {} must be at least 2",
+                self.level_ratio
+            )));
         }
         if self.step_bytes < MIN_WRITE_UNIT {
             return Err(StoreError::Invalid(format!(

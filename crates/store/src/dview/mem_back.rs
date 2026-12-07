@@ -453,6 +453,7 @@ impl Back for MemBack {
         if durable.held || pending.steps_left > 0 {
             return Ok(Owed {
                 bytes: pending.changes.bytes(),
+                spent: 0,
             });
         }
         // Making the set its own reads what the back holds.
@@ -586,6 +587,8 @@ impl Back for MemBack {
             entries: durable.entries.len() as u64,
             bytes: durable.bytes,
             installs: self.installs,
+            owed_bytes: self.pending.as_ref().map_or(0, |p| p.changes.bytes()),
+            ..BackStats::default()
         }
     }
 
