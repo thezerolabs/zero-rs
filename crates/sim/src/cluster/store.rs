@@ -12,7 +12,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use zr_base::Rng;
 use zr_cluster::{Boot, DiskDone, DiskOp, Found, OpenReader};
-use zr_core::Nanos;
+use zr_core::{LogError, Nanos};
 use zr_io::{Dir, SimDisk};
 pub(crate) use zr_store::batches::Held;
 use zr_store::batches::{self, BatchReader, BatchStore};
@@ -20,9 +20,9 @@ pub use zr_store::batches::{BATCH_AT, BootStats, StoreStats, batch_file, batch_o
 use zr_store::segments::{
     self, Part, PartKind, SegmentCounters, SegmentStore, Shape, parts, segment_file, segment_of,
 };
-use zr_wal::batch::decode_batch_header;
+use zr_wal::batch::decode_replica_batch_header;
 use zr_wal::segments::replica_frame_batch;
-use zr_wal::{LogSecret, SuperblockState};
+use zr_wal::{LogSecret, StoreKind, Superblock, SuperblockState};
 
 use super::SIM_CLUSTER;
 
@@ -143,11 +143,16 @@ pub struct ReplicaStore {
     /// that cannot be read.
     over: bool,
     /// The superblock write currently under way, if any: the state being
-    /// written and whether it writes both copies.
-    sb_writing: Option<(SuperblockState, bool)>,
+    /// written, the replacement group area if given, and whether it writes
+    /// both copies.
+    sb_writing: Option<(SuperblockState, Option<Arc<[u8]>>, bool)>,
+    /// The canonical group area bytes held durable by the superblock, if any.
+    sb_area: Option<Arc<[u8]>>,
     /// The superblock state and generation last reported done by
     /// [`ReplicaStore::advance`].
     sb_answered: Option<(SuperblockState, u64)>,
+    /// Whether the last answered superblock write carried a group area.
+    sb_answered_with_area: bool,
     /// Whether the pending step is an un-park piece rather than a replica
     /// disk operation.
     tidying: bool,
@@ -220,6 +225,48 @@ impl ReplicaStore {
         }
     }
 
+    /// Formats the superblock of a new replica on `disk` with explicit initial
+    /// `state` and format-4 group `area` persisted across both copies.
+    pub fn format_with_area(
+        disk: &SimDisk,
+        store: LogStore,
+        state: &SuperblockState,
+        area: &[u8],
+    ) -> io::Result<()> {
+        let (log, meta) = (disk.dir(CLUSTER_LOG_DIR), disk.dir(CLUSTER_META_DIR));
+        let kind = match store {
+            LogStore::Batches => {
+                if log.list()?.iter().any(|name| batch_of(name).is_some()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "a new replica's log directory holds batches",
+                    ));
+                }
+                StoreKind::BatchFiles
+            }
+            LogStore::Segments(_) => {
+                if log.list()?.iter().any(|name| segment_of(name).is_some()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "a new replica's log directory holds segments",
+                    ));
+                }
+                StoreKind::Segments
+            }
+        };
+        let to_io = |err: LogError| match err {
+            LogError::Io(e) => e,
+            LogError::Corrupt { detail, .. } => io::Error::new(io::ErrorKind::InvalidData, detail),
+            other => io::Error::other(other.to_string()),
+        };
+        let mut sb = Superblock::format(meta, state, kind).map_err(to_io)?;
+        if !area.is_empty() {
+            sb.begin_write(state, Some(area)).map_err(to_io)?;
+            while sb.write_step().map_err(to_io)?.is_none() {}
+        }
+        log.sync()
+    }
+
     /// Opens `store` on `disk` as a replica starts, and says what it found.
     /// Everything it reports is durable when this returns: a replica that
     /// started after its process died, with the machine still up, may find
@@ -256,6 +303,7 @@ impl ReplicaStore {
                 (inner, boot, stats)
             }
         };
+        let sb_area = boot.area.clone();
         let store = ReplicaStore {
             inner,
             disk: disk.clone(),
@@ -270,7 +318,9 @@ impl ReplicaStore {
             writing_over: false,
             over: false,
             sb_writing: None,
+            sb_area,
             sb_answered: None,
+            sb_answered_with_area: false,
             tidying: false,
             appending: false,
             grant_tidy: false,
@@ -368,16 +418,28 @@ impl ReplicaStore {
         }
     }
 
+    /// The canonical group area bytes currently held durable by the
+    /// superblock, if any.
+    pub fn superblock_area(&self) -> Option<&[u8]> {
+        self.sb_area.as_deref()
+    }
+
     /// Whether a superblock write is currently under way, and if so whether
     /// it writes both copies (`true`) or only the commit point (`false`).
     pub fn superblock_in_flight(&self) -> Option<bool> {
-        self.sb_writing.map(|(_, two_copy)| two_copy)
+        self.sb_writing.as_ref().map(|(_, _, two_copy)| *two_copy)
     }
 
     /// Takes the superblock state and generation of the write last reported
     /// done by [`ReplicaStore::advance`], if any.
     pub(crate) fn take_sb_answered(&mut self) -> Option<(SuperblockState, u64)> {
         self.sb_answered.take()
+    }
+
+    /// Whether the last answered superblock write carried an explicit group
+    /// area payload.
+    pub fn last_sb_wrote_area(&self) -> bool {
+        self.sb_answered_with_area
     }
 
     /// Takes the next step of the operation under way, which is due at or
@@ -425,8 +487,15 @@ impl ReplicaStore {
         }
         self.grant_tidy = std::mem::take(&mut self.appending) && done == DiskDone::Done;
         self.over = std::mem::take(&mut self.writing_over);
+        self.sb_answered_with_area = false;
         self.sb_answered = match (self.sb_writing.take(), &done) {
-            (Some((state, _)), DiskDone::Done) => Some((state, self.superblock_generation())),
+            (Some((state, area, _)), DiskDone::Done) => {
+                if let Some(area) = area {
+                    self.sb_area = Some(area);
+                    self.sb_answered_with_area = true;
+                }
+                Some((state, self.superblock_generation()))
+            }
             _ => None,
         };
         if let Some(after) = self.cutting.take() {
@@ -496,9 +565,9 @@ impl ReplicaStore {
                     && next.base_chain_hash == cur.base_chain_hash
                     && next.recovering == cur.recovering;
                 let two_copy = self.superblock_generation() == 0 || next.recovering || !relied_eq;
-                Some((*next, two_copy))
+                Some((*next, None, two_copy))
             }
-            DiskOp::SuperblockWithArea(next, _) => Some((*next, true)),
+            DiskOp::SuperblockWithArea(next, area) => Some((*next, Some(Arc::clone(area)), true)),
             _ => None,
         };
         if !self.stopped() {
@@ -506,7 +575,8 @@ impl ReplicaStore {
                 DiskOp::Append { first, frame }
                 | DiskOp::Replace { first, frame }
                 | DiskOp::Overwrite { first, frame } => {
-                    let last = decode_batch_header(frame).map_or(u64::MAX, |h| h.last().0);
+                    let last =
+                        decode_replica_batch_header(frame).map_or(u64::MAX, |(h, _)| h.last().0);
                     self.steps.push(Step::Writes {
                         first: *first,
                         last,
@@ -592,7 +662,10 @@ pub(crate) fn joined(boot: &Boot, archive: &BTreeMap<u64, Bytes>) -> u64 {
     // with a header down to the first run.
     let mut firsts = BTreeSet::new();
     let mut hash = last.parent;
-    while let Some(h) = archive.get(&hash).and_then(|b| decode_batch_header(b).ok()) {
+    while let Some((h, _)) = archive
+        .get(&hash)
+        .and_then(|b| decode_replica_batch_header(b).ok())
+    {
         if h.first.0 < low || !firsts.insert(h.first.0) {
             break;
         }
@@ -1019,16 +1092,26 @@ mod tests {
         let mut headers = Vec::new();
         let mut parent = 0;
         for first in 1..=7 {
-            let (f, h) = frame(first, parent, &[b"x"]);
-            headers.push(decode_batch_header(&f).unwrap());
+            let (f, h) = if first == 3 {
+                let mut out = Vec::new();
+                let hash =
+                    zr_wal::batch::encode_marked_batch(&mut out, Lsn(first), 1, parent, b"entry");
+                (Bytes::from(out), hash)
+            } else {
+                frame(first, parent, &[b"x"])
+            };
+            headers.push(decode_replica_batch_header(&f).unwrap());
             archive.insert(h, f);
             parent = h;
         }
-        let found = |first: u64, with: bool| Found {
-            first,
-            header: with.then(|| headers[first as usize - 1]),
-            intact: with,
-            marked: false,
+        let found = |first: u64, with: bool| {
+            let (hdr, marked) = headers[first as usize - 1];
+            Found {
+                first,
+                header: with.then_some(hdr),
+                intact: with,
+                marked: with && marked,
+            }
         };
         let boot = |batches: Vec<Found>| Boot {
             superblock: None,
@@ -1211,6 +1294,85 @@ mod tests {
             disk.fail_next_syncs_in(CLUSTER_LOG_DIR, 1);
             assert_eq!(finish(&mut s), vec![DiskDone::Failed]);
             assert!(s.stopped());
+        }
+    }
+
+    #[test]
+    fn marked_group_entry_round_trips_and_format_with_area_persists() {
+        use zr_wal::batch::{batch_header_hash, check_replica_batch, encode_marked_batch};
+        let shape = Shape::new(4096, 8, LogSecret::new(91), SIM_CLUSTER).unwrap();
+        for kind in [LogStore::Batches, LogStore::Segments(shape)] {
+            let disk = SimDisk::new(19, SimClock::new(0));
+            let area = vec![0x5a; 64];
+            let init_state = SuperblockState {
+                cluster_id: SIM_CLUSTER,
+                partition: 0,
+                recovering: true,
+                ..SuperblockState::default()
+            };
+            ReplicaStore::format_with_area(&disk, kind, &init_state, &area).unwrap();
+            let (mut s, boot0, _) = ReplicaStore::boot(&disk, kind, 7, (10, 20)).unwrap();
+            assert_eq!(boot0.superblock, Some(init_state));
+            assert_eq!(boot0.area.as_deref(), Some(area.as_slice()));
+            assert_eq!(s.superblock_area(), Some(area.as_slice()));
+
+            let (f1, h1) = frame(1, 0, &[b"plain"]);
+            let mut m2 = Vec::new();
+            let h2 = encode_marked_batch(&mut m2, Lsn(2), 1, h1, b"group-entry");
+            let f2 = Bytes::from(m2);
+            let (f3, h3) = frame(3, h2, &[b"after"]);
+            s.give(
+                DiskOp::Append {
+                    first: 1,
+                    frame: f1,
+                },
+                0,
+            );
+            s.give(
+                DiskOp::Append {
+                    first: 2,
+                    frame: f2.clone(),
+                },
+                0,
+            );
+            s.give(
+                DiskOp::Append {
+                    first: 3,
+                    frame: f3,
+                },
+                0,
+            );
+            assert_eq!(finish(&mut s), vec![DiskDone::Done; 3]);
+            let steps = s.take_steps();
+            assert!(
+                steps.contains(&Step::Writes { first: 2, last: 2 }),
+                "marked batch step must decode last = 2, got {steps:?}"
+            );
+            let next_area: Arc<[u8]> = Arc::from(vec![0xa5; 48]);
+            s.give(DiskOp::SuperblockWithArea(init_state, next_area.clone()), 0);
+            assert_eq!(finish(&mut s), vec![DiskDone::Done]);
+            assert!(s.last_sb_wrote_area());
+            assert_eq!(s.superblock_area(), Some(&next_area[..]));
+            drop(s);
+
+            disk.crash();
+            let (_, boot1, _) = ReplicaStore::boot(&disk, kind, 8, (10, 20)).unwrap();
+            assert_eq!(boot1.area.as_deref(), Some(&next_area[..]));
+            assert_eq!(boot1.batches.len(), 3);
+            assert!(!boot1.batches[0].marked);
+            assert!(boot1.batches[1].marked);
+            assert!(!boot1.batches[2].marked);
+            let b2_hdr = boot1.batches[1].header.unwrap();
+            assert_eq!(batch_header_hash(&b2_hdr, true), h2);
+            let on_disk = batches_on(&disk, kind);
+            assert_eq!(on_disk.len(), 3);
+            let (chk2, is_marked) = check_replica_batch(on_disk[1].1.as_ref().unwrap()).unwrap();
+            assert!(is_marked);
+            assert_eq!(batch_header_hash(&chk2, true), h2);
+            assert_eq!(on_disk[1].1.as_deref(), Ok(&f2[..]));
+            let (chk3, m3) = check_replica_batch(on_disk[2].1.as_ref().unwrap()).unwrap();
+            assert!(!m3);
+            assert_eq!(batch_header_hash(&chk3, false), h3);
         }
     }
 }
