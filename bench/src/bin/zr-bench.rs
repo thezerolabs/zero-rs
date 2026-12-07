@@ -40,6 +40,13 @@
 //!          [--resume 1] [--threads 4] [--server-pid PID] [--stop-after 600]
 //! zr-bench tenant [--partitions 4] [--seconds 5] [--clients 16] [--edges 1]
 //!          [--depth 1] [--batch N] [--keys 10000]
+//! zr-bench rdma-pingpong [--count 1000] [--warmup N] [--size 64]
+//!          [--mode event|busy] [--sealed] [--software] [--seal-cpu]
+//!          [--bind ADDR [--peer ADDR --id 0|1]] [--timeout-secs 15]
+//! zr-bench store-write [--backend dsync|iopoll|passthrough|all]
+//!          [--path PATH] [--device PATH --i-understand-destructive]
+//!          [--count 500] [--warmup N] [--size 4096] [--unit-bytes 4096]
+//!          [--slots 64] [--direct-io on|off]
 //! ```
 //!
 //! `--duration` is another name for `--seconds`. A run or an option that
@@ -322,6 +329,19 @@ const COMPARE_OPTIONS: &[&str] = &[
 const STORAGE_OPTIONS: &[&str] = &["sync", "uring", "ring", "direct-io", "shared-flush"];
 
 fn main() {
+    match std::env::args().nth(1).as_deref() {
+        Some("rdma-pingpong") => {
+            std::process::exit(zero_rs_bench::rdma_pingpong::run_cli(
+                std::env::args().skip(2),
+            ));
+        }
+        Some("store-write") => {
+            std::process::exit(zero_rs_bench::store_write::run_cli(
+                std::env::args().skip(2),
+            ));
+        }
+        _ => {}
+    }
     let args = Args::parse();
     if args.words.first().is_some_and(|what| what == "compare") {
         run_compare(&args);
