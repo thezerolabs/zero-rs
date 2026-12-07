@@ -59,9 +59,7 @@ pub(crate) fn matches(raw_args: &[OsString]) -> bool {
 fn find_subcommand(raw_args: &[OsString]) -> Option<&str> {
     let mut i = 0;
     while i < raw_args.len() {
-        let Some(arg) = raw_args[i].to_str() else {
-            return None;
-        };
+        let arg = raw_args[i].to_str()?;
         if arg == "-h" || arg == "--help" {
             // Let `ctl.rs` handle top-level help when no subcommand precedes it.
             return None;
