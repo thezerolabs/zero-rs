@@ -477,7 +477,9 @@ impl KeyRing {
     pub fn references(&self) -> References {
         References {
             counts: self.keys.iter().map(|entry| (entry.id, 0)).collect(),
+            tombstoned: self.tombstones.keys().copied().collect(),
             generation: self.generation,
+            erased: 0,
             other: 0,
             complete: false,
         }
@@ -653,7 +655,9 @@ impl fmt::Debug for KeyRing {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct References {
     counts: Vec<(u32, u64)>,
+    tombstoned: Vec<u32>,
     generation: u64,
+    erased: u64,
     other: u64,
     complete: bool,
 }
@@ -690,11 +694,21 @@ impl References {
     /// Counts one stored item of either envelope version 1 or version 2 by the
     /// key id in its header ([`envelope::key_id_any`]). Nothing is opened, so
     /// this does not authenticate the item.
+    ///
+    /// Items naming a key id that is permanently tombstoned in the ring are
+    /// counted in [`References::erased`] rather than [`References::other`], so
+    /// archived erased items do not block retiring unrelated active keys.
     pub fn count_any(&mut self, sealed: &[u8]) {
-        let held = envelope::key_id_any(sealed)
-            .and_then(|id| self.counts.iter_mut().find(|(held, _)| *held == id));
-        match held {
-            Some((_, count)) => *count += 1,
+        match envelope::key_id_any(sealed) {
+            Some(id) => {
+                if let Some((_, count)) = self.counts.iter_mut().find(|(held, _)| *held == id) {
+                    *count += 1;
+                } else if self.tombstoned.binary_search(&id).is_ok() {
+                    self.erased += 1;
+                } else {
+                    self.other += 1;
+                }
+            }
             None => self.other += 1,
         }
     }
@@ -733,6 +747,13 @@ impl References {
     /// order the keys were added.
     pub fn counts(&self) -> impl Iterator<Item = (u32, u64)> + '_ {
         self.counts.iter().copied()
+    }
+
+    /// The number of items counted via [`References::count_any`] that name a
+    /// permanently tombstoned key of the ring. These do not block retiring
+    /// active keys.
+    pub fn erased(&self) -> u64 {
+        self.erased
     }
 
     /// The number of items counted that name a key the ring did not hold, or

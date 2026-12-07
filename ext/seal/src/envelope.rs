@@ -3,9 +3,12 @@
 //!
 //! # The sealed form
 //!
+//! Version 1 (`0x01`, legacy context-free) and version 2 (`0x02`,
+//! context-bound) share the same 33-byte envelope overhead:
+//!
 //! ```text
 //! bytes  field
-//! 1      version: 0x01
+//! 1      version: 0x01 (v1) or 0x02 (v2)
 //! 4      key id, big-endian
 //! 12     nonce
 //! n      ciphertext, exactly as long as the plaintext
@@ -15,30 +18,35 @@
 //! A sealed item is therefore 33 bytes longer than its plaintext, and the
 //! shortest one, for an empty plaintext, is 33 bytes.
 //!
-//! The key id names a key in the [`KeyRing`], and with it the cipher:
-//! AES-256-GCM or ChaCha20-Poly1305, each with a 256-bit key, the 96-bit
-//! nonce from the header, and a 128-bit tag.
+//! The key id names a key in the [`KeyRing`] or [`KeyStore`], and with it the
+//! cipher: AES-256-GCM or ChaCha20-Poly1305, each with a 256-bit key, the
+//! 96-bit nonce from the header, and a 128-bit tag.
 //!
-//! The additional authenticated data is six bytes that are not stored:
+//! # Additional authenticated data
 //!
-//! ```text
-//! bytes  field
-//! 1      version: 0x01
-//! 1      kind: 0x01 fact, 0x02 reply, 0x03 snapshot
-//! 4      key id, big-endian
-//! ```
+//! Associated data is derived at seal and open time and never stored on disk:
 //!
-//! So the tag covers every bit of the sealed form and the kind of item it
-//! was sealed as. Changing any byte, cutting bytes off, adding bytes, or
-//! presenting a sealed reply where a fact is expected all fail to open.
+//! * **Version 1 (legacy, 6 bytes):** `0x01 || kind (1 B: 1 fact, 2 reply, 3 snapshot) || key_id (4 B big-endian)`.
+//!   Authenticates the envelope header and item kind, but not its storage
+//!   context.
+//! * **Version 2 (context-bound, little-endian integers):**
+//!   - Fact: `b"zr-seal-fact-v2" || key_id: u32 || partition: u32 || lsn: u64 || key_len: u32 || key`
+//!   - Reply: `b"zr-seal-reply-v2" || key_id: u32 || partition: u32 || lsn: u64 || key_len: u32 || key`
+//!   - Snapshot: `b"zr-seal-snap-v2" || key_id: u32 || partition: u32 || lsn: u64`
 //!
-//! # What the seal does not cover
+//! Under version 2, copying a sealed fact or reply to another partition,
+//! position, routing key, or domain, or offering a sealed snapshot to another
+//! partition or position, fails authentication. Legacy version-1 items remain
+//! readable through [`open_with_context`] and [`open_snapshot_with_context`],
+//! while the context-free [`open`] refuses version 2 with
+//! [`OpenError::Version`]`(2)`.
 //!
-//! Each item is sealed by itself. Nothing ties an item to its place: a
-//! party able to rewrite the store could put one sealed fact where another
-//! was, replay an old snapshot, or drop items, and each would still open.
-//! The length of the plaintext is visible, as are the key id and everything
-//! the store keeps beside the sealed bytes, such as routing keys and times.
+//! # What stays in the clear
+//!
+//! The length of the plaintext is visible, as are the version, key id, nonce,
+//! and everything the store keeps beside the sealed bytes, such as routing
+//! keys and timestamps. Under version 1 alone, nothing ties an item to its
+//! place in the log or snapshot store.
 
 use std::fmt;
 
@@ -65,9 +73,9 @@ pub const DOMAIN_REPLY_V2: &[u8] = b"zr-seal-reply-v2";
 pub const DOMAIN_SNAP_V2: &[u8] = b"zr-seal-snap-v2";
 
 /// Maximum version-2 AAD bytes encoded on the stack without heap allocation:
-/// `16` (longest domain) + `4` (partition) + `8` (LSN) + `4` (key len) + `256`
-/// (routing key).
-const AAD_STACK_CAP: usize = 16 + 4 + 8 + 4 + 256;
+/// `16` (longest domain) + `4` (key id) + `4` (partition) + `8` (LSN) + `4`
+/// (key len) + `256` (routing key).
+const AAD_STACK_CAP: usize = 16 + 4 + 4 + 8 + 4 + 256;
 
 /// The bytes in front of the ciphertext: version, key id and nonce.
 pub const HEADER_LEN: usize = 1 + 4 + NONCE_LEN;
@@ -567,34 +575,50 @@ fn validate_context(ctx: AadContext<'_>) -> Result<Option<u32>, ContextError> {
 }
 
 /// Appends the canonical length-delimited, domain-separated version-2
-/// associated data for `ctx` to `out`.
+/// associated data for `ctx` and `key_id` to `out`.
 ///
 /// Layout (all integers little-endian):
-/// * Fact: `b"zr-seal-fact-v2" || partition: u32 || lsn: u64 || key_len: u32 || key`
-/// * Reply: `b"zr-seal-reply-v2" || partition: u32 || lsn: u64 || key_len: u32 || key`
-/// * Snapshot: `b"zr-seal-snap-v2" || partition: u32 || lsn: u64`
-pub fn encode_aad_v2(ctx: AadContext<'_>, out: &mut Vec<u8>) -> Result<(), ContextError> {
+/// * Fact: `b"zr-seal-fact-v2" || key_id: u32 || partition: u32 || lsn: u64 || key_len: u32 || key`
+/// * Reply: `b"zr-seal-reply-v2" || key_id: u32 || partition: u32 || lsn: u64 || key_len: u32 || key`
+/// * Snapshot: `b"zr-seal-snap-v2" || key_id: u32 || partition: u32 || lsn: u64`
+pub fn encode_aad_v2(
+    ctx: AadContext<'_>,
+    key_id: u32,
+    out: &mut Vec<u8>,
+) -> Result<(), ContextError> {
     let key_len = validate_context(ctx)?;
+    write_aad_v2_validated(ctx, key_id, key_len, out);
+    Ok(())
+}
+
+fn write_aad_v2_validated(
+    ctx: AadContext<'_>,
+    key_id: u32,
+    key_len: Option<u32>,
+    out: &mut Vec<u8>,
+) {
     let domain = ctx.domain();
+    let id = key_id.to_le_bytes();
     let partition = ctx.partition().to_le_bytes();
     let lsn = ctx.position().lsn.0.to_le_bytes();
     match (ctx, key_len) {
         (AadContext::Fact(c) | AadContext::Reply(c), Some(klen)) => {
-            out.reserve(domain.len() + 4 + 8 + 4 + c.key.len());
+            out.reserve(domain.len() + 4 + 4 + 8 + 4 + c.key.len());
             out.extend_from_slice(domain);
+            out.extend_from_slice(&id);
             out.extend_from_slice(&partition);
             out.extend_from_slice(&lsn);
             out.extend_from_slice(&klen.to_le_bytes());
             out.extend_from_slice(c.key);
         }
         _ => {
-            out.reserve(domain.len() + 4 + 8);
+            out.reserve(domain.len() + 4 + 4 + 8);
             out.extend_from_slice(domain);
+            out.extend_from_slice(&id);
             out.extend_from_slice(&partition);
             out.extend_from_slice(&lsn);
         }
     }
-    Ok(())
 }
 
 #[allow(
@@ -610,8 +634,16 @@ enum AadBuf {
 }
 
 impl AadBuf {
-    fn build(ctx: AadContext<'_>) -> Result<AadBuf, ContextError> {
+    fn build(ctx: AadContext<'_>, key_id: u32) -> Result<AadBuf, ContextError> {
         let key_len = validate_context(ctx)?;
+        Self::build_validated(ctx, key_id, key_len)
+    }
+
+    fn build_validated(
+        ctx: AadContext<'_>,
+        key_id: u32,
+        key_len: Option<u32>,
+    ) -> Result<AadBuf, ContextError> {
         let domain = ctx.domain();
         let key = match ctx {
             AadContext::Fact(c) | AadContext::Reply(c) => Some(c.key),
@@ -619,7 +651,7 @@ impl AadBuf {
         };
         let total = domain
             .len()
-            .checked_add(12)
+            .checked_add(16)
             .and_then(|n| match key {
                 Some(k) => n.checked_add(4)?.checked_add(k.len()),
                 None => Some(n),
@@ -630,6 +662,8 @@ impl AadBuf {
             let mut at = 0;
             buf[at..at + domain.len()].copy_from_slice(domain);
             at += domain.len();
+            buf[at..at + 4].copy_from_slice(&key_id.to_le_bytes());
+            at += 4;
             buf[at..at + 4].copy_from_slice(&ctx.partition().to_le_bytes());
             at += 4;
             buf[at..at + 8].copy_from_slice(&ctx.position().lsn.0.to_le_bytes());
@@ -643,7 +677,7 @@ impl AadBuf {
             Ok(AadBuf::Stack { buf, len: at })
         } else {
             let mut vec = Vec::with_capacity(total);
-            encode_aad_v2(ctx, &mut vec)?;
+            write_aad_v2_validated(ctx, key_id, key_len, &mut vec);
             Ok(AadBuf::Heap(vec))
         }
     }
@@ -685,7 +719,7 @@ pub fn seal_v2_with_key<K: KeyStore + ?Sized, N: NonceSource + ?Sized>(
     plain: &[u8],
     out: &mut Vec<u8>,
 ) -> Result<(), SealV2Error> {
-    let aad_buf = AadBuf::build(ctx)?;
+    let aad_buf = AadBuf::build(ctx, key_id)?;
     let key = match keys.lookup(key_id) {
         KeyLookup::Key(k) => k,
         KeyLookup::Erased { by } => return Err(SealV2Error::KeyErased { id: key_id, by }),
@@ -736,7 +770,7 @@ pub fn open_v2<K: KeyStore + ?Sized>(
 /// Opens a version-1 or version-2 envelope in context `ctx`.
 ///
 /// * Version-2 items authenticate the full canonical associated data derived
-///   from `ctx`.
+///   from `ctx` and `key_id`.
 /// * Version-1 items authenticate the legacy 6-byte associated data for
 ///   `ctx.kind()` and `key_id`.
 /// * For facts and replies whose key carries a tombstone at `by`, returns
@@ -758,7 +792,7 @@ fn open_ctx<K: KeyStore + ?Sized>(
     sealed: &[u8],
     allow_v1: bool,
 ) -> Result<DecodeOutcome<Vec<u8>>, OpenV2Error> {
-    validate_context(ctx)?;
+    let key_len = validate_context(ctx)?;
     let (version, id, nonce, rest) = match sealed {
         [version, i0, i1, i2, i3, rest @ ..] if rest.len() >= NONCE_LEN + TAG_LEN => {
             let (nonce, rest) = rest.split_at(NONCE_LEN);
@@ -798,7 +832,7 @@ fn open_ctx<K: KeyStore + ?Sized>(
             .open_in_place_separate_tag(nonce, aad(ctx.kind(), id), tag, &mut plain, 0..)
             .map_err(|_| OpenV2Error::Authentication)?;
     } else {
-        let aad_buf = AadBuf::build(ctx)?;
+        let aad_buf = AadBuf::build_validated(ctx, id, key_len)?;
         key.0
             .open_in_place_separate_tag(
                 nonce,

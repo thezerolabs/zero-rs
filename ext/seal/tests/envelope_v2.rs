@@ -38,23 +38,22 @@ const V1_REPLY_CHACHA: &str =
 const V1_SNAP_GCM: &str =
     "01010203040102030405060708090a0b0cc694473c600578bc3c0626a8779ffdf98338624b913cab";
 
-const AAD_V2_FACT: &str =
-    "7a722d7365616c2d666163742d76320700000008070605040302010f00000061636d652f65752f6f726465722d31";
-const AAD_V2_REPLY: &str = "7a722d7365616c2d7265706c792d76320700000008070605040302010f00000061636d652f65752f6f726465722d31";
-const AAD_V2_SNAP: &str = "7a722d7365616c2d736e61702d7632070000000807060504030201";
+const AAD_V2_FACT: &str = "7a722d7365616c2d666163742d7632040302010700000008070605040302010f00000061636d652f65752f6f726465722d31";
+const AAD_V2_REPLY: &str = "7a722d7365616c2d7265706c792d7632040302010700000008070605040302010f00000061636d652f65752f6f726465722d31";
+const AAD_V2_SNAP: &str = "7a722d7365616c2d736e61702d763204030201070000000807060504030201";
 
 const V2_FACT_GCM: &str =
-    "02010203040102030405060708090a0b0cd39b453860057bc73fd2d4b6bcd83052020f09e547584f";
+    "02010203040102030405060708090a0b0cd39b453860057b9021e1a38b033571936a885ce8bc546e";
 const V2_FACT_CHACHA: &str =
-    "02010203040102030405060708090a0b0cd870f083623ec01f6910f7dd49ffceafcfc542f65f5b6e";
+    "02010203040102030405060708090a0b0cd870f083623ec09be534951d62a3ab8eed10f69ef33751";
 const V2_REPLY_GCM: &str =
-    "02010203040102030405060708090a0b0cc79f5620345e3f31c8ada54fce1c4acce43269d4bf274f09";
+    "02010203040102030405060708090a0b0cc79f5620345e3f31b288630af15f4b22dad792c9d926bdc2";
 const V2_REPLY_CHACHA: &str =
-    "02010203040102030405060708090a0b0ccc74e39b366584a2292ab769d55197705950e5780251d0c3";
+    "02010203040102030405060708090a0b0ccc74e39b366584a256fc443116466dcd7cef3e140a20c3c9";
 const V2_SNAP_GCM: &str =
-    "02010203040102030405060708090a0b0cc694473c60057bc97047e3e75933ca2afe1f2151a78ac2";
+    "02010203040102030405060708090a0b0cc694473c60057bfe1656c547771cd320a29eb06740552f";
 const V2_SNAP_CHACHA: &str =
-    "02010203040102030405060708090a0b0ccd7ff287623ec01fafa313c6e02b9718d05717b9659183";
+    "02010203040102030405060708090a0b0ccd7ff287623ec014d1340624a2a29a8a233f0ed707c60b";
 
 fn unhex(s: &str) -> Vec<u8> {
     assert!(s.len().is_multiple_of(2));
@@ -172,7 +171,7 @@ fn golden_vectors_match_v1_and_v2_envelopes_for_both_ciphers() {
         (AadContext::Snapshot(sctx), AAD_V2_SNAP),
     ] {
         let mut encoded = Vec::new();
-        envelope::encode_aad_v2(ctx, &mut encoded).unwrap();
+        envelope::encode_aad_v2(ctx, KEY_ID, &mut encoded).unwrap();
         assert_eq!(encoded, unhex(hex_aad), "AAD mismatch for {ctx:?}");
     }
 
@@ -470,6 +469,18 @@ fn v2_refuses_cross_domain_partition_position_key_and_corruption() {
                 envelope::open_v2(&ring, f_ctx, &tampered),
                 Err(OpenV2Error::Authentication),
                 "byte {i} flip was accepted"
+            );
+        }
+
+        // Key-id relabelling fails authentication even when two ids share raw key bytes.
+        let mut dup_ring = KeyRing::new(1, alg, &KEY_BYTES).unwrap();
+        dup_ring.add(9, alg, &KEY_BYTES).unwrap();
+        for (ctx, buf) in [(f_ctx, &f_buf), (r_ctx, &r_buf), (s_ctx, &s_buf)] {
+            let mut relabelled = buf.clone();
+            relabelled[1..5].copy_from_slice(&9u32.to_be_bytes());
+            assert_eq!(
+                envelope::open_v2(&dup_ring, ctx, &relabelled),
+                Err(OpenV2Error::Authentication)
             );
         }
     }
@@ -901,6 +912,24 @@ fn non_self_destroying_key_rule_holds_across_all_three_deployment_modes() {
         scope::choose_fact_key(
             SealMode::AllScope { deployment_key: 10 },
             Some(10),
+            FactRole::ScopeLocal
+        ),
+        Err(GuardError::DeploymentKeyMatchesScope { key_id: 10 })
+    );
+    assert_eq!(
+        scope::choose_fact_key(
+            SealMode::PartialScope {
+                deployment_key: Some(10)
+            },
+            Some(10),
+            FactRole::ScopeLocal
+        ),
+        Err(GuardError::DeploymentKeyMatchesScope { key_id: 10 })
+    );
+    assert_eq!(
+        scope::choose_fact_key(
+            SealMode::AllScope { deployment_key: 10 },
+            Some(10),
             FactRole::Erasure {
                 erased_scope_key: Some(10)
             }
@@ -1007,11 +1036,52 @@ fn references_count_any_and_sealed_wrapper_v2_methods_work() {
     both.complete();
     assert_eq!(both.of(1), 1);
     assert_eq!(both.of(2), 2);
+    assert_eq!(both.erased(), 0);
     assert_eq!(both.other(), 0);
     assert_eq!(
         ring.clone().retire(1, &both),
         Err(RetireError::Referenced { id: 1, count: 1 })
     );
+
+    // Tombstoned keys counted via count_any go into `erased()` rather than
+    // `other()`, so archived erased items do not block retiring an unrelated key.
+    let mut ring_tomb = KeyRing::new(1, Algorithm::Aes256Gcm, &KEY_DEPLOY).unwrap();
+    ring_tomb
+        .add(10, Algorithm::ChaCha20Poly1305, &KEY_SCOPE)
+        .unwrap();
+    let mut erased_fact = Vec::new();
+    envelope::seal_v2_with_key(
+        &ring_tomb,
+        10,
+        &nonces,
+        fact_ctx(0, 3, b"k"),
+        b"erased",
+        &mut erased_fact,
+    )
+    .unwrap();
+    ring_tomb
+        .rotate(2, Algorithm::Aes256Gcm, &KEY_BYTES)
+        .unwrap();
+    ring_tomb.tombstone(10, pos(0, 10)).unwrap();
+    let mut active_fact = Vec::new();
+    envelope::seal_v2(
+        &ring_tomb,
+        &nonces,
+        fact_ctx(0, 11, b"k"),
+        b"live",
+        &mut active_fact,
+    )
+    .unwrap();
+    let mut refs_tomb = ring_tomb.references();
+    refs_tomb.count_any(&erased_fact);
+    refs_tomb.count_any(&active_fact);
+    refs_tomb.complete();
+    assert_eq!(refs_tomb.of(1), 0);
+    assert_eq!(refs_tomb.of(2), 1);
+    assert_eq!(refs_tomb.erased(), 1);
+    assert_eq!(refs_tomb.other(), 0);
+    assert_eq!(ring_tomb.retire(1, &refs_tomb), Ok(()));
+    assert!(!ring_tomb.contains(1));
 
     // `Sealed::with_nonces` convenience methods.
     let wrapped = Sealed::with_nonces(DummyApp, ring, CountingNonces::seq(16));

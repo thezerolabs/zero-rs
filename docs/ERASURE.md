@@ -28,13 +28,13 @@ it.
 |---|---|---|---|
 | Context passing for an unsealed application | 3 values by reference (`partition`, `key`, `position`), 0 heap allocations | **D** | Zero work added when the application does not wrap codecs in `Sealed`. |
 | Sealed envelope wire overhead (v1 and v2) | 33 bytes per item (`1` version + `4` key id + `12` nonce + `16` tag) | **D** | Identical in v1 and v2; associated data is derived at seal/open time and never stored. |
-| v2 AAD stack fast path | 0 heap allocations for routing keys `<= 256` bytes and all snapshots (`27` bytes) | **D** | Built in a fixed 288-byte stack array (`16` domain + `4` partition + `8` lsn + `4` length + `256` key). |
+| v2 AAD stack fast path | 0 heap allocations for routing keys `<= 256` bytes and all snapshots (`31` bytes) | **D** | Built in a fixed 292-byte stack array (`16` domain + `4` key id + `4` partition + `8` lsn + `4` length + `256` key). |
 | Partition-thread cipher cost (128-byte fact) | ~0.1–0.3 µs | **E** | General AES-256-GCM estimate on hardware AES instructions (**A**); not measured here yet. |
 | Partition-thread cipher cost (512-byte fact) | ~0.15–0.45 µs | **E** | General AES-256-GCM estimate on hardware AES instructions (**A**); must be measured alongside 128-byte facts. |
 | Pending-erasure lookup | 1 lookup per skipped fact and per applied erasure record; 0 otherwise | **D** | No overhead on normal command execution or replay when no key is tombstoned. |
 | Raw `(placement_key, q)` pair size | `<= 263` bytes (`<= 255` B placement key + `8` B position) | **D** | Under a prefix partition rule (`PartitionRule::MAX_PLACEMENT_KEY_LEN = 255`). |
 | Pending-erasure on-disk entry size | `14 + key_len` bytes (`<= 269` bytes under prefix rules) | **D** | `2` B length + `8` B LSN + `key_len` + `4` B CRC-32C; 48 B fixed file header + trailer. |
-| Pending-erasure file at 1,000,000 pending entries | ~54 MiB (40 B keys) to ~269 MiB (255 B keys) | **D** | Unbounded entry count; streamed beside each partition checkpoint so multi-year archive restores finish. |
+| Pending-erasure file at 1,000,000 pending entries | ~51.5 MiB (54 MB, 40 B keys) to ~256.5 MiB (269 MB, 255 B keys) | **D** | Unbounded entry count; streamed beside each partition checkpoint so multi-year archive restores finish. |
 | Timer cancellation pass at `q` | ~20 ns per timer (~2 ms for 100,000 timers), once per erasure | **E** / **T** | Target `<= 2 ms` (**T**). If measurements exceed target, add a secondary timer index keyed by placement key. |
 | Idempotency repeat check after erasure | 1 in-memory lookup, only while an erasure is newer than the oldest remembered entry | **D** | Entries are retained so `idem_bytes` stays identical across every replica. |
 | Low-water mark in `PrepareOk` | 8 bytes (`u64` LSN), 0 command-path cost | **D** | Carried in the peer protocol revision; `0` when absent or unreported. |
@@ -79,18 +79,21 @@ removed or tombstoned.
   Version 1 does not bind partition, position, or routing key.
 - **Version 2 (length-delimited, domain-separated, little-endian integers):**
   - **Fact:**
-    `b"zr-seal-fact-v2"` (15 B) || `partition: u32 LE` (4 B) || `lsn: u64 LE` (8 B) || `key_len: u32 LE` (4 B) || `key: [u8; key_len]`
+    `b"zr-seal-fact-v2"` (15 B) || `key_id: u32 LE` (4 B) || `partition: u32 LE` (4 B) || `lsn: u64 LE` (8 B) || `key_len: u32 LE` (4 B) || `key: [u8; key_len]`
   - **Reply:**
-    `b"zr-seal-reply-v2"` (16 B) || `partition: u32 LE` (4 B) || `lsn: u64 LE` (8 B) || `key_len: u32 LE` (4 B) || `key: [u8; key_len]`
+    `b"zr-seal-reply-v2"` (16 B) || `key_id: u32 LE` (4 B) || `partition: u32 LE` (4 B) || `lsn: u64 LE` (8 B) || `key_len: u32 LE` (4 B) || `key: [u8; key_len]`
   - **Snapshot:**
-    `b"zr-seal-snap-v2"` (15 B) || `partition: u32 LE` (4 B) || `lsn: u64 LE` (8 B)
+    `b"zr-seal-snap-v2"` (15 B) || `key_id: u32 LE` (4 B) || `partition: u32 LE` (4 B) || `lsn: u64 LE` (8 B)
 
 The three domain tags diverge at byte index 8 (`f`, `r`, `s`), making the
-domains prefix-free. Including `key_len` as a fixed 4-byte unsigned
-little-endian integer makes the encoding injective for arbitrary binary routing
-keys (checked via `u32::try_from(key.len())`; keys exceeding `u32::MAX` bytes
-fail closed without truncation). Before sealing or opening, callers' `partition`
-and `position.partition` are verified equal; any disagreement fails closed.
+domains prefix-free. Binding `key_id` into the associated data authenticates
+the header key identifier as defense in depth even if two key identifiers were
+ever misconfigured with identical key material. Including `key_len` as a fixed
+4-byte unsigned little-endian integer makes the encoding injective for
+arbitrary binary routing keys (checked via `u32::try_from(key.len())`; keys
+exceeding `u32::MAX` bytes fail closed without truncation). Before sealing or
+opening, callers' `partition` and `position.partition` are verified equal; any
+disagreement fails closed.
 
 ### 2.3 Backward compatibility and refusal rules
 

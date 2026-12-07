@@ -127,10 +127,13 @@ pub fn choose_fact_key(
     match mode {
         SealMode::Unsealed => Ok(KeyChoice::Plain),
         SealMode::PartialScope { deployment_key } => match role {
-            FactRole::ScopeLocal => Ok(match scope_key {
-                Some(id) => KeyChoice::Key(id),
-                None => KeyChoice::Plain,
-            }),
+            FactRole::ScopeLocal => match scope_key {
+                Some(id) if deployment_key == Some(id) => {
+                    Err(GuardError::DeploymentKeyMatchesScope { key_id: id })
+                }
+                Some(id) => Ok(KeyChoice::Key(id)),
+                None => Ok(KeyChoice::Plain),
+            },
             FactRole::CrossScope => Ok(match deployment_key {
                 Some(id) => KeyChoice::Key(id),
                 None => KeyChoice::Plain,
@@ -145,6 +148,9 @@ pub fn choose_fact_key(
         },
         SealMode::AllScope { deployment_key } => match role {
             FactRole::ScopeLocal => match scope_key {
+                Some(id) if id == deployment_key => {
+                    Err(GuardError::DeploymentKeyMatchesScope { key_id: id })
+                }
                 Some(id) => Ok(KeyChoice::Key(id)),
                 None => Err(GuardError::MissingScopeKey),
             },
