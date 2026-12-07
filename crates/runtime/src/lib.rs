@@ -177,6 +177,7 @@ mod stream;
 mod system;
 #[cfg(test)]
 mod trip;
+pub mod view_tools;
 mod watch;
 
 pub use config::{
