@@ -65,6 +65,7 @@ mod blob;
 mod config;
 mod disk;
 mod log;
+mod members;
 mod message;
 mod replica;
 mod replicated;
@@ -75,6 +76,10 @@ pub use blob::{
 };
 pub use config::{Config, MAX_REPLICAS, QueryMode};
 pub use disk::{Boot, BootError, DiskDone, DiskOp, Found};
+pub use members::{
+    AddressUse, MAX_ADDRESS_LEN, MAX_AREA_ADDRESSES, MAX_BODY_ADDRESSES, Member, MemberAddress,
+    Members, NO_NODE, quorum, recovery_quorum, valid_address,
+};
 pub use message::{Body, DecodeError, EncodeError, Message, StorePosition, Versions};
 pub use replica::{BatchState, Counters, LAST_VIEW, Output, Replica, Role};
 pub use replicated::{Bounded, Feed, OpenReader, ReadPoint, ReplicatedLog, replicated};

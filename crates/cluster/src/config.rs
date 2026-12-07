@@ -4,6 +4,8 @@ use zr_core::Nanos;
 use zr_core::record::GROUP_RECORD_MAX;
 use zr_wal::batch::BATCH_HEADER;
 
+use crate::members::{Member, Members, NO_NODE};
+
 /// The least `max_batch_bytes` may be: a batch that holds the longest group
 /// record with its frame of four bytes, after the batch's header. Below it a
 /// change of the group's members could not be written, and the engine of a
@@ -55,11 +57,17 @@ pub struct Config {
     pub cluster_id: u64,
     /// The partition whose log the group keeps.
     pub partition: u32,
-    /// This replica's number, below `replicas`.
+    /// This replica's node number (`0..=65_534`). When [`Self::members`] is
+    /// `None`, it must be below [`Self::replicas`].
     pub replica: u16,
-    /// How many replicas the group has: 2f + 1 for some f, at most
-    /// [`MAX_REPLICAS`].
+    /// Shorthand formation group size: odd, `1..=MAX_REPLICAS`, representing
+    /// nodes `0..replicas` with stint `0`. Ignored when [`Self::members`] is
+    /// set or when the superblock carries a group area.
     pub replicas: u16,
+    /// Optional explicit formation member list (used when the superblock holds
+    /// no group area, or as a recovery hint when no copy is whole). `None`
+    /// uses the shorthand `0..replicas` with stint `0`.
+    pub members: Option<Vec<Member>>,
     /// Seeds the generator that spreads this replica's timeouts and makes
     /// its recovery nonces. Give each replica its own.
     pub seed: u64,
@@ -145,6 +153,7 @@ impl Config {
             partition,
             replica,
             replicas,
+            members: None,
             seed,
             heartbeat: 50_000_000,
             election_timeout: 500_000_000,
@@ -191,24 +200,14 @@ impl Config {
         }
     }
 
-    /// How many replicas may fail: f, for 2f + 1 replicas.
-    pub fn faults(&self) -> usize {
-        (self.replicas as usize - 1) / 2
-    }
-
-    /// Says what is wrong with the configuration, if anything.
-    pub fn check(&self) -> Result<(), &'static str> {
+    /// Checks configuration fields that do not depend on a formation member
+    /// list (used when membership comes from a durable superblock record).
+    pub(crate) fn check_common(&self) -> Result<(), &'static str> {
         if self.cluster_id == 0 {
             return Err("the cluster id is 0");
         }
-        if self.replicas == 0 || self.replicas.is_multiple_of(2) {
-            return Err("the number of replicas is not odd");
-        }
-        if self.replicas > MAX_REPLICAS {
-            return Err("too many replicas");
-        }
-        if self.replica >= self.replicas {
-            return Err("the replica number is not below the number of replicas");
+        if self.replica == NO_NODE {
+            return Err("the replica uses the reserved node number 65535");
         }
         if self.heartbeat == 0 || self.election_timeout == 0 || self.request_timeout == 0 {
             return Err("a timeout is zero");
@@ -252,6 +251,42 @@ impl Config {
         }
         Ok(())
     }
+
+    /// Resolves and validates the formation member list from [`Self::members`]
+    /// or the [`Self::replicas`] shorthand.
+    pub(crate) fn formation_members(&self) -> Result<Members, &'static str> {
+        match &self.members {
+            Some(list) => {
+                let members = Members::from_vec(list.clone())?;
+                if members.len().is_multiple_of(2) {
+                    return Err("the number of replicas is not odd");
+                }
+                if !members.contains_node(self.replica) {
+                    return Err("this node is not in the formation member list");
+                }
+                Ok(members)
+            }
+            None => {
+                if self.replicas == 0 || self.replicas.is_multiple_of(2) {
+                    return Err("the number of replicas is not odd");
+                }
+                if self.replicas > MAX_REPLICAS {
+                    return Err("too many replicas");
+                }
+                if self.replica >= self.replicas {
+                    return Err("the replica number is not below the number of replicas");
+                }
+                Members::formation(self.replicas)
+            }
+        }
+    }
+
+    /// Says what is wrong with the configuration, if anything.
+    pub fn check(&self) -> Result<(), &'static str> {
+        self.check_common()?;
+        let _ = self.formation_members()?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -267,7 +302,21 @@ mod tests {
         assert!(Config::new(1, 0, 3, 3, 0).check().is_err());
         assert!(Config::new(1, 0, 0, 17, 0).check().is_err());
         assert!(Config::new(0, 0, 0, 3, 0).check().is_err());
-        assert_eq!(Config::new(1, 0, 0, 5, 0).faults(), 2);
+        assert_eq!(crate::quorum(5), 3);
+        assert_eq!(crate::quorum(4), 3);
+        assert_eq!(crate::quorum(2), 2);
+        let mut custom = Config::new(1, 0, 20, 1, 0);
+        custom.members = Some(vec![
+            Member::formation(10),
+            Member::formation(20),
+            Member::formation(30),
+        ]);
+        assert!(custom.check().is_ok());
+        custom.replica = 40;
+        assert!(custom.check().is_err());
+        custom.replica = 20;
+        custom.members = Some(vec![Member::formation(10), Member::formation(20)]);
+        assert!(custom.check().is_err());
     }
 
     #[test]

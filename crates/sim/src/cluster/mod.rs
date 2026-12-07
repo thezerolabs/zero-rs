@@ -897,9 +897,9 @@ impl ClusterWorld {
         self.now
     }
 
-    /// How many replicas may fail: f.
+    /// How many replicas may fail while a majority remains.
     pub fn faults(&self) -> usize {
-        (self.n - 1) / 2
+        self.n.saturating_sub(zr_cluster::quorum(self.n))
     }
 
     /// Replica `i`, while it runs.

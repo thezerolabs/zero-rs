@@ -58,9 +58,10 @@ use zr_core::{Lsn, Nanos, Records, Refusal, RefusalCode, Timestamp};
 use zr_wal::SuperblockState;
 use zr_wal::batch::{BatchHeader, batch_len, check_batch, decode_batch_header, encode_batch};
 
-use crate::config::{Config, QueryMode};
+use crate::config::{Config, MAX_REPLICAS, QueryMode};
 use crate::disk::{Boot, BootError, DiskDone, DiskOp, Found};
 use crate::log::{Entry, Log};
+use crate::members::{AddressUse, Members};
 use crate::message::{Body, Message, StorePosition};
 
 /// What a replica is doing.
@@ -720,7 +721,9 @@ fn load(
 #[derive(Debug)]
 pub struct Replica {
     cfg: Config,
-    f: usize,
+    members: Members,
+    /// Position of this replica's node in `members`, if it is a member.
+    me_pos: Option<usize>,
     rng: Rng,
     status: Status,
     view: u64,
@@ -895,6 +898,24 @@ impl Replica {
         out: &mut Vec<Output>,
     ) -> Result<Replica, BootError> {
         config.check().map_err(BootError)?;
+        let members = config.formation_members().map_err(BootError)?;
+        Self::with_members(config, members, boot, now, out)
+    }
+
+    /// Starts a replica over an explicit validated member list (which may have
+    /// an even count, such as 2 or 4).
+    pub fn with_members(
+        config: Config,
+        members: Members,
+        boot: Boot,
+        now: Nanos,
+        out: &mut Vec<Output>,
+    ) -> Result<Replica, BootError> {
+        config.check_common().map_err(BootError)?;
+        let me_pos = members.position_of_node(config.replica);
+        if me_pos.is_none() {
+            return Err(BootError("this node is not in the member list"));
+        }
         if !boot.repairs {
             return Err(BootError("the store cannot repair a log in the middle"));
         }
@@ -906,7 +927,7 @@ impl Replica {
         if boot.batches.iter().any(|b| b.header.is_none() && b.intact) {
             return Err(BootError("an intact batch has no header"));
         }
-        let n = config.replicas as usize;
+        let n = members.len();
         // Beside a superblock it cannot trust, a log whose release a crash
         // cut short starts where what it kept of its files follows on; one
         // marked as recovering still says where the log starts (D369).
@@ -931,7 +952,8 @@ impl Replica {
             ..SuperblockState::default()
         };
         let mut r = Replica {
-            f: config.faults(),
+            members,
+            me_pos,
             rng: Rng::new(config.seed ^ now.wrapping_mul(0x9e37_79b9_7f4a_7c15)),
             status: Status::ViewChange,
             view: 0,
@@ -1037,14 +1059,14 @@ impl Replica {
                 };
                 match reached {
                     Ok(()) => Some(sb),
-                    Err(damage) if r.cfg.replicas == 1 => return Err(BootError(damage)),
+                    Err(damage) if r.members.len() == 1 => return Err(BootError(damage)),
                     Err(_) => None,
                 }
             }
             // A group of one has no peer to recover from beside a
             // superblock marked as recovering either.
             _ => match broken {
-                Some(damage) if r.cfg.replicas == 1 => return Err(BootError(damage)),
+                Some(damage) if r.members.len() == 1 => return Err(BootError(damage)),
                 _ => None,
             },
         };
@@ -1070,7 +1092,7 @@ impl Replica {
                 // (DX15128). A group of one has no other log.
                 let led = r.primary_of(r.view) == r.cfg.replica;
                 if !(led && r.raise(now, out)) {
-                    r.barred = led && r.cfg.replicas > 1;
+                    r.barred = led && r.members.len() > 1;
                     r.deadline = now + r.spread();
                     out.push(Output::Role {
                         view: r.view,
@@ -1082,7 +1104,7 @@ impl Replica {
                 r.promise_at_start(now);
                 // In a group of one there is no other log to rank its own
                 // against.
-                r.anchored = r.cfg.replicas == 1;
+                r.anchored = r.members.len() == 1;
                 if let Some(sb) = boot.superblock.filter(|sb| sb.recovering) {
                     r.sb = sb;
                     r.sb_durable = sb;
@@ -1288,11 +1310,13 @@ impl Replica {
         if self.status == Status::Stopped
             || cluster_id != self.cfg.cluster_id
             || partition != self.cfg.partition
-            || from >= self.cfg.replicas
             || from == self.cfg.replica
         {
             return;
         }
+        let Some(from_pos) = self.members.position_of_node(from) else {
+            return;
+        };
         self.check_noted_base();
         // No replica is ever in the view after the last, and none has a
         // log view after its view: a frame that says so was sent by none,
@@ -1374,7 +1398,7 @@ impl Replica {
                 ..
             } => {
                 if self.on_prepare_ok(from, view, head, hash, round, lease) {
-                    self.heard[from as usize] = now;
+                    self.heard[from_pos] = now;
                 }
             }
             Body::Commit { .. } => self.on_commit(now, from, view, body, out),
@@ -1896,6 +1920,21 @@ impl Replica {
         &self.counters
     }
 
+    /// The ordered member list currently in force.
+    pub fn member_list(&self) -> &Members {
+        &self.members
+    }
+
+    /// Majority count for the member list currently in force.
+    pub fn quorum(&self) -> usize {
+        self.members.quorum()
+    }
+
+    /// Address of `node` for `use_kind` in the member list currently in force.
+    pub fn address_of(&self, node: u16, use_kind: AddressUse) -> Option<&str> {
+        self.members.address_of(node, use_kind)
+    }
+
     /// The peers it keeps its log for, each with the position it keeps the
     /// log after. Where the room for a peer is 0, a hold a release passed
     /// over is listed while it lasts, as long as the log holds its
@@ -1906,7 +1945,7 @@ impl Replica {
             .iter()
             .enumerate()
             .filter_map(move |(j, slot)| match *slot {
-                Slot::Live { need, .. } if need >= base => Some((j as u16, Lsn(need))),
+                Slot::Live { need, .. } if need >= base => Some((self.members.node(j), Lsn(need))),
                 Slot::Live { .. } | Slot::Empty | Slot::GaveWay { .. } => None,
             })
     }
@@ -1968,23 +2007,25 @@ impl Replica {
         if self.commit < self.view_head {
             return None;
         }
-        if self.f == 0 {
+        let need = self.members.quorum() - 1;
+        if need == 0 {
             return Some(Nanos::MAX);
         }
-        // The f-th latest answer of the others, with no allocation: the
-        // latest time that at least f of them have answered at or after.
-        let me = self.cfg.replica as usize;
-        let others = || (0..self.heard.len()).filter(move |&j| j != me);
+        // The `need`-th latest answer of the other members, with no allocation:
+        // the latest time that at least `quorum - 1` of them have answered at
+        // or after.
+        let me = self.me_pos;
+        let others = || (0..self.heard.len()).filter(move |&j| Some(j) != me);
         others()
             .map(|j| self.heard[j])
-            .filter(|&t| others().filter(|&k| self.heard[k] >= t).count() >= self.f)
+            .filter(|&t| others().filter(|&k| self.heard[k] >= t).count() >= need)
             .max()
     }
 
     // ----- Helpers -----
 
     fn primary_of(&self, view: u64) -> u16 {
-        (view % u64::from(self.cfg.replicas)) as u16
+        self.members.primary_of(view)
     }
 
     fn is_primary(&self) -> bool {
@@ -2020,9 +2061,9 @@ impl Replica {
     }
 
     fn send_all(&self, body: Body, out: &mut Vec<Output>) {
-        for to in 0..self.cfg.replicas {
-            if to != self.cfg.replica {
-                self.send(to, body.clone(), out);
+        for m in self.members.iter() {
+            if m.node != self.cfg.replica {
+                self.send(m.node, body.clone(), out);
             }
         }
     }
@@ -2042,11 +2083,9 @@ impl Replica {
         self.send(to, body, out);
     }
 
-    /// A peer other than this replica, drawn at random.
-    fn pick_peer(&mut self) -> u16 {
-        let me = self.cfg.replica;
-        let p = self.rng.below(u64::from(self.cfg.replicas) - 1) as u16;
-        if p >= me { p + 1 } else { p }
+    /// A member node other than this replica, drawn at random.
+    fn pick_peer(&mut self) -> Option<u16> {
+        self.members.pick_peer(&mut self.rng, self.cfg.replica)
     }
 
     /// The most disk operations outstanding before appends, reads and
@@ -2157,10 +2196,12 @@ impl Replica {
     /// hold timeout after that first request, where the room for a peer is
     /// 0 as elsewhere.
     fn hold_for(&mut self, now: Nanos, peer: u16, pos: u64, ask: Ask, mark: (u64, u64)) {
-        let j = peer as usize;
-        if peer == self.cfg.replica || j >= self.slots.len() {
+        if peer == self.cfg.replica {
             return;
         }
+        let Some(j) = self.members.position_of_node(peer) else {
+            return;
+        };
         let k = ask as usize;
         let (live, mut marks, snapshot) = match self.slots[j] {
             Slot::Empty => (None, [None; 3], None),
@@ -2588,7 +2629,7 @@ impl Replica {
     /// (D322).
     fn blocked(&mut self, now: Nanos) -> bool {
         let damaged = self.log.faulty().range(self.commit + 1..).next().is_some();
-        if self.cfg.replicas < 2 || !damaged {
+        if self.members.len() < 2 || !damaged {
             self.blocked_since = None;
             return false;
         }
@@ -2605,7 +2646,7 @@ impl Replica {
     /// again: what it has committed counts as held, as it always did, or
     /// one damaged batch would stop it for good.
     fn advance_held(&mut self) {
-        if self.cfg.replicas == 1 {
+        if self.members.len() == 1 {
             self.held = self.held.max(self.commit);
         }
         let base = self.log.base();
@@ -2771,12 +2812,16 @@ impl Replica {
 
     fn try_commit(&mut self, now: Nanos, out: &mut Vec<Output>) {
         let own = self.held;
-        let me = self.cfg.replica as usize;
-        let mut points: Vec<u64> = (0..self.acks.len())
-            .map(|j| if j == me { own } else { self.acks[j] })
-            .collect();
+        let me = self.me_pos;
+        let n = self.acks.len();
+        let mut buf = [0u64; MAX_REPLICAS as usize];
+        let points = &mut buf[..n];
+        for (j, slot) in points.iter_mut().enumerate() {
+            *slot = if Some(j) == me { own } else { self.acks[j] };
+        }
         points.sort_unstable_by(|a, b| b.cmp(a));
-        let c = points[self.f].max(self.snapshot_commit().unwrap_or(0));
+        let q = self.members.quorum();
+        let c = points[q - 1].max(self.snapshot_commit().unwrap_or(0));
         if c > self.commit {
             self.set_commit(c, out);
         }
@@ -2804,7 +2849,8 @@ impl Replica {
     /// either f backups' leases last at `now` or f backups have answered
     /// the read's round (D318, D381).
     fn check_reads(&mut self, now: Nanos, out: &mut Vec<Output>) {
-        let me = self.cfg.replica as usize;
+        let me = self.me_pos;
+        let need = self.members.quorum() - 1;
         let leased = self.leased(now);
         if !leased && self.reads.back().is_some_and(|r| r.round > self.round) {
             // Reads came under a lease that has lapsed: their round goes
@@ -2819,9 +2865,9 @@ impl Replica {
                 self.counters.leased_reads += 1;
             } else {
                 let answered = (0..self.rounds.len())
-                    .filter(|&j| j != me && self.rounds[j] >= r.round)
+                    .filter(|&j| Some(j) != me && self.rounds[j] >= r.round)
                     .count();
-                if answered < self.f {
+                if answered < need {
                     break;
                 }
             }
@@ -2833,20 +2879,21 @@ impl Replica {
         }
     }
 
-    /// Whether f backups' leases last at `now`, under
+    /// Whether `quorum - 1` backups' leases last at `now`, under
     /// [`QueryMode::Lease`]: then no view after this one can have started,
-    /// since that needs f + 1 replicas to take part, and every backup but
+    /// since that needs `quorum` replicas to take part, and every backup but
     /// those that promised would not be enough without this primary
     /// (D381).
     fn leased(&self, now: Nanos) -> bool {
         if self.cfg.query_mode != QueryMode::Lease || !self.is_primary() {
             return false;
         }
-        let me = self.cfg.replica as usize;
+        let me = self.me_pos;
+        let need = self.members.quorum() - 1;
         let lasting = (0..self.leases.len())
-            .filter(|&j| j != me && self.leases[j] > now)
+            .filter(|&j| Some(j) != me && self.leases[j] > now)
             .count();
-        lasting >= self.f
+        lasting >= need
     }
 
     /// When heartbeat round `round` of this view was sent, or a time
@@ -2871,7 +2918,9 @@ impl Replica {
         if view != self.view || !self.is_primary() {
             return false;
         }
-        let j = from as usize;
+        let Some(j) = self.members.position_of_node(from) else {
+            return false;
+        };
         self.rounds[j] = self.rounds[j].max(round);
         if head > self.acks[j] && round >= self.recovered[j] && self.log.hash_at(head) == Some(hash)
         {
@@ -2913,12 +2962,13 @@ impl Replica {
     /// leases the primary first lets the leases it counts on run out:
     /// until then it answers reads as before.
     fn deserted(&self, now: Nanos) -> bool {
-        let me = self.cfg.replica as usize;
+        let me = self.me_pos;
+        let need = self.members.quorum() - 1;
         let limit = self.cfg.election_timeout.saturating_mul(2);
         let heard = (0..self.heard.len())
-            .filter(|&j| j != me && now < self.heard[j].saturating_add(limit))
+            .filter(|&j| Some(j) != me && now < self.heard[j].saturating_add(limit))
             .count();
-        heard < self.f && !self.leased(now)
+        heard < need && !self.leased(now)
     }
 
     /// A message from the primary of `view`: follows it into that view if
@@ -3258,7 +3308,7 @@ impl Replica {
             // The last view is never left: there is nothing to ask for.
             return;
         };
-        if self.f == 0 {
+        if self.members.quorum() == 1 {
             // No peer's word is needed.
             self.start_view_change(now, next, out);
             return;
@@ -3319,6 +3369,10 @@ impl Replica {
         yes: bool,
         out: &mut Vec<Output>,
     ) {
+        let Some(pos) = self.members.position_of_node(from) else {
+            return;
+        };
+        let need = self.members.quorum() - 1;
         let round = self.cfg.election_timeout;
         let Some(a) = self.asking.as_mut() else {
             return;
@@ -3329,11 +3383,11 @@ impl Replica {
             return;
         }
         if yes {
-            a.yes |= 1 << from;
+            a.yes |= 1u32 << pos;
         } else {
-            a.yes &= !(1 << from);
+            a.yes &= !(1u32 << pos);
         }
-        let agreed = a.yes.count_ones() as usize >= self.f;
+        let agreed = a.yes.count_ones() as usize >= need;
         if agreed && self.overdue(now) && !self.promised(now) {
             self.raise(now, out);
         }
@@ -3353,9 +3407,12 @@ impl Replica {
         if view != self.view {
             return;
         }
+        let Some(pos) = self.members.position_of_node(from) else {
+            return;
+        };
         match self.status {
             Status::ViewChange => {
-                self.svc |= 1 << from;
+                self.svc |= 1u32 << pos;
                 self.heard_from_new_primary(now, from, view);
             }
             Status::Normal if self.is_primary() => {
@@ -3385,13 +3442,16 @@ impl Replica {
         if view != self.view {
             return;
         }
+        let Some(pos) = self.members.position_of_node(from) else {
+            return;
+        };
         match self.status {
             Status::ViewChange => {
                 // Its sender has written the view to its superblock, as one
                 // that sent StartViewChange has.
-                self.svc |= 1 << from;
+                self.svc |= 1u32 << pos;
                 if self.install.is_none() {
-                    self.dvcs[from as usize] = Some(d);
+                    self.dvcs[pos] = Some(d);
                 }
             }
             Status::Normal => {
@@ -3426,8 +3486,9 @@ impl Replica {
         // last batch whose header is gone has no chain hash to ask for it by
         // until a view has started, and without its word the view could
         // not start where the one peer up holds that batch whole.
+        let need = self.members.quorum() - 1;
         let first =
-            self.dvc_sent.is_none() && self.svc.count_ones() as usize >= self.f && self.writes == 0;
+            self.dvc_sent.is_none() && self.svc.count_ones() as usize >= need && self.writes == 0;
         // A log offered as not whole is offered again once it is whole: the
         // new primary may be waiting for it.
         let again = self.dvc_sent.is_some_and(|(_, d)| !d.whole) && self.clean();
@@ -3442,8 +3503,10 @@ impl Replica {
             };
             if primary != me {
                 self.send_dvc(primary, d, out);
-            } else if self.install.is_none() {
-                self.dvcs[me as usize] = Some(d);
+            } else if self.install.is_none()
+                && let Some(me_pos) = self.me_pos
+            {
+                self.dvcs[me_pos] = Some(d);
             }
             self.dvc_sent = Some((now, d));
         }
@@ -3477,22 +3540,23 @@ impl Replica {
     /// first is one or the other.
     fn choose(&mut self, now: Nanos) {
         let me = self.cfg.replica;
+        let q = self.members.quorum();
         let got: Vec<(u16, Dvc)> = self
             .dvcs
             .iter()
             .enumerate()
-            .filter_map(|(j, d)| d.map(|d| (j as u16, d)))
+            .filter_map(|(j, d)| d.map(|d| (self.members.node(j), d)))
             .collect();
-        if got.len() < self.f + 1 {
+        if got.len() < q {
             return;
         }
         let greatest = |offered: &[(u16, Dvc)]| {
             let mut best = offered[0];
-            for &(j, d) in &offered[1..] {
+            for &(node, d) in &offered[1..] {
                 let key = (d.log_view, d.head, d.whole);
                 let top = (best.1.log_view, best.1.head, best.1.whole);
-                if key > top || (key == top && j == me) {
-                    best = (j, d);
+                if key > top || (key == top && node == me) {
+                    best = (node, d);
                 }
             }
             best
@@ -3500,7 +3564,7 @@ impl Replica {
         let mut best = greatest(&got);
         if !best.1.whole {
             let whole: Vec<(u16, Dvc)> = got.iter().copied().filter(|(_, d)| d.whole).collect();
-            if whole.len() < self.f + 1 {
+            if whole.len() < q {
                 return;
             }
             best = greatest(&whole);
@@ -3600,7 +3664,7 @@ impl Replica {
 
     fn begin_recovery(&mut self, now: Nanos, out: &mut Vec<Output>) {
         self.counters.recoveries += 1;
-        if self.cfg.replicas == 1 {
+        if self.members.len() == 1 {
             // A group of one has no one to ask and no one to mislead.
             self.raise(now, out);
             return;
@@ -3626,9 +3690,11 @@ impl Replica {
         // on an acknowledgement of its earlier life that arrives late, which
         // cannot carry a round sent after this. It counts again once the
         // sender acknowledges anew, having seen such a round.
-        if self.is_primary() {
-            self.acks[from as usize] = 0;
-            self.recovered[from as usize] = self.round + 1;
+        if self.is_primary()
+            && let Some(pos) = self.members.position_of_node(from)
+        {
+            self.acks[pos] = 0;
+            self.recovered[pos] = self.round + 1;
         }
         let body = Body::RecoveryResponse {
             nonce,
@@ -3660,13 +3726,16 @@ impl Replica {
         if self.status != Status::Recovering || nonce != self.nonce {
             return;
         }
-        self.answers[from as usize] = Some((view, commit, head));
+        let Some(pos) = self.members.position_of_node(from) else {
+            return;
+        };
+        self.answers[pos] = Some((view, commit, head));
         let got: Vec<u64> = self.answers.iter().flatten().map(|a| a.0).collect();
-        if got.len() < self.f + 1 {
+        if got.len() < self.members.recovery_quorum() {
             return;
         }
         let top = got.iter().copied().max().unwrap_or(0);
-        let Some((v, commit, head)) = self.answers[self.primary_of(top) as usize] else {
+        let Some((v, commit, head)) = self.answers[self.members.primary_pos(top)] else {
             return;
         };
         if v != top {
@@ -4557,7 +4626,7 @@ impl Replica {
             .log
             .starting(first)
             .is_some_and(|e| e.intact && e.hash == Some(hash));
-        let cap = self.cfg.fetch_window * self.cfg.replicas as usize;
+        let cap = self.cfg.fetch_window * self.members.len();
         if have && self.serving < cap && self.room() {
             self.serving += 1;
             let pending = Pending::Read {
@@ -4816,7 +4885,7 @@ impl Replica {
 
     /// Asks peers for faulty batches whose chain hash is known.
     fn request_repairs(&mut self, now: Nanos, out: &mut Vec<Output>) {
-        if self.cfg.replicas < 2 || self.log.faulty().is_empty() {
+        if self.members.len() < 2 || self.log.faulty().is_empty() {
             return;
         }
         let window = self.cfg.fetch_window;
@@ -4848,7 +4917,9 @@ impl Replica {
             }
         }
         for (first, hash) in new {
-            let peer = self.pick_peer();
+            let Some(peer) = self.pick_peer() else {
+                break;
+            };
             self.fetch.insert(
                 first,
                 Fetch {
@@ -4864,7 +4935,7 @@ impl Replica {
 
     /// Sends again, to the next peer, each request that timed out.
     fn retry_fetches(&mut self, now: Nanos, out: &mut Vec<Output>) {
-        if self.cfg.replicas < 2 {
+        if self.members.len() < 2 {
             return;
         }
         let timeout = self.cfg.request_timeout;
@@ -4874,7 +4945,6 @@ impl Replica {
             .filter(|(_, f)| now >= f.at + timeout)
             .map(|(&k, _)| k)
             .collect();
-        let n = self.cfg.replicas;
         let me = self.cfg.replica;
         for first in due {
             let stale = match self.fetch.get(&first) {
@@ -4901,13 +4971,15 @@ impl Replica {
                 self.fetch.remove(&first);
                 continue;
             }
+            let Some(prev) = self.fetch.get(&first).map(|f| f.peer) else {
+                continue;
+            };
+            let Some(p) = self.members.next_peer(prev, me) else {
+                continue;
+            };
             let Some(f) = self.fetch.get_mut(&first) else {
                 continue;
             };
-            let mut p = (f.peer + 1) % n;
-            if p == me {
-                p = (p + 1) % n;
-            }
             f.peer = p;
             f.at = now;
             let hash = f.hash;
@@ -4954,7 +5026,7 @@ impl Replica {
     /// knows the chain hash. The repair of such a run, which asks the peers
     /// in turn, takes that peer's snapshot, which is not refused either.
     fn probe_progress(&mut self, now: Nanos, out: &mut Vec<Output>) {
-        let span = if self.status == Status::Normal && self.cfg.replicas > 1 {
+        let span = if self.status == Status::Normal && self.members.len() > 1 {
             self.probe_span().filter(|&(from, ..)| {
                 // A sync that is still below the run shows where its batches
                 // end, and splits it (DX15122).
@@ -4967,26 +5039,29 @@ impl Replica {
             self.probe = None;
             return;
         };
-        let n = self.cfg.replicas;
         let me = self.cfg.replica;
-        let next = |p: u16| {
-            let q = (p + 1) % n;
-            if q == me { (q + 1) % n } else { q }
-        };
         let timeout = self.cfg.request_timeout;
         match self.probe.as_mut() {
             Some(p) if (p.from, p.from_hash, p.to, p.to_hash) == (from, from_hash, to, to_hash) => {
                 if now < p.asked + timeout {
                     return;
                 }
-                p.peer = next(p.peer);
+                let Some(next) = self.members.next_peer(p.peer, me) else {
+                    self.probe = None;
+                    return;
+                };
+                p.peer = next;
                 p.headers.clear();
                 p.start = None;
                 p.asked = now;
             }
             _ => {
+                let Some(first_peer) = self.members.next_peer(me, me) else {
+                    self.probe = None;
+                    return;
+                };
                 self.probe = Some(Probe {
-                    peer: next(me),
+                    peer: first_peer,
                     from,
                     from_hash,
                     to,
@@ -4997,7 +5072,9 @@ impl Replica {
                 });
             }
         }
-        let peer = self.probe.as_ref().map_or(me, |p| p.peer);
+        let Some(peer) = self.probe.as_ref().map(|p| p.peer) else {
+            return;
+        };
         self.send(peer, Body::HeadersRequest { after: from }, out);
     }
 
@@ -5284,7 +5361,7 @@ impl Replica {
     /// refuse once installed (DX15130).
     fn want_snapshot(&mut self, now: Nanos, source: u16, need: u64) {
         if need <= self.log.base()
-            || self.cfg.replicas < 2
+            || self.members.len() < 2
             || source == self.cfg.replica
             || (self.is_primary() && need > self.commit)
             || self.would_refuse(need)
@@ -5538,15 +5615,16 @@ impl Replica {
         }
         // A request at the snapshot's length, as the peer sends while it
         // installs it, asks for nothing to be read.
-        if self
-            .snap_sent
-            .get(from as usize)
-            .is_some_and(|s| s.is_some_and(|(at, total)| at == lsn && offset >= total))
+        if let Some(pos) = self.members.position_of_node(from)
+            && self
+                .snap_sent
+                .get(pos)
+                .is_some_and(|s| s.is_some_and(|(at, total)| at == lsn && offset >= total))
         {
             return;
         }
         let chunk = self.cfg.snapshot_chunk as u64;
-        let cap = self.cfg.fetch_window * self.cfg.replicas as usize;
+        let cap = self.cfg.fetch_window * self.members.len();
         for k in 0..self.cfg.snapshot_window as u64 {
             if self.serving >= cap || !self.room() {
                 break;
@@ -5593,7 +5671,8 @@ impl Replica {
     ) {
         self.serving -= 1;
         if total > 0
-            && let Some(sent) = self.snap_sent.get_mut(to as usize)
+            && let Some(pos) = self.members.position_of_node(to)
+            && let Some(sent) = self.snap_sent.get_mut(pos)
             && sent.is_none_or(|(at, _)| lsn >= at)
         {
             *sent = Some((lsn, total));

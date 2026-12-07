@@ -483,7 +483,7 @@ impl Served {
             app: Arc::new(ServedLedger(Ledger)),
             cfg: EngineConfig::default(),
             rng,
-            quorum: (n - 1) / 2 + 1,
+            quorum: zr_cluster::quorum(n),
             hosts: (0..n).map(|_| None).collect(),
             files,
             every,
