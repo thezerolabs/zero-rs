@@ -240,6 +240,45 @@ impl<A: App> Backend for EdgeBackend<A> {
         Ok(())
     }
 
+    fn subscribe_as(&mut self, conn: u64, message: Message) -> Result<(), Refusal> {
+        if message.kind != Kind::Subscribe {
+            return self.route(conn, message);
+        }
+        codec::check_promised(&message).map_err(codec_refusal)?;
+        let Message {
+            request,
+            key,
+            after,
+            after_incarnation,
+            promise,
+            principal,
+            tenant,
+            ..
+        } = message;
+        let Some(port) = &mut self.port else {
+            return Err(port_closed_refusal());
+        };
+        let target = port
+            .resident_partition()
+            .is_some()
+            .then(|| port.partition_of(&key));
+        let after = after.map(|at| at.mark());
+        port.subscribe_as_with(
+            conn,
+            request,
+            tenant,
+            key,
+            after,
+            after_incarnation,
+            promise,
+            principal,
+        )?;
+        if let Some(target) = target {
+            self.note_route_partition(target);
+        }
+        Ok(())
+    }
+
     fn drop_subscription(&mut self, conn: u64, request: RequestId, key: Bytes) {
         // A drop that finds the queue full is kept by the port and sent
         // again, so it is never lost.
