@@ -170,8 +170,9 @@ fn deposit(nodes: &[Option<LiveNode>], key: &str, idem: u128, amount: u64) -> u6
                         r.code,
                         RefusalCode::NotLeader
                             | RefusalCode::Overloaded
-                            | RefusalCode::Timeout
-                            | RefusalCode::Stopping
+                            | RefusalCode::ShuttingDown
+                            | RefusalCode::Stopped
+                            | RefusalCode::Unavailable
                     ) => {}
                 other => panic!("unexpected deposit outcome: {other:?}"),
             }
@@ -189,7 +190,7 @@ fn balance(nodes: &[Option<LiveNode>], key: &str) -> u64 {
                 continue;
             };
             match answered(n.runtime.handle().query(key, Query::Balance)) {
-                Outcome::Answered {
+                Outcome::Answer {
                     answer: Answer(b), ..
                 } => return b,
                 Outcome::Refused(r)
@@ -197,8 +198,9 @@ fn balance(nodes: &[Option<LiveNode>], key: &str) -> u64 {
                         r.code,
                         RefusalCode::NotLeader
                             | RefusalCode::Overloaded
-                            | RefusalCode::Timeout
-                            | RefusalCode::Stopping
+                            | RefusalCode::ShuttingDown
+                            | RefusalCode::Stopped
+                            | RefusalCode::Unavailable
                     ) => {}
                 other => panic!("unexpected balance outcome: {other:?}"),
             }

@@ -1289,17 +1289,20 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                 let client_addr = addrs
                     .iter()
                     .enumerate()
-                    .find(|(_, (p, _))| *p == Protocol::Native)
+                    .find(|(_, (p, a))| *p == Protocol::Native && !a.ip().is_unspecified())
                     .or_else(|| {
-                        addrs.iter().enumerate().find(|(at, (p, _))| {
-                            *p == Protocol::Https && !config.admin_listeners.contains(at)
+                        addrs.iter().enumerate().find(|(at, (p, a))| {
+                            *p == Protocol::Https
+                                && !config.admin_listeners.contains(at)
+                                && !a.ip().is_unspecified()
                         })
                     })
                     .map(|(_, (_, a))| a.to_string());
                 let admin_addr = config
                     .admin_listeners
-                    .first()
-                    .and_then(|&at| addrs.get(at))
+                    .iter()
+                    .filter_map(|&at| addrs.get(at))
+                    .find(|(_, a)| !a.ip().is_unspecified())
                     .map(|(_, a)| a.to_string());
                 rt_admin.set_listener_addresses(client_addr, admin_addr);
                 self.admin_runtime

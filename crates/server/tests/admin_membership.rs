@@ -409,8 +409,9 @@ fn deposit(nodes: &[Option<LiveNode>], key: &str, idem: u128, amount: u64) -> u6
                         r.code,
                         RefusalCode::NotLeader
                             | RefusalCode::Overloaded
-                            | RefusalCode::Timeout
-                            | RefusalCode::Stopping
+                            | RefusalCode::ShuttingDown
+                            | RefusalCode::Stopped
+                            | RefusalCode::Unavailable
                     ) => {}
                 other => panic!("unexpected deposit outcome: {other:?}"),
             }
@@ -428,7 +429,7 @@ fn balance(nodes: &[Option<LiveNode>], key: &str) -> u64 {
                 continue;
             };
             match answered(n.runtime.handle().query(key, Query::Balance)) {
-                Outcome::Answered {
+                Outcome::Answer {
                     answer: Answer(b), ..
                 } => return b,
                 Outcome::Refused(r)
@@ -436,8 +437,9 @@ fn balance(nodes: &[Option<LiveNode>], key: &str) -> u64 {
                         r.code,
                         RefusalCode::NotLeader
                             | RefusalCode::Overloaded
-                            | RefusalCode::Timeout
-                            | RefusalCode::Stopping
+                            | RefusalCode::ShuttingDown
+                            | RefusalCode::Stopped
+                            | RefusalCode::Unavailable
                     ) => {}
                 other => panic!("unexpected balance outcome: {other:?}"),
             }
@@ -541,7 +543,7 @@ fn three_servers_tcp_admin_http_add_remove_to_two_replace_forget_and_non_blockin
     let dirs: Vec<PathBuf> = (0..5).map(|i| folder.sub(&format!("n{i}"))).collect();
     let client = AdminClient::Http;
 
-    let mut nodes: Vec<Option<LiveNode>> = vec![None, None, None, None, None];
+    let mut nodes: [Option<LiveNode>; 5] = [None, None, None, None, None];
     for (i, slot) in nodes.iter_mut().enumerate().take(3) {
         *slot = Some(start_tcp_node(
             cluster_id,
@@ -776,7 +778,7 @@ fn three_servers_mutual_tls_with_suffix_certs_add_remove_replace_and_restart() {
         identity: ops_cert,
     };
 
-    let mut nodes: Vec<Option<LiveNode>> = vec![None, None, None, None, None];
+    let mut nodes: [Option<LiveNode>; 5] = [None, None, None, None, None];
     for (i, slot) in nodes.iter_mut().enumerate().take(3) {
         *slot = Some(start_tls_node(
             cluster_id,

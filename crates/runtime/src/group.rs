@@ -66,7 +66,7 @@ use zr_base::{crc32c, mpsc};
 use zr_cluster::{
     AddressUse, AreaMark, BlobConfig as ClusterBlobConfig, BlobCopier, BlobMembers, BlobMessage,
     BlobStart, Boot, Bounded, ChangeAccepted, ChangeError, Config as ReplicaConfig, DiskDone,
-    DiskOp, GroupArea, GroupRecord, JoinDecision, JoinError, MAX_AREA_ADDRESSES, MAX_REPLICAS,
+    DiskOp, GroupArea, GroupRecord, JoinDecision, MAX_AREA_ADDRESSES, MAX_REPLICAS,
     Member as ClusterMember, MemberAddress, MemberChange, MemberRole, Members, Message, NO_NODE,
     OpenReader, Output, ReadPoint, Replica, Role, Versions, check_join, retired_notice,
     valid_address,
@@ -88,7 +88,10 @@ use zr_store::segments::{
     MAX_SEGMENT_UNITS, SegmentConfig, SegmentStore, Shape, pool_of, segment_of,
 };
 use zr_wal::segments::{MIN_SEGMENT_UNITS, ReplicaSegment};
-use zr_wal::{LogSecret, StoreKind, Superblock, verify_superblock};
+use zr_wal::{
+    CopyStatus, LogSecret, SUPERBLOCK_MARK_NAME, SUPERBLOCK_NAME, SUPERBLOCK_TWIN_NAME, StoreKind,
+    Superblock, verify_superblock,
+};
 
 use crate::admin::{
     ActiveMembers, AdminCommand, AdminHandle, AdminOutcome, AdminQueue, ExpectedChange,
@@ -650,8 +653,74 @@ fn remove_learner_move(meta: &dyn Dir) -> io::Result<()> {
     Ok(())
 }
 
+fn clear_superblock_files(meta: &dyn Dir) -> io::Result<()> {
+    let mut removed = false;
+    for name in [
+        SUPERBLOCK_NAME,
+        SUPERBLOCK_TWIN_NAME,
+        "superblock.new",
+        SUPERBLOCK_MARK_NAME,
+    ] {
+        match meta.remove(name) {
+            Ok(()) => removed = true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if removed {
+        meta.sync()?;
+    }
+    Ok(())
+}
+
+/// Returns whether `dirs` holds a freshly formatted empty-area superblock
+/// (`generation <= 2`, `commit_lsn == 0`, `base == 0`, no log/snapshot files)
+/// left behind by a crash between store formatting and writing the initial
+/// group area.
+fn is_recoverable_half_format(
+    partition: PartitionId,
+    dirs: &crate::storage::ReplicaDirs,
+) -> Result<bool, RuntimeError> {
+    let io = |e: io::Error| RuntimeError::Log {
+        partition,
+        error: LogError::Io(e),
+    };
+    if dir_has_files(&*dirs.log).map_err(io)? {
+        return Ok(false);
+    }
+    if let Some(snap) = &dirs.snapshots
+        && dir_has_files(&**snap).map_err(io)?
+    {
+        return Ok(false);
+    }
+    let report = verify_superblock(&*dirs.meta).map_err(io)?;
+    let Some((slot, generation, state, _)) = report.active else {
+        return Ok(false);
+    };
+    if generation > 2 || state.commit_lsn != Lsn::ZERO || state.base != Lsn::ZERO {
+        return Ok(false);
+    }
+    if !matches!(report.copies[slot], CopyStatus::Whole { area_len: 0, .. }) {
+        return Ok(false);
+    }
+    for copy in &report.copies {
+        if let CopyStatus::Whole {
+            generation: g,
+            state: st,
+            area_len,
+            ..
+        } = copy
+            && (*g > 2 || *area_len != 0 || st.commit_lsn != Lsn::ZERO || st.base != Lsn::ZERO)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Formats an empty partition directory and durably writes `area` into both
-/// copies of its superblock.
+/// copies of its superblock. Removes any half-formatted superblock files on
+/// error so a subsequent retry does not observe an empty-area superblock.
 fn format_with_area(
     partition: PartitionId,
     group: &GroupConfig,
@@ -683,10 +752,17 @@ fn format_with_area(
         BatchStore::format(&*dirs.log, dirs.meta.clone(), group.cluster_id, partition)
             .map_err(io)?;
     }
-    let mut sb = Superblock::open_with_area(dirs.meta.clone()).map_err(log_err)?;
-    let state = *sb.state();
-    sb.begin_write(&state, Some(&area_bytes)).map_err(log_err)?;
-    while sb.write_step().map_err(log_err)?.is_none() {}
+    let write_res = (|| -> Result<(), RuntimeError> {
+        let mut sb = Superblock::open_with_area(dirs.meta.clone()).map_err(log_err)?;
+        let state = *sb.state();
+        sb.begin_write(&state, Some(&area_bytes)).map_err(log_err)?;
+        while sb.write_step().map_err(log_err)?.is_none() {}
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = clear_superblock_files(&*dirs.meta);
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -800,24 +876,22 @@ impl AddressBook {
     }
 
     fn update_members(&self, partition: PartitionId, record: &GroupRecord, links: &dyn PeerLinks) {
-        let diffs = {
-            let mut st = lock(&self.state);
-            let Some(slot) = st.partitions.get_mut(partition as usize) else {
-                return;
-            };
-            st.seq += 1;
-            let seq = st.seq;
-            slot.active_epoch = record.epoch;
-            slot.active_seq = seq;
-            slot.active.clear();
-            for m in record.members.iter() {
-                if let Some(addr) = m.address(AddressUse::Peer) {
-                    slot.active.insert(m.node, addr.to_string());
-                }
-            }
-            slot.proposed.clear();
-            Self::compute_diffs(self.me, &mut st)
+        let mut st = lock(&self.state);
+        let Some(slot) = st.partitions.get_mut(partition as usize) else {
+            return;
         };
+        st.seq += 1;
+        let seq = st.seq;
+        slot.active_epoch = record.epoch;
+        slot.active_seq = seq;
+        slot.active.clear();
+        for m in record.members.iter() {
+            if let Some(addr) = m.address(AddressUse::Peer) {
+                slot.active.insert(m.node, addr.to_string());
+            }
+        }
+        slot.proposed.clear();
+        let diffs = Self::compute_diffs(self.me, &mut st);
         Self::apply_diffs(diffs, links);
     }
 
@@ -828,46 +902,40 @@ impl AddressBook {
         proposed: Option<&Members>,
         links: &dyn PeerLinks,
     ) {
-        let diffs = {
-            let mut st = lock(&self.state);
-            let Some(slot) = st.partitions.get_mut(partition as usize) else {
-                return;
-            };
-            st.seq += 1;
-            let seq = st.seq;
-            slot.proposed_epoch = epoch.saturating_add(1);
-            slot.proposed_seq = seq;
-            slot.proposed.clear();
-            if let Some(members) = proposed {
-                for m in members.iter() {
-                    if let Some(addr) = m.address(AddressUse::Peer) {
-                        slot.proposed.insert(m.node, addr.to_string());
-                    }
+        let mut st = lock(&self.state);
+        let Some(slot) = st.partitions.get_mut(partition as usize) else {
+            return;
+        };
+        st.seq += 1;
+        let seq = st.seq;
+        slot.proposed_epoch = epoch.saturating_add(1);
+        slot.proposed_seq = seq;
+        slot.proposed.clear();
+        if let Some(members) = proposed {
+            for m in members.iter() {
+                if let Some(addr) = m.address(AddressUse::Peer) {
+                    slot.proposed.insert(m.node, addr.to_string());
                 }
             }
-            Self::compute_diffs(self.me, &mut st)
-        };
+        }
+        let diffs = Self::compute_diffs(self.me, &mut st);
         Self::apply_diffs(diffs, links);
     }
 
     fn clear_partition(&self, partition: PartitionId, links: &dyn PeerLinks) {
-        let diffs = {
-            let mut st = lock(&self.state);
-            let Some(slot) = st.partitions.get_mut(partition as usize) else {
-                return;
-            };
-            slot.active.clear();
-            slot.proposed.clear();
-            Self::compute_diffs(self.me, &mut st)
+        let mut st = lock(&self.state);
+        let Some(slot) = st.partitions.get_mut(partition as usize) else {
+            return;
         };
+        slot.active.clear();
+        slot.proposed.clear();
+        let diffs = Self::compute_diffs(self.me, &mut st);
         Self::apply_diffs(diffs, links);
     }
 
     fn sync_links(&self, links: &dyn PeerLinks) {
-        let diffs = {
-            let mut st = lock(&self.state);
-            Self::compute_diffs(self.me, &mut st)
-        };
+        let mut st = lock(&self.state);
+        let diffs = Self::compute_diffs(self.me, &mut st);
         Self::apply_diffs(diffs, links);
     }
 
@@ -1858,6 +1926,7 @@ struct DiskQueue {
     draining: AtomicBool,
     cap: usize,
     spin: Duration,
+    meta: Option<Arc<dyn Dir>>,
 }
 
 #[derive(Default)]
@@ -1906,7 +1975,17 @@ impl DiskQueue {
             draining: AtomicBool::new(false),
             cap: cap.max(1),
             spin,
+            meta: None,
         }
+    }
+
+    fn with_meta(mut self, meta: Arc<dyn Dir>) -> DiskQueue {
+        self.meta = Some(meta);
+        self
+    }
+
+    fn meta(&self) -> Option<&Arc<dyn Dir>> {
+        self.meta.as_ref()
     }
 
     fn has_work_locked(ops: &DiskOps) -> bool {
@@ -2875,7 +2954,19 @@ fn disk_loop<A: App>(
                     } else {
                         began
                     };
+                    let clear_learner_move = matches!(
+                        &given.op,
+                        DiskOp::SuperblockWithArea(_, area)
+                            if GroupArea::decode(area)
+                                .is_ok_and(|a| a.role != MemberRole::Learner)
+                    );
                     let report = run_from(active, &counts.disk, given.op, run_began, &part.stall);
+                    if clear_learner_move
+                        && report.0 == DiskDone::Done
+                        && let Some(meta) = queue.meta()
+                    {
+                        let _ = remove_learner_move(&**meta);
+                    }
                     if report.0 == DiskDone::Failed {
                         let msg = active.failure();
                         inbox.disk_failed(
@@ -4773,13 +4864,17 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                         }
                     }
                 }
-                Output::Members { epoch: _, record } => {
+                Output::Members {
+                    epoch: _,
+                    role,
+                    record,
+                } => {
                     publish_force = true;
                     if let Ok(rec) = GroupRecord::decode(&record) {
                         self.address_book
                             .update_members(self.id, &rec, &*self.links);
                     }
-                    if self.replica.member_role() == MemberRole::Member {
+                    if role == MemberRole::Member {
                         self.learner_move = None;
                     }
                 }
@@ -5704,6 +5799,7 @@ struct Opened<A: App, H: Hooks<A>> {
     part_tables: Option<PartitionTables<A>>,
     /// Shared leadership handle for leader-only sinks on this partition.
     sink_lead: Option<SinkLead>,
+    meta_dir: Arc<dyn Dir>,
     origin: PartOrigin<A, H>,
 }
 
@@ -5945,38 +6041,52 @@ fn boot_partition_store(
     };
     let formatted = BatchStore::formatted(&*dirs.meta).map_err(io)?;
     if formatted {
-        let report = verify_superblock(&*dirs.meta).map_err(io)?;
         let log_empty = !dir_has_files(&*dirs.log).map_err(io)?;
         let snaps_empty = match &dirs.snapshots {
             Some(dir) => !dir_has_files(&**dir).map_err(io)?,
             None => true,
         };
-        // Read-only retired short-circuit: when both superblock copies are
-        // intact (`report.is_clean()`), `Superblock::open_with_area` performs
-        // zero writes, so checking `area.role == MemberRole::Retired` here
-        // avoids booting the log store on a forgotten retired tombstone (where
-        // `dirs.log` is empty while the superblock still holds its last commit
-        // position) and never masks a damaged copy from active store boot.
-        if (report.is_clean()
-            || (log_empty
-                && snaps_empty
-                && report
+        // Restrict pre-boot retired short-circuiting strictly to forgotten
+        // tombstones (`log_empty && snaps_empty` with an active whole copy that
+        // carries a group area). Active partitions holding log/snapshot data
+        // never call `open_with_area` before store boot, preserving damaged-copy
+        // reporting and avoiding any pre-boot superblock mutation.
+        if log_empty && snaps_empty {
+            let report = verify_superblock(&*dirs.meta).map_err(io)?;
+            let active_copy =
+                report
                     .active
                     .as_ref()
-                    .is_some_and(|(_, _, st, _)| st.commit_lsn > Lsn::ZERO)))
-            && let Ok(Some(Some(area))) = read_disk_area(partition, dirs)
-        {
-            if area.node != group.me {
-                return Err(RuntimeError::Config(format!(
-                    "partition {partition}: superblock group area is for node {}, not {}",
-                    area.node, group.me
-                )));
-            }
-            if area.role == MemberRole::Retired {
-                return Ok(BootedStore::Retired {
-                    area,
-                    forgotten: log_empty && snaps_empty,
-                });
+                    .and_then(|(slot, _, st, _)| match &report.copies[*slot] {
+                        CopyStatus::Whole { area_len, .. } if *area_len > 0 => Some(*st),
+                        _ => None,
+                    });
+            if let Some(st) = active_copy
+                && (report.is_clean() || st.commit_lsn > Lsn::ZERO)
+                && let Some(Some(area)) = read_disk_area(partition, dirs)?
+            {
+                if st.cluster_id != 0
+                    && (st.cluster_id != group.cluster_id || st.partition != partition)
+                {
+                    return Err(RuntimeError::Config(format!(
+                        "partition {partition}: superblock belongs to cluster {} partition {}, \
+                         not cluster {} partition {partition}",
+                        st.cluster_id, st.partition, group.cluster_id
+                    )));
+                }
+                if area.node != group.me {
+                    return Err(RuntimeError::Config(format!(
+                        "partition {partition}: superblock group area is for node {}, not {}",
+                        area.node, group.me
+                    )));
+                }
+                if area.role == MemberRole::Retired {
+                    let _ = remove_learner_move(&*dirs.meta);
+                    return Ok(BootedStore::Retired {
+                        area,
+                        forgotten: true,
+                    });
+                }
             }
         }
     }
@@ -6077,6 +6187,16 @@ fn boot_partition_store(
         None => None,
     };
     if let Some(area) = &boot_area {
+        if let Some(st) = boot.superblock.as_ref()
+            && st.cluster_id != 0
+            && (st.cluster_id != group.cluster_id || st.partition != partition)
+        {
+            return Err(RuntimeError::Config(format!(
+                "partition {partition}: superblock belongs to cluster {} partition {}, not \
+                 cluster {} partition {partition}",
+                st.cluster_id, st.partition, group.cluster_id
+            )));
+        }
         if area.node != group.me {
             return Err(RuntimeError::Config(format!(
                 "partition {partition}: superblock group area is for node {}, not {}",
@@ -6084,6 +6204,7 @@ fn boot_partition_store(
             )));
         }
         if area.role == MemberRole::Retired {
+            let _ = remove_learner_move(&*dirs.meta);
             let log_empty = !dir_has_files(&*dirs.log).map_err(io)?;
             let snaps_empty = match &dirs.snapshots {
                 Some(dir) => !dir_has_files(&**dir).map_err(io)?,
@@ -6094,6 +6215,9 @@ fn boot_partition_store(
                 forgotten: log_empty && snaps_empty,
             });
         }
+        if area.role != MemberRole::Learner {
+            let _ = remove_learner_move(&*dirs.meta);
+        }
     }
     let durable_epoch = if boot.superblock.is_some() {
         Some(boot_area.as_ref().map_or(0, |a| a.record.epoch))
@@ -6103,8 +6227,8 @@ fn boot_partition_store(
     let learner_move = if let Some(area) = &boot_area
         && area.role == MemberRole::Learner
     {
-        match read_learner_move(&*dirs.meta) {
-            Ok(Some((stint, info))) if stint == area.stint => Some(info),
+        match read_learner_move(&*dirs.meta).map_err(io)? {
+            Some((stint, info)) if stint == area.stint => Some(info),
             _ => None,
         }
     } else {
@@ -6453,7 +6577,8 @@ impl<A: App> GroupControl<A> {
             SlotState::NeverStarted { .. } => {
                 if slot.has_boot_retired.load(Ordering::Acquire) {
                     return Err(RuntimeError::Config(format!(
-                        "partition {partition} is retired; forget it before joining again"
+                        "partition {partition} is retired; use Runtime::join to replace the \
+                         retired record or forget_replica before start_replica"
                     )));
                 }
                 None
@@ -6476,7 +6601,8 @@ impl<A: App> GroupControl<A> {
                 }
                 _ if inbox.has_retired() => {
                     return Err(RuntimeError::Config(format!(
-                        "partition {partition} is retired; forget it before joining again"
+                        "partition {partition} is retired; use Runtime::join to replace the \
+                         retired record or forget_replica before start_replica"
                     )));
                 }
                 _ => Some((inbox.clone(), disk.clone())),
@@ -6515,7 +6641,8 @@ impl<A: App> GroupControl<A> {
                     },
                 );
                 return Err(RuntimeError::Config(format!(
-                    "partition {partition} superblock is retired; forget it before joining again"
+                    "partition {partition} superblock is retired; use Runtime::join to replace \
+                     the retired record or forget_replica before start_replica"
                 )));
             }
         };
@@ -6589,10 +6716,10 @@ impl<A: App> GroupControl<A> {
             ));
             inbox.set_phase(PHASE_EMPTY);
             inbox.set_follower(follower_inbox.clone());
-            let disk = Arc::new(DiskQueue::with_spin(
-                self.group.disk_queue,
-                shared.cfg.disk_spin,
-            ));
+            let disk = Arc::new(
+                DiskQueue::with_spin(self.group.disk_queue, shared.cfg.disk_spin)
+                    .with_meta(dirs.meta.clone()),
+            );
             // Step 1: spawn the permanent disk thread owning `store`.
             let (shared2, inbox2, disk2) = (shared.clone(), inbox.clone(), disk.clone());
             let disk_handle = lock(&self.lease)
@@ -7048,9 +7175,18 @@ impl<A: App> GroupControl<A> {
         let existing_area = match existing_disk {
             None => None,
             Some(None) => {
-                return Err(MembershipError::Invalid(format!(
-                    "partition {partition} already holds a formatted replica without a group area"
-                )));
+                if is_recoverable_half_format(partition, &dirs)
+                    .map_err(|e| MembershipError::Failed(e.to_string()))?
+                {
+                    clear_superblock_files(&*dirs.meta)
+                        .map_err(|e| MembershipError::Failed(e.to_string()))?;
+                    None
+                } else {
+                    return Err(MembershipError::Invalid(format!(
+                        "partition {partition} already holds a formatted replica without a group \
+                         area"
+                    )));
+                }
             }
             Some(Some(area)) => Some(area),
         };
@@ -7058,8 +7194,10 @@ impl<A: App> GroupControl<A> {
             .map_err(MembershipError::Join)?;
         match decision {
             JoinDecision::ExistingLearner { stint } => {
-                let existing_move = match read_learner_move(&*dirs.meta) {
-                    Ok(Some((s, info))) if s == stint => Some(info),
+                let existing_move = match read_learner_move(&*dirs.meta)
+                    .map_err(|e| MembershipError::Failed(e.to_string()))?
+                {
+                    Some((s, info)) if s == stint => Some(info),
                     _ => None,
                 };
                 self.check_learner_move_match(partition, stint, existing_move, move_for)?;
@@ -7092,14 +7230,19 @@ impl<A: App> GroupControl<A> {
                     draw_nonzero_stint(None).map_err(|e| MembershipError::Failed(e.to_string()))?;
                 let area = GroupArea::new_learner(self.group.me, stint, incoming)
                     .map_err(|why| MembershipError::Invalid(why.to_string()))?;
-                format_with_area(partition, &self.group, &dirs, &area)
-                    .map_err(|e| MembershipError::Failed(e.to_string()))?;
                 let move_info = LearnerMoveInfo {
                     move_for,
                     joined_at_ms: now_wall_ms(),
                 };
+                // Persist `learner.move` strictly BEFORE formatting the learner
+                // superblock so a crash can never leave a learner without its
+                // durable move record.
                 write_learner_move(&*dirs.meta, stint, move_info)
                     .map_err(|e| MembershipError::Failed(e.to_string()))?;
+                if let Err(err) = format_with_area(partition, &self.group, &dirs, &area) {
+                    let _ = remove_learner_move(&*dirs.meta);
+                    return Err(MembershipError::Failed(err.to_string()));
+                }
                 self.start_replica_locked(shared, &links, partition, false, &op)
                     .map_err(|e| MembershipError::Failed(e.to_string()))?;
                 Ok(JoinResult {
@@ -7126,23 +7269,28 @@ impl<A: App> GroupControl<A> {
                 } else {
                     slot.set_boot_retired(None);
                 }
+                // Clear log and snapshots strictly BEFORE `dirs.meta` so a crash
+                // mid-teardown never leaves unreferenced data without its
+                // retired superblock tombstone.
                 clear_dir(&*dirs.log).map_err(|e| MembershipError::Failed(e.to_string()))?;
-                clear_dir(&*dirs.meta).map_err(|e| MembershipError::Failed(e.to_string()))?;
                 if let Some(snap) = &dirs.snapshots {
                     clear_dir(&**snap).map_err(|e| MembershipError::Failed(e.to_string()))?;
                 }
+                clear_dir(&*dirs.meta).map_err(|e| MembershipError::Failed(e.to_string()))?;
                 let stint = draw_nonzero_stint(old_stint)
                     .map_err(|e| MembershipError::Failed(e.to_string()))?;
                 let area = GroupArea::new_learner(self.group.me, stint, incoming)
                     .map_err(|why| MembershipError::Invalid(why.to_string()))?;
-                format_with_area(partition, &self.group, &dirs, &area)
-                    .map_err(|e| MembershipError::Failed(e.to_string()))?;
                 let move_info = LearnerMoveInfo {
                     move_for,
                     joined_at_ms: now_wall_ms(),
                 };
                 write_learner_move(&*dirs.meta, stint, move_info)
                     .map_err(|e| MembershipError::Failed(e.to_string()))?;
+                if let Err(err) = format_with_area(partition, &self.group, &dirs, &area) {
+                    let _ = remove_learner_move(&*dirs.meta);
+                    return Err(MembershipError::Failed(err.to_string()));
+                }
                 self.start_replica_locked(shared, &links, partition, false, &op)
                     .map_err(|e| MembershipError::Failed(e.to_string()))?;
                 Ok(JoinResult {
@@ -7273,10 +7421,10 @@ impl<A: App> GroupControl<A> {
                         .replica(partition)
                         .map_err(|e| MembershipError::Failed(e.to_string()))?;
                     clear_dir(&*dirs.log).map_err(|e| MembershipError::Failed(e.to_string()))?;
-                    clear_dir(&*dirs.meta).map_err(|e| MembershipError::Failed(e.to_string()))?;
                     if let Some(snap) = &dirs.snapshots {
                         clear_dir(&**snap).map_err(|e| MembershipError::Failed(e.to_string()))?;
                     }
+                    clear_dir(&*dirs.meta).map_err(|e| MembershipError::Failed(e.to_string()))?;
                     self.published_node
                         .set_slot(partition, PartitionSlotState::Empty);
                     let me = &shared.parts[partition as usize];
@@ -7327,9 +7475,20 @@ impl<A: App> GroupControl<A> {
                             area.stint
                         )));
                     }
+                    if dir_has_files(&*dirs.log)
+                        .map_err(|e| MembershipError::Failed(e.to_string()))?
+                    {
+                        return Err(MembershipError::DropRefused(
+                            "cannot drop a non-running learner with log files without verifying \
+                             it through Replica::can_drop_partition"
+                                .to_string(),
+                        ));
+                    }
                     if let Some(want_move) = expected_move {
-                        let stored = match read_learner_move(&*dirs.meta) {
-                            Ok(Some((s, info))) if s == area.stint => Some(info.move_for),
+                        let stored = match read_learner_move(&*dirs.meta)
+                            .map_err(|e| MembershipError::Failed(e.to_string()))?
+                        {
+                            Some((s, info)) if s == area.stint => Some(info.move_for),
                             _ => None,
                         };
                         if stored != Some(want_move) {
@@ -7340,10 +7499,10 @@ impl<A: App> GroupControl<A> {
                         }
                     }
                     clear_dir(&*dirs.log).map_err(|e| MembershipError::Failed(e.to_string()))?;
-                    clear_dir(&*dirs.meta).map_err(|e| MembershipError::Failed(e.to_string()))?;
                     if let Some(snap) = &dirs.snapshots {
                         clear_dir(&**snap).map_err(|e| MembershipError::Failed(e.to_string()))?;
                     }
+                    clear_dir(&*dirs.meta).map_err(|e| MembershipError::Failed(e.to_string()))?;
                     self.published_node
                         .set_slot(partition, PartitionSlotState::Empty);
                     Ok(true)
@@ -7547,6 +7706,17 @@ impl<A: App> GroupControl<A> {
             .map_err(|e| MembershipError::Failed(e.to_string()))?;
         let existing_disk =
             read_disk_area(partition, &dirs).map_err(|e| MembershipError::Failed(e.to_string()))?;
+        let existing_disk = match existing_disk {
+            Some(None)
+                if is_recoverable_half_format(partition, &dirs)
+                    .map_err(|e| MembershipError::Failed(e.to_string()))? =>
+            {
+                clear_superblock_files(&*dirs.meta)
+                    .map_err(|e| MembershipError::Failed(e.to_string()))?;
+                None
+            }
+            other => other,
+        };
         match existing_disk {
             Some(Some(area))
                 if area.role == MemberRole::Member
@@ -8557,6 +8727,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             tables_shared,
             part_tables,
             sink_lead,
+            meta_dir: dirs.meta.clone(),
             origin,
         })));
     }
@@ -8589,7 +8760,9 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 if let Some(tables) = o.tables_shared {
                     let _ = part.tables.set(tables);
                 }
-                let disk = Arc::new(DiskQueue::with_spin(group.disk_queue, cfg.disk_spin));
+                let disk = Arc::new(
+                    DiskQueue::with_spin(group.disk_queue, cfg.disk_spin).with_meta(o.meta_dir),
+                );
                 slot_controls.push(SlotControl::started(o.inbox.clone(), disk.clone()));
                 active_launches.push((
                     id,
@@ -10012,7 +10185,7 @@ mod tests {
         assert_eq!(read_learner_move(&*meta).unwrap(), Some((99, info)));
 
         // Corrupt one byte and ensure checksum check fails closed.
-        let mut raw = vec![0u8; LEARNER_MOVE_LEN];
+        let mut raw = [0u8; LEARNER_MOVE_LEN];
         meta.open(LEARNER_MOVE_FILE)
             .unwrap()
             .read_at(0, &mut raw)

@@ -2213,26 +2213,62 @@ fn parse_member_command(route: Route, body: &[u8]) -> Result<AdminCommand, HttpR
             }
             let kind = kind.ok_or_else(|| bad_json("missing required field 'kind'"))?;
             let change = match kind.as_str() {
-                "add" => MemberChange::Add(
-                    member.ok_or_else(|| bad_json("missing required field 'member'"))?,
-                ),
-                "remove" => MemberChange::Remove {
-                    node: node.ok_or_else(|| bad_json("missing required field 'node'"))?,
-                    stint: stint.ok_or_else(|| bad_json("missing required field 'stint'"))?,
-                },
-                "replace" => MemberChange::Replace {
-                    old_node: old_node
-                        .ok_or_else(|| bad_json("missing required field 'old_node'"))?,
-                    old_stint: old_stint
-                        .ok_or_else(|| bad_json("missing required field 'old_stint'"))?,
-                    new: new_member.ok_or_else(|| bad_json("missing required field 'new'"))?,
-                },
-                "new_address" => MemberChange::NewAddress {
-                    node: node.ok_or_else(|| bad_json("missing required field 'node'"))?,
-                    stint: stint.ok_or_else(|| bad_json("missing required field 'stint'"))?,
-                    addresses: addresses
-                        .ok_or_else(|| bad_json("missing required field 'addresses'"))?,
-                },
+                "add" => {
+                    if node.is_some()
+                        || stint.is_some()
+                        || old_node.is_some()
+                        || old_stint.is_some()
+                        || new_member.is_some()
+                        || addresses.is_some()
+                    {
+                        return Err(bad_json("unexpected field for change kind 'add'"));
+                    }
+                    MemberChange::Add(
+                        member.ok_or_else(|| bad_json("missing required field 'member'"))?,
+                    )
+                }
+                "remove" => {
+                    if member.is_some()
+                        || old_node.is_some()
+                        || old_stint.is_some()
+                        || new_member.is_some()
+                        || addresses.is_some()
+                    {
+                        return Err(bad_json("unexpected field for change kind 'remove'"));
+                    }
+                    MemberChange::Remove {
+                        node: node.ok_or_else(|| bad_json("missing required field 'node'"))?,
+                        stint: stint.ok_or_else(|| bad_json("missing required field 'stint'"))?,
+                    }
+                }
+                "replace" => {
+                    if member.is_some() || node.is_some() || stint.is_some() || addresses.is_some()
+                    {
+                        return Err(bad_json("unexpected field for change kind 'replace'"));
+                    }
+                    MemberChange::Replace {
+                        old_node: old_node
+                            .ok_or_else(|| bad_json("missing required field 'old_node'"))?,
+                        old_stint: old_stint
+                            .ok_or_else(|| bad_json("missing required field 'old_stint'"))?,
+                        new: new_member.ok_or_else(|| bad_json("missing required field 'new'"))?,
+                    }
+                }
+                "new_address" => {
+                    if member.is_some()
+                        || old_node.is_some()
+                        || old_stint.is_some()
+                        || new_member.is_some()
+                    {
+                        return Err(bad_json("unexpected field for change kind 'new_address'"));
+                    }
+                    MemberChange::NewAddress {
+                        node: node.ok_or_else(|| bad_json("missing required field 'node'"))?,
+                        stint: stint.ok_or_else(|| bad_json("missing required field 'stint'"))?,
+                        addresses: addresses
+                            .ok_or_else(|| bad_json("missing required field 'addresses'"))?,
+                    }
+                }
                 _ => return Err(bad_json("unknown change kind")),
             };
             Ok(AdminCommand::Change {

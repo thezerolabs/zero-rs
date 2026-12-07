@@ -195,8 +195,9 @@ fn deposit(nodes: &[Option<Runtime<Ledger>>], key: &str, idem: u128, amount: u64
                         r.code,
                         RefusalCode::NotLeader
                             | RefusalCode::Overloaded
-                            | RefusalCode::Timeout
-                            | RefusalCode::Stopping
+                            | RefusalCode::ShuttingDown
+                            | RefusalCode::Stopped
+                            | RefusalCode::Unavailable
                     ) => {}
                 other => panic!("unexpected deposit outcome: {other:?}"),
             }
@@ -214,7 +215,7 @@ fn balance(nodes: &[Option<Runtime<Ledger>>], key: &str) -> u64 {
                 continue;
             };
             match answered(rt.handle().query(key, Query::Balance)) {
-                Outcome::Answered {
+                Outcome::Answer {
                     answer: Answer(b), ..
                 } => return b,
                 Outcome::Refused(r)
@@ -222,8 +223,9 @@ fn balance(nodes: &[Option<Runtime<Ledger>>], key: &str) -> u64 {
                         r.code,
                         RefusalCode::NotLeader
                             | RefusalCode::Overloaded
-                            | RefusalCode::Timeout
-                            | RefusalCode::Stopping
+                            | RefusalCode::ShuttingDown
+                            | RefusalCode::Stopped
+                            | RefusalCode::Unavailable
                     ) => {}
                 other => panic!("unexpected balance outcome: {other:?}"),
             }
@@ -243,7 +245,11 @@ fn submit_change(
         match primary.change(0, change.clone(), DEFAULT_CHANGE_HOLD) {
             Ok(accepted) => return accepted,
             Err(MembershipError::Change {
-                error: ChangeError::NotPrimary { .. } | ChangeError::Busy,
+                error:
+                    ChangeError::NotPrimary { .. }
+                    | ChangeError::AnotherInProgress
+                    | ChangeError::EntryOpen
+                    | ChangeError::HandedOut,
                 ..
             })
             | Err(MembershipError::Busy(_)) => {
@@ -312,7 +318,7 @@ fn three_nodes_tcp_add_remove_including_to_two_replace_address_and_restart_witho
         .map(|i| peer_member(i, 0, addrs[usize::from(i)]))
         .collect();
 
-    let mut nodes: Vec<Option<Runtime<Ledger>>> = vec![None, None, None, None, None];
+    let mut nodes: [Option<Runtime<Ledger>>; 5] = [None, None, None, None, None];
     for (i, listener) in listeners.into_iter().enumerate() {
         let (rt, _) =
             start_formation_node(cluster_id, i as u16, &dirs[i], listener, formation.clone());
@@ -553,7 +559,7 @@ fn forget_keeps_retired_tombstone_answers_lower_epoch_notices_across_restart_and
         .map(|i| peer_member(i, 0, addrs[usize::from(i)]))
         .collect();
 
-    let mut nodes: Vec<Option<Runtime<Ledger>>> = vec![None, None, None];
+    let mut nodes: [Option<Runtime<Ledger>>; 3] = [None, None, None];
     for (i, listener) in listeners.into_iter().enumerate() {
         let (rt, _) =
             start_formation_node(cluster_id, i as u16, &dirs[i], listener, formation.clone());
@@ -673,7 +679,7 @@ fn learner_move_record_conflicts_drop_change_atomic_expected_check_and_drop_part
         .map(|i| peer_member(i, 0, addrs[usize::from(i)]))
         .collect();
 
-    let mut nodes: Vec<Option<Runtime<Ledger>>> = vec![None, None, None];
+    let mut nodes: [Option<Runtime<Ledger>>; 3] = [None, None, None];
     for (i, listener) in listeners.into_iter().enumerate() {
         let (rt, _) =
             start_formation_node(cluster_id, i as u16, &dirs[i], listener, formation.clone());
@@ -775,7 +781,7 @@ fn learner_move_record_conflicts_drop_change_atomic_expected_check_and_drop_part
         .unwrap_err();
     assert!(matches!(mismatch, MembershipError::ChangeMismatch { .. }));
     assert!(
-        active_of(primary).unwrap().info.pending_change.is_some(),
+        active_of(primary).unwrap().info.pending.is_some(),
         "mismatched drop_change must leave the pending change intact"
     );
 
@@ -792,7 +798,7 @@ fn learner_move_record_conflicts_drop_change_atomic_expected_check_and_drop_part
         )
         .unwrap();
     assert!(dropped);
-    assert!(active_of(primary).unwrap().info.pending_change.is_none());
+    assert!(active_of(primary).unwrap().info.pending.is_none());
     // Idempotent second drop_change returns Ok(false).
     assert!(!primary.drop_change(0, None).unwrap());
 
@@ -837,7 +843,7 @@ fn unregistered_learner_pulls_commit_and_its_view_follows() {
         .map(|i| peer_member(i, 0, addrs[usize::from(i)]))
         .collect();
 
-    let mut nodes: Vec<Option<Runtime<Ledger>>> = vec![None, None, None];
+    let mut nodes: [Option<Runtime<Ledger>>; 3] = [None, None, None];
     for (i, listener) in listeners.into_iter().enumerate() {
         let (rt, _) =
             start_formation_node(cluster_id, i as u16, &dirs[i], listener, formation.clone());

@@ -9,7 +9,7 @@
 //! fault tolerance or leaves `survives == 0`, and succeeds idempotently when
 //! re-run after completion.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -22,12 +22,23 @@ const EXIT_OK: i32 = 0;
 const EXIT_REFUSED: i32 = 1;
 const EXIT_USAGE: i32 = 2;
 const EXIT_CONNECT: i32 = 3;
+const EXIT_CREDENTIAL: i32 = 4;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_HOLD_NS: u64 = 2_000_000_000;
 const MAX_HOLD_NS: u64 = 60_000_000_000;
+const MAX_HTTP_HEAD: usize = 64 * 1024;
+const MAX_CHUNK_LINE: usize = 1024;
 const MAX_HTTP_RESPONSE: usize = 2 * 1024 * 1024;
 const MAX_JSON_DEPTH: usize = 16;
+
+fn http_err_code(status: u16) -> i32 {
+    if matches!(status, 401 | 403) {
+        EXIT_CREDENTIAL
+    } else {
+        EXIT_REFUSED
+    }
+}
 
 const MEMBERSHIP_SUBCOMMANDS: &[&str] = &[
     "members",
@@ -51,6 +62,10 @@ fn find_subcommand(raw_args: &[OsString]) -> Option<&str> {
         let Some(arg) = raw_args[i].to_str() else {
             return None;
         };
+        if arg == "-h" || arg == "--help" {
+            // Let `ctl.rs` handle top-level help when no subcommand precedes it.
+            return None;
+        }
         if arg == "--" {
             return raw_args
                 .get(i + 1)
@@ -69,6 +84,13 @@ fn find_subcommand(raw_args: &[OsString]) -> Option<&str> {
                     | "--cert"
                     | "--key"
                     | "--server-name"
+                    | "--client-crls"
+                    | "--peer-crls"
+                    | "--expect-node"
+                    | "--until-ns"
+                    | "--blobs"
+                    | "--view"
+                    | "--partition"
                     | "--timeout"
                     | "--hold"
                     | "--at"
@@ -248,7 +270,7 @@ impl HttpClient {
             .map_err(|e| (EXIT_CONNECT, e))?;
         if reply.status != 200 {
             return Err((
-                EXIT_REFUSED,
+                http_err_code(reply.status),
                 format!(
                     "{addr} GET /admin/node returned HTTP {}: {}",
                     reply.status,
@@ -271,7 +293,7 @@ impl HttpClient {
             .map_err(|e| (EXIT_CONNECT, e))?;
         if reply.status != 200 {
             return Err((
-                EXIT_REFUSED,
+                http_err_code(reply.status),
                 format!(
                     "{addr} GET {path} returned HTTP {}: {}",
                     reply.status,
@@ -294,7 +316,7 @@ impl HttpClient {
             .map_err(|e| (EXIT_CONNECT, e))?;
         if reply.status != 202 {
             return Err((
-                EXIT_REFUSED,
+                http_err_code(reply.status),
                 format!(
                     "{addr} POST {path} returned HTTP {}: {}",
                     reply.status,
@@ -318,7 +340,7 @@ impl HttpClient {
                 .map_err(|e| (EXIT_CONNECT, e))?;
             if status_reply.status != 200 {
                 return Err((
-                    EXIT_REFUSED,
+                    http_err_code(status_reply.status),
                     format!(
                         "{addr} GET {poll_path} returned HTTP {}: {}",
                         status_reply.status,
@@ -454,12 +476,29 @@ fn host_of(addr: &str) -> &str {
         .unwrap_or(host)
 }
 
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    max_bytes: usize,
+    addr: &str,
+    what: &str,
+) -> Result<(String, usize), String> {
+    let mut line = String::new();
+    let n = reader
+        .by_ref()
+        .take((max_bytes + 1) as u64)
+        .read_line(&mut line)
+        .map_err(|e| format!("reading {what} from {addr}: {e}"))?;
+    if n > max_bytes || (n == max_bytes && !line.ends_with('\n')) {
+        return Err(format!("{addr}: {what} exceeded maximum length"));
+    }
+    Ok((line, n))
+}
+
 fn read_http_reply(stream: &mut impl Read, addr: &str) -> Result<HttpReply, String> {
     let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    reader
-        .read_line(&mut status_line)
-        .map_err(|e| format!("reading status line from {addr}: {e}"))?;
+    let mut head_bytes = 0usize;
+    let (status_line, n) = read_bounded_line(&mut reader, MAX_HTTP_HEAD, addr, "status line")?;
+    head_bytes = head_bytes.saturating_add(n);
     let mut parts = status_line.split_whitespace();
     let _proto = parts
         .next()
@@ -471,20 +510,36 @@ fn read_http_reply(stream: &mut impl Read, addr: &str) -> Result<HttpReply, Stri
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
     loop {
-        let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("reading headers from {addr}: {e}"))?;
+        let remaining = MAX_HTTP_HEAD.saturating_sub(head_bytes);
+        if remaining == 0 {
+            return Err(format!("{addr}: response headers exceeded maximum size"));
+        }
+        let (line, n) = read_bounded_line(&mut reader, remaining, addr, "headers")?;
         if n == 0 {
             break;
         }
+        head_bytes = head_bytes.saturating_add(n);
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
         }
         if let Some((name, val)) = trimmed.split_once(':') {
             if name.eq_ignore_ascii_case("content-length") {
-                content_length = val.trim().parse().ok();
+                let raw_val = val.trim();
+                if raw_val.is_empty() || !raw_val.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(format!("{addr}: malformed Content-Length {raw_val:?}"));
+                }
+                let parsed: usize = raw_val
+                    .parse()
+                    .map_err(|_| format!("{addr}: invalid Content-Length {raw_val:?}"))?;
+                if let Some(prev) = content_length
+                    && prev != parsed
+                {
+                    return Err(format!(
+                        "{addr}: conflicting Content-Length headers ({prev} vs {parsed})"
+                    ));
+                }
+                content_length = Some(parsed);
             } else if name.eq_ignore_ascii_case("transfer-encoding")
                 && val.to_ascii_lowercase().contains("chunked")
             {
@@ -520,14 +575,27 @@ fn read_http_reply(stream: &mut impl Read, addr: &str) -> Result<HttpReply, Stri
 fn read_chunked(reader: &mut impl BufRead, addr: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     loop {
-        let mut size_line = String::new();
-        reader
-            .read_line(&mut size_line)
-            .map_err(|e| format!("reading chunk size from {addr}: {e}"))?;
+        let (size_line, n) = read_bounded_line(reader, MAX_CHUNK_LINE, addr, "chunk size")?;
+        if n == 0 {
+            return Err(format!("{addr}: unexpected EOF reading chunk size"));
+        }
         let hex = size_line.split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(hex, 16)
             .map_err(|_| format!("{addr}: invalid chunk size {hex:?}"))?;
         if size == 0 {
+            // Drain bounded trailing headers until the terminating empty line.
+            let mut trailer_bytes = 0usize;
+            loop {
+                let remaining = MAX_HTTP_HEAD.saturating_sub(trailer_bytes);
+                if remaining == 0 {
+                    return Err(format!("{addr}: chunk trailers exceeded maximum size"));
+                }
+                let (line, tn) = read_bounded_line(reader, remaining, addr, "chunk trailer")?;
+                trailer_bytes = trailer_bytes.saturating_add(tn);
+                if tn == 0 || line.trim_end_matches(['\r', '\n']).is_empty() {
+                    break;
+                }
+            }
             return Ok(out);
         }
         if out.len().saturating_add(size) > MAX_HTTP_RESPONSE {
@@ -542,6 +610,9 @@ fn read_chunked(reader: &mut impl BufRead, addr: &str) -> Result<Vec<u8>, String
         reader
             .read_exact(&mut crlf)
             .map_err(|e| format!("reading chunk terminator from {addr}: {e}"))?;
+        if crlf != *b"\r\n" {
+            return Err(format!("{addr}: invalid chunk terminator"));
+        }
     }
 }
 
@@ -1009,11 +1080,53 @@ fn resolve_primary(
 ) -> Result<(String, JsonVal), (i32, String)> {
     let _ = client.get_node(seed_addr, deadline)?;
     let mut current_addr = seed_addr.to_string();
+    let mut known_admins: Vec<String> = vec![seed_addr.to_string()];
+    let mut last_snap: Option<(String, JsonVal)> = None;
     let mut hops = 0u32;
     loop {
-        let snap = client.get_members(&current_addr, partition, deadline)?;
+        let snap = match client.get_members(&current_addr, partition, deadline) {
+            Ok(s) => s,
+            Err(err) => {
+                // Propagate credential errors immediately; otherwise scan other
+                // known members if the redirected leader died.
+                if err.0 == EXIT_CREDENTIAL || Instant::now() >= deadline {
+                    return match last_snap {
+                        Some(prev) if err.0 != EXIT_CREDENTIAL => Ok(prev),
+                        _ => Err(err),
+                    };
+                }
+                let mut recovered = None;
+                for alt in &known_admins {
+                    if alt == &current_addr {
+                        continue;
+                    }
+                    if let Ok(s) = client.get_members(alt, partition, deadline) {
+                        recovered = Some((alt.clone(), s));
+                        break;
+                    }
+                }
+                if let Some((alt, s)) = recovered {
+                    current_addr = alt;
+                    s
+                } else {
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+            }
+        };
         if snap.str_field("state") != Some("active") {
             return Ok((current_addr, snap));
+        }
+        if let Some(rec) = snap.get("record")
+            && let Ok(members) = parse_members_from_record(rec)
+        {
+            for m in &members {
+                if let Some(admin) = m.addr("admin")
+                    && !known_admins.iter().any(|a| a == admin)
+                {
+                    known_admins.push(admin.to_string());
+                }
+            }
         }
         if snap.str_field("consensus_role") == Some("primary") {
             return Ok((current_addr, snap));
@@ -1022,30 +1135,40 @@ fn resolve_primary(
             && leader_admin != current_addr
             && Instant::now() < deadline
         {
-            let _ = client.get_node(leader_admin, deadline)?;
-            current_addr = leader_admin.to_string();
-            hops = hops.saturating_add(1);
-            if hops > 4 {
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            continue;
-        }
-        // Try any other member's admin address if leader is not known yet.
-        if let Some(rec) = snap.get("record")
-            && let Ok(members) = parse_members_from_record(rec)
-        {
-            for m in &members {
-                if let Some(admin) = m.addr("admin")
-                    && admin != current_addr
-                    && let Ok(other) = client.get_members(admin, partition, deadline)
-                    && other.str_field("state") == Some("active")
-                    && other.str_field("consensus_role") == Some("primary")
-                {
-                    let _ = client.get_node(admin, deadline)?;
-                    return Ok((admin.to_string(), other));
+            match client.get_node(leader_admin, deadline) {
+                Ok(_) => {
+                    if !known_admins.iter().any(|a| a == leader_admin) {
+                        known_admins.push(leader_admin.to_string());
+                    }
+                    last_snap = Some((current_addr, snap));
+                    current_addr = leader_admin.to_string();
+                    hops = hops.saturating_add(1);
+                    if hops > 4 {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    continue;
+                }
+                Err((EXIT_CREDENTIAL, msg)) => return Err((EXIT_CREDENTIAL, msg)),
+                Err(_) => {
+                    // Leader hint is unreachable (e.g., dead primary mid-election):
+                    // fall through to peer scan below instead of aborting.
                 }
             }
         }
+        // Scan every other known member's admin address when leader is unknown or dead.
+        for admin in &known_admins {
+            if admin == &current_addr {
+                continue;
+            }
+            if let Ok(other) = client.get_members(admin, partition, deadline)
+                && other.str_field("state") == Some("active")
+                && other.str_field("consensus_role") == Some("primary")
+            {
+                let _ = client.get_node(admin, deadline)?;
+                return Ok((admin.clone(), other));
+            }
+        }
+        last_snap = Some((current_addr.clone(), snap.clone()));
         if Instant::now() >= deadline {
             return Ok((current_addr, snap));
         }
@@ -1208,6 +1331,7 @@ struct ParsedArgs {
     all_members: bool,
     no_wait: bool,
     force: bool,
+    help: bool,
 }
 
 fn parse_cli(raw_args: &[OsString]) -> Result<ParsedArgs, String> {
@@ -1247,10 +1371,20 @@ fn parse_cli(raw_args: &[OsString]) -> Result<ParsedArgs, String> {
             }
             break;
         }
+        if arg == "-h" || arg == "--help" {
+            parsed.help = true;
+            continue;
+        }
         if arg.starts_with("--") {
             let (name, inline) = match arg.split_once('=') {
                 Some((k, v)) => (k, Some(v)),
                 None => (arg, None),
+            };
+            let no_val = |flag: &str| -> Result<(), String> {
+                if inline.is_some() {
+                    return Err(format!("{flag} takes no value"));
+                }
+                Ok(())
             };
             match name {
                 "--addr" | "--admin" => {
@@ -1272,9 +1406,7 @@ fn parse_cli(raw_args: &[OsString]) -> Result<ParsedArgs, String> {
                     parsed.http.token = Some(take_val(name, inline, &mut iter)?);
                 }
                 "--tls" => {
-                    if inline.is_some() {
-                        return Err("--tls takes no value".to_string());
-                    }
+                    no_val(name)?;
                     parsed.http.tls = true;
                 }
                 "--ca" | "--roots" => {
@@ -1329,12 +1461,30 @@ fn parse_cli(raw_args: &[OsString]) -> Result<ParsedArgs, String> {
                     let v = take_val(name, inline, &mut iter)?;
                     parsed.members.push(parse_member_spec(&v)?);
                 }
-                "--json" => parsed.json = true,
-                "--yes" => parsed.yes = true,
-                "--all-safe" => parsed.all_safe = true,
-                "--all" => parsed.all_members = true,
-                "--no-wait" => parsed.no_wait = true,
-                "--force" => parsed.force = true,
+                "--json" => {
+                    no_val(name)?;
+                    parsed.json = true;
+                }
+                "--yes" => {
+                    no_val(name)?;
+                    parsed.yes = true;
+                }
+                "--all-safe" => {
+                    no_val(name)?;
+                    parsed.all_safe = true;
+                }
+                "--all" | "--all-members" => {
+                    no_val(name)?;
+                    parsed.all_members = true;
+                }
+                "--no-wait" => {
+                    no_val(name)?;
+                    parsed.no_wait = true;
+                }
+                "--force" => {
+                    no_val(name)?;
+                    parsed.force = true;
+                }
                 other => return Err(format!("unknown option {other:?}")),
             }
             continue;
@@ -1381,6 +1531,10 @@ pub(crate) fn run(raw_args: &[OsString], out: &mut dyn Write, err: &mut dyn Writ
             return EXIT_USAGE;
         }
     };
+    if parsed.help {
+        print_help(&parsed.subcommand, out);
+        return EXIT_OK;
+    }
     let client = match HttpClient::build(&parsed.http) {
         Ok(c) => c,
         Err((code, msg)) => {
@@ -1409,6 +1563,40 @@ pub(crate) fn run(raw_args: &[OsString], out: &mut dyn Write, err: &mut dyn Writ
     }
 }
 
+fn print_help(subcommand: &str, out: &mut dyn Write) {
+    let line = match subcommand {
+        "members" => "usage: zr-ctl --addr <admin> members [<partition>] [--json]",
+        "add" => {
+            "usage: zr-ctl --addr <admin> add <partition> <node> --at <new-admin> \
+             [--peer <addr>] [--client <addr>] [--admin-addr <addr>] [--hold <dur>] [--no-wait] [--yes]"
+        }
+        "remove" => {
+            "usage: zr-ctl --addr <admin> remove <partition> <node> [--stint <u64>] \
+             [--at <learner-admin>] [--hold <dur>] [--no-wait] [--yes]"
+        }
+        "replace" => {
+            "usage: zr-ctl --addr <admin> replace <partition> <old-node> <new-node> \
+             --at <new-admin> [--old-stint <u64>] [--peer <addr>] [--client <addr>] \
+             [--admin-addr <addr>] [--hold <dur>] [--no-wait] [--yes]"
+        }
+        "address" => {
+            "usage: zr-ctl --addr <admin> address <partition> <node> [--stint <u64>] \
+             [--peer <addr>] [--client <addr>] [--admin-addr <addr>] [--hold <dur>] [--no-wait] [--yes]"
+        }
+        "drop-change" => {
+            "usage: zr-ctl --addr <admin> drop-change <partition> [--node <u16> --stint <u64>] \
+             [--at <learner-admin>]"
+        }
+        "forget" => "usage: zr-ctl --addr <admin> forget (<partition> [--force] | --all-safe)",
+        "new-group" => {
+            "usage: zr-ctl new-group <partition> --member <node,peer[,admin[,client]]> ... \
+             [--addr <admin>] [--all-members] [--yes]"
+        }
+        _ => "usage: zr-ctl <members|add|remove|replace|address|drop-change|forget|new-group> ...",
+    };
+    let _ = writeln!(out, "{line}");
+}
+
 fn require_addr(parsed: &ParsedArgs) -> Result<&str, (i32, String)> {
     parsed
         .addr
@@ -1434,8 +1622,8 @@ fn print_member_snapshot(snap: &JsonVal, out: &mut dyn Write) -> io::Result<()> 
                 .unwrap_or_default();
             writeln!(
                 out,
-                "partition {part} (node {node}): retired epoch={epoch} durable_epoch={durable} \
-                 forgotten={forgotten} survives={survives_n} members=[{list}]"
+                "partition {part} (node {node}): retired epoch: {epoch} (durable: {durable}) \
+                 forgotten={forgotten} survives: {survives_n} members=[{list}]"
             )
         }
         "active" => {
@@ -1456,8 +1644,8 @@ fn print_member_snapshot(snap: &JsonVal, out: &mut dyn Write) -> io::Result<()> 
                 .unwrap_or_default();
             write!(
                 out,
-                "partition {part} (node {node}): role={role} ({crole}) epoch={epoch} \
-                 durable_epoch={durable} leader={leader} survives={survives_n} members=[{list}]"
+                "partition {part} (node {node}): role={role} ({crole}) epoch: {epoch} \
+                 (durable: {durable}) leader={leader} survives: {survives_n} members=[{list}]"
             )?;
             if snap
                 .get("pending")
@@ -1599,6 +1787,7 @@ fn emit_result(
     json: bool,
     out: &mut dyn Write,
 ) -> Result<(), (i32, String)> {
+    let part = snap.u32_field("partition").unwrap_or(0);
     let rec = snap
         .get("record")
         .ok_or_else(|| (EXIT_REFUSED, "missing record in snapshot".to_string()))?;
@@ -1611,7 +1800,8 @@ fn emit_result(
     } else {
         let _ = writeln!(
             out,
-            "{action}: epoch={epoch} durable_epoch={durable} survives={s} members=[{}]",
+            "{action}: partition {part} epoch: {epoch} (durable: {durable}) survives: {s} \
+             members=[{}]",
             format_members_summary(&members)
         );
     }
@@ -1721,6 +1911,238 @@ fn cmd_add(
     emit_result(&final_snap, "add", parsed.json, out)
 }
 
+fn extract_learner_from_change(change: &JsonVal) -> Option<(u16, u64)> {
+    match change.str_field("kind")? {
+        "add" => {
+            let m = change.get("member")?;
+            Some((m.u16_field("node")?, m.u64_field("stint")?))
+        }
+        "replace" => {
+            let m = change.get("new")?;
+            Some((m.u16_field("node")?, m.u64_field("stint")?))
+        }
+        _ => None,
+    }
+}
+
+fn drop_change_on_primary(
+    client: &HttpClient,
+    start_addr: &str,
+    partition: u32,
+    expected_json: &str,
+    deadline: Instant,
+) -> Result<JsonVal, (i32, String)> {
+    let body = format!("{{\"partition\":{partition},\"expected\":{expected_json}}}");
+    let mut cur_addr = start_addr.to_string();
+    for _ in 0..16 {
+        let r = match client.submit_and_wait(
+            &cur_addr,
+            "/admin/members/drop-change",
+            &body,
+            deadline,
+        ) {
+            Ok(v) => v,
+            Err((EXIT_CREDENTIAL, msg)) => return Err((EXIT_CREDENTIAL, msg)),
+            Err(err) => {
+                if Instant::now() >= deadline {
+                    return Err(err);
+                }
+                if let Ok((next_addr, _)) = resolve_primary(client, start_addr, partition, deadline)
+                {
+                    cur_addr = next_addr;
+                    continue;
+                }
+                return Err(err);
+            }
+        };
+        if r.str_field("status") == Some("done") {
+            return Ok(r);
+        }
+        let reason = r.str_field("reason").unwrap_or("refused");
+        if reason == "not_primary" && Instant::now() < deadline {
+            if let Some(leader_admin) = r.str_field("leader_admin")
+                && leader_admin != cur_addr
+                && client.get_node(leader_admin, deadline).is_ok()
+            {
+                cur_addr = leader_admin.to_string();
+                continue;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            if let Ok((next_addr, _)) = resolve_primary(client, &cur_addr, partition, deadline) {
+                cur_addr = next_addr;
+                continue;
+            }
+        }
+        let detail = r.str_field("detail").unwrap_or("drop-change refused");
+        return Err((EXIT_REFUSED, format!("{reason}: {detail}")));
+    }
+    Err((
+        EXIT_REFUSED,
+        format!("could not reach primary for partition {partition} after redirects"),
+    ))
+}
+
+struct LearnerTarget<'a> {
+    cluster_hint: &'a str,
+    addr: &'a str,
+    snap: &'a JsonVal,
+    partition: u32,
+    node: u16,
+}
+
+fn remove_learner_safely(
+    client: &HttpClient,
+    target: &LearnerTarget<'_>,
+    parsed: &ParsedArgs,
+    deadline: Instant,
+    out: &mut dyn Write,
+) -> Result<(), (i32, String)> {
+    let partition = target.partition;
+    let target_node = target.node;
+    let learner_addr = target.addr;
+    let lsnap = target.snap;
+    let stint = parsed
+        .stint
+        .or_else(|| lsnap.u64_field("stint"))
+        .unwrap_or(0);
+    // Gate learner removal on the primary first: refuse if an open entry exists,
+    // and drop any pending registration that names this learner's (node, stint)
+    // before touching the learner's local files.
+    let primary_seed = if target.cluster_hint != learner_addr {
+        Some(target.cluster_hint.to_string())
+    } else {
+        lsnap
+            .get("record")
+            .and_then(|r| parse_members_from_record(r).ok())
+            .and_then(|ms| {
+                ms.into_iter()
+                    .find_map(|m| m.addr("admin").map(str::to_string))
+            })
+    };
+    if let Some(seed) = primary_seed {
+        let (primary_addr, psnap) = resolve_primary(client, &seed, partition, deadline)?;
+        if psnap
+            .get("open_entry")
+            .is_some_and(|v| !matches!(v, JsonVal::Null))
+        {
+            return Err((
+                EXIT_REFUSED,
+                format!(
+                    "cannot remove learner {target_node} on partition {partition}: an open \
+                     membership entry is in progress on primary {primary_addr}"
+                ),
+            ));
+        }
+        if let Some(pending_change) = psnap.get("pending").and_then(|p| p.get("change"))
+            && let Some((ln, ls)) = extract_learner_from_change(pending_change)
+            && ln == target_node
+            && (stint == 0 || ls == stint)
+        {
+            let expected = format!("{{\"kind\":\"learner\",\"node\":{ln},\"stint\":{ls}}}");
+            let _ = drop_change_on_primary(client, &primary_addr, partition, &expected, deadline)?;
+        }
+    }
+    let drop_body = if stint > 0 {
+        format!("{{\"partition\":{partition},\"stint\":{stint}}}")
+    } else {
+        format!("{{\"partition\":{partition}}}")
+    };
+    let drop_res = client.submit_and_wait(
+        learner_addr,
+        "/admin/members/drop-partition",
+        &drop_body,
+        deadline,
+    )?;
+    if drop_res.str_field("status") != Some("done") {
+        let reason = drop_res.str_field("reason").unwrap_or("refused");
+        let detail = drop_res
+            .str_field("detail")
+            .unwrap_or("drop-partition refused");
+        return Err((EXIT_REFUSED, format!("{reason}: {detail}")));
+    }
+    if parsed.json {
+        let _ = writeln!(out, "{}", drop_res.to_json());
+    } else {
+        let _ = writeln!(
+            out,
+            "removed learner node {target_node} from partition {partition}"
+        );
+    }
+    Ok(())
+}
+
+fn wait_for_epoch_on_admins(
+    client: &HttpClient,
+    candidates: &[String],
+    partition: u32,
+    min_epoch: u32,
+    deadline: Instant,
+    check: impl Fn(&[MemberEntry]) -> bool,
+) -> Result<JsonVal, (i32, String)> {
+    let mut addrs: Vec<String> = candidates.to_vec();
+    let mut idx = 0usize;
+    loop {
+        let mut chosen_snap: Option<JsonVal> = None;
+        let len = addrs.len().max(1);
+        for step in 0..len {
+            let pos = (idx + step) % len;
+            let Some(addr) = addrs.get(pos).cloned() else {
+                continue;
+            };
+            if let Ok(snap) = client.get_members(&addr, partition, deadline) {
+                if let Some(rec) = snap.get("record")
+                    && let Ok(members) = parse_members_from_record(rec)
+                {
+                    for m in &members {
+                        if let Some(a) = m.addr("admin")
+                            && !addrs.iter().any(|cur| cur == a)
+                        {
+                            addrs.push(a.to_string());
+                        }
+                    }
+                    let ep = snap.u32_field("epoch").unwrap_or(0);
+                    let durable = snap.u32_field("durable_epoch").unwrap_or(0);
+                    if ep >= min_epoch && durable >= min_epoch && check(&members) {
+                        let cluster = snap.u64_field("cluster");
+                        let members_with_admin =
+                            members.iter().filter(|m| m.addr("admin").is_some()).count();
+                        if members_with_admin >= quorum(members.len()) {
+                            let (have, need) = count_durable_epoch(
+                                client, partition, cluster, min_epoch, &members, deadline,
+                            );
+                            if have >= need {
+                                return Ok(snap);
+                            }
+                        } else {
+                            chosen_snap = Some(snap);
+                            break;
+                        }
+                    }
+                }
+                if let Some(leader_admin) = snap.str_field("leader_admin")
+                    && !addrs.iter().any(|cur| cur == leader_admin)
+                {
+                    addrs.push(leader_admin.to_string());
+                }
+            }
+        }
+        if let Some(snap) = chosen_snap {
+            return Ok(snap);
+        }
+        idx = idx.wrapping_add(1);
+        if Instant::now() >= deadline {
+            return Err((
+                EXIT_REFUSED,
+                format!(
+                    "timed out waiting for partition {partition} majority to reach durable epoch \
+                     {min_epoch}"
+                ),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn cmd_remove(
     client: &HttpClient,
     parsed: &ParsedArgs,
@@ -1734,77 +2156,45 @@ fn cmd_remove(
     let initial_node = client.get_node(addr, deadline)?;
     let initial_snap = client.get_members(addr, partition, deadline)?;
     // Special case: removing an unregistered/abandoned learner directly on that node
-    // (or via `--at <learner-admin>`).
+    // (or via `--at <learner-admin>`), always gated through the primary first.
     if let Some(learner_addr) = parsed.at.as_deref() {
         let info = client.get_node(learner_addr, deadline)?;
         verify_node_number(learner_addr, &info, target_node).map_err(|e| (EXIT_REFUSED, e))?;
         let lsnap = client.get_members(learner_addr, partition, deadline)?;
         if lsnap.str_field("state") == Some("active") && lsnap.str_field("role") == Some("learner")
         {
-            let stint = parsed
-                .stint
-                .or_else(|| lsnap.u64_field("stint"))
-                .unwrap_or(0);
-            let drop_body = if stint > 0 {
-                format!("{{\"partition\":{partition},\"stint\":{stint}}}")
-            } else {
-                format!("{{\"partition\":{partition}}}")
-            };
-            let drop_res = client.submit_and_wait(
-                learner_addr,
-                "/admin/members/drop-partition",
-                &drop_body,
+            return remove_learner_safely(
+                client,
+                &LearnerTarget {
+                    cluster_hint: addr,
+                    addr: learner_addr,
+                    snap: &lsnap,
+                    partition,
+                    node: target_node,
+                },
+                parsed,
                 deadline,
-            )?;
-            if drop_res.str_field("status") != Some("done") {
-                let reason = drop_res.str_field("reason").unwrap_or("refused");
-                let detail = drop_res
-                    .str_field("detail")
-                    .unwrap_or("drop-partition refused");
-                return Err((EXIT_REFUSED, format!("{reason}: {detail}")));
-            }
-            if parsed.json {
-                let _ = writeln!(out, "{}", drop_res.to_json());
-            } else {
-                let _ = writeln!(
-                    out,
-                    "removed learner node {target_node} from partition {partition}"
-                );
-            }
-            return Ok(());
+                out,
+            );
         }
     }
     if initial_node.node == Some(target_node)
         && initial_snap.str_field("state") == Some("active")
         && initial_snap.str_field("role") == Some("learner")
     {
-        let stint = parsed
-            .stint
-            .or_else(|| initial_snap.u64_field("stint"))
-            .unwrap_or(0);
-        let drop_body = if stint > 0 {
-            format!("{{\"partition\":{partition},\"stint\":{stint}}}")
-        } else {
-            format!("{{\"partition\":{partition}}}")
-        };
-        let drop_res =
-            client.submit_and_wait(addr, "/admin/members/drop-partition", &drop_body, deadline)?;
-        if drop_res.str_field("status") != Some("done") {
-            let reason = drop_res.str_field("reason").unwrap_or("refused");
-            let detail = drop_res
-                .str_field("detail")
-                .unwrap_or("drop-partition refused");
-            return Err((EXIT_REFUSED, format!("{reason}: {detail}")));
-        }
-        if parsed.json {
-            let _ = writeln!(out, "{}", drop_res.to_json());
-        } else {
-            let _ = writeln!(
-                out,
-                "removed learner node {target_node} from partition {partition}"
-            );
-        }
-        return Ok(());
+        return remove_learner_safely(
+            client,
+            &LearnerTarget {
+                cluster_hint: addr,
+                addr,
+                snap: &initial_snap,
+                partition,
+                node: target_node,
+            },
+            parsed,
+            deadline,
+            out,
+        );
     }
 
     let (primary_addr, snap) = resolve_primary(client, addr, partition, deadline)?;
@@ -1833,7 +2223,7 @@ fn cmd_remove(
 
     let start_epoch = snap.u32_field("epoch").unwrap_or(0);
     let stint = existing.stint;
-    let remaining_admins: Vec<String> = members
+    let mut remaining_admins: Vec<String> = members
         .iter()
         .filter(|m| m.node != target_node)
         .filter_map(|m| m.addr("admin").map(str::to_string))
@@ -1855,13 +2245,12 @@ fn cmd_remove(
         }
         return Ok(());
     }
-    let poll_addr = remaining_admins
-        .first()
-        .map(String::as_str)
-        .unwrap_or(used_addr.as_str());
-    let final_snap = wait_for_epoch_and_condition(
+    if remaining_admins.is_empty() {
+        remaining_admins.push(used_addr);
+    }
+    let final_snap = wait_for_epoch_on_admins(
         client,
-        poll_addr,
+        &remaining_admins,
         partition,
         start_epoch.saturating_add(1),
         deadline,
@@ -2117,6 +2506,10 @@ fn cmd_drop_change(
     let addr = require_addr(parsed)?;
     let partition = parse_u32_pos(&parsed.positionals, 0, "partition")?;
     let (primary_addr, snap) = resolve_primary(client, addr, partition, deadline)?;
+    let pending_learner = snap
+        .get("pending")
+        .and_then(|p| p.get("change"))
+        .and_then(extract_learner_from_change);
 
     let expected_json = match (parsed.node_opt, parsed.stint) {
         (Some(n), Some(s)) => {
@@ -2135,39 +2528,28 @@ fn cmd_drop_change(
             match snap
                 .get("pending")
                 .and_then(|p| p.get("change"))
-                .and_then(|c| build_expected_from_change(c))
+                .and_then(build_expected_from_change)
             {
                 Some(exp) => exp,
                 None => "null".to_string(),
             }
         }
     };
-    let body = format!("{{\"partition\":{partition},\"expected\":{expected_json}}}");
-    let mut cur_addr = primary_addr;
-    let res = loop {
-        let r = client.submit_and_wait(&cur_addr, "/admin/members/drop-change", &body, deadline)?;
-        if r.str_field("status") == Some("done") {
-            break r;
-        }
-        let reason = r.str_field("reason").unwrap_or("refused");
-        if reason == "not_primary"
-            && let Some(leader_admin) = r.str_field("leader_admin")
-            && leader_admin != cur_addr
-        {
-            let _ = client.get_node(leader_admin, deadline)?;
-            cur_addr = leader_admin.to_string();
-            continue;
-        }
-        let detail = r.str_field("detail").unwrap_or("drop-change refused");
-        return Err((EXIT_REFUSED, format!("{reason}: {detail}")));
-    };
+    let res = drop_change_on_primary(client, &primary_addr, partition, &expected_json, deadline)?;
 
     if let Some(learner_addr) = parsed.at.as_deref() {
         let info = client.get_node(learner_addr, deadline)?;
-        if let Some(n) = parsed.node_opt {
-            verify_node_number(learner_addr, &info, n).map_err(|e| (EXIT_REFUSED, e))?;
-        }
-        let drop_body = match parsed.stint {
+        let expected_node = parsed.node_opt.or(pending_learner.map(|(n, _)| n));
+        let expected_stint = parsed.stint.or(pending_learner.map(|(_, s)| s));
+        let Some(expect_node) = expected_node else {
+            return Err((
+                EXIT_USAGE,
+                "drop-change --at requires --node and --stint when no pending learner is visible"
+                    .to_string(),
+            ));
+        };
+        verify_node_number(learner_addr, &info, expect_node).map_err(|e| (EXIT_REFUSED, e))?;
+        let drop_body = match expected_stint {
             Some(s) => format!("{{\"partition\":{partition},\"stint\":{s}}}"),
             None => format!("{{\"partition\":{partition}}}"),
         };
@@ -2237,30 +2619,37 @@ fn build_expected_from_change(change: &JsonVal) -> Option<String> {
     }
 }
 
-/// Counts how many members of `members` report a durable superblock epoch
+/// Counts how many distinct non-empty, non-learner members of `members`
+/// matching `(partition, cluster, m.node)` report a durable superblock epoch
 /// `>= required_epoch` (never counting in-memory `epoch` alone).
 fn count_durable_epoch(
     client: &HttpClient,
     partition: u32,
+    cluster: Option<u64>,
     required_epoch: u32,
     members: &[MemberEntry],
     deadline: Instant,
 ) -> (usize, usize) {
     let need = quorum(members.len());
-    let mut have = 0usize;
+    let mut counted: BTreeSet<u16> = BTreeSet::new();
     for m in members {
         let Some(admin) = m.addr("admin") else {
             continue;
         };
         if let Ok(snap) = client.get_members(admin, partition, deadline)
+            && snap.u32_field("partition") == Some(partition)
+            && snap.u16_field("node") == Some(m.node)
+            && cluster.is_none_or(|c| snap.u64_field("cluster") == Some(c))
+            && snap.str_field("state") != Some("empty")
+            && snap.str_field("role") != Some("learner")
             && snap
                 .u32_field("durable_epoch")
                 .is_some_and(|de| de >= required_epoch)
         {
-            have += 1;
+            counted.insert(m.node);
         }
     }
-    (have, need)
+    (counted.len(), need)
 }
 
 fn cmd_forget(
@@ -2288,13 +2677,19 @@ fn cmd_forget(
             if snap.str_field("state") != Some("retired") {
                 continue;
             }
-            let retired_epoch = snap.u32_field("durable_epoch").unwrap_or(0);
-            let rec = match snap.get("record") {
-                Some(r) => r,
-                None => continue,
+            if snap.bool_field("forgotten") == Some(true) {
+                continue;
+            }
+            let Some(retired_epoch) = snap.u32_field("durable_epoch") else {
+                continue;
+            };
+            let Some(rec) = snap.get("record") else {
+                continue;
             };
             let members = parse_members_from_record(rec)?;
-            let (have, need) = count_durable_epoch(client, p, retired_epoch, &members, deadline);
+            let cluster = snap.u64_field("cluster").or(node_info.cluster);
+            let (have, need) =
+                count_durable_epoch(client, p, cluster, retired_epoch, &members, deadline);
             if have < need {
                 if !parsed.json {
                     let _ = writeln!(
@@ -2352,13 +2747,35 @@ fn cmd_forget(
             return Ok(());
         }
         Some("retired") => {
-            let retired_epoch = snap.u32_field("durable_epoch").unwrap_or(0);
-            if !parsed.force
-                && let Some(rec) = snap.get("record")
-            {
+            if !parsed.force {
+                let retired_epoch = snap.u32_field("durable_epoch").ok_or_else(|| {
+                    (
+                        EXIT_REFUSED,
+                        format!(
+                            "refusing forget on partition {partition}: missing durable_epoch on \
+                             retired snapshot"
+                        ),
+                    )
+                })?;
+                let rec = snap.get("record").ok_or_else(|| {
+                    (
+                        EXIT_REFUSED,
+                        format!(
+                            "refusing forget on partition {partition}: missing record on retired \
+                             snapshot"
+                        ),
+                    )
+                })?;
                 let members = parse_members_from_record(rec)?;
-                let (have, need) =
-                    count_durable_epoch(client, partition, retired_epoch, &members, deadline);
+                let cluster = snap.u64_field("cluster").or(node_info.cluster);
+                let (have, need) = count_durable_epoch(
+                    client,
+                    partition,
+                    cluster,
+                    retired_epoch,
+                    &members,
+                    deadline,
+                );
                 if have < need {
                     return Err((
                         EXIT_REFUSED,
@@ -2454,7 +2871,7 @@ fn cmd_new_group(
         vec![(None, require_addr(parsed)?.to_string())]
     };
 
-    let mut outcomes = Vec::with_capacity(targets.len());
+    let mut outcomes: Vec<(Option<u16>, JsonVal)> = Vec::with_capacity(targets.len());
     for (expected_node, target_addr) in &targets {
         let info = client.get_node(target_addr, deadline)?;
         if let Some(n) = expected_node {
@@ -2470,19 +2887,35 @@ fn cmd_new_group(
                 format!("new-group on {target_addr} refused ({reason}): {detail}"),
             ));
         }
-        outcomes.push(res);
+        outcomes.push((expected_node.or(info.node), res));
     }
     if parsed.json {
-        let val = if outcomes.len() == 1 {
-            outcomes.remove(0)
+        let mut vals: Vec<JsonVal> = outcomes.into_iter().map(|(_, v)| v).collect();
+        let val = if vals.len() == 1 {
+            vals.remove(0)
         } else {
-            JsonVal::Arr(outcomes)
+            JsonVal::Arr(vals)
         };
         let _ = writeln!(out, "{}", val.to_json());
     } else {
+        for (node_id, res) in &outcomes {
+            let already = res
+                .get("outcome")
+                .and_then(|o| o.bool_field("already_formed"))
+                .unwrap_or(false);
+            let label = if already { "already formed" } else { "formed" };
+            match node_id {
+                Some(n) => {
+                    let _ = writeln!(out, "node {n}: {label} (partition {partition})");
+                }
+                None => {
+                    let _ = writeln!(out, "node: {label} (partition {partition})");
+                }
+            }
+        }
         let _ = writeln!(
             out,
-            "new-group partition {partition}: epoch=0 survives={} members=[{}]",
+            "new-group partition {partition}: epoch: 0 survives: {} members=[{}]",
             survives(parsed.members.len()),
             format_members_summary(&parsed.members)
         );
@@ -2520,6 +2953,48 @@ mod tests {
         ])));
         assert!(!matches(&os(&["health", "--addr", "127.0.0.1:8000"])));
         assert!(!matches(&os(&["archive", "verify", "--dir", "/tmp"])));
+        assert!(!matches(&os(&["--help"])));
+        assert!(!matches(&os(&["-h"])));
+        assert!(!matches(&os(&["--view", "members", "health"])));
+        assert!(!matches(&os(&["--expect-node", "add", "node"])));
+        assert!(matches(&os(&[
+            "--client-crls",
+            "c.pem",
+            "--peer-crls",
+            "p.pem",
+            "members"
+        ])));
+    }
+
+    #[test]
+    fn boolean_flags_reject_inline_values_and_http_reader_bounds_malformed_input() {
+        for bad in [
+            &["remove", "0", "1", "--yes=false"][..],
+            &["forget", "0", "--force=false"][..],
+            &["members", "--json=0"][..],
+            &["forget", "--all-safe=0"][..],
+            &["new-group", "0", "--all=false"][..],
+            &["new-group", "0", "--all-members=false"][..],
+            &["add", "0", "3", "--no-wait=false"][..],
+        ] {
+            assert!(parse_cli(&os(bad)).is_err(), "must reject {bad:?}");
+        }
+        assert!(
+            parse_cli(&os(&["new-group", "0", "--all-members"]))
+                .unwrap()
+                .all_members
+        );
+
+        let mut bad_cl =
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nContent-Length: 20\r\n\r\n"[..];
+        assert!(read_http_reply(&mut bad_cl, "test").is_err());
+
+        let mut non_num = &b"HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\n"[..];
+        assert!(read_http_reply(&mut non_num, "test").is_err());
+
+        let mut bad_chunk =
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhiXX0\r\n\r\n"[..];
+        assert!(read_http_reply(&mut bad_chunk, "test").is_err());
     }
 
     #[test]
