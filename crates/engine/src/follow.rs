@@ -1660,13 +1660,13 @@ impl Follower for SinkFollower {
         for &(lsn, end) in &self.ends {
             let view = RecordView::parse(&self.buf[start..end])
                 .map_err(|error| EngineError::Record { lsn, error })?;
-            batch.push(Committed {
-                partition: self.partition,
+            batch.push(Committed::new(
+                self.partition,
                 lsn,
-                at: view.at,
-                key: view.key,
-                facts: view.facts().collect(),
-            });
+                view.at,
+                view.key,
+                view.facts().collect(),
+            ));
             start = end;
         }
         let last = self.ends[self.ends.len() - 1].0;

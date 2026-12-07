@@ -36,10 +36,11 @@ impl TimerLimitError {
 
     pub(crate) fn refusal(self, retry_after_ms: u32) -> Refusal {
         match self {
-            TimerLimitError::Count { .. } => Refusal {
-                detail: self.detail(),
-                ..Refusal::overloaded(retry_after_ms)
-            },
+            TimerLimitError::Count { .. } => {
+                let mut refusal = Refusal::overloaded(retry_after_ms);
+                refusal.detail = self.detail();
+                refusal
+            }
             TimerLimitError::Bytes { .. } => Refusal::new(RefusalCode::TooLarge, self.detail()),
         }
     }
@@ -208,12 +209,7 @@ mod tests {
     use super::*;
 
     fn timer(id: u64, due: u64) -> Timer {
-        Timer {
-            id,
-            due: Timestamp(due),
-            key: vec![id as u8],
-            payload: vec![],
-        }
+        Timer::new(id, Timestamp(due), vec![id as u8], vec![])
     }
 
     #[test]

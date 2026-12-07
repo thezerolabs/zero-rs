@@ -95,12 +95,8 @@ impl App for Clock {
             }
         };
         for &(id, due, key, leads_to) in timers {
-            ctx.timers.set(Timer {
-                id,
-                due: Timestamp(due),
-                key: key.to_vec(),
-                payload: vec![leads_to],
-            });
+            ctx.timers
+                .set(Timer::new(id, Timestamp(due), key.to_vec(), vec![leads_to]));
         }
     }
 

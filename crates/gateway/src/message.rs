@@ -149,7 +149,40 @@ impl From<Mark> for After {
 
 /// A message on its way in. The embedded handle takes the same thing, typed
 /// and without the connection details.
+///
+/// Built outside this crate with [`Message::new`] and the kind-specific
+/// constructors below, so that a field added later is not a breaking change.
+///
+/// ```
+/// use zero_rs_gateway::{Kind, Message};
+///
+/// let msg = Message::new(Kind::Command, 1);
+/// assert_eq!(msg.request, 1);
+/// ```
+///
+/// ```compile_fail,E0639
+/// use bytes::Bytes;
+/// use zero_rs_gateway::{Kind, Message};
+///
+/// let _ = Message {
+///     kind: Kind::Command,
+///     request: 1,
+///     name: Bytes::new(),
+///     key: Bytes::new(),
+///     payload: Bytes::new(),
+///     idem: None,
+///     idem_input: None,
+///     after: None,
+///     after_incarnation: None,
+///     promise: None,
+///     credential: Bytes::new(),
+///     principal: Bytes::new(),
+///     tenant: Bytes::new(),
+///     early: false,
+/// };
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Message {
     /// What is asked for.
     pub kind: Kind,

@@ -1128,12 +1128,7 @@ impl<A: App> Core<A> {
             let due = cur.u64().ok_or_else(truncated)?;
             let key = cur.bytes().map_err(bad)?.to_vec();
             let payload = cur.bytes().map_err(bad)?.to_vec();
-            timers.set(Timer {
-                id,
-                due: Timestamp(due),
-                key,
-                payload,
-            });
+            timers.set(Timer::new(id, Timestamp(due), key, payload));
         }
         // Versions 4 and 5: the system's entries, before the incarnation list
         // (version 5) and the tables' section, which runs to the end.
@@ -1632,10 +1627,11 @@ impl Breach {
     /// Builds the refusal returned to the caller.
     pub(crate) fn refusal(&self, retry_after_ms: u32) -> Refusal {
         match self.code() {
-            RefusalCode::Overloaded => Refusal {
-                detail: self.detail(),
-                ..Refusal::overloaded(retry_after_ms)
-            },
+            RefusalCode::Overloaded => {
+                let mut refusal = Refusal::overloaded(retry_after_ms);
+                refusal.detail = self.detail();
+                refusal
+            }
             code => Refusal::new(code, self.detail()),
         }
     }

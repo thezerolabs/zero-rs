@@ -45,13 +45,7 @@ fn record(at: u64, key: &[u8], facts: &[&[u8]]) -> Vec<u8> {
 /// its time, its key and its facts.
 fn committed(lsn: u64, payload: &[u8]) -> Committed<'_> {
     let view = RecordView::parse(payload).expect("a record of the log");
-    Committed {
-        partition: 0,
-        lsn: Lsn(lsn),
-        at: view.at,
-        key: view.key,
-        facts: view.facts().collect(),
-    }
+    Committed::new(0, Lsn(lsn), view.at, view.key, view.facts().collect())
 }
 
 /// The lines of the sink's first file after its header, without the

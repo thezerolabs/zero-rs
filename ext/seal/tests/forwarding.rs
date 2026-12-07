@@ -127,12 +127,12 @@ fn apply_is_forwarded_with_its_timers() {
     );
     assert_eq!(
         timers.set,
-        vec![Timer {
-            id: 4,
-            due: Timestamp(77),
-            key: b"account-1".to_vec(),
-            payload: b"note".to_vec(),
-        }]
+        vec![Timer::new(
+            4,
+            Timestamp(77),
+            b"account-1".to_vec(),
+            b"note".to_vec(),
+        )]
     );
 
     let mut ctx = ApplyCtx::new(Lsn(5), Timestamp(78), b"account-1", true, &mut timers);
@@ -185,12 +185,7 @@ fn publish_comes_through_unchanged_and_unsealed() {
 #[test]
 fn on_timer_is_forwarded() {
     let app = app();
-    let timer = Timer {
-        id: 6,
-        due: Timestamp(1),
-        key: b"account-1".to_vec(),
-        payload: Vec::new(),
-    };
+    let timer = Timer::new(6, Timestamp(1), b"account-1".to_vec(), Vec::new());
     let funded = State {
         balance: 1,
         ..app.init(2)
@@ -279,12 +274,7 @@ fn the_blobs_a_fact_names_are_the_wrapped_applications_own() {
 #[test]
 fn defaults_of_the_wrapped_application_stay_defaults() {
     let app = bare();
-    let timer = Timer {
-        id: 1,
-        due: Timestamp(1),
-        key: Vec::new(),
-        payload: Vec::new(),
-    };
+    let timer = Timer::new(1, Timestamp(1), Vec::new(), Vec::new());
 
     let mut out = b"kept".to_vec();
     assert!(!app.publish(&5, &mut out));

@@ -371,12 +371,10 @@ impl App for Shelf {
                 let seen = store.named(ITEMS, item).map(<[u8]>::to_vec);
                 store.put(TAGS, tag, seen.as_deref().unwrap_or(b"-"));
             }
-            Fact::Timer(id, due, key, item) => ctx.timers.set(Timer {
-                id: *id,
-                due: Timestamp(*due),
-                key: key.clone(),
-                payload: item.clone(),
-            }),
+            Fact::Timer(id, due, key, item) => {
+                ctx.timers
+                    .set(Timer::new(*id, Timestamp(*due), key.clone(), item.clone()));
+            }
             Fact::Cancelled(id) => {
                 ctx.timers.cancel(*id);
             }

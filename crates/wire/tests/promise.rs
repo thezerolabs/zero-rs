@@ -397,20 +397,17 @@ fn with_the_capability_every_positioned_reply_is_wrapped_and_without_it_tags_one
 fn a_message_is_built_durable_and_a_request_without_the_promise_capability_is_handed_on_as_durable()
 {
     let after = position(40);
-    let replicated = Message {
-        promise: Some(Promise::Replicated),
-        ..Message::command(101, "set", "k", "v")
-    };
-    let read_at = Message {
-        after_incarnation: Some(2),
-        ..Message::query(102, "get", "k", "").with_after(after)
-    };
+    let mut replicated = Message::command(101, "set", "k", "v");
+    replicated.promise = Some(Promise::Replicated);
+    let mut read_at = Message::query(102, "get", "k", "").with_after(after);
+    read_at.after_incarnation = Some(2);
     let built = Message::command(103, "set", "k", "v");
     assert_eq!(built.promise, Some(Promise::Durable));
-    let durable = |m: &Message| Message {
-        promise: Some(Promise::Durable),
-        after_incarnation: None,
-        ..m.clone()
+    let durable = |m: &Message| {
+        let mut out = m.clone();
+        out.promise = Some(Promise::Durable);
+        out.after_incarnation = None;
+        out
     };
 
     // Without the capability the bits are never read, whatever the client
@@ -444,9 +441,10 @@ fn a_message_is_built_durable_and_a_request_without_the_promise_capability_is_ha
         rig.send_raw(&promised_frame(message));
     }
     let handed = rig.gateway.take();
-    let none = |m: &Message| Message {
-        promise: None,
-        ..m.clone()
+    let none = |m: &Message| {
+        let mut out = m.clone();
+        out.promise = None;
+        out
     };
     assert_eq!(
         handed,
@@ -474,10 +472,8 @@ fn a_message_is_built_durable_and_a_request_without_the_promise_capability_is_ha
 
     // The two kinds pass on, and one that names too little is refused
     // alone.
-    let wait = Message {
-        after_incarnation: Some(1),
-        ..Message::new(Kind::WaitDurable, 0).with_after(after)
-    };
+    let mut wait = Message::new(Kind::WaitDurable, 0).with_after(after);
+    wait.after_incarnation = Some(1);
     let boundaries = Message::new(Kind::Boundaries, 0).with_after(position(0));
     let (wait_id, _) = rig.ask(wait.clone());
     let (boundaries_id, _) = rig.ask(boundaries.clone());
@@ -521,10 +517,8 @@ fn a_connection_without_the_promise_capability_never_gets_a_new_tag_or_refusal_c
         let mut rig = Rig::open(opening);
         // The two kinds are refused as a server that does not know them
         // refuses them, and reach no one.
-        let wait = Message {
-            after_incarnation: Some(1),
-            ..Message::new(Kind::WaitDurable, 0).with_after(position(40))
-        };
+        let mut wait = Message::new(Kind::WaitDurable, 0).with_after(position(40));
+        wait.after_incarnation = Some(1);
         let boundaries = Message::new(Kind::Boundaries, 0).with_after(position(0));
         let mut asked = Vec::new();
         for message in [wait, boundaries] {

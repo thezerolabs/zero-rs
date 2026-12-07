@@ -1421,11 +1421,7 @@ fn a_limit_breach_in_a_group_rebuilds_from_standby_without_leaving_its_view_and_
     }
     let rt = nodes[primary].as_ref().unwrap();
     let handle = rt.handle();
-    let origin = Origin {
-        key: b"k".as_slice().into(),
-        principal: SmallBytes::new(),
-        tenant: b"acme".as_slice().into(),
-    };
+    let origin = Origin::new(b"k".as_slice(), SmallBytes::new(), b"acme".as_slice());
     let oversize = Command::Put {
         item: b"big".to_vec(),
         value: vec![7; limits::VALUE_BYTES + 1],

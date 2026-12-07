@@ -619,12 +619,12 @@ impl App for UndeclaredTimers {
 
     fn apply(&self, state: &mut u64, fact: &(u64, usize), ctx: &mut ApplyCtx<'_>) {
         *state += 1;
-        ctx.timers.set(Timer {
-            id: fact.0,
-            due: Timestamp(1_000 + fact.0),
-            key: ctx.key.to_vec(),
-            payload: vec![b'p'; fact.1],
-        });
+        ctx.timers.set(Timer::new(
+            fact.0,
+            Timestamp(1_000 + fact.0),
+            ctx.key.to_vec(),
+            vec![b'p'; fact.1],
+        ));
     }
 
     fn query(&self, state: &u64, _query: &(), _ctx: &QueryCtx<'_>) -> u64 {

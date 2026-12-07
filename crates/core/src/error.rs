@@ -7,7 +7,45 @@ use std::fmt;
 /// A refusal is different from a rejection. A rejection is the application
 /// saying no to a command. A refusal comes from the gateway or the engine and
 /// means the application never saw the message.
+///
+/// Later releases may add variants, so matches outside this crate require a
+/// wildcard arm:
+///
+/// ```
+/// use zero_rs_core::RefusalCode;
+///
+/// let retryable = matches!(RefusalCode::Overloaded, RefusalCode::Overloaded);
+/// assert!(retryable);
+/// ```
+///
+/// ```compile_fail,E0004
+/// use zero_rs_core::RefusalCode;
+///
+/// fn code_byte(code: RefusalCode) -> u8 {
+///     match code {
+///         RefusalCode::Overloaded => 1,
+///         RefusalCode::Stopped => 2,
+///         RefusalCode::Unauthorized => 3,
+///         RefusalCode::Forbidden => 4,
+///         RefusalCode::TooLarge => 5,
+///         RefusalCode::BadMessage => 6,
+///         RefusalCode::TooEarly => 7,
+///         RefusalCode::RateLimited => 8,
+///         RefusalCode::NotFound => 9,
+///         RefusalCode::Unsupported => 10,
+///         RefusalCode::ShuttingDown => 11,
+///         RefusalCode::Internal => 12,
+///         RefusalCode::NotLeader => 13,
+///         RefusalCode::PositionLost => 14,
+///         RefusalCode::NotCaughtUp => 15,
+///         RefusalCode::Damaged => 16,
+///         RefusalCode::Unavailable => 17,
+///         RefusalCode::Unknown => 255,
+///     }
+/// }
+/// ```
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 #[repr(u8)]
 pub enum RefusalCode {
     /// A queue was full. Retry after the given delay.
@@ -198,7 +236,31 @@ impl RefusalRow {
 }
 
 /// A refusal with its details.
+///
+/// Built outside this crate with [`Refusal::new`] and the specialized
+/// constructors below, so that a field added later is not a breaking change.
+///
+/// ```
+/// use zero_rs_core::{Refusal, RefusalCode};
+///
+/// let refusal = Refusal::new(RefusalCode::BadMessage, "invalid");
+/// assert_eq!(refusal.code, RefusalCode::BadMessage);
+/// ```
+///
+/// ```compile_fail,E0639
+/// use zero_rs_core::{Refusal, RefusalCode};
+///
+/// let _ = Refusal {
+///     code: RefusalCode::BadMessage,
+///     retry_after_ms: 0,
+///     detail: String::new(),
+///     leader: None,
+///     incarnation: None,
+///     boundary: None,
+/// };
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Refusal {
     /// What kind of refusal.
     pub code: RefusalCode,

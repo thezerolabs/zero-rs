@@ -34,6 +34,7 @@ pub fn refusal_status(code: RefusalCode) -> u16 {
         RefusalCode::NotLeader => 503,
         RefusalCode::Unavailable => 503,
         RefusalCode::Unknown => 503,
+        _ => 503,
     }
 }
 
@@ -59,6 +60,7 @@ pub fn refusal_name(code: RefusalCode) -> &'static str {
         RefusalCode::NotLeader => "notleader",
         RefusalCode::Unavailable => "unavailable",
         RefusalCode::Unknown => "unknown",
+        _ => "unknown",
     }
 }
 

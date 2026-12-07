@@ -580,23 +580,11 @@ fn hold(origin: &mut Origin, bytes: usize, gateway: &dyn Dispatch) -> Result<(),
     if origin.charge.hold(budget, bytes) {
         Ok(())
     } else if budget.limit().is_some_and(|limit| bytes > limit) {
-        Err(Refusal {
-            code: RefusalCode::TooLarge,
-            retry_after_ms: 0,
-            detail: TOO_LARGE_FOR_SHARE.to_string(),
-            leader: None,
-            incarnation: None,
-            boundary: None,
-        })
+        Err(Refusal::new(RefusalCode::TooLarge, TOO_LARGE_FOR_SHARE))
     } else {
-        Err(Refusal {
-            code: RefusalCode::Overloaded,
-            retry_after_ms: 1000,
-            detail: SHORT_OF_MEMORY.to_string(),
-            leader: None,
-            incarnation: None,
-            boundary: None,
-        })
+        let mut refusal = Refusal::overloaded(1000);
+        refusal.detail = SHORT_OF_MEMORY.to_string();
+        Err(refusal)
     }
 }
 
@@ -632,14 +620,9 @@ fn whole_refused(binding: &dyn HttpBinding, origin: &Origin, refusal: &Refusal) 
 
 /// The refusal for a full table.
 fn too_many() -> Refusal {
-    Refusal {
-        code: RefusalCode::Overloaded,
-        retry_after_ms: 1000,
-        detail: "too many requests are open on this connection".to_string(),
-        leader: None,
-        incarnation: None,
-        boundary: None,
-    }
+    let mut refusal = Refusal::overloaded(1000);
+    refusal.detail = "too many requests are open on this connection".to_string();
+    refusal
 }
 
 /// What the WebSockets of the handlers that share it have done, for

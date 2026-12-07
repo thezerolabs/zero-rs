@@ -266,7 +266,28 @@ impl Default for EngineConfig {
 }
 
 /// Who a message is from and which key it is for.
+///
+/// Built outside this crate with [`Caller::new`] or [`Caller::key`], so that a
+/// field added later is not a breaking change.
+///
+/// ```
+/// use zero_rs_engine::Caller;
+///
+/// let caller = Caller::new(b"acct", b"alice", b"acme");
+/// assert_eq!(caller.tenant, b"acme");
+/// ```
+///
+/// ```compile_fail,E0639
+/// use zero_rs_engine::Caller;
+///
+/// let _ = Caller {
+///     key: b"acct",
+///     principal: b"alice",
+///     tenant: b"acme",
+/// };
+/// ```
 #[derive(Copy, Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Caller<'a> {
     /// The routing key.
     pub key: &'a [u8],
@@ -277,6 +298,15 @@ pub struct Caller<'a> {
 }
 
 impl<'a> Caller<'a> {
+    /// A caller with its routing key, principal and tenant.
+    pub fn new(key: &'a [u8], principal: &'a [u8], tenant: &'a [u8]) -> Caller<'a> {
+        Caller {
+            key,
+            principal,
+            tenant,
+        }
+    }
+
     /// A caller known only by the routing key.
     pub fn key(key: &'a [u8]) -> Caller<'a> {
         Caller {
@@ -288,6 +318,44 @@ impl<'a> Caller<'a> {
 }
 
 /// What the engine says about one request, or one item for a subscriber.
+///
+/// Later releases may add variants, so matches outside this crate require a
+/// wildcard arm:
+///
+/// ```
+/// use zero_rs_engine::Outcome;
+/// use zr_core::App;
+///
+/// fn is_signalled<A: App>(outcome: &Outcome<A>) -> bool {
+///     match outcome {
+///         Outcome::Signalled => true,
+///         _ => false,
+///     }
+/// }
+/// ```
+///
+/// ```compile_fail,E0004
+/// use zero_rs_engine::Outcome;
+/// use zr_core::App;
+///
+/// fn tag<A: App>(outcome: &Outcome<A>) -> u8 {
+///     match outcome {
+///         Outcome::Accepted { .. } => 1,
+///         Outcome::Rejected(_) => 2,
+///         Outcome::Answer { .. } => 3,
+///         Outcome::Signalled => 4,
+///         Outcome::Subscribed { .. } => 5,
+///         Outcome::Unsubscribed => 6,
+///         Outcome::Push { .. } => 7,
+///         Outcome::Lagged { .. } => 8,
+///         Outcome::Ended { .. } => 9,
+///         Outcome::Durable { .. } => 10,
+///         Outcome::Boundaries(_) => 11,
+///         Outcome::Refused(_) => 12,
+///     }
+/// }
+/// ```
+#[non_exhaustive]
 pub enum Outcome<A: App> {
     /// The command was accepted. Unless the engine runs relaxed, its record
     /// is durable.
@@ -2961,10 +3029,10 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             return Err(refusal.clone());
         }
         if self.change.is_some() {
-            return Err(Refusal {
-                detail: "an earlier change of the group's members is on its way to the log".into(),
-                ..Refusal::overloaded(self.cfg.retry_after_ms)
-            });
+            let mut refusal = Refusal::overloaded(self.cfg.retry_after_ms);
+            refusal.detail =
+                "an earlier change of the group's members is on its way to the log".into();
+            return Err(refusal);
         }
         if self.waits_state() {
             return Err(self.rebuilding());
@@ -3531,13 +3599,12 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     }
 
     fn key_sub_limit_refusal(&self) -> Refusal {
-        Refusal {
-            detail: format!(
-                "the key is at its bound max_subscriptions_per_key ({})",
-                self.cfg.max_subscriptions_per_key
-            ),
-            ..Refusal::overloaded(self.cfg.retry_after_ms)
-        }
+        let mut refusal = Refusal::overloaded(self.cfg.retry_after_ms);
+        refusal.detail = format!(
+            "the key is at its bound max_subscriptions_per_key ({})",
+            self.cfg.max_subscriptions_per_key
+        );
+        refusal
     }
 
     fn timer_limits(&self) -> TimerLimits {
@@ -3762,12 +3829,11 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// What a request is refused with while the engine waits for a copy of
     /// its state after a breach.
     fn rebuilding(&self) -> Refusal {
-        Refusal {
-            detail: "a record broke a limit of one record, and the partition takes its state \
-                     again from its standby"
-                .into(),
-            ..Refusal::overloaded(self.cfg.retry_after_ms)
-        }
+        let mut refusal = Refusal::overloaded(self.cfg.retry_after_ms);
+        refusal.detail = "a record broke a limit of one record, and the partition takes its state \
+             again from its standby"
+            .into();
+        refusal
     }
 
     /// Holds the outcome of a request until the durable point covers every

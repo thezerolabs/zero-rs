@@ -136,13 +136,13 @@ fn deliver_batches(sink: &mut dyn Sink, partition: PartitionId, total: u64, batc
         batch.clear();
         let end = (lsn + batch_size as u64 - 1).min(total);
         for cur in lsn..=end {
-            batch.push(Committed {
+            batch.push(Committed::new(
                 partition,
-                lsn: Lsn(cur),
-                at: Timestamp(1_764_460_800_000_000_000 + cur),
+                Lsn(cur),
+                Timestamp(1_764_460_800_000_000_000 + cur),
                 key,
-                facts: vec![fact],
-            });
+                vec![fact],
+            ));
         }
         sink.deliver(&batch).unwrap();
         lsn = end + 1;

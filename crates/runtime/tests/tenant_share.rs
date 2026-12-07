@@ -55,11 +55,7 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
 
 /// A request of `tenant` for the key `key`.
 fn of(tenant: &str, key: &str) -> Origin {
-    Origin {
-        key: key.into(),
-        tenant: tenant.into(),
-        ..Origin::default()
-    }
+    Origin::new(key, "", tenant)
 }
 
 /// A runtime of one partition on `log`, with a queue of 64 and an engine

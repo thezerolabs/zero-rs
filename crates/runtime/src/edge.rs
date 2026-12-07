@@ -421,8 +421,27 @@ impl<A: App> EdgeShared<A> {
 /// Who a command or query is from and which key it is for.
 ///
 /// Each part of up to [`SmallBytes::MAX_INLINE`] bytes is carried without
-/// an allocation (D248).
+/// an allocation (D248). Built outside this crate with [`Origin::new`] or
+/// [`Origin::key`], so that a field added later is not a breaking change.
+///
+/// ```
+/// use zero_rs_runtime::Origin;
+///
+/// let origin = Origin::new("acct", "alice", "acme");
+/// assert_eq!(&*origin.tenant, b"acme");
+/// ```
+///
+/// ```compile_fail,E0639
+/// use zero_rs_runtime::{Origin, SmallBytes};
+///
+/// let _ = Origin {
+///     key: SmallBytes::new(),
+///     principal: SmallBytes::new(),
+///     tenant: SmallBytes::new(),
+/// };
+/// ```
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Origin {
     /// The routing key.
     pub key: SmallBytes,
@@ -433,6 +452,19 @@ pub struct Origin {
 }
 
 impl Origin {
+    /// An origin with its routing key, principal and tenant.
+    pub fn new(
+        key: impl Into<SmallBytes>,
+        principal: impl Into<SmallBytes>,
+        tenant: impl Into<SmallBytes>,
+    ) -> Origin {
+        Origin {
+            key: key.into(),
+            principal: principal.into(),
+            tenant: tenant.into(),
+        }
+    }
+
     /// An origin known only by the routing key.
     pub fn key(key: impl Into<SmallBytes>) -> Origin {
         Origin {

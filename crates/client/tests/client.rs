@@ -621,9 +621,10 @@ fn requests_gathered_into_one_flush_are_answered_in_any_order() {
     client.set_autoflush(false);
     let mut gathered = Vec::new();
     for request in 1..=COUNT {
-        let message = Message::query(0, "get", "k", format!("question {request}"));
+        let mut message = Message::query(0, "get", "k", format!("question {request}"));
         assert_eq!(client.send(message.clone()).unwrap(), request);
-        frame::put_message(&mut gathered, &Message { request, ..message }, usize::MAX).unwrap();
+        message.request = request;
+        frame::put_message(&mut gathered, &message, usize::MAX).unwrap();
     }
     assert_eq!(client.last_request(), COUNT);
     // All of it is still here, and goes out in one piece.

@@ -373,10 +373,8 @@ fn a_promised_reply_and_each_new_request_round_trip_and_each_reply_decodes_from_
         assert!(check_promised(&m).is_err(), "{m:?}");
         let buf = message_bytes(&m, true);
         // Without flag bit 4 it asks for no promise of its own.
-        let read = Message {
-            promise: None,
-            ..m.clone()
-        };
+        let mut read = m.clone();
+        read.promise = None;
         assert_eq!(decode_message_promised(&Bytes::from(buf)).unwrap(), read);
     }
 }
@@ -401,11 +399,9 @@ fn a_message_is_built_durable_and_a_request_without_the_promise_capability_is_ha
     }
 
     for m in new_requests() {
-        let as_durable = Message {
-            promise: Some(Promise::Durable),
-            after_incarnation: None,
-            ..m.clone()
-        };
+        let mut as_durable = m.clone();
+        as_durable.promise = Some(Promise::Durable);
+        as_durable.after_incarnation = None;
         // Without the capability neither bit is set, nothing follows the
         // payload, and the promise asked for does not reach the wire.
         let plain = message_bytes(&m, false);

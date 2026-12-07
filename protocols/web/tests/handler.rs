@@ -405,14 +405,8 @@ fn every_refusal_that_arrives_as_a_reply_has_its_response() {
     for (code, status, name) in REFUSALS {
         let mut f = Fixture::plain();
         assert!(f.request(1, post("/c/x", b"")).is_empty());
-        let refusal = Refusal {
-            code,
-            retry_after_ms: 2500,
-            detail: "say \"why\"\n".to_string(),
-            leader: None,
-            incarnation: None,
-            boundary: None,
-        };
+        let mut refusal = Refusal::new(code, "say \"why\"\n");
+        refusal.retry_after_ms = 2500;
         let response = only_response(f.reply(1, Reply::Refused(refusal)), 1);
         assert_eq!(response.status, status, "{code:?}");
         assert_eq!(field(&response, "content-type"), Some("application/json"));

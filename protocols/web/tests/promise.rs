@@ -62,14 +62,11 @@ fn refusal_with(
     boundary: Option<Lsn>,
     detail: &str,
 ) -> Refusal {
-    Refusal {
-        code,
-        retry_after_ms,
-        detail: detail.to_string(),
-        leader: None,
-        incarnation,
-        boundary,
-    }
+    let mut refusal = Refusal::new(code, detail);
+    refusal.retry_after_ms = retry_after_ms;
+    refusal.incarnation = incarnation;
+    refusal.boundary = boundary;
+    refusal
 }
 
 #[test]

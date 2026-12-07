@@ -120,12 +120,14 @@ impl<S: Sink> Sink for OpeningSink<S> {
         let plain: Vec<Committed<'_>> = batch
             .iter()
             .zip(&opened)
-            .map(|(record, facts)| Committed {
-                partition: record.partition,
-                lsn: record.lsn,
-                at: record.at,
-                key: record.key,
-                facts: facts.iter().map(Vec::as_slice).collect(),
+            .map(|(record, facts)| {
+                Committed::new(
+                    record.partition,
+                    record.lsn,
+                    record.at,
+                    record.key,
+                    facts.iter().map(Vec::as_slice).collect(),
+                )
             })
             .collect();
         self.inner.deliver(&plain)

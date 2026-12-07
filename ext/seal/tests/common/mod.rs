@@ -120,12 +120,12 @@ impl App for Ledger {
             Fact::Deposited { amount, note } => {
                 state.balance += amount;
                 state.last_note = note.clone();
-                ctx.timers.set(Timer {
-                    id: ctx.lsn.0,
-                    due: ctx.at,
-                    key: ctx.key.to_vec(),
-                    payload: note.clone(),
-                });
+                ctx.timers.set(Timer::new(
+                    ctx.lsn.0,
+                    ctx.at,
+                    ctx.key.to_vec(),
+                    note.clone(),
+                ));
             }
             Fact::Marked(mark) => {
                 ctx.timers.cancel(*mark as u64);

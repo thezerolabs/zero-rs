@@ -209,11 +209,7 @@ fn settle(e: &mut E) -> Vec<(u64, Out)> {
 
 /// A caller of `acct`, with a principal and a tenant.
 fn caller<'a>(principal: &'a [u8], tenant: &'a [u8]) -> Caller<'a> {
-    Caller {
-        key: b"acct",
-        principal,
-        tenant,
-    }
+    Caller::new(b"acct", principal, tenant)
 }
 
 /// Callers of every kind: two principals of one tenant, the same principal
@@ -577,11 +573,7 @@ fn probe(e: &mut E) -> Vec<(u64, Out)> {
         for idem in [IDEM, IdemKey(2)] {
             for key in [&b"acct"[..], b"other"] {
                 token += 1;
-                let caller = Caller {
-                    key,
-                    principal,
-                    tenant,
-                };
+                let caller = Caller::new(key, principal, tenant);
                 e.command(token, &caller, Some(idem), Command::Deposit(100));
                 out.extend(settle(e));
             }
@@ -807,11 +799,7 @@ fn each_sends_two_keys_into_acct(e: &mut E) -> Vec<(u64, Out)> {
 /// Sends a deposit of 100 into `other` with the key 2 from `who`, and
 /// returns what came out once the engine settled.
 fn into_other(e: &mut E, token: u64, (principal, tenant): (&[u8], &[u8])) -> Vec<(u64, Out)> {
-    let caller = Caller {
-        key: b"other",
-        principal,
-        tenant,
-    };
+    let caller = Caller::new(b"other", principal, tenant);
     e.command(token, &caller, Some(IdemKey(2)), Command::Deposit(100));
     settle(e)
 }
@@ -950,11 +938,7 @@ fn legacy_entries_answer_before_age_out_and_expire_deterministically_across_repl
     // Advance by two committed records (Lsn(2) scoped on another key, Lsn(3) bare):
     // at Lsn(3), age is 2 (< 3), so the legacy entry still answers any caller
     // and survives a version-3 snapshot round-trip.
-    let other_alice = Caller {
-        key: b"other",
-        principal: b"alice",
-        tenant: b"t1",
-    };
+    let other_alice = Caller::new(b"other", b"alice", b"t1");
     from_log.command(2, &other_alice, Some(IdemKey(99)), Command::Deposit(1));
     assert_eq!(settle(&mut from_log), vec![(2, accepted(2, 1))]);
     let snap_at_2 = snapshot(&from_log);

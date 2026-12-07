@@ -215,6 +215,7 @@ fn ledger_outcome(outcome: Outcome<ServedLedger>) -> Outcome<Ledger> {
         },
         Outcome::Boundaries(list) => Outcome::Boundaries(list),
         Outcome::Refused(refusal) => Outcome::Refused(refusal),
+        _ => Outcome::Refused(Refusal::new(RefusalCode::Internal, "unexpected outcome")),
     }
 }
 
@@ -1587,11 +1588,7 @@ impl Served {
                 command,
             } => {
                 self.counts.commands += 1;
-                let caller = Caller {
-                    key: &key,
-                    principal: &principal,
-                    tenant: &tenant,
-                };
+                let caller = Caller::new(&key, &principal, &tenant);
                 host.member.command(token, &caller, idem, command);
             }
             What::Query {
@@ -1600,11 +1597,7 @@ impl Served {
                 tenant,
                 query,
             } => {
-                let caller = Caller {
-                    key: &key,
-                    principal: &principal,
-                    tenant: &tenant,
-                };
+                let caller = Caller::new(&key, &principal, &tenant);
                 host.member
                     .query(replica, now, token, &caller, None, query, out);
             }

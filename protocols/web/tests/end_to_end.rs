@@ -308,14 +308,8 @@ fn a_refusal() {
     // Arriving as the reply.
     s.send("POST /c/open HTTP/1.1\r\nHost: example.org\r\nContent-Length: 1\r\n\r\nx");
     assert_eq!(s.gateway.take().len(), 1);
-    let refusal = Refusal {
-        code: RefusalCode::Overloaded,
-        retry_after_ms: 2500,
-        detail: "busy".into(),
-        leader: None,
-        incarnation: None,
-        boundary: None,
-    };
+    let mut refusal = Refusal::overloaded(2500);
+    refusal.detail = "busy".into();
     s.reply(1, Reply::Refused(refusal));
     let body = "{\"error\":\"overloaded\",\"detail\":\"busy\"}";
     assert_eq!(

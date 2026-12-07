@@ -1000,10 +1000,9 @@ fn refusal(error: StoreError, retry_after_ms: u32) -> Refusal {
         StoreError::NotFound => return not_found(),
         StoreError::Invalid(_) => RefusalCode::TooLarge,
         StoreError::Full(_) => {
-            return Refusal {
-                detail: "no room to stage another upload for now".into(),
-                ..Refusal::overloaded(retry_after_ms)
-            };
+            let mut refusal = Refusal::overloaded(retry_after_ms);
+            refusal.detail = "no room to stage another upload for now".into();
+            return refusal;
         }
         StoreError::Io(_) | StoreError::Corrupt(_) => RefusalCode::Internal,
     };

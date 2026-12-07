@@ -93,6 +93,7 @@ pub(crate) fn refused(refusal: &Refusal) -> String {
         RefusalCode::NotLeader => ("451 4.3.2 ", "Not the primary, try again later"),
         RefusalCode::Unavailable => ("451 4.3.2 ", "Not available here now, try again later"),
         RefusalCode::Unknown => ("451 4.3.2 ", "Refused, try again later"),
+        _ => ("451 4.3.2 ", "Refused, try again later"),
     };
     labelled(head, label, refusal)
 }

@@ -420,21 +420,19 @@ impl App for Shelf {
                 store.delete(R, &mixed(*tag, 2));
                 store.delete_range(R, &[b'm', *tag, 3, 0], &[b'm', *tag, 3, 9]);
                 store.add(C, &mixed(*tag, 4), &[5]);
-                ctx.timers.set(Timer {
-                    id: 1_000 + u64::from(*tag),
-                    due: Timestamp(u64::MAX / 2),
-                    key: mixed(*tag, 1),
-                    payload: Vec::new(),
-                });
+                ctx.timers.set(Timer::new(
+                    1_000 + u64::from(*tag),
+                    Timestamp(u64::MAX / 2),
+                    mixed(*tag, 1),
+                    Vec::new(),
+                ));
                 let seen = store.named(R, &mixed(*tag, 1)).map(<[u8]>::to_vec);
                 state.push((lsn, seen));
             }
-            Fact::SetTimer { id, due, key } => ctx.timers.set(Timer {
-                id: *id,
-                due: Timestamp(*due),
-                key: key.clone(),
-                payload: Vec::new(),
-            }),
+            Fact::SetTimer { id, due, key } => {
+                ctx.timers
+                    .set(Timer::new(*id, Timestamp(*due), key.clone(), Vec::new()));
+            }
             Fact::Cancel(id) => {
                 ctx.timers.cancel(*id);
             }
@@ -1186,11 +1184,7 @@ impl Rig {
 /// Sends a command that reads a record of R no version holds in memory.
 fn cold(rig: &mut Rig, i: u32, principal: &[u8], tenant: &[u8]) -> u64 {
     let key = record(i);
-    let caller = Caller {
-        key: &key,
-        principal,
-        tenant,
-    };
+    let caller = Caller::new(&key, principal, tenant);
     rig.send_as(&caller, Cmd::Append(key.clone(), 1))
 }
 
@@ -2669,20 +2663,12 @@ fn the_overlay_shows_nothing_until_apply_returns() {
 fn the_overlay_window_is_counted_by_tenant() {
     let mut rig = Rig::new(small(), Mode::Warm);
     rig.at(100);
-    let one = Caller {
-        key: b"b",
-        principal: b"p",
-        tenant: b"one",
-    };
+    let one = Caller::new(b"b", b"p", b"one");
     let t = rig.send_as(&one, breaking(0));
     rig.settle();
     too_large(&mut rig, t, "entries", limits::RECORD_ENTRIES + 1);
     rig.at(150);
-    let two = Caller {
-        key: b"b",
-        principal: b"p",
-        tenant: b"two",
-    };
+    let two = Caller::new(b"b", b"p", b"two");
     let t = rig.send_as(&two, breaking(1));
     rig.settle();
     too_large(&mut rig, t, "entries", limits::RECORD_ENTRIES + 1);

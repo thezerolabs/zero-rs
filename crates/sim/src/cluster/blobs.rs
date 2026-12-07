@@ -1526,10 +1526,11 @@ fn store_refusal(error: StoreError) -> Refusal {
     match error {
         StoreError::NotFound => Refusal::new(RefusalCode::NotFound, "no such blob"),
         StoreError::Invalid(why) => Refusal::new(RefusalCode::TooLarge, why),
-        StoreError::Full(why) => Refusal {
-            detail: why,
-            ..Refusal::overloaded(10)
-        },
+        StoreError::Full(why) => {
+            let mut refusal = Refusal::overloaded(10);
+            refusal.detail = why;
+            refusal
+        }
         StoreError::Corrupt(why) => Refusal::new(RefusalCode::Damaged, why),
         StoreError::Io(e) => Refusal::new(RefusalCode::Unavailable, e.to_string()),
     }

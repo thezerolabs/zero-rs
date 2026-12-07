@@ -378,11 +378,11 @@ fn path_1_within_a_minute_of_a_breach() {
                     item: b"big".to_vec(),
                     value: vec![7; limits::VALUE_BYTES + 1],
                 };
-                let from = Origin {
-                    key: SmallBytes::from(&b"big"[..]),
-                    principal: SmallBytes::new(),
-                    tenant: SmallBytes::from(&b"tenant"[..]),
-                };
+                let from = Origin::new(
+                    SmallBytes::from(&b"big"[..]),
+                    SmallBytes::new(),
+                    SmallBytes::from(&b"tenant"[..]),
+                );
                 match handle.command_from(from, None, breaking).wait() {
                     Outcome::Refused(r) => assert_eq!(r.code, RefusalCode::TooLarge, "{r:?}"),
                     _ => panic!("the breaking record is refused"),

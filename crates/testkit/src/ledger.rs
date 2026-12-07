@@ -273,12 +273,12 @@ impl App for Ledger {
         match fact {
             Fact::Deposited(amount) => change(&mut state.accounts, ctx.key, |b| *b += amount),
             Fact::Withdrawn(amount) => change(&mut state.accounts, ctx.key, |b| *b -= amount),
-            Fact::ReminderSet { id, due, note } => ctx.timers.set(Timer {
-                id: *id,
-                due: zr_core::Timestamp(*due),
-                key: ctx.key.to_vec(),
-                payload: note.clone(),
-            }),
+            Fact::ReminderSet { id, due, note } => ctx.timers.set(Timer::new(
+                *id,
+                zr_core::Timestamp(*due),
+                ctx.key.to_vec(),
+                note.clone(),
+            )),
             Fact::ReminderForgotten { id } => {
                 ctx.timers.cancel(*id);
             }

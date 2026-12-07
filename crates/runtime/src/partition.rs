@@ -540,11 +540,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                 let at = *intake_now.get_or_insert_with(|| self.shared.clock.now());
                 let stamped = Stamped::command(to, at);
                 self.mark(&stamped);
-                let caller = Caller {
-                    key: &key,
-                    principal: &principal,
-                    tenant: &tenant,
-                };
+                let caller = Caller::new(&key, &principal, &tenant);
                 self.engine
                     .command_with(stamped, &caller, idem, command, promise);
             }
@@ -560,11 +556,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                 let promise = resolve_read_point(promise);
                 let stamped = Stamped::plain(to);
                 self.mark(&stamped);
-                let caller = Caller {
-                    key: &key,
-                    principal: &principal,
-                    tenant: &tenant,
-                };
+                let caller = Caller::new(&key, &principal, &tenant);
                 self.engine.query_with_incarnation(
                     stamped,
                     &caller,

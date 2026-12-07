@@ -53,13 +53,13 @@ impl Rec {
 
     /// The record as a sink is given it.
     pub fn committed(&self) -> Committed<'_> {
-        Committed {
-            partition: self.partition,
-            lsn: Lsn(self.lsn),
-            at: Timestamp(self.at),
-            key: &self.key,
-            facts: self.facts.iter().map(Vec::as_slice).collect(),
-        }
+        Committed::new(
+            self.partition,
+            Lsn(self.lsn),
+            Timestamp(self.at),
+            &self.key,
+            self.facts.iter().map(Vec::as_slice).collect(),
+        )
     }
 }
 

@@ -46,6 +46,7 @@ pub(crate) fn refusal_status(code: RefusalCode) -> u16 {
         | RefusalCode::NotLeader
         | RefusalCode::Unavailable
         | RefusalCode::Unknown => 503,
+        _ => 503,
     }
 }
 
@@ -121,6 +122,7 @@ impl MethodError {
             RefusalCode::PositionLost | RefusalCode::NotCaughtUp | RefusalCode::Damaged => {
                 "serverFail"
             }
+            _ => "serverUnavailable",
         };
         MethodError::new(kind, detail)
     }

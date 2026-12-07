@@ -308,13 +308,9 @@ pub fn for_older_client(outbound: &Outbound) -> Option<Outbound> {
         RefusalCode::NotLeader => RefusalCode::Stopped,
         RefusalCode::Damaged => RefusalCode::Internal,
         RefusalCode::Unavailable => {
-            return Some(Outbound::new(
-                outbound.request,
-                Reply::Refused(Refusal {
-                    retry_after_ms: refusal.retry_after_ms,
-                    ..Refusal::new(RefusalCode::Overloaded, refusal.to_string())
-                }),
-            ));
+            let mut downgraded = Refusal::new(RefusalCode::Overloaded, refusal.to_string());
+            downgraded.retry_after_ms = refusal.retry_after_ms;
+            return Some(Outbound::new(outbound.request, Reply::Refused(downgraded)));
         }
         _ => return None,
     };
@@ -818,14 +814,12 @@ pub fn decode_outbound(src: &Bytes) -> Result<Outbound, CodecError> {
                 }
                 _ => {}
             }
-            Reply::Refused(Refusal {
-                code,
-                retry_after_ms,
-                detail,
-                leader,
-                incarnation,
-                boundary,
-            })
+            let mut refusal = Refusal::new(code, detail);
+            refusal.retry_after_ms = retry_after_ms;
+            refusal.leader = leader;
+            refusal.incarnation = incarnation;
+            refusal.boundary = boundary;
+            Reply::Refused(refusal)
         }
         10 => Reply::BlobStored { blob: r.blob()? },
         11 => {
@@ -973,13 +967,10 @@ mod tests {
                 topic: "room-9".into(),
                 position: pos(2, 5),
             },
-            Reply::Refused(Refusal {
-                code: RefusalCode::Overloaded,
-                retry_after_ms: 25,
-                detail: "full".into(),
-                leader: None,
-                incarnation: None,
-                boundary: None,
+            Reply::Refused({
+                let mut refusal = Refusal::overloaded(25);
+                refusal.detail = "full".into();
+                refusal
             }),
             Reply::BlobStored { blob },
             Reply::Blob {
@@ -1134,32 +1125,17 @@ mod tests {
     #[test]
     fn a_refusal_of_a_code_zero_rs_0_2_knows_keeps_its_bytes() {
         let mut buf = Vec::new();
-        encode_outbound(
-            &refused(Refusal {
-                code: RefusalCode::Stopped,
-                retry_after_ms: 0x0102_0304,
-                detail: "ab".into(),
-                leader: None,
-                incarnation: None,
-                boundary: None,
-            }),
-            &mut buf,
-        );
+        let mut stopped = Refusal::new(RefusalCode::Stopped, "ab");
+        stopped.retry_after_ms = 0x0102_0304;
+        encode_outbound(&refused(stopped.clone()), &mut buf);
         assert_eq!(buf, [9, 3, 2, 4, 3, 2, 1, 2, b'a', b'b']);
         // A hint, an incarnation or a boundary on any other code does not
         // reach the wire.
         let mut other = Vec::new();
-        encode_outbound(
-            &refused(Refusal {
-                code: RefusalCode::Stopped,
-                retry_after_ms: 0x0102_0304,
-                detail: "ab".into(),
-                leader: Some(1),
-                incarnation: Some(2),
-                boundary: Some(Lsn(3)),
-            }),
-            &mut other,
-        );
+        stopped.leader = Some(1);
+        stopped.incarnation = Some(2);
+        stopped.boundary = Some(Lsn(3));
+        encode_outbound(&refused(stopped), &mut other);
         assert_eq!(other, buf);
     }
 
@@ -1212,16 +1188,11 @@ mod tests {
         // As a newer server might send it, with a field this version does
         // not know after the detail.
         let buf = vec![9, 3, 99, 7, 0, 0, 0, 2, b'h', b'i', 1, 2, 3];
+        let mut expected = Refusal::new(RefusalCode::Unknown, "hi");
+        expected.retry_after_ms = 7;
         assert_eq!(
             decode_outbound(&Bytes::from(buf)).unwrap(),
-            refused(Refusal {
-                code: RefusalCode::Unknown,
-                retry_after_ms: 7,
-                detail: "hi".into(),
-                leader: None,
-                incarnation: None,
-                boundary: None,
-            })
+            refused(expected)
         );
         // Code 0 is never a code.
         let buf = vec![9, 3, 0, 7, 0, 0, 0, 0];

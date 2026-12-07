@@ -2238,11 +2238,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 let promise = resolve_command_promise(promise);
                 let stamped = Stamped::command(to, now);
                 self.mark(&stamped);
-                let caller = Caller {
-                    key: &key,
-                    principal: &principal,
-                    tenant: &tenant,
-                };
+                let caller = Caller::new(&key, &principal, &tenant);
                 self.member
                     .command_with(stamped, &caller, idem, command, promise);
             }
@@ -2258,11 +2254,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 let promise = resolve_read_point(promise);
                 let stamped = Stamped::plain(to);
                 self.mark(&stamped);
-                let caller = Caller {
-                    key: &key,
-                    principal: &principal,
-                    tenant: &tenant,
-                };
+                let caller = Caller::new(&key, &principal, &tenant);
                 self.member.query_with(
                     &mut self.replica,
                     now,

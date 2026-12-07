@@ -63,20 +63,12 @@ impl Backend for Port {
         match kind {
             Kind::Command => {
                 let command = Ledger.decode_command(name, &payload).map_err(bad)?;
-                let origin = Origin {
-                    key: key.into(),
-                    principal: principal.into(),
-                    tenant: tenant.into(),
-                };
+                let origin = Origin::new(key, principal, tenant);
                 self.0.command(conn, request, origin, idem, command)
             }
             Kind::Query => {
                 let query = Ledger.decode_query(name, &payload).map_err(bad)?;
-                let origin = Origin {
-                    key: key.into(),
-                    principal: principal.into(),
-                    tenant: tenant.into(),
-                };
+                let origin = Origin::new(key, principal, tenant);
                 self.0.query(
                     conn,
                     request,
@@ -174,6 +166,7 @@ fn delivery(event: EdgeEvent<Ledger>) -> Delivery {
             },
             Outcome::Boundaries(boundaries) => Reply::Boundaries { boundaries },
             Outcome::Refused(refusal) => Reply::Refused(refusal),
+            other => panic!("unexpected outcome: {other:?}"),
         },
         EdgeEvent::BlobStored { result, .. } => match result {
             Ok(blob) => Reply::BlobStored { blob },

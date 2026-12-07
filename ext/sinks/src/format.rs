@@ -693,13 +693,7 @@ mod tests {
     use zr_core::Timestamp;
 
     fn line(partition: PartitionId, lsn: u64, at: u64, key: &[u8], facts: &[&[u8]]) -> String {
-        let record = Committed {
-            partition,
-            lsn: Lsn(lsn),
-            at: Timestamp(at),
-            key,
-            facts: facts.to_vec(),
-        };
+        let record = Committed::new(partition, Lsn(lsn), Timestamp(at), key, facts.to_vec());
         let mut out = Vec::new();
         write_record(&mut out, &record).unwrap();
         String::from_utf8(out).unwrap()

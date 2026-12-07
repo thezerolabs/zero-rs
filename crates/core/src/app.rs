@@ -419,7 +419,29 @@ impl fmt::Debug for QueryCtx<'_> {
 
 /// A durable timer. Timers are set and cancelled while applying facts, so they
 /// are rebuilt by replay and survive a restart.
+///
+/// Built outside this crate with [`Timer::new`], so that a field added later
+/// is not a breaking change.
+///
+/// ```
+/// use zero_rs_core::{Timer, Timestamp};
+///
+/// let timer = Timer::new(1, Timestamp(10), b"acct".to_vec(), Vec::new());
+/// assert_eq!(timer.id, 1);
+/// ```
+///
+/// ```compile_fail,E0639
+/// use zero_rs_core::{Timer, Timestamp};
+///
+/// let _ = Timer {
+///     id: 1,
+///     due: Timestamp(10),
+///     key: Vec::new(),
+///     payload: Vec::new(),
+/// };
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Timer {
     /// Chosen by the application. Setting a timer with an id that exists
     /// replaces it.
@@ -430,6 +452,18 @@ pub struct Timer {
     pub key: Vec<u8>,
     /// Anything the application wants back when the timer fires.
     pub payload: Vec<u8>,
+}
+
+impl Timer {
+    /// Builds a durable timer due at `due` under routing key `key`.
+    pub fn new(id: u64, due: Timestamp, key: Vec<u8>, payload: Vec<u8>) -> Timer {
+        Timer {
+            id,
+            due,
+            key,
+            payload,
+        }
+    }
 }
 
 /// Timer operations available while applying a fact.

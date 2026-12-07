@@ -13,11 +13,7 @@ const SHARED_KEY: &[u8] = b"shared-acct";
 const SHARED_IDEM: IdemKey = IdemKey(0xCAFE_BABE_1234_5678_9ABC_DEF0_1122_3344);
 
 fn caller<'a>(key: &'a [u8], tenant: &'a [u8], principal: &'a [u8]) -> Caller<'a> {
-    Caller {
-        key,
-        principal,
-        tenant,
-    }
+    Caller::new(key, principal, tenant)
 }
 
 fn settle(world: &mut ClusterWorld) {

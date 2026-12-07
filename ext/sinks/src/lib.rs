@@ -26,13 +26,13 @@
 //! let mut sink = MemorySink::new();
 //! let seen = sink.handle();
 //!
-//! let record = Committed {
-//!     partition: 0,
-//!     lsn: Lsn(1),
-//!     at: Timestamp(1_764_460_800_000_000_000),
-//!     key: b"account-1",
-//!     facts: vec![b"deposited 5"],
-//! };
+//! let record = Committed::new(
+//!     0,
+//!     Lsn(1),
+//!     Timestamp(1_764_460_800_000_000_000),
+//!     b"account-1",
+//!     vec![b"deposited 5".as_slice()],
+//! );
 //! sink.deliver(&[record]).unwrap();
 //!
 //! assert_eq!(sink.position(0).unwrap(), Lsn(1));

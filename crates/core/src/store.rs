@@ -815,7 +815,30 @@ pub trait BlobStore: Send + 'static {
 }
 
 /// One committed record, as a sink sees it. Facts are in their encoded form.
+///
+/// Built outside this crate with [`Committed::new`], so that a field added
+/// later is not a breaking change.
+///
+/// ```
+/// use zero_rs_core::{Committed, Lsn, Timestamp};
+///
+/// let committed = Committed::new(0, Lsn(1), Timestamp(10), b"acct", vec![b"fact".as_slice()]);
+/// assert_eq!(committed.lsn, Lsn(1));
+/// ```
+///
+/// ```compile_fail,E0639
+/// use zero_rs_core::{Committed, Lsn, Timestamp};
+///
+/// let _ = Committed {
+///     partition: 0,
+///     lsn: Lsn(1),
+///     at: Timestamp(10),
+///     key: b"acct",
+///     facts: Vec::new(),
+/// };
+/// ```
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Committed<'a> {
     /// The partition the record is in.
     pub partition: PartitionId,
@@ -827,6 +850,25 @@ pub struct Committed<'a> {
     pub key: &'a [u8],
     /// The record's facts, each as the application encoded it.
     pub facts: Vec<&'a [u8]>,
+}
+
+impl<'a> Committed<'a> {
+    /// Builds a committed record view for a sink.
+    pub fn new(
+        partition: PartitionId,
+        lsn: Lsn,
+        at: Timestamp,
+        key: &'a [u8],
+        facts: Vec<&'a [u8]>,
+    ) -> Committed<'a> {
+        Committed {
+            partition,
+            lsn,
+            at,
+            key,
+            facts,
+        }
+    }
 }
 
 /// Which replicas of a replication group deliver records to a [`Sink`].

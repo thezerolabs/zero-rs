@@ -1739,13 +1739,13 @@ mod tests {
     }
 
     fn committed(rec: &Rec) -> Committed<'_> {
-        Committed {
-            partition: rec.partition,
-            lsn: Lsn(rec.lsn),
-            at: Timestamp(1_764_460_800_000_000_000 + rec.lsn),
-            key: &rec.key,
-            facts: rec.facts.iter().map(Vec::as_slice).collect(),
-        }
+        Committed::new(
+            rec.partition,
+            Lsn(rec.lsn),
+            Timestamp(1_764_460_800_000_000_000 + rec.lsn),
+            &rec.key,
+            rec.facts.iter().map(Vec::as_slice).collect(),
+        )
     }
 
     fn lines(records: &[Rec]) -> Vec<u8> {
@@ -2456,13 +2456,13 @@ mod tests {
             b"{\"positions\":[[0,41],[3,7]],\"crc32c\":\"a5af624a\"}\n"
         );
         let facts: [&[u8]; 2] = [b"deposited 5", &[0, 1, 2, 0xFF]];
-        let record = Committed {
-            partition: 0,
-            lsn: Lsn(42),
-            at: Timestamp(1_764_460_800_000_000_000),
-            key: b"account-1",
-            facts: facts.to_vec(),
-        };
+        let record = Committed::new(
+            0,
+            Lsn(42),
+            Timestamp(1_764_460_800_000_000_000),
+            b"account-1",
+            facts.to_vec(),
+        );
         let mut out = Vec::new();
         write_record_line(&mut out, &record, None).unwrap();
         assert_eq!(

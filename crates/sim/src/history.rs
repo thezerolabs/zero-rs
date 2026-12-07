@@ -174,6 +174,7 @@ pub(crate) fn name<A: App>(outcome: &Outcome<A>) -> &'static str {
         Outcome::Durable { .. } => "Durable",
         Outcome::Boundaries(_) => "Boundaries",
         Outcome::Refused(_) => "Refused",
+        _ => "Unknown",
     }
 }
 

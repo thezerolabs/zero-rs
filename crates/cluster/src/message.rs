@@ -35,6 +35,27 @@ use crate::members::{GroupRecord, header_hash};
 ///
 /// A later version of the peer protocol may add to it, so it is built
 /// outside this crate with [`Message::new`] or [`Message::in_epoch`].
+///
+/// ```
+/// use zero_rs_cluster::{Body, Message};
+///
+/// let msg = Message::new(1, 0, 0, 0, Body::StartViewChange);
+/// assert_eq!(msg.cluster_id, 1);
+/// ```
+///
+/// ```compile_fail,E0639
+/// use zero_rs_cluster::{Body, Message};
+///
+/// let _ = Message {
+///     cluster_id: 1,
+///     partition: 0,
+///     from: 0,
+///     epoch: 0,
+///     stint: 0,
+///     view: 0,
+///     body: Body::StartViewChange,
+/// };
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Message {
@@ -154,6 +175,39 @@ impl StorePosition {
 
 /// What a message says. A later version of the peer protocol may add to
 /// it.
+///
+/// ```
+/// use zero_rs_cluster::Body;
+///
+/// let is_svc = matches!(Body::StartViewChange, Body::StartViewChange);
+/// assert!(is_svc);
+/// ```
+///
+/// ```compile_fail,E0004
+/// use zero_rs_cluster::Body;
+///
+/// fn tag(body: &Body) -> u8 {
+///     match body {
+///         Body::Prepare { .. } => 1,
+///         Body::PrepareOk { .. } => 2,
+///         Body::Commit { .. } => 3,
+///         Body::StartViewChange => 4,
+///         Body::DoViewChange { .. } => 5,
+///         Body::StartView { .. } => 6,
+///         Body::HeadersRequest { .. } => 7,
+///         Body::Headers { .. } => 8,
+///         Body::RepairRequest { .. } => 9,
+///         Body::Repair { .. } => 10,
+///         Body::Recovery { .. } => 11,
+///         Body::RecoveryResponse { .. } => 12,
+///         Body::InstallSnap { .. } => 13,
+///         Body::SnapRequest { .. } => 14,
+///         Body::PreVote { .. } => 15,
+///         Body::PreVoteAnswer { .. } => 16,
+///         Body::Epoch { .. } => 17,
+///     }
+/// }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Body {

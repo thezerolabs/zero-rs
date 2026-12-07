@@ -55,11 +55,7 @@ impl<A: App> Backend for EdgeBackend<A> {
                     .app()
                     .decode_command(name, &payload)
                     .map_err(codec_refusal)?;
-                let origin = Origin {
-                    key: key.into(),
-                    principal: principal.into(),
-                    tenant: tenant.into(),
-                };
+                let origin = Origin::new(key, principal, tenant);
                 self.port
                     .command_with(conn, request, origin, idem, command, promise)
             }
@@ -69,11 +65,7 @@ impl<A: App> Backend for EdgeBackend<A> {
                     .app()
                     .decode_query(name, &payload)
                     .map_err(codec_refusal)?;
-                let origin = Origin {
-                    key: key.into(),
-                    principal: principal.into(),
-                    tenant: tenant.into(),
-                };
+                let origin = Origin::new(key, principal, tenant);
                 self.port.query_with(
                     conn,
                     request,
@@ -209,6 +201,10 @@ pub(crate) fn delivery<A: App>(
             },
             Outcome::Boundaries(boundaries) => Reply::Boundaries { boundaries },
             Outcome::Refused(refusal) => Reply::Refused(refusal),
+            _ => Reply::Refused(Refusal::new(
+                RefusalCode::Internal,
+                "unexpected outcome from engine",
+            )),
         },
         EdgeEvent::BlobStored { result, .. } => match result {
             Ok(blob) => Reply::BlobStored { blob },

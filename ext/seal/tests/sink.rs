@@ -94,12 +94,14 @@ fn batch(records: &[Vec<Vec<u8>>]) -> Vec<Committed<'_>> {
     records
         .iter()
         .enumerate()
-        .map(|(i, facts)| Committed {
-            partition: 3,
-            lsn: Lsn(10 + i as u64),
-            at: Timestamp(1_000 + i as u64),
-            key: b"account-9",
-            facts: facts.iter().map(Vec::as_slice).collect(),
+        .map(|(i, facts)| {
+            Committed::new(
+                3,
+                Lsn(10 + i as u64),
+                Timestamp(1_000 + i as u64),
+                b"account-9",
+                facts.iter().map(Vec::as_slice).collect(),
+            )
         })
         .collect()
 }

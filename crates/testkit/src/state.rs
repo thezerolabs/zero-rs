@@ -416,12 +416,7 @@ mod tests {
     #[test]
     fn timers_are_kept_by_id() {
         let mut log = TimerLog::default();
-        let timer = |id| Timer {
-            id,
-            due: Timestamp(5),
-            key: b"k".to_vec(),
-            payload: Vec::new(),
-        };
+        let timer = |id| Timer::new(id, Timestamp(5), b"k".to_vec(), Vec::new());
         log.set(timer(1));
         log.set(timer(2));
         assert!(log.cancel(1));
