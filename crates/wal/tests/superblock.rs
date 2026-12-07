@@ -1854,7 +1854,7 @@ fn only_a_write_of_the_commit_point_alone_not_recovering_and_beside_a_whole_copy
     let mut s = state(2);
     sb.write(&s).unwrap();
     type Change = fn(SuperblockState) -> SuperblockState;
-    let changes: [(&str, Change, u64); 13] = [
+    let changes: [(&str, Change, u64); 18] = [
         ("a commit point", |s| committed(s, 70), 1),
         ("the same state", |s| s, 1),
         (
