@@ -1,4 +1,10 @@
 protocol: http2
-date: 2026-12-02T19:20:07Z
-commit: f000adf
-result: skipped: h2spec missing
+date: 2026-12-07T01:56:43Z
+commit: 744b1191
+tool: h2spec 2.6.0
+result: passed 291, failed 0
+note: run over TLS: h2spec -t -k -P /healthz against the HTTPS listener; run over cleartext: HTTP/2 with prior knowledge (-P /healthz) against the plain HTTP listener
+note: the failure of http2/3.5 over cleartext is expected and counts as neither passed nor failed
+pass: over TLS: the cases that passed [146 cases]
+pass: over cleartext: the cases that passed [145 cases]
+expected: over cleartext: http2/3.5: Sends invalid connection preface (known and kept: bytes that do not begin PRI are HTTP/1.1 on the plain listener)

@@ -1,6 +1,6 @@
 protocol: smtp
-date: 2026-12-02T20:42:48Z
-commit: b6bbecb
+date: 2026-12-07T01:57:54Z
+commit: 744b1191
 tool: python3 3.12.3 (smtplib)
 result: passed 26, failed 0
 pass: a greeting, EHLO, and STARTTLS offered on the plain listener

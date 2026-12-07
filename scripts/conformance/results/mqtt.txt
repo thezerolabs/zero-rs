@@ -1,4 +1,15 @@
 protocol: mqtt
-date: 2026-12-02T19:20:08Z
-commit: f000adf
-result: skipped: the Paho interoperability suite (paho.mqtt.testing; CONFORMANCE_PAHO_TESTING names its folder) missing
+date: 2026-12-07T01:57:51Z
+commit: 744b1191
+tool: paho.mqtt.testing fdab9d2 (python3 3.12.3)
+result: passed 2, failed 0
+note: only MQTT 3.1.1 is run
+expected: MQTT 3.1.1: testBasic (subscribes to and publishes to TopicA, which is not a bound topic: the carrier closes the connection)
+expected: MQTT 3.1.1: test_dollar_topics (subscribes to wildcard +/+ and publishes QoS 1 to unbound $TopicA/B, closing the connection before PUBACK)
+expected: MQTT 3.1.1: test_keepalive (CONNECT with a will flag is refused with CONNACK return code 5)
+expected: MQTT 3.1.1: test_offline_message_queueing (subscribes to wildcard +/+ (0x80) and publishes to unbound topics (TopicA/B, Topic/C, TopicA/C), closing the connection)
+expected: MQTT 3.1.1: test_overlapping_subscriptions (subscribes to wildcard filters (TopicA/#, TopicA/+), which get 0x80, and publishes to unbound TopicA/C)
+expected: MQTT 3.1.1: test_redelivery_on_reconnect (subscribes to wildcard TopicA/# and publishes to unbound topics (TopicA/B, TopicA/C), closing the connection (sessions are kept, but the case cannot get that far))
+expected: MQTT 3.1.1: test_retained_messages (publishes retained messages to unbound topics (TopicA/B, Topic/C, TopicA/C) and subscribes to wildcard +/+, closing the connection)
+expected: MQTT 3.1.1: test_unsubscribe (subscribes and publishes QoS 1 to unbound topics (TopicA, TopicA/B, Topic/C), closing the connection)
+pass: MQTT 3.1.1: the cases that passed [2 cases]

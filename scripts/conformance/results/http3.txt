@@ -1,4 +1,14 @@
 protocol: http3
-date: 2026-12-02T19:20:07Z
-commit: f000adf
-result: skipped: an HTTP/3 client (curl built with HTTP/3, aioquic's http3_client.py, or quiche-client) missing
+date: 2026-12-07T01:57:08Z
+commit: 744b1191
+tool: curl 8.2.1-DEV aioquic 1.9.3 quiche-client unknown
+result: passed 9, failed 0
+pass: curl: GET /healthz
+pass: curl: POST /c/deposit answers the balance
+pass: curl: GET /q/balance shows the command applied
+pass: aioquic: GET /healthz
+pass: aioquic: POST /c/deposit answers the balance
+pass: aioquic: GET /q/balance shows the command applied
+pass: quiche: GET /healthz
+pass: quiche: POST /c/deposit answers the balance
+pass: quiche: GET /q/balance shows the command applied
