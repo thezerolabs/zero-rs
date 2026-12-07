@@ -4561,7 +4561,10 @@ impl<A: App> GroupControl<A> {
         group_pin_limit: Option<u64>,
         inbox: &GroupInbox<A>,
     ) -> Result<(PartFollowers<A>, Arc<FollowerLagTable>), RuntimeError> {
-        let mut followers = PartFollowers::new(partition, CatchUpFollower::new(Vec::new()));
+        let mut followers = PartFollowers::new(
+            partition,
+            CatchUpFollower::new(Vec::new()).with_partition_rule(shared.placement.rule()),
+        );
         let newest = attach_standby(
             &shared.app,
             &shared.cfg,
@@ -4727,6 +4730,7 @@ impl<A: App> GroupControl<A> {
         let open = counted_readers(dirs.log.clone(), &tally);
         let engine_cfg = EngineConfig {
             partition,
+            partition_rule: shared.placement.rule(),
             ..shared.cfg.engine.clone()
         };
         let follower_inbox = self.follower_for(partition).clone();
