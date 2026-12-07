@@ -30,7 +30,7 @@ use zr_web::{PlainBinding, Router};
 
 use crate::admin::{
     Admin, AdminBinding, AdminCertPolicy, AdminCertVerifier, AdminRuntime, Certificates,
-    FnAdminRuntime, NO_NODE, NodeSnapshot, PartitionRole,
+    FnAdminRuntime, NO_NODE, NodeSnapshot, PartitionRole, RuntimeAdminBridge,
 };
 use crate::config::{AdminToken, Listener, Protocol, ServerConfig, TlsSettings};
 use crate::edge::{
@@ -1285,32 +1285,54 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         let admin = (!config.admin_listeners.is_empty())
             .then(|| Arc::new(Admin::new(certificates.clone())));
         let admin_runtime = admin.as_ref().map(|_| {
-            self.admin_runtime.take().unwrap_or_else(|| {
-                let handle = self.runtime.handle();
-                let node = certificates
-                    .peer()
-                    .map(PeerTls::me)
-                    .filter(|&n| n != NO_NODE);
-                Arc::new(FnAdminRuntime::new(move || {
-                    let count = handle.partitions();
-                    let mut partitions = Vec::with_capacity(count as usize);
-                    for partition in 0..count {
-                        let role = match handle.stats_snapshot(partition) {
-                            Some(stats) if stats.group.is_some() => "member",
-                            _ => "standalone",
-                        };
-                        partitions.push(PartitionRole {
-                            partition,
-                            role: role.to_string(),
-                        });
-                    }
-                    NodeSnapshot {
-                        node,
-                        cluster: None,
-                        partitions,
-                    }
-                }))
-            })
+            if let Some(rt_admin) = self.runtime.admin() {
+                let client_addr = addrs
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (p, _))| *p == Protocol::Native)
+                    .or_else(|| {
+                        addrs.iter().enumerate().find(|(at, (p, _))| {
+                            *p == Protocol::Https && !config.admin_listeners.contains(at)
+                        })
+                    })
+                    .map(|(_, (_, a))| a.to_string());
+                let admin_addr = config
+                    .admin_listeners
+                    .first()
+                    .and_then(|&at| addrs.get(at))
+                    .map(|(_, a)| a.to_string());
+                rt_admin.set_listener_addresses(client_addr, admin_addr);
+                self.admin_runtime
+                    .take()
+                    .unwrap_or_else(|| Arc::new(RuntimeAdminBridge::new(rt_admin)))
+            } else {
+                self.admin_runtime.take().unwrap_or_else(|| {
+                    let handle = self.runtime.handle();
+                    let node = certificates
+                        .peer()
+                        .map(PeerTls::me)
+                        .filter(|&n| n != NO_NODE);
+                    Arc::new(FnAdminRuntime::new(move || {
+                        let count = handle.partitions();
+                        let mut partitions = Vec::with_capacity(count as usize);
+                        for partition in 0..count {
+                            let role = match handle.stats_snapshot(partition) {
+                                Some(stats) if stats.group.is_some() => "member",
+                                _ => "standalone",
+                            };
+                            partitions.push(PartitionRole {
+                                partition,
+                                role: role.to_string(),
+                            });
+                        }
+                        NodeSnapshot {
+                            node,
+                            cluster: None,
+                            partitions,
+                        }
+                    }))
+                })
+            }
         });
         let has_local_admin = config
             .admin_listeners

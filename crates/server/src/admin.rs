@@ -40,6 +40,12 @@ use mio::Waker;
 use zr_core::Timestamp;
 use zr_gateway::{ChangeRefusal, ConnInfo, Message, Reply};
 use zr_http::{HttpBinding, HttpRequest, HttpResponse, State, Step};
+use zr_runtime::{
+    ActiveMembers, AddressUse, AdminCommand, AdminCommandStatus, AdminHandle, AdminOutcome,
+    AdminQueueError, AreaMark, ChangeAccepted, DEFAULT_CHANGE_HOLD, ExpectedChange, GroupRecord,
+    LearnerMove, MAX_CHANGE_HOLD, Member, MemberAddress, MemberChange, MemberRole, Members,
+    PartitionMembers, PartitionSlotState, Role,
+};
 use zr_transport::pki_types::{CertificateDer, DnsName, ServerName, UnixTime};
 use zr_transport::rustls;
 use zr_transport::rustls::client::danger::HandshakeSignatureValid;
@@ -68,6 +74,25 @@ pub(crate) const RETIRE_TOKEN_KEYS: &str = "/admin/retire-token-keys";
 pub(crate) const REVOKE_TOKEN: &str = "/admin/revoke-token";
 /// The operator's path that clears a token id revocation.
 pub(crate) const UNREVOKE_TOKEN: &str = "/admin/unrevoke-token";
+
+/// Prefix for read-only per-partition membership snapshots (`GET /admin/members/<partition>`).
+const MEMBERS_PREFIX: &str = "/admin/members/";
+/// Prefix for polling asynchronous runtime membership commands (`GET /admin/commands/<id>`).
+const COMMANDS_PREFIX: &str = "/admin/commands/";
+/// Multi-segment POST routes for runtime membership operations.
+const MEMBER_JOIN: &str = "/admin/members/join";
+const MEMBER_CHANGE: &str = "/admin/members/change";
+const MEMBER_DROP_CHANGE: &str = "/admin/members/drop-change";
+const MEMBER_DROP_PARTITION: &str = "/admin/members/drop-partition";
+const MEMBER_FORGET: &str = "/admin/members/forget";
+const MEMBER_NEW_GROUP: &str = "/admin/members/new-group";
+
+/// Maximum request body size accepted by membership administration POST routes.
+const MAX_MEMBER_BODY: usize = 16_384;
+/// Maximum members accepted in a membership request JSON array.
+const MAX_JSON_MEMBERS: usize = 32;
+/// Maximum addresses accepted per member in a membership request JSON array.
+const MAX_JSON_ADDRESSES: usize = 3;
 
 /// Node number reserved to mean no node (65,535).
 pub(crate) const NO_NODE: u16 = u16::MAX;
@@ -141,14 +166,72 @@ pub(crate) struct NodeSnapshot {
 }
 
 /// Binding seam through which [`AdminBinding`] reads last-published runtime
-/// state without blocking an edge thread.
-///
-/// Membership-change endpoints attach the runtime's administration handle in
-/// `server.rs` by implementing this trait.
+/// state and queues non-blocking membership commands without blocking an edge
+/// thread.
 pub(crate) trait AdminRuntime: Send + Sync {
     /// Returns the latest published node identity and held partitions without
     /// waiting on any partition thread or performing I/O.
     fn node_snapshot(&self) -> NodeSnapshot;
+
+    /// Returns the latest published membership snapshot for `partition`, or
+    /// `None` if this runtime is standalone or `partition` is out of range.
+    fn members(&self, _partition: u32) -> Option<PartitionMembers> {
+        None
+    }
+
+    /// Submits a membership command to the runtime's administration worker
+    /// without blocking, or returns `None` on a standalone runtime.
+    fn submit_command(&self, _command: AdminCommand) -> Option<Result<u64, AdminQueueError>> {
+        None
+    }
+
+    /// Polls the status of a previously submitted runtime membership command
+    /// without blocking, or returns `None` on a standalone runtime.
+    fn command_status(&self, _id: u64) -> Option<AdminCommandStatus> {
+        None
+    }
+}
+
+/// [`AdminRuntime`] backed directly by a replication group runtime's
+/// non-blocking [`AdminHandle`].
+pub(crate) struct RuntimeAdminBridge {
+    handle: AdminHandle,
+}
+
+impl RuntimeAdminBridge {
+    pub(crate) fn new(handle: AdminHandle) -> Self {
+        Self { handle }
+    }
+}
+
+impl AdminRuntime for RuntimeAdminBridge {
+    fn node_snapshot(&self) -> NodeSnapshot {
+        let snap = self.handle.node_snapshot();
+        NodeSnapshot {
+            node: (snap.node != NO_NODE).then_some(snap.node),
+            cluster: Some(snap.cluster_id),
+            partitions: snap
+                .partitions
+                .into_iter()
+                .map(|p| PartitionRole {
+                    partition: p.partition,
+                    role: p.role.to_string(),
+                })
+                .collect(),
+        }
+    }
+
+    fn members(&self, partition: u32) -> Option<PartitionMembers> {
+        self.handle.members(partition)
+    }
+
+    fn submit_command(&self, command: AdminCommand) -> Option<Result<u64, AdminQueueError>> {
+        Some(self.handle.submit(command))
+    }
+
+    fn command_status(&self, id: u64) -> Option<AdminCommandStatus> {
+        Some(self.handle.command_status(id))
+    }
 }
 
 /// [`AdminRuntime`] backed by a non-blocking snapshot closure.
@@ -475,6 +558,34 @@ enum Route {
     Node,
     ReloadTls,
     Token(TokenOpKind),
+    Members(u32),
+    CommandStatus(u64),
+    MemberJoin,
+    MemberChange,
+    MemberDropChange,
+    MemberDropPartition,
+    MemberForget,
+    MemberNewGroup,
+}
+
+fn parse_strict_u32(text: &str) -> Option<u32> {
+    if text.is_empty()
+        || !text.bytes().all(|b| b.is_ascii_digit())
+        || (text.len() > 1 && text.starts_with('0'))
+    {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn parse_strict_positive_u64(text: &str) -> Option<u64> {
+    if text.is_empty()
+        || !text.bytes().all(|b| b.is_ascii_digit())
+        || (text.len() > 1 && text.starts_with('0'))
+    {
+        return None;
+    }
+    text.parse().ok().filter(|&n| n > 0)
 }
 
 impl Route {
@@ -486,8 +597,41 @@ impl Route {
             RETIRE_TOKEN_KEYS => Some(Route::Token(TokenOpKind::Retire)),
             REVOKE_TOKEN => Some(Route::Token(TokenOpKind::Revoke)),
             UNREVOKE_TOKEN => Some(Route::Token(TokenOpKind::Unrevoke)),
-            _ => None,
+            MEMBER_JOIN => Some(Route::MemberJoin),
+            MEMBER_CHANGE => Some(Route::MemberChange),
+            MEMBER_DROP_CHANGE => Some(Route::MemberDropChange),
+            MEMBER_DROP_PARTITION => Some(Route::MemberDropPartition),
+            MEMBER_FORGET => Some(Route::MemberForget),
+            MEMBER_NEW_GROUP => Some(Route::MemberNewGroup),
+            _ => {
+                if let Some(rest) = path.strip_prefix(MEMBERS_PREFIX) {
+                    parse_strict_u32(rest).map(Route::Members)
+                } else if let Some(rest) = path.strip_prefix(COMMANDS_PREFIX) {
+                    parse_strict_positive_u64(rest).map(Route::CommandStatus)
+                } else {
+                    None
+                }
+            }
         }
+    }
+
+    fn is_read_only(self) -> bool {
+        matches!(
+            self,
+            Route::Node | Route::Members(_) | Route::CommandStatus(_)
+        )
+    }
+
+    fn is_member_post(self) -> bool {
+        matches!(
+            self,
+            Route::MemberJoin
+                | Route::MemberChange
+                | Route::MemberDropChange
+                | Route::MemberDropPartition
+                | Route::MemberForget
+                | Route::MemberNewGroup
+        )
     }
 }
 
@@ -1472,7 +1616,86 @@ impl<'a> JsonCursor<'a> {
 
     fn parse_u32(&mut self) -> Result<u32, &'static str> {
         let value = self.parse_u64()?;
-        u32::try_from(value).map_err(|_| "key id exceeds u32::MAX")
+        u32::try_from(value).map_err(|_| "integer exceeds u32::MAX")
+    }
+
+    fn parse_u16(&mut self) -> Result<u16, &'static str> {
+        let value = self.parse_u64()?;
+        u16::try_from(value).map_err(|_| "integer exceeds u16::MAX")
+    }
+
+    fn try_parse_null(&mut self) -> bool {
+        if self.rest.starts_with(b"null") {
+            self.rest = &self.rest[4..];
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_array(
+        &mut self,
+        max: usize,
+        mut on_item: impl FnMut(&mut JsonCursor<'a>) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        self.expect(b'[')?;
+        self.skip_ws();
+        if self.rest.first() == Some(&b']') {
+            self.rest = &self.rest[1..];
+            return Ok(());
+        }
+        let mut count = 0usize;
+        loop {
+            if count >= max {
+                return Err("array exceeds maximum count");
+            }
+            on_item(self)?;
+            count += 1;
+            self.skip_ws();
+            match self.rest.first() {
+                Some(&b',') => {
+                    self.rest = &self.rest[1..];
+                    self.skip_ws();
+                }
+                Some(&b']') => {
+                    self.rest = &self.rest[1..];
+                    return Ok(());
+                }
+                _ => return Err("malformed JSON array"),
+            }
+        }
+    }
+
+    fn parse_nested_object(
+        &mut self,
+        mut on_field: impl FnMut(&str, &mut JsonCursor<'a>) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        self.skip_ws();
+        self.expect(b'{')?;
+        self.skip_ws();
+        if self.rest.first() == Some(&b'}') {
+            self.rest = &self.rest[1..];
+            return Ok(());
+        }
+        loop {
+            let key = self.parse_plain_string()?;
+            self.skip_ws();
+            self.expect(b':')?;
+            self.skip_ws();
+            on_field(key, self)?;
+            self.skip_ws();
+            match self.rest.first() {
+                Some(&b',') => {
+                    self.rest = &self.rest[1..];
+                    self.skip_ws();
+                }
+                Some(&b'}') => {
+                    self.rest = &self.rest[1..];
+                    return Ok(());
+                }
+                _ => return Err("malformed JSON object"),
+            }
+        }
     }
 
     fn parse_u32_array(&mut self, max: usize) -> Result<Vec<u32>, &'static str> {
@@ -1563,6 +1786,952 @@ fn decode_hex_16(text: &str) -> Result<[u8; 16], &'static str> {
 
 fn bad_json(why: &str) -> HttpResponse {
     error_response(400, "badrequest", why)
+}
+
+fn address_use_name(use_kind: AddressUse) -> &'static str {
+    match use_kind {
+        AddressUse::Peer => "peer",
+        AddressUse::Client => "client",
+        AddressUse::Admin => "admin",
+    }
+}
+
+fn parse_address_use(text: &str) -> Result<AddressUse, &'static str> {
+    match text {
+        "peer" => Ok(AddressUse::Peer),
+        "client" => Ok(AddressUse::Client),
+        "admin" => Ok(AddressUse::Admin),
+        _ => Err("address use must be 'peer', 'client', or 'admin'"),
+    }
+}
+
+fn parse_member_address(c: &mut JsonCursor<'_>) -> Result<MemberAddress, &'static str> {
+    let mut use_kind: Option<AddressUse> = None;
+    let mut address: Option<String> = None;
+    c.parse_nested_object(|field, cur| match field {
+        "use" => {
+            if use_kind.is_some() {
+                return Err("duplicate field 'use'");
+            }
+            use_kind = Some(parse_address_use(cur.parse_plain_string()?)?);
+            Ok(())
+        }
+        "address" => {
+            if address.is_some() {
+                return Err("duplicate field 'address'");
+            }
+            address = Some(cur.parse_plain_string()?.to_string());
+            Ok(())
+        }
+        _ => Err("unknown field in address object"),
+    })?;
+    let use_kind = use_kind.ok_or("missing required field 'use'")?;
+    let address = address.ok_or("missing required field 'address'")?;
+    MemberAddress::new(use_kind, address)
+}
+
+fn parse_member_addresses(c: &mut JsonCursor<'_>) -> Result<Vec<MemberAddress>, &'static str> {
+    let mut out = Vec::new();
+    c.parse_array(MAX_JSON_ADDRESSES, |cur| {
+        out.push(parse_member_address(cur)?);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+fn parse_member(c: &mut JsonCursor<'_>) -> Result<Member, &'static str> {
+    let mut node: Option<u16> = None;
+    let mut stint: Option<u64> = None;
+    let mut addresses: Option<Vec<MemberAddress>> = None;
+    c.parse_nested_object(|field, cur| match field {
+        "node" => {
+            if node.is_some() {
+                return Err("duplicate field 'node'");
+            }
+            node = Some(cur.parse_u16()?);
+            Ok(())
+        }
+        "stint" => {
+            if stint.is_some() {
+                return Err("duplicate field 'stint'");
+            }
+            stint = Some(cur.parse_u64()?);
+            Ok(())
+        }
+        "addresses" => {
+            if addresses.is_some() {
+                return Err("duplicate field 'addresses'");
+            }
+            addresses = Some(parse_member_addresses(cur)?);
+            Ok(())
+        }
+        _ => Err("unknown field in member object"),
+    })?;
+    let node = node.ok_or("missing required field 'node'")?;
+    let stint = stint.ok_or("missing required field 'stint'")?;
+    let addresses = addresses.unwrap_or_default();
+    Member::new(node, stint, addresses)
+}
+
+fn parse_members(c: &mut JsonCursor<'_>) -> Result<Members, &'static str> {
+    let mut list = Vec::new();
+    c.parse_array(MAX_JSON_MEMBERS, |cur| {
+        list.push(parse_member(cur)?);
+        Ok(())
+    })?;
+    Members::from_vec(list)
+}
+
+fn parse_group_record(c: &mut JsonCursor<'_>) -> Result<GroupRecord, &'static str> {
+    let mut epoch: Option<u32> = None;
+    let mut q: Option<u64> = None;
+    let mut hash: Option<u64> = None;
+    let mut first_view: Option<u64> = None;
+    let mut members: Option<Members> = None;
+    c.parse_nested_object(|field, cur| match field {
+        "epoch" => {
+            if epoch.is_some() {
+                return Err("duplicate field 'epoch'");
+            }
+            epoch = Some(cur.parse_u32()?);
+            Ok(())
+        }
+        "q" => {
+            if q.is_some() {
+                return Err("duplicate field 'q'");
+            }
+            q = Some(cur.parse_u64()?);
+            Ok(())
+        }
+        "hash" => {
+            if hash.is_some() {
+                return Err("duplicate field 'hash'");
+            }
+            hash = Some(cur.parse_u64()?);
+            Ok(())
+        }
+        "first_view" => {
+            if first_view.is_some() {
+                return Err("duplicate field 'first_view'");
+            }
+            first_view = Some(cur.parse_u64()?);
+            Ok(())
+        }
+        "members" => {
+            if members.is_some() {
+                return Err("duplicate field 'members'");
+            }
+            members = Some(parse_members(cur)?);
+            Ok(())
+        }
+        _ => Err("unknown field in group record"),
+    })?;
+    let record = GroupRecord {
+        epoch: epoch.ok_or("missing required field 'epoch'")?,
+        q: q.ok_or("missing required field 'q'")?,
+        hash: hash.ok_or("missing required field 'hash'")?,
+        first_view: first_view.ok_or("missing required field 'first_view'")?,
+        members: members.ok_or("missing required field 'members'")?,
+    };
+    record.check(MAX_JSON_ADDRESSES)?;
+    Ok(record)
+}
+
+fn parse_replace_pair(c: &mut JsonCursor<'_>) -> Result<Option<(u16, u64)>, &'static str> {
+    if c.try_parse_null() {
+        return Ok(None);
+    }
+    let mut node: Option<u16> = None;
+    let mut stint: Option<u64> = None;
+    c.parse_nested_object(|field, cur| match field {
+        "node" => {
+            if node.is_some() {
+                return Err("duplicate field 'node'");
+            }
+            node = Some(cur.parse_u16()?);
+            Ok(())
+        }
+        "stint" => {
+            if stint.is_some() {
+                return Err("duplicate field 'stint'");
+            }
+            stint = Some(cur.parse_u64()?);
+            Ok(())
+        }
+        _ => Err("unknown field in replace descriptor"),
+    })?;
+    let node = node.ok_or("missing required field 'node'")?;
+    let stint = stint.ok_or("missing required field 'stint'")?;
+    Ok(Some((node, stint)))
+}
+
+fn parse_expected_change(c: &mut JsonCursor<'_>) -> Result<Option<ExpectedChange>, &'static str> {
+    if c.try_parse_null() {
+        return Ok(None);
+    }
+    let mut kind: Option<String> = None;
+    let mut node: Option<u16> = None;
+    let mut stint: Option<u64> = None;
+    let mut old_node: Option<u16> = None;
+    let mut old_stint: Option<u64> = None;
+    let mut new_node: Option<u16> = None;
+    let mut new_stint: Option<u64> = None;
+    c.parse_nested_object(|field, cur| match field {
+        "kind" => {
+            if kind.is_some() {
+                return Err("duplicate field 'kind'");
+            }
+            kind = Some(cur.parse_plain_string()?.to_string());
+            Ok(())
+        }
+        "node" => {
+            if node.is_some() {
+                return Err("duplicate field 'node'");
+            }
+            node = Some(cur.parse_u16()?);
+            Ok(())
+        }
+        "stint" => {
+            if stint.is_some() {
+                return Err("duplicate field 'stint'");
+            }
+            stint = Some(cur.parse_u64()?);
+            Ok(())
+        }
+        "old_node" => {
+            if old_node.is_some() {
+                return Err("duplicate field 'old_node'");
+            }
+            old_node = Some(cur.parse_u16()?);
+            Ok(())
+        }
+        "old_stint" => {
+            if old_stint.is_some() {
+                return Err("duplicate field 'old_stint'");
+            }
+            old_stint = Some(cur.parse_u64()?);
+            Ok(())
+        }
+        "new_node" => {
+            if new_node.is_some() {
+                return Err("duplicate field 'new_node'");
+            }
+            new_node = Some(cur.parse_u16()?);
+            Ok(())
+        }
+        "new_stint" => {
+            if new_stint.is_some() {
+                return Err("duplicate field 'new_stint'");
+            }
+            new_stint = Some(cur.parse_u64()?);
+            Ok(())
+        }
+        _ => Err("unknown field in expected change object"),
+    })?;
+    let kind = kind.ok_or("missing required field 'kind'")?;
+    let expected = match kind.as_str() {
+        "add" => ExpectedChange::Add {
+            node: node.ok_or("missing required field 'node'")?,
+            stint: stint.ok_or("missing required field 'stint'")?,
+        },
+        "remove" => ExpectedChange::Remove {
+            node: node.ok_or("missing required field 'node'")?,
+            stint: stint.ok_or("missing required field 'stint'")?,
+        },
+        "new_address" => ExpectedChange::NewAddress {
+            node: node.ok_or("missing required field 'node'")?,
+            stint: stint.ok_or("missing required field 'stint'")?,
+        },
+        "learner" => ExpectedChange::Learner {
+            node: node.ok_or("missing required field 'node'")?,
+            stint: stint.ok_or("missing required field 'stint'")?,
+        },
+        "replace" => ExpectedChange::Replace {
+            old_node: old_node.ok_or("missing required field 'old_node'")?,
+            old_stint: old_stint.ok_or("missing required field 'old_stint'")?,
+            new_node: new_node.ok_or("missing required field 'new_node'")?,
+            new_stint: new_stint.ok_or("missing required field 'new_stint'")?,
+        },
+        _ => return Err("unknown expected change kind"),
+    };
+    Ok(Some(expected))
+}
+
+fn parse_expected_move(c: &mut JsonCursor<'_>) -> Result<Option<LearnerMove>, &'static str> {
+    if c.try_parse_null() {
+        return Ok(None);
+    }
+    let mut replace: Option<Option<(u16, u64)>> = None;
+    c.parse_nested_object(|field, cur| match field {
+        "replace" => {
+            if replace.is_some() {
+                return Err("duplicate field 'replace'");
+            }
+            replace = Some(parse_replace_pair(cur)?);
+            Ok(())
+        }
+        _ => Err("unknown field in expected_move object"),
+    })?;
+    Ok(Some(LearnerMove {
+        replace: replace.unwrap_or(None),
+    }))
+}
+
+fn parse_member_command(route: Route, body: &[u8]) -> Result<AdminCommand, HttpResponse> {
+    let mut cursor = JsonCursor::new(body).map_err(bad_json)?;
+    match route {
+        Route::MemberJoin => {
+            let mut partition: Option<u32> = None;
+            let mut record: Option<GroupRecord> = None;
+            let mut replace: Option<Option<(u16, u64)>> = None;
+            cursor
+                .parse_object(|field, c| match field {
+                    "partition" => {
+                        if partition.is_some() {
+                            return Err("duplicate field 'partition'");
+                        }
+                        partition = Some(c.parse_u32()?);
+                        Ok(())
+                    }
+                    "record" => {
+                        if record.is_some() {
+                            return Err("duplicate field 'record'");
+                        }
+                        record = Some(parse_group_record(c)?);
+                        Ok(())
+                    }
+                    "replace" => {
+                        if replace.is_some() {
+                            return Err("duplicate field 'replace'");
+                        }
+                        replace = Some(parse_replace_pair(c)?);
+                        Ok(())
+                    }
+                    _ => Err("unknown field in join request"),
+                })
+                .map_err(bad_json)?;
+            Ok(AdminCommand::Join {
+                partition: partition
+                    .ok_or_else(|| bad_json("missing required field 'partition'"))?,
+                record: record.ok_or_else(|| bad_json("missing required field 'record'"))?,
+                move_for: LearnerMove {
+                    replace: replace.unwrap_or(None),
+                },
+            })
+        }
+        Route::MemberChange => {
+            let mut partition: Option<u32> = None;
+            let mut kind: Option<String> = None;
+            let mut hold_ns: Option<u64> = None;
+            let mut member: Option<Member> = None;
+            let mut node: Option<u16> = None;
+            let mut stint: Option<u64> = None;
+            let mut old_node: Option<u16> = None;
+            let mut old_stint: Option<u64> = None;
+            let mut new_member: Option<Member> = None;
+            let mut addresses: Option<Vec<MemberAddress>> = None;
+            cursor
+                .parse_object(|field, c| match field {
+                    "partition" => {
+                        if partition.is_some() {
+                            return Err("duplicate field 'partition'");
+                        }
+                        partition = Some(c.parse_u32()?);
+                        Ok(())
+                    }
+                    "kind" => {
+                        if kind.is_some() {
+                            return Err("duplicate field 'kind'");
+                        }
+                        kind = Some(c.parse_plain_string()?.to_string());
+                        Ok(())
+                    }
+                    "hold_ns" => {
+                        if hold_ns.is_some() {
+                            return Err("duplicate field 'hold_ns'");
+                        }
+                        hold_ns = Some(c.parse_u64()?);
+                        Ok(())
+                    }
+                    "member" => {
+                        if member.is_some() {
+                            return Err("duplicate field 'member'");
+                        }
+                        member = Some(parse_member(c)?);
+                        Ok(())
+                    }
+                    "node" => {
+                        if node.is_some() {
+                            return Err("duplicate field 'node'");
+                        }
+                        node = Some(c.parse_u16()?);
+                        Ok(())
+                    }
+                    "stint" => {
+                        if stint.is_some() {
+                            return Err("duplicate field 'stint'");
+                        }
+                        stint = Some(c.parse_u64()?);
+                        Ok(())
+                    }
+                    "old_node" => {
+                        if old_node.is_some() {
+                            return Err("duplicate field 'old_node'");
+                        }
+                        old_node = Some(c.parse_u16()?);
+                        Ok(())
+                    }
+                    "old_stint" => {
+                        if old_stint.is_some() {
+                            return Err("duplicate field 'old_stint'");
+                        }
+                        old_stint = Some(c.parse_u64()?);
+                        Ok(())
+                    }
+                    "new" => {
+                        if new_member.is_some() {
+                            return Err("duplicate field 'new'");
+                        }
+                        new_member = Some(parse_member(c)?);
+                        Ok(())
+                    }
+                    "addresses" => {
+                        if addresses.is_some() {
+                            return Err("duplicate field 'addresses'");
+                        }
+                        addresses = Some(parse_member_addresses(c)?);
+                        Ok(())
+                    }
+                    _ => Err("unknown field in change request"),
+                })
+                .map_err(bad_json)?;
+            let partition =
+                partition.ok_or_else(|| bad_json("missing required field 'partition'"))?;
+            let hold = hold_ns.unwrap_or(DEFAULT_CHANGE_HOLD);
+            if hold > MAX_CHANGE_HOLD {
+                return Err(bad_json("hold_ns exceeds maximum 60 seconds"));
+            }
+            let kind = kind.ok_or_else(|| bad_json("missing required field 'kind'"))?;
+            let change = match kind.as_str() {
+                "add" => MemberChange::Add(
+                    member.ok_or_else(|| bad_json("missing required field 'member'"))?,
+                ),
+                "remove" => MemberChange::Remove {
+                    node: node.ok_or_else(|| bad_json("missing required field 'node'"))?,
+                    stint: stint.ok_or_else(|| bad_json("missing required field 'stint'"))?,
+                },
+                "replace" => MemberChange::Replace {
+                    old_node: old_node
+                        .ok_or_else(|| bad_json("missing required field 'old_node'"))?,
+                    old_stint: old_stint
+                        .ok_or_else(|| bad_json("missing required field 'old_stint'"))?,
+                    new: new_member.ok_or_else(|| bad_json("missing required field 'new'"))?,
+                },
+                "new_address" => MemberChange::NewAddress {
+                    node: node.ok_or_else(|| bad_json("missing required field 'node'"))?,
+                    stint: stint.ok_or_else(|| bad_json("missing required field 'stint'"))?,
+                    addresses: addresses
+                        .ok_or_else(|| bad_json("missing required field 'addresses'"))?,
+                },
+                _ => return Err(bad_json("unknown change kind")),
+            };
+            Ok(AdminCommand::Change {
+                partition,
+                change,
+                hold,
+            })
+        }
+        Route::MemberDropChange => {
+            let mut partition: Option<u32> = None;
+            let mut expected: Option<Option<ExpectedChange>> = None;
+            cursor
+                .parse_object(|field, c| match field {
+                    "partition" => {
+                        if partition.is_some() {
+                            return Err("duplicate field 'partition'");
+                        }
+                        partition = Some(c.parse_u32()?);
+                        Ok(())
+                    }
+                    "expected" => {
+                        if expected.is_some() {
+                            return Err("duplicate field 'expected'");
+                        }
+                        expected = Some(parse_expected_change(c)?);
+                        Ok(())
+                    }
+                    _ => Err("unknown field in drop-change request"),
+                })
+                .map_err(bad_json)?;
+            Ok(AdminCommand::DropChange {
+                partition: partition
+                    .ok_or_else(|| bad_json("missing required field 'partition'"))?,
+                expected: expected.unwrap_or(None),
+            })
+        }
+        Route::MemberDropPartition => {
+            let mut partition: Option<u32> = None;
+            let mut stint: Option<Option<u64>> = None;
+            let mut expected_move: Option<Option<LearnerMove>> = None;
+            cursor
+                .parse_object(|field, c| match field {
+                    "partition" => {
+                        if partition.is_some() {
+                            return Err("duplicate field 'partition'");
+                        }
+                        partition = Some(c.parse_u32()?);
+                        Ok(())
+                    }
+                    "stint" => {
+                        if stint.is_some() {
+                            return Err("duplicate field 'stint'");
+                        }
+                        if c.try_parse_null() {
+                            stint = Some(None);
+                        } else {
+                            stint = Some(Some(c.parse_u64()?));
+                        }
+                        Ok(())
+                    }
+                    "expected_move" => {
+                        if expected_move.is_some() {
+                            return Err("duplicate field 'expected_move'");
+                        }
+                        expected_move = Some(parse_expected_move(c)?);
+                        Ok(())
+                    }
+                    _ => Err("unknown field in drop-partition request"),
+                })
+                .map_err(bad_json)?;
+            Ok(AdminCommand::DropPartition {
+                partition: partition
+                    .ok_or_else(|| bad_json("missing required field 'partition'"))?,
+                stint: stint.unwrap_or(None),
+                expected_move: expected_move.unwrap_or(None),
+            })
+        }
+        Route::MemberForget => {
+            let mut partition: Option<u32> = None;
+            cursor
+                .parse_object(|field, c| match field {
+                    "partition" => {
+                        if partition.is_some() {
+                            return Err("duplicate field 'partition'");
+                        }
+                        partition = Some(c.parse_u32()?);
+                        Ok(())
+                    }
+                    _ => Err("unknown field in forget request"),
+                })
+                .map_err(bad_json)?;
+            Ok(AdminCommand::Forget {
+                partition: partition
+                    .ok_or_else(|| bad_json("missing required field 'partition'"))?,
+            })
+        }
+        Route::MemberNewGroup => {
+            let mut partition: Option<u32> = None;
+            let mut members: Option<Members> = None;
+            cursor
+                .parse_object(|field, c| match field {
+                    "partition" => {
+                        if partition.is_some() {
+                            return Err("duplicate field 'partition'");
+                        }
+                        partition = Some(c.parse_u32()?);
+                        Ok(())
+                    }
+                    "members" => {
+                        if members.is_some() {
+                            return Err("duplicate field 'members'");
+                        }
+                        members = Some(parse_members(c)?);
+                        Ok(())
+                    }
+                    _ => Err("unknown field in new-group request"),
+                })
+                .map_err(bad_json)?;
+            Ok(AdminCommand::NewGroup {
+                partition: partition
+                    .ok_or_else(|| bad_json("missing required field 'partition'"))?,
+                members: members.ok_or_else(|| bad_json("missing required field 'members'"))?,
+            })
+        }
+        _ => Err(error_response(404, "notfound", "no such resource")),
+    }
+}
+
+fn push_member_addresses(out: &mut String, addrs: &[MemberAddress]) {
+    out.push('[');
+    for (i, a) in addrs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"use\":\"{}\",\"address\":",
+            address_use_name(a.use_kind)
+        );
+        json_string(out, &a.address);
+        out.push('}');
+    }
+    out.push(']');
+}
+
+fn push_member(out: &mut String, m: &Member) {
+    let _ = write!(
+        out,
+        "{{\"node\":{},\"stint\":{},\"addresses\":",
+        m.node, m.stint
+    );
+    push_member_addresses(out, &m.addresses);
+    out.push('}');
+}
+
+fn push_members(out: &mut String, members: &Members) {
+    out.push('[');
+    for (i, m) in members.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_member(out, m);
+    }
+    out.push(']');
+}
+
+fn push_group_record(out: &mut String, rec: &GroupRecord) {
+    let _ = write!(
+        out,
+        "{{\"epoch\":{},\"q\":{},\"hash\":{},\"first_view\":{},\"members\":",
+        rec.epoch, rec.q, rec.hash, rec.first_view
+    );
+    push_members(out, &rec.members);
+    out.push('}');
+}
+
+fn push_opt_str(out: &mut String, value: Option<&str>) {
+    match value {
+        Some(text) => json_string(out, text),
+        None => out.push_str("null"),
+    }
+}
+
+fn push_replace_opt(out: &mut String, replace: Option<(u16, u64)>) {
+    match replace {
+        Some((node, stint)) => {
+            let _ = write!(out, "{{\"node\":{node},\"stint\":{stint}}}");
+        }
+        None => out.push_str("null"),
+    }
+}
+
+fn push_member_change(out: &mut String, change: &MemberChange) {
+    match change {
+        MemberChange::Add(m) => {
+            out.push_str("{\"kind\":\"add\",\"member\":");
+            push_member(out, m);
+            out.push('}');
+        }
+        MemberChange::Remove { node, stint } => {
+            let _ = write!(
+                out,
+                "{{\"kind\":\"remove\",\"node\":{node},\"stint\":{stint}}}"
+            );
+        }
+        MemberChange::Replace {
+            old_node,
+            old_stint,
+            new,
+        } => {
+            let _ = write!(
+                out,
+                "{{\"kind\":\"replace\",\"old_node\":{old_node},\"old_stint\":{old_stint},\"new\":"
+            );
+            push_member(out, new);
+            out.push('}');
+        }
+        MemberChange::NewAddress {
+            node,
+            stint,
+            addresses,
+        } => {
+            let _ = write!(
+                out,
+                "{{\"kind\":\"new_address\",\"node\":{node},\"stint\":{stint},\"addresses\":"
+            );
+            push_member_addresses(out, addresses);
+            out.push('}');
+        }
+    }
+}
+
+fn member_role_name(role: MemberRole) -> &'static str {
+    match role {
+        MemberRole::Member => "member",
+        MemberRole::Learner => "learner",
+        MemberRole::Retired => "retired",
+    }
+}
+
+fn consensus_role_name(role: Role) -> &'static str {
+    match role {
+        Role::Primary => "primary",
+        Role::Backup => "backup",
+        Role::ViewChange => "view_change",
+        Role::Recovering => "recovering",
+        Role::Stopped => "stopped",
+    }
+}
+
+fn push_active_members(out: &mut String, active: &ActiveMembers) {
+    let info = &active.info;
+    let _ = write!(
+        out,
+        "\"state\":\"active\",\"role\":\"{}\",\"consensus_role\":\"{}\",\"stint\":{},\"epoch\":{},\"durable_epoch\":",
+        member_role_name(info.role),
+        consensus_role_name(active.consensus_role),
+        info.stint,
+        info.record.epoch,
+    );
+    match active.durable_epoch {
+        Some(ep) => {
+            let _ = write!(out, "{ep}");
+        }
+        None => out.push_str("null"),
+    }
+    let _ = write!(out, ",\"view\":{},\"leader\":", active.view);
+    match active.leader {
+        Some(node) => {
+            let _ = write!(out, "{node}");
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"leader_admin\":");
+    push_opt_str(out, active.leader_admin.as_deref());
+    out.push_str(",\"mark\":");
+    match info.mark {
+        AreaMark::None => out.push_str("\"none\""),
+        AreaMark::Healing => out.push_str("\"healing\""),
+        AreaMark::Mark(m) => {
+            let _ = write!(out, "{{\"view\":{},\"position\":{}}}", m.view, m.position);
+        }
+    }
+    let _ = write!(out, ",\"survives\":{},\"wait_reason\":", info.survives);
+    push_opt_str(out, info.wait_reason);
+    let _ = write!(
+        out,
+        ",\"commit\":{},\"readable\":{},\"held\":{},\"record\":",
+        active.commit, active.readable, active.held
+    );
+    push_group_record(out, &info.record);
+    out.push_str(",\"learner_move\":");
+    match active.learner_move {
+        Some(lm) => {
+            out.push_str("{\"replace\":");
+            push_replace_opt(out, lm.move_for.replace);
+            let _ = write!(out, ",\"joined_at_ms\":{}}}", lm.joined_at_ms);
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"pending\":");
+    match &info.pending {
+        Some(p) => {
+            out.push_str("{\"change\":");
+            push_member_change(out, &p.change);
+            out.push_str(",\"proposed\":");
+            push_members(out, &p.proposed);
+            let _ = write!(
+                out,
+                ",\"hold_ns\":{},\"holding\":{},\"handed_out\":{},\"learner_held\":",
+                p.hold, p.holding, p.handed_out
+            );
+            match p.learner_held {
+                Some(h) => {
+                    let _ = write!(out, "{h}");
+                }
+                None => out.push_str("null"),
+            }
+            out.push_str(",\"blocked_reason\":");
+            push_opt_str(out, p.blocked_reason.as_deref());
+            out.push_str(",\"not_converging\":");
+            match p.not_converging {
+                Some(nc) => {
+                    let _ = write!(
+                        out,
+                        "{{\"distance\":{},\"learner_rate\":{},\"load_rate\":{},\"needed_hold_ns\":",
+                        nc.distance, nc.learner_rate, nc.load_rate
+                    );
+                    match nc.needed_hold {
+                        Some(ns) => {
+                            let _ = write!(out, "{ns}");
+                        }
+                        None => out.push_str("null"),
+                    }
+                    out.push('}');
+                }
+                None => out.push_str("null"),
+            }
+            out.push('}');
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"open_entry\":");
+    match &info.open_entry {
+        Some(o) => {
+            let _ = write!(
+                out,
+                "{{\"position\":{},\"epoch\":{},\"batch_view\":{},\"proposed\":",
+                o.position, o.epoch, o.batch_view
+            );
+            push_members(out, &o.proposed);
+            out.push_str(",\"waiting_old\":[");
+            for (i, &(n, s)) in o.waiting_old.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{{\"node\":{n},\"stint\":{s}}}");
+            }
+            out.push_str("],\"waiting_new\":[");
+            for (i, &(n, s)) in o.waiting_new.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{{\"node\":{n},\"stint\":{s}}}");
+            }
+            let _ = write!(
+                out,
+                "],\"old_have\":{},\"old_need\":{},\"new_have\":{},\"new_need\":{}}}",
+                o.old_have, o.old_need, o.new_have, o.new_need
+            );
+        }
+        None => out.push_str("null"),
+    }
+}
+
+fn format_partition_members(snap: &PartitionMembers) -> String {
+    let mut out = String::with_capacity(256);
+    let _ = write!(
+        out,
+        "{{\"partition\":{},\"cluster\":{},\"node\":{},",
+        snap.partition, snap.cluster_id, snap.node
+    );
+    match &snap.state {
+        PartitionSlotState::Empty => {
+            out.push_str("\"state\":\"empty\",\"role\":\"none\"");
+        }
+        PartitionSlotState::Retired {
+            stint,
+            record,
+            durable_epoch,
+            forgotten,
+        } => {
+            let _ = write!(
+                out,
+                "\"state\":\"retired\",\"role\":\"retired\",\"stint\":{stint},\"epoch\":{},\"durable_epoch\":{durable_epoch},\"forgotten\":{forgotten},\"survives\":{},\"record\":",
+                record.epoch,
+                record.members.survives(),
+            );
+            push_group_record(&mut out, record);
+        }
+        PartitionSlotState::Active(active) => {
+            push_active_members(&mut out, active);
+        }
+    }
+    out.push('}');
+    out
+}
+
+fn format_command_status(id: u64, status: AdminCommandStatus) -> HttpResponse {
+    match status {
+        AdminCommandStatus::Pending => {
+            HttpResponse::json(200, format!("{{\"command\":{id},\"status\":\"pending\"}}"))
+        }
+        AdminCommandStatus::Unknown => {
+            error_response(404, "notfound", &format!("unknown command id {id}"))
+        }
+        AdminCommandStatus::Gone => error_response(
+            410,
+            "gone",
+            &format!("command {id} completed earlier and is no longer retained"),
+        ),
+        AdminCommandStatus::Done(outcome) => {
+            let mut out = format!("{{\"command\":{id},\"status\":\"done\",\"outcome\":");
+            match outcome {
+                AdminOutcome::Joined(j) => {
+                    let _ = write!(
+                        out,
+                        "{{\"kind\":\"joined\",\"partition\":{},\"node\":{},\"stint\":{},\"already_learner\":{},\"addresses\":",
+                        j.partition, j.node, j.stint, j.already_learner
+                    );
+                    push_member_addresses(&mut out, &j.addresses);
+                    out.push_str(",\"replace\":");
+                    push_replace_opt(&mut out, j.move_for.replace);
+                    out.push('}');
+                }
+                AdminOutcome::Changed(acc) => {
+                    let state = match acc {
+                        ChangeAccepted::Done => "done",
+                        ChangeAccepted::UnderWay => "under_way",
+                    };
+                    let _ = write!(out, "{{\"kind\":\"changed\",\"state\":\"{state}\"}}");
+                }
+                AdminOutcome::DroppedChange(dropped) => {
+                    let _ = write!(out, "{{\"kind\":\"dropped_change\",\"dropped\":{dropped}}}");
+                }
+                AdminOutcome::DroppedPartition(dropped) => {
+                    let _ = write!(
+                        out,
+                        "{{\"kind\":\"dropped_partition\",\"dropped\":{dropped}}}"
+                    );
+                }
+                AdminOutcome::Forgotten(f) => {
+                    let _ = write!(
+                        out,
+                        "{{\"kind\":\"forgotten\",\"partition\":{},\"deleted_data\":{},\"kept_tombstone\":{},\"epoch\":",
+                        f.partition, f.deleted_data, f.kept_tombstone
+                    );
+                    match f.epoch {
+                        Some(ep) => {
+                            let _ = write!(out, "{ep}");
+                        }
+                        None => out.push_str("null"),
+                    }
+                    out.push('}');
+                }
+                AdminOutcome::Formed(f) => {
+                    let _ = write!(
+                        out,
+                        "{{\"kind\":\"formed\",\"partition\":{},\"epoch\":{},\"already_formed\":{},\"members\":",
+                        f.partition, f.epoch, f.already_formed
+                    );
+                    push_members(&mut out, &f.members);
+                    out.push('}');
+                }
+            }
+            out.push('}');
+            HttpResponse::json(200, out)
+        }
+        AdminCommandStatus::Refused(err) => {
+            let reason = err.reason_code();
+            let (leader, leader_admin) = err.leader_hint();
+            let detail = cap_detail(err.to_string());
+            let mut out = format!(
+                "{{\"command\":{id},\"status\":\"refused\",\"reason\":\"{reason}\",\"leader\":"
+            );
+            match leader {
+                Some(n) => {
+                    let _ = write!(out, "{n}");
+                }
+                None => out.push_str("null"),
+            }
+            out.push_str(",\"leader_admin\":");
+            push_opt_str(&mut out, leader_admin);
+            out.push_str(",\"detail\":");
+            json_string(&mut out, &detail);
+            out.push('}');
+            HttpResponse::json(200, out)
+        }
+    }
 }
 
 fn token_job_of(kind: TokenOpKind, request: &HttpRequest) -> Result<TokenJob, HttpResponse> {
@@ -1694,14 +2863,16 @@ impl AdminBinding {
             };
             return Err(response.header("cache-control", "no-store"));
         }
-        if route == Route::Node {
+        if route.is_read_only() {
             return match head.method_str() {
                 "GET" | "HEAD" => {
                     if !head.query.is_empty() {
-                        Err(
-                            error_response(400, "badrequest", "node takes no query parameters")
-                                .header("cache-control", "no-store"),
+                        Err(error_response(
+                            400,
+                            "badrequest",
+                            "this administration resource takes no query parameters",
                         )
+                        .header("cache-control", "no-store"))
                     } else {
                         Ok(route)
                     }
@@ -1709,9 +2880,50 @@ impl AdminBinding {
                 _ => Err(error_response(
                     405,
                     "methodnotallowed",
-                    "use GET or HEAD to read node identity and partition roles",
+                    "use GET or HEAD to read this administration resource",
                 )
                 .header("allow", "GET, HEAD")
+                .header("cache-control", "no-store")),
+            };
+        }
+        if route.is_member_post() {
+            return match head.method_str() {
+                "POST" => {
+                    if head.headers.get(OPERATOR_HEADER).is_none() {
+                        return Err(error_response(
+                            403,
+                            "forbidden",
+                            "a request that changes something carries the header x-zr-admin",
+                        )
+                        .header("cache-control", "no-store"));
+                    }
+                    if head.early {
+                        return Err(error_response(
+                            425,
+                            "tooearly",
+                            "a request that changes something cannot be sent as early data",
+                        )
+                        .header("cache-control", "no-store"));
+                    }
+                    if !head.query.is_empty() {
+                        return Err(error_response(
+                            400,
+                            "badrequest",
+                            "membership POST requests take no query parameters",
+                        )
+                        .header("cache-control", "no-store"));
+                    }
+                    if let Err(resp) = require_json_content_type(head) {
+                        return Err(resp.header("cache-control", "no-store"));
+                    }
+                    Ok(route)
+                }
+                _ => Err(error_response(
+                    405,
+                    "methodnotallowed",
+                    "use POST to submit a membership command",
+                )
+                .header("allow", "POST")
                 .header("cache-control", "no-store")),
             };
         }
@@ -1778,11 +2990,18 @@ impl HttpBinding for AdminBinding {
             return Some(0);
         }
         match Route::from_path(head.path_str()) {
-            Some(Route::Node | Route::ReloadTls | Route::Token(TokenOpKind::Rotate)) => Some(0),
+            Some(
+                Route::Node
+                | Route::Members(_)
+                | Route::CommandStatus(_)
+                | Route::ReloadTls
+                | Route::Token(TokenOpKind::Rotate),
+            ) => Some(0),
             Some(Route::Token(TokenOpKind::Retire)) => Some(MAX_RETIRE_BODY),
             Some(Route::Token(TokenOpKind::Revoke)) => Some(MAX_REVOKE_BODY),
             Some(Route::Token(TokenOpKind::Unrevoke)) => Some(MAX_UNREVOKE_BODY),
-            None => Some(0),
+            Some(r) if r.is_member_post() => Some(MAX_MEMBER_BODY),
+            _ => Some(0),
         }
     }
 
@@ -1812,17 +3031,58 @@ impl HttpBinding for AdminBinding {
                     }
                 },
             },
+            ("POST", r) if r.is_member_post() => match parse_member_command(r, &request.body) {
+                Err(refused) => refused,
+                Ok(cmd) => match self.runtime.submit_command(cmd) {
+                    None => error_response(
+                        404,
+                        "notfound",
+                        "membership commands are only available on a replication group runtime",
+                    ),
+                    Some(Ok(number)) => {
+                        HttpResponse::json(202, format!("{{\"command\":{number}}}"))
+                    }
+                    Some(Err(AdminQueueError::Full)) => error_response(
+                        503,
+                        "unavailable",
+                        "too many membership administration commands wait already",
+                    ),
+                    Some(Err(AdminQueueError::Stopped)) => error_response(
+                        503,
+                        "unavailable",
+                        "the runtime administration thread has stopped",
+                    ),
+                },
+            },
             ("GET" | "HEAD", Route::Node) => {
                 HttpResponse::json(200, format_node_report(self.runtime.node_snapshot()))
             }
+            ("GET" | "HEAD", Route::Members(partition)) => match self.runtime.members(partition) {
+                Some(snap) => HttpResponse::json(200, format_partition_members(&snap)),
+                None => error_response(
+                    404,
+                    "notfound",
+                    &format!("no membership state for partition {partition}"),
+                ),
+            },
+            ("GET" | "HEAD", Route::CommandStatus(id)) => match self.runtime.command_status(id) {
+                Some(status) => format_command_status(id, status),
+                None => error_response(
+                    404,
+                    "notfound",
+                    "membership commands are only available on a replication group runtime",
+                ),
+            },
             ("GET" | "HEAD", Route::ReloadTls) => HttpResponse::json(200, self.admin.report_tls()),
             ("GET" | "HEAD", Route::Token(kind)) => match query_job_id(&request) {
                 Err(refused) => refused,
                 Ok(id) => self.admin.report_token(kind, id),
             },
             _ => {
-                let allow = if route == Route::Node {
+                let allow = if route.is_read_only() {
                     "GET, HEAD"
+                } else if route.is_member_post() {
+                    "POST"
                 } else {
                     "GET, HEAD, POST"
                 };
@@ -2372,5 +3632,229 @@ mod tests {
             standalone,
             "{\"node\":null,\"cluster\":null,\"partitions\":[]}"
         );
+    }
+
+    #[test]
+    fn membership_admin_routes_parse_and_format_strictly() {
+        use super::{Route, format_command_status, format_partition_members, parse_member_command};
+        use zr_runtime::{
+            ActiveMembers, AddressUse, AdminCommand, AdminCommandStatus, AdminOutcome, AreaMark,
+            ChangeAccepted, DEFAULT_CHANGE_HOLD, ExpectedChange, ForgetResult, GroupRecord,
+            JoinResult, LearnerMove, LearnerMoveInfo, Member, MemberAddress, MemberChange,
+            MemberRole, Members, MembersInfo, PartitionMembers, PartitionSlotState, Role,
+        };
+
+        assert_eq!(
+            Route::from_path("/admin/members/0"),
+            Some(Route::Members(0))
+        );
+        assert_eq!(
+            Route::from_path("/admin/members/42"),
+            Some(Route::Members(42))
+        );
+        assert_eq!(Route::from_path("/admin/members/00"), None);
+        assert_eq!(Route::from_path("/admin/members/01"), None);
+        assert_eq!(Route::from_path("/admin/members/abc"), None);
+        assert_eq!(
+            Route::from_path("/admin/commands/1"),
+            Some(Route::CommandStatus(1))
+        );
+        assert_eq!(Route::from_path("/admin/commands/0"), None);
+        assert_eq!(Route::from_path("/admin/commands/01"), None);
+        assert_eq!(
+            Route::from_path("/admin/members/join"),
+            Some(Route::MemberJoin)
+        );
+        assert_eq!(
+            Route::from_path("/admin/members/change"),
+            Some(Route::MemberChange)
+        );
+        assert_eq!(
+            Route::from_path("/admin/members/drop-change"),
+            Some(Route::MemberDropChange)
+        );
+        assert_eq!(
+            Route::from_path("/admin/members/drop-partition"),
+            Some(Route::MemberDropPartition)
+        );
+        assert_eq!(
+            Route::from_path("/admin/members/forget"),
+            Some(Route::MemberForget)
+        );
+        assert_eq!(
+            Route::from_path("/admin/members/new-group"),
+            Some(Route::MemberNewGroup)
+        );
+
+        let join_body = br#"{"partition":0,"record":{"epoch":1,"q":5,"hash":99,"first_view":2,"members":[{"node":0,"stint":0,"addresses":[{"use":"peer","address":"127.0.0.1:7000"},{"use":"admin","address":"127.0.0.1:8000"}]}]},"replace":{"node":2,"stint":0}}"#;
+        let cmd = parse_member_command(Route::MemberJoin, join_body).unwrap();
+        match cmd {
+            AdminCommand::Join {
+                partition,
+                record,
+                move_for,
+            } => {
+                assert_eq!(partition, 0);
+                assert_eq!(record.epoch, 1);
+                assert_eq!(record.q, 5);
+                assert_eq!(record.hash, 99);
+                assert_eq!(record.first_view, 2);
+                assert_eq!(record.members.len(), 1);
+                assert_eq!(
+                    move_for,
+                    LearnerMove {
+                        replace: Some((2, 0))
+                    }
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let add_body = br#"{"partition":0,"kind":"add","member":{"node":3,"stint":77,"addresses":[{"use":"peer","address":"127.0.0.1:7003"}]}}"#;
+        match parse_member_command(Route::MemberChange, add_body).unwrap() {
+            AdminCommand::Change {
+                partition,
+                change: MemberChange::Add(m),
+                hold,
+            } => {
+                assert_eq!(partition, 0);
+                assert_eq!(m.node, 3);
+                assert_eq!(m.stint, 77);
+                assert_eq!(hold, DEFAULT_CHANGE_HOLD);
+            }
+            other => panic!("unexpected change: {other:?}"),
+        }
+
+        // Excessive hold (> 60s) and unknown fields are rejected with 400.
+        let bad_hold =
+            br#"{"partition":0,"kind":"remove","node":2,"stint":0,"hold_ns":61000000000}"#;
+        assert_eq!(
+            parse_member_command(Route::MemberChange, bad_hold)
+                .unwrap_err()
+                .status,
+            400
+        );
+        let unknown_field = br#"{"partition":0,"extra":1}"#;
+        assert_eq!(
+            parse_member_command(Route::MemberForget, unknown_field)
+                .unwrap_err()
+                .status,
+            400
+        );
+
+        let drop_body = br#"{"partition":0,"expected":{"kind":"replace","old_node":1,"old_stint":0,"new_node":3,"new_stint":77}}"#;
+        assert_eq!(
+            parse_member_command(Route::MemberDropChange, drop_body).unwrap(),
+            AdminCommand::DropChange {
+                partition: 0,
+                expected: Some(ExpectedChange::Replace {
+                    old_node: 1,
+                    old_stint: 0,
+                    new_node: 3,
+                    new_stint: 77,
+                }),
+            }
+        );
+
+        let drop_part_body = br#"{"partition":0,"stint":77,"expected_move":{"replace":null}}"#;
+        assert_eq!(
+            parse_member_command(Route::MemberDropPartition, drop_part_body).unwrap(),
+            AdminCommand::DropPartition {
+                partition: 0,
+                stint: Some(77),
+                expected_move: Some(LearnerMove { replace: None }),
+            }
+        );
+
+        // Verify formatted JSON parses cleanly and carries both epoch and durable_epoch.
+        let m0 = Member::new(
+            0,
+            0,
+            vec![
+                MemberAddress::new(AddressUse::Peer, "127.0.0.1:7000").unwrap(),
+                MemberAddress::new(AddressUse::Admin, "127.0.0.1:8000").unwrap(),
+            ],
+        )
+        .unwrap();
+        let rec = GroupRecord {
+            epoch: 2,
+            q: 10,
+            hash: 123,
+            first_view: 3,
+            members: Members::from_vec(vec![m0]).unwrap(),
+        };
+        let snap = PartitionMembers {
+            partition: 0,
+            cluster_id: 7,
+            node: 0,
+            state: PartitionSlotState::Active(Box::new(ActiveMembers {
+                info: MembersInfo {
+                    record: rec.clone(),
+                    node: 0,
+                    stint: 0,
+                    role: MemberRole::Member,
+                    mark: AreaMark::None,
+                    survives: 0,
+                    wait_reason: None,
+                    pending: None,
+                    open_entry: None,
+                },
+                durable_epoch: Some(1),
+                consensus_role: Role::Primary,
+                view: 3,
+                leader: Some(0),
+                leader_admin: Some("127.0.0.1:8000".to_string()),
+                learner_move: Some(LearnerMoveInfo {
+                    move_for: LearnerMove { replace: None },
+                    joined_at_ms: 42,
+                }),
+                commit: 10,
+                readable: 10,
+                held: 10,
+            })),
+        };
+        let formatted = format_partition_members(&snap);
+        let parsed: serde_json::Value = serde_json::from_str(&formatted).unwrap();
+        assert_eq!(parsed["epoch"], 2);
+        assert_eq!(parsed["durable_epoch"], 1);
+        assert_eq!(parsed["leader"], 0);
+        assert_eq!(parsed["leader_admin"], "127.0.0.1:8000");
+
+        let done_resp = format_command_status(
+            5,
+            AdminCommandStatus::Done(AdminOutcome::Changed(ChangeAccepted::UnderWay)),
+        );
+        assert_eq!(done_resp.status, 200);
+        let done_json: serde_json::Value = serde_json::from_slice(done_resp.body.as_ref()).unwrap();
+        assert_eq!(done_json["status"], "done");
+        assert_eq!(done_json["outcome"]["state"], "under_way");
+
+        let join_resp = format_command_status(
+            6,
+            AdminCommandStatus::Done(AdminOutcome::Joined(JoinResult {
+                partition: 0,
+                node: 3,
+                stint: 99,
+                addresses: vec![MemberAddress::new(AddressUse::Peer, "127.0.0.1:7003").unwrap()],
+                already_learner: false,
+                move_for: LearnerMove { replace: None },
+            })),
+        );
+        let join_json: serde_json::Value = serde_json::from_slice(join_resp.body.as_ref()).unwrap();
+        assert_eq!(join_json["outcome"]["stint"], 99);
+
+        let forget_resp = format_command_status(
+            7,
+            AdminCommandStatus::Done(AdminOutcome::Forgotten(ForgetResult {
+                partition: 0,
+                deleted_data: true,
+                kept_tombstone: true,
+                epoch: Some(2),
+            })),
+        );
+        let forget_json: serde_json::Value =
+            serde_json::from_slice(forget_resp.body.as_ref()).unwrap();
+        assert_eq!(forget_json["outcome"]["kept_tombstone"], true);
+        assert_eq!(forget_json["outcome"]["epoch"], 2);
     }
 }
