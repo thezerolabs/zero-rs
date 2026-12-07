@@ -1142,6 +1142,14 @@ macro_rules! tls_link {
                 self.tls.take_output_into(dst)
             }
 
+            fn write_output(
+                &mut self,
+                writer: &mut dyn io::Write,
+                _pool: &mut crate::pool::BlockPool,
+            ) -> io::Result<usize> {
+                self.tls.write_output(writer)
+            }
+
             fn has_output(&self) -> bool {
                 self.tls.has_output()
             }
@@ -1730,6 +1738,23 @@ impl Tls {
             self.offer_room();
         }
         taken
+    }
+
+    fn write_output(&mut self, writer: &mut dyn io::Write) -> io::Result<usize> {
+        if self.mute {
+            return Ok(0);
+        }
+        if self.early_state == EarlyOut::Held {
+            self.send_early();
+        }
+        if !self.conn.wants_write() {
+            return Ok(0);
+        }
+        let n = self.conn.write_tls(writer)?;
+        if n > 0 {
+            self.offer_room();
+        }
+        Ok(n)
     }
 
     fn has_output(&self) -> bool {
@@ -3158,5 +3183,82 @@ mod tests {
         assert_eq!(server.read(StreamId::SINGLE, &mut small), Ok(Read::Data(4)));
         assert_eq!(&small[..4], b"ping");
         assert!(!server.tls.wire.deframer_grown);
+    }
+
+    #[test]
+    fn tls_write_output_drains_directly_and_preserves_bytes_on_would_block() {
+        struct FlakySink {
+            out: Vec<u8>,
+            limit: usize,
+            block_next: bool,
+        }
+
+        impl io::Write for FlakySink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.block_next {
+                    self.block_next = false;
+                    return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                }
+                let n = buf.len().min(self.limit);
+                self.out.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let key = PrivateKeyDer::Pkcs8(key.serialize_der().into());
+        let config = server_config(vec![cert.der().clone()], key, &[], false).unwrap();
+        let mut server = TlsLink::new(config, ConnInfo::memory(1)).unwrap();
+        let mut client = TlsClientLink::new(
+            insecure_client_config(&[]),
+            "localhost",
+            ConnInfo::memory(2),
+        )
+        .unwrap();
+        carry(&mut client, &mut server);
+
+        let payload = b"direct tls output without intermediate copy";
+        assert_eq!(client.write(StreamId::SINGLE, payload), Ok(payload.len()));
+        assert!(client.has_output());
+
+        let mut pool = crate::pool::BlockPool::disabled();
+        let mut sink = FlakySink {
+            out: Vec::new(),
+            limit: 17,
+            block_next: true,
+        };
+        assert_eq!(
+            client
+                .write_output(&mut sink, &mut pool)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(client.has_output());
+        while client.has_output() {
+            let n = client.write_output(&mut sink, &mut pool).unwrap();
+            assert!(n > 0);
+        }
+        assert_eq!(client.write_output(&mut sink, &mut pool).unwrap(), 0);
+
+        server.feed(&sink.out, 0);
+        let mut got = vec![0u8; payload.len() + 8];
+        assert_eq!(
+            server.read(StreamId::SINGLE, &mut got),
+            Ok(Read::Data(payload.len()))
+        );
+        assert_eq!(&got[..payload.len()], payload);
+        client.reclaim_idle();
+        server.reclaim_idle();
+        assert_eq!(client.buffered(), 0);
+        assert_eq!(server.buffered(), 0);
     }
 }

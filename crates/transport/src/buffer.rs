@@ -71,6 +71,12 @@ impl ByteQueue {
         self.bytes.as_slices().0
     }
 
+    /// The queued bytes as up to two contiguous slices (when the ring wraps).
+    /// The first slice is empty only if the queue is empty.
+    pub(crate) fn as_slices(&self) -> (&[u8], &[u8]) {
+        self.bytes.as_slices()
+    }
+
     /// Drops `n` bytes from the front.
     pub(crate) fn consume(&mut self, n: usize) {
         let n = n.min(self.bytes.len());

@@ -1,5 +1,7 @@
 //! Plain TCP: the bytes of the socket are the bytes of the stream.
 
+use std::io;
+
 use zr_core::Nanos;
 use zr_gateway::{
     CloseReason, ConnEvent, ConnInfo, Connection, Read, StreamError, StreamId, StreamKind,
@@ -9,6 +11,10 @@ use zr_gateway::{
 use crate::buffer::ByteQueue;
 use crate::link::{ByteLink, LinkLimits, OVERRUN, Signals};
 use crate::pool::{BlockChain, BlockId, BlockPool};
+
+/// Maximum pool blocks gathered into one `write_vectored` call (matches POSIX
+/// `_XOPEN_IOV_MAX` and spans `16 * 16 KiB = 256 KiB`).
+const MAX_IOV: usize = 16;
 
 /// Backing storage for one direction of a [`TcpLink`].
 #[derive(Debug)]
@@ -375,6 +381,50 @@ impl ByteLink for TcpLink {
             self.sig.room();
         }
         n
+    }
+
+    fn write_output(
+        &mut self,
+        writer: &mut dyn io::Write,
+        pool: &mut BlockPool,
+    ) -> io::Result<usize> {
+        if self.send.is_pooled() {
+            let mut iov = [io::IoSlice::new(&[]); MAX_IOV];
+            let (count, queued) = match &self.send {
+                Queue::Pooled(send) => (send.gather(pool, &mut iov), send.len()),
+                Queue::Heap(_) => (0, 0),
+            };
+            if count == 0 {
+                return Ok(0);
+            }
+            let n = if count == 1 {
+                writer.write(&iov[0])?
+            } else {
+                writer.write_vectored(&iov[..count])?
+            };
+            let take = n.min(queued);
+            self.advance_output_pooled(take, pool);
+            return Ok(take);
+        }
+        let Queue::Heap(send) = &mut self.send else {
+            return Ok(0);
+        };
+        let (first, second) = send.as_slices();
+        if first.is_empty() {
+            return Ok(0);
+        }
+        let n = if second.is_empty() {
+            writer.write(first)?
+        } else {
+            let iov = [io::IoSlice::new(first), io::IoSlice::new(second)];
+            writer.write_vectored(&iov)?
+        };
+        let take = n.min(send.len());
+        send.consume(take);
+        if take > 0 && !self.closed && send.len() <= self.limits.send / 2 {
+            self.sig.room();
+        }
+        Ok(take)
     }
 
     fn pool_write_blocked(&self) -> bool {
@@ -863,5 +913,135 @@ mod tests {
         assert_eq!(b.peek_output_pooled(&pool), b"reply");
         b.advance_output_pooled(5, &mut pool);
         assert_eq!(pool.in_use(), 0);
+    }
+
+    struct SpyWriter {
+        out: Vec<u8>,
+        cap_per_call: usize,
+        write_calls: usize,
+        vectored_calls: usize,
+        max_iov: usize,
+        would_block: bool,
+    }
+
+    impl SpyWriter {
+        fn new(cap_per_call: usize) -> SpyWriter {
+            SpyWriter {
+                out: Vec::new(),
+                cap_per_call,
+                write_calls: 0,
+                vectored_calls: 0,
+                max_iov: 0,
+                would_block: false,
+            }
+        }
+    }
+
+    impl io::Write for SpyWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.write_calls += 1;
+            if self.would_block {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+            let n = buf.len().min(self.cap_per_call);
+            self.out.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+
+        fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+            self.vectored_calls += 1;
+            self.max_iov = self.max_iov.max(bufs.len());
+            if self.would_block {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+            let mut left = self.cap_per_call;
+            let mut moved = 0;
+            for slice in bufs {
+                if left == 0 {
+                    break;
+                }
+                let n = slice.len().min(left);
+                self.out.extend_from_slice(&slice[..n]);
+                left -= n;
+                moved += n;
+            }
+            Ok(moved)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_output_gathers_wrapped_heap_queue_in_one_vectored_call() {
+        let mut pool = BlockPool::disabled();
+        let mut link = TcpLink::new(ConnInfo::memory(1));
+        assert_eq!(link.write(StreamId::SINGLE, &[1u8; 700]), Ok(700));
+        let mut drop_prefix = Vec::new();
+        assert_eq!(link.take_output(&mut drop_prefix, 600), 600);
+        assert_eq!(link.write(StreamId::SINGLE, &[2u8; 500]), Ok(500));
+
+        // WouldBlock leaves every queued byte intact.
+        let mut spy = SpyWriter::new(usize::MAX);
+        spy.would_block = true;
+        assert_eq!(
+            link.write_output(&mut spy, &mut pool).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(link.buffered(), 600);
+
+        // Unblocked drain flushes both ring halves in one write_vectored call.
+        spy.would_block = false;
+        spy.vectored_calls = 0;
+        assert_eq!(link.write_output(&mut spy, &mut pool).unwrap(), 600);
+        assert_eq!(spy.vectored_calls, 1);
+        assert_eq!(spy.max_iov, 2);
+        assert_eq!(spy.write_calls, 0);
+        assert!(!link.has_output());
+        let mut want = vec![1u8; 100];
+        want.extend_from_slice(&[2u8; 500]);
+        assert_eq!(spy.out, want);
+    }
+
+    #[test]
+    fn write_output_gathers_pooled_blocks_and_handles_partial_and_max_iov() {
+        use crate::pool::BLOCK_SIZE;
+
+        let limits = LinkLimits {
+            recv: LinkLimits::DEFAULT,
+            send: 24 * BLOCK_SIZE,
+        };
+        let mut pool = BlockPool::with_blocks(20);
+        let mut link = TcpLink::pooled(ConnInfo::memory(2), limits);
+        let payload: Vec<u8> = (0..18 * BLOCK_SIZE + 77)
+            .map(|i| ((i * 31 + 7) % 251) as u8)
+            .collect();
+        assert_eq!(
+            link.write_pooled(StreamId::SINGLE, &payload, &mut pool),
+            Ok(payload.len())
+        );
+        assert_eq!(pool.in_use(), 19);
+
+        // Partial vectored write spanning the boundary between block 1 and block 2.
+        let mut spy = SpyWriter::new(BLOCK_SIZE + 19);
+        assert_eq!(
+            link.write_output(&mut spy, &mut pool).unwrap(),
+            BLOCK_SIZE + 19
+        );
+        assert_eq!(spy.vectored_calls, 1);
+        assert_eq!(spy.max_iov, MAX_IOV);
+        assert_eq!(pool.in_use(), 18);
+
+        // Drain the rest: first call gathers MAX_IOV (16) blocks, second gathers the last 2.
+        spy.cap_per_call = usize::MAX;
+        while link.has_output() {
+            let n = link.write_output(&mut spy, &mut pool).unwrap();
+            assert!(n > 0);
+        }
+        assert_eq!(spy.vectored_calls, 3);
+        assert_eq!(spy.write_calls, 0);
+        assert_eq!(pool.in_use(), 0);
+        assert_eq!(spy.out, payload);
     }
 }

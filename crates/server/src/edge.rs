@@ -796,6 +796,9 @@ impl<A: App> Edge<A> {
                     if event.is_readable() || event.is_read_closed() || event.is_error() {
                         conn.readable = true;
                     }
+                    if event.is_read_closed() || event.is_error() {
+                        conn.mark_read_closed();
+                    }
                     if event.is_writable() || event.is_write_closed() || event.is_error() {
                         conn.writable = true;
                     }
@@ -1136,15 +1139,7 @@ impl<A: App> Edge<A> {
         };
         let handshake = nanos(self.shared.config.handshake_timeout);
         let share = self.shared.budget.share(self.shared.share);
-        let mut conn = Conn::new(
-            socket,
-            link,
-            phase,
-            i,
-            now.saturating_add(handshake),
-            share,
-            pooled,
-        );
+        let mut conn = Conn::new(socket, link, phase, i, now.saturating_add(handshake), share);
         conn.label = label;
         if matches!(conn.phase, Phase::Running(_)) {
             conn.hard_deadline = None;
@@ -1225,6 +1220,7 @@ impl<A: App> Edge<A> {
             let mut held = Held {
                 socket: &mut conn.socket,
                 writable: &mut conn.writable,
+                write_calls: &mut conn.write_calls,
                 link: &mut *conn.link,
                 events: &mut conn.held,
                 upgrade: &mut conn.upgrade,
@@ -1534,6 +1530,7 @@ impl<A: App> Edge<A> {
                 let mut held = Held {
                     socket: &mut conn.socket,
                     writable: &mut conn.writable,
+                    write_calls: &mut conn.write_calls,
                     link: &mut *conn.link,
                     events: &mut conn.held,
                     upgrade: &mut conn.upgrade,
@@ -1880,6 +1877,7 @@ impl<A: App> Edge<A> {
                         let mut held = Held {
                             socket: &mut conn.socket,
                             writable: &mut conn.writable,
+                            write_calls: &mut conn.write_calls,
                             link: &mut *conn.link,
                             events: &mut conn.held,
                             upgrade: &mut conn.upgrade,
@@ -3277,5 +3275,56 @@ mod tests {
             assert_eq!(answers, [(0, 1), (0, 0)], "the older change is not applied");
             assert_eq!(taken.lock().unwrap()[0], [2]);
         });
+    }
+
+    #[test]
+    fn half_closed_http_request_completes_without_stalling() {
+        use std::io::{Read as _, Write as _};
+        use std::net::{Shutdown, TcpStream as StdTcpStream};
+
+        for pool_bytes in [0, 8 * zr_transport::BLOCK_SIZE] {
+            let runtime = zr_runtime::Runtime::builder(zr_testkit::Ledger)
+                .memory()
+                .partitions(1)
+                .start()
+                .unwrap();
+            let server = crate::Server::builder(&runtime)
+                .configure(|config| {
+                    config.edges = 1;
+                    config.buffer_pool = pool_bytes;
+                })
+                .listen(Protocol::Http, "127.0.0.1:0".parse().unwrap())
+                .start()
+                .unwrap();
+            let addr = server.addr(Protocol::Http).unwrap();
+
+            // Send a short HTTP/1.1 keep-alive request immediately followed by
+            // FIN. Without draining EOF after the short read, the server would
+            // keep the connection open until idle timeout instead of closing
+            // once the response is sent.
+            for _ in 0..8 {
+                let mut client = StdTcpStream::connect(addr).unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                client.set_nodelay(true).unwrap();
+                client
+                    .write_all(b"GET / HTTP/1.1\r\nhost: localhost\r\n\r\n")
+                    .unwrap();
+                client.shutdown(Shutdown::Write).unwrap();
+                let mut reply = Vec::new();
+                client
+                    .read_to_end(&mut reply)
+                    .expect("half-closed request must finish with reply and server EOF");
+                assert!(
+                    reply.starts_with(b"HTTP/1.1 "),
+                    "pool_bytes={pool_bytes} reply={:?}",
+                    String::from_utf8_lossy(&reply)
+                );
+            }
+
+            server.shutdown();
+            runtime.shutdown();
+        }
     }
 }

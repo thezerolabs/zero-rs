@@ -8,6 +8,7 @@
 //! the stack so the next borrower reuses the most recently touched block.
 
 use std::fmt;
+use std::io;
 
 /// The size of one fixed-size buffer block, in bytes: 16 KiB.
 pub const BLOCK_SIZE: usize = 16 * 1024;
@@ -369,6 +370,24 @@ impl BlockChain {
         let meta = pool.meta[idx];
         let start = idx * BLOCK_SIZE;
         &pool.storage[start + meta.read as usize..start + meta.write as usize]
+    }
+
+    /// Fills `iov` with slices for the leading unread blocks of the chain in
+    /// FIFO order and returns how many entries were written.
+    pub(crate) fn gather<'a>(&self, pool: &'a BlockPool, iov: &mut [io::IoSlice<'a>]) -> usize {
+        let mut count = 0;
+        let mut cur = self.head;
+        while cur != NONE && count < iov.len() {
+            let idx = cur as usize;
+            let meta = pool.meta[idx];
+            let start = idx * BLOCK_SIZE;
+            iov[count] = io::IoSlice::new(
+                &pool.storage[start + meta.read as usize..start + meta.write as usize],
+            );
+            count += 1;
+            cur = meta.next;
+        }
+        count
     }
 
     /// Consumes `n` bytes from the front, returning every emptied block to

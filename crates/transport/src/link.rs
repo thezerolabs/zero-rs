@@ -1,6 +1,8 @@
 //! What the single-stream transports share: the interface an event loop
 //! drives them through, their buffer limits and their event bookkeeping.
 
+use std::io;
+
 use rustls::pki_types::CertificateDer;
 use zr_core::Nanos;
 use zr_gateway::{CloseReason, ConnEvent, Connection, Read, StreamError, StreamId};
@@ -173,6 +175,17 @@ pub trait ByteLink: Connection {
     fn take_output_into(&mut self, _dst: &mut [u8]) -> usize {
         0
     }
+
+    /// Writes pending outbound bytes straight from the link's queue to
+    /// `writer` without copying through an intermediate buffer, using
+    /// [`io::Write::write_vectored`] when queued bytes span multiple slices or
+    /// pool blocks. Advances the queue only by the bytes `writer` actually
+    /// took, returning that count.
+    fn write_output(
+        &mut self,
+        writer: &mut dyn io::Write,
+        pool: &mut BlockPool,
+    ) -> io::Result<usize>;
 
     /// Whether a pooled write was cut short because the pool had no free block.
     fn pool_write_blocked(&self) -> bool {
