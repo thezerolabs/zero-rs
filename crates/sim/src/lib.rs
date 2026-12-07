@@ -160,6 +160,9 @@ pub struct SimConfig {
     /// Maximum released format-5 log segments retained in the reuse pool
     /// ([`zr_wal::WalConfig::reuse_segments`]). Zero by default (off).
     pub reuse_segments: usize,
+    /// Maximum log batch writes kept in flight at once
+    /// ([`zr_wal::WalConfig::writes_in_flight`], `1..=16`). One by default.
+    pub writes_in_flight: usize,
 }
 
 impl Default for SimConfig {
@@ -176,6 +179,7 @@ impl Default for SimConfig {
             direct_align: 1,
             write_unit: zr_io::MIN_WRITE_UNIT,
             reuse_segments: 0,
+            writes_in_flight: 1,
         }
     }
 }

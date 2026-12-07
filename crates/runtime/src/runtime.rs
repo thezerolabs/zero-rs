@@ -317,6 +317,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         }
         cfg.check_profile(zr_io::thread::can_pin())?;
         cfg.check_stall()?;
+        cfg.check_log_writes_in_flight()?;
         cfg.check_follower_caps()?;
         cfg.check_sink_poll()?;
         cfg.check_tables(!app.tables().is_empty())?;
@@ -384,6 +385,19 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             };
             if let Err(why) = refused {
                 note(&mut notes, "direct_io", why);
+            }
+        }
+        if cfg.log_writes_in_flight > 1 {
+            let refused = if group.is_some() {
+                Err(
+                    "a replica of a group keeps its log as files of batches, written one at a time"
+                        .to_string(),
+                )
+            } else {
+                storage.log_writes_in_flight(cfg.log_writes_in_flight)
+            };
+            if let Err(why) = refused {
+                note(&mut notes, "log_writes_in_flight", why);
             }
         }
         let threads = match cfg.follower_threads {

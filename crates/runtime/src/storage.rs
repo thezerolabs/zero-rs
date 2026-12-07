@@ -247,6 +247,21 @@ pub trait Storage: Send + 'static {
     fn write_direct(&mut self) -> Result<(), String> {
         Err("this storage does not write past the page cache".to_string())
     }
+
+    /// Asks that logs opened from now on accept up to `k` writes in flight
+    /// at once (`1..=16`), where this storage can; otherwise says why not.
+    /// The runtime asks it as it starts, before any log is opened, when
+    /// [`RuntimeConfig::log_writes_in_flight`](crate::RuntimeConfig::log_writes_in_flight)
+    /// is greater than `1`, and names a refusal in
+    /// [`Health::refused`](crate::Health::refused).
+    ///
+    /// The default refuses: a storage that does not say how cannot.
+    fn log_writes_in_flight(&mut self, _k: usize) -> Result<(), String> {
+        Err(
+            "this storage does not say whether its logs can carry several writes at once"
+                .to_string(),
+        )
+    }
 }
 
 /// Where a partition keeps what it holds as a replica of a group
@@ -275,6 +290,11 @@ pub struct DirStorage {
     /// [`Storage::write_direct`] has found that they can. The logs are
     /// opened from it; the snapshots, from `root`.
     direct_root: Option<Arc<dyn Dir>>,
+    /// `root` (or `direct_root`), asked to allow up to `writes_in_flight`
+    /// concurrent writes once [`Storage::log_writes_in_flight`] succeeds.
+    log_root: Option<Arc<dyn Dir>>,
+    /// Approved log write concurrency (`1` by default).
+    writes_in_flight: usize,
     /// The size of each log segment in bytes. A batch has to fit in one.
     pub segment_size: u64,
     /// How many snapshots are kept for each partition.
@@ -383,6 +403,8 @@ impl DirStorage {
         DirStorage {
             root,
             direct_root: None,
+            log_root: None,
+            writes_in_flight: 1,
             segment_size: WalConfig::default().segment_size,
             keep_snapshots: zr_store::DEFAULT_KEEP,
             allow_not_local: false,
@@ -980,7 +1002,11 @@ impl Storage for DirStorage {
     }
 
     fn log(&mut self, partition: PartitionId) -> Result<Box<dyn Log>, RuntimeError> {
-        let root = self.direct_root.as_ref().unwrap_or(&self.root);
+        let root = self
+            .log_root
+            .as_ref()
+            .or(self.direct_root.as_ref())
+            .unwrap_or(&self.root);
         let dir =
             made_in(&**root, &format!("p{partition:04}")).and_then(|dir| made_in(&*dir, "log"));
         let dir = dir.map_err(|e| RuntimeError::Storage(StoreError::Io(e)))?;
@@ -990,6 +1016,7 @@ impl Storage for DirStorage {
             dir,
             WalConfig {
                 segment_size: self.segment_size,
+                writes_in_flight: self.writes_in_flight,
                 ..WalConfig::default()
             },
             fresh_secret(),
@@ -1032,7 +1059,24 @@ impl Storage for DirStorage {
     /// it back.
     fn write_direct(&mut self) -> Result<(), String> {
         let direct = self.root.direct().map_err(|e| e.to_string())?;
+        if self.writes_in_flight > 1 {
+            self.log_root = Some(
+                direct
+                    .writes_in_flight(self.writes_in_flight)
+                    .map_err(|e| e.to_string())?,
+            );
+        }
         self.direct_root = Some(direct);
+        Ok(())
+    }
+
+    /// Asks the log root directory (or the direct-write root when enabled) to
+    /// accept up to `k` concurrent writes ([`Dir::writes_in_flight`]).
+    fn log_writes_in_flight(&mut self, k: usize) -> Result<(), String> {
+        let base = self.direct_root.as_ref().unwrap_or(&self.root);
+        let dir = base.writes_in_flight(k).map_err(|e| e.to_string())?;
+        self.log_root = Some(dir);
+        self.writes_in_flight = k;
         Ok(())
     }
 

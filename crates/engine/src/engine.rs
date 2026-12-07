@@ -1166,6 +1166,66 @@ impl FloorMemo {
     }
 }
 
+/// Maximum number of log appends tracked concurrently by [`Engine`].
+const MAX_FLYING: usize = 16;
+
+/// Fixed-capacity FIFO queue of in-flight log append end positions.
+struct Flying {
+    slots: [Lsn; MAX_FLYING],
+    head: usize,
+    len: usize,
+    cap: usize,
+}
+
+impl Flying {
+    fn new(cap: usize) -> Flying {
+        Flying {
+            slots: [Lsn::ZERO; MAX_FLYING],
+            head: 0,
+            len: 0,
+            cap: cap.clamp(1, MAX_FLYING),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn is_full(&self) -> bool {
+        self.len >= self.cap
+    }
+
+    fn front(&self) -> Option<Lsn> {
+        (self.len > 0).then(|| self.slots[self.head])
+    }
+
+    fn back(&self) -> Option<Lsn> {
+        (self.len > 0).then(|| self.slots[(self.head + self.len - 1) % MAX_FLYING])
+    }
+
+    fn push(&mut self, last: Lsn) {
+        debug_assert!(self.len < self.cap);
+        let idx = (self.head + self.len) % MAX_FLYING;
+        self.slots[idx] = last;
+        self.len += 1;
+    }
+
+    fn pop(&mut self) -> Option<Lsn> {
+        if self.len == 0 {
+            return None;
+        }
+        let last = self.slots[self.head];
+        self.head = (self.head + 1) % MAX_FLYING;
+        self.len -= 1;
+        Some(last)
+    }
+
+    fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+    }
+}
+
 /// `T` is the token that says where an outcome goes. The engine hands it
 /// back with the outcome and otherwise only hashes and compares it, to tell
 /// one subscriber from another in constant time.
@@ -1190,8 +1250,8 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     /// hooks run, once it is durable.
     durable: Lsn,
     building: Records,
-    /// The last position of the batch in flight.
-    flying: Option<Lsn>,
+    /// The last positions of the batches currently in flight, oldest first.
+    flying: Flying,
     /// Cleared as each append ends ([`Engine::append_stamp`]).
     stamp: Arc<CachePadded<AtomicU64>>,
     /// The change of the group's members whose record is not durable yet.
@@ -1434,6 +1494,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             tables.newest = core.take_tables();
             tables
         });
+        let flying = Flying::new(log.appends_in_flight());
         Ok(Engine {
             tables,
             core,
@@ -1446,7 +1507,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             settled: last,
             durable,
             building: Records::new(),
-            flying: None,
+            flying,
             stamp: Arc::default(),
             change: None,
             gather,
@@ -1696,7 +1757,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
 
     /// Whether an append is on its way to the log.
     pub fn is_appending(&self) -> bool {
-        self.flying.is_some()
+        !self.flying.is_empty()
     }
 
     /// A cell the engine stores 0 in as soon as it collects the end of an
@@ -1717,7 +1778,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// until it is unparked. Then [`Engine::tick`] collects what there is.
     pub fn wait(&mut self, timeout: std::time::Duration) {
         self.check();
-        if self.flying.is_some() {
+        if !self.flying.is_empty() {
             self.log.wait_append(timeout);
         } else {
             std::thread::park_timeout(timeout);
@@ -1728,7 +1789,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// thread's bell rings, as well as when the append in flight may have
     /// completed ([`Log::wait_ends_on_bell`]).
     pub fn wait_ends_on_bell(&self) -> bool {
-        self.flying.is_some() && self.log.wait_ends_on_bell()
+        !self.flying.is_empty() && self.log.wait_ends_on_bell()
     }
 
     /// Whether the batch being built is held back for more commands, as a
@@ -1755,7 +1816,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// handed back or a version given counts as a message; a request set
     /// aside waits for one and leaves the engine idle.
     pub fn is_idle(&self) -> bool {
-        self.flying.is_none()
+        self.flying.is_empty()
             && self.change.is_none()
             && self.building.is_empty()
             && self.ready.is_empty()
@@ -3295,15 +3356,15 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             return false;
         }
         let mut progress = false;
-        if let Some(last) = self.flying {
+        while let Some(last) = self.flying.front() {
             let polled = self.log.poll_append();
             if polled.is_some() {
                 self.stamp.store(0, Ordering::Relaxed);
             }
             match polled {
-                None => {}
+                None => break,
                 Some(Ok(lsn)) if lsn == last => {
-                    self.flying = None;
+                    self.flying.pop();
                     self.settled = lsn;
                     self.stats.batches += 1;
                     self.gather.ended(self.now);
@@ -3331,7 +3392,10 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         // completion is not yet collected, but never what the engine has
         // given the log: records another writer put there are not taken for
         // its own (as at open).
-        let durable = self.log.durable().min(self.flying.unwrap_or(self.settled));
+        let durable = self
+            .log
+            .durable()
+            .min(self.flying.back().unwrap_or(self.settled));
         if durable > self.durable {
             self.durable = durable;
             self.run_after_commit();
@@ -3347,7 +3411,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             fired = self.fire_timers(self.cfg.timer_burst);
             progress |= fired > 0;
         }
-        if self.flying.is_none()
+        if self.flying.is_empty()
             && let Some(change) = &mut self.change
         {
             // The batch set aside goes first and waits for no more commands;
@@ -3364,7 +3428,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             };
             match began {
                 Ok(()) => {
-                    self.flying = Some(last);
+                    self.flying.push(last);
                     self.gather.began(self.now, records);
                     progress = true;
                 }
@@ -3374,10 +3438,14 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 }
             }
         }
-        if self.flying.is_none() && !self.building.is_empty() && !self.hold_back() {
+        if self.change.is_none()
+            && !self.flying.is_full()
+            && !self.building.is_empty()
+            && !self.hold_back()
+        {
             match self.log.begin_append(&self.building) {
                 Ok(()) => {
-                    self.flying = Some(self.assigned);
+                    self.flying.push(self.assigned);
                     let records = self.building.len();
                     let bytes = self.building.byte_len();
                     self.gather.began(self.now, records);
@@ -3392,6 +3460,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                     // batch now has a new one, behind those timers.
                     self.reruns();
                 }
+                Err(LogError::Busy) if !self.flying.is_empty() => {}
                 Err(e) => {
                     self.failed(e);
                     return true;
@@ -4913,7 +4982,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         self.building.clear();
         self.buf_trim.reset_batch();
         self.buf_trim.reset_window();
-        self.flying = None;
+        self.flying.clear();
         self.change = None;
         self.gather.end();
         self.commits.clear();
@@ -5651,7 +5720,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     pub fn wants_state(&self) -> Option<Lsn> {
         (self.waits_state()
             && self.stopped.is_none()
-            && self.flying.is_none()
+            && self.flying.is_empty()
             && self.building.is_empty()
             && self.change.is_none()
             && self.durable == self.assigned)

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use zr_core::{PartitionRule, SinkMode};
 use zr_engine::EngineConfig;
+use zr_io::MAX_WRITES_IN_FLIGHT;
 use zr_io::thread::{CoreSet, MAX_CORES};
 use zr_state::{DiskStoreConfig, ReaderSettings, Settings};
 
@@ -492,6 +493,17 @@ pub struct RuntimeConfig {
     /// via [`zr_state::checkpoint::check_disk_log_room`] when
     /// [`disk_state`](Self::disk_state) is enabled.
     pub disk_log_max_batches: Option<u64>,
+    /// Maximum durable log batch writes a single-node partition may keep in
+    /// flight at once (`1..=16`). Default `1` in both [`Profile::Frugal`] and
+    /// [`Profile::Latency`].
+    ///
+    /// Values outside `1..=16` are refused with [`RuntimeError::Config`]. When
+    /// set above `1` on a storage backend that cannot overlap writes (such as
+    /// files without `io_uring` or a disk that shares full flushes), or on a
+    /// replica of a group, the runtime starts with `1` write in flight and
+    /// records `log_writes_in_flight` in
+    /// [`Health::refused`](crate::Health::refused).
+    pub log_writes_in_flight: usize,
 }
 
 impl Default for RuntimeConfig {
@@ -550,6 +562,7 @@ impl Default for RuntimeConfig {
             view_pool_bytes: None,
             export_bytes: None,
             disk_log_max_batches: None,
+            log_writes_in_flight: 1,
         }
     }
 }
@@ -591,6 +604,18 @@ impl RuntimeConfig {
         self.prefault = latency;
         self.huge_pages = latency;
         self.local_memory = latency;
+    }
+
+    /// Checks that [`log_writes_in_flight`](Self::log_writes_in_flight) is in
+    /// `1..=16`.
+    pub(crate) fn check_log_writes_in_flight(&self) -> Result<(), RuntimeError> {
+        if !(1..=MAX_WRITES_IN_FLIGHT).contains(&self.log_writes_in_flight) {
+            return Err(RuntimeError::Config(format!(
+                "log_writes_in_flight must be between 1 and {MAX_WRITES_IN_FLIGHT}; it is {}",
+                self.log_writes_in_flight
+            )));
+        }
+        Ok(())
     }
 
     /// Checks that a stall can be told from a write in flight.

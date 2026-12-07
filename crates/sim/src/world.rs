@@ -6,7 +6,7 @@ use std::sync::Arc;
 use zr_base::Rng;
 use zr_core::{App, Hooks, IdemKey, Log, LogError, LogReader, Lsn, Nanos, StoreError};
 use zr_engine::{Caller, Core, Engine, EngineError, Follower, Outcome, Replica, SharedView};
-use zr_io::{Clock, SimClock, SimDisk, SimStats};
+use zr_io::{Clock, Dir, SimClock, SimDisk, SimStats};
 use zr_wal::{LogSecret, Wal, WalConfig};
 
 use crate::follow::{Followers, Held, Slot, SlotCheck};
@@ -1192,13 +1192,20 @@ where
         let wal_cfg = WalConfig {
             segment_size: self.cfg.segment_size,
             reuse_segments: self.cfg.reuse_segments,
+            writes_in_flight: self.cfg.writes_in_flight,
         };
         // The log's secret is decided by the seed, like everything else, and
         // drawn apart from the world's own choices, which stay what they
         // were. A log that exists keeps the one it has (DX11318).
         let secret = LogSecret::new(Rng::new(self.cfg.seed ^ LOG_SECRET_SEED).next_u64());
-        let wal = Wal::open_with_secret(self.disk.dir(&self.log_dir), wal_cfg, secret)
-            .map_err(SimError::Log)?;
+        let dir = self.disk.dir(&self.log_dir);
+        let dir = if self.cfg.writes_in_flight > 1 {
+            dir.writes_in_flight(self.cfg.writes_in_flight)
+                .map_err(|e| SimError::Log(LogError::Io(e)))?
+        } else {
+            dir
+        };
+        let wal = Wal::open_with_secret(dir, wal_cfg, secret).map_err(SimError::Log)?;
         let (first, last) = (wal.first(), wal.last());
         // Not what it was before: a crash can bring back a segment whose
         // removal was not durable.
