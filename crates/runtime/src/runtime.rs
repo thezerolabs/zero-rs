@@ -1852,44 +1852,22 @@ impl<A: App> Runtime<A> {
     /// Cleanly returns a lent resident [`EdgePort`] so a subsequent resident on
     /// the same runtime reuses the same port id without consuming another slot
     /// from `max_edges`.
-    pub fn return_resident_port(&self, mut port: EdgePort<A>) -> Result<(), RuntimeError> {
-        if !port.same_runtime(&self.shared) {
-            return Err(RuntimeError::Config(
-                "resident port does not belong to this runtime".to_string(),
-            ));
-        }
-        let Some(partition) = port.resident_partition() else {
-            return Err(RuntimeError::Config(
-                "ordinary edge ports cannot be returned as resident ports".to_string(),
-            ));
-        };
-        if self.down || self.shared.shutdown.load(Ordering::SeqCst) {
+    pub fn return_resident_port(&self, port: EdgePort<A>) -> Result<(), RuntimeError> {
+        if self.down {
+            if !port.same_runtime(&self.shared) {
+                return Err(RuntimeError::Config(
+                    "resident port does not belong to this runtime".to_string(),
+                ));
+            }
+            if port.resident_partition().is_none() {
+                return Err(RuntimeError::Config(
+                    "ordinary edge ports cannot be returned as resident ports".to_string(),
+                ));
+            }
             drop(port);
             return Ok(());
         }
-        let Some(part) = self.shared.parts.get(partition as usize) else {
-            return Err(RuntimeError::Config(format!(
-                "partition {partition} does not exist"
-            )));
-        };
-        let mut slot = part
-            .resident_port
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !matches!(*slot, ResidentPortSlot::Lent) {
-            drop(slot);
-            return Err(RuntimeError::Config(format!(
-                "partition {partition}'s resident port is not currently lent"
-            )));
-        }
-        if !port.prepare_for_pool() {
-            *slot = ResidentPortSlot::Lost;
-            drop(slot);
-            drop(port);
-            return Ok(());
-        }
-        *slot = ResidentPortSlot::Available(Box::new(port));
-        Ok(())
+        return_resident_port_inner(&self.shared, port)
     }
 
     /// Attaches `resident` to `partition`'s thread on a single-node runtime
@@ -2212,6 +2190,53 @@ impl<A: App> Runtime<A> {
 /// waited and end, and the rest for the other threads to end, the
 /// followers among them, which catch up no further than the grace.
 const STOP_MARGIN: Duration = Duration::from_secs(1);
+
+/// Shared implementation for [`Runtime::return_resident_port`] and
+/// [`EdgePort::return_resident`], bumping the lending generation and parking
+/// the port back into `ResidentPortSlot::Available` (or retiring it to `Lost`
+/// if its generation space is exhausted).
+pub(crate) fn return_resident_port_inner<A: App>(
+    shared: &Arc<Shared<A>>,
+    mut port: EdgePort<A>,
+) -> Result<(), RuntimeError> {
+    if !port.same_runtime(shared) {
+        return Err(RuntimeError::Config(
+            "resident port does not belong to this runtime".to_string(),
+        ));
+    }
+    let Some(partition) = port.resident_partition() else {
+        return Err(RuntimeError::Config(
+            "ordinary edge ports cannot be returned as resident ports".to_string(),
+        ));
+    };
+    if shared.shutdown.load(Ordering::SeqCst) {
+        drop(port);
+        return Ok(());
+    }
+    let Some(part) = shared.parts.get(partition as usize) else {
+        return Err(RuntimeError::Config(format!(
+            "partition {partition} does not exist"
+        )));
+    };
+    let mut slot = part
+        .resident_port
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !matches!(*slot, ResidentPortSlot::Lent) {
+        drop(slot);
+        return Err(RuntimeError::Config(format!(
+            "partition {partition}'s resident port is not currently lent"
+        )));
+    }
+    if !port.prepare_for_pool() {
+        *slot = ResidentPortSlot::Lost;
+        drop(slot);
+        drop(port);
+        return Ok(());
+    }
+    *slot = ResidentPortSlot::Available(Box::new(port));
+    Ok(())
+}
 
 /// Joins the thread if it ends by `deadline`, and otherwise hands it back,
 /// still running, to be left.

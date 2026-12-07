@@ -762,6 +762,19 @@ impl<A: App> EdgePort<A> {
         self.resident_partition
     }
 
+    /// Cleanly returns this lent resident port to its runtime's reusable pool
+    /// so a subsequent resident on the same runtime reuses the same port id
+    /// without consuming another slot from `max_edges`.
+    ///
+    /// Equivalent to
+    /// [`Runtime::return_resident_port`](crate::Runtime::return_resident_port)
+    /// for callers that own only the lent [`EdgePort`] (such as a resident
+    /// shutting down cleanly on its partition thread).
+    pub fn return_resident(self) -> Result<(), crate::RuntimeError> {
+        let shared = self.shared.clone();
+        crate::runtime::return_resident_port_inner(&shared, self)
+    }
+
     /// Cross-thread hand-off and wake-up counts observed through this port.
     #[doc(hidden)]
     pub fn path_counts(&self) -> PathCounts {

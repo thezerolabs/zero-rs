@@ -5,8 +5,11 @@
 //! in a slot is policy and comes from outside: an extension crate or the
 //! application.
 //!
-//! A check runs in memory on an edge core. It must not block, do I/O or wait
-//! on anything; state it needs must already be in memory.
+//! A check runs in memory on an edge core, and—when partition-affine
+//! attachment is enabled—also on each partition thread. It must not block, do
+//! I/O or wait on anything; state it needs must already be in memory. A slow
+//! check delays every commit on its partition, and per-instance limits apply
+//! across every edge and partition instance (`edges + partitions`).
 
 use std::any::Any;
 use std::fmt;
@@ -446,8 +449,11 @@ impl Default for Taken {
     }
 }
 
-/// One check. Each edge core has its own instance, so a check needs no
-/// locking for its own state.
+/// One check. Each serving thread (each edge core, and each partition thread
+/// when partition-affine attachment is enabled) has its own instance, so a
+/// check needs no locking for its own state. Because checks also run on
+/// partition threads for attached connections, a slow check delays commits on
+/// that partition and per-instance quotas multiply by `edges + partitions`.
 pub trait Check: Send + 'static {
     /// A short name, used in metrics and logs.
     fn name(&self) -> &'static str;
