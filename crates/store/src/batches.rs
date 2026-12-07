@@ -872,6 +872,31 @@ impl LogReader for BatchReader {
         }
         Some(total)
     }
+
+    fn anchor(&mut self, at: Lsn) -> Result<Option<zr_core::LogAnchor>, LogError> {
+        if at == Lsn::ZERO {
+            return Ok(None);
+        }
+        let saved = self.seen;
+        self.seen = None;
+        let fetched = self.batch(at.0);
+        self.seen = saved;
+        let Some((first, frame)) = fetched? else {
+            return Ok(None);
+        };
+        let (header, marked) = check_replica_batch(&frame).map_err(|e| LogError::Corrupt {
+            lsn: Lsn(first),
+            detail: e.to_string(),
+        })?;
+        if header.first.0 != first || header.count == 0 || at < header.first || at > header.last() {
+            return Ok(None);
+        }
+        Ok(Some(zr_core::LogAnchor {
+            first: header.first,
+            count: header.count,
+            chain_hash: batch_header_hash(&header, marked),
+        }))
+    }
 }
 
 /// Inspects a single `<first:020>.frame` file strictly read-only in bounded

@@ -981,6 +981,29 @@ impl ViewStore for Timed {
         self.record(start);
         done
     }
+
+    fn damage(&self) -> Option<String> {
+        self.inner.damage()
+    }
+
+    fn pin(&self) -> Option<Lsn> {
+        self.inner.pin()
+    }
+
+    fn marks_cleared(&self) -> u64 {
+        self.inner.marks_cleared()
+    }
+
+    fn isolates_behind(&self) -> bool {
+        self.inner.isolates_behind()
+    }
+
+    fn serve(
+        &mut self,
+        anchor: &mut dyn FnMut(Lsn) -> Option<zr_core::LogAnchor>,
+    ) -> Result<(), StoreError> {
+        self.inner.serve(anchor)
+    }
 }
 
 /// Opens the view store named `kind`, in `dir` where it keeps files.

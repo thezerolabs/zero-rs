@@ -144,29 +144,7 @@ pub(crate) struct BackStats {
     pub open_file_evictions: u64,
 }
 
-/// The batch of the log that holds a position: where a backup taken at
-/// that position stands in the log's chain.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LogAnchor {
-    /// The position of the batch's first record.
-    pub first: Lsn,
-    /// How many records it holds.
-    pub count: u32,
-    /// Its chain hash.
-    pub chain_hash: u64,
-}
-
-impl LogAnchor {
-    /// Returns `true` when this anchor describes a non-empty batch containing
-    /// `position`.
-    #[inline]
-    pub fn contains(&self, position: Lsn) -> bool {
-        position
-            .0
-            .checked_sub(self.first.0)
-            .is_some_and(|delta| delta < u64::from(self.count))
-    }
-}
+pub use zr_core::LogAnchor;
 
 /// Where a backup stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -4,7 +4,7 @@ use std::io;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use zr_core::{LogError, LogReader, Lsn};
+use zr_core::{LogAnchor, LogError, LogReader, Lsn};
 
 use crate::format::{Format, SEG_HEADER, Scan, Seal, SegReader, records_of, segment_name};
 use crate::wal::Shared;
@@ -337,6 +337,34 @@ impl LogReader for WalReader {
             Ok(_) => Ok(found),
             // Released behind a snapshot (before the seek or during the scan):
             // the floor holds unchecked.
+            Err(LogError::OutOfRange(_)) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn anchor(&mut self, at: Lsn) -> Result<Option<LogAnchor>, LogError> {
+        if at == Lsn::ZERO {
+            return Ok(None);
+        }
+        let durable = self.shared.durable.load(Ordering::Acquire);
+        if at.0 > durable {
+            return Ok(None);
+        }
+        // Start from the segment header anchor so no prior cursor state leaks
+        // into or out of the anchor walk.
+        self.cursor = None;
+        let mut found = None;
+        let res = self.read_batches(at, 1, &mut |info, _, _| {
+            found = info.chain_hash.map(|chain_hash| LogAnchor {
+                first: info.first,
+                count: info.count,
+                chain_hash,
+            });
+            Ok(())
+        });
+        self.cursor = None;
+        match res {
+            Ok(_) => Ok(found),
             Err(LogError::OutOfRange(_)) => Ok(None),
             Err(err) => Err(err),
         }

@@ -6,6 +6,10 @@
 //! * [`FileViewStore`] keeps a read model in memory and makes every batch,
 //!   together with its checkpoint, durable in a journal with a single write.
 //!   See [`view`] for the file formats.
+//! * [`DiskViewStore`] keeps a read model larger than memory in bounded tables
+//!   in memory, a journal on disk, and immutable sorted runs behind a
+//!   sequential manifest, with durable damage marking, hard-linked backups,
+//!   uncached integrity checks, and offline restore paths. See [`dview`].
 //! * [`MemSnapshotStore`] and [`MemViewStore`] are the same interfaces with
 //!   nothing behind them but memory.
 //! * [`BatchStore`](batches::BatchStore) keeps one replica's log of the
@@ -40,6 +44,11 @@ pub mod snapshot;
 mod util;
 pub mod view;
 
+pub use dview::{
+    BackupRecord, BackupResult, BackupTicket, CheckFileKind, CheckFinding, CheckReport,
+    DiskViewConfig, DiskViewHandle, DiskViewStats, DiskViewStore, LogAnchor, LogOracle,
+    LogPositionConfirmation, PEER_AHEAD_GUIDANCE, RestorePath, RestoreReport, StaticLogOracle,
+};
 pub use mem::{MemSnapshotStore, MemViewStore};
 pub use snapshot::{
     DEFAULT_KEEP, DEFAULT_MAX_SNAPSHOT_BYTES, FileSnapshotStore, SnapshotReport,

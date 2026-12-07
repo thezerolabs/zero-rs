@@ -459,6 +459,29 @@ impl ViewStore for Agreed {
     fn reader(&self) -> Option<Arc<dyn ViewReader>> {
         self.reader.clone()
     }
+
+    fn damage(&self) -> Option<String> {
+        self.store.damage()
+    }
+
+    fn pin(&self) -> Option<Lsn> {
+        self.store.pin()
+    }
+
+    fn marks_cleared(&self) -> u64 {
+        self.store.marks_cleared()
+    }
+
+    fn isolates_behind(&self) -> bool {
+        self.store.isolates_behind()
+    }
+
+    fn serve(
+        &mut self,
+        anchor: &mut dyn FnMut(Lsn) -> Option<zr_core::LogAnchor>,
+    ) -> Result<(), StoreError> {
+        self.store.serve(anchor)
+    }
 }
 
 /// A view store that passes everything on to the store inside it, and
@@ -607,6 +630,29 @@ impl ViewStore for CommitHook {
 
     fn reader(&self) -> Option<Arc<dyn ViewReader>> {
         self.inner.reader()
+    }
+
+    fn damage(&self) -> Option<String> {
+        self.inner.damage()
+    }
+
+    fn pin(&self) -> Option<Lsn> {
+        self.inner.pin()
+    }
+
+    fn marks_cleared(&self) -> u64 {
+        self.inner.marks_cleared()
+    }
+
+    fn isolates_behind(&self) -> bool {
+        self.inner.isolates_behind()
+    }
+
+    fn serve(
+        &mut self,
+        anchor: &mut dyn FnMut(Lsn) -> Option<zr_core::LogAnchor>,
+    ) -> Result<(), StoreError> {
+        self.inner.serve(anchor)
     }
 }
 

@@ -27,7 +27,7 @@ pub use ids::{
     PlacementKeyError, Position, RoutingHash, RoutingSeed, Timestamp, hash64, siphash13,
     siphash24_128,
 };
-pub use log::{Log, LogHalt, LogReader, Promise, Records, Release};
+pub use log::{Log, LogAnchor, LogHalt, LogReader, Promise, Records, Release};
 pub use mark::{Fact, Follow, Mark, Next, Place, Run, RunKind};
 pub use placement::NodeId;
 pub use scrub::{OpenDamage, Scrub, ScrubDamage, ScrubStep};

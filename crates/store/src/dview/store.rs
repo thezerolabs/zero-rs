@@ -1648,4 +1648,40 @@ impl ViewStore for DiskViewStore {
             shared: Arc::clone(&self.shared),
         }))
     }
+
+    fn damage(&self) -> Option<String> {
+        let text = DiskViewStore::damage(self);
+        if text.is_some() {
+            // Wake any backup ticket that raced with damage discovery before
+            // the follower stops stepping this store.
+            self.mailbox.close();
+        }
+        text
+    }
+
+    fn pin(&self) -> Option<Lsn> {
+        DiskViewStore::pin(self)
+    }
+
+    fn marks_cleared(&self) -> u64 {
+        DiskViewStore::marks_cleared(self)
+    }
+
+    fn isolates_behind(&self) -> bool {
+        true
+    }
+
+    fn serve(
+        &mut self,
+        anchor: &mut dyn FnMut(Lsn) -> Option<LogAnchor>,
+    ) -> Result<(), StoreError> {
+        match DiskViewStore::serve(self, anchor) {
+            Ok(_) => Ok(()),
+            Err(err) if DiskViewStore::damage(self).is_some() || self.is_failed() => Err(err),
+            // Caller-side or target-directory backup errors are already
+            // delivered to the waiting `BackupTicket` and must not stall a
+            // healthy view follower.
+            Err(_) => Ok(()),
+        }
+    }
 }

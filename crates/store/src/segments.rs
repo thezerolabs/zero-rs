@@ -6405,6 +6405,34 @@ impl LogReader for SegmentReader {
         }
         Some(seg_bytes.saturating_add(park_bytes))
     }
+
+    fn anchor(&mut self, at: Lsn) -> Result<Option<zr_core::LogAnchor>, LogError> {
+        if at == Lsn::ZERO || at.0 < self.shared.start.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let header = match self.batch(at.0) {
+            Ok(Some(header)) => header,
+            Ok(None) | Err(LogError::OutOfRange(_)) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if header.count == 0 || at < header.first || at > header.last() {
+            return Ok(None);
+        }
+        let marked = if let Some((_, marked)) =
+            zr_wal::segments::check_replica_frame_marked(&self.frame, self.shared.layout)
+        {
+            marked
+        } else if let Ok((_, marked)) = check_replica_batch(&self.frame) {
+            marked
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(zr_core::LogAnchor {
+            first: header.first,
+            count: header.count,
+            chain_hash: batch_header_hash(&header, marked),
+        }))
+    }
 }
 
 #[cfg(any(test, feature = "simulator"))]

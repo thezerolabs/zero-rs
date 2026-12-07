@@ -7,6 +7,7 @@ use std::time::Duration;
 use crate::app::App;
 use crate::error::{SinkError, StoreError};
 use crate::ids::{Lsn, PartitionId, Timestamp};
+use crate::log::LogAnchor;
 use crate::scrub::Scrub;
 use crate::state::{KeyRange, NotLoaded, StateWrite, TableId, TableSpec};
 
@@ -294,6 +295,59 @@ pub trait ViewStore: Send + 'static {
     /// this on.
     fn set_catching_up(&mut self, catching_up: bool) -> Result<(), StoreError> {
         let _ = catching_up;
+        Ok(())
+    }
+
+    /// The text of the durable damage mark if this view is known to be damaged
+    /// and must stay out of service until repaired offline, or `None` while no
+    /// damage is known.
+    ///
+    /// The default returns `None`. A store that wraps another passes this on.
+    fn damage(&self) -> Option<String> {
+        None
+    }
+
+    /// The checkpoint position of this view's newest complete backup that
+    /// should pin the partition's log up to the runtime's configured bound, or
+    /// `None` when the view has no complete backup.
+    ///
+    /// Available even when the view is marked damaged so an existing backup
+    /// keeps pinning the log while the view is out of service. The default
+    /// returns `None`. A store that wraps another passes this on.
+    fn pin(&self) -> Option<Lsn> {
+        None
+    }
+
+    /// Cumulative durable count of damage marks removed offline after a clean
+    /// whole-view check.
+    ///
+    /// The default returns `0`. A store that wraps another passes this on.
+    fn marks_cleared(&self) -> u64 {
+        0
+    }
+
+    /// Whether a runtime should place this view out of service on its own
+    /// instead of failing node startup when its checkpoint is behind the start
+    /// of the partition's log.
+    ///
+    /// On-disk views larger than memory return `true` so a behind view stays
+    /// isolated while the partition and healthy views serve. The default
+    /// returns `false`. A store that wraps another passes this on.
+    fn isolates_behind(&self) -> bool {
+        false
+    }
+
+    /// Serves any pending owner-thread maintenance request (such as an online
+    /// backup queued through a handle), querying `anchor` once with the
+    /// flushed checkpoint position to record the log's batch anchor.
+    ///
+    /// Must be cheap when nothing is queued. The default does nothing and
+    /// returns `Ok(())`. A store that wraps another passes this on.
+    fn serve(
+        &mut self,
+        anchor: &mut dyn FnMut(Lsn) -> Option<LogAnchor>,
+    ) -> Result<(), StoreError> {
+        let _ = anchor;
         Ok(())
     }
 }

@@ -373,6 +373,43 @@ pub trait LogReader: Send + 'static {
     fn chain_hash_at(&mut self, _lsn: Lsn) -> Result<Option<u64>, LogError> {
         Ok(None)
     }
+
+    /// The batch of the log that holds `at` (`first`, `count`, and chain hash),
+    /// recorded in a view backup so a receiver can confirm the backup came from
+    /// the same committed history.
+    ///
+    /// Returns `Ok(None)` when `at` is [`Lsn::ZERO`], lies past the reader's
+    /// visible durable end, has already been released, was written in format 1
+    /// without a chain hash, or when this reader does not expose anchors (the
+    /// default).
+    fn anchor(&mut self, at: Lsn) -> Result<Option<LogAnchor>, LogError> {
+        let _ = at;
+        Ok(None)
+    }
+}
+
+/// The batch of the log that holds a position: where a backup taken at that
+/// position stands in the log's chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogAnchor {
+    /// The position of the batch's first record.
+    pub first: Lsn,
+    /// How many records the batch holds.
+    pub count: u32,
+    /// The batch's chain hash.
+    pub chain_hash: u64,
+}
+
+impl LogAnchor {
+    /// Returns `true` when this anchor describes a non-empty batch containing
+    /// `position`.
+    #[inline]
+    pub fn contains(&self, position: Lsn) -> bool {
+        position
+            .0
+            .checked_sub(self.first.0)
+            .is_some_and(|delta| delta < u64::from(self.count))
+    }
 }
 
 #[cfg(test)]
