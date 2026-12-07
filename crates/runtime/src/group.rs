@@ -2616,7 +2616,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 // The application panicked in the standby, on the follower
                 // thread. The standby is what the next engine would be
                 // copied from, so this replica takes no further part in its
-                // group either (D356, DX11211).
+                // group either (D356).
                 self.fail(format!("the partition failed: {reason}"));
                 failed = true;
                 break;
