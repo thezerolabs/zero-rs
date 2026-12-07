@@ -13,9 +13,9 @@
 //!   wake-up signal, standard arm-poll-wait-ack completion cycle, async event
 //!   draining, and top-level unwind guard.
 //! - [`session`]: forward-only atomic session hand-over state word, per-session
-//!   receive lock and lane gates, [`Inbound`](crate::Inbound) step-6 wrapper,
-//!   three bounded class queues (with per-partition round-robin on bulk),
-//!   single-poster [`PeerSender`], and [`Node`] completion poller.
+//!   receive lock and lane gates, [`Inbound`](crate::Inbound) gate-closing
+//!   wrapper, three bounded class queues (with per-partition round-robin on
+//!   bulk), single-poster [`PeerSender`], and [`Node`] completion poller.
 
 pub mod control;
 pub mod select;

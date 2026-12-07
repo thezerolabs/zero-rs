@@ -46,18 +46,53 @@ use zr_io::rdma::frame::{
 use zr_io::rdma::verbs::{About, AsyncEvent, Change, LinkLayer, Route, Verbs};
 
 use super::control::{
-    AcceptFrame, ControlFrame, Decoded, LaneEndpoint, NODE_FRAME, NoReason, OfferFrame,
-    PROBE_PAYLOAD_LEN, PSN_MASK, ProbePayload, Sealing, message_lane, message_partition,
+    AcceptFrame, ControlError, ControlFrame, Decoded, LaneEndpoint, MAX_PING_PAYLOAD, NODE_FRAME,
+    NoReason, OfferFrame, PROBE_PAYLOAD_LEN, PSN_MASK, ProbePayload, Sealing, message_lane,
+    message_partition,
 };
 use super::select::{
-    Backoff, CREDIT_STALL_TIMEOUT, Cause, GuardMeasurement, HANDOVER_BOUND, PeerState, PeerStats,
-    REPEAT_INTERVAL, RdmaConfig, RdmaCounters, RdmaMode, RdmaStats, SETUP_TIMEOUT, choose_timeout,
+    Backoff, CREDIT_STALL_TIMEOUT, Cause, GUARD_SAMPLES, GuardMeasurement, HANDOVER_BOUND,
+    PeerState, PeerStats, REPEAT_INTERVAL, RdmaConfig, RdmaCounters, RdmaMode, RdmaStats,
+    SETUP_TIMEOUT, choose_timeout,
 };
 use super::wait::{Wake, drain_async_events};
 use crate::links::{Inbound, KeyPlacement};
 
 /// Maximum completions settled per poll batch by [`Node::poll_batch`].
 pub const POLL_BATCH: usize = 16;
+
+/// Constant-time byte-slice comparison used for setup probe validation.
+#[inline]
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// True when `owner`'s currently open queue pair at `posting.slot` matches
+/// `posting.qp_num`, preventing cross-generation close or post races.
+#[inline]
+fn owner_matches_posting<V: Verbs>(owner: &Owner<V>, posting: Posting) -> bool {
+    owner
+        .open_qp(posting.slot)
+        .is_some_and(|qp| owner.verbs().qp_num(qp) == posting.qp_num)
+}
+
+/// Rolls back partially created setup queue pairs by calling both `close` and
+/// `hand_over` so `Owner::drain` can reclaim the slots without blocking.
+fn rollback_pairs<V: Verbs>(owner: &mut Owner<V>, postings: &[Posting], now: Instant) {
+    for &posting in postings {
+        if owner_matches_posting(owner, posting) {
+            let _ = owner.close(posting.slot);
+        }
+        let _ = owner.hand_over(posting.slot, posting.generation, now);
+    }
+}
 
 /// Default maximum bytes gathered into one TCP write batch.
 pub const DEFAULT_GATHER: usize = 256 * 1024;
@@ -449,7 +484,15 @@ impl SessionState {
             _ => return Err(ResendError::TimedOut),
         }
         if self.peer_delivered.set(delivered).is_err() {
-            return match self.word.load(Ordering::Acquire) {
+            let mut cur = self.word.load(Ordering::Acquire);
+            for _ in 0..64 {
+                if cur != WORD_CLOSED {
+                    break;
+                }
+                core::hint::spin_loop();
+                cur = self.word.load(Ordering::Acquire);
+            }
+            return match cur {
                 WORD_TIMED_OUT
                 | WORD_TIMED_OUT_UNKNOWN
                 | WORD_DONE_TIMED_OUT
@@ -679,8 +722,8 @@ pub struct SessionHandle {
     pub v_out: u16,
     /// Peer protocol version agreed on the inbound accepted TCP connection.
     pub v_in: u16,
-    /// Fixed session sealing decision.
-    pub sealed: bool,
+    /// Fixed session sealing decision (set once on construction or on `Accept`).
+    sealed: OnceLock<bool>,
     /// True when `local < peer` (this node sent `Offer`).
     pub is_offerer: bool,
     /// 128-bit offerer nonce (`n_A`).
@@ -690,15 +733,16 @@ pub struct SessionHandle {
     pub postings: [Posting; 3],
     /// Buffer geometry `[Protocol, Control, Bulk]`.
     pub shapes: [Shape; 3],
-    /// Outbound TLS key generation captured when the session started.
-    pub key_gen_out: Option<u64>,
-    /// Inbound TLS key generation captured when the session started.
-    pub key_gen_in: Option<u64>,
+    /// Outbound TLS key generation captured once sealing is determined.
+    key_gen_out: OnceLock<u64>,
+    /// Inbound TLS key generation captured once sealing is determined.
+    key_gen_in: OnceLock<u64>,
     /// Instant when this session was created.
     pub started_at: Instant,
     /// Atomic forward-only hand-over state word.
     pub state: SessionState,
     gates: [AtomicBool; 3],
+    peer_open_mask: OnceLock<Arc<AtomicU8>>,
     gate_credit_owed: [AtomicBool; 3],
     reportable_credits: [AtomicU64; 3],
     last_sent_credits: [AtomicU64; 3],
@@ -751,9 +795,31 @@ impl SessionHandle {
     /// Creates a new session handle in [`HandoverState::SettingUp`] with all
     /// lane gates closed and zero delivered counts.
     pub fn new(spec: SessionSpec) -> Self {
+        Self::build(spec, Some(spec.sealed))
+    }
+
+    /// Creates an offerer session handle whose sealing mode remains pending
+    /// until `Accept` fixes it via [`Self::set_sealed`].
+    fn new_pending_seal(spec: SessionSpec) -> Self {
+        Self::build(spec, None)
+    }
+
+    fn build(spec: SessionSpec, fixed_sealed: Option<bool>) -> Self {
+        let sealed = OnceLock::new();
+        if let Some(flag) = fixed_sealed {
+            let _ = sealed.set(flag);
+        }
         let nonce_b = OnceLock::new();
         if let Some(nb) = spec.nonce_b {
             let _ = nonce_b.set(nb);
+        }
+        let key_gen_out = OnceLock::new();
+        if let Some(g) = spec.key_gen_out {
+            let _ = key_gen_out.set(g);
+        }
+        let key_gen_in = OnceLock::new();
+        if let Some(g) = spec.key_gen_in {
+            let _ = key_gen_in.set(g);
         }
         Self {
             session_id: spec.session_id,
@@ -762,14 +828,14 @@ impl SessionHandle {
             cluster_id: spec.cluster_id,
             v_out: spec.v_out,
             v_in: spec.v_in,
-            sealed: spec.sealed,
+            sealed,
             is_offerer: spec.is_offerer,
             nonce_a: spec.nonce_a,
             nonce_b,
             postings: spec.postings,
             shapes: spec.shapes,
-            key_gen_out: spec.key_gen_out,
-            key_gen_in: spec.key_gen_in,
+            key_gen_out,
+            key_gen_in,
             started_at: spec.started_at,
             state: SessionState::new(),
             gates: [
@@ -777,6 +843,7 @@ impl SessionHandle {
                 AtomicBool::new(false),
                 AtomicBool::new(false),
             ],
+            peer_open_mask: OnceLock::new(),
             gate_credit_owed: [
                 AtomicBool::new(false),
                 AtomicBool::new(false),
@@ -795,6 +862,69 @@ impl SessionHandle {
                 closed_at: None,
             }),
             recv_lock_count: AtomicU64::new(0),
+        }
+    }
+
+    /// Fixed session sealing decision; defaults to `true` (fail-closed) while
+    /// an offerer's `Able` offer is still awaiting `Accept`.
+    #[inline]
+    pub fn is_sealed(&self) -> bool {
+        self.sealed.get().copied().unwrap_or(true)
+    }
+
+    /// Fixes the session's sealing decision once (returns `false` if already
+    /// set to a different value).
+    pub fn set_sealed(&self, sealed: bool) -> bool {
+        match self.sealed.get() {
+            Some(&existing) => existing == sealed,
+            None => self.sealed.set(sealed).is_ok() || self.sealed.get() == Some(&sealed),
+        }
+    }
+
+    /// Recorded outbound TLS key generation, if any.
+    #[inline]
+    pub fn key_gen_out(&self) -> Option<u64> {
+        self.key_gen_out.get().copied()
+    }
+
+    /// Recorded inbound TLS key generation, if any.
+    #[inline]
+    pub fn key_gen_in(&self) -> Option<u64> {
+        self.key_gen_in.get().copied()
+    }
+
+    /// Records outbound and inbound TLS key generations once, or verifies that
+    /// already-recorded generations match `(out, in_dir)`.
+    pub fn set_or_check_key_gens(&self, out: u64, in_dir: u64) -> bool {
+        let ok_out = match self.key_gen_out.get() {
+            Some(&prev) => prev == out,
+            None => self.key_gen_out.set(out).is_ok() || self.key_gen_out.get() == Some(&out),
+        };
+        let ok_in = match self.key_gen_in.get() {
+            Some(&prev) => prev == in_dir,
+            None => self.key_gen_in.set(in_dir).is_ok() || self.key_gen_in.get() == Some(&in_dir),
+        };
+        ok_out && ok_in
+    }
+
+    fn attach_open_mask(&self, mask: Arc<AtomicU8>) {
+        let _ = self.peer_open_mask.set(mask);
+        let mut bits = 0u8;
+        for lane in Lane::ALL {
+            if self.gates[lane.index()].load(Ordering::Acquire) {
+                bits |= 1u8 << lane.index();
+            }
+        }
+        if bits != 0
+            && let Some(slot) = self.peer_open_mask.get()
+        {
+            slot.fetch_or(bits, Ordering::Release);
+        }
+    }
+
+    fn clear_open_mask(&self) {
+        if let Some(slot) = self.peer_open_mask.get() {
+            slot.store(0, Ordering::Release);
         }
     }
 
@@ -835,11 +965,12 @@ impl SessionHandle {
             Ok(guard) => guard,
             Err(poisoned) => {
                 let mut guard = poisoned.into_inner();
+                let had_open = self.gates.iter().any(|g| g.swap(false, Ordering::Release));
+                if had_open {
+                    self.clear_open_mask();
+                }
                 guard.closed = true;
                 let _ = self.state.close();
-                for gate in &self.gates {
-                    gate.store(false, Ordering::Release);
-                }
                 guard
             }
         }
@@ -855,9 +986,13 @@ impl SessionHandle {
         if !is_current || guard.closed || self.state.is_closed_or_later() {
             return None;
         }
-        let was_open = self.gates[lane.index()].swap(true, Ordering::Release);
+        let idx = lane.index();
+        let was_open = self.gates[idx].swap(true, Ordering::Release);
+        if let Some(mask) = self.peer_open_mask.get() {
+            mask.fetch_or(1u8 << idx, Ordering::Release);
+        }
         if !was_open {
-            self.gate_credit_owed[lane.index()].store(true, Ordering::Release);
+            self.gate_credit_owed[idx].store(true, Ordering::Release);
         }
         Some(!was_open)
     }
@@ -865,9 +1000,13 @@ impl SessionHandle {
     /// Closes the receiving side under the receive lock, moving the session
     /// state to `Closed`, closing every lane's gate, and returning the exact
     /// final delivered counts.
+    ///
+    /// Finalization is tracked via `closed_at` rather than `closed` alone so
+    /// the first `close` after a poisoned receive lock still records
+    /// `close_cause`, `closed_at`, and `first: true` for the hand-over timer.
     pub fn close(&self, cause: Cause, now: Instant) -> CloseResult {
         let mut guard = self.lock_recv();
-        if guard.closed {
+        if guard.closed_at.is_some() {
             return CloseResult {
                 first: false,
                 delivered: guard.delivered,
@@ -880,6 +1019,7 @@ impl SessionHandle {
         for gate in &self.gates {
             gate.store(false, Ordering::Release);
         }
+        self.clear_open_mask();
         CloseResult {
             first: true,
             delivered: guard.delivered,
@@ -1029,10 +1169,11 @@ pub struct PendingFragment {
 }
 
 /// Shared lookup table mapping peer replica numbers to their active session's
-/// handle for the TCP reader's step-6 gate check.
+/// handle and lock-free open-gate bitmask for the TCP reader's gate check.
 #[derive(Debug)]
 pub struct PeerGates {
     has_any_open: AtomicBool,
+    open_masks: Vec<Arc<AtomicU8>>,
     slots: Vec<Mutex<Option<Arc<SessionHandle>>>>,
     active_ids: Vec<AtomicU64>,
 }
@@ -1042,9 +1183,22 @@ impl PeerGates {
     pub fn new(num_replicas: usize) -> Self {
         Self {
             has_any_open: AtomicBool::new(false),
+            open_masks: (0..num_replicas)
+                .map(|_| Arc::new(AtomicU8::new(0)))
+                .collect(),
             slots: (0..num_replicas).map(|_| Mutex::new(None)).collect(),
             active_ids: (0..num_replicas).map(|_| AtomicU64::new(0)).collect(),
         }
+    }
+
+    /// Lock-free single-load check reporting whether `peer`'s `lane` receive
+    /// gate is currently open.
+    #[inline]
+    pub fn is_lane_open(&self, peer: u16, lane: Lane) -> bool {
+        let Some(mask) = self.open_masks.get(usize::from(peer)) else {
+            return false;
+        };
+        mask.load(Ordering::Acquire) & (1u8 << lane.index()) != 0
     }
 
     /// Installs `session` as the current session for `peer`.
@@ -1054,10 +1208,15 @@ impl PeerGates {
             return;
         };
         let id = session.as_ref().map_or(0, |s| s.session_id.max(1));
-        *lock_unpoisoned(slot) = session;
-        self.active_ids[idx].store(id, Ordering::Release);
-        if id != 0 {
+        self.open_masks[idx].store(0, Ordering::Release);
+        if let Some(ref s) = session {
+            *lock_unpoisoned(slot) = Some(Arc::clone(s));
+            self.active_ids[idx].store(id, Ordering::Release);
             self.has_any_open.store(true, Ordering::Release);
+            s.attach_open_mask(Arc::clone(&self.open_masks[idx]));
+        } else {
+            self.active_ids[idx].store(0, Ordering::Release);
+            *lock_unpoisoned(slot) = None;
         }
     }
 
@@ -1078,7 +1237,7 @@ impl PeerGates {
 }
 
 /// Callback invoked when a TCP partition message closes an open RDMA session.
-pub type StepSixHook = Arc<dyn Fn(u16, u64, [u64; 3]) + Send + Sync>;
+pub type TcpCloseHook = Arc<dyn Fn(u16, u64, [u64; 3]) + Send + Sync>;
 
 /// Wrapper around [`Inbound`] that closes a peer's RDMA receiving side under
 /// its receive lock if a TCP partition message arrives on a lane whose RDMA
@@ -1086,14 +1245,14 @@ pub type StepSixHook = Arc<dyn Fn(u16, u64, [u64; 3]) + Send + Sync>;
 pub struct InboundWrap {
     inner: Arc<dyn Inbound>,
     gates: Arc<PeerGates>,
-    on_close: StepSixHook,
+    on_close: TcpCloseHook,
 }
 
 impl InboundWrap {
     /// Wraps `inner`, checking `gates` on every partition message and invoking
     /// `on_close(peer, session_id, final_delivered)` whenever a message closes
     /// an active session.
-    pub fn new(inner: Arc<dyn Inbound>, gates: Arc<PeerGates>, on_close: StepSixHook) -> Self {
+    pub fn new(inner: Arc<dyn Inbound>, gates: Arc<PeerGates>, on_close: TcpCloseHook) -> Self {
         Self {
             inner,
             gates,
@@ -1104,11 +1263,11 @@ impl InboundWrap {
 
 impl Inbound for InboundWrap {
     fn deliver(&self, version: u16, message: Bytes) {
-        if let Some(peer) = sender_of(&message)
-            && let Some(session) = self.gates.get(peer)
-        {
+        if let Some(peer) = sender_of(&message) {
             let lane = message_lane(&message);
-            if let Some(closed) = session.close_if_gate_open(lane, Instant::now())
+            if self.gates.is_lane_open(peer, lane)
+                && let Some(session) = self.gates.get(peer)
+                && let Some(closed) = session.close_if_gate_open(lane, Instant::now())
                 && closed.first
             {
                 (self.on_close)(peer, session.session_id, closed.delivered);
@@ -1497,17 +1656,24 @@ pub enum WireItem {
 }
 
 /// Appends one partition message framed with its 4-byte little-endian length
-/// prefix to `out`.
-pub fn encode_tcp_message(out: &mut Vec<u8>, message: &[u8]) {
+/// prefix to `out`. Returns `false` without modifying `out` when `message`
+/// reaches or exceeds bit 31 ([`NODE_FRAME`]).
+pub fn encode_tcp_message(out: &mut Vec<u8>, message: &[u8]) -> bool {
+    if message.len() >= NODE_FRAME as usize {
+        return false;
+    }
     let len = message.len() as u32;
     out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(message);
+    true
 }
 
 /// Parses a gathered TCP wire buffer into partition messages and control frames.
 ///
 /// When `understands_rdma` is `false`, models an older peer that skips every
-/// bit-31 node-level frame by its length without decoding it.
+/// bit-31 node-level frame by its length without decoding it. When `true`,
+/// node-level frames of other kinds are skipped while malformed kind-5 frames
+/// return an error.
 pub fn parse_tcp_wire(
     mut bytes: &[u8],
     max_message: usize,
@@ -1535,7 +1701,8 @@ pub fn parse_tcp_wire(
                     Ok(Decoded::UnknownSubKind(sub)) => {
                         items.push(WireItem::UnknownControlSubKind(sub));
                     }
-                    Err(_) => items.push(WireItem::SkippedNodeFrame),
+                    Err(ControlError::WrongKind(_)) => items.push(WireItem::SkippedNodeFrame),
+                    Err(_) => return Err("invalid kind-5 RDMA control frame"),
                 }
             }
         } else if len == 0 {
@@ -1574,13 +1741,15 @@ impl TcpWriteBatch {
     }
 
     fn push_control(&mut self, frame: &ControlFrame) {
-        frame.encode_wire(&mut self.bytes);
-        self.controls = self.controls.saturating_add(1);
+        if frame.try_encode_wire(&mut self.bytes).is_ok() {
+            self.controls = self.controls.saturating_add(1);
+        }
     }
 
     fn push_message(&mut self, msg: &[u8]) {
-        encode_tcp_message(&mut self.bytes, msg);
-        self.messages = self.messages.saturating_add(1);
+        if encode_tcp_message(&mut self.bytes, msg) {
+            self.messages = self.messages.saturating_add(1);
+        }
     }
 }
 
@@ -1782,7 +1951,8 @@ struct LaneSendState {
     resend: VecDeque<ResentEntry>,
     /// Byte offset inside the wire framing of `resend.back()` when posted in part.
     partial: Option<usize>,
-    writer_session_id: Option<u64>,
+    /// `(session_id, posting.generation)` owning `writer` and `seal`.
+    writer_key: Option<(u64, u32)>,
     writer: Option<Writer>,
     seal: Option<EpochSeal>,
     next_seq: u64,
@@ -1792,7 +1962,8 @@ struct LaneSendState {
     peer_credits_unwrapped: u64,
     last_sent_credits: u64,
     switch_credit_only_seq: u64,
-    sends_posted_at_switch: u64,
+    /// SEND number of the first `Data` fragment posted after switching to RDMA.
+    first_data_send_after_switch: Option<u64>,
     switch_repeat_at: Option<Instant>,
     stalled_since: Option<Instant>,
     handed_over: Option<(u64, u32)>,
@@ -1812,7 +1983,7 @@ impl LaneSendState {
             pending_bytes: 0,
             resend: VecDeque::new(),
             partial: None,
-            writer_session_id: None,
+            writer_key: None,
             writer: None,
             seal: None,
             next_seq: 0,
@@ -1822,7 +1993,7 @@ impl LaneSendState {
             peer_credits_unwrapped: 0,
             last_sent_credits: 0,
             switch_credit_only_seq: 0,
-            sends_posted_at_switch: 0,
+            first_data_send_after_switch: None,
             switch_repeat_at: None,
             stalled_since: None,
             handed_over: None,
@@ -1840,7 +2011,7 @@ impl LaneSendState {
     }
 
     fn reset_session_fields(&mut self) {
-        self.writer_session_id = None;
+        self.writer_key = None;
         self.writer = None;
         self.seal = None;
         self.next_seq = 0;
@@ -1850,7 +2021,7 @@ impl LaneSendState {
         self.peer_credits_unwrapped = 0;
         self.last_sent_credits = 0;
         self.switch_credit_only_seq = 0;
-        self.sends_posted_at_switch = 0;
+        self.first_data_send_after_switch = None;
         self.switch_repeat_at = None;
         self.stalled_since = None;
         self.pending_probe = false;
@@ -1894,7 +2065,7 @@ pub struct PeerSender<V: Verbs> {
     owner: Arc<Mutex<Owner<V>>>,
     lanes: [LaneSendState; 3],
     active_session: Option<Arc<SessionHandle>>,
-    holding: Option<HoldingState>,
+    holdings: VecDeque<HoldingState>,
     tcp_version: u16,
     tcp_connected: bool,
     gather_limit: usize,
@@ -1931,7 +2102,7 @@ impl<V: Verbs> PeerSender<V> {
                 LaneSendState::new(Lane::Bulk),
             ],
             active_session: None,
-            holding: None,
+            holdings: VecDeque::new(),
             tcp_version,
             tcp_connected: true,
             gather_limit: DEFAULT_GATHER,
@@ -1999,26 +2170,48 @@ impl<V: Verbs> PeerSender<V> {
         self.resend_runs
     }
 
+    fn holding_for(&self, sid: u64) -> Option<&HoldingState> {
+        self.holdings
+            .iter()
+            .rev()
+            .find(|h| h.session.session_id == sid)
+    }
+
+    fn holding_for_mut(&mut self, sid: u64) -> Option<&mut HoldingState> {
+        self.holdings
+            .iter_mut()
+            .rev()
+            .find(|h| h.session.session_id == sid)
+    }
+
+    fn holding_for_session_mut(&mut self, session: &SessionHandle) -> Option<&mut HoldingState> {
+        let key = (session.session_id, session.postings[0].generation);
+        self.holdings
+            .iter_mut()
+            .find(|h| (h.session.session_id, h.session.postings[0].generation) == key)
+    }
+
     /// Current number of unposted messages sitting in `lane`'s held list.
     pub fn held_len(&self, lane: Lane) -> usize {
-        self.holding
-            .as_ref()
-            .map_or(0, |h| h.held[lane.index()].len())
+        let idx = lane.index();
+        self.holdings.iter().map(|h| h.held[idx].len()).sum()
     }
 
     /// Current number of messages sitting in `lane`'s active or holding resend list.
     pub fn resend_len(&self, lane: Lane) -> usize {
         let idx = lane.index();
         let active = self.lanes[idx].resend.len();
-        let held = self.holding.as_ref().map_or(0, |h| h.resend[idx].len());
+        let held: usize = self.holdings.iter().map(|h| h.resend[idx].len()).sum();
         active + held
     }
 
     /// Current number of messages queued in `lane`'s prepared TCP resend block.
     pub fn resend_block_len(&self, lane: Lane) -> usize {
-        self.holding
-            .as_ref()
-            .map_or(0, |h| h.resend_block[lane.index()].len())
+        let idx = lane.index();
+        self.holdings
+            .iter()
+            .map(|h| h.resend_block[idx].len())
+            .sum()
     }
 
     /// True if `lane` currently has a partially posted message offset.
@@ -2067,15 +2260,25 @@ impl<V: Verbs> PeerSender<V> {
                     {
                         return true;
                     }
+                    if (l.pending_probe || l.pending_probe_answer || l.pending_credit)
+                        && let Some(cur) = self.shared.current_session()
+                        && cur.state.takes_posts()
+                        && l.outstanding() < u64::from(cur.shapes[idx].recv)
+                    {
+                        return true;
+                    }
                 }
                 Transport::Rdma(_) => {
                     if l.switch_repeat_at.is_some_and(|at| now >= at) {
                         return true;
                     }
-                    if l.pending_probe || l.pending_probe_answer || l.pending_credit {
-                        return true;
-                    }
                     if let Some(session) = &self.active_session {
+                        let recv = u64::from(session.shapes[idx].recv);
+                        if (l.pending_probe || l.pending_probe_answer || l.pending_credit)
+                            && l.outstanding() < recv
+                        {
+                            return true;
+                        }
                         let b = u64::from(session.shapes[idx].send);
                         let has_work = l.partial.is_some()
                             || !l.pending.is_empty()
@@ -2092,8 +2295,8 @@ impl<V: Verbs> PeerSender<V> {
                         }
                     }
                 }
-                Transport::Holding(_) => {
-                    if let Some(h) = &self.holding {
+                Transport::Holding(sid) => {
+                    if let Some(h) = self.holding_for(sid) {
                         if h.prepared && self.tcp_connected {
                             return true;
                         }
@@ -2113,8 +2316,8 @@ impl<V: Verbs> PeerSender<V> {
     }
 
     /// Reads and clears `ask` with a single swap, acting in the binding order
-    /// (switch, fall back, resend, timed out, then rule-8 posts) without
-    /// pulling partition messages from the class queues.
+    /// (switch, fall back, resend, timed out, then single-poster non-data posts)
+    /// without pulling partition messages from the class queues.
     pub fn apply_ask_only(&mut self, now: Instant, batch: &mut TcpWriteBatch) {
         self.drain_outbound_control(batch);
         let bits = self.shared.ask.take();
@@ -2191,28 +2394,30 @@ impl<V: Verbs> PeerSender<V> {
         if let Some(session) = current_closed {
             self.fall_back_session(&session, now);
         }
-        if bits & AskWord::FALL_BACK_ALL != 0
-            && let Some(h_session) = self.holding.as_ref().map(|h| Arc::clone(&h.session))
-        {
-            self.hand_over_all_lanes(&h_session, now);
+        if bits & AskWord::FALL_BACK_ALL != 0 {
+            let len = self.holdings.len();
+            for i in 0..len {
+                let h_session = Arc::clone(&self.holdings[i].session);
+                self.hand_over_all_lanes(&h_session, now);
+            }
         }
 
-        // 3. Resend (binding third): run once when state == Resend.
+        // 3. Resend (binding third): run once per session when state == Resend.
         let want_resend = bits & AskWord::RESEND != 0
             || self
-                .holding
-                .as_ref()
-                .is_some_and(|h| !h.prepared && h.session.state.load() == HandoverState::Resend);
+                .holdings
+                .iter()
+                .any(|h| !h.prepared && h.session.state.load() == HandoverState::Resend);
         if want_resend {
             self.prepare_resend_if_ready();
         }
 
-        // 4. Timed out (binding fourth): drop resend lists once when state == TimedOut.
+        // 4. Timed out (binding fourth): drop resend lists once per session when state == TimedOut.
         let want_timeout = bits & AskWord::TIMED_OUT != 0
             || self
-                .holding
-                .as_ref()
-                .is_some_and(|h| !h.prepared && h.session.state.load() == HandoverState::TimedOut);
+                .holdings
+                .iter()
+                .any(|h| !h.prepared && h.session.state.load() == HandoverState::TimedOut);
         if want_timeout {
             self.prepare_timeout_if_ready();
         }
@@ -2267,7 +2472,7 @@ impl<V: Verbs> PeerSender<V> {
                 }
                 self.lanes[idx].switch_credit_only_seq =
                     target.credit_only_seq[idx].load(Ordering::Acquire);
-                self.lanes[idx].sends_posted_at_switch = self.lanes[idx].total_sends_posted;
+                self.lanes[idx].first_data_send_after_switch = None;
                 batch.push_control(&ControlFrame::Switch {
                     session_id: target.session_id,
                     lane,
@@ -2307,15 +2512,16 @@ impl<V: Verbs> PeerSender<V> {
         let idx = lane.index();
         let posting = session.postings[idx];
         if self.lanes[idx].handed_over == Some((session.session_id, posting.generation)) {
+            if let Some(h) = self.holding_for_session_mut(session) {
+                h.handed_over[idx] = true;
+            }
             return;
         }
         let mut owner = lock_unpoisoned(&self.owner);
         let _ = owner.hand_over(posting.slot, posting.generation, now);
         drop(owner);
         self.lanes[idx].handed_over = Some((session.session_id, posting.generation));
-        if let Some(h) = self.holding.as_mut()
-            && h.session.session_id == session.session_id
-        {
+        if let Some(h) = self.holding_for_session_mut(session) {
             h.handed_over[idx] = true;
         }
     }
@@ -2328,17 +2534,19 @@ impl<V: Verbs> PeerSender<V> {
 
     fn fall_back_session(&mut self, session: &Arc<SessionHandle>, now: Instant) {
         let sid = session.session_id;
+        let gen0 = session.postings[0].generation;
         let mut any_rdma = false;
         for lane in Lane::ALL {
             if self.lanes[lane.index()].transport == Transport::Rdma(sid) {
                 any_rdma = true;
             }
         }
+        let has_holding = self
+            .holdings
+            .iter()
+            .any(|h| h.session.session_id == sid && h.session.postings[0].generation == gen0);
         let need_holding = any_rdma
-            || self
-                .holding
-                .as_ref()
-                .is_some_and(|h| h.session.session_id == sid)
+            || has_holding
             || !Lane::ALL
                 .iter()
                 .all(|&lane| self.is_handed_over(lane, session));
@@ -2347,19 +2555,21 @@ impl<V: Verbs> PeerSender<V> {
             if self
                 .active_session
                 .as_ref()
-                .is_some_and(|a| a.session_id == sid)
+                .is_some_and(|a| a.session_id == sid && a.postings[0].generation == gen0)
             {
                 self.active_session = None;
             }
             return;
         }
 
-        let create_new = self
-            .holding
-            .as_ref()
-            .is_none_or(|h| h.session.session_id != sid);
-        if create_new && self.holding.is_none() {
-            self.holding = Some(HoldingState::new(Arc::clone(session)));
+        if !has_holding {
+            let mut h = HoldingState::new(Arc::clone(session));
+            for lane in Lane::ALL {
+                if self.is_handed_over(lane, session) {
+                    h.handed_over[lane.index()] = true;
+                }
+            }
+            self.holdings.push_back(h);
             if any_rdma {
                 self.shared
                     .counters
@@ -2370,6 +2580,7 @@ impl<V: Verbs> PeerSender<V> {
 
         for lane in Lane::ALL {
             let idx = lane.index();
+            let posting = session.postings[idx];
             if self.lanes[idx].transport == Transport::Rdma(sid) {
                 self.lanes[idx].transport = Transport::Holding(sid);
                 self.lanes[idx].switch_repeat_at = None;
@@ -2380,14 +2591,12 @@ impl<V: Verbs> PeerSender<V> {
                 let moved_pending = core::mem::take(&mut self.lanes[idx].pending);
                 self.lanes[idx].pending_bytes = 0;
                 let moved_resend = core::mem::take(&mut self.lanes[idx].resend);
-                if let Some(h) = self.holding.as_mut()
-                    && h.session.session_id == sid
-                {
+                if let Some(h) = self.holding_for_session_mut(session) {
                     h.held[idx].extend(moved_pending);
                     h.resend[idx].extend(moved_resend);
                 }
             }
-            if self.lanes[idx].writer_session_id == Some(sid) {
+            if self.lanes[idx].writer_key == Some((sid, posting.generation)) {
                 self.lanes[idx].reset_session_fields();
             }
             self.hand_over_lane(lane, session, now);
@@ -2396,61 +2605,45 @@ impl<V: Verbs> PeerSender<V> {
         if self
             .active_session
             .as_ref()
-            .is_some_and(|a| a.session_id == sid)
+            .is_some_and(|a| a.session_id == sid && a.postings[0].generation == gen0)
         {
             self.active_session = None;
-        }
-
-        // If a prior session was still holding while a setup-only session closed,
-        // mark the setup-only session done once its state leaves Closed.
-        if self
-            .holding
-            .as_ref()
-            .is_some_and(|h| h.session.session_id != sid)
-            && matches!(
-                session.state.load(),
-                HandoverState::Resend | HandoverState::TimedOut
-            )
-            && session.state.mark_done()
-        {
-            self.shared.mark_session_done(sid);
         }
     }
 
     fn prepare_resend_if_ready(&mut self) {
-        let Some(h) = self.holding.as_mut() else {
-            return;
-        };
-        if h.prepared || h.session.state.load() != HandoverState::Resend {
-            return;
-        }
-        let Some(delivered) = h.session.state.peer_delivered() else {
-            return;
-        };
-        let sid = h.session.session_id;
         let mut total_resent = 0u64;
-        for lane in Lane::ALL {
-            let idx = lane.index();
-            let d = delivered[idx];
-            while let Some(entry) = h.resend[idx].pop_front() {
-                if entry.seq >= d {
-                    h.resend_block[idx].push_back(QueuedMessage {
-                        version: entry.version,
-                        bytes: entry.bytes,
-                        enqueued_at: entry.enqueued_at,
-                    });
-                    total_resent = total_resent.saturating_add(1);
+        for h in &mut self.holdings {
+            if h.prepared || h.session.state.load() != HandoverState::Resend {
+                continue;
+            }
+            let Some(delivered) = h.session.state.peer_delivered() else {
+                continue;
+            };
+            let sid = h.session.session_id;
+            for lane in Lane::ALL {
+                let idx = lane.index();
+                let d = delivered[idx];
+                while let Some(entry) = h.resend[idx].pop_front() {
+                    if entry.seq >= d {
+                        h.resend_block[idx].push_back(QueuedMessage {
+                            version: entry.version,
+                            bytes: entry.bytes,
+                            enqueued_at: entry.enqueued_at,
+                        });
+                        total_resent = total_resent.saturating_add(1);
+                    }
+                }
+                if self.lanes[idx].transport == Transport::Holding(sid)
+                    && h.resend_block[idx].is_empty()
+                    && h.held[idx].is_empty()
+                {
+                    self.lanes[idx].transport = Transport::Tcp;
                 }
             }
-            if self.lanes[idx].transport == Transport::Holding(sid)
-                && h.resend_block[idx].is_empty()
-                && h.held[idx].is_empty()
-            {
-                self.lanes[idx].transport = Transport::Tcp;
-            }
+            h.prepared = true;
+            self.resend_runs = self.resend_runs.saturating_add(1);
         }
-        h.prepared = true;
-        self.resend_runs = self.resend_runs.saturating_add(1);
         if total_resent > 0 {
             self.shared
                 .counters
@@ -2460,23 +2653,22 @@ impl<V: Verbs> PeerSender<V> {
     }
 
     fn prepare_timeout_if_ready(&mut self) {
-        let Some(h) = self.holding.as_mut() else {
-            return;
-        };
-        if h.prepared || h.session.state.load() != HandoverState::TimedOut {
-            return;
-        }
-        let sid = h.session.session_id;
         let mut total_lost = 0u64;
-        for lane in Lane::ALL {
-            let idx = lane.index();
-            total_lost = total_lost.saturating_add(h.resend[idx].len() as u64);
-            h.resend[idx].clear();
-            if self.lanes[idx].transport == Transport::Holding(sid) && h.held[idx].is_empty() {
-                self.lanes[idx].transport = Transport::Tcp;
+        for h in &mut self.holdings {
+            if h.prepared || h.session.state.load() != HandoverState::TimedOut {
+                continue;
             }
+            let sid = h.session.session_id;
+            for lane in Lane::ALL {
+                let idx = lane.index();
+                total_lost = total_lost.saturating_add(h.resend[idx].len() as u64);
+                h.resend[idx].clear();
+                if self.lanes[idx].transport == Transport::Holding(sid) && h.held[idx].is_empty() {
+                    self.lanes[idx].transport = Transport::Tcp;
+                }
+            }
+            h.prepared = true;
         }
-        h.prepared = true;
         if total_lost > 0 {
             self.shared
                 .counters
@@ -2486,18 +2678,29 @@ impl<V: Verbs> PeerSender<V> {
     }
 
     fn finish_holding_if_complete(&mut self, now: Instant, batch: &mut TcpWriteBatch) {
-        let done_sid = self.holding.as_ref().and_then(|h| {
-            let sid = h.session.session_id;
+        let mut i = 0usize;
+        while i < self.holdings.len() {
+            let sid = self.holdings[i].session.session_id;
             let all_tcp = Lane::ALL
                 .iter()
                 .all(|&l| self.lanes[l.index()].transport != Transport::Holding(sid));
-            (h.prepared && h.handed_over == [true; 3] && all_tcp).then_some(sid)
-        });
-        if let Some(sid) = done_sid {
-            if let Some(h) = self.holding.take() {
-                let _ = h.session.state.mark_done();
+            let empty_queues = Lane::ALL.iter().all(|&l| {
+                let idx = l.index();
+                self.holdings[i].resend_block[idx].is_empty()
+                    && self.holdings[i].held[idx].is_empty()
+            });
+            if self.holdings[i].prepared
+                && self.holdings[i].handed_over == [true; 3]
+                && all_tcp
+                && empty_queues
+            {
+                if let Some(h) = self.holdings.remove(i) {
+                    let _ = h.session.state.mark_done();
+                }
+                self.shared.mark_session_done(sid);
+            } else {
+                i += 1;
             }
-            self.shared.mark_session_done(sid);
         }
         for lane in Lane::ALL {
             let idx = lane.index();
@@ -2511,12 +2714,14 @@ impl<V: Verbs> PeerSender<V> {
 
     fn ensure_writer(&mut self, lane: Lane, session: &SessionHandle) -> Result<(), ()> {
         let idx = lane.index();
-        if self.lanes[idx].writer_session_id == Some(session.session_id) {
+        let key = (session.session_id, session.postings[idx].generation);
+        if self.lanes[idx].writer_key == Some(key) {
             return Ok(());
         }
-        let seal = if session.sealed {
+        let sealed = session.is_sealed();
+        let seal = if sealed {
             let keys = self.keys.as_ref().ok_or(())?;
-            let key_gen = session.key_gen_out.ok_or(())?;
+            let key_gen = session.key_gen_out().ok_or(())?;
             let nonce_b = session.nonce_b().ok_or(())?;
             let base = KeyParams {
                 cluster_id: session.cluster_id,
@@ -2541,8 +2746,8 @@ impl<V: Verbs> PeerSender<V> {
         };
         let l = &mut self.lanes[idx];
         l.reset_session_fields();
-        l.writer_session_id = Some(session.session_id);
-        l.writer = Some(Writer::new(session.session_low(), lane, session.sealed));
+        l.writer_key = Some(key);
+        l.writer = Some(Writer::new(session.session_low(), lane, sealed));
         l.seal = seal;
         Ok(())
     }
@@ -2577,9 +2782,10 @@ impl<V: Verbs> PeerSender<V> {
         }
         if l.transport == Transport::Rdma(session.session_id) {
             let co_seq = session.credit_only_seq[idx].load(Ordering::Acquire);
-            if co_seq != l.switch_credit_only_seq
-                || l.peer_credits_unwrapped > l.sends_posted_at_switch
-            {
+            let data_acked = l
+                .first_data_send_after_switch
+                .is_some_and(|first| l.peer_credits_unwrapped > first);
+            if co_seq != l.switch_credit_only_seq || data_acked {
                 l.switch_repeat_at = None;
             }
         }
@@ -2606,9 +2812,10 @@ impl<V: Verbs> PeerSender<V> {
                 return;
             }
             let co_seq = session.credit_only_seq[idx].load(Ordering::Acquire);
-            if co_seq != self.lanes[idx].switch_credit_only_seq
-                || self.lanes[idx].peer_credits_unwrapped > self.lanes[idx].sends_posted_at_switch
-            {
+            let data_acked = self.lanes[idx]
+                .first_data_send_after_switch
+                .is_some_and(|first| self.lanes[idx].peer_credits_unwrapped > first);
+            if co_seq != self.lanes[idx].switch_credit_only_seq || data_acked {
                 self.lanes[idx].switch_repeat_at = None;
                 continue;
             }
@@ -2696,11 +2903,14 @@ impl<V: Verbs> PeerSender<V> {
         if self.lanes[idx].outstanding() >= u64::from(shape.recv) {
             return Ok(false);
         }
-        let needed = min_fragment_len(session.sealed) + PROBE_PAYLOAD_LEN;
+        let needed = min_fragment_len(session.is_sealed()) + PROBE_PAYLOAD_LEN;
         let credits = session.reportable_credits(lane);
         let credits_30 = (credits as u32) & CREDIT_MASK;
 
         let mut owner = lock_unpoisoned(&self.owner);
+        if !session.state.takes_posts() || !owner_matches_posting(&owner, posting) {
+            return Ok(false);
+        }
         if needed <= shape.inline as usize {
             let mut stack_buf = [0u8; SEALED_OVERHEAD + PROBE_PAYLOAD_LEN];
             let l = &mut self.lanes[idx];
@@ -2777,11 +2987,14 @@ impl<V: Verbs> PeerSender<V> {
         if self.lanes[idx].outstanding() >= u64::from(shape.recv) {
             return Ok(false);
         }
-        let needed = min_fragment_len(session.sealed);
+        let needed = min_fragment_len(session.is_sealed());
         let credits = session.reportable_credits(lane);
         let credits_30 = (credits as u32) & CREDIT_MASK;
 
         let mut owner = lock_unpoisoned(&self.owner);
+        if !session.state.takes_posts() || !owner_matches_posting(&owner, posting) {
+            return Ok(false);
+        }
         if needed <= shape.inline as usize {
             let mut stack_buf = [0u8; SEALED_OVERHEAD];
             let l = &mut self.lanes[idx];
@@ -2957,11 +3170,14 @@ impl<V: Verbs> PeerSender<V> {
     ) -> Result<bool, Cause> {
         let idx = lane.index();
         let posting = session.postings[idx];
-        let payload_cap = max_payload(session.sealed);
+        let payload_cap = max_payload(session.is_sealed());
         let credits = session.reportable_credits(lane);
         let credits_30 = (credits as u32) & CREDIT_MASK;
 
         let mut owner = lock_unpoisoned(&self.owner);
+        if !session.state.takes_posts() || !owner_matches_posting(&owner, posting) {
+            return Ok(false);
+        }
         let Some(mut writing) = owner.writer(posting.slot) else {
             return Ok(false);
         };
@@ -3004,18 +3220,28 @@ impl<V: Verbs> PeerSender<V> {
             return Err(Cause::CheckFailed);
         };
         let seal = match l.seal.as_mut() {
-            Some(es) => Some(es.for_send(next_num).ok_or(Cause::KeysChanged)?),
+            Some(es) => match es.for_send(next_num) {
+                Some(s) => Some(s),
+                None => {
+                    self.pack_scratch.clear();
+                    return Err(Cause::KeysChanged);
+                }
+            },
             None => None,
         };
-        let written = writer
-            .write_data(
-                &self.pack_scratch,
-                &mut cursor,
-                writing.bytes_mut(),
-                credits_30,
-                seal,
-            )
-            .map_err(|_| Cause::CheckFailed)?;
+        let written = match writer.write_data(
+            &self.pack_scratch,
+            &mut cursor,
+            writing.bytes_mut(),
+            credits_30,
+            seal,
+        ) {
+            Ok(w) => w,
+            Err(_) => {
+                self.pack_scratch.clear();
+                return Err(Cause::CheckFailed);
+            }
+        };
         self.pack_scratch.clear();
 
         l.audit.record();
@@ -3062,6 +3288,7 @@ impl<V: Verbs> PeerSender<V> {
         }
 
         l.partial = (cursor.offset > 0).then_some(cursor.offset);
+        l.first_data_send_after_switch.get_or_insert(send_num);
         l.total_sends_posted = l.total_sends_posted.saturating_add(1);
         l.last_sent_credits = credits;
         session.note_sent_credits(lane, credits);
@@ -3084,7 +3311,10 @@ impl<V: Verbs> PeerSender<V> {
         {
             let mut owner = lock_unpoisoned(&self.owner);
             for lane in Lane::ALL {
-                let _ = owner.close(session.postings[lane.index()].slot);
+                let posting = session.postings[lane.index()];
+                if owner_matches_posting(&owner, posting) {
+                    let _ = owner.close(posting.slot);
+                }
             }
         }
         if closed.first {
@@ -3103,8 +3333,8 @@ impl<V: Verbs> PeerSender<V> {
         let idx = lane.index();
         match self.lanes[idx].transport {
             Transport::Tcp => self.shared.queues.oldest_age(lane, now),
-            Transport::Holding(_) => {
-                let h = self.holding.as_ref()?;
+            Transport::Holding(sid) => {
+                let h = self.holding_for(sid)?;
                 if !h.prepared {
                     return None;
                 }
@@ -3180,8 +3410,8 @@ impl<V: Verbs> PeerSender<V> {
             match self.lanes[idx].transport {
                 Transport::Rdma(_) => break,
                 Transport::Holding(sid) => {
-                    let next_msg = match self.holding.as_mut() {
-                        Some(h) if h.session.session_id == sid && h.prepared => h.resend_block[idx]
+                    let next_msg = match self.holding_for_mut(sid) {
+                        Some(h) if h.prepared => h.resend_block[idx]
                             .pop_front()
                             .or_else(|| h.held[idx].pop_front()),
                         _ => break,
@@ -3198,10 +3428,9 @@ impl<V: Verbs> PeerSender<V> {
                             class_bytes = class_bytes.saturating_add(framed);
                         }
                     }
-                    let done = self.holding.as_ref().is_none_or(|h| {
-                        h.session.session_id != sid
-                            || (h.resend_block[idx].is_empty() && h.held[idx].is_empty())
-                    });
+                    let done = self
+                        .holding_for(sid)
+                        .is_none_or(|h| h.resend_block[idx].is_empty() && h.held[idx].is_empty());
                     if done {
                         // Only leave Holding once the last byte of resend_block and held is written.
                         self.lanes[idx].transport = Transport::Tcp;
@@ -3321,6 +3550,8 @@ struct RxLane {
     gated_data_frags: usize,
     probe_answered: bool,
     own_probe_proven: bool,
+    /// Set if a peer `Switch` arrived before this lane's `Probe` passed validation.
+    pending_switch: bool,
 }
 
 impl RxLane {
@@ -3334,7 +3565,7 @@ impl RxLane {
             reader: Reader::new(
                 session.session_low(),
                 lane,
-                session.sealed,
+                session.is_sealed(),
                 session.peer,
                 max_message,
             ),
@@ -3343,6 +3574,7 @@ impl RxLane {
             gated_data_frags: 0,
             probe_answered: false,
             own_probe_proven: false,
+            pending_switch: false,
         }
     }
 }
@@ -3418,12 +3650,14 @@ enum ProbeEvent {
         peer: u16,
         session_id: u64,
         lane: Lane,
+        credits: u32,
         payload: Vec<u8>,
     },
     ReceivedAnswer {
         peer: u16,
         session_id: u64,
         lane: Lane,
+        credits: u32,
         payload: Vec<u8>,
     },
 }
@@ -3446,6 +3680,8 @@ pub struct Node<V: Verbs> {
     close_queue: Vec<(u16, u64, Cause)>,
     sender_closes: Vec<(u64, Cause)>,
     async_events: Vec<AsyncEvent>,
+    peer_ids_scratch: Vec<u16>,
+    stale_keys_scratch: Vec<u16>,
     unavailable: Option<String>,
 }
 
@@ -3477,6 +3713,8 @@ impl<V: Verbs> Node<V> {
             close_queue: Vec::with_capacity(8),
             sender_closes: Vec::with_capacity(8),
             async_events: Vec::with_capacity(4),
+            peer_ids_scratch: Vec::with_capacity(8),
+            stale_keys_scratch: Vec::with_capacity(8),
             unavailable: None,
         })
     }
@@ -3574,7 +3812,7 @@ impl<V: Verbs> Node<V> {
         }
         let shared_peers = Arc::new(map);
         let counters = Arc::clone(&self.counters);
-        let hook: StepSixHook = Arc::new(move |peer, session_id, delivered| {
+        let hook: TcpCloseHook = Arc::new(move |peer, session_id, delivered| {
             counters.note_cause(Cause::TcpMessageWhileOpen);
             if let Some(shared) = shared_peers.get(&peer) {
                 shared.queue_control(ControlFrame::Down {
@@ -3633,6 +3871,7 @@ impl<V: Verbs> Node<V> {
             entry.pending_offer = None;
         }
         self.close_active(peer, Cause::MembershipRemoved, now);
+        self.peer_gates.set(peer, None);
     }
 
     /// Returns the active session handle for `peer`, if any.
@@ -3670,6 +3909,9 @@ impl<V: Verbs> Node<V> {
                     return;
                 }
                 let go = measurement.passed || self.cfg.rdma.mode == RdmaMode::On;
+                if go && (!rx.all_own_probes_proven() || !rx.all_peer_probes_answered()) {
+                    return;
+                }
                 (true, rx.session.session_id, go)
             }
             None => return,
@@ -3737,8 +3979,22 @@ impl<V: Verbs> Node<V> {
             if !self.slots_all_free(entry.slots) {
                 return None;
             }
-            let (ko, ki) = self.key_generations(peer)?;
-            (entry.slots, entry.out_version, entry.in_version, ko, ki)
+            let slots = entry.slots;
+            let v_out = entry.out_version;
+            let v_in = entry.in_version;
+            let already_cannot_seal = entry.last_cause == Some(Cause::CannotSeal);
+            let Some((ko, ki)) = self.key_generations(peer) else {
+                if self.cfg.sealing == Sealing::Required && !already_cannot_seal {
+                    self.counters.note_cause(Cause::CannotSeal);
+                    self.record_peer_reason(
+                        peer,
+                        Cause::CannotSeal,
+                        "no keys to seal with".to_owned(),
+                    );
+                }
+                return None;
+            };
+            (slots, v_out, v_in, ko, ki)
         };
 
         let raw_id = match forced_id {
@@ -3753,7 +4009,7 @@ impl<V: Verbs> Node<V> {
             self.cfg.entropy.next_psn().ok()?,
         ];
 
-        let postings = self.create_and_init_pairs(slots)?;
+        let postings = self.create_and_init_pairs(slots, now)?;
         let lanes = [
             LaneEndpoint {
                 qp_num: postings[0].qp_num,
@@ -3768,9 +4024,9 @@ impl<V: Verbs> Node<V> {
                 psn: psns[2],
             },
         ];
-        // Offerer's final `sealed` bit is updated when `Accept` arrives; start with
-        // `Required` temporarily so no unsealed data can pass prior to `Accept`.
-        let session = Arc::new(SessionHandle::new(SessionSpec {
+        // When `Sealing::Able`, leave `sealed` unset until `Accept` fixes it
+        // in place on this single `SessionHandle` (failing closed while pending).
+        let spec = SessionSpec {
             session_id,
             local: self.cfg.local,
             peer,
@@ -3786,7 +4042,12 @@ impl<V: Verbs> Node<V> {
             key_gen_out: key_out,
             key_gen_in: key_in,
             started_at: now,
-        }));
+        };
+        let session = Arc::new(if self.cfg.sealing == Sealing::Able {
+            SessionHandle::new_pending_seal(spec)
+        } else {
+            SessionHandle::new(spec)
+        });
         let rx = PeerRx {
             lanes: [
                 RxLane::new(&session, Lane::Protocol, self.cfg.max_message, None),
@@ -3803,6 +4064,7 @@ impl<V: Verbs> Node<V> {
         };
         if let Some(entry) = self.peers.get_mut(&peer) {
             entry.closing = None;
+            entry.guard_pongs.clear();
             entry.offered_id = Some(session_id);
             entry.offered_psns = psns;
             entry.shared.set_current(Some(Arc::clone(&session)));
@@ -3821,6 +4083,8 @@ impl<V: Verbs> Node<V> {
             }));
             Some(session_id)
         } else {
+            let mut owner = lock_unpoisoned(&self.owner);
+            rollback_pairs(&mut owner, &postings, now);
             None
         }
     }
@@ -3857,7 +4121,7 @@ impl<V: Verbs> Node<V> {
         true
     }
 
-    fn create_and_init_pairs(&self, slots: [u16; 3]) -> Option<[Posting; 3]> {
+    fn create_and_init_pairs(&self, slots: [u16; 3], now: Instant) -> Option<[Posting; 3]> {
         let mut owner = lock_unpoisoned(&self.owner);
         let mut postings = [Posting {
             slot: 0,
@@ -3869,11 +4133,10 @@ impl<V: Verbs> Node<V> {
             let idx = lane.index();
             let slot = slots[idx];
             let Ok(posting) = owner.create_pair(slot) else {
-                for &s in &slots[..created] {
-                    let _ = owner.close(s);
-                }
+                rollback_pairs(&mut owner, &postings[..created], now);
                 return None;
             };
+            postings[idx] = posting;
             let init_ok = owner.open_qp(slot).is_some_and(|qp| {
                 owner
                     .verbs()
@@ -3886,12 +4149,9 @@ impl<V: Verbs> Node<V> {
                     .is_ok()
             });
             if !init_ok || owner.post_receives(slot).is_err() {
-                for &s in &slots[..=created] {
-                    let _ = owner.close(s);
-                }
+                rollback_pairs(&mut owner, &postings[..=created], now);
                 return None;
             }
-            postings[idx] = posting;
             created += 1;
         }
         Some(postings)
@@ -3984,13 +4244,19 @@ impl<V: Verbs> Node<V> {
                 self.handle_ping(from_peer, session_id, seq, go, payload, now);
             }
             ControlFrame::Pong {
-                session_id, seq, ..
+                session_id,
+                seq,
+                payload,
             } => {
+                if payload.len() > MAX_PING_PAYLOAD {
+                    return;
+                }
                 if let Some(entry) = self.peers.get_mut(&from_peer)
                     && entry
                         .active
                         .as_ref()
                         .is_some_and(|rx| rx.session.session_id == session_id)
+                    && entry.guard_pongs.len() < GUARD_SAMPLES * 2
                 {
                     entry.guard_pongs.push(seq);
                 }
@@ -4039,6 +4305,19 @@ impl<V: Verbs> Node<V> {
             return;
         };
         if !entry.is_member || entry.dead {
+            return;
+        }
+        if offer.link_layer != self.cfg.link_layer {
+            entry.shared.queue_control(ControlFrame::No {
+                session_id: offer.session_id,
+                reason: NoReason::NotOnThisNetwork,
+            });
+            self.counters.note_cause(Cause::NotOnThisNetwork);
+            self.record_peer_reason(
+                from_peer,
+                Cause::NotOnThisNetwork,
+                "peer RDMA link layer differs from local port".to_owned(),
+            );
             return;
         }
         if offer.software && !self.cfg.rdma.software && self.cfg.rdma.mode == RdmaMode::Auto {
@@ -4103,14 +4382,18 @@ impl<V: Verbs> Node<V> {
         let slots = entry.slots;
         let v_out = entry.out_version;
         let v_in = entry.in_version;
-        if !self.slots_all_free(slots) {
-            // Defer until the previous session's drain finishes freeing its buffers.
+        let closing_busy = entry
+            .closing
+            .as_ref()
+            .is_some_and(|c| c.session.state.load() != HandoverState::Done);
+        if closing_busy || !self.slots_all_free(slots) {
+            // Defer until the previous session finishes hand-over (`Done`) and frees its buffers.
             if let Some(entry_mut) = self.peers.get_mut(&from_peer) {
                 entry_mut.pending_offer = Some(offer);
             }
             return;
         }
-        let Some(postings) = self.create_and_init_pairs(slots) else {
+        let Some(postings) = self.create_and_init_pairs(slots, now) else {
             if let Some(entry_mut) = self.peers.get_mut(&from_peer) {
                 entry_mut.pending_offer = Some(offer);
             }
@@ -4122,6 +4405,8 @@ impl<V: Verbs> Node<V> {
             self.cfg.entropy.next_psn(),
             self.cfg.entropy.next_psn(),
         ) else {
+            let mut owner = lock_unpoisoned(&self.owner);
+            rollback_pairs(&mut owner, &postings, now);
             return;
         };
         let psns = [p0, p1, p2];
@@ -4134,9 +4419,7 @@ impl<V: Verbs> Node<V> {
             offer.gid,
         ) {
             let mut owner = lock_unpoisoned(&self.owner);
-            for slot in slots {
-                let _ = owner.close(slot);
-            }
+            rollback_pairs(&mut owner, &postings, now);
             return;
         }
 
@@ -4188,6 +4471,7 @@ impl<V: Verbs> Node<V> {
         ];
         if let Some(entry_mut) = self.peers.get_mut(&from_peer) {
             entry_mut.pending_offer = None;
+            entry_mut.guard_pongs.clear();
             entry_mut.shared.set_current(Some(Arc::clone(&session)));
             self.peer_gates.set(from_peer, Some(session));
             entry_mut.active = Some(rx);
@@ -4204,6 +4488,9 @@ impl<V: Verbs> Node<V> {
                     sealed,
                     nonce_b,
                 }));
+        } else {
+            let mut owner = lock_unpoisoned(&self.owner);
+            rollback_pairs(&mut owner, &postings, now);
         }
     }
 
@@ -4214,11 +4501,11 @@ impl<V: Verbs> Node<V> {
         nonce_a: [u8; 16],
         nonce_b: [u8; 16],
     ) -> Option<EpochSeal> {
-        if !session.sealed {
+        if !session.is_sealed() {
             return None;
         }
         let keys = self.cfg.keys.as_ref()?;
-        let key_gen = session.key_gen_in?;
+        let key_gen = session.key_gen_in()?;
         let base = KeyParams {
             cluster_id: session.cluster_id,
             sender: session.peer,
@@ -4270,8 +4557,12 @@ impl<V: Verbs> Node<V> {
             self.counters.note_cause(Cause::AcceptUnknownSession);
             return;
         }
-        // Ignore a repeated Accept for the same session once nonce_b is recorded.
-        if active.session.nonce_b().is_some() {
+        // Ignore Accept for a session that has already closed or already recorded nonce_b.
+        if active.session.state.is_closed_or_later() || active.session.nonce_b().is_some() {
+            return;
+        }
+        if accept.link_layer != self.cfg.link_layer {
+            self.close_active(from_peer, Cause::NotOnThisNetwork, now);
             return;
         }
         // Verify peer did not downgrade Required sealing or request sealing when Unable.
@@ -4284,7 +4575,8 @@ impl<V: Verbs> Node<V> {
             self.close_active(from_peer, Cause::CannotSeal, now);
             return;
         }
-        let (key_out, key_in) = if accept.sealed {
+        let session = Arc::clone(&active.session);
+        if accept.sealed {
             let Some(keys) = &self.cfg.keys else {
                 self.close_active(from_peer, Cause::CannotSeal, now);
                 return;
@@ -4296,17 +4588,14 @@ impl<V: Verbs> Node<V> {
                 self.close_active(from_peer, Cause::CannotSeal, now);
                 return;
             };
-            (Some(ko), Some(ki))
-        } else {
-            (None, None)
-        };
+            if !session.set_or_check_key_gens(ko, ki) {
+                self.close_active(from_peer, Cause::KeysChanged, now);
+                return;
+            }
+        }
 
         let slots = entry.slots;
-        let postings = active.session.postings;
-        let nonce_a = active.session.nonce_a;
-        let v_out = active.session.v_out;
-        let v_in = active.session.v_in;
-        let started_at = active.session.started_at;
+        let nonce_a = session.nonce_a;
         let psns = entry.offered_psns;
         if !self.connect_pairs_rtr_rts(
             slots,
@@ -4320,30 +4609,16 @@ impl<V: Verbs> Node<V> {
             return;
         }
 
-        // Rebuild the handle if negotiated `sealed` changed (e.g. Able -> sealed=true).
-        let session = if active.session.sealed == accept.sealed {
-            let s = Arc::clone(&active.session);
-            let _ = s.set_nonce_b(accept.nonce_b);
-            s
-        } else {
-            Arc::new(SessionHandle::new(SessionSpec {
-                session_id: accept.session_id,
-                local: self.cfg.local,
-                peer: from_peer,
-                cluster_id: self.cfg.cluster_id,
-                v_out,
-                v_in,
-                sealed: accept.sealed,
-                is_offerer: true,
-                nonce_a,
-                nonce_b: Some(accept.nonce_b),
-                postings,
-                shapes: self.cfg.shapes,
-                key_gen_out: key_out,
-                key_gen_in: key_in,
-                started_at,
-            }))
-        };
+        // Fix negotiated `sealed` and `nonce_b` in place on the single `SessionHandle`
+        // so a concurrently closed session can never be resurrected by a fresh handle.
+        if session.state.is_closed_or_later() {
+            return;
+        }
+        if !session.set_sealed(accept.sealed) {
+            self.close_active(from_peer, Cause::SealingMismatch, now);
+            return;
+        }
+        let _ = session.set_nonce_b(accept.nonce_b);
         let rx_lanes = std::array::from_fn(|i| {
             let lane = Lane::ALL[i];
             let seal = self.make_in_seal(&session, lane, nonce_a, accept.nonce_b);
@@ -4361,19 +4636,12 @@ impl<V: Verbs> Node<V> {
             session.set_probe_out(lane, probe);
             ask_bits |= AskWord::probe_bit(lane);
         }
-        if let Some(entry_mut) = self.peers.get_mut(&from_peer) {
-            entry_mut.shared.set_current(Some(Arc::clone(&session)));
-            self.peer_gates.set(from_peer, Some(Arc::clone(&session)));
-            entry_mut.active = Some(PeerRx {
-                session,
-                lanes: rx_lanes,
-                acceptor_sent_probes: false,
-                offerer_sent_go: false,
-                acceptor_got_go: false,
-                peer_down_received: false,
-                down_repeat: None,
-                up_since: None,
-            });
+        if let Some(entry_mut) = self.peers.get_mut(&from_peer)
+            && let Some(active_mut) = entry_mut.active.as_mut()
+            && active_mut.session.session_id == accept.session_id
+            && !active_mut.session.state.is_closed_or_later()
+        {
+            active_mut.lanes = rx_lanes;
             entry_mut.shared.ask.set(ask_bits);
         }
     }
@@ -4398,25 +4666,30 @@ impl<V: Verbs> Node<V> {
     }
 
     fn handle_switch(&mut self, from_peer: u16, session_id: u64, lane: Lane) {
-        let Some(entry) = self.peers.get(&from_peer) else {
+        let Some(entry) = self.peers.get_mut(&from_peer) else {
             self.counters.stale_switches.fetch_add(1, Ordering::Relaxed);
             return;
         };
         let is_current = entry.shared.is_current(session_id);
-        let target = entry
+        let Some(rx) = entry
             .active
-            .as_ref()
+            .as_mut()
             .filter(|rx| rx.session.session_id == session_id)
-            .or_else(|| {
-                entry
-                    .closing
-                    .as_ref()
-                    .filter(|rx| rx.session.session_id == session_id)
-            });
-        let Some(rx) = target else {
+        else {
             self.counters.stale_switches.fetch_add(1, Ordering::Relaxed);
             return;
         };
+        if !is_current || rx.session.state.is_closed_or_later() {
+            self.counters.stale_switches.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        // Defer gate opening and credit reporting until the peer's probe carrying
+        // the dialled Accept nonce has passed validation on this lane.
+        let idx = lane.index();
+        if !rx.lanes[idx].probe_answered {
+            rx.lanes[idx].pending_switch = true;
+            return;
+        }
         match rx.session.open_gate(lane, is_current) {
             Some(true) => {
                 // Ask the lane's single poster for one credit-only fragment so
@@ -4516,6 +4789,9 @@ impl<V: Verbs> Node<V> {
         payload: Vec<u8>,
         now: Instant,
     ) {
+        if payload.len() > MAX_PING_PAYLOAD {
+            return;
+        }
         let should_promote = {
             let Some(entry) = self.peers.get_mut(&from_peer) else {
                 return;
@@ -4594,6 +4870,8 @@ impl<V: Verbs> Node<V> {
         let entry = self.peers.get_mut(&peer)?;
         let mut rx = entry.active.take()?;
         let closed = rx.session.close(cause, now);
+        self.peer_gates.set(peer, None);
+        entry.guard_pongs.clear();
         if let Some(up_since) = rx.up_since {
             entry
                 .backoff
@@ -4601,8 +4879,11 @@ impl<V: Verbs> Node<V> {
         }
         {
             let mut owner = lock_unpoisoned(&self.owner);
-            for slot in entry.slots {
-                let _ = owner.close(slot);
+            for lane in Lane::ALL {
+                let posting = rx.session.postings[lane.index()];
+                if owner_matches_posting(&owner, posting) {
+                    let _ = owner.close(posting.slot);
+                }
             }
         }
         if closed.first {
@@ -4616,7 +4897,7 @@ impl<V: Verbs> Node<V> {
         entry.shared.ask.set(AskWord::FALL_BACK_ALL);
         if !matches!(
             cause,
-            Cause::Stopped | Cause::MembershipRemoved | Cause::NewOffer | Cause::PeerDown
+            Cause::Stopped | Cause::MembershipRemoved | Cause::NewOffer
         ) {
             entry.backoff.on_failure(now);
         }
@@ -4689,6 +4970,10 @@ impl<V: Verbs> Node<V> {
                             drop(filled);
                             continue;
                         };
+                        if close_queue.iter().any(|&(p, _, _)| p == peer) {
+                            drop(filled);
+                            continue;
+                        }
                         let parsed = read_filled_fragment(
                             peers,
                             peer,
@@ -4725,11 +5010,13 @@ impl<V: Verbs> Node<V> {
                         }
                     }
                     Outcome::Freed(_) => {
-                        if !completion.is_success() && !completion.is_flush() {
+                        if !completion.is_success() {
                             let id = WorkId::unpack(completion.wr_id());
                             if let Some(&(peer, lane)) = slot_map.get(usize::from(id.slot))
+                                && !close_queue.iter().any(|&(p, _, _)| p == peer)
                                 && let Some(rx) = peers.get(&peer).and_then(|e| e.active.as_ref())
                                 && rx.session.postings[lane.index()].generation == id.generation
+                                && (!completion.is_flush() || rx.session.state.takes_posts())
                             {
                                 close_queue.push((
                                     peer,
@@ -4747,6 +5034,35 @@ impl<V: Verbs> Node<V> {
             });
         }
 
+        // Apply queued session closes FIRST so no fragment from a peer with an
+        // error or invalid frame in this batch is delivered afterwards.
+        let mut closes = core::mem::take(&mut self.close_queue);
+        for (peer, sid, cause) in closes.drain(..) {
+            let matches = self.peers.get(&peer).is_some_and(|e| {
+                e.active
+                    .as_ref()
+                    .is_some_and(|rx| rx.session.session_id == sid)
+            });
+            if matches {
+                self.close_active(peer, cause, now);
+            }
+        }
+        self.close_queue = closes;
+
+        // Process async events before delivering so failing QPs/ports close first.
+        let mut events = core::mem::take(&mut self.async_events);
+        for ev in events.drain(..) {
+            self.handle_async_event(ev, now);
+        }
+        self.async_events = events;
+
+        // Process setup probe and probe-answer events.
+        let mut probes = core::mem::take(&mut self.probe_events);
+        for ev in probes.drain(..) {
+            self.process_probe_event(ev, now);
+        }
+        self.probe_events = probes;
+
         // Also flush any peer that already had gated fragments whose gate just opened.
         for (&peer, entry) in &self.peers {
             if let Some(rx) = &entry.active
@@ -4761,36 +5077,11 @@ impl<V: Verbs> Node<V> {
         }
 
         // Deliver all ready messages ONCE per session under its receive lock.
-        let dirty = core::mem::take(&mut self.dirty_peers);
-        for peer in &dirty {
-            self.deliver_session_batch(*peer);
+        let mut dirty = core::mem::take(&mut self.dirty_peers);
+        for peer in dirty.drain(..) {
+            self.deliver_session_batch(peer);
         }
         self.dirty_peers = dirty;
-
-        // Process setup probe and probe-answer events.
-        let probes = core::mem::take(&mut self.probe_events);
-        for ev in probes {
-            self.process_probe_event(ev, now);
-        }
-
-        // Process async events.
-        let events = core::mem::take(&mut self.async_events);
-        for ev in events {
-            self.handle_async_event(ev, now);
-        }
-
-        // Apply queued session closes.
-        let closes = core::mem::take(&mut self.close_queue);
-        for (peer, sid, cause) in closes {
-            let matches = self.peers.get(&peer).is_some_and(|e| {
-                e.active
-                    .as_ref()
-                    .is_some_and(|rx| rx.session.session_id == sid)
-            });
-            if matches {
-                self.close_active(peer, cause, now);
-            }
-        }
 
         self.check_key_generations(now);
         self.drain_pairs(now);
@@ -4845,6 +5136,7 @@ impl<V: Verbs> Node<V> {
                 peer,
                 session_id,
                 lane,
+                credits,
                 payload,
             } => {
                 let mut promote_offerer = false;
@@ -4854,16 +5146,23 @@ impl<V: Verbs> Node<V> {
                     && let Some(rx) = entry.active.as_mut()
                     && rx.session.session_id == session_id
                 {
-                    let expected = rx.session.nonce_b().map(|nonce_b| ProbePayload {
-                        nonce_a: rx.session.nonce_a,
-                        nonce_b,
-                        cluster_id: rx.session.cluster_id,
-                        sender: peer,
-                        receiver: rx.session.local,
+                    let expected_bytes = rx.session.nonce_b().map(|nonce_b| {
+                        ProbePayload {
+                            nonce_a: rx.session.nonce_a,
+                            nonce_b,
+                            cluster_id: rx.session.cluster_id,
+                            sender: peer,
+                            receiver: rx.session.local,
+                        }
+                        .encode()
                     });
-                    if ProbePayload::decode(&payload) != expected || expected.is_none() {
+                    let matches = expected_bytes
+                        .as_ref()
+                        .is_some_and(|exp| ct_eq(&payload, exp));
+                    if !matches {
                         bad_probe = true;
                     } else if let Some(nb) = rx.session.nonce_b() {
+                        rx.session.publish_peer_credits(lane, credits, false);
                         let answer = ProbePayload {
                             nonce_a: rx.session.nonce_a,
                             nonce_b: nb,
@@ -4873,7 +5172,16 @@ impl<V: Verbs> Node<V> {
                         };
                         rx.session.set_probe_answer_out(lane, answer);
                         let mut bits = AskWord::probe_answer_bit(lane);
-                        rx.lanes[lane.index()].probe_answered = true;
+                        let idx = lane.index();
+                        rx.lanes[idx].probe_answered = true;
+                        if core::mem::take(&mut rx.lanes[idx].pending_switch)
+                            && rx
+                                .session
+                                .open_gate(lane, entry.shared.is_current(session_id))
+                                == Some(true)
+                        {
+                            bits |= AskWord::credit_bit(lane);
+                        }
                         // Acceptor sends its own probes only after answering all 3 lanes.
                         if !rx.session.is_offerer
                             && !rx.acceptor_sent_probes
@@ -4885,7 +5193,6 @@ impl<V: Verbs> Node<V> {
                                 bits |= AskWord::probe_bit(l);
                             }
                         }
-                        entry.shared.ask.set(bits);
                         if rx.session.is_offerer
                             && self.cfg.auto_go_after_probe
                             && !rx.offerer_sent_go
@@ -4901,6 +5208,8 @@ impl<V: Verbs> Node<V> {
                         {
                             promote_acceptor = true;
                         }
+                        account_non_data_credit(entry, lane);
+                        entry.shared.ask.set(bits);
                     }
                 }
                 if bad_probe {
@@ -4918,6 +5227,7 @@ impl<V: Verbs> Node<V> {
                 peer,
                 session_id,
                 lane,
+                credits,
                 payload,
             } => {
                 let mut promote_offerer = false;
@@ -4927,16 +5237,23 @@ impl<V: Verbs> Node<V> {
                     && let Some(rx) = entry.active.as_mut()
                     && rx.session.session_id == session_id
                 {
-                    let expected = rx.session.nonce_b().map(|nonce_b| ProbePayload {
-                        nonce_a: rx.session.nonce_a,
-                        nonce_b,
-                        cluster_id: rx.session.cluster_id,
-                        sender: peer,
-                        receiver: rx.session.local,
+                    let expected_bytes = rx.session.nonce_b().map(|nonce_b| {
+                        ProbePayload {
+                            nonce_a: rx.session.nonce_a,
+                            nonce_b,
+                            cluster_id: rx.session.cluster_id,
+                            sender: peer,
+                            receiver: rx.session.local,
+                        }
+                        .encode()
                     });
-                    if ProbePayload::decode(&payload) != expected || expected.is_none() {
+                    let matches = expected_bytes
+                        .as_ref()
+                        .is_some_and(|exp| ct_eq(&payload, exp));
+                    if !matches {
                         bad_probe = true;
                     } else {
+                        rx.session.publish_peer_credits(lane, credits, false);
                         rx.lanes[lane.index()].own_probe_proven = true;
                         if rx.session.is_offerer
                             && self.cfg.auto_go_after_probe
@@ -4953,6 +5270,8 @@ impl<V: Verbs> Node<V> {
                         {
                             promote_acceptor = true;
                         }
+                        account_non_data_credit(entry, lane);
+                        entry.shared.ask.wake().ring();
                     }
                 }
                 if bad_probe {
@@ -4985,23 +5304,28 @@ impl<V: Verbs> Node<V> {
                 }
             }
             About::CompletionQueue | About::Port(_) | About::Device => {
-                let all: Vec<u16> = self.peers.keys().copied().collect();
-                for peer in all {
+                let mut all = core::mem::take(&mut self.peer_ids_scratch);
+                all.clear();
+                all.extend(self.peers.keys().copied());
+                for peer in all.drain(..) {
                     self.close_active(peer, Cause::AsyncEvent, now);
                 }
+                self.peer_ids_scratch = all;
             }
         }
     }
 
     fn sync_sender_closes(&mut self, now: Instant) {
-        let peers: Vec<u16> = self.peers.keys().copied().collect();
-        for peer in peers {
-            self.sender_closes.clear();
+        let mut peers = core::mem::take(&mut self.peer_ids_scratch);
+        peers.clear();
+        peers.extend(self.peers.keys().copied());
+        for peer in peers.drain(..) {
+            let mut pending = core::mem::take(&mut self.sender_closes);
+            pending.clear();
             if let Some(entry) = self.peers.get(&peer) {
-                entry.shared.drain_close_requests(&mut self.sender_closes);
+                entry.shared.drain_close_requests(&mut pending);
             }
-            let pending = core::mem::take(&mut self.sender_closes);
-            for (sid, cause) in pending {
+            for (sid, cause) in pending.drain(..) {
                 let matches = self.peers.get(&peer).is_some_and(|e| {
                     e.active
                         .as_ref()
@@ -5011,44 +5335,57 @@ impl<V: Verbs> Node<V> {
                     self.close_active(peer, cause, now);
                 }
             }
+            self.sender_closes = pending;
         }
+        self.peer_ids_scratch = peers;
     }
 
     fn check_key_generations(&mut self, now: Instant) {
         let Some(keys) = self.cfg.keys.clone() else {
             return;
         };
-        let mut stale = Vec::new();
+        let mut stale = core::mem::take(&mut self.stale_keys_scratch);
+        stale.clear();
         for (&peer, entry) in &self.peers {
             let Some(rx) = &entry.active else {
                 continue;
             };
-            if !rx.session.sealed {
+            if rx.session.sealed.get() != Some(&true) {
                 continue;
             }
-            let ok_out = keys.generation(peer, Direction::Out) == rx.session.key_gen_out;
-            let ok_in = keys.generation(peer, Direction::In) == rx.session.key_gen_in;
+            let Some(expected_out) = rx.session.key_gen_out() else {
+                continue;
+            };
+            let Some(expected_in) = rx.session.key_gen_in() else {
+                continue;
+            };
+            let ok_out = keys.generation(peer, Direction::Out) == Some(expected_out);
+            let ok_in = keys.generation(peer, Direction::In) == Some(expected_in);
             if !ok_out || !ok_in {
                 stale.push(peer);
             }
         }
-        for peer in stale {
+        for peer in stale.drain(..) {
             self.close_active(peer, Cause::KeysChanged, now);
         }
+        self.stale_keys_scratch = stale;
     }
 
     /// Runs time-based checks: setup timeout (2 s), hand-over timeout (100 ms),
-    /// `Down` repeats (20 ms), deferred `Offer` answers, new `Offer` attempts,
-    /// and closed queue pair drains.
+    /// `Down` repeats (20 ms), TLS key-generation rotation, deferred `Offer`
+    /// answers, new `Offer` attempts, and closed queue pair drains.
     pub fn tick(&mut self, now: Instant) {
         if self.stopped.load(Ordering::Acquire) {
             return;
         }
         self.sync_sender_closes(now);
+        self.check_key_generations(now);
         self.drain_pairs(now);
 
-        let peer_ids: Vec<u16> = self.peers.keys().copied().collect();
-        for peer in peer_ids {
+        let mut peer_ids = core::mem::take(&mut self.peer_ids_scratch);
+        peer_ids.clear();
+        peer_ids.extend(self.peers.keys().copied());
+        for peer in peer_ids.drain(..) {
             // 1. Setup timeout (2 s).
             let setup_expired = self.peers.get(&peer).is_some_and(|e| {
                 e.active.as_ref().is_some_and(|rx| {
@@ -5071,7 +5408,9 @@ impl<V: Verbs> Node<V> {
                     {
                         if closing.session.state.begin_timeout(false).is_ok() {
                             closing.down_repeat = None;
-                            self.counters.note_cause(Cause::LostInHandOver);
+                            if closing.up_since.is_some() {
+                                self.counters.note_cause(Cause::LostInHandOver);
+                            }
                             entry.shared.ask.set(AskWord::TIMED_OUT);
                         }
                     } else if let Some((delivered, due)) = closing.down_repeat
@@ -5091,7 +5430,7 @@ impl<V: Verbs> Node<V> {
                 }
             }
 
-            // 3. Deferred Offer from a new session id once buffers drained.
+            // 3. Deferred Offer from a new session id once old session is Done and drained.
             let pending = self
                 .peers
                 .get_mut(&peer)
@@ -5104,6 +5443,7 @@ impl<V: Verbs> Node<V> {
             // 4. Lower-numbered replica initiates Offer when ready.
             let _ = self.try_offer(peer, now);
         }
+        self.peer_ids_scratch = peer_ids;
     }
 
     /// Runs `Owner::drain(now)` and permanently marks any peer whose queue pair
@@ -5279,13 +5619,18 @@ fn record_parsed_effect(
     let idx = lane.index();
     let sid = rx.session.session_id;
     let b = usize::from(rx.session.shapes[idx].send);
-    let is_credit_only = matches!(parsed, Parsed::CreditOnly { .. });
-    rx.session
-        .publish_peer_credits(lane, parsed.credits(), is_credit_only);
-    entry.shared.ask.wake().ring();
+    let credits = parsed.credits();
 
     match parsed {
         Parsed::Data { messages, .. } => {
+            if !rx.lanes[idx].probe_answered {
+                scratch
+                    .close_queue
+                    .push((peer, sid, Cause::ProbeMissingAcceptNonce));
+                return;
+            }
+            rx.session.publish_peer_credits(lane, credits, false);
+            entry.shared.ask.wake().ring();
             let rl = &mut rx.lanes[idx];
             if !rx.session.is_gate_open(lane) {
                 if rl.gated_data_frags >= b {
@@ -5303,23 +5648,33 @@ fn record_parsed_effect(
             }
         }
         Parsed::CreditOnly { .. } => {
+            if !rx.lanes[idx].probe_answered {
+                scratch
+                    .close_queue
+                    .push((peer, sid, Cause::ProbeMissingAcceptNonce));
+                return;
+            }
+            rx.session.publish_peer_credits(lane, credits, true);
+            entry.shared.ask.wake().ring();
             account_non_data_credit(entry, lane);
         }
         Parsed::Probe { payload, .. } => {
-            account_non_data_credit(entry, lane);
+            // Credits and credit-return accounting run only after constant-time
+            // validation succeeds inside `process_probe_event`.
             scratch.probe_events.push(ProbeEvent::ReceivedProbe {
                 peer,
                 session_id: sid,
                 lane,
+                credits,
                 payload,
             });
         }
         Parsed::ProbeAnswer { payload, .. } => {
-            account_non_data_credit(entry, lane);
             scratch.probe_events.push(ProbeEvent::ReceivedAnswer {
                 peer,
                 session_id: sid,
                 lane,
+                credits,
                 payload,
             });
         }
@@ -5421,6 +5776,43 @@ mod tests {
         assert_eq!(batch.delivered, [0, 0, 0]);
         assert_eq!(inbound.0.load(Ordering::Relaxed), 0);
         assert!(per_lane[Lane::Protocol.index()].is_empty());
+
+        // First `close` after poisoning still records `closed_at`, `close_cause`, and `first: true`
+        // so the 100 ms hand-over timeout remains active.
+        let now = Instant::now();
+        let first = handle.close(Cause::Panic, now);
+        assert!(first.first);
+        assert_eq!(first.delivered, [0, 0, 0]);
+        assert_eq!(handle.closed_at(), Some(now));
+        assert_eq!(handle.close_cause(), Some(Cause::Panic));
+        let second = handle.close(Cause::PeerDown, now + Duration::from_millis(5));
+        assert!(!second.first);
+        assert_eq!(handle.closed_at(), Some(now));
+        assert_eq!(handle.close_cause(), Some(Cause::Panic));
+    }
+
+    #[test]
+    fn poisoned_receive_lock_records_close_time_and_times_out() {
+        let gates = PeerGates::new(2);
+        let handle = Arc::new(dummy_handle());
+        gates.set(1, Some(Arc::clone(&handle)));
+        assert!(handle.state.promote_up());
+        assert_eq!(handle.open_gate(Lane::Protocol, true), Some(true));
+        assert!(gates.is_lane_open(1, Lane::Protocol));
+
+        handle.poison_recv_lock_for_test();
+        // Touching the lock clears both session gates and PeerGates open bitmask.
+        assert_eq!(handle.open_gate(Lane::Protocol, true), None);
+        assert!(!gates.is_lane_open(1, Lane::Protocol));
+        assert!(handle.closed_at().is_none());
+
+        let t0 = Instant::now();
+        let res = handle.close(Cause::Panic, t0);
+        assert!(res.first);
+        let closed_at = handle.closed_at().expect("closed_at set after poison");
+        assert!((t0 + HANDOVER_BOUND).saturating_duration_since(closed_at) >= HANDOVER_BOUND);
+        assert_eq!(handle.state.begin_timeout(false), Ok(()));
+        assert_eq!(handle.state.load(), HandoverState::TimedOut);
     }
 
     #[test]

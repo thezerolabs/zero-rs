@@ -190,8 +190,15 @@ impl SimNet {
     /// another. Holds release a lane's messages strictly in send order.
     pub fn set_in_order_lanes(&mut self, enabled: bool) {
         self.in_order_lanes = enabled;
-        if enabled && self.lane_due.len() != self.n.saturating_mul(self.n) {
-            self.lane_due = vec![[0; 3]; self.n.saturating_mul(self.n)];
+        if enabled {
+            let needed = self.n.saturating_mul(self.n);
+            if self.lane_due.len() == needed {
+                self.lane_due.fill([0; 3]);
+            } else {
+                self.lane_due = vec![[0; 3]; needed];
+            }
+        } else {
+            self.lane_due.clear();
         }
     }
 

@@ -533,6 +533,22 @@ impl ControlFrame {
         }
     }
 
+    /// Validates and appends the complete TCP wire frame to `out`, returning
+    /// [`ControlError::PingPayloadTooLong`] instead of truncating when a
+    /// `Ping` or `Pong` payload exceeds [`MAX_PING_PAYLOAD`].
+    pub fn try_encode_wire(&self, out: &mut Vec<u8>) -> Result<(), ControlError> {
+        match self {
+            Self::Ping { payload, .. } | Self::Pong { payload, .. }
+                if payload.len() > MAX_PING_PAYLOAD =>
+            {
+                return Err(ControlError::PingPayloadTooLong(payload.len()));
+            }
+            _ => {}
+        }
+        self.encode_wire(out);
+        Ok(())
+    }
+
     /// Appends the complete TCP wire frame (4-byte length with bit 31 set,
     /// 6-byte node header with kind 5 / version 1 / CRC-32C, and body) to `out`.
     pub fn encode_wire(&self, out: &mut Vec<u8>) {
