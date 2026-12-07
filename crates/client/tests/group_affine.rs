@@ -11,8 +11,10 @@
 //! 3. Clean fallback when a server omits `CAP_AFFINE` or refuses `ATTACH`
 //!    (with exponential cooldown), ordinary-connection routing for oversized
 //!    requests and blobs, and transparent recreation after server idle close.
-//! 4. End-to-end TLS partition attachment over a real 3-node HTTPS group (when
-//!    feature `tls` is enabled).
+//! 4. End-to-end TLS partition attachment over a real 3-node HTTPS group,
+//!    learned TLS fleet leader moves, fail-closed barring of bad targets, and
+//!    `NodeId` identity re-verification on reused addresses (when feature `tls`
+//!    is enabled).
 
 #![forbid(unsafe_code)]
 
@@ -1459,139 +1461,841 @@ fn a_group_without_cap_affine_or_with_refused_attach_falls_back_and_routes_overs
 }
 
 // ---------------------------------------------------------------------------
-// TLS GroupClient partition attachment test
+// TLS GroupClient partition attachment, learned moves, barring, and identity
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "tls")]
-#[test]
-fn tls_group_client_attaches_by_partition_and_moves_leader_over_tls() {
+mod tls_tests {
+    use super::*;
+    use zero_rs_client::rustls;
     use zero_rs_client::rustls::RootCertStore;
     use zero_rs_client::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use zr_server::TlsSettings;
 
-    let ca_key = rcgen::KeyPair::generate().unwrap();
-    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
-    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    ca_params.key_usages = vec![
-        rcgen::KeyUsagePurpose::KeyCertSign,
-        rcgen::KeyUsagePurpose::DigitalSignature,
-    ];
-    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
-
-    let mut roots = RootCertStore::empty();
-    roots.add(ca_cert.der().clone()).unwrap();
-
-    let make_tls = |dns: &str| {
-        let srv_key = rcgen::KeyPair::generate().unwrap();
-        let mut srv_params = rcgen::CertificateParams::new(vec![dns.to_owned()]).unwrap();
-        srv_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
-        let srv_cert = srv_params.signed_by(&srv_key, &ca_cert, &ca_key).unwrap();
-        TlsSettings::new(
-            vec![CertificateDer::from(srv_cert.der().to_vec())],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(srv_key.serialize_der())),
-        )
-    };
-
-    let listeners: Vec<TcpListener> = (0..3)
-        .map(|_| TcpListener::bind(local()).unwrap())
-        .collect();
-    let peers: Vec<SocketAddr> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
-    let mut nodes = Vec::with_capacity(3);
-    let mut tls_addrs = Vec::with_capacity(3);
-    let mut plain_addrs = Vec::with_capacity(3);
-    for (me, listener) in listeners.into_iter().enumerate() {
-        let me_u16 = me as u16;
-        let links = TcpLinks::new(me_u16, listener, peers.clone(), LinkConfig::default()).unwrap();
-        let mut cfg = GroupConfig::new(8, me_u16, 3, GROUP_SEED);
-        cfg.new_group = true;
-        cfg.tune = quick;
-        let runtime = Runtime::builder(Ledger)
-            .partitions(2)
-            .memory()
-            .blobs(MemBlobStore::new())
-            .group(cfg, Arc::new(links))
-            .start()
-            .unwrap();
-        let dns = format!("n{me}.group.test");
-        let server = Server::builder(&runtime)
-            .configure(|c| {
-                c.edges = 1;
-                c.attach_to_partitions = true;
-            })
-            .listen(Protocol::Https, local())
-            .listen(Protocol::Native, local())
-            .tls(make_tls(&dns))
-            .tell_routing(0)
-            .tell_routing(1)
-            .start()
-            .unwrap();
-        tls_addrs.push((server.addr(Protocol::Https).unwrap(), dns));
-        plain_addrs.push(server.addr(Protocol::Native).unwrap());
-        nodes.push(LiveNode { server, runtime });
+    struct Authority {
+        key: rcgen::KeyPair,
+        cert: rcgen::Certificate,
     }
 
-    let handle = nodes[0].runtime.handle();
-    let key0 = key_for_handle(&handle, 0);
-    let key1 = key_for_handle(&handle, 1);
-    drop(handle);
-
-    let leader0 = wait_primary(&plain_addrs, &key0);
-    let leader1 = wait_primary(&plain_addrs, &key1);
-    let backup0 = (leader0 + 1) % 3;
-
-    let seed_refs: Vec<(SocketAddr, &str)> = tls_addrs
-        .iter()
-        .map(|(a, name)| (*a, name.as_str()))
-        .collect();
-    let mut client =
-        GroupClient::with_tls(&seed_refs, roots, zero_rs_client::ClientConfig::default()).unwrap();
-    client.set_read_timeout(Some(PATIENCE)).unwrap();
-    client.set_affine(true);
-    client.set_node(backup0);
-
-    // Starting at backup0 hops to leader0 and attaches partition 0 over TLS.
-    let r0 = client.command("deposit", key0.clone(), "8").unwrap();
-    assert!(
-        matches!(&r0, Reply::Accepted { position, body } if position.partition == 0 && number(body) == 8),
-        "{r0:?}"
-    );
-    assert_eq!(client.hops(), 1);
-    assert!(client.is_attached(0));
-    assert_eq!(client.attached_addr(0), Some(tls_addrs[leader0].0));
-
-    // Subsequent commands on partition 0 run with 0 hand-offs over TLS.
-    let h_leader0 = nodes[leader0].runtime.handle();
-    let before = h_leader0.path_counts(0);
-    for _ in 0..4 {
-        let r = client.command("deposit", key0.clone(), "1").unwrap();
-        assert!(matches!(r, Reply::Accepted { .. }), "{r:?}");
-    }
-    let after = h_leader0.path_counts(0);
-    assert_eq!(after.total_handoffs() - before.total_handoffs(), 0);
-    assert_eq!(after.edge_wakeups - before.edge_wakeups, 0);
-    drop(h_leader0);
-
-    // Attach partition 1 over TLS and verify blobs go over ordinary TLS.
-    let _ = client.command("deposit", key1.clone(), "4").unwrap();
-    let _ = client.command("deposit", key1.clone(), "4").unwrap();
-    assert!(client.is_attached(1));
-    assert_eq!(client.attached_addr(1), Some(tls_addrs[leader1].0));
-
-    let stored = client.store_blob(b"tls-group-blob").unwrap();
-    let Reply::BlobStored { blob } = stored else {
-        panic!("expected BlobStored, got {stored:?}");
-    };
-    let loaded = client.load_blob(&blob).unwrap();
-    assert_eq!(
-        loaded,
-        Reply::Blob {
-            blob,
-            body: Bytes::from_static(b"tls-group-blob"),
+    impl Authority {
+        fn new() -> Authority {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            params.key_usages = vec![
+                rcgen::KeyUsagePurpose::KeyCertSign,
+                rcgen::KeyUsagePurpose::DigitalSignature,
+            ];
+            let cert = params.self_signed(&key).unwrap();
+            Authority { key, cert }
         }
-    );
 
-    drop(client);
-    for node in nodes {
-        node.stop();
+        fn roots(&self) -> RootCertStore {
+            let mut roots = RootCertStore::empty();
+            roots.add(self.cert.der().clone()).unwrap();
+            roots
+        }
+
+        fn server_config(&self, names: &[&str]) -> Arc<rustls::ServerConfig> {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let dns: Vec<String> = names.iter().map(|s| (*s).to_owned()).collect();
+            let mut params = rcgen::CertificateParams::new(dns).unwrap();
+            params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+            let cert = params.signed_by(&key, &self.cert, &self.key).unwrap();
+            let chain: Vec<CertificateDer<'static>> = vec![cert.der().clone()];
+            let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(chain, key_der)
+                .unwrap();
+            cfg.alpn_protocols = vec![zr_wire::ALPN.to_vec()];
+            Arc::new(cfg)
+        }
+
+        fn server_tls_settings(&self, dns: &str) -> TlsSettings {
+            let srv_key = rcgen::KeyPair::generate().unwrap();
+            let mut srv_params = rcgen::CertificateParams::new(vec![dns.to_owned()]).unwrap();
+            srv_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+            let srv_cert = srv_params
+                .signed_by(&srv_key, &self.cert, &self.key)
+                .unwrap();
+            TlsSettings::new(
+                vec![CertificateDer::from(srv_cert.der().to_vec())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(srv_key.serialize_der())),
+            )
+        }
+    }
+
+    fn tls_read_more(
+        conn: &mut rustls::ServerConnection,
+        stream: &mut TcpStream,
+        buf: &mut [u8],
+        len: &mut usize,
+        stop: &AtomicBool,
+    ) -> bool {
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return false;
+            }
+            match conn.reader().read(&mut buf[*len..]) {
+                Ok(0) => return false,
+                Ok(n) => {
+                    *len += n;
+                    return true;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => return false,
+            }
+            match conn.read_tls(stream) {
+                Ok(0) => return false,
+                Ok(_) => {
+                    if conn.process_new_packets().is_err() {
+                        return false;
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => return false,
+            }
+        }
+    }
+
+    fn tls_send_all(
+        conn: &mut rustls::ServerConnection,
+        stream: &mut TcpStream,
+        bytes: &[u8],
+    ) -> bool {
+        if conn.writer().write_all(bytes).is_err() {
+            return false;
+        }
+        while conn.wants_write() {
+            match conn.write_tls(stream) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
+    /// Concurrent multi-connection TLS native node supporting `CAP_AFFINE` and
+    /// tracking TCP accepts, `ATTACH` frames, per-connection socket IDs, and
+    /// closed sockets.
+    struct TlsAffineNode {
+        addr: SocketAddr,
+        stop: Arc<AtomicBool>,
+        accepts: Arc<AtomicUsize>,
+        attaches: Arc<Mutex<BTreeMap<PartitionId, usize>>>,
+        closed_conns: Arc<Mutex<BTreeSet<usize>>>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl TlsAffineNode {
+        fn start(
+            tls_config: Arc<rustls::ServerConfig>,
+            hello: ServerHello,
+            handler: impl Fn(usize, Option<PartitionId>, &Message) -> Reply + Send + Sync + 'static,
+        ) -> TlsAffineNode {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let attaches = Arc::new(Mutex::new(BTreeMap::new()));
+            let closed_conns = Arc::new(Mutex::new(BTreeSet::new()));
+            let next_conn_id = Arc::new(AtomicUsize::new(1));
+            let handler = Arc::new(handler);
+
+            let stop_ref = Arc::clone(&stop);
+            let acc_ref = Arc::clone(&accepts);
+            let att_ref = Arc::clone(&attaches);
+            let closed_ref = Arc::clone(&closed_conns);
+
+            let thread = thread::spawn(move || {
+                let mut workers = Vec::new();
+                while !stop_ref.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            acc_ref.fetch_add(1, Ordering::AcqRel);
+                            let conn_id = next_conn_id.fetch_add(1, Ordering::AcqRel);
+                            let tls_cfg = Arc::clone(&tls_config);
+                            let hello = hello.clone();
+                            let stop_w = Arc::clone(&stop_ref);
+                            let att_w = Arc::clone(&att_ref);
+                            let closed_w = Arc::clone(&closed_ref);
+                            let handler_w = Arc::clone(&handler);
+                            workers.push(thread::spawn(move || {
+                                let _ = stream.set_nonblocking(false);
+                                let _ = stream.set_read_timeout(Some(TICK));
+                                let _ = stream.set_write_timeout(Some(PATIENCE));
+                                let _ = stream.set_nodelay(true);
+                                let Ok(mut conn) = rustls::ServerConnection::new(tls_cfg) else {
+                                    lock(&closed_w).insert(conn_id);
+                                    return;
+                                };
+                                while conn.is_handshaking() {
+                                    if stop_w.load(Ordering::Acquire) {
+                                        lock(&closed_w).insert(conn_id);
+                                        return;
+                                    }
+                                    match conn.complete_io(&mut stream) {
+                                        Ok(_) => {}
+                                        Err(e)
+                                            if matches!(
+                                                e.kind(),
+                                                io::ErrorKind::WouldBlock
+                                                    | io::ErrorKind::TimedOut
+                                                    | io::ErrorKind::Interrupted
+                                            ) => {}
+                                        Err(_) => {
+                                            lock(&closed_w).insert(conn_id);
+                                            return;
+                                        }
+                                    }
+                                }
+
+                                let mut decoder =
+                                    FrameDecoder::new(Direction::ToServer, FrameLimits::default());
+                                let mut buf = vec![0u8; 64 * 1024];
+                                let mut len = 0usize;
+                                while len < PREFACE.len() {
+                                    if !tls_read_more(
+                                        &mut conn,
+                                        &mut stream,
+                                        &mut buf,
+                                        &mut len,
+                                        &stop_w,
+                                    ) {
+                                        lock(&closed_w).insert(conn_id);
+                                        return;
+                                    }
+                                }
+                                if buf[..PREFACE.len()] != PREFACE {
+                                    lock(&closed_w).insert(conn_id);
+                                    return;
+                                }
+                                let mut at = PREFACE.len();
+                                let mut got_hello = false;
+                                while !got_hello {
+                                    let mut slice = &buf[at..len];
+                                    if let Ok(Some(frame)) = decoder.decode(&mut slice) {
+                                        at = len - slice.len();
+                                        if let Ok(ClientFrame::Ping(_)) = ClientFrame::parse(frame)
+                                        {
+                                            let mut out = Vec::new();
+                                            frame::put_server_hello(&mut out, &hello).unwrap();
+                                            if !tls_send_all(&mut conn, &mut stream, &out) {
+                                                lock(&closed_w).insert(conn_id);
+                                                return;
+                                            }
+                                            got_hello = true;
+                                        }
+                                    } else {
+                                        at = 0;
+                                        len = 0;
+                                        if !tls_read_more(
+                                            &mut conn,
+                                            &mut stream,
+                                            &mut buf,
+                                            &mut len,
+                                            &stop_w,
+                                        ) {
+                                            lock(&closed_w).insert(conn_id);
+                                            return;
+                                        }
+                                    }
+                                }
+
+                                let mut attached_partition = None;
+                                loop {
+                                    let mut slice = &buf[at..len];
+                                    match decoder.decode(&mut slice) {
+                                        Ok(Some(frame)) => {
+                                            at = len - slice.len();
+                                            let Ok(parsed) = ClientFrame::parse(frame) else {
+                                                break;
+                                            };
+                                            let mut out = Vec::new();
+                                            match parsed {
+                                                ClientFrame::Attach { partition } => {
+                                                    attached_partition = Some(partition);
+                                                    *lock(&att_w).entry(partition).or_insert(0) +=
+                                                        1;
+                                                    let limits =
+                                                        FrameLimits::default().attached(1024);
+                                                    let ans = Attached::ok(partition, limits);
+                                                    frame::put_attached(&mut out, &ans).unwrap();
+                                                }
+                                                ClientFrame::Message(msg) => {
+                                                    let req = msg.request;
+                                                    let reply = handler_w(
+                                                        conn_id,
+                                                        attached_partition,
+                                                        &msg,
+                                                    );
+                                                    let max = FrameLimits::default().max_outbound();
+                                                    frame::put_outbound(
+                                                        &mut out,
+                                                        &Outbound::new(req, reply),
+                                                        max,
+                                                    )
+                                                    .unwrap();
+                                                }
+                                                ClientFrame::Ping(body) => {
+                                                    frame::put_pong(&mut out, &body).unwrap();
+                                                }
+                                                _ => break,
+                                            }
+                                            if !tls_send_all(&mut conn, &mut stream, &out) {
+                                                break;
+                                            }
+                                        }
+                                        Ok(None) => {
+                                            at = 0;
+                                            len = 0;
+                                            if !tls_read_more(
+                                                &mut conn,
+                                                &mut stream,
+                                                &mut buf,
+                                                &mut len,
+                                                &stop_w,
+                                            ) {
+                                                break;
+                                            }
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                                lock(&closed_w).insert(conn_id);
+                            }));
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(TICK),
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+                for w in workers {
+                    let _ = w.join();
+                }
+            });
+
+            TlsAffineNode {
+                addr,
+                stop,
+                accepts,
+                attaches,
+                closed_conns,
+                thread: Some(thread),
+            }
+        }
+
+        fn accepts(&self) -> usize {
+            self.accepts.load(Ordering::Acquire)
+        }
+
+        fn attaches(&self, partition: PartitionId) -> usize {
+            lock(&self.attaches).get(&partition).copied().unwrap_or(0)
+        }
+
+        fn is_closed(&self, conn_id: usize) -> bool {
+            lock(&self.closed_conns).contains(&conn_id)
+        }
+    }
+
+    impl Drop for TlsAffineNode {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+
+    #[test]
+    fn tls_group_client_attaches_by_partition_and_moves_leader_over_tls() {
+        // Part 1: Real 3-node HTTPS (ALPN zr1) replication group with
+        // attach_to_partitions = true and tell_routing(0).
+        {
+            let ca = Authority::new();
+            let listeners: Vec<TcpListener> = (0..3)
+                .map(|_| TcpListener::bind(local()).unwrap())
+                .collect();
+            let peers: Vec<SocketAddr> =
+                listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+            let mut nodes = Vec::with_capacity(3);
+            let mut tls_addrs = Vec::with_capacity(3);
+            let mut plain_addrs = Vec::with_capacity(3);
+            for (me, listener) in listeners.into_iter().enumerate() {
+                let me_u16 = me as u16;
+                let links =
+                    TcpLinks::new(me_u16, listener, peers.clone(), LinkConfig::default()).unwrap();
+                let mut cfg = GroupConfig::new(8, me_u16, 3, GROUP_SEED);
+                cfg.new_group = true;
+                cfg.tune = quick;
+                let runtime = Runtime::builder(Ledger)
+                    .partitions(2)
+                    .memory()
+                    .blobs(MemBlobStore::new())
+                    .group(cfg, Arc::new(links))
+                    .start()
+                    .unwrap();
+                let dns = format!("n{me}.group.test");
+                let server = Server::builder(&runtime)
+                    .configure(|c| {
+                        c.edges = 1;
+                        c.attach_to_partitions = true;
+                    })
+                    .listen(Protocol::Https, local())
+                    .listen(Protocol::Native, local())
+                    .tls(ca.server_tls_settings(&dns))
+                    .tell_routing(0)
+                    .tell_routing(1)
+                    .start()
+                    .unwrap();
+                tls_addrs.push((server.addr(Protocol::Https).unwrap(), dns));
+                plain_addrs.push(server.addr(Protocol::Native).unwrap());
+                nodes.push(LiveNode { server, runtime });
+            }
+
+            let handle = nodes[0].runtime.handle();
+            let key0 = key_for_handle(&handle, 0);
+            let key1 = key_for_handle(&handle, 1);
+            drop(handle);
+
+            let leader0 = wait_primary(&plain_addrs, &key0);
+            let leader1 = wait_primary(&plain_addrs, &key1);
+            let backup0 = (leader0 + 1) % 3;
+
+            let seed_refs: Vec<(SocketAddr, &str)> = tls_addrs
+                .iter()
+                .map(|(a, name)| (*a, name.as_str()))
+                .collect();
+            let mut client = GroupClient::with_tls(
+                &seed_refs,
+                ca.roots(),
+                zero_rs_client::ClientConfig::default(),
+            )
+            .unwrap();
+            client.set_read_timeout(Some(PATIENCE)).unwrap();
+            client.set_affine(true);
+            client.set_node(backup0);
+
+            let r0 = client.command("deposit", key0.clone(), "8").unwrap();
+            assert!(
+                matches!(&r0, Reply::Accepted { position, body } if position.partition == 0 && number(body) == 8),
+                "{r0:?}"
+            );
+            assert_eq!(client.hops(), 1);
+            assert!(client.is_attached(0));
+            assert_eq!(client.attached_addr(0), Some(tls_addrs[leader0].0));
+
+            let h_leader0 = nodes[leader0].runtime.handle();
+            let before = h_leader0.path_counts(0);
+            for _ in 0..4 {
+                let r = client.command("deposit", key0.clone(), "1").unwrap();
+                assert!(matches!(r, Reply::Accepted { .. }), "{r:?}");
+            }
+            let after = h_leader0.path_counts(0);
+            assert_eq!(after.total_handoffs() - before.total_handoffs(), 0);
+            assert_eq!(after.edge_wakeups - before.edge_wakeups, 0);
+            drop(h_leader0);
+
+            let _ = client.command("deposit", key1.clone(), "4").unwrap();
+            let _ = client.command("deposit", key1.clone(), "4").unwrap();
+            assert!(client.is_attached(1));
+            assert_eq!(client.attached_addr(1), Some(tls_addrs[leader1].0));
+
+            let stored = client.store_blob(b"tls-group-blob").unwrap();
+            let Reply::BlobStored { blob } = stored else {
+                panic!("expected BlobStored, got {stored:?}");
+            };
+            let loaded = client.load_blob(&blob).unwrap();
+            assert_eq!(
+                loaded,
+                Reply::Blob {
+                    blob,
+                    body: Bytes::from_static(b"tls-group-blob"),
+                }
+            );
+
+            drop(client);
+            for node in nodes {
+                node.stop();
+            }
+        }
+
+        // Part 2: Single-seed learned TLS fleet (`n<node>.fleet.test`):
+        // attach p0 at learned n1 and p1 at learned n2, then move ONLY p0's
+        // leader from n1 -> n2 while p1's attached TLS socket at n2 stays open.
+        {
+            let ca = Authority::new();
+            let partitioner = Partitioner::with_routing_hash(2, RoutingHash::Hash64);
+            let key0 = key_for_partitioner(partitioner, 0);
+            let key1 = key_for_partitioner(partitioner, 1);
+            let hello = ServerHello {
+                capabilities: frame::CAPABILITIES,
+                partitions: Some(2),
+                routing: Some(RoutingHash::Hash64),
+                ..ServerHello::new()
+            };
+
+            let truth = Arc::new(RwLock::new([
+                PartTruth {
+                    epoch: 1,
+                    view: 1,
+                    leader: 1,
+                    members: vec![0, 1, 2],
+                },
+                PartTruth {
+                    epoch: 1,
+                    view: 1,
+                    leader: 2,
+                    members: vec![0, 1, 2],
+                },
+            ]));
+            let addrs_book = Arc::new(RwLock::new(BTreeMap::<NodeId, SocketAddr>::new()));
+            let last_seen = Arc::new(Mutex::new(BTreeMap::<
+                PartitionId,
+                (NodeId, usize, Option<PartitionId>),
+            >::new()));
+
+            let make_handler = |node: NodeId| {
+                let truth = Arc::clone(&truth);
+                let addrs_book = Arc::clone(&addrs_book);
+                let last_seen = Arc::clone(&last_seen);
+                move |conn_id: usize, attached_p: Option<PartitionId>, msg: &Message| -> Reply {
+                    let p = partitioner.partition_of(&msg.key);
+                    lock(&last_seen).insert(p, (node, conn_id, attached_p));
+                    let st = truth.read().unwrap()[p as usize].clone();
+                    if st.leader == node {
+                        let pos = Position {
+                            partition: p,
+                            lsn: Lsn(st.epoch * 100 + st.view),
+                        };
+                        return match msg.kind {
+                            Kind::Query => Reply::Answer {
+                                position: pos,
+                                body: Bytes::from(format!("n{node}-p{p}")),
+                            },
+                            Kind::Command => Reply::Accepted {
+                                position: pos,
+                                body: Bytes::from(format!("n{node}-p{p}")),
+                            },
+                            _ => Reply::Signalled,
+                        };
+                    }
+                    let book = addrs_book.read().unwrap();
+                    let members: Vec<(u16, String)> = st
+                        .members
+                        .iter()
+                        .map(|&n| (n, book[&n].to_string()))
+                        .collect();
+                    let route = RefusalRoute::default()
+                        .with_epoch(st.epoch)
+                        .with_view(st.view)
+                        .with_members(members)
+                        .with_own(true)
+                        .with_address(book[&st.leader].to_string());
+                    Reply::Refused(
+                        Refusal::not_leader(Some(st.leader), "not primary")
+                            .with_partition(p)
+                            .with_route(route),
+                    )
+                }
+            };
+
+            let n0 = TlsAffineNode::start(
+                ca.server_config(&["n0.fleet.test"]),
+                hello.clone(),
+                make_handler(0),
+            );
+            let n1 = TlsAffineNode::start(
+                ca.server_config(&["n1.fleet.test"]),
+                hello.clone(),
+                make_handler(1),
+            );
+            let n2 =
+                TlsAffineNode::start(ca.server_config(&["n2.fleet.test"]), hello, make_handler(2));
+            {
+                let mut book = addrs_book.write().unwrap();
+                book.insert(0, n0.addr);
+                book.insert(1, n1.addr);
+                book.insert(2, n2.addr);
+            }
+
+            // Seed ONLY n0; n1 and n2 are learned TLS fleet addresses.
+            let mut client = GroupClient::with_tls(
+                &[(n0.addr, "n0.fleet.test")],
+                ca.roots(),
+                zero_rs_client::ClientConfig::default(),
+            )
+            .unwrap();
+            client.set_read_timeout(Some(PATIENCE)).unwrap();
+            client.set_affine(true);
+
+            let q0 = client.query("balance", key0.clone(), "").unwrap();
+            assert!(matches!(&q0, Reply::Answer { position, .. } if position.partition == 0));
+            assert_eq!(client.attached_addr(0), Some(n1.addr));
+            let (p0_node, p0_conn_n1, p0_att) = lock(&last_seen)[&0];
+            assert_eq!(p0_node, 1);
+            assert_eq!(p0_att, Some(0));
+
+            let q1 = client.query("balance", key1.clone(), "").unwrap();
+            assert!(matches!(&q1, Reply::Answer { position, .. } if position.partition == 1));
+            assert_eq!(client.attached_addr(1), Some(n2.addr));
+            let (p1_node, p1_conn_n2, p1_att) = lock(&last_seen)[&1];
+            assert_eq!(p1_node, 2);
+            assert_eq!(p1_att, Some(1));
+
+            // Move ONLY p0 from n1 -> n2 while p1 stays at n2.
+            let n2_attaches_p1_before = n2.attaches(1);
+            let hops_before = client.hops();
+            {
+                let mut st = truth.write().unwrap();
+                st[0].leader = 2;
+                st[0].view += 1;
+            }
+            let moved = client.command("deposit", key0.clone(), "5").unwrap();
+            assert!(matches!(&moved, Reply::Accepted { position, .. } if position.partition == 0));
+            assert_eq!(client.hops(), hops_before + 1);
+            assert_eq!(client.attached_addr(0), Some(n2.addr));
+            assert_eq!(client.attached_addr(1), Some(n2.addr));
+            until("old TLS attached socket for p0 closed on n1", || {
+                n1.is_closed(p0_conn_n1)
+            });
+            assert!(
+                !n2.is_closed(p1_conn_n2),
+                "p1's TLS attached socket on n2 must stay open when p0 moves"
+            );
+
+            let hops_after_move = client.hops();
+            let q1_after = client.query("balance", key1.clone(), "").unwrap();
+            assert!(matches!(&q1_after, Reply::Answer { position, .. } if position.partition == 1));
+            assert_eq!(client.hops(), hops_after_move);
+            assert_eq!(lock(&last_seen)[&1].1, p1_conn_n2);
+            assert_eq!(n2.attaches(1), n2_attaches_p1_before);
+
+            drop(client);
+        }
+    }
+
+    #[test]
+    fn tls_affine_learned_redirects_fail_closed_bar_bad_nodes_and_reverify_node_identity() {
+        let good_ca = Authority::new();
+        let rogue_ca = Authority::new();
+        let partitioner = Partitioner::with_routing_hash(2, RoutingHash::Hash64);
+        let key0 = key_for_partitioner(partitioner, 0);
+        let hello = ServerHello {
+            capabilities: frame::CAPABILITIES,
+            partitions: Some(2),
+            routing: Some(RoutingHash::Hash64),
+            ..ServerHello::new()
+        };
+
+        let answer_p0 =
+            |_conn_id: usize, _att: Option<PartitionId>, _msg: &Message| Reply::Answer {
+                position: Position {
+                    partition: 0,
+                    lsn: Lsn(7),
+                },
+                body: Bytes::from_static(b"ok"),
+            };
+
+        let untrusted_n1 = TlsAffineNode::start(
+            rogue_ca.server_config(&["n1.fleet.test"]),
+            hello.clone(),
+            answer_p0,
+        );
+        let wrong_name_n1 = TlsAffineNode::start(
+            good_ca.server_config(&["n9.fleet.test"]),
+            hello.clone(),
+            answer_p0,
+        );
+        let good_n1 = TlsAffineNode::start(
+            good_ca.server_config(&["n1.fleet.test"]),
+            hello.clone(),
+            answer_p0,
+        );
+
+        // Plain-TCP listener that must fail closed under TLS (never downgrade).
+        let plain_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        plain_listener.set_nonblocking(true).unwrap();
+        let plain_addr = plain_listener.local_addr().unwrap();
+        let plain_accepts = Arc::new(AtomicUsize::new(0));
+        let saw_plaintext_preface = Arc::new(AtomicBool::new(false));
+        let plain_stop = Arc::new(AtomicBool::new(false));
+        let plain_thread = {
+            let accepts = Arc::clone(&plain_accepts);
+            let saw_plain = Arc::clone(&saw_plaintext_preface);
+            let stop = Arc::clone(&plain_stop);
+            thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    match plain_listener.accept() {
+                        Ok((mut stream, _)) => {
+                            accepts.fetch_add(1, Ordering::AcqRel);
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut first = [0u8; 4];
+                            if stream.read_exact(&mut first).is_ok() && first == PREFACE {
+                                saw_plain.store(true, Ordering::Release);
+                            }
+                            // Respond with non-TLS bytes and wait for the client to drop so
+                            // rustls deterministically reports InvalidData rather than RST/EOF.
+                            let _ = stream.write_all(b"NOT-TLS-PLAIN\r\n");
+                            let _ = stream.flush();
+                            let mut drain = [0u8; 64];
+                            let _ = stream.read(&mut drain);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(TICK),
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+            })
+        };
+
+        // Trusted TLS seed n0 redirecting partition 0 to a controllable target.
+        let redirect = Arc::new(Mutex::new((1u16, untrusted_n1.addr, 2u64)));
+        let seed = {
+            let redirect = Arc::clone(&redirect);
+            TlsAffineNode::start(
+                good_ca.server_config(&["n0.fleet.test"]),
+                hello,
+                move |_conn_id, _att, _msg| {
+                    let (leader, addr, epoch) = *lock(&redirect);
+                    let route = RefusalRoute::default()
+                        .with_epoch(epoch)
+                        .with_view(1)
+                        .with_members(vec![(leader, addr.to_string())])
+                        .with_own(false)
+                        .with_address(addr.to_string());
+                    Reply::Refused(
+                        Refusal::not_leader(Some(leader), "redirect")
+                            .with_partition(0)
+                            .with_route(route),
+                    )
+                },
+            )
+        };
+
+        let mut client = GroupClient::with_tls(
+            &[(seed.addr, "n0.fleet.test")],
+            good_ca.roots(),
+            zero_rs_client::ClientConfig::default(),
+        )
+        .unwrap();
+        client.set_read_timeout(Some(PATIENCE)).unwrap();
+        client.set_affine(true);
+
+        // (b1) Untrusted CA, (b2) wrong DNS SAN, (b3) plain-TCP listener: each
+        // fails closed on attach attempt, permanently bars the address, and
+        // subsequent re-queries incur 0 extra hops and 0 extra TCP accepts.
+        let bad_cases: [(SocketAddr, u64, &Arc<AtomicUsize>); 3] = [
+            (untrusted_n1.addr, 2, &untrusted_n1.accepts),
+            (wrong_name_n1.addr, 3, &wrong_name_n1.accepts),
+            (plain_addr, 4, &plain_accepts),
+        ];
+        for (bad_addr, epoch, accepts) in bad_cases {
+            *lock(&redirect) = (1, bad_addr, epoch);
+            client.set_node(0);
+            let err = client.query("balance", key0.clone(), "").unwrap_err();
+            assert!(
+                matches!(
+                    err.kind(),
+                    io::ErrorKind::InvalidData | io::ErrorKind::PermissionDenied
+                ),
+                "expected TLS fail-closed error for {bad_addr}, got {err:?}"
+            );
+            assert_eq!(client.attached_count(), 0);
+
+            let accepts_after = accepts.load(Ordering::Acquire);
+            assert_eq!(accepts_after, 1);
+            let hops_before = client.hops();
+            client.set_node(0);
+            let recheck = client.query("balance", key0.clone(), "").unwrap();
+            assert!(
+                matches!(
+                    recheck,
+                    Reply::Refused(Refusal {
+                        code: RefusalCode::NotLeader,
+                        ..
+                    })
+                ),
+                "barred address {bad_addr} must return NotLeader without dialing: {recheck:?}"
+            );
+            assert_eq!(client.hops(), hops_before);
+            assert_eq!(
+                accepts.load(Ordering::Acquire),
+                accepts_after,
+                "barred address {bad_addr} must see 0 extra TCP accepts"
+            );
+        }
+        assert!(
+            !saw_plaintext_preface.load(Ordering::Acquire),
+            "TLS affine client must never downgrade a learned redirect to plain TCP"
+        );
+
+        // (b4) Valid fleet-suffix redirect to good_n1 succeeds and attaches
+        // partition 0 over TLS.
+        *lock(&redirect) = (1, good_n1.addr, 5);
+        client.set_node(0);
+        let hops_before_good = client.hops();
+        let ok = client.query("balance", key0.clone(), "").unwrap();
+        assert!(matches!(&ok, Reply::Answer { position, .. } if position.partition == 0));
+        assert_eq!(client.hops(), hops_before_good + 1);
+        assert!(client.is_attached(0));
+        assert_eq!(client.attached_addr(0), Some(good_n1.addr));
+        assert_eq!(good_n1.attaches(0), 1);
+
+        // (c) Claim the exact same SocketAddr under a DIFFERENT NodeId (2 ->
+        // expects n2.fleet.test while good_n1 presents n1.fleet.test): the
+        // existing attached connection must be dropped and re-verification must
+        // fail closed rather than reusing the n1.fleet.test-verified socket!
+        client.record_members(0, 100, Some(2), &[(2, &good_n1.addr.to_string())]);
+        assert!(
+            !client.is_attached(0),
+            "changing NodeId for the same TLS SocketAddr must drop the attached connection"
+        );
+        let mismatch_err = client.query("balance", key0.clone(), "").unwrap_err();
+        assert!(
+            matches!(
+                mismatch_err.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::PermissionDenied
+            ),
+            "mismatched NodeId on reused SocketAddr must fail closed: {mismatch_err:?}"
+        );
+        assert!(!client.is_attached(0));
+        assert_eq!(
+            good_n1.attaches(0),
+            1,
+            "ATTACH must never be sent after TLS NodeId mismatch"
+        );
+
+        let accepts_after_bar = good_n1.accepts();
+        let hops_after_bar = client.hops();
+        *lock(&redirect) = (2, good_n1.addr, 101);
+        client.set_node(0);
+        let barred_recheck = client.query("balance", key0, "").unwrap();
+        assert!(matches!(
+            barred_recheck,
+            Reply::Refused(Refusal {
+                code: RefusalCode::NotLeader,
+                ..
+            })
+        ));
+        assert_eq!(client.hops(), hops_after_bar);
+        assert_eq!(good_n1.accepts(), accepts_after_bar);
+
+        drop(client);
+        plain_stop.store(true, Ordering::Release);
+        plain_thread.join().unwrap();
     }
 }

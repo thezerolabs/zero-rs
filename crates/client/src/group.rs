@@ -1,5 +1,6 @@
 //! A client of a replication group.
 
+use std::borrow::Cow;
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::BuildHasher;
@@ -70,12 +71,33 @@ type KeyRewrite = Box<dyn Fn(&[u8]) -> Vec<u8> + Send>;
 struct AttachedConn {
     addr: SocketAddr,
     client: Box<Client>,
+    #[cfg(feature = "tls")]
+    verified_node: Option<NodeId>,
+}
+
+impl AttachedConn {
+    fn matches_target(&self, addr: SocketAddr, target: HopTarget, tls_on: bool) -> bool {
+        if self.addr != addr {
+            return false;
+        }
+        #[cfg(feature = "tls")]
+        if tls_on {
+            let want = match target {
+                HopTarget::Node(_) => None,
+                HopTarget::Learned { node, .. } => node,
+            };
+            return self.verified_node == want;
+        }
+        #[cfg(not(feature = "tls"))]
+        let _ = (target, tls_on);
+        true
+    }
 }
 
 /// Exponential backoff state after `(addr, partition)` refused `ATTACH` or
 /// closed before `ATTACHED`.
 struct AttachBackoff {
-    until: Instant,
+    since: Instant,
     backoff: Duration,
 }
 
@@ -939,29 +961,26 @@ impl GroupClient {
         }
         self.attach_backoff_initial = initial;
         self.attach_backoff_max = max;
-        let now = Instant::now();
         for entry in self.attach_backoff.values_mut() {
             entry.backoff = entry.backoff.min(max);
-            if let Some(cap) = now.checked_add(entry.backoff)
-                && entry.until > cap
-            {
-                entry.until = cap;
-            }
         }
         Ok(())
     }
 
-    /// Installs a client-side key transform used when hashing keys to
-    /// partitions, matching server-side routing key rewrites such as tenancy
-    /// prefixes.
+    /// Installs a client-side key transform used before placement-key
+    /// extraction and partition hashing, matching server-side routing key
+    /// rewrites such as tenancy prefixes. Clears cached routing exceptions.
     pub fn set_key_rewrite(&mut self, rewrite: impl Fn(&[u8]) -> Vec<u8> + Send + 'static) {
         self.key_rewrite = Some(Box::new(rewrite));
+        self.exceptions.clear();
     }
 
     /// Clears any key transform installed by
-    /// [`set_key_rewrite`](GroupClient::set_key_rewrite).
+    /// [`set_key_rewrite`](GroupClient::set_key_rewrite) and clears cached
+    /// routing exceptions.
     pub fn clear_key_rewrite(&mut self) {
         self.key_rewrite = None;
+        self.exceptions.clear();
     }
 
     /// Number of partitions currently holding an open attached connection.
@@ -1099,21 +1118,18 @@ impl GroupClient {
     /// Returns the partition for `key` from the routing exception cache or
     /// server-advertised [`Partitioner`] without mutating LRU state.
     pub fn partition_of(&self, key: &[u8]) -> Option<PartitionId> {
-        let pk = self.partition_rule.placement_key(key).ok()?;
+        let effective = self.effective_key(key);
+        let pk = self.partition_rule.placement_key(&effective).ok()?;
         if let Some(partition) = self.exceptions.peek(pk, Instant::now()) {
             return Some(partition);
         }
-        self.hash_partition_of(key)
+        self.partitioner.map(|p| p.partition_of(&effective))
     }
 
-    fn hash_partition_of(&self, key: &[u8]) -> Option<PartitionId> {
-        let partitioner = self.partitioner?;
+    fn effective_key<'a>(&self, key: &'a [u8]) -> Cow<'a, [u8]> {
         match &self.key_rewrite {
-            Some(rewrite) => {
-                let rewritten = rewrite(key);
-                Some(partitioner.partition_of(&rewritten))
-            }
-            None => Some(partitioner.partition_of(key)),
+            Some(rewrite) => Cow::Owned(rewrite(key)),
+            None => Cow::Borrowed(key),
         }
     }
 
@@ -1151,14 +1167,18 @@ impl GroupClient {
         }
         self.route_partitions.insert(p);
         self.partition_targets.remove(&p);
-        if let Some(leader_addr) = self
-            .routes
-            .route(p)
-            .and_then(|r| r.leader())
-            .and_then(|n| self.routes.address(n))
-            .and_then(parse_routable_addr)
+        if let Some(leader_node) = self.routes.route(p).and_then(|r| r.leader())
+            && let Some(leader_addr) = self
+                .routes
+                .address(leader_node)
+                .and_then(parse_routable_addr)
         {
-            self.drop_attached_if_not_at(p, leader_addr);
+            match self.target_from_addr(leader_addr, Some(leader_node)) {
+                Some(target) => self.drop_attached_if_not_target(p, target),
+                None => {
+                    self.attached.remove(&p);
+                }
+            }
         }
     }
 
@@ -1198,11 +1218,12 @@ impl GroupClient {
         key: &[u8],
         now: Instant,
     ) -> Result<Option<PartitionId>, PlacementKeyError> {
-        let pk = self.partition_rule.placement_key(key)?;
+        let effective = self.effective_key(key);
+        let pk = self.partition_rule.placement_key(&effective)?;
         if let Some(partition) = self.exceptions.get(pk, now) {
             return Ok(Some(partition));
         }
-        Ok(self.hash_partition_of(key))
+        Ok(self.partitioner.map(|p| p.partition_of(&effective)))
     }
 
     /// The shared maximum number of `NotLeader` and `Moved` redirects followed
@@ -1319,10 +1340,11 @@ impl GroupClient {
                 && self.partition_valid(pos.partition)
             {
                 self.record_answer(pos.partition, current);
-                if let Some(key) = routing_key.as_deref()
-                    && let Ok(pk) = self.partition_rule.placement_key(key)
-                {
-                    self.exceptions.refresh_if_present(pk, pos.partition, now);
+                if let Some(key) = routing_key.as_deref() {
+                    let effective = self.effective_key(key);
+                    if let Ok(pk) = self.partition_rule.placement_key(&effective) {
+                        self.exceptions.refresh_if_present(pk, pos.partition, now);
+                    }
                 }
             }
             let Reply::Refused(refusal) = &reply else {
@@ -1330,16 +1352,18 @@ impl GroupClient {
             };
             if refusal.code == RefusalCode::Moved
                 && let Some(key) = routing_key.as_deref()
-                && let Ok(pk) = self.partition_rule.placement_key(key)
             {
-                match refusal.partition {
-                    Some(partition) if self.partition_valid(partition) => {
-                        self.exceptions.confirm(pk, partition, now);
-                        known_partition = Some(partition);
-                    }
-                    _ => {
-                        self.exceptions.remove(pk);
-                        known_partition = None;
+                let effective = self.effective_key(key);
+                if let Ok(pk) = self.partition_rule.placement_key(&effective) {
+                    match refusal.partition {
+                        Some(partition) if self.partition_valid(partition) => {
+                            self.exceptions.confirm(pk, partition, now);
+                            known_partition = Some(partition);
+                        }
+                        _ => {
+                            self.exceptions.remove(pk);
+                            known_partition = None;
+                        }
                     }
                 }
             }
@@ -1355,21 +1379,15 @@ impl GroupClient {
                 // other partition's attached connection stays untouched.
                 self.drop_attached_if_at(p, cur_addr);
             }
-            let leader_named = refusal.code == RefusalCode::NotLeader
-                && (refusal.leader.is_some()
-                    || refusal
-                        .route
-                        .as_deref()
-                        .and_then(|r| r.address.as_deref())
-                        .is_some());
             let Some(next) = self.next_target(current, refusal, active_partition) else {
                 return Ok(reply);
             };
+            let leader_named = refusal.code == RefusalCode::NotLeader
+                && self.next_matches_named_leader(next, refusal, active_partition);
             if refusal.code == RefusalCode::NotLeader
                 && let Some(p) = active_partition
-                && let Some(next_addr) = self.addr_of(next)
             {
-                self.drop_attached_if_not_at(p, next_addr);
+                self.drop_attached_if_not_target(p, next);
             }
             // The next request goes where this one should have gone, whether
             // or not this one is sent again.
@@ -1400,13 +1418,14 @@ impl GroupClient {
         now: Instant,
     ) -> Option<PartitionId> {
         let key = routing_key?;
-        let pk = self.partition_rule.placement_key(key).ok()?;
+        let effective = self.effective_key(key);
+        let pk = self.partition_rule.placement_key(&effective).ok()?;
         if let Some(partition) = self.exceptions.get(pk, now)
             && self.partition_valid(partition)
         {
             return Some(partition);
         }
-        self.hash_partition_of(key)
+        self.partitioner.map(|p| p.partition_of(&effective))
     }
 
     fn observe_hello(&mut self, addr: SocketAddr, client: &Client) {
@@ -2104,17 +2123,37 @@ impl GroupClient {
         target: HopTarget,
         message: Message,
     ) -> io::Result<Reply> {
-        // Bypass lazy attachment for requests obviously exceeding attached
-        // frame limits so oversized requests go directly over ordinary.
-        let raw_min = 1usize
-            .saturating_add(message.name.len())
-            .saturating_add(message.key.len())
-            .saturating_add(message.credential.len())
-            .saturating_add(message.payload.len());
-        if raw_min > zr_wire::frame::ATTACHED_MAX_FRAME {
+        // Pre-check against the strictest possible attached ceiling before
+        // dialing a lazy attach connection so obviously oversized requests go
+        // straight over ordinary without opening an unused partition socket.
+        let ceiling = self
+            .config
+            .limits
+            .max_frame
+            .min(zr_wire::frame::ATTACHED_MAX_FRAME);
+        let pre_req = if message.kind == Kind::Unsubscribe {
+            message.request
+        } else {
+            1
+        };
+        if !message_fits_frame(&message, &[], false, ceiling, pre_req) {
             return self.call_ordinary(target, message, Some(partition));
         }
+        self.send_on_prepared_attached(partition, target, message, true)
+    }
 
+    /// Prepares `partition`'s attached connection at `target` and sends
+    /// `message`, falling back to ordinary if attachment is unavailable or the
+    /// exact encoded frame exceeds `conn.limits().max_frame`. When
+    /// `allow_idle_retry` is true, retries once on a server idle-timeout
+    /// `GOAWAY`.
+    fn send_on_prepared_attached(
+        &mut self,
+        partition: PartitionId,
+        target: HopTarget,
+        message: Message,
+        allow_idle_retry: bool,
+    ) -> io::Result<Reply> {
         match self.prepare_attached(partition, target) {
             Ok(AttachReady::Attached) => {}
             Ok(AttachReady::UseOrdinary) => {
@@ -2142,7 +2181,8 @@ impl GroupClient {
                 entry.client.limits().max_frame,
                 req_id,
             );
-            let retry_msg = (fits && entry.client.near_idle()).then(|| message.clone());
+            let retry_msg =
+                (allow_idle_retry && fits && entry.client.near_idle()).then(|| message.clone());
             let attached_p = entry.client.attached_partition();
             (fits, retry_msg, attached_p)
         };
@@ -2170,79 +2210,14 @@ impl GroupClient {
                     .attached
                     .get(&partition)
                     .is_some_and(|entry| entry.client.waiting() == 0);
-                let should_retry_idle = is_idle_goaway(&err) && waiting_zero && retry_msg.is_some();
+                let should_retry_idle =
+                    allow_idle_retry && is_idle_goaway(&err) && waiting_zero && retry_msg.is_some();
                 self.attached.remove(&partition);
 
                 if should_retry_idle && let Some(retry) = retry_msg {
-                    return self.retry_attached_after_idle(partition, target, retry);
+                    return self.send_on_prepared_attached(partition, target, retry, false);
                 }
 
-                if is_partition_only_goaway(&err) {
-                    self.record_partition_only_failure(partition, target);
-                } else {
-                    self.handle_target_error(target, Some(partition), &err);
-                }
-                Err(err)
-            }
-        }
-    }
-
-    /// One-shot retry after an idle-timeout `GOAWAY` closed a partition's
-    /// attached connection before reading the newly sent request.
-    fn retry_attached_after_idle(
-        &mut self,
-        partition: PartitionId,
-        target: HopTarget,
-        retry: Message,
-    ) -> io::Result<Reply> {
-        match self.prepare_attached(partition, target) {
-            Ok(AttachReady::Attached) => {}
-            Ok(AttachReady::UseOrdinary) => {
-                return self.call_ordinary(target, retry, Some(partition));
-            }
-            Err(err) => {
-                self.handle_target_error(target, Some(partition), &err);
-                return Err(err);
-            }
-        }
-        let (fits, attached_p) = match self.attached.get(&partition) {
-            Some(entry) => {
-                let req_id = if retry.kind == Kind::Unsubscribe {
-                    retry.request
-                } else {
-                    entry.client.next_request()
-                };
-                let fits = message_fits_frame(
-                    &retry,
-                    &[],
-                    entry.client.supports_promises(),
-                    entry.client.limits().max_frame,
-                    req_id,
-                );
-                (fits, entry.client.attached_partition())
-            }
-            None => return self.call_ordinary(target, retry, Some(partition)),
-        };
-        if !fits {
-            return self.call_ordinary(target, retry, Some(partition));
-        }
-        let outcome = match self.attached.get_mut(&partition) {
-            Some(entry) => entry.client.call(retry),
-            None => return self.call_ordinary(target, retry, Some(partition)),
-        };
-        match outcome {
-            Ok(reply) => {
-                if attached_p == Some(partition)
-                    && reply
-                        .position()
-                        .is_some_and(|pos| pos.partition != partition)
-                {
-                    self.misrouted += 1;
-                }
-                Ok(reply)
-            }
-            Err(err) => {
-                self.attached.remove(&partition);
                 if is_partition_only_goaway(&err) {
                     self.record_partition_only_failure(partition, target);
                 } else {
@@ -2282,8 +2257,9 @@ impl GroupClient {
         let Some(addr) = self.addr_of(target) else {
             return Ok(AttachReady::UseOrdinary);
         };
+        let tls_on = self.tls_enabled();
         let drop_existing = match self.attached.get_mut(&partition) {
-            Some(entry) if entry.addr == addr => {
+            Some(entry) if entry.matches_target(addr, target, tls_on) => {
                 if (entry.client.is_idle_clean() && entry.client.probe_idle_closed())
                     || (entry.client.is_over() && entry.client.waiting() == 0)
                 {
@@ -2301,10 +2277,11 @@ impl GroupClient {
         if self.addr_supports_affine.get(&addr) == Some(&false) {
             return Ok(AttachReady::UseOrdinary);
         }
+        let now = Instant::now();
         if self
             .attach_backoff
             .get(&(addr, partition))
-            .is_some_and(|entry| Instant::now() < entry.until)
+            .is_some_and(|entry| now.saturating_duration_since(entry.since) < entry.backoff)
         {
             return Ok(AttachReady::UseOrdinary);
         }
@@ -2322,11 +2299,18 @@ impl GroupClient {
         match conn.attach(partition) {
             Ok(attached) if attached.is_ok() => {
                 self.attach_backoff.remove(&(addr, partition));
+                #[cfg(feature = "tls")]
+                let verified_node = match target {
+                    HopTarget::Node(_) => None,
+                    HopTarget::Learned { node, .. } => node,
+                };
                 self.attached.insert(
                     partition,
                     AttachedConn {
                         addr,
                         client: Box::new(conn),
+                        #[cfg(feature = "tls")]
+                        verified_node,
                     },
                 );
                 Ok(AttachReady::Attached)
@@ -2336,7 +2320,13 @@ impl GroupClient {
                 self.install_ordinary_if_absent(target, conn);
                 Ok(AttachReady::UseOrdinary)
             }
-            Err(_) => {
+            Err(err) => {
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::InvalidData | io::ErrorKind::PermissionDenied
+                ) {
+                    return Err(err);
+                }
                 self.record_attach_backoff(addr, partition);
                 Ok(AttachReady::UseOrdinary)
             }
@@ -2368,9 +2358,18 @@ impl GroupClient {
                 }
             }
             HopTarget::Learned { addr, node } => {
+                #[cfg(feature = "tls")]
+                let already_matching = self
+                    .learned
+                    .get(&addr)
+                    .is_some_and(|entry| self.tls.is_none() || entry.verified_node == node);
                 #[cfg(not(feature = "tls"))]
-                let _ = node;
-                if !self.learned.contains_key(&addr) {
+                let already_matching = {
+                    let _ = node;
+                    self.learned.contains_key(&addr)
+                };
+                if !already_matching {
+                    self.learned.remove(&addr);
                     if self.learned.len() >= MAX_LEARNED
                         && let Some(&evict) = self.learned.keys().next()
                     {
@@ -2484,6 +2483,17 @@ impl GroupClient {
         }
     }
 
+    fn tls_enabled(&self) -> bool {
+        #[cfg(feature = "tls")]
+        {
+            self.tls.is_some()
+        }
+        #[cfg(not(feature = "tls"))]
+        {
+            false
+        }
+    }
+
     fn has_known_target_for(&self, partition: PartitionId, target: HopTarget) -> bool {
         let Some(addr) = self.addr_of(target) else {
             return false;
@@ -2491,20 +2501,59 @@ impl GroupClient {
         if self
             .attached
             .get(&partition)
-            .is_some_and(|e| e.addr == addr)
+            .is_some_and(|e| e.matches_target(addr, target, self.tls_enabled()))
         {
             return true;
         }
         if self.routes.route(partition).is_some() {
-            return match self.routes.target(partition) {
-                Target::Leader(_, a) | Target::Answered(a) => parse_routable_addr(a) == Some(addr),
-                _ => false,
-            };
+            return matches!(
+                self.routes.target(partition),
+                Target::Leader(_, a) if parse_routable_addr(a) == Some(addr)
+            );
         }
         self.partition_targets
             .get(&partition)
             .and_then(|&t| self.addr_of(t))
             == Some(addr)
+    }
+
+    fn next_matches_named_leader(
+        &self,
+        next: HopTarget,
+        refusal: &Refusal,
+        active_partition: Option<PartitionId>,
+    ) -> bool {
+        let Some(next_addr) = self.addr_of(next) else {
+            return false;
+        };
+        if let Some(p) = active_partition
+            && self.routes.route(p).is_some()
+            && matches!(
+                self.routes.target(p),
+                Target::Leader(_, a) if parse_routable_addr(a) == Some(next_addr)
+            )
+        {
+            return true;
+        }
+        if let Some(addr_str) = refusal.route.as_deref().and_then(|r| r.address.as_deref())
+            && parse_routable_addr(addr_str) == Some(next_addr)
+        {
+            return true;
+        }
+        if let Some(leader) = refusal.leader {
+            let allow_index = refusal
+                .route
+                .as_deref()
+                .is_none_or(|rt| rt.members.is_empty());
+            if self
+                .resolve_node_target(leader, refusal, allow_index)
+                .and_then(|t| self.addr_of(t))
+                == Some(next_addr)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn drop_attached_if_at(&mut self, partition: PartitionId, addr: SocketAddr) {
@@ -2517,11 +2566,15 @@ impl GroupClient {
         }
     }
 
-    fn drop_attached_if_not_at(&mut self, partition: PartitionId, addr: SocketAddr) {
+    fn drop_attached_if_not_target(&mut self, partition: PartitionId, target: HopTarget) {
+        let Some(addr) = self.addr_of(target) else {
+            return;
+        };
+        let tls_on = self.tls_enabled();
         if self
             .attached
             .get(&partition)
-            .is_some_and(|e| e.addr != addr)
+            .is_some_and(|e| !e.matches_target(addr, target, tls_on))
         {
             self.attached.remove(&partition);
         }
@@ -2532,23 +2585,25 @@ impl GroupClient {
     }
 
     fn record_attach_backoff(&mut self, addr: SocketAddr, partition: PartitionId) {
+        let now = Instant::now();
         let key = (addr, partition);
         if !self.attach_backoff.contains_key(&key)
             && self.attach_backoff.len() >= MAX_ATTACH_BACKOFF_ENTRIES
         {
-            self.attach_backoff.clear();
+            self.attach_backoff
+                .retain(|_, entry| now.saturating_duration_since(entry.since) < entry.backoff);
+            if self.attach_backoff.len() >= MAX_ATTACH_BACKOFF_ENTRIES {
+                self.attach_backoff.clear();
+            }
         }
         let next = match self.attach_backoff.get(&key) {
             None => self.attach_backoff_initial,
             Some(prev) => prev.backoff.saturating_mul(2).min(self.attach_backoff_max),
         };
-        let until = Instant::now()
-            .checked_add(next)
-            .unwrap_or_else(Instant::now);
         self.attach_backoff.insert(
             key,
             AttachBackoff {
-                until,
+                since: now,
                 backoff: next,
             },
         );
@@ -3110,5 +3165,42 @@ mod tests {
         assert!(!group.is_affine());
         assert!(group.attach_backoff.is_empty());
         assert_eq!(group.attached_count(), 0);
+
+        // Duration::MAX backoff does not overflow into 0 ms backoff.
+        group
+            .set_attach_backoff(Duration::MAX, Duration::MAX)
+            .unwrap();
+        group.record_attach_backoff(seed, 0);
+        let entry = group.attach_backoff.get(&(seed, 0)).unwrap();
+        assert!(Instant::now().saturating_duration_since(entry.since) < entry.backoff);
+    }
+
+    #[test]
+    fn key_rewrite_runs_before_placement_key_and_clears_exceptions() {
+        let seed: SocketAddr = "127.0.0.1:7000".parse().unwrap();
+        let mut group = GroupClient::new(vec![seed]);
+        let rule = PartitionRule::prefix(b':', 1).unwrap();
+        group.set_partition_rule(rule).unwrap();
+        group.set_partitions(Some(8));
+
+        let now = Instant::now();
+        group.exceptions.confirm(b"tenant-a", 3, now);
+        assert_eq!(group.cached_exception(b"tenant-a"), Some(3));
+
+        // Installing key rewrite clears stale exceptions, then applies before
+        // `placement_key` extraction.
+        group.set_key_rewrite(|k| {
+            let mut out = b"tenant-a:".to_vec();
+            out.extend_from_slice(k);
+            out
+        });
+        assert_eq!(group.exception_cache_len(), 0);
+
+        group.exceptions.confirm(b"tenant-a", 5, now);
+        assert_eq!(group.partition_of(b"acct-1"), Some(5));
+        assert_eq!(group.route_partition_at(b"acct-1", now).unwrap(), Some(5));
+
+        group.clear_key_rewrite();
+        assert_eq!(group.exception_cache_len(), 0);
     }
 }
