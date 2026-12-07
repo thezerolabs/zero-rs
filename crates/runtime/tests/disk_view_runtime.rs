@@ -11,8 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zero_rs_runtime::{DEFAULT_VIEW_PIN_BYTES, DirStorage, Outcome, Runtime, RuntimeConfig};
 use zr_base::crc32c;
 use zr_core::{
-    Committed, Log, LogReader, Lsn, PartitionId, Projection, Sink, SinkError, StoreError,
-    Timestamp, ViewBatch,
+    Committed, Log, Lsn, PartitionId, Projection, Sink, SinkError, StoreError, Timestamp, ViewBatch,
 };
 use zr_io::{Dir, Faults, SimClock, SimDisk, StdDir, StdOptions};
 use zr_store::dview::run::parse_run_name;
@@ -161,7 +160,7 @@ fn accept_deposit(rt: &Runtime<Ledger>, key: &str, amount: u64) -> Lsn {
         .handle()
         .command(key, Command::Deposit(amount))
         .wait_timeout(PATIENCE)
-        .expect("command answer");
+        .unwrap_or_else(|_| panic!("command answer timed out"));
     match outcome {
         Outcome::Accepted { position, .. } => position.lsn,
         other => panic!("expected command accepted without refusal, got {other:?}"),
@@ -180,7 +179,7 @@ fn accept_remind(rt: &Runtime<Ledger>, key: &str, id: u64, note: Vec<u8>) -> Lsn
             },
         )
         .wait_timeout(PATIENCE)
-        .expect("command answer");
+        .unwrap_or_else(|_| panic!("command answer timed out"));
     match outcome {
         Outcome::Accepted { position, .. } => position.lsn,
         other => panic!("expected command accepted without refusal, got {other:?}"),
