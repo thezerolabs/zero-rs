@@ -228,7 +228,7 @@ impl RecordingProxy {
         conns
             .iter()
             .enumerate()
-            .filter(|(_, frames)| frames.iter().any(|f| *f == SeenFrame::Attach(partition)))
+            .filter(|(_, frames)| frames.contains(&SeenFrame::Attach(partition)))
             .nth(occurrence)
             .is_some_and(|(idx, _)| eofs.get(idx).copied().unwrap_or(false))
     }
@@ -240,7 +240,7 @@ impl RecordingProxy {
                 .iter()
                 .enumerate()
                 .rev()
-                .find(|(_, frames)| frames.iter().any(|f| *f == SeenFrame::Attach(partition)))
+                .find(|(_, frames)| frames.contains(&SeenFrame::Attach(partition)))
                 .map(|(idx, _)| idx)
                 .unwrap_or_else(|| panic!("no proxy connection attached to partition {partition}"))
         };
@@ -670,7 +670,7 @@ fn a_command_goes_over_the_connection_of_its_keys_partition() {
     for p in 0..4u32 {
         let conn = recorded
             .iter()
-            .find(|frames| frames.iter().any(|f| *f == SeenFrame::Attach(p)))
+            .find(|frames| frames.contains(&SeenFrame::Attach(p)))
             .unwrap_or_else(|| panic!("missing connection attached to partition {p}"));
         let msg_keys: Vec<&str> = conn
             .iter()
@@ -1123,7 +1123,7 @@ fn a_connection_made_again_attaches_before_it_sends_again() {
     let reconn = conns
         .iter()
         .skip(1)
-        .find(|frames| frames.iter().any(|f| *f == SeenFrame::Attach(0)))
+        .find(|frames| frames.contains(&SeenFrame::Attach(0)))
         .unwrap_or_else(|| {
             panic!("reconnected socket did not send ATTACH(0): {conns:?}");
         });
@@ -1230,7 +1230,7 @@ fn a_connection_made_again_attaches_before_it_sends_again() {
     let reconn_affine = conns2
         .iter()
         .skip(2)
-        .find(|frames| frames.iter().any(|f| *f == SeenFrame::Attach(0)))
+        .find(|frames| frames.contains(&SeenFrame::Attach(0)))
         .expect("AffineClient reconnected socket must send ATTACH(0)");
     assert_eq!(reconn_affine[0], SeenFrame::Hello, "{reconn_affine:?}");
     assert_eq!(reconn_affine[1], SeenFrame::Attach(0), "{reconn_affine:?}");
@@ -1462,7 +1462,7 @@ fn a_request_over_the_attached_limits_and_a_blob_go_over_the_ordinary_connection
         "ordinary connection must not send ATTACH: {ordinary:?}"
     );
     assert!(
-        attached.iter().any(|f| *f == SeenFrame::Attach(0)),
+        attached.contains(&SeenFrame::Attach(0)),
         "partition connection must have sent ATTACH(0): {attached:?}"
     );
 
@@ -1499,7 +1499,7 @@ fn a_request_over_the_attached_limits_and_a_blob_go_over_the_ordinary_connection
         "STORE_BLOB must travel over the ordinary connection"
     );
     assert!(
-        ordinary.iter().any(|f| *f == SeenFrame::LoadBlob),
+        ordinary.contains(&SeenFrame::LoadBlob),
         "LOAD_BLOB must travel over the ordinary connection"
     );
 
