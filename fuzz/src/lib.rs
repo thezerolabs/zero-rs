@@ -339,6 +339,14 @@ pub const STATE_TRAILER: Target = Target {
     time: millis(100, 30),
 };
 
+/// Peer blob-replication wire messages.
+pub const BLOB_MESSAGE: Target = Target {
+    name: "fuzz_blob_message",
+    run: targets::blob_message::run,
+    seeds: targets::blob_message::seeds,
+    time: millis(100, 10),
+};
+
 /// Every target.
 pub const TARGETS: &[Target] = &[
     GATEWAY_CODEC,
@@ -374,4 +382,5 @@ pub const TARGETS: &[Target] = &[
     STATE_DEVICE,
     STATE_DAMAGE,
     STATE_TRAILER,
+    BLOB_MESSAGE,
 ];
