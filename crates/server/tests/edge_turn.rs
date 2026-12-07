@@ -62,7 +62,9 @@ impl App for Filler {
 
     fn apply(&self, state: &mut Self::State, _fact: &u8, ctx: &mut ApplyCtx<'_>) {
         *state.entry(ctx.key.to_vec()).or_default() += 1;
-        self.applied.fetch_add(1, Ordering::Release);
+        if !ctx.replay {
+            self.applied.fetch_add(1, Ordering::Release);
+        }
     }
 
     fn query(&self, state: &Self::State, _query: &(), ctx: &QueryCtx<'_>) -> u64 {
