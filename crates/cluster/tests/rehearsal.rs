@@ -144,6 +144,16 @@ fn every_tag() -> Vec<Body> {
             found: false,
             chunk: Bytes::new(),
         },
+        Body::GossipPush {
+            payload: Bytes::from_static(b"gossip-push"),
+        },
+        Body::GossipDigest {
+            partitions: 16,
+            digest: Bytes::from(vec![0u8; zr_core::placement::digest_len(16)]),
+        },
+        Body::GossipDiff {
+            payload: Bytes::from_static(b"gossip-diff"),
+        },
     ]
 }
 

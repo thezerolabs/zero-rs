@@ -1341,7 +1341,7 @@ const fn class_index_of_tag(tag: u8) -> usize {
     #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
     {
         match tag {
-            7 | 8 | 9 | 14 | 18 | 64 | 65 | 66 | 68 | 69 | 70 => CLASS_CONTROL,
+            7 | 8 | 9 | 14 | 18 | 20 | 21 | 22 | 64 | 65 | 66 | 68 | 69 | 70 => CLASS_CONTROL,
             10 | 13 | 19 | 67 => CLASS_BULK,
             _ => CLASS_PROTOCOL,
         }

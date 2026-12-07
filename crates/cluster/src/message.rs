@@ -257,6 +257,9 @@ impl StorePosition {
 ///         Body::Epoch { .. } => 17,
 ///         Body::ArchiveSegRequest { .. } => 18,
 ///         Body::ArchiveSegReply { .. } => 19,
+///         Body::GossipPush { .. } => 20,
+///         Body::GossipDigest { .. } => 21,
+///         Body::GossipDiff { .. } => 22,
 ///     }
 /// }
 /// ```
@@ -528,6 +531,31 @@ pub enum Body {
         /// Segment chunk bytes (zero-copy slice on decode; empty when absent).
         chunk: Bytes,
     },
+    /// Pushes encoded placement table entries and node entries to a peer on
+    /// change (tag 20, version 2 and later; carried in the links' control class).
+    GossipPush {
+        /// Encoded placement `Entries` wire bytes (non-empty, bounded by
+        /// [`Body::GOSSIP_MAX_PAYLOAD_BYTES`], zero-copy slice on decode).
+        payload: Bytes,
+    },
+    /// Sends a placement table digest to a peer for periodic or link-up repair
+    /// (tag 21, version 2 and later; carried in the links' control class).
+    GossipDigest {
+        /// Partition count `P` of the sender's fleet (`1..=MAX_PARTITIONS`).
+        partitions: u32,
+        /// Canonical placement `Digest` bytes of exact length
+        /// `digest_len(partitions)` (bounded by
+        /// [`Body::GOSSIP_MAX_PAYLOAD_BYTES`], zero-copy slice on decode).
+        digest: Bytes,
+    },
+    /// Replies to [`Body::GossipDigest`] (or answers back) with encoded
+    /// differing placement entries (tag 22, version 2 and later; carried in
+    /// the links' control class).
+    GossipDiff {
+        /// Encoded placement `Entries` wire bytes (non-empty, bounded by
+        /// [`Body::GOSSIP_MAX_PAYLOAD_BYTES`], zero-copy slice on decode).
+        payload: Bytes,
+    },
 }
 
 impl Body {
@@ -535,6 +563,15 @@ impl Body {
     pub const ARCHIVE_SEG_REQUEST_TAG: u8 = ARCHIVE_SEG_REQUEST;
     /// Wire tag byte of [`Body::ArchiveSegReply`] (bulk traffic class).
     pub const ARCHIVE_SEG_REPLY_TAG: u8 = ARCHIVE_SEG_REPLY;
+    /// Wire tag byte of [`Body::GossipPush`] (control traffic class).
+    pub const GOSSIP_PUSH_TAG: u8 = GOSSIP_PUSH;
+    /// Wire tag byte of [`Body::GossipDigest`] (control traffic class).
+    pub const GOSSIP_DIGEST_TAG: u8 = GOSSIP_DIGEST;
+    /// Wire tag byte of [`Body::GossipDiff`] (control traffic class).
+    pub const GOSSIP_DIFF_TAG: u8 = GOSSIP_DIFF;
+    /// Hard upper bound in bytes on a single gossip push, digest, or diff
+    /// payload carried over a peer link (1 MiB).
+    pub const GOSSIP_MAX_PAYLOAD_BYTES: usize = 1 << 20;
     /// [`Body::DoViewChange`] flag bit 0: the sender restarted while exposed
     /// and may have lost replicated memory.
     pub const DVC_FLAG_LOST: u8 = 1 << 0;
@@ -801,6 +838,45 @@ const PRE_VOTE_ANSWER: u8 = 16;
 const EPOCH: u8 = 17;
 const ARCHIVE_SEG_REQUEST: u8 = 18;
 const ARCHIVE_SEG_REPLY: u8 = 19;
+const GOSSIP_PUSH: u8 = 20;
+const GOSSIP_DIGEST: u8 = 21;
+const GOSSIP_DIFF: u8 = 22;
+
+fn check_gossip_payload_wire(
+    payload: &[u8],
+    empty_err: &'static str,
+    limit_err: &'static str,
+) -> Result<(), &'static str> {
+    if payload.is_empty() {
+        return Err(empty_err);
+    }
+    if payload.len() > Body::GOSSIP_MAX_PAYLOAD_BYTES {
+        return Err(limit_err);
+    }
+    Ok(())
+}
+
+fn check_gossip_digest_wire(partitions: u32, digest: &[u8]) -> Result<(), &'static str> {
+    if partitions == 0 || partitions > zr_core::placement::MAX_PARTITIONS {
+        return Err("a GossipDigest with invalid partition count");
+    }
+    let expected = zr_core::placement::digest_len(partitions);
+    if expected > Body::GOSSIP_MAX_PAYLOAD_BYTES || digest.len() > Body::GOSSIP_MAX_PAYLOAD_BYTES {
+        return Err("a GossipDigest payload exceeds limit");
+    }
+    if digest.len() != expected {
+        return Err("a GossipDigest of another length");
+    }
+    let resume = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]);
+    let valid_resume = resume < partitions
+        || (resume >= zr_core::placement::MAX_PARTITIONS
+            && u16::try_from(resume - zr_core::placement::MAX_PARTITIONS)
+                .is_ok_and(|n| n != u16::MAX));
+    if !valid_resume {
+        return Err("a GossipDigest resume point outside the table");
+    }
+    Ok(())
+}
 
 /// The size of one header in a version-1 Headers message.
 const HEADER_BYTES_V1: usize = 36;
@@ -996,6 +1072,15 @@ impl Message {
                 Body::ArchiveSegReply { .. } => {
                     return no_form("an ArchiveSegReply");
                 }
+                Body::GossipPush { .. } => {
+                    return no_form("a GossipPush");
+                }
+                Body::GossipDigest { .. } => {
+                    return no_form("a GossipDigest");
+                }
+                Body::GossipDiff { .. } => {
+                    return no_form("a GossipDiff");
+                }
                 _ => {}
             }
         } else {
@@ -1063,6 +1148,29 @@ impl Message {
                         }
                     }
                 }
+                Body::GossipPush { payload } => {
+                    if let Err(what) = check_gossip_payload_wire(
+                        payload,
+                        "a GossipPush with empty payload",
+                        "a GossipPush payload exceeds limit",
+                    ) {
+                        return no_form(what);
+                    }
+                }
+                Body::GossipDigest { partitions, digest } => {
+                    if let Err(what) = check_gossip_digest_wire(*partitions, digest) {
+                        return no_form(what);
+                    }
+                }
+                Body::GossipDiff { payload } => {
+                    if let Err(what) = check_gossip_payload_wire(
+                        payload,
+                        "a GossipDiff with empty payload",
+                        "a GossipDiff payload exceeds limit",
+                    ) {
+                        return no_form(what);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1090,6 +1198,9 @@ impl Message {
             Body::Epoch { .. } => EPOCH,
             Body::ArchiveSegRequest { .. } => ARCHIVE_SEG_REQUEST,
             Body::ArchiveSegReply { .. } => ARCHIVE_SEG_REPLY,
+            Body::GossipPush { .. } => GOSSIP_PUSH,
+            Body::GossipDigest { .. } => GOSSIP_DIGEST,
+            Body::GossipDiff { .. } => GOSSIP_DIFF,
         };
         out.push(tag);
         put_u64(out, self.cluster_id);
@@ -1330,6 +1441,12 @@ impl Message {
                 out.push(u8::from(*found));
                 put_frame(out, chunk);
             }
+            Body::GossipPush { payload } => put_frame(out, payload),
+            Body::GossipDigest { partitions, digest } => {
+                put_u32(out, *partitions);
+                put_frame(out, digest);
+            }
+            Body::GossipDiff { payload } => put_frame(out, payload),
         }
     }
 
@@ -1357,7 +1474,7 @@ impl Message {
         let partition = r.u32()?;
         let from = r.u16()?;
         let max_tag = if version >= 2 {
-            ARCHIVE_SEG_REPLY
+            GOSSIP_DIFF
         } else {
             PRE_VOTE_ANSWER
         };
@@ -1742,6 +1859,32 @@ impl Message {
                     chunk,
                 }
             }
+            GOSSIP_PUSH => {
+                let payload = r.frame()?;
+                check_gossip_payload_wire(
+                    &payload,
+                    "a GossipPush with empty payload",
+                    "a GossipPush payload exceeds limit",
+                )
+                .map_err(DecodeError::Malformed)?;
+                Body::GossipPush { payload }
+            }
+            GOSSIP_DIGEST => {
+                let partitions = r.u32()?;
+                let digest = r.frame()?;
+                check_gossip_digest_wire(partitions, &digest).map_err(DecodeError::Malformed)?;
+                Body::GossipDigest { partitions, digest }
+            }
+            GOSSIP_DIFF => {
+                let payload = r.frame()?;
+                check_gossip_payload_wire(
+                    &payload,
+                    "a GossipDiff with empty payload",
+                    "a GossipDiff payload exceeds limit",
+                )
+                .map_err(DecodeError::Malformed)?;
+                Body::GossipDiff { payload }
+            }
             _ => return Err(DecodeError::UnknownTag(tag)),
         };
         if r.left() != 0 {
@@ -1874,6 +2017,9 @@ mod tests {
             Body::Epoch { .. } => Some("an Epoch notice"),
             Body::ArchiveSegRequest { .. } => Some("an ArchiveSegRequest"),
             Body::ArchiveSegReply { .. } => Some("an ArchiveSegReply"),
+            Body::GossipPush { .. } => Some("a GossipPush"),
+            Body::GossipDigest { .. } => Some("a GossipDigest"),
+            Body::GossipDiff { .. } => Some("a GossipDiff"),
             _ => None,
         }
     }
@@ -2058,6 +2204,16 @@ mod tests {
                 digest: [0u8; 32],
                 found: false,
                 chunk: Bytes::new(),
+            },
+            Body::GossipPush {
+                payload: Bytes::from_static(b"gossip-push-entries"),
+            },
+            Body::GossipDigest {
+                partitions: 16,
+                digest: Bytes::from(vec![0u8; zr_core::placement::digest_len(16)]),
+            },
+            Body::GossipDiff {
+                payload: Bytes::from_static(b"gossip-diff-entries"),
             },
         ]
     }
@@ -4154,6 +4310,150 @@ mod tests {
             Message::decode_at(2, &Bytes::from(offset_overflow)),
             Err(DecodeError::Malformed(
                 "an ArchiveSegReply chunk past the end of its segment"
+            ))
+        );
+    }
+
+    #[test]
+    fn gossip_tags_round_trip_zero_copy_at_v2_and_fail_cleanly_at_v1_and_on_bad_frames() {
+        let valid_digest = Bytes::from(vec![0u8; zr_core::placement::digest_len(32)]);
+        let push = Message::new(
+            7,
+            0,
+            1,
+            0,
+            Body::GossipPush {
+                payload: Bytes::from_static(b"gossip-push-bytes"),
+            },
+        );
+        let digest = Message::new(
+            7,
+            0,
+            1,
+            0,
+            Body::GossipDigest {
+                partitions: 32,
+                digest: valid_digest.clone(),
+            },
+        );
+        let diff = Message::new(
+            7,
+            0,
+            1,
+            0,
+            Body::GossipDiff {
+                payload: Bytes::from_static(b"gossip-diff-bytes"),
+            },
+        );
+
+        for (msg, expected_tag, v1_what) in [
+            (push, Body::GOSSIP_PUSH_TAG, "a GossipPush"),
+            (digest, Body::GOSSIP_DIGEST_TAG, "a GossipDigest"),
+            (diff, Body::GOSSIP_DIFF_TAG, "a GossipDiff"),
+        ] {
+            let mut v1_out = Vec::new();
+            assert_eq!(
+                msg.encode_at(1, &mut v1_out),
+                Err(EncodeError::NoForm {
+                    version: 1,
+                    what: v1_what,
+                })
+            );
+            assert!(v1_out.is_empty());
+
+            let mut wire = Vec::new();
+            msg.encode_at(2, &mut wire).unwrap();
+            assert_eq!(wire[0], expected_tag);
+            let buf = Bytes::from(wire);
+
+            // Version 1 treats tags 20..=22 as unknown tags.
+            assert_eq!(
+                Message::decode_at(1, &buf),
+                Err(DecodeError::UnknownTag(expected_tag))
+            );
+
+            // Version 2 decodes zero-copy inside `buf`.
+            let decoded = Message::decode_at(2, &buf).unwrap();
+            assert_eq!(decoded, msg);
+            let within = buf.as_ptr_range();
+            let slice = match &decoded.body {
+                Body::GossipPush { payload } | Body::GossipDiff { payload } => payload,
+                Body::GossipDigest { digest, .. } => digest,
+                _ => panic!("expected gossip body"),
+            };
+            assert!(within.contains(&slice.as_ptr()));
+            assert!(slice.as_ptr_range().end <= within.end);
+        }
+
+        // Invalid encode forms leave output buffer untouched.
+        for bad in [
+            Body::GossipPush {
+                payload: Bytes::new(),
+            },
+            Body::GossipPush {
+                payload: Bytes::from(vec![1u8; Body::GOSSIP_MAX_PAYLOAD_BYTES + 1]),
+            },
+            Body::GossipDigest {
+                partitions: 0,
+                digest: valid_digest.clone(),
+            },
+            Body::GossipDigest {
+                partitions: 32,
+                digest: Bytes::from_static(b"too-short"),
+            },
+            Body::GossipDigest {
+                partitions: 32,
+                digest: {
+                    let mut raw = vec![0u8; zr_core::placement::digest_len(32)];
+                    raw[0..4].copy_from_slice(&99u32.to_le_bytes());
+                    Bytes::from(raw)
+                },
+            },
+            Body::GossipDiff {
+                payload: Bytes::new(),
+            },
+            Body::GossipDiff {
+                payload: Bytes::from(vec![2u8; Body::GOSSIP_MAX_PAYLOAD_BYTES + 1]),
+            },
+        ] {
+            let mut out = Vec::new();
+            assert!(matches!(
+                Message::new(7, 0, 1, 0, bad).encode_at(2, &mut out),
+                Err(EncodeError::NoForm { version: 2, .. })
+            ));
+            assert!(out.is_empty());
+        }
+
+        // Corrupted wire digest fails decode with explicit reasons.
+        let mut digest_wire = Vec::new();
+        Message::new(
+            7,
+            0,
+            1,
+            0,
+            Body::GossipDigest {
+                partitions: 32,
+                digest: valid_digest,
+            },
+        )
+        .encode_at(2, &mut digest_wire)
+        .unwrap();
+
+        let mut bad_p = digest_wire.clone();
+        bad_p[35..39].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            Message::decode_at(2, &Bytes::from(bad_p)),
+            Err(DecodeError::Malformed(
+                "a GossipDigest with invalid partition count"
+            ))
+        );
+
+        let mut bad_resume = digest_wire;
+        bad_resume[43..47].copy_from_slice(&50u32.to_le_bytes());
+        assert_eq!(
+            Message::decode_at(2, &Bytes::from(bad_resume)),
+            Err(DecodeError::Malformed(
+                "a GossipDigest resume point outside the table"
             ))
         );
     }

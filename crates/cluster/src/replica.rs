@@ -2371,7 +2371,11 @@ impl Replica {
     pub fn receive(&mut self, now: Nanos, message: Message, out: &mut Vec<Output>) {
         if matches!(
             message.body,
-            Body::ArchiveSegRequest { .. } | Body::ArchiveSegReply { .. }
+            Body::ArchiveSegRequest { .. }
+                | Body::ArchiveSegReply { .. }
+                | Body::GossipPush { .. }
+                | Body::GossipDigest { .. }
+                | Body::GossipDiff { .. }
         ) {
             return;
         }
@@ -2604,7 +2608,12 @@ impl Replica {
                 };
                 self.on_install_snap(now, from, id, offset, crc, chunk)
             }
-            Body::Epoch { .. } | Body::ArchiveSegRequest { .. } | Body::ArchiveSegReply { .. } => {}
+            Body::Epoch { .. }
+            | Body::ArchiveSegRequest { .. }
+            | Body::ArchiveSegReply { .. }
+            | Body::GossipPush { .. }
+            | Body::GossipDigest { .. }
+            | Body::GossipDiff { .. } => {}
             Body::Headers { .. } if self.pair_recovery.is_some() => {
                 self.on_headers(now, from, view, body, out)
             }

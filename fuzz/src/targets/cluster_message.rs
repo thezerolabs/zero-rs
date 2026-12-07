@@ -76,6 +76,8 @@ fn carried(message: &Message) -> Vec<&Bytes> {
         } => vec![frame],
         Body::InstallSnap { chunk, .. } | Body::ArchiveSegReply { chunk, .. } => vec![chunk],
         Body::Epoch { record } => vec![record],
+        Body::GossipPush { payload } | Body::GossipDiff { payload } => vec![payload],
+        Body::GossipDigest { digest, .. } => vec![digest],
         _ => Vec::new(),
     }
 }
@@ -208,7 +210,7 @@ pub fn seeds() -> Vec<Vec<u8>> {
     zero_count[first_header + 8..first_header + 12].fill(0);
     seeds.push(zero_count);
     let mut unknown = seeds[3].clone();
-    unknown[0] = 20;
+    unknown[0] = 23;
     seeds.push(unknown);
     let mut flag = seeds[16].clone();
     *flag
@@ -321,6 +323,16 @@ pub fn seeds() -> Vec<Vec<u8>> {
             found: false,
             chunk: Bytes::new(),
         },
+        Body::GossipPush {
+            payload: Bytes::from_static(b"gossip-push-seed"),
+        },
+        Body::GossipDigest {
+            partitions: 16,
+            digest: Bytes::from(vec![0u8; zr_core::placement::digest_len(16)]),
+        },
+        Body::GossipDiff {
+            payload: Bytes::from_static(b"gossip-diff-seed"),
+        },
     ];
     for body in v2_populated {
         let message = Message::new(0x5eed, 3, 1, 2, body);
@@ -330,8 +342,8 @@ pub fn seeds() -> Vec<Vec<u8>> {
             .expect("populated seed encodes at version 2");
         seeds.push(bytes);
     }
-    // Damaged version 2 messages with reserved flag bits set or archive reply
-    // chunk extending past total_len.
+    // Damaged version 2 messages with reserved flag bits set, archive reply
+    // chunk extending past total_len, or malformed gossip frames.
     let mut bad_store_flags = seeds[1].clone();
     *bad_store_flags
         .last_mut()
@@ -343,6 +355,17 @@ pub fn seeds() -> Vec<Vec<u8>> {
     let mut bad_archive_reply = seeds[36].clone();
     bad_archive_reply[51..59].copy_from_slice(&70u64.to_le_bytes());
     seeds.push(bad_archive_reply);
+    let mut bad_gossip_push = seeds[38].clone();
+    bad_gossip_push.truncate(39);
+    bad_gossip_push[35..39].fill(0);
+    seeds.push(bad_gossip_push);
+    let mut bad_gossip_digest = seeds[39].clone();
+    bad_gossip_digest[35..39].fill(0);
+    seeds.push(bad_gossip_digest);
+    let mut bad_gossip_diff = seeds[40].clone();
+    bad_gossip_diff.truncate(39);
+    bad_gossip_diff[35..39].fill(0);
+    seeds.push(bad_gossip_diff);
     seeds
 }
 
@@ -364,7 +387,7 @@ mod tests {
             refused(17),
             zr_cluster::DecodeError::Malformed("a header names no positions")
         );
-        assert_eq!(refused(18), zr_cluster::DecodeError::UnknownTag(20));
+        assert_eq!(refused(18), zr_cluster::DecodeError::UnknownTag(23));
         assert_eq!(
             refused(19),
             zr_cluster::DecodeError::Malformed("a flag is neither 0 nor 1")
@@ -378,18 +401,30 @@ mod tests {
             zr_cluster::DecodeError::Malformed("message cut short")
         );
         assert_eq!(
-            refused(38),
+            refused(41),
             zr_cluster::DecodeError::Malformed("reserved flag bits are set")
         );
         assert_eq!(
-            refused(39),
+            refused(42),
             zr_cluster::DecodeError::Malformed("reserved flag bits are set")
         );
         assert_eq!(
-            refused(40),
+            refused(43),
             zr_cluster::DecodeError::Malformed(
                 "an ArchiveSegReply chunk past the end of its segment"
             )
+        );
+        assert_eq!(
+            refused(44),
+            zr_cluster::DecodeError::Malformed("a GossipPush with empty payload")
+        );
+        assert_eq!(
+            refused(45),
+            zr_cluster::DecodeError::Malformed("a GossipDigest with invalid partition count")
+        );
+        assert_eq!(
+            refused(46),
+            zr_cluster::DecodeError::Malformed("a GossipDiff with empty payload")
         );
     }
 }
