@@ -31,6 +31,7 @@ pub mod state_footer;
 pub mod state_id;
 pub mod state_index;
 pub mod state_intent;
+pub mod state_progress;
 pub mod state_ranges;
 pub mod state_seal;
 pub mod state_trailer;

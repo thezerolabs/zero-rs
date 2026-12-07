@@ -339,6 +339,14 @@ pub const STATE_TRAILER: Target = Target {
     time: millis(100, 30),
 };
 
+/// Resumable checkpoint transfer progress notes and store position reports.
+pub const STATE_PROGRESS: Target = Target {
+    name: "fuzz_state_progress",
+    run: targets::state_progress::run,
+    seeds: targets::state_progress::seeds,
+    time: millis(100, 10),
+};
+
 /// Peer blob-replication wire messages.
 pub const BLOB_MESSAGE: Target = Target {
     name: "fuzz_blob_message",
@@ -414,6 +422,7 @@ pub const TARGETS: &[Target] = &[
     STATE_DEVICE,
     STATE_DAMAGE,
     STATE_TRAILER,
+    STATE_PROGRESS,
     BLOB_MESSAGE,
     HCODEC_HUFFMAN,
     SHM_RING,

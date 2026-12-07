@@ -224,6 +224,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fuzz_state_progress"
+path = "fuzz_targets/fuzz_state_progress.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fuzz_h1_diff"
 path = "fuzz_targets/fuzz_h1_diff.rs"
 test = false

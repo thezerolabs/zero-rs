@@ -47,7 +47,7 @@ all="fuzz_wire_frame fuzz_gateway_codec fuzz_record_wal fuzz_h1 fuzz_h2 fuzz_hco
   fuzz_hcodec_diff fuzz_cluster_message fuzz_quic_group fuzz_auth_token fuzz_seal_envelope
   fuzz_rdma_ring fuzz_view_run fuzz_view_manifest
   fuzz_state_block fuzz_state_damage fuzz_state_device fuzz_state_filter fuzz_state_footer
-  fuzz_state_id fuzz_state_index fuzz_state_intent fuzz_state_ranges fuzz_state_seal
+  fuzz_state_id fuzz_state_index fuzz_state_intent fuzz_state_progress fuzz_state_ranges fuzz_state_seal
   fuzz_state_trailer fuzz_blob_message fuzz_hcodec_huffman fuzz_shm_ring
   fuzz_archive_segment fuzz_archive_manifest"
 # Any binaries that hold their target in themselves rather than in the library (D459).
@@ -69,7 +69,7 @@ limits() {
     fuzz_view_run | fuzz_view_manifest) echo 65536 60 2048 512 ;;
     fuzz_state_block) echo 16384 30 2048 256 ;;
     fuzz_state_footer | fuzz_state_intent | fuzz_state_seal | fuzz_state_trailer) echo 65536 30 2048 256 ;;
-    fuzz_state_damage | fuzz_state_device | fuzz_state_filter | fuzz_state_id | fuzz_state_index | fuzz_state_ranges) echo 4096 30 2048 128 ;;
+    fuzz_state_damage | fuzz_state_device | fuzz_state_filter | fuzz_state_id | fuzz_state_index | fuzz_state_progress | fuzz_state_ranges) echo 4096 30 2048 128 ;;
     fuzz_quic_group | fuzz_auth_token) echo 2048 30 2048 128 ;;
     *) echo 32768 60 2048 512 ;;
   esac
