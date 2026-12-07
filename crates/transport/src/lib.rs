@@ -8,19 +8,24 @@
 //! - [`TcpLink`]: plain TCP. One stream, the bytes as they are.
 //! - [`TlsLink`] and [`TlsClientLink`]: TLS over TCP, server and client side.
 //!   One stream.
+//! - [`ShmLink`]: local shared-memory ring pair (via `zero-rs-io`), with a
+//!   Unix-socket descriptor handshake in [`shm`]. One stream.
 //! - [`QuicEndpoint`]: QUIC, as server, client or both. It holds every
 //!   connection made through one UDP socket; each is a [`QuicConn`] with
 //!   many streams. Endpoints on several threads can share a UDP port as a
 //!   [`QuicGroup`].
 //!
-//! The three single-stream transports are driven through [`ByteLink`]; the
-//! QUIC endpoint has its own calls, described on [`QuicEndpoint`].
+//! The TCP and TLS single-stream transports are driven through [`ByteLink`];
+//! [`ShmLink`] drives its ring pair directly through non-blocking step calls;
+//! the QUIC endpoint has its own calls, described on [`QuicEndpoint`].
 //!
-//! Nothing here opens a socket or a file, starts a thread or waits. Time is
-//! passed in as [`zr_core::Nanos`], so the same code runs in production, in
-//! tests and in a simulator. Every buffer and queue has a limit, and input
-//! from the network, however malformed, ends at worst in a closed
-//! connection.
+//! The TCP, TLS, and QUIC state machines never open a socket or a file, start
+//! a thread, or wait; [`shm`] contains zero `unsafe` code and delegates all
+//! mapping, credential, descriptor-passing, and wakeup operations to
+//! `zero-rs-io`. Time is passed in as [`zr_core::Nanos`], so the same code
+//! runs in production, in tests and in a simulator. Every buffer and queue has
+//! a limit, and input from the network or a peer mapping, however malformed,
+//! ends at worst in a closed connection.
 //!
 //! The TLS configurations for all of this come from [`server_config`],
 //! [`client_config`] and [`insecure_client_config`], and for links on which
@@ -50,6 +55,7 @@ mod group;
 mod link;
 mod pool;
 mod quic;
+pub mod shm;
 mod tcp;
 mod tls;
 
@@ -62,6 +68,10 @@ pub use quic::{LONGEST_DATAGRAM, QuicConfig, QuicConn, QuicEndpoint, QuicHandle,
 pub use ring;
 pub use rustls;
 pub use rustls::pki_types;
+pub use shm::{
+    PeerUidRule, ShmClientConfig, ShmHandshake, ShmLink, ShmLinkWake, ShmServerConfig, ShmWakeMode,
+    accept_shm, connect_shm,
+};
 pub use tcp::TcpLink;
 pub use tls::{
     CertTable, ClientAuth, ClientCerts, Crls, DEFAULT_SESSION_CACHE_SIZE, MAX_SESSION_CACHE_SIZE,
