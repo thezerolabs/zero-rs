@@ -1412,8 +1412,7 @@ fn a_primary_resets_only_acks_mem_of_a_replica_that_announces_a_restart() {
         });
         let p = net.settle(500);
         let base = net.prime_exposure();
-        let backups = net.backups(p);
-        let (b1, b2) = (backups[0], backups[1]);
+        let b1 = net.backups(p)[0];
 
         net.hold_all_disks(true);
         let l1 = net
@@ -2055,7 +2054,7 @@ fn a_primary_does_not_count_its_own_head_while_a_write_that_clears_the_exposure_
     net.nodes.get_mut(&1).expect("b1").hold_disk = true;
     net.nodes.get_mut(&2).expect("b2").hold_disk = true;
     let not_exp_before = net.r(0).counters().memory_fallback_not_exposed;
-    let l2 = net
+    let _l2 = net
         .submit_with_promise(0, b"primary-s1", Promise::Replicated)
         .expect("l2");
     net.exchange_net();
