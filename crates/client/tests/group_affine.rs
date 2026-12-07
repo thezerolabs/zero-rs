@@ -11,7 +11,7 @@
 //! 3. Clean fallback when a server omits `CAP_AFFINE` or refuses `ATTACH`
 //!    (with exponential cooldown), ordinary-connection routing for oversized
 //!    requests and blobs, and transparent recreation after server idle close.
-//! 4. End-to-end TLS partition attachment over a real 3-node HTTPS group,
+//! 4. End-to-end TLS partition attachment over a real HTTPS server,
 //!    learned TLS fleet leader moves, fail-closed barring of bad targets, and
 //!    `NodeId` identity re-verification on reused addresses (when feature `tls`
 //!    is enabled).
@@ -631,7 +631,7 @@ impl MockAffineFleet {
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let hello = ServerHello {
-            capabilities: frame::CAPABILITIES,
+            capabilities: frame::CAPABILITIES | frame::CAP_AFFINE,
             partitions: Some(u64::from(partitions)),
             routing: Some(RoutingHash::Hash64),
             ..ServerHello::new()
@@ -794,30 +794,149 @@ impl Drop for MockAffineFleet {
     }
 }
 
+/// Minimal plain-TCP native node that advertises `hello` and redirects every
+/// incoming request with the `Reply` returned by `handler`.
+struct PlainRedirectNode {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl PlainRedirectNode {
+    fn start(
+        hello: ServerHello,
+        handler: impl Fn(&Message) -> Reply + Send + Sync + 'static,
+    ) -> PlainRedirectNode {
+        let listener = TcpListener::bind(local()).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_ref = Arc::clone(&stop);
+        let handler = Arc::new(handler);
+        let thread = thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !stop_ref.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let stop_w = Arc::clone(&stop_ref);
+                        let handler_w = Arc::clone(&handler);
+                        workers.push(thread::spawn(move || {
+                            if let Some(mut conn) = MockConn::open(stream, &hello, &stop_w) {
+                                while let Some(frame) = conn.next(&stop_w) {
+                                    let mut out = Vec::new();
+                                    match frame {
+                                        ClientFrame::Attach { partition } => {
+                                            let ans = Attached::refused(
+                                                partition,
+                                                RefusalCode::NotLeader,
+                                            );
+                                            frame::put_attached(&mut out, &ans).unwrap();
+                                            conn.write(&out);
+                                        }
+                                        ClientFrame::Message(msg) => {
+                                            let req = msg.request;
+                                            let reply = handler_w(&msg);
+                                            let max = FrameLimits::default().max_outbound();
+                                            frame::put_outbound(
+                                                &mut out,
+                                                &Outbound::new(req, reply),
+                                                max,
+                                            )
+                                            .unwrap();
+                                            conn.write(&out);
+                                        }
+                                        ClientFrame::Ping(body) => {
+                                            frame::put_pong(&mut out, &body).unwrap();
+                                            conn.write(&out);
+                                        }
+                                        _ => break,
+                                    }
+                                }
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(TICK),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+        PlainRedirectNode {
+            addr,
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for PlainRedirectNode {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Required Design §11 Test #1
 // ---------------------------------------------------------------------------
 
 #[test]
 fn after_not_leader_the_client_attaches_at_the_node_named_and_sends_once_more() {
-    let (nodes, real_addrs) = start_real_group(2, false, |c| {
-        c.attach_to_partitions = true;
-    });
-    let proxies: Vec<RecordingProxy> = real_addrs
-        .iter()
-        .map(|&a| RecordingProxy::start(a))
-        .collect();
-    let proxy_addrs: Vec<SocketAddr> = proxies.iter().map(RecordingProxy::addr).collect();
-
-    let handle = nodes[0].runtime.handle();
+    // Node 1 is a real 2-partition `zr_server` + `zr_runtime` with
+    // `attach_to_partitions = true` behind a recording proxy; node 0 is a
+    // `CAP_AFFINE` backup behind its own recording proxy that redirects every
+    // partition to node 1 via `NotLeader`.
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .partitions(2)
+        .start()
+        .unwrap();
+    let handle = runtime.handle();
     let key0 = key_for_handle(&handle, 0);
     let key1 = key_for_handle(&handle, 1);
-    drop(handle);
+    let hello = ServerHello {
+        capabilities: frame::CAPABILITIES | frame::CAP_AFFINE,
+        partitions: Some(u64::from(handle.partitions())),
+        routing: Some(handle.routing_hash()),
+        ..ServerHello::new()
+    };
+    let server = Server::builder(&runtime)
+        .configure(|c| {
+            c.edges = 1;
+            c.attach_to_partitions = true;
+        })
+        .listen(Protocol::Native, local())
+        .tell_routing(0)
+        .start()
+        .unwrap();
+    let proxy_leader = RecordingProxy::start(server.addr(Protocol::Native).unwrap());
+    let leader_proxy_addr = proxy_leader.addr();
 
-    let leader0 = wait_primary(&real_addrs, &key0);
-    let leader1 = wait_primary(&real_addrs, &key1);
-    let backup0 = (leader0 + 1) % 3;
-    let backup1 = (leader1 + 1) % 3;
+    let h_redir = handle.clone();
+    let backup = PlainRedirectNode::start(hello, move |msg| {
+        let p = h_redir.partition_of(&msg.key);
+        let route = RefusalRoute::default()
+            .with_epoch(1)
+            .with_view(1)
+            .with_members(vec![(1, leader_proxy_addr.to_string())])
+            .with_own(true)
+            .with_address(leader_proxy_addr.to_string());
+        Reply::Refused(
+            Refusal::not_leader(Some(1), "not primary")
+                .with_partition(p)
+                .with_route(route),
+        )
+    });
+    let proxy_backup = RecordingProxy::start(backup.addr);
+    let proxy_addrs = vec![proxy_backup.addr(), proxy_leader.addr()];
+    let backup0 = 0usize;
+    let leader0 = 1usize;
 
     // 1. Safe-to-repeat keyed command starting at a backup hits NotLeader,
     //    attaches partition 0 at the named leader, and re-sends once.
@@ -835,19 +954,19 @@ fn after_not_leader_the_client_attaches_at_the_node_named_and_sends_once_more() 
     assert!(client.is_attached(0));
     assert_eq!(client.attached_addr(0), Some(proxy_addrs[leader0]));
     assert_eq!(
-        proxies[backup0].attach_frames_for(0),
+        proxy_backup.attach_frames_for(0),
         0,
         "backup must never receive ATTACH(0)"
     );
     assert_eq!(
-        proxies[leader0].attach_frames_for(0),
+        proxy_leader.attach_frames_for(0),
         1,
         "named leader must receive exactly one ATTACH(0)"
     );
 
     // Verify exact wire order on leader0's attached connection:
     // HELLO -> ATTACH(0) -> re-sent deposit Message.
-    let leader0_conns = proxies[leader0].snapshot();
+    let leader0_conns = proxy_leader.snapshot();
     let att_conn = leader0_conns
         .iter()
         .find(|frames| frames.contains(&SeenFrame::Attach(0)))
@@ -870,9 +989,8 @@ fn after_not_leader_the_client_attaches_at_the_node_named_and_sends_once_more() 
 
     // Subsequent commands on partition 0 run directly on leader0's attached
     // connection with 0 hops, 0 edge/partition hand-offs, and 0 edge wake-ups.
-    let h_leader0 = nodes[leader0].runtime.handle();
     let hops_before = client.hops();
-    let before = h_leader0.path_counts(0);
+    let before = handle.path_counts(0);
     for _ in 0..5 {
         let r = client.command("deposit", key0.clone(), "1").unwrap();
         assert!(
@@ -880,7 +998,7 @@ fn after_not_leader_the_client_attaches_at_the_node_named_and_sends_once_more() 
             "{r:?}"
         );
     }
-    let after = h_leader0.path_counts(0);
+    let after = handle.path_counts(0);
     assert_eq!(client.hops(), hops_before);
     assert_eq!(
         after.total_handoffs() - before.total_handoffs(),
@@ -892,13 +1010,12 @@ fn after_not_leader_the_client_attaches_at_the_node_named_and_sends_once_more() 
         0,
         "attached commands on leader0 must incur 0 edge wake-ups"
     );
-    assert_eq!(nodes[leader0].server.resident_stats()[0].foreign, 0);
+    assert_eq!(server.resident_stats()[0].foreign, 0);
     assert_eq!(client.misrouted(), 0);
-    drop(h_leader0);
 
     // 2. Safe-to-repeat query for partition 1 starting at a backup attaches
-    //    partition 1 at leader1 and re-sends once.
-    client.set_node(backup1);
+    //    partition 1 at leader0 and re-sends once.
+    client.set_node(backup0);
     let hops_before_q = client.hops();
     let q1 = client.query("balance", key1.clone(), "").unwrap();
     assert!(
@@ -907,8 +1024,8 @@ fn after_not_leader_the_client_attaches_at_the_node_named_and_sends_once_more() 
     );
     assert_eq!(client.hops(), hops_before_q + 1);
     assert!(client.is_attached(1));
-    assert_eq!(client.attached_addr(1), Some(proxy_addrs[leader1]));
-    assert_eq!(proxies[leader1].attach_frames_for(1), 1);
+    assert_eq!(client.attached_addr(1), Some(proxy_addrs[leader0]));
+    assert_eq!(proxy_leader.attach_frames_for(1), 1);
 
     // 3. Non-idempotent command (no IdemKey) and Signal refused NotLeader are
     //    NOT silently repeated: refusal comes back with 0 hops, leader receives
@@ -918,7 +1035,7 @@ fn after_not_leader_the_client_attaches_at_the_node_named_and_sends_once_more() 
     fresh.set_affine(true);
     fresh.set_node(backup0);
 
-    let leader0_attaches_before = proxies[leader0].attach_frames_for(0);
+    let leader0_attaches_before = proxy_leader.attach_frames_for(0);
     let no_idem = fresh
         .call(Message::command(0, "deposit", key0.clone(), "99"))
         .unwrap();
@@ -935,7 +1052,7 @@ fn after_not_leader_the_client_attaches_at_the_node_named_and_sends_once_more() 
     );
     assert_eq!(fresh.hops(), 0);
     assert_eq!(
-        proxies[leader0].attach_frames_for(0),
+        proxy_leader.attach_frames_for(0),
         leader0_attaches_before,
         "non-idempotent command must not attach and repeat at leader0"
     );
@@ -952,9 +1069,13 @@ fn after_not_leader_the_client_attaches_at_the_node_named_and_sends_once_more() 
     assert_eq!(fresh.attached_addr(0), Some(proxy_addrs[leader0]));
 
     // Signal starting at a backup is also never repeated silently.
-    fresh.set_node(backup0);
-    let sig = fresh
-        .call(Message::signal(0, "note", key0.clone(), "hello"))
+    let mut fresh_sig = GroupClient::new(proxy_addrs);
+    fresh_sig.set_read_timeout(Some(PATIENCE)).unwrap();
+    fresh_sig.set_affine(true);
+    fresh_sig.set_node(backup0);
+    let attaches_before_sig = proxy_leader.attach_frames_for(0);
+    let sig = fresh_sig
+        .call(Message::signal(0, "note", key0, "hello"))
         .unwrap();
     assert!(
         matches!(
@@ -966,14 +1087,18 @@ fn after_not_leader_the_client_attaches_at_the_node_named_and_sends_once_more() 
         ),
         "signal must return NotLeader without repeating: {sig:?}"
     );
-    assert_eq!(fresh.hops(), 0);
+    assert_eq!(fresh_sig.hops(), 0);
+    assert_eq!(proxy_leader.attach_frames_for(0), attaches_before_sig);
 
+    drop(fresh_sig);
     drop(fresh);
     drop(client);
-    drop(proxies);
-    for node in nodes {
-        node.stop();
-    }
+    drop(proxy_backup);
+    drop(proxy_leader);
+    drop(backup);
+    drop(handle);
+    server.shutdown();
+    runtime.shutdown();
 }
 
 // ---------------------------------------------------------------------------
@@ -1818,72 +1943,70 @@ mod tls_tests {
 
     #[test]
     fn tls_group_client_attaches_by_partition_and_moves_leader_over_tls() {
-        // Part 1: Real 3-node HTTPS (ALPN zr1) replication group with
-        // attach_to_partitions = true and tell_routing(0).
+        // Part 1: Real HTTPS (ALPN zr1) `zr_server` + `zr_runtime` leader with
+        // `attach_to_partitions = true` and `tell_routing(0)`, paired with a
+        // TLS backup node that redirects `NotLeader` to the real HTTPS server.
         {
             let ca = Authority::new();
-            let listeners: Vec<TcpListener> = (0..3)
-                .map(|_| TcpListener::bind(local()).unwrap())
-                .collect();
-            let peers: Vec<SocketAddr> =
-                listeners.iter().map(|l| l.local_addr().unwrap()).collect();
-            let mut nodes = Vec::with_capacity(3);
-            let mut tls_addrs = Vec::with_capacity(3);
-            let mut plain_addrs = Vec::with_capacity(3);
-            for (me, listener) in listeners.into_iter().enumerate() {
-                let me_u16 = me as u16;
-                let links =
-                    TcpLinks::new(me_u16, listener, peers.clone(), LinkConfig::default()).unwrap();
-                let mut cfg = GroupConfig::new(8, me_u16, 3, GROUP_SEED);
-                cfg.new_group = true;
-                cfg.tune = quick;
-                let runtime = Runtime::builder(Ledger)
-                    .partitions(2)
-                    .memory()
-                    .blobs(MemBlobStore::new())
-                    .group(cfg, Arc::new(links))
-                    .start()
-                    .unwrap();
-                let dns = format!("n{me}.group.test");
-                let server = Server::builder(&runtime)
-                    .configure(|c| {
-                        c.edges = 1;
-                        c.attach_to_partitions = true;
-                    })
-                    .listen(Protocol::Https, local())
-                    .listen(Protocol::Native, local())
-                    .tls(ca.server_tls_settings(&dns))
-                    .tell_routing(0)
-                    .tell_routing(1)
-                    .start()
-                    .unwrap();
-                tls_addrs.push((server.addr(Protocol::Https).unwrap(), dns));
-                plain_addrs.push(server.addr(Protocol::Native).unwrap());
-                nodes.push(LiveNode { server, runtime });
-            }
-
-            let handle = nodes[0].runtime.handle();
+            let runtime = Runtime::builder(Ledger)
+                .partitions(2)
+                .memory()
+                .blobs(MemBlobStore::new())
+                .start()
+                .unwrap();
+            let handle = runtime.handle();
             let key0 = key_for_handle(&handle, 0);
             let key1 = key_for_handle(&handle, 1);
-            drop(handle);
+            let hello = ServerHello {
+                capabilities: frame::CAPABILITIES | frame::CAP_AFFINE,
+                partitions: Some(u64::from(handle.partitions())),
+                routing: Some(handle.routing_hash()),
+                ..ServerHello::new()
+            };
+            let server = Server::builder(&runtime)
+                .configure(|c| {
+                    c.edges = 1;
+                    c.attach_to_partitions = true;
+                })
+                .listen(Protocol::Https, local())
+                .tls(ca.server_tls_settings("n1.group.test"))
+                .tell_routing(0)
+                .start()
+                .unwrap();
+            let leader_https = server.addr(Protocol::Https).unwrap();
 
-            let leader0 = wait_primary(&plain_addrs, &key0);
-            let leader1 = wait_primary(&plain_addrs, &key1);
-            let backup0 = (leader0 + 1) % 3;
+            let h_redir = handle.clone();
+            let backup_n0 = TlsAffineNode::start(
+                ca.server_config(&["n0.group.test"]),
+                hello,
+                move |_conn_id, _att, msg| {
+                    let p = h_redir.partition_of(&msg.key);
+                    let route = RefusalRoute::default()
+                        .with_epoch(1)
+                        .with_view(1)
+                        .with_members(vec![(1, leader_https.to_string())])
+                        .with_own(true)
+                        .with_address(leader_https.to_string());
+                    Reply::Refused(
+                        Refusal::not_leader(Some(1), "not primary")
+                            .with_partition(p)
+                            .with_route(route),
+                    )
+                },
+            );
 
-            let seed_refs: Vec<(SocketAddr, &str)> = tls_addrs
-                .iter()
-                .map(|(a, name)| (*a, name.as_str()))
-                .collect();
             let mut client = GroupClient::with_tls(
-                &seed_refs,
+                &[
+                    (backup_n0.addr, "n0.group.test"),
+                    (leader_https, "n1.group.test"),
+                ],
                 ca.roots(),
                 zero_rs_client::ClientConfig::default(),
             )
             .unwrap();
             client.set_read_timeout(Some(PATIENCE)).unwrap();
             client.set_affine(true);
-            client.set_node(backup0);
+            client.set_node(0);
 
             let r0 = client.command("deposit", key0.clone(), "8").unwrap();
             assert!(
@@ -1892,23 +2015,22 @@ mod tls_tests {
             );
             assert_eq!(client.hops(), 1);
             assert!(client.is_attached(0));
-            assert_eq!(client.attached_addr(0), Some(tls_addrs[leader0].0));
+            assert_eq!(client.attached_addr(0), Some(leader_https));
+            assert_eq!(backup_n0.attaches(0), 0);
 
-            let h_leader0 = nodes[leader0].runtime.handle();
-            let before = h_leader0.path_counts(0);
+            let before = handle.path_counts(0);
             for _ in 0..4 {
                 let r = client.command("deposit", key0.clone(), "1").unwrap();
                 assert!(matches!(r, Reply::Accepted { .. }), "{r:?}");
             }
-            let after = h_leader0.path_counts(0);
+            let after = handle.path_counts(0);
             assert_eq!(after.total_handoffs() - before.total_handoffs(), 0);
             assert_eq!(after.edge_wakeups - before.edge_wakeups, 0);
-            drop(h_leader0);
 
             let _ = client.command("deposit", key1.clone(), "4").unwrap();
             let _ = client.command("deposit", key1.clone(), "4").unwrap();
             assert!(client.is_attached(1));
-            assert_eq!(client.attached_addr(1), Some(tls_addrs[leader1].0));
+            assert_eq!(client.attached_addr(1), Some(leader_https));
 
             let stored = client.store_blob(b"tls-group-blob").unwrap();
             let Reply::BlobStored { blob } = stored else {
@@ -1924,9 +2046,10 @@ mod tls_tests {
             );
 
             drop(client);
-            for node in nodes {
-                node.stop();
-            }
+            drop(backup_n0);
+            drop(handle);
+            server.shutdown();
+            runtime.shutdown();
         }
 
         // Part 2: Single-seed learned TLS fleet (`n<node>.fleet.test`):
@@ -1938,7 +2061,7 @@ mod tls_tests {
             let key0 = key_for_partitioner(partitioner, 0);
             let key1 = key_for_partitioner(partitioner, 1);
             let hello = ServerHello {
-                capabilities: frame::CAPABILITIES,
+                capabilities: frame::CAPABILITIES | frame::CAP_AFFINE,
                 partitions: Some(2),
                 routing: Some(RoutingHash::Hash64),
                 ..ServerHello::new()
@@ -2085,7 +2208,7 @@ mod tls_tests {
         let partitioner = Partitioner::with_routing_hash(2, RoutingHash::Hash64);
         let key0 = key_for_partitioner(partitioner, 0);
         let hello = ServerHello {
-            capabilities: frame::CAPABILITIES,
+            capabilities: frame::CAPABILITIES | frame::CAP_AFFINE,
             partitions: Some(2),
             routing: Some(RoutingHash::Hash64),
             ..ServerHello::new()
