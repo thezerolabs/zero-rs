@@ -3,11 +3,11 @@
 use std::fmt;
 
 use zr_core::{
-    App, ApplyCtx, BlobRef, CodecError, DecideCtx, PartitionId, Publish, QueryCtx, ReadSet,
-    TableSpec, Timer,
+    App, ApplyCtx, BlobRef, CodecCtx, CodecError, DecideCtx, DecodeOutcome, PartitionId, Publish,
+    QueryCtx, ReadSet, SnapshotCtx, TableSpec, Timer,
 };
 
-use crate::envelope::{self, Kind, OpenError, SealError};
+use crate::envelope::{self, AadContext, Kind, OpenError, OpenV2Error, SealError, SealV2Error};
 use crate::keys::KeyRing;
 use crate::nonce::{CounterNonces, NonceSource, SeedError};
 
@@ -188,6 +188,63 @@ impl<A: App, N: NonceSource> Sealed<A, N> {
     /// what the wrapped application wrote.
     pub fn open(&self, kind: Kind, sealed: &[u8]) -> Result<Vec<u8>, OpenError> {
         envelope::open(&self.keys, kind, sealed)
+    }
+
+    /// Seals encoded fact bytes in a version-2 envelope bound to `ctx`.
+    pub fn seal_fact_v2(
+        &self,
+        ctx: CodecCtx<'_>,
+        plain: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), SealV2Error> {
+        envelope::seal_v2(&self.keys, &self.nonces, AadContext::Fact(ctx), plain, out)
+    }
+
+    /// Opens a version-1 or version-2 sealed fact in context `ctx`.
+    pub fn open_fact_with_context(
+        &self,
+        ctx: CodecCtx<'_>,
+        sealed: &[u8],
+    ) -> Result<DecodeOutcome<Vec<u8>>, OpenV2Error> {
+        envelope::open_with_context(&self.keys, AadContext::Fact(ctx), sealed)
+    }
+
+    /// Seals encoded reply bytes in a version-2 envelope bound to `ctx`.
+    pub fn seal_reply_v2(
+        &self,
+        ctx: CodecCtx<'_>,
+        plain: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), SealV2Error> {
+        envelope::seal_v2(&self.keys, &self.nonces, AadContext::Reply(ctx), plain, out)
+    }
+
+    /// Opens a version-1 or version-2 sealed reply in context `ctx`.
+    pub fn open_reply_with_context(
+        &self,
+        ctx: CodecCtx<'_>,
+        sealed: &[u8],
+    ) -> Result<DecodeOutcome<Vec<u8>>, OpenV2Error> {
+        envelope::open_with_context(&self.keys, AadContext::Reply(ctx), sealed)
+    }
+
+    /// Seals snapshot bytes in a version-2 envelope bound to `ctx`.
+    pub fn seal_snapshot_v2(
+        &self,
+        ctx: SnapshotCtx,
+        plain: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), SealV2Error> {
+        envelope::seal_snapshot_v2(&self.keys, &self.nonces, ctx, plain, out)
+    }
+
+    /// Opens a version-1 or version-2 sealed snapshot in context `ctx`.
+    pub fn open_snapshot_with_context(
+        &self,
+        ctx: SnapshotCtx,
+        sealed: &[u8],
+    ) -> Result<Vec<u8>, OpenV2Error> {
+        envelope::open_snapshot_with_context(&self.keys, ctx, sealed)
     }
 
     /// Runs `encode`, which writes a plaintext into the empty buffer it is

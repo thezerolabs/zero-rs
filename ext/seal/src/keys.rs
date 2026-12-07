@@ -1,10 +1,12 @@
 //! The keys that seal and open.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ring::aead;
 use zr_base::wipe::Wiped;
+use zr_core::{Lsn, Position};
 
 use crate::envelope;
 
@@ -120,6 +122,186 @@ impl fmt::Display for RetireError {
 
 impl std::error::Error for RetireError {}
 
+/// Permanent record showing that key `id` was cryptographically erased by the
+/// record committed at `erased_by`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct Tombstone {
+    /// Identifier of the erased encryption key.
+    pub id: u32,
+    /// Log position of the durable erasure record that superseded this key.
+    pub erased_by: Position,
+}
+
+impl Tombstone {
+    /// Creates a tombstone recording that `id` was erased by `erased_by`.
+    #[inline]
+    pub const fn new(id: u32, erased_by: Position) -> Tombstone {
+        Tombstone { id, erased_by }
+    }
+}
+
+/// Why recording a key [`Tombstone`] was refused.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TombstoneError {
+    /// The key is the ring's current sealing key and cannot be tombstoned until
+    /// rotated out.
+    Current(u32),
+    /// A tombstone already exists for this key at a different log position.
+    Conflict {
+        /// Identifier of the key.
+        id: u32,
+        /// Existing recorded erasure position.
+        existing: Position,
+        /// Conflicting erasure position offered by the caller.
+        requested: Position,
+    },
+    /// The erasure position has `Lsn(0)`, which cannot hold a committed record.
+    InvalidPosition(Position),
+}
+
+impl fmt::Display for TombstoneError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TombstoneError::Current(id) => {
+                write!(f, "key {id} is the current key and cannot be tombstoned")
+            }
+            TombstoneError::Conflict {
+                id,
+                existing,
+                requested,
+            } => write!(
+                f,
+                "key {id} already has tombstone at partition {} lsn {}, conflicting with partition {} lsn {}",
+                existing.partition, existing.lsn.0, requested.partition, requested.lsn.0
+            ),
+            TombstoneError::InvalidPosition(pos) => write!(
+                f,
+                "invalid erasure position: partition {} lsn {}",
+                pos.partition, pos.lsn.0
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TombstoneError {}
+
+/// Public status of a key identifier inside a [`KeyRing`], without exposing key
+/// material.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KeyState {
+    /// The key is active and available to open (or seal with) using the named
+    /// cipher.
+    Active(Algorithm),
+    /// The key has been tombstoned and destroyed by the record at `by`.
+    Erased {
+        /// Position of the durable erasure record.
+        by: Position,
+    },
+    /// Neither an active key nor a tombstone is recorded for this identifier.
+    Missing,
+}
+
+/// Borrowed handle to a validated AEAD key inside a [`KeyStore`]. Key material
+/// is never exposed or printed.
+#[derive(Copy, Clone)]
+pub struct KeyRef<'a>(pub(crate) &'a aead::LessSafeKey);
+
+impl fmt::Debug for KeyRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("KeyRef(..)")
+    }
+}
+
+/// Owned, heap-boxed AEAD key whose bytes are wiped when dropped, for external
+/// [`KeyStore`] implementations managing keys beyond a single [`KeyRing`].
+#[derive(Clone)]
+pub struct SealKey {
+    algorithm: Algorithm,
+    key: Box<Wiped<aead::LessSafeKey>>,
+}
+
+impl SealKey {
+    /// Builds a [`SealKey`] from raw 256-bit key bytes (`KEY_LEN` bytes).
+    pub fn new(algorithm: Algorithm, bytes: &[u8]) -> Result<SealKey, KeyError> {
+        if bytes.len() != KEY_LEN {
+            return Err(KeyError::KeyLength);
+        }
+        let unbound =
+            aead::UnboundKey::new(algorithm.ring(), bytes).map_err(|_| KeyError::KeyLength)?;
+        Ok(SealKey {
+            algorithm,
+            key: Box::new(Wiped::new(aead::LessSafeKey::new(unbound))),
+        })
+    }
+
+    /// The cipher algorithm paired with this key.
+    #[inline]
+    pub const fn algorithm(&self) -> Algorithm {
+        self.algorithm
+    }
+
+    /// Borrows this key as a [`KeyRef`] suitable for [`KeyLookup::Key`].
+    #[inline]
+    pub fn key_ref(&self) -> KeyRef<'_> {
+        KeyRef(&**self.key)
+    }
+}
+
+impl fmt::Debug for SealKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SealKey")
+            .field("algorithm", &self.algorithm)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Result of resolving a key identifier in a [`KeyStore`].
+#[non_exhaustive]
+pub enum KeyLookup<'a> {
+    /// An active encryption key ready for sealing or opening.
+    Key(KeyRef<'a>),
+    /// A permanent erasure tombstone indicating the key was superseded by the
+    /// record at `by`.
+    Erased {
+        /// Position of the durable erasure record.
+        by: Position,
+    },
+    /// The store holds neither an active key nor a tombstone for the id.
+    Missing,
+}
+
+impl fmt::Debug for KeyLookup<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            KeyLookup::Key(_) => f.write_str("KeyLookup::Key(..)"),
+            KeyLookup::Erased { by } => f.debug_struct("Erased").field("by", by).finish(),
+            KeyLookup::Missing => f.write_str("KeyLookup::Missing"),
+        }
+    }
+}
+
+/// Source of active encryption keys and permanent erasure tombstones used by
+/// context-bound envelope operations.
+pub trait KeyStore {
+    /// Resolves `id` to an active key, an erasure tombstone, or
+    /// [`KeyLookup::Missing`].
+    fn lookup(&self, id: u32) -> KeyLookup<'_>;
+
+    /// Identifier of the default active sealing key.
+    fn current_id(&self) -> u32;
+
+    /// Returns the erasure position recorded for `id`, if `id` is tombstoned.
+    fn tombstone_of(&self, id: u32) -> Option<Position> {
+        match self.lookup(id) {
+            KeyLookup::Erased { by } => Some(by),
+            _ => None,
+        }
+    }
+}
+
 /// Each key is boxed so that the ring's list moves a pointer, never the key,
 /// and wiped when it is dropped.
 #[derive(Clone)]
@@ -189,10 +371,11 @@ struct Entry {
 #[derive(Clone)]
 pub struct KeyRing {
     keys: Vec<Entry>,
+    tombstones: BTreeMap<u32, Position>,
     current: usize,
     /// Which standing of a ring this is: taken afresh, from a number no
-    /// other ring in the process has had, whenever a key is added or the
-    /// current key changes. A clone keeps it until it changes.
+    /// other ring in the process has had, whenever a key is added, tombstoned,
+    /// or the current key changes. A clone keeps it until it changes.
     generation: u64,
 }
 
@@ -208,14 +391,16 @@ impl KeyRing {
     pub fn new(id: u32, algorithm: Algorithm, key: &[u8]) -> Result<KeyRing, KeyError> {
         Ok(KeyRing {
             keys: vec![entry(id, algorithm, key)?],
+            tombstones: BTreeMap::new(),
             current: 0,
             generation: next_generation(),
         })
     }
 
-    /// Adds a key that opens but does not seal.
+    /// Adds a key that opens but does not seal. Refuses identifiers already
+    /// held or permanently tombstoned.
     pub fn add(&mut self, id: u32, algorithm: Algorithm, key: &[u8]) -> Result<(), KeyError> {
-        if self.contains(id) {
+        if self.contains(id) || self.tombstones.contains_key(&id) {
             return Err(KeyError::Duplicate(id));
         }
         if self.keys.len() >= MAX_KEYS {
@@ -342,6 +527,76 @@ impl KeyRing {
         Ok(())
     }
 
+    /// Records a permanent erasure tombstone `(id, erased_by)` and wipes and
+    /// removes `id` if it is currently active.
+    ///
+    /// Calling this again with the exact same `(id, erased_by)` is idempotent.
+    /// Once tombstoned, `id` cannot be added back to this ring.
+    ///
+    /// # Errors
+    ///
+    /// * [`TombstoneError::InvalidPosition`] if `erased_by.lsn == Lsn::ZERO`.
+    /// * [`TombstoneError::Conflict`] if `id` already carries a tombstone at a
+    ///   different position.
+    /// * [`TombstoneError::Current`] if `id` is the ring's current sealing key.
+    pub fn tombstone(&mut self, id: u32, erased_by: Position) -> Result<(), TombstoneError> {
+        if erased_by.lsn == Lsn::ZERO {
+            return Err(TombstoneError::InvalidPosition(erased_by));
+        }
+        if let Some(&existing) = self.tombstones.get(&id) {
+            if existing == erased_by {
+                return Ok(());
+            }
+            return Err(TombstoneError::Conflict {
+                id,
+                existing,
+                requested: erased_by,
+            });
+        }
+        if let Some(at) = self.index(id) {
+            if at == self.current {
+                return Err(TombstoneError::Current(id));
+            }
+            self.keys.remove(at);
+            if at < self.current {
+                self.current -= 1;
+            }
+        }
+        self.tombstones.insert(id, erased_by);
+        self.generation = next_generation();
+        Ok(())
+    }
+
+    /// Returns the recorded erasure position of `id`, if it has been
+    /// tombstoned.
+    pub fn tombstone_of(&self, id: u32) -> Option<Position> {
+        self.tombstones.get(&id).copied()
+    }
+
+    /// Number of permanent erasure tombstones held by this ring.
+    pub fn tombstone_count(&self) -> usize {
+        self.tombstones.len()
+    }
+
+    /// Iterates over every recorded erasure tombstone in ascending key-id
+    /// order.
+    pub fn tombstones(&self) -> impl Iterator<Item = Tombstone> + '_ {
+        self.tombstones
+            .iter()
+            .map(|(&id, &erased_by)| Tombstone { id, erased_by })
+    }
+
+    /// Reports whether `id` is active, permanently tombstoned, or absent.
+    pub fn lookup_state(&self, id: u32) -> KeyState {
+        if let Some(at) = self.index(id) {
+            KeyState::Active(self.keys[at].algorithm)
+        } else if let Some(&by) = self.tombstones.get(&id) {
+            KeyState::Erased { by }
+        } else {
+            KeyState::Missing
+        }
+    }
+
     pub(crate) fn current_key(&self) -> (u32, &aead::LessSafeKey) {
         let entry = &self.keys[self.current];
         (entry.id, &**entry.key)
@@ -356,8 +611,28 @@ impl KeyRing {
     }
 }
 
+impl KeyStore for KeyRing {
+    fn lookup(&self, id: u32) -> KeyLookup<'_> {
+        if let Some(at) = self.index(id) {
+            KeyLookup::Key(KeyRef(&**self.keys[at].key))
+        } else if let Some(&by) = self.tombstones.get(&id) {
+            KeyLookup::Erased { by }
+        } else {
+            KeyLookup::Missing
+        }
+    }
+
+    fn current_id(&self) -> u32 {
+        self.current()
+    }
+
+    fn tombstone_of(&self, id: u32) -> Option<Position> {
+        self.tombstones.get(&id).copied()
+    }
+}
+
 impl fmt::Debug for KeyRing {
-    /// Shows the ids and ciphers only, never the keys.
+    /// Shows the ids, ciphers and tombstone count only, never the keys.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let keys: Vec<(u32, Algorithm)> = self
             .keys
@@ -367,6 +642,7 @@ impl fmt::Debug for KeyRing {
         f.debug_struct("KeyRing")
             .field("keys", &keys)
             .field("current", &self.current())
+            .field("tombstones", &self.tombstones.len())
             .finish()
     }
 }
@@ -408,6 +684,32 @@ impl References {
         }
         for fact in record.facts() {
             self.count(fact);
+        }
+    }
+
+    /// Counts one stored item of either envelope version 1 or version 2 by the
+    /// key id in its header ([`envelope::key_id_any`]). Nothing is opened, so
+    /// this does not authenticate the item.
+    pub fn count_any(&mut self, sealed: &[u8]) {
+        let held = envelope::key_id_any(sealed)
+            .and_then(|id| self.counts.iter_mut().find(|(held, _)| *held == id));
+        match held {
+            Some((_, count)) => *count += 1,
+            None => self.other += 1,
+        }
+    }
+
+    /// Counts every sealed item of envelope version 1 or version 2 stored in a
+    /// parsed log record, skipping group and system records.
+    pub fn count_record_any(&mut self, record: &zr_core::record::RecordView<'_>) {
+        if record.body.is_some() || record.system.is_some() {
+            return;
+        }
+        if record.idem.is_some() || !record.reply.is_empty() {
+            self.count_any(record.reply);
+        }
+        for fact in record.facts() {
+            self.count_any(fact);
         }
     }
 

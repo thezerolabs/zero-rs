@@ -53,11 +53,18 @@
 pub mod envelope;
 pub mod keys;
 pub mod nonce;
+pub mod scope;
 pub mod sealed;
 pub mod sink;
 
-pub use envelope::{Kind, OpenError, SealError};
-pub use keys::{Algorithm, KeyError, KeyRing, References, RetireError};
+pub use envelope::{
+    AadContext, ContextError, Header, Kind, OpenError, OpenV2Error, SealError, SealV2Error,
+};
+pub use keys::{
+    Algorithm, KeyError, KeyLookup, KeyRef, KeyRing, KeyState, KeyStore, References, RetireError,
+    SealKey, Tombstone, TombstoneError,
+};
 pub use nonce::{CounterNonces, NONCE_LEN, NonceSource, SeedError};
+pub use scope::{FactRole, GuardError, KeyChoice, SealMode};
 pub use sealed::Sealed;
 pub use sink::OpeningSink;
