@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use zero_rs_runtime::{Inbound, KeyPlacement, LinkConfig, LinkRefusal, PeerLinks, TcpLinks};
 use zr_cluster::{Body, Message, Versions};
-use zr_core::RoutingSeed;
+use zr_core::{PartitionRule, RoutingSeed};
 
 /// The version of the peer protocol the links here speak.
 const AT: u16 = Versions::RELEASED.highest();
@@ -133,13 +133,27 @@ fn hello(from: u16, to: u16, placement: KeyPlacement, version: u8) -> Vec<u8> {
 }
 
 /// The same hello, optionally carrying field 3 (the dialler's keep-alive
-/// period in milliseconds, 10 bytes: `[3, 8]` + `u64` LE).
+/// period in milliseconds, 10 bytes: `[3, 8]` + `u64` LE) and field 4 (when
+/// `placement.rule != PartitionRule::WholeKey`).
 fn hello_with_keep_alive(
     from: u16,
     to: u16,
     placement: KeyPlacement,
     version: u8,
     keep_alive_ms: Option<u64>,
+) -> Vec<u8> {
+    hello_with_extra(from, to, placement, version, keep_alive_ms, &[])
+}
+
+/// Builds a hello frame with optional field 3, field 4 (when `placement.rule`
+/// is not `WholeKey`), and raw trailing TLV bytes in `extra`.
+fn hello_with_extra(
+    from: u16,
+    to: u16,
+    placement: KeyPlacement,
+    version: u8,
+    keep_alive_ms: Option<u64>,
+    extra: &[u8],
 ) -> Vec<u8> {
     let versions = Versions::RELEASED;
     let mut rest = 0u64.to_le_bytes().to_vec();
@@ -154,6 +168,12 @@ fn hello_with_keep_alive(
         rest.extend_from_slice(&[3, 8]);
         rest.extend_from_slice(&ms.to_le_bytes());
     }
+    if placement.rule != PartitionRule::WholeKey {
+        let (raw, len) = placement.rule.to_wire_bytes().unwrap();
+        rest.extend_from_slice(&[4, len as u8]);
+        rest.extend_from_slice(&raw[..len]);
+    }
+    rest.extend_from_slice(extra);
     let len = (2 + 4 + rest.len()) as u32 | 1 << 31;
     let mut out = len.to_le_bytes().to_vec();
     out.extend_from_slice(&[1, version]);
@@ -380,4 +400,135 @@ fn a_node_makes_no_connection_to_a_peer_that_does_not_answer_its_hello_with_its_
         peer.join().unwrap().to_vec(),
         hello_with_keep_alive(0, 1, placed, 1, Some(5_000))
     );
+}
+
+#[test]
+fn links_with_matching_prefix_partition_rule_connect_and_deliver() {
+    let rule = PartitionRule::prefix(0x1f, 2).unwrap();
+    let placed = KeyPlacement::new(4, SEED).with_rule(rule).unwrap();
+    let (la, na, lb, nb) = pair(placed, placed);
+
+    let ab = msg(0, 1);
+    let ba = msg(1, 2);
+    wait_for(|| {
+        la.send(1, AT, ab.clone());
+        lb.send(0, AT, ba.clone());
+        !nb.got().is_empty() && !na.got().is_empty()
+    });
+    assert_eq!(nb.got()[0], ab);
+    assert_eq!(na.got()[0], ba);
+    assert_eq!(la.stats().misplaced, 0);
+    assert_eq!(lb.stats().misplaced, 0);
+
+    // Raw peer greeting carrying field 4 receives a 45-byte answer with field 4.
+    let ours = hello(0, 1, placed, 1);
+    let reply = hello(1, 0, placed, 1);
+    assert_eq!(ours.len(), 45);
+    let mut greeted = TcpStream::connect(lb.local_addr()).unwrap();
+    greeted.write_all(&ours).unwrap();
+    greeted.set_read_timeout(Some(PATIENCE)).unwrap();
+    let mut answer = [0u8; 45];
+    greeted.read_exact(&mut answer).unwrap();
+    assert_eq!(answer.to_vec(), reply);
+
+    la.stop();
+    lb.stop();
+}
+
+#[test]
+fn links_whose_nodes_use_other_partition_rules_carry_nothing_and_say_which() {
+    let whole = KeyPlacement::new(4, SEED);
+    let p_1f_2 = KeyPlacement::new(4, SEED)
+        .with_rule(PartitionRule::prefix(0x1f, 2).unwrap())
+        .unwrap();
+    let p_1f_1 = KeyPlacement::new(4, SEED)
+        .with_rule(PartitionRule::prefix(0x1f, 1).unwrap())
+        .unwrap();
+    let p_colon_2 = KeyPlacement::new(4, SEED)
+        .with_rule(PartitionRule::prefix(b':', 2).unwrap())
+        .unwrap();
+
+    for (a, b, name_a, name_b) in [
+        (whole, p_1f_2, "whole-key", "prefix 0x1f 2"),
+        (p_1f_2, p_1f_1, "prefix 0x1f 2", "prefix 0x1f 1"),
+        (p_1f_2, p_colon_2, "prefix 0x1f 2", "prefix 0x3a 2"),
+    ] {
+        let (to_a, to_b) = refused_both_ways(a, b);
+        for why in [&to_a, &to_b] {
+            assert!(why.contains(name_a), "{why}");
+            assert!(why.contains(name_b), "{why}");
+            assert!(why.contains("127.0.0.1"), "{why}");
+        }
+        let display = LinkRefusal::OtherPlacement { ours: a, theirs: b }.to_string();
+        assert!(display.contains(name_a), "{display}");
+        assert!(display.contains(name_b), "{display}");
+    }
+}
+
+#[test]
+fn peer_hello_partition_rule_compat_and_malformed_field_rejection() {
+    // Omitting field 4 defaults to WholeKey, and explicit tag 0 also matches WholeKey.
+    let whole = KeyPlacement::new(4, SEED);
+    let (la_w, _na_w, lb_w, nb_w) = pair(whole, whole);
+    let explicit_whole = hello_with_extra(0, 1, whole, 1, None, &[4, 1, 0]);
+    let mut conn = TcpStream::connect(lb_w.local_addr()).unwrap();
+    conn.write_all(&explicit_whole).unwrap();
+    conn.set_read_timeout(Some(PATIENCE)).unwrap();
+    let mut answer_w = [0u8; 40];
+    conn.read_exact(&mut answer_w).unwrap();
+    assert_eq!(answer_w.to_vec(), hello(1, 0, whole, 1));
+    let m = msg(0, 7);
+    conn.write_all(&frame(&m)).unwrap();
+    wait_for(|| nb_w.got().len() == 1);
+    assert_eq!(nb_w.got()[0], m);
+    drop(conn);
+    la_w.stop();
+    lb_w.stop();
+
+    // Against a Prefix node, malformed / duplicate / unknown-tag field 4 is
+    // refused as NoHello (not misplaced), while omitted field 4 defaults to
+    // WholeKey and is refused as misplaced naming both rules.
+    let prefix = KeyPlacement::new(4, SEED)
+        .with_rule(PartitionRule::prefix(0x1f, 2).unwrap())
+        .unwrap();
+    let (la_p, _na_p, lb_p, nb_p) = pair(prefix, prefix);
+    let bad_fields: &[&[u8]] = &[
+        &[4, 0],
+        &[4, 2, 0, 0],
+        &[4, 3, 1, 0x1f, 0],
+        &[4, 3, 1, 0x1f, 5],
+        &[4, 3, 2, 0x1f, 2],
+        &[4, 3, 1, 0x1f, 2, 4, 3, 1, 0x1f, 2],
+    ];
+    for extra in bad_fields {
+        let mut bad = TcpStream::connect(lb_p.local_addr()).unwrap();
+        let bytes = hello_with_extra(0, 1, whole, 1, None, extra);
+        bad.write_all(&bytes).unwrap();
+        closed(&mut bad);
+    }
+    let expected_bad = bad_fields.len() as u64;
+    wait_for(|| lb_p.stats().refused == expected_bad);
+    assert_eq!(lb_p.stats().misplaced, 0);
+    assert!(nb_p.refused().is_empty());
+
+    // Omitted field 4 (older node on WholeKey) connects to Prefix node:
+    // answered with Prefix node's 45-byte hello, closed, counted as misplaced.
+    let mut legacy = TcpStream::connect(lb_p.local_addr()).unwrap();
+    legacy.write_all(&hello(0, 1, whole, 1)).unwrap();
+    legacy.set_read_timeout(Some(PATIENCE)).unwrap();
+    let mut answer_p = [0u8; 45];
+    legacy.read_exact(&mut answer_p).unwrap();
+    assert_eq!(answer_p.to_vec(), hello(1, 0, prefix, 1));
+    closed(&mut legacy);
+    wait_for(|| lb_p.stats().refused == expected_bad + 1 && !nb_p.refused().is_empty());
+    assert_eq!(lb_p.stats().misplaced, 1);
+    let why = &nb_p.refused()[0];
+    assert!(
+        why.contains("whole-key") && why.contains("prefix 0x1f 2"),
+        "{why}"
+    );
+    assert!(nb_p.got().is_empty());
+
+    la_p.stop();
+    lb_p.stop();
 }

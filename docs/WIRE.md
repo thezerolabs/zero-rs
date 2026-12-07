@@ -821,7 +821,15 @@ address a node says it listens at. Id 2 (length 12) carries how the node
 places keys: the number of partitions (`u32`, little-endian) and the
 fingerprint of the routing seed (`u64`, little-endian). A repeated field 2,
 or one whose length is not 12, is refused as no hello; when field 2 is
-absent, both numbers default to 0.
+absent, both numbers default to 0. Id 3 (length 8) carries the dialler's
+optional keep-alive period in milliseconds (`u64`, little-endian, at least 1).
+Id 4 carries the optional partition rule using the same payload encoding as
+client hello field 12: tag `0` (1 byte total) for `WholeKey`, or tag `1`
+followed by `u8` `separator` and `u8` `fields` in `1..=4` (3 bytes total) for
+`Prefix`. Nodes omit field 4 when using `WholeKey` so fixed-length frames and
+older peers stay compatible; when field 4 is absent, `WholeKey` applies. A
+repeated, empty, mis-sized, unknown-tag, or out-of-range field 4 is refused
+as no hello.
 
 1. The node that dials makes the connection. Over TLS, the handshake and the
    proof of each end's replica number come first. It sends its hello, and
@@ -831,7 +839,8 @@ absent, both numbers default to 0.
    that, and a node holds no more for a connection that has not yet said
    who it is. So do a hello of another kind, one of version 0 of the kind,
    one whose CRC does not match, one whose fields do not fill it, one with
-   a repeated or mis-sized field 2, one whose range holds no version (a
+   a repeated or mis-sized field 2, a repeated or malformed field 1, 3, or 4,
+   one whose range holds no version (a
    lowest of 0, or a lowest above the highest), and a hello that has not
    come whole within the setup time, 2 seconds from the connection, over
    TLS as over plain TCP, however its bytes are spaced.

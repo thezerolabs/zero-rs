@@ -2485,6 +2485,7 @@ fn the_wrap_forwards_every_method() {
     let expected_placement = KeyPlacement {
         partitions: 16,
         fingerprint: 0x0102_0304_0506_0708,
+        rule: zr_core::PartitionRule::WholeKey,
     };
     let inner = RecordingInbound::with_placement(expected_placement);
     let gates = Arc::new(PeerGates::new(4));

@@ -357,7 +357,9 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         let placement = Partitioner::new(cfg.partitions, seed)
             .with_rule(rule)
             .map_err(|e| RuntimeError::Config(e.to_string()))?;
-        let told = KeyPlacement::new(cfg.partitions, seed);
+        let told = KeyPlacement::new(cfg.partitions, seed)
+            .with_rule(rule)
+            .map_err(|e| RuntimeError::Config(e.to_string()))?;
         let idem_deriver = IdemDeriver::new(seed);
         // Before any log is opened. A replica keeps its log apart, as files
         // of batches, which the setting does not reach.

@@ -126,7 +126,8 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   never makes one. A node whose disk was lost takes the seed it is given.
   Each link between replicas begins with a hello each way that says the
   cluster, the node, its versions of the peer protocol, and how it places
-  keys, by the number of partitions and the seed's fingerprint.
+  keys, by the number of partitions, the seed's fingerprint, and the partition
+  rule.
   A link whose ends place keys otherwise carries nothing: the node that
   took it answers with its own hello so both ends know why, closes it,
   counts it in `LinkStats::misplaced`, and names the

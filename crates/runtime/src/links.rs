@@ -129,7 +129,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use zr_cluster::Versions;
-use zr_core::RoutingSeed;
+use zr_core::{PartitionRule, PlacementKeyError, RoutingSeed};
 
 /// Where a node's links hand the messages that arrive, and what they ask of
 /// the node: how it places keys, and whom to name when a peer places them
@@ -161,9 +161,10 @@ pub trait Inbound: Send + Sync + 'static {
 
     /// How this node places keys, which its links tell each peer as they
     /// connect to it, and hold each peer that connects to them to. A
-    /// runtime gives its number of partitions and its routing seed's
-    /// fingerprint. The default, [`KeyPlacement::default`], is for links
-    /// tried alone, with no runtime behind them: it agrees only with itself.
+    /// runtime gives its number of partitions, its routing seed's
+    /// fingerprint, and its partition rule. The default,
+    /// [`KeyPlacement::default`], is for links tried alone, with no runtime
+    /// behind them: it agrees only with itself.
     fn placement(&self) -> KeyPlacement {
         KeyPlacement::default()
     }
@@ -178,27 +179,39 @@ pub trait Inbound: Send + Sync + 'static {
     }
 }
 
-/// How a node places keys on its partitions: their number, and the
-/// fingerprint of the routing seed that chooses a key's partition
-/// ([`RoutingSeed::fingerprint`]), never the seed. Two replicas of a group
-/// that place keys otherwise would hold a key in different partitions, so
-/// their links refuse each other.
+/// How a node places keys on its partitions: their number, the fingerprint of
+/// the routing seed that chooses a key's partition
+/// ([`RoutingSeed::fingerprint`]), never the seed, and the [`PartitionRule`]
+/// that extracts each key's placement slice. Two replicas of a group that place
+/// keys otherwise would hold a key in different partitions, so their links
+/// refuse each other.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct KeyPlacement {
     /// The number of partitions.
     pub partitions: u32,
     /// The fingerprint of the routing seed.
     pub fingerprint: u64,
+    /// The partition rule that extracts each key's placement slice.
+    pub rule: PartitionRule,
 }
 
 impl KeyPlacement {
-    /// How a node with `partitions` partitions, whose keys `seed` places,
-    /// places keys.
+    /// How a node with `partitions` partitions, whose keys `seed` places under
+    /// [`PartitionRule::WholeKey`], places keys.
     pub fn new(partitions: u32, seed: RoutingSeed) -> KeyPlacement {
         KeyPlacement {
             partitions,
             fingerprint: seed.fingerprint(),
+            rule: PartitionRule::WholeKey,
         }
+    }
+
+    /// Returns this placement configured with `rule`, rejecting invalid
+    /// [`PartitionRule::Prefix`] field counts outside `1..=4`.
+    pub fn with_rule(mut self, rule: PartitionRule) -> Result<KeyPlacement, PlacementKeyError> {
+        rule.validate()?;
+        self.rule = rule;
+        Ok(self)
     }
 }
 
@@ -753,7 +766,7 @@ pub enum LinkRefusal {
         said: u16,
     },
     /// The peer places keys otherwise than this node: another number of
-    /// partitions, or another routing seed.
+    /// partitions, another routing seed, or another partition rule.
     OtherPlacement {
         /// How this node places keys.
         ours: KeyPlacement,
@@ -801,12 +814,14 @@ impl fmt::Display for LinkRefusal {
             ),
             LinkRefusal::OtherPlacement { ours, theirs } => write!(
                 f,
-                "the peer places keys over {} partitions with {}, and this node over {} \
-                 partitions with {}",
+                "the peer places keys over {} partitions with {} under rule {}, and this node \
+                 over {} partitions with {} under rule {}",
                 theirs.partitions,
                 seed_name(theirs.fingerprint),
+                theirs.rule,
                 ours.partitions,
                 seed_name(ours.fingerprint),
+                ours.rule,
             ),
             LinkRefusal::SelfNode(node) => {
                 write!(f, "the peer claims this node's own node number {node}")
@@ -900,10 +915,21 @@ const FIELD_KEEP_ALIVE: u8 = 3;
 const KEEP_ALIVE_LEN: usize = 8;
 /// The bytes of a keep-alive field in a hello, identifier and length included.
 const HELLO_KEEP_ALIVE: usize = 2 + KEEP_ALIVE_LEN;
+/// The identifier of the hello field that carries the partition rule: tag `0`
+/// (1 byte) for [`PartitionRule::WholeKey`], or tag `1` followed by `separator`
+/// and `fields` in `1..=4` (3 bytes) for [`PartitionRule::Prefix`]. Omitted
+/// when [`PartitionRule::WholeKey`] so older peers and fixed-length frames stay
+/// unchanged; absent defaults to [`PartitionRule::WholeKey`].
+const FIELD_PARTITION_RULE: u8 = 4;
+/// The longest encoded partition rule value (`[1, separator, fields]`).
+const MAX_PARTITION_RULE_LEN: usize = 3;
+/// The longest partition rule field in a hello, identifier and length included.
+const MAX_HELLO_PARTITION_RULE: usize = 2 + MAX_PARTITION_RULE_LEN;
 /// A hello with only its key placement field, its length included.
 const HELLO_BYTES: usize = 4 + NODE_HEAD + HELLO_FIXED + HELLO_PLACEMENT;
 /// The longest hello this node writes, its length included.
-const MAX_HELLO_BYTES: usize = HELLO_BYTES + (2 + MAX_ADDRESS_LEN) + HELLO_KEEP_ALIVE;
+const MAX_HELLO_BYTES: usize =
+    HELLO_BYTES + (2 + MAX_ADDRESS_LEN) + HELLO_KEEP_ALIVE + MAX_HELLO_PARTITION_RULE;
 
 /// Whether `host` is a non-empty sequence of RFC 1123 dot-separated labels
 /// (covering IPv4 dotted quads and DNS hostnames, with at most one optional
@@ -976,8 +1002,8 @@ struct Hello {
     /// The listening address the dialler says (field 1; absent in answers and
     /// when the dialler has set none).
     address: Option<String>,
-    /// How the node places keys on its partitions (field 2; defaults to
-    /// [`KeyPlacement::default`] when omitted).
+    /// How the node places keys on its partitions (field 2 and optional field
+    /// 4; defaults to [`KeyPlacement::default`] when omitted).
     placement: KeyPlacement,
     /// The dialler's keep-alive period in milliseconds (field 3; `>= 1`,
     /// absent in answers and when disabled).
@@ -1017,6 +1043,29 @@ impl Hello {
             out[at + 2..at + 10].copy_from_slice(&ms.to_le_bytes());
             at += HELLO_KEEP_ALIVE;
         }
+        if self.placement.rule != PartitionRule::WholeKey {
+            match self.placement.rule.to_wire_bytes() {
+                Ok((bytes, len)) => {
+                    out[at] = FIELD_PARTITION_RULE;
+                    out[at + 1] = len as u8;
+                    out[at + 2..at + 2 + len].copy_from_slice(&bytes[..len]);
+                    at += 2 + len;
+                }
+                Err(_) => {
+                    // Fail closed if `pub rule` was mutated directly to an
+                    // invalid rule: emit invalid field bytes so the peer
+                    // rejects the hello rather than silently assuming WholeKey.
+                    let raw = match self.placement.rule {
+                        PartitionRule::Prefix { separator, fields } => [1, separator, fields],
+                        _ => [u8::MAX, 0, 0],
+                    };
+                    out[at] = FIELD_PARTITION_RULE;
+                    out[at + 1] = raw.len() as u8;
+                    out[at + 2..at + 2 + raw.len()].copy_from_slice(&raw);
+                    at += 2 + raw.len();
+                }
+            }
+        }
         let len = (at - 4) as u32 | NODE_FRAME;
         out[..4].copy_from_slice(&len.to_le_bytes());
         let crc = zr_base::crc32c(&out[4 + NODE_HEAD..at]);
@@ -1035,8 +1084,9 @@ impl Hello {
     /// that does not match, a fixed part cut short, node number 65,535, a
     /// range of no versions, a repeated or malformed address field, a
     /// placement field of the wrong length or repeated, a keep-alive field
-    /// that is repeated, zero, or not 8 bytes, or fields that do not fill
-    /// the frame. Unknown fields are skipped.
+    /// that is repeated, zero, or not 8 bytes, a repeated or malformed
+    /// partition rule field, or fields that do not fill the frame. Unknown
+    /// fields are skipped.
     fn read(frame: &[u8]) -> Option<Hello> {
         let (head, rest) = frame.split_at_checked(NODE_HEAD)?;
         if head[0] != HELLO || head[1] == 0 || zr_base::crc32c(rest).to_le_bytes() != head[2..] {
@@ -1046,6 +1096,7 @@ impl Hello {
         let mut address = None;
         let mut placement = None;
         let mut keep_alive_ms = None;
+        let mut rule = None;
         while let [id, len, more @ ..] = fields {
             let (value, tail) = more.split_at_checked(usize::from(*len))?;
             match *id {
@@ -1070,6 +1121,7 @@ impl Hello {
                     placement = Some(KeyPlacement {
                         partitions: u32::from_le_bytes(partitions),
                         fingerprint: u64::from_le_bytes(fingerprint),
+                        rule: PartitionRule::WholeKey,
                     });
                 }
                 FIELD_KEEP_ALIVE => {
@@ -1083,6 +1135,13 @@ impl Hello {
                         return None;
                     }
                     keep_alive_ms = Some(ms);
+                }
+                FIELD_PARTITION_RULE => {
+                    if rule.is_some() {
+                        return None;
+                    }
+                    let (&tag, payload) = value.split_first()?;
+                    rule = Some(PartitionRule::from_wire_parts(tag, payload)?);
                 }
                 _ => {}
             }
@@ -1099,13 +1158,15 @@ impl Hello {
         if node == NO_NODE || to == NO_NODE {
             return None;
         }
+        let mut placement = placement.unwrap_or_default();
+        placement.rule = rule.unwrap_or(PartitionRule::WholeKey);
         Some(Hello {
             cluster_id: u64::from_le_bytes(cluster),
             node,
             to,
             versions: Versions::new(u16_at(12), u16_at(14))?,
             address,
-            placement: placement.unwrap_or_default(),
+            placement,
             keep_alive_ms,
         })
     }
@@ -1159,11 +1220,14 @@ fn refusal(peer: Option<u16>, from: IpAddr, theirs: KeyPlacement, ours: KeyPlace
         None => format!("a peer at {from}"),
     };
     format!(
-        "{who} places keys over {} partitions with {}, and this node over {} partitions with {}",
+        "{who} places keys over {} partitions with {} under rule {}, and this node over {} \
+         partitions with {} under rule {}",
         theirs.partitions,
         seed_name(theirs.fingerprint),
+        theirs.rule,
         ours.partitions,
         seed_name(ours.fingerprint),
+        ours.rule,
     )
 }
 
@@ -5381,6 +5445,7 @@ mod tests {
             placement: KeyPlacement {
                 partitions: 0x090a_0b0c,
                 fingerprint: 0x1112_1314_1516_1718,
+                rule: PartitionRule::WholeKey,
             },
             keep_alive_ms: None,
         };
@@ -5560,6 +5625,92 @@ mod tests {
             ])),
             None
         );
+        // Field 4 carries the partition rule when not WholeKey; omitted field 4
+        // defaults to WholeKey, explicit WholeKey (tag 0) reads back cleanly,
+        // and field order relative to field 2 does not matter.
+        let prefix = PartitionRule::prefix(0x1f, 2).unwrap();
+        let with_rule = Hello {
+            placement: said.placement.with_rule(prefix).unwrap(),
+            ..said.clone()
+        };
+        let encoded_rule = with_rule.bytes();
+        assert_eq!(encoded_rule.len(), HELLO_BYTES + MAX_HELLO_PARTITION_RULE);
+        assert_eq!(Hello::read(&encoded_rule[4..]), Some(with_rule.clone()));
+        assert_eq!(
+            Hello::read(&with(&[FIELD_PARTITION_RULE, 1, 0])),
+            Some(said.clone())
+        );
+        let mut rule_before_placement =
+            vec![FIELD_PARTITION_RULE, 3, 1, 0x1f, 2, FIELD_PLACEMENT, 12];
+        rule_before_placement.extend_from_slice(&said.placement.partitions.to_le_bytes());
+        rule_before_placement.extend_from_slice(&said.placement.fingerprint.to_le_bytes());
+        assert_eq!(
+            Hello::read(&with_bare(&rule_before_placement)),
+            Some(with_rule)
+        );
+        // Empty, wrong-length, unknown-tag, invalid-fields, or repeated field 4
+        // is refused as no hello.
+        for bad in [
+            &[FIELD_PARTITION_RULE, 0][..],
+            &[FIELD_PARTITION_RULE, 2, 0, 0][..],
+            &[FIELD_PARTITION_RULE, 1, 1][..],
+            &[FIELD_PARTITION_RULE, 2, 1, 0x1f][..],
+            &[FIELD_PARTITION_RULE, 4, 1, 0x1f, 2, 0][..],
+            &[FIELD_PARTITION_RULE, 1, 2][..],
+            &[FIELD_PARTITION_RULE, 3, 2, 0x1f, 2][..],
+            &[FIELD_PARTITION_RULE, 3, 1, 0x1f, 0][..],
+            &[FIELD_PARTITION_RULE, 3, 1, 0x1f, 5][..],
+            &[FIELD_PARTITION_RULE, 3, 1, 0x1f, 255][..],
+            &[FIELD_PARTITION_RULE, 1, 0, FIELD_PARTITION_RULE, 1, 0][..],
+            &[
+                FIELD_PARTITION_RULE,
+                3,
+                1,
+                0x1f,
+                2,
+                FIELD_PARTITION_RULE,
+                3,
+                1,
+                0x1f,
+                2,
+            ][..],
+        ] {
+            assert_eq!(
+                Hello::read(&with(bad)),
+                None,
+                "accepted bad field 4: {bad:?}"
+            );
+        }
+        // KeyPlacement::with_rule rejects invalid field counts; direct mutation
+        // of `pub rule` to an invalid rule fails closed on encode instead of
+        // silently downgrading to WholeKey.
+        for bad_fields in [0u8, 5, u8::MAX] {
+            let invalid = PartitionRule::Prefix {
+                separator: 0x1f,
+                fields: bad_fields,
+            };
+            assert_eq!(
+                said.placement.with_rule(invalid),
+                Err(PlacementKeyError::InvalidFields(bad_fields))
+            );
+            let mut mutated = said.clone();
+            mutated.placement.rule = invalid;
+            let raw = mutated.bytes();
+            assert_eq!(raw.len(), HELLO_BYTES + MAX_HELLO_PARTITION_RULE);
+            assert_eq!(Hello::read(&raw[4..]), None);
+        }
+        // Maximum hello (field 1 + field 2 + field 3 + field 4) fits MAX_HELLO_BYTES.
+        let max_addr = format!("{}.{}:7071", "a".repeat(61), "b".repeat(61));
+        assert_eq!(max_addr.len(), MAX_ADDRESS_LEN);
+        let max_hello = Hello {
+            address: Some(max_addr),
+            placement: said.placement.with_rule(prefix).unwrap(),
+            keep_alive_ms: Some(5_000),
+            ..said.clone()
+        };
+        let max_encoded = max_hello.bytes();
+        assert_eq!(max_encoded.len(), MAX_HELLO_BYTES);
+        assert_eq!(Hello::read(&max_encoded[4..]), Some(max_hello));
         // A later version of the kind is read by its fixed part; version 0 is refused.
         let mut later = with(&[]);
         later[1] = 2;
