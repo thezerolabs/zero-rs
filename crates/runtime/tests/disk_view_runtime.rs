@@ -885,7 +885,9 @@ fn startup_warns_without_refusal_when_configured_pins_exceed_free_space() {
     std::fs::create_dir_all(&data_path).expect("data dir");
     std::fs::create_dir_all(&views_path).expect("views dir");
     let avail = zr_io::system::free_bytes(&data_path).expect("free_bytes");
-    let over_per_part = avail / 2 + 1;
+    // Choose a per-partition pin under `avail` whose 2-partition sum stays well
+    // above `avail` (~1.5x) even while parallel tests delete temporary files.
+    let over_per_part = (avail / 2).saturating_add((avail / 4).max(1));
 
     let open_with_pin = |pin_bytes: u64| {
         let storage = DirStorage::open(&data_path).expect("DirStorage::open");
