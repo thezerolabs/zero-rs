@@ -251,9 +251,8 @@ impl zr_core::App for MultiFacts {
     ) -> Self::Answer {
     }
 
-    fn publish(&self, fact: &Self::Fact, out: &mut Vec<u8>) -> bool {
-        out.extend_from_slice(&[fact.0, fact.1]);
-        true
+    fn publish(&self, key: &[u8], fact: &Self::Fact, out: &mut zr_core::Publish<'_>) {
+        out.push(key, &[fact.0, fact.1]);
     }
 
     fn encode_fact(&self, fact: &Self::Fact, out: &mut Vec<u8>) {

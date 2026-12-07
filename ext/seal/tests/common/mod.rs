@@ -140,13 +140,12 @@ impl App for Ledger {
         }
     }
 
-    fn publish(&self, fact: &Fact, out: &mut Vec<u8>) -> bool {
+    fn publish(&self, key: &[u8], fact: &Fact, out: &mut zr_core::Publish<'_>) {
         match fact {
             Fact::Deposited { amount, .. } => {
-                out.extend_from_slice(format!("deposit {amount}").as_bytes());
-                true
+                out.push(key, format!("deposit {amount}").as_bytes());
             }
-            Fact::Marked(_) => false,
+            Fact::Marked(_) => {}
         }
     }
 

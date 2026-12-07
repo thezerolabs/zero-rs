@@ -4,7 +4,9 @@ mod common;
 
 use common::{Bare, Command, Fact, Ledger, Query, Reply, State, Timers};
 use zero_rs_seal::{Algorithm, KeyRing, Kind, NONCE_LEN, Sealed};
-use zr_core::{App, ApplyCtx, CodecError, DecideCtx, Lsn, QueryCtx, Timer, Timestamp};
+use zr_core::{
+    App, ApplyCtx, CodecError, DecideCtx, Lsn, Publish, PublishBuf, QueryCtx, Timer, Timestamp,
+};
 
 /// The source of the `App` trait, when this crate is built in its workspace.
 const APP_SOURCE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/core/src/app.rs");
@@ -158,25 +160,90 @@ fn publish_comes_through_unchanged_and_unsealed() {
     let app = app();
     let fact = deposit(5, b"a private note");
 
-    let mut expected = Vec::new();
-    assert!(app.inner().publish(&fact, &mut expected));
-    assert_eq!(expected, b"deposit 5");
+    let mut expected = PublishBuf::new();
+    app.inner()
+        .publish(b"acct/1", &fact, &mut Publish::new(&mut expected));
+    assert_eq!(
+        expected.iter().collect::<Vec<_>>(),
+        vec![(b"acct/1".as_slice(), b"deposit 5".as_slice())]
+    );
 
     // Exactly what the wrapped application wrote: subscribers are sent it
     // as it is.
-    let mut out = Vec::new();
-    assert!(app.publish(&fact, &mut out));
-    assert_eq!(out, expected);
+    let mut out = PublishBuf::new();
+    app.publish(b"acct/1", &fact, &mut Publish::new(&mut out));
+    assert_eq!(
+        out.iter().collect::<Vec<_>>(),
+        expected.iter().collect::<Vec<_>>()
+    );
 
     // It is appended to what the buffer already held.
-    let mut out = b"header ".to_vec();
-    assert!(app.publish(&fact, &mut out));
-    assert_eq!(out, b"header deposit 5");
+    let mut out = PublishBuf::new();
+    assert!(Publish::new(&mut out).push(b"acct/0", b"header"));
+    app.publish(b"acct/1", &fact, &mut Publish::new(&mut out));
+    assert_eq!(
+        out.iter().collect::<Vec<_>>(),
+        vec![
+            (b"acct/0".as_slice(), b"header".as_slice()),
+            (b"acct/1".as_slice(), b"deposit 5".as_slice()),
+        ]
+    );
 
-    // A fact the application publishes nothing for.
-    let mut out = b"kept".to_vec();
-    assert!(!app.publish(&Fact::Marked(1), &mut out));
-    assert_eq!(out, b"kept");
+    // A fact the application publishes nothing for leaves existing items alone.
+    let mut out = PublishBuf::new();
+    assert!(Publish::new(&mut out).push(b"acct/1", b"kept"));
+    app.publish(b"acct/1", &Fact::Marked(1), &mut Publish::new(&mut out));
+    assert_eq!(
+        out.iter().collect::<Vec<_>>(),
+        vec![(b"acct/1".as_slice(), b"kept".as_slice())]
+    );
+
+    // Multi-topic publication is forwarded verbatim with routing key intact.
+    struct MultiTopic;
+    impl App for MultiTopic {
+        type Command = ();
+        type Query = ();
+        type Fact = u8;
+        type Reply = ();
+        type Answer = ();
+        type Rejection = ();
+        type State = ();
+        fn init(&self, _: zr_core::PartitionId) {}
+        fn decide(&self, _: &(), _: &(), _: &DecideCtx<'_>, _: &mut Vec<u8>) -> Result<(), ()> {
+            Ok(())
+        }
+        fn apply(&self, _: &mut (), _: &u8, _: &mut ApplyCtx<'_>) {}
+        fn query(&self, _: &(), _: &(), _: &QueryCtx<'_>) {}
+        fn publish(&self, key: &[u8], fact: &u8, out: &mut Publish<'_>) {
+            let mut t1 = key.to_vec();
+            t1.extend_from_slice(b"/a");
+            let mut t2 = key.to_vec();
+            t2.extend_from_slice(b"/b");
+            out.push(&t1, &[*fact]);
+            out.push(&t2, &[*fact + 1]);
+        }
+        fn encode_fact(&self, f: &u8, out: &mut Vec<u8>) {
+            out.push(*f);
+        }
+        fn decode_fact(&self, b: &[u8]) -> Result<u8, CodecError> {
+            b.first().copied().ok_or_else(|| CodecError::new("empty"))
+        }
+        fn encode_reply(&self, _: &(), _: &mut Vec<u8>) {}
+        fn decode_reply(&self, _: &[u8]) -> Result<(), CodecError> {
+            Ok(())
+        }
+    }
+    let sealed_multi = Sealed::new(MultiTopic, keys(), [3; NONCE_LEN]);
+    let mut multi_buf = PublishBuf::new();
+    sealed_multi.publish(b"scope", &7, &mut Publish::new(&mut multi_buf));
+    assert_eq!(
+        multi_buf.iter().collect::<Vec<_>>(),
+        vec![
+            (b"scope/a".as_slice(), [7u8].as_slice()),
+            (b"scope/b".as_slice(), [8u8].as_slice()),
+        ]
+    );
+    assert_eq!(sealed_multi.nonces().issued(), 0);
 
     // Nothing was sealed along the way.
     assert_eq!(app.nonces().issued(), 0);
@@ -276,8 +343,14 @@ fn defaults_of_the_wrapped_application_stay_defaults() {
     let app = bare();
     let timer = Timer::new(1, Timestamp(1), Vec::new(), Vec::new());
 
+    let mut pub_buf = PublishBuf::new();
+    assert!(Publish::new(&mut pub_buf).push(b"k", b"kept"));
+    app.publish(b"k", &5, &mut Publish::new(&mut pub_buf));
+    assert_eq!(
+        pub_buf.iter().collect::<Vec<_>>(),
+        vec![(b"k".as_slice(), b"kept".as_slice())]
+    );
     let mut out = b"kept".to_vec();
-    assert!(!app.publish(&5, &mut out));
     assert_eq!(app.on_timer(&9, &timer), None);
     assert_eq!(
         app.decode_command("any", b"thing"),

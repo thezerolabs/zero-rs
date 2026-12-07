@@ -58,10 +58,9 @@ impl App for Touchy {
         state + query
     }
 
-    fn publish(&self, fact: &u64, out: &mut Vec<u8>) -> bool {
+    fn publish(&self, key: &[u8], fact: &u64, out: &mut zr_core::Publish<'_>) {
         assert!(*fact != UNPUBLISHED, "nineteen cannot be published");
-        out.extend_from_slice(&fact.to_le_bytes());
-        true
+        out.push(key, &fact.to_le_bytes());
     }
 
     fn encode_fact(&self, fact: &u64, out: &mut Vec<u8>) {

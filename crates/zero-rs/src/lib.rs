@@ -223,8 +223,8 @@ pub mod testkit {
 /// What most programs need, in one `use`.
 pub mod prelude {
     pub use zr_core::{
-        App, ApplyCtx, CodecError, DecideCtx, IdemKey, Lsn, PartitionId, Position, QueryCtx,
-        Refusal, RefusalCode, Timestamp,
+        App, ApplyCtx, CodecError, DecideCtx, IdemKey, Lsn, PartitionId, Position, Publish,
+        QueryCtx, Refusal, RefusalCode, Timestamp,
     };
     pub use zr_runtime::{Call, Handle, Outcome, Runtime, Subscription};
 

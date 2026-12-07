@@ -137,8 +137,8 @@ impl App for Held {
         self.ledger.query(state, query, ctx)
     }
 
-    fn publish(&self, fact: &Self::Fact, out: &mut Vec<u8>) -> bool {
-        self.ledger.publish(fact, out)
+    fn publish(&self, key: &[u8], fact: &Self::Fact, out: &mut zr_core::Publish<'_>) {
+        self.ledger.publish(key, fact, out);
     }
 
     fn on_timer(&self, state: &Self::State, timer: &Timer) -> Option<Self::Command> {

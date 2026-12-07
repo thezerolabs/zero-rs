@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 
-use zr_core::{App, ApplyCtx, CodecError, DecideCtx, PartitionId, QueryCtx, Timer};
+use zr_core::{App, ApplyCtx, CodecError, DecideCtx, PartitionId, Publish, QueryCtx, Timer};
 
 /// The sample application.
 #[derive(Clone, Copy, Debug, Default)]
@@ -306,21 +306,27 @@ impl App for Ledger {
         })
     }
 
-    fn publish(&self, fact: &Fact, out: &mut Vec<u8>) -> bool {
+    fn publish(&self, key: &[u8], fact: &Fact, out: &mut Publish<'_>) {
+        use std::fmt::Write as _;
         match fact {
             Fact::Deposited(amount) => {
-                out.extend_from_slice(format!("deposited {amount}").as_bytes())
+                out.write(key, |w| {
+                    let _ = write!(w, "deposited {amount}");
+                });
             }
             Fact::Withdrawn(amount) => {
-                out.extend_from_slice(format!("withdrew {amount}").as_bytes())
+                out.write(key, |w| {
+                    let _ = write!(w, "withdrew {amount}");
+                });
             }
             Fact::Reminded { note, .. } => {
-                out.extend_from_slice(b"reminded ");
-                out.extend_from_slice(note);
+                out.write(key, |w| {
+                    w.extend_from_slice(b"reminded ");
+                    w.extend_from_slice(note);
+                });
             }
-            _ => return false,
+            _ => {}
         }
-        true
     }
 
     fn on_timer(&self, _state: &State, timer: &Timer) -> Option<Command> {
@@ -642,14 +648,13 @@ mod tests {
         );
         assert_eq!(facts, [Fact::Deposited(1), Fact::Padded(vec![7, 0, 0xAB])]);
         // A subscriber to the account is told of the deposit alone.
-        let published: Vec<Vec<u8>> = facts
-            .iter()
-            .filter_map(|fact| {
-                let mut out = Vec::new();
-                Ledger.publish(fact, &mut out).then_some(out)
-            })
-            .collect();
-        assert_eq!(published, [b"deposited 1".to_vec()]);
+        let mut buf = zr_core::PublishBuf::new();
+        for fact in &facts {
+            let mut out = Publish::new(&mut buf);
+            Ledger.publish(b"a", fact, &mut out);
+        }
+        let published: Vec<(&[u8], &[u8])> = buf.iter().collect();
+        assert_eq!(published, [(b"a".as_slice(), b"deposited 1".as_slice())]);
         let mut timers = NoTimers;
         for fact in facts.drain(..) {
             let mut actx = ApplyCtx::new(Lsn(1), Timestamp(1000), b"a", false, &mut timers);

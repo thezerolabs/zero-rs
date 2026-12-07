@@ -966,6 +966,7 @@ pub(crate) struct AtomicEngineStats {
     timers_stuck: AtomicU64,
     key_subscription_refusals: AtomicU64,
     timer_refusals: AtomicU64,
+    publish_topic_mismatches: AtomicU64,
     parked: AtomicUsize,
     waiting: AtomicUsize,
     subscriptions: AtomicUsize,
@@ -1017,6 +1018,7 @@ impl AtomicEngineStats {
             timers_stuck,
             key_subscription_refusals,
             timer_refusals,
+            publish_topic_mismatches,
             parked,
             waiting,
             subscriptions,
@@ -1059,6 +1061,8 @@ impl AtomicEngineStats {
         self.key_subscription_refusals
             .store(*key_subscription_refusals, relaxed);
         self.timer_refusals.store(*timer_refusals, relaxed);
+        self.publish_topic_mismatches
+            .store(*publish_topic_mismatches, relaxed);
         self.parked.store(*parked, relaxed);
         self.waiting.store(*waiting, relaxed);
         self.subscriptions.store(*subscriptions, relaxed);
@@ -1104,6 +1108,7 @@ impl AtomicEngineStats {
             timers_stuck: self.timers_stuck.load(relaxed),
             key_subscription_refusals: self.key_subscription_refusals.load(relaxed),
             timer_refusals: self.timer_refusals.load(relaxed),
+            publish_topic_mismatches: self.publish_topic_mismatches.load(relaxed),
             parked: self.parked.load(relaxed),
             waiting: self.waiting.load(relaxed),
             subscriptions: self.subscriptions.load(relaxed),
@@ -1154,6 +1159,7 @@ mod tests {
             timers_stuck: 33,
             key_subscription_refusals: 34,
             timer_refusals: 35,
+            publish_topic_mismatches: 38,
             parked: 28,
             waiting: 14,
             subscriptions: 15,

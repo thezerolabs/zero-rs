@@ -60,12 +60,9 @@ impl App for Multi {
         state.clone()
     }
 
-    fn publish(&self, fact: &Self::Fact, out: &mut Vec<u8>) -> bool {
+    fn publish(&self, key: &[u8], fact: &Self::Fact, out: &mut zr_core::Publish<'_>) {
         if self.publish_all || fact.1 {
-            out.push(fact.0);
-            true
-        } else {
-            false
+            out.push(key, &[fact.0]);
         }
     }
 

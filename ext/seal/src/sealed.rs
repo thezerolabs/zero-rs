@@ -3,7 +3,8 @@
 use std::fmt;
 
 use zr_core::{
-    App, ApplyCtx, BlobRef, CodecError, DecideCtx, PartitionId, QueryCtx, ReadSet, TableSpec, Timer,
+    App, ApplyCtx, BlobRef, CodecError, DecideCtx, PartitionId, Publish, QueryCtx, ReadSet,
+    TableSpec, Timer,
 };
 
 use crate::envelope::{self, Kind, OpenError, SealError};
@@ -275,8 +276,8 @@ impl<A: App, N: NonceSource> App for Sealed<A, N> {
         self.inner.query(state, query, ctx)
     }
 
-    fn publish(&self, fact: &Self::Fact, out: &mut Vec<u8>) -> bool {
-        self.inner.publish(fact, out)
+    fn publish(&self, key: &[u8], fact: &Self::Fact, out: &mut Publish<'_>) {
+        self.inner.publish(key, fact, out);
     }
 
     fn on_timer(&self, state: &Self::State, timer: &Timer) -> Option<Self::Command> {

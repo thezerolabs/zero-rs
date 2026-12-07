@@ -152,8 +152,8 @@ impl App for ServedLedger {
         self.0.query(state, query, ctx)
     }
 
-    fn publish(&self, fact: &LedgerFact, out: &mut Vec<u8>) -> bool {
-        self.0.publish(fact, out)
+    fn publish(&self, key: &[u8], fact: &LedgerFact, out: &mut zr_core::Publish<'_>) {
+        self.0.publish(key, fact, out);
     }
 
     fn on_timer(&self, state: &State, timer: &Timer) -> Option<Command> {
@@ -1870,9 +1870,12 @@ impl Served {
                 let Ok(fact) = app.decode_fact(bytes) else {
                     break;
                 };
-                let mut body = Vec::new();
-                if app.publish(&fact, &mut body) {
-                    items.push((fact_id, body));
+                let mut buf = zr_core::PublishBuf::new();
+                app.publish(view.key, &fact, &mut zr_core::Publish::new(&mut buf));
+                for (topic, body) in buf.iter() {
+                    if topic == key {
+                        items.push((fact_id, body.to_vec()));
+                    }
                 }
             }
             items
@@ -2054,9 +2057,13 @@ impl Served {
                 let Ok(fact) = self.app.decode_fact(bytes) else {
                     break;
                 };
-                let mut body = Vec::new();
-                if self.app.publish(&fact, &mut body) {
-                    items.push((fact_id, body));
+                let mut buf = zr_core::PublishBuf::new();
+                self.app
+                    .publish(view.key, &fact, &mut zr_core::Publish::new(&mut buf));
+                for (topic, body) in buf.iter() {
+                    if topic == key {
+                        items.push((fact_id, body.to_vec()));
+                    }
                 }
             }
             items

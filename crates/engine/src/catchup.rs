@@ -24,8 +24,31 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use bytes::Bytes;
 use zr_core::record::RecordView;
 use zr_core::{
-    App, CodecError, Fact, LogError, LogReader, Lsn, Mark, PartitionId, Place, Position,
+    App, CodecError, Fact, LogError, LogReader, Lsn, Mark, PartitionId, PartitionRule, Place,
+    PlacementKeyError, Position, Publish, PublishBuf,
 };
+
+/// Returns whether `topic` shares the byte-for-byte placement key of `key`
+/// under `rule`.
+///
+/// Under [`PartitionRule::WholeKey`], this requires exact equality
+/// `topic == key`. Under [`PartitionRule::Prefix`], both `key` and `topic`
+/// must produce valid placement keys (`1..=255` bytes) that are identical byte
+/// for byte.
+#[inline]
+pub(crate) fn same_placement_key(
+    rule: PartitionRule,
+    key_pk: Result<&[u8], PlacementKeyError>,
+    key: &[u8],
+    topic: &[u8],
+) -> bool {
+    match rule {
+        PartitionRule::WholeKey => topic == key,
+        PartitionRule::Prefix { .. } => {
+            matches!((key_pk, rule.placement_key(topic)), (Ok(a), Ok(b)) if a == b)
+        }
+    }
+}
 
 /// High bit set on [`CatchUp::id`] for floor-hash check parts so
 /// [`Engine::caught_up`](crate::Engine::caught_up) tells them apart from
@@ -482,8 +505,16 @@ pub struct CatchUpFollower<T> {
     /// The position and the error of the last read that ended parts as
     /// damaged, until the driver takes them for health.
     damage: Option<(Lsn, String)>,
-    body: Vec<u8>,
-    items: Vec<(Fact, Bytes)>,
+    /// Partition rule governing placement-key selection and topic checks.
+    rule: PartitionRule,
+    /// Cumulative emitted topics rejected during catch-up for mismatched or
+    /// invalid placement keys.
+    publish_topic_mismatches: u64,
+    /// Unreported topic mismatches accumulated since the last
+    /// [`CatchUpFollower::take_publish_topic_mismatches`] call.
+    pending_mismatches: u64,
+    publish_buf: PublishBuf,
+    items: Vec<(Bytes, Fact, Bytes)>,
 }
 
 impl<T> CatchUpFollower<T> {
@@ -491,6 +522,10 @@ impl<T> CatchUpFollower<T> {
     /// Catch-ups far apart in the log each keep a reader of their own, up to
     /// as many as there are; with none, every catch-up that needs the log
     /// fails as released.
+    ///
+    /// Uses [`PartitionRule::WholeKey`] by default; call
+    /// [`CatchUpFollower::with_partition_rule`] when the partition uses a
+    /// prefix rule.
     pub fn new(readers: Vec<Box<dyn LogReader>>) -> CatchUpFollower<T> {
         CatchUpFollower {
             readers: readers
@@ -509,9 +544,37 @@ impl<T> CatchUpFollower<T> {
             floor_hashes: BTreeMap::new(),
             floor_order: VecDeque::new(),
             damage: None,
-            body: Vec::new(),
+            rule: PartitionRule::WholeKey,
+            publish_topic_mismatches: 0,
+            pending_mismatches: 0,
+            publish_buf: PublishBuf::new(),
             items: Vec::new(),
         }
+    }
+
+    /// Sets the partition's [`PartitionRule`] used to match log records by
+    /// placement key and reject emitted topics from other placement keys.
+    pub fn with_partition_rule(mut self, rule: PartitionRule) -> CatchUpFollower<T> {
+        self.rule = rule;
+        self
+    }
+
+    /// The [`PartitionRule`] used by this follower.
+    pub fn partition_rule(&self) -> PartitionRule {
+        self.rule
+    }
+
+    /// Total emitted topics dropped by this follower because their placement
+    /// key did not match the record's placement key byte for byte.
+    pub fn publish_topic_mismatches(&self) -> u64 {
+        self.publish_topic_mismatches
+    }
+
+    /// Returns and clears the count of emitted topic placement-key mismatches
+    /// observed since the previous call, leaving
+    /// [`CatchUpFollower::publish_topic_mismatches`] unchanged.
+    pub fn take_publish_topic_mismatches(&mut self) -> u64 {
+        std::mem::take(&mut self.pending_mismatches)
     }
 
     /// Takes on a part of a catch-up or a floor check.
@@ -628,7 +691,7 @@ impl<T> CatchUpFollower<T> {
             reader.at = Lsn::ZERO;
         }
         self.turn = 0;
-        self.body.clear();
+        self.publish_buf.clear();
         self.items.clear();
     }
 
@@ -826,25 +889,33 @@ impl<T> CatchUpFollower<T> {
             }
             return true;
         };
-        let mut by_key: HashMap<Bytes, Vec<usize>> = HashMap::new();
+        let rule = self.rule;
+        let mut by_placement: HashMap<Bytes, Vec<usize>> = HashMap::new();
         for &k in &cohort {
-            by_key.entry(self.jobs[k].key.clone()).or_default().push(k);
+            if let Ok(pk) = rule.placement_key(&self.jobs[k].key) {
+                let pk_bytes = self.jobs[k].key.slice_ref(pk);
+                by_placement.entry(pk_bytes).or_default().push(k);
+            }
         }
         let max = (hi.0 - lo.0 + 1) as usize;
         let jobs = &mut self.jobs;
-        let body = &mut self.body;
+        let publish_buf = &mut self.publish_buf;
         let items = &mut self.items;
         let reader = &mut self.readers[r];
         let mut last = None;
+        let mut mismatches = 0u64;
         let result = read_records(reader.reader.as_mut(), lo, max, |lsn, payload| {
             let view =
                 RecordView::parse(payload).map_err(|error| EngineError::Record { lsn, error })?;
-            if let Some(ks) = by_key.get(view.key)
+            let key_pk = rule.placement_key(view.key);
+            if let Ok(rec_pk) = key_pk
+                && let Some(ks) = by_placement.get(rec_pk)
                 && ks
                     .iter()
                     .any(|&k| jobs[k].next <= lsn && lsn <= jobs[k].mark)
             {
                 items.clear();
+                let mut rec_mismatches = 0u64;
                 for (idx, bytes) in view.facts().enumerate() {
                     let fact = app
                         .decode_fact(bytes)
@@ -856,16 +927,33 @@ impl<T> CatchUpFollower<T> {
                             lsn,
                             error: CodecError::new("record fact index out of range"),
                         })?;
-                    body.clear();
-                    if app.publish(&fact, body) {
-                        items.push((index, Bytes::copy_from_slice(body)));
+                    publish_buf.clear();
+                    let mut out = Publish::new(publish_buf);
+                    app.publish(view.key, &fact, &mut out);
+                    for (topic, body_bytes) in publish_buf.iter() {
+                        if !same_placement_key(rule, key_pk, view.key, topic) {
+                            rec_mismatches = rec_mismatches.saturating_add(1);
+                            continue;
+                        }
+                        let topic_bytes = ks.iter().find_map(|&k| {
+                            let job = &jobs[k];
+                            (job.next <= lsn
+                                && lsn <= job.mark
+                                && job.key.as_ref() == topic
+                                && !job.skips(lsn, index))
+                            .then(|| job.key.clone())
+                        });
+                        if let Some(topic_bytes) = topic_bytes {
+                            items.push((topic_bytes, index, Bytes::copy_from_slice(body_bytes)));
+                        }
                     }
                 }
+                mismatches = mismatches.saturating_add(rec_mismatches);
                 for &k in ks {
                     let job = &mut jobs[k];
                     if job.next <= lsn && lsn <= job.mark {
-                        for (fact, item) in items.iter() {
-                            if job.skips(lsn, *fact) {
+                        for (topic, fact, item) in items.iter() {
+                            if *topic != job.key || job.skips(lsn, *fact) {
                                 continue;
                             }
                             job.pending.push_back(Item {
@@ -881,6 +969,11 @@ impl<T> CatchUpFollower<T> {
             last = Some(lsn);
             Ok(())
         });
+        if mismatches > 0 {
+            self.publish_topic_mismatches =
+                self.publish_topic_mismatches.saturating_add(mismatches);
+            self.pending_mismatches = self.pending_mismatches.saturating_add(mismatches);
+        }
         reader.at = match (&result, last) {
             (Ok(_), Some(last)) => last.next(),
             (Ok(_), None) => reader.at,

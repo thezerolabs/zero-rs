@@ -357,9 +357,8 @@ impl App for Echo {
         query.clone()
     }
 
-    fn publish(&self, fact: &Vec<u8>, out: &mut Vec<u8>) -> bool {
-        out.extend_from_slice(fact);
-        true
+    fn publish(&self, key: &[u8], fact: &Vec<u8>, out: &mut zr_core::Publish<'_>) {
+        out.push(key, fact);
     }
 
     fn encode_fact(&self, fact: &Vec<u8>, out: &mut Vec<u8>) {
@@ -3655,9 +3654,16 @@ mod tests {
             Echo.decode_command("publish", b"note"),
             Ok(b"note".to_vec())
         );
-        let mut published = Vec::new();
-        assert!(Echo.publish(&b"note".to_vec(), &mut published));
-        assert_eq!(published, b"note");
+        let mut published = zr_core::PublishBuf::new();
+        Echo.publish(
+            b"k",
+            &b"note".to_vec(),
+            &mut zr_core::Publish::new(&mut published),
+        );
+        assert_eq!(
+            published.iter().collect::<Vec<_>>(),
+            vec![(b"k".as_slice(), b"note".as_slice())]
+        );
     }
 
     #[test]

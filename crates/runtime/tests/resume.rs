@@ -698,12 +698,9 @@ impl zr_core::App for MultiFact {
     ) -> Self::Answer {
     }
 
-    fn publish(&self, fact: &Self::Fact, out: &mut Vec<u8>) -> bool {
+    fn publish(&self, key: &[u8], fact: &Self::Fact, out: &mut zr_core::Publish<'_>) {
         if fact.1 {
-            out.push(fact.0);
-            true
-        } else {
-            false
+            out.push(key, &[fact.0]);
         }
     }
 

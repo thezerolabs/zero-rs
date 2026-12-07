@@ -72,11 +72,10 @@ impl App for Fickle {
         *state
     }
 
-    fn publish(&self, fact: &u64, out: &mut Vec<u8>) -> bool {
+    fn publish(&self, key: &[u8], fact: &u64, out: &mut zr_core::Publish<'_>) {
         let fails = *fact == UNPUBLISHED && self.publish_fails.load(Ordering::SeqCst);
         assert!(!fails, "nineteen cannot be published");
-        out.extend_from_slice(&fact.to_le_bytes());
-        true
+        out.push(key, &fact.to_le_bytes());
     }
 
     fn encode_fact(&self, fact: &u64, out: &mut Vec<u8>) {

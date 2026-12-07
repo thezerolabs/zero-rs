@@ -1883,8 +1883,9 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         }
         if self.catch_ups() {
             // What a subscriber caught up on lets the engine release what
-            // it held for it.
+            // it held for it, and may add topic mismatch counts.
             self.release();
+            self.publish();
             worked = true;
         }
         if self.system.is_some() {
@@ -2230,7 +2231,9 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 let readers = (0..CATCH_UP_READERS)
                     .filter_map(|_| committed_reader(&self.open, &point).ok())
                     .collect();
-                self.catch_up = Some(CatchUpFollower::new(readers));
+                self.catch_up = Some(
+                    CatchUpFollower::new(readers).with_partition_rule(self.shared.placement.rule()),
+                );
                 if self.tables.is_some() {
                     // Take the copy's initial version before this turn's
                     // intake so the first command can read directly from memory.
@@ -2415,6 +2418,11 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         // `take_damage` would give, is not shown.
         while let Some((id, through, how)) = follower.take_done() {
             engine.caught_up(id, through, how);
+            worked = true;
+        }
+        let mismatches = follower.take_publish_topic_mismatches();
+        if mismatches > 0 {
+            engine.note_publish_topic_mismatches(mismatches);
             worked = true;
         }
         self.wake_edges();
@@ -3140,6 +3148,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         let open = counted_readers(dirs.log.clone(), &tally);
         let engine_cfg = EngineConfig {
             partition,
+            partition_rule: placement.rule(),
             ..cfg.engine.clone()
         };
         let (tx, inbox, point, base) = if let (true, Some(first)) = (cfg.local_memory, cfg.pin_from)
@@ -3306,7 +3315,10 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             (tx, inbox, point, base)
         };
         let reader = || committed_reader(&open, &point).map_err(|e| failed(e.into()));
-        let mut part = PartFollowers::new(partition, CatchUpFollower::new(Vec::new()));
+        let mut part = PartFollowers::new(
+            partition,
+            CatchUpFollower::new(Vec::new()).with_partition_rule(placement.rule()),
+        );
         let mut newest = Lsn::ZERO;
         if let Some(dir) = snapshots {
             let begin = StandbyStart {

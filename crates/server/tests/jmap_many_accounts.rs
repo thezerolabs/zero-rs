@@ -97,13 +97,12 @@ impl App for Changes {
         json!({ "accounts": accounts, "username": &*principal }).to_string()
     }
 
-    fn publish(&self, change: &Change, out: &mut Vec<u8>) -> bool {
+    fn publish(&self, key: &[u8], change: &Change, out: &mut zr_core::Publish<'_>) {
         let body = json!({
             "@type": "StateChange",
             "changed": { &change.account: { &change.kind: &change.state } },
         });
-        out.extend_from_slice(body.to_string().as_bytes());
-        true
+        out.push(key, body.to_string().as_bytes());
     }
 
     fn encode_fact(&self, change: &Change, out: &mut Vec<u8>) {

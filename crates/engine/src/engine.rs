@@ -16,11 +16,14 @@ use zr_core::record::{
 };
 use zr_core::{
     App, DecideCtx, Fact, Follow, Hooks, IdemKey, Log, LogError, LogReader, Lsn, Mark, Next,
-    PartitionId, Place, Position, Promise, QueryCtx, ReadSet, Records, Refusal, RefusalCode,
-    Release, Run, RunKind, StateVersion, TableId, TableSpec, Timer, TimerPlan, Timestamp, limits,
+    PartitionId, PartitionRule, Place, Position, Promise, Publish, PublishBuf, QueryCtx, ReadSet,
+    Records, Refusal, RefusalCode, Release, Run, RunKind, StateVersion, TableId, TableSpec, Timer,
+    TimerPlan, Timestamp, limits,
 };
 
-use crate::catchup::{CHECK_BIT, CatchUp, CaughtUp, Job, Jobs, MAX_PASSES, Part, SPLICE_MAX};
+use crate::catchup::{
+    CHECK_BIT, CatchUp, CaughtUp, Job, Jobs, MAX_PASSES, Part, SPLICE_MAX, same_placement_key,
+};
 use crate::error::EngineError;
 use crate::gather::Gather;
 use crate::idem::Place as IdemPlace;
@@ -212,6 +215,10 @@ pub struct EngineConfig {
     /// until normal `idem_entries` or `idem_bytes` eviction. Ignored while
     /// `idem_scope` is false. Defaults to `Some(65_536)`.
     pub idem_legacy_max_records: Option<u64>,
+    /// Partition rule governing how [`App::publish`] topic placement keys are
+    /// extracted and checked byte for byte against each command's routing key.
+    /// Defaults to [`PartitionRule::WholeKey`].
+    pub partition_rule: PartitionRule,
 }
 
 impl EngineConfig {
@@ -261,6 +268,7 @@ impl Default for EngineConfig {
             max_timers: 65_536,
             max_timer_bytes: 64 << 10,
             idem_legacy_max_records: Some(65_536),
+            partition_rule: PartitionRule::WholeKey,
         }
     }
 }
@@ -706,6 +714,11 @@ pub struct EngineStats {
     /// Commands or fired timers refused because a timer exceeded `max_timers`
     /// or `max_timer_bytes`.
     pub timer_refusals: u64,
+    /// Published items dropped because their topic's placement key did not
+    /// match the command's placement key byte for byte (or was invalid under
+    /// the partition's rule), including catch-up counts folded in by the
+    /// driver.
+    pub publish_topic_mismatches: u64,
     /// Requests set aside, now.
     pub parked: usize,
     /// Answers to requests not yet out, now: those waiting for the disk, and
@@ -1266,15 +1279,14 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     /// table holds any entry for one scope. Empty when it is not taken; a
     /// scope taken is never empty.
     scope: Vec<u8>,
-    body: Vec<u8>,
+    publish_buf: PublishBuf,
     buf_trim: BufferTrim,
     timer_plan: TimerPlan,
-    /// The published items of the most recent record that had subscribers, so
-    /// a resume inside the last assigned record in this run is served without
-    /// waiting for durability.
+    /// The published `(topic, fact, body)` items of the most recent record for
+    /// topics that had subscribers or catch-ups, so a resume inside the last
+    /// assigned record in this run is served without waiting for durability.
     last_lsn: Lsn,
-    last_key: Vec<u8>,
-    last_items: Vec<(Fact, Bytes)>,
+    last_items: Vec<(Bytes, Fact, Bytes)>,
     lagging: Vec<T>,
     stats: EngineStats,
     /// For an application with tables: the engine's table, its loads and
@@ -1469,11 +1481,10 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             wanted: 0,
             reply: Vec::new(),
             scope: Vec::new(),
-            body: Vec::new(),
+            publish_buf: PublishBuf::new(),
             buf_trim: BufferTrim::default(),
             timer_plan: TimerPlan::new(),
             last_lsn: Lsn::ZERO,
-            last_key: Vec::new(),
             last_items: Vec::new(),
             lagging: Vec::new(),
             stats: EngineStats::default(),
@@ -1785,7 +1796,15 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         self.building.capacity()
             + self.encoded.capacity()
             + self.reply.capacity()
-            + self.body.capacity()
+            + self.publish_buf.bytes_capacity()
+    }
+
+    /// Adds catch-up topic placement-key mismatches reported by a
+    /// [`CatchUpFollower`](crate::CatchUpFollower) to
+    /// [`EngineStats::publish_topic_mismatches`].
+    pub fn note_publish_topic_mismatches(&mut self, count: u64) {
+        self.stats.publish_topic_mismatches =
+            self.stats.publish_topic_mismatches.saturating_add(count);
     }
 
     /// Counters and gauges.
@@ -2700,7 +2719,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         if let Some(asked_fact) = skip
             && mark.lsn() == self.assigned
             && self.last_lsn == mark.lsn()
-            && self.last_key.as_slice() == key
+            && self.last_items.iter().any(|(t, _, _)| t.as_ref() == key)
         {
             if self.subscriptions() >= self.cfg.max_subscriptions {
                 return self.refuse(token, Refusal::overloaded(self.cfg.retry_after_ms));
@@ -2714,7 +2733,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             let remaining = self
                 .last_items
                 .iter()
-                .filter(|(fi, _)| *fi > asked_fact)
+                .filter(|(t, fi, _)| t.as_ref() == key && *fi > asked_fact)
                 .count();
             let topic = Bytes::copy_from_slice(key);
             if self.pushes + remaining > self.cfg.max_pushes {
@@ -2732,9 +2751,9 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 return;
             }
             for i in 0..self.last_items.len() {
-                let fi = self.last_items[i].0;
-                if fi > asked_fact {
-                    let body = self.last_items[i].1.clone();
+                if self.last_items[i].0.as_ref() == key && self.last_items[i].1 > asked_fact {
+                    let fi = self.last_items[i].1;
+                    let body = self.last_items[i].2.clone();
                     self.pushes += 1;
                     self.stats.pushes += 1;
                     self.push_held(
@@ -3635,20 +3654,16 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 self.reply.clear();
                 self.reply.shrink_to(tr);
             }
-            if self.body.capacity() > ty {
-                self.body.clear();
-                self.body.shrink_to(ty);
+            if self.publish_buf.bytes_capacity() > ty {
+                self.publish_buf.shrink_bytes_to(ty);
             }
             if self.last_lsn < self.assigned {
                 self.last_lsn = Lsn::ZERO;
-                self.last_key.clear();
-                self.last_key.shrink_to(0);
                 self.last_items.clear();
                 self.last_items.shrink_to(0);
             }
         } else if self.last_lsn < self.assigned && !self.last_items.is_empty() {
             self.last_lsn = Lsn::ZERO;
-            self.last_key.clear();
             self.last_items.clear();
         }
     }
@@ -4281,35 +4296,61 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         Err((Cause::Limit, breach.refusal(self.cfg.retry_after_ms)))
     }
 
-    /// Queues, for each subscriber of `key`, what the application publishes
-    /// for the facts just recorded.
+    /// Queues, for each matching subscriber, every valid `(topic, body)` pair
+    /// the application publishes for the facts just recorded under `key`.
     fn publish(&mut self, key: &[u8], position: Position) {
-        if self.subs.get(key).is_none()
-            && self.mem_subs.get(key).is_none()
-            && !self.jobs.has_key(key)
-        {
+        if (self.subs.len() | self.mem_subs.len() | self.jobs.len()) == 0 {
             if self.last_lsn != Lsn::ZERO {
                 self.last_lsn = Lsn::ZERO;
-                self.last_key.clear();
                 self.last_items.clear();
             }
             return;
         }
         self.last_lsn = position.lsn;
-        self.last_key.clear();
-        self.last_key.extend_from_slice(key);
         self.last_items.clear();
+        let rule = self.cfg.partition_rule;
+        let key_pk = rule.placement_key(key);
         let facts = std::mem::take(&mut self.facts);
+        let mut publish_buf = std::mem::take(&mut self.publish_buf);
+        let mut any_lagged = false;
         for (idx, fact) in facts.iter().enumerate() {
             let fact_id = Fact::index(idx as u32);
-            self.body.clear();
-            if self.core.app.publish(fact, &mut self.body) {
-                self.buf_trim.note_body(self.body.len());
-                let body = Bytes::copy_from_slice(&self.body);
-                self.last_items.push((fact_id, body.clone()));
-                self.push_to_subscribers(key, Place::new(position, fact_id), body);
+            publish_buf.clear();
+            let mut out = Publish::new(&mut publish_buf);
+            self.core.app.publish(key, fact, &mut out);
+            if publish_buf.is_empty() {
+                continue;
+            }
+            self.buf_trim.note_body(publish_buf.bytes_len());
+            let place = Place::new(position, fact_id);
+            for (topic, raw) in publish_buf.iter() {
+                if !same_placement_key(rule, key_pk, key, topic) {
+                    self.stats.publish_topic_mismatches =
+                        self.stats.publish_topic_mismatches.saturating_add(1);
+                    continue;
+                }
+                let mut body = None;
+                let (matched_topic, lagged) =
+                    self.deliver_to_subscribers(topic, place, &mut body, raw);
+                if lagged {
+                    any_lagged = true;
+                }
+                let cache_topic = matched_topic.or_else(|| {
+                    if any_lagged {
+                        self.last_items
+                            .iter()
+                            .find_map(|(t, _, _)| (t.as_ref() == topic).then(|| t.clone()))
+                    } else {
+                        None
+                    }
+                });
+                if let Some(topic_bytes) = cache_topic {
+                    let body = body.unwrap_or_else(|| Bytes::copy_from_slice(raw));
+                    self.last_items.push((topic_bytes, fact_id, body));
+                }
             }
         }
+        self.publish_buf = publish_buf;
         self.facts = facts;
     }
 
@@ -4318,18 +4359,40 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// here, at the moment it is produced. A subscriber there is no room for
     /// is told it lagged and removed.
     fn push_to_subscribers(&mut self, key: &[u8], place: Place, body: Bytes) {
+        let mut slot = Some(body);
+        let _ = self.deliver_to_subscribers(key, place, &mut slot, &[]);
+    }
+
+    /// Delivers `body` (materializing it lazily from `raw` on first matching
+    /// subscriber or catch-up job) to every live subscriber and active catch-up
+    /// of `key`. Returns an existing `Bytes` copy of `key` when any matched,
+    /// together with whether any subscriber or catch-up lagged.
+    fn deliver_to_subscribers(
+        &mut self,
+        key: &[u8],
+        place: Place,
+        body: &mut Option<Bytes>,
+        raw: &[u8],
+    ) -> (Option<Bytes>, bool) {
         let gate = self.gate();
-        if self.jobs.has_key(key) {
+        let mut matched_topic: Option<Bytes> = None;
+        let mut lagged = false;
+        let has_job = self.jobs.has_key(key);
+        if has_job {
+            let shared = body.get_or_insert_with(|| Bytes::copy_from_slice(raw));
             let mut over = std::mem::take(&mut self.over);
             self.jobs.park(
                 key,
                 gate,
                 place,
-                &body,
+                shared,
                 self.cfg.max_parked,
                 self.cfg.max_parked_bytes,
                 &mut over,
             );
+            if !over.is_empty() {
+                lagged = true;
+            }
             for id in over.drain(..) {
                 self.lag_catch_up(id);
             }
@@ -4345,6 +4408,10 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 continue;
             };
             let topic = topic.clone();
+            if matched_topic.is_none() {
+                matched_topic = Some(topic.clone());
+            }
+            let shared = body.get_or_insert_with(|| Bytes::copy_from_slice(raw));
             for (token, _) in sub.iter() {
                 if self.pushes >= self.cfg.max_pushes {
                     self.lagging.push(token.clone());
@@ -4366,12 +4433,13 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                     outcome: Outcome::Push {
                         key: topic.clone(),
                         place,
-                        body: body.clone(),
+                        body: shared.clone(),
                     },
                 });
             }
             while let Some(token) = self.lagging.pop() {
                 if self.subs_at(at).remove(key, &token) {
+                    lagged = true;
                     self.stats.lagged += 1;
                     self.push_held(
                         at,
@@ -4386,6 +4454,10 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 }
             }
         }
+        if has_job && matched_topic.is_none() {
+            matched_topic = Some(Bytes::copy_from_slice(key));
+        }
+        (matched_topic, lagged)
     }
 
     fn is_subscribed(&self, token: &T, key: &[u8]) -> bool {
@@ -4681,7 +4753,6 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             return;
         }
         self.last_lsn = Lsn::ZERO;
-        self.last_key.clear();
         self.last_items.clear();
         // Queue every waiting checked resume's unqueued `Subscribed` into its
         // held queue before taking and recounting the held queues below.
@@ -5637,7 +5708,6 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             }
         }
         self.last_lsn = Lsn::ZERO;
-        self.last_key.clear();
         self.last_items.clear();
         self.tables.as_deref_mut().expect(TABLES).wait = None;
         Ok(())
@@ -6765,10 +6835,11 @@ mod tests {
 
         fn query(&self, _state: &(), _query: &(), _ctx: &QueryCtx<'_>) {}
 
-        fn publish(&self, fact: &usize, out: &mut Vec<u8>) -> bool {
+        fn publish(&self, key: &[u8], fact: &usize, out: &mut Publish<'_>) {
             let len = if *fact == 0 { self.default_body } else { *fact };
-            out.resize(len, 0x5A);
-            true
+            out.write(key, |w| {
+                w.fill(0x5A, len);
+            });
         }
 
         fn encode_fact(&self, fact: &usize, out: &mut Vec<u8>) {

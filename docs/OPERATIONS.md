@@ -315,9 +315,11 @@ Embedded callers access additional counters not emitted on `GET /metrics`:
     `loads`, `loads_dropped` (read below version `R` and retried),
     `table_refusals`, `evicted`, `limit_breaches`, `limit_rebuilds`,
     `window_nanos`, `parked`.
-  - Timer and per-key subscription limit counters: `timer_retries`,
-    `timers_stuck`, `key_subscription_refusals`, `timer_refusals`,
-    `max_timers`, `max_timer_bytes`.
+  - Timer, per-key subscription limit, and publish topic counters:
+    `timer_retries`, `timers_stuck`, `key_subscription_refusals`,
+    `timer_refusals`, `publish_topic_mismatches` (items dropped when a
+    published topic's placement key does not match the command's placement key
+    byte for byte), `max_timers`, `max_timer_bytes`.
 - **`EdgeStats`** (`Server::edge_stats`): `gateway` (`GatewayStats`: `routed`,
   `too_large`, `too_early`, `bookkeeping`, `checks`, `backend`, `dropped`),
   `connections`, `address_refused`, `udp_read_errors`, `dead`, `protocols`

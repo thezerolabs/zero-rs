@@ -11,7 +11,7 @@
 //! order in which items are put in, so the subscriber gets them in order
 //! (D270).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread::Thread;
 
@@ -32,9 +32,12 @@ pub(crate) type Report = (u64, Lsn, CaughtUp);
 pub(crate) struct CatchUpLink<A: App> {
     parts: Mutex<Vec<CatchUp<Stamped<A>>>>,
     reports: Mutex<Vec<Report>>,
-    /// Whether `reports` has any. The partition looks at it on every turn
-    /// and before it sleeps.
+    /// Whether `reports` or `mismatches` has pending updates. The partition
+    /// looks at it on every turn and before it sleeps.
     has_reports: AtomicBool,
+    /// Emitted catch-up topic mismatches waiting to be folded into
+    /// `EngineStats::publish_topic_mismatches`.
+    mismatches: AtomicU64,
     /// The follower thread, woken when there is a part for it.
     pub(crate) follower: OnceLock<Thread>,
 }
@@ -51,6 +54,7 @@ impl<A: App> CatchUpLink<A> {
             parts: Mutex::new(Vec::new()),
             reports: Mutex::new(Vec::new()),
             has_reports: AtomicBool::new(false),
+            mismatches: AtomicU64::new(0),
             follower: OnceLock::new(),
         }
     }
@@ -90,6 +94,20 @@ impl<A: App> CatchUpLink<A> {
         let mut reports = lock(&self.reports);
         self.has_reports.store(false, Ordering::SeqCst);
         std::mem::take(&mut *reports)
+    }
+
+    /// The follower's side: adds catch-up topic placement-key mismatches for
+    /// the partition to fold into its engine counters.
+    pub(crate) fn add_mismatches(&self, count: u64) {
+        if count > 0 {
+            self.mismatches.fetch_add(count, Ordering::SeqCst);
+            self.has_reports.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// The partition's side: drains catch-up topic placement-key mismatches.
+    pub(crate) fn take_mismatches(&self) -> u64 {
+        self.mismatches.swap(0, Ordering::SeqCst)
     }
 }
 

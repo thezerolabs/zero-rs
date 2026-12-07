@@ -805,6 +805,7 @@ mod tests {
                 timers_stuck: base + 36,
                 key_subscription_refusals: base + 37,
                 timer_refusals: base + 38,
+                publish_topic_mismatches: base + 41,
                 parked: base as usize + 31,
                 waiting: base as usize + 14,
                 subscriptions: base as usize + 15,

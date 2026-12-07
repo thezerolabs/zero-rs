@@ -539,6 +539,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             let failed = |error| RuntimeError::Partition { partition, error };
             let engine_cfg = EngineConfig {
                 partition,
+                partition_rule: rule,
                 ..cfg.engine.clone()
             };
             let (meta, local_tx) = if let (true, Some(first)) = (cfg.local_memory, cfg.pin_from) {
@@ -719,7 +720,10 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             let catch_up = (0..CATCH_UP_READERS)
                 .map(|_| reader())
                 .collect::<Result<Vec<_>, _>>()?;
-            let mut part = PartFollowers::new(partition, CatchUpFollower::new(catch_up));
+            let mut part = PartFollowers::new(
+                partition,
+                CatchUpFollower::new(catch_up).with_partition_rule(rule),
+            );
             part.scrub = scrub.and_then(|scrub| {
                 crate::scrub::Paced::new(scrub, &cfg, scrub_shares, std::time::Instant::now())
             });

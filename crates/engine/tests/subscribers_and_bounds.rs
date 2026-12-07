@@ -282,11 +282,12 @@ impl App for PubApp {
 
     fn query(&self, _state: &(), _query: &(), _ctx: &QueryCtx<'_>) {}
 
-    fn publish(&self, fact: &usize, out: &mut Vec<u8>) -> bool {
+    fn publish(&self, key: &[u8], fact: &usize, out: &mut zr_core::Publish<'_>) {
         self.publishes.fetch_add(1, Ordering::Relaxed);
         let len = if *fact == 0 { self.payload_len } else { *fact };
-        out.resize(len, 0x5A);
-        true
+        out.write(key, |w| {
+            w.fill(0x5A, len);
+        });
     }
 
     fn encode_fact(&self, fact: &usize, out: &mut Vec<u8>) {

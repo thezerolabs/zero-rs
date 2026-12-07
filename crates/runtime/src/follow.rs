@@ -1285,6 +1285,11 @@ impl<A: App> PartFollowers<A> {
             part.catch_up.report(report);
             reported = true;
         }
+        let mismatches = self.catch_up.take_publish_topic_mismatches();
+        if mismatches > 0 {
+            part.catch_up.add_mismatches(mismatches);
+            reported = true;
+        }
         if reported {
             part.wake();
         }

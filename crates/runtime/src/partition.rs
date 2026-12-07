@@ -311,6 +311,10 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             for (id, through, how) in link.take_reports() {
                 self.engine.caught_up(id, through, how);
             }
+            let mismatches = link.take_mismatches();
+            if mismatches > 0 {
+                self.engine.note_publish_topic_mismatches(mismatches);
+            }
             worked = true;
         }
         if let Some(tables) = &mut self.tables {

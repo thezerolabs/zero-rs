@@ -1,8 +1,12 @@
 //! The application: commands in, facts out.
 
 use std::fmt;
+use std::io;
+use std::iter::FusedIterator;
 
 use crate::error::CodecError;
+#[cfg(doc)]
+use crate::ids::PartitionRule;
 use crate::ids::{Lsn, PartitionId, Timestamp};
 use crate::state::{ReadSet, StateRead, StateWrite, TableSpec, no_tables, no_tables_mut};
 
@@ -82,22 +86,34 @@ pub trait App: Send + Sync + Sized + 'static {
     /// something that could still be lost.
     fn query(&self, state: &Self::State, query: &Self::Query, ctx: &QueryCtx<'_>) -> Self::Answer;
 
-    /// Says what the subscribers of a key are sent when a fact is recorded
-    /// for that key: write the item to `out` and return `true`, or return
-    /// `false` to send nothing for this fact, which is the default.
+    /// Says which topics and bodies subscribers are sent when `fact` is
+    /// recorded under routing key `key`. Write zero or more `(topic, body)`
+    /// pairs to `out`; the default publishes nothing.
     ///
-    /// Called only when the key has subscribers, once for each fact of a
-    /// record, in the order the record holds them. The item is sent once the
-    /// fact is durable (under relaxed durability, at once) and is numbered by
-    /// the fact's index in the record, whatever `publish` returns for the
-    /// other facts. It is called again on the same fact, decoded from the log,
-    /// whenever a subscriber catches up, on whichever replica serves it, after
-    /// a restart and under a later version of the application. So it must
-    /// depend on the fact alone and give the same item each time for one
-    /// version of the application.
-    fn publish(&self, _fact: &Self::Fact, _out: &mut Vec<u8>) -> bool {
-        false
-    }
+    /// An application that publishes under the command's routing key names
+    /// `key` as the topic. A fact that updates more than one table or stream
+    /// within the same placement scope may emit multiple topics.
+    ///
+    /// Two rules govern emitted topics:
+    ///
+    /// * The topics and bodies must depend on `key` and `fact` alone. `publish`
+    ///   is called again on the same fact, decoded from the log, whenever a
+    ///   subscriber catches up, on whichever replica serves it, after a restart
+    ///   and under a later version of the application.
+    /// * Each topic's placement key under the partition's [`PartitionRule`]
+    ///   must equal `key`'s placement key byte for byte (at most
+    ///   [`PartitionRule::MAX_PLACEMENT_KEY_LEN`] bytes under
+    ///   [`PartitionRule::Prefix`], or the exact routing key under
+    ///   [`PartitionRule::WholeKey`]). Any topic that fails the check or whose
+    ///   placement key is invalid is dropped and counted instead of published.
+    ///
+    /// On the partition thread, this is skipped when no subscription and no
+    /// catch-up is active on the partition. Items emitted for a fact are sent
+    /// once the fact is durable (under relaxed durability, at once), in
+    /// emission order, and carry the fact's index in the record; resuming after
+    /// that fact index skips all items emitted for that fact and resumes at the
+    /// next fact.
+    fn publish(&self, _key: &[u8], _fact: &Self::Fact, _out: &mut Publish<'_>) {}
 
     /// Turns a due timer into a command. Returning `None` drops the timer.
     fn on_timer(&self, _state: &Self::State, _timer: &Timer) -> Option<Self::Command> {
@@ -536,6 +552,414 @@ impl TimerPlan {
     }
 }
 
+/// Reusable flat buffer that holds `(topic, body)` pairs written through
+/// [`Publish`].
+///
+/// Keeping one buffer across calls avoids per-fact heap allocation once its
+/// capacity is warm.
+#[derive(Clone, Debug, Default)]
+pub struct PublishBuf {
+    data: Vec<u8>,
+    spans: Vec<(usize, usize)>,
+}
+
+impl PublishBuf {
+    /// An empty buffer with no heap allocation.
+    pub fn new() -> PublishBuf {
+        PublishBuf::default()
+    }
+
+    /// Removes every recorded pair while keeping the backing capacity.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.data.clear();
+        self.spans.clear();
+    }
+
+    /// Whether no pairs are recorded.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    /// How many `(topic, body)` pairs are recorded.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    /// Total topic and body bytes currently stored.
+    #[inline]
+    pub fn bytes_len(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Heap capacity, in bytes, currently held for topic and body data.
+    #[inline]
+    pub fn bytes_capacity(&self) -> usize {
+        self.data.capacity()
+    }
+
+    /// Clears recorded pairs and shrinks the backing byte capacity to `cap`
+    /// when it currently exceeds `cap`.
+    pub fn shrink_bytes_to(&mut self, cap: usize) {
+        self.clear();
+        if self.data.capacity() > cap {
+            self.data.shrink_to(cap);
+        }
+        let span_keep = if cap == 0 { 0 } else { 16 };
+        if self.spans.capacity() > span_keep {
+            self.spans.shrink_to(span_keep);
+        }
+    }
+
+    /// Borrows `self` as a [`Publish`] collector with default bounds, appending
+    /// to any pairs already stored.
+    #[inline]
+    pub fn writer(&mut self) -> Publish<'_> {
+        Publish::new(self)
+    }
+
+    /// Iterates over the recorded `(topic, body)` pairs in emission order.
+    #[inline]
+    pub fn iter(&self) -> PublishIter<'_> {
+        PublishIter {
+            data: &self.data,
+            spans: &self.spans,
+            index: 0,
+            start: 0,
+        }
+    }
+}
+
+/// Iterator over the `(topic, body)` pairs stored in a [`PublishBuf`].
+#[derive(Clone, Debug)]
+pub struct PublishIter<'a> {
+    data: &'a [u8],
+    spans: &'a [(usize, usize)],
+    index: usize,
+    start: usize,
+}
+
+impl<'a> Iterator for PublishIter<'a> {
+    type Item = (&'a [u8], &'a [u8]);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let &(topic_end, body_end) = self.spans.get(self.index)?;
+        let start = self.start;
+        self.index += 1;
+        self.start = body_end;
+        let topic = self.data.get(start..topic_end)?;
+        let body = self.data.get(topic_end..body_end)?;
+        Some((topic, body))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.spans.len().saturating_sub(self.index);
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for PublishIter<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.spans.len().saturating_sub(self.index)
+    }
+}
+
+impl FusedIterator for PublishIter<'_> {}
+
+struct TruncateGuard<'a> {
+    data: &'a mut Vec<u8>,
+    start: usize,
+    commit: bool,
+}
+
+impl Drop for TruncateGuard<'_> {
+    fn drop(&mut self) {
+        if !self.commit {
+            self.data.truncate(self.start);
+        }
+    }
+}
+
+/// Bounded byte writer passed to the closure of [`Publish::write`].
+///
+/// Writes past the enclosing [`Publish`] byte limit stop without allocating
+/// beyond that limit, and the whole `(topic, body)` pair is discarded when the
+/// closure returns.
+#[derive(Debug)]
+pub struct PublishWriter<'a> {
+    data: &'a mut Vec<u8>,
+    limit: usize,
+    overflowed: bool,
+}
+
+impl PublishWriter<'_> {
+    /// Bytes still available before the enclosing [`Publish`] byte limit is
+    /// reached.
+    #[inline]
+    pub fn remaining(&self) -> usize {
+        self.limit.saturating_sub(self.data.len())
+    }
+
+    /// Whether an earlier write exceeded the byte limit and marked this entry
+    /// to be discarded.
+    #[inline]
+    pub fn overflowed(&self) -> bool {
+        self.overflowed
+    }
+
+    /// Appends `bytes` to the body if it fits within the byte limit.
+    #[inline]
+    pub fn extend_from_slice(&mut self, bytes: &[u8]) -> bool {
+        if self.overflowed {
+            return false;
+        }
+        let Some(end) = self.data.len().checked_add(bytes.len()) else {
+            self.overflowed = true;
+            return false;
+        };
+        if end > self.limit {
+            self.overflowed = true;
+            return false;
+        }
+        self.data.extend_from_slice(bytes);
+        true
+    }
+
+    /// Appends a single byte to the body if it fits within the byte limit.
+    #[inline]
+    pub fn push(&mut self, byte: u8) -> bool {
+        self.extend_from_slice(&[byte])
+    }
+
+    /// Appends `count` copies of `byte` to the body if they fit within the byte
+    /// limit.
+    #[inline]
+    pub fn fill(&mut self, byte: u8, count: usize) -> bool {
+        if self.overflowed {
+            return false;
+        }
+        let Some(end) = self.data.len().checked_add(count) else {
+            self.overflowed = true;
+            return false;
+        };
+        if end > self.limit {
+            self.overflowed = true;
+            return false;
+        }
+        self.data.resize(end, byte);
+        true
+    }
+}
+
+impl fmt::Write for PublishWriter<'_> {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        if self.extend_from_slice(s.as_bytes()) {
+            Ok(())
+        } else {
+            Err(fmt::Error)
+        }
+    }
+}
+
+impl io::Write for PublishWriter<'_> {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.extend_from_slice(buf) {
+            Ok(buf.len())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "publish byte limit exceeded",
+            ))
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Collector of `(topic, body)` pairs emitted by [`App::publish`] for one fact.
+///
+/// Backed by a caller-owned [`PublishBuf`] with upper bounds on both item count
+/// and total bytes so one fact cannot cause unbounded memory growth. Pairs that
+/// would exceed either bound are dropped without panicking and counted in
+/// [`Publish::dropped`].
+///
+/// ```
+/// use zero_rs_core::{Publish, PublishBuf};
+///
+/// let mut buf = PublishBuf::new();
+/// let mut out = Publish::new(&mut buf);
+/// assert!(out.push(b"acme/orders", b"created"));
+/// assert!(out.push(b"acme/audit", b"order:1"));
+/// assert_eq!(
+///     buf.iter().collect::<Vec<_>>(),
+///     vec![
+///         (b"acme/orders".as_slice(), b"created".as_slice()),
+///         (b"acme/audit".as_slice(), b"order:1".as_slice()),
+///     ],
+/// );
+/// ```
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Publish<'a> {
+    buf: &'a mut PublishBuf,
+    max_items: usize,
+    max_bytes: usize,
+    dropped: usize,
+}
+
+impl<'a> Publish<'a> {
+    /// Default limit on `(topic, body)` pairs stored per fact.
+    pub const DEFAULT_MAX_ITEMS: usize = 256;
+
+    /// Default limit on combined topic and body bytes stored per fact (64 MiB).
+    pub const DEFAULT_MAX_BYTES: usize = 64 << 20;
+
+    /// Creates a collector appending into `buf` using
+    /// [`Publish::DEFAULT_MAX_ITEMS`] and [`Publish::DEFAULT_MAX_BYTES`].
+    #[inline]
+    pub fn new(buf: &'a mut PublishBuf) -> Publish<'a> {
+        Publish::with_limits(buf, Self::DEFAULT_MAX_ITEMS, Self::DEFAULT_MAX_BYTES)
+    }
+
+    /// Creates a collector appending into `buf` capped at `max_items` total
+    /// pairs and `max_bytes` total topic-and-body bytes in `buf`.
+    #[inline]
+    pub fn with_limits(buf: &'a mut PublishBuf, max_items: usize, max_bytes: usize) -> Publish<'a> {
+        Publish {
+            buf,
+            max_items,
+            max_bytes,
+            dropped: 0,
+        }
+    }
+
+    /// Records one `(topic, body)` pair. Returns `false` and increments
+    /// [`Publish::dropped`] if adding the pair would exceed the item or byte
+    /// limit.
+    #[inline]
+    pub fn push(&mut self, topic: &[u8], body: &[u8]) -> bool {
+        if self.buf.spans.len() >= self.max_items {
+            self.dropped = self.dropped.saturating_add(1);
+            return false;
+        }
+        let Some(added) = topic.len().checked_add(body.len()) else {
+            self.dropped = self.dropped.saturating_add(1);
+            return false;
+        };
+        let Some(body_end) = self.buf.data.len().checked_add(added) else {
+            self.dropped = self.dropped.saturating_add(1);
+            return false;
+        };
+        if body_end > self.max_bytes {
+            self.dropped = self.dropped.saturating_add(1);
+            return false;
+        }
+        let topic_end = self.buf.data.len() + topic.len();
+        self.buf.data.extend_from_slice(topic);
+        self.buf.data.extend_from_slice(body);
+        self.buf.spans.push((topic_end, body_end));
+        true
+    }
+
+    /// Records one `(topic, body)` pair by encoding the body straight into the
+    /// backing buffer through a bounded [`PublishWriter`].
+    ///
+    /// Returns `false`, leaves the buffer unchanged, and increments
+    /// [`Publish::dropped`] if the item limit is already reached, `topic` does
+    /// not fit within the byte limit, or any write inside `encode` overflows
+    /// the byte limit.
+    pub fn write(&mut self, topic: &[u8], encode: impl FnOnce(&mut PublishWriter<'_>)) -> bool {
+        if self.buf.spans.len() >= self.max_items {
+            self.dropped = self.dropped.saturating_add(1);
+            return false;
+        }
+        let start = self.buf.data.len();
+        let Some(topic_end) = start.checked_add(topic.len()) else {
+            self.dropped = self.dropped.saturating_add(1);
+            return false;
+        };
+        if topic_end > self.max_bytes {
+            self.dropped = self.dropped.saturating_add(1);
+            return false;
+        }
+        let mut guard = TruncateGuard {
+            data: &mut self.buf.data,
+            start,
+            commit: false,
+        };
+        guard.data.extend_from_slice(topic);
+        let mut writer = PublishWriter {
+            data: &mut *guard.data,
+            limit: self.max_bytes,
+            overflowed: false,
+        };
+        encode(&mut writer);
+        if writer.overflowed {
+            drop(guard);
+            self.dropped = self.dropped.saturating_add(1);
+            return false;
+        }
+        let body_end = guard.data.len();
+        guard.commit = true;
+        drop(guard);
+        self.buf.spans.push((topic_end, body_end));
+        true
+    }
+
+    /// Whether no pairs are stored in the underlying buffer.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    /// How many `(topic, body)` pairs are stored in the underlying buffer.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Total topic and body bytes stored in the underlying buffer.
+    #[inline]
+    pub fn bytes_len(&self) -> usize {
+        self.buf.bytes_len()
+    }
+
+    /// How many pairs this collector discarded for exceeding `max_items` or
+    /// `max_bytes`.
+    #[inline]
+    pub fn dropped(&self) -> usize {
+        self.dropped
+    }
+
+    /// Maximum number of pairs allowed in the underlying buffer.
+    #[inline]
+    pub fn max_items(&self) -> usize {
+        self.max_items
+    }
+
+    /// Maximum combined topic and body bytes allowed in the underlying buffer.
+    #[inline]
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    /// Iterates over the `(topic, body)` pairs stored in the underlying buffer.
+    #[inline]
+    pub fn iter(&self) -> PublishIter<'_> {
+        self.buf.iter()
+    }
+}
+
 /// Extension points that run on the partition core around `decide`.
 ///
 /// The unit type implements it with no behaviour.
@@ -574,3 +998,129 @@ pub trait Hooks<A: App>: Send + 'static {
 }
 
 impl<A: App> Hooks<A> for () {}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use super::{Publish, PublishBuf};
+
+    #[test]
+    fn publish_push_and_write_preserve_order_and_reuse_capacity() {
+        let mut buf = PublishBuf::new();
+        {
+            let mut out = Publish::new(&mut buf);
+            assert!(out.is_empty());
+            assert_eq!(out.max_items(), Publish::DEFAULT_MAX_ITEMS);
+            assert_eq!(out.max_bytes(), Publish::DEFAULT_MAX_BYTES);
+            assert!(out.push(b"acme/a", b"one"));
+            assert!(out.write(b"acme/b", |w| {
+                assert!(w.extend_from_slice(b"two-"));
+                let n = 2;
+                let _ = write!(w, "{n}");
+                assert!(w.push(b'!'));
+            }));
+            assert!(out.write(b"acme/c", |w| {
+                assert_eq!(w.write(b"io").unwrap(), 2);
+                assert!(w.fill(b'.', 3));
+            }));
+            assert_eq!(out.len(), 3);
+            assert_eq!(out.dropped(), 0);
+            assert_eq!(out.iter().len(), 3);
+        }
+        assert_eq!(
+            buf.iter().collect::<Vec<_>>(),
+            vec![
+                (b"acme/a".as_slice(), b"one".as_slice()),
+                (b"acme/b".as_slice(), b"two-2!".as_slice()),
+                (b"acme/c".as_slice(), b"io...".as_slice()),
+            ]
+        );
+        let cap = buf.bytes_capacity();
+        assert!(cap >= buf.bytes_len());
+        buf.clear();
+        assert!(buf.is_empty());
+        assert_eq!(buf.bytes_len(), 0);
+        assert_eq!(buf.bytes_capacity(), cap);
+
+        assert!(buf.writer().push(b"acme/d", b"ok"));
+        assert_eq!(
+            buf.iter().collect::<Vec<_>>(),
+            vec![(b"acme/d".as_slice(), b"ok".as_slice())]
+        );
+        buf.shrink_bytes_to(0);
+        assert!(buf.is_empty());
+        assert_eq!(buf.bytes_capacity(), 0);
+    }
+
+    #[test]
+    fn publish_enforces_item_and_byte_limits_and_rolls_back_partial_writes() {
+        let mut buf = PublishBuf::new();
+        let mut out = Publish::with_limits(&mut buf, 2, 10);
+        assert!(out.push(b"t1", b"abc")); // 5 bytes
+        // Byte limit exceeded by push: leaves buffer unchanged.
+        assert!(!out.push(b"t2", b"1234")); // +6 = 11 > 10
+        assert_eq!(out.dropped(), 1);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out.bytes_len(), 5);
+
+        // Byte limit exceeded inside write closure: rolls back topic and partial body.
+        assert!(!out.write(b"t2", |w| {
+            assert_eq!(w.remaining(), 3);
+            assert!(w.extend_from_slice(b"12"));
+            assert!(!w.extend_from_slice(b"34"));
+            assert!(w.overflowed());
+            assert!(w.write(b"x").is_err());
+            assert!(write!(w, "y").is_err());
+        }));
+        assert_eq!(out.dropped(), 2);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out.bytes_len(), 5);
+
+        // Exact fit succeeds.
+        assert!(out.write(b"t2", |w| {
+            assert!(w.fill(b'z', 3));
+        }));
+        assert_eq!(out.len(), 2);
+        assert_eq!(out.bytes_len(), 10);
+
+        // Item limit exceeded even for empty topic and body.
+        assert!(!out.push(b"", b""));
+        assert!(!out.write(b"", |_| {}));
+        assert_eq!(out.dropped(), 4);
+        assert_eq!(
+            buf.iter().collect::<Vec<_>>(),
+            vec![
+                (b"t1".as_slice(), b"abc".as_slice()),
+                (b"t2".as_slice(), b"zzz".as_slice()),
+            ]
+        );
+    }
+
+    #[test]
+    fn publish_write_panic_rolls_back_uncommitted_bytes() {
+        let mut buf = PublishBuf::new();
+        assert!(Publish::new(&mut buf).push(b"keep", b"val"));
+        let before_len = buf.bytes_len();
+
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            let mut out = Publish::new(&mut buf);
+            out.write(b"temp", |w| {
+                w.extend_from_slice(b"partial");
+                panic!("boom");
+            });
+        }));
+        assert!(res.is_err());
+        assert_eq!(buf.bytes_len(), before_len);
+        assert!(Publish::new(&mut buf).push(b"after", b"ok"));
+        assert_eq!(
+            buf.iter().collect::<Vec<_>>(),
+            vec![
+                (b"keep".as_slice(), b"val".as_slice()),
+                (b"after".as_slice(), b"ok".as_slice()),
+            ]
+        );
+    }
+}
