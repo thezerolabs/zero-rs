@@ -1324,6 +1324,7 @@ fn level0_stop_makes_next_freezing_commit_wait_and_counts_waits() {
         let cfg = DiskViewConfig {
             table_bytes: 16 << 10,
             run_bytes: 64 << 10,
+            level0_runs: l0_stop + 1,
             ..small_runs_config(l0_stop)
         };
         let mut store = open_runs(&disk, &cfg);
@@ -1371,7 +1372,7 @@ fn level0_stop_makes_next_freezing_commit_wait_and_counts_waits() {
         let manifest = Manifest::decode(&raw, Some(g)).unwrap();
         let l0 = manifest.runs.iter().filter(|r| r.level == 0).count();
         let l1 = manifest.runs.iter().filter(|r| r.level == 1).count();
-        assert!(l0 < l0_stop, "l0_stop={l0_stop}: l0={l0}");
+        assert!(l0 <= l0_stop, "l0_stop={l0_stop}: l0={l0}");
         assert!(l1 >= 1, "l0_stop={l0_stop}: expected L1 runs after drain");
         assert_eq!(read_all(&store), model);
     }
@@ -1390,7 +1391,7 @@ fn level0_stop_makes_next_freezing_commit_wait_and_counts_waits() {
     assert_eq!(store.get(b"fresh").unwrap(), Some(b"v2".to_vec()));
     assert_no_orphans(&disk, "after all-deleted L0 drain");
 
-    // Full disk during an L0 drain inside wait() refuses without stopping and leaves no orphans.
+    // Full disk during an L0 rewriting merge inside wait() refuses without stopping and leaves no orphans.
     let disk = SimDisk::new(651, SimClock::new(0));
     let cfg = small_runs_config(2);
     let mut store = open_runs(&disk, &cfg);
@@ -1398,26 +1399,30 @@ fn level0_stop_makes_next_freezing_commit_wait_and_counts_waits() {
         .commit(&put_batch("a", vec![1u8; 64]), Lsn(1))
         .unwrap();
     store
-        .commit(&put_batch("b", vec![2u8; 64]), Lsn(2))
+        .commit(&put_batch("a", vec![2u8; 64]), Lsn(2))
         .unwrap();
+    // Commit 3 promotes run 1 to L1 and flushes run 3 so both L0 runs overlap L1.
+    store
+        .commit(&put_batch("a", vec![3u8; 64]), Lsn(3))
+        .unwrap();
+    assert_eq!(store.stats().waits, 1);
     disk.set_room(Some(4096));
-    match store.commit(&put_batch("c", vec![3u8; 64]), Lsn(3)) {
+    match store.commit(&put_batch("b", vec![4u8; 64]), Lsn(4)) {
         Err(StoreError::Io(e)) if e.kind() == io::ErrorKind::StorageFull => {}
         Err(StoreError::Full(_)) => {}
-        other => panic!("expected no-room refusal during L0 drain, got {other:?}"),
+        other => panic!("expected no-room refusal during L0 merge, got {other:?}"),
     }
     assert!(!store.is_failed());
-    assert_eq!(store.stats().waits, 1);
-    assert_no_orphans(&disk, "after full disk during L0 drain");
+    assert_eq!(store.stats().waits, 2);
+    assert_no_orphans(&disk, "after full disk during L0 merge");
     disk.set_room(None);
     store
-        .commit(&put_batch("c", vec![3u8; 64]), Lsn(3))
+        .commit(&put_batch("b", vec![4u8; 64]), Lsn(4))
         .unwrap();
-    assert_eq!(store.stats().waits, 2);
-    assert_no_orphans(&disk, "after L0 drain recovery");
-    assert_eq!(store.get(b"a").unwrap(), Some(vec![1u8; 64]));
-    assert_eq!(store.get(b"b").unwrap(), Some(vec![2u8; 64]));
-    assert_eq!(store.get(b"c").unwrap(), Some(vec![3u8; 64]));
+    assert_eq!(store.stats().waits, 3);
+    assert_no_orphans(&disk, "after L0 merge recovery");
+    assert_eq!(store.get(b"a").unwrap(), Some(vec![3u8; 64]));
+    assert_eq!(store.get(b"b").unwrap(), Some(vec![4u8; 64]));
 }
 
 #[test]
@@ -1434,12 +1439,19 @@ fn sleeping_scan_visitor_does_not_pin_old_version_runs_on_disk() {
     }
     store.commit(&b1, Lsn(1)).unwrap();
     let mut b2 = ViewBatch::new();
-    for i in 4..8u32 {
+    for i in 0..8u32 {
         b2.put(format!("key/{i:02}"), vec![2u8; 64]);
     }
     store.commit(&b2, Lsn(2)).unwrap();
+    // Commit 3 promotes run 1 to L1 and flushes run 3 so both L0 runs overlap L1.
+    let mut b3 = ViewBatch::new();
+    for i in 0..8u32 {
+        b3.put(format!("key/{i:02}"), vec![3u8; 64]);
+    }
+    store.commit(&b3, Lsn(3)).unwrap();
+    assert_eq!(store.stats().waits, 1);
     let (old_gen, old_runs) = assert_no_orphans(&disk, "before scan");
-    assert_eq!(old_runs.len(), 2);
+    assert_eq!(old_runs.len(), 3);
 
     let reader: Arc<dyn ViewReader> = store.reader().expect("reader");
     let (entered_tx, entered_rx) = mpsc::channel();
@@ -1462,11 +1474,12 @@ fn sleeping_scan_visitor_does_not_pin_old_version_runs_on_disk() {
         .recv_timeout(Duration::from_secs(30))
         .expect("visitor entered");
 
-    // While the visitor sleeps, commit 3 triggers L0->L1 drain retiring `old_runs`.
+    // While the visitor sleeps, commit 4 triggers a rewriting merge retiring all `old_runs`.
     store
-        .commit(&put_batch("key/08", vec![3u8; 64]), Lsn(3))
+        .commit(&put_batch("key/08", vec![4u8; 64]), Lsn(4))
         .unwrap();
-    assert_eq!(store.stats().waits, 1);
+    assert_eq!(store.stats().waits, 2);
+    assert_eq!(store.stats().merges, 1);
     assert_eq!(store.stats().frozen_bytes, 0);
 
     // Count files on disk BEFORE waking the visitor: old runs and manifest are gone.
@@ -1583,12 +1596,16 @@ fn damage_from_rot_lost_write_and_misdirected_write_is_marked_and_refused_after_
         );
         verify_durable_mark_after_crash(&disk, &cfg, store, &text, &format!("{kind:?} check"));
 
-        // L0 drain inside wait()
+        // L0->L1 rewriting merge inside wait() reads run 1 after it moved to L1.
         let disk = prepare_damaged_run(803 + kidx as u64 * 10, kind);
         let mut store = open_runs(&disk, &cfg);
-        store.commit(&put_batch("other", "v2"), Lsn(2)).unwrap();
-        let Err(StoreError::Corrupt(text)) = store.commit(&put_batch("third", "v3"), Lsn(3)) else {
-            panic!("{kind:?} L0 drain did not return Corrupt");
+        store.commit(&put_batch("key/00", "v2"), Lsn(2)).unwrap();
+        // Commit 3 moves corrupted run 1 to L1 without reading it and flushes run 3.
+        store.commit(&put_batch("key/01", "v3"), Lsn(3)).unwrap();
+        // Commit 4 triggers a rewriting merge over overlapping runs 2, 3, and 1.
+        let Err(StoreError::Corrupt(text)) = store.commit(&put_batch("key/02", "v4"), Lsn(4))
+        else {
+            panic!("{kind:?} L0 merge did not return Corrupt");
         };
         assert!(
             text.contains("the work of the store behind the journal found it in file 1 at unit 1"),
@@ -2472,7 +2489,7 @@ fn run_sync_and_rename_storage_full_stop_store_in_step_and_wait() {
         });
         let cfg = DiskViewConfig {
             table_bytes: 1000,
-            step_cap_bytes: 200,
+            step_cap_bytes: 12 << 10,
             run_bytes: 32 << 10,
             ..small_runs_config(4)
         };
@@ -2516,7 +2533,9 @@ fn run_sync_and_rename_storage_full_stop_store_in_step_and_wait() {
         let mut store = DiskViewStore::open_runs_with_clock(wrapped, cfg, Arc::new(disk.clock()))
             .expect("open");
         store.commit(&put_batch("k1", "v1"), Lsn(1)).expect("c1");
-        store.commit(&put_batch("k2", "v2"), Lsn(2)).expect("c2");
+        store.commit(&put_batch("k1", "v2"), Lsn(2)).expect("c2");
+        // Commit 3 promotes run 1 to L1 and flushes run 3 so commit 4 must rewrite.
+        store.commit(&put_batch("k1", "v3"), Lsn(3)).expect("c3");
         assert!(!store.is_failed());
 
         match kind {
@@ -2525,16 +2544,16 @@ fn run_sync_and_rename_storage_full_stop_store_in_step_and_wait() {
             _ => flags.run_dir_sync.store(true, Ordering::SeqCst),
         }
         let err = store
-            .commit(&put_batch("k3", "v3"), Lsn(3))
-            .expect_err("wait drain must fail");
+            .commit(&put_batch("k1", "v4"), Lsn(4))
+            .expect_err("wait merge must fail");
         assert!(
             matches!(err, StoreError::Io(ref io) if io.kind() == io::ErrorKind::StorageFull),
             "{kind}: unexpected error: {err:?}"
         );
         assert!(store.is_failed(), "{kind}: store must be poisoned");
-        assert_eq!(store.checkpoint(), Lsn(2), "{kind}: commit 3 not applied");
+        assert_eq!(store.checkpoint(), Lsn(3), "{kind}: commit 4 not applied");
         assert!(matches!(
-            store.commit(&put_batch("k4", "v4"), Lsn(3)),
+            store.commit(&put_batch("k1", "v5"), Lsn(4)),
             Err(StoreError::Io(_))
         ));
     }
