@@ -57,8 +57,9 @@ fn note_time_derives_base_incarnation_and_tracks_unnoted_base_before_first_step(
     });
 
     let committed = g.commit_batches(10);
-    assert!(committed.0 >= 10);
-    let snap_lsn = 6u64;
+    assert_eq!(committed.len(), 10);
+    let snap_lsn = committed[5].0.0;
+    assert!(snap_lsn >= 6);
     let snap_time = Timestamp(42_000_000_000);
     release_all(&mut g, snap_lsn, snap_time, &[]);
 
@@ -81,7 +82,7 @@ fn note_time_derives_base_incarnation_and_tracks_unnoted_base_before_first_step(
         r.note_time(
             Lsn(snap_lsn),
             snap_time,
-            &[(0, Lsn(3), 1_000), (1, Lsn(6), 2_000)],
+            &[(0, Lsn(snap_lsn - 3), 1_000), (1, Lsn(snap_lsn), 2_000)],
         );
         assert_eq!(r.noted_time(), Some((Lsn(snap_lsn), snap_time)));
         assert_eq!(r.base_incarnation(), (1, 1_000));
@@ -110,7 +111,7 @@ fn note_time_derives_base_incarnation_and_tracks_unnoted_base_before_first_step(
         r.note_time(
             Lsn(snap_lsn),
             snap_time,
-            &[(0, Lsn(3), 1_000), (1, Lsn(5), 2_500)],
+            &[(0, Lsn(snap_lsn - 3), 1_000), (1, Lsn(snap_lsn - 1), 2_500)],
         );
         assert_eq!(r.base_incarnation(), (2, 2_500));
         // An older snapshot must not overwrite a newer note or base incarnation.
