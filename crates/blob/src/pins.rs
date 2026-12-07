@@ -41,7 +41,7 @@ impl PinKeyTable {
     pub(crate) fn load_partition(&mut self, partition: PartitionId, entries: BTreeSet<PinEntry>) {
         if let Some(old) = self.partitions.remove(&partition) {
             for (_, hash, len) in old {
-                self.dec_ref((hash, len));
+                Self::dec_ref(&mut self.refcounts, (hash, len));
             }
         }
         for (_, hash, len) in &entries {
@@ -103,7 +103,7 @@ impl PinKeyTable {
         for entry in to_remove {
             if set.remove(&entry) {
                 let blob_key = (entry.1, entry.2);
-                if self.dec_ref(blob_key) {
+                if Self::dec_ref(&mut self.refcounts, blob_key) {
                     unreferenced.push(BlobRef {
                         hash: entry.1,
                         len: entry.2,
@@ -117,10 +117,10 @@ impl PinKeyTable {
         (removed, unreferenced)
     }
 
-    fn dec_ref(&mut self, key: BlobKey) -> bool {
-        if let Some(count) = self.refcounts.get_mut(&key) {
+    fn dec_ref(refcounts: &mut HashMap<BlobKey, usize>, key: BlobKey) -> bool {
+        if let Some(count) = refcounts.get_mut(&key) {
             if *count <= 1 {
-                self.refcounts.remove(&key);
+                refcounts.remove(&key);
                 return true;
             }
             *count -= 1;

@@ -904,7 +904,7 @@ impl<A: App> Core<A> {
                         return Some(breach);
                     }
                 }
-                match held.as_deref_mut() {
+                match held {
                     Some(list) => {
                         for pk in &erased_keys {
                             list.push(TimerOp::CancelPlacement(pk.clone()));

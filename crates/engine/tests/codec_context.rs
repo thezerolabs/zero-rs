@@ -1143,7 +1143,10 @@ fn erased_decode_outcome_produces_structured_engine_errors_at_every_site() {
         log.reopen().reader().unwrap(),
     );
     while vf.step().unwrap() {}
-    assert_eq!(view_checkpoint(&view), Lsn(1));
+    // No view changes occurred (the sole fact was erased) and 1 < slack (4096),
+    // so the follower advances its read cursor without forcing an empty commit.
+    assert_eq!(vf.lag_from(), Lsn(1));
+    assert_eq!(view_checkpoint(&view), Lsn::ZERO);
     assert_eq!(view_get(&view, b"alice").unwrap(), None);
 
     // 4. BlobPinFollower skips the erased fact without pinning its blob.
