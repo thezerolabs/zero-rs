@@ -1347,6 +1347,12 @@ fn calm_raw_cfg(seed: u64, replicas: u16, spares: &[u16], segments: bool) -> Clu
     calm_served_cfg(seed, replicas, spares, segments)
 }
 
+fn advance_ms(world: &mut ClusterWorld, ms: u64) {
+    for _ in 0..ms {
+        world.advance(MS);
+    }
+}
+
 #[track_caller]
 fn retire_node(world: &mut ClusterWorld, node: u16) {
     if let Some(slot) = world.slot(node)
@@ -1424,6 +1430,54 @@ fn wait_all_anchored(world: &mut ClusterWorld, epoch: u32, within: Nanos) {
                         rep.role(),
                         rep.is_anchored(),
                         rep.is_crossing(),
+                        rep.wait_reason(),
+                    ))
+                ))
+                .collect::<Vec<_>>()
+        ))
+    );
+}
+
+#[track_caller]
+fn wait_pair_memory_ready(world: &mut ClusterWorld, epoch: u32, within: Nanos) {
+    let until = world.now() + within;
+    while world.now() < until {
+        let ready = world.active_record().is_some_and(|rec| {
+            rec.epoch >= epoch
+                && rec.members.iter().all(|m| {
+                    world.slot(m.node).is_some_and(|slot| {
+                        !world.is_down(slot)
+                            && world.replica_by_id(m.node).is_some_and(|r| {
+                                r.epoch() == rec.epoch
+                                    && r.stint() == m.stint
+                                    && r.is_anchored()
+                                    && !r.is_crossing()
+                                    && matches!(r.role(), Role::Primary | Role::Backup)
+                                    && !r.lost_memory()
+                            })
+                    })
+                })
+        });
+        if ready {
+            return;
+        }
+        world.advance(MS);
+    }
+    panic!(
+        "pair did not return to normal kept-memory state at epoch {epoch} within {} ms (active={:?})",
+        within / MS,
+        world.active_record().map(|r| (
+            r.epoch,
+            r.members
+                .iter()
+                .map(|m| (
+                    m.node,
+                    world.replica_by_id(m.node).map(|rep| (
+                        rep.epoch(),
+                        rep.view(),
+                        rep.role(),
+                        rep.is_anchored(),
+                        rep.lost_memory(),
                         rep.wait_reason(),
                     ))
                 ))
@@ -1905,7 +1959,7 @@ fn scenario_pair_disk_loss_snapshot_catchup_and_leases() {
             deposit(&mut world, b"snap", k, 5, 5_000 * MS);
         }
         world.settle(SETTLE).expect("settle before backup loss");
-        world.advance(200 * MS);
+        advance_ms(&mut world, 200);
         let p = world.primary_node().expect("primary");
         let b = if p == 0 { 1 } else { 0 };
         assert!(
@@ -1926,7 +1980,7 @@ fn scenario_pair_disk_loss_snapshot_catchup_and_leases() {
             deposit(&mut world, b"snap", k, 5, 5_000 * MS);
         }
         world.settle(SETTLE).expect("settle before primary loss");
-        world.advance(200 * MS);
+        advance_ms(&mut world, 200);
         let p2 = world.primary_node().expect("primary 2");
         let p2_slot = world.slot(p2).expect("p2 slot");
         world.lose_disk(p2_slot);
@@ -1950,7 +2004,7 @@ fn scenario_pair_disk_loss_snapshot_catchup_and_leases() {
     raw_write(&mut world, Promise::Durable, 5_000 * MS);
     assert_eq!(shrink_to_pair(&mut world, 2), 1);
     raw_write(&mut world, Promise::Durable, 5_000 * MS);
-    world.advance(50 * MS);
+    advance_ms(&mut world, 50);
     for _ in 0..3 {
         raw_read(&mut world, 5_000 * MS);
     }
@@ -1965,7 +2019,7 @@ fn scenario_pair_disk_loss_snapshot_catchup_and_leases() {
     world.restart(bslot);
     world.settle(SETTLE).expect("leased backup recovery");
     raw_write(&mut world, Promise::Durable, 5_000 * MS);
-    world.advance(50 * MS);
+    advance_ms(&mut world, 50);
     raw_read(&mut world, 5_000 * MS);
     let after_b = world.report().leased_reads;
     assert!(
@@ -1980,7 +2034,7 @@ fn scenario_pair_disk_loss_snapshot_catchup_and_leases() {
     world.restart(p2_slot);
     world.settle(SETTLE).expect("leased primary recovery");
     raw_write(&mut world, Promise::Durable, 5_000 * MS);
-    world.advance(50 * MS);
+    advance_ms(&mut world, 50);
     raw_read(&mut world, 5_000 * MS);
     let after_p = world.report().leased_reads;
     assert!(
@@ -2369,8 +2423,10 @@ fn pair_randomized_fault_mix_with_single_anchor_loss() {
                     }
                     _ => {
                         // Inject single-anchor whole-disk loss on a stint-0 formation member
-                        // only once both members of the pair are durably anchored in `ep2`.
-                        wait_all_anchored(&mut world, ep2, 20_000 * MS);
+                        // only once both members of the pair are anchored in normal status
+                        // with `lost_memory` cleared, so sequential losses do not overlap
+                        // into a double memory loss.
+                        wait_pair_memory_ready(&mut world, ep2, 20_000 * MS);
                         let victims: Vec<u16> = pair_rec
                             .members
                             .iter()
@@ -2388,10 +2444,10 @@ fn pair_randomized_fault_mix_with_single_anchor_loss() {
                             220 + (next_rand(&mut rng) % 100)
                         };
                         if delay > 0 {
-                            world.advance(delay * MS);
+                            advance_ms(&mut world, delay);
                         }
                         world.restart(vslot);
-                        wait_all_anchored(&mut world, ep2, 20_000 * MS);
+                        wait_pair_memory_ready(&mut world, ep2, 20_000 * MS);
                         pair_disk_losses += 1;
                         lost_this_round = true;
                     }
