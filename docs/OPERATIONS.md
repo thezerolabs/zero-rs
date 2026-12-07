@@ -407,16 +407,26 @@ wire):
 
 ## Operator HTTP endpoints and `zr-ctl`
 
-All five `/admin/*` endpoints are served **only** on listeners listed in
-`ServerConfig::admin_listeners` (other listeners return `404`). A server with
-`admin_listeners` refuses to start unless `admin_token` or HTTPS `admin_roots`
-is configured, and an admin listener cannot also appear in `client_auth`.
+All six `/admin/*` endpoints are served **only** on listeners listed in
+`ServerConfig::admin_listeners` (other listeners return `404`). Every admin
+listener must be bound to a loopback address (`127.0.0.0/8` or `::1`) or
+require a client certificate (HTTPS with `admin_roots`); a server refuses to
+start otherwise. Non-loopback HTTPS admin listeners enforce mandatory mutual
+TLS and do not accept a bearer token alone. On loopback listeners, a server
+also refuses to start unless `admin_token` or HTTPS `admin_roots` is
+configured. An admin listener cannot also appear in `client_auth`.
 
 ### Security and status rules for `/admin/*`
 
-- **Authentication**: `Authorization: Bearer <token>` (constant-time comparison)
-  or an HTTPS client certificate chaining to `admin_roots`. Missing/invalid
-  credentials return `401` with `www-authenticate: Bearer`.
+- **Authentication**: `Authorization: Bearer <token>` (constant-time comparison,
+  loopback listeners only) or an HTTPS client certificate chaining to
+  `admin_roots` whose canonical DER DNS subject alternative name satisfies
+  `admin_cluster_suffix` (exactly one `n<number>.<suffix>`, `0..=65,534`, no
+  matching wildcard) or `admin_operators` (exactly one exact DNS name, no
+  wildcard), or a non-wildcard DNS SAN when neither is configured. Unauthorized
+  client certificates are refused during the TLS handshake before any request
+  bytes are read. Missing/invalid credentials on loopback return `401` with
+  `www-authenticate: Bearer` before the request body is read.
 - **Browser protection**: any request carrying an `Origin` header is rejected
   with `403`. Every `POST` must carry `x-zr-admin` (e.g., `x-zr-admin: 1`),
   otherwise `403`.
@@ -442,6 +452,7 @@ is configured, and an admin listener cannot also appear in `client_auth`.
 
 | Path | `POST` query / body | Max body | `GET` response |
 |---|---|---|---|
+| `/admin/node` | Read-only (`GET` / `HEAD` only; `POST` returns `405` with `allow: GET, HEAD`); no query | `0` B | `{"node":<u16\|null>,"cluster":<u64\|null>,"partitions":[{"partition":<u32>,"role":"..."}]}` |
 | `/admin/reload-tls` | Optional `?client-crls=<path>&peer-crls=<path>` (paths on server host); empty body | `0` B | `{"asked":N,"begun":N,"done":N,"result":"none\|reloaded\|unchanged\|refused","detail":"..."}` |
 | `/admin/rotate-token-keys` | No query; empty body (invokes `ServerBuilder::token_keys_loader`) | `0` B | Optional `?id=N`; `result` is `none`, `pending`, `applied` (`edges`, `checks`, `dead`), or `refused` (`reason`, optional `refusal_code`, `leader`, `unwritten_keys`, `detail`) |
 | `/admin/retire-token-keys` | No query; `{"keys":[<u32>,...]}` (1–256 ids) | `4,096` B | Same token job report schema (with optional `?id=N`) |
@@ -456,16 +467,17 @@ Refusal `reason` values on token admin reports: `full`, `passed`, `rebound`,
 ### `zr-ctl` subcommands
 
 Defaults: `--addr 127.0.0.1:8080`, `--timeout 5` (seconds). Pass `--json` for
-single-line JSON output. For HTTPS, pass `--tls --roots <CA_PEM>` (or an
-`https://` address with `--roots`), plus optional `--server-name <NAME>` and
-`--cert <PEM> --key <PEM>` (requires default feature `tls`; HTTP/3-only
-listeners are not supported by `zr-ctl`). Local directory commands require
-default feature `dir` and reject HTTP/TLS options (exit `2`).
+single-line JSON output. For HTTPS, pass `--tls --roots <CA_PEM>` (or `--ca <CA_PEM>`,
+an alias for `--roots`, or an `https://` address with `--roots` / `--ca`), plus
+optional `--server-name <NAME>` and `--cert <PEM> --key <PEM>` (requires default
+feature `tls`; HTTP/3-only listeners are not supported by `zr-ctl`). Local directory
+commands require default feature `dir` and reject HTTP/TLS options (exit `2`).
 
 | Subcommand | Arguments & specific flags | Purpose |
 |---|---|---|
 | `health` | HTTP/TLS flags | Calls `GET /healthz`. |
 | `stats` | HTTP/TLS flags | Calls `GET /metrics` (on `metrics_listeners`) and formats by partition, edge, and server. |
+| `node` | `--token-file` or `--cert`/`--key`, optional `--expect-node <N>` (`0..=65,534`) | Calls `GET /admin/node` (on `admin_listeners`); with `--expect-node`, exits `1` if the reported node number differs or is absent. |
 | `reload-tls` | `--token-file` or `--cert`/`--key`, optional `--client-crls <PATH>`, `--peer-crls <PATH>` | Calls `POST /admin/reload-tls` and polls `GET` until done. |
 | `rotate-token-keys` | `--token-file` or `--cert`/`--key` | Calls `POST /admin/rotate-token-keys` and polls `GET ?id=N`. |
 | `retire-token-keys` | `<KEY_ID>...` (1–256 `u32` ids), admin credential | Calls `POST /admin/retire-token-keys` and polls `GET ?id=N`. |

@@ -73,9 +73,13 @@ pub(crate) fn settings_as(
         .map_err(tls_error)?
         .with_root_certificates(roots);
     let mut config = match identity {
-        Some((chain, key)) => builder
-            .with_client_auth_cert(chain, key)
-            .map_err(tls_error)?,
+        Some((chain, key)) => {
+            let mut cfg = builder
+                .with_client_auth_cert(chain, key)
+                .map_err(tls_error)?;
+            cfg.resumption = rustls::client::Resumption::disabled();
+            cfg
+        }
         None => builder.with_no_client_auth(),
     };
     config.alpn_protocols = vec![alpn.to_vec()];

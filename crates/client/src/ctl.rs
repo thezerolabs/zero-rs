@@ -4,6 +4,8 @@
 //! ```text
 //! zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] health
 //! zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] stats
+//! zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] [--token-file FILE]
+//!        [--expect-node N] node
 //! zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] --token-file FILE
 //!        [--client-crls FILE] [--peer-crls FILE] reload-tls
 //! zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] --token-file FILE
@@ -16,7 +18,8 @@
 //!        unrevoke-token <TOKEN_ID_HEX>
 //! zr-ctl --tls --roots FILE [--server-name NAME] [...] health
 //! zr-ctl --tls --roots FILE [--server-name NAME] [...] stats
-//! zr-ctl --tls --roots FILE [--server-name NAME] [--cert FILE --key FILE] [...] reload-tls
+//! zr-ctl --tls --roots|--ca FILE [--server-name NAME] [--cert FILE --key FILE] [...] node
+//! zr-ctl --tls --roots|--ca FILE [--server-name NAME] [--cert FILE --key FILE] [...] reload-tls
 //! ```
 //!
 //! * `health` asks for `GET /healthz`, which every HTTP listener of a
@@ -94,6 +97,7 @@
 //! [`run`] is the whole program, so that it can be run against a live
 //! server without starting a process.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -131,6 +135,12 @@ const MAX_HEAD: usize = 64 << 10;
 /// How deep the health report's JSON may nest.
 const MAX_DEPTH: usize = 32;
 
+/// The node number reserved to mean no node (65,535).
+pub const NO_NODE: u16 = u16::MAX;
+
+/// The operator's path that reports the node's number, cluster identity, and
+/// held partitions with their roles.
+const NODE: &str = "/admin/node";
 /// The operator's path that has a server read its certificates again.
 const RELOAD_TLS: &str = "/admin/reload-tls";
 /// The operator's path that has a server read its token signing keys again.
@@ -155,9 +165,11 @@ const HTTP_1_1: &[u8] = b"http/1.1";
 
 #[cfg(feature = "tls")]
 const USAGE_LINE: &str = "usage: zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] \
-                          [--tls --roots FILE [--server-name NAME] [--cert FILE --key FILE]] \
+                          [--tls --roots|--ca FILE [--server-name NAME] [--cert FILE --key FILE]] \
                           [--token-file FILE] [--client-crls FILE] [--peer-crls FILE] \
-                          <health|stats|reload-tls|rotate-token-keys>\n\
+                          <health|stats|node|reload-tls|rotate-token-keys>\n\
+                          \x20      zr-ctl [HTTP/TLS OPTIONS] [--token-file FILE] \
+                          [--expect-node N] node\n\
                           \x20      zr-ctl [HTTP/TLS OPTIONS] [--token-file FILE] \
                           retire-token-keys <KEY_ID>...\n\
                           \x20      zr-ctl [HTTP/TLS OPTIONS] [--token-file FILE] \
@@ -173,7 +185,9 @@ const USAGE_LINE: &str = "usage: zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [
 #[cfg(not(feature = "tls"))]
 const USAGE_LINE: &str = "usage: zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] \
                           [--token-file FILE] [--client-crls FILE] [--peer-crls FILE] \
-                          <health|stats|reload-tls|rotate-token-keys>\n\
+                          <health|stats|node|reload-tls|rotate-token-keys>\n\
+                          \x20      zr-ctl [HTTP OPTIONS] [--token-file FILE] \
+                          [--expect-node N] node\n\
                           \x20      zr-ctl [HTTP OPTIONS] [--token-file FILE] \
                           retire-token-keys <KEY_ID>...\n\
                           \x20      zr-ctl [HTTP OPTIONS] [--token-file FILE] \
@@ -196,6 +210,8 @@ const HELP_OPTIONS: &str = "
   health         whether every partition is serving (GET /healthz)
   stats          the counters of every partition and every edge (GET /metrics,
                  served only on the listeners named in metrics_listeners)
+  node           this node's number, cluster identity, and held partitions with
+                 their roles (GET /admin/node, on admin_listeners)
   reload-tls     has the server read its certificates' files again, and waits
                  until it has (POST /admin/reload-tls, served only on the
                  listeners named in admin_listeners)
@@ -221,6 +237,8 @@ const HELP_OPTIONS: &str = "
   --json         write the answer as JSON
   --token-file   a file that holds the operator's token, sent only to admin
                  paths as a bearer credential
+  --expect-node  for node: verify the reported node number equals N (0..=65534),
+                 exiting 1 otherwise
   --until-ns     for revoke-token: token expiry time in nanoseconds since the
                  Unix epoch
   --client-crls  for reload-tls: a file of revocation lists, on the server's
@@ -238,13 +256,13 @@ const HELP_OPTIONS: &str = "
 /// What help says of TLS.
 #[cfg(feature = "tls")]
 const HELP_TLS: &str = "\
-  --tls          ask an HTTPS listener, over TLS; --roots has to be given
-  --roots        a PEM file of the certificates the server's own must chain to
+  --tls          ask an HTTPS listener, over TLS; --roots or --ca has to be given
+  --roots, --ca  a PEM file of the certificates the server's own must chain to
   --server-name  the name the server's certificate must be valid for: the host
                  in --addr unless given
   --cert --key   PEM files of a client certificate and its key, presented to
-                 a server that asks for one: the operator's, for reload-tls
-                 on a listener that checks the admin roots
+                 a server that asks for one: on an HTTPS admin listener, an
+                 authorized node or operator certificate chaining to admin roots
 ";
 #[cfg(not(feature = "tls"))]
 const HELP_TLS: &str = "
@@ -303,10 +321,26 @@ where
     let answered = match options.command {
         Command::Health => health(&options, &link),
         Command::Stats => stats(&options, &link),
+        Command::Node => match node(&options, &link, token.as_deref()) {
+            Err(Refused(why)) => {
+                let _ = writeln!(err, "zr-ctl: {why}");
+                return CREDENTIAL;
+            }
+            Err(Rejected(why)) => {
+                let _ = writeln!(err, "zr-ctl: {why}");
+                return REFUSED;
+            }
+            Err(Failed(why)) => Err(why),
+            Ok(answer) => Ok(answer),
+        },
         Command::ReloadTls => match reload_tls(&options, &link, token.as_deref()) {
             Err(Refused(why)) => {
                 let _ = writeln!(err, "zr-ctl: {why}");
                 return CREDENTIAL;
+            }
+            Err(Rejected(why)) => {
+                let _ = writeln!(err, "zr-ctl: {why}");
+                return REFUSED;
             }
             Err(Failed(why)) => Err(why),
             Ok(answer) => Ok(answer),
@@ -318,6 +352,10 @@ where
             Err(Refused(why)) => {
                 let _ = writeln!(err, "zr-ctl: {why}");
                 return CREDENTIAL;
+            }
+            Err(Rejected(why)) => {
+                let _ = writeln!(err, "zr-ctl: {why}");
+                return REFUSED;
             }
             Err(Failed(why)) => Err(why),
             Ok(answer) => Ok(answer),
@@ -382,12 +420,15 @@ struct Options {
     token_id: Option<String>,
     /// Expiry timestamp in nanoseconds since the Unix epoch for `revoke-token`.
     until_ns: Option<u64>,
+    /// Expected node number for `node --expect-node`.
+    expect_node: Option<u16>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
     Health,
     Stats,
+    Node,
     ReloadTls,
     RotateTokenKeys,
     RetireTokenKeys,
@@ -428,6 +469,8 @@ enum Scheme {
 struct TlsOptions {
     /// The file of the certificates the server's own must chain to.
     roots: String,
+    /// Which option name (`--roots` or `--ca`) supplied `roots`.
+    roots_flag: &'static str,
     /// The name the server's certificate is checked against.
     name: ServerName<'static>,
     /// The files of the client certificate and of its key to present, if
@@ -455,6 +498,7 @@ impl Options {
         let mut json = false;
         let mut tls = false;
         let mut roots = None;
+        let mut roots_flag: Option<&'static str> = None;
         let mut server_name = None;
         let mut token_file = None;
         let mut cert = None;
@@ -467,6 +511,7 @@ impl Options {
         let mut live = false;
         let mut partition = None;
         let mut until_ns = None;
+        let mut expect_node = None;
         let mut paths = Vec::new();
         let mut token_args = Vec::new();
         let mut after_double_dash = false;
@@ -504,13 +549,36 @@ impl Options {
                     timeout = seconds(&value(name, inline, &mut args)?)?;
                     timeout_given = true;
                 }
-                "--roots" => roots = Some(value(name, inline, &mut args)?),
+                "--roots" => {
+                    if roots_flag == Some("--ca") {
+                        return Err("give either --roots or --ca, not both".to_string());
+                    }
+                    roots = Some(value(name, inline, &mut args)?);
+                    roots_flag = Some("--roots");
+                }
+                "--ca" => {
+                    if roots_flag == Some("--roots") {
+                        return Err("give either --roots or --ca, not both".to_string());
+                    }
+                    roots = Some(value(name, inline, &mut args)?);
+                    roots_flag = Some("--ca");
+                }
                 "--server-name" => server_name = Some(value(name, inline, &mut args)?),
                 "--token-file" => token_file = Some(value(name, inline, &mut args)?),
                 "--cert" => cert = Some(value(name, inline, &mut args)?),
                 "--key" => key = Some(value(name, inline, &mut args)?),
                 "--client-crls" => client_crls = Some(value(name, inline, &mut args)?),
                 "--peer-crls" => peer_crls = Some(value(name, inline, &mut args)?),
+                "--expect-node" => {
+                    let raw = value(name, inline, &mut args)?;
+                    let parsed = parse_node_number(&raw).ok_or_else(|| {
+                        format!(
+                            "--expect-node {raw}: give a canonical node number from 0 to {}",
+                            NO_NODE - 1
+                        )
+                    })?;
+                    expect_node = Some(parsed);
+                }
                 "--until-ns" => {
                     let raw = value(name, inline, &mut args)?;
                     let parsed = parse_strict_u64(&raw).ok_or_else(|| {
@@ -533,6 +601,7 @@ impl Options {
                 }
                 "health" if command.is_none() => command = Some(Command::Health),
                 "stats" if command.is_none() => command = Some(Command::Stats),
+                "node" if command.is_none() => command = Some(Command::Node),
                 "reload-tls" if command.is_none() => command = Some(Command::ReloadTls),
                 "rotate-token-keys" if command.is_none() => {
                     command = Some(Command::RotateTokenKeys)
@@ -558,8 +627,9 @@ impl Options {
             }
         }
         let command = command.ok_or(
-            "say what to do: health, stats, reload-tls, rotate-token-keys, retire-token-keys, \
-             revoke-token, unrevoke-token, verify, backup, restore, or drop-prepared-above-gap",
+            "say what to do: health, stats, node, reload-tls, rotate-token-keys, \
+             retire-token-keys, revoke-token, unrevoke-token, verify, backup, restore, or \
+             drop-prepared-above-gap",
         )?;
         if command.is_dir() {
             if addr_given
@@ -573,6 +643,7 @@ impl Options {
                 || client_crls.is_some()
                 || peer_crls.is_some()
                 || until_ns.is_some()
+                || expect_node.is_some()
             {
                 return Err(
                     "HTTP/TLS options cannot be used with local directory commands".to_string(),
@@ -635,6 +706,7 @@ impl Options {
                     retire_keys: Vec::new(),
                     token_id: None,
                     until_ns: None,
+                    expect_node: None,
                 }));
             }
         }
@@ -651,6 +723,9 @@ impl Options {
         }
         if command != Command::RevokeToken && until_ns.is_some() {
             return Err("--until-ns is only for revoke-token".to_string());
+        }
+        if command != Command::Node && expect_node.is_some() {
+            return Err("--expect-node is only for node".to_string());
         }
         let mut retire_keys = Vec::new();
         let mut token_id = None;
@@ -718,7 +793,7 @@ impl Options {
         // pass for a checked one, and a certificate would not be presented.
         if !tls && (roots.is_some() || server_name.is_some() || cert.is_some() || key.is_some()) {
             let option = if roots.is_some() {
-                "--roots"
+                roots_flag.unwrap_or("--roots")
             } else if server_name.is_some() {
                 "--server-name"
             } else if cert.is_some() {
@@ -733,8 +808,8 @@ impl Options {
         #[cfg(feature = "tls")]
         let tls = if tls {
             let roots = roots.ok_or(
-                "a listener that speaks TLS is asked with --roots FILE, the certificates its own \
-                 must chain to",
+                "a listener that speaks TLS is asked with --roots FILE (or --ca FILE), the \
+                 certificates its own must chain to",
             )?;
             let name = server_name.unwrap_or_else(|| host_of(&addr).to_string());
             let name = crate::tls::server_name(&name).map_err(|_| {
@@ -752,6 +827,7 @@ impl Options {
             };
             Some(TlsOptions {
                 roots,
+                roots_flag: roots_flag.unwrap_or("--roots"),
                 name,
                 identity,
             })
@@ -777,6 +853,7 @@ impl Options {
             retire_keys,
             token_id,
             until_ns,
+            expect_node,
         }))
     }
 
@@ -811,8 +888,12 @@ impl Options {
                 Some((cert, key)) => Some(read_identity(cert, key)?),
                 None => None,
             };
-            let settings = crate::tls::settings_as(read_roots(&tls.roots)?, HTTP_1_1, identity)
-                .map_err(|e| format!("TLS could not be set up: {e}"))?;
+            let settings = crate::tls::settings_as(
+                read_roots(&tls.roots, tls.roots_flag)?,
+                HTTP_1_1,
+                identity,
+            )
+            .map_err(|e| format!("TLS could not be set up: {e}"))?;
             return Ok(Link::Tls {
                 settings,
                 name: tls.name.clone(),
@@ -827,18 +908,18 @@ impl Options {
 /// passed over, as the bundles that systems keep hold some; a file with none
 /// that can is an error.
 #[cfg(feature = "tls")]
-fn read_roots(file: &str) -> Result<rustls::RootCertStore, String> {
+fn read_roots(file: &str, flag: &str) -> Result<rustls::RootCertStore, String> {
     use rustls::pki_types::CertificateDer;
     use rustls::pki_types::pem::PemObject as _;
 
     let certs = CertificateDer::pem_file_iter(file)
         .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
-        .map_err(|e| format!("--roots {file}: {e}"))?;
+        .map_err(|e| format!("{flag} {file}: {e}"))?;
     let mut roots = rustls::RootCertStore::empty();
     let (usable, _) = roots.add_parsable_certificates(certs);
     if usable == 0 {
         return Err(format!(
-            "--roots {file}: no certificate in it that can be a root"
+            "{flag} {file}: no certificate in it that can be a root"
         ));
     }
     Ok(roots)
@@ -1176,15 +1257,190 @@ fn stats(options: &Options, link: &Link) -> Result<(String, i32), String> {
     Ok((out, OK))
 }
 
+/// One partition held by a node and its reported membership role, parsed from
+/// `GET /admin/node`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodePartition {
+    /// Partition index.
+    pub partition: u32,
+    /// Role label reported by the node (for example `"member"`, `"learner"`,
+    /// `"retired"`, `"primary"`, `"backup"`, or `"standalone"`).
+    pub role: String,
+}
+
+/// Identity and held partitions reported by a server on `GET /admin/node`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeInfo {
+    /// Operator-assigned node number (`0..=65,534`), or `None` when the server
+    /// is not running as a numbered cluster node.
+    pub node: Option<u16>,
+    /// Cluster identity, or `None` when the server is running standalone.
+    pub cluster: Option<u64>,
+    /// Partitions held by the node and their roles.
+    pub partitions: Vec<NodePartition>,
+}
+
+/// Parses the JSON payload of a `GET /admin/node` response strictly, rejecting
+/// missing fields, duplicate keys, duplicate partition entries, leading zeros,
+/// and the reserved node number `65,535`.
+pub fn parse_node_info(body: &[u8]) -> Result<NodeInfo, String> {
+    let text =
+        std::str::from_utf8(body).map_err(|_| "the node report is not UTF-8 text".to_string())?;
+    let parsed = Json::parse(text).map_err(|why| format!("the node report is not JSON: {why}"))?;
+    let Json::Object(fields) = parsed else {
+        return Err("the node report must be a JSON object".to_string());
+    };
+    let mut node: Option<Option<u16>> = None;
+    let mut cluster: Option<Option<u64>> = None;
+    let mut partitions: Option<Vec<NodePartition>> = None;
+    for (key, value) in fields {
+        match key.as_str() {
+            "node" => {
+                if node.is_some() {
+                    return Err("the node report contains duplicate field 'node'".to_string());
+                }
+                node = Some(match value {
+                    Json::Null => None,
+                    Json::Number(raw) => Some(parse_node_number(&raw).ok_or_else(|| {
+                        format!("the node report has an invalid node number {raw:?}")
+                    })?),
+                    _ => {
+                        return Err("the node report field 'node' must be a number or null".into());
+                    }
+                });
+            }
+            "cluster" => {
+                if cluster.is_some() {
+                    return Err("the node report contains duplicate field 'cluster'".to_string());
+                }
+                cluster = Some(match value {
+                    Json::Null => None,
+                    Json::Number(raw) => Some(parse_canonical_u64(&raw).ok_or_else(|| {
+                        format!("the node report has an invalid cluster id {raw:?}")
+                    })?),
+                    _ => {
+                        return Err(
+                            "the node report field 'cluster' must be a number or null".into()
+                        );
+                    }
+                });
+            }
+            "partitions" => {
+                if partitions.is_some() {
+                    return Err("the node report contains duplicate field 'partitions'".to_string());
+                }
+                let Json::Array(items) = value else {
+                    return Err("the node report field 'partitions' must be an array".to_string());
+                };
+                let mut seen = BTreeSet::new();
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let Json::Object(entry) = item else {
+                        return Err("each entry in 'partitions' must be a JSON object".to_string());
+                    };
+                    let mut part_id: Option<u32> = None;
+                    let mut role: Option<String> = None;
+                    for (ek, ev) in entry {
+                        match ek.as_str() {
+                            "partition" => {
+                                if part_id.is_some() {
+                                    return Err(
+                                        "partition entry contains duplicate field 'partition'"
+                                            .to_string(),
+                                    );
+                                }
+                                let Json::Number(raw) = ev else {
+                                    return Err(
+                                        "partition entry field 'partition' must be a number"
+                                            .to_string(),
+                                    );
+                                };
+                                let id = parse_canonical_u64(&raw)
+                                    .and_then(|v| u32::try_from(v).ok())
+                                    .ok_or_else(|| {
+                                        format!("invalid partition index {raw:?} in node report")
+                                    })?;
+                                part_id = Some(id);
+                            }
+                            "role" => {
+                                if role.is_some() {
+                                    return Err("partition entry contains duplicate field 'role'"
+                                        .to_string());
+                                }
+                                let Json::String(text) = ev else {
+                                    return Err(
+                                        "partition entry field 'role' must be a string".to_string()
+                                    );
+                                };
+                                if text.is_empty() {
+                                    return Err("partition entry field 'role' must not be empty"
+                                        .to_string());
+                                }
+                                role = Some(text);
+                            }
+                            _ => {}
+                        }
+                    }
+                    let partition = part_id.ok_or_else(|| {
+                        "partition entry is missing field 'partition'".to_string()
+                    })?;
+                    let role =
+                        role.ok_or_else(|| "partition entry is missing field 'role'".to_string())?;
+                    if !seen.insert(partition) {
+                        return Err(format!(
+                            "the node report lists partition {partition} more than once"
+                        ));
+                    }
+                    out.push(NodePartition { partition, role });
+                }
+                partitions = Some(out);
+            }
+            _ => {}
+        }
+    }
+    Ok(NodeInfo {
+        node: node.ok_or_else(|| "the node report has no field 'node'".to_string())?,
+        cluster: cluster.ok_or_else(|| "the node report has no field 'cluster'".to_string())?,
+        partitions: partitions
+            .ok_or_else(|| "the node report has no field 'partitions'".to_string())?,
+    })
+}
+
+/// Verifies before a join that `info` (returned by `GET /admin/node` on
+/// `addr`) reports node number `expected`.
+///
+/// Refuses when `expected` is [`NO_NODE`] (`65,535`), when the node reported
+/// no node number, or when its reported number differs from `expected`.
+pub fn verify_node_number(addr: &str, info: &NodeInfo, expected: u16) -> Result<(), String> {
+    if expected == NO_NODE {
+        return Err(format!(
+            "expected node number {NO_NODE} is reserved for no node"
+        ));
+    }
+    match info.node {
+        Some(actual) if actual == expected => Ok(()),
+        Some(actual) => Err(format!(
+            "refusing to proceed against {addr}: expected node {expected}, \
+             but GET {NODE} reported node {actual}"
+        )),
+        None => Err(format!(
+            "refusing to proceed against {addr}: expected node {expected}, \
+             but GET {NODE} reported no node number"
+        )),
+    }
+}
+
 /// Why the operator's path was not answered as asked.
 enum NotDone {
     /// It refused the credential, or was given none.
     Refused(String),
+    /// The server answered, but validation refused to proceed (exit status 1).
+    Rejected(String),
     /// Anything else: no answer, or not the one asked for.
     Failed(String),
 }
 
-use NotDone::{Failed, Refused};
+use NotDone::{Failed, Refused, Rejected};
 
 impl From<String> for NotDone {
     fn from(why: String) -> NotDone {
@@ -1204,6 +1460,124 @@ fn parse_strict_u64(raw: &str) -> Option<u64> {
         return None;
     }
     raw.parse::<u64>().ok()
+}
+
+/// Parses a canonical non-negative ASCII decimal `u64` with no leading zeros
+/// (except `"0"` itself), sign, fraction, exponent, or whitespace.
+fn parse_canonical_u64(raw: &str) -> Option<u64> {
+    if raw.is_empty()
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
+        return None;
+    }
+    raw.parse::<u64>().ok()
+}
+
+/// Parses a canonical node number in `0..=65,534` (`65,535` is reserved for no node).
+fn parse_node_number(raw: &str) -> Option<u16> {
+    let value = parse_canonical_u64(raw)?;
+    let node = u16::try_from(value).ok()?;
+    (node != NO_NODE).then_some(node)
+}
+
+/// Fetches and parses `GET /admin/node` from `addr`, returning the parsed
+/// [`NodeInfo`] alongside the raw trimmed JSON text.
+fn fetch_node(
+    addr: &str,
+    timeout: Duration,
+    deadline: Instant,
+    link: &Link,
+    token: Option<&str>,
+) -> Result<(NodeInfo, String), NotDone> {
+    let mut headers = String::new();
+    if let Some(token) = token {
+        let _ = write!(headers, "authorization: Bearer {token}\r\n");
+    }
+    let response = exchange(addr, "GET", NODE, &headers, timeout, deadline, link)?;
+    match response.status {
+        200 => {}
+        404 => {
+            return Err(Failed(format!(
+                "{addr} does not serve {NODE}: a server serves it only on the listeners named in \
+                 its admin_listeners"
+            )));
+        }
+        _ => {
+            return Err(refused("GET", addr, NODE, &response)
+                .unwrap_or_else(|| Failed(unexpected("GET", addr, NODE, &response))));
+        }
+    }
+    let info = parse_node_info(&response.body).map_err(Failed)?;
+    let raw = String::from_utf8(response.body)
+        .map_err(|_| Failed("the node report is not UTF-8 text".to_string()))?;
+    Ok((info, raw.trim_end().to_string()))
+}
+
+/// Reusable pre-join verification step: asks `GET /admin/node` on `addr` and
+/// refuses with [`NotDone::Rejected`] when the reported node number does not
+/// match `expected`.
+fn fetch_and_verify_node(
+    addr: &str,
+    expected: u16,
+    timeout: Duration,
+    deadline: Instant,
+    link: &Link,
+    token: Option<&str>,
+) -> Result<(NodeInfo, String), NotDone> {
+    let (info, raw) = fetch_node(addr, timeout, deadline, link, token)?;
+    verify_node_number(addr, &info, expected).map_err(Rejected)?;
+    Ok((info, raw))
+}
+
+/// Formats a [`NodeInfo`] as plain human-readable lines.
+fn format_node_text(info: &NodeInfo) -> String {
+    let mut out = String::new();
+    match info.node {
+        Some(n) => {
+            let _ = writeln!(out, "node: {n}");
+        }
+        None => out.push_str("node: none\n"),
+    }
+    match info.cluster {
+        Some(c) => {
+            let _ = writeln!(out, "cluster: {c}");
+        }
+        None => out.push_str("cluster: none\n"),
+    }
+    let _ = writeln!(out, "partitions: {}", info.partitions.len());
+    for part in &info.partitions {
+        let _ = writeln!(
+            out,
+            "  partition {}: {}",
+            part.partition,
+            one_line(&part.role)
+        );
+    }
+    out
+}
+
+/// Runs the `node` command (`GET /admin/node`), verifying `--expect-node` when
+/// supplied.
+fn node(options: &Options, link: &Link, token: Option<&str>) -> Result<(String, i32), NotDone> {
+    let deadline = Instant::now() + options.timeout;
+    let (info, raw) = match options.expect_node {
+        Some(expected) => fetch_and_verify_node(
+            &options.addr,
+            expected,
+            options.timeout,
+            deadline,
+            link,
+            token,
+        )?,
+        None => fetch_node(&options.addr, options.timeout, deadline, link, token)?,
+    };
+    let out = if options.json {
+        format!("{raw}\n")
+    } else {
+        format_node_text(&info)
+    };
+    Ok((out, OK))
 }
 
 /// Validates and lowercases a 32-hex-character 16-byte token id.
@@ -3053,5 +3427,224 @@ mod tests {
              \x20 partition 1 is stalled: its write has waited 2345 ms\n\
              \x20 partition 2 is stalled: its write has waited 7 ms\n"
         );
+    }
+
+    #[test]
+    fn node_command_and_ca_alias_options_are_validated() {
+        let read = options(&["node"]).unwrap().unwrap();
+        assert_eq!(read.command, Command::Node);
+        assert_eq!(read.expect_node, None);
+
+        let read = options(&["--expect-node", "0", "node"]).unwrap().unwrap();
+        assert_eq!(read.command, Command::Node);
+        assert_eq!(read.expect_node, Some(0));
+
+        let read = options(&["node", "--expect-node=65534"]).unwrap().unwrap();
+        assert_eq!(read.expect_node, Some(65534));
+
+        for wrong in [
+            &["node", "--expect-node", "65535"][..],
+            &["node", "--expect-node", "65536"],
+            &["node", "--expect-node", "01"],
+            &["node", "--expect-node", "-1"],
+            &["node", "--expect-node", "abc"],
+            &["node", "extra"],
+            &["health", "--expect-node", "1"],
+            &["verify", "--expect-node", "1", "data"],
+        ] {
+            assert!(options(wrong).is_err(), "{wrong:?}");
+        }
+
+        #[cfg(feature = "tls")]
+        {
+            let read = options(&[
+                "--tls",
+                "--ca",
+                "ca.pem",
+                "--cert",
+                "n7.pem",
+                "--key",
+                "n7.key",
+                "--addr",
+                "127.0.0.1:8443",
+                "node",
+            ])
+            .unwrap()
+            .unwrap();
+            let tls = read.tls.unwrap();
+            assert_eq!(tls.roots, "ca.pem");
+            assert_eq!(tls.roots_flag, "--ca");
+            assert_eq!(
+                tls.identity,
+                Some(("n7.pem".to_string(), "n7.key".to_string()))
+            );
+
+            for wrong in [
+                &["--ca", "ca.pem", "node"][..],
+                &["--tls", "--roots", "a.pem", "--ca", "b.pem", "node"],
+                &["--tls", "--ca", "a.pem", "--roots", "b.pem", "node"],
+                &["--tls", "--ca", "a.pem", "--cert", "c.pem", "node"],
+                &["--tls", "--ca", "a.pem", "--key", "k.pem", "node"],
+            ] {
+                assert!(options(wrong).is_err(), "{wrong:?}");
+            }
+        }
+
+        #[cfg(not(feature = "tls"))]
+        {
+            let why = options(&["--ca", "ca.pem", "node"]).unwrap_err();
+            assert!(why.contains("built without TLS"), "{why}");
+        }
+    }
+
+    #[test]
+    fn parse_node_info_and_verify_node_number_are_strict() {
+        let grouped = br#"{"node":7,"cluster":42,"partitions":[{"partition":0,"role":"primary"},{"partition":1,"role":"learner"}]}"#;
+        let info = parse_node_info(grouped).unwrap();
+        assert_eq!(
+            info,
+            NodeInfo {
+                node: Some(7),
+                cluster: Some(42),
+                partitions: vec![
+                    NodePartition {
+                        partition: 0,
+                        role: "primary".to_string(),
+                    },
+                    NodePartition {
+                        partition: 1,
+                        role: "learner".to_string(),
+                    },
+                ],
+            }
+        );
+        assert!(verify_node_number("127.0.0.1:8443", &info, 7).is_ok());
+        let mismatch = verify_node_number("127.0.0.1:8443", &info, 8).unwrap_err();
+        assert!(
+            mismatch.contains("expected node 8")
+                && mismatch.contains("reported node 7")
+                && mismatch.contains("127.0.0.1:8443"),
+            "{mismatch}"
+        );
+        assert!(verify_node_number("127.0.0.1:8443", &info, NO_NODE).is_err());
+
+        let standalone =
+            parse_node_info(br#"{"node":null,"cluster":null,"partitions":[]}"#).unwrap();
+        assert_eq!(standalone.node, None);
+        assert_eq!(standalone.cluster, None);
+        assert!(standalone.partitions.is_empty());
+        let no_num = verify_node_number("127.0.0.1:8443", &standalone, 0).unwrap_err();
+        assert!(no_num.contains("no node number"), "{no_num}");
+
+        for bad in [
+            &b""[..],
+            b"[]",
+            b"{}",
+            br#"{"cluster":1,"partitions":[]}"#,
+            br#"{"node":1,"partitions":[]}"#,
+            br#"{"node":1,"cluster":1}"#,
+            br#"{"node":1,"node":2,"cluster":1,"partitions":[]}"#,
+            br#"{"node":1,"cluster":1,"cluster":2,"partitions":[]}"#,
+            br#"{"node":1,"cluster":1,"partitions":[],"partitions":[]}"#,
+            br#"{"node":65535,"cluster":1,"partitions":[]}"#,
+            br#"{"node":01,"cluster":1,"partitions":[]}"#,
+            br#"{"node":-1,"cluster":1,"partitions":[]}"#,
+            br#"{"node":1.5,"cluster":1,"partitions":[]}"#,
+            br#"{"node":"1","cluster":1,"partitions":[]}"#,
+            br#"{"node":1,"cluster":01,"partitions":[]}"#,
+            br#"{"node":1,"cluster":1,"partitions":[{"partition":0,"role":""}]}"#,
+            br#"{"node":1,"cluster":1,"partitions":[{"partition":0,"role":"member"},{"partition":0,"role":"backup"}]}"#,
+            br#"{"node":1,"cluster":1,"partitions":[{"partition":0}]}"#,
+            br#"{"node":1,"cluster":1,"partitions":[{"role":"member"}]}"#,
+            br#"{"node":1,"cluster":1,"partitions":[{"partition":0,"partition":1,"role":"member"}]}"#,
+        ] {
+            assert!(
+                parse_node_info(bad).is_err(),
+                "expected refusal for {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
+
+    #[test]
+    fn fetch_and_verify_node_checks_live_http_response() {
+        use std::io::Read as _;
+        use std::net::TcpListener;
+        use std::thread;
+
+        let serve = |status: &str, body: &str| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let reply = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let handle = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let mut req = Vec::new();
+                let mut b = [0u8; 1];
+                while !req.ends_with(b"\r\n\r\n") {
+                    stream.read_exact(&mut b).unwrap();
+                    req.push(b[0]);
+                }
+                stream.write_all(reply.as_bytes()).unwrap();
+                String::from_utf8(req).unwrap()
+            });
+            (addr, handle)
+        };
+
+        let body = r#"{"node":3,"cluster":99,"partitions":[{"partition":0,"role":"primary"},{"partition":1,"role":"backup"}]}"#;
+        let (addr, server) = serve("200 OK", body);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(
+            ["--addr", &addr, "node", "--expect-node", "3"],
+            &mut out,
+            &mut err,
+        );
+        let req = server.join().unwrap();
+        assert!(req.starts_with("GET /admin/node HTTP/1.1\r\n"), "{req}");
+        assert_eq!(code, OK, "{}", String::from_utf8_lossy(&err));
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "node: 3\ncluster: 99\npartitions: 2\n  partition 0: primary\n  partition 1: backup\n"
+        );
+
+        // Wrong expected node number refuses with exit status 1 and writes no stdout.
+        let (addr, server) = serve("200 OK", body);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(
+            ["--addr", &addr, "node", "--expect-node", "4"],
+            &mut out,
+            &mut err,
+        );
+        server.join().unwrap();
+        assert_eq!(code, REFUSED);
+        assert!(out.is_empty());
+        let err = String::from_utf8(err).unwrap();
+        assert!(
+            err.contains("expected node 4") && err.contains("reported node 3"),
+            "{err}"
+        );
+
+        // 404 reports admin_listeners with exit status 3.
+        let (addr, server) = serve("404 Not Found", r#"{"error":"notfound","detail":""}"#);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(["--addr", &addr, "node"], &mut out, &mut err);
+        server.join().unwrap();
+        assert_eq!(code, NO_ANSWER);
+        assert!(String::from_utf8(err).unwrap().contains("admin_listeners"));
+
+        // 401 returns credential exit status 4.
+        let (addr, server) = serve(
+            "401 Unauthorized",
+            r#"{"error":"unauthorized","detail":""}"#,
+        );
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(["--addr", &addr, "node"], &mut out, &mut err);
+        server.join().unwrap();
+        assert_eq!(code, CREDENTIAL);
     }
 }
