@@ -1131,7 +1131,7 @@ fn two_member_memory_acks_chaos_batches_and_segments() {
     for (idx, store) in stores(2000).into_iter().enumerate() {
         for served in [false, true] {
             let seed = 2000 + idx as u64 * 100 + u64::from(served) * 10;
-            let cfg = slow_disk_cfg(seed, 3, store.clone(), MemoryQuorum::All, OnLoss::Automatic);
+            let cfg = slow_disk_cfg(seed, 3, store, MemoryQuorum::All, OnLoss::Automatic);
             let mut world = if served {
                 ClusterWorld::served(cfg)
             } else {
