@@ -210,12 +210,29 @@ fn sample_bodies() -> Vec<(u8, BlobBody)> {
                 entries: Vec::new(),
             },
         ),
+        (
+            71,
+            BlobBody::WholeCheck {
+                nonce: 1,
+                pin_lsn: 0,
+            },
+        ),
+        (
+            71,
+            BlobBody::WholeCheck {
+                nonce: u64::MAX,
+                pin_lsn: 0x0102_0304_0506_0708,
+            },
+        ),
+        (72, BlobBody::WholeStatement { nonce: 1 }),
+        (72, BlobBody::WholeStatement { nonce: u64::MAX }),
     ]
 }
 
 #[test]
 fn encoded_blob_message_uses_the_35_byte_group_header() {
     assert_eq!(BlobMessage::HEADER_BYTES, 35);
+    assert_eq!(BlobMessage::LAST_TAG, 72);
     let b = BlobRef {
         hash: [3; 32],
         len: 44,
@@ -226,9 +243,9 @@ fn encoded_blob_message_uses_the_35_byte_group_header() {
             cluster_id: 7,
             partition: 42,
             from: 0x0201,
-            epoch: 0,
-            stint: 0,
-            view: 0,
+            epoch: 9,
+            stint: 0x1234_5678_9abc_def0,
+            view: 77,
             ask: 0x1122_3344_5566_7788,
         },
         b,
@@ -238,6 +255,9 @@ fn encoded_blob_message_uses_the_35_byte_group_header() {
     assert_eq!(decoded.cluster_id, 7);
     assert_eq!(decoded.partition, 42);
     assert_eq!(decoded.from, 0x0201);
+    assert_eq!(decoded.epoch, 9);
+    assert_eq!(decoded.stint, 0x1234_5678_9abc_def0);
+    assert_eq!(decoded.view, 77);
     assert_eq!(decoded.ask, 0x1122_3344_5566_7788);
     assert_eq!(decoded.body, BlobBody::None { blob: b });
 
@@ -251,17 +271,27 @@ fn encoded_blob_message_uses_the_35_byte_group_header() {
 fn every_header_and_body_field_round_trips_for_every_partition() {
     let partitions = [0u32, 1, 3, 42, 0x1234_5678, u32::MAX - 1, u32::MAX];
     let headers = [
-        (0u64, 0u16, 0u64),
-        (0x0102_0304_0506_0708, 0x0a0b, 0xfedc_ba98_7654_3210),
-        (u64::MAX, u16::MAX, u64::MAX),
+        (0u64, 0u16, 0u32, 0u64, 0u64, 0u64),
+        (
+            0x0102_0304_0506_0708,
+            0x0a0b,
+            7,
+            0x9988_7766_5544_3322,
+            15,
+            0xfedc_ba98_7654_3210,
+        ),
+        (u64::MAX, u16::MAX, u32::MAX, u64::MAX, u64::MAX, u64::MAX),
     ];
     for (tag, body) in sample_bodies() {
         for &partition in &partitions {
-            for &(cluster_id, from, ask) in &headers {
+            for &(cluster_id, from, epoch, stint, view, ask) in &headers {
                 let msg = BlobMessage {
                     cluster_id,
                     partition,
                     from,
+                    epoch,
+                    stint,
+                    view,
                     ask,
                     body: body.clone(),
                 };
@@ -270,9 +300,9 @@ fn every_header_and_body_field_round_trips_for_every_partition() {
                 assert_eq!(wire[1..9], cluster_id.to_le_bytes());
                 assert_eq!(wire[9..13], partition.to_le_bytes());
                 assert_eq!(wire[13..15], from.to_le_bytes());
-                assert_eq!(wire[15..19], 0u32.to_le_bytes());
-                assert_eq!(wire[19..27], 0u64.to_le_bytes());
-                assert_eq!(wire[27..35], 0u64.to_le_bytes());
+                assert_eq!(wire[15..19], epoch.to_le_bytes());
+                assert_eq!(wire[19..27], stint.to_le_bytes());
+                assert_eq!(wire[27..35], view.to_le_bytes());
                 assert_eq!(wire[35..43], ask.to_le_bytes());
                 let back = BlobMessage::decode(&Bytes::from(wire)).expect("valid message decodes");
                 assert_eq!(back, msg);
@@ -289,6 +319,9 @@ fn decoded_chunk_slices_input_bytes_without_copying() {
         cluster_id: 11,
         partition: 7,
         from: 2,
+        epoch: 3,
+        stint: 44,
+        view: 5,
         ask: 123,
         body: BlobBody::Chunk {
             blob: blob(4, 1024),
@@ -330,6 +363,9 @@ fn size_helpers_account_for_the_35_byte_header() {
             cluster_id: 1,
             partition: 2,
             from: 3,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: 4,
             body,
         })
@@ -391,10 +427,18 @@ fn size_helpers_account_for_the_35_byte_header() {
         }),
         BlobMessage::names_bytes(5)
     );
+    assert_eq!(
+        wrap(BlobBody::WholeCheck {
+            nonce: 1,
+            pin_lsn: 9,
+        }),
+        59
+    );
+    assert_eq!(wrap(BlobBody::WholeStatement { nonce: 1 }), 51);
 }
 
 #[test]
-fn decode_refuses_short_header_wrong_tag_and_nonzero_reserved_fields() {
+fn decode_refuses_short_header_and_wrong_tag_and_accepts_membership_header_fields() {
     let b = BlobRef {
         hash: [5; 32],
         len: 12,
@@ -421,7 +465,7 @@ fn decode_refuses_short_header_wrong_tag_and_nonzero_reserved_fields() {
         );
     }
 
-    for tag in (0..64).chain(71..=255) {
+    for tag in (0..64).chain(73..=255) {
         let mut frame = good.clone();
         frame[0] = tag;
         assert_eq!(
@@ -436,35 +480,24 @@ fn decode_refuses_short_header_wrong_tag_and_nonzero_reserved_fields() {
         );
     }
 
-    for byte in [1u8, 0x80] {
-        for at in 15..19 {
-            let mut frame = good.clone();
-            frame[at] = byte;
-            assert_eq!(
-                BlobMessage::decode(&Bytes::from(frame)),
-                Err(DecodeError::Malformed("a blob message that names an epoch")),
-                "epoch byte {at} = {byte:#x}"
-            );
-        }
-        for at in 19..27 {
-            let mut frame = good.clone();
-            frame[at] = byte;
-            assert_eq!(
-                BlobMessage::decode(&Bytes::from(frame)),
-                Err(DecodeError::Malformed("a blob message that names a stint")),
-                "stint byte {at} = {byte:#x}"
-            );
-        }
-        for at in 27..35 {
-            let mut frame = good.clone();
-            frame[at] = byte;
-            assert_eq!(
-                BlobMessage::decode(&Bytes::from(frame)),
-                Err(DecodeError::Malformed("a blob message that names a view")),
-                "view byte {at} = {byte:#x}"
-            );
-        }
-    }
+    // Membership epoch, stint, and view bytes in the 35-byte header decode faithfully.
+    let with_meta = raw_none_frame(
+        RawHeader {
+            tag: 68,
+            cluster_id: 9,
+            partition: 17,
+            from: 4,
+            epoch: 0x0102_0304,
+            stint: 0x1122_3344_5566_7788,
+            view: 0x8877_6655_4433_2211,
+            ask: 88,
+        },
+        b,
+    );
+    let decoded = BlobMessage::decode(&Bytes::from(with_meta)).expect("membership header decodes");
+    assert_eq!(decoded.epoch, 0x0102_0304);
+    assert_eq!(decoded.stint, 0x1122_3344_5566_7788);
+    assert_eq!(decoded.view, 0x8877_6655_4433_2211);
 }
 
 #[test]
@@ -473,6 +506,9 @@ fn decode_refuses_every_malformed_body_field() {
         cluster_id: 1,
         partition: 9,
         from: 2,
+        epoch: 0,
+        stint: 0,
+        view: 0,
         ask: 3,
         body,
     };
@@ -688,6 +724,25 @@ fn decode_refuses_every_malformed_body_field() {
             Err(DecodeError::Malformed("names out of order"))
         );
     }
+
+    // WholeCheck and WholeStatement reject nonce == 0.
+    assert_eq!(
+        BlobMessage::decode(&Bytes::from(encode(&make(BlobBody::WholeCheck {
+            nonce: 0,
+            pin_lsn: 5,
+        })))),
+        Err(DecodeError::Malformed(
+            "a wholeness check with a zero nonce"
+        ))
+    );
+    assert_eq!(
+        BlobMessage::decode(&Bytes::from(encode(&make(BlobBody::WholeStatement {
+            nonce: 0,
+        })))),
+        Err(DecodeError::Malformed(
+            "a wholeness statement with a zero nonce"
+        ))
+    );
 }
 
 #[test]
@@ -702,6 +757,9 @@ fn is_blob_and_log_message_decoder_partition_the_tag_space() {
                 cluster_id: 1,
                 partition: 4,
                 from: 0,
+                epoch: 2,
+                stint: 11,
+                view: 3,
                 ask: 9,
                 body,
             }));

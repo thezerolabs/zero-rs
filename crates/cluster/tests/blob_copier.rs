@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use bytes::Bytes;
 use zero_rs_cluster::{
     BlobBody, BlobConfig, BlobCopier, BlobDone, BlobMembers, BlobMessage, BlobName, BlobOp,
-    BlobOpId, BlobOutput, BlobRead, BlobStart, BlobStat, DecodeError, MAX_REPLICAS, Message,
-    Versions,
+    BlobOpId, BlobOutput, BlobRead, BlobStart, BlobStat, DecodeError, MAX_REPLICAS, MemberRole,
+    Message, Role, Versions,
 };
 use zr_base::{Rng, crc32c};
 use zr_core::{BlobRef, BlobWriteId, Nanos, RefusalCode};
@@ -595,8 +595,9 @@ impl SimCluster {
         for cfg in configs {
             let id = cfg.replica;
             let start = starts.get(&id).cloned().unwrap_or(BlobStart::Whole);
-            let copier =
+            let mut copier =
                 BlobCopier::new(cfg, partition, members.clone(), start).expect("valid test copier");
+            copier.set_role(0, Role::Primary, 0, false, &mut Vec::new());
             nodes.insert(
                 id,
                 Node {
@@ -814,6 +815,7 @@ impl SimCluster {
                         scope,
                     });
                 }
+                BlobOutput::EpochNotice { .. } | BlobOutput::WholeReported { .. } => {}
                 BlobOutput::Stopped => {
                     self.events.push(Event::Stopped { node: node_id });
                 }
@@ -889,6 +891,10 @@ impl SimCluster {
         cfg.seed = new_seed;
         let members = n.copier.members().clone();
         n.copier = BlobCopier::new(cfg, partition, members, start).unwrap();
+        let now = self.now;
+        self.node_mut(node_id)
+            .copier
+            .set_role(now, Role::Primary, 0, false, &mut Vec::new());
         self.in_flight.retain(|p| p.to != node_id);
     }
 
@@ -979,33 +985,38 @@ fn members_validation_and_joint_two_set_quorum() {
 
     let one = BlobMembers::group(1).unwrap();
     assert_eq!(BlobMembers::quorum_of(1), 1);
-    assert!(one.has_quorum(|r| r == 0));
-    assert!(!one.has_other_quorum(0, |_| true));
+    assert_eq!(BlobMembers::whole_quorum_of(1), 1);
+    assert!(one.has_quorum(|(r, _)| r == 0));
+    assert!(!one.has_sync_quorum((0, 0), |_| true));
 
     let three = BlobMembers::group(3).unwrap();
-    assert_eq!(three.current(), &[0, 1, 2]);
+    assert_eq!(three.current(), &[(0, 0), (1, 0), (2, 0)]);
     assert_eq!(three.next(), None);
-    assert!(!three.has_quorum(|r| r == 0));
-    assert!(three.has_quorum(|r| r == 0 || r == 2));
-    assert!(!three.has_other_quorum(0, |r| r == 1));
-    assert!(three.has_other_quorum(0, |r| r == 1 || r == 2));
+    assert!(!three.has_quorum(|(r, _)| r == 0));
+    assert!(three.has_quorum(|(r, _)| r == 0 || r == 2));
+    assert!(!three.has_sync_quorum((0, 0), |(r, _)| r == 1));
+    assert!(three.has_sync_quorum((0, 0), |(r, _)| r == 1 || r == 2));
 
     // Joint membership: [0, 1, 2] -> [1, 2, 3].
     let joint = BlobMembers::joint([2, 0, 1], [3, 1, 2]).unwrap();
-    assert_eq!(joint.current(), &[0, 1, 2]);
-    assert_eq!(joint.next(), Some(&[1, 2, 3][..]));
-    assert_eq!(joint.peers(0).collect::<Vec<_>>(), vec![1, 2, 3]);
-    assert!(!joint.has_quorum(|r| r == 0 || r == 1)); // only 1 of 3 in next
-    assert!(!joint.has_quorum(|r| r == 2 || r == 3)); // only 1 of 3 in current
-    assert!(joint.has_quorum(|r| r == 1 || r == 2)); // 2 of 3 in both
-    assert!(joint.has_quorum(|r| r == 0 || r == 1 || r == 3)); // {0,1} and {1,3}
-    assert!(joint.has_other_quorum(0, |r| r == 1 || r == 2));
-    assert!(joint.has_other_quorum(3, |r| r == 1 || r == 2));
-    assert!(!joint.has_other_quorum(0, |r| r == 1 || r == 3)); // only {1} in current
+    assert_eq!(joint.current(), &[(0, 0), (1, 0), (2, 0)]);
+    assert_eq!(joint.next(), Some(&[(1, 0), (2, 0), (3, 0)][..]));
+    assert_eq!(
+        joint.peers((0, 0)).collect::<Vec<_>>(),
+        vec![(1, 0), (2, 0), (3, 0)]
+    );
+    assert!(!joint.has_quorum(|(r, _)| r == 0 || r == 1)); // only 1 of 3 in next
+    assert!(!joint.has_quorum(|(r, _)| r == 2 || r == 3)); // only 1 of 3 in current
+    assert!(joint.has_quorum(|(r, _)| r == 1 || r == 2)); // 2 of 3 in both
+    assert!(joint.has_quorum(|(r, _)| r == 0 || r == 1 || r == 3)); // {0,1} and {1,3}
+    assert!(joint.has_sync_quorum((0, 0), |(r, _)| r == 1 || r == 2));
+    assert!(joint.has_sync_quorum((3, 0), |(r, _)| r == 1 || r == 2));
+    assert!(!joint.has_sync_quorum((0, 0), |(r, _)| r == 1 || r == 3)); // only {1} in current
 
-    // Copier rejects replica outside members and invalid sync pins.
+    // Copier allows a learner outside `current` and rejects invalid sync pins.
     let cfg = BlobConfig::new(1, 9, 1);
-    assert!(BlobCopier::new(cfg, 0, three.clone(), BlobStart::Whole).is_err());
+    let learner = BlobCopier::new(cfg, 0, three.clone(), BlobStart::Whole).unwrap();
+    assert_eq!(learner.member_role(), MemberRole::Learner);
     let mut cfg = BlobConfig::new(1, 0, 1);
     cfg.partitions = 2;
     assert!(
@@ -1086,6 +1097,7 @@ fn upload_does_not_count_self_until_local_stat_confirms_durability() {
     let members = BlobMembers::group(3).unwrap();
     let cfg = BlobConfig::new(1, 0, 7);
     let mut copier = BlobCopier::new(cfg, 0, members, BlobStart::Whole).unwrap();
+    copier.set_role(0, Role::Primary, 0, false, &mut Vec::new());
     let data = b"hello blob";
     let (blob, sha) = make_blob(data);
     let mut out = Vec::new();
@@ -1199,6 +1211,7 @@ fn upload_extends_deadline_on_forward_progress_only() {
     cfg.load_timeout = 200_000_000;
     let mut copier =
         BlobCopier::new(cfg, 0, BlobMembers::group(3).unwrap(), BlobStart::Whole).unwrap();
+    copier.set_role(0, Role::Primary, 0, false, &mut Vec::new());
     let mut store = SimBlobStore::new_shared();
     let (blob, sha) = store.put(&data, 0);
     let mut out = Vec::new();
@@ -1219,6 +1232,9 @@ fn upload_extends_deadline_on_forward_progress_only() {
                 cluster_id: 1,
                 partition: 0,
                 from: 1,
+                epoch: 0,
+                stint: 0,
+                view: 0,
                 ask: step,
                 body: BlobBody::Want { blob, offset: 0 },
             },
@@ -1360,6 +1376,8 @@ fn joint_membership_upload_and_set_members_transition() {
         .set_members(now, old_only, &mut out)
         .unwrap();
     sim.handle_outputs(0, out);
+    // `set_members` does not synchronously complete offers; the next tick on the live primary does.
+    sim.run_for(20_000_000);
     assert_eq!(
         sim.events,
         vec![Event::Held {
@@ -1377,6 +1395,7 @@ fn expiry_matching_and_upgrade_rules() {
     let cfg = BlobConfig::new(1, 0, 1);
     let mut copier =
         BlobCopier::new(cfg, 0, BlobMembers::group(3).unwrap(), BlobStart::Whole).unwrap();
+    copier.set_role(0, Role::Primary, 0, false, &mut Vec::new());
     let data = b"expiry check body";
     let (blob, sha) = make_blob(data);
     let mut out = Vec::new();
@@ -1409,6 +1428,9 @@ fn expiry_matching_and_upgrade_rules() {
             cluster_id: 1,
             partition: 0,
             from: 1,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: ask_to_1,
             body: BlobBody::Held { blob, expires: 999 },
         },
@@ -1424,6 +1446,9 @@ fn expiry_matching_and_upgrade_rules() {
             cluster_id: 1,
             partition: 0,
             from: 1,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: ask_to_1,
             body: BlobBody::Held { blob, expires: 0 },
         },
@@ -1460,6 +1485,9 @@ fn expiry_matching_and_upgrade_rules() {
             cluster_id: 1,
             partition: 0,
             from: 1,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: ask2,
             body: BlobBody::Held {
                 blob,
@@ -1900,6 +1928,9 @@ fn enter_not_whole_after_snapshot_skip_resets_wholeness_and_resyncs() {
             cluster_id: 7,
             partition: 3,
             from: 1,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: 99,
             body: BlobBody::List {
                 after: None,
@@ -1969,6 +2000,7 @@ fn bounds_enforcement_offers_incoming_window_wanted_loads_taking_serving() {
     assert_eq!(cfg.window, 4);
     let mut copier =
         BlobCopier::new(cfg, 0, BlobMembers::group(3).unwrap(), BlobStart::Whole).unwrap();
+    copier.set_role(0, Role::Primary, 0, false, &mut Vec::new());
     let mut out = Vec::new();
     for i in 0..256u64 {
         let (b, s) = make_blob(&i.to_le_bytes());
@@ -2085,6 +2117,9 @@ fn bounds_enforcement_offers_incoming_window_wanted_loads_taking_serving() {
                 cluster_id: 1,
                 partition: 0,
                 from: 1,
+                epoch: 0,
+                stint: 0,
+                view: 0,
                 ask: 100 + i,
                 body: BlobBody::Want {
                     blob: mk(10 + i as u8),
@@ -2112,6 +2147,9 @@ fn bounds_enforcement_offers_incoming_window_wanted_loads_taking_serving() {
                 cluster_id: 1,
                 partition: 0,
                 from: 1,
+                epoch: 0,
+                stint: 0,
+                view: 0,
                 ask: 200 + u64::from(i),
                 body: BlobBody::Have {
                     scope: 0,
@@ -2217,6 +2255,9 @@ fn zero_byte_blob_upload_want_load_and_bogus_have() {
             cluster_id: 7,
             partition: 3,
             from: 0,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: 55,
             body: BlobBody::Have {
                 scope: 0,
@@ -2276,6 +2317,9 @@ fn tenant_scope_mismatch_dropped_and_reported_once_per_peer_until_change() {
                 cluster_id: 1,
                 partition: 0,
                 from,
+                epoch: 0,
+                stint: 0,
+                view: 0,
                 ask,
                 body: BlobBody::Have {
                     scope,
@@ -2400,6 +2444,7 @@ fn adversarial_peer_messages_never_panic_or_create_false_quorum() {
     let cfg = BlobConfig::new(7, 0, 123);
     let mut copier =
         BlobCopier::new(cfg, 4, members, BlobStart::NotWhole { pins: vec![(0, 1)] }).unwrap();
+    copier.set_role(0, Role::Primary, 0, false, &mut Vec::new());
     let mut out = Vec::new();
     let (blob, sha) = make_blob(b"target body");
 
@@ -2434,6 +2479,9 @@ fn adversarial_peer_messages_never_panic_or_create_false_quorum() {
                 cluster_id: 7,
                 partition: 4,
                 from: 1,
+                epoch: 0,
+                stint: 0,
+                view: 0,
                 ask: ask1,
                 body: BlobBody::Held { blob, expires: 0 },
             },
@@ -2450,6 +2498,9 @@ fn adversarial_peer_messages_never_panic_or_create_false_quorum() {
             cluster_id: 7,
             partition: 4,
             from: 2,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: ask1,
             body: BlobBody::Held { blob, expires: 0 },
         },
@@ -2484,6 +2535,9 @@ fn adversarial_peer_messages_never_panic_or_create_false_quorum() {
             cluster_id: 999,
             partition: 4,
             from: 1,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: ask1,
             body: BlobBody::Held { blob, expires: 0 },
         },
@@ -2492,6 +2546,9 @@ fn adversarial_peer_messages_never_panic_or_create_false_quorum() {
             cluster_id: 7,
             partition: 5,
             from: 1,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: ask1,
             body: BlobBody::Held { blob, expires: 0 },
         },
@@ -2500,6 +2557,9 @@ fn adversarial_peer_messages_never_panic_or_create_false_quorum() {
             cluster_id: 7,
             partition: 4,
             from: 0,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: ask1,
             body: BlobBody::Held { blob, expires: 0 },
         },
@@ -2508,6 +2568,9 @@ fn adversarial_peer_messages_never_panic_or_create_false_quorum() {
             cluster_id: 7,
             partition: 4,
             from: 42,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: ask1,
             body: BlobBody::Held { blob, expires: 0 },
         },
@@ -2516,6 +2579,9 @@ fn adversarial_peer_messages_never_panic_or_create_false_quorum() {
             cluster_id: 7,
             partition: 4,
             from: 1,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: 1,
             body: BlobBody::Want { blob, offset: 999 },
         },
@@ -2524,6 +2590,9 @@ fn adversarial_peer_messages_never_panic_or_create_false_quorum() {
             cluster_id: 7,
             partition: 4,
             from: 1,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: 2,
             body: BlobBody::Chunk {
                 blob: BlobRef {
@@ -2542,6 +2611,9 @@ fn adversarial_peer_messages_never_panic_or_create_false_quorum() {
             cluster_id: 7,
             partition: 4,
             from: 1,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: 3,
             body: BlobBody::Chunk {
                 blob,
@@ -2557,6 +2629,9 @@ fn adversarial_peer_messages_never_panic_or_create_false_quorum() {
             cluster_id: 7,
             partition: 4,
             from: 1,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: 4,
             body: BlobBody::List {
                 after: None,
@@ -2569,6 +2644,9 @@ fn adversarial_peer_messages_never_panic_or_create_false_quorum() {
             cluster_id: 7,
             partition: 4,
             from: 1,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: 5,
             body: BlobBody::List {
                 after: None,
@@ -2581,6 +2659,9 @@ fn adversarial_peer_messages_never_panic_or_create_false_quorum() {
             cluster_id: 7,
             partition: 4,
             from: 1,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: list_ask,
             body: BlobBody::Names {
                 covers: true,
@@ -2593,6 +2674,9 @@ fn adversarial_peer_messages_never_panic_or_create_false_quorum() {
             cluster_id: 7,
             partition: 4,
             from: 1,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: list_ask,
             body: BlobBody::Names {
                 covers: true,
@@ -2620,6 +2704,9 @@ fn adversarial_peer_messages_never_panic_or_create_false_quorum() {
             cluster_id: 7,
             partition: 4,
             from: 1,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: list_ask,
             body: BlobBody::Names {
                 covers: true,
@@ -2686,6 +2773,9 @@ fn wire_version_gating_and_zero_copy_chunk_passthrough() {
         cluster_id: 1,
         partition: 0,
         from: peer,
+        epoch: 0,
+        stint: 0,
+        view: 0,
         ask,
         body: BlobBody::Chunk {
             blob,
@@ -2839,7 +2929,8 @@ fn run_chaos_seed(seed: u64) -> Vec<Event> {
                         .expect("Held matches known offer");
                     assert_eq!(*exp_blob, blob);
                     assert!(
-                        members.has_quorum(|r| sim.node(r).store.holds_covering(blob, *req_exp)),
+                        members
+                            .has_quorum(|(r, _)| sim.node(r).store.holds_covering(blob, *req_exp)),
                         "seed {seed}: Held emitted without durable quorum for {blob}"
                     );
                     let k = Key::from(blob);
@@ -2875,7 +2966,7 @@ fn run_chaos_seed(seed: u64) -> Vec<Event> {
     for ev in &sim.events[checked_events..] {
         if let Event::Held { node, id, blob, .. } = *ev {
             let (_, data, req_exp) = &offered_meta[&(node, id)];
-            assert!(members.has_quorum(|r| sim.node(r).store.holds_covering(blob, *req_exp)));
+            assert!(members.has_quorum(|(r, _)| sim.node(r).store.holds_covering(blob, *req_exp)));
             held_blobs
                 .entry(Key::from(blob))
                 .and_modify(|(_, _, e)| *e = merge_expiry(*e, *req_exp))
@@ -3018,6 +3109,9 @@ fn stale_none_vote_never_falsely_marks_newly_held_blob_absent() {
             cluster_id: 1,
             partition: 0,
             from: 1,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: old_ask,
             body: BlobBody::None { blob },
         },
@@ -3079,6 +3173,9 @@ fn stale_none_vote_never_falsely_marks_newly_held_blob_absent() {
             cluster_id: 1,
             partition: 0,
             from: 1,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: ask_new,
             body: BlobBody::Chunk {
                 blob,
@@ -3126,6 +3223,9 @@ fn whole_gen_prevents_stale_async_none_names_and_local_stat_across_aba() {
             cluster_id: 1,
             partition: 0,
             from: 1,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: 10,
             body: BlobBody::Want { blob, offset: 0 },
         },
@@ -3140,6 +3240,9 @@ fn whole_gen_prevents_stale_async_none_names_and_local_stat_across_aba() {
             cluster_id: 1,
             partition: 0,
             from: 1,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: 11,
             body: BlobBody::Want {
                 blob,
@@ -3157,6 +3260,9 @@ fn whole_gen_prevents_stale_async_none_names_and_local_stat_across_aba() {
             cluster_id: 1,
             partition: 0,
             from: 1,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: 12,
             body: BlobBody::List {
                 after: None,
@@ -3199,6 +3305,9 @@ fn whole_gen_prevents_stale_async_none_names_and_local_stat_across_aba() {
                 cluster_id: 1,
                 partition: 0,
                 from: peer,
+                epoch: 0,
+                stint: 0,
+                view: 0,
                 ask,
                 body: BlobBody::Names {
                     covers: true,
@@ -3264,6 +3373,7 @@ fn stale_offer_stat_and_task_stat_ignored_and_offer_stat_completes_waiters() {
     cfg.load_timeout = 200_000_000;
     let mut copier =
         BlobCopier::new(cfg, 0, BlobMembers::group(3).unwrap(), BlobStart::Whole).unwrap();
+    copier.set_role(0, Role::Primary, 0, false, &mut Vec::new());
     let (blob, sha) = make_blob(b"versioned stat");
     let mut out = Vec::new();
 
@@ -3362,6 +3472,7 @@ fn slowloris_one_byte_want_and_chunk_do_not_stretch_deadlines() {
         BlobStart::Whole,
     )
     .unwrap();
+    copier.set_role(0, Role::Primary, 0, false, &mut Vec::new());
     let mut store = SimBlobStore::new_shared();
     let data = pattern_bytes(401, 512);
     let (blob, sha) = store.put(&data, 0);
@@ -3383,6 +3494,9 @@ fn slowloris_one_byte_want_and_chunk_do_not_stretch_deadlines() {
                 cluster_id: 1,
                 partition: 0,
                 from: 1,
+                epoch: 0,
+                stint: 0,
+                view: 0,
                 ask: step + 1,
                 body: BlobBody::Want { blob, offset: step },
             },
@@ -3430,6 +3544,9 @@ fn slowloris_one_byte_want_and_chunk_do_not_stretch_deadlines() {
                 cluster_id: 1,
                 partition: 0,
                 from: 1,
+                epoch: 0,
+                stint: 0,
+                view: 0,
                 ask: 100 + step,
                 body: BlobBody::Want {
                     blob,
@@ -3500,6 +3617,9 @@ fn slowloris_one_byte_want_and_chunk_do_not_stretch_deadlines() {
             cluster_id: 1,
             partition: 0,
             from: peer,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask,
             body: BlobBody::Chunk {
                 blob,
@@ -3531,6 +3651,7 @@ fn poisoned_have_sha256_recomputed_on_expiry_and_rotated_on_conflict() {
     cfg.offer_timeout = 200_000_000;
     let mut copier =
         BlobCopier::new(cfg, 0, BlobMembers::group(3).unwrap(), BlobStart::Whole).unwrap();
+    copier.set_role(0, Role::Primary, 0, false, &mut Vec::new());
     let mut store = SimBlobStore::new_shared();
     let data = pattern_bytes(501, 200);
     let (blob, real_sha) = make_blob(&data);
@@ -3545,6 +3666,9 @@ fn poisoned_have_sha256_recomputed_on_expiry_and_rotated_on_conflict() {
             cluster_id: 1,
             partition: 0,
             from: 1,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: 1,
             body: BlobBody::Have {
                 scope: 0,
@@ -3566,6 +3690,9 @@ fn poisoned_have_sha256_recomputed_on_expiry_and_rotated_on_conflict() {
             cluster_id: 1,
             partition: 0,
             from: 2,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: 2,
             body: BlobBody::Have {
                 scope: 0,
@@ -3617,6 +3744,9 @@ fn poisoned_have_sha256_recomputed_on_expiry_and_rotated_on_conflict() {
                                 cluster_id: 1,
                                 partition: 0,
                                 from: 2,
+                                epoch: 0,
+                                stint: 0,
+                                view: 0,
                                 ask,
                                 body: BlobBody::Chunk {
                                     blob: b,
@@ -3773,6 +3903,9 @@ fn seven_node_default_config_sync_releases_stalled_list_reservations() {
                     cluster_id: 77,
                     partition: 0,
                     from: peer,
+                    epoch: 0,
+                    stint: 0,
+                    view: 0,
                     ask,
                     body: BlobBody::Names {
                         covers: true,
@@ -3848,6 +3981,9 @@ fn not_whole_to_whole_re_stats_active_transfer_past_idle_without_hang() {
             cluster_id: 1,
             partition: 0,
             from: 1,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: ask0,
             body: BlobBody::Chunk {
                 blob,
@@ -3917,6 +4053,9 @@ fn not_whole_to_whole_re_stats_active_transfer_past_idle_without_hang() {
             cluster_id: 1,
             partition: 0,
             from: 2,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: ask_to_2,
             body: BlobBody::None { blob },
         },
@@ -3933,6 +4072,9 @@ fn not_whole_to_whole_re_stats_active_transfer_past_idle_without_hang() {
                 cluster_id: 1,
                 partition: 0,
                 from: peer,
+                epoch: 0,
+                stint: 0,
+                view: 0,
                 ask,
                 body: BlobBody::Names {
                     covers: true,
@@ -3991,6 +4133,9 @@ fn present_needs_upgrade_never_short_circuits_after_local_sweep() {
             cluster_id: 1,
             partition: 0,
             from: 1,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: 1,
             body: BlobBody::Have {
                 scope: 0,
@@ -4057,6 +4202,9 @@ fn present_needs_upgrade_never_short_circuits_after_local_sweep() {
             cluster_id: 1,
             partition: 0,
             from: 1,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: list_ask_1,
             body: BlobBody::Names {
                 covers: true,
@@ -4089,6 +4237,7 @@ fn async_reordered_abort_keeps_write_concurrency_bounded_without_anomalies() {
     cfg.load_timeout = 100_000_000;
     let mut copier =
         BlobCopier::new(cfg, 0, BlobMembers::group(3).unwrap(), BlobStart::Whole).unwrap();
+    copier.set_role(0, Role::Primary, 0, false, &mut Vec::new());
     let mut store = SimBlobStore::new_shared();
     let mut held_aborts: Vec<(BlobOpId, BlobOp)> = Vec::new();
 
@@ -4117,6 +4266,9 @@ fn async_reordered_abort_keeps_write_concurrency_bounded_without_anomalies() {
                     cluster_id: 1,
                     partition: 0,
                     from: peer,
+                    epoch: 0,
+                    stint: 0,
+                    view: 0,
                     ask,
                     body: BlobBody::Chunk {
                         blob,
@@ -4219,6 +4371,9 @@ fn have_stat_preserves_newer_reply_and_invalid_store_responses_stop_copier() {
             cluster_id: 1,
             partition: 0,
             from: 1,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: 10,
             body: BlobBody::Have {
                 scope: 0,
@@ -4243,6 +4398,9 @@ fn have_stat_preserves_newer_reply_and_invalid_store_responses_stop_copier() {
             cluster_id: 1,
             partition: 0,
             from: 1,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: 20,
             body: BlobBody::Have {
                 scope: 0,
@@ -4291,6 +4449,9 @@ fn have_stat_preserves_newer_reply_and_invalid_store_responses_stop_copier() {
             cluster_id: 1,
             partition: 0,
             from: 1,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: 1,
             body: BlobBody::List {
                 after: None,
@@ -4337,6 +4498,9 @@ fn have_stat_preserves_newer_reply_and_invalid_store_responses_stop_copier() {
             cluster_id: 1,
             partition: 0,
             from: 1,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: 1,
             body: BlobBody::Have {
                 scope: 0,
@@ -4389,6 +4553,9 @@ fn have_stat_preserves_newer_reply_and_invalid_store_responses_stop_copier() {
             cluster_id: 1,
             partition: 0,
             from: 1,
+            epoch: 0,
+            stint: 0,
+            view: 0,
             ask: ask1,
             body: BlobBody::Chunk {
                 blob: bdep,
