@@ -597,6 +597,10 @@ pub fn encode_aad_v2(ctx: AadContext<'_>, out: &mut Vec<u8>) -> Result<(), Conte
     Ok(())
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "inline stack buffer avoids heap allocation for typical keys and all snapshots"
+)]
 enum AadBuf {
     Stack {
         buf: [u8; AAD_STACK_CAP],

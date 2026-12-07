@@ -246,7 +246,7 @@ impl SealKey {
     /// Borrows this key as a [`KeyRef`] suitable for [`KeyLookup::Key`].
     #[inline]
     pub fn key_ref(&self) -> KeyRef<'_> {
-        KeyRef(&**self.key)
+        KeyRef(&self.key)
     }
 }
 
@@ -614,7 +614,7 @@ impl KeyRing {
 impl KeyStore for KeyRing {
     fn lookup(&self, id: u32) -> KeyLookup<'_> {
         if let Some(at) = self.index(id) {
-            KeyLookup::Key(KeyRef(&**self.keys[at].key))
+            KeyLookup::Key(KeyRef(&self.keys[at].key))
         } else if let Some(&by) = self.tombstones.get(&id) {
             KeyLookup::Erased { by }
         } else {
