@@ -123,6 +123,61 @@ pub fn refusal_response(refusal: &Refusal) -> HttpResponse {
     response
 }
 
+/// The response for a refusal on a request that sent a `~<incarnation>`
+/// position suffix or called a durability endpoint (`/wait-durable` or
+/// `/boundaries`).
+///
+/// Maps [`RefusalCode::PositionLost`] to `410 Gone` with `"incarnation"` and
+/// `"boundary"` fields in the JSON body, and [`RefusalCode::NotCaughtUp`] to
+/// `503 Service Unavailable` with `retry-after`, `zr-retry-after-ms`, and
+/// `"incarnation"` in the JSON body. Every other code uses
+/// [`refusal_response`].
+pub fn promise_refusal_response(refusal: &Refusal) -> HttpResponse {
+    match refusal.code {
+        RefusalCode::PositionLost => {
+            let mut body = String::with_capacity(64 + refusal.detail.len());
+            body.push_str("{\"error\":\"positionlost\",\"detail\":");
+            json_string(&mut body, &refusal.detail);
+            if let Some(incarnation) = refusal.incarnation {
+                let _ = write!(body, ",\"incarnation\":{incarnation}");
+            }
+            if let Some(boundary) = refusal.boundary {
+                let _ = write!(body, ",\"boundary\":{}", boundary.0);
+            }
+            body.push('}');
+            HttpResponse::json(410, body)
+        }
+        RefusalCode::NotCaughtUp => {
+            let mut body = String::with_capacity(48 + refusal.detail.len());
+            body.push_str("{\"error\":\"notcaughtup\",\"detail\":");
+            json_string(&mut body, &refusal.detail);
+            if let Some(incarnation) = refusal.incarnation {
+                let _ = write!(body, ",\"incarnation\":{incarnation}");
+            }
+            body.push('}');
+            let hint = refusal.retry_after_ms;
+            let seconds = hint.div_ceil(1000).max(1);
+            HttpResponse::json(503, body)
+                .header("retry-after", seconds.to_string())
+                .header("zr-retry-after-ms", hint.to_string())
+        }
+        _ => refusal_response(refusal),
+    }
+}
+
+/// The response for a refusal on a request that did not send a
+/// `~<incarnation>` suffix or call a durability endpoint: hides
+/// [`RefusalCode::PositionLost`] and [`RefusalCode::NotCaughtUp`] behind
+/// `500 internal`.
+pub(crate) fn non_promise_refusal_response(refusal: &Refusal) -> HttpResponse {
+    match refusal.code {
+        RefusalCode::PositionLost | RefusalCode::NotCaughtUp => {
+            error_response(500, "internal", &refusal.detail)
+        }
+        _ => refusal_response(refusal),
+    }
+}
+
 /// An error response with the JSON body every error has.
 pub fn error_response(status: u16, error: &str, detail: &str) -> HttpResponse {
     HttpResponse::json(status, error_body(error, detail))

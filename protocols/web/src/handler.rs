@@ -64,14 +64,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
-use zr_core::{Lsn, Nanos, Place, Position, Refusal, RefusalCode};
+use zr_core::{Lsn, Nanos, Place, Position, Promise, Refusal, RefusalCode};
+use zr_gateway::message::Promised;
 use zr_gateway::{Budget, Charge, ConnInfo, Dispatch, Kind, Message, Outbound, Reply, RequestId};
 use zr_http::{
     EventStream, Filtered, HttpBinding, HttpHandler, HttpOut, HttpRequest, HttpResponse, Lagging,
     MAX_EVENT_ID, State, Step, Version, WsAction, WsSession, count_too_large, event_id,
 };
 
-use crate::error::{error_response, refusal_name, refusal_response};
+use crate::error::{
+    error_response, non_promise_refusal_response, promise_refusal_response, refusal_name,
+    refusal_response,
+};
 use crate::policy::OriginPolicy;
 use crate::router::Router;
 use crate::sse;
@@ -191,6 +195,10 @@ struct Origin {
     /// Whether a step has waited on the gateway: after that, a step the
     /// budget cannot hold is the binding's to answer.
     waited: bool,
+    /// Whether the request sent `zr-promise` or `zr-point`, asking for
+    /// `zr-promise`, `zr-durable-through`, and `~<incarnation>` suffixes in the
+    /// response.
+    wants_promise: bool,
 }
 
 /// The fields of a WebSocket opening handshake.
@@ -232,6 +240,8 @@ impl Origin {
                 protocols,
             }
         });
+        let wants_promise = request.headers.get("zr-promise").is_some()
+            || request.headers.get("zr-point").is_some();
         Origin {
             version: request.version,
             method: request.method.clone(),
@@ -241,7 +251,47 @@ impl Origin {
             body: request.body.len(),
             charge: Charge::new(),
             waited: false,
+            wants_promise,
         }
+    }
+}
+
+/// Attaches `zr-promise`, `zr-durable-through`, and a trailing `~<incarnation>`
+/// on `zr-position` when a request asked for promise metadata.
+fn apply_promise_headers(
+    response: &mut HttpResponse,
+    position: Position,
+    promised: Option<Promised>,
+) {
+    let incarnation = promised.map_or(0, |p| p.incarnation);
+    let durable_through = promised.map_or(position.lsn, |p| p.durable_through);
+    let reached = if position.lsn > durable_through {
+        "replicated"
+    } else {
+        "durable"
+    };
+    response.headers.set("zr-promise", reached);
+    response.headers.set(
+        "zr-durable-through",
+        format!("{}:{}", position.partition, durable_through.0),
+    );
+    if let Some(existing) = response.headers.get("zr-position").cloned()
+        && !existing.contains(&b'~')
+    {
+        let mut updated = Vec::with_capacity(existing.len() + 11);
+        updated.extend_from_slice(&existing);
+        sse::write_incarnation_suffix(incarnation, &mut updated);
+        response.headers.set("zr-position", updated);
+    }
+}
+
+/// Formats a refusal for an event stream according to whether any of its
+/// opening subscribe messages carried a `~<incarnation>` suffix.
+fn event_refusal(refusal: &Refusal, allow_promise_refusal: bool) -> HttpResponse {
+    if allow_promise_refusal {
+        promise_refusal_response(refusal)
+    } else {
+        non_promise_refusal_response(refusal)
     }
 }
 
@@ -401,6 +451,10 @@ struct Feed {
     run_tag: [u8; sse::MAX_RUN_TAG_LEN],
     /// Valid prefix length in `run_tag`.
     run_tag_len: u8,
+    /// Read point requested when the feed was opened, preserved on resubscribe.
+    promise: Option<Promise>,
+    /// Last incarnation observed for this feed when promise tracking is active.
+    incarnation: Option<u32>,
 }
 
 /// A subscription of an event stream that is to be made again after a
@@ -452,6 +506,12 @@ struct Events {
     /// `tick` has told the time since the response began or since the last
     /// event that was not a ping went out.
     ping_at: Option<Nanos>,
+    /// Whether the opening request carried `zr-promise` or `zr-point`.
+    wants_promise: bool,
+    /// Whether any opening subscribe message carried `after_incarnation`.
+    allow_promise_refusal: bool,
+    /// Position and promise wrapper captured before the SSE head is flushed.
+    head_promise: Option<(Position, Option<Promised>)>,
 }
 
 impl Events {
@@ -1077,6 +1137,9 @@ impl GatewayHandler {
             out.push(HttpOut::Response { stream, response });
             return;
         }
+        let allow_promise_refusal = messages
+            .iter()
+            .any(|message| message.after_incarnation.is_some());
         let mut feeds = Vec::with_capacity(messages.len());
         // Where each subscription starts: after the position it resumes
         // after, if it does, until a push says otherwise.
@@ -1088,6 +1151,8 @@ impl GatewayHandler {
                 message.request = request;
                 message.early |= origin.early;
                 let after = message.after_position();
+                let promise = message.promise;
+                let incarnation = message.after_incarnation;
                 let subscription = Subscription::of(&message);
                 match gateway.submit(message) {
                     Ok(()) => Ok((
@@ -1103,6 +1168,8 @@ impl GatewayHandler {
                             pushed: false,
                             run_tag: [0u8; sse::MAX_RUN_TAG_LEN],
                             run_tag_len: 0,
+                            promise,
+                            incarnation,
                         },
                         after,
                     )),
@@ -1129,7 +1196,7 @@ impl GatewayHandler {
             self.end_feeds(&feeds, gateway);
             out.push(HttpOut::Response {
                 stream,
-                response: refusal_response(&refusal),
+                response: event_refusal(&refusal, allow_promise_refusal),
             });
             return;
         }
@@ -1144,6 +1211,9 @@ impl GatewayHandler {
             charge: Charge::new(),
             stream: events,
             ping_at: None,
+            wants_promise: origin.wants_promise,
+            allow_promise_refusal,
+            head_promise: None,
         };
         if waiting == 0 {
             // Nothing to wait for: the stream begins, and only pings.
@@ -1186,7 +1256,7 @@ impl GatewayHandler {
         feed: &mut Feed,
         gateway: &mut dyn Dispatch,
     ) -> Result<(), Refusal> {
-        self.resubscribe(stream, feed, None, gateway)?;
+        self.resubscribe(stream, feed, None, None, gateway)?;
         feed.resuming = false;
         Ok(())
     }
@@ -1199,6 +1269,7 @@ impl GatewayHandler {
         stream: u64,
         feed: &mut Feed,
         after: Option<Position>,
+        after_incarnation: Option<u32>,
         gateway: &mut dyn Dispatch,
     ) -> Result<(), Refusal> {
         if let Some(request) = feed.request.take() {
@@ -1208,6 +1279,8 @@ impl GatewayHandler {
         let mut message = Message::subscribe(request, feed.subscription.key.clone())
             .with_credential(feed.subscription.credential.clone());
         message.after = after.map(zr_gateway::After::Position);
+        message.after_incarnation = after.and(after_incarnation);
+        message.promise = feed.promise;
         if let Err(refusal) = gateway.submit(message) {
             self.requests.remove(&request);
             return Err(refusal);
@@ -1262,7 +1335,8 @@ impl GatewayHandler {
             return Ok(());
         };
         feed.again = None;
-        self.resubscribe(stream, feed, Some(again.after), gateway)?;
+        let after_incarnation = (!again.rewind).then_some(feed.incarnation).flatten();
+        self.resubscribe(stream, feed, Some(again.after), after_incarnation, gateway)?;
         feed.resuming = again.rewind;
         Ok(())
     }
@@ -1337,11 +1411,15 @@ impl GatewayHandler {
         &mut self,
         stream: u64,
         call: Call,
-        request: RequestId,
-        reply: Reply,
+        outbound: Outbound,
         gateway: &mut dyn Dispatch,
         out: &mut Vec<HttpOut>,
     ) {
+        let Outbound {
+            request,
+            reply,
+            promised,
+        } = outbound;
         self.requests.remove(&request);
         if call.request != request {
             self.exchanges.insert(stream, Exchange::Call(call));
@@ -1358,7 +1436,14 @@ impl GatewayHandler {
             // A step that is answered once cannot keep a subscription open.
             end_subscription(gateway, &subscription, request);
         }
-        let step = binding.resume(state, reply);
+        let reply_pos = reply.position();
+        let mut step = binding.resume(state, reply);
+        if origin.wants_promise
+            && let Some(pos) = reply_pos
+            && let Step::Respond(response) = &mut step
+        {
+            apply_promise_headers(response, pos, promised);
+        }
         self.advance(stream, binding, step, origin, gateway, out);
     }
 
@@ -1367,11 +1452,15 @@ impl GatewayHandler {
         &mut self,
         stream: u64,
         mut events: Events,
-        request: RequestId,
-        reply: Reply,
+        outbound: Outbound,
         gateway: &mut dyn Dispatch,
         out: &mut Vec<HttpOut>,
     ) {
+        let Outbound {
+            request,
+            reply,
+            promised,
+        } = outbound;
         // The events this reply makes, written into the handler's buffer,
         // which is kept from one push to the next.
         let mut data = std::mem::take(&mut self.scratch);
@@ -1422,8 +1511,18 @@ impl GatewayHandler {
             Reply::Subscribed { mark } => {
                 let position = mark.position();
                 events.answered(index);
+                if events.wants_promise && !events.started {
+                    events.head_promise = Some((position, promised));
+                }
                 {
                     let feed = &mut events.feeds[index];
+                    if events.wants_promise {
+                        feed.incarnation = Some(promised.map_or(0, |p| p.incarnation));
+                    } else if events.allow_promise_refusal
+                        && let Some(p) = promised
+                    {
+                        feed.incarnation = Some(p.incarnation);
+                    }
                     if !events.started {
                         feed.pushed = false;
                     }
@@ -1450,6 +1549,12 @@ impl GatewayHandler {
                                 events.stream.event_ids,
                                 &mut id,
                             );
+                            if events.wants_promise {
+                                sse::write_incarnation_suffix(
+                                    feed.incarnation.unwrap_or(0),
+                                    &mut id,
+                                );
+                            }
                             if sendable(&id) {
                                 sse::id_only(&mut data, &id);
                             }
@@ -1466,6 +1571,16 @@ impl GatewayHandler {
                 // answers it as well. One past the floor a subscription is
                 // rewound to comes again from there.
                 events.answered(index);
+                if events.wants_promise {
+                    if !events.started {
+                        events.head_promise = Some((position, promised));
+                    }
+                    events.feeds[index].incarnation = Some(promised.map_or(0, |p| p.incarnation));
+                } else if events.allow_promise_refusal
+                    && let Some(p) = promised
+                {
+                    events.feeds[index].incarnation = Some(p.incarnation);
+                }
                 match self.rewind(&mut events, index, position, gateway) {
                     Ok(false) => {
                         (fresh, over) =
@@ -1495,7 +1610,8 @@ impl GatewayHandler {
                             Ok(()) => {}
                             Err(refusal) => {
                                 over = true;
-                                failure = Some(refusal_response(&refusal));
+                                failure =
+                                    Some(event_refusal(&refusal, events.allow_promise_refusal));
                             }
                         }
                     }
@@ -1531,7 +1647,7 @@ impl GatewayHandler {
                     // refusal as the status of its request.
                     events.answered(index);
                     over = true;
-                    failure = Some(refusal_response(&refusal));
+                    failure = Some(event_refusal(&refusal, events.allow_promise_refusal));
                 }
             }
             _ => {
@@ -1589,6 +1705,9 @@ impl GatewayHandler {
                         let feed = &events.feeds[index];
                         let run_tag = &feed.run_tag[..usize::from(feed.run_tag_len)];
                         sse::write_place_id(place, run_tag, events.stream.event_ids, &mut id);
+                        if events.wants_promise {
+                            sse::write_incarnation_suffix(feed.incarnation.unwrap_or(0), &mut id);
+                        }
                     }
                     None => event_id(&events.at, &mut id),
                 }
@@ -1682,7 +1801,12 @@ impl GatewayHandler {
                         fresh = true;
                         let body = std::mem::take(&mut events.pending);
                         events.charge.shrink(0);
-                        let response = sse::response_head().body(body);
+                        let mut response = sse::response_head().body(body);
+                        if events.wants_promise
+                            && let Some((position, promised)) = events.head_promise
+                        {
+                            apply_promise_headers(&mut response, position, promised);
+                        }
                         out.push(HttpOut::Head { stream, response });
                         for index in 0..events.feeds.len() {
                             if over {
@@ -2187,7 +2311,7 @@ impl HttpHandler for GatewayHandler {
     }
 
     fn outbound(&mut self, outbound: Outbound, gateway: &mut dyn Dispatch, out: &mut Vec<HttpOut>) {
-        let Outbound { request, reply, .. } = outbound;
+        let request = outbound.request;
         let Some(route) = self.requests.get(&request).copied() else {
             return;
         };
@@ -2197,13 +2321,21 @@ impl HttpHandler for GatewayHandler {
                 self.requests.remove(&request);
             }
             Some(Exchange::Call(call)) => {
-                self.call_reply(stream, call, request, reply, gateway, out);
+                self.call_reply(stream, call, outbound, gateway, out);
             }
             Some(Exchange::Events(events)) => {
-                self.events_reply(stream, events, request, reply, gateway, out);
+                self.events_reply(stream, events, outbound, gateway, out);
             }
             Some(Exchange::Socket(socket)) => {
-                self.socket_reply(stream, socket, request, route.local, reply, gateway, out);
+                self.socket_reply(
+                    stream,
+                    socket,
+                    request,
+                    route.local,
+                    outbound.reply,
+                    gateway,
+                    out,
+                );
             }
         }
     }

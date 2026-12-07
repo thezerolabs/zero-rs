@@ -213,6 +213,12 @@ pub fn write_mark_id(mark: Mark, mode: EventIds, out: &mut Vec<u8>) {
     write_place_id(mark.place, run_tag, mode, out);
 }
 
+/// Appends `~<incarnation>` to `out` without allocating.
+pub(crate) fn write_incarnation_suffix(incarnation: u32, out: &mut Vec<u8>) {
+    out.push(b'~');
+    write_u32(incarnation, out);
+}
+
 /// Writes `value` in ASCII decimal without allocating.
 fn write_u32(mut value: u32, out: &mut Vec<u8>) {
     let mut digits = [0u8; 10];

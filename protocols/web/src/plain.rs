@@ -10,6 +10,8 @@
 //! | `GET /ws` | A WebSocket that speaks [`SUBPROTOCOL`]. |
 //! | `POST /blobs` | Stores the body as a blob. |
 //! | `GET /blobs/{id}` | The content of a blob. |
+//! | `GET /wait-durable` | Waits until `position=<partition>:<lsn>~<incarnation>` is durable. |
+//! | `GET /boundaries` | Lists closed incarnation boundaries for a partition. |
 //! | `GET /healthz` | 200 `ok`. |
 //!
 //! `{name}` is everything after the prefix, percent-decoded, so a name may
@@ -49,7 +51,9 @@
 //! | `Signalled` | 202 |
 //! | `BlobStored` | 201 with `{"blob":"<64 hex>","len":N,"id":"<64 hex>-N"}` |
 //! | `Blob` | 200 with the bytes |
-//! | `Refused` | see [`refusal_response`] |
+//! | `Durable` | 200 JSON `{"incarnation":I,"position":"P:L~I"}` with `zr-position`, `zr-promise`, `zr-durable-through` |
+//! | `Boundaries` | 200 JSON `{"boundaries":[{"incarnation":I,"boundary":L},...]}` |
+//! | `Refused` | see [`crate::error::refusal_response`] (or [`promise_refusal_response`] when a `~<incarnation>` suffix or durability endpoint was used) |
 //!
 //! Over the WebSocket each binary message from the client is one gateway
 //! message in the encoding of [`zr_gateway::codec::decode_message`], and each
@@ -66,11 +70,13 @@
 //! negotiated, and refuses any mark sent on a non-`zr.v3` session with
 //! `Unsupported`.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::str::FromStr;
 
 use bytes::Bytes;
-use zr_core::{BlobRef, Fact, IdemDomain, Lsn, Mark, Place, Position, Refusal, RefusalCode};
+use zr_core::{
+    BlobRef, Fact, IdemDomain, Lsn, Mark, Place, Position, Promise, Refusal, RefusalCode,
+};
 use zr_gateway::{After, ConnInfo, Kind, Message, Outbound, Reply, codec};
 pub use zr_http::EventIds;
 use zr_http::{
@@ -78,7 +84,7 @@ use zr_http::{
     percent_decode,
 };
 
-use crate::error::{error_response, refusal_response};
+use crate::error::{error_response, non_promise_refusal_response, promise_refusal_response};
 use crate::handler::upgrade_required;
 use crate::policy::PolicyError;
 use crate::sse::{self, position_text};
@@ -268,7 +274,7 @@ impl PlainBinding {
     }
 
     /// The response for a reply.
-    fn response(&self, reply: Reply) -> HttpResponse {
+    fn response(&self, reply: Reply, allow_promise_refusal: bool) -> HttpResponse {
         match reply {
             Reply::Accepted { position, body } | Reply::Answer { position, body } => self
                 .with_body(200, body)
@@ -288,13 +294,39 @@ impl PlainBinding {
             Reply::Blob { body, .. } => HttpResponse::new(200)
                 .header("content-type", "application/octet-stream")
                 .body(body),
-            Reply::Refused(refusal) => refusal_response(&refusal),
+            Reply::Durable {
+                incarnation,
+                position,
+            } => {
+                let pos_text = format!("{}:{}~{incarnation}", position.partition, position.lsn.0);
+                let body = format!("{{\"incarnation\":{incarnation},\"position\":\"{pos_text}\"}}");
+                HttpResponse::json(200, body)
+                    .header("zr-position", pos_text)
+                    .header("zr-promise", "durable")
+                    .header("zr-durable-through", position_text(position))
+            }
+            Reply::Boundaries { boundaries } => {
+                let mut body = String::with_capacity(18 + boundaries.len() * 34);
+                body.push_str("{\"boundaries\":[");
+                for (idx, (incarnation, boundary)) in boundaries.iter().enumerate() {
+                    if idx > 0 {
+                        body.push(',');
+                    }
+                    let _ = write!(
+                        body,
+                        "{{\"incarnation\":{incarnation},\"boundary\":{}}}",
+                        boundary.0
+                    );
+                }
+                body.push_str("]}");
+                HttpResponse::json(200, body)
+            }
+            Reply::Refused(refusal) if allow_promise_refusal => promise_refusal_response(&refusal),
+            Reply::Refused(refusal) => non_promise_refusal_response(&refusal),
             Reply::Subscribed { .. }
             | Reply::Unsubscribed
             | Reply::Push { .. }
             | Reply::Lagged { .. }
-            | Reply::Durable { .. }
-            | Reply::Boundaries { .. }
             | Reply::Withheld { .. } => {
                 error_response(500, "internal", "the reply does not fit the request")
             }
@@ -325,6 +357,10 @@ enum Route<'a> {
     Blobs,
     /// `/blobs/{id}`, with the id as it is in the path.
     Blob(&'a [u8]),
+    /// `/wait-durable`.
+    WaitDurable,
+    /// `/boundaries`.
+    Boundaries,
     /// `/healthz`.
     Health,
 }
@@ -347,6 +383,8 @@ impl<'a> Route<'a> {
             b"/sub" => Some(Route::Subscribe),
             b"/ws" => Some(Route::Socket),
             b"/blobs" => Some(Route::Blobs),
+            b"/wait-durable" => Some(Route::WaitDurable),
+            b"/boundaries" => Some(Route::Boundaries),
             b"/healthz" => Some(Route::Health),
             _ => None,
         }
@@ -386,7 +424,18 @@ impl HttpBinding for PlainBinding {
             Route::Command(name) => match method {
                 "POST" => self
                     .check_command_type(&request)
-                    .and_then(|()| message(Kind::Command, name, &request))
+                    .and_then(|()| {
+                        if request.headers.get("zr-point").is_some() {
+                            return Err(bad_request(
+                                "zr-point applies only to queries and subscriptions",
+                            ));
+                        }
+                        let promise = parse_promise_header(&request.headers)?;
+                        let mut message = message(Kind::Command, name, &request)?;
+                        // Explicit Durable when the header is absent, never None.
+                        message.promise = Some(promise.unwrap_or(Promise::Durable));
+                        Ok(message)
+                    })
                     .map(|message| {
                         let idem = request
                             .headers
@@ -402,21 +451,31 @@ impl HttpBinding for PlainBinding {
             },
             Route::Query(name) => match method {
                 "GET" | "HEAD" | "POST" => {
-                    message(Kind::Query, name, &request).and_then(|mut message| {
-                        if reading {
-                            message.payload = match request.query_param("p") {
-                                Some(payload) => Bytes::from(payload.into_owned()),
-                                None => Bytes::new(),
-                            };
-                        }
-                        if let Some(after) = request.query_param("after") {
-                            let Some(position) = parse_position(&after) else {
-                                return Err(bad_request("after must be <partition>:<lsn>"));
-                            };
-                            message.after = Some(zr_gateway::After::Position(position));
-                        }
-                        Ok(submit(message))
-                    })
+                    if request.headers.get("zr-promise").is_some() {
+                        Err(bad_request("zr-promise applies only to commands"))
+                    } else {
+                        parse_point_header(&request.headers).and_then(|point| {
+                            message(Kind::Query, name, &request).and_then(|mut message| {
+                                message.promise = Some(point.unwrap_or(Promise::Durable));
+                                if reading {
+                                    message.payload = match request.query_param("p") {
+                                        Some(payload) => Bytes::from(payload.into_owned()),
+                                        None => Bytes::new(),
+                                    };
+                                }
+                                if let Some(after) = request.query_param("after") {
+                                    let Some((position, incarnation)) =
+                                        parse_position_with_incarnation(&after)
+                                    else {
+                                        return Err(bad_request("after must be <partition>:<lsn>"));
+                                    };
+                                    message.after = Some(zr_gateway::After::Position(position));
+                                    message.after_incarnation = incarnation;
+                                }
+                                Ok(submit(message))
+                            })
+                        })
+                    }
                 }
                 _ => Err(not_allowed("GET, HEAD, POST")),
             },
@@ -471,24 +530,119 @@ impl HttpBinding for PlainBinding {
                 )),
             },
             Route::Blob(_) => Err(not_allowed("GET, HEAD")),
+            Route::WaitDurable if reading => wait_durable(&request).map(submit),
+            Route::WaitDurable => Err(not_allowed("GET, HEAD")),
+            Route::Boundaries if reading => boundaries(&request).map(submit),
+            Route::Boundaries => Err(not_allowed("GET, HEAD")),
             Route::Health if reading => Ok(Step::Respond(HttpResponse::text(200, "ok"))),
             Route::Health => Err(not_allowed("GET, HEAD")),
         };
         outcome.unwrap_or_else(Step::Respond)
     }
 
-    fn resume(&self, _state: State, reply: Reply) -> Step {
-        Step::Respond(self.response(reply))
+    fn resume(&self, state: State, reply: Reply) -> Step {
+        Step::Respond(self.response(reply, state.is::<AllowPromiseRefusal>()))
     }
 }
 
-/// The step that submits a message. The plain binding needs to remember
-/// nothing between a message and its reply.
+/// Zero-sized step marker for requests permitted to receive `PositionLost` and
+/// `NotCaughtUp` refusals (those carrying a `~<incarnation>` suffix or calling
+/// `/wait-durable` or `/boundaries`).
+struct AllowPromiseRefusal;
+
+/// The step that submits a message without allocating heap state.
 fn submit(message: Message) -> Step {
-    Step::Submit {
-        message,
-        state: Box::new(()),
+    let allow_promise_refusal = message.after_incarnation.is_some()
+        || matches!(message.kind, Kind::WaitDurable | Kind::Boundaries);
+    let state: State = if allow_promise_refusal {
+        Box::new(AllowPromiseRefusal)
+    } else {
+        Box::new(())
+    };
+    Step::Submit { message, state }
+}
+
+/// Parses an optional `zr-promise: replicated | durable` request header.
+fn parse_promise_header(headers: &Headers) -> Result<Option<Promise>, HttpResponse> {
+    let mut values = headers.get_all("zr-promise");
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(bad_request("zr-promise may appear only once"));
     }
+    let trimmed = first.trim_ascii();
+    if trimmed.eq_ignore_ascii_case(b"replicated") {
+        Ok(Some(Promise::Replicated))
+    } else if trimmed.eq_ignore_ascii_case(b"durable") {
+        Ok(Some(Promise::Durable))
+    } else {
+        Err(bad_request("zr-promise must be replicated or durable"))
+    }
+}
+
+/// Parses an optional `zr-point: memory | durable` request header.
+fn parse_point_header(headers: &Headers) -> Result<Option<Promise>, HttpResponse> {
+    let mut values = headers.get_all("zr-point");
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(bad_request("zr-point may appear only once"));
+    }
+    let trimmed = first.trim_ascii();
+    if trimmed.eq_ignore_ascii_case(b"memory") {
+        Ok(Some(Promise::Replicated))
+    } else if trimmed.eq_ignore_ascii_case(b"durable") {
+        Ok(Some(Promise::Durable))
+    } else {
+        Err(bad_request("zr-point must be memory or durable"))
+    }
+}
+
+/// Builds a `Kind::WaitDurable` message for `GET /wait-durable`.
+fn wait_durable(request: &HttpRequest) -> Result<Message, HttpResponse> {
+    let Some(raw) = request.query_param("position") else {
+        return Err(bad_request(
+            "position must be <partition>:<lsn>~<incarnation>",
+        ));
+    };
+    let Some((position, Some(incarnation))) = parse_position_with_incarnation(&raw) else {
+        return Err(bad_request(
+            "position must be <partition>:<lsn>~<incarnation>",
+        ));
+    };
+    let mut message = Message::new(Kind::WaitDurable, 0).with_after(position);
+    message.after_incarnation = Some(incarnation);
+    message.key = routing_key(request).unwrap_or_default();
+    message.credential = bearer_token(&request.headers);
+    Ok(message)
+}
+
+/// Builds a `Kind::Boundaries` message for `GET /boundaries`.
+fn boundaries(request: &HttpRequest) -> Result<Message, HttpResponse> {
+    let partition = match request.query_param("partition") {
+        Some(raw) => parse_decimal(&raw)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| bad_request("partition must be a decimal integer"))?,
+        None => 0,
+    };
+    let since = match request.query_param("since") {
+        Some(raw) => Some(
+            parse_decimal(&raw)
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| bad_request("since must be a decimal integer"))?,
+        ),
+        None => None,
+    };
+    let mut message = Message::new(Kind::Boundaries, 0).with_after(Position {
+        partition,
+        lsn: Lsn::ZERO,
+    });
+    message.after_incarnation = since;
+    message.key = routing_key(request).unwrap_or_default();
+    message.credential = bearer_token(&request.headers);
+    Ok(message)
 }
 
 /// The response for a method the route does not have.
@@ -525,41 +679,47 @@ fn subscribe(request: &HttpRequest) -> Result<Message, HttpResponse> {
         let detail = "this resource is an event stream: accept text/event-stream";
         return Err(error_response(406, "notacceptable", detail));
     }
+    if request.headers.get("zr-promise").is_some() {
+        return Err(bad_request("zr-promise applies only to commands"));
+    }
+    let point = parse_point_header(&request.headers)?;
     let Some(key) = routing_key(request) else {
         return Err(bad_request("a subscription needs a key"));
     };
     let mut message = Message::subscribe(0, key).with_credential(bearer_token(&request.headers));
-    message.after = resume_after(request)?.map(|mark| {
-        if mark.fact().is_whole() && mark.run.is_none() {
+    message.promise = Some(point.unwrap_or(Promise::Durable));
+    if let Some((mark, incarnation)) = resume_after(request)? {
+        message.after = Some(if mark.fact().is_whole() && mark.run.is_none() {
             After::Position(mark.position())
         } else {
             After::Mark(Box::new(mark))
-        }
-    });
+        });
+        message.after_incarnation = incarnation;
+    }
     Ok(message)
 }
 
-/// The mark a subscription catches up from, if it asks for one: the id in
-/// `last-event-id`, or else the `after` query parameter.
+/// The mark and optional incarnation a subscription catches up from, if it asks
+/// for one: the id in `last-event-id`, or else the `after` query parameter.
 ///
 /// A client that reconnects sends the id of the last event it got in
 /// `last-event-id`, along with the address it first opened, `after` and
 /// all. The id is the newer of the two, so it wins. A terminal id
 /// `<partition>:<lsn>!` ends the stream with `204 No Content`.
-fn resume_after(request: &HttpRequest) -> Result<Option<Mark>, HttpResponse> {
+fn resume_after(request: &HttpRequest) -> Result<Option<(Mark, Option<u32>)>, HttpResponse> {
     if let Some(id) = request.headers.get("last-event-id") {
-        return match parse_mark(id.trim_ascii()) {
-            Some(ParsedId::Mark(mark)) => Ok(Some(mark)),
-            Some(ParsedId::Terminal(_)) => Err(HttpResponse::new(204)),
+        return match parse_mark_with_incarnation(id.trim_ascii()) {
+            Some((ParsedId::Mark(mark), incarnation)) => Ok(Some((mark, incarnation))),
+            Some((ParsedId::Terminal(_), _)) => Err(HttpResponse::new(204)),
             None => Err(bad_request(
                 "last-event-id must be the id of an event: <partition>:<lsn>[:<fact>][@<run>]",
             )),
         };
     }
     match request.query_param("after") {
-        Some(after) => match parse_mark(&after) {
-            Some(ParsedId::Mark(mark)) => Ok(Some(mark)),
-            Some(ParsedId::Terminal(_)) => Err(HttpResponse::new(204)),
+        Some(after) => match parse_mark_with_incarnation(&after) {
+            Some((ParsedId::Mark(mark), incarnation)) => Ok(Some((mark, incarnation))),
+            Some((ParsedId::Terminal(_), _)) => Err(HttpResponse::new(204)),
             None => Err(bad_request("after must be <partition>:<lsn>")),
         },
         None => Ok(None),
@@ -630,6 +790,41 @@ fn has_malformed_authorization(headers: &Headers) -> bool {
     };
     !trimmed[..space].eq_ignore_ascii_case(b"bearer")
         || trimmed[space..].trim_ascii_start().is_empty()
+}
+
+/// Splits an optional trailing `~<incarnation>` suffix from `text`.
+///
+/// Returns `None` if `text` carries an empty, non-decimal, overflowing, or
+/// repeated `~` suffix, or attaches a suffix to a terminal gap id (`!`).
+pub fn strip_incarnation(text: &[u8]) -> Option<(&[u8], Option<u32>)> {
+    let Some(tilde) = text.iter().rposition(|&b| b == b'~') else {
+        return Some((text, None));
+    };
+    let left = &text[..tilde];
+    if left.contains(&b'~') || left.ends_with(b"!") {
+        return None;
+    }
+    let incarnation = u32::try_from(parse_decimal(&text[tilde + 1..])?).ok()?;
+    Some((left, Some(incarnation)))
+}
+
+/// Reads a position written as `<partition>:<lsn>[~<incarnation>]`, stripping
+/// the incarnation suffix first when present.
+pub fn parse_position_with_incarnation(text: &[u8]) -> Option<(Position, Option<u32>)> {
+    let (body, incarnation) = strip_incarnation(text)?;
+    Some((parse_position(body)?, incarnation))
+}
+
+/// Reads an event id written as
+/// `<partition>:<lsn>[:<fact>][@<run>][~<incarnation>]`, or a terminal gap id
+/// `<partition>:<lsn>!`, stripping any `~<incarnation>` suffix first.
+pub fn parse_mark_with_incarnation(text: &[u8]) -> Option<(ParsedId, Option<u32>)> {
+    let (body, incarnation) = strip_incarnation(text)?;
+    let parsed = parse_mark(body)?;
+    if matches!(parsed, ParsedId::Terminal(_)) && incarnation.is_some() {
+        return None;
+    }
+    Some((parsed, incarnation))
 }
 
 /// Reads a position written as `<partition>:<lsn>`, both in decimal.

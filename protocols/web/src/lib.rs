@@ -95,8 +95,13 @@ pub mod router;
 pub mod sse;
 pub mod ws;
 
-pub use error::{error_response, refusal_name, refusal_response, refusal_status};
+pub use error::{
+    error_response, promise_refusal_response, refusal_name, refusal_response, refusal_status,
+};
 pub use handler::{GatewayHandler, WebLimits, WebTally, upgrade_required};
-pub use plain::{EventIds, MediaType, ParsedId, PlainBinding, PlainConfig, parse_mark};
+pub use plain::{
+    EventIds, MediaType, ParsedId, PlainBinding, PlainConfig, parse_mark,
+    parse_mark_with_incarnation, parse_position_with_incarnation, strip_incarnation,
+};
 pub use policy::{OriginPolicy, PolicyError};
 pub use router::Router;
