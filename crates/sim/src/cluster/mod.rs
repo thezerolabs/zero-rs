@@ -49,7 +49,7 @@ use zr_cluster::{
 };
 use zr_core::record::put_group_record;
 use zr_core::{
-    BlobRef, BlobStat, IdemKey, Lsn, Nanos, Records, Refusal, RefusalCode, Sink, SinkMode,
+    BlobRef, BlobStat, IdemKey, Lsn, Nanos, Promise, Records, Refusal, RefusalCode, Sink, SinkMode,
     Timestamp,
 };
 use zr_engine::{Caller, EngineConfig, Outcome};
@@ -3072,10 +3072,19 @@ impl ClusterWorld {
 
     // ----- Clients -----
 
-    /// Asks replica `i` to append a batch of one to three records. Returns
-    /// the position of its last record, or why it was refused. A group that
-    /// serves an application refuses: its log is its engines'.
+    /// Asks replica `i` to append a batch of one to three records under
+    /// [`Promise::Durable`]. Returns the position of its last record, or why it
+    /// was refused. A group that serves an application refuses: its log is its
+    /// engines'.
     pub fn write(&mut self, i: usize) -> Result<Lsn, Refusal> {
+        self.write_with_promise(i, Promise::Durable)
+    }
+
+    /// Asks replica `i` to append a batch of one to three records under
+    /// `promise`. Returns the position of its last record, or why it was
+    /// refused. A group that serves an application refuses: its log is its
+    /// engines'.
+    pub fn write_with_promise(&mut self, i: usize, promise: Promise) -> Result<Lsn, Refusal> {
         if self.served.is_some() || self.blobs.is_some() {
             return Err(not_raw());
         }
@@ -3104,7 +3113,7 @@ impl ClusterWorld {
         let Some(r) = self.nodes[i].replica.as_mut() else {
             return Err(Refusal::new(RefusalCode::Stopped, "the replica is down"));
         };
-        let result = r.submit(&records, &mut self.out);
+        let result = r.submit_with_promise(&records, promise, &mut self.out);
         let hash = r.hash_at(r.head());
         match &result {
             Ok(last) => {
@@ -4694,12 +4703,17 @@ impl ClusterWorld {
     /// reconfiguration run while leaving at least `quorum(n)` other active
     /// members durably anchored in the active epoch.
     ///
-    /// Under the cross-epoch snapshot rule, a lagging healthy member that must
-    /// install a snapshot taken before the active epoch's entry enters the
-    /// epoch without an anchor and runs a recovery round. Wiping another
-    /// member's superblock at the same time would leave fewer than `quorum(n)`
-    /// anchored members in the active epoch.
-    fn can_lose_anchor(&self, i: usize) -> bool {
+    /// Returns `false` for out-of-range slots, single-member groups, and
+    /// two-member groups (where `quorum(2) == 2`, so at most one other member
+    /// can remain anchored). Under the cross-epoch snapshot rule, a lagging
+    /// healthy member that must install a snapshot taken before the active
+    /// epoch's entry enters the epoch without an anchor and runs a recovery
+    /// round; wiping another member's superblock at the same time would leave
+    /// fewer than `quorum(n)` anchored members in the active epoch.
+    pub fn can_lose_anchor(&self, i: usize) -> bool {
+        if i >= self.n {
+            return false;
+        }
         let Some(rec) = self.active_record.as_ref() else {
             return true;
         };
