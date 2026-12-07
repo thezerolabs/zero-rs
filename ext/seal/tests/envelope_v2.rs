@@ -930,6 +930,24 @@ fn non_self_destroying_key_rule_holds_across_all_three_deployment_modes() {
         scope::choose_fact_key(
             SealMode::AllScope { deployment_key: 10 },
             Some(10),
+            FactRole::CrossScope
+        ),
+        Err(GuardError::DeploymentKeyMatchesScope { key_id: 10 })
+    );
+    assert_eq!(
+        scope::choose_fact_key(
+            SealMode::PartialScope {
+                deployment_key: Some(10)
+            },
+            Some(10),
+            FactRole::CrossScope
+        ),
+        Err(GuardError::DeploymentKeyMatchesScope { key_id: 10 })
+    );
+    assert_eq!(
+        scope::choose_fact_key(
+            SealMode::AllScope { deployment_key: 10 },
+            Some(10),
             FactRole::Erasure {
                 erased_scope_key: Some(10)
             }

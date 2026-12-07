@@ -2172,6 +2172,7 @@ fn sim_view_follower_and_replay_supply_exact_codec_context() {
         }
 
         fn encode_fact(&self, fact: &Fact, ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+            assert_eq!(ctx.partition, 3);
             assert_eq!(ctx.partition, ctx.position.partition);
             out.extend_from_slice(&ctx.partition.to_le_bytes());
             out.extend_from_slice(&ctx.position.lsn.0.to_le_bytes());
@@ -2212,6 +2213,7 @@ fn sim_view_follower_and_replay_supply_exact_codec_context() {
         }
 
         fn encode_reply(&self, reply: &Balance, ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+            assert_eq!(ctx.partition, 3);
             assert_eq!(ctx.partition, ctx.position.partition);
             out.extend_from_slice(&ctx.partition.to_le_bytes());
             out.extend_from_slice(&ctx.position.lsn.0.to_le_bytes());
@@ -2249,6 +2251,7 @@ fn sim_view_follower_and_replay_supply_exact_codec_context() {
         }
 
         fn snapshot(&self, state: &Self::State, ctx: SnapshotCtx, out: &mut Vec<u8>) -> bool {
+            assert_eq!(ctx.partition, 3);
             assert_eq!(ctx.partition, ctx.position.partition);
             out.extend_from_slice(&ctx.partition.to_le_bytes());
             out.extend_from_slice(&ctx.position.lsn.0.to_le_bytes());
@@ -2299,6 +2302,10 @@ fn sim_view_follower_and_replay_supply_exact_codec_context() {
     let cfg = SimConfig {
         seed: 77_001,
         faults: Faults::default(),
+        engine: zr_engine::EngineConfig {
+            partition: 3,
+            ..zr_engine::EngineConfig::default()
+        },
         snapshot_every: 3,
         ..SimConfig::default()
     };

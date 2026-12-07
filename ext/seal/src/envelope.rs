@@ -237,6 +237,7 @@ pub(crate) fn finish(draft: Draft<'_>, out: &mut Vec<u8>) -> Result<(), SealErro
 }
 
 /// Drops a draft: cuts `out` back to where the draft began.
+#[cfg(test)]
 pub(crate) fn abandon(draft: Draft<'_>, out: &mut Vec<u8>) {
     out.truncate(draft.start);
 }
@@ -1137,5 +1138,74 @@ mod tests {
         );
         let error: CodecError = OpenError::UnknownKey(7).into();
         assert_eq!(error.0, "sealed with key 7, which is not held");
+    }
+
+    #[test]
+    fn draft_v2_round_trips_in_front_and_appended_and_abandon_leaves_no_trace() {
+        let ctx = AadContext::Fact(CodecCtx::new(
+            3,
+            b"acct/1",
+            Position {
+                partition: 3,
+                lsn: zr_core::Lsn(9),
+            },
+        ));
+        for algorithm in [Algorithm::Aes256Gcm, Algorithm::ChaCha20Poly1305] {
+            let ring = ring(algorithm);
+            let source = nonces();
+
+            // Appended after an existing prefix (`begin_v2` / `finish_v2`).
+            let mut out = b"prefix".to_vec();
+            let draft = begin_v2(&ring, &source, ctx, &mut out).unwrap();
+            out.extend_from_slice(b"appended payload");
+            finish_v2(draft, &mut out).unwrap();
+            assert_eq!(&out[..6], b"prefix");
+            assert_eq!(
+                open_v2(&ring, ctx, &out[6..]).unwrap(),
+                DecodeOutcome::Value(b"appended payload".to_vec())
+            );
+
+            // Sealed in place from an empty buffer (`begin_v2_in_front` / `finish_v2_in_front`).
+            let mut empty = Vec::new();
+            let draft = begin_v2_in_front(&ring, &source, ctx).unwrap();
+            empty.extend_from_slice(b"in-front payload");
+            finish_v2_in_front(draft, &mut empty).unwrap();
+            assert_eq!(
+                open_v2(&ring, ctx, &empty).unwrap(),
+                DecodeOutcome::Value(b"in-front payload".to_vec())
+            );
+
+            // Abandoned draft restores the buffer to its prior length.
+            let mut abandoned = b"prefix".to_vec();
+            let draft = begin_v2(&ring, &source, ctx, &mut abandoned).unwrap();
+            abandoned.extend_from_slice(b"half a fact");
+            abandon_v2(draft, &mut abandoned);
+            assert_eq!(abandoned, b"prefix");
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_v2_draft_whose_header_was_disturbed_is_not_sealed() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let ring = ring(Algorithm::Aes256Gcm);
+        let source = nonces();
+        let ctx = AadContext::Fact(CodecCtx::new(
+            1,
+            b"k",
+            Position {
+                partition: 1,
+                lsn: zr_core::Lsn(4),
+            },
+        ));
+        let mut out = b"prefix".to_vec();
+        let draft = begin_v2(&ring, &source, ctx, &mut out).unwrap();
+        out[7] ^= 1;
+        out.extend_from_slice(b"plaintext");
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| finish_v2(draft, &mut out))).is_err(),
+            "a v2 draft with a disturbed header was sealed"
+        );
     }
 }

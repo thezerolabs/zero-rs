@@ -815,33 +815,58 @@ fn sealed_app_end_to_end_across_engine_followers_and_snapshot_copy_refusal() {
     .unwrap();
     assert_eq!(restored.applied(), Lsn(3));
 
-    // Cross-partition copy fails even when outer ZRSNAP partition + CRC are patched.
+    // Cross-partition copy fails at Sealed's AEAD authentication before reaching
+    // the wrapped app's restore, even when outer ZRSNAP partition + CRC are patched.
+    let _ = sealed.inner().take_calls();
     let wrong_part = patch_zrsnap_partition(snap.clone(), PART + 1);
-    assert!(matches!(
-        Core::restore(
-            Arc::clone(&sealed),
-            PART + 1,
-            cfg.idem_entries,
-            cfg.idem_bytes,
-            Lsn(3),
-            &wrong_part,
+    let err = Core::restore(
+        Arc::clone(&sealed),
+        PART + 1,
+        cfg.idem_entries,
+        cfg.idem_bytes,
+        Lsn(3),
+        &wrong_part,
+    )
+    .err()
+    .expect("cross-partition snapshot copy must fail");
+    assert!(
+        matches!(
+            err,
+            EngineError::Snapshot(ref msg)
+                if msg.contains("sealed bytes failed authentication")
+                    && !msg.contains("snapshot partition mismatch")
         ),
-        Err(EngineError::Snapshot(_))
-    ));
+        "expected AEAD authentication failure, got {err:?}"
+    );
+    assert!(
+        sealed.inner().take_calls().is_empty(),
+        "inner app restore must not be called when AEAD authentication fails"
+    );
 
-    // Cross-position copy fails even when outer ZRSNAP lsn + CRC are patched.
+    // Cross-position copy fails at Sealed's AEAD authentication even when outer
+    // ZRSNAP lsn + CRC are patched.
     let wrong_lsn = patch_zrsnap_lsn(snap.clone(), 4);
-    assert!(matches!(
-        Core::restore(
-            Arc::clone(&sealed),
-            PART,
-            cfg.idem_entries,
-            cfg.idem_bytes,
-            Lsn(4),
-            &wrong_lsn,
+    let err = Core::restore(
+        Arc::clone(&sealed),
+        PART,
+        cfg.idem_entries,
+        cfg.idem_bytes,
+        Lsn(4),
+        &wrong_lsn,
+    )
+    .err()
+    .expect("cross-position snapshot copy must fail");
+    assert!(
+        matches!(
+            err,
+            EngineError::Snapshot(ref msg) if msg.contains("sealed bytes failed authentication")
         ),
-        Err(EngineError::Snapshot(_))
-    ));
+        "expected AEAD authentication failure, got {err:?}"
+    );
+    assert!(
+        sealed.inner().take_calls().is_empty(),
+        "inner app restore must not be called when AEAD authentication fails"
+    );
 
     // Legacy version-1 inner snapshot inside ZRSNAP still restores cleanly.
     let mut plain_state = TrackState {

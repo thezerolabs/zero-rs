@@ -82,8 +82,8 @@ pub enum GuardError {
     /// [`SealMode::AllScope`] requires a dedicated scope key for every
     /// [`FactRole::ScopeLocal`] fact.
     MissingScopeKey,
-    /// Configured `deployment_key` equals the erased scope's key identifier, so
-    /// destroying the scope key would also destroy the erasure record's key.
+    /// Configured `deployment_key` equals a scope key identifier, so destroying
+    /// that scope key would also destroy deployment-keyed facts.
     DeploymentKeyMatchesScope {
         /// The colliding key identifier.
         key_id: u32,
@@ -105,7 +105,7 @@ impl fmt::Display for GuardError {
             }
             GuardError::DeploymentKeyMatchesScope { key_id } => write!(
                 f,
-                "deployment key {key_id} matches the erased scope key and would be destroyed"
+                "deployment key {key_id} matches the scope key and would be destroyed"
             ),
         }
     }
@@ -134,10 +134,13 @@ pub fn choose_fact_key(
                 Some(id) => Ok(KeyChoice::Key(id)),
                 None => Ok(KeyChoice::Plain),
             },
-            FactRole::CrossScope => Ok(match deployment_key {
-                Some(id) => KeyChoice::Key(id),
-                None => KeyChoice::Plain,
-            }),
+            FactRole::CrossScope => match deployment_key {
+                Some(id) if scope_key == Some(id) => {
+                    Err(GuardError::DeploymentKeyMatchesScope { key_id: id })
+                }
+                Some(id) => Ok(KeyChoice::Key(id)),
+                None => Ok(KeyChoice::Plain),
+            },
             FactRole::Erasure { erased_scope_key } => match deployment_key {
                 Some(id) if erased_scope_key == Some(id) => {
                     Err(GuardError::DeploymentKeyMatchesScope { key_id: id })
@@ -154,7 +157,15 @@ pub fn choose_fact_key(
                 Some(id) => Ok(KeyChoice::Key(id)),
                 None => Err(GuardError::MissingScopeKey),
             },
-            FactRole::CrossScope => Ok(KeyChoice::Key(deployment_key)),
+            FactRole::CrossScope => {
+                if scope_key == Some(deployment_key) {
+                    Err(GuardError::DeploymentKeyMatchesScope {
+                        key_id: deployment_key,
+                    })
+                } else {
+                    Ok(KeyChoice::Key(deployment_key))
+                }
+            }
             FactRole::Erasure { erased_scope_key } => {
                 if erased_scope_key == Some(deployment_key) {
                     Err(GuardError::DeploymentKeyMatchesScope {
