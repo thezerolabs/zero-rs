@@ -356,6 +356,10 @@ impl<A: App> EdgeShared<A> {
     /// `item_limit` is confirmed once before refusing; both readings remain
     /// conservative upper bounds, so the half kept for answers stays
     /// protected.
+    #[allow(
+        clippy::result_large_err,
+        reason = "the event is handed back whole so its caller can offer it again; boxing it would allocate"
+    )]
     pub(crate) fn item_released(
         &self,
         event: EdgeEvent<A>,
@@ -377,6 +381,10 @@ impl<A: App> EdgeShared<A> {
     /// anything is on the side list: what is there was queued before it and
     /// has to come out first (D274). An overcount from `Sender::len` only
     /// defers the item to the next catch-up round.
+    #[allow(
+        clippy::result_large_err,
+        reason = "the event is handed back whole so its caller can offer it again; boxing it would allocate"
+    )]
     pub(crate) fn early_item_released(
         &self,
         event: EdgeEvent<A>,
