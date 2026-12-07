@@ -329,7 +329,8 @@ impl PromiseState {
             if incarnation > *entry {
                 *entry = incarnation;
             }
-            if self.has_older_kept(position.partition, *entry) {
+            let current = *entry;
+            if self.has_older_kept(position.partition, current) {
                 self.pending_boundaries.insert(position.partition);
             }
             return;
