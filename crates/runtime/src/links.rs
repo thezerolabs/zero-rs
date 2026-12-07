@@ -2981,13 +2981,7 @@ impl OutConn {
             self.used_said = false;
             return true;
         }
-        if self.used_said
-            && snap.said.as_deref() == Some(self.addr.as_str())
-            && snap.record.is_none()
-        {
-            return true;
-        }
-        false
+        self.used_said && snap.said.as_deref() == Some(self.addr.as_str()) && snap.record.is_none()
     }
 }
 
