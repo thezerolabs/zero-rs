@@ -499,11 +499,18 @@ pub fn decode_replica_batch_header(bytes: &[u8]) -> Result<(BatchHeader, bool), 
 
 /// Verifies a standalone replica batch frame (header, length, body CRC, and
 /// record framing), returning `(header, marked)`.
+///
+/// For ordinary unmarked batches (`flags & 0xffff == 0`), delegates directly
+/// to [`check_batch`] without verifying the header checksum twice.
 pub fn check_replica_batch(bytes: &[u8]) -> Result<(BatchHeader, bool), BatchError> {
-    let (h, marked) = decode_replica_batch_header(bytes)?;
-    if !marked {
+    if bytes.len() < BATCH_HEADER {
+        return Err(BatchError("shorter than a batch header"));
+    }
+    let flags = u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]);
+    if (flags & 0xffff) == 0 {
         return check_batch(bytes).map(|hdr| (hdr, false));
     }
+    let (h, _) = decode_replica_batch_header(bytes)?;
     if bytes.len() != h.len() {
         return Err(BatchError("batch is not as long as its header says"));
     }
@@ -649,6 +656,9 @@ impl EntryBody {
                     return Err("add entry must preserve existing members in order");
                 }
                 let added = &new[old.len()];
+                if added.stint == 0 {
+                    return Err("added member stint must be non-zero");
+                }
                 if current.position_of_node(added.node).is_some() {
                     return Err("added node number is already a present member");
                 }
@@ -690,6 +700,9 @@ impl EntryBody {
                 let Some(idx) = diff else {
                     return Err("replace entry changes no member");
                 };
+                if new[idx].stint == 0 {
+                    return Err("replacement member stint must be non-zero");
+                }
                 if current.position_of_node(new[idx].node).is_some() {
                     return Err("replacement node number is already a present member");
                 }
@@ -1075,7 +1088,10 @@ pub fn valid_address(address: &str) -> bool {
     let Some((host, port_str)) = address.rsplit_once(':') else {
         return false;
     };
-    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+    if port_str.is_empty()
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+        || (port_str.len() > 1 && port_str.starts_with('0'))
+    {
         return false;
     }
     let Ok(port) = port_str.parse::<u16>() else {
@@ -1099,6 +1115,7 @@ fn valid_hostname(host: &str) -> bool {
     if trimmed.is_empty() || trimmed.len() > 253 {
         return false;
     }
+    let mut all_numeric = true;
     for label in trimmed.split('.') {
         if label.is_empty() || label.len() > 63 {
             return false;
@@ -1113,8 +1130,11 @@ fn valid_hostname(host: &str) -> bool {
         {
             return false;
         }
+        if bytes.iter().any(|b| !b.is_ascii_digit()) {
+            all_numeric = false;
+        }
     }
-    true
+    !all_numeric
 }
 
 /// One typed network address carried for a group member.
@@ -1667,5 +1687,43 @@ mod tests {
         assert!(!m_other.passes(10, 50));
         assert!(m_other.passes(11, 50));
         assert!(m_other.passes(1, 51));
+
+        // B20: Add and Replace reject stint == 0 for the newly introduced member.
+        let add_zero_stint = Members::from_vec(vec![
+            peer_member(10, 0, "127.0.0.1:7010"),
+            peer_member(20, 0, "127.0.0.1:7020"),
+            peer_member(30, 0, "127.0.0.1:7030"),
+            peer_member(40, 0, "127.0.0.1:7040"),
+        ])
+        .unwrap();
+        let bad_add_stint = EntryBody {
+            kind: ChangeKind::Add,
+            epoch: 1,
+            first_view: compute_first_view(&old, &add_zero_stint, 20, 5).unwrap(),
+            members: add_zero_stint,
+        };
+        assert!(bad_add_stint.check_one_step(&old, 5).is_err());
+
+        let rep_zero_stint = Members::from_vec(vec![
+            peer_member(40, 0, "127.0.0.1:7040"),
+            peer_member(20, 0, "127.0.0.1:7020"),
+            peer_member(30, 0, "127.0.0.1:7030"),
+        ])
+        .unwrap();
+        let bad_rep_stint = EntryBody {
+            kind: ChangeKind::Replace,
+            epoch: 1,
+            first_view: compute_first_view(&old, &rep_zero_stint, 20, 5).unwrap(),
+            members: rep_zero_stint,
+        };
+        assert!(bad_rep_stint.check_one_step(&old, 5).is_err());
+
+        // N2: reject all-numeric pseudo-IPv4 hostnames and leading-zero ports.
+        assert!(!valid_address("1234.56.78.90:7000"));
+        assert!(!valid_address("12345:7000"));
+        assert!(!valid_address("127.0.0.1:07000"));
+        assert!(valid_address("127.0.0.1:7000"));
+        assert!(valid_address("n1.example.test:7000"));
+        assert!(valid_address("[::1]:7000"));
     }
 }

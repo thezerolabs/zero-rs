@@ -1308,6 +1308,11 @@ impl Message {
                     {
                         return Err(DecodeError::Malformed("a header names no positions"));
                     }
+                    if marked && h.count != 1 {
+                        return Err(DecodeError::Malformed(
+                            "a marked header must hold one record",
+                        ));
+                    }
                     headers.push(MarkedHeader { header: h, marked });
                 }
                 Body::Headers {
@@ -1629,7 +1634,7 @@ mod tests {
                 after_hash: 77,
                 base: 3,
                 base_hash: 41,
-                headers: vec![MarkedHeader::marked(h)],
+                headers: vec![MarkedHeader::marked(BatchHeader { count: 1, ..h })],
             },
             Body::Headers {
                 normal: false,
@@ -3548,6 +3553,39 @@ mod tests {
         assert_eq!(
             Message::decode_at(2, &Bytes::from(rec_wire)),
             Err(DecodeError::Malformed("a flag is neither 0 nor 1"))
+        );
+
+        let bad_marked = Message::new(
+            7,
+            3,
+            2,
+            9,
+            Body::Headers {
+                normal: true,
+                log_view: 1,
+                head: 6,
+                head_hash: 9,
+                after: 4,
+                after_hash: 8,
+                base: 0,
+                base_hash: 0,
+                headers: vec![MarkedHeader::marked(BatchHeader {
+                    first: Lsn(5),
+                    count: 2,
+                    view: 1,
+                    parent: 8,
+                    body_len: 10,
+                    body_crc: 1,
+                })],
+            },
+        );
+        let mut bad_marked_wire = Vec::new();
+        bad_marked.encode_at(2, &mut bad_marked_wire).unwrap();
+        assert_eq!(
+            Message::decode_at(2, &Bytes::from(bad_marked_wire)),
+            Err(DecodeError::Malformed(
+                "a marked header must hold one record"
+            ))
         );
     }
 

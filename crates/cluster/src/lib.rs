@@ -1,10 +1,10 @@
 //! The replicated cluster's core: Viewstamped Replication with
 //! protocol-aware recovery, as a state machine that does no I/O.
 //!
-//! A partition's log is kept by a group of 2f + 1 replicas. One of them, the
+//! A partition's log is kept by a group of `n` replicas. One of them, the
 //! primary of the current view, orders appends; the group commits a batch
-//! once f + 1 replicas hold it durably, and keeps every committed batch while
-//! at most f replicas are lost or damaged.
+//! once a quorum (`n / 2 + 1`) of replicas hold it durably, and keeps every
+//! committed batch while fewer than a quorum are lost or damaged.
 //!
 //! # Driving a replica
 //!
@@ -18,9 +18,9 @@
 //!
 //! # What it promises
 //!
-//! * A batch is reported committed only once f + 1 replicas hold it durably
-//!   in one view, and a committed batch is in the log of every later
-//!   primary.
+//! * A batch is reported committed only once a quorum (`n / 2 + 1`) of
+//!   replicas hold it durably in one view, and a committed batch is in the
+//!   log of every later primary.
 //! * A replica writes each view it takes part in to its superblock, and
 //!   syncs it, before it says anything in that view. A replica that cannot
 //!   trust its superblock takes no part until the group has told it the
