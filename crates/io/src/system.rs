@@ -1,10 +1,12 @@
 //! Calls to the system that crates above this one need and cannot make
-//! without `unsafe` code: the bytes free on a file system, and the signals
-//! that ask the process to stop.
+//! without `unsafe` code: the bytes free on a file system, socket options and
+//! readiness polling, and the signals that ask the process to stop.
 
 use std::ffi::CString;
 use std::io;
 use std::mem::MaybeUninit;
+use std::net::TcpStream;
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -315,6 +317,84 @@ impl Drop for Stop {
     }
 }
 
+/// Applies `SO_BUSY_POLL` to `stream` for `micros` microseconds on Linux.
+///
+/// A value of `0` leaves the socket untouched and returns `Ok(false)` on all
+/// platforms. On Linux, returns `Ok(true)` when the kernel applies a non-zero
+/// value, and returns `Err` when `micros` exceeds `c_int::MAX` or `setsockopt`
+/// fails (for example `EPERM` or `ENOPROTOOPT` without privilege or kernel
+/// support). On non-Linux platforms, this is a no-op returning `Ok(false)`.
+pub fn set_busy_poll(stream: &TcpStream, micros: u32) -> io::Result<bool> {
+    if micros == 0 {
+        return Ok(false);
+    }
+    set_busy_poll_os(stream, micros)
+}
+
+#[cfg(target_os = "linux")]
+fn set_busy_poll_os(stream: &TcpStream, micros: u32) -> io::Result<bool> {
+    let val = libc::c_int::try_from(micros).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "busy_poll_us exceeds platform socket option range",
+        )
+    })?;
+    let len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `stream` stays alive and open across the call, `val` is a valid
+    // initialized `libc::c_int` aligned for reading, and `len` is its exact
+    // byte size.
+    let rc = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_BUSY_POLL,
+            (&raw const val).cast::<libc::c_void>(),
+            len,
+        )
+    };
+    if rc == 0 {
+        Ok(true)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_busy_poll_os(_stream: &TcpStream, _micros: u32) -> io::Result<bool> {
+    Ok(false)
+}
+
+/// Waits up to `timeout` for `stream` to become readable (`POLLIN`), returning
+/// `true` when the kernel reports readiness, hangup, or error, and `false` on
+/// timeout or signal interrupt.
+pub fn wait_readable(stream: &TcpStream, timeout: Duration) -> bool {
+    poll_fd(stream, libc::POLLIN, timeout)
+}
+
+/// Waits up to `timeout` for `stream` to become writable (`POLLOUT`), returning
+/// `true` when the kernel reports readiness, hangup, or error, and `false` on
+/// timeout or signal interrupt.
+pub fn wait_writable(stream: &TcpStream, timeout: Duration) -> bool {
+    poll_fd(stream, libc::POLLOUT, timeout)
+}
+
+fn poll_fd(stream: &TcpStream, events: libc::c_short, timeout: Duration) -> bool {
+    let ms = if timeout.is_zero() {
+        0
+    } else {
+        libc::c_int::try_from(timeout.as_millis().max(1)).unwrap_or(libc::c_int::MAX)
+    };
+    let mut pfd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events,
+        revents: 0,
+    };
+    // SAFETY: `pfd` is a valid, properly aligned single-element `libc::pollfd`
+    // whose descriptor is borrowed from the live `TcpStream` across the call.
+    let rc = unsafe { libc::poll(&raw mut pfd, 1, ms) };
+    rc > 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,5 +618,93 @@ mod tests {
             libc::SIGTERM,
             "the signal was lost"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn get_busy_poll(stream: &TcpStream) -> io::Result<libc::c_int> {
+        let mut val: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `stream` is live across the call, `val` is a valid writable
+        // `libc::c_int`, and `len` is initialized to its byte size.
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_BUSY_POLL,
+                (&raw mut val).cast::<libc::c_void>(),
+                &raw mut len,
+            )
+        };
+        if rc == 0 {
+            Ok(val)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    #[test]
+    fn busy_poll_zero_makes_no_change_and_nonzero_handles_privilege_or_support() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let client = TcpStream::connect(addr).expect("connect loopback");
+        let (_server, _) = listener.accept().expect("accept loopback");
+
+        #[cfg(target_os = "linux")]
+        let before = get_busy_poll(&client);
+
+        assert!(!set_busy_poll(&client, 0).expect("zero is a no-op"));
+
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(initial) = before {
+                assert_eq!(get_busy_poll(&client).expect("read back"), initial);
+            }
+            let overflow = set_busy_poll(&client, u32::MAX).expect_err("u32::MAX overflows c_int");
+            assert_eq!(overflow.kind(), ErrorKind::InvalidInput);
+            match set_busy_poll(&client, 50) {
+                Ok(applied) => {
+                    assert!(applied);
+                    assert_eq!(get_busy_poll(&client).expect("read applied"), 50);
+                }
+                Err(err) => {
+                    assert!(
+                        matches!(
+                            err.kind(),
+                            ErrorKind::PermissionDenied | ErrorKind::Unsupported
+                        ) || matches!(
+                            err.raw_os_error(),
+                            Some(libc::EPERM | libc::ENOPROTOOPT | libc::EOPNOTSUPP)
+                        ),
+                        "unexpected error setting SO_BUSY_POLL: {err:?}"
+                    );
+                }
+            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(!set_busy_poll(&client, 50).expect("non-linux is a no-op"));
+            assert!(!set_busy_poll(&client, u32::MAX).expect("non-linux is a no-op"));
+        }
+    }
+
+    #[test]
+    fn wait_readable_and_writable_track_socket_readiness() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let mut client = TcpStream::connect(addr).expect("connect loopback");
+        let (server, _) = listener.accept().expect("accept loopback");
+        client.set_nonblocking(true).expect("nonblocking client");
+        server.set_nonblocking(true).expect("nonblocking server");
+
+        assert!(!wait_readable(&server, Duration::from_millis(5)));
+        assert!(wait_writable(&client, Duration::from_millis(50)));
+        client.write_all(b"p").expect("write byte");
+        assert!(wait_readable(&server, Duration::from_millis(200)));
     }
 }
