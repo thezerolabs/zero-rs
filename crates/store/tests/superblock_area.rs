@@ -1008,12 +1008,12 @@ fn incarnation_entry_batch_round_trips_batch_segment_and_block_stores() {
     let (mut gstore, _, _) =
         SegmentStore::boot(gdisk.dir(LOG), gdisk.dir(META), shape()).expect("g boot 0");
     let outcomes = gstore
-        .append_group(vec![
+        .run_append_group(vec![
             (1, Bytes::from(f1.clone())),
             (2, Bytes::from(f2.clone())),
             (3, Bytes::from(f3.clone())),
         ])
-        .expect("append_group");
+        .expect("run_append_group");
     assert_eq!(
         outcomes,
         vec![
