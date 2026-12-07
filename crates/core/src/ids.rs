@@ -498,16 +498,65 @@ impl Partitioner {
         self.key.is_some()
     }
 
+    #[inline]
+    fn partition_of_placement_key(&self, placement_key: &[u8]) -> PartitionId {
+        let hash = match &self.key {
+            Some(routing_key) => siphash13(routing_key, placement_key),
+            None => hash64(placement_key),
+        };
+        (hash % u64::from(self.partitions)) as PartitionId
+    }
+
     /// The partition that owns `key`.
     #[inline]
     pub fn partition_of(&self, key: &[u8]) -> PartitionId {
         let target = self.rule.slice_for_hash(key);
-        let hash = match &self.key {
-            Some(routing_key) => siphash13(routing_key, target),
-            None => hash64(target),
-        };
-        (hash % u64::from(self.partitions)) as PartitionId
+        self.partition_of_placement_key(target)
     }
+
+    /// Routes `key` by extracting its placement key under [`Partitioner::rule`],
+    /// asking `route` for an overriding partition, and falling back to this
+    /// partitioner's hash when `route` returns `None` or an out-of-range
+    /// partition identifier (`>= self.partitions()`).
+    #[inline]
+    pub fn route_with(
+        &self,
+        key: &[u8],
+        route: impl FnOnce(&[u8]) -> Option<PartitionId>,
+    ) -> Result<PartitionId, PlacementKeyError> {
+        let placement_key = self.rule.placement_key(key)?;
+        if let Some(partition) = route(placement_key)
+            && partition < self.partitions
+        {
+            return Ok(partition);
+        }
+        Ok(self.partition_of_placement_key(placement_key))
+    }
+
+    /// Routes `key` using `app`'s [`App::route_key`](crate::App::route_key)
+    /// hook when it names a valid partition (`< self.partitions()`), falling
+    /// back to this partitioner's default hash otherwise.
+    #[inline]
+    pub fn route_for<A: crate::App>(
+        &self,
+        app: &A,
+        key: &[u8],
+    ) -> Result<PartitionId, PlacementKeyError> {
+        self.route_with(key, |placement_key| app.route_key(placement_key))
+    }
+}
+
+/// Routes `key` by asking `app`'s [`App::route_key`](crate::App::route_key)
+/// hook for its placement key under `partitioner`'s rule, validating that any
+/// returned partition is below `partitioner.partitions()`, and falling back to
+/// `partitioner`'s default hash otherwise.
+#[inline]
+pub fn route_partition<A: crate::App>(
+    app: &A,
+    partitioner: &Partitioner,
+    key: &[u8],
+) -> Result<PartitionId, PlacementKeyError> {
+    partitioner.route_for(app, key)
 }
 
 /// What a partitioner prints says whether it is seeded (and its rule when not
@@ -1668,5 +1717,116 @@ mod tests {
             format!("{p:?}"),
             "Partitioner { partitions: 8, seeded: true, rule: Prefix { separator: 31, fields: 2 } }"
         );
+    }
+
+    struct ExceptionRouterApp {
+        override_key: &'static [u8],
+        target: PartitionId,
+    }
+
+    impl crate::App for ExceptionRouterApp {
+        type Command = ();
+        type Query = ();
+        type Fact = ();
+        type Reply = ();
+        type Answer = ();
+        type Rejection = ();
+        type State = ();
+
+        fn init(&self, _partition: PartitionId) -> Self::State {}
+        fn decide(
+            &self,
+            _state: &Self::State,
+            _command: &Self::Command,
+            _ctx: &crate::DecideCtx<'_>,
+            _facts: &mut Vec<Self::Fact>,
+        ) -> Result<Self::Reply, Self::Rejection> {
+            Ok(())
+        }
+        fn apply(
+            &self,
+            _state: &mut Self::State,
+            _fact: &Self::Fact,
+            _ctx: &mut crate::ApplyCtx<'_>,
+        ) {
+        }
+        fn query(
+            &self,
+            _state: &Self::State,
+            _query: &Self::Query,
+            _ctx: &crate::QueryCtx<'_>,
+        ) -> Self::Answer {
+        }
+        fn route_key(&self, placement_key: &[u8]) -> Option<PartitionId> {
+            (placement_key == self.override_key).then_some(self.target)
+        }
+        fn encode_fact(&self, _fact: &Self::Fact, _out: &mut Vec<u8>) {}
+        fn decode_fact(&self, _bytes: &[u8]) -> Result<Self::Fact, crate::CodecError> {
+            Ok(())
+        }
+        fn encode_reply(&self, _reply: &Self::Reply, _out: &mut Vec<u8>) {}
+        fn decode_reply(&self, _bytes: &[u8]) -> Result<Self::Reply, crate::CodecError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn route_for_applies_valid_override_and_falls_back_otherwise() {
+        let rule = PartitionRule::prefix(0x1F, 2).unwrap();
+        let partitioner = Partitioner::new(8, RoutingSeed::from_bytes(SEED))
+            .with_rule(rule)
+            .unwrap();
+        let key = b"acme\x1Froom-1\x1Fmessages";
+        let default_part = partitioner.partition_of(key);
+        let moved_part = (default_part + 3) % 8;
+
+        // Valid exception matches extracted placement prefix across sub-keys.
+        let app = ExceptionRouterApp {
+            override_key: b"acme\x1Froom-1",
+            target: moved_part,
+        };
+        assert_eq!(partitioner.route_for(&app, key), Ok(moved_part));
+        assert_eq!(
+            route_partition(&app, &partitioner, b"acme\x1Froom-1\x1Fpresence"),
+            Ok(moved_part)
+        );
+
+        // Non-matching placement key falls back to the default hash.
+        let other = b"acme\x1Froom-2\x1Fmessages";
+        assert_eq!(
+            route_partition(&app, &partitioner, other),
+            Ok(partitioner.partition_of(other))
+        );
+
+        // Out-of-range overrides fall back to the default hash.
+        let oob = ExceptionRouterApp {
+            override_key: b"acme\x1Froom-1",
+            target: 8,
+        };
+        assert_eq!(partitioner.route_for(&oob, key), Ok(default_part));
+        assert_eq!(
+            partitioner.route_with(key, |_| Some(u32::MAX)),
+            Ok(default_part)
+        );
+
+        // Invalid prefix keys (empty or over MAX_PLACEMENT_KEY_LEN) fail before
+        // invoking the router closure.
+        let mut called = false;
+        assert_eq!(
+            partitioner.route_with(b"", |_| {
+                called = true;
+                Some(0)
+            }),
+            Err(PlacementKeyError::Empty)
+        );
+        let too_long = vec![b'a'; PartitionRule::MAX_PLACEMENT_KEY_LEN + 1];
+        assert_eq!(
+            partitioner.route_with(&too_long, |_| {
+                called = true;
+                Some(0)
+            }),
+            Err(PlacementKeyError::TooLong)
+        );
+        assert!(!called);
     }
 }

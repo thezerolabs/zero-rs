@@ -19,8 +19,9 @@ mod state;
 mod store;
 
 pub use app::{
-    App, ApplyCtx, CodecCtx, DecideCtx, DecodeOutcome, Hooks, Publish, PublishBuf, PublishIter,
-    PublishWriter, QueryCtx, SnapshotCtx, Timer, TimerChange, TimerOps, TimerPlan,
+    Admit, App, ApplyCtx, CodecCtx, DecideCtx, DecodeOutcome, Hooks, Publish, PublishBuf,
+    PublishIter, PublishWriter, QueryCtx, SnapshotCtx, SubscriptionEnd, Timer, TimerChange,
+    TimerOps, TimerPlan,
 };
 pub use error::{
     CodecError, LogError, Refusal, RefusalCode, RefusalRoute, RefusalRow, SinkError, StoreError,
@@ -29,8 +30,8 @@ pub use error::{
 pub use ids::partition_of;
 pub use ids::{
     IdemDeriver, IdemDomain, IdemKey, Lsn, Nanos, PartitionId, PartitionRule, Partitioner,
-    PlacementKeyError, Position, RoutingHash, RoutingSeed, Timestamp, hash64, siphash13,
-    siphash24_128,
+    PlacementKeyError, Position, RoutingHash, RoutingSeed, Timestamp, hash64, route_partition,
+    siphash13, siphash24_128,
 };
 pub use log::{Log, LogAnchor, LogHalt, LogReader, Promise, Records, Release};
 pub use mark::{Fact, Follow, Mark, Next, Place, Run, RunKind};

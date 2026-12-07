@@ -4,10 +4,10 @@ use std::fmt;
 use std::io;
 use std::iter::FusedIterator;
 
-use crate::error::CodecError;
-#[cfg(doc)]
-use crate::ids::PartitionRule;
+use crate::error::{CodecError, Refusal};
 use crate::ids::{Lsn, PartitionId, Position, Timestamp};
+#[cfg(doc)]
+use crate::ids::{PartitionRule, Partitioner};
 use crate::state::{ReadSet, StateRead, StateWrite, TableSpec, no_tables, no_tables_mut};
 
 #[cfg(doc)]
@@ -120,6 +120,41 @@ pub trait App: Send + Sync + Sized + 'static {
         None
     }
 
+    /// Returns an overriding partition for `placement_key`, or `None` to fall
+    /// back to the partitioner's default hash placement.
+    ///
+    /// Called on the calling thread before the routing hash is used. It must
+    /// answer from memory without blocking or doing I/O. An out-of-range
+    /// partition identifier (greater than or equal to the partition count) is
+    /// ignored by [`Partitioner::route_for`] and falls back to the default
+    /// hash. The default returns `None`.
+    #[inline]
+    fn route_key(&self, _placement_key: &[u8]) -> Option<PartitionId> {
+        None
+    }
+
+    /// Decides whether `caller` may subscribe to `key` starting after `after`,
+    /// running on the partition thread in order with commands.
+    ///
+    /// `state` and `store` reflect every record decided so far on this
+    /// partition. An application that declares kernel tables
+    /// ([`App::tables`]) reads them through `store`; a read that returns
+    /// [`NotLoaded`] causes the engine to discard this run, load the missing
+    /// rows, park the subscribe in `key`'s chain, and call `admit` again once
+    /// they are in memory.
+    ///
+    /// The default returns [`Admit::Yes`].
+    fn admit(
+        &self,
+        _state: &Self::State,
+        _key: &[u8],
+        _caller: &[u8],
+        _after: Option<Lsn>,
+        _store: &dyn StateRead,
+    ) -> Admit {
+        Admit::Yes
+    }
+
     // ---- the blobs facts name
 
     /// Whether [`App::blob_refs`] says which blobs the facts name.
@@ -195,6 +230,10 @@ pub trait App: Send + Sync + Sized + 'static {
     /// Names what `query` is likely to read, as [`App::prefetch`] does for a
     /// command.
     fn prefetch_query(&self, _query: &Self::Query, _key: &[u8], _reads: &mut ReadSet) {}
+
+    /// Names what [`App::admit`] is likely to read for `key` and `caller`, as
+    /// [`App::prefetch`] does for a command.
+    fn prefetch_admit(&self, _key: &[u8], _caller: &[u8], _reads: &mut ReadSet) {}
 
     /// Names the records `apply` reads for `fact`, through
     /// [`StateWrite::named`].
@@ -313,6 +352,76 @@ impl fmt::Debug for DecideCtx<'_> {
     }
 }
 
+/// Decision returned by [`App::admit`] when a caller opens an authenticated
+/// subscription.
+///
+/// ```compile_fail,E0004
+/// use zero_rs_core::Admit;
+///
+/// fn check(admit: Admit) -> u8 {
+///     match admit {
+///         Admit::Yes => 0,
+///         Admit::From(_) => 1,
+///         Admit::Refuse(_) => 2,
+///     }
+/// }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Admit {
+    /// Admit the subscription as requested (live when `after` is `None`, or
+    /// resuming after the caller's mark when `after` is `Some`).
+    Yes,
+    /// Admit the subscription and resume after whole-record position `Lsn` on
+    /// this partition instead of the caller's requested position.
+    From(Lsn),
+    /// Refuse the subscription with the given [`Refusal`].
+    Refuse(Refusal),
+}
+
+/// Primary-only request recorded during [`App::apply`] to end active
+/// subscriptions and in-flight catch-ups under a placement key after the
+/// current record's items have been emitted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SubscriptionEnd {
+    /// Placement key whose subscriptions should end (exact routing key under
+    /// [`PartitionRule::WholeKey`], or prefix under [`PartitionRule::Prefix`]).
+    pub placement_key: Vec<u8>,
+    /// When `Some`, end only subscriptions opened with an exact-matching caller
+    /// via an authenticated subscribe call; anonymous subscriptions are never
+    /// matched. When `None`, end every subscription under `placement_key`.
+    pub caller: Option<Vec<u8>>,
+    /// Refusal delivered after every item up to and including the current
+    /// record has been sent.
+    pub refusal: Refusal,
+}
+
+impl SubscriptionEnd {
+    /// Creates a request ending every subscription under `placement_key`.
+    pub fn all(placement_key: impl Into<Vec<u8>>, refusal: Refusal) -> SubscriptionEnd {
+        SubscriptionEnd {
+            placement_key: placement_key.into(),
+            caller: None,
+            refusal,
+        }
+    }
+
+    /// Creates a request ending only subscriptions under `placement_key` opened
+    /// with an exact-matching `caller`.
+    pub fn for_caller(
+        placement_key: impl Into<Vec<u8>>,
+        caller: impl Into<Vec<u8>>,
+        refusal: Refusal,
+    ) -> SubscriptionEnd {
+        SubscriptionEnd {
+            placement_key: placement_key.into(),
+            caller: Some(caller.into()),
+            refusal,
+        }
+    }
+}
+
 /// What `apply` may know and do besides changing the state.
 ///
 /// Built with [`ApplyCtx::new`], so that a field added later is not a
@@ -333,6 +442,9 @@ pub struct ApplyCtx<'a> {
     /// ahead ([`App::apply_reads`]). An application that declares no table
     /// has a store with none.
     pub store: &'a mut dyn StateWrite,
+    /// Primary-only sink for subscription end requests; `None` during replay
+    /// and on followers so calls do nothing without allocating.
+    sub_ends: Option<&'a mut Vec<SubscriptionEnd>>,
 }
 
 impl<'a> ApplyCtx<'a> {
@@ -351,6 +463,7 @@ impl<'a> ApplyCtx<'a> {
             replay,
             timers,
             store: no_tables_mut(),
+            sub_ends: None,
         }
     }
 
@@ -358,6 +471,52 @@ impl<'a> ApplyCtx<'a> {
     pub fn with_store(mut self, store: &'a mut dyn StateWrite) -> ApplyCtx<'a> {
         self.store = store;
         self
+    }
+
+    /// The same context, recording primary-only subscription end requests into
+    /// `ends`. Ignored when [`ApplyCtx::replay`] is `true`.
+    pub fn with_subscription_ends(mut self, ends: &'a mut Vec<SubscriptionEnd>) -> ApplyCtx<'a> {
+        if !self.replay {
+            self.sub_ends = Some(ends);
+        }
+        self
+    }
+
+    /// Requests that the primary end every active subscription and in-flight
+    /// catch-up under `placement_key` with `refusal`, after emitting every item
+    /// up to and including the current record.
+    ///
+    /// Acts on the primary only and is not replicated state: calls during
+    /// replay or on followers without a sink are ignored without allocating.
+    pub fn end_subscriptions(&mut self, placement_key: &[u8], refusal: Refusal) {
+        if self.replay {
+            return;
+        }
+        if let Some(ends) = &mut self.sub_ends {
+            ends.push(SubscriptionEnd::all(placement_key.to_vec(), refusal));
+        }
+    }
+
+    /// Requests that the primary end every active subscription and in-flight
+    /// catch-up under `placement_key` opened with an exact-matching `caller`
+    /// via an authenticated subscribe call, delivering `refusal` after every
+    /// item up to and including the current record.
+    ///
+    /// Subscriptions opened through anonymous subscribe calls are never
+    /// matched, even when `caller` is empty. Acts on the primary only and is
+    /// not replicated state: calls during replay or on followers without a sink
+    /// are ignored without allocating.
+    pub fn end_subscriptions_for(&mut self, placement_key: &[u8], caller: &[u8], refusal: Refusal) {
+        if self.replay {
+            return;
+        }
+        if let Some(ends) = &mut self.sub_ends {
+            ends.push(SubscriptionEnd::for_caller(
+                placement_key.to_vec(),
+                caller.to_vec(),
+                refusal,
+            ));
+        }
     }
 }
 
@@ -1219,7 +1378,12 @@ mod tests {
     use std::fmt::Write as _;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
-    use super::{CodecCtx, DecodeOutcome, Lsn, Position, Publish, PublishBuf, SnapshotCtx};
+    use super::{
+        Admit, App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, Lsn, PartitionId,
+        Position, Publish, PublishBuf, QueryCtx, ReadSet, Refusal, SnapshotCtx, SubscriptionEnd,
+        Timer, TimerOps, Timestamp, no_tables,
+    };
+    use crate::error::RefusalCode;
 
     #[test]
     fn codec_and_snapshot_contexts_and_decode_outcome_helpers() {
@@ -1384,6 +1548,112 @@ mod tests {
             vec![
                 (b"keep".as_slice(), b"val".as_slice()),
                 (b"after".as_slice(), b"ok".as_slice()),
+            ]
+        );
+    }
+
+    struct NoTimers;
+
+    impl TimerOps for NoTimers {
+        fn set(&mut self, _timer: Timer) {}
+        fn cancel(&mut self, _id: u64) -> bool {
+            false
+        }
+    }
+
+    struct MinimalApp;
+
+    impl App for MinimalApp {
+        type Command = ();
+        type Query = ();
+        type Fact = ();
+        type Reply = ();
+        type Answer = ();
+        type Rejection = ();
+        type State = ();
+
+        fn init(&self, _partition: PartitionId) -> Self::State {}
+        fn decide(
+            &self,
+            _state: &Self::State,
+            _command: &Self::Command,
+            _ctx: &DecideCtx<'_>,
+            _facts: &mut Vec<Self::Fact>,
+        ) -> Result<Self::Reply, Self::Rejection> {
+            Ok(())
+        }
+        fn apply(&self, _state: &mut Self::State, _fact: &Self::Fact, _ctx: &mut ApplyCtx<'_>) {}
+        fn query(
+            &self,
+            _state: &Self::State,
+            _query: &Self::Query,
+            _ctx: &QueryCtx<'_>,
+        ) -> Self::Answer {
+        }
+        fn encode_fact(&self, _fact: &Self::Fact, _out: &mut Vec<u8>) {}
+        fn decode_fact(&self, _bytes: &[u8]) -> Result<Self::Fact, CodecError> {
+            Ok(())
+        }
+        fn encode_reply(&self, _reply: &Self::Reply, _out: &mut Vec<u8>) {}
+        fn decode_reply(&self, _bytes: &[u8]) -> Result<Self::Reply, CodecError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn default_routing_and_admit_hooks_and_admit_variants() {
+        let app = MinimalApp;
+        assert_eq!(app.route_key(b"scope"), None);
+        assert_eq!(
+            app.admit(&(), b"scope", b"alice", Some(Lsn(3)), no_tables()),
+            Admit::Yes
+        );
+        let mut reads = ReadSet::new();
+        app.prefetch_admit(b"scope", b"alice", &mut reads);
+        assert!(reads.is_empty());
+
+        assert_eq!(Admit::From(Lsn(7)), Admit::From(Lsn(7)));
+        let moved = Refusal::moved(Some(2), "moved");
+        assert_eq!(Admit::Refuse(moved.clone()), Admit::Refuse(moved));
+    }
+
+    #[test]
+    fn apply_ctx_subscription_ends_primary_only_and_zero_alloc_when_ignored() {
+        let mut timers = NoTimers;
+        let moved = Refusal::moved(Some(3), "scope moved");
+        let kicked = Refusal::new(RefusalCode::Forbidden, "removed");
+
+        // No sink attached: safe no-op.
+        let mut no_sink = ApplyCtx::new(Lsn(1), Timestamp(10), b"k", false, &mut timers);
+        no_sink.end_subscriptions(b"k", moved.clone());
+        no_sink.end_subscriptions_for(b"k", b"alice", kicked.clone());
+
+        // Replay ignores the sink and never allocates into `ends`.
+        let mut replay_ends = Vec::new();
+        let mut replay_ctx = ApplyCtx::new(Lsn(2), Timestamp(20), b"k", true, &mut timers)
+            .with_subscription_ends(&mut replay_ends);
+        replay_ctx.end_subscriptions(b"k", moved.clone());
+        replay_ctx.end_subscriptions_for(b"k", b"alice", kicked.clone());
+        assert!(replay_ends.is_empty());
+        assert_eq!(replay_ends.capacity(), 0);
+
+        // Primary live apply records all and caller-scoped ends distinctly.
+        let mut live_ends = Vec::new();
+        let mut live_ctx = ApplyCtx::new(Lsn(3), Timestamp(30), b"k", false, &mut timers)
+            .with_subscription_ends(&mut live_ends);
+        live_ctx.end_subscriptions(b"p1", moved.clone());
+        live_ctx.end_subscriptions_for(b"p1", b"", kicked.clone());
+        live_ctx.end_subscriptions_for(b"p2", b"alice", kicked.clone());
+        // Flipping `replay` after attaching the sink also suppresses writes.
+        live_ctx.replay = true;
+        live_ctx.end_subscriptions(b"p3", moved.clone());
+
+        assert_eq!(
+            live_ends,
+            vec![
+                SubscriptionEnd::all(b"p1".to_vec(), moved),
+                SubscriptionEnd::for_caller(b"p1".to_vec(), b"".to_vec(), kicked.clone()),
+                SubscriptionEnd::for_caller(b"p2".to_vec(), b"alice".to_vec(), kicked),
             ]
         );
     }
