@@ -5,7 +5,7 @@
 //! table retention and bounds, end-to-end sealed and unsealed sessions over
 //! the in-process verbs stand-in (including mixed `trusted_fabric` negotiation,
 //! ciphertext tampering, CRL revocation, and failure-detection bound
-//! forwarding), and [`sealed_over_the_device`] over a real verbs device when
+//! forwarding), and `sealed_over_the_device` over a real verbs device when
 //! present (or failing when `ZR_RDMA_DEVICE=required`).
 
 #![cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -205,7 +205,7 @@ fn link_cfg(rdma: RdmaConfig) -> LinkConfig {
     LinkConfig {
         cluster_id: CLUSTER,
         rdma,
-        keep_alive: None,
+        keep_alive: Duration::ZERO,
         ..LinkConfig::default()
     }
 }
@@ -264,10 +264,14 @@ impl Collector {
     fn is_empty(&self) -> bool {
         self.messages.lock().unwrap().is_empty()
     }
+
+    fn clear(&self) {
+        self.messages.lock().unwrap().clear();
+    }
 }
 
 impl Inbound for Collector {
-    fn deliver(&self, message: Bytes) {
+    fn deliver(&self, _version: u16, message: Bytes) {
         self.messages.lock().unwrap().push(message);
     }
 }
@@ -290,6 +294,24 @@ fn send_guaranteed(links: &dyn PeerLinks, to: u16, msg: Bytes) {
         assert!(Instant::now() < deadline, "timed out queueing send to {to}");
         thread::sleep(Duration::from_millis(2));
     }
+}
+
+/// Sends one initial message each way to trigger lazy outbound TCP dials,
+/// waits for both messages to arrive and all three traffic classes to switch
+/// onto RDMA on both peers, then clears both collectors before test assertions.
+fn bring_up_rdma(what: &str, a: &TlsLinks, b: &TlsLinks, in_a: &Collector, in_b: &Collector) {
+    send_guaranteed(a, 1, make_marked_msg(Lane::Protocol, 0, 0, 0, b"kick-ab"));
+    send_guaranteed(b, 0, make_marked_msg(Lane::Protocol, 0, 1, 0, b"kick-ba"));
+    wait_until("initial TLS proof messages delivered", || {
+        in_a.len() == 1 && in_b.len() == 1
+    });
+    wait_until(what, || {
+        let sa = a.stats();
+        let sb = b.stats();
+        sa.rdma_peers == 1 && sb.rdma_peers == 1 && sa.rdma_switches >= 3 && sb.rdma_switches >= 3
+    });
+    in_a.clear();
+    in_b.clear();
 }
 
 fn finish_handshake(conn: &mut rustls::Connection, tcp: &mut TcpStream) {
@@ -324,10 +346,15 @@ fn loopback_handshake(
         finish_handshake(&mut conn, &mut tcp);
         // Exchange one byte so TLS 1.3 client post-handshake cert check completes.
         let mut ping = [0u8; 1];
-        let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
-        stream.read_exact(&mut ping).unwrap();
-        stream.write_all(&[0x5A]).unwrap();
-        stream.flush().unwrap();
+        match &mut conn {
+            rustls::Connection::Server(srv) => {
+                let mut stream = rustls::Stream::new(srv, &mut tcp);
+                stream.read_exact(&mut ping).unwrap();
+                stream.write_all(&[0x5A]).unwrap();
+                stream.flush().unwrap();
+            }
+            rustls::Connection::Client(_) => panic!("expected server TLS connection"),
+        }
         conn
     });
     let mut tcp = TcpStream::connect(addr).unwrap();
@@ -342,11 +369,14 @@ fn loopback_handshake(
     );
     finish_handshake(&mut client, &mut tcp);
     let mut pong = [0u8; 1];
-    {
-        let mut stream = rustls::Stream::new(&mut client, &mut tcp);
-        stream.write_all(&[0xA5]).unwrap();
-        stream.flush().unwrap();
-        stream.read_exact(&mut pong).unwrap();
+    match &mut client {
+        rustls::Connection::Client(cli) => {
+            let mut stream = rustls::Stream::new(cli, &mut tcp);
+            stream.write_all(&[0xA5]).unwrap();
+            stream.flush().unwrap();
+            stream.read_exact(&mut pong).unwrap();
+        }
+        rustls::Connection::Server(_) => panic!("expected client TLS connection"),
     }
     assert_eq!(pong, [0x5A]);
     let server = server_thread.join().unwrap();
@@ -928,11 +958,13 @@ fn tls_without_trusted_fabric_and_without_keys_stays_on_tls() {
 
     assert!(!a.rdma_thread_started());
     assert!(!b.rdma_thread_started());
-    let why = a.rdma().unavailable.unwrap_or_default();
-    assert!(
-        why.contains("no keys to seal with"),
-        "expected unavailable reason naming missing keys, got: {why:?}"
+    let snap = a.rdma();
+    let why = snap.unavailable.unwrap_or_default();
+    assert_eq!(
+        why, "TLS is active without RDMA key export or rdma.trusted_fabric",
+        "unexpected unavailable reason: {why:?}"
     );
+    assert_eq!(snap.counters.by_cause[Cause::CannotSeal.index()], 1);
     assert_eq!(fabric.mapped_regions(), 0);
 
     let msg = make_marked_msg(Lane::Protocol, 0, 0, 1, b"stays-on-tls");
@@ -971,9 +1003,7 @@ fn tls_without_trusted_fabric_seals_every_fragment() {
     a.start(Arc::clone(&in_a)).unwrap();
     b.start(Arc::clone(&in_b)).unwrap();
 
-    wait_until("sealed TLS RDMA sessions reach Up", || {
-        a.stats().rdma_peers == 1 && b.stats().rdma_peers == 1
-    });
+    bring_up_rdma("sealed TLS RDMA sessions reach Rdma", &a, &b, &in_a, &in_b);
 
     let secret_marker = b"CONFIDENTIAL-MARKER-PLAINTEXT-9F42A17E-NEVER-IN-WIRE-BYTES";
     let mut seq = 1u64;
@@ -1060,12 +1090,16 @@ fn one_trusted_fabric_and_one_default_stays_sealed() {
 
     let in_a = Collector::new();
     let in_b = Collector::new();
-    a.start(in_a).unwrap();
+    a.start(Arc::clone(&in_a)).unwrap();
     b.start(Arc::clone(&in_b)).unwrap();
 
-    wait_until("mixed trusted_fabric pair opens sealed session", || {
-        a.stats().rdma_peers == 1 && b.stats().rdma_peers == 1
-    });
+    bring_up_rdma(
+        "mixed trusted_fabric pair opens sealed session",
+        &a,
+        &b,
+        &in_a,
+        &in_b,
+    );
 
     let marker = b"MIXED-NEGOTIATION-MUST-REMAIN-SEALED-PAYLOAD-44AA";
     for seq in 1..=12u64 {
@@ -1110,12 +1144,16 @@ fn tls_with_trusted_fabric_is_unsealed() {
 
     let in_a = Collector::new();
     let in_b = Collector::new();
-    a.start(in_a).unwrap();
+    a.start(Arc::clone(&in_a)).unwrap();
     b.start(Arc::clone(&in_b)).unwrap();
 
-    wait_until("trusted_fabric pair opens unsealed session", || {
-        a.stats().rdma_peers == 1 && b.stats().rdma_peers == 1
-    });
+    bring_up_rdma(
+        "trusted_fabric pair opens unsealed session",
+        &a,
+        &b,
+        &in_a,
+        &in_b,
+    );
 
     let marker = b"UNSEALED-TRUSTED-FABRIC-MARKER-8811CC";
     for seq in 1..=8u64 {
@@ -1157,12 +1195,10 @@ fn a_fragment_that_fails_to_open_ends_the_session() {
 
     let in_a = Collector::new();
     let in_b = Collector::new();
-    a.start(in_a).unwrap();
+    a.start(Arc::clone(&in_a)).unwrap();
     b.start(Arc::clone(&in_b)).unwrap();
 
-    wait_until("sealed session Up before tamper", || {
-        a.stats().rdma_peers == 1 && b.stats().rdma_peers == 1
-    });
+    bring_up_rdma("sealed session Rdma before tamper", &a, &b, &in_a, &in_b);
 
     // Send a warm-up Bulk message so we can identify the exact Bulk QP.
     let warm = make_marked_msg(Lane::Bulk, 0, 0, 1, b"warmup-bulk-payload");
@@ -1195,10 +1231,13 @@ fn a_fragment_that_fails_to_open_ends_the_session() {
     send_guaranteed(&a, 1, msg2.clone());
 
     wait_until(
-        "receiver records SealFailed and message arrives intact",
-        || b.rdma().counters.by_cause[Cause::SealFailed.index()] >= 1 && in_b.len() == 2,
+        "receiver records SealFailed, fallback, and message arrives intact",
+        || {
+            b.rdma().counters.by_cause[Cause::SealFailed.index()] >= 1
+                && b.stats().rdma_fallbacks >= 1
+                && in_b.len() == 2
+        },
     );
-    assert!(b.stats().rdma_fallbacks >= 1);
     let delivered = in_b.snapshot();
     assert_eq!(delivered.len(), 2);
     assert_eq!(delivered[1], msg2);
@@ -1227,12 +1266,10 @@ fn keys_changed_end_the_session() {
 
     let in_a = Collector::new();
     let in_b = Collector::new();
-    a.start(in_a).unwrap();
+    a.start(Arc::clone(&in_a)).unwrap();
     b.start(Arc::clone(&in_b)).unwrap();
 
-    wait_until("sealed session Up before key clear", || {
-        a.stats().rdma_peers == 1 && b.stats().rdma_peers == 1
-    });
+    bring_up_rdma("sealed session Rdma before key clear", &a, &b, &in_a, &in_b);
 
     // Clear the outbound generation while TCP remains open so check_key_generations
     // terminates the active sealed session strictly with Cause::KeysChanged.
@@ -1266,8 +1303,8 @@ fn keys_changed_on_revocation_ends_the_session() {
     let fabric = Fabric::with_devices(606, vec![DeviceSpec::hardware("mlx_hw0")]);
     let (l0, l1, addrs) = bind_pair(IpAddr::V4(Ipv4Addr::LOCALHOST));
 
-    // Keep keep_alive = None to prove revocation closes the RDMA session even
-    // while TCP links are otherwise idle.
+    // Keep keep_alive = Duration::ZERO to prove revocation closes the RDMA
+    // session even while TCP links are otherwise idle.
     let a = TlsLinks::new(
         l0,
         addrs.clone(),
@@ -1282,12 +1319,16 @@ fn keys_changed_on_revocation_ends_the_session() {
 
     let in_a = Collector::new();
     let in_b = Collector::new();
-    a.start(in_a).unwrap();
+    a.start(Arc::clone(&in_a)).unwrap();
     b.start(Arc::clone(&in_b)).unwrap();
 
-    wait_until("sealed session Up before revocation", || {
-        a.stats().rdma_peers == 1 && b.stats().rdma_peers == 1
-    });
+    bring_up_rdma(
+        "sealed session Rdma before revocation",
+        &a,
+        &b,
+        &in_a,
+        &in_b,
+    );
     send_guaranteed(
         &a,
         1,
@@ -1499,12 +1540,16 @@ fn sealed_over_the_device() {
     a.start(Arc::clone(&in_a)).unwrap();
     b.start(Arc::clone(&in_b)).unwrap();
 
-    wait_until("real device sealed TLS RDMA sessions reach Up", || {
-        a.stats().rdma_peers == 1 && b.stats().rdma_peers == 1
-    });
+    bring_up_rdma(
+        "real device sealed TLS RDMA sessions reach Rdma",
+        &a,
+        &b,
+        &in_a,
+        &in_b,
+    );
 
-    assert_eq!(a.rdma().peers[0].state, PeerState::Up);
-    assert_eq!(b.rdma().peers[0].state, PeerState::Up);
+    assert_eq!(a.rdma().peers[0].state, PeerState::Rdma);
+    assert_eq!(b.rdma().peers[0].state, PeerState::Rdma);
     let keys_a = a.rdma_keys();
     let keys_b = b.rdma_keys();
     assert!(keys_a.generation(1, Direction::Out).is_some());

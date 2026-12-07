@@ -20,7 +20,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, PoisonError, RwLock, Weak};
 
 use zr_base::wipe::Wiped;
@@ -97,7 +97,7 @@ impl ExportedSecret {
         for (&a, &b) in self.0.iter().zip(other.0.iter()) {
             diff |= a ^ b;
         }
-        diff == 0
+        core::hint::black_box(diff) == 0
     }
 }
 
@@ -194,6 +194,25 @@ pub fn derive_seal(secret: &ExportedSecret, params: KeyParams) -> Option<Aes256G
     Some(Aes256GcmSeal { key, _guard: None })
 }
 
+/// Shared per-generation reference count and retirement flag.
+///
+/// Paired with a `SeqCst` Dekker fence between `SealGuard::drop` and
+/// `PeerDirSlot::retire_current` so dropping an active generation's seal during
+/// epoch rollover skips acquiring the table write lock.
+struct GenRefState {
+    active_seals: AtomicUsize,
+    retired: AtomicBool,
+}
+
+impl GenRefState {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            active_seals: AtomicUsize::new(0),
+            retired: AtomicBool::new(false),
+        })
+    }
+}
+
 /// Drop guard decrementing the active seal reference count for a generation and
 /// pruning its retired table entry once the last seal using it ends.
 struct SealGuard {
@@ -201,15 +220,18 @@ struct SealGuard {
     peer: u16,
     direction: Direction,
     generation: u64,
-    active_seals: Arc<AtomicUsize>,
+    state: Arc<GenRefState>,
 }
 
 impl Drop for SealGuard {
     fn drop(&mut self) {
-        if self.active_seals.fetch_sub(1, Ordering::AcqRel) == 1
-            && let Some(inner) = self.inner.upgrade()
-        {
-            inner.prune_retired(self.peer, self.direction, self.generation);
+        if self.state.active_seals.fetch_sub(1, Ordering::AcqRel) == 1 {
+            fence(Ordering::SeqCst);
+            if self.state.retired.load(Ordering::Acquire)
+                && let Some(inner) = self.inner.upgrade()
+            {
+                inner.prune_retired(self.peer, self.direction, self.generation);
+            }
         }
     }
 }
@@ -282,12 +304,12 @@ impl Seal for Aes256GcmSeal {
 struct CurrentEntry {
     generation: u64,
     secret: ExportedSecret,
-    active_seals: Arc<AtomicUsize>,
+    state: Arc<GenRefState>,
 }
 
 struct RetiredEntry {
     generation: u64,
-    active_seals: Arc<AtomicUsize>,
+    state: Arc<GenRefState>,
 }
 
 #[derive(Default)]
@@ -299,7 +321,7 @@ struct PeerDirSlot {
 impl PeerDirSlot {
     fn prune_zero_retired(&mut self) {
         self.retired
-            .retain(|r| r.active_seals.load(Ordering::Acquire) > 0);
+            .retain(|r| r.state.active_seals.load(Ordering::Acquire) > 0);
     }
 
     fn retire_current(&mut self) {
@@ -310,14 +332,16 @@ impl PeerDirSlot {
         // connection closes or is superseded so no fresh epoch key can be
         // derived from a closed or revoked link.
         drop(old.secret);
-        if old.active_seals.load(Ordering::Acquire) > 0 {
+        old.state.retired.store(true, Ordering::Release);
+        fence(Ordering::SeqCst);
+        if old.state.active_seals.load(Ordering::Acquire) > 0 {
             self.prune_zero_retired();
             while self.retired.len() >= MAX_RETIRED_PER_SLOT {
                 self.retired.pop_front();
             }
             self.retired.push_back(RetiredEntry {
                 generation: old.generation,
-                active_seals: old.active_seals,
+                state: old.state,
             });
         }
     }
@@ -373,7 +397,7 @@ impl KeyTableInner {
         let mut slots = write_unpoisoned(&self.slots);
         if let Some(slot) = slots.get_mut(&(peer, direction)) {
             slot.retired.retain(|r| {
-                !(r.generation == generation && r.active_seals.load(Ordering::Acquire) == 0)
+                !(r.generation == generation && r.state.active_seals.load(Ordering::Acquire) == 0)
             });
             if slot.is_empty() {
                 slots.remove(&(peer, direction));
@@ -452,7 +476,11 @@ impl KeyTable {
         direction: Direction,
         secret: ExportedSecret,
     ) -> Option<KeyLease> {
-        let generation = self.inner.allocate_generation()?;
+        let Some(generation) = self.inner.allocate_generation() else {
+            drop(secret);
+            self.inner.clear_current(peer, direction);
+            return None;
+        };
         let mut slots = write_unpoisoned(&self.inner.slots);
         let key = (peer, direction);
         if !slots.contains_key(&key) && !ensure_slot_room(&mut slots, self.inner.max_slots) {
@@ -464,7 +492,7 @@ impl KeyTable {
         slot.current = Some(CurrentEntry {
             generation,
             secret,
-            active_seals: Arc::new(AtomicUsize::new(0)),
+            state: GenRefState::new(),
         });
         Some(KeyLease {
             inner: Arc::downgrade(&self.inner),
@@ -517,7 +545,7 @@ impl KeyTable {
         }
         slot.retired
             .iter()
-            .any(|r| r.generation == generation && r.active_seals.load(Ordering::Acquire) > 0)
+            .any(|r| r.generation == generation && r.state.active_seals.load(Ordering::Acquire) > 0)
     }
 
     /// Number of live `(peer, direction)` slots currently stored in the table.
@@ -543,12 +571,12 @@ impl KeyTable {
         if let Some(cur) = &slot.current
             && cur.generation == generation
         {
-            return cur.active_seals.load(Ordering::Acquire);
+            return cur.state.active_seals.load(Ordering::Acquire);
         }
         slot.retired
             .iter()
             .find(|r| r.generation == generation)
-            .map_or(0, |r| r.active_seals.load(Ordering::Acquire))
+            .map_or(0, |r| r.state.active_seals.load(Ordering::Acquire))
     }
 }
 
@@ -583,13 +611,13 @@ impl RdmaKeys for KeyTable {
             return None;
         }
         let key = derive_key(&entry.secret.0, &params)?;
-        entry.active_seals.fetch_add(1, Ordering::AcqRel);
+        entry.state.active_seals.fetch_add(1, Ordering::AcqRel);
         let guard = SealGuard {
             inner: Arc::downgrade(&self.inner),
             peer: params.peer,
             direction: params.direction,
             generation,
-            active_seals: Arc::clone(&entry.active_seals),
+            state: Arc::clone(&entry.state),
         };
         Some(Box::new(Aes256GcmSeal {
             key,
