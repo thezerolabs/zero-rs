@@ -1,7 +1,7 @@
 //! A client of a replication group.
 
-use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
+use std::collections::{BTreeSet, HashMap};
 use std::hash::BuildHasher;
 use std::io;
 use std::net::{SocketAddr, TcpStream};
@@ -10,7 +10,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
-use zr_core::placement::MAX_HOPS;
+use zr_core::placement::{
+    Address, Entry, MAX_HOPS, MAX_MEMBERS, MAX_PARTITIONS, Member, NodeId, Route, Routes, Target,
+    USE_CLIENT, USE_PEER,
+};
 use zr_core::{
     IdemKey, PartitionId, PartitionRule, Partitioner, PlacementKeyError, Refusal, RefusalCode,
 };
@@ -33,13 +36,25 @@ pub const DEFAULT_EXCEPTION_CACHE_MAX_ENTRIES: usize = 65_536;
 /// [`GroupClient::set_exception_cache_ttl`] to disable caching.
 pub const DEFAULT_EXCEPTION_CACHE_TTL: Duration = Duration::from_secs(600);
 
-/// Maximum number of plain-TCP connections cached for redirect addresses not
-/// listed in the initial `nodes` slice.
+/// Maximum number of connections cached for redirect addresses not listed in
+/// the initial `nodes` slice.
 const MAX_LEARNED: usize = 64;
 
-/// Maximum number of learned `partition -> target` hints kept for `Moved`
-/// redirection.
+/// Maximum number of learned `partition -> target` fallback hints kept when a
+/// partition has been answered without a node-numbered [`Route`].
 const MAX_PARTITION_HINTS: usize = 4096;
+
+/// Maximum number of distinct partitions tracked in [`GroupClient::routes`]
+/// when the server has not advertised a bounded partition count.
+const MAX_ROUTE_PARTITIONS: usize = 16_384;
+
+/// Maximum number of learned `SocketAddr -> NodeId` reverse mappings kept.
+const MAX_KNOWN_NODES: usize = 4096;
+
+/// Non-client placeholder address used in [`Entry`] when a refusal names a
+/// member without a routable client address so [`Routes`] keeps the member
+/// list without recording an invalid `USE_CLIENT` address.
+const PLACEHOLDER_ADDR: &str = "-";
 
 /// Sentinel for an absent slot or bucket index in [`ExceptionCache`].
 const NONE: u32 = u32::MAX;
@@ -510,12 +525,61 @@ fn is_key_bearing(kind: Kind) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HopTarget {
+    /// An address from the initial `nodes` slice, by index.
     Node(usize),
-    Addr(SocketAddr),
+    /// A learned address outside `nodes`, with its fleet [`NodeId`] if known.
+    Learned {
+        addr: SocketAddr,
+        node: Option<NodeId>,
+    },
+}
+
+/// A cached connection to a learned address outside the initial `nodes` slice.
+struct LearnedClient {
+    client: Client,
+    #[cfg(feature = "tls")]
+    verified_node: Option<NodeId>,
+}
+
+fn target_addr(nodes: &[SocketAddr], target: HopTarget) -> Option<SocketAddr> {
+    match target {
+        HopTarget::Node(idx) => nodes.get(idx).copied(),
+        HopTarget::Learned { addr, .. } => Some(addr),
+    }
 }
 
 fn is_routable_redirect(addr: SocketAddr) -> bool {
     !addr.ip().is_unspecified() && !addr.ip().is_multicast() && addr.port() != 0
+}
+
+fn parse_routable_addr(text: &str) -> Option<SocketAddr> {
+    text.parse::<SocketAddr>()
+        .ok()
+        .filter(|&addr| is_routable_redirect(addr))
+}
+
+/// Extracts the shared `<suffix>` when a TLS server name follows the fleet
+/// convention `n<node>.<suffix>` with a canonical [`NodeId`] in `0..65535`.
+#[cfg(feature = "tls")]
+fn parse_fleet_node_suffix(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix('n')?;
+    let (digits, suffix) = rest.split_once('.')?;
+    if digits.is_empty()
+        || suffix.is_empty()
+        || suffix.starts_with('.')
+        || suffix.ends_with('.')
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    if digits.len() > 1 && digits.starts_with('0') {
+        return None;
+    }
+    let node: u16 = digits.parse().ok()?;
+    if node == u16::MAX {
+        return None;
+    }
+    Some(suffix)
 }
 
 /// What a group's connections are made with when they go over TLS.
@@ -523,8 +587,21 @@ fn is_routable_redirect(addr: SocketAddr) -> bool {
 struct Tls {
     /// The roots and the protocol, shared by every connection.
     settings: Arc<rustls::ClientConfig>,
-    /// The name each node's certificate is checked against.
+    /// The name each configured seed node's certificate is checked against.
     names: Vec<rustls::pki_types::ServerName<'static>>,
+    /// Shared fleet DNS suffix (`n<node>.<suffix>`) when every seed name
+    /// matches that convention; `None` disables dialing learned addresses
+    /// outside `nodes`.
+    suffix: Option<String>,
+}
+
+#[cfg(feature = "tls")]
+impl Tls {
+    fn learned_name(&self, node: Option<NodeId>) -> Option<rustls::pki_types::ServerName<'static>> {
+        let node = node.filter(|&n| n != u16::MAX)?;
+        let suffix = self.suffix.as_deref()?;
+        crate::tls::server_name(&format!("n{node}.{suffix}")).ok()
+    }
 }
 
 /// A client of a replication group: the group's nodes, by replica number,
@@ -575,20 +652,32 @@ pub struct GroupClient {
     tls: Option<Tls>,
     config: ClientConfig,
     clients: Vec<Option<Client>>,
-    /// Plain-TCP connections learned from `NotLeader` field 1 addresses that
-    /// are not in `nodes`. Never populated on TLS clients because learned
-    /// addresses carry no verified server name.
-    learned: HashMap<SocketAddr, Client>,
-    /// The node index a request goes to first when `learned_at` is `None`.
+    /// Cached connections learned from `NotLeader` / `Routes` addresses that
+    /// are not in `nodes`. Over TLS, populated only when the seed names share
+    /// a fleet `n<node>.<suffix>` convention and the server passes full TLS
+    /// verification for `n<node>.<suffix>` under the configured roots.
+    learned: HashMap<SocketAddr, LearnedClient>,
+    /// Per-partition route table and node address book backed by
+    /// [`zr_core::placement::Routes`], seeded with `nodes`.
+    routes: Routes,
+    /// Partitions currently tracked in `routes`, bounded by
+    /// [`MAX_ROUTE_PARTITIONS`].
+    route_partitions: BTreeSet<PartitionId>,
+    /// Reverse lookup from routable client address to fleet [`NodeId`], learned
+    /// from `NotLeader` TLV fields and route updates.
+    addr_to_node: HashMap<SocketAddr, NodeId>,
+    /// The node index a request goes to first when no per-partition route or
+    /// learned fallback applies.
     at: usize,
-    /// When set, the learned plain-TCP redirect address a request goes to
-    /// first.
-    learned_at: Option<SocketAddr>,
+    /// When set, the learned redirect address a request goes to first when no
+    /// per-partition route applies.
+    learned_at: Option<(SocketAddr, Option<NodeId>)>,
     /// Set by [`GroupClient::set_node`] so the very next call starts at the
-    /// explicitly chosen node before consulting the exception cache.
+    /// explicitly chosen node before consulting partition routes or the
+    /// exception cache.
     pin_next: bool,
-    /// Best known target for each partition seen in replies or `NotLeader`
-    /// field 2, used when following `Moved`.
+    /// Fallback `partition -> target` hints for partitions answered without a
+    /// node-numbered [`Route`].
     partition_targets: HashMap<PartitionId, HopTarget>,
     /// Bounded LRU + TTL cache of `placement_key -> PartitionId` exceptions
     /// learned from [`RefusalCode::Moved`].
@@ -597,7 +686,8 @@ pub struct GroupClient {
     partition_rule: PartitionRule,
     /// Whether `partition_rule` was set explicitly by the caller.
     rule_explicit: bool,
-    /// Known partition count used to reject out-of-range `Moved` partitions.
+    /// Known partition count used to validate partition identifiers carried in
+    /// refusals and route updates.
     known_partitions: Option<u32>,
     /// Whether `known_partitions` was set explicitly by the caller.
     partitions_explicit: bool,
@@ -616,7 +706,8 @@ pub struct GroupClient {
 
 impl GroupClient {
     /// A client of the group whose nodes listen at `nodes`, in the order of
-    /// their replica numbers. It connects to a node when it first needs it.
+    /// their replica numbers (or any subset of a fleet as seeds). It connects
+    /// to a node when it first needs it.
     pub fn new(nodes: Vec<SocketAddr>) -> GroupClient {
         GroupClient::with_config(nodes, ClientConfig::default())
     }
@@ -627,9 +718,13 @@ impl GroupClient {
         // Keys of different clients must differ: the high half is drawn at
         // random, as the standard library seeds its hash maps.
         let key_base = RandomState::new().hash_one(SystemTime::now());
+        let seed_strings: Vec<String> = nodes.iter().map(SocketAddr::to_string).collect();
         GroupClient {
             clients: nodes.iter().map(|_| None).collect(),
             learned: HashMap::new(),
+            routes: Routes::new(MAX_PARTITIONS, seed_strings),
+            route_partitions: BTreeSet::new(),
+            addr_to_node: HashMap::new(),
             nodes,
             #[cfg(feature = "tls")]
             tls: None,
@@ -664,7 +759,10 @@ impl GroupClient {
     /// node has to present a certificate that chains to one of `roots` and
     /// is valid for the name given with its address, and has to agree to the
     /// native protocol. A request that is sent again to the node a refusal
-    /// names goes over TLS like any other.
+    /// names goes over TLS like any other. When every configured seed name
+    /// follows the fleet naming form `n<node>.<suffix>` with the same suffix,
+    /// a learned node `id` is verified against `n<id>.<suffix>` under `roots`;
+    /// otherwise learned addresses outside `nodes` are never dialed.
     #[cfg(feature = "tls")]
     pub fn with_tls(
         nodes: &[(SocketAddr, &str)],
@@ -675,10 +773,23 @@ impl GroupClient {
             .iter()
             .map(|(_, name)| crate::tls::server_name(name))
             .collect::<io::Result<Vec<_>>>()?;
+        let suffix = nodes
+            .first()
+            .and_then(|(_, first)| parse_fleet_node_suffix(first))
+            .filter(|&suf| {
+                nodes[1..]
+                    .iter()
+                    .all(|(_, name)| parse_fleet_node_suffix(name) == Some(suf))
+            })
+            .map(str::to_owned);
         let settings = crate::tls::settings(roots, zr_wire::ALPN)?;
         let addrs = nodes.iter().map(|(addr, _)| *addr).collect();
         let mut group = GroupClient::with_config(addrs, config);
-        group.tls = Some(Tls { settings, names });
+        group.tls = Some(Tls {
+            settings,
+            names,
+            suffix,
+        });
         Ok(group)
     }
 
@@ -696,8 +807,8 @@ impl GroupClient {
         for client in self.clients.iter_mut().flatten() {
             client.set_read_timeout(timeout)?;
         }
-        for client in self.learned.values_mut() {
-            client.set_read_timeout(timeout)?;
+        for entry in self.learned.values_mut() {
+            entry.client.set_read_timeout(timeout)?;
         }
         Ok(())
     }
@@ -783,14 +894,16 @@ impl GroupClient {
     }
 
     /// Explicitly sets (or clears, with `None` or `Some(0)`) the partition
-    /// count used to validate partition identifiers carried in `Moved`
-    /// refusals. Any cached entry at or above the new count is removed.
+    /// count used to validate partition identifiers carried in refusals and
+    /// route updates. Any cached entry at or above the new count is removed.
     pub fn set_partitions(&mut self, partitions: Option<u32>) {
         let count = partitions.filter(|&n| n > 0);
         self.known_partitions = count;
         self.partitions_explicit = count.is_some();
         if let Some(n) = count {
             self.exceptions.retain_below(n);
+            self.partition_targets.retain(|&p, _| p < n);
+            self.route_partitions.retain(|&p| p < n);
             if let Some(partitioner) = self.partitioner {
                 self.partitioner = Partitioner::with_routing_hash(n, partitioner.routing_hash())
                     .with_rule(self.partition_rule)
@@ -799,6 +912,74 @@ impl GroupClient {
         } else {
             self.partitioner = None;
         }
+    }
+
+    /// Returns the learned placement [`Route`] for `partition`, if known.
+    pub fn route(&self, partition: PartitionId) -> Option<&Route> {
+        self.partition_valid(partition)
+            .then(|| self.routes.route(partition))
+            .flatten()
+    }
+
+    /// Returns the partition for `key` from the routing exception cache or
+    /// server-advertised [`Partitioner`] without mutating LRU state.
+    pub fn partition_of(&self, key: &[u8]) -> Option<PartitionId> {
+        let pk = self.partition_rule.placement_key(key).ok()?;
+        if let Some(partition) = self.exceptions.peek(pk, Instant::now()) {
+            return Some(partition);
+        }
+        self.partitioner.map(|p| p.partition_of(key))
+    }
+
+    /// Merges a placement [`Entry`] into this client's per-partition [`Routes`]
+    /// table (`own` if obtained directly from a member replica's committed
+    /// record rather than relayed from a non-holder's placement table).
+    ///
+    /// Unroutable addresses and addresses disallowed under TLS trust rules are
+    /// ignored rather than entered into the client address book.
+    pub fn update_route(&mut self, entry: &Entry, own: bool) {
+        let p = entry.partition();
+        if !self.partition_valid(p) || p >= MAX_PARTITIONS {
+            return;
+        }
+        if !self.route_partitions.contains(&p)
+            && self.route_partitions.len() >= MAX_ROUTE_PARTITIONS
+        {
+            return;
+        }
+        let Some(sanitized) = self.sanitize_entry(entry) else {
+            return;
+        };
+        for m in sanitized.members() {
+            if let Some(addr_str) = m.address(USE_CLIENT)
+                && let Some(addr) = parse_routable_addr(addr_str)
+            {
+                self.record_node_addr(m.node(), addr, own);
+            }
+        }
+        self.routes.learn(&sanitized, own);
+        self.route_partitions.insert(p);
+        self.partition_targets.remove(&p);
+    }
+
+    /// Records a partition's member list and optional primary (for example from
+    /// an administrative `Members` response) as an authoritative member route
+    /// at `epoch`.
+    pub fn record_members(
+        &mut self,
+        partition: PartitionId,
+        epoch: u64,
+        leader: Option<NodeId>,
+        members: &[(NodeId, &str)],
+    ) {
+        if !self.partition_valid(partition) || partition >= MAX_PARTITIONS {
+            return;
+        }
+        let Some(entry) = self.build_entry(partition, 0, epoch, None, leader, None, members, true)
+        else {
+            return;
+        };
+        self.update_route(&entry, true);
     }
 
     /// Resolves `key` using the routing exception cache first, falling back to
@@ -879,26 +1060,28 @@ impl GroupClient {
     }
 
     /// Sends a message and waits for its final reply. `NotLeader` and `Moved`
-    /// refusals steer the next request and, when [`Message::safe_to_repeat`]
-    /// holds, resend this one under one shared hop bound ([`Self::max_hops`],
-    /// defaulting to [`MAX_HOPS`]).
+    /// refusals update the per-partition route table and steer the next
+    /// request; when [`Message::safe_to_repeat`] holds, this request is sent
+    /// again under one shared hop bound ([`Self::max_hops`], defaulting to
+    /// [`MAX_HOPS`]).
     ///
     /// Safe to send again is what [`Message::safe_to_repeat`] says: a query,
     /// a subscribe or an unsubscribe, and a command with an idempotency key,
     /// which [`command`](GroupClient::command) always gives one. For
-    /// `NotLeader`, field 1 (`address`) in the TLV block is preferred over the
-    /// replica-number hint (over TLS, only addresses present in the configured
-    /// `nodes` list are dialed). For `Moved`, a previously learned target for
-    /// the named partition is preferred, falling back to rotating through the
+    /// `NotLeader`, TLV fields 1 to 7 update the client's [`Routes`] table
+    /// (ranking by `(count, epoch, view)`, preferring a holder's own answer
+    /// once a relayed route has failed, and enforcing TLS trust rules on
+    /// learned addresses). For `Moved`, the learned route or hint for the
+    /// named partition is preferred, falling back to rotating through the
     /// configured nodes. Once `max_hops` redirects have been followed, the
     /// last refusal is returned. Any other message (a command made with
     /// [`Message::command`] and no key, or a signal) is never sent again: the
     /// refusal is returned as it came, and the command or signal may or may
     /// not have taken effect.
     ///
-    /// A connection that fails is closed, and the next request goes to the
-    /// next node first. An `Err` means the request may or may not have
-    /// reached its node, as with [`Client::call`].
+    /// A connection that fails is closed, marked failed in the route table,
+    /// and returned as `Err` without retrying. An `Err` means the request may
+    /// or may not have reached its node, as with [`Client::call`].
     pub fn call(&mut self, message: Message) -> io::Result<Reply> {
         self.call_at(message, Instant::now())
     }
@@ -908,11 +1091,10 @@ impl GroupClient {
     pub fn call_at(&mut self, message: Message, now: Instant) -> io::Result<Reply> {
         let pinned = std::mem::take(&mut self.pin_next);
         let routing_key = is_key_bearing(message.kind).then(|| message.key.clone());
+        let mut known_partition = self.lookup_partition(routing_key.as_deref(), now);
         let mut current = if !pinned
-            && let Some(key) = routing_key.as_deref()
-            && let Ok(pk) = self.partition_rule.placement_key(key)
-            && let Some(partition) = self.exceptions.get(pk, now)
-            && let Some(&target) = self.partition_targets.get(&partition)
+            && let Some(partition) = known_partition
+            && let Some(target) = self.target_for_partition(partition)
         {
             target
         } else {
@@ -923,11 +1105,14 @@ impl GroupClient {
         let mut outgoing = message;
         let mut used_hops = 0u32;
         loop {
-            let reply = self.call_target(current, outgoing)?;
+            let reply = self.call_target(current, outgoing, known_partition)?;
+            if known_partition.is_none() {
+                known_partition = self.lookup_partition(routing_key.as_deref(), now);
+            }
             if let Some(pos) = reply.position()
                 && self.partition_valid(pos.partition)
             {
-                self.remember_partition(pos.partition, current);
+                self.record_answer(pos.partition, current);
                 if let Some(key) = routing_key.as_deref()
                     && let Ok(pk) = self.partition_rule.placement_key(key)
                 {
@@ -944,13 +1129,19 @@ impl GroupClient {
                 match refusal.partition {
                     Some(partition) if self.partition_valid(partition) => {
                         self.exceptions.confirm(pk, partition, now);
+                        known_partition = Some(partition);
                     }
                     _ => {
                         self.exceptions.remove(pk);
+                        known_partition = None;
                     }
                 }
             }
-            let Some(next) = self.next_target(current, refusal) else {
+            let active_partition = refusal
+                .partition
+                .filter(|&p| self.partition_valid(p))
+                .or(known_partition);
+            let Some(next) = self.next_target(current, refusal, active_partition) else {
                 return Ok(reply);
             };
             // The next request goes where this one should have gone, whether
@@ -974,6 +1165,21 @@ impl GroupClient {
         self.known_partitions.is_none_or(|count| partition < count)
     }
 
+    fn lookup_partition(
+        &mut self,
+        routing_key: Option<&[u8]>,
+        now: Instant,
+    ) -> Option<PartitionId> {
+        let key = routing_key?;
+        let pk = self.partition_rule.placement_key(key).ok()?;
+        if let Some(partition) = self.exceptions.get(pk, now)
+            && self.partition_valid(partition)
+        {
+            return Some(partition);
+        }
+        self.partitioner.map(|p| p.partition_of(key))
+    }
+
     fn observe_hello(&mut self, client: &Client) {
         let Some(hello) = client.server_hello() else {
             return;
@@ -994,6 +1200,8 @@ impl GroupClient {
         {
             self.known_partitions = Some(count);
             self.exceptions.retain_below(count);
+            self.partition_targets.retain(|&p, _| p < count);
+            self.route_partitions.retain(|&p| p < count);
         }
         let routing = hello
             .routing
@@ -1008,7 +1216,7 @@ impl GroupClient {
 
     fn current_target(&self) -> HopTarget {
         match self.learned_at {
-            Some(addr) => HopTarget::Addr(addr),
+            Some((addr, node)) => HopTarget::Learned { addr, node },
             None => HopTarget::Node(self.at),
         }
     }
@@ -1019,20 +1227,73 @@ impl GroupClient {
                 self.at = node;
                 self.learned_at = None;
             }
-            HopTarget::Addr(addr) => {
-                self.learned_at = Some(addr);
+            HopTarget::Learned { addr, node } => {
+                self.learned_at = Some((addr, node));
             }
         }
     }
 
-    fn allows_learned_addr(&self) -> bool {
+    fn addr_of(&self, target: HopTarget) -> Option<SocketAddr> {
+        target_addr(&self.nodes, target)
+    }
+
+    fn node_id_of(&self, target: HopTarget) -> Option<NodeId> {
+        if let HopTarget::Learned { node: Some(id), .. } = target
+            && id != u16::MAX
+        {
+            return Some(id);
+        }
+        let addr = self.addr_of(target)?;
+        self.addr_to_node.get(&addr).copied()
+    }
+
+    fn allows_learned_addr(&self, node: Option<NodeId>) -> bool {
         #[cfg(feature = "tls")]
         {
-            self.tls.is_none()
+            match &self.tls {
+                None => true,
+                Some(tls) => tls.learned_name(node).is_some(),
+            }
         }
         #[cfg(not(feature = "tls"))]
         {
+            let _ = node;
             true
+        }
+    }
+
+    /// Resolves a routable `SocketAddr` into a [`HopTarget`], honoring seed
+    /// node identity and TLS trust rules.
+    fn target_from_addr(&self, addr: SocketAddr, node: Option<NodeId>) -> Option<HopTarget> {
+        if !is_routable_redirect(addr) {
+            return None;
+        }
+        if let Some(idx) = self.nodes.iter().position(|&a| a == addr) {
+            return Some(HopTarget::Node(idx));
+        }
+        let node = node
+            .filter(|&n| n != u16::MAX)
+            .or_else(|| self.addr_to_node.get(&addr).copied());
+        self.allows_learned_addr(node)
+            .then_some(HopTarget::Learned { addr, node })
+    }
+
+    fn parse_target(&self, text: &str, node: Option<NodeId>) -> Option<HopTarget> {
+        let addr = parse_routable_addr(text)?;
+        self.target_from_addr(addr, node)
+    }
+
+    fn record_node_addr(&mut self, node: NodeId, addr: SocketAddr, overwrite: bool) {
+        if node == u16::MAX || !is_routable_redirect(addr) {
+            return;
+        }
+        if !self.addr_to_node.contains_key(&addr) && self.addr_to_node.len() >= MAX_KNOWN_NODES {
+            self.addr_to_node.clear();
+        }
+        if overwrite {
+            self.addr_to_node.insert(addr, node);
+        } else {
+            self.addr_to_node.entry(addr).or_insert(node);
         }
     }
 
@@ -1045,49 +1306,327 @@ impl GroupClient {
         self.partition_targets.insert(partition, target);
     }
 
-    fn next_target(&mut self, current: HopTarget, refusal: &Refusal) -> Option<HopTarget> {
+    fn record_answer(&mut self, partition: PartitionId, target: HopTarget) {
+        if let Some(addr) = self.addr_of(target) {
+            let node = self.node_id_of(target);
+            self.routes.answered(partition, node, &addr.to_string());
+        }
+        if self.routes.route(partition).is_none() {
+            self.remember_partition(partition, target);
+        }
+    }
+
+    fn target_for_partition(&self, partition: PartitionId) -> Option<HopTarget> {
+        if !self.partition_valid(partition) {
+            return None;
+        }
+        if self.routes.route(partition).is_some() {
+            return match self.routes.target(partition) {
+                Target::Leader(node, addr) | Target::Member(node, addr) => {
+                    self.parse_target(addr, Some(node))
+                }
+                Target::Answered(addr) | Target::Seed(addr) => self.parse_target(addr, None),
+                Target::Nowhere => None,
+            };
+        }
+        self.partition_targets.get(&partition).copied()
+    }
+
+    /// Rebuilds `entry` keeping only routable, TLS-allowed `USE_CLIENT`
+    /// addresses so untrusted or invalid addresses never enter [`Routes`].
+    fn sanitize_entry(&self, entry: &Entry) -> Option<Entry> {
+        let mut members = Vec::with_capacity(entry.members().len());
+        for m in entry.members() {
+            let addr = m
+                .address(USE_CLIENT)
+                .and_then(parse_routable_addr)
+                .filter(|&a| self.target_from_addr(a, Some(m.node())).is_some())
+                .and_then(|a| Address::new(USE_CLIENT, &a.to_string()).ok())
+                .or_else(|| Address::new(USE_PEER, PLACEHOLDER_ADDR).ok())?;
+            members.push(Member::new(m.node(), m.stint(), vec![addr]).ok()?);
+        }
+        Entry::new(
+            entry.partition(),
+            entry.count(),
+            entry.epoch(),
+            entry.view(),
+            entry.leader(),
+            members,
+        )
+        .ok()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_entry(
+        &self,
+        partition: PartitionId,
+        count: u64,
+        epoch: u64,
+        view: Option<u64>,
+        leader: Option<NodeId>,
+        leader_addr: Option<&str>,
+        raw_members: &[(NodeId, &str)],
+        allow_node_index_fallback: bool,
+    ) -> Option<Entry> {
+        if partition >= MAX_PARTITIONS {
+            return None;
+        }
+        let parsed_leader_addr = leader_addr.and_then(parse_routable_addr);
+        let mut members: Vec<Member> = Vec::new();
+        let mut seen = BTreeSet::new();
+        for &(node, addr_text) in raw_members {
+            if node == u16::MAX || !seen.insert(node) {
+                continue;
+            }
+            if members.len() >= MAX_MEMBERS {
+                break;
+            }
+            let client_addr = parse_routable_addr(addr_text)
+                .or_else(|| {
+                    (Some(node) == leader)
+                        .then_some(parsed_leader_addr)
+                        .flatten()
+                })
+                .or_else(|| self.routes.address(node).and_then(parse_routable_addr))
+                .filter(|&a| self.target_from_addr(a, Some(node)).is_some());
+            let address = match client_addr {
+                Some(a) => Address::new(USE_CLIENT, &a.to_string()).ok()?,
+                None => Address::new(USE_PEER, PLACEHOLDER_ADDR).ok()?,
+            };
+            members.push(Member::new(node, 0, vec![address]).ok()?);
+        }
+        if members.is_empty()
+            && let Some(l) = leader
+            && l != u16::MAX
+        {
+            let fallback_addr = parsed_leader_addr
+                .or_else(|| self.routes.address(l).and_then(parse_routable_addr))
+                .or_else(|| {
+                    allow_node_index_fallback
+                        .then(|| self.nodes.get(usize::from(l)).copied())
+                        .flatten()
+                        .filter(|&a| is_routable_redirect(a))
+                })
+                .filter(|&a| self.target_from_addr(a, Some(l)).is_some());
+            if let Some(a) = fallback_addr
+                && let Ok(address) = Address::new(USE_CLIENT, &a.to_string())
+                && let Ok(member) = Member::new(l, 0, vec![address])
+            {
+                members.push(member);
+            }
+        }
+        if members.is_empty() {
+            return None;
+        }
+        let entry_leader = leader.filter(|&l| members.iter().any(|m| m.node() == l));
+        let entry_view = view.filter(|&v| v != u64::MAX && entry_leader.is_some());
+        Entry::new(partition, count, epoch, entry_view, entry_leader, members).ok()
+    }
+
+    fn entry_from_refusal(&self, partition: PartitionId, refusal: &Refusal) -> Option<Entry> {
+        let route = refusal.route.as_deref();
+        let raw_members: Vec<(NodeId, &str)> = route
+            .map(|r| {
+                r.members
+                    .iter()
+                    .map(|(n, a)| (*n, a.as_str()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let leader_addr = route.and_then(|r| r.address.as_deref());
+        let epoch = route.and_then(|r| r.epoch).unwrap_or(0);
+        let view = route.and_then(|r| r.view);
+        let count = route.map_or(0, |r| r.count);
+        let allow_index = raw_members.is_empty();
+        self.build_entry(
+            partition,
+            count,
+            epoch,
+            view,
+            refusal.leader,
+            leader_addr,
+            &raw_members,
+            allow_index,
+        )
+    }
+
+    fn resolve_node_target(
+        &self,
+        node: NodeId,
+        refusal: &Refusal,
+        allow_node_index: bool,
+    ) -> Option<HopTarget> {
+        if let Some(addr_str) = self.routes.address(node)
+            && let Some(target) = self.parse_target(addr_str, Some(node))
+        {
+            return Some(target);
+        }
+        if refusal.leader == Some(node)
+            && let Some(addr_str) = refusal.route.as_deref().and_then(|r| r.address.as_deref())
+            && let Some(target) = self.parse_target(addr_str, Some(node))
+        {
+            return Some(target);
+        }
+        if allow_node_index
+            && let Some(&addr) = self.nodes.get(usize::from(node))
+            && is_routable_redirect(addr)
+        {
+            return Some(HopTarget::Node(usize::from(node)));
+        }
+        None
+    }
+
+    fn next_target(
+        &mut self,
+        current: HopTarget,
+        refusal: &Refusal,
+        active_partition: Option<PartitionId>,
+    ) -> Option<HopTarget> {
+        let current_addr = self.addr_of(current);
         match refusal.code {
             RefusalCode::NotLeader => {
-                let by_addr = refusal
+                let own = refusal.route.as_deref().is_some_and(|r| r.own);
+                if let Some(rt) = refusal.route.as_deref() {
+                    for (node, addr_str) in &rt.members {
+                        if let Some(addr) = parse_routable_addr(addr_str)
+                            && self.target_from_addr(addr, Some(*node)).is_some()
+                        {
+                            self.record_node_addr(*node, addr, own);
+                        }
+                    }
+                    if let (Some(leader), Some(addr_str)) = (refusal.leader, rt.address.as_deref())
+                        && let Some(addr) = parse_routable_addr(addr_str)
+                        && self.target_from_addr(addr, Some(leader)).is_some()
+                    {
+                        self.record_node_addr(leader, addr, own);
+                    }
+                }
+                let from_node = self
+                    .node_id_of(current)
+                    .or_else(|| {
+                        if refusal.route.is_none()
+                            && self.nodes.len() > 1
+                            && let HopTarget::Node(idx) = current
+                        {
+                            u16::try_from(idx).ok().filter(|&n| n != u16::MAX)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(u16::MAX);
+                let field_addr_target = refusal
                     .route
                     .as_deref()
                     .and_then(|rt| rt.address.as_deref())
-                    .and_then(|s| s.parse::<SocketAddr>().ok())
-                    .filter(|&addr| is_routable_redirect(addr))
-                    .and_then(|addr| {
-                        if let Some(i) = self.nodes.iter().position(|&a| a == addr) {
-                            Some(HopTarget::Node(i))
-                        } else if self.allows_learned_addr() {
-                            Some(HopTarget::Addr(addr))
+                    .and_then(|s| self.parse_target(s, refusal.leader));
+                let legacy_leader_target = refusal
+                    .leader
+                    .map(usize::from)
+                    .filter(|&i| i < self.nodes.len())
+                    .map(HopTarget::Node);
+
+                if let Some(p) = active_partition
+                    && self.partition_valid(p)
+                    && p < MAX_PARTITIONS
+                    && (self.route_partitions.contains(&p)
+                        || self.route_partitions.len() < MAX_ROUTE_PARTITIONS)
+                {
+                    let entry = self.entry_from_refusal(p, refusal);
+                    let prev_fresher_leader = self.routes.route(p).and_then(|r| {
+                        let e = entry.as_ref()?;
+                        let incoming_rank = (e.count(), e.epoch(), e.view());
+                        let existing_rank = (r.count(), r.epoch(), r.view());
+                        let own_override = own && !r.own() && r.failed();
+                        if !own_override
+                            && !r.failed()
+                            && !r.stale()
+                            && existing_rank > incoming_rank
+                            && r.leader().is_some_and(|l| l != from_node)
+                        {
+                            r.leader()
                         } else {
                             None
                         }
                     });
-                let target = by_addr.or_else(|| {
-                    refusal
-                        .leader
-                        .map(usize::from)
-                        .filter(|&i| i < self.nodes.len())
-                        .map(HopTarget::Node)
-                });
+                    if entry.is_some() || self.routes.route(p).is_some() {
+                        let addr_text = current_addr.map_or_else(String::new, |a| a.to_string());
+                        let hop_node =
+                            self.routes
+                                .refused(p, from_node, &addr_text, entry.as_ref(), own);
+                        if self.routes.route(p).is_some() {
+                            self.route_partitions.insert(p);
+                            self.partition_targets.remove(&p);
+                        }
+                        let preferred = prev_fresher_leader
+                            .filter(|&l| {
+                                self.routes
+                                    .route(p)
+                                    .is_some_and(|r| !r.failed() && r.leader() == Some(l))
+                            })
+                            .or(hop_node);
+                        let allow_index = refusal
+                            .route
+                            .as_deref()
+                            .is_none_or(|rt| rt.members.is_empty());
+                        let mut target = preferred
+                            .and_then(|n| self.resolve_node_target(n, refusal, allow_index))
+                            .filter(|&t| target_addr(&self.nodes, t) != current_addr);
+                        if target.is_none() && self.routes.route(p).is_some() {
+                            target = match self.routes.target(p) {
+                                Target::Leader(n, a) | Target::Member(n, a) => {
+                                    self.parse_target(a, Some(n))
+                                }
+                                Target::Answered(a) | Target::Seed(a) => self.parse_target(a, None),
+                                Target::Nowhere => None,
+                            }
+                            .filter(|&t| target_addr(&self.nodes, t) != current_addr);
+                        }
+                        if target.is_none() {
+                            target = field_addr_target
+                                .or_else(|| allow_index.then_some(legacy_leader_target).flatten())
+                                .filter(|&t| target_addr(&self.nodes, t) != current_addr);
+                        }
+                        return target;
+                    }
+                }
+
+                let target = field_addr_target.or(legacy_leader_target);
                 if let Some(p) = refusal.partition {
                     if let Some(t) = target {
                         self.remember_partition(p, t);
-                    } else if self.partition_targets.get(&p) == Some(&current) {
+                    } else if self
+                        .partition_targets
+                        .get(&p)
+                        .and_then(|&t| target_addr(&self.nodes, t))
+                        == current_addr
+                    {
                         self.partition_targets.remove(&p);
                     }
                 }
-                target.filter(|&t| t != current)
+                target.filter(|&t| target_addr(&self.nodes, t) != current_addr)
             }
             RefusalCode::Moved => {
                 if let Some(p) = refusal.partition
                     && self.partition_valid(p)
-                    && let Some(&hint) = self.partition_targets.get(&p)
+                    && let Some(hint) = self.target_for_partition(p)
                 {
-                    if hint != current {
+                    if target_addr(&self.nodes, hint) != current_addr {
                         return Some(hint);
                     }
                     self.partition_targets.remove(&p);
+                    if self.routes.route(p).is_some()
+                        && let Some(addr) = current_addr
+                    {
+                        let from_node = self.node_id_of(current).unwrap_or(u16::MAX);
+                        let _ = self
+                            .routes
+                            .refused(p, from_node, &addr.to_string(), None, false);
+                        if let Some(alt) = self.target_for_partition(p)
+                            && target_addr(&self.nodes, alt) != current_addr
+                        {
+                            return Some(alt);
+                        }
+                    }
                 }
                 if self.nodes.is_empty() {
                     return None;
@@ -1097,17 +1636,38 @@ impl GroupClient {
                         Some(HopTarget::Node((idx + 1) % self.nodes.len()))
                     }
                     HopTarget::Node(_) => None,
-                    HopTarget::Addr(_) => Some(HopTarget::Node(self.at % self.nodes.len())),
+                    HopTarget::Learned { .. } => {
+                        let candidate = HopTarget::Node(self.at % self.nodes.len());
+                        if target_addr(&self.nodes, candidate) != current_addr {
+                            Some(candidate)
+                        } else if self.nodes.len() > 1 {
+                            Some(HopTarget::Node((self.at + 1) % self.nodes.len()))
+                        } else {
+                            None
+                        }
+                    }
                 }
             }
             _ => None,
         }
     }
 
-    fn client_at_addr(&mut self, addr: SocketAddr) -> io::Result<&mut Client> {
-        if !self.learned.contains_key(&addr) {
-            let stream = TcpStream::connect_timeout(&addr, self.connect_timeout)?;
-            let mut client = Client::plain(stream, self.config.clone(), self.connect_timeout)?;
+    fn client_at_addr(
+        &mut self,
+        addr: SocketAddr,
+        node: Option<NodeId>,
+    ) -> io::Result<&mut Client> {
+        #[cfg(feature = "tls")]
+        let reuse = self
+            .learned
+            .get(&addr)
+            .is_some_and(|entry| self.tls.is_none() || entry.verified_node == node);
+        #[cfg(not(feature = "tls"))]
+        let reuse = self.learned.contains_key(&addr);
+
+        if !reuse {
+            self.learned.remove(&addr);
+            let mut client = self.connect_learned(addr, node)?;
             client.set_read_timeout(self.read_timeout)?;
             self.observe_hello(&client);
             if self.learned.len() >= MAX_LEARNED
@@ -1115,37 +1675,103 @@ impl GroupClient {
             {
                 self.learned.remove(&evict);
             }
-            self.learned.insert(addr, client);
+            self.learned.insert(
+                addr,
+                LearnedClient {
+                    client,
+                    #[cfg(feature = "tls")]
+                    verified_node: node,
+                },
+            );
         }
         self.learned
             .get_mut(&addr)
+            .map(|entry| &mut entry.client)
             .ok_or_else(|| io::Error::other("the connection was just made"))
     }
 
-    fn call_target(&mut self, target: HopTarget, message: Message) -> io::Result<Reply> {
+    fn connect_learned(&self, addr: SocketAddr, node: Option<NodeId>) -> io::Result<Client> {
+        let config = self.config.clone();
+        #[cfg(feature = "tls")]
+        if let Some(tls) = &self.tls {
+            let Some(name) = tls.learned_name(node) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("learned redirect address {addr} is outside TLS trust rules"),
+                ));
+            };
+            let deadline = Instant::now().checked_add(self.connect_timeout);
+            let stream = TcpStream::connect_timeout(&addr, self.connect_timeout)?;
+            return Client::over_tls(stream, name, tls.settings.clone(), config, deadline);
+        }
+        #[cfg(not(feature = "tls"))]
+        let _ = node;
+        let stream = TcpStream::connect_timeout(&addr, self.connect_timeout)?;
+        Client::plain(stream, config, self.connect_timeout)
+    }
+
+    fn record_failure(
+        &mut self,
+        target: HopTarget,
+        known_partition: Option<PartitionId>,
+        bar_learned: bool,
+    ) {
+        let Some(addr) = self.addr_of(target) else {
+            return;
+        };
+        let addr_str = addr.to_string();
+        let node = self.node_id_of(target);
+        self.partition_targets
+            .retain(|_, v| self.addr_of(*v) != Some(addr));
+        if let Some(nid) = node {
+            for &p in &self.route_partitions {
+                self.routes.failed(p, Some(nid), &addr_str);
+            }
+            if let Some(p) = known_partition
+                && !self.route_partitions.contains(&p)
+            {
+                self.routes.failed(p, Some(nid), &addr_str);
+            }
+        }
+        // Also advance past `addr` if it was the last-answered fallback or
+        // current seed in turn.
+        self.routes.failed(0, None, &addr_str);
+        if bar_learned && matches!(target, HopTarget::Learned { .. }) {
+            self.routes.bar(&addr_str);
+        }
+    }
+
+    fn call_target(
+        &mut self,
+        target: HopTarget,
+        message: Message,
+        known_partition: Option<PartitionId>,
+    ) -> io::Result<Reply> {
         match target {
             HopTarget::Node(node) => {
                 let result = self.client(node).and_then(|client| client.call(message));
                 if result.is_err() {
                     // Whatever went wrong, the connection is not used again,
-                    // any learned partition hints pointing here are pruned,
+                    // learned hints pointing here are marked failed/pruned,
                     // and the next request tries the next node first.
                     self.clients[node] = None;
-                    self.partition_targets.retain(|_, v| *v != target);
+                    self.record_failure(target, known_partition, false);
                     if self.at == node {
                         self.at = (node + 1) % self.nodes.len().max(1);
                     }
                 }
                 result
             }
-            HopTarget::Addr(addr) => {
+            HopTarget::Learned { addr, node } => {
                 let result = self
-                    .client_at_addr(addr)
+                    .client_at_addr(addr, node)
                     .and_then(|client| client.call(message));
-                if result.is_err() {
+                if let Err(ref err) = result {
                     self.learned.remove(&addr);
-                    self.partition_targets.retain(|_, v| *v != target);
-                    if self.learned_at == Some(addr) {
+                    let bar = err.kind() == io::ErrorKind::InvalidData
+                        || err.kind() == io::ErrorKind::PermissionDenied;
+                    self.record_failure(target, known_partition, bar);
+                    if self.learned_at.is_some_and(|(a, _)| a == addr) {
                         self.learned_at = None;
                     }
                 }
@@ -1351,5 +1977,94 @@ mod tests {
         assert_eq!(cache.len(), 0);
         assert_eq!(cache.head, NONE);
         assert_eq!(cache.tail, NONE);
+    }
+
+    #[test]
+    fn record_members_and_update_route_enforce_rank_and_sanitize_addresses() {
+        let seed: SocketAddr = "127.0.0.1:7000".parse().unwrap();
+        let mut group = GroupClient::new(vec![seed]);
+        group.set_partitions(Some(8));
+
+        group.record_members(
+            2,
+            3,
+            Some(4),
+            &[
+                (4, "127.0.0.1:7004"),
+                (5, "0.0.0.0:7005"),
+                (6, "127.0.0.1:7006"),
+            ],
+        );
+        let route = group.route(2).expect("route recorded");
+        assert_eq!(route.epoch(), 3);
+        assert_eq!(route.leader(), Some(4));
+        assert_eq!(route.members(), &[4, 5, 6]);
+        assert!(route.own());
+        assert_eq!(group.routes.address(4), Some("127.0.0.1:7004"));
+        assert_eq!(group.routes.address(5), None, "unroutable address filtered");
+        assert_eq!(group.routes.address(6), Some("127.0.0.1:7006"));
+
+        // Lower-rank entry does not regress the stored route.
+        let stale = Entry::new(
+            2,
+            0,
+            1,
+            Some(9),
+            Some(6),
+            vec![
+                Member::new(
+                    6,
+                    0,
+                    vec![Address::new(USE_CLIENT, "127.0.0.1:7006").unwrap()],
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        group.update_route(&stale, false);
+        assert_eq!(group.route(2).unwrap().epoch(), 3);
+        assert_eq!(group.route(2).unwrap().leader(), Some(4));
+
+        // Higher-count own entry supersedes cleanly.
+        let raised = Entry::new(
+            2,
+            1,
+            1,
+            Some(1),
+            Some(6),
+            vec![
+                Member::new(
+                    6,
+                    0,
+                    vec![Address::new(USE_CLIENT, "127.0.0.1:7006").unwrap()],
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        group.update_route(&raised, true);
+        assert_eq!(group.route(2).unwrap().count(), 1);
+        assert_eq!(group.route(2).unwrap().leader(), Some(6));
+
+        // Out-of-range partition is ignored.
+        group.record_members(99, 1, Some(1), &[(1, "127.0.0.1:7001")]);
+        assert!(group.route(99).is_none());
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn fleet_tls_node_suffix_parsing_is_strict() {
+        assert_eq!(parse_fleet_node_suffix("n0.fleet.test"), Some("fleet.test"));
+        assert_eq!(
+            parse_fleet_node_suffix("n65534.prod.internal"),
+            Some("prod.internal")
+        );
+        assert_eq!(parse_fleet_node_suffix("n01.fleet.test"), None);
+        assert_eq!(parse_fleet_node_suffix("n65535.fleet.test"), None);
+        assert_eq!(parse_fleet_node_suffix("localhost"), None);
+        assert_eq!(parse_fleet_node_suffix("zero.node-0"), None);
+        assert_eq!(parse_fleet_node_suffix("n0."), None);
+        assert_eq!(parse_fleet_node_suffix("n0..fleet.test"), None);
+        assert_eq!(parse_fleet_node_suffix("n0.fleet.test."), None);
     }
 }
