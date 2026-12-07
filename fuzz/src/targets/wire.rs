@@ -160,6 +160,7 @@ fn to_server(input: &mut Input<'_>) {
                 credential,
                 messages,
             } => frame::put_message_batch(&mut out, credential, messages, &limits),
+            ClientFrame::Attach { partition } => frame::put_attach(&mut out, *partition),
         };
         if let Err(error) = written {
             panic!("{parsed:?} was read within the limits but cannot be written: {error}");
@@ -214,12 +215,20 @@ fn put_outbound_frame(out: &mut Vec<u8>, outbound: &Outbound) {
 fn to_client(input: &mut Input<'_>) {
     let flags = input.byte();
     if flags & 0x80 != 0 {
-        if let Ok(hello) = frame::ServerHello::parse(input.rest()) {
+        if flags & 0x01 == 0 {
+            if let Ok(hello) = frame::ServerHello::parse(input.rest()) {
+                let mut out = Vec::new();
+                frame::put_server_hello(&mut out, &hello).expect("a parsed ServerHello encodes");
+                let again = frame::ServerHello::parse(&out[frame::HEADER_LEN..])
+                    .expect("an encoded ServerHello parses");
+                assert_eq!(again, hello);
+            }
+        } else if let Ok(attached) = frame::Attached::parse(input.rest()) {
             let mut out = Vec::new();
-            frame::put_server_hello(&mut out, &hello).expect("a parsed ServerHello encodes");
-            let again = frame::ServerHello::parse(&out[frame::HEADER_LEN..])
-                .expect("an encoded ServerHello parses");
-            assert_eq!(again, hello);
+            frame::put_attached(&mut out, &attached).expect("a parsed Attached encodes");
+            let again = frame::Attached::parse(&out[frame::HEADER_LEN..])
+                .expect("an encoded Attached parses");
+            assert_eq!(again, attached);
         }
         return;
     }
@@ -611,6 +620,44 @@ pub fn seeds() -> Vec<Vec<u8>> {
             .raw(&routing_stream)
             .build(),
     );
+    let mut attach_stream = Vec::new();
+    for partition in [0, 7, u32::MAX] {
+        frame::put_attach(&mut attach_stream, partition).expect("ATTACH fits");
+    }
+    seeds.push(
+        Script::new()
+            .byte(0)
+            .byte(0)
+            .u64(0x0102_0102_0102_0102)
+            .raw(&attach_stream)
+            .build(),
+    );
+    let mut attached_ok = Vec::new();
+    frame::put_attached(
+        &mut attached_ok,
+        &frame::Attached::ok(7, FrameLimits::default().attached(64)),
+    )
+    .expect("ATTACHED fits");
+    seeds.push(
+        Script::new()
+            .byte(1)
+            .byte(0x81)
+            .raw(&attached_ok[frame::HEADER_LEN..])
+            .build(),
+    );
+    let mut attached_refused = Vec::new();
+    frame::put_attached(
+        &mut attached_refused,
+        &frame::Attached::refused(7, RefusalCode::Overloaded),
+    )
+    .expect("refused ATTACHED fits");
+    seeds.push(
+        Script::new()
+            .byte(1)
+            .byte(0x81)
+            .raw(&attached_refused[frame::HEADER_LEN..])
+            .build(),
+    );
     seeds
 }
 
@@ -929,5 +976,78 @@ mod tests {
             .raw(&bad_frame)
             .build();
         run(&data);
+    }
+
+    #[test]
+    fn attach_and_attached_frames_round_trip() {
+        let mut to_srv = Vec::new();
+        for partition in [0, 1, 127, 128, 16_384, u32::MAX] {
+            frame::put_attach(&mut to_srv, partition).unwrap();
+        }
+        for (flags, pattern) in [(0u8, 0x0101_0101_0101_0101u64), (1, 0x0502_0103_0401_0201)] {
+            let data = Script::new()
+                .byte(0)
+                .byte(flags)
+                .u64(pattern)
+                .raw(&to_srv)
+                .build();
+            run(&data);
+        }
+
+        // Malformed ATTACH frames (empty body, non-shortest varint, trailing byte, > u32::MAX).
+        let bad_attaches: [&[u8]; 4] = [
+            &[],
+            &[0x80, 0x00],
+            &[0x03, 0x00],
+            &[0x80, 0x80, 0x80, 0x80, 0x10],
+        ];
+        for body in bad_attaches {
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&((1 + body.len()) as u32).to_le_bytes());
+            raw.push(frame::ATTACH);
+            raw.extend_from_slice(body);
+            let data = Script::new()
+                .byte(0)
+                .byte(0)
+                .u64(0x0101_0101_0101_0101)
+                .raw(&raw)
+                .build();
+            run(&data);
+        }
+
+        // Valid and edge-case ATTACHED bodies via mode 1 flags = 0x81.
+        let mut ok_frame = Vec::new();
+        frame::put_attached(
+            &mut ok_frame,
+            &frame::Attached::ok(42, FrameLimits::default().attached(128)),
+        )
+        .unwrap();
+        let mut refused_frame = Vec::new();
+        frame::put_attached(
+            &mut refused_frame,
+            &frame::Attached::refused(42, RefusalCode::NotFound),
+        )
+        .unwrap();
+        let mut with_unknown_field = ok_frame[frame::HEADER_LEN..].to_vec();
+        with_unknown_field.extend_from_slice(&[99, 2, 0xAA, 0xBB]);
+        let unknown_code_body = [200u8, 7];
+        let bad_attached: [&[u8]; 4] = [
+            &[],
+            &[0],
+            &[0, 1, 1, 5, 0x01],
+            &[0, 0x80, 0x80, 0x80, 0x80, 0x10],
+        ];
+        for body in [
+            &ok_frame[frame::HEADER_LEN..],
+            &refused_frame[frame::HEADER_LEN..],
+            with_unknown_field.as_slice(),
+            unknown_code_body.as_slice(),
+        ]
+        .into_iter()
+        .chain(bad_attached)
+        {
+            let data = Script::new().byte(1).byte(0x81).raw(body).build();
+            run(&data);
+        }
     }
 }

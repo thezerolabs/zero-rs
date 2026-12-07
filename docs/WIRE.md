@@ -88,11 +88,12 @@ to the server and another to the client.
 | 3 | `LOAD_BLOB` | `u64` request id, 32 bytes of the blob's hash, `u64` length of the blob, `u16` length of the credential, the credential. The body is exactly that long: 50 bytes and the credential | 51 + the credential, at most 65,586 |
 | 4 | `PING` | 0 to 16 bytes of the client's choosing; as the first frame, the client's hello (section 4) | 17 |
 | 6 | `MESSAGE_BATCH` | `u16` count of messages, `u16` length of the shared credential, the shared credential, then for each message an entry: `var` length and the message (section 5). Nothing follows the last entry | the server's `max_batch_frame` |
+| 9 | `ATTACH` | `var` target partition id (`0..=u32::MAX`); sent at most once before the first request, only when `CAP_AFFINE` is in use (section 7.6) | 11 |
 
-Type 5 and type 7 are not used in this direction, and a server ends the
-connection on them. Type 9 is reserved for the partition-affine connections
-(section 4.3): a server of this version ends the connection on it, as on any
-type it does not know.
+Type 5, type 7, and type 8 are not used in this direction, and a server ends
+the connection on them. On a connection where `CAP_AFFINE` (section 4.3) is
+not in use, a server treats type 9 as an unknown frame type and ends the
+connection with `GOAWAY` (`BadMessage`).
 
 ### 3.3 Frames a server sends
 
@@ -103,7 +104,7 @@ type it does not know.
 | 5 | `GOAWAY` | `u8` refusal code (section 6.2), then 0 to 1024 bytes of UTF-8 text for a person | 1026 |
 | 7 | `OUTBOUND_BATCH` | `u16` count, then for each reply or push an entry: `var` length and the reply or push as `OUTBOUND` carries it. Nothing follows the last entry | 65,536 (section 8.2) |
 | 8 | `HELLO` | the server's hello (section 4.2) | 1025 |
-| 9 | | reserved for the partition-affine connections; not sent | |
+| 9 | `ATTACHED` | `u8` status (`0` for attached, else a refusal code of section 6.2), `var` partition id, then `(var id, var length, value)` fields using the hello's ids (section 7.6); sent only when `CAP_AFFINE` is in use | 1025 |
 
 A batch frame of either direction carries 1 to `max_batch` entries, and each
 entry is 1 byte or longer and no longer than the body of the frame its
@@ -193,7 +194,7 @@ outside `1..=4` is a protocol error.
 | 5 | `max_in_flight` | the most requests the server works on at once for the connection (section 8.3) |
 | 6 | `max_subscriptions` | the most subscriptions the connection may have |
 | 7 | | kept for the largest payload of a message; not sent yet |
-| 8 | | reserved for the partition-affine connections; not sent |
+| 8 | | unused; not sent (field 9 already carries the partition count) |
 | 9 | `partitions` | the number of partitions keys are placed on |
 | 10 | `routing` | how keys are placed on the partitions, not a `var`: a `u8` scheme, then its key. Scheme 0 has no key: a placement key's partition is its 64-bit FNV-1a hash, followed by MurmurHash3's 64-bit finalizer (`hash64` of `zero-rs-core`), modulo the number of partitions, as in a directory made before routing seeds. Scheme 1 has a 16-byte key: SipHash-1-3 of the placement key under it, with 64 bits of output, modulo the number of partitions |
 | 11 | `idle_timeout` | the server's idle timeout, in milliseconds (section 8.3); a client that is not sent it takes it to be 60 seconds, and sends a `PING` within a third of it |
@@ -219,17 +220,19 @@ name it. Bits a side does not know are ignored.
 |---|---|---|
 | 0 (value 1) | `CAP_BATCHES` | The server takes `MESSAGE_BATCH` frames, and gathers what it sends into `OUTBOUND_BATCH` frames of at most 65,536 bytes and 4096 entries. A client names it only if it takes frames that large. |
 | 1 (value 2) | `CAP_NOT_LEADER` | The client reads refusal code 13, `NotLeader`, with its leader hint and `var`-length-prefixed TLV field block, as well as codes 16 (`Damaged`) and 17 (`Unavailable`) (section 6.2). |
-| 2 (value 4) | | Reserved for the partition-affine connections. |
+| 2 (value 4) | `CAP_AFFINE` | Opt-in capability: the client may send one `ATTACH` frame (type 9) before its first request to hand a TCP or TLS-over-TCP connection to one partition's thread, and the server answers with `ATTACHED` (type 9) (section 7.6). A server with partition-affine connections turned off does not offer this bit. |
 | 3 (value 8) | `CAP_PROMISE` | The client reads which promise an answer reached: it may send message flag bits 4 and 5 and the kinds 6 and 7 (section 5), and it is sent reply tags 14 to 16 (section 6) and refusal codes 14 and 15 (section 6.2). Reserved: no server of this version names it. |
 | 4 (value 16) | `CAP_MARKS` | The client reads pushes with the index of their fact (tag 12) and subscriptions with their mark (tag 13), and may send a subscribe with a mark (flag bit 2). |
 | 5 (value 32) | `CAP_WITHHELD` | The client reads reply tag 17, `Withheld` (section 6), which the server sends in place of the reply to a command it carried out when that reply is longer than the client takes (section 8.2). |
 | 6 (value 64) | `CAP_MOVED` | The client reads refusal code 18, `Moved`, and its optional partition hint (section 6.2). Without it, the server sends code 2 (`Stopped`), naming the partition in the detail text. |
 
-A reserved number is held for an addition to this version that is not in
-use yet. No server of this version names a reserved bit, so nothing it
-brings is sent or taken on any connection. The forms that `CAP_PROMISE`
-brings are fixed, and given in the sections named above; those of the other
-reserved numbers are given here when their additions are in use.
+An opt-in capability (`CAP_AFFINE`) is offered by a server only when its
+corresponding setting is enabled and by a client only when its caller asks for
+it; with the setting off, the server does not offer bit 2. A reserved number
+(`CAP_PROMISE`) is held for an addition to this version that is not in use yet:
+no server of this version names it, so nothing it brings is sent or taken on
+any connection. The forms that `CAP_PROMISE` brings are fixed, and given in the
+sections named above.
 
 ### 4.4 A client and a server of different versions
 
@@ -640,6 +643,107 @@ A blob request carries a credential as a message does, and the server's
 checks see it as a command named `zr.blob.store` or a query named
 `zr.blob.load`. A blob is stored whole or not at all, and is never stored
 from early data.
+
+### 7.6 Partition-affine connections (`ATTACH` and `ATTACHED`)
+
+When both the client's hello and the server's hello name `CAP_AFFINE` (bit 2,
+value 4), the client may ask the server to hand the connection directly to one
+partition's serving thread so requests for that partition run with lower
+cross-thread hand-off overhead. A server whose partition-affine setting is off
+does not offer bit 2 in its `HELLO`. The partition count is already announced
+in `HELLO` field 9 (`partitions`); field 8 is unused and not sent.
+
+#### Wire format
+
+`ATTACH` (client to server, frame type `9`, largest `length` `11` bytes):
+
+```text
+  var   partition    target partition id, 0..=u32::MAX (shortest LEB128, no trailing bytes)
+```
+
+An empty body, a non-shortest varint, trailing bytes, or a partition value past
+`u32::MAX` is a protocol error (`GOAWAY` with `BadMessage`).
+
+`ATTACHED` (server to client, frame type `9`, largest `length` `1025` bytes):
+
+```text
+  u8    code         0 if attached; otherwise a refusal code from section 6.2
+  var   partition    the partition id named in the client's ATTACH (0..=u32::MAX)
+  fields, to the end of the body, each:
+    var   id         hello field id (section 4.2); 1..=4 carry attached limits
+    var   length     byte length of value
+    ...   value      for ids 1..=4, one shortest unsigned LEB128 filling length exactly
+```
+
+A client skips unknown field ids by length and treats any unknown non-zero
+status code as `Unknown`. An empty body, a truncated field, a non-shortest
+varint, a partition id past `u32::MAX`, or a malformed known field is a protocol
+error. An unsolicited `ATTACHED` or one naming a different partition than the
+pending `ATTACH` is a protocol error.
+
+#### Rules and ordering
+
+* **Once, before the first request.** A client may send `ATTACH` at most once
+  per connection, after receiving the server's `HELLO` naming `CAP_AFFINE` and
+  before sending any request (`MESSAGE`, `MESSAGE_BATCH`, `STORE_BLOB`, or
+  `LOAD_BLOB`). `PING` frames sent before `ATTACH` do not count as requests.
+* **Refusal keeps the connection open.** A refused `ATTACH` receives `ATTACHED`
+  with a non-zero refusal code and no limit fields, and the connection stays
+  open as an ordinary connection under its hello limits:
+  * `BadMessage` (6): sent after a request (including an in-flight or refused
+    request) or after an earlier `ATTACH` (whether accepted or refused).
+  * `Unsupported` (10): sent over a transport that does not support attaching
+    (such as QUIC or multi-stream connections), or by a backend that declines
+    attaching.
+  * `NotFound` (9): the named partition does not exist on this server.
+  * `Overloaded` (1): the partition's attach capacity or hand-over queue is full.
+  * `Stopped` (2): the partition has stopped or could not complete adoption.
+  * `ShuttingDown` (11): the server is shutting down / draining.
+* **Input hold during hand-over.** A well-behaved client waits for `ATTACHED`
+  before sending further frames. If a client pipelines frames behind `ATTACH`
+  anyway, the server holds all frames after `ATTACH` (including `PING`) without
+  decoding or dispatching them until `ATTACHED` is queued; it then takes those
+  frames in order and judges them against the resulting limits (attached limits
+  if `code == 0`, hello limits if refused). Idle time while waiting for the
+  hand-over to finish does not count against `idle_timeout`.
+
+#### Attached-connection limits
+
+When `ATTACHED` carries `code == 0`, fields 1 to 4 announce the connection's
+effective inbound limits, each intersected with (never raised above) the
+connection's hello limits:
+
+| Field id | Name | Attached ceiling |
+|---|---|---|
+| 1 | `max_frame` | `min(hello.max_frame, 65,536)` (64 KiB) |
+| 2 | `max_blob_frame` | `0` (blobs disallowed) |
+| 3 | `max_batch_frame` | `min(hello.max_batch_frame, 65,536)` (64 KiB) |
+| 4 | `max_batch` | `min(hello.max_batch, intake_burst, 1,024)` |
+
+* `MESSAGE` frames above the attached `max_frame` up to four times it are
+  discarded without buffering the body and refused `TooLarge` alone; longer
+  frames close the connection with `GOAWAY` (`BadMessage`).
+* `MESSAGE_BATCH` frames exceeding `max_batch_frame` or `max_batch` close the
+  connection with `GOAWAY` (`BadMessage`).
+* `STORE_BLOB` frames up to four times the attached `max_frame` are discarded
+  without allocating the body and refused `Unsupported` for their request alone
+  (the connection stays open; repeated small `STORE_BLOB` frames are each
+  refused alone without exhausting the oversize-blob allowance). Longer
+  `STORE_BLOB` frames, or truncated ones shorter than 11 bytes, close the
+  connection with `GOAWAY` (`BadMessage`).
+* `LOAD_BLOB` frames on an attached connection are refused `Unsupported` for
+  their request alone, keeping the connection open.
+* Replies (`OUTBOUND`) are **not** capped at 64 KiB by attaching: the server
+  retains the outbound frame limit negotiated during `HELLO` (section 8.2).
+
+#### Compatibility with older peers
+
+| Client | Server | Behaviour |
+|---|---|---|
+| Version 1 (no hello) | `CAP_AFFINE` enabled | No `HELLO`, no `CAP_AFFINE`; type 9 ends the connection with `GOAWAY` (`BadMessage`, `"unknown frame type 9"`). |
+| Version 2 without `CAP_AFFINE` | `CAP_AFFINE` enabled | Client ignores bit 2 in `HELLO` and reads field 9 (skipping any unknown field); `CAP_AFFINE` is not in use; type 9 ends the connection as unknown. |
+| Version 2 with `CAP_AFFINE` | Version 1, older version 2, or `CAP_AFFINE` disabled | Server echoes hello or omits bit 2 from `HELLO`; client must not send `ATTACH`. If sent anyway, the server ends the connection as unknown type 9. |
+| Version 2 with `CAP_AFFINE` | `CAP_AFFINE` enabled | Both name bit 2; client may send one `ATTACH` before its first request and wait for `ATTACHED`. |
 
 ## 8. Limits
 
