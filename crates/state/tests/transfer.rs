@@ -6,7 +6,7 @@
 //! comparison.
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,16 +25,16 @@ use zero_rs_state::merge::{DeviceScheduler, SweepHold};
 use zero_rs_state::parity::Layout;
 use zero_rs_state::run::Reads;
 use zero_rs_state::transfer::{
-    CL5_REPORT_HISTORY_PER_PEER, ChunkOutcome, Cl5Comparator, Cl5Outcome, DEFAULT_INSTALL_RATE_BPS,
-    DEFAULT_MOVE_WAIT_NS, DEFAULT_TRANSFER_HOLD_NS, DEFAULT_TRANSFER_PIN_MAX_NS,
-    DEFAULT_TRANSFER_QUEUE_TIME_NS, DiskRoomLedger, FailingCondition, INCOMING_SUBDIR,
-    InstallCleanup, MIN_TRANSFER_RATE_BPS, MeterGrant, NowPlan, PROGRESS_FILE_NAME,
-    PacingEndReason, PacingPlan, PinYieldReason, ReceiverConfig, ReceiverError, RoomReservation,
-    RoundDecision, RoundTracker, SenderConfig, SenderError, SenderHoldCheck, StorePositionReport,
-    StreamLayout, SweepHoldController, SweepHoldDecision, SweepHoldInput, TRANSFER_CHUNK_BYTES,
-    TransferFigures, TransferMeter, TransferMode, TransferPacer, TransferPinRegistry,
-    TransferReceiver, TransferSender, WAIT_REPORT_INTERVAL_NS, WhenAbleStatus, WhenAbleTracker,
-    cleanup_incoming_orphans, default_repair_max_ns, default_transfer_pin_bytes,
+    CL5_MAX_DIVERGENCES, CL5_REPORT_HISTORY_PER_PEER, ChunkOutcome, Cl5Comparator, Cl5Outcome,
+    DEFAULT_INSTALL_RATE_BPS, DEFAULT_MOVE_WAIT_NS, DEFAULT_TRANSFER_HOLD_NS,
+    DEFAULT_TRANSFER_PIN_MAX_NS, DEFAULT_TRANSFER_QUEUE_TIME_NS, DiskRoomLedger, FailingCondition,
+    INCOMING_SUBDIR, InstallCleanup, MIN_TRANSFER_RATE_BPS, MeterGrant, NowPlan,
+    PROGRESS_FILE_NAME, PacingEndReason, PacingPlan, PinYieldReason, ReceiverConfig, ReceiverError,
+    RoomReservation, RoundDecision, RoundTracker, SenderConfig, SenderError, SenderHoldCheck,
+    StorePositionReport, StreamLayout, SweepHoldController, SweepHoldDecision, SweepHoldInput,
+    TRANSFER_CHUNK_BYTES, TransferFigures, TransferMeter, TransferMode, TransferPacer,
+    TransferPinRegistry, TransferReceiver, TransferSender, WAIT_REPORT_INTERVAL_NS, WhenAbleStatus,
+    WhenAbleTracker, cleanup_incoming_orphans, default_repair_max_ns, default_transfer_pin_bytes,
     derive_transfer_rate, derive_transfer_rate_from_record, device_chunk_limit,
     device_queue_budget_bytes, evaluate_conditions, floor_round_bytes, load_incoming_pins,
     load_progress, theoretical_pin_bound,
@@ -265,6 +265,7 @@ enum FaultMode {
 
 struct FaultState {
     mode: FaultMode,
+    only_file: Option<String>,
     write_calls: AtomicUsize,
     sync_calls: AtomicUsize,
     armed_after_writes: usize,
@@ -275,6 +276,7 @@ impl FaultState {
     fn new() -> Arc<Mutex<FaultState>> {
         Arc::new(Mutex::new(FaultState {
             mode: FaultMode::None,
+            only_file: None,
             write_calls: AtomicUsize::new(0),
             sync_calls: AtomicUsize::new(0),
             armed_after_writes: 0,
@@ -295,6 +297,7 @@ impl CountingFaultDir {
 }
 
 struct CountingFaultFile {
+    name: String,
     inner: Box<dyn File>,
     state: Arc<Mutex<FaultState>>,
 }
@@ -315,10 +318,13 @@ impl File for CountingFaultFile {
     fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
         let mut st = self.state.lock().unwrap();
         let n = st.write_calls.fetch_add(1, Ordering::SeqCst);
+        let name_matches = st.only_file.as_deref().is_none_or(|want| want == self.name);
         if let FaultMode::FailWrite(kind) = st.mode
+            && name_matches
             && n >= st.armed_after_writes
         {
             st.mode = FaultMode::None;
+            st.only_file = None;
             return Err(io::Error::new(kind, "injected write_at failure"));
         }
         drop(st);
@@ -327,10 +333,13 @@ impl File for CountingFaultFile {
     fn sync(&mut self) -> io::Result<()> {
         let mut st = self.state.lock().unwrap();
         let n = st.sync_calls.fetch_add(1, Ordering::SeqCst);
+        let name_matches = st.only_file.as_deref().is_none_or(|want| want == self.name);
         if let FaultMode::FailSync(kind) = st.mode
+            && name_matches
             && n >= st.armed_after_syncs
         {
             st.mode = FaultMode::None;
+            st.only_file = None;
             return Err(io::Error::new(kind, "injected file sync failure"));
         }
         drop(st);
@@ -359,12 +368,14 @@ impl Dir for CountingFaultDir {
     }
     fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
         Ok(Box::new(CountingFaultFile {
+            name: name.to_string(),
             inner: self.inner.open(name)?,
             state: self.state.clone(),
         }))
     }
     fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
         Ok(Box::new(CountingFaultFile {
+            name: name.to_string(),
             inner: self.inner.create(name)?,
             state: self.state.clone(),
         }))
@@ -521,12 +532,15 @@ fn full_checkpoint_transfer_install_and_reopen_parity() {
         bytes_a, bytes_b,
         "identical checkpoints must yield identical streams"
     );
+    sender_a.finish();
+    sender_b.finish();
+    assert_eq!(src_b.transfer_pins().active_leases(), 0);
 
     // Transfer in bounded chunks into `dst_disk`, install, and reopen.
     let mut sender = src_a
         .open_transfer_sender(target_b, SenderConfig::default())
         .unwrap();
-    let ledger = Arc::new(DiskRoomLedger::new(64 * MIB, 1 * MIB));
+    let ledger = Arc::new(DiskRoomLedger::new(64 * MIB, MIB));
     let mut recv = TransferReceiver::begin(
         dst_disk.dir("part"),
         src_a.settings().clone(),
@@ -1891,7 +1905,7 @@ fn pin_stays_inside_its_bound_while_a_sweep_runs() {
             pin_only_bytes: 99,
             pin_budget_bytes: 100,
             disk_free_bytes: Some(10 * GIB),
-            store_reserves_bytes: 1 * GIB,
+            store_reserves_bytes: GIB,
             conditions: &good_cond,
             pin_max_ns: DEFAULT_TRANSFER_PIN_MAX_NS,
             admission_bounded: false,
@@ -1911,7 +1925,7 @@ fn pin_stays_inside_its_bound_while_a_sweep_runs() {
             pin_only_bytes: 100,
             pin_budget_bytes: 100,
             disk_free_bytes: Some(10 * GIB),
-            store_reserves_bytes: 1 * GIB,
+            store_reserves_bytes: GIB,
             conditions: &good_cond,
             pin_max_ns: DEFAULT_TRANSFER_PIN_MAX_NS,
             admission_bounded: false,
@@ -1931,7 +1945,7 @@ fn pin_stays_inside_its_bound_while_a_sweep_runs() {
             pin_only_bytes: 100,
             pin_budget_bytes: 100,
             disk_free_bytes: Some(10 * GIB),
-            store_reserves_bytes: 1 * GIB,
+            store_reserves_bytes: GIB,
             conditions: &good_cond,
             pin_max_ns: DEFAULT_TRANSFER_PIN_MAX_NS,
             admission_bounded: true,
@@ -1951,7 +1965,7 @@ fn pin_stays_inside_its_bound_while_a_sweep_runs() {
             pin_only_bytes: 100,
             pin_budget_bytes: 100,
             disk_free_bytes: Some(10 * GIB),
-            store_reserves_bytes: 1 * GIB,
+            store_reserves_bytes: GIB,
             conditions: &good_cond,
             pin_max_ns: DEFAULT_TRANSFER_PIN_MAX_NS,
             admission_bounded: false,
@@ -1975,8 +1989,8 @@ fn pin_stays_inside_its_bound_while_a_sweep_runs() {
                 acked_offset: 0,
                 pin_only_bytes: 10,
                 pin_budget_bytes: 100,
-                disk_free_bytes: Some(1 * GIB),
-                store_reserves_bytes: 1 * GIB,
+                disk_free_bytes: Some(GIB),
+                store_reserves_bytes: GIB,
                 conditions: &good_cond,
                 pin_max_ns: DEFAULT_TRANSFER_PIN_MAX_NS,
                 admission_bounded: true,
@@ -2162,20 +2176,14 @@ fn rate_derivation_meter_when_able_and_now_pacing_with_all_five_ends() {
 
     // TransferMeter enforces both window concurrency and byte rate.
     let mut meter = TransferMeter::new(10 * MIB, 2);
-    assert_eq!(meter.try_acquire(0, 1 * MIB), MeterGrant::Granted);
+    assert_eq!(meter.try_acquire(0, MIB), MeterGrant::Granted);
     // Rate demands 100 ms before next chunk.
-    assert_eq!(
-        meter.try_acquire(0, 1 * MIB),
-        MeterGrant::WaitRate(100_000_000)
-    );
-    assert_eq!(meter.try_acquire(100_000_000, 1 * MIB), MeterGrant::Granted);
+    assert_eq!(meter.try_acquire(0, MIB), MeterGrant::WaitRate(100_000_000));
+    assert_eq!(meter.try_acquire(100_000_000, MIB), MeterGrant::Granted);
     // Window of 2 is now full even after rate recovers.
-    assert_eq!(
-        meter.try_acquire(500_000_000, 1 * MIB),
-        MeterGrant::WindowFull
-    );
-    meter.complete(200_000_000, 1 * MIB);
-    meter.complete(400_000_000, 1 * MIB);
+    assert_eq!(meter.try_acquire(500_000_000, MIB), MeterGrant::WindowFull);
+    meter.complete(200_000_000, MIB);
+    meter.complete(400_000_000, MIB);
     assert_eq!(meter.in_flight(), 0);
     assert_eq!(meter.completed_bytes(), 2 * MIB);
     assert_eq!(meter.measured_rate_bps(), Some(5 * MIB));
@@ -2293,7 +2301,7 @@ fn rate_derivation_meter_when_able_and_now_pacing_with_all_five_ends() {
         WhenAbleStatus::Waiting(Some(_))
     ));
     let mut easy = figs_100g;
-    easy.log_rate_bps = 1 * MIB;
+    easy.log_rate_bps = MIB;
     easy.file_write_rate_bps = 3 * MIB;
     assert!(matches!(
         cu.poll(11 * DEFAULT_MOVE_WAIT_NS, &easy),
@@ -2562,4 +2570,469 @@ fn cl5_compares_reports_up_to_sixty_four_seals_back() {
     assert_eq!(store.oldest_kept_seal_position(), p1);
     let _b3 = populate_phase(&mut store, &mut oracle, &mut lsn, 2, b"c3");
     assert!(store.oldest_kept_seal_position() > p1);
+}
+
+// ---------------------------------------------------------------------------
+// 11. Post-rename StorageFull retry & split-header probe expansion retry
+// ---------------------------------------------------------------------------
+
+#[test]
+fn post_rename_storage_full_and_split_header_probe_are_retryable() {
+    let tables = sample_tables();
+    let clock = Arc::new(SimClock::new(SEC_NS));
+    let src_disk = SimDisk::new(90, (*clock).clone());
+    let mut cfg = test_config(&tables, 64 * 1024, 500);
+    cfg.settings.tier_ratio = 6;
+    let mut src = DiskStore::open(
+        src_disk.dir("part"),
+        src_disk.dir("dev"),
+        &tables,
+        cfg.clone(),
+        clock.clone(),
+        1_000,
+    )
+    .unwrap();
+    let mut oracle = MemStore::new(&tables);
+    let mut lsn = 1u64;
+    let b = populate_phase(&mut src, &mut oracle, &mut lsn, 0, b"retry-post-rename");
+    let mut sender = src
+        .open_transfer_sender(b, SenderConfig::default())
+        .unwrap();
+    let layout = sender.layout().clone();
+    let stream = collect_full_stream(&mut sender, 16_384, clock.now());
+
+    // (a) Fail `progress.note.tmp` write with `StorageFull` RIGHT AFTER renaming
+    //     `seal.part -> seal.bin`, `intent.part -> intent.bin`, and `<run>.part -> <run>`
+    //     when `already > 0`; every retry must succeed without halting with `NotFound`.
+    {
+        let dst_disk = SimDisk::new(91, (*clock).clone());
+        let state = FaultState::new();
+        let dir = CountingFaultDir::wrap(dst_disk.dir("part"), state.clone());
+        let mut recv = TransferReceiver::begin(
+            dir,
+            src.settings().clone(),
+            layout.total,
+            ReceiverConfig::default(),
+            None,
+        )
+        .unwrap();
+
+        let arm_note_full = || {
+            let mut st = state.lock().unwrap();
+            st.armed_after_writes = 0;
+            st.only_file = Some("progress.note.tmp".into());
+            st.mode = FaultMode::FailWrite(io::ErrorKind::StorageFull);
+        };
+
+        // Seal: deliver header first (`already = 32 > 0`), then fail note save after rename.
+        let seal_end = layout.seal_len as usize;
+        assert!(seal_end > 32);
+        recv.write_chunk(0, &stream[..32]).unwrap();
+        arm_note_full();
+        assert!(matches!(
+            recv.write_chunk(32, &stream[32..seal_end]),
+            Err(ReceiverError::StorageFull(_))
+        ));
+        assert!(!recv.is_halted());
+        assert!(!recv.progress().seal_verified);
+        let inc = dst_disk
+            .dir("part")
+            .open_subdir(INCOMING_SUBDIR)
+            .unwrap()
+            .unwrap();
+        assert!(!inc.exists("seal.part").unwrap());
+        assert!(inc.exists("seal.bin").unwrap());
+        recv.write_chunk(32, &stream[32..seal_end]).unwrap();
+        assert!(recv.progress().seal_verified);
+
+        // Intent: deliver header first (`already = 32 > 0`), then fail note save after rename.
+        let int_end = layout.runs_start() as usize;
+        assert!(int_end - seal_end > 32);
+        recv.write_chunk(layout.seal_len, &stream[seal_end..seal_end + 32])
+            .unwrap();
+        arm_note_full();
+        assert!(matches!(
+            recv.write_chunk(layout.seal_len + 32, &stream[seal_end + 32..int_end]),
+            Err(ReceiverError::StorageFull(_))
+        ));
+        assert!(!recv.is_halted());
+        assert!(!recv.progress().intent_verified);
+        assert!(!inc.exists("intent.part").unwrap());
+        assert!(inc.exists("intent.bin").unwrap());
+        recv.write_chunk(layout.seal_len + 32, &stream[seal_end + 32..int_end])
+            .unwrap();
+        assert!(recv.progress().intent_verified);
+
+        // First run: deliver prefix (`file_off = 512 > 0`), then fail note save after rename.
+        let run0 = &layout.run_segments()[0];
+        let run0_id = run0.as_run().unwrap().id;
+        let r0_start = run0.offset as usize;
+        let r0_end = run0.end() as usize;
+        recv.write_chunk(run0.offset, &stream[r0_start..r0_start + 512])
+            .unwrap();
+        arm_note_full();
+        assert!(matches!(
+            recv.write_chunk(run0.offset + 512, &stream[r0_start + 512..r0_end]),
+            Err(ReceiverError::StorageFull(_))
+        ));
+        assert!(!recv.is_halted());
+        assert!(!recv.progress().staged_files.contains(&run0_id));
+        assert!(
+            !inc.exists(&format!("{}.part", run0_id.file_name()))
+                .unwrap()
+        );
+        assert!(inc.exists(&run0_id.file_name()).unwrap());
+        recv.write_chunk(run0.offset + 512, &stream[r0_start + 512..r0_end])
+            .unwrap();
+        assert!(recv.progress().staged_files.contains(&run0_id));
+
+        // Finish any remaining bytes, install, and verify parity.
+        while !recv.is_ready_to_install() {
+            let off = recv.next_offset() as usize;
+            let end = (off + 8192).min(stream.len());
+            recv.write_chunk(off as u64, &stream[off..end]).unwrap();
+        }
+        recv.install(&*clock, InstallCleanup::PruneSuperseded)
+            .unwrap();
+        let reopened = DiskStore::open(
+            dst_disk.dir("part"),
+            dst_disk.dir("dev"),
+            &tables,
+            cfg.clone(),
+            clock.clone(),
+            2_000,
+        )
+        .unwrap();
+        assert_store_parity(&reopened, &oracle, &src);
+    }
+
+    // (b) Split 16+16 B seal header probe expansion failing with `InsufficientDiskRoom`
+    //     truncates `seal.part` back to 16 B so retrying once space is freed succeeds.
+    {
+        let dst_disk = SimDisk::new(92, (*clock).clone());
+        let ledger = Arc::new(DiskRoomLedger::new(layout.total + 1024, 0));
+        let blocker = ledger.alloc_stream_id();
+        // Leave exactly 32 B free so initial `seal_probe_bytes: 32` fits, while
+        // expanding to `seal_len - 32` fails until `blocker` releases room.
+        assert!(layout.seal_len > 64);
+        ledger
+            .set_reservation(blocker, layout.total + 1024 - 32)
+            .unwrap();
+
+        let mut recv = TransferReceiver::begin(
+            dst_disk.dir("part"),
+            src.settings().clone(),
+            layout.total,
+            ReceiverConfig {
+                allow_seal_probe_before_reserve: true,
+                seal_probe_bytes: 32,
+                ..ReceiverConfig::default()
+            },
+            Some(ledger.clone()),
+        )
+        .unwrap();
+        recv.write_chunk(0, &stream[..16]).unwrap();
+        assert!(matches!(
+            recv.write_chunk(16, &stream[16..32]),
+            Err(ReceiverError::InsufficientDiskRoom(_))
+        ));
+        assert!(!recv.is_halted());
+        assert_eq!(recv.next_offset(), 16);
+        let inc = dst_disk
+            .dir("part")
+            .open_subdir(INCOMING_SUBDIR)
+            .unwrap()
+            .unwrap();
+        assert_eq!(inc.open("seal.part").unwrap().len().unwrap(), 16);
+
+        // Release blocker and retry from offset 16 cleanly.
+        ledger.release(blocker);
+        recv.write_chunk(16, &stream[16..32]).unwrap();
+        assert_eq!(recv.next_offset(), 32);
+
+        // Also confirm `cancel()` cleans up leftover `<run>.tmp` files in `live_dir`.
+        let stray_tmp = format!(
+            "{}.tmp",
+            layout.run_segments()[0].as_run().unwrap().id.file_name()
+        );
+        {
+            let mut f = dst_disk.dir("part").create(&stray_tmp).unwrap();
+            f.write_at(0, b"partial-promote").unwrap();
+            f.sync().unwrap();
+        }
+        recv.cancel().unwrap();
+        assert!(!dst_disk.dir("part").exists(&stray_tmp).unwrap());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12. Wrapped extra_spans straddling tail boundary & zero-pin guard
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wrapped_extra_span_straddling_tail_boundary_holds_conservatively() {
+    let tables = sample_tables();
+    let settings = test_settings(&tables, 64 * 1024, 500);
+    let f_lo = FileId::new(1, 0, 0).unwrap();
+    let f_mid = FileId::new(1, 0, 1).unwrap();
+    let f_hi = FileId::new(1, 0, 2).unwrap();
+    let f_new = FileId::new(2, 1, 0).unwrap();
+
+    let seal = Seal {
+        settings: settings.clone(),
+        boundary: 2,
+        position: 200,
+        files: [f_lo, f_mid, f_hi, f_new]
+            .into_iter()
+            .map(|id| SealedFile {
+                id,
+                level: 2,
+                len: 4096,
+                footer_hash: [id.index() as u8; 32],
+            })
+            .collect(),
+    };
+    let mk = |id, fk: &[u8], lk: &[u8]| KnownFile {
+        id,
+        level: 2,
+        len: 4096,
+        first_key: fk.to_vec(),
+        last_key: lk.to_vec(),
+        counts: Counts::default(),
+    };
+    let intent = Intent {
+        settings,
+        boundary: 2,
+        position: 200,
+        places: vec![Vec::new(), b"k20".to_vec(), Vec::new()],
+        merges: Vec::new(),
+        files: vec![
+            mk(f_lo, b"k00", b"k19"),
+            mk(f_mid, b"k20", b"k39"),
+            mk(f_hi, b"k40", b"k59"),
+        ],
+        pieces: Vec::new(),
+        small: Vec::new(),
+    };
+    let layout = StreamLayout::from_seal_and_intent(128, 128, &seal, &intent).unwrap();
+    let after_mid = layout.find_run(f_mid).unwrap().end();
+    let after_hi = layout.find_run(f_hi).unwrap().end();
+
+    // Post-intent run starts below `tail_lo` (`k20`) and ends inside the sent `[k20, k40)` window.
+    let mut straddle = BTreeMap::new();
+    straddle.insert(f_new, (b"k10".to_vec(), b"k25".to_vec()));
+    assert_eq!(
+        layout.unsent_sweep_hold(after_mid, Some(&straddle)),
+        SweepHold::all()
+    );
+    // In prefix phase (`[k00, k20)` unsent), `lk = k25 >= tail_lo` must extend hold to `[k00, inf)`.
+    assert_eq!(
+        layout.unsent_sweep_hold(after_hi, Some(&straddle)),
+        SweepHold::from_key(b"k00".to_vec())
+    );
+
+    // Zero pin-only bytes never activates a sweep hold even when `pin_budget_bytes == 0`.
+    let cond = evaluate_conditions(&TransferFigures {
+        remaining_bytes: GIB,
+        transfer_rate_bps: MIN_TRANSFER_RATE_BPS,
+        receiver_apply_rate_bps: 100 * MIB,
+        ..TransferFigures::default()
+    });
+    let mut ctrl = SweepHoldController::new(0);
+    assert_eq!(
+        ctrl.evaluate(
+            &layout,
+            Some(&straddle),
+            SweepHoldInput {
+                now_ns: SEC_NS,
+                acked_offset: 0,
+                pin_only_bytes: 0,
+                pin_budget_bytes: 0,
+                disk_free_bytes: None,
+                store_reserves_bytes: 0,
+                conditions: &cond,
+                pin_max_ns: DEFAULT_TRANSFER_PIN_MAX_NS,
+                admission_bounded: true,
+                runs_owed: 0,
+                l0_hard: DEFAULT_L0_HARD,
+            }
+        ),
+        SweepHoldDecision::Inactive
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 13. External pin expiry, sender open pin cleanup, & PruneSuperseded protection
+// ---------------------------------------------------------------------------
+
+#[test]
+fn external_pin_expiry_and_prune_superseded_respect_peer_leases() {
+    let tables = sample_tables();
+    let clock = Arc::new(SimClock::new(100 * SEC_NS));
+    let src_disk = SimDisk::new(93, (*clock).clone());
+    let dst_disk = SimDisk::new(94, (*clock).clone());
+    let mut cfg = test_config(&tables, 64 * 1024, 500);
+    cfg.settings.tier_ratio = 2;
+    let mut src = DiskStore::open(
+        src_disk.dir("part"),
+        src_disk.dir("dev"),
+        &tables,
+        cfg.clone(),
+        clock.clone(),
+        1_000,
+    )
+    .unwrap();
+    let mut oracle = MemStore::new(&tables);
+    let mut lsn = 1u64;
+    let b1 = populate_phase(&mut src, &mut oracle, &mut lsn, 0, b"p-b1");
+
+    // External `expire_stale` eviction makes active sender fail with `PinExpired`.
+    let mut snd = src
+        .open_transfer_sender(
+            b1,
+            SenderConfig {
+                transfer_hold_ns: 60 * SEC_NS,
+                transfer_pin_max_ns: 300 * SEC_NS,
+                ..SenderConfig::default()
+            },
+        )
+        .unwrap();
+    let evicted = src.transfer_pins().expire_stale(clock.now() + 60 * SEC_NS);
+    assert_eq!(evicted.len(), 1);
+    assert!(matches!(
+        snd.read_chunk(0, 32, clock.now() + 10 * SEC_NS),
+        Err(SenderError::PinExpired)
+    ));
+    assert_eq!(src.transfer_pins().active_leases(), 0);
+
+    // Install b1 on `dst_disk`, open a concurrent sender pinning b1, then install a
+    // newer checkpoint b2 with `PruneSuperseded` sharing the same `TransferPinRegistry`:
+    // b1's seal, intent, and pinned run files must survive pruning!
+    {
+        let mut s1 = src
+            .open_transfer_sender(b1, SenderConfig::default())
+            .unwrap();
+        let mut r1 = TransferReceiver::begin(
+            dst_disk.dir("part"),
+            src.settings().clone(),
+            s1.total(),
+            ReceiverConfig::default(),
+            None,
+        )
+        .unwrap();
+        transfer_all(&mut s1, &mut r1, 16_384, &clock);
+        r1.install(&*clock, InstallCleanup::PruneSuperseded)
+            .unwrap();
+    }
+    let dst_reg = Arc::new(TransferPinRegistry::new());
+    let dst_sender_b1 = TransferSender::open(
+        dst_disk.dir("part"),
+        b1,
+        Reads::Direct,
+        SenderConfig::default(),
+        dst_reg.clone(),
+        clock.now(),
+    )
+    .unwrap();
+    let b1_files: Vec<FileId> = dst_sender_b1.seal().files.iter().map(|f| f.id).collect();
+    assert!(!b1_files.is_empty());
+
+    let _ = populate_phase(&mut src, &mut oracle, &mut lsn, 1, b"p-mid");
+    let b2 = populate_phase(&mut src, &mut oracle, &mut lsn, 2, b"p-b2");
+    let mut s2 = src
+        .open_transfer_sender(b2, SenderConfig::default())
+        .unwrap();
+    let mut r2 = TransferReceiver::begin(
+        dst_disk.dir("part"),
+        src.settings().clone(),
+        s2.total(),
+        ReceiverConfig {
+            pin_registry: Some(dst_reg.clone()),
+            ..ReceiverConfig::default()
+        },
+        None,
+    )
+    .unwrap();
+    transfer_all(&mut s2, &mut r2, 16_384, &clock);
+    let out = r2
+        .install(&*clock, InstallCleanup::PruneSuperseded)
+        .unwrap();
+    assert!(dst_disk.dir("part").exists(&seal_file_name(b1)).unwrap());
+    for id in &b1_files {
+        assert!(!out.removed_runs.contains(id));
+        assert!(dst_disk.dir("part").exists(&id.file_name()).unwrap());
+    }
+    drop(dst_sender_b1);
+    assert_eq!(dst_reg.active_leases(), 0);
+
+    // If a run file vanished before `TransferSender::open` finishes, open refuses with
+    // `NotSealed` and drops its temporary pin lease cleanly.
+    let gone_id = b1_files[0];
+    if !s2.seal().files.iter().any(|f| f.id == gone_id) {
+        dst_disk.dir("part").remove(&gone_id.file_name()).unwrap();
+        assert!(matches!(
+            TransferSender::open(
+                dst_disk.dir("part"),
+                b1,
+                Reads::Direct,
+                SenderConfig::default(),
+                dst_reg.clone(),
+                clock.now(),
+            ),
+            Err(SenderError::NotSealed(x)) if x == b1
+        ));
+        assert_eq!(dst_reg.active_leases(), 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 14. Oversized TransferPacer commands & bounded deduplicated CL5 divergences
+// ---------------------------------------------------------------------------
+
+#[test]
+fn transfer_pacer_admits_oversized_when_full_and_cl5_dedups_and_bounds_divergences() {
+    let plan = PacingPlan {
+        paced_rate_bps: 1024,
+        body_and_install_ns: 10 * SEC_NS,
+        tail_ns: 0,
+        total_duration_ns: 10 * SEC_NS,
+        pace_tail: false,
+        known_u_bps: None,
+    };
+    let mut pacer = TransferPacer::start(plan, 1, 0, DEFAULT_TRANSFER_PIN_MAX_NS, 1024);
+    // Bucket starts full at 1024 B: a 2048 B command is admitted once with 1 s excess debt.
+    assert!(pacer.admit(0, 2048));
+    assert!(!pacer.admit(SEC_NS, 1));
+    assert_eq!(pacer.refused_transfer_paced(), 1);
+    // After the 1 s debt plus 1 s refill (t = 2 s), bucket holds 1024 B again.
+    assert!(pacer.admit(2 * SEC_NS, 1024));
+
+    // Repeated identical mismatches are counted in `mismatch_reports()` without growing `divergences()`.
+    let mut cmp = Cl5Comparator::new();
+    cmp.record_local_seal(1, [0x11; SEAL_HASH_LEN]);
+    let bad = StorePositionReport {
+        applied: 10,
+        runs_owed: 0,
+        sealed_boundary: 1,
+        sealed_position: 10,
+        seal_hash: [0x22; SEAL_HASH_LEN],
+        flags: StorePositionReport::FLAG_HAS_TABLES,
+    };
+    for _ in 0..10 {
+        assert!(matches!(cmp.observe_peer(7, bad), Cl5Outcome::Mismatch(_)));
+    }
+    assert_eq!(cmp.mismatch_reports(), 10);
+    assert_eq!(cmp.divergences().len(), 1);
+
+    // Distinct divergences exceeding `CL5_MAX_DIVERGENCES` stay capped at `CL5_MAX_DIVERGENCES`.
+    for i in 0..(CL5_MAX_DIVERGENCES + 25) {
+        let mut h = [0u8; SEAL_HASH_LEN];
+        h[0..8].copy_from_slice(&(i as u64 + 100).to_le_bytes());
+        let rep = StorePositionReport {
+            seal_hash: h,
+            ..bad
+        };
+        assert!(matches!(cmp.observe_peer(8, rep), Cl5Outcome::Mismatch(_)));
+    }
+    assert_eq!(cmp.divergences().len(), CL5_MAX_DIVERGENCES);
 }

@@ -159,6 +159,9 @@ pub const CL5_REPORT_HISTORY_PER_PEER: usize = 4;
 /// Number of recent local `(boundary, seal_hash)` pairs kept for peer comparison (64).
 pub const CL5_SEAL_RING_CAP: usize = SEAL_RING_CAP;
 
+/// Maximum distinct [`Cl5Divergence`] entries retained inside [`Cl5Comparator`].
+pub const CL5_MAX_DIVERGENCES: usize = 256;
+
 /// Upper bound on non-shrinking rounds before reporting non-convergence.
 pub const NON_CONVERGING_ROUND_LIMIT: u32 = 2;
 
@@ -881,8 +884,10 @@ pub struct TransferPacer {
     started_ns: Nanos,
     stated_end_ns: Nanos,
     pin_max_end_ns: Nanos,
-    tokens: f64,
-    burst_bytes: f64,
+    /// Available tokens scaled by `NS_PER_SEC_U128` (exact byte-nanoseconds).
+    tokens_scaled: u128,
+    /// Bucket capacity scaled by `NS_PER_SEC_U128` (exact byte-nanoseconds).
+    burst_scaled: u128,
     last_refill_ns: Nanos,
     refused_transfer_paced: u64,
     outcome: Option<PacingOutcome>,
@@ -898,15 +903,15 @@ impl TransferPacer {
         pin_max_ns: Nanos,
         burst_bytes: u64,
     ) -> TransferPacer {
-        let burst = burst_bytes.max(1) as f64;
+        let burst_scaled = u128::from(burst_bytes.max(1)).saturating_mul(NS_PER_SEC_U128);
         TransferPacer {
             plan,
             view,
             started_ns: start_ns,
             stated_end_ns: start_ns.saturating_add(plan.total_duration_ns),
             pin_max_end_ns: start_ns.saturating_add(pin_max_ns),
-            tokens: burst,
-            burst_bytes: burst,
+            tokens_scaled: burst_scaled,
+            burst_scaled,
             last_refill_ns: start_ns,
             refused_transfer_paced: 0,
             outcome: None,
@@ -1013,6 +1018,11 @@ impl TransferPacer {
 
     /// Evaluates whether a command writing `cmd_bytes` of log is admitted at `now_ns`.
     ///
+    /// Uses exact `u128` byte-nanosecond accounting. When a single command exceeds
+    /// `burst_bytes` and the bucket is full (with `paced_rate_bps > 0`), the command
+    /// is admitted once and the excess cost advances `last_refill_ns` so large
+    /// commands never starve while average throughput stays bounded by `paced_rate_bps`.
+    ///
     /// Returns `true` when admitted (or after pacing has stopped) and `false` when
     /// refused with `Overloaded` (incrementing `transfer_paced`).
     pub fn admit(&mut self, now_ns: Nanos, cmd_bytes: u64) -> bool {
@@ -1020,14 +1030,30 @@ impl TransferPacer {
             return true;
         }
         let dt_ns = now_ns.saturating_sub(self.last_refill_ns);
-        self.last_refill_ns = self.last_refill_ns.max(now_ns);
-        if dt_ns > 0 && self.plan.paced_rate_bps > 0 {
-            let add = (self.plan.paced_rate_bps as f64) * (dt_ns as f64) / (NS_PER_SEC as f64);
-            self.tokens = (self.tokens + add).min(self.burst_bytes);
+        if dt_ns > 0 {
+            self.last_refill_ns = now_ns;
+            if self.plan.paced_rate_bps > 0 {
+                let add = u128::from(self.plan.paced_rate_bps).saturating_mul(u128::from(dt_ns));
+                self.tokens_scaled = self
+                    .tokens_scaled
+                    .saturating_add(add)
+                    .min(self.burst_scaled);
+            }
         }
-        let need = cmd_bytes.max(1) as f64;
-        if self.tokens >= need {
-            self.tokens -= need;
+        let need = u128::from(cmd_bytes.max(1)).saturating_mul(NS_PER_SEC_U128);
+        if self.tokens_scaled >= need {
+            self.tokens_scaled -= need;
+            true
+        } else if need > self.burst_scaled
+            && self.tokens_scaled == self.burst_scaled
+            && self.plan.paced_rate_bps > 0
+        {
+            let excess = need - self.burst_scaled;
+            let debt_ns = excess
+                .div_ceil(u128::from(self.plan.paced_rate_bps))
+                .min(u128::from(u64::MAX)) as u64;
+            self.tokens_scaled = 0;
+            self.last_refill_ns = self.last_refill_ns.max(now_ns).saturating_add(debt_ns);
             true
         } else {
             self.refused_transfer_paced = self.refused_transfer_paced.saturating_add(1);
@@ -1565,6 +1591,10 @@ pub fn sweep_order_files(seal: &Seal, intent: &Intent) -> (u8, Vec<u8>, Vec<Seal
     (last_level, cursor, ordered)
 }
 
+/// Footer key bounds `(first_key, last_key)` keyed by [`FileId`] for newly
+/// realized last-level runs absent from `intent.files`.
+pub type FileKeySpans = BTreeMap<FileId, (Vec<u8>, Vec<u8>)>;
+
 /// Deterministic byte layout of one sealed checkpoint transfer stream.
 ///
 /// Has no fixed upper size limit (supports multi-TiB streams using checked `u64`
@@ -1740,7 +1770,7 @@ impl StreamLayout {
     pub fn unsent_sweep_hold(
         &self,
         acked_offset: u64,
-        extra_spans: Option<&BTreeMap<FileId, (Vec<u8>, Vec<u8>)>>,
+        extra_spans: Option<&FileKeySpans>,
     ) -> SweepHold {
         let last_segs = &self.run_segments()[..self.last_level_count];
         if last_segs.is_empty() {
@@ -1754,25 +1784,29 @@ impl StreamLayout {
             return SweepHold::all();
         }
 
-        let span_of = |seg: &StreamSegment| -> Option<&[u8]> {
+        fn seg_span<'a>(
+            seg: &'a StreamSegment,
+            extra_spans: Option<&'a FileKeySpans>,
+        ) -> Option<(&'a [u8], &'a [u8])> {
             match &seg.kind {
                 SegmentKind::Run {
                     first_key: Some(fk),
+                    last_key: Some(lk),
                     ..
-                } => Some(fk.as_slice()),
+                } => Some((fk.as_slice(), lk.as_slice())),
                 SegmentKind::Run { file, .. } => extra_spans
                     .and_then(|m| m.get(&file.id))
-                    .map(|(fk, _)| fk.as_slice()),
+                    .map(|(fk, lk)| (fk.as_slice(), lk.as_slice())),
                 _ => None,
             }
-        };
+        }
 
         // Any newly realized file past `last_level_known_count` may sit anywhere in
         // the keyspace when its footer span is unknown; hold conservatively.
         if first_unsent >= self.last_level_known_count {
             let mut min_fk: Option<&[u8]> = None;
             for seg in &last_segs[first_unsent..] {
-                let Some(fk) = span_of(seg) else {
+                let Some((fk, _)) = seg_span(seg, extra_spans) else {
                     return SweepHold::all();
                 };
                 min_fk = Some(match min_fk {
@@ -1790,7 +1824,7 @@ impl StreamLayout {
             && self.last_level_tail_count > 0
             && self.last_level_tail_count < self.last_level_known_count;
 
-        let Some(from_key) = span_of(&last_segs[first_unsent]) else {
+        let Some((from_key, _)) = seg_span(&last_segs[first_unsent], extra_spans) else {
             return SweepHold::all();
         };
 
@@ -1799,15 +1833,15 @@ impl StreamLayout {
             // plus any newly realized pending-piece files trailing `last_level_known_count`.
             let mut low = from_key;
             for seg in &last_segs[self.last_level_known_count..] {
-                let Some(ex) = span_of(seg) else {
+                let Some((fk, _)) = seg_span(seg, extra_spans) else {
                     return SweepHold::all();
                 };
-                low = low.min(ex);
+                low = low.min(fk);
             }
             return SweepHold::from_key(low.to_vec());
         }
 
-        let Some(tail_lo) = span_of(&last_segs[0]) else {
+        let Some((tail_lo, _)) = seg_span(&last_segs[0], extra_spans) else {
             return SweepHold::all();
         };
 
@@ -1815,11 +1849,15 @@ impl StreamLayout {
             // Still sending the `[tail_lo, ∞)` portion; `[0, tail_lo) ∪ [from_key, ∞)` is unsent.
             let mut upper_from = from_key;
             for seg in &last_segs[self.last_level_known_count..] {
-                let Some(ex) = span_of(seg) else {
+                let Some((fk, lk)) = seg_span(seg, extra_spans) else {
                     return SweepHold::all();
                 };
-                if ex >= tail_lo {
-                    upper_from = upper_from.min(ex);
+                if fk < tail_lo && lk >= tail_lo {
+                    // Straddles into the already-sent `[tail_lo, from_key)` window; hold all.
+                    return SweepHold::all();
+                }
+                if fk >= tail_lo {
+                    upper_from = upper_from.min(fk);
                 }
             }
             SweepHold::wrapped(tail_lo.to_vec(), upper_from.to_vec())
@@ -1829,10 +1867,10 @@ impl StreamLayout {
             let mut low = from_key;
             let mut reaches_upper = false;
             for seg in &last_segs[self.last_level_known_count..] {
-                let Some(fk) = span_of(seg) else {
+                let Some((fk, lk)) = seg_span(seg, extra_spans) else {
                     return SweepHold::all();
                 };
-                if fk >= tail_lo {
+                if lk >= tail_lo {
                     reaches_upper = true;
                 }
                 low = low.min(fk);
@@ -1906,18 +1944,52 @@ impl TransferPinRegistry {
     }
 
     /// Drops `released` file ids from `lease_id` and updates its lease deadline.
+    ///
+    /// Returns `true` when `lease_id` is still active and renewed, or `false` if it
+    /// was already evicted or released (for example by [`Self::expire_stale`]).
     pub fn release_files_and_renew(
         &self,
         lease_id: u64,
         released: &[FileId],
         new_deadline_ns: Nanos,
-    ) {
+    ) -> bool {
         let mut map = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(lease) = map.get_mut(&lease_id) {
             for id in released {
                 lease.files.remove(id);
             }
             lease.lease_deadline_ns = new_deadline_ns.min(lease.pin_max_deadline_ns);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` while `lease_id` remains registered and unevicted.
+    pub fn is_lease_active(&self, lease_id: u64) -> bool {
+        self.leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&lease_id)
+    }
+
+    /// Inserts every [`FileId`] and checkpoint boundary pinned by active leases
+    /// other than `exclude_lease` into `files` and `boundaries`.
+    pub fn extend_pinned_excluding(
+        &self,
+        exclude_lease: Option<u64>,
+        files: &mut BTreeSet<FileId>,
+        boundaries: &mut BTreeSet<u64>,
+    ) {
+        let map = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+        for (&id, lease) in &*map {
+            if exclude_lease == Some(id) {
+                continue;
+            }
+            if lease.boundary > 0 {
+                boundaries.insert(lease.boundary);
+            }
+            files.extend(lease.files.keys().copied());
         }
     }
 
@@ -2101,7 +2173,7 @@ impl SweepHoldController {
     pub fn evaluate(
         &mut self,
         layout: &StreamLayout,
-        extra_spans: Option<&BTreeMap<FileId, (Vec<u8>, Vec<u8>)>>,
+        extra_spans: Option<&FileKeySpans>,
         input: SweepHoldInput<'_>,
     ) -> SweepHoldDecision {
         if let Some(reason) = self.yielded {
@@ -2116,7 +2188,7 @@ impl SweepHoldController {
         if transfer_elapsed >= input.pin_max_ns {
             return self.latch_yield(PinYieldReason::PinMaxReached);
         }
-        if input.pin_only_bytes < input.pin_budget_bytes {
+        if input.pin_only_bytes == 0 || input.pin_only_bytes < input.pin_budget_bytes {
             self.hold_started_ns = None;
             return SweepHoldDecision::Inactive;
         }
@@ -2954,6 +3026,25 @@ impl fmt::Display for SenderError {
 
 impl std::error::Error for SenderError {}
 
+struct PinLeaseGuard<'a> {
+    registry: &'a TransferPinRegistry,
+    lease_id: Option<u64>,
+}
+
+impl<'a> PinLeaseGuard<'a> {
+    fn disarm(mut self) -> Option<u64> {
+        self.lease_id.take()
+    }
+}
+
+impl Drop for PinLeaseGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.lease_id.take() {
+            self.registry.release_lease(id);
+        }
+    }
+}
+
 /// Resumable, pinned, pre-send-verified sender stream over one sealed checkpoint.
 ///
 /// Dropping the sender automatically releases its pin lease from
@@ -2976,6 +3067,7 @@ pub struct TransferSender {
     pin_max_deadline_ns: Nanos,
     cached_manifest: Option<VerifiedRunManifest>,
     yielded: Option<PinYieldReason>,
+    expired: bool,
     closed: bool,
     sweep_hold_ctrl: SweepHoldController,
     bytes_sent: u64,
@@ -2986,7 +3078,8 @@ impl TransferSender {
     /// Opens a sender stream over the sealed checkpoint at `boundary` in `dir`,
     /// registering a pin lease in `registry` for every run file named by the seal.
     ///
-    /// Refuses with [`SenderError::NotSealed`] if no seal file exists for `boundary`.
+    /// Refuses with [`SenderError::NotSealed`] if no seal file exists for `boundary`
+    /// or if the checkpoint was reclaimed before its pin lease took effect.
     pub fn open(
         dir: Arc<dyn Dir>,
         boundary: u64,
@@ -2999,8 +3092,13 @@ impl TransferSender {
         if !dir.exists(&sname).map_err(SenderError::Io)? {
             return Err(SenderError::NotSealed(boundary));
         }
-        let seal_framed = read_bounded(&*dir, &sname, MAX_CHECKPOINT_FILE_BYTES, reads)
-            .map_err(SenderError::Io)?;
+        let seal_framed = match read_bounded(&*dir, &sname, MAX_CHECKPOINT_FILE_BYTES, reads) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(SenderError::NotSealed(boundary));
+            }
+            Err(e) => return Err(SenderError::Io(e)),
+        };
         let (seal_pos, seal_payload) =
             listing::read_file(&seal_framed).map_err(SenderError::Format)?;
         let seal = Seal::decode(seal_payload).map_err(SenderError::Format)?;
@@ -3012,9 +3110,39 @@ impl TransferSender {
         }
         let seal_hash = listing::seal_hash(seal_payload);
 
+        // Acquire the pin lease BEFORE reading `intent` or opening any run file so
+        // concurrent reclamation cannot unlink files in the window between check and pin.
+        let pinned_map: BTreeMap<FileId, u64> =
+            seal.files.iter().map(|sf| (sf.id, sf.len)).collect();
+        let pin_max_deadline_ns = now_ns.saturating_add(cfg.transfer_pin_max_ns);
+        let lease_deadline_ns = now_ns
+            .saturating_add(cfg.transfer_hold_ns)
+            .min(pin_max_deadline_ns);
+        let lease_guard = PinLeaseGuard {
+            registry: &registry,
+            lease_id: Some(registry.acquire(
+                boundary,
+                pinned_map,
+                lease_deadline_ns,
+                pin_max_deadline_ns,
+            )),
+        };
+
+        // Re-check that every sealed run (and companion intent) still exists once pinned.
+        for sf in &seal.files {
+            if !dir.exists(&sf.id.file_name()).map_err(SenderError::Io)? {
+                return Err(SenderError::NotSealed(boundary));
+            }
+        }
+
         let iname = intent_file_name(boundary);
-        let intent_framed = read_bounded(&*dir, &iname, MAX_CHECKPOINT_FILE_BYTES, reads)
-            .map_err(|e| SenderError::Checkpoint(CheckpointError::Io(e)))?;
+        let intent_framed = match read_bounded(&*dir, &iname, MAX_CHECKPOINT_FILE_BYTES, reads) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(SenderError::NotSealed(boundary));
+            }
+            Err(e) => return Err(SenderError::Checkpoint(CheckpointError::Io(e))),
+        };
         let (intent_pos, intent_payload) =
             listing::read_file(&intent_framed).map_err(SenderError::Format)?;
         let intent = Intent::decode(intent_payload).map_err(SenderError::Format)?;
@@ -3063,14 +3191,7 @@ impl TransferSender {
             }
         }
 
-        let pinned_map: BTreeMap<FileId, u64> =
-            seal.files.iter().map(|sf| (sf.id, sf.len)).collect();
-        let pin_max_deadline_ns = now_ns.saturating_add(cfg.transfer_pin_max_ns);
-        let lease_deadline_ns = now_ns
-            .saturating_add(cfg.transfer_hold_ns)
-            .min(pin_max_deadline_ns);
-        let lease_id =
-            registry.acquire(boundary, pinned_map, lease_deadline_ns, pin_max_deadline_ns);
+        let lease_id = lease_guard.disarm();
         let meter = TransferMeter::new(cfg.rate_bps, cfg.max_window);
 
         Ok(TransferSender {
@@ -3085,12 +3206,13 @@ impl TransferSender {
             cfg,
             meter,
             registry,
-            lease_id: Some(lease_id),
+            lease_id,
             acked_offset: 0,
             lease_deadline_ns,
             pin_max_deadline_ns,
             cached_manifest: None,
             yielded: None,
+            expired: false,
             closed: false,
             sweep_hold_ctrl: SweepHoldController::new(now_ns),
             bytes_sent: 0,
@@ -3177,32 +3299,49 @@ impl TransferSender {
         if let Some(reason) = self.yielded {
             return Err(SenderError::PinYielded(reason));
         }
+        if self.expired {
+            return Err(SenderError::PinExpired);
+        }
         if now_ns >= self.lease_deadline_ns || now_ns >= self.pin_max_deadline_ns {
+            self.expired = true;
             self.release_pin();
+            return Err(SenderError::PinExpired);
+        }
+        if let Some(id) = self.lease_id
+            && !self.registry.is_lease_active(id)
+        {
+            self.lease_id = None;
+            self.expired = true;
             return Err(SenderError::PinExpired);
         }
         Ok(())
     }
 
-    fn renew_and_release_passed(&mut self, offset: u64, now_ns: Nanos) {
-        if offset > self.acked_offset {
-            self.acked_offset = offset;
-        }
-        self.lease_deadline_ns = now_ns
+    fn renew_and_release_passed(&mut self, offset: u64, now_ns: Nanos) -> Result<(), SenderError> {
+        let new_deadline = now_ns
             .saturating_add(self.cfg.transfer_hold_ns)
             .min(self.pin_max_deadline_ns);
-        let Some(lease_id) = self.lease_id else {
-            return;
-        };
-        let passed: Vec<FileId> = self
-            .layout
-            .run_segments()
-            .iter()
-            .filter(|s| s.end() <= self.acked_offset)
-            .filter_map(|s| s.as_run().map(|f| f.id))
-            .collect();
-        self.registry
-            .release_files_and_renew(lease_id, &passed, self.lease_deadline_ns);
+        let new_acked = self.acked_offset.max(offset);
+        if let Some(lease_id) = self.lease_id {
+            let passed: Vec<FileId> = self
+                .layout
+                .run_segments()
+                .iter()
+                .filter(|s| s.end() <= new_acked)
+                .filter_map(|s| s.as_run().map(|f| f.id))
+                .collect();
+            if !self
+                .registry
+                .release_files_and_renew(lease_id, &passed, new_deadline)
+            {
+                self.lease_id = None;
+                self.expired = true;
+                return Err(SenderError::PinExpired);
+            }
+        }
+        self.acked_offset = new_acked;
+        self.lease_deadline_ns = new_deadline;
+        Ok(())
     }
 
     /// Applies a receiver's [`TransferProgress`] note: if it targets this exact
@@ -3233,11 +3372,18 @@ impl TransferSender {
                         skip.push(sf.id);
                     }
                 }
-                self.lease_deadline_ns = now_ns
+                let new_deadline = now_ns
                     .saturating_add(self.cfg.transfer_hold_ns)
                     .min(self.pin_max_deadline_ns);
-                self.registry
-                    .release_files_and_renew(lease_id, &skip, self.lease_deadline_ns);
+                if !self
+                    .registry
+                    .release_files_and_renew(lease_id, &skip, new_deadline)
+                {
+                    self.lease_id = None;
+                    self.expired = true;
+                    return Err(SenderError::PinExpired);
+                }
+                self.lease_deadline_ns = new_deadline;
             }
             if progress.next_offset > self.acked_offset {
                 self.acked_offset = progress.next_offset.min(self.layout.total);
@@ -3248,11 +3394,11 @@ impl TransferSender {
             && progress.announced_total == self.layout.total
             && progress.next_offset < self.layout.seal_len
         {
-            self.renew_and_release_passed(progress.next_offset, now_ns);
+            self.renew_and_release_passed(progress.next_offset, now_ns)?;
             return Ok(progress.next_offset);
         }
         // Different checkpoint or mismatched total: restart from byte 0 (renewing lease).
-        self.renew_and_release_passed(0, now_ns);
+        self.renew_and_release_passed(0, now_ns)?;
         Ok(0)
     }
 
@@ -3311,7 +3457,7 @@ impl TransferSender {
                 total: self.layout.total,
             });
         }
-        self.renew_and_release_passed(offset, now_ns);
+        self.renew_and_release_passed(offset, now_ns)?;
         if offset == self.layout.total {
             self.release_pin();
             return Ok(None);
@@ -4257,7 +4403,7 @@ impl TransferReceiver {
             if !self.progress.seal_verified {
                 let consumed = self.feed_seal(rem)?;
                 rem = &rem[consumed..];
-                cur_offset = cur_offset.saturating_add(consumed as u64);
+                cur_offset = self.progress.next_offset;
                 continue;
             }
             if !self.progress.intent_verified {
@@ -4301,59 +4447,90 @@ impl TransferReceiver {
         let already = self.progress.seal_received;
         let mut seal_len = self.progress.seal_len;
 
-        // Bound write to the header until the 32-byte header gives `seal_len`.
-        let cap = if seal_len == 0 {
-            (FILE_HEADER as u64 - already) as usize
-        } else {
-            (seal_len - already) as usize
-        };
-        let take = data.len().min(cap);
-        self.append_part(SEAL_PART_NAME, already, &data[..take])?;
-        let new_recv = already + take as u64;
+        // Recover cleanly if a prior attempt renamed `seal.part -> seal.bin` and then hit a
+        // retryable `StorageFull` while saving `progress.note`.
+        let already_staged = already > 0
+            && !self.handle_io(self.incoming.exists(SEAL_PART_NAME))?
+            && self.handle_io(self.incoming.exists(SEAL_STAGED_NAME))?;
 
-        if seal_len == 0 && new_recv == FILE_HEADER as u64 {
-            let hdr = read_bounded(
-                &*self.incoming,
-                SEAL_PART_NAME,
-                FILE_HEADER as u64,
-                self.cfg.reads,
-            )
-            .map_err(|e| ReceiverError::UntrustedCheckpoint {
-                what: "seal",
-                retry_offset: 0,
-                reason: e.to_string(),
-            })?;
-            match parse_zrss_header_len(&hdr) {
-                Ok((_, flen))
-                    if flen.saturating_add(FILE_HEADER as u64) <= self.progress.announced_total =>
-                {
-                    if self.cfg.allow_seal_probe_before_reserve
-                        && let Some(ref mut lease) = self.room_lease
-                        && flen > lease.reserved
-                        && let Err(err) = lease.adjust(flen)
-                    {
-                        let _ = self.incoming.remove(SEAL_PART_NAME);
-                        let _ = self.incoming.sync();
-                        return Err(ReceiverError::InsufficientDiskRoom(err));
-                    }
-                    seal_len = flen;
-                }
-                Ok((_, flen)) => {
-                    return self.reject_seal(format!(
-                        "seal length {flen} leaves no room for intent in announced total {}",
-                        self.progress.announced_total
-                    ));
-                }
-                Err(why) => return self.reject_seal(why),
+        let (take, new_recv) = if already_staged {
+            let sf = self.handle_io(self.incoming.open(SEAL_STAGED_NAME))?;
+            let slen = self.handle_io(sf.len())?;
+            drop(sf);
+            if slen == 0 || slen > MAX_CHECKPOINT_FILE_BYTES {
+                return self.reject_seal(format!("staged seal length {slen} out of bounds"));
             }
-        }
-
-        if seal_len > 0 && new_recv == seal_len {
-            let raw = match read_bounded(&*self.incoming, SEAL_PART_NAME, seal_len, self.cfg.reads)
-            {
-                Ok(b) => b,
-                Err(e) => return self.reject_seal(e.to_string()),
+            seal_len = slen;
+            let take = slen.saturating_sub(already).min(data.len() as u64) as usize;
+            (take, slen)
+        } else {
+            // Bound write to the header until the 32-byte header gives `seal_len`.
+            let cap_u64 = if seal_len == 0 {
+                (FILE_HEADER as u64).saturating_sub(already)
+            } else {
+                seal_len.saturating_sub(already)
             };
+            let take = cap_u64.min(data.len() as u64) as usize;
+            self.append_part(SEAL_PART_NAME, already, &data[..take])?;
+            let new_recv = already.saturating_add(take as u64);
+
+            if seal_len == 0 && new_recv == FILE_HEADER as u64 {
+                let hdr = self.handle_io(read_bounded(
+                    &*self.incoming,
+                    SEAL_PART_NAME,
+                    FILE_HEADER as u64,
+                    self.cfg.reads,
+                ))?;
+                match parse_zrss_header_len(&hdr) {
+                    Ok((_, flen))
+                        if flen.saturating_add(FILE_HEADER as u64)
+                            <= self.progress.announced_total =>
+                    {
+                        let rem_seal = flen.saturating_sub(new_recv);
+                        if self.cfg.allow_seal_probe_before_reserve
+                            && let Some(ref mut lease) = self.room_lease
+                            && rem_seal > lease.reserved
+                            && let Err(err) = lease.adjust(rem_seal)
+                        {
+                            // Keep `seal.part` aligned with persisted `already` so retry never hits NotFound.
+                            if already == 0 {
+                                if self.handle_io(self.incoming.exists(SEAL_PART_NAME))? {
+                                    self.handle_io(self.incoming.remove(SEAL_PART_NAME))?;
+                                    self.handle_io(self.incoming.sync())?;
+                                }
+                            } else {
+                                let mut pf = self.handle_io(self.incoming.open(SEAL_PART_NAME))?;
+                                self.handle_io(pf.set_len(already))?;
+                                self.handle_io(pf.sync())?;
+                            }
+                            return Err(ReceiverError::InsufficientDiskRoom(err));
+                        }
+                        seal_len = flen;
+                    }
+                    Ok((_, flen)) => {
+                        return self.reject_seal(format!(
+                            "seal length {flen} leaves no room for intent in announced total {}",
+                            self.progress.announced_total
+                        ));
+                    }
+                    Err(why) => return self.reject_seal(why),
+                }
+            }
+            (take, new_recv)
+        };
+
+        if already_staged || (seal_len > 0 && new_recv == seal_len) {
+            let source_name = if already_staged {
+                SEAL_STAGED_NAME
+            } else {
+                SEAL_PART_NAME
+            };
+            let raw = self.handle_io(read_bounded(
+                &*self.incoming,
+                source_name,
+                seal_len,
+                self.cfg.reads,
+            ))?;
             let (pos, payload) = match listing::read_file(&raw) {
                 Ok(v) => v,
                 Err(e) => return self.reject_seal(e.to_string()),
@@ -4376,7 +4553,7 @@ impl TransferReceiver {
             if let Err(err) = rule::check_version(seal.settings.rule_version)
                 .and_then(|()| seal.settings.compare(&self.configured))
             {
-                let _ = self.incoming.remove(SEAL_PART_NAME);
+                let _ = self.incoming.remove(source_name);
                 let _ = self.incoming.sync();
                 if let Some(ref mut lease) = self.room_lease {
                     lease.release();
@@ -4425,24 +4602,31 @@ impl TransferReceiver {
 
             // Lower (or verify, under seal-probe mode) the disk-room reservation to unheld bytes
             // before removing orphan runs or finalizing `seal.bin`.
+            let prev_reserved = self.room_lease.as_ref().map(|l| l.reserved);
             self.seal = Some(seal);
             if let Err(err) = self.adjust_room_to_remaining(&next) {
                 self.seal = None;
+                if !already_staged
+                    && already > 0
+                    && let Ok(mut pf) = self.incoming.open(SEAL_PART_NAME)
+                {
+                    let _ = pf.set_len(already);
+                    let _ = pf.sync();
+                }
                 return Err(err);
             }
 
-            // Remove orphan `.run` files left in `incoming/` from a superseded checkpoint.
-            let existing_names = self.handle_io(self.incoming.list())?;
-            for name in existing_names {
-                if FileId::parse_file_name(&name).is_some() && !wanted_names.contains(&name) {
-                    self.handle_io(self.incoming.remove(&name))?;
+            // Remove orphan `.run` files, promote `seal.part -> seal.bin`, and persist note;
+            // roll back `self.seal` if any step fails with a retryable `StorageFull`.
+            if let Err(err) = self.finalize_staged_seal(&wanted_names, already_staged, next) {
+                self.seal = None;
+                if let Some(prev) = prev_reserved
+                    && let Some(ref mut lease) = self.room_lease
+                {
+                    let _ = lease.adjust(prev);
                 }
+                return Err(err);
             }
-
-            // Promote `seal.part` -> `seal.bin`.
-            self.handle_io(self.incoming.rename(SEAL_PART_NAME, SEAL_STAGED_NAME))?;
-            self.handle_io(self.incoming.sync())?;
-            self.commit_progress(next)?;
         } else {
             let mut next = self.progress.clone();
             next.seal_len = seal_len;
@@ -4455,11 +4639,26 @@ impl TransferReceiver {
         Ok(take)
     }
 
-    fn reject_seal(&mut self, reason: String) -> Result<usize, ReceiverError> {
-        if self.handle_io(self.incoming.exists(SEAL_PART_NAME))? {
-            self.handle_io(self.incoming.remove(SEAL_PART_NAME))?;
+    fn finalize_staged_seal(
+        &mut self,
+        wanted_names: &BTreeSet<String>,
+        already_staged: bool,
+        next: TransferProgress,
+    ) -> Result<(), ReceiverError> {
+        let existing_names = self.handle_io(self.incoming.list())?;
+        for name in existing_names {
+            if FileId::parse_file_name(&name).is_some() && !wanted_names.contains(&name) {
+                self.handle_io(self.incoming.remove(&name))?;
+            }
+        }
+        if !already_staged {
+            self.handle_io(self.incoming.rename(SEAL_PART_NAME, SEAL_STAGED_NAME))?;
             self.handle_io(self.incoming.sync())?;
         }
+        self.commit_progress(next)
+    }
+
+    fn reject_seal(&mut self, reason: String) -> Result<usize, ReceiverError> {
         let mut next = self.progress.clone();
         next.seal_len = 0;
         next.seal_received = 0;
@@ -4467,6 +4666,16 @@ impl TransferReceiver {
         next.next_offset = 0;
         next.bad_files_rejected = next.bad_files_rejected.saturating_add(1);
         self.commit_progress(next)?;
+        let mut removed = false;
+        for name in [SEAL_PART_NAME, SEAL_STAGED_NAME] {
+            if self.handle_io(self.incoming.exists(name))? {
+                self.handle_io(self.incoming.remove(name))?;
+                removed = true;
+            }
+        }
+        if removed {
+            self.handle_io(self.incoming.sync())?;
+        }
         Err(ReceiverError::UntrustedCheckpoint {
             what: "seal",
             retry_offset: 0,
@@ -4479,55 +4688,69 @@ impl TransferReceiver {
         let already = self.progress.intent_received;
         let mut intent_len = self.progress.intent_len;
 
-        let cap = if intent_len == 0 {
-            (FILE_HEADER as u64 - already) as usize
-        } else {
-            (intent_len - already) as usize
-        };
-        let take = data.len().min(cap);
-        self.append_part(INTENT_PART_NAME, already, &data[..take])?;
-        let new_recv = already + take as u64;
+        let already_staged = already > 0
+            && !self.handle_io(self.incoming.exists(INTENT_PART_NAME))?
+            && self.handle_io(self.incoming.exists(INTENT_STAGED_NAME))?;
 
-        if intent_len == 0 && new_recv == FILE_HEADER as u64 {
-            let hdr = read_bounded(
-                &*self.incoming,
-                INTENT_PART_NAME,
-                FILE_HEADER as u64,
-                self.cfg.reads,
-            )
-            .map_err(|e| ReceiverError::UntrustedCheckpoint {
-                what: "intent",
-                retry_offset: seal_len,
-                reason: e.to_string(),
-            })?;
-            match parse_zrss_header_len(&hdr) {
-                Ok((_, flen))
-                    if seal_len
-                        .checked_add(flen)
-                        .is_some_and(|e| e <= self.progress.announced_total) =>
-                {
-                    intent_len = flen;
-                }
-                Ok((_, flen)) => {
-                    return self.reject_intent(format!(
-                        "intent length {flen} exceeds announced total {}",
-                        self.progress.announced_total
-                    ));
-                }
-                Err(why) => return self.reject_intent(why),
+        let (take, new_recv) = if already_staged {
+            let inf = self.handle_io(self.incoming.open(INTENT_STAGED_NAME))?;
+            let ilen = self.handle_io(inf.len())?;
+            drop(inf);
+            if ilen == 0 || ilen > MAX_CHECKPOINT_FILE_BYTES {
+                return self.reject_intent(format!("staged intent length {ilen} out of bounds"));
             }
-        }
+            intent_len = ilen;
+            let take = ilen.saturating_sub(already).min(data.len() as u64) as usize;
+            (take, ilen)
+        } else {
+            let cap_u64 = if intent_len == 0 {
+                (FILE_HEADER as u64).saturating_sub(already)
+            } else {
+                intent_len.saturating_sub(already)
+            };
+            let take = cap_u64.min(data.len() as u64) as usize;
+            self.append_part(INTENT_PART_NAME, already, &data[..take])?;
+            let new_recv = already.saturating_add(take as u64);
 
-        if intent_len > 0 && new_recv == intent_len {
-            let raw = match read_bounded(
+            if intent_len == 0 && new_recv == FILE_HEADER as u64 {
+                let hdr = self.handle_io(read_bounded(
+                    &*self.incoming,
+                    INTENT_PART_NAME,
+                    FILE_HEADER as u64,
+                    self.cfg.reads,
+                ))?;
+                match parse_zrss_header_len(&hdr) {
+                    Ok((_, flen))
+                        if seal_len
+                            .checked_add(flen)
+                            .is_some_and(|e| e <= self.progress.announced_total) =>
+                    {
+                        intent_len = flen;
+                    }
+                    Ok((_, flen)) => {
+                        return self.reject_intent(format!(
+                            "intent length {flen} exceeds announced total {}",
+                            self.progress.announced_total
+                        ));
+                    }
+                    Err(why) => return self.reject_intent(why),
+                }
+            }
+            (take, new_recv)
+        };
+
+        if already_staged || (intent_len > 0 && new_recv == intent_len) {
+            let source_name = if already_staged {
+                INTENT_STAGED_NAME
+            } else {
+                INTENT_PART_NAME
+            };
+            let raw = self.handle_io(read_bounded(
                 &*self.incoming,
-                INTENT_PART_NAME,
+                source_name,
                 intent_len,
                 self.cfg.reads,
-            ) {
-                Ok(b) => b,
-                Err(e) => return self.reject_intent(e.to_string()),
-            };
+            ))?;
             let (pos, payload) = match listing::read_file(&raw) {
                 Ok(v) => v,
                 Err(e) => return self.reject_intent(e.to_string()),
@@ -4560,8 +4783,10 @@ impl TransferReceiver {
                 ));
             }
 
-            self.handle_io(self.incoming.rename(INTENT_PART_NAME, INTENT_STAGED_NAME))?;
-            self.handle_io(self.incoming.sync())?;
+            if !already_staged {
+                self.handle_io(self.incoming.rename(INTENT_PART_NAME, INTENT_STAGED_NAME))?;
+                self.handle_io(self.incoming.sync())?;
+            }
 
             let mut next = self.progress.clone();
             next.intent_len = intent_len;
@@ -4571,10 +4796,11 @@ impl TransferReceiver {
             let (next_off, skipped) = compute_next_run_offset(&layout, &next);
             next.next_offset = next_off;
 
+            // Persist progress before publishing in-memory `intent`/`layout` or lowering room.
+            self.commit_progress(next.clone())?;
             self.intent = Some(intent);
             self.layout = Some(layout);
             self.adjust_room_to_remaining(&next)?;
-            self.commit_progress(next)?;
             Ok((take, skipped))
         } else {
             let mut next = self.progress.clone();
@@ -4589,10 +4815,6 @@ impl TransferReceiver {
 
     fn reject_intent(&mut self, reason: String) -> Result<(usize, u64), ReceiverError> {
         let retry_offset = self.progress.seal_len;
-        if self.handle_io(self.incoming.exists(INTENT_PART_NAME))? {
-            self.handle_io(self.incoming.remove(INTENT_PART_NAME))?;
-            self.handle_io(self.incoming.sync())?;
-        }
         let mut next = self.progress.clone();
         next.intent_len = 0;
         next.intent_received = 0;
@@ -4600,6 +4822,16 @@ impl TransferReceiver {
         next.next_offset = retry_offset;
         next.bad_files_rejected = next.bad_files_rejected.saturating_add(1);
         self.commit_progress(next)?;
+        let mut removed = false;
+        for name in [INTENT_PART_NAME, INTENT_STAGED_NAME] {
+            if self.handle_io(self.incoming.exists(name))? {
+                self.handle_io(self.incoming.remove(name))?;
+                removed = true;
+            }
+        }
+        if removed {
+            self.handle_io(self.incoming.sync())?;
+        }
         Err(ReceiverError::UntrustedCheckpoint {
             what: "intent",
             retry_offset,
@@ -4643,15 +4875,22 @@ impl TransferReceiver {
 
         let file_off = cur_offset - seg_offset;
         let rem_file = sf.len - file_off;
-        let take = data.len().min(rem_file as usize);
+        let take = rem_file.min(data.len() as u64) as usize;
         let pname = part_file_name(sf.id);
-        self.append_part(&pname, file_off, &data[..take])?;
-        let new_file_off = file_off + take as u64;
+        let final_name = sf.id.file_name();
+        let already_staged = file_off > 0
+            && !self.handle_io(self.incoming.exists(&pname))?
+            && self.handle_io(self.incoming.exists(&final_name))?;
+        if !already_staged {
+            self.append_part(&pname, file_off, &data[..take])?;
+        }
+        let new_file_off = file_off.saturating_add(take as u64);
 
-        if new_file_off == sf.len {
-            let final_name = sf.id.file_name();
-            self.handle_io(self.incoming.rename(&pname, &final_name))?;
-            self.handle_io(self.incoming.sync())?;
+        if already_staged || new_file_off == sf.len {
+            if !already_staged {
+                self.handle_io(self.incoming.rename(&pname, &final_name))?;
+                self.handle_io(self.incoming.sync())?;
+            }
 
             let settings = match self.seal.as_ref() {
                 Some(s) => s.settings.clone(),
@@ -4659,13 +4898,15 @@ impl TransferReceiver {
             };
             if let Err(reason) = verify_sealed_run(&*self.incoming, &sf, &settings, self.cfg.reads)
             {
-                self.handle_io(self.incoming.remove(&final_name))?;
-                self.handle_io(self.incoming.sync())?;
                 let mut next = self.progress.clone();
                 next.partial = None;
                 next.next_offset = seg_offset;
                 next.bad_files_rejected = next.bad_files_rejected.saturating_add(1);
                 self.commit_progress(next)?;
+                if self.handle_io(self.incoming.exists(&final_name))? {
+                    self.handle_io(self.incoming.remove(&final_name))?;
+                    self.handle_io(self.incoming.sync())?;
+                }
                 return Err(ReceiverError::FileVerificationFailed {
                     file: sf.id,
                     was_held: false,
@@ -4683,8 +4924,8 @@ impl TransferReceiver {
                 None => (seg_offset + sf.len, 0),
             };
             next.next_offset = next_off;
+            self.commit_progress(next.clone())?;
             self.adjust_room_to_remaining(&next)?;
-            self.commit_progress(next)?;
             Ok((take, skipped))
         } else {
             let mut next = self.progress.clone();
@@ -4739,27 +4980,46 @@ impl TransferReceiver {
 
         let start_ns = clock.now();
         let mut verified_bytes = 0u64;
+        let mut verified_in_live: BTreeSet<FileId> = BTreeSet::new();
 
         // 1. Second full verification pass over EVERY file the seal lists (held or staged).
         for seg in layout.run_segments() {
             let Some(sf) = seg.as_run() else {
                 continue;
             };
-            let in_live = self.live_dir.exists(&sf.id.file_name()).unwrap_or(false);
+            let rname = sf.id.file_name();
+            let in_live = self.live_dir.exists(&rname).unwrap_or(false);
             let is_live_held = self.progress.held_files.contains(&sf.id)
                 && (in_live || !self.progress.staged_files.contains(&sf.id));
             if is_live_held {
                 match verify_sealed_run(&*self.live_dir, sf, &seal.settings, self.cfg.reads) {
-                    Ok(read) => verified_bytes = verified_bytes.saturating_add(read),
+                    Ok(read) => {
+                        verified_bytes = verified_bytes.saturating_add(read);
+                        verified_in_live.insert(sf.id);
+                    }
                     Err(reason) => {
+                        // After a mid-install crash, if an intact verified copy still sits in
+                        // `incoming/`, fall back to promoting it rather than flagging corruption.
+                        if self.progress.staged_files.contains(&sf.id)
+                            && self.incoming.exists(&rname).unwrap_or(false)
+                            && let Ok(read) = verify_sealed_run(
+                                &*self.incoming,
+                                sf,
+                                &seal.settings,
+                                self.cfg.reads,
+                            )
+                        {
+                            verified_bytes = verified_bytes.saturating_add(read);
+                            continue;
+                        }
                         let mut next = self.progress.clone();
                         next.held_files.remove(&sf.id);
                         next.staged_files.remove(&sf.id);
                         next.held_check_failed = true;
                         next.next_offset = seg.offset;
                         next.bad_files_rejected = next.bad_files_rejected.saturating_add(1);
+                        self.commit_progress(next.clone())?;
                         self.adjust_room_to_remaining(&next)?;
-                        self.commit_progress(next)?;
                         return Err(ReceiverError::FileVerificationFailed {
                             file: sf.id,
                             was_held: true,
@@ -4772,17 +5032,16 @@ impl TransferReceiver {
                 match verify_sealed_run(&*self.incoming, sf, &seal.settings, self.cfg.reads) {
                     Ok(read) => verified_bytes = verified_bytes.saturating_add(read),
                     Err(reason) => {
-                        let rname = sf.id.file_name();
-                        if self.handle_io(self.incoming.exists(&rname))? {
-                            self.handle_io(self.incoming.remove(&rname))?;
-                            self.handle_io(self.incoming.sync())?;
-                        }
                         let mut next = self.progress.clone();
                         next.staged_files.remove(&sf.id);
                         next.next_offset = seg.offset;
                         next.bad_files_rejected = next.bad_files_rejected.saturating_add(1);
+                        self.commit_progress(next.clone())?;
+                        if self.handle_io(self.incoming.exists(&rname))? {
+                            self.handle_io(self.incoming.remove(&rname))?;
+                            self.handle_io(self.incoming.sync())?;
+                        }
                         self.adjust_room_to_remaining(&next)?;
-                        self.commit_progress(next)?;
                         return Err(ReceiverError::FileVerificationFailed {
                             file: sf.id,
                             was_held: false,
@@ -4803,17 +5062,15 @@ impl TransferReceiver {
         }
         self.commit_progress(installing_note)?;
 
-        // 3. Promote every staged run file not already present and verified in `live_dir`.
+        // 3. Promote every staged run file not already verified in `live_dir` during Step 1.
         let mut files_reused = 0usize;
         let mut files_promoted = 0usize;
         for sf in &seal.files {
-            let name = sf.id.file_name();
-            if self.live_dir.exists(&name).unwrap_or(false)
-                && verify_sealed_run(&*self.live_dir, sf, &seal.settings, self.cfg.reads).is_ok()
-            {
+            if verified_in_live.contains(&sf.id) {
                 files_reused += 1;
                 continue;
             }
+            let name = sf.id.file_name();
             self.promote_staged_run(&name, sf.len)?;
             files_promoted += 1;
         }
@@ -4850,11 +5107,18 @@ impl TransferReceiver {
         let mut removed_runs = Vec::new();
         if cleanup == InstallCleanup::PruneSuperseded {
             let live_names = self.handle_io(self.live_dir.list())?;
-            let keep_runs: BTreeSet<FileId> = seal.files.iter().map(|f| f.id).collect();
+            let mut keep_runs: BTreeSet<FileId> = seal.files.iter().map(|f| f.id).collect();
+            let mut keep_boundaries: BTreeSet<u64> = BTreeSet::new();
+            keep_boundaries.insert(seal.boundary);
+            if let Some(ref reg) = self.cfg.pin_registry {
+                reg.extend_pinned_excluding(self.pin_lease, &mut keep_runs, &mut keep_boundaries);
+            }
             let mut removed_cp = false;
             for name in &live_names {
-                let old_seal = parse_seal_file_name(name).is_some_and(|b| b != seal.boundary);
-                let old_intent = parse_intent_file_name(name).is_some_and(|b| b != seal.boundary);
+                let old_seal =
+                    parse_seal_file_name(name).is_some_and(|b| !keep_boundaries.contains(&b));
+                let old_intent =
+                    parse_intent_file_name(name).is_some_and(|b| !keep_boundaries.contains(&b));
                 if (old_seal || old_intent) && self.handle_io(self.live_dir.exists(name))? {
                     self.handle_io(self.live_dir.remove(name))?;
                     removed_cp = true;
@@ -4919,7 +5183,8 @@ impl TransferReceiver {
         }
         let src = self.handle_io(self.incoming.open(name))?;
         let mut dst = self.handle_io(self.live_dir.create(&temp))?;
-        let mut buf = vec![0u8; TRANSFER_CHUNK_BYTES.min(expected_len.max(1) as usize)];
+        let buf_len = expected_len.clamp(1, TRANSFER_CHUNK_BYTES as u64) as usize;
+        let mut buf = vec![0u8; buf_len];
         let mut off = 0u64;
         while off < expected_len {
             let take = ((expected_len - off).min(buf.len() as u64)) as usize;
@@ -4992,6 +5257,24 @@ impl TransferReceiver {
         }
         if removed {
             self.handle_io(self.incoming.sync())?;
+        }
+        let live_names = self.handle_io(self.live_dir.list())?;
+        let mut live_removed = false;
+        for name in live_names {
+            if name
+                .strip_suffix(".tmp")
+                .and_then(FileId::parse_file_name)
+                .is_some()
+            {
+                match self.live_dir.remove(&name) {
+                    Ok(()) => live_removed = true,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return self.handle_io(Err(e)),
+                }
+            }
+        }
+        if live_removed {
+            self.handle_io(self.live_dir.sync())?;
         }
         if let Some(ref mut lease) = self.room_lease {
             lease.release();
@@ -5367,7 +5650,18 @@ impl Cl5Comparator {
                     local,
                     remote,
                 };
-                self.divergences.push(div);
+                let already_recorded = self.divergences.iter().any(|d| {
+                    d.peer == div.peer
+                        && d.boundary == div.boundary
+                        && d.local == div.local
+                        && d.remote == div.remote
+                });
+                if !already_recorded {
+                    if self.divergences.len() == CL5_MAX_DIVERGENCES {
+                        self.divergences.remove(0);
+                    }
+                    self.divergences.push(div);
+                }
                 Cl5Outcome::Mismatch(div)
             }
             SealCompare::Uncompared => {
@@ -5386,7 +5680,8 @@ impl Cl5Comparator {
         &self.ring
     }
 
-    /// All recorded seal divergences.
+    /// Distinct recorded seal divergences (deduplicated by `(peer, boundary, local, remote)`
+    /// and bounded to the newest [`CL5_MAX_DIVERGENCES`] entries).
     pub fn divergences(&self) -> &[Cl5Divergence] {
         &self.divergences
     }
