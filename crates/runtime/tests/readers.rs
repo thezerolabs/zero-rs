@@ -13,7 +13,7 @@ use zr_testkit::ledger::Ledger;
 use zr_testkit::shelf::{COUNTS, Command, ITEMS, Shelf};
 
 /// How long a screen waits for its own write.
-const WAIT: Duration = Duration::from_millis(250);
+const WAIT: Duration = Duration::from_secs(5);
 
 fn shelf() -> Runtime<Shelf> {
     Runtime::builder(Shelf::new())

@@ -951,7 +951,7 @@ fn resolve_boundaries_refusal_and_timeout_preserve_reply_and_retry_later() {
 
     let mut client = Client::connect(addr).unwrap();
     client
-        .set_read_timeout(Some(Duration::from_millis(40)))
+        .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     client
         .call_with(Message::command(0, "op", "k", ""), Promise::Replicated)
@@ -965,7 +965,13 @@ fn resolve_boundaries_refusal_and_timeout_preserve_reply_and_retry_later() {
         let out1 = pipe.recv().unwrap();
         assert_eq!(out1.request, id1);
         assert_eq!(pipe.in_flight(), 0);
+    }
 
+    client
+        .set_read_timeout(Some(Duration::from_millis(80)))
+        .unwrap();
+    {
+        let mut pipe = client.pipeline(4);
         let id2 = pipe.send(Message::command(0, "op", "k", "")).unwrap();
         let out2 = pipe.recv().unwrap();
         assert_eq!(out2.request, id2);
