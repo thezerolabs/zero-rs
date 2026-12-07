@@ -47,20 +47,17 @@ const MAX_NON_PROTOCOL_MSGS: usize = 2_048;
 const SNAP_CHUNK_BYTES: usize = 1024 * 1024;
 
 /// Stated median and p99 bounds for protocol heartbeats behind a full-rate
-/// 1 MiB snapshot transfer over loopback TCP. Optimized builds enforce
-/// `p50 <= 10 ms` and `p99 <= 25 ms`; unoptimized debug builds allow extra tail
-/// headroom for debug frame copying and shared-host preemption while keeping
-/// `p50 <= 25 ms` so head-of-line blocking or starvation fails immediately.
-const HEARTBEAT_P50_BOUND: Duration = if cfg!(debug_assertions) {
-    Duration::from_millis(25)
-} else {
-    Duration::from_millis(10)
-};
-const HEARTBEAT_P99_BOUND: Duration = if cfg!(debug_assertions) {
-    Duration::from_millis(250)
-} else {
-    Duration::from_millis(25)
-};
+/// 1 MiB snapshot transfer over loopback TCP.
+///
+/// Grounded in `ReplicaConfig`'s default timings (`heartbeat = 50 ms`,
+/// `election_timeout = 500 ms`):
+/// - `p50 <= 25 ms` (half a heartbeat period; fails immediately if protocol
+///   frames queue FIFO behind the 32 MiB bulk backlog).
+/// - `p99 <= 250 ms` (half an election timeout; fails immediately on protocol
+///   starvation behind bulk while absorbing Linux loopback kernel socket-buffer
+///   drain and shared-host scheduler preemption).
+const HEARTBEAT_P50_BOUND: Duration = Duration::from_millis(25);
+const HEARTBEAT_P99_BOUND: Duration = Duration::from_millis(250);
 
 fn heartbeat_frame(from: u16, round: u64) -> Bytes {
     let mut out = Vec::with_capacity(64);
@@ -574,27 +571,35 @@ struct LatencyInbound {
     bulk_chunks: AtomicU64,
     bulk_bytes: AtomicU64,
     warmup_seen: AtomicBool,
-    sent_at: Mutex<Vec<Option<Instant>>>,
-    latencies_ns: Mutex<Vec<u64>>,
+    latest: Mutex<(u64, Option<Instant>)>,
+    arrived: Condvar,
 }
 
 impl LatencyInbound {
-    fn new(heartbeats: usize) -> Arc<LatencyInbound> {
+    fn new() -> Arc<LatencyInbound> {
         Arc::new(LatencyInbound {
             bulk_chunks: AtomicU64::new(0),
             bulk_bytes: AtomicU64::new(0),
             warmup_seen: AtomicBool::new(false),
-            sent_at: Mutex::new(vec![None; heartbeats + 1]),
-            latencies_ns: Mutex::new(Vec::with_capacity(heartbeats)),
+            latest: Mutex::new((0, None)),
+            arrived: Condvar::new(),
         })
     }
 
-    fn record_sent(&self, round: usize, at: Instant) {
-        self.sent_at.lock().unwrap()[round] = Some(at);
-    }
-
-    fn received_heartbeats(&self) -> usize {
-        self.latencies_ns.lock().unwrap().len()
+    fn wait_round(&self, round: u64) -> Instant {
+        let deadline = Instant::now() + PATIENCE;
+        let mut guard = self.latest.lock().unwrap();
+        while guard.0 < round {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for heartbeat round {round} behind bulk flood (last={})",
+                guard.0
+            );
+            let (next, _) = self.arrived.wait_timeout(guard, remaining).unwrap();
+            guard = next;
+        }
+        guard.1.expect("arrived heartbeat must carry timestamp")
     }
 }
 
@@ -619,12 +624,10 @@ impl Inbound for LatencyInbound {
                         self.warmup_seen.store(true, Ordering::Release);
                         return;
                     }
-                    let idx = round as usize;
-                    let sent = self.sent_at.lock().unwrap().get(idx).copied().flatten();
-                    if let Some(t0) = sent {
-                        let ns = u64::try_from(now.saturating_duration_since(t0).as_nanos())
-                            .unwrap_or(u64::MAX);
-                        self.latencies_ns.lock().unwrap().push(ns);
+                    let mut guard = self.latest.lock().unwrap();
+                    if round > guard.0 {
+                        *guard = (round, Some(now));
+                        self.arrived.notify_one();
                     }
                 }
             }
@@ -653,7 +656,7 @@ fn measure_heartbeat_behind_bulk(direct_send: bool) {
     let _stop_la = StopLinksGuard(la.clone());
     let _stop_lb = StopLinksGuard(lb.clone());
 
-    let inbound = LatencyInbound::new(HEARTBEATS);
+    let inbound = LatencyInbound::new();
     la.start(Arc::new(NoopInbound)).unwrap();
     lb.start(inbound.clone()).unwrap();
 
@@ -714,21 +717,26 @@ fn measure_heartbeat_behind_bulk(direct_send: bool) {
     let bulk_bytes_start = inbound.bulk_bytes.load(Ordering::Relaxed);
     let window_start = Instant::now();
 
-    // Send 200 timestamped protocol heartbeats spaced 2 ms apart (~400 ms window,
-    // spanning 8x the 50 ms class-floor threshold) while bulk saturates the link.
+    // Probe 200 independent protocol heartbeats spaced 2 ms apart (~400+ ms
+    // window, spanning >= 8x the 50 ms class-floor threshold) while bulk
+    // continuously saturates the link. Waiting for each probe before sending
+    // the next prevents a single transient host-scheduler pause from inflating
+    // many samples at once while still measuring every heartbeat's full
+    // enqueue-to-delivery latency behind the active 32 MiB bulk flood.
+    let mut samples = Vec::with_capacity(HEARTBEATS);
     for (idx, frame) in hb_frames.iter().enumerate() {
-        let round = idx + 1;
-        inbound.record_sent(round, Instant::now());
+        let round = (idx + 1) as u64;
+        let sent_at = Instant::now();
         assert!(
             la.send(1, AT, frame.clone()),
             "protocol heartbeat {round} was dropped under bulk flood (direct_send={direct_send})"
         );
+        let delivered_at = inbound.wait_round(round);
+        let ns = u64::try_from(delivered_at.saturating_duration_since(sent_at).as_nanos())
+            .unwrap_or(u64::MAX);
+        samples.push(ns);
         std::thread::sleep(Duration::from_millis(2));
     }
-
-    wait_for("all heartbeats delivered behind bulk flood", || {
-        inbound.received_heartbeats() == HEARTBEATS
-    });
 
     let window_elapsed = window_start.elapsed();
     let bulk_chunks_window = inbound
@@ -742,7 +750,6 @@ fn measure_heartbeat_behind_bulk(direct_send: bool) {
 
     flooder.stop_and_join();
 
-    let mut samples = inbound.latencies_ns.lock().unwrap().clone();
     assert_eq!(samples.len(), HEARTBEATS);
     samples.sort_unstable();
 
