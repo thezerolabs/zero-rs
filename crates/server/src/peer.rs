@@ -1352,9 +1352,7 @@ fn write_through(
 ) -> io::Result<usize> {
     if tls.wants_write() {
         write_once(tls, io)?;
-        if tls.wants_write() {
-            return Err(io::ErrorKind::WouldBlock.into());
-        }
+        return Err(io::ErrorKind::WouldBlock.into());
     }
     let n = tls.writer().write(buf)?;
     match write_once(tls, io) {
@@ -1761,5 +1759,70 @@ mod tests {
             }
         }
         assert_eq!(decrypted, payload);
+
+        // Even when draining queued ciphertext finishes in a single socket write,
+        // write_through must still issue only that one write and return WouldBlock
+        // before accepting new plaintext on the next call.
+        struct DrainOnceSink {
+            bytes: Vec<u8>,
+            calls: usize,
+            block_first: bool,
+        }
+        impl Write for DrainOnceSink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.calls += 1;
+                if self.block_first {
+                    self.block_first = false;
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                self.bytes.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut drain_sink = DrainOnceSink {
+            bytes: Vec::new(),
+            calls: 0,
+            block_first: true,
+        };
+        assert_eq!(
+            write_through(&mut client, &mut drain_sink, b"first").unwrap(),
+            5
+        );
+        assert_eq!(drain_sink.calls, 1);
+        assert!(client.wants_write());
+        let drained = write_through(&mut client, &mut drain_sink, b"second");
+        assert_eq!(
+            drained.err().map(|e| e.kind()),
+            Some(io::ErrorKind::WouldBlock)
+        );
+        assert_eq!(drain_sink.calls, 2);
+        assert!(!client.wants_write());
+        assert_eq!(
+            write_through(&mut client, &mut drain_sink, b"second").unwrap(),
+            6
+        );
+        assert_eq!(drain_sink.calls, 3);
+        assert!(!client.wants_write());
+
+        let mut slice = drain_sink.bytes.as_slice();
+        let mut tail = Vec::new();
+        while !slice.is_empty() {
+            let n = server.read_tls(&mut slice).unwrap();
+            assert!(n > 0);
+            server.process_new_packets().unwrap();
+            loop {
+                match server.reader().read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(k) => tail.extend_from_slice(&chunk[..k]),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("unexpected read error: {e}"),
+                }
+            }
+        }
+        assert_eq!(tail, b"firstsecond");
     }
 }

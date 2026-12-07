@@ -329,9 +329,10 @@ pub struct LinkConfig {
     /// the group listen at that address and it has a kept slot left (see
     /// [`reserved_for_proven`](Self::reserved_for_proven)). A connection
     /// proves it over a [`LinkSecurity`] by its setup and a hello that names
-    /// the replica it proved, and over plain TCP by a hello that names a
-    /// replica of the group, other than this node; it then no longer counts
-    /// here. 0 is taken as 1.
+    /// the replica it proved, and over plain TCP by a hello and first whole
+    /// valid message naming a configured replica of the group, other than
+    /// this node; it then no longer counts here (unconfigured plain nodes
+    /// stay unproven). 0 is taken as 1.
     pub max_unproven_per_address: usize,
     /// How many of the [`max_inbound`](Self::max_inbound) slots are kept
     /// for the addresses the group's replicas listen at, as the list of
@@ -781,6 +782,26 @@ const HELLO_BYTES: usize = 4 + NODE_HEAD + HELLO_FIXED + HELLO_PLACEMENT;
 /// The longest hello this node writes, its length included.
 const MAX_HELLO_BYTES: usize = HELLO_BYTES + (2 + MAX_ADDRESS_LEN) + HELLO_KEEP_ALIVE;
 
+/// Whether `host` is a non-empty sequence of RFC 1123 dot-separated labels
+/// (covering IPv4 dotted quads and DNS hostnames, with at most one optional
+/// trailing dot): each label is 1..=63 ASCII alphanumeric or hyphen bytes and
+/// neither begins nor ends with a hyphen.
+fn valid_hostname(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.is_empty() {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
 /// Whether `addr` is a well-formed `"host:port"` peer address of at most
 /// [`MAX_ADDRESS_LEN`] ASCII bytes with no whitespace or control characters.
 /// When `require_port` is true (as for a said address on the wire), port 0 is
@@ -816,7 +837,7 @@ fn valid_address(addr: &str, require_port: bool) -> bool {
         };
         inner.parse::<Ipv6Addr>().is_ok()
     } else {
-        !host.is_empty() && !host.contains(':') && !host.contains('[') && !host.contains(']')
+        valid_hostname(host)
     }
 }
 
@@ -1026,10 +1047,21 @@ struct Target {
 struct SaidEntry {
     /// Slot number of the inbound connection that supplied this address.
     slot: u64,
+    /// Monotonic proof sequence assigned when that connection proved.
+    proof_seq: u64,
     /// Canonical source IP address of that connection.
     from: IpAddr,
     /// Listening address (`"host:port"`) announced in field 1 of the hello.
     address: String,
+}
+
+/// A proven connection's claim to install a way-back address.
+struct SaidClaim {
+    slot: u64,
+    proof_seq: u64,
+    from: IpAddr,
+    address: String,
+    tls: bool,
 }
 
 /// Everything the table keeps for one peer node.
@@ -1044,6 +1076,10 @@ struct PeerEntry {
     record_ip: Option<IpAddr>,
     /// Way-back address from a live proven inbound connection, if any.
     said: Option<SaidEntry>,
+    /// Highest proof sequence observed for this peer entry, preventing an
+    /// older paused connection from overwriting a newer one (including when
+    /// the newer connection carried no said address).
+    last_proof_seq: u64,
     /// Bounded outbound queue to this peer's sender thread.
     tx: SyncSender<Queued>,
     /// Queue receiver waiting until [`PeerLinks::start`] spawns the thread.
@@ -1054,7 +1090,7 @@ struct PeerEntry {
     version: Arc<AtomicU16>,
     /// Shared target snapshot read by the sender thread when `target_gen` moves.
     target: Arc<Mutex<Target>>,
-    /// Bumped whenever `target` changes; checked with a relaxed load per send.
+    /// Bumped whenever `target` changes; checked with an acquire load per send.
     target_gen: Arc<AtomicU64>,
 }
 
@@ -1099,8 +1135,11 @@ enum SaidOutcome {
     /// Over plain TCP the node already has a configured record address, so
     /// the said address is ignored (not stored and not counted as refused).
     Ignored,
+    /// A newer connection has already proved this node; drop without altering
+    /// the table or counting as refused.
+    Stale,
     /// Stored under this connection's slot; spawns a sender thread if `Some`.
-    Stored(Option<SpawnSpec>),
+    Stored(Option<Box<SpawnSpec>>),
     /// Refused because the source IP already holds two said entries, the peer
     /// table already holds [`LinkConfig::max_peers`] entries, or over plain
     /// TCP another source IP already holds a live said entry for that node.
@@ -1117,7 +1156,7 @@ struct SenderThread {
 struct RecordUpdate {
     old_ip: Option<IpAddr>,
     new_ip: Option<IpAddr>,
-    spawn: Option<SpawnSpec>,
+    spawn: Option<Box<SpawnSpec>>,
 }
 
 /// Table sizing and initial version copied from [`LinkConfig`].
@@ -1158,9 +1197,10 @@ impl PeerTable {
         record: Option<String>,
         record_ip: Option<IpAddr>,
         said: Option<SaidEntry>,
-    ) -> (PeerEntry, Option<SpawnSpec>) {
+    ) -> (PeerEntry, Option<Box<SpawnSpec>>) {
         self.next_id += 1;
         let id = self.next_id;
+        let last_proof_seq = said.as_ref().map_or(0, |s| s.proof_seq);
         let (tx, rx) = sync_channel(self.limits.queue.max(1));
         let stop = Arc::new(AtomicBool::new(false));
         let version = Arc::new(AtomicU16::new(self.limits.default_version));
@@ -1172,7 +1212,7 @@ impl PeerTable {
         let (pending_rx, spec) = match self.started.clone() {
             Some(node) => (
                 None,
-                Some(SpawnSpec {
+                Some(Box::new(SpawnSpec {
                     to,
                     id,
                     rx,
@@ -1181,7 +1221,7 @@ impl PeerTable {
                     target: target.clone(),
                     target_gen: target_gen.clone(),
                     node,
-                }),
+                })),
             ),
             None => (Some(rx), None),
         };
@@ -1190,6 +1230,7 @@ impl PeerTable {
             record,
             record_ip,
             said,
+            last_proof_seq,
             tx,
             pending_rx,
             stop,
@@ -1257,44 +1298,64 @@ impl PeerTable {
         (old_ip, removed)
     }
 
-    /// Reverts a newly inserted record-only entry if spawning its sender
-    /// thread failed.
-    fn rollback_record(&mut self, node: u16, id: u64) -> Option<IpAddr> {
-        let matches = self
-            .entries
-            .get(&node)
-            .is_some_and(|e| e.id == id && e.said.is_none());
-        if !matches {
+    /// Force-removes a newcomer entry matching `id` when spawning its sender
+    /// thread failed, even if a concurrent `set_record` or `set_said` attached
+    /// state to that entry in the meantime.
+    fn rollback_entry(&mut self, node: u16, id: u64) -> Option<(Option<IpAddr>, RemovedPeer)> {
+        if self.entries.get(&node).is_none_or(|e| e.id != id) {
             return None;
         }
-        self.entries.remove(&node).and_then(|e| e.record_ip)
+        let entry = self.entries.remove(&node)?;
+        if let Some(said) = entry.said {
+            self.dec_said_ip(said.from);
+        }
+        Some((
+            entry.record_ip,
+            RemovedPeer {
+                stop: entry.stop,
+                tx: entry.tx,
+            },
+        ))
     }
 
-    /// Records `addr` as the way-back address of `node` from proven inbound
-    /// connection `slot` at canonical source IP `from`.
-    fn set_said(
-        &mut self,
-        node: u16,
-        slot: u64,
-        from: IpAddr,
-        addr: String,
-        tls: bool,
-    ) -> SaidOutcome {
+    /// Records that `node` was proved by a newer connection carrying no said
+    /// address, preventing an older paused connection from installing a stale
+    /// said address into an existing entry.
+    fn note_proof(&mut self, node: u16, proof_seq: u64) {
+        if let Some(entry) = self.entries.get_mut(&node)
+            && proof_seq > entry.last_proof_seq
+        {
+            entry.last_proof_seq = proof_seq;
+        }
+    }
+
+    /// Records `claim.address` as the way-back address of `node` from proven
+    /// inbound connection `claim.slot` (`claim.proof_seq`) at canonical source
+    /// IP `claim.from`.
+    fn set_said(&mut self, node: u16, claim: SaidClaim) -> SaidOutcome {
         if node == self.me || node == NO_NODE {
             return SaidOutcome::Refused;
         }
         if let Some(entry) = self.entries.get(&node) {
-            if !tls && entry.record.is_some() {
+            if !claim.tls && entry.record.is_some() {
                 return SaidOutcome::Ignored;
             }
-            if !tls
+            if claim.proof_seq <= entry.last_proof_seq {
+                return SaidOutcome::Stale;
+            }
+            if !claim.tls
                 && let Some(existing) = &entry.said
-                && existing.from != from
+                && existing.from != claim.from
             {
                 return SaidOutcome::Refused;
             }
-            let same_ip = entry.said.as_ref().is_some_and(|s| s.from == from);
-            if !same_ip && count(&self.said_by_ip, from) >= MAX_SAID_PER_ADDRESS {
+            let same_ip = entry.said.as_ref().is_some_and(|s| s.from == claim.from);
+            if !same_ip && count(&self.said_by_ip, claim.from) >= MAX_SAID_PER_ADDRESS {
+                if claim.tls
+                    && let Some(entry) = self.entries.get_mut(&node)
+                {
+                    entry.last_proof_seq = claim.proof_seq;
+                }
                 return SaidOutcome::Refused;
             }
             let old_from = self
@@ -1305,27 +1366,30 @@ impl PeerTable {
             if let Some(old_from) = old_from {
                 self.dec_said_ip(old_from);
             }
-            *self.said_by_ip.entry(from).or_insert(0) += 1;
+            *self.said_by_ip.entry(claim.from).or_insert(0) += 1;
             if let Some(entry) = self.entries.get_mut(&node) {
+                entry.last_proof_seq = claim.proof_seq;
                 entry.said = Some(SaidEntry {
-                    slot,
-                    from,
-                    address: addr,
+                    slot: claim.slot,
+                    proof_seq: claim.proof_seq,
+                    from: claim.from,
+                    address: claim.address,
                 });
                 entry.sync_target();
             }
             return SaidOutcome::Stored(None);
         }
-        if count(&self.said_by_ip, from) >= MAX_SAID_PER_ADDRESS
+        if count(&self.said_by_ip, claim.from) >= MAX_SAID_PER_ADDRESS
             || self.entries.len() >= self.limits.max_peers
         {
             return SaidOutcome::Refused;
         }
-        *self.said_by_ip.entry(from).or_insert(0) += 1;
+        *self.said_by_ip.entry(claim.from).or_insert(0) += 1;
         let said = SaidEntry {
-            slot,
-            from,
-            address: addr,
+            slot: claim.slot,
+            proof_seq: claim.proof_seq,
+            from: claim.from,
+            address: claim.address,
         };
         let (entry, spec) = self.make_entry(node, None, None, Some(said));
         self.entries.insert(node, entry);
@@ -1416,22 +1480,26 @@ impl State {
     fn set_version(&self, to: u16, id: u64, slot: &AtomicU16, version: u16) {
         slot.store(version, Ordering::Relaxed);
         if let Some(fast) = self.fast_versions.get(usize::from(to)) {
-            let current = read_lock(&self.peers)
-                .entries
-                .get(&to)
-                .is_some_and(|e| e.id == id);
-            if current {
+            // Hold the shared `peers` lock across the store so a concurrent
+            // removal holding the write lock cannot have its reset clobbered.
+            let table = read_lock(&self.peers);
+            if table.entries.get(&to).is_some_and(|e| e.id == id) {
                 fast.store(version, Ordering::Relaxed);
             }
         }
     }
 
+    /// Resets `fast_versions[to]` to `default_version`. Callers must hold
+    /// `self.peers` for writing so this cannot race with [`Self::set_version`].
     fn reset_fast_version(&self, to: u16) {
         if let Some(fast) = self.fast_versions.get(usize::from(to)) {
             fast.store(self.default_version, Ordering::Relaxed);
         }
     }
 
+    /// Updates `Admission::replicas_at`. Callers must hold `self.peers` for
+    /// writing (global lock order `peers -> inbound`) so concurrent `peer()`
+    /// calls cannot reorder increments and decrements.
     fn update_replica_ip(&self, old_ip: Option<IpAddr>, new_ip: Option<IpAddr>) {
         if old_ip == new_ip {
             return;
@@ -1442,6 +1510,29 @@ impl State {
         }
         if let Some(new) = new_ip {
             gate.admission.add_replica_at(new);
+        }
+    }
+
+    /// Removes newcomer `node` (`id`) after `spawn_sender` fails, restoring
+    /// `said_by_ip`, `replicas_at`, and `fast_versions` under `peers -> inbound`.
+    fn rollback_failed_spawn(&self, node: u16, id: u64) {
+        let removed = {
+            let mut table = write_lock(&self.peers);
+            match table.rollback_entry(node, id) {
+                Some((record_ip, removed)) => {
+                    self.reset_fast_version(node);
+                    self.update_replica_ip(record_ip, None);
+                    Some(removed)
+                }
+                None => None,
+            }
+        };
+        if let Some(removed) = removed {
+            removed.stop.store(true, Ordering::Release);
+            drop(removed.tx);
+        }
+        if !self.stop.load(Ordering::Relaxed) {
+            self.peers_refused.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -1594,6 +1685,9 @@ struct Held {
     proven: HashMap<u16, Proven>,
     /// The number the next slot gets.
     next: u64,
+    /// Monotonic sequence assigned each time a connection proves a replica,
+    /// ordering way-back updates under concurrent reconnects.
+    next_proof: u64,
 }
 
 /// The proven connection of a replica.
@@ -1683,6 +1777,11 @@ impl Held {
         self.proven.insert(replica, proven)?.socket
     }
 
+    /// Whether `slot` is still the active proven connection of `replica`.
+    fn is_proven(&self, replica: u16, slot: u64) -> bool {
+        self.proven.get(&replica).is_some_and(|p| p.slot == slot)
+    }
+
     /// The connection of slot `slot`, which proved `replica`, has closed: it
     /// is forgotten, unless a newer one has taken its place. Returns its
     /// socket, if it was still there.
@@ -1709,6 +1808,8 @@ struct Slot {
     socket: Option<TcpStream>,
     /// The node it proved for inbound slot accounting, once it has.
     proven: Option<u16>,
+    /// Monotonic sequence assigned when [`Self::prove`] succeeded (`0` before).
+    proof_seq: u64,
     /// The node whose way-back address this connection installed, if any.
     said: Option<u16>,
 }
@@ -1733,6 +1834,7 @@ impl Slot {
             number,
             socket: None,
             proven: None,
+            proof_seq: 0,
             said: None,
         })
     }
@@ -1741,42 +1843,51 @@ impl Slot {
     /// replica's older connection, if one is still read, and closes it: each
     /// peer sends over one connection at a time, so the older one is dead,
     /// or about to be, and would otherwise hold its slot until it ends.
-    fn prove(&mut self, replica: u16) {
+    /// Returns the monotonic proof sequence assigned under `state.inbound`.
+    fn prove(&mut self, replica: u16) -> u64 {
         if self.proven.is_some() {
-            return;
+            return self.proof_seq;
         }
         self.proven = Some(replica);
-        let older = {
+        let (seq, older) = {
             let mut gate = lock(&self.state.inbound);
             gate.held.prove(self.from, self.pool);
+            gate.held.next_proof += 1;
+            let seq = gate.held.next_proof;
             let proven = Proven {
                 slot: self.number,
                 socket: self.socket.take(),
             };
-            gate.held.replace(replica, proven)
+            (seq, gate.held.replace(replica, proven))
         };
+        self.proof_seq = seq;
         // Its reader finds the end of the stream, and gives its slot back.
         if let Some(older) = older {
             let _ = older.shutdown(Shutdown::Both);
         }
+        seq
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
+        // Clear any way-back entry (and reset `fast_versions` under `peers`)
+        // before releasing the inbound slot, so callers observing
+        // `inbound == 0` never still see the closed connection's said route.
+        let removed = self.said.and_then(|node| {
+            let mut table = write_lock(&self.state.peers);
+            let removed = table.clear_said(node, self.number);
+            if removed.is_some() {
+                self.state.reset_fast_version(node);
+            }
+            removed
+        });
         let socket = {
             let mut gate = lock(&self.state.inbound);
             gate.held.close(self.from, self.pool, self.proven.is_some());
             self.proven
                 .and_then(|replica| gate.held.forget(replica, self.number))
         };
-        let removed = self.said.and_then(|node| {
-            let removed = write_lock(&self.state.peers).clear_said(node, self.number);
-            if removed.is_some() {
-                self.state.reset_fast_version(node);
-            }
-            removed
-        });
         drop(socket);
         if let Some(removed) = removed {
             removed.stop.store(true, Ordering::Release);
@@ -2120,16 +2231,42 @@ fn spawn_sender(state: &Arc<State>, spec: SpawnSpec) -> io::Result<()> {
     Ok(())
 }
 
-/// Records `addr` as `peer`'s way-back address for `slot`, spawning a sender
-/// thread outside [`State::peers`] when `peer` is a newcomer.
-fn install_said(state: &Arc<State>, slot: &mut Slot, peer: u16, addr: String, tls: bool) {
-    let outcome = write_lock(&state.peers).set_said(peer, slot.number, slot.from, addr, tls);
+/// Records `addr` as `peer`'s way-back address for `slot`, verifying under
+/// `peers -> inbound` that a secured `slot` is still the active proven
+/// connection and spawning a sender thread outside [`State::peers`] when
+/// `peer` is a newcomer.
+fn install_said(
+    state: &Arc<State>,
+    slot: &mut Slot,
+    peer: u16,
+    addr: String,
+    tls: bool,
+    proof_seq: u64,
+) {
+    let outcome = {
+        let mut table = write_lock(&state.peers);
+        if tls && !lock(&state.inbound).held.is_proven(peer, slot.number) {
+            SaidOutcome::Stale
+        } else {
+            table.set_said(
+                peer,
+                SaidClaim {
+                    slot: slot.number,
+                    proof_seq,
+                    from: slot.from,
+                    address: addr,
+                    tls,
+                },
+            )
+        }
+    };
     match outcome {
         SaidOutcome::Ignored => {
             if !tls {
                 slot.prove(peer);
             }
         }
+        SaidOutcome::Stale => {}
         SaidOutcome::Refused => {
             state.peers_refused.fetch_add(1, Ordering::Relaxed);
         }
@@ -2137,18 +2274,11 @@ fn install_said(state: &Arc<State>, slot: &mut Slot, peer: u16, addr: String, tl
             slot.said = Some(peer);
         }
         SaidOutcome::Stored(Some(spec)) => {
-            if spawn_sender(state, spec).is_ok() {
+            let id = spec.id;
+            if spawn_sender(state, *spec).is_ok() {
                 slot.said = Some(peer);
             } else {
-                let removed = write_lock(&state.peers).clear_said(peer, slot.number);
-                if let Some(removed) = removed {
-                    state.reset_fast_version(peer);
-                    removed.stop.store(true, Ordering::Release);
-                    drop(removed.tx);
-                }
-                if !state.stop.load(Ordering::Relaxed) {
-                    state.peers_refused.fetch_add(1, Ordering::Relaxed);
-                }
+                state.rollback_failed_spawn(peer, id);
             }
         }
     }
@@ -2268,29 +2398,32 @@ impl PeerLinks for TcpLinks {
                     return;
                 }
                 let tls = self.state.secured.load(Ordering::Acquire);
-                let update = write_lock(&self.state.peers).set_record(node, addr.to_string(), tls);
-                let Ok(update) = update else {
-                    self.state.peers_refused.fetch_add(1, Ordering::Relaxed);
-                    return;
+                let spawn = {
+                    let mut table = write_lock(&self.state.peers);
+                    let Ok(update) = table.set_record(node, addr.to_string(), tls) else {
+                        self.state.peers_refused.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    };
+                    self.state.update_replica_ip(update.old_ip, update.new_ip);
+                    update.spawn
                 };
-                self.state.update_replica_ip(update.old_ip, update.new_ip);
-                if let Some(spec) = update.spawn {
+                if let Some(spec) = spawn {
                     let id = spec.id;
-                    if spawn_sender(&self.state, spec).is_err() {
-                        let reverted = write_lock(&self.state.peers).rollback_record(node, id);
-                        self.state.update_replica_ip(reverted, None);
-                        if !self.state.stop.load(Ordering::Relaxed) {
-                            self.state.peers_refused.fetch_add(1, Ordering::Relaxed);
-                        }
+                    if spawn_sender(&self.state, *spec).is_err() {
+                        self.state.rollback_failed_spawn(node, id);
                     }
                 }
             }
             None => {
-                let (old_ip, removed) = write_lock(&self.state.peers).clear_record(node);
-                if removed.is_some() {
-                    self.state.reset_fast_version(node);
-                }
-                self.state.update_replica_ip(old_ip, None);
+                let removed = {
+                    let mut table = write_lock(&self.state.peers);
+                    let (old_ip, removed) = table.clear_record(node);
+                    if removed.is_some() {
+                        self.state.reset_fast_version(node);
+                    }
+                    self.state.update_replica_ip(old_ip, None);
+                    removed
+                };
                 if let Some(removed) = removed {
                     removed.stop.store(true, Ordering::Release);
                     drop(removed.tx);
@@ -2482,9 +2615,11 @@ fn take(state: &Arc<State>, tcp: TcpStream, inbound: &dyn Inbound, node: &Node, 
         (Ok(version), Ok(())) => version,
     };
     let conn = if let Some(peer) = proved {
-        slot.prove(peer);
+        let proof_seq = slot.prove(peer);
         if let Some(addr) = hello.address {
-            install_said(state, &mut slot, peer, addr, true);
+            install_said(state, &mut slot, peer, addr, true, proof_seq);
+        } else {
+            write_lock(&state.peers).note_proof(peer, proof_seq);
         }
         ReadConn {
             peer,
@@ -2796,7 +2931,8 @@ fn read<S: Read + ?Sized>(
                 slot.prove(conn.peer);
                 said_address = None;
             } else if let Some(addr) = said_address.take() {
-                install_said(state, slot, conn.peer, addr, false);
+                let proof_seq = slot.number;
+                install_said(state, slot, conn.peer, addr, false, proof_seq);
             }
         }
         idle_by = idle_deadline(idle_timeout);
@@ -2819,7 +2955,7 @@ struct OutConn {
 impl OutConn {
     /// Checks whether target or local said-address changes require dropping
     /// this connection. On the steady-state path this executes only two
-    /// relaxed atomic loads.
+    /// acquire atomic loads.
     fn still_valid(
         &mut self,
         state: &State,
@@ -2894,6 +3030,7 @@ fn send(state: &State, spec: SpawnSpec) {
     let mut conn: Option<OutConn> = None;
     let mut backoff = FIRST_BACKOFF;
     let mut retry_at = Instant::now();
+    let mut last_target_gen = target_gen.load(Ordering::Acquire);
     let mut buf = Vec::new();
     let is_stopping = || state.stop.load(Ordering::Relaxed) || peer_stop.load(Ordering::Relaxed);
     while !is_stopping() {
@@ -2928,10 +3065,15 @@ fn send(state: &State, spec: SpawnSpec) {
             retry_at = Instant::now();
         }
         if conn.is_none() {
+            let tgen = target_gen.load(Ordering::Acquire);
+            if tgen != last_target_gen {
+                last_target_gen = tgen;
+                backoff = FIRST_BACKOFF;
+                retry_at = Instant::now();
+            }
             let opened = if Instant::now() < retry_at {
                 None
             } else {
-                let tgen = target_gen.load(Ordering::Acquire);
                 let sgen = state.said_gen.load(Ordering::Acquire);
                 let snap = lock(&target).clone();
                 match open_target(state, to, &snap, &node, &peer_stop) {
@@ -3004,7 +3146,9 @@ fn send(state: &State, spec: SpawnSpec) {
 }
 
 /// Resolves `"host:port"` into up to [`MAX_RESOLVED_ADDRS`] socket addresses,
-/// taking a numeric address without consulting DNS.
+/// taking a numeric IPv4/IPv6 socket address without consulting DNS. Non-literal
+/// hostnames invoke `ToSocketAddrs::to_socket_addrs`, which blocks in the OS
+/// resolver on that peer's sender thread only.
 fn resolve(addr: &str) -> io::Result<Vec<SocketAddr>> {
     if let Ok(sock) = addr.parse::<SocketAddr>() {
         return Ok(vec![sock]);
@@ -4369,6 +4513,8 @@ mod tests {
             "[::1]:7071",
             "[::ffff:127.0.0.1]:7071",
             "n1.cluster.test:7071",
+            "n1.cluster.test.:7071",
+            "my-node-1.prod:7071",
             "localhost:1",
             "a.b:65535",
         ] {
@@ -4381,6 +4527,17 @@ mod tests {
             "",
             "localhost",
             ":7071",
+            ".:7071",
+            "..:7071",
+            ".a:7071",
+            "a..b:7071",
+            "a.b..:7071",
+            "-bad.test:7071",
+            "bad-.test:7071",
+            "bad_host.test:7071",
+            "bad/host:7071",
+            "user@host:7071",
+            "*.cluster.test:7071",
             "127.0.0.1:",
             "127.0.0.1:+7071",
             "127.0.0.1:07",
@@ -4395,7 +4552,9 @@ mod tests {
             assert!(!valid_address(bad, true), "{bad:?}");
             assert!(!valid_address(bad, false), "{bad:?}");
         }
-        let max = format!("{}:7071", "a".repeat(MAX_ADDRESS_LEN - 5));
+        let label_too_long = format!("{}:7071", "a".repeat(64));
+        assert!(!valid_address(&label_too_long, true));
+        let max = format!("{}.{}:7071", "a".repeat(61), "b".repeat(61));
         assert_eq!(max.len(), MAX_ADDRESS_LEN);
         assert!(valid_address(&max, true));
         let over = format!("a{max}");
@@ -4415,13 +4574,20 @@ mod tests {
         };
         let ip1 = IpAddr::from([10, 0, 0, 1]);
         let ip2 = IpAddr::from([10, 0, 0, 2]);
+        let claim = |slot: u64, proof_seq: u64, from: IpAddr, addr: &str, tls: bool| SaidClaim {
+            slot,
+            proof_seq,
+            from,
+            address: addr.into(),
+            tls,
+        };
 
         // Node 1 has a configured record address.
         assert!(table.set_record(1, "10.0.0.11:7000".into(), false).is_ok());
 
         // Rule 4 (plain): said address for a record-named node is ignored.
         assert!(matches!(
-            table.set_said(1, 10, ip1, "10.0.0.99:7000".into(), false),
+            table.set_said(1, claim(10, 10, ip1, "10.0.0.99:7000", false)),
             SaidOutcome::Ignored
         ));
         assert!(table.entries[&1].said.is_none());
@@ -4429,7 +4595,7 @@ mod tests {
 
         // Rule 4 (TLS): said address for a record-named node is stored beside record.
         assert!(matches!(
-            table.set_said(1, 11, ip1, "10.0.0.99:7000".into(), true),
+            table.set_said(1, claim(11, 11, ip1, "10.0.0.99:7000", true)),
             SaidOutcome::Stored(None)
         ));
         assert_eq!(
@@ -4441,11 +4607,11 @@ mod tests {
         // Rule 3: second entry from ip1 succeeds; third from ip1 is refused
         // without evicting existing entries.
         assert!(matches!(
-            table.set_said(2, 12, ip1, "10.0.0.12:7000".into(), false),
+            table.set_said(2, claim(12, 12, ip1, "10.0.0.12:7000", false)),
             SaidOutcome::Stored(None)
         ));
         assert!(matches!(
-            table.set_said(3, 13, ip1, "10.0.0.13:7000".into(), false),
+            table.set_said(3, claim(13, 13, ip1, "10.0.0.13:7000", false)),
             SaidOutcome::Refused
         ));
         assert!(!table.entries.contains_key(&3));
@@ -4453,7 +4619,7 @@ mod tests {
 
         // Plain cross-IP overwrite of live said entry is refused.
         assert!(matches!(
-            table.set_said(2, 14, ip2, "10.0.0.88:7000".into(), false),
+            table.set_said(2, claim(14, 14, ip2, "10.0.0.88:7000", false)),
             SaidOutcome::Refused
         ));
         assert_eq!(
@@ -4463,11 +4629,11 @@ mod tests {
 
         // Third total peer (from ip2) hits max_peers = 3; fourth is refused.
         assert!(matches!(
-            table.set_said(3, 15, ip2, "10.0.0.13:7000".into(), false),
+            table.set_said(3, claim(15, 15, ip2, "10.0.0.13:7000", false)),
             SaidOutcome::Stored(None)
         ));
         assert!(matches!(
-            table.set_said(4, 16, ip2, "10.0.0.14:7000".into(), false),
+            table.set_said(4, claim(16, 16, ip2, "10.0.0.14:7000", false)),
             SaidOutcome::Refused
         ));
         assert!(table.set_record(4, "10.0.0.14:7000".into(), false).is_err());
@@ -4491,6 +4657,129 @@ mod tests {
         assert!(table.said_by_ip.is_empty());
         assert!(table.clear_record(1).1.is_some());
         assert!(!table.entries.contains_key(&1));
+    }
+
+    #[test]
+    fn stale_proof_seq_is_rejected_and_failed_spawn_rollback_clears_concurrent_said() {
+        let ip1 = IpAddr::from([10, 0, 0, 1]);
+        let ip2 = IpAddr::from([10, 0, 0, 2]);
+        let claim = |slot: u64, proof_seq: u64, from: IpAddr, addr: &str, tls: bool| SaidClaim {
+            slot,
+            proof_seq,
+            from,
+            address: addr.into(),
+            tls,
+        };
+
+        let mut table = PeerTable {
+            me: 0,
+            limits: PeerLimits {
+                max_peers: 8,
+                queue: 4,
+                default_version: AT,
+            },
+            ..PeerTable::default()
+        };
+
+        // Newer TLS proof_seq installed; older paused proof_seq is rejected as Stale.
+        assert!(matches!(
+            table.set_said(5, claim(20, 5, ip1, "10.0.0.52:7000", true)),
+            SaidOutcome::Stored(None)
+        ));
+        assert!(matches!(
+            table.set_said(5, claim(10, 3, ip2, "10.0.0.51:7000", true)),
+            SaidOutcome::Stale
+        ));
+        assert!(matches!(
+            table.set_said(5, claim(20, 5, ip1, "10.0.0.51:7000", true)),
+            SaidOutcome::Stale
+        ));
+        assert_eq!(
+            table.entries[&5].said.as_ref().map(|s| s.address.as_str()),
+            Some("10.0.0.52:7000")
+        );
+        assert_eq!(table.said_by_ip.get(&ip1), Some(&1));
+        assert!(!table.said_by_ip.contains_key(&ip2));
+
+        // Newer proof carrying no said address raises last_proof_seq via note_proof.
+        table.note_proof(5, 8);
+        assert!(matches!(
+            table.set_said(5, claim(25, 7, ip1, "10.0.0.53:7000", true)),
+            SaidOutcome::Stale
+        ));
+        assert_eq!(
+            table.entries[&5].said.as_ref().map(|s| s.address.as_str()),
+            Some("10.0.0.52:7000")
+        );
+
+        // Plain same-IP ordering: older slot cannot overwrite a newer slot's said address.
+        assert!(matches!(
+            table.set_said(6, claim(30, 30, ip1, "10.0.0.62:7000", false)),
+            SaidOutcome::Stored(None)
+        ));
+        assert!(matches!(
+            table.set_said(6, claim(12, 12, ip1, "10.0.0.61:7000", false)),
+            SaidOutcome::Stale
+        ));
+        assert_eq!(
+            table.entries[&6].said.as_ref().map(|s| s.address.as_str()),
+            Some("10.0.0.62:7000")
+        );
+
+        // Rollback force-removes a newcomer entry even if a concurrent set_said attached to it.
+        assert!(table.set_record(9, "10.0.0.9:7000".into(), true).is_ok());
+        let id9 = table.entries[&9].id;
+        assert!(matches!(
+            table.set_said(9, claim(40, 40, ip2, "10.0.0.99:7000", true)),
+            SaidOutcome::Stored(None)
+        ));
+        assert_eq!(table.said_by_ip.get(&ip2), Some(&1));
+        let (record_ip, _removed) = table.rollback_entry(9, id9).expect("must force-remove");
+        assert_eq!(record_ip, Some(IpAddr::from([10, 0, 0, 9])));
+        assert!(!table.entries.contains_key(&9));
+        assert!(!table.said_by_ip.contains_key(&ip2));
+
+        // Full State + Slot check: a newer TLS connection proving with address == None
+        // (even on an empty PeerTable, and even after it closes) stops an older paused
+        // connection from installing a stale said address.
+        let cfg = LinkConfig::default();
+        let state = Arc::new(State {
+            default_version: AT,
+            peers: RwLock::new(PeerTable {
+                me: 0,
+                limits: PeerLimits {
+                    max_peers: 8,
+                    queue: 4,
+                    default_version: AT,
+                },
+                ..PeerTable::default()
+            }),
+            inbound: Mutex::new(InboundGate {
+                held: Held::default(),
+                admission: Admission::empty(&cfg).unwrap(),
+            }),
+            fast_versions: std::array::from_fn(|_| AtomicU16::new(AT)),
+            ..State::default()
+        });
+        let mut s1 = Slot::take(&state, ip1).unwrap();
+        let mut s2 = Slot::take(&state, ip1).unwrap();
+        let seq1 = s1.prove(7);
+        let seq2 = s2.prove(7);
+        assert!(seq2 > seq1);
+        write_lock(&state.peers).note_proof(7, seq2);
+
+        install_said(&state, &mut s1, 7, "10.0.0.71:7000".into(), true, seq1);
+        assert!(s1.said.is_none());
+        assert!(!read_lock(&state.peers).entries.contains_key(&7));
+        assert_eq!(state.peers_refused.load(Ordering::Relaxed), 0);
+
+        drop(s2);
+        install_said(&state, &mut s1, 7, "10.0.0.71:7000".into(), true, seq1);
+        assert!(s1.said.is_none());
+        assert!(!read_lock(&state.peers).entries.contains_key(&7));
+        assert_eq!(state.peers_refused.load(Ordering::Relaxed), 0);
+        drop(s1);
+        assert_eq!(lock(&state.inbound).held.all, 0);
     }
 
     #[test]

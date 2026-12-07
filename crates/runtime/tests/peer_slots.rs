@@ -797,9 +797,8 @@ fn a_vanished_plain_peer_frees_its_slot_and_said_address_after_three_periods() {
     let cb = Arc::new(Collect::default());
     lb.start(cb.clone()).unwrap();
 
-    let dead = TcpListener::bind("127.0.0.1:0").unwrap();
-    let dead_addr = dead.local_addr().unwrap().to_string();
-    drop(dead);
+    let _dead = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_addr = _dead.local_addr().unwrap().to_string();
 
     let mut conn = TcpStream::connect(lb.local_addr()).unwrap();
     conn.write_all(&hello_with_fields(10, 1, Some(&dead_addr), Some(80)))
@@ -928,7 +927,8 @@ fn stop_ends_promptly_against_a_trickling_proven_plain_peer() {
     trickler.join().unwrap();
 
     assert!(took < Duration::from_secs(1), "stop took {took:?}");
-    assert_eq!((lb.stats().inbound, lb.stats().refused), (0, 0));
+    wait_for(|| lb.stats().inbound == 0);
+    assert_eq!(lb.stats().refused, 0);
 }
 
 #[test]

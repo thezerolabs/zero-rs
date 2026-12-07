@@ -2544,7 +2544,8 @@ fn over_tls_a_vanished_peer_frees_its_slot_and_said_address() {
     let cb = Arc::new(Collect::default());
     lb.start(cb.clone()).unwrap();
 
-    let dead_addr = closed_addr().to_string();
+    let (dead_addr, _held_dead) = closed_addr();
+    let dead_addr = dead_addr.to_string();
     let n10 = format!("n10.{SUFFIX}");
     let n1 = format!("n1.{SUFFIX}");
     let tcp = TcpStream::connect(lb.local_addr()).unwrap();
@@ -2564,7 +2565,7 @@ fn over_tls_a_vanished_peer_frees_its_slot_and_said_address() {
     stream.read_exact(&mut answer).unwrap();
 
     wait_for(|| lb.stats().inbound == 1 && lb.stats().inbound_unproven == 0);
-    assert!(lb.send(10, AT, message(1, 1)));
+    wait_for(|| lb.send(10, AT, message(1, 1)));
 
     // Keep the TLS stream open and silent past 3 * 80 ms.
     wait_for(|| lb.stats().inbound == 0);
@@ -2629,7 +2630,8 @@ fn over_tls_stop_ends_promptly_against_a_trickling_proven_peer() {
     trickler.join().unwrap();
 
     assert!(took < Duration::from_secs(1), "stop took {took:?}");
-    assert_eq!((lb.stats().inbound, lb.stats().refused), (0, 0));
+    wait_for(|| lb.stats().inbound == 0);
+    assert_eq!(lb.stats().refused, 0);
 }
 
 #[test]

@@ -1740,9 +1740,11 @@ pub(crate) fn certificate_name(cert: &CertificateDer<'_>) -> Option<VerifiedName
 ///
 /// Returns `Some(Vec::new())` when `cert` is well-formed and carries no DNS
 /// alternative names. Returns `None` if `cert` fails certificate parsing,
-/// repeats the subject alternative name extension, has malformed or trailing
-/// DER bytes in its extensions, or contains a DNS entry that is empty,
-/// non-ASCII, or holds a control character.
+/// repeats the subject alternative name extension, uses non-minimal DER
+/// lengths or a non-canonical critical flag, has malformed or trailing DER
+/// bytes in its extensions, carries an empty `GeneralNames` or an unknown
+/// `GeneralName` tag, or contains a DNS entry that is empty, non-ASCII, or
+/// holds a control or whitespace character.
 ///
 /// Use this only to count or classify names already presented in `cert`;
 /// checking whether `cert` is valid for a specific server name remains the
@@ -1924,7 +1926,7 @@ mod der {
 
     /// The first element of `input`: its tag, its contents and what follows
     /// it. `None` if it is cut short, its tag takes more than one byte, or
-    /// its length is not definite or takes more than four bytes.
+    /// its length is not a minimal definite encoding of at most four bytes.
     fn element(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
         let tag = *input.first()?;
         if tag & 0x1f == 0x1f {
@@ -1938,9 +1940,18 @@ mod der {
             if count == 0 || count > 4 {
                 return None;
             }
+            let bytes = input.get(2..2 + count)?;
+            // DER requires minimal definite-length encodings: no leading zero
+            // byte and no long form for lengths below 0x80.
+            if bytes[0] == 0 {
+                return None;
+            }
             let mut len = 0usize;
-            for &byte in input.get(2..2 + count)? {
+            for &byte in bytes {
                 len = len.checked_mul(256)?.checked_add(usize::from(byte))?;
+            }
+            if len < 0x80 {
+                return None;
             }
             (len, 2 + count)
         };
@@ -2237,9 +2248,11 @@ mod der {
     /// Every DNS name (`dNSName`, context tag 2) in the subject alternative
     /// name extension among `extensions`.
     ///
-    /// Fails closed (`None`) if the extension sequence has malformed or
-    /// trailing bytes, repeats the subject alternative name extension, or
-    /// holds an empty, non-ASCII, or control-character DNS entry.
+    /// Fails closed (`None`) if the extension sequence has non-minimal DER
+    /// lengths, malformed or trailing bytes, repeats the subject alternative
+    /// name extension, carries a non-canonical critical `BOOLEAN` (`!= 0xff`),
+    /// has an empty `GeneralNames` or an unknown `GeneralName` tag, or holds
+    /// an empty, non-ASCII, control-character, or whitespace DNS entry.
     pub(super) fn dns_names(extensions: &[u8]) -> Option<Vec<String>> {
         let list = inside(extensions, SEQUENCE)?;
         let mut exts = Elements(list);
@@ -2260,17 +2273,29 @@ mod der {
             }
             let (mut tag, mut value) = parts.next()?;
             if tag == BOOLEAN {
+                if value != [0xff] {
+                    return None;
+                }
                 (tag, value) = parts.next()?;
             }
             if tag != OCTET_STRING || !parts.0.is_empty() {
                 return None;
             }
             let names_seq = inside(value, SEQUENCE)?;
+            if names_seq.is_empty() {
+                return None;
+            }
             let mut names = Elements(names_seq);
             let mut dns = Vec::new();
             for (tag, name) in names.by_ref() {
+                if !matches!(
+                    tag,
+                    0xa0 | 0x81 | 0x82 | 0xa3 | 0xa4 | 0xa5 | 0x86 | 0x87 | 0x88
+                ) {
+                    return None;
+                }
                 if tag == DNS {
-                    if !name.is_ascii() {
+                    if !name.is_ascii() || name.iter().any(u8::is_ascii_whitespace) {
                         return None;
                     }
                     dns.push(text(name)?);
@@ -2706,5 +2731,80 @@ mod tests {
         dup_ext.extend_from_slice(one_san);
         dup_ext.extend_from_slice(one_san);
         assert_eq!(der::dns_names(&dup_ext), None);
+
+        // Helper encoding minimal DER TLV for unit tests below.
+        let tlv = |tag: u8, body: &[u8]| {
+            let mut out = vec![tag];
+            if body.len() < 0x80 {
+                out.push(body.len() as u8);
+            } else {
+                assert!(body.len() <= 0xff);
+                out.push(0x81);
+                out.push(body.len() as u8);
+            }
+            out.extend_from_slice(body);
+            out
+        };
+        let san_exts = |critical: Option<&[u8]>, ext_value: &[u8]| {
+            let mut body = vec![0x06, 0x03, 0x55, 0x1d, 0x11];
+            if let Some(flag) = critical {
+                body.extend_from_slice(&tlv(0x01, flag));
+            }
+            body.extend_from_slice(&tlv(0x04, ext_value));
+            tlv(0x30, &tlv(0x30, &body))
+        };
+
+        // Non-minimal DER lengths are rejected: 0x81 0x05 (< 0x80) and 0x82 0x00 0x80 (leading 0).
+        let long_short_seq = &[0x30, 0x81, 0x05, 0x82, 0x03, b'a', b'.', b'b'];
+        assert_eq!(der::dns_names(&san_exts(None, long_short_seq)), None);
+
+        let name_128 = vec![b'a'; 128];
+        let mut minimal_128 = vec![0x82, 0x81, 0x80];
+        minimal_128.extend_from_slice(&name_128);
+        assert_eq!(
+            der::dns_names(&san_exts(None, &tlv(0x30, &minimal_128))),
+            Some(vec!["a".repeat(128)])
+        );
+        let mut leading_zero_128 = vec![0x82, 0x82, 0x00, 0x80];
+        leading_zero_128.extend_from_slice(&name_128);
+        assert_eq!(
+            der::dns_names(&san_exts(None, &tlv(0x30, &leading_zero_128))),
+            None
+        );
+
+        // Critical BOOLEAN is accepted only when encoded canonically as [0xff].
+        let valid_gn = tlv(0x30, &[0x82, 0x03, b'a', b'.', b'b']);
+        assert_eq!(
+            der::dns_names(&san_exts(Some(&[0xff]), &valid_gn)),
+            Some(vec!["a.b".to_string()])
+        );
+        for bad_bool in [&[][..], &[0x00], &[0x01], &[0xff, 0xff]] {
+            assert_eq!(
+                der::dns_names(&san_exts(Some(bad_bool), &valid_gn)),
+                None,
+                "expected refusal for BOOLEAN {bad_bool:?}"
+            );
+        }
+
+        // Empty GeneralNames (RFC 5280 requires SIZE (1..MAX)) is rejected.
+        assert_eq!(der::dns_names(&san_exts(None, &[0x30, 0x00])), None);
+
+        // Unknown / wrong-constructed GeneralName tags are rejected.
+        for bad_tag in [
+            0x80u8, 0xa1, 0xa2, 0x83, 0x84, 0x85, 0xa6, 0xa7, 0xa8, 0x89, 0x0c,
+        ] {
+            let gn = tlv(0x30, &[bad_tag, 0x03, b'a', b'.', b'b']);
+            assert_eq!(
+                der::dns_names(&san_exts(None, &gn)),
+                None,
+                "expected refusal for GeneralName tag {bad_tag:#x}"
+            );
+        }
+
+        // dNSName containing ASCII whitespace is rejected.
+        let space_gn = tlv(0x30, &[0x82, 0x04, b'a', b' ', b'.', b'b']);
+        assert_eq!(der::dns_names(&san_exts(None, &space_gn)), None);
+        let tab_gn = tlv(0x30, &[0x82, 0x04, b'a', b'\t', b'.', b'b']);
+        assert_eq!(der::dns_names(&san_exts(None, &tab_gn)), None);
     }
 }
