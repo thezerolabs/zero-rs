@@ -4,6 +4,11 @@
 //! start when the `Max open files` soft limit is below what the server's
 //! configuration allows it to hold. On other systems, [`check`] is a no-op.
 
+#[cfg(any(target_os = "linux", test))]
+use zr_runtime::Profile;
+#[cfg(any(target_os = "linux", test))]
+use zr_transport::ShmWakeMode;
+
 use crate::config::ServerConfig;
 use crate::error::ServerError;
 
@@ -54,21 +59,40 @@ fn to_u128(n: usize) -> u128 {
     u128::try_from(n).unwrap_or(u128::MAX)
 }
 
+/// Worst-case steady-state file descriptors held per connection slot on an edge:
+/// - `2` when `shm_path` is set with wake descriptors (`ShmWakeMode::Enabled`
+///   or `ShmWakeMode::EventFd`: `rx` + `tx` pipe or eventfd per established SHM
+///   link);
+/// - `1` when `shm_path` is set in no-wake mode (`ShmWakeMode::None`: zero fds
+///   once mapped, one Unix stream fd while handshaking) or when at least one
+///   listener speaks TCP;
+/// - `0` when all listeners are UDP-only (HTTP/3 multiplexes connections over
+///   its UDP sockets) and `shm_path` is unset.
+#[cfg(any(target_os = "linux", test))]
+fn fds_per_connection(config: &ServerConfig) -> u128 {
+    if config.shm_path.is_some() {
+        let profile = config.profile.unwrap_or(Profile::Frugal);
+        match config.effective_shm_wake(profile) {
+            ShmWakeMode::None => 1,
+            ShmWakeMode::Enabled | ShmWakeMode::EventFd => 2,
+        }
+    } else if config.listeners.iter().any(|l| !l.protocol.is_udp()) {
+        1
+    } else {
+        0
+    }
+}
+
 /// Minimum steady-state file descriptors `config` allows a Linux server to hold:
-/// per edge, one socket per listener (`SO_REUSEPORT`), two event-loop
-/// descriptors (`Poll` and `Waker`), plus `max_connections` client sockets when
-/// at least one listener speaks TCP (HTTP/3 multiplexes connections over its
-/// UDP sockets).
+/// per edge, one socket per configured listener (`SO_REUSEPORT` or shared Unix
+/// socket when `shm_path` is set), two event-loop descriptors (`Poll` and
+/// `Waker`), plus `max_connections` scaled by [`fds_per_connection`].
 #[cfg(any(target_os = "linux", test))]
 fn required_open_files(config: &ServerConfig) -> u128 {
     let edges = to_u128(config.edges);
-    let listeners = to_u128(config.listeners.len());
-    let has_tcp = config.listeners.iter().any(|l| !l.protocol.is_udp());
-    let per_edge_conns = if has_tcp {
-        to_u128(config.max_connections)
-    } else {
-        0
-    };
+    let listeners =
+        to_u128(config.listeners.len()).saturating_add(u128::from(config.shm_path.is_some()));
+    let per_edge_conns = to_u128(config.max_connections).saturating_mul(fds_per_connection(config));
     let per_edge = per_edge_conns
         .saturating_add(listeners)
         .saturating_add(EVENT_LOOP_FDS);
@@ -86,10 +110,21 @@ fn check_against(config: &ServerConfig, limit: OpenFilesLimit) -> Result<(), Ser
         return Ok(());
     }
     let edges = config.edges;
-    let listeners = config.listeners.len();
+    let listeners = config
+        .listeners
+        .len()
+        .saturating_add(usize::from(config.shm_path.is_some()));
     let max_connections = config.max_connections;
-    let has_tcp = config.listeners.iter().any(|l| !l.protocol.is_udp());
-    if has_tcp {
+    let per_conn = fds_per_connection(config);
+    if per_conn > 1 {
+        Err(ServerError::Config(format!(
+            "the open-files soft limit ({soft}) is below the {required} file descriptors the \
+             server's settings allow it to hold ({edges} edge(s): up to {max_connections} \
+             connections at {per_conn} descriptors each, {listeners} listener socket(s), and \
+             {EVENT_LOOP_FDS} event-loop descriptors per edge); raise the limit (ulimit -n) or \
+             lower max_connections"
+        )))
+    } else if per_conn == 1 {
         Err(ServerError::Config(format!(
             "the open-files soft limit ({soft}) is below the {required} file descriptors the \
              server's settings allow it to hold ({edges} edge(s): up to {max_connections} \
@@ -359,5 +394,88 @@ Max realtime timeout      unlimited            unlimited            us        \n
             }
             other => panic!("expected ServerError::Config, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn required_open_files_and_check_account_for_shm_listener_and_wake_descriptors() {
+        use std::path::PathBuf;
+
+        let shm_path = Some(PathBuf::from("/tmp/zr-test.shm"));
+
+        // SHM-only under default Frugal profile: 1 Unix listener + 2 event-loop + 2 fds/conn.
+        let shm_frugal = ServerConfig {
+            edges: 1,
+            max_connections: 500,
+            listeners: Vec::new(),
+            shm_path: shm_path.clone(),
+            ..ServerConfig::default()
+        };
+        assert_eq!(required_open_files(&shm_frugal), 1_003);
+        assert!(check_against(&shm_frugal, OpenFilesLimit::Finite(1_003)).is_ok());
+        match check_against(&shm_frugal, OpenFilesLimit::Finite(1_002)) {
+            Err(ServerError::Config(why)) => {
+                assert!(why.contains("(1002)"), "{why}");
+                assert!(why.contains(" 1003 "), "{why}");
+                assert!(why.contains("500"), "{why}");
+                assert!(why.contains("2 descriptors each"), "{why}");
+                assert!(why.contains("1 listener socket(s)"), "{why}");
+                assert!(why.contains("ulimit -n"), "{why}");
+            }
+            other => panic!("expected ServerError::Config, got {other:?}"),
+        }
+
+        // Explicit EventFd wake mode also holds 2 fds per established SHM connection.
+        let shm_eventfd = ServerConfig {
+            edges: 2,
+            max_connections: 500,
+            listeners: Vec::new(),
+            shm_path: shm_path.clone(),
+            shm_wake: Some(ShmWakeMode::EventFd),
+            ..ServerConfig::default()
+        };
+        assert_eq!(required_open_files(&shm_eventfd), 2_006);
+
+        // Explicit no-wake SHM (or implicit Latency profile): 1 fd/conn for handshake + 1 listener.
+        let shm_no_wake = ServerConfig {
+            edges: 2,
+            max_connections: 500,
+            listeners: Vec::new(),
+            shm_path: shm_path.clone(),
+            shm_wake: Some(ShmWakeMode::None),
+            ..ServerConfig::default()
+        };
+        assert_eq!(required_open_files(&shm_no_wake), 1_006);
+
+        let shm_latency = ServerConfig {
+            edges: 2,
+            max_connections: 500,
+            listeners: Vec::new(),
+            shm_path: shm_path.clone(),
+            profile: Some(Profile::Latency),
+            ..ServerConfig::default()
+        };
+        assert_eq!(required_open_files(&shm_latency), 1_006);
+
+        // Mixed TCP + SHM and UDP + SHM add the SHM Unix listener and scale shared max_connections.
+        let mut mixed_tcp = config_with(2, 500, &[Protocol::Http]);
+        mixed_tcp.shm_path = shm_path.clone();
+        assert_eq!(required_open_files(&mixed_tcp), 2_008);
+
+        let mut mixed_udp = config_with(2, 500, &[Protocol::Http3]);
+        mixed_udp.shm_path = shm_path;
+        assert_eq!(required_open_files(&mixed_udp), 2_008);
+
+        // Extreme values saturate cleanly without overflow.
+        let sat = ServerConfig {
+            edges: usize::MAX,
+            max_connections: usize::MAX,
+            listeners: Vec::new(),
+            shm_path: Some(PathBuf::from("/tmp/zr-sat.shm")),
+            ..ServerConfig::default()
+        };
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(required_open_files(&sat), u128::MAX);
+        #[cfg(not(target_pointer_width = "64"))]
+        assert!(required_open_files(&sat) > u128::from(u32::MAX));
     }
 }
