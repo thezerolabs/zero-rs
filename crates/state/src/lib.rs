@@ -63,4 +63,9 @@ pub use reader::{
     Behind, Estimate, Expired, ExpiredReason, Page, ReadError, Reader, ReaderSettings, ReaderStats,
     Readers, Snapshot, TablesVersion, View,
 };
+#[cfg(not(all(test, loom)))]
+pub use reader::{
+    DiskSnapshot, EnforceOutcome, ExportAwareDir, ExportLease, PartitionPoolStats, ViewPool,
+    ViewPoolStats,
+};
 pub use version::Version;

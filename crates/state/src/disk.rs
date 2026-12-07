@@ -40,7 +40,9 @@ use crate::filter::{self, FilterPart};
 use crate::footer::Footer;
 use crate::format::{FileId, FormatError, Settings, TableSettings};
 use crate::ladder::{self, LadderError, RecoveryOptions, RecoveryStep};
-use crate::levels::{AppendedWarning, FileMeta, Levels, PieceOutput, PlannedPiece, RunList};
+use crate::levels::{
+    AppendedWarning, FileMeta, LevelSlot, Levels, PieceOutput, PlannedPiece, RunList,
+};
 use crate::listing::{DamageMark, DeviceRecord, SEAL_HASH_LEN};
 use crate::merge::{
     self, BackgroundMeasure, BackgroundStep, BackgroundStepEnv, DeviceActivity, DeviceCounters,
@@ -385,6 +387,149 @@ impl DiskVersion {
     /// Shared block cache backing this version.
     pub fn cache(&self) -> &Arc<BlockCache> {
         &self.cache
+    }
+
+    pub(crate) fn tables(&self) -> &[TableSpec] {
+        &self.tables
+    }
+
+    pub(crate) fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    pub(crate) fn dir(&self) -> &Arc<dyn Dir> {
+        &self.dir
+    }
+
+    pub(crate) fn reads(&self) -> Reads {
+        self.reads
+    }
+
+    pub(crate) fn meta_cache(&self) -> &Arc<RunMetaCache> {
+        &self.meta_cache
+    }
+
+    /// Returns a clone of this immutable version reading run files through `dir`
+    /// (for example an [`ExportAwareDir`](crate::reader::ExportAwareDir) that
+    /// falls back between `exports/` hard links and the partition directory).
+    pub fn with_dir(&self, dir: Arc<dyn Dir>) -> DiskVersion {
+        DiskVersion {
+            at: self.at,
+            tables: self.tables.clone(),
+            settings: self.settings.clone(),
+            active: self.active.clone(),
+            frozen: self.frozen.clone(),
+            runs: self.runs.clone(),
+            dir,
+            reads: self.reads,
+            cache: self.cache.clone(),
+            meta_cache: self.meta_cache.clone(),
+        }
+    }
+
+    /// Distinct `(FileId, byte_len)` pairs referenced by this version's
+    /// installed [`RunList`], sorted by [`FileId`].
+    pub fn file_sizes(&self) -> Vec<(FileId, u64)> {
+        let mut by_id: BTreeMap<FileId, u64> = BTreeMap::new();
+        for level in &self.runs.levels {
+            for slot in level {
+                match slot {
+                    LevelSlot::Run(g) => {
+                        for f in &g.files {
+                            by_id.entry(f.id).or_insert(f.len);
+                        }
+                    }
+                    LevelSlot::Merging(m) => {
+                        for g in &m.inputs {
+                            for f in &g.files {
+                                by_id.entry(f.id).or_insert(f.len);
+                            }
+                        }
+                        for f in &m.outputs {
+                            by_id.entry(f.id).or_insert(f.len);
+                        }
+                    }
+                }
+            }
+        }
+        by_id.into_iter().collect()
+    }
+
+    fn resolved_memtable_range(
+        &self,
+        table: TableId,
+        range: &KeyRange<'_>,
+    ) -> BTreeMap<Vec<u8>, Option<u64>> {
+        let lo = match range.start() {
+            Bound::Unbounded => Bound::Included(table.0.to_be_bytes().to_vec()),
+            Bound::Included(k) => Bound::Included(encode_key(table, k)),
+            Bound::Excluded(k) => Bound::Excluded(encode_key(table, k)),
+        };
+        let hi = match range.end() {
+            Bound::Unbounded => match table_end_key(table) {
+                Some(end) => Bound::Excluded(end),
+                None => Bound::Unbounded,
+            },
+            Bound::Included(k) => Bound::Included(encode_key(table, k)),
+            Bound::Excluded(k) => Bound::Excluded(encode_key(table, k)),
+        };
+        let empty = match (&lo, &hi) {
+            (Bound::Included(a), Bound::Included(b)) => a > b,
+            (Bound::Included(a) | Bound::Excluded(a), Bound::Included(b) | Bound::Excluded(b)) => {
+                a >= b
+            }
+            _ => false,
+        };
+        let mut resolved: BTreeMap<Vec<u8>, Option<u64>> = BTreeMap::new();
+        if empty {
+            return resolved;
+        }
+        let mut newer_ranges: Vec<&[(Vec<u8>, Vec<u8>)]> = Vec::new();
+        for mt in std::iter::once(&self.active).chain(self.frozen.iter()) {
+            for (ikey, entry) in mt.entries.range((lo.clone(), hi.clone())) {
+                if resolved.contains_key(ikey) {
+                    continue;
+                }
+                if newer_ranges.iter().any(|r| erase::covers(r, ikey)) {
+                    resolved.insert(ikey.clone(), None);
+                    continue;
+                }
+                let live_len = match entry {
+                    MemEntry::Put(v) | MemEntry::Add(v) => Some(v.len() as u64),
+                    MemEntry::Delete => None,
+                };
+                resolved.insert(ikey.clone(), live_len);
+            }
+            if !mt.ranges.is_empty() {
+                newer_ranges.push(&mt.ranges);
+            }
+        }
+        resolved
+    }
+
+    /// Estimates `(rows, logical_user_bytes)` contributed by in-memory tables
+    /// (`active` and `frozen`, newest-to-oldest) for `table` within forward `range`.
+    pub(crate) fn memtable_estimate(&self, table: TableId, range: &KeyRange<'_>) -> (u64, u64) {
+        let resolved = self.resolved_memtable_range(table, range);
+        let mut rows = 0u64;
+        let mut bytes = 0u64;
+        for (ikey, vlen) in resolved {
+            if let Some(vlen) = vlen {
+                rows = rows.saturating_add(1);
+                let klen = ikey.len().saturating_sub(2) as u64;
+                bytes = bytes.saturating_add(klen).saturating_add(vlen);
+            }
+        }
+        (rows, bytes)
+    }
+
+    /// Sorted live user keys in in-memory tables for `table` within forward `range`.
+    pub(crate) fn memtable_keys(&self, table: TableId, range: &KeyRange<'_>) -> Vec<Vec<u8>> {
+        let resolved = self.resolved_memtable_range(table, range);
+        resolved
+            .into_iter()
+            .filter_map(|(ikey, vlen)| vlen.and_then(|_| ikey.get(2..).map(<[u8]>::to_vec)))
+            .collect()
     }
 
     fn lanes_of(&self, table: TableId) -> usize {
@@ -1361,6 +1506,10 @@ pub struct DiskStoreHealth {
     pub refused_during_hold: u64,
     /// Whole-device write counters (`store_device_bytes_written`, `log_device_bytes_written`).
     pub writes: DeviceWriteTotals,
+    /// Reader views converted into hard-linked exports when the device view pool filled.
+    pub views_made_exports: u64,
+    /// Reader views revoked because the view pool or export budget could not retain them.
+    pub views_revoked_for_budget: u64,
     /// True when opened with the development `read_back_through_cache` fallback.
     pub read_back_through_cache: bool,
 }
@@ -1390,6 +1539,9 @@ pub struct DiskStore {
     pending_pieces: VecDeque<PlannedPiece>,
     merges_stalled: bool,
     extra_pinned: BTreeSet<FileId>,
+    reader_pinned: BTreeSet<FileId>,
+    views_made_exports: u64,
+    views_revoked_for_budget: u64,
     cache: Arc<BlockCache>,
     meta_cache: Arc<RunMetaCache>,
     prefetcher: PinnedPrefetcher,
@@ -1584,6 +1736,9 @@ impl DiskStore {
             pending_pieces: VecDeque::new(),
             merges_stalled: false,
             extra_pinned: BTreeSet::new(),
+            reader_pinned: BTreeSet::new(),
+            views_made_exports: 0,
+            views_revoked_for_budget: 0,
             cache: block_cache,
             meta_cache,
             prefetcher,
@@ -1879,16 +2034,11 @@ impl DiskStore {
         };
 
         let mut seals_counted = Vec::with_capacity(flush_res.newly_sealed.len());
+        let pinned = self.all_pinned();
         for seal in flush_res.newly_sealed {
             let counted = self
                 .checkpoints
-                .save_and_count_seal(
-                    &*self.dir,
-                    &mut self.levels,
-                    seal,
-                    &self.extra_pinned,
-                    reads,
-                )
+                .save_and_count_seal(&*self.dir, &mut self.levels, seal, &pinned, reads)
                 .map_err(cp_err_to_store)?;
             self.meta_cache.remove_many(&counted.removed_runs);
             seals_counted.push(counted);
@@ -1996,16 +2146,11 @@ impl DiskStore {
             intents_written.push(name);
         }
         let mut seals_counted = Vec::with_capacity(res.newly_sealed.len());
+        let pinned = self.all_pinned();
         for seal in res.newly_sealed {
             let counted = self
                 .checkpoints
-                .save_and_count_seal(
-                    &*self.dir,
-                    &mut self.levels,
-                    seal,
-                    &self.extra_pinned,
-                    reads,
-                )
+                .save_and_count_seal(&*self.dir, &mut self.levels, seal, &pinned, reads)
                 .map_err(cp_err_to_store)?;
             self.meta_cache.remove_many(&counted.removed_runs);
             seals_counted.push(counted);
@@ -2196,6 +2341,8 @@ impl DiskStore {
             refused_total: self.admission.refused_total(),
             refused_during_hold: self.admission.refused_during_hold(),
             writes: self.write_totals,
+            views_made_exports: self.views_made_exports,
+            views_revoked_for_budget: self.views_revoked_for_budget,
             read_back_through_cache: self.config.read_back_through_cache,
         }
     }
@@ -2354,10 +2501,60 @@ impl DiskStore {
         self.meta_cache.declared_bytes_for(&live)
     }
 
-    /// Extra externally pinned [`FileId`]s (reader views, exports, transfers) protected from
+    /// Extra externally pinned [`FileId`]s (transfers, maintenance) protected from
     /// checkpoint reclamation.
     pub fn extra_pinned_mut(&mut self) -> &mut BTreeSet<FileId> {
         &mut self.extra_pinned
+    }
+
+    /// Replaces the set of [`FileId`]s currently held by live pooled reader views
+    /// (typically from [`ViewPool::pinned_files`](crate::reader::ViewPool::pinned_files))
+    /// so checkpoint reclamation never unlinks them from the partition directory.
+    pub fn set_reader_pins(&mut self, pinned: BTreeSet<FileId>) {
+        self.reader_pinned = pinned;
+    }
+
+    /// Updates the reader view-pool counters exported in [`DiskStoreHealth`].
+    pub fn set_reader_health_counts(
+        &mut self,
+        views_made_exports: u64,
+        views_revoked_for_budget: u64,
+    ) {
+        self.views_made_exports = views_made_exports;
+        self.views_revoked_for_budget = views_revoked_for_budget;
+    }
+
+    /// Underlying partition store directory.
+    pub fn dir(&self) -> &Arc<dyn Dir> {
+        &self.dir
+    }
+
+    /// Returns an immutable disk-only [`DiskVersion`] over the currently installed
+    /// [`RunList`] (with empty in-memory tables), suitable for publishing as a
+    /// checkpoint snapshot to [`Readers::publish_checkpoint`](crate::reader::Readers::publish_checkpoint).
+    pub fn checkpoint_version(&self) -> DiskVersion {
+        let runs = self.levels.installed();
+        DiskVersion {
+            at: Lsn(runs.position),
+            tables: self.specs.clone().into(),
+            settings: self.settings.clone(),
+            active: Arc::new(MemTable::default()),
+            frozen: Arc::from(Vec::new()),
+            runs,
+            dir: self.dir.clone(),
+            reads: self.config.reads(),
+            cache: self.cache.clone(),
+            meta_cache: self.meta_cache.clone(),
+        }
+    }
+
+    fn all_pinned(&self) -> BTreeSet<FileId> {
+        if self.reader_pinned.is_empty() {
+            return self.extra_pinned.clone();
+        }
+        let mut combined = self.extra_pinned.clone();
+        combined.extend(self.reader_pinned.iter().copied());
+        combined
     }
 
     /// Computes the current [`DiskAccount`] given active `bound_threads` (pass

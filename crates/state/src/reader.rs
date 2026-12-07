@@ -80,7 +80,22 @@ use zr_core::{
 };
 use zr_io::Clock;
 
+use crate::format::FileId;
 use crate::sync::{Arc, AtomicBool, AtomicU8, AtomicU64, Condvar, Mutex, Ordering, RwLock, fence};
+
+#[cfg(not(all(test, loom)))]
+mod disk_view;
+#[cfg(not(all(test, loom)))]
+mod pool;
+
+#[cfg(not(all(test, loom)))]
+pub use disk_view::{DiskSnapshot, ExportAwareDir};
+#[cfg(not(all(test, loom)))]
+pub use pool::{
+    DEFAULT_EXPORT_HOLD, DEFAULT_SCAN_HOLD, DEFAULT_VIEW_HOLD, EXPORT_SUBDIR, EnforceOutcome,
+    ExportLease, PartitionPoolStats, ViewPool, ViewPoolStats, cleanup_export_dir,
+    default_export_bytes,
+};
 
 // ---- What a version tells its readers.
 
@@ -133,6 +148,13 @@ pub trait Snapshot: Send + Sync + 'static {
 
     /// About how many records `range` holds, and how many bytes.
     fn estimate(&self, table: TableId, range: KeyRange<'_>) -> Result<Estimate, ReadError>;
+
+    /// Distinct on-disk run files `(id, byte_len)` referenced by this snapshot.
+    ///
+    /// In-memory snapshots hold no run files and return an empty slice.
+    fn run_files(&self) -> &[(FileId, u64)] {
+        &[]
+    }
 }
 
 /// About how many records a range holds, and how many bytes of keys and
@@ -276,6 +298,9 @@ pub enum ReadError {
     /// Every slot of the reader keeps a version that a view still names, so
     /// no new version can be held. Views given back free their slots.
     Overloaded,
+    /// An explicit export was refused at its start because the partition's
+    /// `export_bytes` budget could not accommodate it.
+    ExportFull,
     /// The store has no table of this id and kind.
     Table(TableId),
     /// The store could not read what was asked: its disk failed or its data
@@ -295,6 +320,7 @@ impl fmt::Display for ReadError {
                 write!(f, "the store has reached only {}", behind.reached)
             }
             ReadError::Overloaded => f.write_str("every slot of the reader holds a version"),
+            ReadError::ExportFull => f.write_str("the partition export budget is full"),
             ReadError::Table(table) => write!(f, "no table {} of this kind", table.0),
             ReadError::Failed(why) => write!(f, "the store could not read: {why}"),
         }
@@ -377,6 +403,9 @@ const REASONS: u64 = 3 << REASON_SHIFT;
 /// it. A hold without the bit is kept when its last view goes, for the
 /// next view of the same version.
 const STALE: u64 = 1 << 54;
+/// The hold's run files are backed by hard links under `export_bytes` rather
+/// than counted against the device's `view_pool_bytes`.
+const EXPORTED: u64 = 1 << 55;
 
 fn calls(word: u64) -> u64 {
     word & CALLS
@@ -426,12 +455,17 @@ struct Hold {
     generation: AtomicU64,
     kind: AtomicU8,
     position: AtomicU64,
+    opened: AtomicU64,
     deadline: AtomicU64,
     /// The versions this slot has handed back, over all its holds.
     handed: AtomicU64,
     /// Times the lock under the version was found taken when the word said
     /// it was free: never, which the models prove.
     stalls: AtomicU64,
+    #[cfg(not(all(test, loom)))]
+    has_export: std::sync::atomic::AtomicBool,
+    #[cfg(not(all(test, loom)))]
+    export_lease: std::sync::Mutex<Option<ExportLease>>,
 }
 
 impl Hold {
@@ -442,22 +476,35 @@ impl Hold {
             generation: AtomicU64::new(0),
             kind: AtomicU8::new(0),
             position: AtomicU64::new(0),
+            opened: AtomicU64::new(0),
             deadline: AtomicU64::new(0),
             handed: AtomicU64::new(0),
             stalls: AtomicU64::new(0),
+            #[cfg(not(all(test, loom)))]
+            has_export: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(not(all(test, loom)))]
+            export_lease: std::sync::Mutex::new(None),
         }
     }
 
     /// Sets a claimed slot up to keep `published` for a view, which the
     /// caller is given.
-    fn set_up(&self, published: &Published, kind: Kind, deadline: Nanos) {
+    fn set_up(
+        &self,
+        published: &Published,
+        kind: Kind,
+        opened: Nanos,
+        deadline: Nanos,
+        extra: u64,
+    ) {
         self.generation
             .store(published.generation, Ordering::Relaxed);
         self.kind.store(kind as u8, Ordering::Relaxed);
         self.position.store(published.position.0, Ordering::Relaxed);
+        self.opened.store(opened, Ordering::Relaxed);
         self.deadline.store(deadline, Ordering::Relaxed);
         self.write_version(Some(published.version.clone()));
-        self.word.store(LIVE | VIEW, Ordering::Release);
+        self.word.store(LIVE | VIEW | extra, Ordering::Release);
     }
 
     /// Writes the version. The word has shown that no call is in flight and
@@ -583,9 +630,15 @@ impl Hold {
     /// no call in flight the revoker hands the version back itself;
     /// otherwise the last call to leave does. Never waits.
     fn revoke(&self, why: u64) -> bool {
+        self.revoke_masked(why, 0)
+    }
+
+    /// Sets the mark like [`Hold::revoke`], failing if any bit in `forbid` is
+    /// already set on `word`.
+    fn revoke_masked(&self, why: u64, forbid: u64) -> bool {
         let mut word = self.word.load(Ordering::Relaxed);
         loop {
-            if word & LIVE == 0 || word & MARK != 0 {
+            if word & LIVE == 0 || word & MARK != 0 || word & forbid != 0 {
                 return false;
             }
             match self.word.compare_exchange_weak(
@@ -611,6 +664,18 @@ impl Hold {
         let version = self.write_version(None);
         self.handed.fetch_add(1, Ordering::Relaxed);
         drop(version);
+        #[cfg(not(all(test, loom)))]
+        if self
+            .has_export
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            let lease = self
+                .export_lease
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            drop(lease);
+        }
         let before = self.word.fetch_or(GONE, Ordering::AcqRel);
         if views(before) == 0 {
             self.free();
@@ -698,8 +763,11 @@ struct Shared {
     scans: AtomicU64,
     revoked_time: AtomicU64,
     revoked_budget: AtomicU64,
+    views_made_exports: AtomicU64,
     refused_full: AtomicU64,
     made: AtomicU64,
+    #[cfg(not(all(test, loom)))]
+    export_gate: std::sync::Mutex<Option<std::sync::Arc<dyn pool::ExportGate>>>,
 }
 
 impl Shared {
@@ -774,15 +842,25 @@ impl Shared {
     /// scan writes nothing to the holds it passes. Returns whether this
     /// revoked it.
     fn revoke_if(&self, hold: &Arc<Hold>, why: u64, due: impl Fn(&Hold) -> bool) -> bool {
+        self.revoke_if_masked(hold, why, 0, due)
+    }
+
+    fn revoke_if_masked(
+        &self,
+        hold: &Arc<Hold>,
+        why: u64,
+        forbid: u64,
+        due: impl Fn(&Hold) -> bool,
+    ) -> bool {
         let word = hold.word.load(Ordering::Acquire);
-        if word & LIVE == 0 || word & MARK != 0 || !due(hold) {
+        if word & LIVE == 0 || word & MARK != 0 || word & forbid != 0 || !due(hold) {
             return false;
         }
         if !hold.add_view() {
             return false;
         }
         let pinned = view_of(hold);
-        let revoked = due(hold) && hold.revoke(why);
+        let revoked = due(hold) && hold.revoke_masked(why, forbid);
         drop(pinned);
         revoked
     }
@@ -827,6 +905,158 @@ impl Shared {
             }
         }
         any
+    }
+}
+
+#[cfg(not(all(test, loom)))]
+pub(crate) struct LivePooledHold {
+    pub(crate) slot: usize,
+    pub(crate) generation: u64,
+    pub(crate) opened: Nanos,
+    pub(crate) position: u64,
+    pub(crate) files: Vec<(FileId, u64)>,
+}
+
+#[cfg(not(all(test, loom)))]
+impl Shared {
+    fn has_export_gate(&self) -> bool {
+        self.export_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    fn export_gate(&self) -> Option<std::sync::Arc<dyn pool::ExportGate>> {
+        self.export_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn live_pooled_holds(&self) -> Vec<LivePooledHold> {
+        let mut out = Vec::new();
+        for (slot, hold) in self.holds.iter().enumerate() {
+            let word = hold.word.load(Ordering::Acquire);
+            if word & LIVE == 0 || word & MARK != 0 || word & EXPORTED != 0 {
+                continue;
+            }
+            if !hold.add_view() {
+                continue;
+            }
+            let _pin = view_of(hold);
+            if !matches!(hold.enter(), Entry::In) {
+                continue;
+            }
+            let _leave = Leave(hold);
+            if hold.word.load(Ordering::Acquire) & EXPORTED != 0 {
+                continue;
+            }
+            let files = {
+                let guard = hold.version.read().unwrap_or_else(PoisonError::into_inner);
+                let Some(version) = guard.as_deref() else {
+                    continue;
+                };
+                version.run_files().to_vec()
+            };
+            out.push(LivePooledHold {
+                slot,
+                generation: hold.generation.load(Ordering::Relaxed),
+                opened: hold.opened.load(Ordering::Relaxed),
+                position: hold.position.load(Ordering::Relaxed),
+                files,
+            });
+        }
+        out
+    }
+
+    pub(crate) fn force_housekeep_time(&self, now: Nanos) {
+        for hold in self.holds.iter() {
+            if self.revoke_if(hold, REASON_TIME, |h| {
+                now >= h.deadline.load(Ordering::Relaxed)
+            }) {
+                self.revoked_time.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(crate) fn promote_slot_to_export(
+        &self,
+        slot: usize,
+        generation: u64,
+        lease: ExportLease,
+    ) -> Result<(), Option<ExportLease>> {
+        let Some(hold) = self.holds.get(slot) else {
+            return Err(Some(lease));
+        };
+        if !hold.add_view() {
+            return Err(Some(lease));
+        }
+        let mut slot_lease = hold
+            .export_lease
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let word = hold.word.load(Ordering::Acquire);
+        if hold.generation.load(Ordering::Relaxed) != generation
+            || word & LIVE == 0
+            || word & MARK != 0
+            || word & EXPORTED != 0
+        {
+            drop(slot_lease);
+            hold.drop_view();
+            return Err(Some(lease));
+        }
+        *slot_lease = Some(lease);
+        hold.has_export
+            .store(true, std::sync::atomic::Ordering::Release);
+        let mut cur = word;
+        let promoted = loop {
+            if cur & LIVE == 0 || cur & MARK != 0 || cur & EXPORTED != 0 {
+                break false;
+            }
+            match hold.word.compare_exchange_weak(
+                cur,
+                cur | EXPORTED | STALE,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break true,
+                Err(now) => cur = now,
+            }
+        };
+        if !promoted {
+            let back = slot_lease.take();
+            hold.has_export
+                .store(false, std::sync::atomic::Ordering::Release);
+            drop(slot_lease);
+            hold.drop_view();
+            return Err(back);
+        }
+        let kind_idx = hold.kind.load(Ordering::Relaxed) as usize;
+        drop(slot_lease);
+        if let Some(current) = self.current.get(kind_idx) {
+            let named = (generation << SLOT_BITS) | slot as u64;
+            let _ = current.compare_exchange(named, 0, Ordering::AcqRel, Ordering::Relaxed);
+        }
+        self.views_made_exports.fetch_add(1, Ordering::Relaxed);
+        hold.drop_view();
+        Ok(())
+    }
+
+    pub(crate) fn revoke_slot_for_budget(&self, slot: usize, generation: u64) -> bool {
+        let Some(hold) = self.holds.get(slot) else {
+            return false;
+        };
+        let revoked = self.revoke_if_masked(hold, REASON_BUDGET, EXPORTED, |h| {
+            h.generation.load(Ordering::Relaxed) == generation
+        });
+        if revoked {
+            self.revoked_budget.fetch_add(1, Ordering::Relaxed);
+        }
+        revoked
+    }
+
+    pub(crate) fn revoked_budget_count(&self) -> u64 {
+        self.revoked_budget.load(Ordering::Relaxed)
     }
 }
 
@@ -876,8 +1106,11 @@ impl Readers {
                 scans: AtomicU64::new(0),
                 revoked_time: AtomicU64::new(0),
                 revoked_budget: AtomicU64::new(0),
+                views_made_exports: AtomicU64::new(0),
                 refused_full: AtomicU64::new(0),
                 made: AtomicU64::new(0),
+                #[cfg(not(all(test, loom)))]
+                export_gate: std::sync::Mutex::new(None),
             }),
         }
     }
@@ -1055,7 +1288,7 @@ impl Readers {
             .iter()
             .filter(|hold| {
                 let word = hold.word.load(Ordering::Acquire);
-                word & LIVE != 0 && word & MARK == 0
+                word & LIVE != 0 && word & MARK == 0 && word & EXPORTED == 0
             })
             .min_by_key(|hold| hold.position.load(Ordering::Relaxed))
         {
@@ -1063,7 +1296,7 @@ impl Readers {
             if held <= s.view_bytes {
                 break;
             }
-            if s.revoke_if(oldest, REASON_BUDGET, over) {
+            if s.revoke_if_masked(oldest, REASON_BUDGET, EXPORTED, over) {
                 s.revoked_budget.fetch_add(1, Ordering::Relaxed);
                 revoked += 1;
             }
@@ -1160,6 +1393,25 @@ impl Readers {
     pub fn stats(&self) -> ReaderStats {
         self.reader().stats()
     }
+
+    #[cfg(not(all(test, loom)))]
+    pub(crate) fn attach_export_gate(&self, gate: std::sync::Arc<dyn pool::ExportGate>) {
+        *self
+            .shared
+            .export_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(gate);
+    }
+
+    #[cfg(not(all(test, loom)))]
+    pub(crate) fn shared_handle(&self) -> Arc<Shared> {
+        self.shared.clone()
+    }
+
+    #[cfg(not(all(test, loom)))]
+    pub(crate) fn view_hold_ns(&self) -> Nanos {
+        self.shared.view_hold
+    }
 }
 
 impl Drop for Readers {
@@ -1184,8 +1436,15 @@ pub struct ReaderStats {
     pub scans: u64,
     /// Holds revoked past their time.
     pub revoked_time: u64,
-    /// Holds revoked because the views kept too much memory.
+    /// Holds revoked because the views kept too much memory or exceeded the
+    /// device view pool budget.
     pub revoked_budget: u64,
+    /// Views converted into hard-linked exports when the device view pool
+    /// reached its limit.
+    pub views_made_exports: u64,
+    /// Holds revoked for memory or device view pool budget (matches
+    /// `revoked_budget`).
+    pub views_revoked_for_budget: u64,
     /// Views refused because every slot held a version.
     pub refused_full: u64,
     /// Holds made. A view of a version a hold keeps, even one that no view
@@ -1268,18 +1527,26 @@ impl Reader {
 
     fn take(&self, kind: Kind) -> Result<View, ReadError> {
         let s = &*self.shared;
-        let newest = s.generation(kind).load(Ordering::Acquire);
-        let current = s.current[kind as usize].load(Ordering::Acquire);
-        if newest != 0 && current >> SLOT_BITS == newest {
-            let hold = &s.holds[(current & SLOT_MASK) as usize];
-            if hold.add_view() {
-                let view = view_of(hold);
-                // The slot may have been freed and kept since `current` was
-                // read; the view added keeps it, so this is checked once.
-                if hold.generation.load(Ordering::Relaxed) == newest
-                    && hold.kind.load(Ordering::Relaxed) == kind as u8
-                {
-                    return Ok(view);
+        #[cfg(not(all(test, loom)))]
+        let gated_export = kind == Kind::Export && s.has_export_gate();
+        #[cfg(all(test, loom))]
+        let gated_export = false;
+        if !gated_export {
+            let newest = s.generation(kind).load(Ordering::Acquire);
+            let current = s.current[kind as usize].load(Ordering::Acquire);
+            if newest != 0 && current >> SLOT_BITS == newest {
+                let hold = &s.holds[(current & SLOT_MASK) as usize];
+                if hold.add_view() {
+                    let view = view_of(hold);
+                    // The slot may have been freed and kept since `current` was
+                    // read, or promoted to an export; the view added keeps it,
+                    // so this is checked once.
+                    if hold.generation.load(Ordering::Relaxed) == newest
+                        && hold.kind.load(Ordering::Relaxed) == kind as u8
+                        && hold.word.load(Ordering::Acquire) & EXPORTED == 0
+                    {
+                        return Ok(view);
+                    }
                 }
             }
         }
@@ -1306,16 +1573,29 @@ impl Reader {
         let Some(published) = published else {
             return Err(ReadError::Behind(Behind { reached: Lsn::ZERO }));
         };
+        #[cfg(not(all(test, loom)))]
+        let export_gate = if kind == Kind::Export {
+            s.export_gate()
+        } else {
+            None
+        };
+        #[cfg(not(all(test, loom)))]
+        let gated_export = export_gate.is_some();
+        #[cfg(all(test, loom))]
+        let gated_export = false;
         let current = &s.current[kind as usize];
-        let now_current = current.load(Ordering::Relaxed);
-        if now_current >> SLOT_BITS == published.generation {
-            let hold = &s.holds[(now_current & SLOT_MASK) as usize];
-            if hold.add_view() {
-                let view = view_of(hold);
-                if hold.generation.load(Ordering::Relaxed) == published.generation
-                    && hold.kind.load(Ordering::Relaxed) == kind as u8
-                {
-                    return Ok(view);
+        if !gated_export {
+            let now_current = current.load(Ordering::Relaxed);
+            if now_current >> SLOT_BITS == published.generation {
+                let hold = &s.holds[(now_current & SLOT_MASK) as usize];
+                if hold.add_view() {
+                    let view = view_of(hold);
+                    if hold.generation.load(Ordering::Relaxed) == published.generation
+                        && hold.kind.load(Ordering::Relaxed) == kind as u8
+                        && hold.word.load(Ordering::Acquire) & EXPORTED == 0
+                    {
+                        return Ok(view);
+                    }
                 }
             }
         }
@@ -1332,8 +1612,29 @@ impl Reader {
                     .compare_exchange(0, CLAIM, Ordering::Acquire, Ordering::Relaxed)
                     .is_ok()
                 {
-                    let deadline = s.clock.now().saturating_add(s.hold_time(kind));
-                    hold.set_up(&published, kind, deadline);
+                    let opened = s.clock.now();
+                    let deadline = opened.saturating_add(s.hold_time(kind));
+                    #[cfg(not(all(test, loom)))]
+                    if let Some(gate) = &export_gate {
+                        let lease = match gate.acquire_explicit(published.version.run_files()) {
+                            Ok(lease) => lease,
+                            Err(err) => {
+                                hold.free();
+                                return Err(err);
+                            }
+                        };
+                        *hold
+                            .export_lease
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) = Some(lease);
+                        hold.has_export
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        hold.set_up(&published, kind, opened, deadline, EXPORTED | STALE);
+                        s.hint.store((index + 1) as u64, Ordering::Relaxed);
+                        s.made.fetch_add(1, Ordering::Relaxed);
+                        return Ok(view_of(hold));
+                    }
+                    hold.set_up(&published, kind, opened, deadline, 0);
                     s.hint.store((index + 1) as u64, Ordering::Relaxed);
                     current.store(
                         (published.generation << SLOT_BITS) | index as u64,
@@ -1373,10 +1674,13 @@ impl Reader {
     /// The readers' counters, read at once.
     pub fn stats(&self) -> ReaderStats {
         let s = &*self.shared;
+        let revoked_budget = s.revoked_budget.load(Ordering::Relaxed);
         let mut stats = ReaderStats {
             scans: s.scans.load(Ordering::Relaxed),
             revoked_time: s.revoked_time.load(Ordering::Relaxed),
-            revoked_budget: s.revoked_budget.load(Ordering::Relaxed),
+            revoked_budget,
+            views_made_exports: s.views_made_exports.load(Ordering::Relaxed),
+            views_revoked_for_budget: revoked_budget,
             refused_full: s.refused_full.load(Ordering::Relaxed),
             made: s.made.load(Ordering::Relaxed),
             held_bytes: s.held.load(Ordering::Relaxed),
@@ -1426,6 +1730,13 @@ impl View {
     /// revoked at the latest.
     pub fn deadline(&self) -> Nanos {
         self.deadline
+    }
+
+    /// Whether this view's run files are backed by hard links under the
+    /// partition's `export_bytes` budget (either opened as an explicit export
+    /// or converted when the device view pool filled).
+    pub fn is_exported(&self) -> bool {
+        self.hold.word.load(Ordering::Acquire) & EXPORTED != 0
     }
 
     /// Copies the value under `key` into `out`. Returns whether there was
@@ -1810,10 +2121,21 @@ mod tests {
 
     #[test]
     fn the_word_keeps_calls_views_and_marks_apart() {
-        let word = LIVE | MARK | (REASON_BUDGET << REASON_SHIFT) | (3 * VIEW) | (2 * CALL);
+        let word = LIVE
+            | MARK
+            | STALE
+            | EXPORTED
+            | (REASON_BUDGET << REASON_SHIFT)
+            | (3 * VIEW)
+            | (2 * CALL);
         assert_eq!(calls(word), 2);
         assert_eq!(views(word), 3);
         assert_eq!(reason(word), ExpiredReason::Budget);
+        assert_ne!(word & EXPORTED, 0);
+        assert_eq!(
+            EXPORTED & (LIVE | MARK | GONE | CLAIM | STALE | REASONS | VIEWS | CALLS),
+            0
+        );
         assert_eq!(
             reason(LIVE | MARK | (REASON_CLOSED << REASON_SHIFT)),
             ExpiredReason::Closed
