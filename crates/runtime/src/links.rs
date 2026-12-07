@@ -5277,7 +5277,8 @@ impl Drop for InConnGuard<'_> {
 fn handle_rdma_node_frame(
     state: &State,
     slot: &Slot,
-    conn: &ReadConn,
+    peer: u16,
+    tls: bool,
     frame: &[u8],
     batch: &mut ReaderBatch<'_>,
 ) -> bool {
@@ -5296,14 +5297,14 @@ fn handle_rdma_node_frame(
         Decoded::UnknownSubKind(_) => {
             state.skipped.fetch_add(1, Ordering::Relaxed);
             if layer.is_active() {
-                layer.on_decoded_control(conn.peer, decoded);
+                layer.on_decoded_control(peer, decoded);
             }
             true
         }
         Decoded::Frame(ctrl) => {
             if matches!(ctrl, ControlFrame::Offer(_))
-                && !conn.tls
-                && !state.matches_record_ip(conn.peer, slot.from)
+                && !tls
+                && !state.matches_record_ip(peer, slot.from)
             {
                 state.refused.fetch_add(1, Ordering::Relaxed);
                 return false;
@@ -5314,19 +5315,19 @@ fn handle_rdma_node_frame(
                         // Rule 5: flush all preceding TCP messages before opening
                         // the lane's RDMA receive gate.
                         batch.flush();
-                        if !layer.try_open_switch_gate_sync(conn.peer, session_id, lane) {
+                        if !layer.try_open_switch_gate_sync(peer, session_id, lane) {
                             layer.on_decoded_control(
-                                conn.peer,
+                                peer,
                                 Decoded::Frame(ControlFrame::Switch { session_id, lane }),
                             );
                         }
                     }
                     ControlFrame::Down { .. } => {
                         batch.flush();
-                        layer.on_decoded_control(conn.peer, Decoded::Frame(ctrl));
+                        layer.on_decoded_control(peer, Decoded::Frame(ctrl));
                     }
                     other => {
-                        layer.on_decoded_control(conn.peer, Decoded::Frame(other));
+                        layer.on_decoded_control(peer, Decoded::Frame(other));
                     }
                 }
             } else {
@@ -5349,7 +5350,7 @@ fn handle_rdma_node_frame(
                 if let Some(frame_out) = reply {
                     let out = read_lock(&state.peers)
                         .entries
-                        .get(&conn.peer)
+                        .get(&peer)
                         .map(|e| e.out.clone());
                     if let Some(out) = out {
                         out.push_reply_control(frame_out.to_wire());
@@ -5433,7 +5434,8 @@ fn read<S: LinkStream + ?Sized>(
                         return;
                     }
                     let frame = rbuf.take_slice(len);
-                    if !handle_rdma_node_frame(state, slot, &conn, frame, &mut batch) {
+                    if !handle_rdma_node_frame(state, slot, conn.peer, conn.tls, frame, &mut batch)
+                    {
                         return;
                     }
                     idle_by = idle_deadline(idle_timeout);
@@ -5904,19 +5906,21 @@ fn send_rdma(state: &State, mut spec: SpawnSpec, mut driver: Box<dyn PeerDriver>
 
     let is_stopping = || state.stop.load(Ordering::Relaxed) || peer_stop.load(Ordering::Relaxed);
     let notify_tcp =
-        |driver: &mut dyn PeerDriver, tcp_up: &mut bool, tcp_ver: &mut u16, up: bool, ver: u16| {
-            if *tcp_up != up || (up && *tcp_ver != ver) {
+        |driver: &mut dyn PeerDriver, tcp_up: &mut bool, tcp_ver: &mut u16, ver: Option<u16>| {
+            let up = ver.is_some();
+            let next_ver = ver.unwrap_or(*tcp_ver);
+            if *tcp_up != up || (up && *tcp_ver != next_ver) {
                 *tcp_up = up;
-                *tcp_ver = ver;
-                driver.set_tcp_connection(up, ver);
+                *tcp_ver = next_ver;
+                driver.set_tcp_connection(up, next_ver);
                 if let Some(ref l) = layer {
-                    l.set_tcp_out(to, up, ver);
+                    l.set_tcp_out(to, up, next_ver);
                 }
             }
         };
     let finish = |driver: &mut dyn PeerDriver, tcp_up: &mut bool, tcp_ver: &mut u16| {
         drop_slot_on_exit(state, &out);
-        notify_tcp(driver, tcp_up, tcp_ver, false, *tcp_ver);
+        notify_tcp(driver, tcp_up, tcp_ver, None);
         driver.hand_over_on_exit(Instant::now());
         for r in &out.route {
             r.store(TRANSPORT_TCP, Ordering::Release);
@@ -5929,7 +5933,7 @@ fn send_rdma(state: &State, mut spec: SpawnSpec, mut driver: Box<dyn PeerDriver>
             return;
         }
         if revalidate_conn(state, &out, &target, &target_gen) {
-            notify_tcp(&mut *driver, &mut tcp_up, &mut tcp_ver, false, tcp_ver);
+            notify_tcp(&mut *driver, &mut tcp_up, &mut tcp_ver, None);
             backoff = FIRST_BACKOFF;
             retry_at = Instant::now();
         }
@@ -5942,24 +5946,26 @@ fn send_rdma(state: &State, mut spec: SpawnSpec, mut driver: Box<dyn PeerDriver>
             let mut slot = out.lock_writer(state);
             if slot.broken {
                 slot.broken = false;
-                notify_tcp(&mut *driver, &mut tcp_up, &mut tcp_ver, false, tcp_ver);
+                notify_tcp(&mut *driver, &mut tcp_up, &mut tcp_ver, None);
                 retry_at = Instant::now() + backoff;
             }
             if slot.has_pending() {
                 if let Err(dead) = drain_pending(state, &mut slot, &is_stopping, link_spin) {
                     drop(slot);
                     drop(dead);
-                    notify_tcp(&mut *driver, &mut tcp_up, &mut tcp_ver, false, tcp_ver);
+                    notify_tcp(&mut *driver, &mut tcp_up, &mut tcp_ver, None);
                     retry_at = Instant::now() + backoff;
                     allow_spin = false;
                     continue;
                 }
                 did_work = true;
             }
-            match slot.conn.as_ref().map(|c| c.version) {
-                Some(ver) => notify_tcp(&mut *driver, &mut tcp_up, &mut tcp_ver, true, ver),
-                None => notify_tcp(&mut *driver, &mut tcp_up, &mut tcp_ver, false, tcp_ver),
-            }
+            notify_tcp(
+                &mut *driver,
+                &mut tcp_up,
+                &mut tcp_ver,
+                slot.conn.as_ref().map(|c| c.version),
+            );
             let now = Instant::now();
             driver.step_tcp_and_transitions(now, &mut batch);
             if !batch.is_empty() && slot.conn.is_some() {
@@ -5972,7 +5978,7 @@ fn send_rdma(state: &State, mut spec: SpawnSpec, mut driver: Box<dyn PeerDriver>
                         sync_slot_routes(&out, &mut slot, &*driver);
                         drop(slot);
                         drop(dead);
-                        notify_tcp(&mut *driver, &mut tcp_up, &mut tcp_ver, false, tcp_ver);
+                        notify_tcp(&mut *driver, &mut tcp_up, &mut tcp_ver, None);
                         retry_at = Instant::now() + backoff;
                         allow_spin = false;
                         continue;
@@ -6043,7 +6049,7 @@ fn send_rdma(state: &State, mut spec: SpawnSpec, mut driver: Box<dyn PeerDriver>
                             slot.conn = Some(opened);
                             slot.broken = false;
                         }
-                        notify_tcp(&mut *driver, &mut tcp_up, &mut tcp_ver, true, ver);
+                        notify_tcp(&mut *driver, &mut tcp_up, &mut tcp_ver, Some(ver));
                         allow_spin = true;
                         continue;
                     }
@@ -6098,7 +6104,7 @@ fn send_rdma(state: &State, mut spec: SpawnSpec, mut driver: Box<dyn PeerDriver>
                 allow_spin = false;
                 if has_conn {
                     if revalidate_conn(state, &out, &target, &target_gen) {
-                        notify_tcp(&mut *driver, &mut tcp_up, &mut tcp_ver, false, tcp_ver);
+                        notify_tcp(&mut *driver, &mut tcp_up, &mut tcp_ver, None);
                         backoff = FIRST_BACKOFF;
                         retry_at = Instant::now();
                     } else {
@@ -6109,7 +6115,7 @@ fn send_rdma(state: &State, mut spec: SpawnSpec, mut driver: Box<dyn PeerDriver>
                             {
                                 drop(slot);
                                 drop(dead);
-                                notify_tcp(&mut *driver, &mut tcp_up, &mut tcp_ver, false, tcp_ver);
+                                notify_tcp(&mut *driver, &mut tcp_up, &mut tcp_ver, None);
                                 retry_at = Instant::now() + backoff;
                             } else {
                                 allow_spin = true;
@@ -6120,7 +6126,7 @@ fn send_rdma(state: &State, mut spec: SpawnSpec, mut driver: Box<dyn PeerDriver>
                             let dead = slot.conn.take();
                             drop(slot);
                             drop(dead);
-                            notify_tcp(&mut *driver, &mut tcp_up, &mut tcp_ver, false, tcp_ver);
+                            notify_tcp(&mut *driver, &mut tcp_up, &mut tcp_ver, None);
                             retry_at = Instant::now() + backoff;
                         }
                     }

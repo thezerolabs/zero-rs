@@ -3573,13 +3573,13 @@ impl<V: Verbs> PeerSender<V> {
                     }
                 }
                 Transport::Holding(old_id) if old_id != target.session_id => {
-                    l.deferred_switch = Some(target);
+                    l.deferred_switch = Some(Arc::clone(&target));
                     SwitchAction::None
                 }
                 Transport::Holding(_) => SwitchAction::DropSwitch,
                 Transport::Rdma(cur_id) if cur_id == target.session_id => SwitchAction::None,
                 Transport::Rdma(_) => {
-                    l.deferred_switch = Some(target);
+                    l.deferred_switch = Some(Arc::clone(&target));
                     SwitchAction::None
                 }
             }

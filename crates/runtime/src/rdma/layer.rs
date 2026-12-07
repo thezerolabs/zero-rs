@@ -14,9 +14,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use zr_io::rdma::Unavailable;
 use zr_io::rdma::buffers::{Shape, check_memlock, cq_entries, memlock_limit_kib, self_test};
 use zr_io::rdma::frame::Lane;
-use zr_io::rdma::loader::Unavailable;
 use zr_io::rdma::net::{Sysfs, interface_of};
 use zr_io::rdma::verbs::{GidKind, LibVerbs, LinkLayer, Route, Verbs};
 
@@ -75,7 +75,13 @@ pub(crate) trait DirectLane: Send + Sync {
     fn disarm(&self);
 }
 
-impl<V: Verbs + Send + Sync + 'static> DirectLane for DirectLanePoster<V> {
+impl<V: Verbs + Send + Sync + 'static> DirectLane for DirectLanePoster<V>
+where
+    V::Context: Send,
+    V::Pd: Send,
+    V::Cq: Send,
+    V::Channel: Send,
+{
     #[inline]
     fn try_post(&self, messages: &[(u16, Bytes)], now: Instant) -> DirectPostOutcome {
         DirectLanePoster::try_post(self, messages, now)
@@ -98,7 +104,13 @@ pub(crate) trait PeerDriver: Send {
     fn hand_over_on_exit(&mut self, now: Instant);
 }
 
-impl<V: Verbs + Send + 'static> PeerDriver for PeerSender<V> {
+impl<V: Verbs + Send + 'static> PeerDriver for PeerSender<V>
+where
+    V::Context: Send,
+    V::Pd: Send,
+    V::Cq: Send,
+    V::Channel: Send,
+{
     #[inline]
     fn set_tcp_connection(&mut self, connected: bool, version: u16) {
         PeerSender::set_tcp_connection(self, connected, version);
@@ -199,12 +211,24 @@ impl RdmaProvider {
     }
 
     /// Provider wrapping `verbs` and `sysfs` with default test options.
-    pub fn from_verbs<V: Verbs + Clone + Send + Sync + 'static>(verbs: V, sysfs: Sysfs) -> Self {
+    pub fn from_verbs<V: Verbs + Clone + Send + Sync + 'static>(verbs: V, sysfs: Sysfs) -> Self
+    where
+        V::Context: Send,
+        V::Pd: Send,
+        V::Cq: Send,
+        V::Channel: Send,
+    {
         Self::custom(RdmaTestConfig::new(verbs, sysfs))
     }
 
     /// Provider wrapping a fully customized [`RdmaTestConfig`].
-    pub fn custom<V: Verbs + Clone + Send + Sync + 'static>(cfg: RdmaTestConfig<V>) -> Self {
+    pub fn custom<V: Verbs + Clone + Send + Sync + 'static>(cfg: RdmaTestConfig<V>) -> Self
+    where
+        V::Context: Send,
+        V::Pd: Send,
+        V::Cq: Send,
+        V::Channel: Send,
+    {
         Self {
             opener: Arc::new(CustomOpener(cfg)),
         }
@@ -299,7 +323,13 @@ impl ProviderOpener for SystemOpener {
 
 struct CustomOpener<V>(RdmaTestConfig<V>);
 
-impl<V: Verbs + Clone + Send + Sync + 'static> ProviderOpener for CustomOpener<V> {
+impl<V: Verbs + Clone + Send + Sync + 'static> ProviderOpener for CustomOpener<V>
+where
+    V::Context: Send,
+    V::Pd: Send,
+    V::Cq: Send,
+    V::Channel: Send,
+{
     fn open(&self, params: StartParams) -> io::Result<StartedLayer> {
         let cfg = &self.0;
         let opts = OpenOptions {
@@ -529,7 +559,7 @@ impl Layer {
             });
         }
         let provider = params.provider.clone().unwrap_or_else(RdmaProvider::system);
-        provider.open(params)
+        provider.opener.open(params)
     }
 
     fn inactive(
@@ -849,7 +879,13 @@ fn open_with_verbs<V: Verbs + Clone + Send + Sync + 'static>(
     verbs: V,
     opts: &OpenOptions,
     params: StartParams,
-) -> io::Result<StartedLayer> {
+) -> io::Result<StartedLayer>
+where
+    V::Context: Send,
+    V::Pd: Send,
+    V::Cq: Send,
+    V::Channel: Send,
+{
     let max_peer_id = params
         .initial_peers
         .iter()
@@ -1284,7 +1320,13 @@ struct PollerCtx {
     guard: GuardRunner,
 }
 
-fn poller_main<V: Verbs + Send + Sync + 'static>(mut node: Node<V>, mut ctx: PollerCtx) {
+fn poller_main<V: Verbs + Send + Sync + 'static>(mut node: Node<V>, mut ctx: PollerCtx)
+where
+    V::Context: Send,
+    V::Pd: Send,
+    V::Cq: Send,
+    V::Channel: Send,
+{
     let mut local_events = VecDeque::with_capacity(16);
     let mut quiet_loops = 0u32;
 

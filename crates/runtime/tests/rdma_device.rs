@@ -343,10 +343,11 @@ fn cluster_over_rdma() {
         let l = Arc::new(TcpLinks::new(me, listener, addrs.clone(), link_cfg).unwrap());
         let mut g = GroupConfig::new(CLUSTER, me, 3, GROUP_SEED);
         g.new_group = true;
-        let rt = Runtime::builder(Ledger::default())
+        let peer_links = Arc::clone(&l);
+        let rt = Runtime::builder(Ledger)
             .memory()
             .partitions(2)
-            .group(g, Arc::clone(&l))
+            .group(g, peer_links)
             .start()
             .unwrap();
         links.push(l);

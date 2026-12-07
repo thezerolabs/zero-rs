@@ -749,10 +749,11 @@ fn the_timer_follows_the_smallest_election_timeout() {
     let mut g = GroupConfig::new(CLUSTER, 0, 3, GROUP_SEED);
     g.new_group = true;
     g.tune = tune_partition;
-    let rt = Runtime::builder(Ledger::default())
+    let peer_links = Arc::clone(&links);
+    let rt = Runtime::builder(Ledger)
         .memory()
         .partitions(2)
-        .group(g, Arc::clone(&links))
+        .group(g, peer_links)
         .start()
         .unwrap();
     assert_eq!(links.rdma_timeout_code(), Some(8));
@@ -952,10 +953,7 @@ fn with_no_library_the_reader_is_unwrapped() {
     loaded_empty.stop();
 }
 
-fn setup_connected_nodes(
-    seed: u64,
-    shapes: [Shape; 3],
-) -> (
+type ConnectedNodes = (
     Fabric,
     Node<StandIn>,
     Node<StandIn>,
@@ -964,7 +962,9 @@ fn setup_connected_nodes(
     Arc<Collector>,
     Arc<Collector>,
     Instant,
-) {
+);
+
+fn setup_connected_nodes(seed: u64, shapes: [Shape; 3]) -> ConnectedNodes {
     let fabric = Fabric::new(seed);
     let now = Instant::now();
     let mut cfg_a = NodeConfig::with_defaults(0, CLUSTER, 2, "sim0");
