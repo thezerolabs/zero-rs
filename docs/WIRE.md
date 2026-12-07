@@ -218,11 +218,12 @@ name it. Bits a side does not know are ignored.
 | Bit | Name | When it is in use |
 |---|---|---|
 | 0 (value 1) | `CAP_BATCHES` | The server takes `MESSAGE_BATCH` frames, and gathers what it sends into `OUTBOUND_BATCH` frames of at most 65,536 bytes and 4096 entries. A client names it only if it takes frames that large. |
-| 1 (value 2) | `CAP_NOT_LEADER` | The client reads the refusal code 13, `NotLeader`, and its hint (section 6.2). |
+| 1 (value 2) | `CAP_NOT_LEADER` | The client reads refusal code 13, `NotLeader`, with its leader hint and `var`-length-prefixed TLV field block, as well as codes 16 (`Damaged`) and 17 (`Unavailable`) (section 6.2). |
 | 2 (value 4) | | Reserved for the partition-affine connections. |
 | 3 (value 8) | `CAP_PROMISE` | The client reads which promise an answer reached: it may send message flag bits 4 and 5 and the kinds 6 and 7 (section 5), and it is sent reply tags 14 to 16 (section 6) and refusal codes 14 and 15 (section 6.2). Reserved: no server of this version names it. |
 | 4 (value 16) | `CAP_MARKS` | The client reads pushes with the index of their fact (tag 12) and subscriptions with their mark (tag 13), and may send a subscribe with a mark (flag bit 2). |
 | 5 (value 32) | `CAP_WITHHELD` | The client reads reply tag 17, `Withheld` (section 6), which the server sends in place of the reply to a command it carried out when that reply is longer than the client takes (section 8.2). |
+| 6 (value 64) | `CAP_MOVED` | The client reads refusal code 18, `Moved`, and its optional partition hint (section 6.2). Without it, the server sends code 2 (`Stopped`), naming the partition in the detail text. |
 
 A reserved number is held for an addition to this version that is not in
 use yet. No server of this version names a reserved bit, so nothing it
@@ -234,8 +235,8 @@ reserved numbers are given here when their additions are in use.
 
 * **A client of version 1 at a server of version 2.** It sends no hello. The
   server sends it no `HELLO`, no `OUTBOUND_BATCH` until it has sent a
-  `MESSAGE_BATCH` itself, no refusal code it cannot read (`NotLeader`
-  becomes `Stopped`, section 6.2), no reply of a tag it cannot read, and no
+  `MESSAGE_BATCH` itself, no refusal code it cannot read (`NotLeader` and
+  `Moved` become `Stopped`, section 6.2), no reply of a tag it cannot read, and no
   `OUTBOUND` longer than 16 MiB and 65,599 bytes, the most a client of
   zero-rs 0.2 takes. A reply that would need a longer frame is replaced by
   a refusal (section 8.2).
@@ -247,9 +248,13 @@ reserved numbers are given here when their additions are in use.
   bytes.
 * Until 1.0 a server also takes two signs from a client of version 1 that
   came before the hello: a `PING` whose body is `zr1 reads 13`, at any
-  point, says the client reads `NotLeader`, and a `MESSAGE_BATCH` turns on
-  gathered replies for the rest of the connection. They will be removed at
-  1.0.
+  point, says the client reads `NotLeader` in its legacy hint-only form
+  (section 6.2) without downgrading a hello that already negotiated
+  `CAP_NOT_LEADER`, and without turning on `CAP_MOVED`; and a
+  `MESSAGE_BATCH` turns on gathered replies for the rest of the connection.
+  WebSocket subprotocols `zr.v2` and `zr.v3` likewise take code 13 in
+  hint-only form and receive code 2 (`Stopped`) in place of `Moved`. The
+  two version-1 signs will be removed at 1.0.
 
 ## 5. Messages
 
@@ -381,7 +386,7 @@ server gave it.
 | Code | Name | Meaning | May a command it answers have been carried out? |
 |---|---|---|---|
 | 1 | `Overloaded` | a queue was full; try again after the hint | no |
-| 2 | `Stopped` | the partition has stopped, or, for a client that does not read code 13, the replica is not the primary; the detail names the primary when it is known | yes: the outcome is not known |
+| 2 | `Stopped` | the partition has stopped; or, for a client that does not read code 13, the replica is not the primary (the detail names the primary and any members when known); or, for a client without `CAP_MOVED`, the key has moved (the detail names the partition when known) | yes: the outcome is not known |
 | 3 | `Unauthorized` | no valid credential | no |
 | 4 | `Forbidden` | the caller may not do this | no |
 | 5 | `TooLarge` | over a limit (section 8); never in place of the reply to a command that was carried out | no |
@@ -392,21 +397,51 @@ server gave it.
 | 10 | `Unsupported` | not supported here | no |
 | 11 | `ShuttingDown` | the server is shutting down, or is closing a connection that was idle for its idle timeout or on which a frame arrived below its minimum rate (section 8.3) | yes, for a command that was already on its way to the log |
 | 12 | `Internal` | a fault inside the server, such as a handler that panicked; also, to a client that does not read `Withheld`, in place of the reply to a command that was carried out, when that reply is longer than the client takes (section 8.2) | yes: the outcome is not known |
-| 13 | `NotLeader` | the replica is not the primary of its partition's group; one more field follows the detail: a `var` hint, 0 for none, n + 1 for replica n | yes: the outcome is not known |
+| 13 | `NotLeader` | the replica is not the primary (or does not hold the partition); after the detail comes a `var` leader hint (0 for none, n + 1 for node n), followed when `CAP_NOT_LEADER` is in use by a `var`-length-prefixed TLV field block (below) | yes: the outcome is not known |
 | 14 | `PositionLost` | a position of an earlier incarnation, above that incarnation's boundary, names no record any more; two more fields follow the detail: `var` the position's incarnation, `u64` that incarnation's boundary. Never in answer to a command. Reserved, with `CAP_PROMISE` | no |
 | 15 | `NotCaughtUp` | a position of an incarnation the server has not reached; try again after the hint; one more field follows the detail: `var` the server's incarnation. Reserved, with `CAP_PROMISE` | no |
 | 16 | `Damaged` | the log holds a record a subscription needs and cannot read it back, or reads it back whole and cannot decode it: it is damaged there; one more field follows the detail: `u64` the position of the damage. Never in answer to a command: it ends a subscription | no |
 | 17 | `Unavailable` | this node cannot serve the request now: its copy of the revoked tokens is not fresh enough to verify a token; try again after the hint, or another node. Nothing was carried out | no |
+| 18 | `Moved` | the caller's key belongs to another partition; one more field follows the detail: a `var` partition hint, 0 for none, p + 1 for partition p (p in `0..=u32::MAX`). Sent only where `CAP_MOVED` is in use; any other client receives code 2 (`Stopped`) with the partition named in the detail | yes: the outcome is not known |
+
+#### `NotLeader` (code 13) forms and field block
+
+Each connection sends code 13 in one of three forms:
+
+1. **No sign:** code 2 (`Stopped`), with detail text naming the leader, address, partition, and members when known.
+2. **Legacy hint-only (`PING` `zr1 reads 13`, or WebSocket `zr.v2` / `zr.v3`):** code 13 ending immediately after the `var` leader hint, with any address, partition, or member hints appended to the detail text for operators.
+3. **`CAP_NOT_LEADER` in client hello:** code 13 with the `var` leader hint followed by a `var` byte length and a sequence of `(var id, var length, value)` fields inside that block (length `0` when no fields are present):
+
+| Id | Name | Value | Notes |
+|---|---|---|---|
+| 1 | `address` | UTF-8 bytes | Hinted leader's client address. |
+| 2 | `partition` | `u32` | Little-endian partition number (exact length 4). |
+| 3 | `epoch` | `var` | Committed membership epoch. |
+| 4 | `view` | `var` | View in which the leader was heard as primary. |
+| 5 | `member` | `var` node (`0..=65535`) + UTF-8 address bytes (may be empty) | One per member in record order. The only id that may repeat. |
+| 6 | `own` | empty (length 0) | Present only when answered from a member's own committed record in normal status. |
+| 7 | `count` | `var` | Placement entry correction count; omitted when 0. |
+
+Fields must appear in non-decreasing `id` order; only `id` 5 may repeat (out-of-order ids or duplicate non-5 ids are protocol errors). Unknown field ids are skipped by their length. All `var` integers use shortest-form unsigned LEB128.
+
+#### `Moved` (code 18), privacy, and client redirect bound
+
+A server attaches a partition hint (`p + 1`) to `Moved` only when the request's key is the caller's own key. A read after a position that does not belong to the key's partition or lies past it keeps returning `BadMessage` (code 6, `"the key has no such position"`) with no partition and no position, so one tenant learns nothing about where another tenant's keys live.
+
+A client following redirects (`NotLeader` and `Moved`) shares a single hop bound of 3 across both codes for each request and returns the last refusal once the bound is exhausted. Only messages safe to repeat (queries, subscribes, unsubscribes, and commands carrying an idempotency key) are sent again; commands without an idempotency key and signals return the refusal immediately without retrying, while still updating client routing state.
 
 A client takes a code it does not know as `Unknown` and skips the rest of
 the reply, so that a later code may carry fields of its own. Code 0 is
 never a code. A server sends code 13 only to a client that named
-`CAP_NOT_LEADER` or sent the ping of section 4.4, and code 2 to any other,
-since a client of zero-rs 0.2 fails on a code it does not know. Codes 14
-and 15 go only where `CAP_PROMISE` is in use, and a later code likewise
-only to a client that has said it reads it. Codes 16 and 17 go to the
-clients code 13 goes to; any other is sent code 12 in place of 16 and
-code 1, with the same hint, in place of 17, each with the same text.
+`CAP_NOT_LEADER` (TLV field-block form) or sent the ping of section 4.4
+(hint-only form), and code 2 to any other, since a client of zero-rs 0.2
+fails on a code it does not know. Code 18 goes only where `CAP_MOVED` is
+in use, and code 2 (`Stopped`, preserving any retry hint and naming the
+partition in the detail) to any other. Codes 14 and 15 go only where
+`CAP_PROMISE` is in use, and a later code likewise only to a client that
+has said it reads it. Codes 16 and 17 go to the clients code 13 goes to;
+any other is sent code 12 in place of 16 and code 1, with the same hint,
+in place of 17, each with the same text.
 
 Where the outcome is not known, a command with an idempotency key can be
 sent again, to the primary where one is named, to learn it (section 7.4).

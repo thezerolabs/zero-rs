@@ -594,7 +594,65 @@ pub fn seeds() -> Vec<Vec<u8>> {
     answer(&mut script, Some(Kind::Command), b"done");
     seeds.push(script.build());
     seeds.extend(subscription_seeds());
+    let routing_stream = sample_routing_replies();
+    seeds.push(
+        Script::new()
+            .byte(1)
+            .byte(0)
+            .u64(0x0101_0101_0101_0101)
+            .raw(&routing_stream)
+            .build(),
+    );
+    seeds.push(
+        Script::new()
+            .byte(1)
+            .byte(1)
+            .u64(0x0305_0102_0704_0201)
+            .raw(&routing_stream)
+            .build(),
+    );
     seeds
+}
+
+/// Framed `Moved` (code 18) and `NotLeader` (code 13, both hint-only and TLV
+/// field-block forms), alone and inside an `OUTBOUND_BATCH`.
+fn sample_routing_replies() -> Vec<u8> {
+    let moved_none = Outbound::new(1, Reply::Refused(zr_core::Refusal::moved(None, "moved")));
+    let moved_part = Outbound::new(2, Reply::Refused(zr_core::Refusal::moved(Some(7), "moved")));
+    let nl_plain = Outbound::new(
+        3,
+        Reply::Refused(zr_core::Refusal::not_leader(Some(1), "backup")),
+    );
+    let nl_full = Outbound::new(
+        4,
+        Reply::Refused(
+            zr_core::Refusal::not_leader(Some(2), "elsewhere")
+                .with_partition(9)
+                .with_route(
+                    zr_core::RefusalRoute::default()
+                        .with_address("n2:7")
+                        .with_epoch(12)
+                        .with_view(3)
+                        .with_members(vec![(0, "n0:7".into()), (2, "n2:7".into())])
+                        .with_own(true)
+                        .with_count(1),
+                ),
+        ),
+    );
+    let mut bytes = Vec::new();
+    for outbound in [&moved_none, &moved_part, &nl_plain, &nl_full] {
+        frame::put_outbound(&mut bytes, outbound, usize::MAX).expect("it fits");
+    }
+    // Hint-only code 13 frame.
+    let mut hint_body = Vec::new();
+    zr_gateway::codec::encode_outbound_hint_only(&nl_plain, &mut hint_body);
+    let hint_len = (hint_body.len() + 1) as u32;
+    bytes.extend_from_slice(&hint_len.to_le_bytes());
+    bytes.push(frame::OUTBOUND);
+    bytes.extend_from_slice(&hint_body);
+    frame::put_outbound_batch(&mut bytes, &[moved_part, nl_full], &FrameLimits::default())
+        .expect("it fits");
+    bytes
 }
 
 /// Starts a seed for [`subscriptions`]: the run, the server's settings or
@@ -835,5 +893,41 @@ mod tests {
                 .build();
             run(&data);
         }
+    }
+
+    #[test]
+    fn moved_and_not_leader_tlv_frames_survive_fuzz_client_path() {
+        let stream = sample_routing_replies();
+        for (flags, pattern) in [(0u8, 0x0101_0101_0101_0101u64), (1, 0x5555_5555_5555_5555)] {
+            let data = Script::new()
+                .byte(1)
+                .byte(flags)
+                .u64(pattern)
+                .raw(&stream)
+                .build();
+            run(&data);
+        }
+        // Raw ServerHello carrying CAP_MOVED and a malformed out-of-order code 13 TLV frame.
+        let mut hello = Vec::new();
+        frame::put_server_hello(&mut hello, &frame::ServerHello::new()).unwrap();
+        let data = Script::new()
+            .byte(1)
+            .byte(0x80)
+            .raw(&hello[frame::HEADER_LEN..])
+            .build();
+        run(&data);
+
+        let bad_body = [9u8, 1, 13, 0, 0, 0, 0, 0, 1, 6, 4, 1, 1, 3, 1, 1];
+        let mut bad_frame = Vec::new();
+        bad_frame.extend_from_slice(&((1 + bad_body.len()) as u32).to_le_bytes());
+        bad_frame.push(frame::OUTBOUND);
+        bad_frame.extend_from_slice(&bad_body);
+        let data = Script::new()
+            .byte(1)
+            .byte(0)
+            .u64(0x0202_0202_0202_0202)
+            .raw(&bad_frame)
+            .build();
+        run(&data);
     }
 }

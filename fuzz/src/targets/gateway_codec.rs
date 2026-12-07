@@ -13,9 +13,10 @@
 //! One run in eight puts a gateway behind the codec: see [`bookkeeping`].
 
 use bytes::Bytes;
-use zr_core::{BlobRef, IdemKey, Lsn, Position, Refusal, RefusalCode};
+use zr_core::{BlobRef, IdemKey, Lsn, Position, Refusal, RefusalCode, RefusalRoute};
 use zr_gateway::codec::{
-    decode_message, decode_outbound, encode_message, encode_outbound, encode_promised,
+    decode_message, decode_outbound, decode_outbound_fields, decode_outbound_hint_only,
+    encode_message, encode_outbound, encode_outbound_hint_only, encode_promised,
 };
 use zr_gateway::{
     Budget, Checks, ConnInfo, ConnState, Dispatch, Gateway, Kind, Limits, Message, Outbound, Reply,
@@ -233,12 +234,48 @@ fn write_outbound(outbound: &Outbound, out: &mut Vec<u8>) {
 }
 
 fn outbound_bytes(bytes: &[u8]) {
-    let Ok(outbound) = decode_outbound(&Bytes::copy_from_slice(bytes)) else {
+    let raw = Bytes::copy_from_slice(bytes);
+    let Ok(outbound) = decode_outbound(&raw) else {
+        // Strict code-13 decoders may only narrow decode_outbound.
+        assert!(decode_outbound_hint_only(&raw).is_err());
+        assert!(decode_outbound_fields(&raw).is_err());
         return;
     };
+    let is_not_leader = matches!(
+        &outbound.reply,
+        Reply::Refused(r) if r.code == RefusalCode::NotLeader
+    );
+    if is_not_leader {
+        let hint_only = decode_outbound_hint_only(&raw);
+        let fields = decode_outbound_fields(&raw);
+        assert_ne!(
+            hint_only.is_ok(),
+            fields.is_ok(),
+            "a valid code-13 outbound must be either hint-only or TLV field-block"
+        );
+        if let Ok(h) = hint_only {
+            assert_eq!(h, outbound);
+        }
+        if let Ok(f) = fields {
+            assert_eq!(f, outbound);
+        }
+        let mut hint = Vec::new();
+        encode_outbound_hint_only(&outbound, &mut hint);
+        let hint_back = decode_outbound_hint_only(&Bytes::from(hint))
+            .expect("a written hint-only outbound reads back");
+        if let (Reply::Refused(want), Reply::Refused(got)) = (&outbound.reply, &hint_back.reply) {
+            assert_eq!((got.code, got.leader), (want.code, want.leader));
+        }
+    }
     let mut once = Vec::new();
     write_outbound(&outbound, &mut once);
-    let again = decode_outbound(&Bytes::from(once.clone())).expect("a written outbound reads back");
+    let once_bytes = Bytes::from(once.clone());
+    let again = if is_not_leader {
+        assert!(decode_outbound_hint_only(&once_bytes).is_err());
+        decode_outbound_fields(&once_bytes).expect("a written code-13 outbound carries TLV fields")
+    } else {
+        decode_outbound(&once_bytes).expect("a written outbound reads back")
+    };
     assert_eq!(again, outbound);
     let mut twice = Vec::new();
     write_outbound(&again, &mut twice);
@@ -517,6 +554,46 @@ fn bookkeeping_seeds(subscribe: &Message) -> Vec<Vec<u8>> {
     script.byte(DECODED).piece(&bytes);
     answer(&mut script, Some(Kind::Subscribe), b"");
     seeds.push(script.build());
+
+    // Appended seeds for RefusalCode::Moved (code 18) and NotLeader (code 13)
+    // in hint-only, empty TLV, full TLV (ids 1..=7 with repeated id 5),
+    // unknown-field-skipping, and out-of-order forms. Keeping these at the end
+    // leaves earlier seed indices untouched.
+    let moved_none = Outbound::new(20, Reply::Refused(Refusal::moved(None, "moved")));
+    let moved_part = Outbound::new(21, Reply::Refused(Refusal::moved(Some(7), "moved")));
+    let nl_plain = Outbound::new(22, Reply::Refused(Refusal::not_leader(Some(1), "backup")));
+    let nl_full = Outbound::new(
+        23,
+        Reply::Refused(
+            Refusal::not_leader(Some(1), "backup")
+                .with_partition(5)
+                .with_route(
+                    RefusalRoute::default()
+                        .with_address("n1:7")
+                        .with_epoch(9)
+                        .with_view(2)
+                        .with_members(vec![(0, "n0:7".into()), (1, String::new())])
+                        .with_own(true)
+                        .with_count(3),
+                ),
+        ),
+    );
+    for out in [&moved_none, &moved_part, &nl_plain, &nl_full] {
+        let mut bytes = vec![1];
+        encode_outbound(out, &mut bytes);
+        seeds.push(bytes);
+    }
+    let mut nl_hint = vec![1];
+    encode_outbound_hint_only(&nl_plain, &mut nl_hint);
+    seeds.push(nl_hint);
+    // Code 13 TLV with unknown ids (0, 8, 99) and explicit count == 0.
+    seeds.push(vec![
+        1, 9, 24, 13, 0, 0, 0, 0, 0, 1, 17, 0, 2, 0xaa, 0xbb, 3, 1, 5, 7, 1, 0, 8, 3, 1, 2, 3, 99,
+        0,
+    ]);
+    // Code 13 TLV with out-of-order field ids (4 before 3).
+    seeds.push(vec![1, 9, 25, 13, 0, 0, 0, 0, 0, 1, 6, 4, 1, 1, 3, 1, 1]);
+
     seeds
 }
 
@@ -620,5 +697,30 @@ mod tests {
         non_canonical.extend_from_slice(&77u64.to_le_bytes());
         non_canonical.extend_from_slice(&[0, 0]);
         outbound_bytes(&non_canonical);
+    }
+
+    #[test]
+    fn moved_and_not_leader_tlv_fuzz_paths() {
+        for seed in seeds() {
+            run(&seed);
+        }
+        // Invalid TLV forms and out-of-range Moved partition must be rejected cleanly.
+        let invalids: &[&[u8]] = &[
+            // Duplicate field 1
+            &[1, 9, 1, 13, 0, 0, 0, 0, 0, 1, 4, 1, 0, 1, 0],
+            // Duplicate unknown field 8
+            &[1, 9, 1, 13, 0, 0, 0, 0, 0, 1, 4, 8, 0, 8, 0],
+            // Partition length 3 (must be 4)
+            &[1, 9, 1, 13, 0, 0, 0, 0, 0, 1, 5, 2, 3, 0, 0, 0],
+            // Non-empty own field 6
+            &[1, 9, 1, 13, 0, 0, 0, 0, 0, 1, 3, 6, 1, 0],
+            // Invalid UTF-8 in field 1
+            &[1, 9, 1, 13, 0, 0, 0, 0, 0, 1, 3, 1, 1, 0xff],
+            // Moved partition u32::MAX + 2 (out of range)
+            &[1, 9, 1, 18, 0, 0, 0, 0, 0, 0x81, 0x80, 0x80, 0x80, 0x10],
+        ];
+        for bad in invalids {
+            run(bad);
+        }
     }
 }
