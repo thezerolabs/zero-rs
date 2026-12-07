@@ -2756,14 +2756,14 @@ pub fn hold(options: &HoldOptions) -> Outcome {
 
     outcome.open = held
         .iter_mut()
-        .filter(|one| {
-            let end = if !options.idle_sweep.is_zero() && options.kind == Kind::Ws {
+        .map(|one| {
+            if !options.idle_sweep.is_zero() && options.kind == Kind::Ws {
                 ws_end_after_sweep(one)
             } else {
                 end_of(&one.socket)
-            };
-            end == End::Open
+            }
         })
+        .filter(|&end| end == End::Open)
         .count();
     if !options.idle_sweep.is_zero() {
         outcome.swept = outcome.made.saturating_sub(outcome.open);
