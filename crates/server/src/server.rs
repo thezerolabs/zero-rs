@@ -844,6 +844,12 @@ impl<'r, A: App> ServerBuilder<'r, A> {
     }
 
     /// Binds every listener and starts the edge threads.
+    ///
+    /// On Linux, checks the process's `Max open files` soft limit from
+    /// `/proc/self/limits` before binding any listener, refusing to start with
+    /// [`ServerError::Config`] (naming both the soft limit and the required
+    /// count) when it is below what the configuration allows the server to
+    /// hold. Other systems are not checked.
     pub fn start(mut self) -> Result<Server, ServerError> {
         let mut config = self.config.clone();
         config.check_limits()?;
@@ -983,6 +989,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                 Some(_) => {}
             }
         }
+        crate::open_files::check(&config)?;
 
         // Every listener keeps its place in the configuration, which gives
         // its poll token.

@@ -78,6 +78,7 @@ mod faulty;
 mod health;
 mod listen;
 mod metrics;
+mod open_files;
 mod peer;
 mod revokes;
 mod server;
