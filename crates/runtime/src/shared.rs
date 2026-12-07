@@ -282,7 +282,11 @@ impl<A: App> PartShared<A> {
             queue_capacity: self.tx.capacity(),
             queue_refused: self.queue_refused.load(Ordering::Relaxed),
             group: self.group.get().map(|inbox| {
-                let sleeps = self.sleeps.parked.load(Ordering::Relaxed);
+                let sleeps = self
+                    .sleeps
+                    .parked
+                    .load(Ordering::Relaxed)
+                    .saturating_add(self.sleeps.in_poll.load(Ordering::Relaxed));
                 Box::new(inbox.stats(sleeps))
             }),
             scrub_passes: self.scrub.passes.load(Ordering::Relaxed),

@@ -131,13 +131,16 @@ use crate::links::{Inbound, KeyPlacement, PeerLinks};
 use crate::load::{self, FollowerTables, PartitionTables, TablesConfig, TablesShared};
 use crate::partition::{guarded, resolve_command_promise, resolve_read_point};
 use crate::request::{Request, Stamped, Token};
+use crate::resident::{
+    DoneSignal, IDLE_POLL_EVERY, PollMode, Resident, ResidentClose, ResidentExit,
+};
 use crate::runtime::{
     MakeSink, MakeView, Notes, Runtime, View, check_sink_caps, check_sink_modes, note, open_sink,
     touch_local,
 };
 use crate::shared::{
-    AWAKE, EmbeddedShare, PARKED, PartShared, PeerDrops, Shared, from_embedding, later, no_replica,
-    shutting_down,
+    AWAKE, EmbeddedShare, IN_POLL, PARKED, PartShared, PeerDrops, Shared, from_embedding, later,
+    no_replica, shutting_down,
 };
 use crate::stats::{AtomicDiskStats, AtomicGroupStats, DiskCall, FollowerKind, GroupStats, bump};
 use crate::storage::Storage;
@@ -4613,6 +4616,261 @@ fn panic_text(payload: &(dyn Any + Send)) -> String {
     }
 }
 
+/// Active resident mounted on a group partition thread.
+struct MountedResident {
+    resident: Box<dyn Resident>,
+    done: Arc<DoneSignal>,
+}
+
+/// Resident lifecycle driver shared between an active [`GroupPart`] and an
+/// empty-slot [`PartShell`] on the same partition thread.
+struct ResidentHost {
+    mounted: Option<MountedResident>,
+}
+
+impl ResidentHost {
+    const fn new() -> ResidentHost {
+        ResidentHost { mounted: None }
+    }
+
+    fn is_mounted(&self) -> bool {
+        self.mounted.is_some()
+    }
+
+    /// Services a pending resident install or close request from the slot.
+    /// Returns `true` when a resident was mounted or a close command ran.
+    fn sync_slot<A: App>(
+        &mut self,
+        shared: &Arc<Shared<A>>,
+        id: PartitionId,
+        stopped: bool,
+    ) -> bool {
+        let me = &shared.parts[id as usize];
+        let (pending, close) = me.resident.take_commands();
+        let mut changed = false;
+        if let Some(mut pending) = pending {
+            if stopped {
+                guarded(|| pending.resident.close(ResidentClose::Immediate));
+                guarded(|| drop(pending.resident));
+                me.resident
+                    .finish_active(&pending.done, ResidentExit::EngineStopped);
+                return false;
+            }
+            if shared.shutdown.load(Ordering::SeqCst) {
+                guarded(|| pending.resident.close(ResidentClose::Immediate));
+                guarded(|| drop(pending.resident));
+                me.resident
+                    .finish_active(&pending.done, ResidentExit::RuntimeShutdown);
+                return false;
+            }
+            let resident = pending.resident;
+            let done = pending.done;
+            match catch_unwind(AssertUnwindSafe(|| resident.waker())) {
+                Ok(waker) => {
+                    me.set_resident_waker(Some(waker));
+                    self.mounted = Some(MountedResident { resident, done });
+                    changed = true;
+                }
+                Err(payload) => {
+                    let why = panic_text(&*payload);
+                    guarded(|| drop(resident));
+                    me.resident
+                        .finish_active(&done, ResidentExit::Panicked(why));
+                    return false;
+                }
+            }
+        }
+        if let Some(how) = close
+            && self.mounted.is_some()
+        {
+            changed = true;
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                if let Some(mounted) = self.mounted.as_mut() {
+                    mounted.resident.close(how);
+                    mounted.resident.is_done()
+                } else {
+                    false
+                }
+            }));
+            match res {
+                Ok(true) => self.detach(shared, id, ResidentExit::Closed),
+                Ok(false) => {}
+                Err(payload) => {
+                    self.detach(shared, id, ResidentExit::Panicked(panic_text(&*payload)));
+                }
+            }
+        }
+        changed
+    }
+
+    fn take_in<A: App>(
+        &mut self,
+        shared: &Arc<Shared<A>>,
+        id: PartitionId,
+        mode: PollMode,
+    ) -> bool {
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            if let Some(mounted) = self.mounted.as_mut() {
+                let worked = mounted.resident.take_in(mode);
+                let done = mounted.resident.is_done();
+                (worked, done)
+            } else {
+                (false, false)
+            }
+        }));
+        match res {
+            Ok((worked, done)) => {
+                if done {
+                    self.detach(shared, id, ResidentExit::Closed);
+                }
+                worked
+            }
+            Err(payload) => {
+                self.detach(shared, id, ResidentExit::Panicked(panic_text(&*payload)));
+                false
+            }
+        }
+    }
+
+    fn hand_out<A: App>(&mut self, shared: &Arc<Shared<A>>, id: PartitionId) -> bool {
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            if let Some(mounted) = self.mounted.as_mut() {
+                let worked = mounted.resident.hand_out();
+                let done = mounted.resident.is_done();
+                (worked, done)
+            } else {
+                (false, false)
+            }
+        }));
+        match res {
+            Ok((worked, done)) => {
+                if done {
+                    self.detach(shared, id, ResidentExit::Closed);
+                }
+                worked
+            }
+            Err(payload) => {
+                self.detach(shared, id, ResidentExit::Panicked(panic_text(&*payload)));
+                false
+            }
+        }
+    }
+
+    fn has_pending_work<A: App>(&mut self, shared: &Arc<Shared<A>>, id: PartitionId) -> bool {
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            self.mounted
+                .as_ref()
+                .is_some_and(|mounted| mounted.resident.has_pending_work())
+        }));
+        match res {
+            Ok(pending) => pending,
+            Err(payload) => {
+                self.detach(shared, id, ResidentExit::Panicked(panic_text(&*payload)));
+                false
+            }
+        }
+    }
+
+    fn next_deadline<A: App>(
+        &mut self,
+        shared: &Arc<Shared<A>>,
+        id: PartitionId,
+    ) -> Option<Option<Instant>> {
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            self.mounted
+                .as_ref()
+                .map(|mounted| mounted.resident.next_deadline())
+        }));
+        match res {
+            Ok(deadline) => deadline,
+            Err(payload) => {
+                self.detach(shared, id, ResidentExit::Panicked(panic_text(&*payload)));
+                None
+            }
+        }
+    }
+
+    fn prepare_sleep<A: App>(&mut self, shared: &Arc<Shared<A>>, id: PartitionId) -> Option<bool> {
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            self.mounted
+                .as_mut()
+                .is_some_and(|mounted| mounted.resident.sleep())
+        }));
+        match res {
+            Ok(clear) => Some(clear),
+            Err(payload) => {
+                self.detach(shared, id, ResidentExit::Panicked(panic_text(&*payload)));
+                None
+            }
+        }
+    }
+
+    fn wait<A: App>(
+        &mut self,
+        shared: &Arc<Shared<A>>,
+        id: PartitionId,
+        timeout: Duration,
+    ) -> bool {
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            if let Some(mounted) = self.mounted.as_mut() {
+                mounted.resident.wait(timeout);
+            }
+        }));
+        match res {
+            Ok(()) => true,
+            Err(payload) => {
+                self.detach(shared, id, ResidentExit::Panicked(panic_text(&*payload)));
+                false
+            }
+        }
+    }
+
+    fn awake<A: App>(&mut self, shared: &Arc<Shared<A>>, id: PartitionId) -> bool {
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            if let Some(mounted) = self.mounted.as_mut() {
+                mounted.resident.awake();
+            }
+        }));
+        match res {
+            Ok(()) => true,
+            Err(payload) => {
+                self.detach(shared, id, ResidentExit::Panicked(panic_text(&*payload)));
+                false
+            }
+        }
+    }
+
+    /// Detaches and drops the mounted resident, clearing the slot's waker
+    /// strictly before the resident's poller can drop.
+    fn detach<A: App>(&mut self, shared: &Arc<Shared<A>>, id: PartitionId, exit: ResidentExit) {
+        let Some(mut mounted) = self.mounted.take() else {
+            return;
+        };
+        let me = &shared.parts[id as usize];
+        me.set_resident_waker(None);
+        if matches!(
+            exit,
+            ResidentExit::EngineStopped | ResidentExit::RuntimeShutdown
+        ) {
+            guarded(|| mounted.resident.close(ResidentClose::Immediate));
+        }
+        guarded(|| drop(mounted.resident));
+        me.resident.finish_active(&mounted.done, exit);
+    }
+
+    /// Detaches any mounted resident and permanently closes this partition's
+    /// resident slot, dropping any unmounted pending resident outside the lock.
+    fn close_slot<A: App>(&mut self, shared: &Arc<Shared<A>>, id: PartitionId, exit: ResidentExit) {
+        self.detach(shared, id, exit.clone());
+        let me = &shared.parts[id as usize];
+        if let Some(mut pending) = me.resident.mark_closed() {
+            guarded(|| pending.resident.close(ResidentClose::Immediate));
+            guarded(|| drop(pending.resident));
+            pending.done.complete(exit);
+        }
+    }
+}
+
 /// The thread of one partition that is a replica of its group.
 struct GroupPart<A: App, H: Hooks<A>> {
     id: PartitionId,
@@ -4724,6 +4982,8 @@ struct GroupPart<A: App, H: Hooks<A>> {
     last_blob_whole_q: Option<(u32, u64, u64, usize)>,
     /// Node-wide placement gossip coordinator updated on role/membership changes.
     gossip: Arc<GroupGossip>,
+    /// Partition-resident network driver, when one is attached.
+    resident: ResidentHost,
 }
 
 /// Why [`GroupPart::serve`] left the active-replica loop.
@@ -4766,6 +5026,7 @@ struct PartShell<A: App, H: Hooks<A>> {
     published_node: Arc<PublishedNode>,
     transfer: Option<Arc<PartitionTransferHandle>>,
     gossip: Arc<GroupGossip>,
+    resident: ResidentHost,
 }
 
 struct ClosePartCmdsOnDrop<'a, A: App>(&'a GroupInbox<A>);
@@ -5061,6 +5322,7 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
             last_blob_role: None,
             last_blob_whole_q: None,
             gossip: self.gossip,
+            resident: self.resident,
         };
         part.publish_members(true);
         part
@@ -5077,7 +5339,11 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
         let shared = self.shared.clone();
         let me = &shared.parts[self.id as usize];
         self.inbox.set_retired(retired.is_some());
+        let mut just_waited_in_poller = false;
         while !shared.shutdown.load(Ordering::Relaxed) {
+            if me.resident.has_command() && self.resident.sync_slot(&shared, self.id, false) {
+                just_waited_in_poller = false;
+            }
             if let Some(cmd) = self.inbox.take_cmd() {
                 match cmd {
                     PartCmd::Stop {
@@ -5201,6 +5467,18 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
                     PartCmd::Start(start) => return Some(*start),
                 }
             }
+            let n1_worked = if self.resident.is_mounted() {
+                let mode = if just_waited_in_poller {
+                    PollMode::SkipPoll
+                } else {
+                    PollMode::Poll
+                };
+                just_waited_in_poller = false;
+                self.resident.take_in(&shared, self.id, mode)
+            } else {
+                just_waited_in_poller = false;
+                false
+            };
             self.gossip
                 .maybe_tick_digest(self.shared.clock.now(), &*self.links);
             if self.inbox.take_peers(&mut self.peers).is_some() {
@@ -5230,18 +5508,63 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
                 shared.taken_from_queue(self.id, embedded);
             }
             wake_edge_list(&shared, &mut self.touched);
-            if refused || self.inbox.has_cmd() {
+            let n2_worked = if self.resident.is_mounted() {
+                self.resident.hand_out(&shared, self.id)
+            } else {
+                false
+            };
+            let resident_pending = if self.resident.is_mounted() {
+                self.resident.has_pending_work(&shared, self.id)
+            } else {
+                false
+            };
+            if n1_worked || refused || n2_worked || resident_pending || self.inbox.has_cmd() {
                 continue;
             }
-            me.sleeping.store(PARKED, Ordering::SeqCst);
-            fence(Ordering::SeqCst);
-            let waiting = !self.rx.is_empty()
-                || self.inbox.has_any()
-                || (self.id == 0 && shared.system.has_news());
-            if !waiting && !shared.shutdown.load(Ordering::SeqCst) {
-                std::thread::park_timeout(shared.cfg.max_sleep);
+            if self.resident.is_mounted() {
+                let Some(deadline) = self.resident.next_deadline(&shared, self.id) else {
+                    continue;
+                };
+                let wait = match deadline {
+                    Some(at) => shared
+                        .cfg
+                        .max_sleep
+                        .min(at.saturating_duration_since(Instant::now())),
+                    None => shared.cfg.max_sleep,
+                };
+                me.sleeping.store(IN_POLL, Ordering::SeqCst);
+                fence(Ordering::SeqCst);
+                let Some(res_clear) = self.resident.prepare_sleep(&shared, self.id) else {
+                    me.sleeping.store(AWAKE, Ordering::SeqCst);
+                    continue;
+                };
+                let waiting = !res_clear
+                    || !self.rx.is_empty()
+                    || self.inbox.has_any()
+                    || (self.id == 0 && shared.system.has_news())
+                    || me.resident.has_command();
+                if !waiting && !shared.shutdown.load(Ordering::SeqCst) && !wait.is_zero() {
+                    me.sleeps.in_poll.fetch_add(1, Ordering::Relaxed);
+                    if !self.resident.wait(&shared, self.id, wait) {
+                        me.sleeping.store(AWAKE, Ordering::SeqCst);
+                        continue;
+                    }
+                    just_waited_in_poller = true;
+                }
+                me.sleeping.store(AWAKE, Ordering::SeqCst);
+                let _ = self.resident.awake(&shared, self.id);
+            } else {
+                me.sleeping.store(PARKED, Ordering::SeqCst);
+                fence(Ordering::SeqCst);
+                let waiting = !self.rx.is_empty()
+                    || self.inbox.has_any()
+                    || (self.id == 0 && shared.system.has_news())
+                    || me.resident.has_command();
+                if !waiting && !shared.shutdown.load(Ordering::SeqCst) {
+                    std::thread::park_timeout(shared.cfg.max_sleep);
+                }
+                me.sleeping.store(AWAKE, Ordering::SeqCst);
             }
-            me.sleeping.store(AWAKE, Ordering::SeqCst);
         }
         self.wind_down_empty();
         None
@@ -5249,6 +5572,8 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
 
     fn wind_down_empty(&mut self) {
         let shared = self.shared.clone();
+        self.resident
+            .close_slot(&shared, self.id, ResidentExit::RuntimeShutdown);
         if self.id == 0 {
             shared.system.close(&shutting_down());
         }
@@ -5275,6 +5600,10 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
         let reason = format!("the partition's thread failed: {}", panic_text(payload));
         me.report_stop(reason.clone());
         self.inbox.set_phase(PHASE_FAILED);
+        guarded(|| {
+            self.resident
+                .close_slot(&shared, self.id, ResidentExit::EngineStopped);
+        });
         guarded(|| self.disk.stop());
         let mut left = Vec::new();
         self.rx.close(|request| left.push(request));
@@ -5504,6 +5833,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         let spin = shared.cfg.spin.max(1);
         let never_sleeps = shared.cfg.profile == Profile::Latency;
         let mut idle: u32 = 0;
+        let mut just_waited_in_poller = false;
+        let mut force_poll = false;
         // Pass the wall clock, negotiated peer versions, and the open
         // snapshot's time and incarnation list before the replica's first step.
         self.read_time();
@@ -5527,6 +5858,13 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             };
         }
         while !failed && !shared.shutdown.load(Ordering::Relaxed) {
+            if me.resident.has_command() {
+                let stopped = self.reported_stop || self.replica.role() == Role::Stopped;
+                if self.resident.sync_slot(&shared, self.id, stopped) {
+                    idle = 0;
+                    force_poll = true;
+                }
+            }
             if self.inbox.has_cmd()
                 && let Some(exit) = self.handle_cmd()
             {
@@ -5549,6 +5887,29 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 failed = true;
                 break;
             }
+            // Step N1: resident take-in under its own panic guard so a failure
+            // in network/check/decode code never harms the replica.
+            let n1_worked = if self.resident.is_mounted() {
+                let poll_mode = if just_waited_in_poller {
+                    PollMode::SkipPoll
+                } else if never_sleeps
+                    || force_poll
+                    || idle == 0
+                    || idle.is_multiple_of(IDLE_POLL_EVERY)
+                {
+                    PollMode::Poll
+                } else {
+                    PollMode::SkipPoll
+                };
+                just_waited_in_poller = false;
+                force_poll = false;
+                self.resident.take_in(&shared, self.id, poll_mode)
+            } else {
+                just_waited_in_poller = false;
+                force_poll = false;
+                false
+            };
+            // Step E: the replica's own turn, as without a resident.
             let worked = match catch_unwind(AssertUnwindSafe(|| self.turn())) {
                 Ok(worked) => worked,
                 Err(payload) => {
@@ -5570,7 +5931,18 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     drop_done: None,
                 };
             }
-            if worked {
+            // Step N2: resident hand-out under its own panic guard.
+            let n2_worked = if self.resident.is_mounted() {
+                self.resident.hand_out(&shared, self.id)
+            } else {
+                false
+            };
+            let resident_pending = if self.resident.is_mounted() {
+                self.resident.has_pending_work(&shared, self.id)
+            } else {
+                false
+            };
+            if n1_worked || worked || n2_worked || resident_pending {
                 idle = 0;
                 continue;
             }
@@ -5578,30 +5950,80 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 std::hint::spin_loop();
                 continue;
             }
-            if idle < spin {
+            let spin_limit = if self.resident.is_mounted() {
+                shared.cfg.spin
+            } else {
+                spin
+            };
+            if idle < spin_limit {
                 idle += 1;
                 std::hint::spin_loop();
                 continue;
             }
             #[cfg(test)]
             crate::trip::at(&self.shared, self.id, crate::trip::Place::Sleep);
-            let wait = self.until_due().min(shared.cfg.max_sleep);
-            self.inbox.counts.before_sleep();
-            me.sleeping.store(PARKED, Ordering::SeqCst);
-            // Pairs with the fence in `PartShared::wake`: either this thread
-            // sees what was handed to it, or whoever handed it sees that it
-            // sleeps and unparks it.
-            fence(Ordering::SeqCst);
-            let waiting = (self.can_accept() && !self.rx.is_empty())
-                || self.inbox.has_any()
-                || (self.system.is_some() && shared.system.has_news())
-                || self.tables.as_ref().is_some_and(PartitionTables::has_news);
-            if !waiting && !shared.shutdown.load(Ordering::SeqCst) && !wait.is_zero() {
-                me.sleeps.parked.fetch_add(1, Ordering::Relaxed);
-                std::thread::park_timeout(wait);
-                self.inbox.counts.after_sleep();
+            let base_wait = self.until_due().min(shared.cfg.max_sleep);
+            if self.resident.is_mounted() {
+                let Some(deadline) = self.resident.next_deadline(&shared, self.id) else {
+                    idle = 0;
+                    continue;
+                };
+                let wait = match deadline {
+                    Some(at) => base_wait.min(at.saturating_duration_since(Instant::now())),
+                    None => base_wait,
+                };
+                self.inbox.counts.before_sleep();
+                me.sleeping.store(IN_POLL, Ordering::SeqCst);
+                // Pairs with `PartShared::wake`, `PartShared::wake_noting`, and
+                // `EdgePort::flush`.
+                fence(Ordering::SeqCst);
+                let Some(res_clear) = self.resident.prepare_sleep(&shared, self.id) else {
+                    me.sleeping.store(AWAKE, Ordering::SeqCst);
+                    idle = 0;
+                    continue;
+                };
+                let waiting = !res_clear
+                    || (self.can_accept() && !self.rx.is_empty())
+                    || self.inbox.has_any()
+                    || (self.system.is_some() && shared.system.has_news())
+                    || self.tables.as_ref().is_some_and(PartitionTables::has_news)
+                    || me.resident.has_command();
+                if !waiting && !shared.shutdown.load(Ordering::SeqCst) && !wait.is_zero() {
+                    me.sleeps.in_poll.fetch_add(1, Ordering::Relaxed);
+                    if !self.resident.wait(&shared, self.id, wait) {
+                        self.inbox.counts.after_sleep();
+                        me.sleeping.store(AWAKE, Ordering::SeqCst);
+                        idle = 0;
+                        continue;
+                    }
+                    self.inbox.counts.after_sleep();
+                    just_waited_in_poller = true;
+                } else {
+                    force_poll = true;
+                }
+                me.sleeping.store(AWAKE, Ordering::SeqCst);
+                if !self.resident.awake(&shared, self.id) {
+                    idle = 0;
+                }
+            } else {
+                self.inbox.counts.before_sleep();
+                me.sleeping.store(PARKED, Ordering::SeqCst);
+                // Pairs with the fence in `PartShared::wake`: either this thread
+                // sees what was handed to it, or whoever handed it sees that it
+                // sleeps and unparks it.
+                fence(Ordering::SeqCst);
+                let waiting = (self.can_accept() && !self.rx.is_empty())
+                    || self.inbox.has_any()
+                    || (self.system.is_some() && shared.system.has_news())
+                    || self.tables.as_ref().is_some_and(PartitionTables::has_news)
+                    || me.resident.has_command();
+                if !waiting && !shared.shutdown.load(Ordering::SeqCst) && !base_wait.is_zero() {
+                    me.sleeps.parked.fetch_add(1, Ordering::Relaxed);
+                    std::thread::park_timeout(base_wait);
+                    self.inbox.counts.after_sleep();
+                }
+                me.sleeping.store(AWAKE, Ordering::SeqCst);
             }
-            me.sleeping.store(AWAKE, Ordering::SeqCst);
         }
         if failed {
             ServeExit::Failed
@@ -5950,6 +6372,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     /// and drains `rx` with `NotLeader`, leaving `rx` closed with `no_replica`
     /// set until [`Self::into_shell`] finishes dropping `Member` and `Replica`.
     fn stop_replica(&mut self) {
+        self.resident
+            .detach(&self.shared, self.id, ResidentExit::EngineStopped);
         if let Some(lead) = &self.sink_lead {
             lead.set_view(0);
         }
@@ -6048,6 +6472,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             published_node: self.published_node,
             transfer: self.transfer,
             gossip: self.gossip,
+            resident: self.resident,
         }
     }
 
@@ -7529,6 +7954,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         let me = &self.shared.parts[self.id as usize];
         me.leads.store(false, Ordering::Release);
         me.report_stop(reason);
+        self.resident
+            .close_slot(&self.shared, self.id, ResidentExit::EngineStopped);
     }
 
     /// After the application panicked on this thread: the engine halts,
@@ -7616,6 +8043,10 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         me.stopped.store(true, Ordering::SeqCst);
         self.reported_stop = true;
         guarded(|| {
+            self.resident
+                .close_slot(&shared, self.id, ResidentExit::EngineStopped);
+        });
+        guarded(|| {
             if let Some(tables) = &mut self.tables {
                 tables.deactivate();
             }
@@ -7690,6 +8121,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     fn wind_down(&mut self) {
         #[cfg(test)]
         crate::trip::at(&self.shared, self.id, crate::trip::Place::WindDown);
+        self.resident
+            .close_slot(&self.shared, self.id, ResidentExit::RuntimeShutdown);
         if self.system.is_some() {
             // No more system records are taken; those written may still be
             // committed in the grace below.
@@ -7964,6 +8397,7 @@ fn make_spawn_fn<A: App, H: Hooks<A>>(hooks: H, clone_hooks: fn(&H) -> H) -> Spa
                 published_node: args.published_node,
                 transfer: args.transfer,
                 gossip: args.gossip,
+                resident: ResidentHost::new(),
             };
             match catch_unwind(AssertUnwindSafe(|| {
                 shell.prepare_part(args.first_start, args.touch_memory)
@@ -11387,6 +11821,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                             last_blob_role: None,
                             last_blob_whole_q: None,
                             gossip,
+                            resident: ResidentHost::new(),
                         };
                         part.run();
                     })
@@ -12069,6 +12504,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                     last_blob_role: None,
                     last_blob_whole_q: None,
                     gossip: gossip.clone(),
+                    resident: ResidentHost::new(),
                 };
                 let core = shared.cfg.pin_from.map(|first| first + partition);
                 let handle = lock(&runtime.lease)

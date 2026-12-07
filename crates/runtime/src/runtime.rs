@@ -46,7 +46,8 @@ use crate::load::{self, PartitionTables, SharedDeviceState, TablesConfig};
 use crate::partition::Partition;
 use crate::request::{CommandMeta, QueryMeta, Request, Stamped, Token};
 use crate::resident::{
-    PartitionWake, PathCounts, Resident, ResidentClose, ResidentHandle, ResidentPortSlot,
+    PartitionWake, PathCounts, Resident, ResidentClose, ResidentExit, ResidentHandle,
+    ResidentPortSlot,
 };
 use crate::shared::{
     DroppedMessage, EmbeddedShare, PartShared, PeerDrops, Shared, Sleeps, later, shutting_down,
@@ -1780,17 +1781,11 @@ impl<A: App> Runtime<A> {
     /// lendings after clean return via [`Runtime::return_resident_port`].
     ///
     /// A resident port dropped without being returned (for example after a
-    /// resident panic) is permanently lost for the runtime's life. Refused on
-    /// replication group runtimes until group resident support is wired.
+    /// resident panic) is permanently lost for the runtime's life.
     pub fn lend_resident_port(&self, partition: PartitionId) -> Result<EdgePort<A>, RuntimeError> {
         if self.down || self.shared.shutdown.load(Ordering::SeqCst) {
             return Err(RuntimeError::Config(
                 "cannot lend a resident port while the runtime is shutting down".to_string(),
-            ));
-        }
-        if self.links.is_some() {
-            return Err(RuntimeError::Config(
-                "replication group runtimes do not lend resident ports".to_string(),
             ));
         }
         let Some(part) = self.shared.parts.get(partition as usize) else {
@@ -1896,8 +1891,8 @@ impl<A: App> Runtime<A> {
         return_resident_port_inner(&self.shared, port)
     }
 
-    /// Attaches `resident` to `partition`'s thread on a single-node runtime
-    /// and wakes that thread so it mounts the resident promptly.
+    /// Attaches `resident` to `partition`'s thread and wakes that thread so it
+    /// mounts the resident promptly.
     pub fn attach_resident(
         &self,
         partition: PartitionId,
@@ -1906,11 +1901,6 @@ impl<A: App> Runtime<A> {
         if self.down || self.shared.shutdown.load(Ordering::SeqCst) {
             return Err(RuntimeError::Config(
                 "cannot attach a resident while the runtime is shutting down".to_string(),
-            ));
-        }
-        if self.links.is_some() {
-            return Err(RuntimeError::Config(
-                "replication group runtimes do not support residents".to_string(),
             ));
         }
         let Some(part) = self.shared.parts.get(partition as usize) else {
@@ -1934,6 +1924,19 @@ impl<A: App> Runtime<A> {
         let request_close: Arc<dyn Fn(ResidentClose) + Send + Sync> = Arc::new(move |how| {
             if let Some(shared) = weak.upgrade() {
                 let part = &shared.parts[partition as usize];
+                if part.thread.get().is_none()
+                    && part.no_replica.load(Ordering::SeqCst)
+                    && let Some(mut pending) = part.resident.cancel_pending(&done_for_close)
+                {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        pending.resident.close(ResidentClose::Immediate);
+                    }));
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        drop(pending.resident);
+                    }));
+                    pending.done.complete(ResidentExit::Closed);
+                    return;
+                }
                 if part.resident.request_close(&done_for_close, how) {
                     part.wake();
                 }
@@ -2191,9 +2194,19 @@ impl<A: App> Runtime<A> {
         for handle in self.partitions.drain(..) {
             left.extend(join_by(handle, partitions_by));
         }
-        // Drop any pooled resident ports so no `Arc<Shared<A>>` remains inside
-        // `PartShared` after shutdown.
+        // Close any unmounted pending resident (such as on a partition slot
+        // that never started a thread) and drop pooled resident ports so no
+        // `Arc<Shared<A>>` remains inside `PartShared` after shutdown.
         for part in &self.shared.parts {
+            if let Some(mut pending) = part.resident.mark_closed() {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    pending.resident.close(ResidentClose::Immediate);
+                }));
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    drop(pending.resident);
+                }));
+                pending.done.complete(ResidentExit::RuntimeShutdown);
+            }
             part.clear_resident_port();
         }
         self.shared.workers_stop.store(true, Ordering::SeqCst);

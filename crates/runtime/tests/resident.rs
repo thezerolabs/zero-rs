@@ -3,7 +3,7 @@
 //! helper-thread wake callbacks, `watch_fd` integration, idle-spin polling
 //! (`1` in `16`, `0` with `spin = 0`, `1` in `Profile::Latency`), dock
 //! try-lock deferral, hand-off and wake-up counters, lent port reuse and
-//! loss, panic containment, engine-stop detachment, and group rejection.
+//! loss, panic containment, and engine-stop detachment.
 
 #![forbid(unsafe_code)]
 #![cfg(unix)]
@@ -17,11 +17,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
 use zero_rs_runtime::{
-    DirStorage, EdgeEvent, EdgePort, GroupConfig, IDLE_POLL_EVERY, Inbound, Origin, Outcome,
-    PeerLinks, PollMode, Profile, ReplicaConfig, Resident, ResidentClose, ResidentExit,
-    ResidentWaker, Runtime, RuntimeError,
+    DirStorage, EdgeEvent, EdgePort, IDLE_POLL_EVERY, Origin, Outcome, PollMode, Profile, Resident,
+    ResidentClose, ResidentExit, ResidentWaker, Runtime, RuntimeError,
 };
 use zr_core::{
     App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, IdemKey, PartitionId,
@@ -1705,84 +1703,6 @@ fn a_partition_whose_engine_stopped_has_no_resident() {
     ));
     assert!(matches!(
         runtime.lend_resident_port(0),
-        Err(RuntimeError::Config(_))
-    ));
-    runtime.shutdown();
-}
-
-#[test]
-fn a_runtime_of_groups_lends_no_resident_port() {
-    struct NoPeers;
-    impl PeerLinks for NoPeers {
-        fn start(&self, _inbound: Arc<dyn Inbound>) -> io::Result<()> {
-            Ok(())
-        }
-        fn cluster(&self, _cluster_id: u64) -> Result<(), u64> {
-            Ok(())
-        }
-        fn send(&self, _to: u16, _version: u16, _message: Bytes) -> bool {
-            false
-        }
-        fn stop(&self) {}
-    }
-
-    fn quick(c: &mut ReplicaConfig) {
-        c.heartbeat = 20_000_000;
-        c.election_timeout = 300_000_000;
-        c.request_timeout = 50_000_000;
-    }
-
-    let disk = fast_disk();
-    let mut cfg = GroupConfig::new(7, 0, 1, RoutingSeed::NONE);
-    cfg.new_group = true;
-    cfg.tune = quick;
-    let runtime = Runtime::builder(Ledger)
-        .partitions(1)
-        .storage(DirStorage::new(disk.dir("node")))
-        .group(cfg, Arc::new(NoPeers))
-        .start()
-        .unwrap();
-
-    assert!(matches!(
-        runtime.lend_resident_port(0),
-        Err(RuntimeError::Config(_))
-    ));
-    let (poller, waker) = PipePoller::new();
-    struct Dummy {
-        _poller: PipePoller,
-        waker: Arc<PipeWaker>,
-    }
-    impl Resident for Dummy {
-        fn take_in(&mut self, _: PollMode) -> bool {
-            false
-        }
-        fn hand_out(&mut self) -> bool {
-            false
-        }
-        fn has_pending_work(&self) -> bool {
-            false
-        }
-        fn sleep(&mut self) -> bool {
-            true
-        }
-        fn wait(&mut self, _: Duration) {}
-        fn awake(&mut self) {}
-        fn waker(&self) -> Arc<dyn ResidentWaker> {
-            self.waker.clone()
-        }
-        fn close(&mut self, _: ResidentClose) {}
-        fn is_done(&self) -> bool {
-            true
-        }
-    }
-    assert!(matches!(
-        runtime.attach_resident(
-            0,
-            Box::new(Dummy {
-                _poller: poller,
-                waker
-            })
-        ),
         Err(RuntimeError::Config(_))
     ));
     runtime.shutdown();

@@ -471,6 +471,28 @@ impl ResidentSlot {
         true
     }
 
+    /// Removes and returns an unmounted pending resident matching `target`
+    /// when no partition thread exists to take it.
+    pub(crate) fn cancel_pending(&self, target: &Arc<DoneSignal>) -> Option<PendingResident> {
+        let mut inner = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let matches = inner
+            .pending
+            .as_ref()
+            .is_some_and(|pending| Arc::ptr_eq(&pending.done, target));
+        if !matches {
+            return None;
+        }
+        let pending = inner.pending.take();
+        inner.occupied = false;
+        inner.close = None;
+        inner.active_done = None;
+        self.has_command.store(false, Ordering::Release);
+        pending
+    }
+
     /// Takes any pending install and close command on the partition thread.
     pub(crate) fn take_commands(&self) -> (Option<PendingResident>, Option<ResidentClose>) {
         let mut inner = self
