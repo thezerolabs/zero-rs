@@ -482,7 +482,8 @@ pub(crate) fn steps_with_no_commit_have_the_store_behind_finish_the_table_it_owe
     );
     assert_eq!(back.position(), Lsn(1));
     assert_eq!(store.get(b"a").expect("get"), Some(vec![7u8; 2000]));
-    // With nothing owed a step has nothing to do.
+    // With nothing owed a step has nothing to do (and does not touch the cache).
+    let stats = store.stats();
     assert_eq!(store.step().expect("step"), 0);
     assert_eq!(store.stats(), stats);
 
