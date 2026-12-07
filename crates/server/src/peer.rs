@@ -8,6 +8,7 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
+use std::time::Duration;
 
 use bytes::Bytes;
 use zr_runtime::{
@@ -916,6 +917,14 @@ impl PeerLinks for TlsLinks {
         self.links.send(to, version, message)
     }
 
+    fn send_batch(&self, to: u16, messages: &[(u16, Bytes)]) -> usize {
+        self.links.send_batch(to, messages)
+    }
+
+    fn set_spin(&self, spin: Duration) {
+        self.links.set_spin(spin);
+    }
+
     fn versions(&self, into: &mut [u16]) {
         self.links.versions(into);
     }
@@ -1396,7 +1405,6 @@ impl Write for TlsStream {
 mod tests {
     use std::net::TcpListener;
     use std::thread;
-    use std::time::Duration;
 
     use zr_transport::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 

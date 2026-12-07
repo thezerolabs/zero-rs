@@ -335,7 +335,22 @@ Embedded callers access additional counters not emitted on `GET /metrics`:
   `misplaced` (peer partition count or routing seed mismatch),
   `taken_into_reserve`, `inbound`, `inbound_unproven`, `versions_refused` (no
   common peer protocol version), `skipped` (unknown node-level frame kinds or
-  zero-length frames).
+  zero-length frames), `direct_send_attempts` (messages checked on the caller's
+  non-blocking direct-send path when `LinkConfig::direct_send` is enabled),
+  `direct_send_hits` (written completely and flushed without handing off to the
+  peer's sender thread), `direct_send_partial` (partial socket write or buffered
+  stream flush handed to the head of the sender thread ahead of queued frames),
+  `direct_send_fallbacks` (messages not written directly: queued on fallback or
+  dropped on fatal write error), `direct_send_contended` (subset of fallbacks
+  where the peer's write lock was held), `direct_send_queued` (subset of
+  fallbacks where the outbound queue was non-empty, the sender thread held
+  popped messages, or a partial direct write/flush was still pending),
+  `reader_wakes_coalesced` (duplicate partition wakes avoided by waking each
+  destination partition at most once per socket read batch), `busy_poll_applied`
+  (peer sockets where a non-zero `LinkConfig::busy_poll_us` `SO_BUSY_POLL`
+  option succeeded), `busy_poll_unset` (peer sockets where a non-zero
+  `SO_BUSY_POLL` option was refused by the kernel or unsupported on the host;
+  does not refuse connections or stop the node).
 - **`TenantUse`** (`BlobStore::tenant_use(tenant)` -> `Option<TenantUse>`,
   `FileBlobStore::tenant_use(tenant)` -> `TenantUse`): `staged`, `staged_bytes`,
   `added_bytes`. Tenants are keyed by 32-byte HMAC so they are not enumerated

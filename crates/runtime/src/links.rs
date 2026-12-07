@@ -120,9 +120,8 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -138,6 +137,25 @@ pub trait Inbound: Send + Sync + 'static {
     /// of the peer protocol: the version it was encoded at, and is to be
     /// read at. It must not block: a message that finds no room is dropped.
     fn deliver(&self, version: u16, message: Bytes);
+
+    /// Takes one message as part of a single socket read batch without waking
+    /// its destination yet, returning `Some(target)` when `target` should be
+    /// woken once the read batch ends via [`wake_batch`](Self::wake_batch).
+    ///
+    /// The default delegates to [`deliver`](Self::deliver) and returns `None`,
+    /// preserving immediate wake semantics for existing implementations.
+    fn deliver_deferred(&self, version: u16, message: Bytes) -> Option<u32> {
+        self.deliver(version, message);
+        None
+    }
+
+    /// Wakes each distinct destination returned by
+    /// [`deliver_deferred`](Self::deliver_deferred) during one socket read
+    /// batch, at most once per destination. `targets` contains deduplicated
+    /// identifiers. The default does nothing.
+    fn wake_batch(&self, targets: &[u32]) {
+        let _ = targets;
+    }
 
     /// How this node places keys, which its links tell each peer as they
     /// connect to it, and hold each peer that connects to them to. A
@@ -209,6 +227,29 @@ pub trait PeerLinks: Send + Sync + 'static {
     /// partition's thread that a shutdown left running may still send as it
     /// ends, after the runtime has stopped the links.
     fn send(&self, to: u16, version: u16, message: Bytes) -> bool;
+
+    /// Sends `messages` to replica `to` in slice order without blocking,
+    /// returning how many were accepted (the rest were dropped).
+    ///
+    /// The default calls [`send`](Self::send) for each message; [`TcpLinks`]
+    /// gathers them into one non-blocking write when the direct path is open.
+    fn send_batch(&self, to: u16, messages: &[(u16, Bytes)]) -> usize {
+        let mut accepted = 0;
+        for (version, message) in messages {
+            if self.send(to, *version, message.clone()) {
+                accepted += 1;
+            }
+        }
+        accepted
+    }
+
+    /// Gives the links a default poll-before-sleep duration from the runtime's
+    /// profile before [`start`](Self::start). Links configured with an
+    /// explicit non-zero [`LinkConfig::spin`] keep their own setting. Does
+    /// nothing by default.
+    fn set_spin(&self, spin: Duration) {
+        let _ = spin;
+    }
 
     /// Writes into `into[i]`, for each replica `i` it has room for, the
     /// version of the peer protocol the link to that replica speaks: the
@@ -396,6 +437,36 @@ pub struct LinkConfig {
     /// [`io::ErrorKind::InvalidInput`]. A keep-alive never opens a new
     /// connection.
     pub keep_alive: Duration,
+    /// Whether callers try a non-blocking write straight to a peer's open
+    /// socket before falling back to that peer's sender thread.
+    ///
+    /// Enabled by default (`true`). A direct write runs only when the peer's
+    /// outbound queue is empty, no previous partial write or buffered flush is
+    /// pending, the peer's write lock is uncontended (`try_lock`), the socket
+    /// is ready, and the frame fits the direct-write limit. Callers never
+    /// block; partial writes hand their remaining tail bytes to the head of
+    /// the sender thread's active write buffer ahead of any queued frame so
+    /// frames are never split or interleaved. Uses no idle processor time.
+    pub direct_send: bool,
+    /// How long a peer link's sender and reader threads poll for more work
+    /// right after activity before sleeping.
+    ///
+    /// [`Duration::ZERO`] by default so idle links use no extra processor
+    /// time. When left at zero and attached to a runtime in
+    /// [`Profile::Latency`](crate::Profile::Latency), the runtime applies
+    /// [`LATENCY_LINK_SPIN`](crate::LATENCY_LINK_SPIN) before starting the
+    /// links. Idle poll timeouts never trigger a new spin window.
+    pub spin: Duration,
+    /// Optional Linux `SO_BUSY_POLL` socket option in microseconds, applied to
+    /// both accepted inbound and dialled outbound peer sockets (plain and
+    /// secured).
+    ///
+    /// `0` by default, leaving the socket option unchanged. On Linux, if the
+    /// kernel refuses the option (for example `EPERM` or `ENOPROTOOPT`), the
+    /// failure is counted in [`LinkStats::busy_poll_unset`] without refusing
+    /// the connection or stopping the node. On non-Linux systems any non-zero
+    /// value is a no-op counted in [`LinkStats::busy_poll_unset`].
+    pub busy_poll_us: u32,
 }
 
 impl Default for LinkConfig {
@@ -411,6 +482,9 @@ impl Default for LinkConfig {
             cluster_id: 0,
             max_peers: DEFAULT_MAX_PEERS,
             keep_alive: DEFAULT_KEEP_ALIVE,
+            direct_send: true,
+            spin: Duration::ZERO,
+            busy_poll_us: 0,
         }
     }
 }
@@ -591,6 +665,46 @@ pub struct LinkStats {
     /// additions of a newer node that this one does without, and frames of
     /// length 0, which hold nothing.
     pub skipped: u64,
+    /// Messages for which the caller attempted a non-blocking direct send
+    /// ([`LinkConfig::direct_send`]). At quiescence this equals
+    /// `direct_send_hits + direct_send_partial + direct_send_fallbacks`.
+    pub direct_send_attempts: u64,
+    /// Of [`direct_send_attempts`](Self::direct_send_attempts), messages
+    /// written completely and flushed directly on the caller's thread without
+    /// waking or handing off to the peer's sender thread.
+    pub direct_send_hits: u64,
+    /// Of [`direct_send_attempts`](Self::direct_send_attempts), messages
+    /// accepted in part by the socket or left with buffered stream bytes (such
+    /// as TLS ciphertext), whose remaining tail or flush was handed to the
+    /// head of the peer's sender thread ahead of queued frames.
+    pub direct_send_partial: u64,
+    /// Of [`direct_send_attempts`](Self::direct_send_attempts), messages not
+    /// written directly: fell back to the peer's outbound queue (because the
+    /// queue was non-empty, the write lock was contended, a prior partial
+    /// write or flush was pending, the socket returned `WouldBlock`, the
+    /// connection was closed or being revalidated, the protocol version
+    /// differed, the transport was not TCP, or the batch exceeded the direct
+    /// size cap) or encountered a fatal socket write error.
+    pub direct_send_fallbacks: u64,
+    /// Of [`direct_send_fallbacks`](Self::direct_send_fallbacks), messages
+    /// that fell back because the peer's write lock was already held by
+    /// another thread.
+    pub direct_send_contended: u64,
+    /// Of [`direct_send_fallbacks`](Self::direct_send_fallbacks), messages
+    /// that fell back because the peer's outbound queue was non-empty, the
+    /// sender thread held popped messages not yet written, or a prior partial
+    /// direct write or flush was still pending.
+    pub direct_send_queued: u64,
+    /// Duplicate partition wakes avoided by peer reader threads waking each
+    /// destination partition at most once per socket read batch.
+    pub reader_wakes_coalesced: u64,
+    /// Peer sockets (inbound and outbound) on which a non-zero
+    /// [`LinkConfig::busy_poll_us`] was accepted by the kernel.
+    pub busy_poll_applied: u64,
+    /// Peer sockets (inbound and outbound) for which a non-zero
+    /// [`LinkConfig::busy_poll_us`] was requested but refused by the kernel or
+    /// unsupported on this platform.
+    pub busy_poll_unset: u64,
 }
 
 /// Why a link was refused at its hello: a [`LinkRefused`] says it, with which
@@ -998,10 +1112,33 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const FIRST_BACKOFF: Duration = Duration::from_millis(10);
 /// How many bytes a link gathers into one write.
 const GATHER: usize = 256 * 1024;
+/// Stack buffer size used for direct non-blocking writes without heap
+/// allocation.
+const DIRECT_STACK_BUF: usize = 4 * 1024;
+/// Largest total framed bytes written directly from the caller's thread over a
+/// secured (TLS) link (one full TLS 1.3 plaintext record). Larger secured
+/// frames go to the sender thread so cipher work does not stall the partition
+/// thread.
+const TLS_DIRECT_MAX: usize = 16 * 1024;
+/// Maximum capacity retained by a peer's partial-write tail buffer once
+/// drained, keeping steady-state per-peer memory bounded.
+const TAIL_RETAIN_CAP: usize = 64 * 1024;
+/// Reader buffer size held by an unproven plain connection before its first
+/// valid message arrives.
+const UNPROVEN_READ_BUF: usize = 4 * 1024;
+/// Reader buffer size used for proven peer connections to coalesce multiple
+/// frames arriving in a single socket read.
+const PROVEN_READ_BUF: usize = 64 * 1024;
+/// Transport tag recorded inside a peer's write slot while traffic uses TCP.
+const TRANSPORT_TCP: u8 = 0;
 /// How long a [`LinkSecurity`] may take to set up a connection and the
 /// hello to be exchanged after it, and a connection over plain TCP to bring
 /// its hello and its first whole message.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn duration_to_nanos(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
 
 /// What a node is told of a peer refused for placing keys otherwise: where
 /// it connected from, the replica it proved it is if it did, and how each
@@ -1064,6 +1201,508 @@ struct SaidClaim {
     tls: bool,
 }
 
+#[derive(Default)]
+struct QueueBuf {
+    items: VecDeque<Queued>,
+    closed: bool,
+    waiting: bool,
+    rung: bool,
+}
+
+/// Outcome of waiting for outbound work on a peer's [`OutQueue`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitResult {
+    /// Queued messages or a message-free ring signal need attention.
+    Ready,
+    /// The wait duration elapsed without queued work or a ring signal.
+    Timeout,
+    /// The queue was closed or the stop predicate became true.
+    Closed,
+}
+
+/// Bounded per-peer outbound queue supporting producer-visible emptiness and
+/// message-free wake-ups so direct partial writes (and future transport
+/// switches) can wake the sender thread without occupying a queue slot.
+struct OutQueue {
+    inner: Mutex<QueueBuf>,
+    ready: Condvar,
+    /// Current item count updated under `inner` (`Release`) so callers check
+    /// emptiness (`Acquire`) without locking `inner`.
+    len: AtomicUsize,
+    /// Mirrors `QueueBuf::rung` so spinning sender threads poll without
+    /// acquiring `inner`.
+    rung: AtomicBool,
+    cap: usize,
+}
+
+impl OutQueue {
+    fn new(cap: usize) -> OutQueue {
+        OutQueue {
+            inner: Mutex::new(QueueBuf::default()),
+            ready: Condvar::new(),
+            len: AtomicUsize::new(0),
+            rung: AtomicBool::new(false),
+            cap: cap.max(1),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len.load(Ordering::Acquire) == 0
+    }
+
+    fn has_signal(&self) -> bool {
+        self.len.load(Ordering::Acquire) > 0 || self.rung.load(Ordering::Acquire)
+    }
+
+    /// Pushes `item` if the queue is open and below its bound, waking the
+    /// sender thread only when it is parked in [`Self::wait_for_work`].
+    fn try_push(&self, item: Queued) -> bool {
+        let mut buf = lock(&self.inner);
+        if buf.closed || buf.items.len() >= self.cap {
+            return false;
+        }
+        buf.items.push_back(item);
+        self.len.store(buf.items.len(), Ordering::Release);
+        let notify = std::mem::take(&mut buf.waiting);
+        drop(buf);
+        if notify {
+            self.ready.notify_one();
+        }
+        true
+    }
+
+    /// Wakes the sender thread without queuing a message (for example after a
+    /// partial direct write leaves tail bytes or buffered TLS ciphertext to
+    /// drain, or after a fatal direct write error).
+    fn ring(&self) {
+        let mut buf = lock(&self.inner);
+        buf.rung = true;
+        self.rung.store(true, Ordering::Release);
+        let notify = std::mem::take(&mut buf.waiting);
+        drop(buf);
+        if notify {
+            self.ready.notify_one();
+        }
+    }
+
+    /// Closes the queue and wakes the sender thread immediately.
+    fn close(&self) {
+        let mut buf = lock(&self.inner);
+        buf.closed = true;
+        buf.rung = true;
+        self.rung.store(true, Ordering::Release);
+        buf.waiting = false;
+        drop(buf);
+        self.ready.notify_all();
+    }
+
+    /// Waits up to `timeout` without popping queued messages, so
+    /// [`Self::is_empty`] remains `false` until the sender thread acquires the
+    /// peer's write lock `W` and calls [`Self::pop_gather`]. When `allow_spin`
+    /// is true and `spin` is non-zero, polls atomics for at most
+    /// `spin.min(timeout)` before parking.
+    fn wait_for_work(
+        &self,
+        timeout: Duration,
+        spin: Duration,
+        allow_spin: bool,
+        stop: &dyn Fn() -> bool,
+    ) -> WaitResult {
+        let mut remaining = timeout;
+        if allow_spin && !spin.is_zero() && !self.has_signal() && !stop() {
+            let budget = spin.min(timeout);
+            if !budget.is_zero() {
+                let start = Instant::now();
+                while !self.has_signal() && !stop() {
+                    let elapsed = start.elapsed();
+                    if elapsed >= budget {
+                        break;
+                    }
+                    std::hint::spin_loop();
+                }
+                remaining = timeout.saturating_sub(start.elapsed());
+            }
+        }
+        if stop() {
+            return WaitResult::Closed;
+        }
+        let mut buf = lock(&self.inner);
+        if !buf.items.is_empty() || buf.rung {
+            buf.rung = false;
+            self.rung.store(false, Ordering::Release);
+            return if buf.closed && buf.items.is_empty() {
+                WaitResult::Closed
+            } else {
+                WaitResult::Ready
+            };
+        }
+        if buf.closed || stop() {
+            return WaitResult::Closed;
+        }
+        if remaining.is_zero() {
+            return WaitResult::Timeout;
+        }
+        buf.waiting = true;
+        let mut buf = match self.ready.wait_timeout(buf, remaining) {
+            Ok((guard, _)) => guard,
+            Err(poisoned) => poisoned.into_inner().0,
+        };
+        buf.waiting = false;
+        if stop() {
+            return WaitResult::Closed;
+        }
+        if !buf.items.is_empty() || buf.rung {
+            buf.rung = false;
+            self.rung.store(false, Ordering::Release);
+            if buf.closed && buf.items.is_empty() {
+                WaitResult::Closed
+            } else {
+                WaitResult::Ready
+            }
+        } else if buf.closed {
+            WaitResult::Closed
+        } else {
+            WaitResult::Timeout
+        }
+    }
+
+    /// Pops queued messages up to [`GATHER`] framed bytes (always taking at
+    /// least one if non-empty), passing each to `each`, and updates `len`.
+    fn pop_gather(&self, mut each: impl FnMut(u16, &Bytes)) -> u64 {
+        let mut buf = lock(&self.inner);
+        let (mut bytes, mut count) = (0usize, 0u64);
+        while let Some((version, message)) = buf.items.pop_front() {
+            bytes = bytes.saturating_add(4 + message.len());
+            each(version, &message);
+            count += 1;
+            if bytes >= GATHER {
+                break;
+            }
+        }
+        self.len.store(buf.items.len(), Ordering::Release);
+        count
+    }
+}
+
+fn shrink_tail(tail: &mut Vec<u8>) {
+    tail.clear();
+    if tail.capacity() > TAIL_RETAIN_CAP {
+        *tail = Vec::new();
+    }
+}
+
+/// Shared outbound socket state for one peer, guarded by write lock `W`.
+///
+/// Global lock order for outbound state is strictly `W -> Q` (`OutQueue::inner`).
+/// `W` never nests with `State::peers`, `State::inbound`, or `PeerEntry::target`.
+/// Callers in `send`/`send_batch` acquire `W` only via `try_lock` and drop `W`
+/// before calling `OutQueue::try_push` or `OutQueue::ring`.
+struct WriteSlot {
+    conn: Option<OutConn>,
+    /// Active transport tag checked under `W` before any direct TCP write.
+    transport: u8,
+    /// True while the sender thread holds messages popped from `OutQueue` that
+    /// have not finished writing to `conn`.
+    sender_holding: bool,
+    /// Unwritten tail bytes (`tail[tail_pos..]`) from a partial direct write,
+    /// drained strictly ahead of any queued frame so frames never interleave.
+    tail: Vec<u8>,
+    tail_pos: usize,
+    /// True when accepted plaintext may still have buffered stream bytes (such
+    /// as TLS ciphertext) waiting to be flushed by the sender thread.
+    pending_flush: bool,
+    /// Messages represented by `tail` / `pending_flush`, accounted into
+    /// `State::sent` once flushed or `State::dropped` if the connection breaks.
+    pending_count: u64,
+    /// Set when a direct write drops a broken connection so the sender thread
+    /// applies reconnect backoff before dialling anew.
+    broken: bool,
+}
+
+impl Default for WriteSlot {
+    fn default() -> WriteSlot {
+        WriteSlot {
+            conn: None,
+            transport: TRANSPORT_TCP,
+            sender_holding: false,
+            tail: Vec::new(),
+            tail_pos: 0,
+            pending_flush: false,
+            pending_count: 0,
+            broken: false,
+        }
+    }
+}
+
+impl WriteSlot {
+    fn has_pending(&self) -> bool {
+        self.tail_pos < self.tail.len() || self.pending_flush
+    }
+
+    fn clear_pending(&mut self) {
+        shrink_tail(&mut self.tail);
+        self.tail_pos = 0;
+        self.pending_flush = false;
+        self.pending_count = 0;
+    }
+}
+
+/// Result of attempting a non-blocking direct write for one or more frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirectOutcome {
+    /// Accepted whole (flushed) or in part (tail/flush handed to the sender
+    /// thread ahead of the outbound queue).
+    Accepted,
+    /// Not written (zero bytes accepted); caller should enqueue to `OutQueue`.
+    Fallback,
+    /// Fatal socket error dropped the connection and counted the messages in
+    /// `State::dropped`.
+    Dropped,
+}
+
+/// Shared outbound handle for one peer entry, cloned out of `State::peers` so
+/// direct writes and queueing never hold the peer table lock.
+struct PeerOut {
+    queue: OutQueue,
+    writer: Mutex<WriteSlot>,
+    stop: Arc<AtomicBool>,
+    target_gen: Arc<AtomicU64>,
+}
+
+impl PeerOut {
+    fn new(cap: usize, stop: Arc<AtomicBool>, target_gen: Arc<AtomicU64>) -> PeerOut {
+        PeerOut {
+            queue: OutQueue::new(cap),
+            writer: Mutex::new(WriteSlot::default()),
+            stop,
+            target_gen,
+        }
+    }
+
+    /// Tries to write all framed `messages` directly in one non-blocking write
+    /// call without blocking the caller or overtaking queued frames.
+    fn try_direct_batch(&self, state: &State, messages: &[(u16, Bytes)]) -> DirectOutcome {
+        let count = messages.len() as u64;
+        state
+            .direct_send_attempts
+            .fetch_add(count, Ordering::Relaxed);
+        let limit = if state.secured.load(Ordering::Relaxed) {
+            TLS_DIRECT_MAX
+        } else {
+            GATHER
+        };
+        let mut total = 0usize;
+        for (_, msg) in messages {
+            let Some(frame_len) = msg.len().checked_add(4) else {
+                state
+                    .direct_send_fallbacks
+                    .fetch_add(count, Ordering::Relaxed);
+                return DirectOutcome::Fallback;
+            };
+            let Some(next) = total.checked_add(frame_len) else {
+                state
+                    .direct_send_fallbacks
+                    .fetch_add(count, Ordering::Relaxed);
+                return DirectOutcome::Fallback;
+            };
+            total = next;
+            if total > limit {
+                state
+                    .direct_send_fallbacks
+                    .fetch_add(count, Ordering::Relaxed);
+                return DirectOutcome::Fallback;
+            }
+        }
+        if !self.queue.is_empty() {
+            state
+                .direct_send_fallbacks
+                .fetch_add(count, Ordering::Relaxed);
+            state.direct_send_queued.fetch_add(count, Ordering::Relaxed);
+            return DirectOutcome::Fallback;
+        }
+        let mut slot = match self.writer.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                state
+                    .direct_send_fallbacks
+                    .fetch_add(count, Ordering::Relaxed);
+                state
+                    .direct_send_contended
+                    .fetch_add(count, Ordering::Relaxed);
+                return DirectOutcome::Fallback;
+            }
+        };
+        if slot.transport != TRANSPORT_TCP {
+            drop(slot);
+            state
+                .direct_send_fallbacks
+                .fetch_add(count, Ordering::Relaxed);
+            return DirectOutcome::Fallback;
+        }
+        if slot.sender_holding || slot.has_pending() || !self.queue.is_empty() {
+            drop(slot);
+            state
+                .direct_send_fallbacks
+                .fetch_add(count, Ordering::Relaxed);
+            state.direct_send_queued.fetch_add(count, Ordering::Relaxed);
+            return DirectOutcome::Fallback;
+        }
+        let sgen = state.said_gen.load(Ordering::Acquire);
+        let tgen = self.target_gen.load(Ordering::Acquire);
+        let WriteSlot {
+            conn,
+            tail,
+            tail_pos,
+            pending_flush,
+            pending_count,
+            broken,
+            ..
+        } = &mut *slot;
+        let Some(active) = conn.as_mut() else {
+            drop(slot);
+            state
+                .direct_send_fallbacks
+                .fetch_add(count, Ordering::Relaxed);
+            return DirectOutcome::Fallback;
+        };
+        if active.said_gen != sgen
+            || active.target_gen != tgen
+            || messages.iter().any(|(v, _)| *v != active.version)
+        {
+            drop(slot);
+            state
+                .direct_send_fallbacks
+                .fetch_add(count, Ordering::Relaxed);
+            return DirectOutcome::Fallback;
+        }
+        let mut stack = [0u8; DIRECT_STACK_BUF];
+        let use_stack = total <= DIRECT_STACK_BUF;
+        let write_res = if use_stack {
+            let mut at = 0;
+            for (_, msg) in messages {
+                stack[at..at + 4].copy_from_slice(&(msg.len() as u32).to_le_bytes());
+                at += 4;
+                stack[at..at + msg.len()].copy_from_slice(msg);
+                at += msg.len();
+            }
+            active.stream.write(&stack[..total])
+        } else {
+            tail.clear();
+            tail.reserve(total);
+            for (_, msg) in messages {
+                put(tail, msg);
+            }
+            active.stream.write(tail)
+        };
+        match write_res {
+            Ok(0) => {
+                let dead = conn.take();
+                shrink_tail(tail);
+                *tail_pos = 0;
+                *pending_flush = false;
+                *pending_count = 0;
+                *broken = true;
+                drop(slot);
+                drop(dead);
+                state.dropped.fetch_add(count, Ordering::Relaxed);
+                state
+                    .direct_send_fallbacks
+                    .fetch_add(count, Ordering::Relaxed);
+                self.queue.ring();
+                DirectOutcome::Dropped
+            }
+            Ok(k) if k >= total => match active.stream.flush() {
+                Ok(()) => {
+                    active.last_write = Instant::now();
+                    if !use_stack {
+                        shrink_tail(tail);
+                    }
+                    *tail_pos = 0;
+                    drop(slot);
+                    state.sent.fetch_add(count, Ordering::Relaxed);
+                    state.direct_send_hits.fetch_add(count, Ordering::Relaxed);
+                    DirectOutcome::Accepted
+                }
+                Err(e) if waits(&e) => {
+                    if !use_stack {
+                        shrink_tail(tail);
+                    }
+                    *tail_pos = 0;
+                    *pending_flush = true;
+                    *pending_count = count;
+                    drop(slot);
+                    self.queue.ring();
+                    state
+                        .direct_send_partial
+                        .fetch_add(count, Ordering::Relaxed);
+                    DirectOutcome::Accepted
+                }
+                Err(_) => {
+                    let dead = conn.take();
+                    shrink_tail(tail);
+                    *tail_pos = 0;
+                    *pending_flush = false;
+                    *pending_count = 0;
+                    *broken = true;
+                    drop(slot);
+                    drop(dead);
+                    state.dropped.fetch_add(count, Ordering::Relaxed);
+                    state
+                        .direct_send_fallbacks
+                        .fetch_add(count, Ordering::Relaxed);
+                    self.queue.ring();
+                    DirectOutcome::Dropped
+                }
+            },
+            Ok(k) => {
+                if use_stack {
+                    tail.clear();
+                    tail.extend_from_slice(&stack[k..total]);
+                    *tail_pos = 0;
+                } else {
+                    *tail_pos = k;
+                }
+                *pending_flush = true;
+                *pending_count = count;
+                drop(slot);
+                self.queue.ring();
+                state
+                    .direct_send_partial
+                    .fetch_add(count, Ordering::Relaxed);
+                DirectOutcome::Accepted
+            }
+            Err(e) if waits(&e) => {
+                if !use_stack {
+                    shrink_tail(tail);
+                }
+                *tail_pos = 0;
+                drop(slot);
+                state
+                    .direct_send_fallbacks
+                    .fetch_add(count, Ordering::Relaxed);
+                DirectOutcome::Fallback
+            }
+            Err(_) => {
+                let dead = conn.take();
+                shrink_tail(tail);
+                *tail_pos = 0;
+                *pending_flush = false;
+                *pending_count = 0;
+                *broken = true;
+                drop(slot);
+                drop(dead);
+                state.dropped.fetch_add(count, Ordering::Relaxed);
+                state
+                    .direct_send_fallbacks
+                    .fetch_add(count, Ordering::Relaxed);
+                self.queue.ring();
+                DirectOutcome::Dropped
+            }
+        }
+    }
+}
+
 /// Everything the table keeps for one peer node.
 struct PeerEntry {
     /// Unique identifier for this sender instance, distinguishing a peer that
@@ -1080,11 +1719,10 @@ struct PeerEntry {
     /// older paused connection from overwriting a newer one (including when
     /// the newer connection carried no said address).
     last_proof_seq: u64,
-    /// Bounded outbound queue to this peer's sender thread.
-    tx: SyncSender<Queued>,
-    /// Queue receiver waiting until [`PeerLinks::start`] spawns the thread.
-    /// Wrapped in [`Mutex`] so [`PeerEntry`] is `Sync` under [`RwLock`].
-    pending_rx: Option<Mutex<Receiver<Queued>>>,
+    /// Shared outbound queue and non-blocking direct write slot.
+    out: Arc<PeerOut>,
+    /// Whether this entry's sender thread has been scheduled to start.
+    spawned: bool,
     /// Signals this peer's sender thread to end when the entry is removed.
     stop: Arc<AtomicBool>,
     /// Version of the peer protocol last agreed on this peer's link.
@@ -1116,7 +1754,7 @@ impl PeerEntry {
 struct SpawnSpec {
     to: u16,
     id: u64,
-    rx: Receiver<Queued>,
+    out: Arc<PeerOut>,
     stop: Arc<AtomicBool>,
     version: Arc<AtomicU16>,
     target: Arc<Mutex<Target>>,
@@ -1128,7 +1766,14 @@ struct SpawnSpec {
 /// [`State::peers`].
 struct RemovedPeer {
     stop: Arc<AtomicBool>,
-    tx: SyncSender<Queued>,
+    out: Arc<PeerOut>,
+}
+
+impl RemovedPeer {
+    fn shutdown(self) {
+        self.stop.store(true, Ordering::Release);
+        self.out.queue.close();
+    }
 }
 
 /// Outcome of recording a peer's said (way-back) address.
@@ -1202,7 +1847,6 @@ impl PeerTable {
         self.next_id += 1;
         let id = self.next_id;
         let last_proof_seq = said.as_ref().map_or(0, |s| s.proof_seq);
-        let (tx, rx) = sync_channel(self.limits.queue.max(1));
         let stop = Arc::new(AtomicBool::new(false));
         let version = Arc::new(AtomicU16::new(self.limits.default_version));
         let target = Arc::new(Mutex::new(Target {
@@ -1210,13 +1854,18 @@ impl PeerTable {
             said: said.as_ref().map(|s| s.address.clone()),
         }));
         let target_gen = Arc::new(AtomicU64::new(0));
-        let (pending_rx, spec) = match self.started.clone() {
+        let out = Arc::new(PeerOut::new(
+            self.limits.queue.max(1),
+            stop.clone(),
+            target_gen.clone(),
+        ));
+        let (spawned, spec) = match self.started.clone() {
             Some(node) => (
-                None,
+                true,
                 Some(Box::new(SpawnSpec {
                     to,
                     id,
-                    rx,
+                    out: out.clone(),
                     stop: stop.clone(),
                     version: version.clone(),
                     target: target.clone(),
@@ -1224,7 +1873,7 @@ impl PeerTable {
                     node,
                 })),
             ),
-            None => (Some(Mutex::new(rx)), None),
+            None => (false, None),
         };
         let entry = PeerEntry {
             id,
@@ -1232,8 +1881,8 @@ impl PeerTable {
             record_ip,
             said,
             last_proof_seq,
-            tx,
-            pending_rx,
+            out,
+            spawned,
             stop,
             version,
             target,
@@ -1294,7 +1943,7 @@ impl PeerTable {
         }
         let removed = self.entries.remove(&node).map(|e| RemovedPeer {
             stop: e.stop,
-            tx: e.tx,
+            out: e.out,
         });
         (old_ip, removed)
     }
@@ -1314,7 +1963,7 @@ impl PeerTable {
             entry.record_ip,
             RemovedPeer {
                 stop: entry.stop,
-                tx: entry.tx,
+                out: entry.out,
             },
         ))
     }
@@ -1413,7 +2062,7 @@ impl PeerTable {
         if self.entries.get(&node).is_some_and(|e| e.record.is_none()) {
             return self.entries.remove(&node).map(|e| RemovedPeer {
                 stop: e.stop,
-                tx: e.tx,
+                out: e.out,
             });
         }
         None
@@ -1445,6 +2094,16 @@ struct State {
     taken_into_reserve: AtomicU64,
     versions_refused: AtomicU64,
     skipped: AtomicU64,
+    direct_send_attempts: AtomicU64,
+    direct_send_hits: AtomicU64,
+    direct_send_partial: AtomicU64,
+    direct_send_fallbacks: AtomicU64,
+    direct_send_contended: AtomicU64,
+    direct_send_queued: AtomicU64,
+    reader_wakes_coalesced: AtomicU64,
+    busy_poll_applied: AtomicU64,
+    busy_poll_unset: AtomicU64,
+    spin_nanos: AtomicU64,
     peers_refused: AtomicU64,
     /// Initial peer-protocol version copied from [`LinkConfig::versions`].
     default_version: u16,
@@ -1529,8 +2188,7 @@ impl State {
             }
         };
         if let Some(removed) = removed {
-            removed.stop.store(true, Ordering::Release);
-            drop(removed.tx);
+            removed.shutdown();
         }
         if !self.stop.load(Ordering::Relaxed) {
             self.peers_refused.fetch_add(1, Ordering::Relaxed);
@@ -1891,8 +2549,7 @@ impl Drop for Slot {
         };
         drop(socket);
         if let Some(removed) = removed {
-            removed.stop.store(true, Ordering::Release);
-            drop(removed.tx);
+            removed.shutdown();
         }
     }
 }
@@ -2063,6 +2720,7 @@ impl TcpLinks {
             listener: Mutex::new(Some(listener)),
             security: None,
             state: Arc::new(State {
+                spin_nanos: AtomicU64::new(duration_to_nanos(cfg.spin)),
                 default_version,
                 peers: RwLock::new(PeerTable {
                     me,
@@ -2185,6 +2843,15 @@ impl TcpLinks {
             inbound_unproven,
             versions_refused: s.versions_refused.load(Ordering::Relaxed),
             skipped: s.skipped.load(Ordering::Relaxed),
+            direct_send_attempts: s.direct_send_attempts.load(Ordering::Relaxed),
+            direct_send_hits: s.direct_send_hits.load(Ordering::Relaxed),
+            direct_send_partial: s.direct_send_partial.load(Ordering::Relaxed),
+            direct_send_fallbacks: s.direct_send_fallbacks.load(Ordering::Relaxed),
+            direct_send_contended: s.direct_send_contended.load(Ordering::Relaxed),
+            direct_send_queued: s.direct_send_queued.load(Ordering::Relaxed),
+            reader_wakes_coalesced: s.reader_wakes_coalesced.load(Ordering::Relaxed),
+            busy_poll_applied: s.busy_poll_applied.load(Ordering::Relaxed),
+            busy_poll_unset: s.busy_poll_unset.load(Ordering::Relaxed),
         }
     }
 }
@@ -2292,10 +2959,16 @@ impl PeerLinks for TcpLinks {
         };
         listener.set_nonblocking(true)?;
         let me = self.me;
+        let spin = if self.cfg.spin.is_zero() {
+            Duration::from_nanos(self.state.spin_nanos.load(Ordering::Relaxed))
+        } else {
+            self.cfg.spin
+        };
         let node = Node {
             me,
             cfg: LinkConfig {
                 cluster_id: self.cluster.load(Ordering::Relaxed),
+                spin,
                 ..self.cfg
             },
             security: self.security.clone(),
@@ -2313,15 +2986,14 @@ impl PeerLinks for TcpLinks {
                 .entries
                 .iter_mut()
                 .filter_map(|(&to, entry)| {
-                    let rx = entry
-                        .pending_rx
-                        .take()?
-                        .into_inner()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if entry.spawned {
+                        return None;
+                    }
+                    entry.spawned = true;
                     Some(SpawnSpec {
                         to,
                         id: entry.id,
-                        rx,
+                        out: entry.out.clone(),
                         stop: entry.stop.clone(),
                         version: entry.version.clone(),
                         target: entry.target.clone(),
@@ -2349,16 +3021,77 @@ impl PeerLinks for TcpLinks {
     }
 
     fn send(&self, to: u16, version: u16, message: Bytes) -> bool {
-        let table = read_lock(&self.state.peers);
-        let Some(entry) = table.entries.get(&to) else {
-            return false;
+        let out = {
+            let table = read_lock(&self.state.peers);
+            let Some(entry) = table.entries.get(&to) else {
+                return false;
+            };
+            entry.out.clone()
         };
-        match entry.tx.try_send((version, message)) {
-            Ok(()) => true,
-            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
-                self.state.dropped.fetch_add(1, Ordering::Relaxed);
-                false
+        if self.state.stop.load(Ordering::Relaxed) || out.stop.load(Ordering::Relaxed) {
+            self.state.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let item = (version, message);
+        if self.cfg.direct_send {
+            match out.try_direct_batch(&self.state, std::slice::from_ref(&item)) {
+                DirectOutcome::Accepted => return true,
+                DirectOutcome::Dropped => return false,
+                DirectOutcome::Fallback => {}
             }
+        }
+        if out.queue.try_push(item) {
+            true
+        } else {
+            self.state.dropped.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+
+    fn send_batch(&self, to: u16, messages: &[(u16, Bytes)]) -> usize {
+        if messages.is_empty() {
+            return 0;
+        }
+        let out = {
+            let table = read_lock(&self.state.peers);
+            let Some(entry) = table.entries.get(&to) else {
+                return 0;
+            };
+            entry.out.clone()
+        };
+        if self.state.stop.load(Ordering::Relaxed) || out.stop.load(Ordering::Relaxed) {
+            self.state
+                .dropped
+                .fetch_add(messages.len() as u64, Ordering::Relaxed);
+            return 0;
+        }
+        if self.cfg.direct_send {
+            match out.try_direct_batch(&self.state, messages) {
+                DirectOutcome::Accepted => return messages.len(),
+                DirectOutcome::Dropped => return 0,
+                DirectOutcome::Fallback => {}
+            }
+        }
+        let mut accepted = 0;
+        let mut dropped = 0u64;
+        for (version, message) in messages {
+            if out.queue.try_push((*version, message.clone())) {
+                accepted += 1;
+            } else {
+                dropped += 1;
+            }
+        }
+        if dropped > 0 {
+            self.state.dropped.fetch_add(dropped, Ordering::Relaxed);
+        }
+        accepted
+    }
+
+    fn set_spin(&self, spin: Duration) {
+        if self.cfg.spin.is_zero() {
+            self.state
+                .spin_nanos
+                .store(duration_to_nanos(spin), Ordering::Relaxed);
         }
     }
 
@@ -2430,8 +3163,7 @@ impl PeerLinks for TcpLinks {
                     removed
                 };
                 if let Some(removed) = removed {
-                    removed.stop.store(true, Ordering::Release);
-                    drop(removed.tx);
+                    removed.shutdown();
                 }
             }
         }
@@ -2439,6 +3171,14 @@ impl PeerLinks for TcpLinks {
 
     fn stop(&self) {
         self.state.stop.store(true, Ordering::SeqCst);
+        let outs: Vec<Arc<PeerOut>> = read_lock(&self.state.peers)
+            .entries
+            .values()
+            .map(|entry| entry.out.clone())
+            .collect();
+        for out in outs {
+            out.queue.close();
+        }
         if let Some(handle) = lock(&self.acceptor).take() {
             let _ = handle.join();
         }
@@ -2487,7 +3227,7 @@ fn accept(state: &Arc<State>, listener: &TcpListener, inbound: &Arc<dyn Inbound>
                         continue;
                     }
                 };
-                if prepare(&stream).is_err() {
+                if prepare(&stream, state, node.cfg.busy_poll_us).is_err() {
                     state.refused.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
@@ -2509,14 +3249,32 @@ fn accept(state: &Arc<State>, listener: &TcpListener, inbound: &Arc<dyn Inbound>
     }
 }
 
+/// Applies `SO_BUSY_POLL` when `micros > 0`, recording success or refusal in
+/// `state` without refusing the connection or stopping the node.
+fn apply_busy_poll(state: &State, stream: &TcpStream, micros: u32) {
+    if micros == 0 {
+        return;
+    }
+    match zr_io::system::set_busy_poll(stream, micros) {
+        Ok(true) => {
+            state.busy_poll_applied.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(false) | Err(_) => {
+            state.busy_poll_unset.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Readies a connection from a peer: blocking, with reads and writes that
 /// time out at [`POLL`] so the thread sees a stop or a deadline promptly even
 /// when a peer trickles bytes or stops reading.
-fn prepare(stream: &TcpStream) -> io::Result<()> {
+fn prepare(stream: &TcpStream, state: &State, busy_poll_us: u32) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(POLL))?;
     stream.set_write_timeout(Some(POLL))?;
-    stream.set_nodelay(true)
+    stream.set_nodelay(true)?;
+    apply_busy_poll(state, stream, busy_poll_us);
+    Ok(())
 }
 
 /// Per-connection opening state handed from [`take`] to [`read`].
@@ -2553,6 +3311,17 @@ fn take(state: &Arc<State>, tcp: TcpStream, inbound: &dyn Inbound, node: &Node, 
             return;
         }
     }
+    let read_sock = if !node.cfg.spin.is_zero() {
+        match tcp.try_clone() {
+            Ok(sock) => Some(sock),
+            Err(_) => {
+                state.refused.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+    } else {
+        None
+    };
     let deadline = Instant::now() + SETUP_TIMEOUT;
     let (mut stream, proved): (Box<dyn LinkStream>, Option<u16>) = match &node.security {
         None => (Box::new(tcp), None),
@@ -2646,7 +3415,25 @@ fn take(state: &Arc<State>, tcp: TcpStream, inbound: &dyn Inbound, node: &Node, 
             setup_deadline: deadline,
         }
     };
-    read(state, &mut *stream, &mut slot, conn, inbound, node);
+    let read_sock = match read_sock {
+        Some(sock) => {
+            if sock.set_nonblocking(true).is_err() {
+                state.refused.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            Some(sock)
+        }
+        None => None,
+    };
+    read(
+        state,
+        &mut *stream,
+        read_sock.as_ref(),
+        &mut slot,
+        conn,
+        inbound,
+        node,
+    );
 }
 
 /// Why a read fell short of filling its buffer.
@@ -2766,6 +3553,28 @@ fn waits(e: &io::Error) -> bool {
     )
 }
 
+fn classify_read_err(e: &io::Error) -> Short {
+    if e.kind() == io::ErrorKind::InvalidData {
+        Short::Bad
+    } else if peer_left(e) {
+        Short::Left
+    } else {
+        Short::Broken
+    }
+}
+
+fn record_short(state: &State, err: Short, refuse_late: bool) {
+    match err {
+        Short::Bad => {
+            state.refused.fetch_add(1, Ordering::Relaxed);
+        }
+        Short::Late if refuse_late => {
+            state.refused.fetch_add(1, Ordering::Relaxed);
+        }
+        _ => {}
+    }
+}
+
 /// Fills `buf` from `stream`, waiting out read timeouts until `stop` says to
 /// stop, or until `by` if it is given, and says why if it could not.
 fn fill_up<S: Read + ?Sized>(
@@ -2784,63 +3593,261 @@ fn fill_up<S: Read + ?Sized>(
         }
         match stream.read(&mut buf[got..]) {
             Ok(0) => return Err(Short::Left),
-            Ok(n) => got += n,
+            Ok(n) => got += n.min(buf.len() - got),
             Err(e) if waits(&e) => {}
-            Err(e) if e.kind() == io::ErrorKind::InvalidData => return Err(Short::Bad),
-            Err(e) if peer_left(&e) => return Err(Short::Left),
-            Err(_) => return Err(Short::Broken),
+            Err(e) => return Err(classify_read_err(&e)),
         }
     }
     Ok(())
 }
 
-/// Fills `buf` from a connection after its hello, waiting out read timeouts
-/// until `stop` says to stop or `by` passes. Counts bad stream bytes as
-/// refused, and counts a timeout (`Short::Late`) as refused when `refuse_late`
-/// is true (unproven connection waiting for its first whole message).
-fn fill_frame<S: Read + ?Sized>(
-    state: &State,
-    stream: &mut S,
-    buf: &mut [u8],
-    stop: &dyn Fn() -> bool,
-    by: Option<Instant>,
-    refuse_late: bool,
-) -> bool {
-    match fill_up(stop, stream, buf, by) {
-        Ok(()) => true,
-        Err(Short::Bad) => {
-            state.refused.fetch_add(1, Ordering::Relaxed);
-            false
-        }
-        Err(Short::Late) => {
-            if refuse_late {
-                state.refused.fetch_add(1, Ordering::Relaxed);
+/// Reusable read context carrying the peer reader's stream, optional OS socket
+/// handle (set non-blocking when `spin > 0`), stop flag, and spin state.
+struct ReadCtx<'a, S: Read + ?Sized> {
+    state: &'a State,
+    stream: &'a mut S,
+    sock: Option<&'a TcpStream>,
+    stop: &'a dyn Fn() -> bool,
+    spin: Duration,
+    /// Only spin immediately after receiving bytes, never after an idle poll
+    /// timeout, so quiet connections consume no spin processor time.
+    allow_spin: bool,
+}
+
+impl<S: Read + ?Sized> ReadCtx<'_, S> {
+    fn read_some(&mut self, dst: &mut [u8], by: Option<Instant>) -> Result<usize, Short> {
+        loop {
+            if (self.stop)() {
+                return Err(Short::Stop);
             }
-            false
+            if by.is_some_and(|by| Instant::now() >= by) {
+                return Err(Short::Late);
+            }
+            match self.stream.read(dst) {
+                Ok(0) => return Err(Short::Left),
+                Ok(n) => {
+                    self.allow_spin = true;
+                    return Ok(n.min(dst.len()));
+                }
+                Err(e) if waits(&e) => {
+                    if self.allow_spin && !self.spin.is_zero() {
+                        self.allow_spin = false;
+                        let start = Instant::now();
+                        while start.elapsed() < self.spin {
+                            if (self.stop)() {
+                                return Err(Short::Stop);
+                            }
+                            if by.is_some_and(|by| Instant::now() >= by) {
+                                return Err(Short::Late);
+                            }
+                            std::hint::spin_loop();
+                            match self.stream.read(dst) {
+                                Ok(0) => return Err(Short::Left),
+                                Ok(n) => {
+                                    self.allow_spin = true;
+                                    return Ok(n.min(dst.len()));
+                                }
+                                Err(err) if waits(&err) => {}
+                                Err(err) => return Err(classify_read_err(&err)),
+                            }
+                        }
+                    }
+                    if let Some(tcp) = self.sock {
+                        let wait = match by {
+                            Some(deadline) => {
+                                POLL.min(deadline.saturating_duration_since(Instant::now()))
+                            }
+                            None => POLL,
+                        };
+                        if !wait.is_zero() {
+                            let _ = zr_io::system::wait_readable(tcp, wait);
+                        }
+                    } else if !self.spin.is_zero() {
+                        std::thread::yield_now();
+                    }
+                }
+                Err(e) => return Err(classify_read_err(&e)),
+            }
         }
-        Err(_) => false,
+    }
+
+    fn fill_exact(&mut self, buf: &mut [u8], by: Option<Instant>, refuse_late: bool) -> bool {
+        let mut got = 0;
+        while got < buf.len() {
+            match self.read_some(&mut buf[got..], by) {
+                Ok(n) => got += n,
+                Err(err) => {
+                    record_short(self.state, err, refuse_late);
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn skip(&mut self, mut len: usize, by: Option<Instant>, refuse_late: bool) -> bool {
+        let mut piece = [0u8; 1024];
+        while len > 0 {
+            let n = len.min(piece.len());
+            if !self.fill_exact(&mut piece[..n], by, refuse_late) {
+                return false;
+            }
+            len -= n;
+        }
+        true
     }
 }
 
-/// Reads and drops `len` bytes of a frame that is skipped, a piece at a
-/// time, so that its length allocates nothing.
-fn skip<S: Read + ?Sized>(
-    state: &State,
-    stream: &mut S,
-    mut len: usize,
-    stop: &dyn Fn() -> bool,
-    by: Option<Instant>,
-    refuse_late: bool,
-) -> bool {
-    let mut piece = [0u8; 1024];
-    while len > 0 {
-        let n = len.min(piece.len());
-        if !fill_frame(state, stream, &mut piece[..n], stop, by, refuse_late) {
-            return false;
+/// Bounded read buffer allowing one socket read (or TLS decrypt batch) to feed
+/// multiple frames without extra system calls or allocations for headers.
+struct ReadBuf {
+    buf: Vec<u8>,
+    pos: usize,
+    end: usize,
+}
+
+impl ReadBuf {
+    fn new(cap: usize) -> ReadBuf {
+        ReadBuf {
+            buf: vec![0u8; cap],
+            pos: 0,
+            end: 0,
         }
-        len -= n;
     }
-    true
+
+    fn grow_to(&mut self, cap: usize) {
+        if self.buf.len() >= cap {
+            return;
+        }
+        self.compact();
+        self.buf.resize(cap, 0);
+    }
+
+    fn available(&self) -> usize {
+        self.end - self.pos
+    }
+
+    fn compact(&mut self) {
+        if self.pos == self.end {
+            self.pos = 0;
+            self.end = 0;
+        } else if self.pos > 0 {
+            self.buf.copy_within(self.pos..self.end, 0);
+            self.end -= self.pos;
+            self.pos = 0;
+        }
+    }
+
+    /// Ensures `need <= self.buf.len()` bytes are buffered, invoking
+    /// `before_read` immediately before any underlying stream read so complete
+    /// frames parsed from the prior read wake their partitions before waiting.
+    fn ensure<S: Read + ?Sized>(
+        &mut self,
+        ctx: &mut ReadCtx<'_, S>,
+        need: usize,
+        by: Option<Instant>,
+        refuse_late: bool,
+        mut before_read: impl FnMut(),
+    ) -> bool {
+        debug_assert!(need <= self.buf.len());
+        while self.available() < need {
+            before_read();
+            self.compact();
+            match ctx.read_some(&mut self.buf[self.end..], by) {
+                Ok(n) => self.end += n,
+                Err(err) => {
+                    record_short(ctx.state, err, refuse_late);
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn take_slice(&mut self, n: usize) -> &[u8] {
+        let start = self.pos;
+        self.pos += n;
+        &self.buf[start..start + n]
+    }
+
+    fn drain_into(&mut self, dst: &mut [u8]) -> usize {
+        let n = self.available().min(dst.len());
+        dst[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        if self.pos == self.end {
+            self.pos = 0;
+            self.end = 0;
+        }
+        n
+    }
+
+    fn discard(&mut self, n: usize) -> usize {
+        let drop_n = self.available().min(n);
+        self.pos += drop_n;
+        if self.pos == self.end {
+            self.pos = 0;
+            self.end = 0;
+        }
+        drop_n
+    }
+}
+
+/// Deduplicates partition wake-ups across all frames parsed from one socket
+/// read batch, flushing on read boundary and on drop (including error exits).
+struct ReaderBatch<'a> {
+    state: &'a State,
+    inbound: &'a dyn Inbound,
+    mask: u64,
+    targets: Vec<u32>,
+    coalesced: u64,
+}
+
+impl<'a> ReaderBatch<'a> {
+    fn new(state: &'a State, inbound: &'a dyn Inbound) -> ReaderBatch<'a> {
+        ReaderBatch {
+            state,
+            inbound,
+            mask: 0,
+            targets: Vec::new(),
+            coalesced: 0,
+        }
+    }
+
+    fn note(&mut self, target: u32) {
+        if target < 64 {
+            let bit = 1u64 << target;
+            if self.mask & bit != 0 {
+                self.coalesced += 1;
+                return;
+            }
+            self.mask |= bit;
+            self.targets.push(target);
+        } else if self.targets.contains(&target) {
+            self.coalesced += 1;
+        } else {
+            self.targets.push(target);
+        }
+    }
+
+    fn flush(&mut self) {
+        if !self.targets.is_empty() {
+            self.inbound.wake_batch(&self.targets);
+            self.targets.clear();
+            self.mask = 0;
+        }
+        if self.coalesced > 0 {
+            self.state
+                .reader_wakes_coalesced
+                .fetch_add(self.coalesced, Ordering::Relaxed);
+            self.coalesced = 0;
+        }
+    }
+}
+
+impl Drop for ReaderBatch<'_> {
+    fn drop(&mut self) {
+        self.flush();
+    }
 }
 
 /// Computes the next idle deadline without panicking on very large wire
@@ -2865,9 +3872,14 @@ fn sender(message: &[u8]) -> Option<u16> {
 /// dialler announced a keep-alive period, the reader closes the connection
 /// quietly (without incrementing [`LinkStats::refused`]) after three times
 /// that period passes without a whole frame.
+///
+/// Multiple complete frames yielded by a single socket read are delivered via
+/// [`Inbound::deliver_deferred`] and each affected destination partition is
+/// woken at most once before the next read call (or on exit).
 fn read<S: Read + ?Sized>(
     state: &Arc<State>,
     stream: &mut S,
+    sock: Option<&TcpStream>,
     slot: &mut Slot,
     conn: ReadConn,
     inbound: &dyn Inbound,
@@ -2883,26 +3895,46 @@ fn read<S: Read + ?Sized>(
         None
     };
     let mut said_address = conn.said_address;
-    let mut head = [0u8; 4];
+    let initial_cap = if verified {
+        PROVEN_READ_BUF
+    } else {
+        UNPROVEN_READ_BUF
+    };
+    let mut rbuf = ReadBuf::new(initial_cap);
+    let mut batch = ReaderBatch::new(state, inbound);
     let stopping = || state.stop.load(Ordering::Relaxed);
+    let mut ctx = ReadCtx {
+        state,
+        stream,
+        sock,
+        stop: &stopping,
+        spin: node.cfg.spin,
+        allow_spin: false,
+    };
     loop {
         let (by, refuse_late) = if verified {
             (idle_by, false)
         } else {
             (Some(conn.setup_deadline), true)
         };
-        if !fill_frame(state, stream, &mut head, &stopping, by, refuse_late) {
+        if !rbuf.ensure(&mut ctx, 4, by, refuse_late, || batch.flush()) {
             return;
         }
-        let word = u32::from_le_bytes(head);
+        let head = rbuf.take_slice(4);
+        let word = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
         let len = (word & !NODE_FRAME) as usize;
         if len > node.cfg.max_message {
             state.refused.fetch_add(1, Ordering::Relaxed);
             return;
         }
         if word & NODE_FRAME != 0 {
-            if !skip(state, stream, len, &stopping, by, refuse_late) {
-                return;
+            let skipped_buf = rbuf.discard(len);
+            let rem = len - skipped_buf;
+            if rem > 0 {
+                batch.flush();
+                if !ctx.skip(rem, by, refuse_late) {
+                    return;
+                }
             }
             state.skipped.fetch_add(1, Ordering::Relaxed);
             if verified {
@@ -2920,10 +3952,22 @@ fn read<S: Read + ?Sized>(
             }
             continue;
         }
-        let mut body = vec![0u8; len];
-        if !fill_frame(state, stream, &mut body, &stopping, by, refuse_late) {
-            return;
-        }
+        let body = if len <= rbuf.buf.len() {
+            if !rbuf.ensure(&mut ctx, len, by, refuse_late, || batch.flush()) {
+                return;
+            }
+            Bytes::copy_from_slice(rbuf.take_slice(len))
+        } else {
+            let mut body = vec![0u8; len];
+            let have = rbuf.drain_into(&mut body);
+            if have < len {
+                batch.flush();
+                if !ctx.fill_exact(&mut body[have..], by, refuse_late) {
+                    return;
+                }
+            }
+            Bytes::from(body)
+        };
         if sender(&body) != Some(conn.peer) {
             state.refused.fetch_add(1, Ordering::Relaxed);
             return;
@@ -2939,16 +3983,23 @@ fn read<S: Read + ?Sized>(
                 let proof_seq = slot.number;
                 install_said(state, slot, conn.peer, addr, false, proof_seq);
             }
+            rbuf.grow_to(PROVEN_READ_BUF);
         }
         idle_by = idle_deadline(idle_timeout);
         state.received.fetch_add(1, Ordering::Relaxed);
-        inbound.deliver(conn.version, Bytes::from(body));
+        if let Some(target) = inbound.deliver_deferred(conn.version, body) {
+            batch.note(target);
+        }
     }
 }
 
-/// An open outbound connection owned by one peer's sender thread.
+/// An open outbound connection shared through a peer's [`WriteSlot`].
 struct OutConn {
     stream: Box<dyn LinkStream>,
+    /// Cloned handle on the underlying TCP socket (non-blocking when
+    /// [`LinkConfig::direct_send`] is enabled), used by the sender thread to
+    /// wait for `POLLOUT` on `WouldBlock` without spinning.
+    socket: Option<TcpStream>,
     version: u16,
     addr: String,
     used_said: bool,
@@ -2958,30 +4009,246 @@ struct OutConn {
 }
 
 impl OutConn {
-    /// Checks whether target or local said-address changes require dropping
-    /// this connection. On the steady-state path this executes only two
-    /// acquire atomic loads.
-    fn still_valid(
-        &mut self,
-        state: &State,
-        target: &Mutex<Target>,
-        target_gen: &AtomicU64,
-    ) -> bool {
-        let sgen = state.said_gen.load(Ordering::Acquire);
-        if sgen != self.said_gen {
+    /// Checks whether target snapshot `snap` (at generation `tgen`) or local
+    /// said-address changes require dropping this connection.
+    fn still_valid_with(&mut self, state: &State, snap: &Target, tgen: u64) -> bool {
+        if state.said_gen.load(Ordering::Acquire) != self.said_gen {
             return false;
         }
-        let tgen = target_gen.load(Ordering::Acquire);
         if tgen == self.target_gen {
             return true;
         }
-        let snap = lock(target).clone();
         self.target_gen = tgen;
         if snap.record.as_deref() == Some(self.addr.as_str()) {
             self.used_said = false;
             return true;
         }
         self.used_said && snap.said.as_deref() == Some(self.addr.as_str()) && snap.record.is_none()
+    }
+}
+
+/// Revalidates `out`'s active connection against `said_gen` and `target`
+/// without nesting `W` (`out.writer`) and `target`. Returns `true` if an
+/// invalid connection was dropped.
+fn revalidate_conn(
+    state: &State,
+    out: &PeerOut,
+    target: &Mutex<Target>,
+    target_gen: &AtomicU64,
+) -> bool {
+    let stale_meta = {
+        let slot = lock(&out.writer);
+        slot.conn.as_ref().is_some_and(|active| {
+            state.said_gen.load(Ordering::Acquire) != active.said_gen
+                || target_gen.load(Ordering::Acquire) != active.target_gen
+        })
+    };
+    if !stale_meta {
+        return false;
+    }
+    let tgen = target_gen.load(Ordering::Acquire);
+    let snap = lock(target).clone();
+    let (dropped, lost, dead) = {
+        let mut slot = lock(&out.writer);
+        if let Some(active) = slot.conn.as_mut()
+            && !active.still_valid_with(state, &snap, tgen)
+        {
+            let lost = std::mem::take(&mut slot.pending_count);
+            slot.clear_pending();
+            (true, lost, slot.conn.take())
+        } else {
+            (false, 0, None)
+        }
+    };
+    drop(dead);
+    if lost > 0 {
+        state.dropped.fetch_add(lost, Ordering::Relaxed);
+    }
+    dropped
+}
+
+fn wait_writable_step(
+    socket: Option<&TcpStream>,
+    now: Instant,
+    deadline: Instant,
+    spin_until: &mut Option<Instant>,
+) {
+    if let Some(until) = *spin_until {
+        if now < until {
+            std::hint::spin_loop();
+            return;
+        }
+        *spin_until = None;
+    }
+    let remaining = deadline.saturating_duration_since(now);
+    if let Some(tcp) = socket {
+        let wait = POLL.min(remaining);
+        if !wait.is_zero() {
+            let began = Instant::now();
+            if zr_io::system::wait_writable(tcp, wait)
+                && began.elapsed() < Duration::from_micros(50)
+            {
+                std::thread::yield_now();
+            }
+        }
+    } else {
+        std::thread::yield_now();
+    }
+}
+
+fn write_slice_out(
+    active: &mut OutConn,
+    buf: &[u8],
+    stop: &dyn Fn() -> bool,
+    deadline: Instant,
+    spin: Duration,
+) -> io::Result<()> {
+    let mut sent = 0;
+    let mut spin_until: Option<Instant> = None;
+    let mut spin_ready = !spin.is_zero();
+    while sent < buf.len() {
+        if stop() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "the links are stopping",
+            ));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the write did not finish in time",
+            ));
+        }
+        match active.stream.write(&buf[sent..]) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                sent += n.min(buf.len() - sent);
+                spin_until = None;
+                spin_ready = !spin.is_zero();
+            }
+            Err(e) if waits(&e) => {
+                if spin_ready {
+                    spin_ready = false;
+                    spin_until = now.checked_add(spin);
+                }
+                wait_writable_step(active.socket.as_ref(), now, deadline, &mut spin_until);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn flush_out(
+    active: &mut OutConn,
+    stop: &dyn Fn() -> bool,
+    deadline: Instant,
+    spin: Duration,
+) -> io::Result<()> {
+    let mut spin_until: Option<Instant> = None;
+    let mut spin_ready = !spin.is_zero();
+    loop {
+        if stop() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "the links are stopping",
+            ));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the write did not finish in time",
+            ));
+        }
+        match active.stream.flush() {
+            Ok(()) => return Ok(()),
+            Err(e) if waits(&e) => {
+                if spin_ready {
+                    spin_ready = false;
+                    spin_until = now.checked_add(spin);
+                }
+                wait_writable_step(active.socket.as_ref(), now, deadline, &mut spin_until);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn write_all_out(
+    active: &mut OutConn,
+    buf: &[u8],
+    stop: &dyn Fn() -> bool,
+    deadline: Instant,
+    spin: Duration,
+) -> io::Result<()> {
+    write_slice_out(active, buf, stop, deadline, spin)?;
+    flush_out(active, stop, deadline, spin)
+}
+
+/// Finishes any partial direct-write tail bytes and pending stream flush in
+/// `slot` strictly ahead of queued messages. Returns `Err(dead_conn)` on
+/// failure so the caller drops the closed socket outside `W`.
+fn drain_pending(
+    state: &State,
+    slot: &mut WriteSlot,
+    stop: &dyn Fn() -> bool,
+    spin: Duration,
+) -> Result<(), Option<OutConn>> {
+    let flush_ok = {
+        let WriteSlot {
+            conn,
+            tail,
+            tail_pos,
+            pending_flush,
+            ..
+        } = slot;
+        match conn.as_mut() {
+            Some(active) => {
+                let deadline = Instant::now() + WRITE_TIMEOUT;
+                let wrote = if *tail_pos < tail.len() {
+                    write_slice_out(active, &tail[*tail_pos..], stop, deadline, spin).is_ok()
+                } else {
+                    true
+                };
+                let ok =
+                    wrote && (!*pending_flush || flush_out(active, stop, deadline, spin).is_ok());
+                if ok {
+                    active.last_write = Instant::now();
+                }
+                ok
+            }
+            None => false,
+        }
+    };
+    let count = std::mem::take(&mut slot.pending_count);
+    slot.clear_pending();
+    if flush_ok {
+        if count > 0 {
+            state.sent.fetch_add(count, Ordering::Relaxed);
+        }
+        Ok(())
+    } else {
+        let dead = slot.conn.take();
+        if count > 0 {
+            state.dropped.fetch_add(count, Ordering::Relaxed);
+        }
+        Err(dead)
+    }
+}
+
+fn drop_slot_on_exit(state: &State, out: &PeerOut) {
+    let (lost, dead) = {
+        let mut slot = lock(&out.writer);
+        let lost = std::mem::take(&mut slot.pending_count);
+        slot.clear_pending();
+        slot.sender_holding = false;
+        (lost, slot.conn.take())
+    };
+    drop(dead);
+    if lost > 0 {
+        state.dropped.fetch_add(lost, Ordering::Relaxed);
     }
 }
 
@@ -2992,6 +4259,7 @@ fn maybe_keep_alive(
     active: &mut OutConn,
     period: Option<Duration>,
     stop: &dyn Fn() -> bool,
+    spin: Duration,
 ) -> bool {
     let Some(period) = period else {
         return true;
@@ -3000,7 +4268,7 @@ fn maybe_keep_alive(
         return true;
     }
     let deadline = Instant::now() + WRITE_TIMEOUT;
-    if write_all_bounded(&mut *active.stream, &[0u8; 4], stop, deadline).is_ok() {
+    if write_all_out(active, &[0u8; 4], stop, deadline, spin).is_ok() {
         active.last_write = Instant::now();
         true
     } else {
@@ -3012,13 +4280,16 @@ fn maybe_keep_alive(
 /// when it has something to send and none, resolving text addresses at dial
 /// time, trying the configured record address first and (over a security) the
 /// peer's said address if the record address fails. When a connection is
-/// already open and `keep_alive` is enabled, it writes an empty frame once
-/// per period while quiet; it never opens a connection for a keep-alive.
+/// already open and `direct_send` is enabled, it completes any partial direct
+/// write or pending flush strictly ahead of queued frames, and drains queued
+/// frames while holding the peer's write lock `W` (`W -> Q`). When a
+/// connection is open and `keep_alive` is enabled, it writes an empty frame
+/// once per period while quiet; it never opens a connection for a keep-alive.
 fn send(state: &State, spec: SpawnSpec) {
     let SpawnSpec {
         to,
         id,
-        rx,
+        out,
         stop: peer_stop,
         version: version_slot,
         target,
@@ -3026,121 +4297,305 @@ fn send(state: &State, spec: SpawnSpec) {
         node,
     } = spec;
     let keep_alive = node.cfg.keep_alive_ms().map(Duration::from_millis);
-    let mut conn: Option<OutConn> = None;
+    let link_spin = node.cfg.spin;
     let mut backoff = FIRST_BACKOFF;
     let mut retry_at = Instant::now();
     let mut last_target_gen = target_gen.load(Ordering::Acquire);
     let mut buf = Vec::new();
+    let mut allow_spin = false;
     let is_stopping = || state.stop.load(Ordering::Relaxed) || peer_stop.load(Ordering::Relaxed);
-    while !is_stopping() {
-        let wait = match (&conn, keep_alive) {
-            (Some(active), Some(period)) => {
-                POLL.min(period.saturating_sub(active.last_write.elapsed()))
+    loop {
+        if is_stopping() {
+            drop_slot_on_exit(state, &out);
+            return;
+        }
+        let (has_conn, wait) = {
+            let mut slot = lock(&out.writer);
+            if slot.broken {
+                slot.broken = false;
+                retry_at = Instant::now() + backoff;
             }
-            _ => POLL,
+            if slot.has_pending() {
+                if let Err(dead) = drain_pending(state, &mut slot, &is_stopping, link_spin) {
+                    drop(slot);
+                    drop(dead);
+                    retry_at = Instant::now() + backoff;
+                    allow_spin = false;
+                } else {
+                    allow_spin = true;
+                }
+                continue;
+            }
+            let wait = match (slot.conn.as_ref(), keep_alive) {
+                (Some(active), Some(period)) => {
+                    POLL.min(period.saturating_sub(active.last_write.elapsed()))
+                }
+                _ => POLL,
+            };
+            (slot.conn.is_some(), wait)
         };
-        let first = match rx.recv_timeout(wait) {
-            Ok(message) => message,
-            Err(RecvTimeoutError::Timeout) => {
-                if let Some(active) = conn.as_mut() {
-                    if !active.still_valid(state, &target, &target_gen) {
-                        conn = None;
+        match out
+            .queue
+            .wait_for_work(wait, link_spin, allow_spin, &is_stopping)
+        {
+            WaitResult::Closed => {
+                drop_slot_on_exit(state, &out);
+                return;
+            }
+            WaitResult::Timeout => {
+                allow_spin = false;
+                if has_conn {
+                    if revalidate_conn(state, &out, &target, &target_gen) {
                         backoff = FIRST_BACKOFF;
                         retry_at = Instant::now();
-                    } else if !maybe_keep_alive(active, keep_alive, &is_stopping) {
-                        conn = None;
-                        retry_at = Instant::now() + backoff;
+                    } else {
+                        let mut slot = lock(&out.writer);
+                        if slot.has_pending() {
+                            if let Err(dead) =
+                                drain_pending(state, &mut slot, &is_stopping, link_spin)
+                            {
+                                drop(slot);
+                                drop(dead);
+                                retry_at = Instant::now() + backoff;
+                            } else {
+                                allow_spin = true;
+                            }
+                        } else if let Some(active) = slot.conn.as_mut()
+                            && !maybe_keep_alive(active, keep_alive, &is_stopping, link_spin)
+                        {
+                            let dead = slot.conn.take();
+                            drop(slot);
+                            drop(dead);
+                            retry_at = Instant::now() + backoff;
+                        }
                     }
                 }
                 continue;
             }
-            Err(RecvTimeoutError::Disconnected) => return,
-        };
-        if let Some(active) = conn.as_mut()
-            && !active.still_valid(state, &target, &target_gen)
-        {
-            conn = None;
+            WaitResult::Ready => {}
+        }
+        if revalidate_conn(state, &out, &target, &target_gen) {
             backoff = FIRST_BACKOFF;
             retry_at = Instant::now();
         }
-        if conn.is_none() {
-            let tgen = target_gen.load(Ordering::Acquire);
-            if tgen != last_target_gen {
-                last_target_gen = tgen;
-                backoff = FIRST_BACKOFF;
-                retry_at = Instant::now();
-            }
-            let opened = if Instant::now() < retry_at {
-                None
-            } else {
-                let sgen = state.said_gen.load(Ordering::Acquire);
-                let snap = lock(&target).clone();
-                match open_target(state, to, &snap, &node, &peer_stop) {
-                    Ok((stream, version, addr, used_said)) => Some(OutConn {
-                        stream,
-                        version,
-                        addr,
-                        used_said,
-                        target_gen: tgen,
-                        said_gen: sgen,
-                        last_write: Instant::now(),
-                    }),
-                    Err(_) => {
-                        if !is_stopping() {
-                            state.failed.fetch_add(1, Ordering::Relaxed);
-                        }
-                        // The pause counts from the failure, which a setup
-                        // can be slow to reach.
-                        retry_at = Instant::now() + backoff;
-                        backoff = (backoff * 2).min(node.cfg.max_backoff.max(FIRST_BACKOFF));
-                        None
-                    }
-                }
-            };
-            let Some(opened) = opened else {
-                let count = gather(&rx, first, |_, _| {});
-                state.dropped.fetch_add(count, Ordering::Relaxed);
-                continue;
-            };
-            state.connects.fetch_add(1, Ordering::Relaxed);
-            backoff = FIRST_BACKOFF;
-            state.set_version(to, id, &version_slot, opened.version);
-            conn = Some(opened);
-        }
-        let Some(active) = conn.as_mut() else {
-            continue;
-        };
-        let version = active.version;
-        buf.clear();
-        let mut stale = 0u64;
-        let handed = gather(&rx, first, |at, message| {
-            if at == version {
-                put(&mut buf, message);
-            } else {
-                stale += 1;
-            }
-        });
-        let count = handed - stale;
-        if stale > 0 {
-            state.stale.fetch_add(stale, Ordering::Relaxed);
-            state.dropped.fetch_add(stale, Ordering::Relaxed);
-        }
-        if count == 0 {
-            if !maybe_keep_alive(active, keep_alive, &is_stopping) {
-                conn = None;
+        let need_dial = {
+            let mut slot = lock(&out.writer);
+            if slot.broken {
+                slot.broken = false;
                 retry_at = Instant::now() + backoff;
             }
+            if slot.has_pending() {
+                if let Err(dead) = drain_pending(state, &mut slot, &is_stopping, link_spin) {
+                    drop(slot);
+                    drop(dead);
+                    retry_at = Instant::now() + backoff;
+                    allow_spin = false;
+                    !out.queue.is_empty()
+                } else {
+                    match drain_queued_under_lock(
+                        state,
+                        &out,
+                        &mut slot,
+                        &mut buf,
+                        DrainOpts {
+                            keep_alive,
+                            stop: &is_stopping,
+                            spin: link_spin,
+                        },
+                    ) {
+                        Ok(_) => {
+                            allow_spin = true;
+                            false
+                        }
+                        Err(dead) => {
+                            drop(slot);
+                            drop(dead);
+                            retry_at = Instant::now() + backoff;
+                            allow_spin = false;
+                            false
+                        }
+                    }
+                }
+            } else if slot.conn.is_none() {
+                !out.queue.is_empty()
+            } else {
+                match drain_queued_under_lock(
+                    state,
+                    &out,
+                    &mut slot,
+                    &mut buf,
+                    DrainOpts {
+                        keep_alive,
+                        stop: &is_stopping,
+                        spin: link_spin,
+                    },
+                ) {
+                    Ok(worked) => {
+                        allow_spin = worked;
+                        false
+                    }
+                    Err(dead) => {
+                        drop(slot);
+                        drop(dead);
+                        retry_at = Instant::now() + backoff;
+                        allow_spin = false;
+                        false
+                    }
+                }
+            }
+        };
+        if !need_dial {
             continue;
         }
-        let deadline = Instant::now() + WRITE_TIMEOUT;
-        if write_all_bounded(&mut *active.stream, &buf, &is_stopping, deadline).is_ok() {
-            active.last_write = Instant::now();
-            state.sent.fetch_add(count, Ordering::Relaxed);
-        } else {
-            conn = None;
-            retry_at = Instant::now() + backoff;
-            state.dropped.fetch_add(count, Ordering::Relaxed);
+        let tgen = target_gen.load(Ordering::Acquire);
+        if tgen != last_target_gen {
+            last_target_gen = tgen;
+            backoff = FIRST_BACKOFF;
+            retry_at = Instant::now();
         }
+        let opened = if Instant::now() < retry_at {
+            None
+        } else {
+            let sgen = state.said_gen.load(Ordering::Acquire);
+            let snap = lock(&target).clone();
+            match open_target(state, to, &snap, &node, &peer_stop) {
+                Ok((dialed, addr, used_said)) => Some(OutConn {
+                    stream: dialed.stream,
+                    socket: dialed.socket,
+                    version: dialed.version,
+                    addr,
+                    used_said,
+                    target_gen: tgen,
+                    said_gen: sgen,
+                    last_write: Instant::now(),
+                }),
+                Err(_) => {
+                    if !is_stopping() {
+                        state.failed.fetch_add(1, Ordering::Relaxed);
+                    }
+                    // The pause counts from the failure, which a setup
+                    // can be slow to reach.
+                    retry_at = Instant::now() + backoff;
+                    backoff = (backoff * 2).min(node.cfg.max_backoff.max(FIRST_BACKOFF));
+                    None
+                }
+            }
+        };
+        let Some(opened) = opened else {
+            let count = out.queue.pop_gather(|_, _| {});
+            if count > 0 {
+                state.dropped.fetch_add(count, Ordering::Relaxed);
+            }
+            allow_spin = false;
+            continue;
+        };
+        state.connects.fetch_add(1, Ordering::Relaxed);
+        backoff = FIRST_BACKOFF;
+        // Publish agreed version before taking `W` so `W` never nests above
+        // `State::peers`.
+        state.set_version(to, id, &version_slot, opened.version);
+        {
+            let mut slot = lock(&out.writer);
+            slot.conn = Some(opened);
+            slot.broken = false;
+            match drain_queued_under_lock(
+                state,
+                &out,
+                &mut slot,
+                &mut buf,
+                DrainOpts {
+                    keep_alive,
+                    stop: &is_stopping,
+                    spin: link_spin,
+                },
+            ) {
+                Ok(worked) => allow_spin = worked,
+                Err(dead) => {
+                    drop(slot);
+                    drop(dead);
+                    retry_at = Instant::now() + backoff;
+                    allow_spin = false;
+                }
+            }
+        }
+    }
+}
+
+/// Parameters controlling a single queued-batch drain on the sender thread.
+struct DrainOpts<'a> {
+    keep_alive: Option<Duration>,
+    stop: &'a dyn Fn() -> bool,
+    spin: Duration,
+}
+
+/// Newly dialled outbound connection after hello exchange succeeds.
+struct Dialed {
+    stream: Box<dyn LinkStream>,
+    socket: Option<TcpStream>,
+    version: u16,
+}
+
+/// Pops up to [`GATHER`] framed bytes while holding `W` (`slot`), keeping
+/// `sender_holding` set across the write so no direct send overtakes popped
+/// messages. Returns `Ok(worked)` when `conn` stays healthy, or
+/// `Err(dead_conn)` when the write failed and `slot.conn` was taken.
+fn drain_queued_under_lock(
+    state: &State,
+    out: &PeerOut,
+    slot: &mut WriteSlot,
+    buf: &mut Vec<u8>,
+    opts: DrainOpts<'_>,
+) -> Result<bool, Option<OutConn>> {
+    let Some(version) = slot.conn.as_ref().map(|c| c.version) else {
+        return Ok(false);
+    };
+    slot.sender_holding = true;
+    buf.clear();
+    let mut stale = 0u64;
+    let handed = out.queue.pop_gather(|at, message| {
+        if at == version {
+            put(buf, message);
+        } else {
+            stale += 1;
+        }
+    });
+    if handed == 0 {
+        slot.sender_holding = false;
+        return Ok(false);
+    }
+    let count = handed - stale;
+    if stale > 0 {
+        state.stale.fetch_add(stale, Ordering::Relaxed);
+        state.dropped.fetch_add(stale, Ordering::Relaxed);
+    }
+    if count == 0 {
+        let alive = slot
+            .conn
+            .as_mut()
+            .is_some_and(|active| maybe_keep_alive(active, opts.keep_alive, opts.stop, opts.spin));
+        slot.sender_holding = false;
+        return if alive {
+            Ok(false)
+        } else {
+            Err(slot.conn.take())
+        };
+    }
+    let deadline = Instant::now() + WRITE_TIMEOUT;
+    let ok = slot
+        .conn
+        .as_mut()
+        .is_some_and(|active| write_all_out(active, buf, opts.stop, deadline, opts.spin).is_ok());
+    slot.sender_holding = false;
+    if ok {
+        if let Some(active) = slot.conn.as_mut() {
+            active.last_write = Instant::now();
+        }
+        state.sent.fetch_add(count, Ordering::Relaxed);
+        Ok(true)
+    } else {
+        slot.clear_pending();
+        state.dropped.fetch_add(count, Ordering::Relaxed);
+        Err(slot.conn.take())
     }
 }
 
@@ -3170,7 +4625,7 @@ fn dial_addr(
     addr: &str,
     node: &Node,
     peer_stop: &AtomicBool,
-) -> io::Result<(Box<dyn LinkStream>, u16)> {
+) -> io::Result<Dialed> {
     let addrs = resolve(addr)?;
     let mut last_err = None;
     for sock in addrs {
@@ -3198,10 +4653,12 @@ fn open_target(
     target: &Target,
     node: &Node,
     peer_stop: &AtomicBool,
-) -> io::Result<(Box<dyn LinkStream>, u16, String, bool)> {
+) -> io::Result<(Dialed, String, bool)> {
     if let Some(rec) = &target.record {
         match dial_addr(state, to, rec, node, peer_stop) {
-            Ok((stream, version)) => return Ok((stream, version, rec.clone(), false)),
+            Ok(dialed) => {
+                return Ok((dialed, rec.clone(), false));
+            }
             Err(err) => {
                 let stopping =
                     state.stop.load(Ordering::Relaxed) || peer_stop.load(Ordering::Relaxed);
@@ -3210,16 +4667,16 @@ fn open_target(
                     && let Some(said) = &target.said
                     && said != rec
                 {
-                    let (stream, version) = dial_addr(state, to, said, node, peer_stop)?;
-                    return Ok((stream, version, said.clone(), true));
+                    let dialed = dial_addr(state, to, said, node, peer_stop)?;
+                    return Ok((dialed, said.clone(), true));
                 }
                 return Err(err);
             }
         }
     }
     if let Some(said) = &target.said {
-        let (stream, version) = dial_addr(state, to, said, node, peer_stop)?;
-        return Ok((stream, version, said.clone(), true));
+        let dialed = dial_addr(state, to, said, node, peer_stop)?;
+        return Ok((dialed, said.clone(), true));
     }
     Err(io::Error::new(
         io::ErrorKind::NotConnected,
@@ -3227,45 +4684,33 @@ fn open_target(
     ))
 }
 
-/// Hands `first`, and what follows it in `rx` up to what one write
-/// gathers, to `each` with the version it was encoded at. Returns how many
-/// messages it handed.
-fn gather(rx: &Receiver<Queued>, first: Queued, mut each: impl FnMut(u16, &Bytes)) -> u64 {
-    let (mut bytes, mut count) = (0, 0);
-    let mut next = Some(first);
-    while let Some((version, message)) = next {
-        bytes += 4 + message.len();
-        each(version, &message);
-        count += 1;
-        next = if bytes < GATHER {
-            rx.try_recv().ok()
-        } else {
-            None
-        };
-    }
-    count
-}
-
 /// Makes a connection to node `to`, at `addr`, sets it up as the node's
 /// security says, and opens it with this node's hello. Returns it with the
-/// version of the peer protocol it speaks, once the answer has come and
-/// names the node dialled, of this node's cluster, speaking a version in
-/// common with this node. An answer this node would not take is recorded
-/// with why, as is a hello that got no answer: the peer closed the
-/// connection, or said nothing within the setup time. A connection that
-/// could not be made, or set up, is not recorded: it is counted in
-/// [`LinkStats::failed`], and the security says why.
+/// cloned socket handle (switched to non-blocking once the hello finishes when
+/// [`LinkConfig::direct_send`] is enabled) and the version of the peer
+/// protocol it speaks, once the answer has come and names the node dialled, of
+/// this node's cluster, speaking a version in common with this node. An answer
+/// this node would not take is recorded with why, as is a hello that got no
+/// answer: the peer closed the connection, or said nothing within the setup
+/// time. A connection that could not be made, or set up, is not recorded: it
+/// is counted in [`LinkStats::failed`], and the security says why.
 fn open(
     state: &State,
     to: u16,
     addr: SocketAddr,
     node: &Node,
     peer_stop: &AtomicBool,
-) -> io::Result<(Box<dyn LinkStream>, u16)> {
+) -> io::Result<Dialed> {
     let tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
     tcp.set_nodelay(true)?;
+    apply_busy_poll(state, &tcp, node.cfg.busy_poll_us);
     tcp.set_write_timeout(Some(POLL))?;
     tcp.set_read_timeout(Some(POLL))?;
+    let socket = if node.cfg.direct_send {
+        Some(tcp.try_clone()?)
+    } else {
+        None
+    };
     let deadline = Instant::now() + SETUP_TIMEOUT;
     let stopping = || state.stop.load(Ordering::Relaxed) || peer_stop.load(Ordering::Relaxed);
     let mut stream: Box<dyn LinkStream> = match node.security.as_deref() {
@@ -3304,7 +4749,14 @@ fn open(
         }
     };
     let version = node.judge(&theirs, Some(to)).map_err(refused)?;
-    Ok((stream, version))
+    if let Some(sock) = &socket {
+        sock.set_nonblocking(true)?;
+    }
+    Ok(Dialed {
+        stream,
+        socket,
+        version,
+    })
 }
 
 fn put(buf: &mut Vec<u8>, message: &[u8]) {
@@ -4827,9 +6279,653 @@ mod tests {
         // Very large wire keep-alive values must not panic on Instant addition.
         let _ = idle_deadline(Some(Duration::from_millis(u64::MAX)));
 
-        // LinkConfig remains Copy after adding max_peers and keep_alive.
+        // LinkConfig remains Copy after adding direct_send, spin, and busy_poll_us.
         let copy_a = cfg;
         let copy_b = cfg;
         assert_eq!(copy_a, copy_b);
+        let defaults = LinkConfig::default();
+        assert!(defaults.direct_send);
+        assert_eq!(defaults.spin, Duration::ZERO);
+        assert_eq!(defaults.busy_poll_us, 0);
+    }
+
+    /// Stream wrapper that accepts only `1..=7` bytes per `write` once armed
+    /// and returns one `WouldBlock` from `flush` after each armed write.
+    struct TrickleStream {
+        inner: TcpStream,
+        armed: Arc<AtomicBool>,
+        step: usize,
+        stall_flush: bool,
+    }
+
+    impl Read for TrickleStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+
+    impl Write for TrickleStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if !self.armed.load(Ordering::Acquire) {
+                return self.inner.write(buf);
+            }
+            let cap = (self.step % 7) + 1;
+            self.step = self.step.wrapping_add(1);
+            let limit = buf.len().min(cap);
+            self.stall_flush = true;
+            self.inner.write(&buf[..limit])
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.armed.load(Ordering::Acquire) && self.stall_flush {
+                self.stall_flush = false;
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            self.inner.flush()
+        }
+    }
+
+    struct TrickleSecurity {
+        me: u16,
+        armed: Arc<AtomicBool>,
+    }
+
+    impl LinkSecurity for TrickleSecurity {
+        fn dial(
+            &self,
+            _to: u16,
+            mut tcp: TcpStream,
+            _give_up: &dyn Fn() -> bool,
+        ) -> io::Result<Box<dyn LinkStream>> {
+            tcp.write_all(&self.me.to_le_bytes())?;
+            Ok(Box::new(TrickleStream {
+                inner: tcp,
+                armed: self.armed.clone(),
+                step: 0,
+                stall_flush: false,
+            }))
+        }
+
+        fn accept(
+            &self,
+            tcp: TcpStream,
+            give_up: &dyn Fn() -> bool,
+        ) -> io::Result<(Box<dyn LinkStream>, u16)> {
+            Named(self.me).accept(tcp, give_up)
+        }
+    }
+
+    fn sized_message(from: u16, seq: u64, len: usize) -> Bytes {
+        let mut out = vec![0x5au8; len.max(24)];
+        out[SENDER_AT..SENDER_AT + 2].copy_from_slice(&from.to_le_bytes());
+        out[16..24].copy_from_slice(&seq.to_le_bytes());
+        Bytes::from(out)
+    }
+
+    #[test]
+    fn direct_send_partial_byte_writer_delivers_every_frame_whole_and_in_order() {
+        let a = TcpListener::bind("127.0.0.1:0").unwrap();
+        let b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peers = vec![a.local_addr().unwrap(), b.local_addr().unwrap()];
+        let armed = Arc::new(AtomicBool::new(false));
+        let cfg = LinkConfig {
+            queue: 128,
+            direct_send: true,
+            ..LinkConfig::default()
+        };
+        let la = TcpLinks::new(0, a, peers.clone(), cfg)
+            .unwrap()
+            .secured(Arc::new(TrickleSecurity {
+                me: 0,
+                armed: armed.clone(),
+            }));
+        let lb = TcpLinks::new(1, b, peers, cfg)
+            .unwrap()
+            .secured(Arc::new(Named(1)));
+        let cb = Arc::new(Collect(Mutex::new(Vec::new())));
+        la.start(Arc::new(Collect(Mutex::new(Vec::new())))).unwrap();
+        lb.start(cb.clone()).unwrap();
+
+        let mut expected = Vec::new();
+        let first = numbered(0, 0);
+        expected.push(first.clone());
+        assert!(la.send(1, AT, first));
+        wait_for(|| lock(&cb.0).len() == 1);
+
+        // Arm the 1..=7 byte-at-a-time writer with a stalled flush.
+        armed.store(true, Ordering::Release);
+
+        // Mix single sends (small stack-encoded and 5 KiB tail-encoded, both
+        // under TLS_DIRECT_MAX) with a gathered send_batch.
+        for i in 1..=36u64 {
+            let msg = if i == 10 || i == 25 {
+                sized_message(0, i, 5_000)
+            } else {
+                numbered(0, i)
+            };
+            expected.push(msg.clone());
+            assert!(la.send(1, AT, msg), "send {i} dropped unexpectedly");
+            if i.is_multiple_of(6) {
+                let want = expected.len();
+                wait_for(|| lock(&cb.0).len() == want);
+            }
+        }
+        let batch: Vec<(u16, Bytes)> = (37..=40u64).map(|i| (AT, numbered(0, i))).collect();
+        for (_, msg) in &batch {
+            expected.push(msg.clone());
+        }
+        assert_eq!(la.send_batch(1, &batch), batch.len());
+
+        wait_for(|| lock(&cb.0).len() == expected.len());
+        assert_eq!(*lock(&cb.0), expected);
+        la.stop();
+        lb.stop();
+
+        let sa = la.stats();
+        let sb = lb.stats();
+        assert_eq!(sa.sent, expected.len() as u64, "{sa:?}");
+        assert_eq!(sb.received, expected.len() as u64, "{sb:?}");
+        assert_eq!(sb.refused, 0, "{sb:?}");
+        assert!(
+            sa.direct_send_partial > 0,
+            "expected partial hand-offs: {sa:?}"
+        );
+        assert_eq!(
+            sa.direct_send_attempts,
+            sa.direct_send_hits + sa.direct_send_partial + sa.direct_send_fallbacks,
+            "{sa:?}"
+        );
+    }
+
+    struct AlwaysWouldBlock;
+
+    impl Read for AlwaysWouldBlock {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
+
+    impl Write for AlwaysWouldBlock {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
+
+    struct FlushStallStream {
+        written: Arc<Mutex<Vec<u8>>>,
+        stalls_left: usize,
+    }
+
+    impl Read for FlushStallStream {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl Write for FlushStallStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            lock(&self.written).extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.stalls_left > 0 {
+                self.stalls_left -= 1;
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            Ok(())
+        }
+    }
+
+    fn mock_out_conn(stream: Box<dyn LinkStream>) -> OutConn {
+        OutConn {
+            stream,
+            socket: None,
+            version: AT,
+            addr: "127.0.0.1:7000".to_string(),
+            used_said: false,
+            target_gen: 0,
+            said_gen: 0,
+            last_write: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn direct_send_hits_when_idle_and_falls_back_on_contention_queue_pending_flush_and_transport() {
+        // End-to-end direct hits on plain TCP and disabled toggle.
+        for direct in [true, false] {
+            let a = TcpListener::bind("127.0.0.1:0").unwrap();
+            let b = TcpListener::bind("127.0.0.1:0").unwrap();
+            let peers = vec![a.local_addr().unwrap(), b.local_addr().unwrap()];
+            let cfg = LinkConfig {
+                queue: 16,
+                direct_send: direct,
+                ..LinkConfig::default()
+            };
+            let la = TcpLinks::new(0, a, peers.clone(), cfg).unwrap();
+            let lb = TcpLinks::new(1, b, peers, cfg).unwrap();
+            let cb = Arc::new(Collect(Mutex::new(Vec::new())));
+            la.start(Arc::new(Collect(Mutex::new(Vec::new())))).unwrap();
+            lb.start(cb.clone()).unwrap();
+
+            for i in 0..8u64 {
+                assert!(la.send(1, AT, numbered(0, i)));
+                wait_for(|| lock(&cb.0).len() == (i + 1) as usize);
+            }
+            let sa = la.stats();
+            assert_eq!(sa.sent, 8, "{sa:?}");
+            if direct {
+                assert!(sa.direct_send_hits >= 1, "{sa:?}");
+                assert_eq!(
+                    sa.direct_send_attempts,
+                    sa.direct_send_hits + sa.direct_send_partial + sa.direct_send_fallbacks,
+                    "{sa:?}"
+                );
+            } else {
+                assert_eq!(sa.direct_send_attempts, 0, "{sa:?}");
+                assert_eq!(sa.direct_send_hits, 0, "{sa:?}");
+            }
+            la.stop();
+            lb.stop();
+        }
+
+        // Deterministic unit checks for contention, queued backlog, pending
+        // flush hand-off, sender_holding, and non-TCP transport tag.
+        let state = State::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let tgen = Arc::new(AtomicU64::new(0));
+        let out = PeerOut::new(4, stop, tgen);
+        let wire = Arc::new(Mutex::new(Vec::new()));
+        lock(&out.writer).conn = Some(mock_out_conn(Box::new(FlushStallStream {
+            written: wire.clone(),
+            stalls_left: 1,
+        })));
+
+        let m1 = numbered(0, 1);
+        let m2 = numbered(0, 2);
+        let m3 = numbered(0, 3);
+
+        // 1. Contended write lock never blocks and counts direct_send_contended.
+        {
+            let _held = lock(&out.writer);
+            assert_eq!(
+                out.try_direct_batch(&state, &[(AT, m1.clone())]),
+                DirectOutcome::Fallback
+            );
+        }
+        assert_eq!(state.direct_send_contended.load(Ordering::Relaxed), 1);
+
+        // 2. Non-TCP transport tag forces fallback without writing bytes.
+        lock(&out.writer).transport = 1;
+        assert_eq!(
+            out.try_direct_batch(&state, &[(AT, m1.clone())]),
+            DirectOutcome::Fallback
+        );
+        lock(&out.writer).transport = TRANSPORT_TCP;
+        assert!(lock(&wire).is_empty());
+
+        // 3. sender_holding forces fallback so direct writes never pass popped data.
+        lock(&out.writer).sender_holding = true;
+        assert_eq!(
+            out.try_direct_batch(&state, &[(AT, m1.clone())]),
+            DirectOutcome::Fallback
+        );
+        lock(&out.writer).sender_holding = false;
+        assert_eq!(state.direct_send_queued.load(Ordering::Relaxed), 1);
+
+        // 4. Write accepts all bytes, flush returns WouldBlock -> pending_flush
+        //    handed to sender thread; next direct send falls back to queue.
+        assert_eq!(
+            out.try_direct_batch(&state, &[(AT, m1.clone())]),
+            DirectOutcome::Accepted
+        );
+        assert_eq!(state.direct_send_partial.load(Ordering::Relaxed), 1);
+        assert_eq!(state.sent.load(Ordering::Relaxed), 0);
+        assert!(out.queue.has_signal());
+
+        assert_eq!(
+            out.try_direct_batch(&state, &[(AT, m2.clone())]),
+            DirectOutcome::Fallback
+        );
+        assert_eq!(state.direct_send_queued.load(Ordering::Relaxed), 2);
+        assert!(out.queue.try_push((AT, m2.clone())));
+
+        // Draining pending flush then queued m2 preserves strict order [m1, m2].
+        {
+            let mut slot = lock(&out.writer);
+            let never = || false;
+            assert!(drain_pending(&state, &mut slot, &never, Duration::ZERO).is_ok());
+            assert_eq!(state.sent.load(Ordering::Relaxed), 1);
+            let mut buf = Vec::new();
+            let opts = DrainOpts {
+                keep_alive: None,
+                stop: &never,
+                spin: Duration::ZERO,
+            };
+            assert_eq!(
+                drain_queued_under_lock(&state, &out, &mut slot, &mut buf, opts).ok(),
+                Some(true)
+            );
+            assert_eq!(state.sent.load(Ordering::Relaxed), 2);
+        }
+
+        // 5. Once drained, next message hits directly and flushes immediately.
+        assert_eq!(
+            out.try_direct_batch(&state, &[(AT, m3.clone())]),
+            DirectOutcome::Accepted
+        );
+        assert_eq!(state.direct_send_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(state.sent.load(Ordering::Relaxed), 3);
+
+        let mut want = Vec::new();
+        put(&mut want, &m1);
+        put(&mut want, &m2);
+        put(&mut want, &m3);
+        assert_eq!(*lock(&wire), want);
+
+        // 6. Bounded queue drop preserved when socket always returns WouldBlock.
+        let bstate = State::default();
+        let bout = PeerOut::new(
+            4,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+        );
+        lock(&bout.writer).conn = Some(mock_out_conn(Box::new(AlwaysWouldBlock)));
+        let (mut accepted, mut dropped) = (0usize, 0usize);
+        for i in 0..20u64 {
+            let item = (AT, numbered(0, i));
+            assert_eq!(
+                bout.try_direct_batch(&bstate, std::slice::from_ref(&item)),
+                DirectOutcome::Fallback
+            );
+            if bout.queue.try_push(item) {
+                accepted += 1;
+            } else {
+                dropped += 1;
+            }
+        }
+        assert_eq!((accepted, dropped), (4, 16));
+        assert_eq!(bstate.direct_send_attempts.load(Ordering::Relaxed), 20);
+        assert_eq!(bstate.direct_send_fallbacks.load(Ordering::Relaxed), 20);
+        assert_eq!(bstate.direct_send_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(bstate.direct_send_partial.load(Ordering::Relaxed), 0);
+    }
+
+    struct ChunkedReader(VecDeque<Vec<u8>>);
+
+    impl Read for ChunkedReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let Some(front) = self.0.front_mut() else {
+                return Ok(0);
+            };
+            let n = front.len().min(buf.len());
+            buf[..n].copy_from_slice(&front[..n]);
+            front.drain(..n);
+            if front.is_empty() {
+                self.0.pop_front();
+            }
+            Ok(n)
+        }
+    }
+
+    #[derive(Default)]
+    struct CoalescingInbound {
+        messages: Mutex<Vec<Bytes>>,
+        wakes: Mutex<Vec<Vec<u32>>>,
+    }
+
+    impl Inbound for CoalescingInbound {
+        fn deliver(&self, _version: u16, message: Bytes) {
+            lock(&self.messages).push(message);
+        }
+
+        fn deliver_deferred(&self, _version: u16, message: Bytes) -> Option<u32> {
+            let p = u32::from_le_bytes([message[9], message[10], message[11], message[12]]);
+            lock(&self.messages).push(message);
+            Some(p)
+        }
+
+        fn wake_batch(&self, targets: &[u32]) {
+            lock(&self.wakes).push(targets.to_vec());
+        }
+    }
+
+    fn part_msg(from: u16, partition: u32, view: u64) -> Bytes {
+        let mut out = Vec::new();
+        zr_cluster::Message::new(7, partition, from, view, zr_cluster::Body::StartViewChange)
+            .encode_at(AT, &mut out)
+            .unwrap();
+        Bytes::from(out)
+    }
+
+    fn reader_state() -> (Arc<State>, Slot, Node) {
+        let cfg = LinkConfig::default();
+        let state = Arc::new(State {
+            default_version: AT,
+            inbound: Mutex::new(InboundGate {
+                held: Held::default(),
+                admission: Admission::empty(&cfg).unwrap(),
+            }),
+            fast_versions: std::array::from_fn(|_| AtomicU16::new(AT)),
+            ..State::default()
+        });
+        let slot = Slot::take(&state, IpAddr::from([127, 0, 0, 1])).unwrap();
+        let node = Node {
+            me: 0,
+            cfg,
+            security: None,
+            placement: KeyPlacement::default(),
+        };
+        (state, slot, node)
+    }
+
+    #[test]
+    fn reader_coalesces_burst_of_frames_in_single_read_into_one_wake_per_partition() {
+        // 1. Single read holding 12 interleaved frames across partitions 0 (8) and 2 (4).
+        let (state, mut slot, node) = reader_state();
+        slot.prove(1);
+        let mut expected = Vec::new();
+        let mut wire = Vec::new();
+        for i in 0..12u64 {
+            let partition = if i.is_multiple_of(3) { 2 } else { 0 };
+            let m = part_msg(1, partition, i);
+            put(&mut wire, &m);
+            expected.push(m);
+        }
+        let mut reader = ChunkedReader(VecDeque::from([wire]));
+        let inbound = CoalescingInbound::default();
+        let conn = ReadConn {
+            peer: 1,
+            tls: true,
+            version: AT,
+            said_address: None,
+            keep_alive_ms: None,
+            setup_deadline: Instant::now() + SETUP_TIMEOUT,
+        };
+        read(&state, &mut reader, None, &mut slot, conn, &inbound, &node);
+        assert_eq!(*lock(&inbound.messages), expected);
+        assert_eq!(*lock(&inbound.wakes), [vec![2, 0]]);
+        assert_eq!(state.received.load(Ordering::Relaxed), 12);
+        assert_eq!(state.reader_wakes_coalesced.load(Ordering::Relaxed), 10);
+
+        // 2. Split frame boundary flushes complete frames before the second read.
+        let (state2, mut slot2, node2) = reader_state();
+        slot2.prove(1);
+        let msgs: Vec<Bytes> = (0..4u64).map(|i| part_msg(1, 0, i)).collect();
+        let mut raw_a = Vec::new();
+        put(&mut raw_a, &msgs[0]);
+        put(&mut raw_a, &msgs[1]);
+        let mut third = Vec::new();
+        put(&mut third, &msgs[2]);
+        raw_a.extend_from_slice(&third[..5]);
+        let mut raw_b = third[5..].to_vec();
+        put(&mut raw_b, &msgs[3]);
+        let mut reader2 = ChunkedReader(VecDeque::from([raw_a, raw_b]));
+        let inbound2 = CoalescingInbound::default();
+        let conn2 = ReadConn {
+            peer: 1,
+            tls: true,
+            version: AT,
+            said_address: None,
+            keep_alive_ms: None,
+            setup_deadline: Instant::now() + SETUP_TIMEOUT,
+        };
+        read(
+            &state2,
+            &mut reader2,
+            None,
+            &mut slot2,
+            conn2,
+            &inbound2,
+            &node2,
+        );
+        assert_eq!(*lock(&inbound2.messages), msgs);
+        assert_eq!(*lock(&inbound2.wakes), [vec![0], vec![0]]);
+        assert_eq!(state2.reader_wakes_coalesced.load(Ordering::Relaxed), 2);
+
+        // 3. Invalid frame mid-burst still flushes wake for valid frame before closing.
+        let (state3, mut slot3, node3) = reader_state();
+        slot3.prove(1);
+        let mut bad_burst = Vec::new();
+        let good = part_msg(1, 5, 1);
+        put(&mut bad_burst, &good);
+        put(&mut bad_burst, &part_msg(2, 5, 2));
+        let mut reader3 = ChunkedReader(VecDeque::from([bad_burst]));
+        let inbound3 = CoalescingInbound::default();
+        let conn3 = ReadConn {
+            peer: 1,
+            tls: true,
+            version: AT,
+            said_address: None,
+            keep_alive_ms: None,
+            setup_deadline: Instant::now() + SETUP_TIMEOUT,
+        };
+        read(
+            &state3,
+            &mut reader3,
+            None,
+            &mut slot3,
+            conn3,
+            &inbound3,
+            &node3,
+        );
+        assert_eq!(*lock(&inbound3.messages), [good]);
+        assert_eq!(*lock(&inbound3.wakes), [vec![5]]);
+        assert_eq!(state3.received.load(Ordering::Relaxed), 1);
+        assert_eq!(state3.refused.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn out_queue_spin_zero_parks_and_nonzero_spin_wakes_promptly_on_stop() {
+        let queue = Arc::new(OutQueue::new(4));
+        let never = || false;
+        // spin == 0 parks on timeout and wakes immediately on ring().
+        assert_eq!(
+            queue.wait_for_work(Duration::from_millis(10), Duration::ZERO, true, &never),
+            WaitResult::Timeout
+        );
+        let q2 = queue.clone();
+        let ringer = std::thread::spawn(move || {
+            wait_for(|| lock(&q2.inner).waiting);
+            q2.ring();
+        });
+        assert_eq!(
+            queue.wait_for_work(Duration::from_secs(5), Duration::ZERO, true, &never),
+            WaitResult::Ready
+        );
+        ringer.join().unwrap();
+
+        // Large non-zero spin stops promptly when stop flips true (never hangs).
+        let stop = Arc::new(AtomicBool::new(false));
+        let s2 = stop.clone();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            s2.store(true, Ordering::Release);
+        });
+        let began = Instant::now();
+        let res = queue.wait_for_work(
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            true,
+            &|| stop.load(Ordering::Acquire),
+        );
+        let elapsed = began.elapsed();
+        stopper.join().unwrap();
+        assert_eq!(res, WaitResult::Closed);
+        assert!(elapsed < Duration::from_secs(1), "spin took {elapsed:?}");
+
+        // End-to-end links with set_spin (applied only when cfg.spin == 0) and explicit spin.
+        let a = TcpListener::bind("127.0.0.1:0").unwrap();
+        let b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peers = vec![a.local_addr().unwrap(), b.local_addr().unwrap()];
+        let la = TcpLinks::new(0, a, peers.clone(), LinkConfig::default()).unwrap();
+        la.set_spin(Duration::from_micros(200));
+        assert_eq!(
+            la.state.spin_nanos.load(Ordering::Relaxed),
+            Duration::from_micros(200).as_nanos() as u64
+        );
+        let lb = TcpLinks::new(
+            1,
+            b,
+            peers,
+            LinkConfig {
+                spin: Duration::from_micros(75),
+                ..LinkConfig::default()
+            },
+        )
+        .unwrap();
+        lb.set_spin(Duration::from_micros(500));
+        assert_eq!(
+            lb.state.spin_nanos.load(Ordering::Relaxed),
+            Duration::from_micros(75).as_nanos() as u64
+        );
+        let ca = Arc::new(Collect(Mutex::new(Vec::new())));
+        let cb = Arc::new(Collect(Mutex::new(Vec::new())));
+        la.start(ca.clone()).unwrap();
+        lb.start(cb.clone()).unwrap();
+        assert!(la.send(1, AT, numbered(0, 1)));
+        assert!(lb.send(0, AT, numbered(1, 2)));
+        wait_for(|| lock(&cb.0).len() == 1 && lock(&ca.0).len() == 1);
+        let stop_at = Instant::now();
+        la.stop();
+        lb.stop();
+        assert!(stop_at.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn busy_poll_option_default_is_unset_and_nonzero_never_refuses_links() {
+        for micros in [0u32, 50, u32::MAX] {
+            let a = TcpListener::bind("127.0.0.1:0").unwrap();
+            let b = TcpListener::bind("127.0.0.1:0").unwrap();
+            let peers = vec![a.local_addr().unwrap(), b.local_addr().unwrap()];
+            let cfg = LinkConfig {
+                busy_poll_us: micros,
+                ..LinkConfig::default()
+            };
+            let la = TcpLinks::new(0, a, peers.clone(), cfg).unwrap();
+            let lb = TcpLinks::new(1, b, peers, cfg).unwrap();
+            let cb = Arc::new(Collect(Mutex::new(Vec::new())));
+            la.start(Arc::new(Collect(Mutex::new(Vec::new())))).unwrap();
+            lb.start(cb.clone()).unwrap();
+            assert!(la.send(1, AT, numbered(0, u64::from(micros))));
+            wait_for(|| lock(&cb.0).len() == 1);
+            let (sa, sb) = (la.stats(), lb.stats());
+            if micros == 0 {
+                assert_eq!((sa.busy_poll_applied, sa.busy_poll_unset), (0, 0));
+                assert_eq!((sb.busy_poll_applied, sb.busy_poll_unset), (0, 0));
+            } else if micros == u32::MAX {
+                assert!(sa.busy_poll_unset >= 1, "{sa:?}");
+                assert!(sb.busy_poll_unset >= 1, "{sb:?}");
+            } else {
+                assert!(sa.busy_poll_applied + sa.busy_poll_unset >= 1, "{sa:?}");
+                assert!(sb.busy_poll_applied + sb.busy_poll_unset >= 1, "{sb:?}");
+            }
+            la.stop();
+            lb.stop();
+        }
     }
 }

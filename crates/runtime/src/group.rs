@@ -689,7 +689,11 @@ impl<A: App> StandbyStart<A> {
 struct DiskQueue {
     ops: Mutex<DiskOps>,
     ready: Condvar,
+    /// Mirrors `!ops.queue.is_empty() || ops.overflow || ops.stop` so a
+    /// spinning disk thread polls without acquiring `ops`.
+    has_work: AtomicBool,
     cap: usize,
+    spin: Duration,
 }
 
 #[derive(Default)]
@@ -715,11 +719,18 @@ struct Given {
 }
 
 impl DiskQueue {
+    #[cfg(test)]
     fn new(cap: usize) -> DiskQueue {
+        DiskQueue::with_spin(cap, Duration::ZERO)
+    }
+
+    fn with_spin(cap: usize, spin: Duration) -> DiskQueue {
         DiskQueue {
             ops: Mutex::new(DiskOps::default()),
             ready: Condvar::new(),
+            has_work: AtomicBool::new(false),
             cap: cap.max(1),
+            spin,
         }
     }
 
@@ -732,22 +743,32 @@ impl DiskQueue {
         if ops.overflow || ops.stop {
             return None;
         }
+        let notify = std::mem::take(&mut ops.waiting);
         let mut given = None;
         if ops.queue.len() >= self.cap {
             ops.overflow = true;
         } else {
-            let woke = std::mem::take(&mut ops.waiting);
-            ops.queue.push_back(Given { op, at, woke });
-            given = Some(woke);
+            ops.queue.push_back(Given {
+                op,
+                at,
+                woke: notify,
+            });
+            given = Some(notify);
         }
+        self.has_work.store(true, Ordering::Release);
         drop(ops);
-        self.ready.notify_one();
+        if notify {
+            self.ready.notify_one();
+        }
         given
     }
 
     /// Lets the disk thread end once it has run what it was given.
     fn stop(&self) {
-        lock(&self.ops).stop = true;
+        let mut ops = lock(&self.ops);
+        ops.stop = true;
+        self.has_work.store(true, Ordering::Release);
+        drop(ops);
         self.ready.notify_one();
     }
 
@@ -757,20 +778,42 @@ impl DiskQueue {
 
     /// The next operation to run, `Some(None)` for one that fails because
     /// the queue was full, or `None` once the thread is to end.
+    ///
+    /// When `self.spin` is non-zero, polls `has_work` and `workers_stop` for
+    /// at most `self.spin` before parking on the condition variable. Idle poll
+    /// timeouts stay parked without re-spinning until real work arrives.
     fn next(&self, workers_stop: &AtomicBool) -> Option<Option<Given>> {
+        if !self.spin.is_zero()
+            && !self.has_work.load(Ordering::Acquire)
+            && !workers_stop.load(Ordering::Acquire)
+        {
+            let start = Instant::now();
+            while !self.has_work.load(Ordering::Acquire)
+                && !workers_stop.load(Ordering::Acquire)
+                && start.elapsed() < self.spin
+            {
+                std::hint::spin_loop();
+            }
+        }
         let mut ops = lock(&self.ops);
         loop {
             if let Some(given) = ops.queue.pop_front() {
+                self.has_work.store(
+                    !ops.queue.is_empty() || ops.overflow || ops.stop,
+                    Ordering::Release,
+                );
                 return Some(Some(given));
             }
             if ops.overflow {
                 ops.overflow = false;
                 ops.stop = true;
+                self.has_work.store(true, Ordering::Release);
                 return Some(None);
             }
             if ops.stop || workers_stop.load(Ordering::SeqCst) {
                 return None;
             }
+            self.has_work.store(false, Ordering::Release);
             ops.waiting = true;
             ops = match self.ready.wait_timeout(ops, DISK_POLL) {
                 Ok((ops, _)) => ops,
@@ -1308,6 +1351,46 @@ struct GroupInbound<A: App> {
 /// lists, the latest.
 const PEERS_REFUSED_KEPT: usize = 16;
 
+impl<A: App> GroupInbound<A> {
+    fn push_inbound(&self, version: u16, bytes: Bytes) -> Option<u32> {
+        if BlobMessage::is_blob(&bytes)
+            && bytes.first().is_some_and(|&tag| tag <= blob::LAST_BLOB_TAG)
+            && let Some(group_blobs) = self.blobs.as_ref()
+        {
+            match BlobMessage::decode(&bytes) {
+                Ok(message) => {
+                    if message.cluster_id == self.cluster_id {
+                        let _ = group_blobs.push_peer(message, bytes.len());
+                    }
+                }
+                Err(error) => {
+                    self.shared.peer_drops.dropped(version, &bytes, error);
+                }
+            }
+            return None;
+        }
+        // A message that cannot be read at the version of its link is
+        // dropped, counted and kept for the health: one of a tag this node
+        // does not know is what a newer node added, which this one does
+        // without. One for another group or a partition this node does not
+        // have is dropped as noise.
+        let message = match Message::decode_at(version, &bytes) {
+            Ok(message) => message,
+            Err(error) => {
+                self.shared.peer_drops.dropped(version, &bytes, error);
+                return None;
+            }
+        };
+        if message.cluster_id != self.cluster_id {
+            return None;
+        }
+        let partition = message.partition;
+        let part = self.shared.parts.get(partition as usize)?;
+        let inbox = part.group.get()?;
+        inbox.push_peer(message, bytes.len()).then_some(partition)
+    }
+}
+
 impl<A: App> Inbound for GroupInbound<A> {
     fn placement(&self) -> KeyPlacement {
         self.told
@@ -1325,38 +1408,10 @@ impl<A: App> Inbound for GroupInbound<A> {
     }
 
     fn deliver(&self, version: u16, bytes: Bytes) {
-        if BlobMessage::is_blob(&bytes)
-            && bytes.first().is_some_and(|&tag| tag <= blob::LAST_BLOB_TAG)
-            && let Some(group_blobs) = self.blobs.as_ref()
-        {
-            match BlobMessage::decode(&bytes) {
-                Ok(message) => {
-                    if message.cluster_id == self.cluster_id {
-                        let _ = group_blobs.push_peer(message, bytes.len());
-                    }
-                }
-                Err(error) => {
-                    self.shared.peer_drops.dropped(version, &bytes, error);
-                }
-            }
+        let Some(partition) = self.push_inbound(version, bytes) else {
             return;
-        }
-        // A message that cannot be read at the version of its link is
-        // dropped, counted and kept for the health: one of a tag this node
-        // does not know is what a newer node added, which this one does
-        // without. One for another group or a partition this node does not
-        // have is dropped as noise.
-        let message = match Message::decode_at(version, &bytes) {
-            Ok(message) => message,
-            Err(error) => {
-                self.shared.peer_drops.dropped(version, &bytes, error);
-                return;
-            }
         };
-        if message.cluster_id != self.cluster_id {
-            return;
-        }
-        let Some(part) = self.shared.parts.get(message.partition as usize) else {
+        let Some(part) = self.shared.parts.get(partition as usize) else {
             return;
         };
         let Some(inbox) = part.group.get() else {
@@ -1365,10 +1420,37 @@ impl<A: App> Inbound for GroupInbound<A> {
         // Whichever thread reads from a peer runs this, and there is one
         // for each peer: what they count together is added as one step, and
         // only once a thread was found asleep, where an unpark follows.
-        if inbox.push_peer(message, bytes.len()) && part.wake_noting(|| inbox.counts.found_asleep())
-        {
+        if part.wake_noting(|| inbox.counts.found_asleep()) {
             let woke = &inbox.counts.wakers.readers_woke;
             woke.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn deliver_deferred(&self, version: u16, bytes: Bytes) -> Option<u32> {
+        self.push_inbound(version, bytes)
+    }
+
+    fn wake_batch(&self, targets: &[u32]) {
+        if targets.is_empty() {
+            return;
+        }
+        // Pairs with the fence in `GroupPart::serve` before parking: one
+        // `SeqCst` fence covers every message pushed during this socket read.
+        fence(Ordering::SeqCst);
+        for &partition in targets {
+            let Some(part) = self.shared.parts.get(partition as usize) else {
+                continue;
+            };
+            let Some(inbox) = part.group.get() else {
+                continue;
+            };
+            if part.wake_if_sleeping_noting(|| inbox.counts.found_asleep()) {
+                inbox
+                    .counts
+                    .wakers
+                    .readers_woke
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -1448,6 +1530,11 @@ struct GroupPart<A: App, H: Hooks<A>> {
     /// Monotonic time when `last_commit` last advanced or an idle stamp record
     /// was appended.
     last_commit_at: Nanos,
+    /// Encoded outbound peer messages accumulated within one `after()` call so
+    /// multiple messages to the same peer issue one gathered direct write.
+    send_queue: Vec<(u16, u16, Bytes)>,
+    /// Reusable per-peer slice passed to [`PeerLinks::send_batch`].
+    send_batch: Vec<(u16, Bytes)>,
 }
 
 /// Why a system record written by a primary that left its view is not
@@ -1900,6 +1987,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         // first message: each message is encoded at its link's version.
         let mut versions = [0u16; MAX_REPLICAS as usize];
         let mut read = false;
+        self.send_queue.clear();
         for output in self.out.drain(..) {
             match output {
                 Output::Send { to, message } => {
@@ -1918,10 +2006,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     // that is not whole at version 1) or for a version this
                     // build cannot encode, which links that agree versions
                     // never give.
-                    if message.encode_at(version, &mut bytes).is_ok()
-                        && self.links.send(to, version, Bytes::from(bytes))
-                    {
-                        bump(&counts.sent, 1);
+                    if message.encode_at(version, &mut bytes).is_ok() {
+                        self.send_queue.push((to, version, Bytes::from(bytes)));
                     } else {
                         bump(&counts.unsent, 1);
                     }
@@ -1971,6 +2057,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 Output::ReadReady { .. } | Output::ReadFailed { .. } | Output::Members { .. } => {}
             }
         }
+        self.flush_sends();
         if self.member.engine().is_none() {
             self.catch_up = None;
             if let Some(tables) = &mut self.tables {
@@ -1980,6 +2067,56 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         if let Some(at) = self.member.wants_core(&self.replica) {
             self.want_core(at);
         }
+    }
+
+    /// Sends encoded messages buffered during [`Self::after`], grouping
+    /// multiple messages for the same peer into one [`PeerLinks::send_batch`]
+    /// call while keeping strict FIFO order per peer.
+    fn flush_sends(&mut self) {
+        let len = self.send_queue.len();
+        if len == 0 {
+            return;
+        }
+        let counts = &self.inbox.counts.part;
+        if len == 1 || (len == 2 && self.send_queue[0].0 != self.send_queue[1].0) {
+            for (to, version, bytes) in self.send_queue.drain(..) {
+                if self.links.send(to, version, bytes) {
+                    bump(&counts.sent, 1);
+                } else {
+                    bump(&counts.unsent, 1);
+                }
+            }
+            return;
+        }
+        let mut i = 0;
+        while i < self.send_queue.len() {
+            let target = self.send_queue[i].0;
+            if self.send_queue[..i].iter().any(|(to, _, _)| *to == target) {
+                i += 1;
+                continue;
+            }
+            self.send_batch.clear();
+            for (to, version, bytes) in &self.send_queue[i..] {
+                if *to == target {
+                    self.send_batch.push((*version, bytes.clone()));
+                }
+            }
+            let total = self.send_batch.len() as u64;
+            let accepted = if self.send_batch.len() == 1 {
+                if let Some((version, bytes)) = self.send_batch.pop() {
+                    u64::from(self.links.send(target, version, bytes))
+                } else {
+                    0
+                }
+            } else {
+                self.links.send_batch(target, &self.send_batch) as u64
+            };
+            bump(&counts.sent, accepted);
+            bump(&counts.unsent, total - accepted);
+            i += 1;
+        }
+        self.send_batch.clear();
+        self.send_queue.clear();
     }
 
     /// The replica is the primary and ready for an engine built at `at`:
@@ -3063,6 +3200,8 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                         swept,
                         last_commit,
                         last_commit_at: started,
+                        send_queue: Vec::new(),
+                        send_batch: Vec::new(),
                     };
                     part.run();
                 })
@@ -3420,6 +3559,27 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             None => bs,
         }
     });
+    if !cfg.disk_spin.is_zero()
+        && let Some(allowed) = zr_io::thread::allowed_cores()
+    {
+        let spare = cfg
+            .unpinned_cores(Some(&allowed))
+            .map_or(allowed.len(), |cores| cores.len());
+        let disk_threads = cfg.partitions as usize;
+        if disk_threads > spare {
+            note(
+                notes,
+                "disk_spin",
+                format!(
+                    "{disk_threads} group disk threads spin up to {:?} before sleeping on \
+                     {spare} unpinned processor(s) (of {} allowed): bounded poll-before-sleep \
+                     stays active and may share processors while busy",
+                    cfg.disk_spin,
+                    allowed.len(),
+                ),
+            );
+        }
+    }
     let shared = Arc::new(Shared {
         app,
         clock,
@@ -3465,7 +3625,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         let part_tables = part_tables_iter.next().flatten();
         let sink_lead = sink_leads_iter.next().flatten();
         let id = partition as PartitionId;
-        let disk = Arc::new(DiskQueue::new(group.disk_queue));
+        let disk = Arc::new(DiskQueue::with_spin(group.disk_queue, shared.cfg.disk_spin));
         let (shared2, inbox2, disk2) = (shared.clone(), inbox.clone(), disk.clone());
         let handle = runtime
             .lease
@@ -3525,6 +3685,8 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 swept,
                 last_commit,
                 last_commit_at: u.started,
+                send_queue: Vec::new(),
+                send_batch: Vec::new(),
             };
             let core = shared.cfg.pin_from.map(|first| first + partition);
             let handle = runtime
@@ -3579,6 +3741,9 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         told,
         blobs: group_blobs,
     });
+    if shared.cfg.profile == Profile::Latency {
+        links.set_spin(crate::config::LATENCY_LINK_SPIN);
+    }
     links.start(inbound).map_err(thread)?;
     Ok(runtime)
 }
@@ -4255,5 +4420,123 @@ mod tests {
             "batch 2 must remain intact when stopped under ReleaseHold"
         );
         drop(hold2);
+    }
+
+    #[test]
+    fn disk_queue_spin_zero_parks_and_nonzero_bounds_wait_and_exits_on_stop() {
+        // spin == 0 parks immediately and give() reports waking the thread.
+        let zero = Arc::new(DiskQueue::new(4));
+        let ws = Arc::new(AtomicBool::new(false));
+        let z2 = zero.clone();
+        let ws2 = ws.clone();
+        let t = std::thread::spawn(move || z2.next(&ws2).is_some());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !lock(&zero.ops).waiting {
+            assert!(Instant::now() < deadline, "disk queue did not park");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (f1, _) = frame(1, 0);
+        assert_eq!(
+            zero.give(DiskOp::Append {
+                first: 1,
+                frame: f1
+            }),
+            Some(true)
+        );
+        assert!(t.join().unwrap());
+
+        // Short non-zero spin eventually parks when idle.
+        let bounded = Arc::new(DiskQueue::with_spin(4, Duration::from_millis(5)));
+        let ws_b = Arc::new(AtomicBool::new(false));
+        let b2 = bounded.clone();
+        let wsb2 = ws_b.clone();
+        let tb = std::thread::spawn(move || b2.next(&wsb2).is_none());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !lock(&bounded.ops).waiting {
+            assert!(
+                Instant::now() < deadline,
+                "bounded spin did not transition to park"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        bounded.stop();
+        assert!(tb.join().unwrap());
+
+        // Long non-zero spin exits promptly on workers_stop and queue.stop().
+        let long_a = Arc::new(DiskQueue::with_spin(4, Duration::from_secs(5)));
+        let ws_a = Arc::new(AtomicBool::new(false));
+        let la2 = long_a.clone();
+        let wsa2 = ws_a.clone();
+        let started = Instant::now();
+        let ta = std::thread::spawn(move || la2.next(&wsa2).is_none());
+        std::thread::sleep(Duration::from_millis(15));
+        ws_a.store(true, Ordering::SeqCst);
+        assert!(ta.join().unwrap());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "workers_stop waited past spin"
+        );
+
+        let long_b = Arc::new(DiskQueue::with_spin(4, Duration::from_secs(5)));
+        let ws_c = Arc::new(AtomicBool::new(false));
+        let lb2 = long_b.clone();
+        let wsc2 = ws_c.clone();
+        let started_b = Instant::now();
+        let tc = std::thread::spawn(move || lb2.next(&wsc2).is_none());
+        std::thread::sleep(Duration::from_millis(15));
+        long_b.stop();
+        assert!(tc.join().unwrap());
+        assert!(
+            started_b.elapsed() < Duration::from_secs(1),
+            "queue.stop waited past spin"
+        );
+    }
+
+    #[test]
+    fn batch_wake_notifies_parked_partition_once_for_multiple_queued_peer_messages() {
+        let (tx, _rx) = mpsc::channel(4);
+        let part = Arc::new(PartShared::<zr_testkit::ledger::Ledger>::new(
+            tx,
+            Stall::new(),
+        ));
+        let inbox = Arc::new(GroupInbox::<zr_testkit::ledger::Ledger>::new(
+            16,
+            64 * 1024,
+            Arc::new(AtomicDiskStats::default()),
+        ));
+        let p2 = part.clone();
+        let i2 = inbox.clone();
+        let consumer = std::thread::spawn(move || {
+            let _ = p2.thread.set(std::thread::current());
+            p2.sleeping.store(PARKED, Ordering::SeqCst);
+            fence(Ordering::SeqCst);
+            while !i2.has_any() {
+                std::thread::park_timeout(Duration::from_secs(5));
+            }
+            p2.sleeping.store(AWAKE, Ordering::SeqCst);
+            let mut got = VecDeque::new();
+            let _ = i2.take_peers(&mut got);
+            got.into_iter().map(|m| m.view).collect::<Vec<_>>()
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while part.sleeping.load(Ordering::Acquire) != PARKED || part.thread.get().is_none() {
+            assert!(Instant::now() < deadline, "partition thread did not park");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for view in 0..8u64 {
+            let msg = Message::new(7, 0, 1, view, zr_cluster::Body::StartViewChange);
+            assert!(inbox.push_peer(msg, 32));
+        }
+        fence(Ordering::SeqCst);
+        if part.wake_if_sleeping_noting(|| inbox.counts.found_asleep()) {
+            inbox
+                .counts
+                .wakers
+                .readers_woke
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        let views = consumer.join().unwrap();
+        assert_eq!(views, (0..8u64).collect::<Vec<_>>());
+        assert_eq!(inbox.counts.wakers.readers_woke.load(Ordering::Relaxed), 1);
     }
 }

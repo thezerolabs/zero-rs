@@ -14,6 +14,14 @@ use crate::error::RuntimeError;
 /// sleeps, in the latency profile.
 pub const LATENCY_CALL_SPIN: Duration = Duration::from_micros(50);
 
+/// How long a replication group's disk thread polls for another operation
+/// before sleeping, in the latency profile.
+pub const LATENCY_DISK_SPIN: Duration = Duration::from_micros(50);
+
+/// How long a peer link's sender and reader threads poll for more work after
+/// activity before sleeping, in the latency profile.
+pub const LATENCY_LINK_SPIN: Duration = Duration::from_micros(50);
+
 /// The least [`RuntimeConfig::stall_after`] taken: a healthy write-and-sync
 /// can take a few milliseconds, and a stall must be told from it.
 const MIN_STALL_AFTER: Duration = Duration::from_millis(10);
@@ -423,6 +431,14 @@ pub struct RuntimeConfig {
     /// as the shared sink moves forward. Default one second; zero is refused
     /// at start with [`RuntimeError::Config`].
     pub sink_poll: Duration,
+    /// How long a replication group's disk threads poll for another operation
+    /// after completing work before sleeping. Zero by default and in
+    /// [`Profile::Frugal`], so idle disk threads park immediately with no
+    /// extra processor time. Set to [`LATENCY_DISK_SPIN`] by
+    /// [`RuntimeConfig::set_profile`] for [`Profile::Latency`]; once the
+    /// duration passes with no operation arriving, the disk thread sleeps
+    /// until woken.
+    pub disk_spin: Duration,
 }
 
 impl Default for RuntimeConfig {
@@ -474,6 +490,7 @@ impl Default for RuntimeConfig {
             max_follower_lag_bytes: BTreeMap::new(),
             sink_modes: BTreeMap::new(),
             sink_poll: Duration::from_secs(1),
+            disk_spin: Duration::ZERO,
         }
     }
 }
@@ -488,7 +505,8 @@ impl RuntimeConfig {
 
     /// Sets the profile, and the settings it chooses: for the frugal
     /// profile those of [`RuntimeConfig::default`], for the latency profile
-    /// [`call_spin`](RuntimeConfig::call_spin) at [`LATENCY_CALL_SPIN`] and
+    /// [`call_spin`](RuntimeConfig::call_spin) at [`LATENCY_CALL_SPIN`],
+    /// [`disk_spin`](RuntimeConfig::disk_spin) at [`LATENCY_DISK_SPIN`], and
     /// every memory setting on ([`lock_memory`](RuntimeConfig::lock_memory),
     /// [`prefault`](RuntimeConfig::prefault),
     /// [`huge_pages`](RuntimeConfig::huge_pages),
@@ -502,6 +520,11 @@ impl RuntimeConfig {
         let latency = profile == Profile::Latency;
         self.call_spin = if latency {
             LATENCY_CALL_SPIN
+        } else {
+            Duration::ZERO
+        };
+        self.disk_spin = if latency {
+            LATENCY_DISK_SPIN
         } else {
             Duration::ZERO
         };
@@ -998,6 +1021,7 @@ mod tests {
         let default = RuntimeConfig::default();
         assert_eq!(default.profile, Profile::Frugal);
         assert_eq!(default.call_spin, Duration::ZERO);
+        assert_eq!(default.disk_spin, Duration::ZERO);
         assert!(
             !default.lock_memory
                 && !default.prefault
@@ -1019,6 +1043,7 @@ mod tests {
         let mut cfg = RuntimeConfig::for_profile(Profile::Latency);
         assert_eq!(cfg.profile, Profile::Latency);
         assert_eq!(cfg.call_spin, LATENCY_CALL_SPIN);
+        assert_eq!(cfg.disk_spin, LATENCY_DISK_SPIN);
         assert!(cfg.lock_memory && cfg.prefault && cfg.huge_pages && cfg.local_memory);
         match cfg.check_profile(true) {
             Err(RuntimeError::Config(why)) => assert!(why.contains("pin_from"), "{why}"),

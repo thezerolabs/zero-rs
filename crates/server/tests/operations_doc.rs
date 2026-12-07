@@ -848,6 +848,15 @@ fn every_in_process_stats_field_is_documented() {
         link.inbound_unproven,
         link.versions_refused,
         link.skipped,
+        link.direct_send_attempts,
+        link.direct_send_hits,
+        link.direct_send_partial,
+        link.direct_send_fallbacks,
+        link.direct_send_contended,
+        link.direct_send_queued,
+        link.reader_wakes_coalesced,
+        link.busy_poll_applied,
+        link.busy_poll_unset,
     );
     let links_rs = read_workspace(root, "crates/runtime/src/links.rs");
     for field in extract_pub_struct_fields(production_source(&links_rs), "LinkStats") {

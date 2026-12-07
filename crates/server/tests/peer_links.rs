@@ -2716,3 +2716,76 @@ fn over_tls_stop_ends_promptly_against_a_non_reading_peer() {
 
     assert!(took < Duration::from_secs(1), "stop took {took:?}");
 }
+
+#[test]
+fn tls_links_deliver_via_direct_send_fall_back_above_record_cap_and_apply_spin_and_busy_poll() {
+    let ours = Authority::new("ours");
+    let cfg = LinkConfig {
+        direct_send: true,
+        spin: Duration::from_micros(100),
+        busy_poll_us: 50,
+        ..LinkConfig::default()
+    };
+    let mut group = Group::new();
+    let (la, _ca) = group.node(0, ours.peer(0), cfg);
+    let (lb, cb) = group.node(1, ours.peer(1), cfg);
+
+    // First message opens the TLS connection through the sender thread.
+    assert!(la.send(1, AT, message(0, 1)));
+    wait_for(|| cb.count() == 1);
+
+    // Subsequent small messages fit inside the TLS direct-send cap and hit
+    // directly while preserving strict order over the single TLS connection.
+    for v in 2..=16u64 {
+        assert!(la.send(1, AT, message(0, v)));
+        wait_for(|| cb.count() == v as usize);
+    }
+    let mid = la.stats();
+    assert_eq!(mid.sent, 16, "{mid:?}");
+    assert_eq!(mid.connects, 1, "{mid:?}");
+    assert!(
+        mid.direct_send_hits > 0,
+        "expected TLS direct sends: {mid:?}"
+    );
+    assert_eq!(
+        mid.direct_send_attempts,
+        mid.direct_send_hits + mid.direct_send_partial + mid.direct_send_fallbacks,
+        "{mid:?}"
+    );
+    assert!(mid.busy_poll_applied + mid.busy_poll_unset >= 1, "{mid:?}");
+    let mid_b = lb.stats();
+    assert!(
+        mid_b.busy_poll_applied + mid_b.busy_poll_unset >= 1,
+        "{mid_b:?}"
+    );
+
+    // A 24 KiB message exceeds the 16 KiB TLS direct-send threshold and falls
+    // back cleanly to the sender thread without dropping or reordering.
+    let big = large_message(0, 24 * 1024);
+    assert!(la.send(1, AT, big.clone()));
+    wait_for(|| cb.count() == 17);
+    let got = cb.got();
+    assert_eq!(
+        got[..16].iter().map(view).collect::<Vec<_>>(),
+        (1..=16u64).collect::<Vec<_>>()
+    );
+    assert_eq!(got[16], big);
+
+    let after = la.stats();
+    assert_eq!(after.sent, 17, "{after:?}");
+    assert!(
+        after.direct_send_fallbacks > mid.direct_send_fallbacks,
+        "oversized TLS message must fall back: before={mid:?} after={after:?}"
+    );
+    assert_eq!(
+        after.direct_send_attempts,
+        after.direct_send_hits + after.direct_send_partial + after.direct_send_fallbacks,
+        "{after:?}"
+    );
+    assert_eq!(lb.stats().refused, 0);
+
+    let began = Instant::now();
+    la.stop();
+    lb.stop();
+    assert!(began.elapsed() < Duration::from_secs(2));
+}

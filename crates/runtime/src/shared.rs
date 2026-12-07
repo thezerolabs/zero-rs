@@ -285,6 +285,13 @@ impl<A: App> PartShared<A> {
     /// never slept. The waking itself is `wake`'s.
     pub(crate) fn wake_noting(&self, found: impl FnOnce()) -> bool {
         fence(Ordering::SeqCst);
+        self.wake_if_sleeping_noting(found)
+    }
+
+    /// [`wake_noting`](Self::wake_noting) for a caller that has already issued
+    /// the `SeqCst` fence once after queueing a batch of messages (such as a
+    /// peer reader finishing a single socket read).
+    pub(crate) fn wake_if_sleeping_noting(&self, found: impl FnOnce()) -> bool {
         let asleep = self.sleeping.load(Ordering::Relaxed) == PARKED;
         if asleep {
             found();
