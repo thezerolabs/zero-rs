@@ -179,7 +179,10 @@ mod system;
 mod trip;
 mod watch;
 
-pub use config::{LATENCY_CALL_SPIN, LATENCY_DISK_SPIN, LATENCY_LINK_SPIN, Profile, RuntimeConfig};
+pub use config::{
+    DEFAULT_VIEW_PIN_BYTES, LATENCY_CALL_SPIN, LATENCY_DISK_SPIN, LATENCY_LINK_SPIN, Profile,
+    RuntimeConfig,
+};
 pub use edge::{EdgeEvent, EdgePort, EdgeRelease, Notify, Origin};
 pub use error::{RuntimeError, RuntimeErrorCode, RuntimeErrorRow};
 pub use group::{GroupConfig, GroupTimeNote};

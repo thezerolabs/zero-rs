@@ -608,6 +608,21 @@ pub(crate) struct Shared<A: App> {
     pub(crate) workers_stop: AtomicBool,
     /// The last error of each follower that has one.
     pub(crate) follower_errors: Mutex<Vec<(PartitionId, String, String)>>,
+    /// Monotonic count of views placed out of service on this node (at start
+    /// because marked damaged or behind the log, or during a run when damage
+    /// is discovered). Only grows while the node runs.
+    pub(crate) views_out_of_service: AtomicU64,
+    /// Monotonic count of view backup log pins dropped because they exceeded
+    /// `view_pin_bytes`, the replication group batch cap, or the log's start.
+    pub(crate) view_pins_dropped: AtomicU64,
+    /// Per-view durable counts of damage marks cleared offline, read at start
+    /// for views whose count is non-zero.
+    pub(crate) view_marks_cleared: Vec<(PartitionId, String, u64)>,
+    /// Health lines for dropped view backup pins, keyed by `(partition, view)`.
+    pub(crate) view_pin_notes: Mutex<Vec<(PartitionId, String, String)>>,
+    /// Startup warning emitted when configured view backup pins across
+    /// partitions with pin-capable views could exceed free device space.
+    pub(crate) view_pin_warning: Option<String>,
     /// How many follower threads there are.
     pub(crate) follower_threads: usize,
     /// When the followers stop catching up at a shutdown: the end of its

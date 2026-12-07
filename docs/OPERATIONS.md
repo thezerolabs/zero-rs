@@ -123,6 +123,11 @@ Every `pub` field on `zr_runtime::Health` (`#[non_exhaustive]`):
 | `command_latency` | `Latency` | No | No (on `/metrics`) | Merged nanosecond command latency summary across all partitions (`Latency`: `count`, `p50`, `p99`, `p999`, `max`). |
 | `blobs_whole` | `bool` | No | No | `true` when no blob store is configured, on a single node, with a group-shared store, or once a group replica has finished merging covering name lists from a quorum of other whole replicas; `false` while catching up after a lost disk or skipped pin checkpoint. |
 | `blobs_wanted` | `usize` | No | No | Distinct blobs named by committed facts that group pin followers are currently waiting on peers to supply or confirm absent. Stays elevated if fewer than a quorum of whole replicas are reachable for an unknown blob. |
+| `views_out_of_service` | `u64` | **Yes** (`degraded` when `> 0`) | Indirectly (`followers`, `status: "degraded"`) | Monotonic count of views placed out of service on this node (marked damaged or started behind the log's start). Each view is also listed in `followers` prefixed with `out of service:`. |
+| `view_pins_dropped` | `u64` | No | No | Monotonic count of view backup log pins dropped after passing `view_pin_bytes`, the group batch cap (`max_batches - 2 * snapshot_every`), or log start `P + 1`. Appends are never refused for a pin. |
+| `view_marks_cleared` | `Vec<(PartitionId, String, u64)>` | No | No | Per-view durable count of damage marks removed offline after a clean full check (`MARKS_CLEARED`), reported at startup for views with count `> 0`. |
+| `view_pin_notes` | `Vec<(PartitionId, String, String)>` | No | No | Latest dropped-pin health line per `(partition, view)` (`backup at P no longer pins the log: ...`), cleared only if a newer backup supersedes `P`. |
+| `view_pin_warning` | `Option<String>` | No | No | Non-fatal startup warning emitted when `view_pin_bytes` summed across partitions with pin-capable views exceeds available device free space. |
 
 ### Server `ServerHealth` fields (`Server::health`)
 

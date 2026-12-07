@@ -27,7 +27,7 @@ use crate::blob::{self, BlobJob, BlobShared, LoadTo, StoreTo};
 use crate::config::{Profile, RuntimeConfig};
 use crate::edge::{EdgePort, Notify, Origin};
 use crate::error::RuntimeError;
-use crate::follow::{self, PartFollowers};
+use crate::follow::{self, OpenedViewsStart, PartFollowers, open_view};
 use crate::group::{GroupConfig, GroupTimeNote};
 use crate::held::{Lease, Thread};
 use crate::links::{KeyPlacement, PeerLinks};
@@ -478,6 +478,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         let mut loader_parts = Vec::new();
         let mut view_stores: Vec<(String, Vec<SharedView>)> =
             views.iter().map(|_| (String::new(), Vec::new())).collect();
+        let mut views_start = OpenedViewsStart::default();
         for partition in 0..cfg.partitions {
             let failed = |error| RuntimeError::Partition { partition, error };
             let engine_cfg = EngineConfig {
@@ -706,25 +707,30 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                     part_tables.push(None);
                 }
             }
+            let mut part_has_pin_capable = false;
             for (at, make) in views.iter_mut().enumerate() {
                 let (projection, store) = make(partition)?;
-                reaches(
+                let view_name = projection.name().to_string();
+                let (store, out_of_service) = open_view(
                     partition,
-                    "view",
-                    projection.name(),
-                    store.checkpoint(),
+                    &view_name,
+                    store,
                     first,
+                    &mut views_start,
+                    &mut part_has_pin_capable,
                 )?;
                 if partition == 0 {
-                    view_stores[at].0 = projection.name().to_string();
+                    view_stores[at].0 = view_name;
                 }
-                let store = SharedView::new(store);
                 view_stores[at].1.push(store.clone());
-                part.push_other(
-                    FollowerKind::View,
+                part.push_view(
                     Box::new(ViewFollower::new(app.clone(), projection, store, reader()?)),
-                    None,
+                    out_of_service,
                 );
+            }
+            if part_has_pin_capable {
+                views_start.pin_capable_partitions =
+                    views_start.pin_capable_partitions.saturating_add(1);
             }
             for make in sinks.iter_mut() {
                 let sink = make(partition);
@@ -816,6 +822,8 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 cfg.max_blob,
             )
         });
+        let view_pin_warning =
+            views_start.pin_space_warning(cfg.view_pin_bytes, storage.free_bytes());
         let shared = Arc::new(Shared {
             app,
             clock,
@@ -834,7 +842,14 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             views: view_stores,
             shutdown: AtomicBool::new(false),
             workers_stop: AtomicBool::new(false),
-            follower_errors: Mutex::new(Vec::new()),
+            follower_errors: Mutex::new(views_start.follower_errors),
+            views_out_of_service: std::sync::atomic::AtomicU64::new(
+                views_start.views_out_of_service,
+            ),
+            view_pins_dropped: std::sync::atomic::AtomicU64::new(0),
+            view_marks_cleared: views_start.view_marks_cleared,
+            view_pin_notes: Mutex::new(Vec::new()),
+            view_pin_warning,
             follower_threads: threads.min(cfg.partitions as usize),
             followers_by: OnceLock::new(),
             left_running: lease.left(),
@@ -1888,6 +1903,15 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
         last_dropped,
         follower_lag,
         command_latency: merged_latency(shared).summary(),
+        views_out_of_service: shared.views_out_of_service.load(Ordering::Relaxed),
+        view_pins_dropped: shared.view_pins_dropped.load(Ordering::Relaxed),
+        view_marks_cleared: shared.view_marks_cleared.clone(),
+        view_pin_notes: shared
+            .view_pin_notes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone(),
+        view_pin_warning: shared.view_pin_warning.clone(),
     }
 }
 
@@ -2085,16 +2109,43 @@ pub struct Health {
     /// Zero when staging or peer blob replication is inactive. Does not affect
     /// [`Health::is_ok`].
     pub blobs_wanted: usize,
+    /// Monotonic count of views placed out of service on this node since start
+    /// (marked damaged at start or during a run, or a disk view started behind
+    /// the start of its partition's log). Only grows while the node runs. Each
+    /// such view also appears in [`Health::followers`] prefixed with
+    /// `"out of service:"`, making [`Health::is_ok`] return `false`.
+    pub views_out_of_service: u64,
+    /// Monotonic count of view backup log pins dropped since start because the
+    /// log past the backup passed [`RuntimeConfig::view_pin_bytes`], the
+    /// replication group batch cap (`max_batches - 2 * snapshot_every`), or
+    /// released past `P + 1`. Does not affect [`Health::is_ok`]; no append is
+    /// ever refused for a pin.
+    pub view_pins_dropped: u64,
+    /// Per-view durable count of damage marks cleared offline after a clean
+    /// whole-view check (`MARKS_CLEARED`), reported at startup for every view
+    /// whose count is greater than zero. Does not affect [`Health::is_ok`].
+    pub view_marks_cleared: Vec<(PartitionId, String, u64)>,
+    /// Health lines for dropped view backup pins, keyed by `(partition, view)`
+    /// (formatted as `"backup at P no longer pins the log: ..."`). Cleared for
+    /// a view only if a newer complete backup supersedes `P`. Does not affect
+    /// [`Health::is_ok`].
+    pub view_pin_notes: Vec<(PartitionId, String, String)>,
+    /// Non-fatal startup warning emitted when `view_pin_bytes` multiplied by
+    /// the partitions hosting pin-capable views exceeds available free space on
+    /// the storage device. Does not affect [`Health::is_ok`].
+    pub view_pin_warning: Option<String>,
 }
 
 impl Health {
     /// Whether every partition is running and none is stalled, no
-    /// follower is failing or slow, the last sweep of staged blobs did not
-    /// fail, no blob worker has lost its store, the scrub has found no
-    /// damage, no timer is stuck and no thread a shutdown left is running.
+    /// follower is failing, out of service or slow, the last sweep of staged
+    /// blobs did not fail, no blob worker has lost its store, the scrub has
+    /// found no damage, no timer is stuck and no thread a shutdown left is
+    /// running.
     pub fn is_ok(&self) -> bool {
         self.stopped.is_empty()
             && self.followers.is_empty()
+            && self.views_out_of_service == 0
             && self.follower_lag.iter().all(|f| !f.slow)
             && self.sweep_error.is_none()
             && self.blob_workers.is_empty()

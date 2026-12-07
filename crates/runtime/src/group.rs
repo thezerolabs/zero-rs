@@ -85,7 +85,9 @@ use crate::catchup::deliver as deliver_item;
 use crate::config::{Profile, RuntimeConfig};
 use crate::edge::{EdgeEvent, EdgeRelease};
 use crate::error::RuntimeError;
-use crate::follow::{self, FollowerLagTable, PartFollowers};
+use crate::follow::{
+    self, FollowerLagTable, GroupPinCap, OpenedViewsStart, PartFollowers, open_view,
+};
 use crate::held::{Lease, Thread};
 use crate::links::{Inbound, KeyPlacement, PeerLinks};
 use crate::load::{self, FollowerTables, PartitionTables, TablesConfig, TablesShared};
@@ -93,7 +95,7 @@ use crate::partition::{guarded, resolve_command_promise, resolve_read_point};
 use crate::request::{Request, Stamped, Token};
 use crate::runtime::{
     MakeSink, MakeView, Notes, Runtime, check_sink_caps, check_sink_modes, note, open_sink,
-    reaches, touch_local,
+    touch_local,
 };
 use crate::shared::{
     AWAKE, EmbeddedShare, PARKED, PartShared, PeerDrops, Shared, from_embedding, later,
@@ -305,6 +307,10 @@ pub(crate) struct GroupInbox<A: App> {
     /// What the replica counts of its work, read by whoever asks for the
     /// partition's counters.
     counts: AtomicGroupStats,
+    /// Number of batches currently held in the replica's log, published by the
+    /// partition thread so the follower thread can fast-path the group view
+    /// backup pin batch cap without listing the log directory.
+    log_batches: AtomicU64,
 }
 
 /// Snapshot metadata forwarded from open, durable save, or peer install to
@@ -375,7 +381,17 @@ impl<A: App> GroupInbox<A> {
             cap: cap.max(1),
             cap_bytes,
             counts: AtomicGroupStats::new(disk),
+            log_batches: AtomicU64::new(0),
         }
+    }
+
+    /// Approximate count of batches currently held in this replica's log.
+    pub(crate) fn log_batches(&self) -> u64 {
+        self.log_batches.load(Ordering::Acquire)
+    }
+
+    fn set_log_batches(&self, count: u64) {
+        self.log_batches.store(count, Ordering::Release);
     }
 
     /// What the replica has counted of its work so far. `sleeps` is how
@@ -2000,6 +2016,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             self.replica
                 .release(now, Lsn(wanted.0.saturating_sub(1)), &mut self.out);
         }
+        self.inbox
+            .set_log_batches(self.replica.batches().count() as u64);
         if !self.out.is_empty() {
             self.after();
         }
@@ -2010,6 +2028,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     fn after(&mut self) {
         self.member
             .after(&mut self.replica, &mut self.out, &mut |_, _| {});
+        self.inbox
+            .set_log_batches(self.replica.batches().count() as u64);
         let counts = &self.inbox.counts.part;
         // The version each peer's link speaks, read once a round, at its
         // first message: each message is encoded at its link's version.
@@ -3061,6 +3081,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
     let mut seen_sinks = BTreeSet::new();
     let mut view_stores: Vec<(String, Vec<SharedView>)> =
         views.iter().map(|_| (String::new(), Vec::new())).collect();
+    let mut views_start = OpenedViewsStart::default();
     for partition in 0..cfg.partitions {
         let io = |e: std::io::Error| RuntimeError::Log {
             partition,
@@ -3094,6 +3115,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         )
         .map_err(io)?;
         let has_batches = !boot.batches.is_empty();
+        let initial_batches = boot.batches.len() as u64;
         tally.started(&found);
         // Without a standby that takes snapshots, the replica keeps its
         // whole log, and has no snapshot to send or to start from.
@@ -3108,6 +3130,11 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 .map_err(io)?;
         }
         let rc = group.replica_config(partition, seed(group.me, partition));
+        let group_pin_limit = (cfg.snapshot_every > 0).then(|| {
+            u64::try_from(rc.max_batches)
+                .unwrap_or(u64::MAX)
+                .saturating_sub(cfg.snapshot_every.saturating_mul(2))
+        });
         let tick_every = (rc.heartbeat.min(rc.request_timeout) / 4).max(MIN_TICK);
         let started = clock.now();
         let open = counted_readers(dirs.log.clone(), &tally);
@@ -3337,28 +3364,40 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             (None, None)
         };
         part.initial_snapshot = newest;
+        inbox.set_log_batches(initial_batches);
+        if let Some(limit) = group_pin_limit {
+            part.group_pin_cap = Some(GroupPinCap {
+                limit,
+                log_dir: dirs.log.clone(),
+            });
+        }
         // A view or a sink starts only where the log still reaches back
         // to: its replica's log holds the batches after its base (D366).
         let first = base.next();
+        let mut part_has_pin_capable = false;
         for (at, make) in views.iter_mut().enumerate() {
             let (projection, store) = make(partition)?;
-            reaches(
+            let view_name = projection.name().to_string();
+            let (store, out_of_service) = open_view(
                 partition,
-                "view",
-                projection.name(),
-                store.checkpoint(),
+                &view_name,
+                store,
                 first,
+                &mut views_start,
+                &mut part_has_pin_capable,
             )?;
             if partition == 0 {
-                view_stores[at].0 = projection.name().to_string();
+                view_stores[at].0 = view_name;
             }
-            let store = SharedView::new(store);
             view_stores[at].1.push(store.clone());
-            part.push_other(
-                FollowerKind::View,
+            part.push_view(
                 Box::new(ViewFollower::new(app.clone(), projection, store, reader()?)),
-                None,
+                out_of_service,
             );
+        }
+        if part_has_pin_capable {
+            views_start.pin_capable_partitions =
+                views_start.pin_capable_partitions.saturating_add(1);
         }
         let mut sink_lead: Option<SinkLead> = None;
         for make in sinks.iter_mut() {
@@ -3605,6 +3644,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             );
         }
     }
+    let view_pin_warning = views_start.pin_space_warning(cfg.view_pin_bytes, storage.free_bytes());
     let shared = Arc::new(Shared {
         app,
         clock,
@@ -3623,7 +3663,12 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         views: view_stores,
         shutdown: AtomicBool::new(false),
         workers_stop: AtomicBool::new(false),
-        follower_errors: Mutex::new(Vec::new()),
+        follower_errors: Mutex::new(views_start.follower_errors),
+        views_out_of_service: AtomicU64::new(views_start.views_out_of_service),
+        view_pins_dropped: AtomicU64::new(0),
+        view_marks_cleared: views_start.view_marks_cleared,
+        view_pin_notes: Mutex::new(Vec::new()),
+        view_pin_warning,
         follower_threads: threads.min(cfg.partitions as usize),
         followers_by: OnceLock::new(),
         left_running: lease.left(),

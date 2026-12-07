@@ -22,6 +22,10 @@ pub const LATENCY_DISK_SPIN: Duration = Duration::from_micros(50);
 /// activity before sleeping, in the latency profile.
 pub const LATENCY_LINK_SPIN: Duration = Duration::from_micros(50);
 
+/// Default per-partition byte bound for disk-backed view backup log pins
+/// (16 GiB). Zero disables backup pinning.
+pub const DEFAULT_VIEW_PIN_BYTES: u64 = 16 << 30;
+
 /// The least [`RuntimeConfig::stall_after`] taken: a healthy write-and-sync
 /// can take a few milliseconds, and a stall must be told from it.
 const MIN_STALL_AFTER: Duration = Duration::from_millis(10);
@@ -446,6 +450,19 @@ pub struct RuntimeConfig {
     /// duration passes with no operation arriving, the disk thread sleeps
     /// until woken.
     pub disk_spin: Duration,
+    /// Maximum bytes of a partition's log that a disk-backed view's newest
+    /// complete backup may keep from being released past `P + 1`, measured
+    /// via [`LogReader::held_bytes`](zr_core::LogReader::held_bytes). Default
+    /// [`DEFAULT_VIEW_PIN_BYTES`] (16 GiB); `0` pins nothing.
+    ///
+    /// When the log past `P` grows beyond this bound (or beyond
+    /// `max_batches - 2 * snapshot_every` batches in a replication group, or
+    /// once the log no longer reaches `P + 1`), the pin is permanently dropped
+    /// for that backup, counted in
+    /// [`Health::view_pins_dropped`](crate::Health::view_pins_dropped), and
+    /// noted in [`Health::view_pin_notes`](crate::Health::view_pin_notes).
+    /// No append is ever refused for a pin; the device is the bound.
+    pub view_pin_bytes: u64,
 }
 
 impl Default for RuntimeConfig {
@@ -499,6 +516,7 @@ impl Default for RuntimeConfig {
             sink_modes: BTreeMap::new(),
             sink_poll: Duration::from_secs(1),
             disk_spin: Duration::ZERO,
+            view_pin_bytes: DEFAULT_VIEW_PIN_BYTES,
         }
     }
 }

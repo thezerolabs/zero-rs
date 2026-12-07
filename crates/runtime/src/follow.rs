@@ -20,10 +20,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use zr_core::{App, LogReader, Lsn, PartitionId};
-use zr_engine::{CatchUpFollower, EngineError, Follower, Replica, SinkLead};
+use zr_core::{
+    App, LogAnchor, LogReader, Lsn, PartitionId, StoreError, ViewBatch, ViewReader, ViewStore,
+};
+use zr_engine::{CatchUpFollower, EngineError, Follower, Replica, SharedView, SinkLead};
+use zr_io::Dir;
 
 use crate::catchup::deliver;
+use crate::error::RuntimeError;
 use crate::group::{self, StandbyStart};
 use crate::load::{CHECKPOINTS, FollowerTables};
 use crate::partition::panic_text;
@@ -65,6 +69,257 @@ const SYSTEM: &str = "system records";
 const NO_STANDBY: &str = "partition 0 has no standby (snapshots are off, or the application \
      takes none), so this node never holds a fresh copy of the system records: token checks \
      that wait for one are refused";
+
+/// Reader returned by [`OutOfServiceView`]: reports the checkpoint captured at
+/// startup and refuses every read by name.
+struct RefusingViewReader {
+    checkpoint: Lsn,
+    reason: String,
+}
+
+impl ViewReader for RefusingViewReader {
+    fn checkpoint(&self) -> Lsn {
+        self.checkpoint
+    }
+
+    fn get(&self, _key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        Err(StoreError::Corrupt(self.reason.clone()))
+    }
+
+    fn scan(
+        &self,
+        _prefix: &[u8],
+        _visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Corrupt(self.reason.clone()))
+    }
+}
+
+/// Stand-in store for a disk-backed view found behind the start of the log at
+/// startup: keeps its checkpoint, backup pin, and offline marks-cleared count
+/// while refusing every read and write by name, just like a marked view.
+struct OutOfServiceView {
+    checkpoint: Lsn,
+    pin: Option<Lsn>,
+    marks_cleared: u64,
+    reason: String,
+}
+
+impl ViewStore for OutOfServiceView {
+    fn checkpoint(&self) -> Lsn {
+        self.checkpoint
+    }
+
+    fn commit(&mut self, _batch: &ViewBatch, _checkpoint: Lsn) -> Result<(), StoreError> {
+        Err(StoreError::Corrupt(self.reason.clone()))
+    }
+
+    fn poll_durable(&mut self) -> Result<Lsn, StoreError> {
+        Err(StoreError::Corrupt(self.reason.clone()))
+    }
+
+    fn set_catching_up(&mut self, _catching_up: bool) -> Result<(), StoreError> {
+        Err(StoreError::Corrupt(self.reason.clone()))
+    }
+
+    fn get(&self, _key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        Err(StoreError::Corrupt(self.reason.clone()))
+    }
+
+    fn scan(
+        &self,
+        _prefix: &[u8],
+        _visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Corrupt(self.reason.clone()))
+    }
+
+    fn reader(&self) -> Option<Arc<dyn ViewReader>> {
+        Some(Arc::new(RefusingViewReader {
+            checkpoint: self.checkpoint,
+            reason: self.reason.clone(),
+        }))
+    }
+
+    fn damage(&self) -> Option<String> {
+        Some(self.reason.clone())
+    }
+
+    fn pin(&self) -> Option<Lsn> {
+        self.pin
+    }
+
+    fn marks_cleared(&self) -> u64 {
+        self.marks_cleared
+    }
+
+    fn isolates_behind(&self) -> bool {
+        true
+    }
+
+    fn serve(
+        &mut self,
+        _anchor: &mut dyn FnMut(Lsn) -> Option<LogAnchor>,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Corrupt(self.reason.clone()))
+    }
+}
+
+/// Startup state accumulated while opening each partition's registered views.
+#[derive(Default)]
+pub(crate) struct OpenedViewsStart {
+    /// Initial `"out of service: ..."` entries populated into `Health::followers`
+    /// before any partition or follower thread takes its first step.
+    pub(crate) follower_errors: Vec<(PartitionId, String, String)>,
+    /// Initial count of views opened out of service (marked damaged or behind).
+    pub(crate) views_out_of_service: u64,
+    /// Per-view durable offline marks-cleared counts (`> 0`).
+    pub(crate) view_marks_cleared: Vec<(PartitionId, String, u64)>,
+    /// Count of partitions that host at least one pin-capable view.
+    pub(crate) pin_capable_partitions: u64,
+}
+
+impl OpenedViewsStart {
+    /// Returns a non-fatal startup warning if configured backup pins across
+    /// partitions with pin-capable views could exceed available free device
+    /// space.
+    pub(crate) fn pin_space_warning(
+        &self,
+        view_pin_bytes: u64,
+        free_bytes: Option<u64>,
+    ) -> Option<String> {
+        if view_pin_bytes == 0 || self.pin_capable_partitions == 0 {
+            return None;
+        }
+        let avail = free_bytes?;
+        let total = u128::from(view_pin_bytes) * u128::from(self.pin_capable_partitions);
+        if total <= u128::from(avail) {
+            return None;
+        }
+        Some(format!(
+            "configured view backup pins ({view_pin_bytes} bytes/partition x {} partition(s) = \
+             {total} bytes) exceed available device free space ({avail} bytes); lower \
+             view_pin_bytes or add space (the pin refuses no append; the device is the bound)",
+            self.pin_capable_partitions
+        ))
+    }
+}
+
+/// Inspects a freshly opened view store at startup before the first step.
+///
+/// * Reads `marks_cleared()` and `pin()` for health and startup free-space checks.
+/// * A store with `damage()` goes directly out of service without checking `Behind`.
+/// * An unmarked disk view (`isolates_behind()`) whose checkpoint is behind `first`
+///   goes out of service wrapped in [`OutOfServiceView`] instead of failing startup.
+/// * Any other view behind `first` fails startup with [`RuntimeError::Behind`].
+pub(crate) fn open_view(
+    partition: PartitionId,
+    name: &str,
+    store: Box<dyn ViewStore>,
+    first: Lsn,
+    start: &mut OpenedViewsStart,
+    part_has_pin_capable: &mut bool,
+) -> Result<(SharedView, bool), RuntimeError> {
+    let cleared = store.marks_cleared();
+    if cleared > 0 {
+        start
+            .view_marks_cleared
+            .push((partition, name.to_string(), cleared));
+    }
+    let pin = store.pin();
+    let isolates = store.isolates_behind();
+    if isolates || pin.is_some() {
+        *part_has_pin_capable = true;
+    }
+    if let Some(mark_text) = store.damage() {
+        start.views_out_of_service = start.views_out_of_service.saturating_add(1);
+        start.follower_errors.push((
+            partition,
+            name.to_string(),
+            format!("out of service: {mark_text}"),
+        ));
+        return Ok((SharedView::new(store), true));
+    }
+    let at = store.checkpoint();
+    if at.next() < first {
+        if isolates {
+            let reason = format!(
+                "view {name:?} of partition {partition} is at position {at}, behind the start of \
+                 the log at position {first}; restore from a backup or peer, or drop the view"
+            );
+            // Drop the inner store now so any online backup handle fails
+            // immediately instead of blocking behind an unstepped follower.
+            drop(store);
+            let wrapped: Box<dyn ViewStore> = Box::new(OutOfServiceView {
+                checkpoint: at,
+                pin,
+                marks_cleared: cleared,
+                reason: reason.clone(),
+            });
+            start.views_out_of_service = start.views_out_of_service.saturating_add(1);
+            start.follower_errors.push((
+                partition,
+                name.to_string(),
+                format!("out of service: {reason}"),
+            ));
+            return Ok((SharedView::new(wrapped), true));
+        }
+        crate::runtime::reaches(partition, "view", name, at, first)?;
+    }
+    Ok((SharedView::new(store), false))
+}
+
+/// Parses `<first:020>.frame` batch filenames written by a replica's batch store.
+fn parse_batch_frame(name: &str) -> Option<u64> {
+    let stem = name.strip_suffix(".frame")?;
+    (stem.len() == 20 && stem.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| stem.parse::<u64>().ok())
+        .flatten()
+}
+
+/// Byte offset where the format-2 batch frame starts inside a `.frame` file
+/// (after the 512-byte persist header sector).
+const BATCH_FRAME_OFFSET: u64 = 512;
+
+/// Replication-group batch cap applied to view backup pins so a pin never
+/// consumes the `2 * snapshot_every` batch headroom reserved for snapshots.
+pub(crate) struct GroupPinCap {
+    pub(crate) limit: u64,
+    pub(crate) log_dir: Arc<dyn Dir>,
+}
+
+impl GroupPinCap {
+    /// Counts replica batch files holding records at or after `from`.
+    fn held_batches(&self, from: Lsn) -> Option<u64> {
+        let names = self.log_dir.list().ok()?;
+        let mut after: u64 = 0;
+        let mut straddle: Option<u64> = None;
+        for name in &names {
+            let Some(first) = parse_batch_frame(name) else {
+                continue;
+            };
+            if first >= from.0 {
+                after = after.saturating_add(1);
+            } else {
+                straddle = Some(straddle.map_or(first, |prev| prev.max(first)));
+            }
+        }
+        if let Some(first) = straddle {
+            let fname = format!("{first:020}.frame");
+            if let Ok(file) = self.log_dir.open(&fname) {
+                let mut head = [0u8; zr_wal::batch::BATCH_HEADER];
+                if file.read_at(BATCH_FRAME_OFFSET, &mut head).ok()
+                    == Some(zr_wal::batch::BATCH_HEADER)
+                    && let Ok((header, _)) = zr_wal::batch::decode_replica_batch_header(&head)
+                    && header.last() >= from
+                {
+                    after = after.saturating_add(1);
+                }
+            }
+        }
+        Some(after)
+    }
+}
 
 /// Runs `work`, and returns what a panic in it said.
 fn guarded<R>(work: impl FnOnce() -> R) -> Result<R, String> {
@@ -313,6 +568,13 @@ pub(crate) struct PartFollowers<A: App> {
     caps: Vec<Option<u64>>,
     /// Health note recorded when an entry in `others` was cut at its cap.
     cut_notes: Vec<Option<String>>,
+    /// Whether each entry in `others` has already been transitioned out of
+    /// service (counted once in `Shared::views_out_of_service` and skipped).
+    out_of_service: Vec<bool>,
+    /// Highest backup pin position permanently dropped for each entry in `others`.
+    dropped_pins: Vec<Option<Lsn>>,
+    /// Replication-group batch cap for view backup pins (`max_batches - 2 * snapshot_every`).
+    pub(crate) group_pin_cap: Option<GroupPinCap>,
     /// Shared lag table read by `health()` and `stats_snapshot()`.
     lag: Option<Arc<FollowerLagTable>>,
     /// Index of `replica` in `lag.slots`, if present.
@@ -378,6 +640,9 @@ impl<A: App> PartFollowers<A> {
             kinds: Vec::new(),
             caps: Vec::new(),
             cut_notes: Vec::new(),
+            out_of_service: Vec::new(),
+            dropped_pins: Vec::new(),
+            group_pin_cap: None,
             lag: None,
             replica_slot: None,
             other_slots: Vec::new(),
@@ -412,6 +677,20 @@ impl<A: App> PartFollowers<A> {
         self.kinds.push(kind);
         self.caps.push(cap);
         self.cut_notes.push(None);
+        self.out_of_service.push(false);
+        self.dropped_pins.push(None);
+        self.waits.push(Backoff::default());
+    }
+
+    /// Registers a view follower, marking it already out of service when
+    /// startup found a damage mark or isolated a behind disk view.
+    pub(crate) fn push_view(&mut self, follower: Box<dyn Follower>, out_of_service: bool) {
+        self.others.push(follower);
+        self.kinds.push(FollowerKind::View);
+        self.caps.push(None);
+        self.cut_notes.push(None);
+        self.out_of_service.push(out_of_service);
+        self.dropped_pins.push(None);
         self.waits.push(Backoff::default());
     }
 
@@ -442,13 +721,17 @@ impl<A: App> PartFollowers<A> {
         for (at, follower) in self.others.iter().enumerate() {
             let kind = self.kinds.get(at).copied().unwrap_or(FollowerKind::Sink);
             let index = slots.len();
-            slots.push(FollowerSlot::new(
+            let slot = FollowerSlot::new(
                 kind,
                 follower.name().to_string(),
                 follower.lag_from(),
                 log_last,
                 now_stamp,
-            ));
+            );
+            if self.out_of_service.get(at).copied().unwrap_or(false) {
+                slot.deactivate();
+            }
+            slots.push(slot);
             self.other_slots.push(index);
         }
         let table = Arc::new(FollowerLagTable {
@@ -486,6 +769,9 @@ impl<A: App> PartFollowers<A> {
             slot.observe(replica.lag_from(), replica.last(), now_stamp);
         }
         for (at, follower) in self.others.iter().enumerate() {
+            if self.out_of_service.get(at).copied().unwrap_or(false) {
+                continue;
+            }
             if let Some(&index) = self.other_slots.get(at)
                 && let Some(slot) = table.slots.get(index)
             {
@@ -651,6 +937,46 @@ impl<A: App> PartFollowers<A> {
 
     fn note(&self, shared: &Shared<A>, name: &str, result: &Result<bool, EngineError>) {
         self.set_note(shared, name, result.as_ref().err().map(|e| e.to_string()));
+    }
+
+    /// Writes or clears the dropped-pin health line for view `name` on this
+    /// partition.
+    fn set_pin_note(&self, shared: &Shared<A>, name: &str, note: Option<String>) {
+        let mut notes = shared
+            .view_pin_notes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        notes
+            .retain(|(partition, follower, _)| !(*partition == self.partition && follower == name));
+        if let Some(note) = note {
+            notes.push((self.partition, name.to_string(), note));
+        }
+    }
+
+    /// Places `self.others[at]` permanently out of service for this run,
+    /// counting it once in `Shared::views_out_of_service`, clearing retry
+    /// back-off, deactivating its lag slot, and publishing `"out of service:"`
+    /// plus `reason` in health.
+    fn mark_out_of_service(&mut self, shared: &Shared<A>, at: usize, reason: String) {
+        if self.out_of_service.len() <= at {
+            self.out_of_service.resize(at + 1, false);
+        }
+        if self.out_of_service[at] {
+            return;
+        }
+        self.out_of_service[at] = true;
+        if let Some(wait) = self.waits.get_mut(at) {
+            *wait = Backoff::default();
+        }
+        if let Some(cut_note) = self.cut_notes.get_mut(at) {
+            *cut_note = None;
+        }
+        if let Some(slot) = self.other_slot(at) {
+            slot.deactivate();
+        }
+        let name = self.others[at].name().to_string();
+        shared.views_out_of_service.fetch_add(1, Ordering::Relaxed);
+        self.set_note(shared, &name, Some(format!("out of service: {reason}")));
     }
 
     /// Starts the standby of a partition of a group again from the newest
@@ -860,10 +1186,23 @@ impl<A: App> PartFollowers<A> {
         if self.cut_notes.len() != self.others.len() {
             self.cut_notes.resize(self.others.len(), None);
         }
+        if self.out_of_service.len() != self.others.len() {
+            self.out_of_service.resize(self.others.len(), false);
+        }
+        if self.dropped_pins.len() != self.others.len() {
+            self.dropped_pins.resize(self.others.len(), None);
+        }
         let newest_snapshot = self.newest_snapshot(shared);
         for at in 0..self.others.len() {
             if self.left_at_shutdown(shared) {
                 break;
+            }
+            if self.out_of_service[at] {
+                continue;
+            }
+            if let Some(reason) = self.others[at].out_of_service() {
+                self.mark_out_of_service(shared, at, reason);
+                continue;
             }
             if self.others[at].is_dormant() || self.waits[at].waits(now) {
                 continue;
@@ -872,6 +1211,13 @@ impl<A: App> PartFollowers<A> {
             let follower = &mut self.others[at];
             follower.set_snapshot(newest_snapshot);
             let stepped = guarded(|| follower.step());
+            if let Some(reason) = follower.out_of_service() {
+                if let Ok(Ok(moved)) = stepped {
+                    progress |= moved;
+                }
+                self.mark_out_of_service(shared, at, reason);
+                continue;
+            }
             let name = follower.name().to_string();
             let settled = follower.settled();
             let after = follower.lag_from();
@@ -1039,31 +1385,106 @@ impl<A: App> PartFollowers<A> {
         }
     }
 
+    /// Evaluates every view's newest backup pin against `first`,
+    /// `RuntimeConfig::view_pin_bytes`, and (in a replication group)
+    /// `max_batches - 2 * snapshot_every`.
+    ///
+    /// A pin that passes its bound is dropped permanently (until superseded by
+    /// a newer backup at a higher position), counted in `view_pins_dropped`,
+    /// and recorded in `view_pin_notes`. Returns the smallest standing pin, or
+    /// `Lsn(u64::MAX)` when no pin stands.
+    fn eval_view_pins(&mut self, shared: &Shared<A>, first: Lsn) -> Lsn {
+        if self.dropped_pins.len() != self.others.len() {
+            self.dropped_pins.resize(self.others.len(), None);
+        }
+        let limit_bytes = shared.cfg.view_pin_bytes;
+        let mut min_pin = Lsn(u64::MAX);
+        for at in 0..self.others.len() {
+            let Some(pin) = self.others[at].pin() else {
+                continue;
+            };
+            if self.dropped_pins[at].is_some_and(|dropped| pin <= dropped) {
+                continue;
+            }
+            if limit_bytes == 0 {
+                continue;
+            }
+            if self.dropped_pins[at].is_some() {
+                // A newer complete backup supersedes the earlier dropped pin note.
+                self.dropped_pins[at] = None;
+                let name = self.others[at].name().to_string();
+                self.set_pin_note(shared, &name, None);
+            }
+            let from = Lsn(pin.0.saturating_add(1));
+            let mut drop_why: Option<String> = None;
+            if from < first {
+                drop_why = Some(format!("the log now starts at {first}, past {from}"));
+            } else if !self.others[at].log_last().is_some_and(|last| from > last) {
+                if let Some(held) = self.others[at].held_bytes(from)
+                    && held > limit_bytes
+                {
+                    drop_why = Some(format!(
+                        "held log bytes ({held}) passed view_pin_bytes ({limit_bytes})"
+                    ));
+                } else if let Some(cap) = &self.group_pin_cap
+                    && let Some(inbox) = shared.parts[self.partition as usize].group.get()
+                    && inbox.log_batches() > cap.limit
+                    && let Some(batches) = cap.held_batches(from)
+                    && batches > cap.limit
+                {
+                    drop_why = Some(format!(
+                        "held replica batches ({batches}) passed group pin cap ({})",
+                        cap.limit
+                    ));
+                }
+            }
+            if let Some(why) = drop_why {
+                self.dropped_pins[at] = Some(pin);
+                shared.view_pins_dropped.fetch_add(1, Ordering::Relaxed);
+                let name = self.others[at].name().to_string();
+                self.set_pin_note(
+                    shared,
+                    &name,
+                    Some(format!("backup at {pin} no longer pins the log: {why}")),
+                );
+            } else {
+                min_pin = min_pin.min(pin);
+            }
+        }
+        min_pin
+    }
+
     /// Lets the log drop what no follower needs any more.
     fn release(&mut self, shared: &Shared<A>) {
         if self.left_at_shutdown(shared) {
             return;
         }
-        let Some(replica) = &mut self.replica else {
-            return;
-        };
         // A view or sink that the log no longer reaches back to (after a
-        // peer snapshot or a lag-cap cut released past it), or a sink cut
-        // at its lag cap, holds nothing back.
+        // peer snapshot or a lag-cap cut released past it), a sink cut at its
+        // lag cap, or an out-of-service view's own `settled()` position holds
+        // nothing back; a standing backup pin holds whether the view is in
+        // service or not.
         let first = self
             .restart
             .as_ref()
             .map(StandbyStart::first)
-            .or_else(|| replica.first())
+            .or_else(|| self.replica.as_ref().and_then(Replica::first))
             .unwrap_or(Lsn::ZERO);
+        let min_pin = self.eval_view_pins(shared, first);
+        let Some(replica) = &mut self.replica else {
+            return;
+        };
+        let out_of_service = &self.out_of_service;
         let others = self
             .others
             .iter()
-            .filter(|f| !f.is_cut())
-            .map(|f| f.settled())
+            .enumerate()
+            .filter(|(at, f)| !out_of_service.get(*at).copied().unwrap_or(false) && !f.is_cut())
+            .map(|(_, f)| f.settled())
             .filter(|at| at.next() >= first)
             .min()
-            .unwrap_or(Lsn(u64::MAX));
+            .unwrap_or(Lsn(u64::MAX))
+            .min(min_pin);
         let upto = replica.settled().min(others);
         if upto <= self.released {
             return;
@@ -1220,8 +1641,11 @@ fn rest_in_flight<A: App>(
             continue;
         }
         let waits = &part.waits;
+        let oos = &part.out_of_service;
         let Some(at) = part.others.iter().enumerate().position(|(at, follower)| {
-            !waits.get(at).is_some_and(|wait| wait.waits(now)) && follower.in_flight()
+            !oos.get(at).copied().unwrap_or(false)
+                && !waits.get(at).is_some_and(|wait| wait.waits(now))
+                && follower.in_flight()
         }) else {
             continue;
         };

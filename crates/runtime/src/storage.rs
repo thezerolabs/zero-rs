@@ -1,7 +1,7 @@
 //! Where a runtime keeps what must survive.
 
 use std::hash::{BuildHasher, RandomState};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -88,6 +88,15 @@ pub trait Storage: Send + 'static {
     /// The default is none: a storage that refuses such a file system, or
     /// is not on one.
     fn not_local(&self) -> Option<String> {
+        None
+    }
+
+    /// Available free space in bytes on the device holding the partitions'
+    /// logs, when known. Used at start to warn in health (without refusing
+    /// startup) if configured view backup pins could exceed free device space.
+    ///
+    /// The default returns `None`.
+    fn free_bytes(&self) -> Option<u64> {
         None
     }
 
@@ -285,6 +294,9 @@ pub struct DirStorage {
     fresh: bool,
     /// Partition count verified by `check_routing`, if called.
     partitions: Option<u32>,
+    /// Filesystem root path when opened via [`DirStorage::open`] or
+    /// [`DirStorage::open_with`], used to query available free device bytes.
+    path: Option<PathBuf>,
 }
 
 /// The routing seed a storage gives a directory it makes.
@@ -361,6 +373,7 @@ impl DirStorage {
             new_seed: NewSeed::Fixed(RoutingSeed::NONE),
             fresh: false,
             partitions: None,
+            path: None,
         }
     }
 
@@ -377,9 +390,11 @@ impl DirStorage {
 
     /// Storage in a directory of the operating system, with options.
     pub fn open_with(path: impl AsRef<Path>, options: StdOptions) -> std::io::Result<DirStorage> {
-        let root = StdDir::open(path, options)?;
+        let root_path = path.as_ref().to_path_buf();
+        let root = StdDir::open(&root_path, options)?;
         let mut storage = DirStorage::new(root);
         storage.new_seed = NewSeed::Drawn;
+        storage.path = Some(root_path);
         Ok(storage)
     }
 
@@ -879,6 +894,12 @@ impl Storage for DirStorage {
 
     fn not_local(&self) -> Option<String> {
         self.not_local.clone()
+    }
+
+    fn free_bytes(&self) -> Option<u64> {
+        self.path
+            .as_deref()
+            .and_then(|path| zr_io::system::free_bytes(path).ok())
     }
 
     /// Refuses a directory that keeps a routing seed: its keys are placed
