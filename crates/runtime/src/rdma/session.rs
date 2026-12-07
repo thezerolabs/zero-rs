@@ -71,7 +71,7 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     for (&x, &y) in a.iter().zip(b.iter()) {
         diff |= x ^ y;
     }
-    diff == 0
+    core::hint::black_box(diff) == 0
 }
 
 /// True when `owner`'s currently open queue pair at `posting.slot` matches
@@ -742,7 +742,8 @@ pub struct SessionHandle {
     /// Atomic forward-only hand-over state word.
     pub state: SessionState,
     gates: [AtomicBool; 3],
-    peer_open_mask: OnceLock<Arc<AtomicU8>>,
+    /// Versioned `(mask, my_gen)` entry inside [`PeerGates`], packing `(gen << 3) | open_bits`.
+    peer_open_mask: OnceLock<(Arc<AtomicU64>, u64)>,
     gate_credit_owed: [AtomicBool; 3],
     reportable_credits: [AtomicU64; 3],
     last_sent_credits: [AtomicU64; 3],
@@ -907,24 +908,54 @@ impl SessionHandle {
         ok_out && ok_in
     }
 
-    fn attach_open_mask(&self, mask: Arc<AtomicU8>) {
-        let _ = self.peer_open_mask.set(mask);
-        let mut bits = 0u8;
+    fn attach_open_mask(&self, mask: Arc<AtomicU64>, my_gen: u64) {
+        let guard = self.lock_recv();
+        let _ = self.peer_open_mask.set((mask, my_gen));
+        if guard.closed || self.state.is_closed_or_later() {
+            return;
+        }
+        let mut bits = 0u64;
         for lane in Lane::ALL {
             if self.gates[lane.index()].load(Ordering::Acquire) {
-                bits |= 1u8 << lane.index();
+                bits |= 1u64 << lane.index();
             }
         }
-        if bits != 0
-            && let Some(slot) = self.peer_open_mask.get()
-        {
-            slot.fetch_or(bits, Ordering::Release);
+        if bits != 0 {
+            self.set_open_mask_bits(bits);
+        }
+    }
+
+    fn set_open_mask_bits(&self, bits: u64) {
+        let masked = bits & 0b111;
+        if let Some((slot, my_gen)) = self.peer_open_mask.get() {
+            let mut cur = slot.load(Ordering::Acquire);
+            while (cur >> 3) == *my_gen {
+                let next = cur | masked;
+                if next == cur {
+                    break;
+                }
+                match slot.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
         }
     }
 
     fn clear_open_mask(&self) {
-        if let Some(slot) = self.peer_open_mask.get() {
-            slot.store(0, Ordering::Release);
+        if let Some((slot, my_gen)) = self.peer_open_mask.get() {
+            let cleared = *my_gen << 3;
+            let mut cur = slot.load(Ordering::Acquire);
+            while (cur >> 3) == *my_gen {
+                if cur == cleared {
+                    break;
+                }
+                match slot.compare_exchange_weak(cur, cleared, Ordering::AcqRel, Ordering::Acquire)
+                {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
         }
     }
 
@@ -965,7 +996,10 @@ impl SessionHandle {
             Ok(guard) => guard,
             Err(poisoned) => {
                 let mut guard = poisoned.into_inner();
-                let had_open = self.gates.iter().any(|g| g.swap(false, Ordering::Release));
+                let mut had_open = false;
+                for gate in &self.gates {
+                    had_open |= gate.swap(false, Ordering::Release);
+                }
                 if had_open {
                     self.clear_open_mask();
                 }
@@ -988,9 +1022,7 @@ impl SessionHandle {
         }
         let idx = lane.index();
         let was_open = self.gates[idx].swap(true, Ordering::Release);
-        if let Some(mask) = self.peer_open_mask.get() {
-            mask.fetch_or(1u8 << idx, Ordering::Release);
-        }
+        self.set_open_mask_bits(1u64 << idx);
         if !was_open {
             self.gate_credit_owed[idx].store(true, Ordering::Release);
         }
@@ -1168,12 +1200,17 @@ pub struct PendingFragment {
     pub buffer_credits: u32,
 }
 
+/// Mask covering the 61-bit non-zero generation stored in bits `63..3` of each
+/// [`PeerGates`] open-gate word.
+const GATE_GEN_MASK: u64 = u64::MAX >> 3;
+
 /// Shared lookup table mapping peer replica numbers to their active session's
-/// handle and lock-free open-gate bitmask for the TCP reader's gate check.
+/// handle and versioned lock-free open-gate bitmask (`(gen << 3) | open_bits`)
+/// for the TCP reader's gate check.
 #[derive(Debug)]
 pub struct PeerGates {
     has_any_open: AtomicBool,
-    open_masks: Vec<Arc<AtomicU8>>,
+    open_masks: Vec<Arc<AtomicU64>>,
     slots: Vec<Mutex<Option<Arc<SessionHandle>>>>,
     active_ids: Vec<AtomicU64>,
 }
@@ -1184,7 +1221,7 @@ impl PeerGates {
         Self {
             has_any_open: AtomicBool::new(false),
             open_masks: (0..num_replicas)
-                .map(|_| Arc::new(AtomicU8::new(0)))
+                .map(|_| Arc::new(AtomicU64::new(0)))
                 .collect(),
             slots: (0..num_replicas).map(|_| Mutex::new(None)).collect(),
             active_ids: (0..num_replicas).map(|_| AtomicU64::new(0)).collect(),
@@ -1198,25 +1235,35 @@ impl PeerGates {
         let Some(mask) = self.open_masks.get(usize::from(peer)) else {
             return false;
         };
-        mask.load(Ordering::Acquire) & (1u8 << lane.index()) != 0
+        mask.load(Ordering::Acquire) & (1u64 << lane.index()) != 0
     }
 
-    /// Installs `session` as the current session for `peer`.
+    /// Installs `session` as the current session for `peer`, advancing the
+    /// slot's generation so any stale handle can no longer modify open bits.
     pub fn set(&self, peer: u16, session: Option<Arc<SessionHandle>>) {
         let idx = usize::from(peer);
         let Some(slot) = self.slots.get(idx) else {
             return;
         };
         let id = session.as_ref().map_or(0, |s| s.session_id.max(1));
-        self.open_masks[idx].store(0, Ordering::Release);
-        if let Some(ref s) = session {
-            *lock_unpoisoned(slot) = Some(Arc::clone(s));
-            self.active_ids[idx].store(id, Ordering::Release);
-            self.has_any_open.store(true, Ordering::Release);
-            s.attach_open_mask(Arc::clone(&self.open_masks[idx]));
-        } else {
-            self.active_ids[idx].store(0, Ordering::Release);
-            *lock_unpoisoned(slot) = None;
+        let next_gen = {
+            let mut slot_guard = lock_unpoisoned(slot);
+            let prev = self.open_masks[idx].load(Ordering::Relaxed) >> 3;
+            let raw = prev.wrapping_add(1) & GATE_GEN_MASK;
+            let next = if raw == 0 { 1 } else { raw };
+            self.open_masks[idx].store(next << 3, Ordering::Release);
+            if let Some(ref s) = session {
+                *slot_guard = Some(Arc::clone(s));
+                self.active_ids[idx].store(id, Ordering::Release);
+                self.has_any_open.store(true, Ordering::Release);
+            } else {
+                self.active_ids[idx].store(0, Ordering::Release);
+                *slot_guard = None;
+            }
+            next
+        };
+        if let Some(s) = session {
+            s.attach_open_mask(Arc::clone(&self.open_masks[idx]), next_gen);
         }
     }
 
@@ -5624,6 +5671,11 @@ fn record_parsed_effect(
     match parsed {
         Parsed::Data { messages, .. } => {
             if !rx.lanes[idx].probe_answered {
+                entry
+                    .shared
+                    .counters
+                    .probe_missing_nonce
+                    .fetch_add(1, Ordering::Relaxed);
                 scratch
                     .close_queue
                     .push((peer, sid, Cause::ProbeMissingAcceptNonce));
@@ -5649,6 +5701,11 @@ fn record_parsed_effect(
         }
         Parsed::CreditOnly { .. } => {
             if !rx.lanes[idx].probe_answered {
+                entry
+                    .shared
+                    .counters
+                    .probe_missing_nonce
+                    .fetch_add(1, Ordering::Relaxed);
                 scratch
                     .close_queue
                     .push((peer, sid, Cause::ProbeMissingAcceptNonce));
@@ -5754,15 +5811,17 @@ mod tests {
     fn poisoned_receive_lock_reads_as_closed() {
         let handle = dummy_handle();
         assert!(handle.state.promote_up());
-        assert_eq!(handle.open_gate(Lane::Protocol, true), Some(true));
-        assert!(handle.is_gate_open(Lane::Protocol));
+        for lane in Lane::ALL {
+            assert_eq!(handle.open_gate(lane, true), Some(true));
+            assert!(handle.is_gate_open(lane));
+        }
 
         handle.poison_recv_lock_for_test();
 
         assert_eq!(handle.open_gate(Lane::Control, true), None);
         assert!(handle.state.is_closed_or_later());
         for lane in Lane::ALL {
-            assert!(!handle.is_gate_open(lane));
+            assert!(!handle.is_gate_open(lane), "lane {lane:?} gate cleared");
         }
 
         let inbound = CountInbound(AtomicU64::new(0));
@@ -5813,6 +5872,59 @@ mod tests {
         assert!((t0 + HANDOVER_BOUND).saturating_duration_since(closed_at) >= HANDOVER_BOUND);
         assert_eq!(handle.state.begin_timeout(false), Ok(()));
         assert_eq!(handle.state.load(), HandoverState::TimedOut);
+    }
+
+    #[test]
+    fn stale_session_close_poison_or_open_leaves_new_peer_gates_intact() {
+        let gates = PeerGates::new(2);
+
+        // Install first handle, open Protocol only.
+        let first = Arc::new(dummy_handle());
+        gates.set(1, Some(Arc::clone(&first)));
+        assert!(first.state.promote_up());
+        assert_eq!(first.open_gate(Lane::Protocol, true), Some(true));
+        assert!(gates.is_lane_open(1, Lane::Protocol));
+
+        // Replace peer 1 with a second handle, open Protocol and Bulk (leave Control closed).
+        let second = Arc::new(dummy_handle());
+        gates.set(1, Some(Arc::clone(&second)));
+        assert!(!gates.is_lane_open(1, Lane::Protocol));
+        assert!(second.state.promote_up());
+        assert_eq!(second.open_gate(Lane::Protocol, true), Some(true));
+        assert_eq!(second.open_gate(Lane::Bulk, true), Some(true));
+
+        // Stale `open_gate` and `close` on the superseded handle must not touch `second`'s bits.
+        assert_eq!(first.open_gate(Lane::Control, true), Some(true));
+        assert!(!gates.is_lane_open(1, Lane::Control));
+        let _ = first.close(Cause::PeerDown, Instant::now());
+        assert!(gates.is_lane_open(1, Lane::Protocol));
+        assert!(!gates.is_lane_open(1, Lane::Control));
+        assert!(gates.is_lane_open(1, Lane::Bulk));
+
+        // Replace with a third handle (pre-opened before install) and poison stale `second`.
+        let third = Arc::new(dummy_handle());
+        assert!(third.state.promote_up());
+        assert_eq!(third.open_gate(Lane::Control, true), Some(true));
+        gates.set(1, Some(Arc::clone(&third)));
+        assert!(!gates.is_lane_open(1, Lane::Protocol));
+        assert!(gates.is_lane_open(1, Lane::Control));
+        assert!(!gates.is_lane_open(1, Lane::Bulk));
+
+        second.poison_recv_lock_for_test();
+        assert_eq!(second.open_gate(Lane::Protocol, true), None);
+        let _ = second.close(Cause::Panic, Instant::now());
+        assert!(!gates.is_lane_open(1, Lane::Protocol));
+        assert!(gates.is_lane_open(1, Lane::Control));
+        assert!(!gates.is_lane_open(1, Lane::Bulk));
+        for lane in Lane::ALL {
+            assert!(!second.is_gate_open(lane));
+        }
+
+        // Clearing the slot zeroes all bits even while `third` remains open locally.
+        gates.set(1, None);
+        for lane in Lane::ALL {
+            assert!(!gates.is_lane_open(1, lane));
+        }
     }
 
     #[test]
