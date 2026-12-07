@@ -1,0 +1,1127 @@
+//! Runtime archive follower integration tests: cross-replica byte-identical
+//! segment generation, durable-commit gating, log truncation floor hold,
+//! local quota 80%/95% health and primary `Overloaded` (cause `archive`) with
+//! recovery on eviction, backup full-archive policy without primary refusal or
+//! step-down, peer segment fetch protocol tags (control/bulk classes, unknown
+//! tag fallback, multi-chunk transfer, tamper rejection, second-copy fallback),
+//! 7-day verification scrub scheduling, snapshot-installed multi-segment gap
+//! backfill, crash safety at every step of second-copy upload and eviction,
+//! and live-vs-restored partition state equality.
+
+#![forbid(unsafe_code)]
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use zero_rs_runtime::{
+    ARCHIVE_CAUSE, ArchiveFollowerConfig, ArchiveFollowerHealth, ArchivePeerContext, ArchiveRole,
+    DEFAULT_ARCHIVE_SCRUB_INTERVAL, DirLock, Health, Outcome, PartitionArchive, PeerFetchOutcome,
+    RunBook, RunEntry, Runtime, RuntimeError, Storage, message_class_for_tag,
+};
+use zr_archive::{
+    ArchiveConfig, ArchiveError, CutPolicy, DamageKind, HeadComparison, MemSecondCopy,
+    SEGMENT_HEADER_LEN, SecondCopy, SecondCopyKey, compare_heads, segment_file_name,
+};
+use zr_cluster::{Body, DecodeError, Message};
+use zr_core::record::RecordWriter;
+use zr_core::{
+    IdemKey, Log, Lsn, PartitionId, Position, Records, RefusalCode, SnapshotStore, StoreError,
+    Timestamp,
+};
+use zr_io::{Dir, Faults, SimClock, SimDisk};
+use zr_store::MemSnapshotStore;
+use zr_testkit::MemLog;
+use zr_testkit::ledger::{Answer, Balance, Command, Ledger, Query};
+
+const CLUSTER_ID: u64 = 0x5050_0001;
+const PARTITION: PartitionId = 0;
+const INCARNATION: u64 = 3;
+
+fn sim_disk(seed: u64) -> SimDisk {
+    let disk = SimDisk::new(seed, SimClock::new(0));
+    disk.set_faults(Faults {
+        latency: (0, 0),
+        ..Faults::default()
+    });
+    disk
+}
+
+fn encode_record(ts: Timestamp, seq: u64, pad_len: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let key = format!("acct-{}", seq % 5);
+    let reply = format!("ok-{seq}");
+    let mut writer =
+        RecordWriter::begin(&mut out, ts, None, None, key.as_bytes(), reply.as_bytes());
+    writer.fact(|buf| {
+        buf.extend_from_slice(&seq.to_le_bytes());
+        buf.resize(buf.len() + pad_len, (seq as u8).wrapping_mul(17));
+    });
+    writer.finish();
+    out
+}
+
+fn append_to_mem_log(log: &mut MemLog, payload: &[u8]) -> Lsn {
+    let mut batch = Records::new();
+    batch.push(payload);
+    log.begin_append(&batch).expect("begin_append");
+    log.poll_append()
+        .expect("poll_append ready")
+        .expect("poll_append ok")
+}
+
+fn read_raw_file(dir: &dyn Dir, name: &str) -> Vec<u8> {
+    let file = dir.open(name).expect("open raw file");
+    let len = usize::try_from(file.len().expect("file len")).expect("fits usize");
+    let mut buf = vec![0u8; len];
+    let n = file.read_at(0, &mut buf).expect("read raw file");
+    assert_eq!(n, len);
+    buf
+}
+
+fn flip_file_bit(dir: &dyn Dir, name: &str, offset: usize, mask: u8) {
+    let mut bytes = read_raw_file(dir, name);
+    bytes[offset] ^= mask;
+    let mut file = dir.open(name).expect("open file for flip");
+    file.set_len(bytes.len() as u64).expect("set_len");
+    file.write_at(0, &bytes).expect("write flipped bytes");
+    file.sync().expect("sync flipped file");
+}
+
+fn wire_round_trip(msg: &Message) -> Message {
+    let mut wire = Vec::new();
+    msg.encode_at(2, &mut wire).expect("encode at v2");
+    Message::decode_at(2, &Bytes::from(wire)).expect("decode at v2")
+}
+
+fn peer_ctx(node: u16) -> ArchivePeerContext {
+    ArchivePeerContext {
+        cluster_id: CLUSTER_ID,
+        local_node: node,
+        epoch: 1,
+        stint: u64::from(node) + 10,
+        view: 5,
+    }
+}
+
+#[derive(Clone)]
+struct SinglePartitionStorage {
+    log: MemLog,
+    snaps: MemSnapshotStore,
+}
+
+impl SinglePartitionStorage {
+    fn new(log: MemLog) -> Self {
+        SinglePartitionStorage {
+            log,
+            snaps: MemSnapshotStore::new(),
+        }
+    }
+}
+
+impl Storage for SinglePartitionStorage {
+    fn check_partitions(&mut self, _partitions: u32) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    fn log(&mut self, _partition: PartitionId) -> Result<Box<dyn Log>, RuntimeError> {
+        Ok(Box::new(self.log.reopen()))
+    }
+
+    fn snapshots(
+        &mut self,
+        _partition: PartitionId,
+    ) -> Result<Option<Box<dyn SnapshotStore>>, RuntimeError> {
+        Ok(Some(Box::new(self.snaps.clone())))
+    }
+
+    fn lock(&mut self) -> Result<Option<DirLock>, RuntimeError> {
+        Ok(None)
+    }
+
+    fn runs(
+        &mut self,
+        _build: &mut dyn FnMut(&RunBook) -> RunEntry,
+    ) -> Result<Option<RunBook>, StoreError> {
+        Ok(None)
+    }
+}
+
+fn accepted_balance(outcome: Outcome<Ledger>) -> (Position, u64) {
+    match outcome {
+        Outcome::Accepted {
+            position,
+            reply: Balance(b),
+            ..
+        } => (position, b),
+        other => panic!("expected Accepted, got {other:?}"),
+    }
+}
+
+fn query_answer(outcome: Outcome<Ledger>) -> u64 {
+    match outcome {
+        Outcome::Answer {
+            answer: Answer(n), ..
+        } => n,
+        other => panic!("expected Answer, got {other:?}"),
+    }
+}
+
+/// Fault-injecting wrapper around [`MemSecondCopy`] for second-copy upload and
+/// read-back failure scenarios.
+struct FaultySecondCopy {
+    inner: MemSecondCopy,
+    fail_put: AtomicBool,
+    corrupt_get: AtomicBool,
+}
+
+impl FaultySecondCopy {
+    fn new() -> Self {
+        FaultySecondCopy {
+            inner: MemSecondCopy::new(),
+            fail_put: AtomicBool::new(false),
+            corrupt_get: AtomicBool::new(false),
+        }
+    }
+}
+
+impl SecondCopy for FaultySecondCopy {
+    fn put(&self, key: &SecondCopyKey, bytes: &[u8]) -> Result<(), ArchiveError> {
+        if self.fail_put.load(Ordering::Relaxed) {
+            return Err(ArchiveError::SecondCopy("injected put failure".into()));
+        }
+        self.inner.put(key, bytes)
+    }
+
+    fn get(&self, key: &SecondCopyKey) -> Result<Vec<u8>, ArchiveError> {
+        let mut bytes = self.inner.get(key)?;
+        if self.corrupt_get.load(Ordering::Relaxed) && bytes.len() > SEGMENT_HEADER_LEN + 4 {
+            bytes[SEGMENT_HEADER_LEN + 4] ^= 0x80;
+        }
+        Ok(bytes)
+    }
+
+    fn exists(&self, key: &SecondCopyKey) -> Result<bool, ArchiveError> {
+        self.inner.exists(key)
+    }
+}
+
+#[test]
+fn three_members_write_byte_identical_segments_and_gate_on_durable_commit() {
+    let cut = CutPolicy {
+        max_segment_bytes: 420,
+        max_segment_age_ns: 0,
+    };
+    let archive_cfg = ArchiveConfig::new(PARTITION, INCARNATION, cut, 64 * 1024);
+
+    let disks = [sim_disk(1), sim_disk(2), sim_disk(3)];
+    let dirs = [
+        disks[0].dir("arch0"),
+        disks[1].dir("arch1"),
+        disks[2].dir("arch2"),
+    ];
+    let mut members = [
+        PartitionArchive::open(
+            dirs[0].clone(),
+            ArchiveFollowerConfig::new(archive_cfg, ArchiveRole::Primary),
+        )
+        .unwrap(),
+        PartitionArchive::open(
+            dirs[1].clone(),
+            ArchiveFollowerConfig::new(archive_cfg, ArchiveRole::Backup),
+        )
+        .unwrap(),
+        PartitionArchive::open(
+            dirs[2].clone(),
+            ArchiveFollowerConfig::new(archive_cfg, ArchiveRole::Backup),
+        )
+        .unwrap(),
+    ];
+
+    // Prepare 18 committed records in a log, simulating memory acknowledgements
+    // ahead of durable_commit.
+    let mut log = MemLog::new();
+    let mut payloads = Vec::new();
+    for seq in 1..=18u64 {
+        let ts = Timestamp(1_000_000 + seq * 1_000);
+        let payload = encode_record(ts, seq, 40);
+        append_to_mem_log(&mut log, &payload);
+        payloads.push((Lsn(seq), ts, payload));
+    }
+
+    // Durable commit is only at LSN 3 while records 4..=6 are acknowledged in
+    // memory only: archive must never record past Lsn(3).
+    members[0].advance_durable_commit(Lsn(3));
+    for &(lsn, ts, ref payload) in &payloads[..6] {
+        let archived = members[0].append_if_durable(lsn, ts, payload).unwrap();
+        assert_eq!(archived, lsn <= Lsn(3));
+    }
+    assert_eq!(members[0].stats().records_archived, 3);
+    assert_eq!(members[0].archive().expected_next_lsn(), Some(Lsn(4)));
+
+    // Same durable-commit gating holds through `poll_from_log`.
+    let mut reader1 = log.reader().unwrap();
+    let mut reader2 = log.reader().unwrap();
+    assert_eq!(
+        members[1]
+            .poll_from_log(&mut *reader1, Lsn(3), 100)
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        members[2]
+            .poll_from_log(&mut *reader2, Lsn(3), 100)
+            .unwrap(),
+        3
+    );
+    // Calling again without advancing durable_commit archives zero records.
+    assert_eq!(
+        members[1]
+            .poll_from_log(&mut *reader1, Lsn(3), 100)
+            .unwrap(),
+        0
+    );
+
+    // Advance durable_commit across all 18 records.
+    members[0].advance_durable_commit(Lsn(18));
+    for &(lsn, ts, ref payload) in &payloads[3..] {
+        assert!(members[0].append_if_durable(lsn, ts, payload).unwrap());
+    }
+    assert_eq!(
+        members[1]
+            .poll_from_log(&mut *reader1, Lsn(18), 100)
+            .unwrap(),
+        15
+    );
+    assert_eq!(
+        members[2]
+            .poll_from_log(&mut *reader2, Lsn(18), 100)
+            .unwrap(),
+        15
+    );
+    for m in &mut members {
+        m.flush_segment().unwrap();
+    }
+
+    // Every member has multiple closed segments, identical heads, and
+    // byte-for-byte identical `.zra` files.
+    let seg_count = members[0].archive().manifest().segments.len();
+    assert!(seg_count >= 3, "expected >= 3 segments, got {seg_count}");
+    assert_eq!(
+        compare_heads(&members[0].head(), &members[1].head()),
+        HeadComparison::Equal
+    );
+    assert_eq!(
+        compare_heads(&members[0].head(), &members[2].head()),
+        HeadComparison::Equal
+    );
+    for seg in &members[0].archive().manifest().segments {
+        let name = segment_file_name(seg.first_lsn);
+        let b0 = read_raw_file(dirs[0].as_ref(), &name);
+        let b1 = read_raw_file(dirs[1].as_ref(), &name);
+        let b2 = read_raw_file(dirs[2].as_ref(), &name);
+        assert_eq!(b0, b1, "member 0 vs 1 mismatch for {name}");
+        assert_eq!(b0, b2, "member 0 vs 2 mismatch for {name}");
+    }
+}
+
+#[test]
+fn log_truncation_floor_holds_until_segment_closes() {
+    let cut = CutPolicy {
+        max_segment_bytes: 400,
+        max_segment_age_ns: 0,
+    };
+    let archive_cfg = ArchiveConfig::new(PARTITION, INCARNATION, cut, 64 * 1024);
+    let disk = sim_disk(11);
+    let mut pa = PartitionArchive::open(
+        disk.dir("arch"),
+        ArchiveFollowerConfig::new(archive_cfg, ArchiveRole::Primary),
+    )
+    .unwrap();
+
+    let mut log = MemLog::new();
+    for seq in 1..=10u64 {
+        let payload = encode_record(Timestamp(5_000 + seq * 100), seq, 32);
+        append_to_mem_log(&mut log, &payload);
+    }
+
+    // Archive 2 records into an open staging `.part` (no segment closed yet).
+    let mut reader = log.reader().unwrap();
+    assert_eq!(pa.poll_from_log(&mut *reader, Lsn(2), 2).unwrap(), 2);
+    assert_eq!(pa.log_floor(), None);
+    assert_eq!(pa.release_before_limit(), Lsn::ZERO);
+    assert_eq!(pa.clamp_release_before(Lsn(10)), Lsn::ZERO);
+    log.release_before(pa.clamp_release_before(Lsn(10)))
+        .unwrap();
+    assert_eq!(log.first(), Lsn(1), "unclosed .part must hold WAL at LSN 1");
+
+    // Advance until at least one segment closes while leaving newer records
+    // buffered in the next `.part`.
+    let mut closed_floor = None;
+    for end in 3..=10u64 {
+        pa.poll_from_log(&mut *reader, Lsn(end), 1).unwrap();
+        if let Some(floor) = pa.log_floor()
+            && pa.archive().open_record_count() > 0
+        {
+            closed_floor = Some(floor);
+            break;
+        }
+    }
+    let floor = closed_floor.expect("expected a closed segment with trailing open .part");
+    assert_eq!(pa.release_before_limit(), Lsn(floor.0 + 1));
+    assert_eq!(pa.clamp_release_before(Lsn(11)), Lsn(floor.0 + 1));
+
+    // Releasing up to the clamped floor drops closed records but keeps the
+    // first unclosed record intact in the WAL.
+    log.release_before(pa.clamp_release_before(Lsn(11)))
+        .unwrap();
+    assert_eq!(log.first(), Lsn(floor.0 + 1));
+}
+
+#[test]
+fn primary_quota_80_degraded_95_overloaded_and_recovery_after_eviction() {
+    // Each single-record segment with 120-byte padding has a fixed encoded size.
+    let probe_payload = encode_record(Timestamp(1_000), 1, 120);
+    let one_seg_bytes = (zr_archive::SEGMENT_OVERHEAD_LEN
+        + zr_archive::RECORD_HEADER_LEN
+        + probe_payload.len()) as u64;
+    // Set `max_segment_bytes` so each record closes its own segment cleanly,
+    // and `local_max_bytes` so 3 segments < 80%, 4 segments in [80%, 95%),
+    // and 5 segments >= 95%.
+    let cut = CutPolicy {
+        max_segment_bytes: one_seg_bytes,
+        max_segment_age_ns: 0,
+    };
+    let local_max = one_seg_bytes * 5;
+    let archive_cfg = ArchiveConfig::new(PARTITION, INCARNATION, cut, local_max);
+
+    let disk = sim_disk(21);
+    let mut pa = PartitionArchive::open(
+        disk.dir("arch"),
+        ArchiveFollowerConfig::new(archive_cfg, ArchiveRole::Primary),
+    )
+    .unwrap();
+    pa.advance_durable_commit(Lsn(10));
+
+    // Segments 1..=3 => 60% => Healthy.
+    for seq in 1..=3u64 {
+        let p = encode_record(Timestamp(1_000 + seq), seq, 120);
+        pa.append_if_durable(Lsn(seq), Timestamp(1_000 + seq), &p)
+            .unwrap();
+    }
+    assert_eq!(pa.local_bytes(), one_seg_bytes * 3);
+    assert_eq!(pa.health(), ArchiveFollowerHealth::Healthy);
+    assert!(pa.health_follower_entry().is_none());
+    assert!(!pa.should_refuse_overloaded());
+    assert!(pa.overloaded_refusal(50).is_none());
+    assert!(!pa.is_archive_full_for_leader_pref());
+
+    // Segment 4 => 80% => Degraded("archive"), no Overloaded refusal yet.
+    let p4 = encode_record(Timestamp(1_004), 4, 120);
+    pa.append_if_durable(Lsn(4), Timestamp(1_004), &p4).unwrap();
+    assert!(pa.health().is_degraded());
+    assert_eq!(pa.health().cause(), Some(ARCHIVE_CAUSE));
+    let mut runtime_health = Health::default();
+    runtime_health.partitions = 1;
+    let entry = pa
+        .health_follower_entry()
+        .expect("degraded archive reports health entry");
+    assert_eq!(entry.0, PARTITION);
+    assert_eq!(entry.1, ARCHIVE_CAUSE);
+    assert!(entry.2.contains("degraded"));
+    runtime_health.followers.push(entry);
+    assert!(!runtime_health.is_ok());
+    assert!(!pa.should_refuse_overloaded());
+    assert!(!pa.is_archive_full_for_leader_pref());
+
+    // Segment 5 => 100% (>= 95%) => Full("archive") + primary Overloaded("archive").
+    let p5 = encode_record(Timestamp(1_005), 5, 120);
+    pa.append_if_durable(Lsn(5), Timestamp(1_005), &p5).unwrap();
+    assert!(pa.health().is_full());
+    assert_eq!(pa.health().cause(), Some(ARCHIVE_CAUSE));
+    assert!(pa.should_refuse_overloaded());
+    assert!(pa.is_archive_full_for_leader_pref());
+    let refusal = pa
+        .overloaded_refusal(75)
+        .expect("full primary archive must return Overloaded refusal");
+    assert_eq!(refusal.code, RefusalCode::Overloaded);
+    assert_eq!(refusal.retry_after_ms, 75);
+    assert_eq!(refusal.detail, ARCHIVE_CAUSE);
+
+    // Local eviction before second-copy verification is strictly refused.
+    assert!(pa.evict_oldest_verified().unwrap().is_none());
+
+    // Upload, verify read-back, and evict oldest verified segments via SecondCopy.
+    let remote = MemSecondCopy::new();
+    let (uploaded, freed) = pa.maintain_second_copy(&remote).unwrap();
+    assert_eq!(uploaded, 5);
+    assert_eq!(freed, one_seg_bytes * 2);
+    assert_eq!(pa.local_bytes(), one_seg_bytes * 3);
+    assert_eq!(pa.health(), ArchiveFollowerHealth::Healthy);
+    assert!(pa.health_follower_entry().is_none());
+    assert!(!pa.should_refuse_overloaded());
+    assert!(pa.overloaded_refusal(75).is_none());
+    assert!(!pa.is_archive_full_for_leader_pref());
+    assert!(pa.is_whole());
+
+    // New writes succeed again and full restore across remote + local segments loses nothing.
+    let p6 = encode_record(Timestamp(1_006), 6, 120);
+    pa.append_if_durable(Lsn(6), Timestamp(1_006), &p6).unwrap();
+    let restored = pa
+        .archive()
+        .restore_records(Lsn::ZERO, Some(&remote))
+        .unwrap();
+    assert_eq!(restored.len(), 6);
+    assert_eq!(restored[0].position.lsn, Lsn(1));
+    assert_eq!(restored[5].position.lsn, Lsn(6));
+}
+
+#[test]
+fn backup_full_archive_reports_health_holds_log_without_primary_refusal_or_step_down() {
+    let probe_payload = encode_record(Timestamp(1_000), 1, 100);
+    let one_seg_bytes = (zr_archive::SEGMENT_OVERHEAD_LEN
+        + zr_archive::RECORD_HEADER_LEN
+        + probe_payload.len()) as u64;
+    let cut = CutPolicy {
+        max_segment_bytes: one_seg_bytes,
+        max_segment_age_ns: 0,
+    };
+
+    let primary_disk = sim_disk(31);
+    let backup_disk = sim_disk(32);
+    let mut primary = PartitionArchive::open(
+        primary_disk.dir("p"),
+        ArchiveFollowerConfig::new(
+            ArchiveConfig::new(PARTITION, INCARNATION, cut, one_seg_bytes * 20),
+            ArchiveRole::Primary,
+        ),
+    )
+    .unwrap();
+    let mut backup = PartitionArchive::open(
+        backup_disk.dir("b"),
+        ArchiveFollowerConfig::new(
+            ArchiveConfig::new(PARTITION, INCARNATION, cut, one_seg_bytes * 2),
+            ArchiveRole::Backup,
+        ),
+    )
+    .unwrap();
+    primary.advance_durable_commit(Lsn(10));
+    backup.advance_durable_commit(Lsn(10));
+
+    // Close 2 segments on both: backup hits 100% (>= 95%), primary stays at 10%.
+    for seq in 1..=2u64 {
+        let p = encode_record(Timestamp(2_000 + seq), seq, 100);
+        primary
+            .append_if_durable(Lsn(seq), Timestamp(2_000 + seq), &p)
+            .unwrap();
+        backup
+            .append_if_durable(Lsn(seq), Timestamp(2_000 + seq), &p)
+            .unwrap();
+    }
+
+    assert!(backup.health().is_full());
+    assert_eq!(backup.health().cause(), Some(ARCHIVE_CAUSE));
+    assert!(backup.is_archive_full_for_leader_pref());
+    // Backup NEVER directly triggers primary Overloaded refusal.
+    assert!(!backup.should_refuse_overloaded());
+    assert!(backup.overloaded_refusal(50).is_none());
+    let backup_entry = backup
+        .health_follower_entry()
+        .expect("full backup reports health entry");
+    assert_eq!(backup_entry.1, ARCHIVE_CAUSE);
+    assert!(backup_entry.2.contains("full"));
+
+    // Primary stays healthy and does not refuse for the backup's archive threshold.
+    assert!(primary.health().is_ok());
+    assert!(!primary.should_refuse_overloaded());
+    assert_eq!(primary.role(), ArchiveRole::Primary);
+
+    // If backup disk fills and archive cannot write, backup latches Stopped and
+    // freezes its log_floor so its WAL holds instead of losing records.
+    backup_disk.set_room(Some(0));
+    let p3 = encode_record(Timestamp(2_003), 3, 100);
+    let err = backup
+        .append_if_durable(Lsn(3), Timestamp(2_003), &p3)
+        .expect_err("disk full must stop backup archive");
+    assert!(err.is_storage_full());
+    assert!(backup.is_stopped());
+    assert!(backup.health().is_stopped());
+    assert_eq!(backup.log_floor(), Some(Lsn(2)));
+    assert_eq!(backup.clamp_release_before(Lsn(10)), Lsn(3));
+
+    // Primary reaching Full sets leader-preference mark without stepping down.
+    let full_primary_disk = sim_disk(33);
+    let mut full_primary = PartitionArchive::open(
+        full_primary_disk.dir("fp"),
+        ArchiveFollowerConfig::new(
+            ArchiveConfig::new(PARTITION, INCARNATION, cut, one_seg_bytes),
+            ArchiveRole::Primary,
+        ),
+    )
+    .unwrap();
+    full_primary.advance_durable_commit(Lsn(2));
+    let p1 = encode_record(Timestamp(2_001), 1, 100);
+    full_primary
+        .append_if_durable(Lsn(1), Timestamp(2_001), &p1)
+        .unwrap();
+    assert!(full_primary.should_refuse_overloaded());
+    assert!(full_primary.is_archive_full_for_leader_pref());
+    assert_eq!(
+        full_primary.role(),
+        ArchiveRole::Primary,
+        "full archive never triggers an automatic primary step-down"
+    );
+}
+
+#[test]
+fn peer_wire_classes_7day_scrub_flipped_bit_repair_and_unknown_tag_fallback() {
+    // Verify peer archive tags map to Control (1) and Bulk (2) link classes.
+    assert_eq!(message_class_for_tag(Body::ARCHIVE_SEG_REQUEST_TAG), 1);
+    assert_eq!(message_class_for_tag(Body::ARCHIVE_SEG_REPLY_TAG), 2);
+
+    let cut = CutPolicy {
+        max_segment_bytes: 360,
+        max_segment_age_ns: 0,
+    };
+    let archive_cfg = ArchiveConfig::new(PARTITION, INCARNATION, cut, 64 * 1024);
+    let start_ns = 1_000_000_000u64;
+
+    let d0 = sim_disk(41);
+    let d2 = sim_disk(42);
+    let dir0 = d0.dir("n0");
+    let dir2 = d2.dir("n2");
+
+    // Configure node 0 with default 7-day scrub interval and small 64-byte
+    // peer chunks to force multi-chunk wire reassembly.
+    let cfg0 =
+        ArchiveFollowerConfig::new(archive_cfg, ArchiveRole::Primary).with_peer_chunk_bytes(64);
+    assert_eq!(cfg0.scrub_interval, DEFAULT_ARCHIVE_SCRUB_INTERVAL);
+    let mut node0 = PartitionArchive::open_at(dir0.clone(), cfg0, start_ns).unwrap();
+    let mut node2 = PartitionArchive::open_at(
+        dir2.clone(),
+        ArchiveFollowerConfig::new(archive_cfg, ArchiveRole::Backup).with_peer_chunk_bytes(64),
+        start_ns,
+    )
+    .unwrap();
+
+    node0.advance_durable_commit(Lsn(12));
+    node2.advance_durable_commit(Lsn(12));
+    for seq in 1..=12u64 {
+        let ts = Timestamp(10_000 + seq * 50);
+        let payload = encode_record(ts, seq, 36);
+        node0.append_if_durable(Lsn(seq), ts, &payload).unwrap();
+        node2.append_if_durable(Lsn(seq), ts, &payload).unwrap();
+    }
+    node0.flush_segment().unwrap();
+    node2.flush_segment().unwrap();
+
+    let segs = node0.archive().manifest().segments.clone();
+    assert!(segs.len() >= 3);
+    let target_seg = segs[1];
+    let target_name = segment_file_name(target_seg.first_lsn);
+
+    // Flip 1 bit inside node 0's middle closed segment on disk.
+    flip_file_bit(dir0.as_ref(), &target_name, SEGMENT_HEADER_LEN + 10, 0x01);
+
+    // At 6 days: 7-day scrub is not due yet.
+    let six_days_ns = Duration::from_secs(6 * 24 * 60 * 60).as_nanos() as u64;
+    let seven_days_ns = DEFAULT_ARCHIVE_SCRUB_INTERVAL.as_nanos() as u64;
+    assert!(!node0.scrub_due(start_ns + six_days_ns));
+    assert!(
+        node0
+            .maybe_scrub::<MemSecondCopy>(start_ns + six_days_ns, None)
+            .is_none()
+    );
+
+    // At 7 days: scrub fires, catches exact DigestMismatch, and queues repair.
+    assert!(node0.scrub_due(start_ns + seven_days_ns));
+    let scrub = node0
+        .maybe_scrub::<MemSecondCopy>(start_ns + seven_days_ns, None)
+        .expect("7-day scrub must fire");
+    assert_eq!(scrub.report.damage.len(), 1);
+    assert_eq!(scrub.report.damage[0].first_lsn, target_seg.first_lsn);
+    assert_eq!(scrub.report.damage[0].last_lsn, target_seg.last_lsn);
+    assert_eq!(scrub.report.damage[0].kind, DamageKind::DigestMismatch);
+    assert_eq!(scrub.queued_repairs, 1);
+    assert_eq!(node0.stats().scrub_passes, 1);
+    assert_eq!(node0.stats().scrub_damage_found, 1);
+
+    // Peer 1 does not know v2 archive tags: decoding at v1 fails with
+    // `DecodeError::UnknownTag(18)`, causing node 0 to fall back to peer 2.
+    let peers = [1u16, 2u16];
+    let (asked_peer, req_to_p1) = node0
+        .next_peer_request(&peers, peer_ctx(0))
+        .expect("request to peer 1");
+    assert_eq!(asked_peer, 1);
+    let mut wire_req = Vec::new();
+    req_to_p1.encode_at(2, &mut wire_req).unwrap();
+    assert_eq!(
+        Message::decode_at(1, &Bytes::from(wire_req)),
+        Err(DecodeError::UnknownTag(Body::ARCHIVE_SEG_REQUEST_TAG))
+    );
+    node0.on_peer_unknown_tag(1);
+    assert_eq!(node0.stats().peer_unknown_tag_fallbacks, 1);
+
+    // Next request rotates to peer 2 and transfers the whole segment in
+    // multiple wire-encoded chunks.
+    let mut chunks_received = 0usize;
+    loop {
+        let (peer, req) = node0
+            .next_peer_request(&peers, peer_ctx(0))
+            .expect("request to peer 2");
+        assert_eq!(peer, 2);
+        let req_on_wire = wire_round_trip(&req);
+        let reply = node2
+            .handle_peer_request(&req_on_wire, peer_ctx(2))
+            .expect("peer 2 answers archive request");
+        let reply_on_wire = wire_round_trip(&reply);
+        match node0.handle_peer_reply(&reply_on_wire).unwrap() {
+            PeerFetchOutcome::InProgress { peer, .. } => {
+                assert_eq!(peer, 2);
+                chunks_received += 1;
+            }
+            PeerFetchOutcome::Installed { peer, meta } => {
+                assert_eq!(peer, 2);
+                assert_eq!(meta.first_lsn, target_seg.first_lsn);
+                assert_eq!(meta.digest, target_seg.digest);
+                chunks_received += 1;
+                break;
+            }
+            other => panic!("unexpected peer reply outcome: {other:?}"),
+        }
+    }
+    assert!(
+        chunks_received >= 4,
+        "expected multi-chunk transfer, got {chunks_received} chunks"
+    );
+    assert!(!node0.has_pending_repairs());
+    assert_eq!(node0.stats().repairs_from_peer, 1);
+    assert_eq!(
+        read_raw_file(dir0.as_ref(), &target_name),
+        read_raw_file(dir2.as_ref(), &target_name)
+    );
+    let after_scrub = node0.run_scrub_now::<MemSecondCopy>(start_ns + seven_days_ns + 1, None);
+    assert!(after_scrub.report.is_ok());
+
+    // Now test peer tamper rejection + fallback to SecondCopy when all peers fail.
+    let remote = MemSecondCopy::new();
+    node2.sync_second_copy(&remote).unwrap();
+    flip_file_bit(dir0.as_ref(), &target_name, SEGMENT_HEADER_LEN + 12, 0x04);
+    let scrub2 = node0.run_scrub_now::<MemSecondCopy>(start_ns + seven_days_ns + 2, None);
+    assert_eq!(scrub2.queued_repairs, 1);
+
+    // Peer 1 returns UnknownTag; peer 2 sends a tampered chunk -> rejected without disk mutation.
+    let (p, _) = node0.next_peer_request(&peers, peer_ctx(0)).unwrap();
+    assert_eq!(p, 1);
+    node0.on_peer_unknown_tag(1);
+    let (p, req) = node0.next_peer_request(&peers, peer_ctx(0)).unwrap();
+    assert_eq!(p, 2);
+    let mut bad_reply = node2.handle_peer_request(&req, peer_ctx(2)).unwrap();
+    if let Body::ArchiveSegReply { ref mut digest, .. } = bad_reply.body {
+        digest[0] ^= 0xff;
+    }
+    assert!(matches!(
+        node0.handle_peer_reply(&bad_reply).unwrap(),
+        PeerFetchOutcome::PeerRejected { peer: 2, .. }
+    ));
+    assert!(node0.next_peer_request(&peers, peer_ctx(0)).is_none());
+    assert!(node0.peers_exhausted(&peers, 0));
+
+    // Fall back to SecondCopy and heal cleanly.
+    assert_eq!(node0.repair_pending_from_second_copy(&remote).unwrap(), 1);
+    assert_eq!(node0.stats().repairs_from_second_copy, 1);
+    assert!(!node0.has_pending_repairs());
+    assert!(node0.archive().verify_archive(Some(&remote)).is_ok());
+}
+
+#[test]
+fn snapshot_installed_member_records_multi_segment_gap_and_refetches_until_whole() {
+    let cut = CutPolicy {
+        max_segment_bytes: 340,
+        max_segment_age_ns: 0,
+    };
+    let archive_cfg = ArchiveConfig::new(PARTITION, INCARNATION, cut, 64 * 1024);
+
+    let d_peer = sim_disk(51);
+    let d_installed = sim_disk(52);
+    let dir_peer = d_peer.dir("peer");
+    let dir_installed = d_installed.dir("installed");
+
+    let mut peer = PartitionArchive::open(
+        dir_peer.clone(),
+        ArchiveFollowerConfig::new(archive_cfg, ArchiveRole::Primary).with_peer_chunk_bytes(80),
+    )
+    .unwrap();
+    peer.advance_durable_commit(Lsn(20));
+
+    let mut records = Vec::new();
+    for seq in 1..=20u64 {
+        let ts = Timestamp(50_000 + seq * 25);
+        let payload = encode_record(ts, seq, 28);
+        records.push((Lsn(seq), ts, payload));
+    }
+
+    // Peer archives first 15 records across multiple closed segments.
+    for &(lsn, ts, ref payload) in &records[..15] {
+        peer.append_if_durable(lsn, ts, payload).unwrap();
+    }
+    peer.flush_segment().unwrap();
+    let checkpoint_seg = *peer
+        .archive()
+        .last_closed()
+        .expect("peer closed checkpoint segments");
+    assert_eq!(checkpoint_seg.last_lsn, Lsn(15));
+    let pre_checkpoint_count = peer.archive().manifest().segments.len();
+    assert!(
+        pre_checkpoint_count >= 3,
+        "expected >= 3 pre-checkpoint segments, got {pre_checkpoint_count}"
+    );
+
+    // Installed member boots from peer's checkpoint at LSN 15, records the
+    // skipped span with `end_digest`, and immediately archives new records 16..=20.
+    let mut installed = PartitionArchive::open(
+        dir_installed.clone(),
+        ArchiveFollowerConfig::new(archive_cfg, ArchiveRole::Backup).with_peer_chunk_bytes(80),
+    )
+    .unwrap();
+    installed
+        .record_installed_gap(Lsn(1), Lsn(15), Some(checkpoint_seg.digest))
+        .unwrap();
+    assert!(!installed.is_whole());
+    assert!(installed.has_pending_repairs());
+
+    installed.advance_durable_commit(Lsn(20));
+    for &(lsn, ts, ref payload) in &records[15..] {
+        peer.append_if_durable(lsn, ts, payload).unwrap();
+        installed.append_if_durable(lsn, ts, payload).unwrap();
+    }
+    peer.flush_segment().unwrap();
+    installed.flush_segment().unwrap();
+
+    // Even before backfill finishes, installed member's chain head already
+    // matches the peer's head because the gap carried `end_digest`.
+    assert_eq!(
+        compare_heads(&installed.head(), &peer.head()),
+        HeadComparison::Equal
+    );
+
+    // Drive wire-encoded peer repair until every pre-checkpoint segment is
+    // reverse-backfilled and cryptographically authenticated back to genesis.
+    let mut installed_segs = 0usize;
+    let peers = [1u16];
+    while let Some((target_peer, req)) = installed.next_peer_request(&peers, peer_ctx(0)) {
+        assert_eq!(target_peer, 1);
+        let req_wire = wire_round_trip(&req);
+        let reply = peer
+            .handle_peer_request(&req_wire, peer_ctx(1))
+            .expect("peer answers gap backfill request");
+        let reply_wire = wire_round_trip(&reply);
+        match installed.handle_peer_reply(&reply_wire).unwrap() {
+            PeerFetchOutcome::InProgress { .. } => {}
+            PeerFetchOutcome::Installed { .. } => {
+                installed_segs += 1;
+            }
+            other => panic!("unexpected gap backfill outcome: {other:?}"),
+        }
+    }
+
+    assert_eq!(installed_segs, pre_checkpoint_count);
+    assert!(installed.is_whole());
+    assert!(!installed.has_pending_repairs());
+    assert!(
+        installed
+            .archive()
+            .verify_archive::<MemSecondCopy>(None)
+            .is_ok()
+    );
+    assert_eq!(
+        installed.archive().manifest().segments.len(),
+        peer.archive().manifest().segments.len()
+    );
+    for seg in &peer.archive().manifest().segments {
+        let name = segment_file_name(seg.first_lsn);
+        assert_eq!(
+            read_raw_file(dir_installed.as_ref(), &name),
+            read_raw_file(dir_peer.as_ref(), &name),
+            "backfilled segment {name} differs from peer"
+        );
+    }
+}
+
+#[test]
+fn crash_at_every_step_of_second_copy_upload_and_eviction_preserves_verified_copy() {
+    let cut = CutPolicy {
+        max_segment_bytes: 280,
+        max_segment_age_ns: 0,
+    };
+    let archive_cfg = ArchiveConfig::new(PARTITION, INCARNATION, cut, 64 * 1024);
+
+    // Step A & B: put failure and corrupted read-back leave local segment intact
+    // and verified_remote == false.
+    let disk_ab = sim_disk(61);
+    let mut pa = PartitionArchive::open(
+        disk_ab.dir("arch"),
+        ArchiveFollowerConfig::new(archive_cfg, ArchiveRole::Primary),
+    )
+    .unwrap();
+    pa.advance_durable_commit(Lsn(2));
+    let p1 = encode_record(Timestamp(1_000), 1, 40);
+    pa.append_if_durable(Lsn(1), Timestamp(1_000), &p1).unwrap();
+    pa.flush_segment().unwrap();
+
+    let faulty = FaultySecondCopy::new();
+    faulty.fail_put.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        pa.sync_second_copy(&faulty),
+        Err(ArchiveError::SecondCopy(_))
+    ));
+    assert!(!pa.archive().manifest().segments[0].verified_remote);
+    assert!(pa.evict_oldest_verified().unwrap().is_none());
+    assert!(pa.is_whole());
+
+    faulty.fail_put.store(false, Ordering::Relaxed);
+    faulty.corrupt_get.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        pa.sync_second_copy(&faulty),
+        Err(ArchiveError::DigestMismatch { .. })
+    ));
+    assert!(!pa.archive().manifest().segments[0].verified_remote);
+    assert!(pa.archive().manifest().segments[0].local);
+    assert!(pa.is_whole());
+    assert!(pa.archive().verify_archive::<MemSecondCopy>(None).is_ok());
+
+    // Step C: crash after upload + read-back BEFORE manifest commit (`rename_fail`).
+    let disk_c = sim_disk(62);
+    let remote_c = MemSecondCopy::new();
+    {
+        let mut pa_c = PartitionArchive::open(
+            disk_c.dir("arch"),
+            ArchiveFollowerConfig::new(archive_cfg, ArchiveRole::Primary),
+        )
+        .unwrap();
+        pa_c.advance_durable_commit(Lsn(1));
+        pa_c.append_if_durable(Lsn(1), Timestamp(1_000), &p1)
+            .unwrap();
+        pa_c.flush_segment().unwrap();
+
+        disk_c.set_faults(Faults {
+            latency: (0, 0),
+            rename_fail: (1, 1),
+            ..Faults::default()
+        });
+        assert!(pa_c.sync_second_copy(&remote_c).is_err());
+        assert!(pa_c.is_stopped());
+    }
+    disk_c.crash();
+    disk_c.set_faults(Faults {
+        latency: (0, 0),
+        ..Faults::default()
+    });
+    let pa_c_reopened = PartitionArchive::open(
+        disk_c.dir("arch"),
+        ArchiveFollowerConfig::new(archive_cfg, ArchiveRole::Primary),
+    )
+    .unwrap();
+    assert!(pa_c_reopened.archive().manifest().segments[0].local);
+    assert!(pa_c_reopened.is_whole());
+    assert!(
+        pa_c_reopened
+            .archive()
+            .verify_archive(Some(&remote_c))
+            .is_ok()
+    );
+    assert_eq!(remote_c.len(), 1);
+
+    // Step D & E: manifest durably commits `verified_remote = true`, then
+    // `evict_local` commits `local = false` before `dir.remove` fails + crash.
+    let disk_e = sim_disk(63);
+    let remote_e = MemSecondCopy::new();
+    let seg_name = segment_file_name(Lsn(1));
+    {
+        let mut pa_e = PartitionArchive::open(
+            disk_e.dir("arch"),
+            ArchiveFollowerConfig::new(archive_cfg, ArchiveRole::Primary),
+        )
+        .unwrap();
+        pa_e.advance_durable_commit(Lsn(1));
+        pa_e.append_if_durable(Lsn(1), Timestamp(1_000), &p1)
+            .unwrap();
+        pa_e.flush_segment().unwrap();
+        assert_eq!(pa_e.sync_second_copy(&remote_e).unwrap(), 1);
+
+        // Crash right after verified_remote manifest commit, before eviction.
+        drop(pa_e);
+    }
+    disk_e.crash();
+    {
+        let mut pa_e = PartitionArchive::open(
+            disk_e.dir("arch"),
+            ArchiveFollowerConfig::new(archive_cfg, ArchiveRole::Primary),
+        )
+        .unwrap();
+        assert!(pa_e.archive().manifest().segments[0].local);
+        assert!(pa_e.archive().manifest().segments[0].verified_remote);
+
+        // Now fail `dir.remove` AFTER the manifest durably clears `FLAG_LOCAL`.
+        disk_e.set_faults(Faults {
+            latency: (0, 0),
+            remove_fail: (1, 1),
+            ..Faults::default()
+        });
+        assert!(pa_e.evict_oldest_verified().is_err());
+        assert!(pa_e.is_stopped());
+    }
+    disk_e.crash();
+    disk_e.set_faults(Faults {
+        latency: (0, 0),
+        ..Faults::default()
+    });
+    // Reopen cleans up the unreferenced local `.zra`, while the segment stays
+    // durably verified in SecondCopy and the archive stays whole.
+    let dir_e = disk_e.dir("arch");
+    let pa_e_reopened = PartitionArchive::open(
+        dir_e.clone(),
+        ArchiveFollowerConfig::new(archive_cfg, ArchiveRole::Primary),
+    )
+    .unwrap();
+    assert!(!pa_e_reopened.archive().manifest().segments[0].local);
+    assert!(pa_e_reopened.archive().manifest().segments[0].verified_remote);
+    assert!(pa_e_reopened.is_whole());
+    assert!(
+        !dir_e.list().unwrap().contains(&seg_name),
+        "reopen must sweep unreferenced local segment after interrupted eviction"
+    );
+    assert!(
+        pa_e_reopened
+            .archive()
+            .verify_archive(Some(&remote_e))
+            .is_ok()
+    );
+    let restored = pa_e_reopened
+        .archive()
+        .restore_records(Lsn::ZERO, Some(&remote_e))
+        .unwrap();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].payload, p1);
+}
+
+#[test]
+fn live_vs_restored_partition_state_equality_with_ledger_runtime() {
+    let live_log = MemLog::new();
+    let runtime = Runtime::builder(Ledger)
+        .storage(SinglePartitionStorage::new(live_log.clone()))
+        .start()
+        .unwrap();
+    let handle = runtime.handle();
+
+    // Drive a mixed workload: deposits, withdrawals, rejected over-withdrawals,
+    // memos, and an idempotency-keyed deposit.
+    accepted_balance(handle.command("alice", Command::Deposit(500)).wait());
+    accepted_balance(handle.command("bob", Command::Deposit(300)).wait());
+    accepted_balance(handle.command("carol", Command::Deposit(150)).wait());
+    accepted_balance(handle.command("alice", Command::Withdraw(125)).wait());
+    // Over-withdrawal is rejected and produces no log record.
+    assert!(matches!(
+        handle.command("bob", Command::Withdraw(999)).wait(),
+        Outcome::Rejected(_)
+    ));
+    accepted_balance(
+        handle
+            .command("carol", Command::Memo(b"quarterly-close".to_vec()))
+            .wait(),
+    );
+    let idem_key = IdemKey(42_4242);
+    let (_, idem_bal) = accepted_balance(
+        handle
+            .command_once("dave", idem_key, Command::Deposit(250))
+            .wait(),
+    );
+    assert_eq!(idem_bal, 250);
+    // Duplicate idempotent command returns the original balance without double-applying.
+    let (_, dup_bal) = accepted_balance(
+        handle
+            .command_once("dave", idem_key, Command::Deposit(250))
+            .wait(),
+    );
+    assert_eq!(dup_bal, 250);
+
+    let accounts = ["alice", "bob", "carol", "dave"];
+    let live_balances: Vec<u64> = accounts
+        .iter()
+        .map(|&acct| query_answer(handle.query(acct, Query::Balance).wait()))
+        .collect();
+    let live_total = query_answer(handle.query("alice", Query::Total).wait());
+    assert_eq!(live_balances, vec![375, 300, 151, 250]);
+    assert_eq!(live_total, 1_076);
+
+    let live_stats = handle.stats(0).wait().unwrap();
+    let durable = live_stats.durable;
+    assert_eq!(durable, Lsn(live_stats.records));
+    runtime.shutdown();
+
+    // Archive every committed record from the live log across multiple closed
+    // segments, verify in SecondCopy, and evict the oldest segment locally so
+    // restore spans both remote-only and local segments.
+    let disk = sim_disk(71);
+    let cut = CutPolicy {
+        max_segment_bytes: 280,
+        max_segment_age_ns: 0,
+    };
+    let archive_cfg = ArchiveConfig::new(PARTITION, INCARNATION, cut, 64 * 1024);
+    let mut pa = PartitionArchive::open(
+        disk.dir("arch"),
+        ArchiveFollowerConfig::new(archive_cfg, ArchiveRole::Primary),
+    )
+    .unwrap();
+    let mut reader = live_log.reader().unwrap();
+    let archived = pa.poll_from_log(&mut *reader, durable, 1_024).unwrap();
+    assert_eq!(archived as u64, durable.0);
+    pa.flush_segment().unwrap();
+    assert!(pa.archive().manifest().segments.len() >= 2);
+
+    let remote = MemSecondCopy::new();
+    pa.sync_second_copy(&remote).unwrap();
+    assert!(pa.evict_oldest_verified().unwrap().is_some());
+    assert!(pa.is_whole());
+    assert!(pa.archive().verify_archive(Some(&remote)).is_ok());
+
+    // Restore every record from the archive and replay into a brand-new Runtime.
+    let restored_records = pa
+        .archive()
+        .restore_records(Lsn::ZERO, Some(&remote))
+        .unwrap();
+    assert_eq!(restored_records.len() as u64, durable.0);
+
+    let mut restored_log = MemLog::new();
+    for rec in &restored_records {
+        let lsn = append_to_mem_log(&mut restored_log, &rec.payload);
+        assert_eq!(lsn, rec.position.lsn);
+    }
+
+    let restored_runtime = Runtime::builder(Ledger)
+        .storage(SinglePartitionStorage::new(restored_log))
+        .start()
+        .unwrap();
+    let restored_handle = restored_runtime.handle();
+    let restored_balances: Vec<u64> = accounts
+        .iter()
+        .map(|&acct| query_answer(restored_handle.query(acct, Query::Balance).wait()))
+        .collect();
+    let restored_total = query_answer(restored_handle.query("alice", Query::Total).wait());
+    assert_eq!(restored_balances, live_balances);
+    assert_eq!(restored_total, live_total);
+
+    // Idempotency state was faithfully restored too: re-submitting `idem_key`
+    // returns the original balance without double-crediting `dave`.
+    let (_, replayed_bal) = accepted_balance(
+        restored_handle
+            .command_once("dave", idem_key, Command::Deposit(250))
+            .wait(),
+    );
+    assert_eq!(replayed_bal, 250);
+    assert_eq!(
+        query_answer(restored_handle.query("dave", Query::Balance).wait()),
+        250
+    );
+    restored_runtime.shutdown();
+}
