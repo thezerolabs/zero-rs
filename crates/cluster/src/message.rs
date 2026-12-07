@@ -867,6 +867,7 @@ fn check_gossip_digest_wire(partitions: u32, digest: &[u8]) -> Result<(), &'stat
     if digest.len() != expected {
         return Err("a GossipDigest of another length");
     }
+    // Mirrors `zr_core::placement::digest::valid_point` without allocating.
     let resume = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]);
     let valid_resume = resume < partitions
         || (resume >= zr_core::placement::MAX_PARTITIONS
@@ -4448,13 +4449,70 @@ mod tests {
             ))
         );
 
-        let mut bad_resume = digest_wire;
+        let mut bad_resume = digest_wire.clone();
         bad_resume[43..47].copy_from_slice(&50u32.to_le_bytes());
         assert_eq!(
             Message::decode_at(2, &Bytes::from(bad_resume)),
             Err(DecodeError::Malformed(
                 "a GossipDigest resume point outside the table"
             ))
+        );
+
+        // Node resume point (`MAX_PARTITIONS + node_id`) is valid for node < 65,535
+        // and rejected for reserved node 65,535.
+        let mut node_resume = digest_wire.clone();
+        node_resume[43..47]
+            .copy_from_slice(&(zr_core::placement::MAX_PARTITIONS + 7).to_le_bytes());
+        assert!(Message::decode_at(2, &Bytes::from(node_resume)).is_ok());
+
+        let mut reserved_node_resume = digest_wire;
+        reserved_node_resume[43..47].copy_from_slice(
+            &(zr_core::placement::MAX_PARTITIONS + u32::from(u16::MAX)).to_le_bytes(),
+        );
+        assert_eq!(
+            Message::decode_at(2, &Bytes::from(reserved_node_resume)),
+            Err(DecodeError::Malformed(
+                "a GossipDigest resume point outside the table"
+            ))
+        );
+
+        // First partition count whose digest length exceeds `GOSSIP_MAX_PAYLOAD_BYTES`
+        // (`digest_len(8_387_521) == 1_048_580 > 1_048_576`) is rejected on encode.
+        let mut huge_p_out = Vec::new();
+        assert_eq!(
+            Message::new(
+                7,
+                0,
+                1,
+                0,
+                Body::GossipDigest {
+                    partitions: 8_387_521,
+                    digest: Bytes::from_static(b"xxxx"),
+                },
+            )
+            .encode_at(2, &mut huge_p_out),
+            Err(EncodeError::NoForm {
+                version: 2,
+                what: "a GossipDigest payload exceeds limit",
+            })
+        );
+        assert!(huge_p_out.is_empty());
+
+        // Wire-decoded GossipPush exceeding `GOSSIP_MAX_PAYLOAD_BYTES` fails decode.
+        let oversized_len = (Body::GOSSIP_MAX_PAYLOAD_BYTES + 1) as u32;
+        let mut oversized_wire = Vec::with_capacity(35 + 4 + oversized_len as usize);
+        oversized_wire.push(Body::GOSSIP_PUSH_TAG);
+        oversized_wire.extend_from_slice(&7u64.to_le_bytes()); // cluster_id
+        oversized_wire.extend_from_slice(&0u32.to_le_bytes()); // partition
+        oversized_wire.extend_from_slice(&1u16.to_le_bytes()); // from
+        oversized_wire.extend_from_slice(&0u32.to_le_bytes()); // epoch
+        oversized_wire.extend_from_slice(&0u64.to_le_bytes()); // stint
+        oversized_wire.extend_from_slice(&0u64.to_le_bytes()); // view
+        oversized_wire.extend_from_slice(&oversized_len.to_le_bytes());
+        oversized_wire.resize(oversized_wire.len() + oversized_len as usize, 0xAB);
+        assert_eq!(
+            Message::decode_at(2, &Bytes::from(oversized_wire)),
+            Err(DecodeError::Malformed("a GossipPush payload exceeds limit"))
         );
     }
 

@@ -9,17 +9,18 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use bytes::Bytes;
 use zero_rs_runtime::fleet::{
-    FLEET_HINTS_NAME, FleetBlock, FleetHintStats, FleetMember, format_fleet_block,
+    FLEET_HINTS_NAME, FleetBlock, FleetError, FleetHintStats, FleetMember, format_fleet_block,
 };
 use zero_rs_runtime::gossip::{
     DEFAULT_TABLE_INTERVAL_NS, GossipConfig, GossipDropReason, GossipOutbound, PlacementGossip,
 };
 use zero_rs_runtime::message_class_for_tag;
-use zr_cluster::{Body, Boot, Config, Message, Output, Replica, Role};
+use zr_cluster::{Body, Boot, Config, DiskDone, Message, Output, Replica, Role};
 use zr_core::placement::{
-    Address, Entry, Member, Merged, NodeEntry, NodeId, Source, USE_ADMIN, USE_CLIENT, USE_PEER,
-    answer_limit, digest_len,
+    Address, Entries, Entry, Member, Merged, NodeEntry, NodeId, PlacementError, Source, Table,
+    USE_ADMIN, USE_CLIENT, USE_PEER, answer_limit, digest_len,
 };
+use zr_core::record::put_var;
 use zr_core::{PartitionRule, RefusalCode, RoutingSeed};
 use zr_io::{SimClock, SimDisk};
 use zr_wal::SuperblockState;
@@ -191,9 +192,10 @@ fn deliver_all(
 #[test]
 fn five_node_and_seven_node_sparse_mesh_push_propagation_and_digest_repair() {
     // Verify Replica::receive treats gossip tags 20..=22 as zero-side-effect
-    // no-ops even on a live Primary replica.
-    let mut init_out: Vec<Output> = Vec::new();
-    let replica_cfg = Config::new(77, 0, 0, 3, 1);
+    // no-ops even on a live Primary replica (boot a 1-replica group and drive
+    // its emitted disk completions until it enters Role::Primary).
+    let mut pending_out: Vec<Output> = Vec::new();
+    let replica_cfg = Config::new(77, 0, 0, 1, 1);
     let boot = Boot {
         superblock: Some(SuperblockState {
             cluster_id: 77,
@@ -203,7 +205,17 @@ fn five_node_and_seven_node_sparse_mesh_push_propagation_and_digest_repair() {
         batches: Vec::new(),
         repairs: true,
     };
-    let mut replica = Replica::new(replica_cfg, boot, 1_000, &mut init_out).unwrap();
+    let mut replica = Replica::new(replica_cfg, boot, 1_000, &mut pending_out).unwrap();
+    let mut step_now = 1_000u64;
+    while !pending_out.is_empty() {
+        let batch = std::mem::take(&mut pending_out);
+        for item in batch {
+            if matches!(item, Output::Disk(_)) {
+                step_now += 1;
+                replica.disk_done(step_now, DiskDone::Done, &mut pending_out);
+            }
+        }
+    }
     assert_eq!(replica.role(), Role::Primary);
     let before_anomalies = replica.counters().anomalies;
     let gossip_samples = [
@@ -783,6 +795,119 @@ fn malformed_oversized_cross_cluster_and_rate_limited_frames_rejected_safely() {
 
     // None of the rejected frames mutated the table.
     assert_eq!(node.table().version(), initial_version);
+
+    // Reserved node_id == u16::MAX is rejected at both constructors.
+    assert!(matches!(
+        PlacementGossip::from_fleet(u16::MAX, &fleet, Vec::new(), None, None, cfg),
+        Err(FleetError::Invalid("node_id 65535 is reserved"))
+    ));
+    assert!(matches!(
+        PlacementGossip::new(
+            u16::MAX,
+            888,
+            fleet.routing_seed,
+            Table::new(8).unwrap(),
+            cfg,
+        ),
+        Err(PlacementError::Invalid("node_id 65535 is reserved"))
+    ));
+
+    // Unsolicited span-carrying GossipDiff (when we never sent a digest to peer 1)
+    // must NOT trigger Table::back or overwrite `digest_resume[1]`.
+    let mut forged_diff = Vec::new();
+    forged_diff.extend_from_slice(&0u32.to_le_bytes()); // start = 0
+    forged_diff.extend_from_slice(&5u32.to_le_bytes()); // forged cut = 5
+    put_var(&mut forged_diff, 1); // 1 span
+    put_var(&mut forged_diff, 0); // span unit 0
+    put_var(&mut forged_diff, 0); // 0 entries
+    put_var(&mut forged_diff, 0); // 0 nodes
+    let unsolicited_diff = Message::new(
+        888,
+        0,
+        1,
+        0,
+        Body::GossipDiff {
+            payload: Bytes::from(forged_diff),
+        },
+    );
+    let unsol_out = node.handle_peer_message(&unsolicited_diff, 12_000_000_000, &[1, 2]);
+    assert_eq!(unsol_out.rejected, None);
+    assert!(
+        unsol_out.outbound.is_empty(),
+        "unsolicited GossipDiff must not trigger Table::back reply"
+    );
+    // Resume point for peer 1 must still be 0 (not hijacked to forged cut 5).
+    let dig_after_unsol = node.build_digest(1);
+    let Body::GossipDigest { ref digest, .. } = dig_after_unsol.message.body else {
+        panic!("expected GossipDigest");
+    };
+    assert_eq!(
+        u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]),
+        0,
+        "unsolicited GossipDiff must not overwrite digest_resume"
+    );
+    // Now that we sent a digest to peer 1, ONE span-carrying diff IS solicited
+    // (advancing resume to 5 and sending Table::back), while a duplicate replay is not.
+    let solicited_out = node.handle_peer_message(&unsolicited_diff, 13_000_000_000, &[1, 2]);
+    assert_eq!(solicited_out.outbound.len(), 1);
+    let replay_out = node.handle_peer_message(&unsolicited_diff, 13_100_000_000, &[1, 2]);
+    assert!(
+        replay_out.outbound.is_empty(),
+        "duplicate span-carrying diff after solicited reply must not trigger another Table::back"
+    );
+    let dig_after_sol = node.build_digest(1);
+    let Body::GossipDigest { ref digest, .. } = dig_after_sol.message.body else {
+        panic!("expected GossipDigest");
+    };
+    assert_eq!(
+        u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]),
+        5,
+        "solicited GossipDiff must advance digest_resume to cut point"
+    );
+
+    // Intra-batch ascending-epoch & node-mark deduplication: a push batch
+    // carrying 3 ascending epochs for partition 0 and 2 ascending entries for
+    // node 2 must relay ONLY the final winning entry of each (zero amplification).
+    let e1 = make_entry(0, 0, 1, Some(1), Some(0), &[0, 1, 2]);
+    let e2 = make_entry(0, 0, 2, Some(1), Some(1), &[0, 1, 2]);
+    let e3 = make_entry(0, 0, 3, Some(2), Some(2), &[0, 1, 2]);
+    let n_v1 = NodeEntry::new(2, 1, 1, true, false, Vec::new()).unwrap();
+    let n_v2 = NodeEntry::new(2, 2, 2, false, true, Vec::new()).unwrap();
+    let mut multi_raw = Vec::new();
+    multi_raw.extend_from_slice(&0u32.to_le_bytes());
+    multi_raw.extend_from_slice(&u32::MAX.to_le_bytes());
+    put_var(&mut multi_raw, 0); // 0 spans
+    put_var(&mut multi_raw, 3); // 3 partition entries for partition 0
+    for e in [&e1, &e2, &e3] {
+        put_var(&mut multi_raw, e.bytes().len() as u64);
+        multi_raw.extend_from_slice(e.bytes());
+    }
+    put_var(&mut multi_raw, 2); // 2 node entries for node 2
+    for n in [&n_v1, &n_v2] {
+        put_var(&mut multi_raw, n.bytes().len() as u64);
+        multi_raw.extend_from_slice(n.bytes());
+    }
+    let multi_push = Message::new(
+        888,
+        0,
+        1,
+        0,
+        Body::GossipPush {
+            payload: Bytes::from(multi_raw),
+        },
+    );
+    let dedup_out = node.handle_peer_message(&multi_push, 14_000_000_000, &[1, 3]);
+    assert_eq!(dedup_out.rejected, None);
+    assert_eq!(dedup_out.adopted_partitions, vec![0]);
+    assert_eq!(dedup_out.adopted_nodes, vec![2]);
+    assert_eq!(dedup_out.outbound.len(), 1);
+    assert_eq!(dedup_out.outbound[0].to, 3);
+    let Body::GossipPush { ref payload } = dedup_out.outbound[0].message.body else {
+        panic!("expected relayed GossipPush");
+    };
+    let relayed = Entries::decode(payload).unwrap();
+    assert_eq!(relayed.entries(), &[e3]);
+    assert_eq!(relayed.nodes(), &[n_v2]);
 }
 
 // ---------------------------------------------------------------------------

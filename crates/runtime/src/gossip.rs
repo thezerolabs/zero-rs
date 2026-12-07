@@ -131,7 +131,8 @@ pub struct GossipStats {
     pub dropped_self: u64,
     /// Peer gossip frames dropped due to malformed placement bytes or mismatched `P`.
     pub dropped_malformed: u64,
-    /// Peer gossip frames dropped because payload exceeded wire/answer bounds.
+    /// Peer gossip frames dropped (or outbound digest answers suppressed)
+    /// because payload exceeded wire or digest answer bounds.
     pub dropped_oversized: u64,
     /// Successful atomic `fleet.hints` flushes.
     pub hint_saves: u64,
@@ -482,6 +483,7 @@ pub struct PlacementGossip {
     cfg: GossipConfig,
     stats: GossipStats,
     digest_resume: BTreeMap<NodeId, u32>,
+    awaiting_diff: BTreeSet<NodeId>,
     last_digest_answered_ns: BTreeMap<NodeId, Nanos>,
     digest_rr_cursor: usize,
     last_saved_version: u64,
@@ -503,6 +505,9 @@ impl PlacementGossip {
         hint_stats: Option<&FleetHintStats>,
         cfg: GossipConfig,
     ) -> Result<PlacementGossip, FleetError> {
+        if node_id == u16::MAX {
+            return Err(FleetError::Invalid("node_id 65535 is reserved"));
+        }
         fleet.validate()?;
         let own_vec: Vec<Entry> = own_records.into_iter().collect();
         let held_partitions: BTreeSet<PartitionId> = own_vec.iter().map(Entry::partition).collect();
@@ -522,6 +527,7 @@ impl PlacementGossip {
             cfg,
             stats: GossipStats::default(),
             digest_resume: BTreeMap::new(),
+            awaiting_diff: BTreeSet::new(),
             last_digest_answered_ns: BTreeMap::new(),
             digest_rr_cursor: 0,
             last_saved_version,
@@ -530,14 +536,19 @@ impl PlacementGossip {
     }
 
     /// Creates a [`PlacementGossip`] instance around an already-seeded [`Table`].
+    ///
+    /// Rejects reserved `node_id == 65,535` (`u16::MAX`).
     pub fn new(
         node_id: NodeId,
         cluster_id: u64,
         routing_seed: RoutingSeed,
         table: Table,
         cfg: GossipConfig,
-    ) -> PlacementGossip {
-        PlacementGossip {
+    ) -> Result<PlacementGossip, PlacementError> {
+        if node_id == u16::MAX {
+            return Err(PlacementError::Invalid("node_id 65535 is reserved"));
+        }
+        Ok(PlacementGossip {
             node_id,
             cluster_id,
             routing_seed,
@@ -546,11 +557,12 @@ impl PlacementGossip {
             cfg,
             stats: GossipStats::default(),
             digest_resume: BTreeMap::new(),
+            awaiting_diff: BTreeSet::new(),
             last_digest_answered_ns: BTreeMap::new(),
             digest_rr_cursor: 0,
             last_saved_version: 0,
             last_hint_flush_ns: None,
-        }
+        })
     }
 
     /// Local node identifier.
@@ -777,6 +789,7 @@ impl PlacementGossip {
     pub fn build_digest(&mut self, peer: NodeId) -> GossipOutbound {
         let resume = self.digest_resume.get(&peer).copied().unwrap_or(0);
         let digest = self.table.digest(resume).encode();
+        self.awaiting_diff.insert(peer);
         self.stats.digests_sent = self.stats.digests_sent.saturating_add(1);
         GossipOutbound {
             to: peer,
@@ -961,18 +974,26 @@ impl PlacementGossip {
         };
         self.stats.diffs_received = self.stats.diffs_received.saturating_add(1);
 
-        // Compute what the peer lacks before adopting its entries.
-        let back = self.table.back(&diff);
-
-        // Only advance the digest resume point for answers carrying spans (not
-        // span-less back-fill replies).
-        if !diff.spans().is_empty() {
+        // Only compute a back-fill reply and advance `digest_resume` when this
+        // span-carrying diff answers an outstanding `GossipDigest` sent to
+        // `from`. Unsolicited span-carrying diffs still merge any higher-ranked
+        // entries they carry, but cannot hijack `digest_resume` or trigger
+        // unthrottled `Table::back` replies.
+        let solicited = !diff.spans().is_empty() && self.awaiting_diff.remove(&from);
+        let back = if solicited {
+            Some(self.table.back(&diff))
+        } else {
+            None
+        };
+        if solicited {
             self.digest_resume.insert(from, diff.cut().unwrap_or(0));
         }
 
         let (relay_entries, relay_nodes) = self.apply_remote_entries(&diff, outcome);
 
-        if !back.entries().is_empty() || !back.nodes().is_empty() {
+        if let Some(back) = back
+            && (!back.entries().is_empty() || !back.nodes().is_empty())
+        {
             let encoded = back.encode();
             if encoded.len() <= max_diff {
                 self.stats.diffs_sent = self.stats.diffs_sent.saturating_add(1);
@@ -999,8 +1020,9 @@ impl PlacementGossip {
         batch: &Entries,
         outcome: &mut GossipHandleOutcome,
     ) -> (Vec<Entry>, Vec<NodeEntry>) {
-        let mut relay_entries = Vec::new();
-        let mut relay_nodes = Vec::new();
+        let mut adopted_parts = BTreeSet::new();
+        let mut adopted_nodes = BTreeSet::new();
+        let mut relay_node_ids = BTreeSet::new();
 
         for entry in batch.entries() {
             let p = entry.partition();
@@ -1015,8 +1037,7 @@ impl PlacementGossip {
                 Ok(merged) => {
                     self.record_merged(merged);
                     if merged == Merged::Adopted {
-                        outcome.adopted_partitions.push(p);
-                        relay_entries.push(entry.clone());
+                        adopted_parts.insert(p);
                     }
                 }
                 Err(_) => {
@@ -1034,10 +1055,28 @@ impl PlacementGossip {
             let merged = self.table.merge_node(node_entry.clone(), Source::Sent);
             self.record_merged(merged);
             if merged == Merged::Adopted {
-                outcome.adopted_nodes.push(node_entry.node());
+                adopted_nodes.insert(node_entry.node());
                 if marks_changed {
-                    relay_nodes.push(node_entry.clone());
+                    relay_node_ids.insert(node_entry.node());
                 }
+            }
+        }
+
+        let mut relay_entries = Vec::with_capacity(adopted_parts.len());
+        for p in adopted_parts {
+            outcome.adopted_partitions.push(p);
+            if let Some(slot) = self.table.get(p) {
+                relay_entries.push(slot.entry().clone());
+            }
+        }
+
+        let mut relay_nodes = Vec::with_capacity(relay_node_ids.len());
+        for n in adopted_nodes {
+            outcome.adopted_nodes.push(n);
+            if relay_node_ids.contains(&n)
+                && let Some(slot) = self.table.node(n)
+            {
+                relay_nodes.push(slot.entry().clone());
             }
         }
 
