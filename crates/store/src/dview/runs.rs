@@ -17,7 +17,7 @@
 //!
 //! When level 0 reaches `level0_runs` files, or when any lower level
 //! (`1..MAX_LEVELS - 1`) exceeds its geometric target size (`level0_runs *
-//! run_bytes * level_ratio^(level - 1)`), [`RunBack::step`] executes one merge
+//! run_bytes * level_ratio^(level - 1)`), [`Back::step`] executes one merge
 //! job at a time under the caller's byte budget (read plus written bytes).
 //! Non-overlapping runs are promoted by updating the manifest alone (keeping
 //! their delete marks and skipping level-0 runs that overlap any older level-0
@@ -1260,7 +1260,6 @@ impl Back for RunBack {
                         lower,
                         drop_deletes,
                         cursor_key,
-                        ..
                     } => {
                         if ctx.remaining() == 0 && !ctx.allow_oversized() {
                             break;
@@ -1321,7 +1320,6 @@ impl Back for RunBack {
                     lower,
                     drop_deletes,
                     cursor_key,
-                    ..
                 } => {
                     self.merge = Some(PendingMerge::new(
                         source,
@@ -1834,9 +1832,9 @@ impl Back for TestRunBack {
             .into());
         }
         let Some(pending) = self.pending_bytes else {
-            let owed = self.inner.step(budget)?;
+            let res = self.inner.step(budget);
             self.refresh_version();
-            return Ok(owed);
+            return res;
         };
         let (held, failing) = {
             let mut h = self.hooks.lock();
@@ -1871,14 +1869,15 @@ impl Back for TestRunBack {
             ))
             .into());
         }
-        let owed = self.inner.step(budget)?;
-        if self.inner.flush.is_none() {
+        let installs_before = self.inner.installs;
+        let res = self.inner.step(budget);
+        if self.inner.installs > installs_before || (res.is_ok() && self.inner.flush.is_none()) {
             self.pending_bytes = None;
             self.reported_position = self.inner.position();
             self.hooks.lock().position = self.reported_position.0;
         }
         self.refresh_version();
-        Ok(owed)
+        res
     }
 
     fn ready(&self) -> bool {
@@ -1896,10 +1895,11 @@ impl Back for TestRunBack {
             self.hooks.wait_released();
             self.step(u64::MAX)?;
         }
-        self.inner.wait()?;
+        let res = self.inner.wait();
         self.reported_position = self.inner.position();
         self.hooks.lock().position = self.reported_position.0;
         self.refresh_version();
+        res?;
         if mem::take(&mut self.hooks.lock().full_after_wait) {
             return Err(StoreError::Full(
                 "the sorted-run store was made to find no room after it made its set durable"

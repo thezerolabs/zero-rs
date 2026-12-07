@@ -1148,7 +1148,7 @@ fn prepare_overlapping_l0_and_l1(
         let mut s = open_store(&disk, &base_cfg);
         s.commit(&b1, Lsn(1)).expect("b1");
         apply_model(&mut model, &b1);
-        // Temporarily open with level0_runs = 1? Wait: move all 4 into L1 by reopening.
+        // Reopen below with level0_runs = 1 to move all four runs into L1.
         assert_eq!(s.stats().frozen_bytes, 0);
     }
     {

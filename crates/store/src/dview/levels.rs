@@ -132,15 +132,14 @@ pub(crate) enum MergePlan {
         cursor_key: Option<Vec<u8>>,
     },
     /// Stream-merge `upper` (newest-first when `source == 0`, one run when
-    /// `source >= 1`) with disjoint `lower` (ascending key order in `target`)
-    /// into new strictly disjoint runs at `target` (`source + 1`).
+    /// `source >= 1`) with disjoint `lower` (ascending key order in
+    /// `source + 1`) into new strictly disjoint runs at `source + 1`.
     Rewrite {
         source: u8,
-        target: u8,
         upper: Vec<Arc<LazyRun>>,
         lower: Vec<Arc<LazyRun>>,
         /// Whether delete marks may be dropped (true iff no level strictly
-        /// deeper than `target` holds any run).
+        /// deeper than `source + 1` holds any run).
         drop_deletes: bool,
         /// Key used to advance the round-robin cursor when `source >= 1`.
         cursor_key: Option<Vec<u8>>,
@@ -272,7 +271,6 @@ impl LevelPicker {
         let drop_deletes = !has_runs_below(levels, 1);
         Some(MergePlan::Rewrite {
             source: 0,
-            target: 1,
             upper,
             lower,
             drop_deletes,
@@ -312,7 +310,6 @@ impl LevelPicker {
             let drop_deletes = !has_runs_below(levels, target);
             Some(MergePlan::Rewrite {
                 source,
-                target,
                 upper: vec![picked],
                 lower: overlapping,
                 drop_deletes,
@@ -409,13 +406,12 @@ mod tests {
         match picker.pick(&levels, false) {
             Some(MergePlan::Rewrite {
                 source,
-                target,
                 upper,
                 lower,
                 drop_deletes,
                 ..
             }) => {
-                assert_eq!((source, target), (0, 1));
+                assert_eq!(source, 0);
                 assert_eq!(
                     upper.iter().map(|r| r.run()).collect::<Vec<_>>(),
                     vec![3, 2]

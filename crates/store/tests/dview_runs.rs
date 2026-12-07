@@ -1377,7 +1377,7 @@ fn level0_stop_makes_next_freezing_commit_wait_and_counts_waits() {
         assert_eq!(read_all(&store), model);
     }
 
-    // Deleting every key and triggering L0 drain leaves 0 L1 runs cleanly.
+    // Deleting every key and triggering a level-0 stop wait reads as absent cleanly.
     let disk = SimDisk::new(650, SimClock::new(0));
     let cfg = small_runs_config(2);
     let mut store = open_runs(&disk, &cfg);

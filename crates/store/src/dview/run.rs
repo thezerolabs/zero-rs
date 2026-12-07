@@ -1172,13 +1172,23 @@ impl RunWriter {
             total = total.saturating_add(take as u64);
         }
 
-        if self.write_buf_pos >= self.write_buf.len() {
+        let keep_cap = self.config.write_buffer_bytes;
+        let rem = self.write_buf.len().saturating_sub(self.write_buf_pos);
+        if rem == 0 {
             self.write_buf_pos = 0;
-            let keep_cap = self.config.write_buffer_bytes;
             if self.write_buf.capacity() > keep_cap.saturating_mul(2) {
                 self.write_buf = Vec::with_capacity(keep_cap);
             } else {
                 self.write_buf.clear();
+            }
+        } else if self.write_buf_pos >= keep_cap && self.write_buf_pos >= rem {
+            self.write_buf.copy_within(self.write_buf_pos.., 0);
+            self.write_buf.truncate(rem);
+            self.write_buf_pos = 0;
+            if self.write_buf.capacity() > keep_cap.saturating_mul(2) && rem <= keep_cap {
+                let mut shrunk = Vec::with_capacity(keep_cap);
+                shrunk.extend_from_slice(&self.write_buf);
+                self.write_buf = shrunk;
             }
         }
         Ok(total)
@@ -2045,12 +2055,6 @@ enum LoadStep {
 }
 
 impl OwnedRunIter {
-    /// Returns the next `(key, value)` entry, where `value` is `None` for a
-    /// delete mark, or `Ok(None)` at the end of the range.
-    pub(crate) fn next_entry(&mut self) -> Result<Option<RunEntry<'_>>, RunError> {
-        self.core.next_entry(&self.reader)
-    }
-
     /// Returns the next `(key, value)` entry without reading more than
     /// `remaining` bytes from disk (or one indivisible block when
     /// `allow_oversized` is true and zero bytes were read yet in this call).
@@ -2622,4 +2626,87 @@ fn read_units(
         ));
     }
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use zr_io::{SimClock, SimDisk};
+
+    use super::*;
+
+    #[test]
+    fn flush_chunked_compacts_dead_prefix_when_pending_stays_nonzero() {
+        let disk = SimDisk::new(42, SimClock::new(0));
+        let dir = disk.dir("run");
+        let cfg = RunConfig {
+            unit_bytes: 4096,
+            block_bytes: 16 << 10,
+            run_bytes: 64 << 20,
+            filter_bits: 10,
+            filter_key: [7u8; 16],
+            write_buffer_bytes: 16 << 10,
+        };
+        let mut writer =
+            RunWriter::create(Arc::clone(&dir), 1, Lsn(1), Lsn(1), cfg).expect("create run writer");
+
+        const COUNT: u32 = 128;
+        const STEP: u64 = 12 << 10;
+        let mut partial_flushes = 0usize;
+        let mut max_cap = writer.write_buf.capacity();
+
+        for i in 0..COUNT {
+            let key = format!("k/{i:06}").into_bytes();
+            let val = vec![(i & 0xff) as u8; 15_000];
+            writer
+                .push_deferred(&key, Some(&val))
+                .expect("push deferred");
+            max_cap = max_cap.max(writer.write_buf.capacity());
+            while writer.pending_write_bytes() >= cfg.write_buffer_bytes as u64 {
+                let written = writer.flush_chunked(STEP).expect("flush chunk");
+                assert_eq!(written, STEP);
+                assert!(
+                    writer.pending_write_bytes() > 0,
+                    "pending must stay nonzero across step {partial_flushes}"
+                );
+                partial_flushes += 1;
+                max_cap = max_cap.max(writer.write_buf.capacity());
+            }
+        }
+        assert!(partial_flushes >= 128, "flushes={partial_flushes}");
+        assert!(
+            writer.bytes_written() >= 1_500_000,
+            "expected > 1.5 MiB written, got {}",
+            writer.bytes_written()
+        );
+        assert!(
+            max_cap <= cfg.write_buffer_bytes * 4,
+            "write_buf capacity grew to {max_cap} bytes (limit {})",
+            cfg.write_buffer_bytes * 4
+        );
+
+        writer.start_finish().expect("start finish");
+        let meta = loop {
+            match writer.step_finish(STEP, false).expect("step finish") {
+                FinishStep::Paused(_) => {}
+                FinishStep::Done { meta, .. } => break meta,
+            }
+        };
+        assert_eq!(meta.header.entries, u64::from(COUNT));
+
+        let reader =
+            RunReader::open_expected(&*dir, &meta, cfg.unit_bytes).expect("open written run");
+        reader.check(&cfg.filter_key).expect("check written run");
+        let mut it = reader.iter();
+        for i in 0..COUNT {
+            let expected_key = format!("k/{i:06}").into_bytes();
+            let expected_val = vec![(i & 0xff) as u8; 15_000];
+            let (k, v) = it
+                .next_entry()
+                .expect("read entry")
+                .expect("expected entry");
+            assert_eq!(k, expected_key.as_slice());
+            assert_eq!(v, Some(expected_val.as_slice()));
+        }
+        assert!(it.next_entry().expect("eof").is_none());
+    }
 }
