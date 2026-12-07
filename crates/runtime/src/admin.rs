@@ -748,6 +748,7 @@ impl PublishedNode {
     }
 }
 
+#[derive(Default)]
 struct QueueState {
     next_id: u64,
     running: Option<u64>,
@@ -755,19 +756,6 @@ struct QueueState {
     outcomes: VecDeque<(u64, Result<AdminOutcome, MembershipError>)>,
     stop: bool,
     exited: bool,
-}
-
-impl Default for QueueState {
-    fn default() -> Self {
-        Self {
-            next_id: 0,
-            running: None,
-            waiting: VecDeque::new(),
-            outcomes: VecDeque::new(),
-            stop: false,
-            exited: false,
-        }
-    }
 }
 
 /// Bounded queue and outcome ring shared between [`AdminHandle`] and the
