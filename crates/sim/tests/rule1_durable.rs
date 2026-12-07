@@ -147,6 +147,23 @@ impl Log for Hasty {
         Ok(())
     }
 
+    fn begin_change(&mut self, record: &[u8]) -> Result<(), LogError> {
+        while self.flying {
+            match self.inner.poll_append() {
+                Some(result) => {
+                    self.flying = false;
+                    result?;
+                }
+                None => self.clock.advance(10_000),
+            }
+        }
+        self.inner.begin_change(record)?;
+        self.flying = true;
+        self.last = self.last.next();
+        self.report = Some(self.last);
+        Ok(())
+    }
+
     fn poll_append(&mut self) -> Option<Result<Lsn, LogError>> {
         self.report.take().map(Ok)
     }

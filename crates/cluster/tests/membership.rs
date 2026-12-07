@@ -141,7 +141,11 @@ impl Pool {
                     .store
                     .pending
                     .push_back(op),
-                Output::Committed { .. } | Output::Installed { .. } | Output::Members { .. } => {}
+                Output::Committed { .. }
+                | Output::Installed { .. }
+                | Output::Members { .. }
+                | Output::Proposed { .. }
+                | Output::HandOut { .. } => {}
                 Output::ReadReady { id: rid, lsn } => self
                     .nodes
                     .get_mut(&id)

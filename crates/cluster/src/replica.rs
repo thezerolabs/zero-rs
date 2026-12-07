@@ -55,16 +55,20 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use zr_base::{Rng, crc32c};
+use zr_core::record::RecordView;
 use zr_core::{Lsn, Nanos, Records, Refusal, RefusalCode, Timestamp};
 use zr_wal::SuperblockState;
-use zr_wal::batch::{BatchHeader, batch_len, decode_batch_header, encode_batch};
+use zr_wal::batch::{BATCH_HEADER, BatchHeader, batch_len, decode_batch_header, encode_batch};
 
 use crate::config::{Config, MAX_REPLICAS, QueryMode};
 use crate::disk::{Boot, BootError, DiskDone, DiskOp, Found};
 use crate::log::{Entry, Log};
 use crate::members::{
-    AddressUse, AreaMark, EntryBody, GroupArea, GroupRecord, HealingMark, MemberRole, Members,
-    NO_NODE, check_replica_batch, header_hash, parse_marked_batch_body,
+    AddressUse, AreaMark, ChangeAccepted, ChangeError, ChangeKind, ENTRY_BODY_MAX, EntryBody,
+    GroupArea, GroupRecord, HealingMark, JoinDecision, JoinError, MAX_CHANGE_HOLD, MemberChange,
+    MemberRole, Members, MembersInfo, NO_NODE, NotConverging, OpenEntryInfo, PendingChangeInfo,
+    check_join, check_replica_batch, compute_first_view, decode_replica_batch_header,
+    encode_marked_batch, header_hash, parse_marked_batch_body, plan_member_change,
 };
 use crate::message::{Body, MarkedHeader, Message, StorePosition};
 
@@ -139,6 +143,25 @@ pub enum Output {
         role: MemberRole,
         /// Canonical little-endian encoded [`GroupRecord`] bytes.
         record: Bytes,
+    },
+    /// The proposed next-epoch member list emitted by the primary when a change
+    /// is registered or an open entry is inherited (`Some`), and cleared
+    /// (`None`) when the change ends, is dropped, or the view is left.
+    Proposed {
+        /// Active epoch of the primary emitting this proposal.
+        epoch: u32,
+        /// Canonical encoded [`Members`] bytes (via [`Members::decode`]), or
+        /// `None` when no change is active.
+        members: Option<Bytes>,
+    },
+    /// Canonical [`EntryBody`] bytes handed out by the primary once catch-up
+    /// and reachability pass, for the primary's engine to write as a standalone
+    /// group record via `Engine::change`.
+    HandOut {
+        /// Active epoch in which the body was prepared (`body.epoch == epoch + 1`).
+        epoch: u32,
+        /// Canonical encoded [`EntryBody`] bytes.
+        body: Bytes,
     },
     /// A snapshot taken at `lsn` was received from a peer and installed in
     /// the store, and the log now starts at or before the position after
@@ -225,6 +248,11 @@ pub struct Counters {
     /// Membership notices dropped as malformed, inconsistent with their header
     /// epoch, or unprovable against the log chain.
     pub bad_notices: u64,
+    /// Times the primary held client appends (`Overloaded`) so a registered
+    /// learner could close the remaining gap to the log head.
+    pub head_holds: u64,
+    /// Total nanoseconds spent holding client appends for a learner.
+    pub head_hold_ns: u64,
 }
 
 /// One batch of a replica's log, as the replica sees it.
@@ -290,6 +318,13 @@ enum Pending {
         stint: u64,
         from_crossing: bool,
     },
+    /// A read on a newly promoted primary to load an inherited open marked
+    /// entry batch from disk on cache miss before driving dual-quorum commit.
+    LoadOpenEntry {
+        first: u64,
+        hash: u64,
+        view: u64,
+    },
     Superblock(SuperblockState),
     /// A two-copy superblock write carrying an updated group area.
     SuperblockWithArea {
@@ -325,6 +360,65 @@ const MAX_RATE_TRACKED: usize = 64;
 
 /// Maximum distinct non-member nodes with an in-flight disk read at once.
 const MAX_NON_MEMBER_SERVING: usize = 16;
+
+/// Maximum learner progress samples kept for the head-hold rate window.
+const MAX_HOLD_SAMPLES: usize = 256;
+
+/// Progress tracked in memory by a primary for a registered incoming learner.
+#[derive(Clone, Debug)]
+struct LearnerTrack {
+    node: u16,
+    stint: u64,
+    held: u64,
+    heard: Option<Nanos>,
+    recovered_round: u64,
+    absorbed_batches: u64,
+    samples: VecDeque<(Nanos, u64, u64)>,
+    not_converging: Option<NotConverging>,
+}
+
+/// Entry body handed out to the primary's engine and not yet received via
+/// `Replica::submit_change`.
+#[derive(Clone, Debug)]
+struct HandedOut {
+    body: EntryBody,
+    bytes: Bytes,
+    view: u64,
+}
+
+/// In-memory membership change registered at the primary before its marked
+/// entry enters the log.
+#[derive(Clone, Debug)]
+struct PendingChange {
+    change: MemberChange,
+    proposed: Members,
+    hold: Nanos,
+    learner: Option<LearnerTrack>,
+    holding_since: Option<Nanos>,
+    hold_cooldown_until: Nanos,
+    handed_out: Option<HandedOut>,
+    retry_at_heartbeat: bool,
+    blocked_reason: Option<String>,
+}
+
+/// Non-member `(node, stint)` listed in an open marked entry (`Add`/`Replace`).
+#[derive(Copy, Clone, Debug)]
+struct OpenExtra {
+    node: u16,
+    stint: u64,
+    held: u64,
+    recovered_round: u64,
+}
+
+/// Open marked entry above `commit` currently driven by the primary for R3.
+#[derive(Clone, Debug)]
+struct OpenEntry {
+    q: u64,
+    hash: u64,
+    batch_view: u64,
+    body: EntryBody,
+    extra: Option<OpenExtra>,
+}
 
 /// Whether a body is a read-only log/snapshot request allowed across epochs
 /// and from non-members without mutating view, timer, ack, or hold state.
@@ -451,6 +545,9 @@ struct Adopting {
     clear_mark: bool,
     phase: AdoptPhase,
     install_lsn: Option<u64>,
+    /// True when the adopting replica was primary with no suffix truncated and
+    /// also leads the new epoch's first view, so its engine stays mounted.
+    stay_primary: bool,
 }
 
 /// Read-only cross-epoch fetch toward `(record.q, record.hash)` under a notice.
@@ -887,6 +984,24 @@ pub struct Replica {
     crossing: Option<Crossing>,
     /// Active strict two-phase R4 adoption (`Truncate` first, then `SuperblockWithArea`).
     adopting: Option<Adopting>,
+    /// Last time a real `PrepareOk` arrived from each member in this view
+    /// (`None` until heard; unlike `heard`, never seeded at view start).
+    peer_heard: Vec<Option<Nanos>>,
+    /// Total ordinary batches appended as primary (for learner catch-up rate).
+    batches_appended: u64,
+    /// In-memory registered membership change prior to entry append.
+    pending_change: Option<PendingChange>,
+    /// Open marked membership entry above `commit` driven by the primary.
+    open_entry: Option<OpenEntry>,
+    /// Position of an inherited open marked entry currently being read from disk.
+    loading_open_entry: Option<u64>,
+    /// Whether `Output::Proposed { members: Some(..) }` is currently active.
+    proposed_emitted: bool,
+    /// `(old_epoch, old_view)` when a primary stayed primary continuously across
+    /// an epoch adoption without leaving normal status or truncating batches.
+    continued_from: Option<(u32, u64)>,
+    /// Latest monotonic clock value observed from the caller.
+    last_now: Nanos,
     rng: Rng,
     status: Status,
     view: u64,
@@ -1185,6 +1300,14 @@ impl Replica {
             me_pos,
             crossing: None,
             adopting: None,
+            peer_heard: vec![None; n],
+            batches_appended: 0,
+            pending_change: None,
+            open_entry: None,
+            loading_open_entry: None,
+            proposed_emitted: false,
+            continued_from: None,
+            last_now: now,
             rng: Rng::new(config.seed ^ now.wrapping_mul(0x9e37_79b9_7f4a_7c15)),
             status: Status::ViewChange,
             view: 0,
@@ -1340,8 +1463,10 @@ impl Replica {
                     record: r.notice_bytes.clone(),
                 });
                 if r.member_role == MemberRole::Learner {
+                    r.anchored = false;
                     r.become_backup(now, out);
                 } else if r.member_role == MemberRole::Retired {
+                    r.anchored = false;
                     r.status = Status::Normal;
                     out.push(Output::Role {
                         epoch: r.record.epoch,
@@ -1518,6 +1643,7 @@ impl Replica {
     /// Lets time pass: heartbeats, timeouts, requests sent again, and
     /// reading back the log.
     pub fn tick(&mut self, now: Nanos, out: &mut Vec<Output>) {
+        self.last_now = self.last_now.max(now);
         if self.idle {
             return;
         }
@@ -1615,6 +1741,7 @@ impl Replica {
 
     /// Takes a message from a peer.
     pub fn receive(&mut self, now: Nanos, message: Message, out: &mut Vec<Output>) {
+        self.last_now = self.last_now.max(now);
         let Message {
             cluster_id,
             partition,
@@ -1766,7 +1893,19 @@ impl Replica {
                 if is_read_only(&body) {
                     self.serve_read_only(now, from, view, false, body, out);
                 } else if let Body::Recovery { nonce } = body {
-                    self.on_recovery(from, false, nonce, out);
+                    if self.on_learner_recovery(now, from, stint, out) {
+                        self.on_recovery(from, false, nonce, out);
+                    }
+                } else if let Body::PrepareOk {
+                    head, hash, round, ..
+                } = body
+                {
+                    if view < self.record.first_view || view > LAST_VIEW {
+                        self.counters.anomalies += 1;
+                        return;
+                    }
+                    self.on_learner_prepare_ok(now, from, stint, view, head, hash, round);
+                    self.progress(now, out);
                 }
                 return;
             }
@@ -1873,6 +2012,7 @@ impl Replica {
             } => {
                 if self.on_prepare_ok(from_pos, view, head, hash, round, lease) {
                     self.heard[from_pos] = now;
+                    self.peer_heard[from_pos] = Some(now);
                 }
             }
             Body::Commit { .. } => self.on_commit(now, from, view, body, out),
@@ -2321,9 +2461,18 @@ impl Replica {
             self.begin_r10(now, rec, raw, MemberRole::Learner, None, out);
             return;
         }
+        // A trusted learner promoted to member with no lost-superblock mark
+        // never acted in `rec.epoch` before (both superblock copies say Learner
+        // in an earlier epoch) and may adopt by R4 once it holds `(q, hash)`.
+        let learner_promoting = self.member_role == MemberRole::Learner
+            && new_role == MemberRole::Member
+            && self.epoch_durable()
+            && self.mark == AreaMark::None;
         // Unanchored, recovering, or still healing: enter the new epoch via R10
         // (or retire immediately if no longer listed under our own stint).
-        if !self.anchored || self.sb_durable.recovering || self.mark == AreaMark::Healing {
+        if !learner_promoting
+            && (!self.anchored || self.sb_durable.recovering || self.mark == AreaMark::Healing)
+        {
             if new_role == MemberRole::Retired {
                 self.retire_to(rec, raw, out);
             } else {
@@ -3167,6 +3316,7 @@ impl Replica {
             clear_mark: true,
             phase: AdoptPhase::Writing { sb_seq },
             install_lsn: None,
+            stay_primary: false,
         });
     }
 
@@ -3190,26 +3340,34 @@ impl Replica {
         {
             return;
         }
-        self.crossing = None;
-        self.transfer = None;
-        self.verifying_notice = None;
-        self.stop_acting_in_old_epoch(out);
-        if self.status != Status::Crossing {
-            self.status = Status::Crossing;
-            out.push(Output::Role {
-                epoch: self.record.epoch,
-                view: self.view,
-                role: Role::Recovering,
-            });
-        }
-        let base_at = self.log.base();
-        let base_hash = self.log.base_hash().unwrap_or(0);
         let has_above = self.log.head() > commit_at
             || self
                 .past
                 .range(commit_at.saturating_add(1)..)
                 .next()
                 .is_some();
+        let stay_primary = self.is_primary()
+            && new_role == MemberRole::Member
+            && record.epoch == self.record.epoch.saturating_add(1)
+            && record.members.primary_of(record.first_view) == self.cfg.replica
+            && install_lsn.is_none()
+            && !has_above;
+        self.crossing = None;
+        self.transfer = None;
+        self.verifying_notice = None;
+        self.stop_acting_in_old_epoch(out);
+        if self.status != Status::Crossing {
+            self.status = Status::Crossing;
+            if !stay_primary {
+                out.push(Output::Role {
+                    epoch: self.record.epoch,
+                    view: self.view,
+                    role: Role::Recovering,
+                });
+            }
+        }
+        let base_at = self.log.base();
+        let base_hash = self.log.base_hash().unwrap_or(0);
         if has_above {
             // Strict R4 order: cut everything above `commit_at` FIRST and wait for
             // `DiskDone::Done` before issuing the adopting superblock pair.
@@ -3234,6 +3392,7 @@ impl Replica {
                 clear_mark,
                 phase: AdoptPhase::Cutting { cut_seq },
                 install_lsn,
+                stay_primary: false,
             });
         } else {
             self.adopting = Some(Adopting {
@@ -3247,6 +3406,7 @@ impl Replica {
                 clear_mark,
                 phase: AdoptPhase::Writing { sb_seq: 0 },
                 install_lsn,
+                stay_primary,
             });
             self.issue_adoption_superblock(out);
         }
@@ -3289,6 +3449,12 @@ impl Replica {
         self.round = 0;
         self.leases = vec![0; n];
         self.heard = vec![now; n];
+        self.peer_heard = vec![None; n];
+        self.pending_change = None;
+        self.open_entry = None;
+        self.loading_open_entry = None;
+        self.proposed_emitted = false;
+        self.continued_from = None;
         self.sent.clear();
         self.blocked_since = None;
         self.promised_until = 0;
@@ -3329,6 +3495,9 @@ impl Replica {
                 notify.insert(m.node);
             }
         }
+        let old_epoch = self.record.epoch;
+        let old_view = self.view;
+        let stay_primary = ad.stay_primary;
         let old_commit = self.commit;
         self.crossing = None;
         self.verifying_notice = None;
@@ -3390,6 +3559,9 @@ impl Replica {
             }
             MemberRole::Member if self.primary_of(self.view) == self.cfg.replica => {
                 self.become_primary(now, out);
+                if stay_primary {
+                    self.continued_from = Some((old_epoch, old_view));
+                }
             }
             MemberRole::Member => {
                 self.become_backup(now, out);
@@ -3469,6 +3641,7 @@ impl Replica {
 
     /// Takes the report of the oldest disk operation not yet reported.
     pub fn disk_done(&mut self, now: Nanos, done: DiskDone, out: &mut Vec<Output>) {
+        self.last_now = self.last_now.max(now);
         if self.status == Status::Stopped {
             return;
         }
@@ -3569,6 +3742,13 @@ impl Replica {
                     out,
                 );
             }
+            Pending::LoadOpenEntry { first, hash, view } => {
+                let bytes = match done {
+                    DiskDone::Read(b) => b,
+                    _ => None,
+                };
+                self.load_open_entry_done(seq, first, hash, view, bytes, out);
+            }
             Pending::Read { first, serve } => {
                 let bytes = match done {
                     DiskDone::Read(b) => b,
@@ -3643,6 +3823,7 @@ impl Replica {
     /// is counted where its position is below what the release was asked
     /// for; a release that passes a hold over does not count it.
     pub fn release(&mut self, now: Nanos, upto: Lsn, out: &mut Vec<Output>) {
+        self.last_now = self.last_now.max(now);
         if self.status == Status::Stopped {
             return;
         }
@@ -3802,10 +3983,19 @@ impl Replica {
     /// once [`Output::Committed`] reaches that position and the chain hash
     /// there is still the one [`Replica::hash_at`] gives now.
     pub fn submit(&mut self, records: &Records, out: &mut Vec<Output>) -> Result<Lsn, Refusal> {
+        if self.adopting.as_ref().is_some_and(|a| a.stay_primary) {
+            return Err(Refusal::overloaded(1));
+        }
         if !self.is_primary() {
             return Err(self.not_leader());
         }
-        if self.log.has_marked_after(self.commit.max(self.record.q)) || self.adopting.is_some() {
+        if self.log.has_marked_after(self.commit.max(self.record.q))
+            || self.adopting.is_some()
+            || self
+                .pending_change
+                .as_ref()
+                .is_some_and(|p| p.holding_since.is_some())
+        {
             return Err(Refusal::overloaded(1));
         }
         if records.is_empty() {
@@ -3839,23 +4029,447 @@ impl Replica {
         let h = decode_batch_header(&frame)
             .map_err(|_| Refusal::new(RefusalCode::Internal, "a new batch failed its checks"))?;
         self.append(h, frame.clone(), out);
+        self.batches_appended = self.batches_appended.saturating_add(1);
         let commit = self.commit;
-        self.send_all(
-            Body::Prepare {
-                commit,
-                commit_mem: commit,
-                want: 0,
-                frame,
-            },
-            out,
-        );
+        let body = Body::Prepare {
+            commit,
+            commit_mem: commit,
+            want: 0,
+            frame,
+        };
+        self.send_all_with_learner(body, out);
         Ok(h.last())
+    }
+
+    /// Registers a single-step membership `change` at the primary (in memory
+    /// only) with maximum head-hold duration `hold` (`0` to [`MAX_CHANGE_HOLD`]).
+    ///
+    /// Returns [`ChangeAccepted::Done`] when the active record already reflects
+    /// `change` by node and stint, [`ChangeAccepted::UnderWay`] when registered
+    /// or repeated identically, or a [`ChangeError`] describing the refusal.
+    ///
+    /// Once catch-up and reachability pass, the replica emits
+    /// [`Output::HandOut`] with the canonical [`EntryBody`]. An engine call
+    /// accepting that body (`Ok(lsn)`) does not guarantee commit: if the engine
+    /// stops or steps down before adoption finishes, the change may or may not
+    /// be in the log, and the group decides strictly from the log.
+    pub fn change(
+        &mut self,
+        now: Nanos,
+        change: MemberChange,
+        hold: Nanos,
+        out: &mut Vec<Output>,
+    ) -> Result<ChangeAccepted, ChangeError> {
+        self.last_now = self.last_now.max(now);
+        if hold > MAX_CHANGE_HOLD {
+            return Err(ChangeError::InvalidHold);
+        }
+        if self.adopting.as_ref().is_some_and(|a| a.stay_primary) {
+            return Err(ChangeError::EntryOpen);
+        }
+        if !self.is_primary() {
+            return Err(ChangeError::NotPrimary {
+                leader: self.leader(),
+            });
+        }
+        if self.cfg.replicates_blobs {
+            return Err(ChangeError::BlobsUnsupported);
+        }
+        if let Some(pending) = &self.pending_change {
+            if pending.handed_out.is_some() {
+                return Err(ChangeError::HandedOut);
+            }
+            if pending.change == change {
+                return Ok(ChangeAccepted::UnderWay);
+            }
+            return Err(ChangeError::AnotherInProgress);
+        }
+        if self.log.has_marked_after(self.commit.max(self.record.q))
+            || self.open_entry.is_some()
+            || self.adopting.is_some()
+        {
+            return Err(ChangeError::EntryOpen);
+        }
+        let Some(proposed) = plan_member_change(&self.members, self.cfg.replica, &change)? else {
+            return Ok(ChangeAccepted::Done);
+        };
+        let next_epoch = self
+            .record
+            .epoch
+            .checked_add(1)
+            .ok_or(ChangeError::EpochExhausted)?;
+        if self.view >= LAST_VIEW {
+            return Err(ChangeError::LastView);
+        }
+        let first_view = compute_first_view(&self.members, &proposed, self.cfg.replica, self.view)
+            .ok_or(ChangeError::LastView)?;
+        let preview = EntryBody {
+            kind: change.kind(),
+            epoch: next_epoch,
+            first_view,
+            members: proposed.clone(),
+        };
+        let body_len = preview.to_bytes().len();
+        if body_len > ENTRY_BODY_MAX || BATCH_HEADER + 4 + 12 + body_len > self.cfg.max_batch_bytes
+        {
+            return Err(ChangeError::BodyTooLarge);
+        }
+        let learner = change.learner().map(|m| {
+            let mut samples = VecDeque::with_capacity(16);
+            samples.push_back((now, 0, self.batches_appended));
+            LearnerTrack {
+                node: m.node,
+                stint: m.stint,
+                held: 0,
+                heard: None,
+                recovered_round: 0,
+                absorbed_batches: 0,
+                samples,
+                not_converging: None,
+            }
+        });
+        let proposed_bytes = proposed.to_bytes();
+        self.pending_change = Some(PendingChange {
+            change,
+            proposed,
+            hold,
+            learner,
+            holding_since: None,
+            hold_cooldown_until: 0,
+            handed_out: None,
+            retry_at_heartbeat: false,
+            blocked_reason: None,
+        });
+        self.proposed_emitted = true;
+        out.push(Output::Proposed {
+            epoch: self.record.epoch,
+            members: Some(proposed_bytes),
+        });
+        // Prompt a freshly registered learner with the current head right away.
+        if let Some(node) = self.extra_learner_node() {
+            self.send(
+                node,
+                Body::Commit {
+                    commit: self.commit,
+                    commit_mem: self.commit,
+                    head: self.log.head(),
+                    round: self.round,
+                },
+                out,
+            );
+        }
+        self.update_change_progress(now, out);
+        Ok(ChangeAccepted::UnderWay)
+    }
+
+    /// Forgets the currently registered membership change on this primary.
+    ///
+    /// Returns `Ok(true)` if a registration was dropped, `Ok(false)` if none
+    /// was registered, or refuses with [`ChangeError::HandedOut`] once the
+    /// entry body has been handed out to the engine (or
+    /// [`ChangeError::EntryOpen`] once the entry is in the log).
+    pub fn drop_change(&mut self, out: &mut Vec<Output>) -> Result<bool, ChangeError> {
+        if self.adopting.as_ref().is_some_and(|a| a.stay_primary) {
+            return Err(ChangeError::EntryOpen);
+        }
+        if !self.is_primary() {
+            return Err(ChangeError::NotPrimary {
+                leader: self.leader(),
+            });
+        }
+        if self.log.has_marked_after(self.commit.max(self.record.q))
+            || self.open_entry.is_some()
+            || self.adopting.is_some()
+        {
+            return Err(ChangeError::EntryOpen);
+        }
+        let Some(pending) = &self.pending_change else {
+            return Ok(false);
+        };
+        if pending.handed_out.is_some() {
+            return Err(ChangeError::HandedOut);
+        }
+        self.end_active_hold(self.last_now);
+        self.pending_change = None;
+        if self.proposed_emitted {
+            self.proposed_emitted = false;
+            out.push(Output::Proposed {
+                epoch: self.record.epoch,
+                members: None,
+            });
+        }
+        Ok(true)
+    }
+
+    /// Tells the primary that its engine refused the last [`Output::HandOut`]
+    /// (for example because no engine is mounted yet or no position remains).
+    ///
+    /// Forgets the hand-out while keeping the registration, records `reason`
+    /// for [`Replica::members`], and retries the hand-out check at the next
+    /// heartbeat.
+    pub fn change_refused(&mut self, reason: impl Into<String>, _out: &mut Vec<Output>) {
+        if let Some(pending) = self.pending_change.as_mut()
+            && pending.handed_out.is_some()
+        {
+            pending.handed_out = None;
+            pending.retry_at_heartbeat = true;
+            pending.blocked_reason = Some(reason.into());
+        }
+    }
+
+    /// Appends `record` as a standalone marked group-entry batch (`count == 1`,
+    /// flag bit 0 set) when it carries a version-1 group record (`0x04`) whose
+    /// body equals the canonical [`EntryBody`] currently handed out by this
+    /// primary, byte for byte.
+    ///
+    /// Called by [`crate::Feed::submit`] for [`zr_core::Log::begin_change`].
+    /// Returning `Ok(lsn)` appends the marked batch to the local log and sends
+    /// `Prepare` to both the old list and any incoming learner; the change
+    /// commits only after both majorities hold `lsn` durably and both adopting
+    /// superblock copies finish (never from the engine's `Ok` alone).
+    pub fn submit_change(&mut self, record: &[u8], out: &mut Vec<Output>) -> Result<Lsn, Refusal> {
+        if self.adopting.as_ref().is_some_and(|a| a.stay_primary) {
+            return Err(Refusal::overloaded(1));
+        }
+        if !self.is_primary() {
+            return Err(self.not_leader());
+        }
+        if self.log.has_marked_after(self.commit.max(self.record.q))
+            || self.open_entry.is_some()
+            || self.adopting.is_some()
+        {
+            return Err(Refusal::overloaded(1));
+        }
+        let Some(ho) = self
+            .pending_change
+            .as_ref()
+            .and_then(|p| p.handed_out.as_ref())
+            .filter(|ho| ho.view == self.view)
+        else {
+            return Err(Refusal::new(
+                RefusalCode::BadMessage,
+                "no membership change entry has been handed out in this view",
+            ));
+        };
+        let parsed = RecordView::parse(record).map_err(|_| {
+            Refusal::new(
+                RefusalCode::BadMessage,
+                "membership change record failed validation",
+            )
+        })?;
+        if parsed.body != Some(ho.bytes.as_ref()) {
+            return Err(Refusal::new(
+                RefusalCode::BadMessage,
+                "membership change record does not match the handed-out body",
+            ));
+        }
+        let len = BATCH_HEADER
+            .checked_add(4)
+            .and_then(|n| n.checked_add(record.len()))
+            .ok_or_else(|| {
+                Refusal::new(
+                    RefusalCode::TooLarge,
+                    "the batch is larger than a replica takes",
+                )
+            })?;
+        if len > self.cfg.max_batch_bytes {
+            return Err(Refusal::new(
+                RefusalCode::TooLarge,
+                "the batch is larger than a replica takes",
+            ));
+        }
+        let uncommitted = self.log.len() - self.log.index_after(self.commit);
+        if uncommitted >= self.cfg.pipeline
+            || self.log.len() >= self.cfg.max_batches
+            || !self.room()
+        {
+            return Err(Refusal::overloaded(1));
+        }
+        let head = self.log.head();
+        let Some(first) = head.checked_add(1).filter(|&p| p < u64::MAX) else {
+            return Err(Refusal::new(
+                RefusalCode::Internal,
+                "the log has no position left for another record",
+            ));
+        };
+        let Some(parent) = self.log.hash_at(head) else {
+            self.counters.anomalies += 1;
+            return Err(Refusal::new(
+                RefusalCode::Internal,
+                "the log's head has no chain hash",
+            ));
+        };
+        if let Err(why) = ho.body.check_one_step(&self.members, self.view) {
+            return Err(Refusal::new(RefusalCode::BadMessage, why));
+        }
+        let mut buf = Vec::with_capacity(len);
+        let hash = encode_marked_batch(&mut buf, first, self.view, parent, record);
+        let frame = Bytes::from(buf);
+        let (h, marked) = decode_replica_batch_header(&frame)
+            .map_err(|_| Refusal::new(RefusalCode::Internal, "a new entry failed its checks"))?;
+        if !marked {
+            return Err(Refusal::new(
+                RefusalCode::Internal,
+                "a new entry lost its group mark",
+            ));
+        }
+        // Fail any open read rounds immediately: once an entry is open in the
+        // log, no read may be answered until adoption (R7).
+        for r in self.reads.drain(..) {
+            out.push(Output::ReadFailed {
+                id: r.id,
+                refusal: Refusal::overloaded(1),
+            });
+        }
+        let Some(pending) = self.pending_change.take() else {
+            return Err(Refusal::new(
+                RefusalCode::Internal,
+                "missing pending change during entry submit",
+            ));
+        };
+        let Some(ho) = pending.handed_out else {
+            return Err(Refusal::new(
+                RefusalCode::Internal,
+                "missing handed-out body during entry submit",
+            ));
+        };
+        let extra = pending.learner.map(|l| OpenExtra {
+            node: l.node,
+            stint: l.stint,
+            held: l.held.min(head),
+            recovered_round: l.recovered_round,
+        });
+        self.append_marked(h, true, frame.clone(), out);
+        self.open_entry = Some(OpenEntry {
+            q: first,
+            hash,
+            batch_view: self.view,
+            body: ho.body,
+            extra,
+        });
+        let commit = self.commit;
+        let body = Body::Prepare {
+            commit,
+            commit_mem: commit,
+            want: 0,
+            frame,
+        };
+        self.send_all_with_learner(body, out);
+        Ok(Lsn(first))
+    }
+
+    /// Operator-facing membership summary for this replica.
+    pub fn members(&self) -> MembersInfo {
+        let pending = self.pending_change.as_ref().map(|p| PendingChangeInfo {
+            change: p.change.clone(),
+            proposed: p.proposed.clone(),
+            hold: p.hold,
+            holding: p.holding_since.is_some(),
+            learner_held: p.learner.as_ref().map(|l| l.held),
+            not_converging: p.learner.as_ref().and_then(|l| l.not_converging),
+            handed_out: p.handed_out.is_some(),
+            blocked_reason: p.blocked_reason.clone(),
+        });
+        let open_entry = self.open_entry.as_ref().map(|o| {
+            let mut waiting_old = Vec::new();
+            let mut old_have = 0usize;
+            for (j, m) in self.members.iter().enumerate() {
+                let h = if Some(j) == self.me_pos {
+                    self.held
+                } else {
+                    self.acks[j]
+                };
+                if h >= o.q {
+                    old_have += 1;
+                } else {
+                    waiting_old.push((m.node, m.stint));
+                }
+            }
+            let mut waiting_new = Vec::new();
+            let mut new_have = 0usize;
+            for m in o.body.members.iter() {
+                let h = if let Some(j) = self.members.position_of(m.node, m.stint) {
+                    if Some(j) == self.me_pos {
+                        self.held
+                    } else {
+                        self.acks[j]
+                    }
+                } else if let Some(ex) = o.extra
+                    && (ex.node, ex.stint) == (m.node, m.stint)
+                {
+                    ex.held
+                } else {
+                    0
+                };
+                if h >= o.q {
+                    new_have += 1;
+                } else {
+                    waiting_new.push((m.node, m.stint));
+                }
+            }
+            OpenEntryInfo {
+                position: o.q,
+                epoch: o.body.epoch,
+                batch_view: o.batch_view,
+                proposed: o.body.members.clone(),
+                waiting_old,
+                waiting_new,
+                old_have,
+                old_need: self.members.quorum(),
+                new_have,
+                new_need: o.body.members.quorum(),
+            }
+        });
+        MembersInfo {
+            record: self.record.clone(),
+            node: self.cfg.replica,
+            stint: self.stint,
+            role: self.member_role,
+            mark: self.mark,
+            survives: self.members.survives(),
+            wait_reason: self.wait_reason,
+            pending,
+            open_entry,
+        }
+    }
+
+    /// Evaluates whether this node may accept a learner join request carrying
+    /// `incoming`, based on its durable superblock group area.
+    pub fn check_join(&self, incoming: &GroupRecord) -> Result<JoinDecision, JoinError> {
+        let local = GroupArea {
+            role: self.member_role,
+            mark: self.mark,
+            node: self.cfg.replica,
+            stint: self.stint,
+            record: self.durable_record.clone(),
+        };
+        let existing = self.has_whole_record.then_some(&local);
+        check_join(self.cfg.replica, existing, incoming)
+    }
+
+    /// Returns whether this primary stayed primary continuously from
+    /// `(epoch, view)` across a durable epoch adoption without stepping down or
+    /// truncating any batch above the entry.
+    pub fn continued_from(&self, epoch: u32, view: u64) -> bool {
+        self.is_primary() && self.continued_from == Some((epoch, view))
+    }
+
+    /// Whether the primary is currently holding client appends (`Overloaded`)
+    /// so a registered learner can finish catching up.
+    pub fn is_holding_head(&self) -> bool {
+        self.pending_change
+            .as_ref()
+            .is_some_and(|p| p.holding_since.is_some())
     }
 
     /// Takes read `id`, if this replica is the primary. The read is
     /// answered by [`Output::ReadReady`] once it is safe (D318), or
     /// refused by [`Output::ReadFailed`] if the replica leaves the view.
     pub fn read(&mut self, now: Nanos, id: u64, out: &mut Vec<Output>) -> Result<(), Refusal> {
+        self.last_now = self.last_now.max(now);
+        if self.adopting.as_ref().is_some_and(|a| a.stay_primary) {
+            return Err(Refusal::overloaded(1));
+        }
         if !self.is_primary() {
             return Err(self.not_leader());
         }
@@ -3930,6 +4544,9 @@ impl Replica {
             Status::Normal if self.is_primary() => Role::Primary,
             Status::Normal => Role::Backup,
             Status::ViewChange => Role::ViewChange,
+            Status::Crossing if self.adopting.as_ref().is_some_and(|a| a.stay_primary) => {
+                Role::Primary
+            }
             Status::Recovering | Status::Crossing => Role::Recovering,
             Status::Stopped => Role::Stopped,
         }
@@ -4100,6 +4717,10 @@ impl Replica {
     /// The primary it follows, when it knows one: in normal status the
     /// primary of its view, which is itself when it is the primary.
     pub fn leader(&self) -> Option<u16> {
+        if self.status == Status::Crossing && self.adopting.as_ref().is_some_and(|a| a.stay_primary)
+        {
+            return Some(self.cfg.replica);
+        }
         (self.status == Status::Normal).then(|| self.primary_of(self.view))
     }
 
@@ -4474,7 +5095,10 @@ impl Replica {
             // the replica. Until then, its superblock is marked as
             // recovering, and says only where its log starts (D311,
             // D369).
-            if self.log_view == 0 || self.log_view != self.view {
+            if self.member_role != MemberRole::Member
+                || self.log_view == 0
+                || self.log_view != self.view
+            {
                 let Some(hash) = self.log.base_hash() else {
                     // Not known yet: a start finds where the log starts as
                     // this one did.
@@ -4915,6 +5539,8 @@ impl Replica {
     }
 
     fn stop(&mut self, out: &mut Vec<Output>) {
+        self.clear_proposed(out);
+        self.continued_from = None;
         self.status = Status::Stopped;
         for r in self.reads.drain(..) {
             out.push(Output::ReadFailed {
@@ -4931,6 +5557,9 @@ impl Replica {
 
     /// Forgets what belonged to the view being left.
     fn clear_view_state(&mut self, out: &mut Vec<Output>) {
+        self.clear_proposed(out);
+        self.peer_heard.fill(None);
+        self.continued_from = None;
         for r in self.reads.drain(..) {
             out.push(Output::ReadFailed {
                 id: r.id,
@@ -4991,6 +5620,8 @@ impl Replica {
             }
             Status::Normal => {
                 if self.is_primary() {
+                    self.ensure_open_entry(out);
+                    self.update_change_progress(now, out);
                     self.try_commit(now, out);
                 } else {
                     self.sync_progress(now, out);
@@ -5052,8 +5683,12 @@ impl Replica {
             head: self.log.head(),
             round: self.round,
         };
-        self.send_all(body, out);
+        self.send_all_with_learner(body, out);
         self.next_heartbeat = now + self.cfg.heartbeat;
+        if let Some(pending) = self.pending_change.as_mut() {
+            pending.retry_at_heartbeat = false;
+        }
+        self.sample_learner_and_eval(now, out);
     }
 
     fn try_commit(&mut self, now: Nanos, out: &mut Vec<Output>) {
@@ -5071,7 +5706,13 @@ impl Replica {
         if c > self.commit {
             self.set_commit(c, out);
         }
-        self.check_reads(now, out);
+        self.try_commit_open_entry(now, out);
+        if self.is_primary()
+            && !self.log.has_marked_after(self.commit.max(self.record.q))
+            && self.adopting.is_none()
+        {
+            self.check_reads(now, out);
+        }
     }
 
     /// The end of the batch that holds the newest snapshot of this
@@ -5408,7 +6049,34 @@ impl Replica {
     }
 
     fn ack(&mut self, now: Nanos, out: &mut Vec<Output>) {
-        if self.member_role != MemberRole::Member || !self.epoch_durable() {
+        if self.member_role == MemberRole::Retired || !self.epoch_durable() {
+            return;
+        }
+        if self.member_role == MemberRole::Learner {
+            let Some(s) = &self.sync else {
+                return;
+            };
+            let point = self.held.min(s.matched);
+            if point > self.sent_ack || self.echo {
+                let Some(hash) = self.log.hash_at(point) else {
+                    return;
+                };
+                // A learner never grants a read lease and never votes; it only
+                // acknowledges what its store durably holds (R6, R10).
+                let body = Body::PrepareOk {
+                    head: point,
+                    hash,
+                    round: self.seen_round,
+                    lease: 0,
+                    memory: point,
+                    memory_hash: hash,
+                    low_water: 0,
+                    store: StorePosition::NONE,
+                };
+                self.send(self.primary_of(self.view), body, out);
+                self.sent_ack = self.sent_ack.max(point);
+                self.echo = false;
+            }
             return;
         }
         if self.record.epoch > 0 && (!self.anchored || self.sb_durable.recovering) {
@@ -5936,6 +6604,7 @@ impl Replica {
         self.rounds.fill(0);
         self.leases.fill(0);
         self.heard.fill(now);
+        self.peer_heard.fill(None);
         self.sent.clear();
         self.view_head = self.log.head();
         self.counters.views_started += 1;
@@ -5952,6 +6621,7 @@ impl Replica {
         };
         self.send_all(body, out);
         self.next_heartbeat = now + self.cfg.heartbeat;
+        self.ensure_open_entry(out);
         self.try_commit(now, out);
     }
 
@@ -8303,9 +8973,13 @@ impl Replica {
             self.retire_to(rec, raw, out);
             return;
         }
+        let learner_promoting = self.member_role == MemberRole::Learner
+            && new_role == MemberRole::Member
+            && self.epoch_durable()
+            && self.mark == AreaMark::None
+            && rec.epoch == self.record.epoch.saturating_add(1);
         let can_r4 = rec.q <= id.base
-            && self.anchored
-            && !self.sb_durable.recovering
+            && (learner_promoting || (self.anchored && !self.sb_durable.recovering))
             && match self.mark {
                 AreaMark::None => true,
                 AreaMark::Healing => false,
@@ -8360,6 +9034,7 @@ impl Replica {
                     clear_mark: true,
                     phase: AdoptPhase::Cutting { cut_seq },
                     install_lsn: Some(id.lsn),
+                    stay_primary: false,
                 });
             } else {
                 self.begin_adoption(
@@ -8432,6 +9107,661 @@ impl Replica {
             record: raw,
         });
         self.begin_recovery(now, out);
+    }
+
+    // ----- Membership-change entry protocol -----
+
+    fn extra_learner_node(&self) -> Option<u16> {
+        if let Some(l) = self
+            .pending_change
+            .as_ref()
+            .and_then(|p| p.learner.as_ref())
+        {
+            return Some(l.node);
+        }
+        self.open_entry
+            .as_ref()
+            .and_then(|o| o.extra)
+            .map(|e| e.node)
+    }
+
+    fn send_all_with_learner(&self, body: Body, out: &mut Vec<Output>) {
+        if let Some(extra) = self.extra_learner_node() {
+            self.send_all(body.clone(), out);
+            self.send(extra, body, out);
+        } else {
+            self.send_all(body, out);
+        }
+    }
+
+    fn end_active_hold(&mut self, now: Nanos) {
+        if let Some(pending) = self.pending_change.as_mut()
+            && let Some(started) = pending.holding_since.take()
+        {
+            self.counters.head_hold_ns = self
+                .counters
+                .head_hold_ns
+                .saturating_add(now.saturating_sub(started));
+        }
+    }
+
+    fn clear_proposed(&mut self, out: &mut Vec<Output>) {
+        self.end_active_hold(self.last_now);
+        self.pending_change = None;
+        self.open_entry = None;
+        self.loading_open_entry = None;
+        if self.proposed_emitted {
+            self.proposed_emitted = false;
+            out.push(Output::Proposed {
+                epoch: self.record.epoch,
+                members: None,
+            });
+        }
+    }
+
+    fn learner_distance_batches(&self, held: u64) -> u64 {
+        let base = self.log.base();
+        if held < base {
+            (self.log.len() as u64).saturating_add(base - held)
+        } else {
+            self.log.len().saturating_sub(self.log.index_after(held)) as u64
+        }
+    }
+
+    fn on_learner_recovery(
+        &mut self,
+        now: Nanos,
+        from: u16,
+        stint: u64,
+        out: &mut Vec<Output>,
+    ) -> bool {
+        if !self.is_primary() {
+            return true;
+        }
+        let next_round = self.round.saturating_add(1);
+        let mut mismatch = false;
+        let mut matched = false;
+        if let Some(l) = self
+            .pending_change
+            .as_mut()
+            .and_then(|p| p.learner.as_mut())
+            && l.node == from
+        {
+            if l.stint != stint {
+                mismatch = true;
+            } else {
+                l.held = 0;
+                l.recovered_round = next_round;
+                matched = true;
+            }
+        }
+        if !mismatch
+            && !matched
+            && let Some(ex) = self.open_entry.as_mut().and_then(|o| o.extra.as_mut())
+            && ex.node == from
+        {
+            if ex.stint != stint {
+                mismatch = true;
+            } else {
+                ex.held = 0;
+                ex.recovered_round = next_round;
+            }
+        }
+        if mismatch {
+            self.counters.stint_mismatches += 1;
+            self.send_notice(now, from, out);
+            return false;
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_learner_prepare_ok(
+        &mut self,
+        now: Nanos,
+        from: u16,
+        stint: u64,
+        view: u64,
+        head: u64,
+        hash: u64,
+        round: u64,
+    ) {
+        if !self.is_primary() || view != self.view {
+            return;
+        }
+        let base = self.log.base();
+        let hash_matches = self.log.hash_at(head) == Some(hash);
+        if let Some(l) = self
+            .pending_change
+            .as_mut()
+            .and_then(|p| p.learner.as_mut())
+            && l.node == from
+        {
+            if l.stint != stint {
+                self.counters.stint_mismatches += 1;
+                return;
+            }
+            l.heard = Some(now);
+            if round >= l.recovered_round && head > l.held && hash_matches {
+                let new_idx = self.log.index_after(head) as u64;
+                let delta = if l.held < base {
+                    1u64.saturating_add(new_idx)
+                } else {
+                    new_idx.saturating_sub(self.log.index_after(l.held) as u64)
+                };
+                l.held = head;
+                l.absorbed_batches = l.absorbed_batches.saturating_add(delta);
+            }
+            return;
+        }
+        if let Some(ex) = self.open_entry.as_mut().and_then(|o| o.extra.as_mut())
+            && ex.node == from
+        {
+            if ex.stint != stint {
+                self.counters.stint_mismatches += 1;
+                return;
+            }
+            if round >= ex.recovered_round && head > ex.held && hash_matches {
+                ex.held = head;
+            }
+        }
+    }
+
+    fn expire_or_end_hold(&mut self, now: Nanos) {
+        let two_hb = self.cfg.heartbeat.saturating_mul(2);
+        let pipeline = self.cfg.pipeline as u64;
+        let base = self.log.base();
+        let Some((started, hold, learner_info)) = self.pending_change.as_ref().and_then(|p| {
+            let s = p.holding_since?;
+            Some((s, p.hold, p.learner.as_ref().map(|l| (l.heard, l.held))))
+        }) else {
+            return;
+        };
+        let clause1_ok = match learner_info {
+            None => true,
+            Some((heard, held)) => {
+                heard.is_some_and(|t| now.saturating_sub(t) <= two_hb)
+                    && held >= base
+                    && self.learner_distance_batches(held) <= pipeline
+            }
+        };
+        if clause1_ok {
+            self.end_active_hold(now);
+        } else if now >= started.saturating_add(hold) {
+            self.end_active_hold(now);
+            if let Some(p) = self.pending_change.as_mut() {
+                p.hold_cooldown_until = now.saturating_add(hold.saturating_mul(8));
+            }
+        }
+    }
+
+    fn sample_learner_and_eval(&mut self, now: Nanos, out: &mut Vec<Output>) {
+        if !self.is_primary() {
+            return;
+        }
+        self.expire_or_end_hold(now);
+        let two_hb = self.cfg.heartbeat.saturating_mul(2);
+        let pipeline = self.cfg.pipeline as u64;
+        let base = self.log.base();
+        let log_len = self.log.len() as u64;
+        let appended = self.batches_appended;
+        let hb = self.cfg.heartbeat;
+        let mut started_hold = false;
+
+        if let Some(p) = self.pending_change.as_mut()
+            && p.handed_out.is_none()
+            && let Some(l) = p.learner.as_mut()
+        {
+            let hold = p.hold;
+            let window = if hold > 0 {
+                hold
+            } else {
+                hb.saturating_mul(4).max(1)
+            };
+            let step = hb.max(hold / 128).max(1);
+            if l.samples
+                .back()
+                .is_none_or(|&(t, ..)| now >= t.saturating_add(step))
+            {
+                l.samples.push_back((now, l.absorbed_batches, appended));
+            }
+            let cutoff = now.saturating_sub(window);
+            while l.samples.len() > MAX_HOLD_SAMPLES
+                || (l.samples.len() >= 2 && l.samples[1].0 <= cutoff)
+            {
+                l.samples.pop_front();
+            }
+            let learner_heard = l.heard.is_some_and(|t| now.saturating_sub(t) <= two_hb);
+            let distance = if l.held < base {
+                log_len.saturating_add(base - l.held)
+            } else {
+                self.log.len().saturating_sub(self.log.index_after(l.held)) as u64
+            };
+            let clause1_ok = learner_heard && l.held >= base && distance <= pipeline;
+            let (t0, abs0, app0) =
+                l.samples
+                    .front()
+                    .copied()
+                    .unwrap_or((now, l.absorbed_batches, appended));
+            let dt = now.saturating_sub(t0);
+            let gained = l.absorbed_batches.saturating_sub(abs0);
+            let written = appended.saturating_sub(app0);
+            let took = if hold == 0 || dt == 0 {
+                0
+            } else if dt <= hold {
+                gained
+            } else {
+                (u128::from(gained).saturating_mul(u128::from(hold)) / u128::from(dt)) as u64
+            };
+            if learner_heard
+                && !clause1_ok
+                && hold > 0
+                && p.holding_since.is_none()
+                && now >= p.hold_cooldown_until
+                && took > 0
+                && distance <= took
+            {
+                p.holding_since = Some(now);
+                started_hold = true;
+            }
+            if clause1_ok || p.holding_since.is_some() {
+                l.not_converging = None;
+            } else if dt >= window.max(two_hb)
+                && gained <= written
+                && (hold == 0 || distance > took)
+            {
+                const NS_PER_SEC: u128 = 1_000_000_000;
+                let learner_rate = (u128::from(gained).saturating_mul(NS_PER_SEC) / u128::from(dt))
+                    .min(u128::from(u64::MAX)) as u64;
+                let load_rate = (u128::from(written).saturating_mul(NS_PER_SEC) / u128::from(dt))
+                    .min(u128::from(u64::MAX)) as u64;
+                let needed_hold = (gained > 0).then(|| {
+                    u128::from(distance)
+                        .saturating_mul(u128::from(dt))
+                        .div_ceil(u128::from(gained))
+                        .min(u128::from(u64::MAX)) as u64
+                });
+                l.not_converging = Some(NotConverging {
+                    distance,
+                    learner_rate,
+                    load_rate,
+                    needed_hold,
+                });
+            } else if gained > written || (hold > 0 && took > 0 && distance <= took) {
+                l.not_converging = None;
+            }
+        }
+        if started_hold {
+            self.counters.head_holds = self.counters.head_holds.saturating_add(1);
+        }
+        self.update_change_progress(now, out);
+    }
+
+    fn update_change_progress(&mut self, now: Nanos, out: &mut Vec<Output>) {
+        if !self.is_primary() {
+            return;
+        }
+        self.expire_or_end_hold(now);
+        if self.open_entry.is_some()
+            || self.adopting.is_some()
+            || self.log.has_marked_after(self.commit.max(self.record.q))
+            || !self.epoch_durable()
+            || self.sb_durable.recovering
+        {
+            return;
+        }
+        let (learner_heard, clause1_ok, clause2_ok, is_add) = {
+            let Some(p) = self.pending_change.as_ref() else {
+                return;
+            };
+            if p.handed_out.is_some() || p.retry_at_heartbeat {
+                return;
+            }
+            let two_hb = self.cfg.heartbeat.saturating_mul(2);
+            let pipeline = self.cfg.pipeline as u64;
+            let base = self.log.base();
+            let learner_heard = p
+                .learner
+                .as_ref()
+                .is_some_and(|l| l.heard.is_some_and(|t| now.saturating_sub(t) <= two_hb));
+            let clause1_ok = match &p.learner {
+                None => true,
+                Some(l) => {
+                    learner_heard
+                        && l.held >= base
+                        && self.learner_distance_batches(l.held) <= pipeline
+                }
+            };
+            let is_old_heard = |j: usize| -> bool {
+                Some(j) == self.me_pos
+                    || self.peer_heard[j].is_some_and(|t| now.saturating_sub(t) <= two_hb)
+            };
+            let mut old_heard = 0usize;
+            for j in 0..self.members.len() {
+                if is_old_heard(j) {
+                    old_heard += 1;
+                }
+            }
+            let mut new_heard = 0usize;
+            for m in p.proposed.iter() {
+                if let Some(j) = self.members.position_of(m.node, m.stint) {
+                    if is_old_heard(j) {
+                        new_heard += 1;
+                    }
+                } else if let Some(l) = &p.learner
+                    && (l.node, l.stint) == (m.node, m.stint)
+                    && learner_heard
+                {
+                    new_heard += 1;
+                }
+            }
+            let old_need = self.members.quorum();
+            let is_add = matches!(p.change, MemberChange::Add(_));
+            let new_need = if is_add {
+                (p.proposed.quorum() + 1).min(p.proposed.len())
+            } else {
+                p.proposed.quorum()
+            };
+            (
+                learner_heard,
+                clause1_ok,
+                old_heard >= old_need && new_heard >= new_need,
+                is_add,
+            )
+        };
+        if !clause1_ok {
+            if let Some(p) = self.pending_change.as_mut() {
+                p.blocked_reason = Some(if learner_heard {
+                    "waiting for learner to catch up within one pipeline".to_string()
+                } else {
+                    "waiting to hear from the learner".to_string()
+                });
+            }
+            return;
+        }
+        if !clause2_ok {
+            if let Some(p) = self.pending_change.as_mut() {
+                p.blocked_reason = Some(if is_add {
+                    "add waits until enough members are heard; use replace to swap a missing member"
+                        .to_string()
+                } else {
+                    "waiting to hear from a majority of both lists".to_string()
+                });
+            }
+            return;
+        }
+        let Some(next_epoch) = self.record.epoch.checked_add(1) else {
+            return;
+        };
+        let (kind, proposed, first_view) = {
+            let Some(p) = self.pending_change.as_ref() else {
+                return;
+            };
+            let fv = compute_first_view(&self.members, &p.proposed, self.cfg.replica, self.view);
+            (p.change.kind(), p.proposed.clone(), fv)
+        };
+        let Some(first_view) = first_view else {
+            if let Some(p) = self.pending_change.as_mut() {
+                p.blocked_reason = Some("the epoch is in its last view".to_string());
+            }
+            return;
+        };
+        let body = EntryBody {
+            kind,
+            epoch: next_epoch,
+            first_view,
+            members: proposed,
+        };
+        let bytes = Bytes::from(body.to_bytes());
+        self.end_active_hold(now);
+        if let Some(p) = self.pending_change.as_mut() {
+            p.blocked_reason = None;
+            p.handed_out = Some(HandedOut {
+                body,
+                bytes: bytes.clone(),
+                view: self.view,
+            });
+        }
+        out.push(Output::HandOut {
+            epoch: self.record.epoch,
+            body: bytes,
+        });
+    }
+
+    fn ensure_open_entry(&mut self, out: &mut Vec<Output>) {
+        if !self.is_primary() || self.adopting.is_some() {
+            return;
+        }
+        let Some(q) = self.log.first_marked_after(self.commit.max(self.record.q)) else {
+            return;
+        };
+        if self.open_entry.as_ref().is_some_and(|o| o.q == q) {
+            return;
+        }
+        let Some(idx) = self.log.index_starting(q) else {
+            return;
+        };
+        let e = self.log.get(idx);
+        if !e.intact || e.written > self.done_seq || self.log.faulty().contains(&q) {
+            return;
+        }
+        let (Some(h), Some(hash)) = (e.header, e.hash) else {
+            return;
+        };
+        if let Some((cached_hash, frame)) = self.cache.get(&q)
+            && *cached_hash == hash
+        {
+            let frame = frame.clone();
+            self.activate_open_entry(idx, h, hash, frame, out);
+            return;
+        }
+        if self.loading_open_entry != Some(q) && self.room() {
+            self.loading_open_entry = Some(q);
+            self.issue(
+                DiskOp::Read { first: q },
+                Pending::LoadOpenEntry {
+                    first: q,
+                    hash,
+                    view: self.view,
+                },
+                out,
+            );
+        }
+    }
+
+    fn load_open_entry_done(
+        &mut self,
+        seq: u64,
+        first: u64,
+        hash: u64,
+        view: u64,
+        bytes: Option<Bytes>,
+        out: &mut Vec<Output>,
+    ) {
+        if self.loading_open_entry == Some(first) {
+            self.loading_open_entry = None;
+        }
+        if !self.is_primary() || self.view != view || self.adopting.is_some() {
+            return;
+        }
+        let Some(idx) = self.log.index_starting(first) else {
+            return;
+        };
+        let e = self.log.get(idx);
+        if !e.marked || !e.intact || e.hash != Some(hash) || e.written > seq {
+            return;
+        }
+        let Some(h) = e.header else {
+            return;
+        };
+        match bytes {
+            Some(frame) => self.activate_open_entry(idx, h, hash, frame, out),
+            None => self.mark_open_entry_faulty(idx, first),
+        }
+    }
+
+    fn mark_open_entry_faulty(&mut self, idx: usize, first: u64) {
+        if self.log.mark_faulty(idx) {
+            self.counters.found_faulty += 1;
+        }
+        self.held = self.held.min(first.saturating_sub(1));
+        self.cache.remove(&first);
+        self.cache_order.retain(|&p| p != first);
+    }
+
+    fn activate_open_entry(
+        &mut self,
+        idx: usize,
+        h: BatchHeader,
+        hash: u64,
+        frame: Bytes,
+        out: &mut Vec<Output>,
+    ) {
+        if header_hash(&h, true) != hash {
+            self.mark_open_entry_faulty(idx, h.first.0);
+            return;
+        }
+        let Ok(body) = self.validate_marked_frame(&h, &frame) else {
+            self.counters.marked_refused += 1;
+            self.mark_open_entry_faulty(idx, h.first.0);
+            return;
+        };
+        self.remember(h.first.0, hash, frame.clone());
+        for r in self.reads.drain(..) {
+            out.push(Output::ReadFailed {
+                id: r.id,
+                refusal: Refusal::overloaded(1),
+            });
+        }
+        self.end_active_hold(self.last_now);
+        self.pending_change = None;
+        let extra = body
+            .members
+            .iter()
+            .find(|m| self.members.position_of(m.node, m.stint).is_none())
+            .map(|m| OpenExtra {
+                node: m.node,
+                stint: m.stint,
+                held: 0,
+                recovered_round: 0,
+            });
+        let proposed_bytes = body.members.to_bytes();
+        self.open_entry = Some(OpenEntry {
+            q: h.first.0,
+            hash,
+            batch_view: h.view,
+            body,
+            extra,
+        });
+        self.proposed_emitted = true;
+        out.push(Output::Proposed {
+            epoch: self.record.epoch,
+            members: Some(proposed_bytes),
+        });
+        if let Some(ex) = extra {
+            self.send(
+                ex.node,
+                Body::StartView {
+                    commit: self.commit,
+                    head: self.log.head(),
+                    incarnation: 0,
+                    incarnation_at: 0,
+                },
+                out,
+            );
+        }
+        let commit = self.commit;
+        self.send_all_with_learner(
+            Body::Prepare {
+                commit,
+                commit_mem: commit,
+                want: 0,
+                frame,
+            },
+            out,
+        );
+    }
+
+    fn try_commit_open_entry(&mut self, now: Nanos, out: &mut Vec<Output>) {
+        if !self.is_primary()
+            || !self.epoch_durable()
+            || self.sb_durable.recovering
+            || self.adopting.is_some()
+        {
+            return;
+        }
+        let Some(open) = self.open_entry.as_ref() else {
+            return;
+        };
+        let q = open.q;
+        if self.held < q {
+            return;
+        }
+        let Some(e) = self.log.starting(q) else {
+            return;
+        };
+        if !e.marked || !e.intact || e.last != q || e.hash != Some(open.hash) {
+            return;
+        }
+        let mut old_have = 0usize;
+        for j in 0..self.members.len() {
+            let h = if Some(j) == self.me_pos {
+                self.held
+            } else {
+                self.acks[j]
+            };
+            if h >= q {
+                old_have += 1;
+            }
+        }
+        if old_have < self.members.quorum() {
+            return;
+        }
+        let mut new_have = 0usize;
+        for m in open.body.members.iter() {
+            let h = if let Some(j) = self.members.position_of(m.node, m.stint) {
+                if Some(j) == self.me_pos {
+                    self.held
+                } else {
+                    self.acks[j]
+                }
+            } else if let Some(ex) = open.extra
+                && (ex.node, ex.stint) == (m.node, m.stint)
+            {
+                ex.held
+            } else {
+                0
+            };
+            if h >= q {
+                new_have += 1;
+            }
+        }
+        if new_have < open.body.members.quorum() {
+            return;
+        }
+        let batch_view = open.batch_view;
+        let hash = open.hash;
+        let rec = open.body.clone().into_record(q, hash);
+        let raw = rec.to_bytes();
+        let new_role = self.role_in_record(&rec);
+        let (allow_r4, clear_mark) = match self.mark {
+            AreaMark::None => (true, false),
+            AreaMark::Healing => (false, false),
+            AreaMark::Mark(m) => {
+                if m.passes(batch_view, q) {
+                    (true, true)
+                } else {
+                    (false, false)
+                }
+            }
+        };
+        if allow_r4 {
+            self.begin_adoption(now, rec, raw, new_role, q, hash, clear_mark, None, out);
+        } else if new_role == MemberRole::Retired {
+            self.retire_to(rec, raw, out);
+        } else {
+            self.begin_r10(now, rec, raw, new_role, None, out);
+        }
     }
 }
 

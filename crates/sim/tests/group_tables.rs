@@ -514,7 +514,9 @@ impl Cluster {
                     | Output::ReadReady { .. }
                     | Output::ReadFailed { .. }
                     | Output::Role { .. }
-                    | Output::Members { .. } => {}
+                    | Output::Members { .. }
+                    | Output::Proposed { .. }
+                    | Output::HandOut { .. } => {}
                 }
             }
             if had && node.member.engine().is_none() {

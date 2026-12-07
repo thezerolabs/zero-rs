@@ -8,13 +8,14 @@
 //! stint. Inside the replica state machine every per-member table is indexed by
 //! position in the ordered list, never by node number.
 
+use std::fmt;
 use std::net::IpAddr;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use zr_base::Rng;
 use zr_core::record::{GROUP_BODY_MAX, RecordView, put_group_record};
-use zr_core::{Lsn, Timestamp};
+use zr_core::{Lsn, Nanos, Timestamp};
 use zr_wal::GROUP_AREA_MAX;
 pub use zr_wal::batch::{
     BATCH_FLAG_GROUP, BATCH_FLAG_INCARNATION_RESERVED, check_replica_batch,
@@ -64,6 +65,23 @@ pub const AREA_FLAG_MARK: u8 = 1 << 0;
 /// [`GroupArea`] flag bit 1: this replica started with no whole superblock copy
 /// and is healing until its anchoring superblock write records a mark.
 pub const AREA_FLAG_HEALING: u8 = 1 << 1;
+
+/// Default head-hold duration for a membership change registration (2 seconds).
+pub const DEFAULT_CHANGE_HOLD: Nanos = 2_000_000_000;
+
+/// Maximum head-hold duration allowed for a membership change registration
+/// (60 seconds).
+pub const MAX_CHANGE_HOLD: Nanos = 60_000_000_000;
+
+/// Draws a non-zero random membership stint from `rng`.
+pub fn draw_stint(rng: &mut Rng) -> u64 {
+    loop {
+        let s = rng.next_u64();
+        if s != 0 {
+            return s;
+        }
+    }
+}
 
 const _: () = assert!(ENTRY_BODY_MAX == 6_036);
 const _: () = assert!(GROUP_AREA_ENCODED_MAX == 8_026);
@@ -784,6 +802,29 @@ pub struct GroupArea {
 }
 
 impl GroupArea {
+    /// Builds a validated learner [`GroupArea`] for a freshly joining node with
+    /// a non-zero `stint`.
+    pub fn new_learner(node: u16, stint: u64, record: GroupRecord) -> Result<Self, &'static str> {
+        if stint == 0 {
+            return Err("learner stint must be non-zero");
+        }
+        if node == NO_NODE {
+            return Err("learner uses the reserved node number 65535");
+        }
+        if record.members.contains_node(node) {
+            return Err("joining node number is already listed as a member");
+        }
+        let area = Self {
+            role: MemberRole::Learner,
+            mark: AreaMark::None,
+            node,
+            stint,
+            record,
+        };
+        area.check()?;
+        Ok(area)
+    }
+
     /// Validates all invariants of this superblock group area.
     pub fn check(&self) -> Result<(), &'static str> {
         if self.node == NO_NODE {
@@ -1254,6 +1295,29 @@ impl Members {
             .and_then(|m| m.address(use_kind))
     }
 
+    /// Appends the canonical little-endian encoding of this member list to `out`.
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        encode_members(self, out);
+    }
+
+    /// Encodes this member list into a shared [`Bytes`] buffer.
+    pub fn to_bytes(&self) -> Bytes {
+        let mut out = Vec::with_capacity(1 + self.list.len() * 32);
+        encode_members(self, &mut out);
+        Bytes::from(out)
+    }
+
+    /// Decodes a canonical little-endian member list (up to
+    /// [`MAX_BODY_ADDRESSES`] addresses per member).
+    pub fn decode(bytes: &[u8]) -> Result<Self, &'static str> {
+        let mut at = 0usize;
+        let members = decode_members_from(bytes, &mut at, MAX_BODY_ADDRESSES, false)?;
+        if at != bytes.len() {
+            return Err("bytes after the member list");
+        }
+        Ok(members)
+    }
+
     /// Draws a random member node number other than `me`.
     ///
     /// When the list is `0..n` and `me < n`, this makes the exact same RNG draw
@@ -1288,6 +1352,541 @@ impl Members {
             }
         }
         None
+    }
+}
+
+/// A single-step membership change registered at the group's primary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MemberChange {
+    /// Add one new member (with a non-zero stint and peer address) at the end
+    /// of the ordered member list.
+    Add(Member),
+    /// Remove the existing member matching `(node, stint)`, preserving the
+    /// order of the remaining members.
+    Remove {
+        /// Node number to remove.
+        node: u16,
+        /// Exact stint of the member being removed.
+        stint: u64,
+    },
+    /// Replace the existing member matching `(old_node, old_stint)` in place
+    /// with `new` (which must carry a distinct node number and non-zero stint).
+    Replace {
+        /// Node number being replaced.
+        old_node: u16,
+        /// Exact stint of the member being replaced.
+        old_stint: u64,
+        /// Incoming replacement member.
+        new: Member,
+    },
+    /// Replace the advertised addresses of the existing member `(node, stint)`.
+    NewAddress {
+        /// Node number whose addresses change.
+        node: u16,
+        /// Exact stint of that member.
+        stint: u64,
+        /// Replacement addresses (`1..=3`, including one peer address).
+        addresses: Vec<MemberAddress>,
+    },
+}
+
+impl MemberChange {
+    /// Returns the wire [`ChangeKind`] for this change.
+    #[inline]
+    pub const fn kind(&self) -> ChangeKind {
+        match self {
+            Self::Add(_) => ChangeKind::Add,
+            Self::Remove { .. } => ChangeKind::Remove,
+            Self::Replace { .. } => ChangeKind::Replace,
+            Self::NewAddress { .. } => ChangeKind::NewAddress,
+        }
+    }
+
+    /// Returns the incoming learner member for `Add` and `Replace`, or `None`
+    /// for `Remove` and `NewAddress`.
+    #[inline]
+    pub fn learner(&self) -> Option<&Member> {
+        match self {
+            Self::Add(m) | Self::Replace { new: m, .. } => Some(m),
+            Self::Remove { .. } | Self::NewAddress { .. } => None,
+        }
+    }
+}
+
+/// Non-error outcome of [`crate::Replica::change`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ChangeAccepted {
+    /// The active epoch record already reflects the requested change by node
+    /// and stint (and addresses, for [`MemberChange::NewAddress`]).
+    Done,
+    /// The change is registered and progressing (including idempotent repeat of
+    /// the identical active registration).
+    UnderWay,
+}
+
+/// Why a membership change registration or drop was refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChangeError {
+    /// This replica is not the primary in normal status.
+    NotPrimary {
+        /// Current primary node number, when known.
+        leader: Option<u16>,
+    },
+    /// An earlier marked membership entry is already open above the commit
+    /// point or an adoption superblock pair is in flight.
+    EntryOpen,
+    /// A change entry body has already been handed out to the primary's engine
+    /// and cannot be replaced or dropped until the view changes or it adopts.
+    HandedOut,
+    /// A different membership change is already registered at this primary.
+    AnotherInProgress,
+    /// The group replicates blobs and membership changes are disabled until
+    /// blob coordination across epochs is enabled.
+    BlobsUnsupported,
+    /// No view strictly above the current view up to [`crate::LAST_VIEW`] maps
+    /// to the required first-view primary of the new epoch.
+    LastView,
+    /// The epoch counter has reached `u32::MAX`.
+    EpochExhausted,
+    /// The requested change would leave an empty member list.
+    EmptyList,
+    /// Adding another member would exceed [`crate::MAX_REPLICAS`].
+    TooManyMembers,
+    /// The incoming node number is already used by a present member.
+    DuplicateNode,
+    /// A single-member group cannot replace its only member in one step; add a
+    /// replacement first and then remove the old member.
+    ReplaceSoleMember,
+    /// A removal leaving one member was asked of the member that would leave;
+    /// ask the staying member once it leads.
+    LeavingToOne,
+    /// An incoming member in `Add` or `Replace` carried stint `0`.
+    ZeroStint,
+    /// The requested change is not a valid single step from the current list.
+    NotOneStep(&'static str),
+    /// A member node number or address list failed validation.
+    InvalidAddress(&'static str),
+    /// The requested head-hold duration exceeds [`MAX_CHANGE_HOLD`].
+    InvalidHold,
+    /// The resulting entry body exceeds the batch size limit.
+    BodyTooLarge,
+    /// A node refuses to drop a partition whose durable role is `Member`.
+    DropRefusedMember,
+    /// A learner refuses to drop a partition while its log may hold an
+    /// acknowledged marked entry naming it with its stint.
+    DropRefusedCounted {
+        /// Position of the blocking marked or headerless batch above `record.q`.
+        position: u64,
+    },
+}
+
+impl fmt::Display for ChangeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotPrimary {
+                leader: Some(leader),
+            } => {
+                write!(
+                    f,
+                    "not the primary in normal status (leader is node {leader})"
+                )
+            }
+            Self::NotPrimary { leader: None } => f.write_str("not the primary in normal status"),
+            Self::EntryOpen => f.write_str("a membership entry is already open above commit"),
+            Self::HandedOut => {
+                f.write_str("a membership change body has already been handed out to the engine")
+            }
+            Self::AnotherInProgress => {
+                f.write_str("another membership change is already registered at this primary")
+            }
+            Self::BlobsUnsupported => {
+                f.write_str("this group replicates blobs; membership changes are not enabled yet")
+            }
+            Self::LastView => f.write_str("the epoch has no remaining view for the next epoch"),
+            Self::EpochExhausted => f.write_str("the epoch counter has reached its maximum"),
+            Self::EmptyList => f.write_str("the new member list would be empty"),
+            Self::TooManyMembers => f.write_str("the new member list exceeds the maximum size"),
+            Self::DuplicateNode => {
+                f.write_str("the incoming node number belongs to a present member")
+            }
+            Self::ReplaceSoleMember => f.write_str(
+                "cannot replace the sole member; add a replacement and then remove the old member",
+            ),
+            Self::LeavingToOne => {
+                f.write_str("a removal leaving one member must be asked of the member that stays")
+            }
+            Self::ZeroStint => f.write_str("an incoming member must have a non-zero stint"),
+            Self::NotOneStep(why) | Self::InvalidAddress(why) => f.write_str(why),
+            Self::InvalidHold => f.write_str("the requested hold duration exceeds 60 seconds"),
+            Self::BodyTooLarge => f.write_str("the encoded entry exceeds the batch limit"),
+            Self::DropRefusedMember => {
+                f.write_str("cannot drop a partition while this node is a member")
+            }
+            Self::DropRefusedCounted { position } => write!(
+                f,
+                "cannot drop learner partition while entry at position {position} may have been counted"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ChangeError {}
+
+/// Diagnostics reported when a learner is not catching up faster than the
+/// primary's write rate (`u <= w`) and cannot finish within the configured hold.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct NotConverging {
+    /// Learner's current distance behind the primary's head, in batches (`B`).
+    pub distance: u64,
+    /// Observed learner catch-up rate in batches per second (`u`).
+    pub learner_rate: u64,
+    /// Observed primary append rate in batches per second (`w`).
+    pub load_rate: u64,
+    /// Estimated hold duration (`B / u`) in nanoseconds, or `None` when `u == 0`.
+    pub needed_hold: Option<Nanos>,
+}
+
+/// Snapshot of a registered membership change waiting for catch-up or hand-out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingChangeInfo {
+    /// The registered change.
+    pub change: MemberChange,
+    /// The proposed next-epoch member list.
+    pub proposed: Members,
+    /// Configured maximum head-hold duration.
+    pub hold: Nanos,
+    /// Whether the primary is currently holding `submit` (`Overloaded`) for the
+    /// learner to close the remaining gap.
+    pub holding: bool,
+    /// Highest durable log position acknowledged by the registered learner, if
+    /// this change adds or replaces a member.
+    pub learner_held: Option<u64>,
+    /// Reported when the learner is not converging against current write load.
+    pub not_converging: Option<NotConverging>,
+    /// Whether the canonical `EntryBody` has been handed out to the engine.
+    pub handed_out: bool,
+    /// Human-readable reason holding back hand-out (for example clause-2
+    /// reachability advising `replace`, or the last `change_refused` reason).
+    pub blocked_reason: Option<String>,
+}
+
+/// Snapshot of an open marked membership entry waiting for both majorities.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenEntryInfo {
+    /// Log position `q` of the marked entry batch.
+    pub position: u64,
+    /// Target epoch `k + 1`.
+    pub epoch: u32,
+    /// Batch view in which the entry was encoded.
+    pub batch_view: u64,
+    /// Proposed member list `M(k + 1)`.
+    pub proposed: Members,
+    /// Old-list members `(node, stint)` whose acknowledged/held point is `< q`.
+    pub waiting_old: Vec<(u16, u64)>,
+    /// New-list members `(node, stint)` whose acknowledged/held point is `< q`.
+    pub waiting_new: Vec<(u16, u64)>,
+    /// Number of old-list members holding `q`.
+    pub old_have: usize,
+    /// Old-list majority required (`quorum(|M(k)|)`).
+    pub old_need: usize,
+    /// Number of new-list members holding `q`.
+    pub new_have: usize,
+    /// New-list majority required (`quorum(|M(k+1)|)`).
+    pub new_need: usize,
+}
+
+/// Full operator-facing membership summary returned by [`crate::Replica::members`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MembersInfo {
+    /// Active epoch record.
+    pub record: GroupRecord,
+    /// This replica's node number.
+    pub node: u16,
+    /// This replica's membership stint.
+    pub stint: u64,
+    /// This replica's role with respect to `record`.
+    pub role: MemberRole,
+    /// Recovery mark or healing flag persisted in the group area.
+    pub mark: AreaMark,
+    /// How many unavailable members `record.members` tolerates (`n - quorum(n)`).
+    pub survives: usize,
+    /// Wait/idle reason when stalled or recovering across a mark boundary.
+    pub wait_reason: Option<&'static str>,
+    /// Active registered change on a primary before the entry enters the log.
+    pub pending: Option<PendingChangeInfo>,
+    /// Open marked entry above `commit` on a primary, once loaded.
+    pub open_entry: Option<OpenEntryInfo>,
+}
+
+/// Outcome of validating a learner join request on a target node.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum JoinDecision {
+    /// No local partition area exists: initialize a fresh learner superblock
+    /// pair with a newly drawn non-zero stint.
+    Fresh,
+    /// Local partition was durably retired at an epoch `<= incoming.epoch`:
+    /// remove the old data and write a fresh learner superblock pair.
+    ReplaceRetired,
+    /// Already a learner of this partition at an epoch `<= incoming.epoch`:
+    /// return the existing stint idempotently.
+    ExistingLearner {
+        /// Existing non-zero learner stint.
+        stint: u64,
+    },
+}
+
+/// Why a node refused a learner join request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JoinError {
+    /// Requested node number is [`NO_NODE`].
+    ReservedNode,
+    /// The supplied group record is invalid.
+    InvalidRecord(&'static str),
+    /// The supplied group record already lists this node number as a member.
+    ListedInRecord {
+        /// Node number in the record.
+        node: u16,
+        /// Stint recorded for that node.
+        stint: u64,
+        /// Epoch of the supplied record.
+        epoch: u32,
+    },
+    /// Existing durable superblock area has role [`MemberRole::Member`]
+    /// (whether or not a recovery round is open).
+    AlreadyMember {
+        /// Local node number.
+        node: u16,
+        /// Local member stint.
+        stint: u64,
+        /// Local durable epoch.
+        epoch: u32,
+    },
+    /// Existing durable superblock area holds a strictly newer epoch than
+    /// the join request's record.
+    NewerEpoch {
+        /// Local durable epoch.
+        local_epoch: u32,
+        /// Epoch in the join request.
+        incoming_epoch: u32,
+    },
+    /// Existing durable superblock area belongs to a different node number.
+    WrongNode {
+        /// Node number stored in the local area.
+        local_node: u16,
+        /// Node number requested for join.
+        requested_node: u16,
+    },
+}
+
+impl fmt::Display for JoinError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ReservedNode => f.write_str("node number 65535 is reserved"),
+            Self::InvalidRecord(why) => f.write_str(why),
+            Self::ListedInRecord { node, stint, epoch } => write!(
+                f,
+                "node {node} is already a member (stint {stint}) of epoch {epoch}"
+            ),
+            Self::AlreadyMember { node, stint, epoch } => write!(
+                f,
+                "refusing join: node {node} holds role member (stint {stint}, epoch {epoch})"
+            ),
+            Self::NewerEpoch {
+                local_epoch,
+                incoming_epoch,
+            } => write!(
+                f,
+                "refusing join: local epoch {local_epoch} is newer than incoming epoch {incoming_epoch}"
+            ),
+            Self::WrongNode {
+                local_node,
+                requested_node,
+            } => write!(
+                f,
+                "refusing join: local superblock belongs to node {local_node}, not {requested_node}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for JoinError {}
+
+/// Decides whether `node` may join a partition as a learner using `incoming`,
+/// given any durable local [`GroupArea`] (`existing`).
+///
+/// A local area with role [`MemberRole::Member`] is always refused (even when
+/// the superblock is recovering), a strictly newer local epoch is always
+/// refused, and an incoming record that already lists `node` is refused.
+pub fn check_join(
+    node: u16,
+    existing: Option<&GroupArea>,
+    incoming: &GroupRecord,
+) -> Result<JoinDecision, JoinError> {
+    if node == NO_NODE {
+        return Err(JoinError::ReservedNode);
+    }
+    incoming
+        .check(MAX_AREA_ADDRESSES)
+        .map_err(JoinError::InvalidRecord)?;
+    if let Some(area) = existing {
+        if area.node != node {
+            return Err(JoinError::WrongNode {
+                local_node: area.node,
+                requested_node: node,
+            });
+        }
+        if area.role == MemberRole::Member {
+            return Err(JoinError::AlreadyMember {
+                node: area.node,
+                stint: area.stint,
+                epoch: area.record.epoch,
+            });
+        }
+        if area.record.epoch > incoming.epoch {
+            return Err(JoinError::NewerEpoch {
+                local_epoch: area.record.epoch,
+                incoming_epoch: incoming.epoch,
+            });
+        }
+    }
+    if let Some(pos) = incoming.members.position_of_node(node) {
+        return Err(JoinError::ListedInRecord {
+            node,
+            stint: incoming.members.stint(pos),
+            epoch: incoming.epoch,
+        });
+    }
+    match existing {
+        None => Ok(JoinDecision::Fresh),
+        Some(area) if area.role == MemberRole::Learner => {
+            if area.stint == 0 {
+                return Err(JoinError::InvalidRecord("existing learner stint is zero"));
+            }
+            Ok(JoinDecision::ExistingLearner { stint: area.stint })
+        }
+        Some(_) => Ok(JoinDecision::ReplaceRetired),
+    }
+}
+
+/// Validates and applies `change` to `current` as a single step for primary
+/// `me`, returning either `Ok(None)` when `current` already satisfies `change`
+/// or `Ok(Some(next_members))` when a new epoch entry is needed.
+pub(crate) fn plan_member_change(
+    current: &Members,
+    me: u16,
+    change: &MemberChange,
+) -> Result<Option<Members>, ChangeError> {
+    match change {
+        MemberChange::Add(member) => {
+            member
+                .check(MAX_BODY_ADDRESSES, true)
+                .map_err(ChangeError::InvalidAddress)?;
+            if member.stint == 0 {
+                return Err(ChangeError::ZeroStint);
+            }
+            if current.position_of(member.node, member.stint).is_some() {
+                return Ok(None);
+            }
+            if current.contains_node(member.node) {
+                return Err(ChangeError::DuplicateNode);
+            }
+            if current.len() >= usize::from(MAX_REPLICAS) {
+                return Err(ChangeError::TooManyMembers);
+            }
+            let mut list = current.as_slice().to_vec();
+            list.push(member.clone());
+            let next = Members::from_vec_with(list, MAX_BODY_ADDRESSES, true)
+                .map_err(ChangeError::InvalidAddress)?;
+            Ok(Some(next))
+        }
+        MemberChange::Remove { node, stint } => {
+            if *node == NO_NODE {
+                return Err(ChangeError::InvalidAddress(
+                    "a member uses the reserved node number 65535",
+                ));
+            }
+            let Some(pos) = current.position_of(*node, *stint) else {
+                return Ok(None);
+            };
+            if current.len() <= 1 {
+                return Err(ChangeError::EmptyList);
+            }
+            if current.len() == 2 && *node == me {
+                return Err(ChangeError::LeavingToOne);
+            }
+            let mut list = current.as_slice().to_vec();
+            list.remove(pos);
+            let next = Members::from_vec_with(list, MAX_BODY_ADDRESSES, true)
+                .map_err(ChangeError::InvalidAddress)?;
+            Ok(Some(next))
+        }
+        MemberChange::Replace {
+            old_node,
+            old_stint,
+            new,
+        } => {
+            if *old_node == NO_NODE {
+                return Err(ChangeError::InvalidAddress(
+                    "a member uses the reserved node number 65535",
+                ));
+            }
+            new.check(MAX_BODY_ADDRESSES, true)
+                .map_err(ChangeError::InvalidAddress)?;
+            if new.stint == 0 {
+                return Err(ChangeError::ZeroStint);
+            }
+            let Some(pos) = current.position_of(*old_node, *old_stint) else {
+                if current.position_of(new.node, new.stint).is_some() {
+                    return Ok(None);
+                }
+                return Err(ChangeError::NotOneStep(
+                    "the member to replace is not in the current list with that stint",
+                ));
+            };
+            if current.len() <= 1 {
+                return Err(ChangeError::ReplaceSoleMember);
+            }
+            if current.contains_node(new.node) {
+                return Err(ChangeError::DuplicateNode);
+            }
+            let mut list = current.as_slice().to_vec();
+            list[pos] = new.clone();
+            let next = Members::from_vec_with(list, MAX_BODY_ADDRESSES, true)
+                .map_err(ChangeError::InvalidAddress)?;
+            Ok(Some(next))
+        }
+        MemberChange::NewAddress {
+            node,
+            stint,
+            addresses,
+        } => {
+            if *node == NO_NODE {
+                return Err(ChangeError::InvalidAddress(
+                    "a member uses the reserved node number 65535",
+                ));
+            }
+            let candidate = Member {
+                node: *node,
+                stint: *stint,
+                addresses: addresses.clone(),
+            };
+            candidate
+                .check(MAX_BODY_ADDRESSES, true)
+                .map_err(ChangeError::InvalidAddress)?;
+            let Some(pos) = current.position_of(*node, *stint) else {
+                return Err(ChangeError::NotOneStep(
+                    "the member to update is not in the current list with that stint",
+                ));
+            };
+            if current.as_slice()[pos].addresses == *addresses {
+                return Ok(None);
+            }
+            let mut list = current.as_slice().to_vec();
+            list[pos].addresses = addresses.clone();
+            let next = Members::from_vec_with(list, MAX_BODY_ADDRESSES, true)
+                .map_err(ChangeError::InvalidAddress)?;
+            Ok(Some(next))
+        }
     }
 }
 

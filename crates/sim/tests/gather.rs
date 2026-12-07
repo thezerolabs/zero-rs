@@ -48,6 +48,10 @@ impl Log for Sharing {
         self.0.begin_append(records)
     }
 
+    fn begin_change(&mut self, record: &[u8]) -> Result<(), LogError> {
+        self.0.begin_change(record)
+    }
+
     fn poll_append(&mut self) -> Option<Result<Lsn, LogError>> {
         self.0.poll_append()
     }

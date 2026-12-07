@@ -17,6 +17,6 @@ pub mod stores;
 pub use clock::HeldClock;
 pub use inbox::Inbox;
 pub use ledger::Ledger;
-pub use log::{MemLog, check_log, check_log_on_disk};
+pub use log::{LogKind, MemLog, check_log, check_log_kind, check_log_on_disk};
 pub use shelf::Shelf;
 pub use state::MapStore;

@@ -2082,7 +2082,11 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                         }
                     }
                 }
-                Output::ReadReady { .. } | Output::ReadFailed { .. } | Output::Members { .. } => {}
+                Output::ReadReady { .. }
+                | Output::ReadFailed { .. }
+                | Output::Members { .. }
+                | Output::Proposed { .. }
+                | Output::HandOut { .. } => {}
             }
         }
         self.flush_sends();

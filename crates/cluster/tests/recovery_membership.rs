@@ -900,9 +900,14 @@ fn unregistered_learner_advances_commit_as_it_pulls_and_takes_newer_epoch_at_onc
                 | Body::PreVoteAnswer { .. }
                 | Body::StartViewChange
                 | Body::DoViewChange { .. }
-                | Body::PrepareOk { .. }
         )),
-        "unregistered learner must never send voting, pre-vote, or PrepareOk frames"
+        "learner must never send voting or pre-vote frames"
+    );
+    assert!(
+        all_sent_kinds
+            .iter()
+            .all(|b| !matches!(b, Body::PrepareOk { lease, .. } if *lease != 0)),
+        "learner PrepareOk must never carry a non-zero read lease"
     );
 }
 

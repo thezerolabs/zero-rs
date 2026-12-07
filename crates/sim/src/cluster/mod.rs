@@ -1498,7 +1498,7 @@ impl ClusterWorld {
                         node.restart_at = Some(t + after);
                     }
                 }
-                Output::Members { .. } => {}
+                Output::Members { .. } | Output::Proposed { .. } | Output::HandOut { .. } => {}
                 Output::Installed { lsn } => {
                     self.mix(0x1257 ^ (lsn.0 << 8) ^ i as u64);
                     let base = self.nodes[i].replica.as_ref().map_or(0, |r| r.base().0);

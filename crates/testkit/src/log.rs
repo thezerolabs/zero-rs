@@ -19,7 +19,8 @@ use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use zr_base::Rng;
-use zr_core::{Log, LogError, LogReader, Lsn, Nanos, Records};
+use zr_core::record::put_group_record;
+use zr_core::{Log, LogError, LogReader, Lsn, Nanos, Records, Timestamp};
 use zr_io::{Dir, Faults, SimClock, SimDisk};
 
 struct Inner {
@@ -403,7 +404,22 @@ fn read(
     (next, seen)
 }
 
-/// Runs the conformance suite for [`Log`] against the log `open` returns.
+/// Whether a [`Log`] under test belongs to a single-node store or a
+/// replication group that accepts membership-change group records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogKind<'a> {
+    /// Single-node log: [`Log::begin_change`] must fail with
+    /// [`io::ErrorKind::Unsupported`] without stopping the log or disturbing
+    /// later appends.
+    Single,
+    /// Replicated log: [`Log::begin_change`] with the supplied encoded group
+    /// record must succeed, refuse overlapping appends with [`LogError::Busy`],
+    /// and complete at the next consecutive position.
+    Replicated(&'a [u8]),
+}
+
+/// Runs the conformance suite for [`Log`] against the single-node log `open`
+/// returns.
 ///
 /// Every call to `open` must open the same log again, as a restart would.
 /// The suite drops the instance it holds before it asks for the next one,
@@ -413,15 +429,25 @@ fn read(
 /// tell a log that syncs what it reports from one that never does: a log
 /// that keeps its records in a directory has to pass [`check_log_on_disk`],
 /// which runs these rules too.
+///
+/// Shorthand for [`check_log_kind`] with [`LogKind::Single`].
 pub fn check_log(open: &mut dyn FnMut() -> Box<dyn Log>) {
-    rules(open, &mut || {
-        std::thread::sleep(std::time::Duration::from_micros(50))
-    });
+    check_log_kind(open, LogKind::Single);
+}
+
+/// Runs the conformance suite for [`Log`] with the [`Log::begin_change`] rule
+/// matching `kind`.
+pub fn check_log_kind(open: &mut dyn FnMut() -> Box<dyn Log>, kind: LogKind<'_>) {
+    rules(
+        open,
+        &mut || std::thread::sleep(std::time::Duration::from_micros(50)),
+        kind,
+    );
 }
 
 /// The rules that need no crash. `tick` lets time pass while the suite
 /// waits for an append.
-fn rules(open: &mut dyn FnMut() -> Box<dyn Log>, tick: &mut dyn FnMut()) {
+fn rules(open: &mut dyn FnMut() -> Box<dyn Log>, tick: &mut dyn FnMut(), kind: LogKind<'_>) {
     let mut log = open();
     let mut model = Model::default();
 
@@ -620,6 +646,46 @@ fn rules(open: &mut dyn FnMut() -> Box<dyn Log>, tick: &mut dyn FnMut()) {
         .unwrap_or_else(|e| panic!("{rule}: {e}"));
     assert!(log.first() <= Lsn(last), "{rule}");
     model.expect(&collect(log.as_mut(), Lsn(last), rule), last, rule);
+
+    match kind {
+        LogKind::Single => {
+            let rule = "a single-node log refuses begin_change as Unsupported without stopping";
+            let mut rec = Vec::new();
+            put_group_record(&mut rec, Timestamp(1), b"change")
+                .unwrap_or_else(|e| panic!("{rule}: {e}"));
+            match log.begin_change(&rec) {
+                Err(LogError::Io(e)) if e.kind() == io::ErrorKind::Unsupported => {}
+                Err(e) => panic!("{rule}: expected Unsupported I/O error, got {e}"),
+                Ok(()) => panic!("{rule}: begin_change was accepted"),
+            }
+            assert!(log.poll_append().is_none(), "{rule}");
+            append(log.as_mut(), &mut model, 1, tick, rule);
+        }
+        LogKind::Replicated(rec) => {
+            let rule = "a replicated log accepts begin_change alone at the next position";
+            let before = log.last();
+            log.begin_change(rec)
+                .unwrap_or_else(|e| panic!("{rule}: {e}"));
+            match log.begin_append(&batch(200, 1)) {
+                Err(LogError::Busy) => {}
+                Err(e) => panic!("{rule}: begin_append while change in flight gave {e}"),
+                Ok(()) => panic!("{rule}: begin_append while change in flight succeeded"),
+            }
+            match log.begin_change(rec) {
+                Err(LogError::Busy) => {}
+                Err(e) => panic!("{rule}: second begin_change while in flight gave {e}"),
+                Ok(()) => panic!("{rule}: second begin_change while in flight succeeded"),
+            }
+            match finish(log.as_mut(), tick, rule) {
+                Ok(lsn) => assert_eq!(lsn, before.next(), "{rule}"),
+                Err(e) => panic!("{rule}: begin_change failed: {e}"),
+            }
+            assert_eq!(log.last(), before.next(), "{rule}");
+            assert!(log.poll_append().is_none(), "{rule}");
+            let got = collect(log.as_mut(), before.next(), rule);
+            assert_eq!(got, vec![rec.to_vec()], "{rule}");
+        }
+    }
 }
 
 // ---- the rules that take a power cut
@@ -735,6 +801,7 @@ pub fn check_log_on_disk(open: &mut dyn FnMut(Arc<dyn Dir>) -> Result<Box<dyn Lo
     rules(
         &mut || open(disk.dir(DIR)).unwrap_or_else(|e| panic!("the log did not open: {e}")),
         &mut || clock.advance(TICK),
+        LogKind::Single,
     );
     for seed in 1..=ROUNDS {
         run_round(open, seed);

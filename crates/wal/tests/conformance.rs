@@ -32,6 +32,10 @@ impl Log for Ticking {
         self.wal.begin_append(records)
     }
 
+    fn begin_change(&mut self, record: &[u8]) -> Result<(), LogError> {
+        self.wal.begin_change(record)
+    }
+
     fn poll_append(&mut self) -> Option<Result<Lsn, LogError>> {
         self.clock.advance(25_000);
         self.wal.poll_append()

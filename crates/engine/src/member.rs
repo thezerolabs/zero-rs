@@ -77,6 +77,7 @@ struct Waiting<A: App, T> {
 struct Seat<A: App, T, H: Hooks<A>> {
     engine: Engine<A, T, H>,
     feed: Feed,
+    epoch: u32,
     view: u64,
 }
 
@@ -235,11 +236,16 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
     /// before the driver carries out `out`. The read point moves; a batch a
     /// reader found damaged is read back; the queries whose barrier passed
     /// go to the engine, and those whose barrier failed are refused; if the
-    /// replica left the view the engine was built in, or stopped, the engine
-    /// is stopped and dropped. Otherwise what the group committed completes
-    /// the engine's append, the engine ticks, and the batch it built goes to
-    /// the replica, which `written` sees first with the position of its
-    /// first record.
+    /// replica left the view the engine was built in (other than continuing
+    /// directly as primary of the next epoch's first view), or stopped, the
+    /// engine is stopped and dropped. Otherwise any handed-out membership
+    /// change body in `out` is given to [`Engine::change`] (reporting a
+    /// refusal back through [`Replica::change_refused`]; accepting a body
+    /// does not guarantee commit, because a step-down or stop before adoption
+    /// resolves the change solely from the log), what the group committed
+    /// completes the engine's append, the engine ticks, and the batch it
+    /// built goes to the replica, which `written` sees first with the
+    /// position of its first record.
     pub fn after(
         &mut self,
         replica: &mut Replica,
@@ -252,14 +258,27 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
         if let Some(lsn) = self.point.take_suspect() {
             replica.suspect(lsn, out);
         }
-        let in_view = self
-            .seat
-            .as_ref()
-            .is_some_and(|seat| replica.role() == Role::Primary && replica.view() == seat.view);
-        if self.seat.is_some() && !in_view {
+        let stay = if let Some(seat) = self.seat.as_mut() {
+            if replica.role() == Role::Primary
+                && replica.epoch() == seat.epoch
+                && replica.view() == seat.view
+            {
+                true
+            } else if replica.continued_from(seat.epoch, seat.view) {
+                seat.epoch = replica.epoch();
+                seat.view = replica.view();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if self.seat.is_some() && !stay {
             self.leave(replica);
         }
         self.reads(out);
+        self.hand_outs(replica, out);
         if let Some(seat) = self.seat.as_mut() {
             seat.feed.settle(replica);
             seat.engine.tick();
@@ -351,6 +370,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
         self.seat = Some(Seat {
             engine,
             feed,
+            epoch: replica.epoch(),
             view: replica.view(),
         });
         self.stats.promotions += 1;
@@ -460,6 +480,36 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
                             inc,
                             refusal_release(),
                         ));
+                    }
+                }
+                other => kept.push(other),
+            }
+        }
+        *out = kept;
+    }
+
+    /// Passes any handed-out membership change body in `out` to the mounted
+    /// engine, reporting refusals back to `replica`.
+    fn hand_outs(&mut self, replica: &mut Replica, out: &mut Vec<Output>) {
+        if !out.iter().any(|o| matches!(o, Output::HandOut { .. })) {
+            return;
+        }
+        let mut kept = Vec::with_capacity(out.len());
+        for o in out.drain(..) {
+            match o {
+                Output::HandOut { epoch, body } => {
+                    if epoch != replica.epoch() {
+                        continue;
+                    }
+                    match self.seat.as_mut() {
+                        Some(seat) => {
+                            if let Err(refusal) = seat.engine.change(&body) {
+                                replica.change_refused(refusal.detail, &mut kept);
+                            }
+                        }
+                        None => {
+                            replica.change_refused("the primary has no engine yet", &mut kept);
+                        }
                     }
                 }
                 other => kept.push(other),

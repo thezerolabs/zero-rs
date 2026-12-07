@@ -143,6 +143,10 @@ pub struct Config {
     /// How much of `lease_duration` the primary gives up to the drift of
     /// the clocks and to the time a turn takes, under [`QueryMode::Lease`].
     pub max_clock_drift: Nanos,
+    /// Whether this partition replicates external blobs. While blob
+    /// membership coordination is absent, the primary refuses every membership
+    /// change on a group with this flag set.
+    pub replicates_blobs: bool,
 }
 
 impl Config {
@@ -175,6 +179,7 @@ impl Config {
             query_mode: QueryMode::Quorum,
             lease_duration: 100_000_000,
             max_clock_drift: 10_000_000,
+            replicates_blobs: false,
         }
     }
 

@@ -220,8 +220,14 @@ struct Cell {
     /// The batch the engine asked to append, not yet given to the replica.
     pending: Records,
     has_pending: bool,
+    /// A single group-change record asked via [`Log::begin_change`], kept
+    /// separate from `pending` so it is never batched with other records.
+    pending_change: Option<Vec<u8>>,
     /// The last position and chain hash of the batch the replica has.
     flying: Option<(Lsn, u64)>,
+    /// Whether `flying` is a membership-change entry (which settles only once
+    /// `replica.commit()` covers it, regardless of a speculative settle point).
+    flying_change: bool,
     done: Option<Result<Lsn, LogError>>,
     /// The last position of the last append completed.
     settled: Lsn,
@@ -266,7 +272,9 @@ pub fn replicated(
         end: None,
         pending: Records::new(),
         has_pending: false,
+        pending_change: None,
         flying: None,
+        flying_change: false,
         done: None,
         settled: durable,
         settled_hash: None,
@@ -307,7 +315,11 @@ impl Log for ReplicatedLog {
         if let Some(end) = cell.end {
             return Err(end.error());
         }
-        if cell.has_pending || cell.flying.is_some() || cell.done.is_some() {
+        if cell.has_pending
+            || cell.pending_change.is_some()
+            || cell.flying.is_some()
+            || cell.done.is_some()
+        {
             return Err(LogError::Busy);
         }
         cell.pending.clear();
@@ -318,15 +330,39 @@ impl Log for ReplicatedLog {
         Ok(())
     }
 
+    fn begin_change(&mut self, record: &[u8]) -> Result<(), LogError> {
+        let mut cell = lock(&self.cell);
+        if let Some(end) = cell.end {
+            return Err(end.error());
+        }
+        if cell.has_pending
+            || cell.pending_change.is_some()
+            || cell.flying.is_some()
+            || cell.done.is_some()
+        {
+            return Err(LogError::Busy);
+        }
+        if record.len().saturating_add(4) > self.max_batch {
+            return Err(LogError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the group record is larger than the log's batch limit",
+            )));
+        }
+        cell.pending_change = Some(record.to_vec());
+        Ok(())
+    }
+
     fn poll_append(&mut self) -> Option<Result<Lsn, LogError>> {
         let mut cell = lock(&self.cell);
         if let Some(done) = cell.done.take() {
             return Some(done);
         }
         let end = cell.end?;
-        if cell.has_pending || cell.flying.is_some() {
+        if cell.has_pending || cell.pending_change.is_some() || cell.flying.is_some() {
             cell.has_pending = false;
+            cell.pending_change = None;
             cell.flying = None;
+            cell.flying_change = false;
             return Some(Err(end.error()));
         }
         None
@@ -377,13 +413,17 @@ impl Feed {
     /// Whether the engine has asked for an append that is not done yet.
     pub fn busy(&self) -> bool {
         let cell = lock(&self.cell);
-        cell.has_pending || cell.flying.is_some()
+        cell.has_pending || cell.pending_change.is_some() || cell.flying.is_some()
     }
 
-    /// Gives the replica the batch the engine asked to append, if there is
-    /// one and the replica takes it now. `written` sees the batch first, with
-    /// the position of its first record. Returns whether the replica took a
-    /// batch.
+    /// Gives the replica the batch or standalone group-change record the engine
+    /// asked to append, if there is one and the replica takes it now. `written`
+    /// sees the batch first, with the position of its first record. Returns
+    /// whether the replica took a batch.
+    ///
+    /// A group-change record from [`Log::begin_change`] is always handed to
+    /// [`Replica::submit_change`] as a single-record marked entry of its own,
+    /// never combined with ordinary records.
     ///
     /// A replica with no room for it now leaves it waiting for the next call:
     /// the engine has at most one append on its way, so that bounds what
@@ -395,7 +435,52 @@ impl Feed {
         written: &mut dyn FnMut(Lsn, &Records),
     ) -> bool {
         let mut cell = lock(&self.cell);
-        if !cell.has_pending || cell.end.is_some() {
+        if cell.end.is_some() {
+            return false;
+        }
+        if cell.pending_change.is_some() {
+            let first = replica.head().next();
+            let result = {
+                let Some(record) = cell.pending_change.as_deref() else {
+                    return false;
+                };
+                replica.submit_change(record, out)
+            };
+            return match result {
+                Ok(last) => {
+                    if let Some(record) = cell.pending_change.take() {
+                        let mut one = Records::new();
+                        one.push(&record);
+                        written(first, &one);
+                    }
+                    let hash = replica.hash_at(last).unwrap_or(0);
+                    cell.flying = Some((last, hash));
+                    cell.flying_change = true;
+                    true
+                }
+                Err(refusal) => {
+                    match refusal.code {
+                        RefusalCode::Overloaded => {}
+                        RefusalCode::NotLeader => {
+                            cell.end = Some(End::SteppedDown {
+                                view: replica.view(),
+                                leader: refusal.leader,
+                            });
+                        }
+                        RefusalCode::Stopped => cell.end = Some(End::Stopped),
+                        _ => {
+                            cell.pending_change = None;
+                            cell.done = Some(Err(LogError::Io(std::io::Error::other(format!(
+                                "the replica turned the group change down: {}",
+                                refusal.detail
+                            )))));
+                        }
+                    }
+                    false
+                }
+            };
+        }
+        if !cell.has_pending {
             return false;
         }
         let first = replica.head().next();
@@ -405,6 +490,7 @@ impl Feed {
                 let hash = replica.hash_at(last).unwrap_or(0);
                 cell.has_pending = false;
                 cell.flying = Some((last, hash));
+                cell.flying_change = false;
                 true
             }
             Err(refusal) => {
@@ -453,11 +539,19 @@ impl Feed {
             return false;
         };
         // A batch committed after the replica left the view, by the next
-        // primary, is committed all the same.
-        if point < last {
+        // primary, is committed all the same. A membership-change entry never
+        // settles ahead of the replica's durable commit point (even if a caller
+        // passes a speculative point under relaxed durability).
+        let effective = if cell.flying_change {
+            point.min(replica.commit())
+        } else {
+            point
+        };
+        if effective < last {
             return false;
         }
         cell.flying = None;
+        cell.flying_change = false;
         if replica.hash_at(last) == Some(hash) {
             cell.settled = last;
             cell.settled_hash = Some(hash);
