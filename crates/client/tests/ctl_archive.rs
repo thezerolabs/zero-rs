@@ -1,0 +1,989 @@
+//! End-to-end binary tests for `zr-ctl archive {verify,head,compare,restore}`.
+//!
+//! Runs with default features and with `--no-default-features` (`!tls`, `!dir`).
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use zr_archive::{
+    Archive, ArchiveConfig, CutPolicy, GENESIS_DIGEST, MANIFEST_FILE, MANIFEST_TMP, MemSecondCopy,
+    RECORD_HEADER_LEN, SEGMENT_HEADER_LEN, SEGMENT_TRAILER_LEN, hex_digest, part_file_name,
+    segment_file_name,
+};
+use zr_core::record::{RecordView, RecordWriter};
+use zr_core::{IdemKey, Lsn, Timestamp};
+use zr_io::{StdDir, StdOptions};
+
+const ZR_CTL: &str = env!("CARGO_BIN_EXE_zr-ctl");
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("zr-ctl-archive-{tag}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn sub(&self, name: &str) -> PathBuf {
+        let p = self.path.join(name);
+        fs::create_dir_all(&p).expect("create subdir");
+        p
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn run_ctl(args: &[&str]) -> Output {
+    Command::new(ZR_CTL)
+        .args(args)
+        .output()
+        .expect("spawn zr-ctl")
+}
+
+fn s(path: &Path) -> &str {
+    path.to_str().expect("utf-8 temp path")
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn assert_json_line(stdout: &str) {
+    assert!(stdout.ends_with('\n'), "missing trailing newline: {stdout}");
+    let line = stdout.trim_end_matches('\n');
+    assert!(!line.contains('\n'), "expected single-line JSON: {stdout}");
+    assert!(
+        line.starts_with('{') && line.ends_with('}'),
+        "expected JSON object: {line}"
+    );
+}
+
+fn snapshot_tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut entries: Vec<_> = fs::read_dir(root)
+        .expect("read_dir")
+        .map(|e| e.expect("entry"))
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let meta = fs::symlink_metadata(entry.path()).expect("meta");
+        if meta.file_type().is_file() {
+            out.insert(name, fs::read(entry.path()).expect("read file"));
+        } else {
+            out.insert(format!("{name}/"), Vec::new());
+        }
+    }
+    out
+}
+
+fn flip_byte(path: &Path, offset: u64, mask: u8) {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .expect("open file to flip");
+    file.seek(SeekFrom::Start(offset)).expect("seek");
+    let mut byte = [0u8; 1];
+    file.read_exact(&mut byte).expect("read byte");
+    byte[0] ^= mask;
+    file.seek(SeekFrom::Start(offset)).expect("seek back");
+    file.write_all(&byte).expect("write byte");
+    file.sync_all().expect("sync file");
+}
+
+fn fixed_cfg(partition: u32, incarnation: u64, age_ns: u64) -> ArchiveConfig {
+    // 3 records * (20 + 10) + 132 overhead = 222 B exact segment size.
+    ArchiveConfig::new(
+        partition,
+        incarnation,
+        CutPolicy {
+            max_segment_bytes: 222,
+            max_segment_age_ns: age_ns,
+        },
+        1024 * 1024,
+    )
+}
+
+fn open_std_archive(path: &Path, cfg: ArchiveConfig) -> Archive {
+    let dir = StdDir::open(path, StdOptions::default()).expect("open StdDir");
+    Archive::open(dir, cfg).expect("open Archive")
+}
+
+fn populate_fixed(path: &Path, cfg: ArchiveConfig, count: u64) -> Archive {
+    let mut arch = open_std_archive(path, cfg);
+    for i in 1..=count {
+        arch.append(Lsn(i), Timestamp(1_000 + i), &[i as u8; 10])
+            .expect("append");
+    }
+    arch
+}
+
+fn plant_staging_files(dir: &Path) -> (String, PathBuf, PathBuf) {
+    let part_name = part_file_name(Lsn(99));
+    let tmp_path = dir.join(MANIFEST_TMP);
+    let part_path = dir.join(&part_name);
+    fs::write(&tmp_path, b"leftover-manifest-tmp").expect("write manifest.tmp");
+    fs::write(&part_path, b"leftover-part-bytes").expect("write .part");
+    (part_name, tmp_path, part_path)
+}
+
+fn decode_restored_stream(bytes: &[u8]) -> Vec<(Lsn, Timestamp, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        assert!(
+            bytes.len() - pos >= RECORD_HEADER_LEN,
+            "truncated frame header at offset {pos}"
+        );
+        let lsn = Lsn(u64::from_le_bytes(
+            bytes[pos..pos + 8].try_into().expect("lsn"),
+        ));
+        let ts = Timestamp(u64::from_le_bytes(
+            bytes[pos + 8..pos + 16].try_into().expect("ts"),
+        ));
+        let len = u32::from_le_bytes(bytes[pos + 16..pos + 20].try_into().expect("len")) as usize;
+        pos += RECORD_HEADER_LEN;
+        assert!(
+            bytes.len() - pos >= len,
+            "truncated payload of {len} bytes at offset {pos}"
+        );
+        out.push((lsn, ts, bytes[pos..pos + len].to_vec()));
+        pos += len;
+    }
+    out
+}
+
+fn has_restore_tmp(dir: &Path) -> bool {
+    fs::read_dir(dir)
+        .expect("read_dir")
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .any(|name| name.starts_with(".zr-restore-") && name.ends_with(".tmp"))
+}
+
+fn encode_record_view_payload(ts: Timestamp, seq: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    let key = format!("acct-{seq}");
+    let reply = format!("ok-{seq}");
+    let mut w = RecordWriter::begin(
+        &mut out,
+        ts,
+        Some(IdemKey(u128::from(seq))),
+        None,
+        key.as_bytes(),
+        reply.as_bytes(),
+    );
+    w.fact(|buf| buf.extend_from_slice(&seq.to_le_bytes()));
+    w.finish();
+    out
+}
+
+#[test]
+fn verify_clean_archive_human_and_json_and_explicit_flags_without_mutation() {
+    let tmp = TempDir::new("verify-clean");
+    let dir = tmp.sub("p3");
+    let cfg = fixed_cfg(3, 9, 5_000_000_000);
+    let arch = populate_fixed(&dir, cfg, 9);
+    let expected_digest = hex_digest(&arch.head().digest);
+    drop(arch);
+
+    let (part_name, _, _) = plant_staging_files(&dir);
+    let before = snapshot_tree(&dir);
+
+    // Human output (auto-reads manifest parameters).
+    let out = run_ctl(&["archive", "verify", "--dir", s(&dir)]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    assert!(stdout.contains("status=ok"), "{stdout}");
+    assert!(stdout.contains("partition=3"), "{stdout}");
+    assert!(stdout.contains("incarnation=9"), "{stdout}");
+    assert!(stdout.contains("whole=true"), "{stdout}");
+    assert!(stdout.contains("segments_checked=3"), "{stdout}");
+    assert!(stdout.contains("bytes_checked=666"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("digest={expected_digest}")),
+        "{stdout}"
+    );
+    assert!(stdout.contains("staging=2"), "{stdout}");
+
+    // JSON output (trailing --json and leading --json).
+    for args in [
+        &["archive", "verify", "--dir", s(&dir), "--json"][..],
+        &["--json", "archive", "verify", "--dir", s(&dir)][..],
+    ] {
+        let jout = run_ctl(args);
+        assert_eq!(
+            jout.status.code(),
+            Some(0),
+            "stderr: {}",
+            text(&jout.stderr)
+        );
+        let jtxt = text(&jout.stdout);
+        assert_json_line(&jtxt);
+        assert!(jtxt.contains("\"command\":\"archive verify\""), "{jtxt}");
+        assert!(jtxt.contains("\"ok\":true"), "{jtxt}");
+        assert!(jtxt.contains("\"whole\":true"), "{jtxt}");
+        assert!(jtxt.contains("\"segments_checked\":3"), "{jtxt}");
+        assert!(jtxt.contains("\"bytes_checked\":666"), "{jtxt}");
+        assert!(
+            jtxt.contains(&format!("\"digest\":\"{expected_digest}\"")),
+            "{jtxt}"
+        );
+        assert!(jtxt.contains(&part_name), "{jtxt}");
+        assert!(jtxt.contains(MANIFEST_TMP), "{jtxt}");
+    }
+
+    // Matching explicit flags pass.
+    let ok_flags = run_ctl(&[
+        "archive",
+        "verify",
+        "--dir",
+        s(&dir),
+        "--partition",
+        "3",
+        "--incarnation",
+        "9",
+        "--max-segment-bytes",
+        "222",
+        "--max-segment-age-ms",
+        "5000",
+    ]);
+    assert_eq!(
+        ok_flags.status.code(),
+        Some(0),
+        "stderr: {}",
+        text(&ok_flags.stderr)
+    );
+
+    // Each mismatched explicit flag fails with exit 1.
+    for bad in [
+        ["--partition", "4"],
+        ["--incarnation", "8"],
+        ["--max-segment-bytes", "512"],
+        ["--max-segment-age-ms", "1000"],
+    ] {
+        let res = run_ctl(&["archive", "verify", "--dir", s(&dir), bad[0], bad[1]]);
+        assert_eq!(res.status.code(), Some(1), "expected mismatch for {bad:?}");
+    }
+
+    // Strictly read-only: zero files added, changed, or deleted (including temps).
+    assert_eq!(snapshot_tree(&dir), before);
+}
+
+#[test]
+fn verify_detects_payload_trailer_missing_orphan_and_corrupt_manifest_without_deleting_temps() {
+    let tmp = TempDir::new("verify-damage");
+    let dir = tmp.sub("p1");
+    let cfg = fixed_cfg(1, 5, 0);
+    drop(populate_fixed(&dir, cfg, 9));
+    let (_, tmp_path, part_path) = plant_staging_files(&dir);
+
+    let seg2_path = dir.join(segment_file_name(Lsn(4)));
+    let seg2_good = fs::read(&seg2_path).expect("read seg2");
+
+    // 1. Payload bit flip -> exact [4,6] digest_mismatch, temps intact.
+    flip_byte(
+        &seg2_path,
+        (SEGMENT_HEADER_LEN + RECORD_HEADER_LEN + 2) as u64,
+        0x01,
+    );
+    let snap = snapshot_tree(&dir);
+    let out = run_ctl(&["archive", "verify", "--dir", s(&dir)]);
+    assert_eq!(out.status.code(), Some(1));
+    let txt = text(&out.stdout);
+    assert!(txt.contains("status=failed"), "{txt}");
+    assert!(txt.contains("range=[4,6] kind=digest_mismatch"), "{txt}");
+
+    let jout = run_ctl(&["archive", "verify", "--dir", s(&dir), "--json"]);
+    assert_eq!(jout.status.code(), Some(1));
+    let jtxt = text(&jout.stdout);
+    assert_json_line(&jtxt);
+    assert!(jtxt.contains("\"ok\":false"), "{jtxt}");
+    assert!(
+        jtxt.contains("\"first_lsn\":4,\"last_lsn\":6,\"kind\":\"digest_mismatch\""),
+        "{jtxt}"
+    );
+    assert!(tmp_path.is_file());
+    assert!(part_path.is_file());
+    assert_eq!(snapshot_tree(&dir), snap);
+
+    // 2. Trailer digest bit flip -> exact [4,6] digest_mismatch.
+    fs::write(&seg2_path, &seg2_good).expect("restore seg2");
+    flip_byte(&seg2_path, (seg2_good.len() - 1) as u64, 0x80);
+    let trl = run_ctl(&["archive", "verify", "--dir", s(&dir), "--json"]);
+    assert_eq!(trl.status.code(), Some(1));
+    assert!(
+        text(&trl.stdout).contains("\"first_lsn\":4,\"last_lsn\":6,\"kind\":\"digest_mismatch\"")
+    );
+
+    // 3. Trailer magic bit flip -> exact [4,6] corrupt.
+    fs::write(&seg2_path, &seg2_good).expect("restore seg2");
+    flip_byte(
+        &seg2_path,
+        (seg2_good.len() - SEGMENT_TRAILER_LEN) as u64,
+        0x04,
+    );
+    let tmagic = run_ctl(&["archive", "verify", "--dir", s(&dir), "--json"]);
+    assert_eq!(tmagic.status.code(), Some(1));
+    assert!(text(&tmagic.stdout).contains("\"first_lsn\":4,\"last_lsn\":6,\"kind\":\"corrupt\""));
+
+    // 4. Missing local segment -> exact [4,6] missing_local.
+    fs::remove_file(&seg2_path).expect("remove seg2");
+    let miss = run_ctl(&["archive", "verify", "--dir", s(&dir), "--json"]);
+    assert_eq!(miss.status.code(), Some(1));
+    assert!(
+        text(&miss.stdout).contains("\"first_lsn\":4,\"last_lsn\":6,\"kind\":\"missing_local\"")
+    );
+
+    // 5. Orphan seg-*.zra -> exit 1, reported without deleting orphan or temps.
+    fs::write(&seg2_path, &seg2_good).expect("restore seg2");
+    let orphan_name = segment_file_name(Lsn(50));
+    let orphan_path = dir.join(&orphan_name);
+    fs::write(&orphan_path, b"unreferenced-segment").expect("write orphan");
+    let snap_orphan = snapshot_tree(&dir);
+    let orph = run_ctl(&["archive", "verify", "--dir", s(&dir), "--json"]);
+    assert_eq!(orph.status.code(), Some(1));
+    let otxt = text(&orph.stdout);
+    assert!(otxt.contains("\"ok\":false"), "{otxt}");
+    assert!(
+        otxt.contains(&format!("\"orphans\":[\"{orphan_name}\"]")),
+        "{otxt}"
+    );
+    assert_eq!(snapshot_tree(&dir), snap_orphan);
+    fs::remove_file(&orphan_path).expect("remove orphan");
+
+    // 6. Corrupt manifest.zrm -> exit 1, temps preserved.
+    flip_byte(&dir.join(MANIFEST_FILE), 16, 0x01);
+    let bad_man = run_ctl(&["archive", "verify", "--dir", s(&dir)]);
+    assert_eq!(bad_man.status.code(), Some(1));
+    assert!(tmp_path.is_file());
+    assert!(part_path.is_file());
+
+    // 7. Missing manifest.zrm (empty dir and orphan-.zra dir) -> exit 1; missing dir -> exit 3.
+    let empty_dir = tmp.sub("uninitialized");
+    assert_eq!(
+        run_ctl(&["archive", "verify", "--dir", s(&empty_dir)])
+            .status
+            .code(),
+        Some(1)
+    );
+    fs::write(empty_dir.join(segment_file_name(Lsn(1))), b"orphan").expect("write");
+    let no_man = run_ctl(&["archive", "verify", "--dir", s(&empty_dir)]);
+    assert_eq!(no_man.status.code(), Some(1));
+    assert!(text(&no_man.stderr).contains("closed segment files exist"));
+
+    let missing_dir = tmp.path.join("does-not-exist");
+    assert_eq!(
+        run_ctl(&["archive", "verify", "--dir", s(&missing_dir)])
+            .status
+            .code(),
+        Some(3)
+    );
+    assert!(!missing_dir.exists());
+}
+
+#[test]
+fn verify_gapped_archive_fails_by_default_and_passes_with_allow_gaps() {
+    let tmp = TempDir::new("verify-gaps");
+    let src_dir = tmp.sub("src");
+    let gap_dir = tmp.sub("gap");
+    let cfg = fixed_cfg(2, 1, 0);
+    let src = populate_fixed(&src_dir, cfg, 9);
+    let seg2_digest = src.manifest().segments[1].digest;
+    drop(src);
+
+    let mut gapped = open_std_archive(&gap_dir, cfg);
+    gapped
+        .record_gap_with_head(Lsn(1), Lsn(6), Some(seg2_digest))
+        .expect("record gap");
+    for i in 7..=9u64 {
+        gapped
+            .append(Lsn(i), Timestamp(1_000 + i), &[i as u8; 10])
+            .expect("append tail");
+    }
+    drop(gapped);
+
+    // Without --allow-gaps -> exit 1.
+    let strict = run_ctl(&["archive", "verify", "--dir", s(&gap_dir), "--json"]);
+    assert_eq!(strict.status.code(), Some(1));
+    let stxt = text(&strict.stdout);
+    assert_json_line(&stxt);
+    assert!(stxt.contains("\"ok\":false"), "{stxt}");
+    assert!(stxt.contains("\"whole\":false"), "{stxt}");
+    assert!(
+        stxt.contains("\"first_lsn\":1,\"last_lsn\":6,\"kind\":\"gap\""),
+        "{stxt}"
+    );
+
+    // With --allow-gaps -> exit 0 while still reporting whole=false and the gap span.
+    let allowed = run_ctl(&[
+        "archive",
+        "verify",
+        "--dir",
+        s(&gap_dir),
+        "--allow-gaps",
+        "--json",
+    ]);
+    assert_eq!(allowed.status.code(), Some(0));
+    let atxt = text(&allowed.stdout);
+    assert_json_line(&atxt);
+    assert!(atxt.contains("\"ok\":true"), "{atxt}");
+    assert!(atxt.contains("\"allow_gaps\":true"), "{atxt}");
+    assert!(atxt.contains("\"whole\":false"), "{atxt}");
+    assert!(atxt.contains("\"segments_checked\":1"), "{atxt}");
+
+    // Real segment damage still fails even when --allow-gaps is set.
+    flip_byte(&gap_dir.join(segment_file_name(Lsn(7))), 90, 0x02);
+    let damaged = run_ctl(&["archive", "verify", "--dir", s(&gap_dir), "--allow-gaps"]);
+    assert_eq!(damaged.status.code(), Some(1));
+}
+
+#[test]
+fn head_on_empty_multi_segment_evicted_and_gapped_archives_is_readonly() {
+    let tmp = TempDir::new("head");
+    let cfg = fixed_cfg(7, 42, 0);
+
+    // 1. Empty initialized archive.
+    let empty_dir = tmp.sub("empty");
+    drop(open_std_archive(&empty_dir, cfg));
+    let out = run_ctl(&["archive", "head", "--dir", s(&empty_dir), "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    let jtxt = text(&out.stdout);
+    assert_json_line(&jtxt);
+    assert!(jtxt.contains("\"command\":\"archive head\""), "{jtxt}");
+    assert!(jtxt.contains("\"partition\":7"), "{jtxt}");
+    assert!(jtxt.contains("\"incarnation\":42"), "{jtxt}");
+    assert!(jtxt.contains("\"last_lsn\":0"), "{jtxt}");
+    assert!(
+        jtxt.contains(&format!("\"digest\":\"{}\"", hex_digest(&GENESIS_DIGEST))),
+        "{jtxt}"
+    );
+    assert!(jtxt.contains("\"whole\":true"), "{jtxt}");
+    assert!(jtxt.contains("\"segments\":0"), "{jtxt}");
+    assert!(jtxt.contains("\"gaps\":0"), "{jtxt}");
+    assert!(jtxt.contains("\"log_floor\":0"), "{jtxt}");
+    assert!(jtxt.contains("\"local_bytes\":0"), "{jtxt}");
+
+    // 2. Multi-segment archive (human + JSON) + staging files untouched.
+    let full_dir = tmp.sub("full");
+    let mut arch = populate_fixed(&full_dir, cfg, 9);
+    let head_hex = hex_digest(&arch.head().digest);
+    let seg2_digest = arch.manifest().segments[1].digest;
+    drop(arch);
+    plant_staging_files(&full_dir);
+    let before = snapshot_tree(&full_dir);
+
+    let hout = run_ctl(&["archive", "head", "--dir", s(&full_dir)]);
+    assert_eq!(hout.status.code(), Some(0));
+    let htxt = text(&hout.stdout);
+    assert!(htxt.contains("last_lsn=9"), "{htxt}");
+    assert!(htxt.contains(&format!("digest={head_hex}")), "{htxt}");
+    assert!(htxt.contains("whole=true"), "{htxt}");
+    assert!(htxt.contains("segments=3"), "{htxt}");
+    assert!(htxt.contains("gaps=0"), "{htxt}");
+    assert!(htxt.contains("log_floor=9"), "{htxt}");
+    assert!(htxt.contains("local_bytes=666"), "{htxt}");
+    assert_eq!(snapshot_tree(&full_dir), before);
+
+    // 3. Evicted remote-only segment: whole=true, local_bytes reduced, verify counts unchecked.
+    arch = open_std_archive(&full_dir, cfg);
+    let remote = MemSecondCopy::new();
+    arch.copy_and_verify(Lsn(1), &remote).expect("copy");
+    arch.evict_local(Lsn(1)).expect("evict");
+    drop(arch);
+
+    let ehead = run_ctl(&["archive", "head", "--dir", s(&full_dir), "--json"]);
+    assert_eq!(ehead.status.code(), Some(0));
+    let etxt = text(&ehead.stdout);
+    assert!(etxt.contains("\"whole\":true"), "{etxt}");
+    assert!(etxt.contains("\"local_bytes\":444"), "{etxt}");
+    assert!(etxt.contains("\"segments\":3"), "{etxt}");
+
+    let ever = run_ctl(&["archive", "verify", "--dir", s(&full_dir), "--json"]);
+    assert_eq!(ever.status.code(), Some(0));
+    assert!(text(&ever.stdout).contains("\"remote_only_unchecked\":1"));
+
+    // 4. Gapped archive.
+    let gap_dir = tmp.sub("gap");
+    let mut g = open_std_archive(&gap_dir, cfg);
+    g.record_gap_with_head(Lsn(1), Lsn(6), Some(seg2_digest))
+        .expect("gap");
+    for i in 7..=9u64 {
+        g.append(Lsn(i), Timestamp(1_000 + i), &[i as u8; 10])
+            .expect("append");
+    }
+    drop(g);
+    let ghead = run_ctl(&["archive", "head", "--dir", s(&gap_dir), "--json"]);
+    assert_eq!(ghead.status.code(), Some(0));
+    let gtxt = text(&ghead.stdout);
+    assert!(gtxt.contains("\"whole\":false"), "{gtxt}");
+    assert!(gtxt.contains("\"gaps\":1"), "{gtxt}");
+    assert!(gtxt.contains("\"segments\":1"), "{gtxt}");
+    assert!(gtxt.contains("\"log_floor\":9"), "{gtxt}");
+}
+
+#[test]
+fn compare_covers_equal_ahead_behind_and_diverged() {
+    let tmp = TempDir::new("compare");
+    let cfg = fixed_cfg(5, 2, 0);
+    let dir_a = tmp.sub("a");
+    let dir_b = tmp.sub("b");
+    let dir_short = tmp.sub("short");
+    let dir_div = tmp.sub("div");
+    let dir_other_part = tmp.sub("other-part");
+
+    drop(populate_fixed(&dir_a, cfg, 9));
+    drop(populate_fixed(&dir_b, cfg, 9));
+    drop(populate_fixed(&dir_short, cfg, 6));
+
+    let mut div = open_std_archive(&dir_div, cfg);
+    for i in 1..=9u64 {
+        let fill = if i == 9 { 0xFF } else { i as u8 };
+        div.append(Lsn(i), Timestamp(1_000 + i), &[fill; 10])
+            .expect("append div");
+    }
+    drop(div);
+
+    drop(populate_fixed(&dir_other_part, fixed_cfg(6, 2, 0), 9));
+
+    let snap_a = snapshot_tree(&dir_a);
+    let snap_b = snapshot_tree(&dir_b);
+
+    // Equal -> exit 0.
+    let eq = run_ctl(&[
+        "archive",
+        "compare",
+        "--a",
+        s(&dir_a),
+        "--b",
+        s(&dir_b),
+        "--json",
+    ]);
+    assert_eq!(eq.status.code(), Some(0));
+    let eq_txt = text(&eq.stdout);
+    assert_json_line(&eq_txt);
+    assert!(
+        eq_txt.contains("\"command\":\"archive compare\""),
+        "{eq_txt}"
+    );
+    assert!(eq_txt.contains("\"status\":\"equal\""), "{eq_txt}");
+    assert!(eq_txt.contains("\"delta_lsns\":0"), "{eq_txt}");
+
+    // Ahead -> exit 0.
+    let ahead = run_ctl(&["archive", "compare", "--a", s(&dir_a), "--b", s(&dir_short)]);
+    assert_eq!(ahead.status.code(), Some(0));
+    assert!(text(&ahead.stdout).contains("status=ahead delta_lsns=3"));
+
+    // Behind -> exit 0.
+    let behind = run_ctl(&[
+        "archive",
+        "compare",
+        "--a",
+        s(&dir_short),
+        "--b",
+        s(&dir_a),
+        "--json",
+    ]);
+    assert_eq!(behind.status.code(), Some(0));
+    let bh_txt = text(&behind.stdout);
+    assert!(bh_txt.contains("\"status\":\"behind\""), "{bh_txt}");
+    assert!(bh_txt.contains("\"delta_lsns\":3"), "{bh_txt}");
+
+    // Diverged payload at equal LSN -> exit 1.
+    let dv = run_ctl(&[
+        "archive",
+        "compare",
+        "--a",
+        s(&dir_a),
+        "--b",
+        s(&dir_div),
+        "--json",
+    ]);
+    assert_eq!(dv.status.code(), Some(1));
+    let dv_txt = text(&dv.stdout);
+    assert_json_line(&dv_txt);
+    assert!(dv_txt.contains("\"status\":\"diverged\""), "{dv_txt}");
+    assert!(dv_txt.contains("\"delta_lsns\":null"), "{dv_txt}");
+
+    // Diverged partition -> exit 1.
+    let dp = run_ctl(&[
+        "archive",
+        "compare",
+        "--a",
+        s(&dir_a),
+        "--b",
+        s(&dir_other_part),
+    ]);
+    assert_eq!(dp.status.code(), Some(1));
+    assert!(text(&dp.stdout).contains("status=diverged"));
+
+    assert_eq!(snapshot_tree(&dir_a), snap_a);
+    assert_eq!(snapshot_tree(&dir_b), snap_b);
+}
+
+#[test]
+fn restore_full_slice_round_trip_overwrite_guards_and_refusals() {
+    let tmp = TempDir::new("restore");
+    let out_dir = tmp.sub("out");
+    let dir = tmp.sub("arch");
+
+    // Archive real RecordWriter payloads across multiple segments.
+    let cfg = ArchiveConfig::new(
+        2,
+        11,
+        CutPolicy {
+            max_segment_bytes: 340,
+            max_segment_age_ns: 0,
+        },
+        1024 * 1024,
+    );
+    let mut arch = open_std_archive(&dir, cfg);
+    let mut expected = Vec::new();
+    for i in 1..=9u64 {
+        let ts = Timestamp(50_000 + i * 10);
+        let payload = encode_record_view_payload(ts, i);
+        arch.append(Lsn(i), ts, &payload).expect("append");
+        expected.push((Lsn(i), ts, payload));
+    }
+    arch.flush_segment().expect("flush tail");
+    assert!(arch.manifest().segments.len() >= 3);
+    drop(arch);
+    let before = snapshot_tree(&dir);
+
+    // Full restore via --from 0.
+    let full_out = out_dir.join("full.bin");
+    let res = run_ctl(&[
+        "archive",
+        "restore",
+        "--dir",
+        s(&dir),
+        "--from",
+        "0",
+        "--out",
+        s(&full_out),
+        "--json",
+    ]);
+    assert_eq!(res.status.code(), Some(0), "stderr: {}", text(&res.stderr));
+    let jtxt = text(&res.stdout);
+    assert_json_line(&jtxt);
+    assert!(jtxt.contains("\"command\":\"archive restore\""), "{jtxt}");
+    assert!(jtxt.contains("\"records\":9"), "{jtxt}");
+    assert!(jtxt.contains("\"first_lsn\":1"), "{jtxt}");
+    assert!(jtxt.contains("\"last_lsn\":9"), "{jtxt}");
+    let decoded = decode_restored_stream(&fs::read(&full_out).expect("read full"));
+    assert_eq!(decoded, expected);
+    for (_, ts, raw) in &decoded {
+        let view = RecordView::parse(raw).expect("valid RecordView");
+        assert_eq!(view.at, *ts);
+    }
+    assert!(!has_restore_tmp(&out_dir));
+
+    // Slice restore --from 2 --to 7.
+    let slice_out = out_dir.join("slice.bin");
+    let sres = run_ctl(&[
+        "archive",
+        "restore",
+        "--dir",
+        s(&dir),
+        "--from",
+        "2",
+        "--to",
+        "7",
+        "--out",
+        s(&slice_out),
+    ]);
+    assert_eq!(
+        sres.status.code(),
+        Some(0),
+        "stderr: {}",
+        text(&sres.stderr)
+    );
+    assert!(text(&sres.stdout).contains("records=6"));
+    let slice_decoded = decode_restored_stream(&fs::read(&slice_out).expect("read slice"));
+    assert_eq!(slice_decoded, expected[1..7].to_vec());
+
+    // Past-end restore produces empty 0-byte output cleanly.
+    let empty_out = out_dir.join("empty.bin");
+    let eres = run_ctl(&[
+        "archive",
+        "restore",
+        "--dir",
+        s(&dir),
+        "--from",
+        "100",
+        "--out",
+        s(&empty_out),
+    ]);
+    assert_eq!(eres.status.code(), Some(0));
+    assert_eq!(fs::read(&empty_out).expect("read empty").len(), 0);
+
+    // Refuses overwriting existing --out without --force; succeeds with --force.
+    fs::write(&slice_out, b"keep-original").expect("sentinel");
+    let no_force = run_ctl(&[
+        "archive",
+        "restore",
+        "--dir",
+        s(&dir),
+        "--from",
+        "1",
+        "--to",
+        "2",
+        "--out",
+        s(&slice_out),
+    ]);
+    assert_eq!(no_force.status.code(), Some(1));
+    assert_eq!(fs::read(&slice_out).expect("read"), b"keep-original");
+    assert!(!has_restore_tmp(&out_dir));
+
+    let with_force = run_ctl(&[
+        "archive",
+        "restore",
+        "--dir",
+        s(&dir),
+        "--from",
+        "1",
+        "--to",
+        "2",
+        "--out",
+        s(&slice_out),
+        "--force",
+    ]);
+    assert_eq!(with_force.status.code(), Some(0));
+    assert_eq!(
+        decode_restored_stream(&fs::read(&slice_out).expect("read overwritten")),
+        expected[0..2].to_vec()
+    );
+
+    // Existing directory as --out refused even with --force.
+    let dir_target = tmp.sub("existing-dir-target");
+    assert_eq!(
+        run_ctl(&[
+            "archive",
+            "restore",
+            "--dir",
+            s(&dir),
+            "--from",
+            "1",
+            "--out",
+            s(&dir_target),
+            "--force",
+        ])
+        .status
+        .code(),
+        Some(1)
+    );
+
+    // Source archive untouched throughout.
+    assert_eq!(snapshot_tree(&dir), before);
+
+    // Refuses crossing a gap, allows restoring strictly after it.
+    let fixed = fixed_cfg(2, 11, 0);
+    let peer_dir = tmp.sub("peer");
+    let peer = populate_fixed(&peer_dir, fixed, 9);
+    let seg2_digest = peer.manifest().segments[1].digest;
+    drop(peer);
+
+    let gap_dir = tmp.sub("gapped");
+    let mut g = open_std_archive(&gap_dir, fixed);
+    g.record_gap_with_head(Lsn(1), Lsn(6), Some(seg2_digest))
+        .expect("gap");
+    for i in 7..=9u64 {
+        g.append(Lsn(i), Timestamp(1_000 + i), &[i as u8; 10])
+            .expect("append");
+    }
+    drop(g);
+
+    let gap_out = out_dir.join("gap.bin");
+    assert_eq!(
+        run_ctl(&[
+            "archive",
+            "restore",
+            "--dir",
+            s(&gap_dir),
+            "--from",
+            "1",
+            "--out",
+            s(&gap_out),
+        ])
+        .status
+        .code(),
+        Some(1)
+    );
+    assert!(!gap_out.exists());
+    assert!(!has_restore_tmp(&out_dir));
+
+    assert_eq!(
+        run_ctl(&[
+            "archive",
+            "restore",
+            "--dir",
+            s(&gap_dir),
+            "--from",
+            "7",
+            "--to",
+            "9",
+            "--out",
+            s(&gap_out),
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        decode_restored_stream(&fs::read(&gap_out).expect("read tail")).len(),
+        3
+    );
+
+    // Refuses evicted remote-only segment offline; allows restoring local tail.
+    let evict_dir = tmp.sub("evicted");
+    let mut ev = populate_fixed(&evict_dir, fixed, 6);
+    let remote = MemSecondCopy::new();
+    ev.copy_and_verify(Lsn(1), &remote).expect("copy");
+    ev.evict_local(Lsn(1)).expect("evict");
+    drop(ev);
+
+    let ev_out = out_dir.join("ev.bin");
+    assert_eq!(
+        run_ctl(&[
+            "archive",
+            "restore",
+            "--dir",
+            s(&evict_dir),
+            "--from",
+            "1",
+            "--out",
+            s(&ev_out),
+        ])
+        .status
+        .code(),
+        Some(1)
+    );
+    assert!(!ev_out.exists());
+    assert_eq!(
+        run_ctl(&[
+            "archive",
+            "restore",
+            "--dir",
+            s(&evict_dir),
+            "--from",
+            "4",
+            "--out",
+            s(&ev_out),
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+
+    // Refuses bit-flipped segment AND refuses whole-file self-consistent substitute segment.
+    let sub_dir = tmp.sub("substitute");
+    drop(populate_fixed(&sub_dir, fixed, 3));
+    let alt_dir = tmp.sub("alternate");
+    let mut alt = open_std_archive(&alt_dir, fixed);
+    for i in 1..=3u64 {
+        alt.append(Lsn(i), Timestamp(1_000 + i), &[0xEE; 10])
+            .expect("append alt");
+    }
+    drop(alt);
+    let seg1_name = segment_file_name(Lsn(1));
+    fs::copy(alt_dir.join(&seg1_name), sub_dir.join(&seg1_name)).expect("substitute seg1");
+
+    let sub_out = out_dir.join("sub.bin");
+    assert_eq!(
+        run_ctl(&[
+            "archive",
+            "restore",
+            "--dir",
+            s(&sub_dir),
+            "--from",
+            "1",
+            "--out",
+            s(&sub_out),
+        ])
+        .status
+        .code(),
+        Some(1)
+    );
+    assert!(!sub_out.exists());
+    assert!(!has_restore_tmp(&out_dir));
+
+    // Bit-flipped payload in segment 2 of `dir` fails without writing output.
+    let seg1_dir_path = dir.join(segment_file_name(Lsn(1)));
+    flip_byte(&seg1_dir_path, 90, 0x01);
+    let bad_out = out_dir.join("bad.bin");
+    assert_eq!(
+        run_ctl(&[
+            "archive",
+            "restore",
+            "--dir",
+            s(&dir),
+            "--from",
+            "1",
+            "--out",
+            s(&bad_out),
+        ])
+        .status
+        .code(),
+        Some(1)
+    );
+    assert!(!bad_out.exists());
+    assert!(!has_restore_tmp(&out_dir));
+}
+
+#[test]
+fn usage_errors_and_help_exit_codes() {
+    let help = run_ctl(&["archive", "--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    assert!(text(&help.stdout).contains("zr-ctl archive"));
+
+    for bad_args in [
+        &["archive"][..],
+        &["archive", "nope"][..],
+        &["archive", "verify"][..],
+        &[
+            "archive",
+            "verify",
+            "--dir",
+            "/tmp",
+            "--max-segment-bytes",
+            "0",
+        ][..],
+        &["archive", "verify", "--dir", "/tmp", "--partition", "-1"][..],
+        &["archive", "head"][..],
+        &["archive", "head", "--dir", "/a", "--dir", "/b"][..],
+        &["archive", "compare", "--a", "/a"][..],
+        &[
+            "archive", "restore", "--dir", "/a", "--from", "5", "--to", "4", "--out", "/tmp/x",
+        ][..],
+        &[
+            "archive", "restore", "--dir", "/a", "--from", "0", "--to", "0", "--out", "/tmp/x",
+        ][..],
+        &["archive", "head", "--dir", "/a", "--unknown"][..],
+    ] {
+        let out = run_ctl(bad_args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected usage exit 2 for {bad_args:?}, got {:?}, stderr: {}",
+            out.status.code(),
+            text(&out.stderr)
+        );
+    }
+}
