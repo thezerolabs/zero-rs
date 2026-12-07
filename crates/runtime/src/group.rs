@@ -74,7 +74,7 @@ use zr_cluster::{
 };
 use zr_core::{
     App, BlobStore, Hooks, IdemDeriver, LogError, LogReader, Lsn, Nanos, PartitionId, Partitioner,
-    Promise, Refusal, RefusalCode, RoutingSeed, SinkMode, SnapshotStore, Timestamp,
+    Promise, Refusal, RefusalCode, RoutingSeed, SinkMode, SnapshotStore, StoreError, Timestamp,
 };
 use zr_engine::{
     BlobPinFollower, BlobPins, Caller, CatchUpFollower, Core, Durability, EngineConfig,
@@ -1964,13 +1964,14 @@ fn prune_stale_snapshots_in_dir<A: App>(
             match dir.remove(&name) {
                 Ok(()) => {}
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => return Err(EngineError::Io(err)),
+                Err(err) => return Err(EngineError::Store(StoreError::Io(err))),
             }
             removed.push((lsn, refusal));
         }
     }
     if !removed.is_empty() {
-        dir.sync().map_err(EngineError::Io)?;
+        dir.sync()
+            .map_err(|err| EngineError::Store(StoreError::Io(err)))?;
     }
     Ok(removed)
 }
