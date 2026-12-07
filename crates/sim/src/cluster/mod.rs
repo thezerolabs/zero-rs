@@ -1528,17 +1528,17 @@ impl ClusterWorld {
                         .last_durable_epoch
                         .is_some_and(|ep| ep >= r.epoch())
                 {
-                    let msg = Message {
-                        cluster_id: SIM_CLUSTER,
-                        partition: PARTITION,
-                        from: self.nodes[from].node_id,
-                        epoch: r.epoch(),
-                        stint: r.stint(),
-                        view: r.view(),
-                        body: Body::Epoch {
+                    let msg = Message::in_epoch(
+                        SIM_CLUSTER,
+                        PARTITION,
+                        self.nodes[from].node_id,
+                        r.epoch(),
+                        r.stint(),
+                        r.view(),
+                        Body::Epoch {
                             record: r.group_record().to_bytes(),
                         },
-                    };
+                    );
                     let _ = self.send_wire(from, to, t, &msg);
                 }
             }

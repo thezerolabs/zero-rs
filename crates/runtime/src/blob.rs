@@ -2577,17 +2577,17 @@ impl PartitionBlobHub {
                         self.counters.active_epoch_notices += 1;
                         out.epoch_notices.push((
                             to,
-                            Message {
-                                cluster_id: self.cluster_id,
+                            Message::in_epoch(
+                                self.cluster_id,
                                 partition,
-                                from: self.self_node,
+                                self.self_node,
                                 epoch,
                                 stint,
-                                view: first_view,
-                                body: Body::Epoch {
+                                first_view,
+                                Body::Epoch {
                                     record: record_bytes.clone(),
                                 },
-                            },
+                            ),
                         ));
                     }
                 }

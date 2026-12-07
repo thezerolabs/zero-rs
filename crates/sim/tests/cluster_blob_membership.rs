@@ -452,33 +452,46 @@ fn single_node_grows_to_pair_and_shrinks_back_with_blobs() {
 
 #[test]
 fn pair_replaces_member_and_four_node_group_tolerates_one_down() {
-    // Part A: {0, 1} -> {0, 2}.
-    let cfg = calm_pool_config(1004, 2, &[2]);
+    // Part A: Formation {0} grows to pair {0, 1}, then replaces 1 -> 2 ({0, 2}).
+    let cfg = calm_pool_config(1004, 1, &[1, 2]);
     let mut world = ClusterWorld::served_blobs(cfg, calm_blob_config());
     world.set_blob_auto_stamp(false);
+
+    let _ = wait_primary(&mut world, 2_000 * MS);
+    let rec0 = world.active_record().cloned().unwrap();
+    let stint1 = world.next_stint();
+    world
+        .join_learner(1, stint1, rec0)
+        .expect("learner 1 joins");
+    propose_until_accepted(
+        &mut world,
+        MemberChange::Add(ClusterConfig::member_for(1, stint1)),
+        2_000 * MS,
+    );
+    let rec1 = wait_epoch(&mut world, 1, 10_000 * MS);
+    assert_eq!(rec1.members.len(), 2);
 
     let p = wait_primary(&mut world, 2_000 * MS);
     let body = make_body(0x51, 5_120);
     let blob = upload_ok(&mut world, p, body.clone(), 2_000 * MS);
     commit_deliver(&mut world, b"alice", 1, blob, 2_000 * MS);
 
-    let rec0 = world.active_record().cloned().unwrap();
     let stint2 = world.next_stint();
     world
-        .join_learner(2, stint2, rec0)
+        .join_learner(2, stint2, rec1)
         .expect("learner 2 joins");
     propose_until_accepted(
         &mut world,
         MemberChange::Replace {
             old_node: 1,
-            old_stint: 0,
+            old_stint: stint1,
             new: ClusterConfig::member_for(2, stint2),
         },
         2_000 * MS,
     );
-    let rec1 = wait_epoch(&mut world, 1, 10_000 * MS);
-    assert_eq!(rec1.members.len(), 2);
-    assert!(rec1.members.position_of(2, stint2).is_some());
+    let rec2 = wait_epoch(&mut world, 2, 10_000 * MS);
+    assert_eq!(rec2.members.len(), 2);
+    assert!(rec2.members.position_of(2, stint2).is_some());
 
     world.settle_blobs(10_000 * MS).expect("pair settles");
     for node in [0u16, 2] {
@@ -488,10 +501,23 @@ fn pair_replaces_member_and_four_node_group_tolerates_one_down() {
     assert_active_blob_dirs_clean(&world);
     world.check().expect("pair replace rules hold");
 
-    // Part B: 4-node group with 1 down tolerates uploads (R1 q=3) and R2 absence (w=2).
-    let cfg4 = calm_pool_config(1005, 4, &[]);
+    // Part B: Formation {0, 1, 2} grows to 4-node group {0, 1, 2, 3}; with 1
+    // down, R1 uploads (q=3) and R2 absence (w=2) both succeed.
+    let cfg4 = calm_pool_config(1005, 3, &[3]);
     let mut w4 = ClusterWorld::served_blobs(cfg4, calm_blob_config());
     w4.set_blob_auto_stamp(false);
+
+    let _ = wait_primary(&mut w4, 2_000 * MS);
+    let rec4_0 = w4.active_record().cloned().unwrap();
+    let stint3 = w4.next_stint();
+    w4.join_learner(3, stint3, rec4_0).expect("learner 3 joins");
+    propose_until_accepted(
+        &mut w4,
+        MemberChange::Add(ClusterConfig::member_for(3, stint3)),
+        2_000 * MS,
+    );
+    let rec4_1 = wait_epoch(&mut w4, 1, 10_000 * MS);
+    assert_eq!(rec4_1.members.len(), 4);
 
     let p4 = wait_primary(&mut w4, 2_000 * MS);
     let down_slot = (p4 + 3) % 4;
@@ -596,10 +622,8 @@ fn primary_self_removal_and_concurrent_uploads_across_adoption() {
     assert!(world.replica_by_id(p_node).is_none());
 
     // Every upload answered during primary self-removal MUST survive on the new group!
-    let mut next_idem = 10u128;
-    for (blob, _) in &answered {
+    for (next_idem, (blob, _)) in (10u128..).zip(&answered) {
         commit_deliver(&mut world, b"alice", next_idem, *blob, 2_000 * MS);
-        next_idem += 1;
     }
     world.settle_blobs(10_000 * MS).expect("new group settles");
     for m in rec1.members.iter() {

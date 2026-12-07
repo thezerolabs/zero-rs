@@ -85,17 +85,20 @@ fn copier_cfg(replica: u16, seed: u64) -> BlobConfig {
     cfg
 }
 
+type BlobKey = ([u8; 32], u64);
+type StoredBlob = (Bytes, [u8; 32], u64);
+
 /// Minimal in-memory blob store keyed by `(hash, len)` for deterministic copier
 /// unit tests.
 #[derive(Default)]
 struct MemBlobStore {
-    blobs: BTreeMap<([u8; 32], u64), (Bytes, [u8; 32], u64)>,
+    blobs: BTreeMap<BlobKey, StoredBlob>,
     next_write: u64,
     writes: BTreeMap<u64, Vec<u8>>,
 }
 
 impl MemBlobStore {
-    fn key(blob: &BlobRef) -> ([u8; 32], u64) {
+    fn key(blob: &BlobRef) -> BlobKey {
         (blob.hash, blob.len)
     }
 
@@ -435,8 +438,8 @@ impl MiniNet {
     fn primary(&self) -> Option<u16> {
         self.nodes
             .iter()
-            .find(|(&id, n)| !self.down.contains(&id) && n.replica.role() == Role::Primary)
-            .map(|(&id, _)| id)
+            .find(|(id, n)| !self.down.contains(*id) && n.replica.role() == Role::Primary)
+            .map(|(id, _)| *id)
     }
 
     fn restart_from_disk(&mut self, id: u16) {
@@ -484,9 +487,9 @@ fn exec_all_store_ops(
     copier: &mut BlobCopier,
     store: &mut MemBlobStore,
     now: Nanos,
-    initial: Vec<BlobOutput>,
+    initial: &mut Vec<BlobOutput>,
 ) -> Vec<BlobOutput> {
-    let mut queue: VecDeque<BlobOutput> = initial.into();
+    let mut queue: VecDeque<BlobOutput> = initial.drain(..).collect();
     let mut emitted = Vec::new();
     while let Some(item) = queue.pop_front() {
         match item {
@@ -578,79 +581,76 @@ fn non_primary_and_open_entry_loading_refuse_blob_uploads() {
 
 #[test]
 fn replica_reports_loading_open_entry_until_inherited_entry_emits_proposed() {
-    // 3-node group {0, 1, 2}. Primary 0 registers Remove(2), confirms wholeness,
-    // hands out the marked entry, and replicates it to backup 1 WITHOUT letting
-    // it commit (hold disk on 1 so 1 never sends PrepareOk before 0 crashes? No:
-    // let 1 write the marked batch to disk, crash 0 before commit advances, then
-    // hold 1's disk reads while 1 becomes view-1 primary!).
+    // 3-node group {0, 1, 2}. Initial primary `p0` registers Remove(b_other),
+    // confirms wholeness, hands out the marked entry, and replicates it to
+    // `b_next` (the next view's primary) without committing; after `p0` crashes
+    // and `b_next` restarts from disk (empty RAM cache), electing `b_next`
+    // must issue `DiskOp::Read(1)` and report `is_loading_open_entry() == true`
+    // until `Output::Proposed(Some)` emits.
     let mut net = MiniNet::formation(&[0, 1, 2], true);
     let p0 = net.primary().expect("initial primary");
-    assert_eq!(p0, 0);
+    let b_next = (p0 + 1) % 3;
+    let b_other = (p0 + 2) % 3;
 
-    // Isolate node 2 so the marked entry can be written on 0 and 1 without
-    // committing if we pause 1's PrepareOk? Actually even simpler: cut 0<->2,
-    // register Remove(2), confirm wholeness on {0, 1}, hand out the marked entry,
-    // let 1 receive Prepare and write the batch to disk, pause 1 before PrepareOk
-    // reaches 0, crash 0, bring 2 back, hold 1's disk during view change so we
-    // observe `is_loading_open_entry() == true` right when 1 becomes view-1 primary!
-    net.down.insert(2);
-    net.nodes.get_mut(&1).unwrap().hold_disk = true;
+    net.down.insert(b_other);
+    net.nodes.get_mut(&b_next).unwrap().hold_disk = true;
 
     let mut out = Vec::new();
     assert_eq!(
-        net.nodes.get_mut(&0).unwrap().replica.change(
+        net.nodes.get_mut(&p0).unwrap().replica.change(
             net.now,
-            MemberChange::Remove { node: 2, stint: 0 },
+            MemberChange::Remove {
+                node: b_other,
+                stint: 0,
+            },
             DEFAULT_CHANGE_HOLD,
             &mut out
         ),
         Ok(ChangeAccepted::UnderWay)
     );
-    net.apply(0, out);
-    let q = net.nodes[&0]
+    net.apply(p0, out);
+    let q = net.nodes[&p0]
         .replica
         .blob_whole_question()
         .expect("clause 3 question active");
-    for &(node_id, stint) in &[(0, 0), (1, 0)] {
+    for &(node_id, stint) in &[(p0, 0), (b_next, 0)] {
         let mut out = Vec::new();
         net.nodes
-            .get_mut(&0)
+            .get_mut(&p0)
             .unwrap()
             .replica
             .note_blob_whole(net.now, q.epoch, q.view, node_id, stint, q.nonce, &mut out);
-        net.apply(0, out);
+        net.apply(p0, out);
     }
     net.drain_all();
-    // Node 0 wrote the marked entry at LSN 1 and sent Prepare to node 1; node 1
-    // has the marked batch queued in `pending_disk`. Flush ONLY node 1's Append
-    // so node 1 has the uncommitted marked entry durably on disk, drop its
-    // PrepareOk, crash node 0, and restart node 1 from disk (empty RAM cache)
-    // so electing node 1 in view 1 must issue `DiskOp::Read(1)`.
-    assert!(net.nodes[&0].replica.head().0 >= 1);
-    assert_eq!(net.nodes[&0].replica.commit().0, 0);
-    net.nodes.get_mut(&1).unwrap().hold_disk = false;
-    while net.step_disk(1) {}
+    // `p0` wrote the marked entry at LSN 1 and sent Prepare to `b_next`;
+    // `b_next` has the marked batch queued in `pending_disk`. Flush ONLY
+    // `b_next`'s Append so `b_next` has the uncommitted marked entry durably on
+    // disk, drop its PrepareOk, crash `p0`, and restart `b_next` from disk
+    // (empty RAM cache) so electing `b_next` must issue `DiskOp::Read(1)`.
+    assert!(net.nodes[&p0].replica.head().0 >= 1);
+    assert_eq!(net.nodes[&p0].replica.commit().0, 0);
+    net.nodes.get_mut(&b_next).unwrap().hold_disk = false;
+    while net.step_disk(b_next) {}
     net.wire.clear();
-    assert!(net.nodes[&1].batches.contains_key(&1));
-    assert_eq!(net.nodes[&1].replica.commit().0, 0);
+    assert!(net.nodes[&b_next].batches.contains_key(&1));
+    assert_eq!(net.nodes[&b_next].replica.commit().0, 0);
 
-    // Crash node 0, restart node 1 from disk (clears RAM cache), bring node 2 back,
-    // and elect node 1 in view 1.
-    net.down.insert(0);
-    net.restart_from_disk(1);
-    net.down.remove(&2);
-    // Drive view change until node 1 enters view 1 and queues Read(1) to load
-    // the inherited open entry. Hold disk on node 1 once it becomes Primary!
+    // Crash `p0`, restart `b_next` from disk (clears RAM cache), bring
+    // `b_other` back, and elect `b_next` in the next view.
+    net.down.insert(p0);
+    net.restart_from_disk(b_next);
+    net.down.remove(&b_other);
     let mut saw_loading = false;
     for _ in 0..40 {
         net.now += 10 * MS;
         let now = net.now;
-        for &id in &[1u16, 2u16] {
+        for &id in &[b_next, b_other] {
             let mut out = Vec::new();
             net.nodes.get_mut(&id).unwrap().replica.tick(now, &mut out);
             net.apply(id, out);
         }
-        // Deliver messages first, inspect before completing Read ops on node 1.
+        // Deliver messages first, inspect before completing Read ops on `b_next`.
         while let Some((to, m)) = net.wire.pop_front() {
             if net.down.contains(&to) {
                 continue;
@@ -662,22 +662,22 @@ fn replica_reports_loading_open_entry_until_inherited_entry_emits_proposed() {
                 .replica
                 .receive(now, m, &mut out);
             net.apply(to, out);
-            if net.nodes[&1].replica.role() == Role::Primary
-                && net.nodes[&1].replica.is_loading_open_entry()
+            if net.nodes[&b_next].replica.role() == Role::Primary
+                && net.nodes[&b_next].replica.is_loading_open_entry()
             {
                 saw_loading = true;
             }
         }
-        for &id in &[1u16, 2u16] {
+        for &id in &[b_next, b_other] {
             while net.step_disk(id) {
-                if net.nodes[&1].replica.role() == Role::Primary
-                    && net.nodes[&1].replica.is_loading_open_entry()
+                if net.nodes[&b_next].replica.role() == Role::Primary
+                    && net.nodes[&b_next].replica.is_loading_open_entry()
                 {
                     saw_loading = true;
                 }
             }
         }
-        if saw_loading && !net.nodes[&1].replica.is_loading_open_entry() {
+        if saw_loading && !net.nodes[&b_next].replica.is_loading_open_entry() {
             break;
         }
     }
@@ -686,11 +686,14 @@ fn replica_reports_loading_open_entry_until_inherited_entry_emits_proposed() {
         "new primary inheriting an uncommitted marked entry must report is_loading_open_entry()"
     );
     assert!(
-        !net.nodes[&1].replica.is_loading_open_entry(),
+        !net.nodes[&b_next].replica.is_loading_open_entry(),
         "is_loading_open_entry() must clear once open entry is loaded"
     );
     assert!(
-        net.nodes[&1].proposed_log.iter().any(|(_, m)| m.is_some()),
+        net.nodes[&b_next]
+            .proposed_log
+            .iter()
+            .any(|(_, m)| m.is_some()),
         "loading inherited open entry must emit Output::Proposed(Some)"
     );
 }
@@ -721,7 +724,7 @@ fn step_down_cancels_open_offers_and_never_completes_on_old_list_alone() {
         .unwrap();
     out.clear();
     copier.offer(10, 1, blob, sha, 0, &mut out).unwrap();
-    let emitted = exec_all_store_ops(&mut copier, &mut store, 10, out);
+    let emitted = exec_all_store_ops(&mut copier, &mut store, 10, &mut out);
     let ask_1 = emitted
         .iter()
         .find_map(|o| match o {
@@ -777,7 +780,7 @@ fn step_down_cancels_open_offers_and_never_completes_on_old_list_alone() {
         .unwrap();
     out.clear();
     live.offer(10, 7, blob, sha, 0, &mut out).unwrap();
-    let emitted = exec_all_store_ops(&mut live, &mut store, 10, out);
+    let emitted = exec_all_store_ops(&mut live, &mut store, 10, &mut out);
     let ask_1 = emitted
         .iter()
         .find_map(|o| match o {
@@ -806,7 +809,7 @@ fn step_down_cancels_open_offers_and_never_completes_on_old_list_alone() {
     // and cancels open offers with `NotLeader`.
     out.clear();
     live.offer(50, 8, blob, sha, 0, &mut out).unwrap();
-    let _ = exec_all_store_ops(&mut live, &mut store, 50, out);
+    let _ = exec_all_store_ops(&mut live, &mut store, 50, &mut out);
     assert_eq!(live.open_offers(), 1);
     out.clear();
     live.set_members(
@@ -853,7 +856,7 @@ fn primary_self_removal_counts_self_only_toward_current_and_not_proposed() {
         .unwrap();
     out.clear();
     copier.offer(10, 1, blob, sha, 0, &mut out).unwrap();
-    let emitted = exec_all_store_ops(&mut copier, &mut store, 10, out);
+    let emitted = exec_all_store_ops(&mut copier, &mut store, 10, &mut out);
     let ask_1 = emitted
         .iter()
         .find_map(|o| match o {
@@ -1006,7 +1009,7 @@ fn race_a_view_fencing_blocks_stale_primary_have_and_outdated_list_for_three_and
     p0.set_role(0, Role::Primary, 1, false, &mut out);
     out.clear();
     p0.offer(10, 1, blob, sha, 0, &mut out).unwrap();
-    let emitted = exec_all_store_ops(&mut p0, &mut store0, 10, out);
+    let emitted = exec_all_store_ops(&mut p0, &mut store0, 10, &mut out);
 
     let mut backups: BTreeMap<u16, (BlobCopier, MemBlobStore)> = BTreeMap::new();
     for id in 1..5u16 {
@@ -1029,7 +1032,7 @@ fn race_a_view_fencing_blocks_stale_primary_have_and_outdated_list_for_three_and
             let (c, s) = backups.get_mut(&to).unwrap();
             let mut bout = Vec::new();
             c.receive(20, message, &mut bout);
-            for bo in exec_all_store_ops(c, s, 20, bout) {
+            for bo in exec_all_store_ops(c, s, 20, &mut bout) {
                 if let BlobOutput::Send { message: rm, .. } = bo {
                     replies.push(rm);
                 }
@@ -1074,7 +1077,7 @@ fn race_a_view_fencing_blocks_stale_primary_have_and_outdated_list_for_three_and
         ),
         &mut out,
     );
-    let emitted = exec_all_store_ops(&mut old_backup, &mut store2, 10, out);
+    let emitted = exec_all_store_ops(&mut old_backup, &mut store2, 10, &mut out);
     assert!(
         emitted.iter().any(|o| matches!(
             o,
@@ -1101,80 +1104,85 @@ fn race_a_view_fencing_blocks_stale_primary_have_and_outdated_list_for_three_and
 #[test]
 fn race_b_stay_primary_adoption_keeps_proposed_active_until_epoch_advances() {
     let mut net = MiniNet::formation(&[0, 1, 2], true);
-    assert_eq!(net.primary(), Some(0));
+    let p = net.primary().expect("initial primary");
+    let removed = (p + 2) % 3;
+    let survivor = (p + 1) % 3;
 
-    // Register Remove(2): {0, 1, 2} -> {0, 1}. Node 0 stays primary in epoch 1 view 0!
+    // Register Remove(removed): primary `p` stays primary in epoch 1!
     let mut out = Vec::new();
     assert_eq!(
-        net.nodes.get_mut(&0).unwrap().replica.change(
+        net.nodes.get_mut(&p).unwrap().replica.change(
             net.now,
-            MemberChange::Remove { node: 2, stint: 0 },
+            MemberChange::Remove {
+                node: removed,
+                stint: 0,
+            },
             DEFAULT_CHANGE_HOLD,
             &mut out
         ),
         Ok(ChangeAccepted::UnderWay)
     );
-    net.apply(0, out);
-    assert_eq!(net.nodes[&0].proposed_log.len(), 1);
-    assert!(net.nodes[&0].proposed_log[0].1.is_some());
+    net.apply(p, out);
+    assert_eq!(net.nodes[&p].proposed_log.len(), 1);
+    assert!(net.nodes[&p].proposed_log[0].1.is_some());
 
-    // Satisfy Clause 3 so primary 0 hands out and appends the entry.
-    let q = net.nodes[&0]
+    // Satisfy Clause 3 so primary `p` hands out and appends the entry.
+    let q = net.nodes[&p]
         .replica
         .blob_whole_question()
         .expect("clause 3 question active");
-    for &(node_id, stint) in &[(0, 0), (1, 0)] {
+    for &(node_id, stint) in &[(p, 0), (survivor, 0)] {
         let mut out = Vec::new();
         net.nodes
-            .get_mut(&0)
+            .get_mut(&p)
             .unwrap()
             .replica
             .note_blob_whole(net.now, q.epoch, q.view, node_id, stint, q.nonce, &mut out);
-        net.apply(0, out);
+        net.apply(p, out);
     }
 
-    // Hold disk on node 0 once the entry is appended so we catch `begin_adoption`
+    // Hold disk on `p` once the entry is appended so we catch `begin_adoption`
     // mid-flight (adopting superblock write queued on disk, not yet complete!).
-    while net.step_disk(0) {}
-    net.nodes.get_mut(&0).unwrap().hold_disk = true;
-    net.nodes.get_mut(&0).unwrap().proposed_log.clear();
-    net.nodes.get_mut(&0).unwrap().roles_log.clear();
-    net.nodes.get_mut(&0).unwrap().members_log.clear();
+    while net.step_disk(p) {}
+    net.nodes.get_mut(&p).unwrap().hold_disk = true;
+    net.nodes.get_mut(&p).unwrap().proposed_log.clear();
+    net.nodes.get_mut(&p).unwrap().roles_log.clear();
+    net.nodes.get_mut(&p).unwrap().members_log.clear();
 
-    // Deliver Prepare to 1 and 2, flush their disks, deliver PrepareOk back to 0.
-    // Primary 0 commits the entry and calls `begin_adoption` with `stay_primary == true`!
+    // Deliver Prepare to peers, flush their disks, deliver PrepareOk back to `p`.
+    // Primary `p` commits the entry and calls `begin_adoption` with `stay_primary == true`!
     net.drain_all();
     assert_eq!(
-        net.nodes[&0].replica.epoch(),
+        net.nodes[&p].replica.epoch(),
         0,
-        "node 0 is still mid-adoption while its superblock write is held"
+        "primary is still mid-adoption while its superblock write is held"
     );
     assert_eq!(
-        net.nodes[&0].replica.role(),
+        net.nodes[&p].replica.role(),
         Role::Primary,
         "stay_primary adoption keeps Role::Primary"
     );
     assert!(
-        !net.nodes[&0].proposed_log.iter().any(|(_, m)| m.is_none()),
+        !net.nodes[&p].proposed_log.iter().any(|(_, m)| m.is_none()),
         "stay_primary begin_adoption must NOT emit Output::Proposed(None): {:?}",
-        net.nodes[&0].proposed_log
+        net.nodes[&p].proposed_log
     );
     assert!(
-        !net.nodes[&0]
+        !net.nodes[&p]
             .roles_log
             .iter()
             .any(|(_, _, r)| *r != Role::Primary),
         "stay_primary begin_adoption must NOT emit Recovering role: {:?}",
-        net.nodes[&0].roles_log
+        net.nodes[&p].roles_log
     );
 
-    // Release node 0's adopting superblock write -> emits Output::Members { epoch: 1 }.
-    net.nodes.get_mut(&0).unwrap().hold_disk = false;
+    // Release `p`'s adopting superblock write -> emits Output::Members { epoch: 1 }.
+    net.nodes.get_mut(&p).unwrap().hold_disk = false;
     net.drain_all();
-    assert_eq!(net.nodes[&0].replica.epoch(), 1);
-    assert_eq!(net.nodes[&0].replica.role(), Role::Primary);
+    assert_eq!(net.nodes[&p].replica.epoch(), 1);
+    assert_eq!(net.nodes[&p].replica.role(), Role::Primary);
     assert!(
-        net.nodes[&0]
+        net.nodes[&p]
             .members_log
             .iter()
             .any(|&(ep, role)| ep == 1 && role == MemberRole::Member),
@@ -1288,7 +1296,7 @@ fn clause_3_wholeness_check_deadlock_free_and_fenced_by_nonce_and_recovery() {
         ),
         &mut out,
     );
-    let emitted = exec_all_store_ops(&mut learner_d, &mut store_d, 20, out);
+    let emitted = exec_all_store_ops(&mut learner_d, &mut store_d, 20, &mut out);
     // D has merged w(3)=2 whole name lists, but blob_x is NOT on D's disk yet!
     assert!(
         !emitted.iter().any(|o| matches!(
@@ -1341,7 +1349,7 @@ fn clause_3_wholeness_check_deadlock_free_and_fenced_by_nonce_and_recovery() {
         ),
         &mut out,
     );
-    let emitted = exec_all_store_ops(&mut learner_d, &mut store_d, 30, out);
+    let emitted = exec_all_store_ops(&mut learner_d, &mut store_d, 30, &mut out);
     assert!(store_d.contains(&blob_x));
     assert!(
         emitted.iter().any(|o| matches!(
@@ -1396,9 +1404,9 @@ fn clause_3_wholeness_check_deadlock_free_and_fenced_by_nonce_and_recovery() {
     let mut reported: BTreeSet<(u16, u64)> = BTreeSet::new();
     let mut out = Vec::new();
     ca.sync_whole_question(10, Some(&question), &mut out);
-    for o in exec_all_store_ops(&mut ca, &mut sa, 10, out) {
+    for o in exec_all_store_ops(&mut ca, &mut sa, 10, &mut out) {
         match o {
-            BlobOutput::Send { to, message } if to == 1 => wire_ab.push_back((1, message)),
+            BlobOutput::Send { to: 1, message } => wire_ab.push_back((1, message)),
             BlobOutput::WholeReported { node, stint, .. } => {
                 reported.insert((node, stint));
             }
@@ -1415,7 +1423,7 @@ fn clause_3_wholeness_check_deadlock_free_and_fenced_by_nonce_and_recovery() {
             };
             let mut o = Vec::new();
             target.receive(now, m, &mut o);
-            for item in exec_all_store_ops(target, store, now, o) {
+            for item in exec_all_store_ops(target, store, now, &mut o) {
                 match item {
                     BlobOutput::Send { to: dst, message } if dst == 0 || dst == 1 => {
                         wire_ab.push_back((dst, message));
@@ -1442,7 +1450,7 @@ fn clause_3_wholeness_check_deadlock_free_and_fenced_by_nonce_and_recovery() {
         for (target, store) in [(&mut ca, &mut sa), (&mut cb, &mut sb)] {
             let mut o = Vec::new();
             target.tick(now, &mut o);
-            for item in exec_all_store_ops(target, store, now, o) {
+            for item in exec_all_store_ops(target, store, now, &mut o) {
                 match item {
                     BlobOutput::Send { to: dst, message } if dst == 0 || dst == 1 => {
                         wire_ab.push_back((dst, message));
@@ -1466,47 +1474,55 @@ fn clause_3_wholeness_check_deadlock_free_and_fenced_by_nonce_and_recovery() {
     // Part C (S2 point 2 + Recovery revocation + NewAddress skip) on real Replica:
     let mut net = MiniNet::formation(&[0, 1, 2], true);
     net.auto_submit_change = false;
-    assert_eq!(net.primary(), Some(0));
+    let p = net.primary().expect("initial primary");
+    let survivor = (p + 1) % 3;
+    let removed = (p + 2) % 3;
 
-    // Register Remove(2) -> gets nonce_1.
+    // Register Remove(removed) -> gets nonce_1.
     let mut out = Vec::new();
     assert_eq!(
-        net.nodes.get_mut(&0).unwrap().replica.change(
+        net.nodes.get_mut(&p).unwrap().replica.change(
             net.now,
-            MemberChange::Remove { node: 2, stint: 0 },
+            MemberChange::Remove {
+                node: removed,
+                stint: 0,
+            },
             DEFAULT_CHANGE_HOLD,
             &mut out
         ),
         Ok(ChangeAccepted::UnderWay)
     );
-    net.apply(0, out);
-    let q1 = net.nodes[&0]
+    net.apply(p, out);
+    let q1 = net.nodes[&p]
         .replica
         .blob_whole_question()
         .expect("question 1 active");
-    assert!(net.nodes[&0].hand_outs.is_empty());
+    assert!(net.nodes[&p].hand_outs.is_empty());
 
-    // Drop change 1 and re-register Remove(2) -> strictly higher nonce_2!
+    // Drop change 1 and re-register Remove(removed) -> strictly higher nonce_2!
     let mut out = Vec::new();
     assert_eq!(
-        net.nodes.get_mut(&0).unwrap().replica.drop_change(&mut out),
+        net.nodes.get_mut(&p).unwrap().replica.drop_change(&mut out),
         Ok(true)
     );
-    net.apply(0, out);
-    assert!(net.nodes[&0].replica.blob_whole_question().is_none());
+    net.apply(p, out);
+    assert!(net.nodes[&p].replica.blob_whole_question().is_none());
 
     let mut out = Vec::new();
     assert_eq!(
-        net.nodes.get_mut(&0).unwrap().replica.change(
+        net.nodes.get_mut(&p).unwrap().replica.change(
             net.now,
-            MemberChange::Remove { node: 2, stint: 0 },
+            MemberChange::Remove {
+                node: removed,
+                stint: 0,
+            },
             DEFAULT_CHANGE_HOLD,
             &mut out
         ),
         Ok(ChangeAccepted::UnderWay)
     );
-    net.apply(0, out);
-    let q2 = net.nodes[&0]
+    net.apply(p, out);
+    let q2 = net.nodes[&p]
         .replica
         .blob_whole_question()
         .expect("question 2 active");
@@ -1516,40 +1532,40 @@ fn clause_3_wholeness_check_deadlock_free_and_fenced_by_nonce_and_recovery() {
     );
 
     // Stale nonce_1 statements MUST be ignored!
-    for &(node_id, stint) in &[(0, 0), (1, 0)] {
+    for &(node_id, stint) in &[(p, 0), (survivor, 0)] {
         let mut out = Vec::new();
-        net.nodes.get_mut(&0).unwrap().replica.note_blob_whole(
+        net.nodes.get_mut(&p).unwrap().replica.note_blob_whole(
             net.now, q1.epoch, q1.view, node_id, stint, q1.nonce, &mut out,
         );
-        net.apply(0, out);
+        net.apply(p, out);
     }
     assert!(
-        net.nodes[&0].hand_outs.is_empty(),
+        net.nodes[&p].hand_outs.is_empty(),
         "stale nonce_1 must not release Output::HandOut"
     );
 
-    // Confirm node 1 under nonce_2, then simulate node 1 sending Body::Recovery
-    // (disk loss / restart) -> node 1 MUST be revoked from blob_whole.reported!
+    // Confirm survivor under nonce_2, then simulate survivor sending Body::Recovery
+    // (disk loss / restart) -> survivor MUST be revoked from blob_whole.reported!
     let mut out = Vec::new();
     net.nodes
-        .get_mut(&0)
+        .get_mut(&p)
         .unwrap()
         .replica
-        .note_blob_whole(net.now, q2.epoch, q2.view, 1, 0, q2.nonce, &mut out);
-    net.apply(0, out);
-    let q_after_1 = net.nodes[&0]
+        .note_blob_whole(net.now, q2.epoch, q2.view, survivor, 0, q2.nonce, &mut out);
+    net.apply(p, out);
+    let q_after_1 = net.nodes[&p]
         .replica
         .blob_whole_question()
-        .expect("still waiting on node 0");
-    assert!(!q_after_1.missing.contains(&(1, 0)));
+        .expect("still waiting on primary");
+    assert!(!q_after_1.missing.contains(&(survivor, 0)));
 
     let mut out = Vec::new();
-    net.nodes.get_mut(&0).unwrap().replica.receive(
+    net.nodes.get_mut(&p).unwrap().replica.receive(
         net.now,
         Message::in_epoch(
             CLUSTER,
             PARTITION,
-            1,
+            survivor,
             q2.epoch,
             0,
             q2.view,
@@ -1557,26 +1573,26 @@ fn clause_3_wholeness_check_deadlock_free_and_fenced_by_nonce_and_recovery() {
         ),
         &mut out,
     );
-    net.apply(0, out);
-    let q_revoked = net.nodes[&0]
+    net.apply(p, out);
+    let q_revoked = net.nodes[&p]
         .replica
         .blob_whole_question()
         .expect("still waiting");
     assert!(
-        q_revoked.missing.contains(&(1, 0)),
-        "Body::Recovery must revoke prior blob wholeness confirmation for node 1"
+        q_revoked.missing.contains(&(survivor, 0)),
+        "Body::Recovery must revoke prior blob wholeness confirmation for survivor"
     );
 
-    // Confirm both 0 and 1 under nonce_2 -> NOW Output::HandOut fires!
-    for &(node_id, stint) in &[(0, 0), (1, 0)] {
+    // Confirm both `p` and `survivor` under nonce_2 -> NOW Output::HandOut fires!
+    for &(node_id, stint) in &[(p, 0), (survivor, 0)] {
         let mut out = Vec::new();
-        net.nodes.get_mut(&0).unwrap().replica.note_blob_whole(
+        net.nodes.get_mut(&p).unwrap().replica.note_blob_whole(
             net.now, q2.epoch, q2.view, node_id, stint, q2.nonce, &mut out,
         );
-        net.apply(0, out);
+        net.apply(p, out);
     }
     assert_eq!(
-        net.nodes[&0].hand_outs.len(),
+        net.nodes[&p].hand_outs.len(),
         1,
         "valid nonce_2 statements must emit Output::HandOut"
     );
@@ -1584,27 +1600,29 @@ fn clause_3_wholeness_check_deadlock_free_and_fenced_by_nonce_and_recovery() {
     // NewAddress skips Clause 3 entirely!
     let mut net2 = MiniNet::formation(&[0, 1, 2], true);
     net2.auto_submit_change = false;
+    let p2 = net2.primary().expect("primary");
+    let peer2 = (p2 + 1) % 3;
     let mut out = Vec::new();
     assert_eq!(
-        net2.nodes.get_mut(&0).unwrap().replica.change(
+        net2.nodes.get_mut(&p2).unwrap().replica.change(
             net2.now,
             MemberChange::NewAddress {
-                node: 1,
+                node: peer2,
                 stint: 0,
-                addresses: vec![peer_addr(1, 9100)],
+                addresses: vec![peer_addr(peer2, 9100)],
             },
             DEFAULT_CHANGE_HOLD,
             &mut out,
         ),
         Ok(ChangeAccepted::UnderWay)
     );
-    net2.apply(0, out);
+    net2.apply(p2, out);
     assert!(
-        net2.nodes[&0].replica.blob_whole_question().is_none(),
+        net2.nodes[&p2].replica.blob_whole_question().is_none(),
         "NewAddress must skip Clause 3 blob wholeness check"
     );
     assert_eq!(
-        net2.nodes[&0].hand_outs.len(),
+        net2.nodes[&p2].hand_outs.len(),
         1,
         "NewAddress must hand out immediately without WholeCheck"
     );
@@ -1612,9 +1630,10 @@ fn clause_3_wholeness_check_deadlock_free_and_fenced_by_nonce_and_recovery() {
     // Learner recovery also revokes a learner's prior wholeness statement!
     let mut net3 = MiniNet::formation(&[0, 1, 2], true);
     net3.auto_submit_change = false;
+    let p3 = net3.primary().expect("primary");
     let mut out = Vec::new();
     assert_eq!(
-        net3.nodes.get_mut(&0).unwrap().replica.change(
+        net3.nodes.get_mut(&p3).unwrap().replica.change(
             net3.now,
             MemberChange::Add(member(3, 88)),
             DEFAULT_CHANGE_HOLD,
@@ -1622,20 +1641,20 @@ fn clause_3_wholeness_check_deadlock_free_and_fenced_by_nonce_and_recovery() {
         ),
         Ok(ChangeAccepted::UnderWay)
     );
-    net3.apply(0, out);
-    let ql = net3.nodes[&0]
+    net3.apply(p3, out);
+    let ql = net3.nodes[&p3]
         .replica
         .blob_whole_question()
         .expect("add learner question active");
     let mut out = Vec::new();
     net3.nodes
-        .get_mut(&0)
+        .get_mut(&p3)
         .unwrap()
         .replica
         .note_blob_whole(net3.now, ql.epoch, ql.view, 3, 88, ql.nonce, &mut out);
-    net3.apply(0, out);
+    net3.apply(p3, out);
     assert!(
-        !net3.nodes[&0]
+        !net3.nodes[&p3]
             .replica
             .blob_whole_question()
             .unwrap()
@@ -1643,7 +1662,7 @@ fn clause_3_wholeness_check_deadlock_free_and_fenced_by_nonce_and_recovery() {
             .contains(&(3, 88))
     );
     let mut out = Vec::new();
-    net3.nodes.get_mut(&0).unwrap().replica.receive(
+    net3.nodes.get_mut(&p3).unwrap().replica.receive(
         net3.now,
         Message::in_epoch(
             CLUSTER,
@@ -1656,9 +1675,9 @@ fn clause_3_wholeness_check_deadlock_free_and_fenced_by_nonce_and_recovery() {
         ),
         &mut out,
     );
-    net3.apply(0, out);
+    net3.apply(p3, out);
     assert!(
-        net3.nodes[&0]
+        net3.nodes[&p3]
             .replica
             .blob_whole_question()
             .unwrap()
@@ -1795,7 +1814,7 @@ fn epoch_stint_learner_fencing_and_stateless_retired_blob_notice() {
         msg(3, 2, 40, 1, 55, BlobBody::Want { blob, offset: 0 }),
         &mut out,
     );
-    let emitted = exec_all_store_ops(&mut backup, &mut store, 10, out);
+    let emitted = exec_all_store_ops(&mut backup, &mut store, 10, &mut out);
     assert!(
         emitted.iter().any(|o| matches!(
             o,
@@ -1826,7 +1845,7 @@ fn epoch_stint_learner_fencing_and_stateless_retired_blob_notice() {
         ),
         &mut out,
     );
-    let emitted = exec_all_store_ops(&mut backup, &mut store, 20, out);
+    let emitted = exec_all_store_ops(&mut backup, &mut store, 20, &mut out);
     assert!(
         emitted.iter().any(|o| matches!(
             o,
@@ -1854,7 +1873,7 @@ fn epoch_stint_learner_fencing_and_stateless_retired_blob_notice() {
         .unwrap();
     out.clear();
     active.offer(210 * MS, 1, blob, sha, 0, &mut out).unwrap();
-    let emitted = exec_all_store_ops(&mut active, &mut store, 210 * MS, out);
+    let emitted = exec_all_store_ops(&mut active, &mut store, 210 * MS, &mut out);
     let ask_3 = emitted
         .iter()
         .find_map(|o| match o {
@@ -1931,7 +1950,7 @@ fn epoch_stint_learner_fencing_and_stateless_retired_blob_notice() {
         .unwrap();
     out.clear();
     rejoined.offer(10, 1, blob, sha, 0, &mut out).unwrap();
-    let emitted = exec_all_store_ops(&mut rejoined, &mut store, 10, out);
+    let emitted = exec_all_store_ops(&mut rejoined, &mut store, 10, &mut out);
     let ask_2 = emitted
         .iter()
         .find_map(|o| match o {
@@ -1975,7 +1994,7 @@ fn epoch_stint_learner_fencing_and_stateless_retired_blob_notice() {
     p_dead.set_role(0, Role::Primary, 1, false, &mut Vec::new());
     out.clear();
     p_dead.offer(0, 1, big_blob, big_sha, 0, &mut out).unwrap();
-    let _ = exec_all_store_ops(&mut p_dead, &mut big_store, 0, out);
+    let _ = exec_all_store_ops(&mut p_dead, &mut big_store, 0, &mut out);
     // Unlisted learner (9, 900) pulls chunks across offsets up to 450ms ->
     // offer_timeout (500ms) MUST still fire at 500ms without extension!
     for step in 1..=4u64 {
@@ -1996,7 +2015,7 @@ fn epoch_stint_learner_fencing_and_stateless_retired_blob_notice() {
             ),
             &mut out,
         );
-        let _ = exec_all_store_ops(&mut p_dead, &mut big_store, now, out);
+        let _ = exec_all_store_ops(&mut p_dead, &mut big_store, now, &mut out);
     }
     out.clear();
     p_dead.tick(500 * MS, &mut out);
@@ -2152,7 +2171,7 @@ fn small_and_even_groups_r1_r2_r3_thresholds() {
     let (ghost, _) = make_blob(9, b"ghost body");
     out.clear();
     c4_abs.want(10, ghost, &mut out).unwrap();
-    let emitted = exec_all_store_ops(&mut c4_abs, &mut empty_store, 10, out);
+    let emitted = exec_all_store_ops(&mut c4_abs, &mut empty_store, 10, &mut out);
     let (peer, want_ask) = emitted
         .iter()
         .find_map(|o| match o {

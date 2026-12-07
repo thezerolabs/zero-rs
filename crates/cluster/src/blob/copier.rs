@@ -5739,12 +5739,13 @@ impl BlobCopier {
         match round.origin {
             QuestionOrigin::PrimarySelf => {
                 if self.is_primary && self.member_role == MemberRole::Member {
+                    let self_peer = self.self_peer();
                     if let Some(q) = &mut self.active_question
                         && q.epoch == round.epoch
                         && q.view == round.view
                         && q.nonce == round.nonce
                     {
-                        q.missing.remove(&self.self_peer());
+                        q.missing.remove(&self_peer);
                     }
                     out.push(BlobOutput::WholeReported {
                         epoch: round.epoch,
