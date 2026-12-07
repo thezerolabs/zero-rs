@@ -1,0 +1,504 @@
+#![forbid(unsafe_code)]
+
+//! Unit and deterministic multi-replica tests for graceful leadership transfer,
+//! election-timeout bounds, even-share primary placement helpers, and peer
+//! recovery when local snapshots behind the log base are damaged or missing.
+
+mod support;
+
+use std::collections::BTreeMap;
+
+use support::{CLUSTER, Group, MS};
+use zero_rs_cluster::{
+    ChangeAccepted, ChangeError, Config, DEFAULT_CHANGE_HOLD, MIN_ELECTION_HEARTBEAT_RATIO,
+    MemberChange, QueryMode, TransferError, TransferStatus, plan_drain_transfers,
+    plan_leader_transfers,
+};
+use zr_core::placement::{Lists, Marks, NodeEntry};
+use zr_core::{Lsn, RefusalCode};
+
+fn fast_group(n: u16, seed: u64, mode: QueryMode) -> Group {
+    Group::tuned(n, seed, move |c| {
+        c.heartbeat = 10 * MS;
+        c.election_timeout = 80 * MS;
+        c.request_timeout = 20 * MS;
+        c.transfer_timeout = Some(160 * MS);
+        c.scrub_interval = 0;
+        c.query_mode = mode;
+        c.lease_duration = 50 * MS;
+        c.max_clock_drift = 5 * MS;
+    })
+}
+
+fn expected_next_view(view: u64, target: usize, n: usize) -> u64 {
+    let n = n as u64;
+    let start = view + 1;
+    let rem = start % n;
+    let want = target as u64;
+    start + (want + n - rem) % n
+}
+
+#[test]
+fn leadership_transfer_moves_to_exact_next_view_for_any_member_without_losing_batches() {
+    for (n, mode) in [
+        (3u16, QueryMode::Quorum),
+        (5u16, QueryMode::Quorum),
+        (3u16, QueryMode::Lease),
+    ] {
+        let mut g = fast_group(n, 10 + u64::from(n), mode);
+        assert!(g.run_until(2_000, Group::settled), "initial settle");
+
+        let mut committed = g.commit_batches(5);
+        assert!(g.run_until(1_000, Group::settled));
+
+        // Transfer across two different offsets (+1 and +2) to exercise both
+        // immediate next views and multi-step view jumps.
+        for offset in [1usize, 2usize] {
+            let p = g.primary().expect("active primary");
+            let target = (p + offset) % n as usize;
+            let old_view = g.replica(p).view();
+            let want_view = expected_next_view(old_view, target, n as usize);
+
+            let mut started = None;
+            g.call(p, |r, now, out| {
+                started = Some(r.transfer_leadership(target as u16, now, out));
+            });
+            assert_eq!(
+                started,
+                Some(Ok(TransferStatus::Started {
+                    target: target as u16,
+                    view: want_view,
+                }))
+            );
+            assert_eq!(g.replica(p).transferring_to(), Some(target as u16));
+
+            // New writes on the draining primary are refused with Overloaded.
+            let refused = g
+                .submit(p, &[b"blocked during drain"])
+                .expect_err("draining primary stops taking commands");
+            assert_eq!(refused.code, RefusalCode::Overloaded);
+
+            assert!(
+                g.run_until(2_000, |g| {
+                    g.settled()
+                        && g.primary() == Some(target)
+                        && g.replica(target).view() == want_view
+                }),
+                "transfer from {p} to {target} (n={n}, mode={mode:?}) did not land on view {want_view}"
+            );
+            assert_eq!(
+                g.replica(p).counters().leadership_transfers_handed_off,
+                1,
+                "previous primary must record handed-off transfer"
+            );
+
+            // Every previously committed batch stays intact and new writes commit on target.
+            for &(lsn, hash) in &committed {
+                assert_eq!(g.replica(target).hash_at(lsn), Some(hash));
+            }
+            committed.extend(g.commit_batches(3));
+            assert!(g.run_until(1_000, Group::settled));
+        }
+    }
+}
+
+#[test]
+fn leadership_transfer_waits_for_lagging_target_before_stepping_down() {
+    let mut g = fast_group(3, 21, QueryMode::Quorum);
+    assert!(g.run_until(2_000, Group::settled));
+
+    let p = g.primary().expect("primary");
+    let target = (p + 2) % 3;
+
+    // Isolate target and commit batches on the remaining quorum.
+    g.isolate(target, true);
+    let committed = g.commit_batches(8);
+    let tail_lsn = committed.last().unwrap().0;
+    assert!(g.replica(target).head() < tail_lsn);
+
+    // Start transfer with a generous timeout so target can catch up once healed.
+    let old_view = g.replica(p).view();
+    let want_view = expected_next_view(old_view, target, 3);
+    let mut started = None;
+    g.call(p, |r, now, out| {
+        started = Some(r.transfer_leadership(target as u16, now, out));
+    });
+    assert_eq!(
+        started,
+        Some(Ok(TransferStatus::Started {
+            target: target as u16,
+            view: want_view,
+        }))
+    );
+
+    // While isolated, primary stays primary and refuses new commands.
+    g.run(40);
+    assert_eq!(g.primary(), Some(p));
+    assert_eq!(g.replica(p).view(), old_view);
+    assert_eq!(
+        g.submit(p, &[b"during lag"]).unwrap_err().code,
+        RefusalCode::Overloaded
+    );
+
+    // Heal target: it catches up all 8 batches and then takes view `want_view`.
+    g.isolate(target, false);
+    assert!(
+        g.run_until(2_000, |g| {
+            g.settled() && g.primary() == Some(target) && g.replica(target).view() == want_view
+        }),
+        "lagging target did not catch up and assume leadership"
+    );
+    for &(lsn, hash) in &committed {
+        assert_eq!(g.replica(target).hash_at(lsn), Some(hash));
+    }
+}
+
+#[test]
+fn leadership_transfer_refusals_cancellation_and_change_exclusion() {
+    let mut g = fast_group(3, 33, QueryMode::Quorum);
+    assert!(g.run_until(2_000, Group::settled));
+    let p = g.primary().expect("primary");
+    let b1 = (p + 1) % 3;
+    let b2 = (p + 2) % 3;
+
+    // Backup refuses transfer with NotPrimary.
+    let mut res = None;
+    g.call(b1, |r, now, out| {
+        res = Some(r.transfer_leadership(p as u16, now, out));
+    });
+    assert_eq!(res, Some(Err(TransferError::NotPrimary)));
+
+    // Targeting current primary returns AlreadyLeader without disrupting writes.
+    g.call(p, |r, now, out| {
+        res = Some(r.transfer_leadership(p as u16, now, out));
+    });
+    assert_eq!(res, Some(Ok(TransferStatus::AlreadyLeader)));
+    assert_eq!(g.replica(p).transferring_to(), None);
+
+    // Non-member target returns UnknownTarget.
+    g.call(p, |r, now, out| {
+        res = Some(r.transfer_leadership(99, now, out));
+    });
+    assert_eq!(res, Some(Err(TransferError::UnknownTarget)));
+
+    // Isolate b1 so drain stays active while we test Busy, change exclusion, and cancel.
+    g.isolate(b1, true);
+    g.call(p, |r, now, out| {
+        res = Some(r.transfer_leadership(b1 as u16, now, out));
+    });
+    assert!(matches!(res, Some(Ok(TransferStatus::Started { .. }))));
+
+    // Second transfer while draining returns Busy.
+    g.call(p, |r, now, out| {
+        res = Some(r.transfer_leadership(b2 as u16, now, out));
+    });
+    assert_eq!(res, Some(Err(TransferError::Busy)));
+
+    // Membership change during transfer is refused with AnotherInProgress.
+    let mut change_res = None;
+    g.call(p, |r, now, out| {
+        change_res = Some(r.change(
+            now,
+            MemberChange::Remove {
+                node: b1 as u16,
+                stint: 0,
+            },
+            DEFAULT_CHANGE_HOLD,
+            out,
+        ));
+    });
+    assert_eq!(change_res, Some(Err(ChangeError::AnotherInProgress)));
+
+    // Cancelling transfer resumes writes immediately.
+    let mut cancelled = false;
+    g.call(p, |r, _, _| {
+        cancelled = r.cancel_transfer();
+    });
+    assert!(cancelled);
+    let mut cancelled_again = true;
+    g.call(p, |r, _, _| {
+        cancelled_again = r.cancel_transfer();
+    });
+    assert!(!cancelled_again);
+    g.isolate(b1, false);
+    let post = g.commit_batches(2);
+    assert_eq!(post.len(), 2);
+
+    // Conversely, registering a membership change blocks leadership transfer.
+    g.call(p, |r, now, out| {
+        change_res = Some(r.change(
+            now,
+            MemberChange::Remove {
+                node: b2 as u16,
+                stint: 0,
+            },
+            DEFAULT_CHANGE_HOLD,
+            out,
+        ));
+    });
+    assert_eq!(change_res, Some(Ok(ChangeAccepted::UnderWay)));
+    g.call(p, |r, now, out| {
+        res = Some(r.transfer_leadership(b1 as u16, now, out));
+    });
+    assert_eq!(res, Some(Err(TransferError::ChangeInProgress)));
+}
+
+#[test]
+fn leadership_transfer_times_out_for_dead_target_even_at_empty_log() {
+    let mut g = fast_group(3, 44, QueryMode::Quorum);
+    assert!(g.run_until(2_000, Group::settled));
+    let p = g.primary().expect("primary");
+    let dead = (p + 1) % 3;
+    let old_view = g.replica(p).view();
+    assert_eq!(
+        g.replica(p).head(),
+        Lsn::ZERO,
+        "test specifically exercises empty-log dead-target safety"
+    );
+
+    // Crash the target before starting the transfer.
+    g.crash(dead);
+
+    let mut started = None;
+    g.call(p, |r, now, out| {
+        started = Some(r.transfer_leadership(dead as u16, now, out));
+    });
+    assert!(matches!(started, Some(Ok(TransferStatus::Started { .. }))));
+
+    // Must refuse writes during drain and NEVER blindly step down to a dead target.
+    g.run(60);
+    assert_eq!(g.primary(), Some(p));
+    assert_eq!(g.replica(p).view(), old_view);
+    assert_eq!(g.replica(p).transferring_to(), Some(dead as u16));
+
+    // After transfer_timeout (160 ms), transfer aborts and primary resumes normal writes.
+    assert!(
+        g.run_until(300, |g| g.replica(p).transferring_to().is_none()),
+        "transfer must time out cleanly"
+    );
+    assert_eq!(g.primary(), Some(p));
+    assert_eq!(g.replica(p).view(), old_view);
+    assert_eq!(g.replica(p).counters().leadership_transfers_timed_out, 1);
+    assert_eq!(g.replica(p).counters().leadership_transfers_handed_off, 0);
+
+    // Primary resumes committing batches immediately on the surviving quorum.
+    let done = g.commit_batches(3);
+    assert_eq!(done.len(), 3);
+}
+
+#[test]
+fn election_timeout_and_transfer_timeout_config_bounds() {
+    let mut c = Config::new(CLUSTER, 0, 0, 3, 1);
+    c.heartbeat = 25 * MS;
+    c.election_timeout = c.heartbeat * MIN_ELECTION_HEARTBEAT_RATIO - 1;
+    assert!(
+        c.check().is_err(),
+        "election_timeout below lower bound must be refused"
+    );
+
+    c.election_timeout = c.heartbeat * MIN_ELECTION_HEARTBEAT_RATIO;
+    assert_eq!(c.check(), Ok(()));
+    assert_eq!(c.transfer_timeout_in_force(), 2 * c.election_timeout);
+
+    c.transfer_timeout = Some(0);
+    assert!(c.check().is_err(), "zero transfer_timeout must be refused");
+
+    c.transfer_timeout = Some(120 * MS);
+    assert_eq!(c.check(), Ok(()));
+    assert_eq!(c.transfer_timeout_in_force(), 120 * MS);
+}
+
+#[test]
+fn plan_leader_transfers_and_drain_spread_primaries_evenly() {
+    for nodes in [3u16, 5u16] {
+        let partitions = 16usize;
+        let members: Vec<u16> = (0..nodes).collect();
+        let lists = Lists::new(vec![members.clone(); partitions]).expect("valid lists");
+        let marks = Marks::new();
+
+        // 1. Startup: all 16 partitions initially led by node 0.
+        let mut primaries: Vec<Option<u16>> = vec![Some(0); partitions];
+        let startup_plan = plan_leader_transfers(CLUSTER, &lists, &marks, &primaries);
+        assert!(
+            !startup_plan.is_empty(),
+            "skewed startup must plan transfers"
+        );
+        for (p, target) in startup_plan {
+            primaries[p as usize] = Some(target);
+        }
+        let max_share = (partitions as u32).div_ceil(u32::from(nodes));
+        let min_share = (partitions as u32) / u32::from(nodes);
+        let mut counts: BTreeMap<u16, u32> = BTreeMap::new();
+        for &p in &primaries {
+            *counts.entry(p.unwrap()).or_default() += 1;
+        }
+        for n in 0..nodes {
+            let c = counts.get(&n).copied().unwrap_or(0);
+            assert!(
+                (min_share..=max_share).contains(&c),
+                "node {n} leads {c} of {partitions} across {nodes} nodes (expected {min_share}..={max_share})"
+            );
+        }
+        // Re-running once balanced is a no-op.
+        assert!(plan_leader_transfers(CLUSTER, &lists, &marks, &primaries).is_empty());
+
+        // 2. Failover: mark node 0 down by having all peers list node 0 unheard.
+        let mut down_marks = Marks::new();
+        for peer in 1..nodes {
+            down_marks.insert(NodeEntry::new(peer, 1, 1, false, true, vec![0]).expect("entry"));
+        }
+        // Simulate un-rebalanced failover where all of node 0's partitions fell onto node 1.
+        for p in &mut primaries {
+            if *p == Some(0) {
+                *p = Some(1);
+            }
+        }
+        let failover_plan = plan_leader_transfers(CLUSTER, &lists, &down_marks, &primaries);
+        for (p, target) in failover_plan {
+            assert_ne!(target, 0, "down node must never be targeted");
+            primaries[p as usize] = Some(target);
+        }
+        let live_nodes = u32::from(nodes - 1);
+        let failover_cap = (partitions as u32).div_ceil(live_nodes);
+        let mut down_counts: BTreeMap<u16, u32> = BTreeMap::new();
+        for &p in &primaries {
+            *down_counts.entry(p.unwrap()).or_default() += 1;
+        }
+        assert_eq!(down_counts.get(&0).copied().unwrap_or(0), 0);
+        for n in 1..nodes {
+            assert!(down_counts.get(&n).copied().unwrap_or(0) <= failover_cap);
+        }
+
+        // 3. Recovery: node 0 returns healthy -> rebalance spreads back across all nodes.
+        let recovery_plan = plan_leader_transfers(CLUSTER, &lists, &marks, &primaries);
+        for (p, target) in recovery_plan {
+            primaries[p as usize] = Some(target);
+        }
+        let mut rec_counts: BTreeMap<u16, u32> = BTreeMap::new();
+        for &p in &primaries {
+            *rec_counts.entry(p.unwrap()).or_default() += 1;
+        }
+        for n in 0..nodes {
+            let c = rec_counts.get(&n).copied().unwrap_or(0);
+            assert!((min_share..=max_share).contains(&c));
+        }
+
+        // 4. Drain node 1 -> node 1 leads 0 partitions.
+        let drain_plan = plan_drain_transfers(CLUSTER, &lists, &marks, 1, &primaries);
+        assert!(!drain_plan.is_empty());
+        for (p, target) in drain_plan {
+            assert_eq!(primaries[p as usize], Some(1));
+            assert_ne!(target, 1);
+            primaries[p as usize] = Some(target);
+        }
+        assert!(
+            primaries.iter().all(|&p| p != Some(1)),
+            "drained node must lead 0 partitions"
+        );
+    }
+}
+
+#[test]
+fn need_snapshot_recovers_damaged_local_snapshot_at_same_and_higher_base() {
+    // Part A: Same-base replacement snapshot (all replicas released to base=6,
+    // peers hold snapshot at LSN 6 with id.base == victim.base() == 6).
+    let mut g = Group::tuned(3, 55, |c| {
+        c.heartbeat = 10 * MS;
+        c.election_timeout = 80 * MS;
+        c.request_timeout = 20 * MS;
+        c.scrub_interval = 0;
+        c.snapshot_chunk = 128;
+        c.snapshot_window = 2;
+        c.release_step = 16;
+    });
+    assert!(g.run_until(2_000, Group::settled));
+    let _committed = g.commit_batches(10);
+    assert!(g.run_until(1_000, Group::settled));
+
+    let snap_6 = vec![0xA5u8; 512];
+    for i in 0..3 {
+        g.nodes[i].store.save_snapshot(6, &snap_6);
+        g.call(i, |r, now, out| {
+            r.snapshot_saved(Lsn(6));
+            r.release(now, Lsn(6), out);
+        });
+    }
+    assert!(g.run_until(1_000, |g| {
+        (0..3).all(|i| g.replica(i).base() == Lsn(6)) && g.settled()
+    }));
+
+    let p = g.primary().expect("primary");
+    let victim = (p + 1) % 3;
+    let dead_peer = (p + 2) % 3;
+
+    // Crash one peer so victim also proves peer rotation if it hits the dead peer first.
+    g.crash(dead_peer);
+    // Destroy all local snapshots on victim while its log base remains 6.
+    g.nodes[victim].store.snapshots.clear();
+    assert!(g.nodes[victim].store.snapshots.is_empty());
+
+    let mut requested = false;
+    g.call(victim, |r, now, out| {
+        requested = r.need_snapshot(now, out);
+    });
+    assert!(requested);
+    assert!(g.replica(victim).needs_snapshot());
+    assert!(
+        !g.replica(victim).settled(),
+        "replica needing snapshot repair must not report settled"
+    );
+
+    assert!(
+        g.run_until(3_000, |g| !g.replica(victim).needs_snapshot()),
+        "victim did not recover same-base snapshot from surviving peer"
+    );
+    assert_eq!(
+        g.nodes[victim].store.snapshots.get(&6).map(|b| b.as_ref()),
+        Some(snap_6.as_slice()),
+        "victim must hold intact peer snapshot at LSN 6"
+    );
+    assert!(g.nodes[victim].installed.contains(&Lsn(6)));
+    assert_eq!(g.replica(victim).base(), Lsn(6));
+    assert!(g.replica(victim).counters().installed >= 1);
+
+    // Part B: Higher-base replacement snapshot (peers also have snapshot at LSN 10 > base 6).
+    g.start(dead_peer);
+    assert!(g.run_until(2_000, Group::settled));
+    let snap_10 = vec![0x5Au8; 640];
+    for i in 0..3 {
+        if i != victim {
+            g.nodes[i].store.save_snapshot(10, &snap_10);
+            g.call(i, |r, _, _| r.snapshot_saved(Lsn(10)));
+        }
+    }
+    g.nodes[victim].store.snapshots.clear();
+    g.call(victim, |r, now, out| {
+        assert!(r.need_snapshot(now, out));
+    });
+    assert!(
+        g.run_until(3_000, |g| !g.replica(victim).needs_snapshot()),
+        "victim did not recover higher-base snapshot from peer"
+    );
+    assert_eq!(
+        g.nodes[victim].store.snapshots.get(&10).map(|b| b.as_ref()),
+        Some(snap_10.as_slice())
+    );
+    assert_eq!(g.replica(victim).base(), Lsn(10));
+    assert!(g.run_until(1_000, Group::settled));
+
+    // Part C: Single-node group has no peer to recover from -> returns false.
+    let mut solo = Group::new(1, 99);
+    assert!(solo.run_until(500, Group::settled));
+    let _ = solo.commit_batches(4);
+    solo.nodes[0].store.save_snapshot(2, b"solo snap");
+    solo.call(0, |r, now, out| {
+        r.snapshot_saved(Lsn(2));
+        r.release(now, Lsn(2), out);
+    });
+    assert!(solo.run_until(500, |g| g.replica(0).base() == Lsn(2)));
+    let mut solo_ok = true;
+    solo.call(0, |r, now, out| {
+        solo_ok = r.need_snapshot(now, out);
+    });
+    assert!(!solo_ok, "single-node group cannot fetch peer snapshot");
+}
