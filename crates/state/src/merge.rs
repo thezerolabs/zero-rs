@@ -45,6 +45,11 @@ use crate::rule;
 use crate::run::{
     Blocks, FileBlocks, OwnedEntry, Reads, Run, RunBuilder, RunError, RunSpec, RunWriter,
 };
+pub use crate::sealed_block::{
+    BatchCompactionReport, ScopeCompactionJob, SealedCompactionOptions, SealedCompactionOutcome,
+    SetAside, ValueCompaction, compact_scopes_with_set_aside, compact_sealed_runs,
+    compact_sealed_runs_with,
+};
 
 /// Chunk size used for write pacing (1 MiB).
 pub const PACE_CHUNK_BYTES: u64 = 1 << 20;

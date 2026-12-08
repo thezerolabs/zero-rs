@@ -590,6 +590,17 @@ impl<'s> RunBuilder<'s> {
             pinned,
         })
     }
+
+    /// Builds the run and seals every block under `scope` using `sealer`, keeping all keys
+    /// and values opaque on disk while preserving sorted binary search and scans in RAM.
+    pub fn finish_sealed(
+        self,
+        scope: crate::sealed_block::BlockScope,
+        sealer: &(impl crate::sealed_block::BlockSealer + ?Sized),
+    ) -> Result<crate::sealed_block::SealedRunImage, crate::sealed_block::SealedRunError> {
+        let built = self.finish()?;
+        crate::sealed_block::SealedRunImage::seal_built_run(&built, scope, sealer)
+    }
 }
 
 /// Where a run's blocks are read from: a file, or an image in memory.

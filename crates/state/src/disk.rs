@@ -3127,6 +3127,50 @@ impl DiskStore {
             self.config.log_reserve_bytes,
         )
     }
+
+    /// Builds and seals a level-0 [`crate::sealed_block::SealedRunImage`] from the current
+    /// active memtable under `scope` using `sealer`, returning `Ok(None)` when the active
+    /// memtable is empty.
+    pub fn seal_active_run(
+        &self,
+        id: FileId,
+        scope: crate::sealed_block::BlockScope,
+        sealer: &(impl crate::sealed_block::BlockSealer + ?Sized),
+    ) -> Result<Option<crate::sealed_block::SealedRunImage>, crate::sealed_block::SealedRunError>
+    {
+        if self.active.is_empty() {
+            return Ok(None);
+        }
+        let first_position = self.active.first_position.unwrap_or(self.position.0);
+        let last_position = self
+            .active
+            .last_position
+            .max(self.position.0)
+            .max(first_position);
+        let spec = RunSpec {
+            id,
+            level: 0,
+            last_level: false,
+            last: true,
+            first_position,
+            last_position,
+            inputs: Vec::new(),
+        };
+        let est = (self.active.logical_bytes as usize).saturating_add(64 << 10);
+        let mut builder = RunBuilder::with_capacity(spec, &self.settings, est);
+        for (k, entry) in &self.active.entries {
+            match entry {
+                MemEntry::Put(v) => builder.add(Op::Put, k, v)?,
+                MemEntry::Delete => builder.add(Op::Delete, k, &[])?,
+                MemEntry::Add(v) => builder.add(Op::Add, k, v)?,
+            }
+        }
+        for (rf, rt) in &self.active.ranges {
+            builder.add_range(rf, rt)?;
+        }
+        let sealed = builder.finish_sealed(scope, sealer)?;
+        Ok(Some(sealed))
+    }
 }
 
 impl Drop for DiskStore {

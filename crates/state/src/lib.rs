@@ -45,6 +45,7 @@ pub mod reader;
 pub mod rule;
 pub mod run;
 pub mod scrub;
+pub mod sealed_block;
 pub mod transfer;
 
 mod ledger;
@@ -68,5 +69,11 @@ pub use reader::{
 pub use reader::{
     DiskSnapshot, EnforceOutcome, ExportAwareDir, ExportLease, PartitionPoolStats, ViewPool,
     ViewPoolStats,
+};
+pub use sealed_block::{
+    BatchCompactionReport, BlockContext, BlockScope, BlockSealError, BlockSealHeader, BlockSealer,
+    SEALED_BLOCK_OVERHEAD, ScopeCompactionJob, SealedBlocks, SealedCompactionOptions,
+    SealedCompactionOutcome, SealedRun, SealedRunError, SealedRunImage, SetAside, ValueCompaction,
+    compact_scopes_with_set_aside, compact_sealed_runs, compact_sealed_runs_with,
 };
 pub use version::Version;

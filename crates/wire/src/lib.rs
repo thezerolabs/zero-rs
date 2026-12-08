@@ -292,12 +292,17 @@ mod carrier;
 mod client;
 mod config;
 pub mod frame;
+pub mod sealed_frame;
 
 pub use carrier::{ABANDONED, REFUSED_STREAM, WireCarrier};
 pub use client::{ClientCodec, ClientConfig, ClientError, ClientEvent};
 pub use config::WireConfig;
 pub use frame::{
     Attached, ClientFrame, Direction, Frame, FrameDecoder, FrameError, FrameLimits, OutboundBatch,
+};
+pub use sealed_frame::{
+    ALG_AES_256_GCM, ALG_CHACHA20_POLY1305, ALG_RESERVED_START, SEALED_FRAME_MAGIC,
+    SEALED_FRAME_PREFIX_LEN, SEALED_FRAME_VERSION, SealedFrameError, SealedFrameHeader,
 };
 
 /// The identifier of the protocol in a TLS or QUIC handshake (ALPN).
