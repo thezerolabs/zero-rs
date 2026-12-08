@@ -2113,13 +2113,25 @@ impl<A: App> ShippedClusterWorld<A> {
                         self.verify_not_leader_route(slot, refusal, record);
                     }
                 }
+                Outcome::Ended { refusal, .. } => {
+                    if refusal.code == RefusalCode::NotLeader
+                        && let Some(record) = committed_record.as_ref()
+                    {
+                        self.verify_not_leader_route(slot, refusal, record);
+                    }
+                }
                 _ => {}
             }
             self.outcomes.insert(token, outcome);
         }
     }
 
-    fn verify_not_leader_route(&mut self, slot: usize, refusal: &Refusal, record: &GroupRecord) {
+    fn verify_not_leader_route(
+        &mut self,
+        slot: usize,
+        refusal: &Refusal,
+        current_record: &GroupRecord,
+    ) {
         if refusal.partition != Some(PARTITION) {
             self.broke(
                 ClusterRule::Members,
@@ -2133,6 +2145,50 @@ impl<A: App> ShippedClusterWorld<A> {
         let Some(route) = refusal.route.as_deref() else {
             return;
         };
+        let Some(route_epoch_u64) = route.epoch else {
+            self.broke(
+                ClusterRule::Members,
+                format!(
+                    "node {} NotLeader route missing committed epoch: {refusal:?}",
+                    self.nodes[slot].node_id
+                ),
+            );
+            return;
+        };
+        let Ok(route_epoch) = u32::try_from(route_epoch_u64) else {
+            self.broke(
+                ClusterRule::Members,
+                format!(
+                    "node {} NotLeader route epoch {route_epoch_u64} out of range",
+                    self.nodes[slot].node_id
+                ),
+            );
+            return;
+        };
+        if route_epoch > current_record.epoch {
+            self.broke(
+                ClusterRule::Members,
+                format!(
+                    "node {} NotLeader route epoch {route_epoch} exceeds replica committed epoch {}",
+                    self.nodes[slot].node_id, current_record.epoch
+                ),
+            );
+            return;
+        }
+        let Some(record) = (if route_epoch == current_record.epoch {
+            Some(current_record.clone())
+        } else {
+            self.epoch_records.get(&route_epoch).cloned()
+        }) else {
+            self.broke(
+                ClusterRule::Members,
+                format!(
+                    "node {} NotLeader route epoch {route_epoch} does not name a committed record",
+                    self.nodes[slot].node_id
+                ),
+            );
+            return;
+        };
         if let Some(addr) = route.address.as_deref() {
             let valid = refusal
                 .leader
@@ -2141,12 +2197,39 @@ impl<A: App> ShippedClusterWorld<A> {
                 self.broke(
                     ClusterRule::Members,
                     format!(
-                        "node {} NotLeader leader address {addr:?} does not match committed record",
-                        self.nodes[slot].node_id
+                        "node {} NotLeader leader address {addr:?} does not match committed epoch-{route_epoch} record (leader={:?}, detail={:?}, route_view={:?})",
+                        self.nodes[slot].node_id, refusal.leader, refusal.detail, route.view
                     ),
                 );
                 return;
             }
+        } else if let Some(leader) = refusal.leader
+            && !route.members.is_empty()
+            && record
+                .members
+                .address_of(leader, AddressUse::Client)
+                .is_some_and(|a| !a.is_empty())
+        {
+            self.broke(
+                ClusterRule::Members,
+                format!(
+                    "node {} NotLeader refusal named leader {leader} without committed address in epoch {route_epoch}",
+                    self.nodes[slot].node_id
+                ),
+            );
+            return;
+        }
+        if !route.members.is_empty() && route.members.len() != record.members.len() {
+            self.broke(
+                ClusterRule::Members,
+                format!(
+                    "node {} NotLeader route member count {} disagrees with committed epoch-{route_epoch} count {}",
+                    self.nodes[slot].node_id,
+                    route.members.len(),
+                    record.members.len()
+                ),
+            );
+            return;
         }
         for (member_node, addr) in &route.members {
             if !addr.is_empty()
@@ -2156,7 +2239,7 @@ impl<A: App> ShippedClusterWorld<A> {
                 self.broke(
                     ClusterRule::Members,
                     format!(
-                        "node {} NotLeader member ({member_node}, {addr:?}) disagrees with committed record",
+                        "node {} NotLeader member ({member_node}, {addr:?}) disagrees with committed epoch-{route_epoch} record",
                         self.nodes[slot].node_id
                     ),
                 );

@@ -259,14 +259,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
     /// carries an [`AddressUse::Client`] address), `members` and `address` are
     /// left empty so clients retain node-index leader fallback compatibility.
     pub fn committed_route(replica: &Replica) -> RefusalRoute {
-        let role = replica.role();
-        let member_role = replica.member_role();
-        let own = matches!(role, Role::Primary | Role::Backup) && member_role == MemberRole::Member;
-        let (leader, view) = match role {
-            Role::Primary | Role::Backup => (replica.leader(), Some(replica.view())),
-            Role::ViewChange | Role::Recovering | Role::Stopped => (None, None),
-        };
-        committed_route_from_record(replica.group_record(), own, leader, view)
+        committed_route_with_leader(replica).1
     }
 
     /// Brings the member in line with its replica after any call into it,
@@ -472,16 +465,18 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
             self.stats.step_downs += 1;
         }
         let inc = seat.engine.incarnation();
-        let step_down_route =
-            (!stopped).then(|| (replica.partition(), Self::committed_route(replica)));
+        let step_down_route = (!stopped).then(|| {
+            let (leader, route) = committed_route_with_leader(replica);
+            (replica.partition(), leader, route)
+        });
         while let Some((token, mut outcome, release)) = seat.engine.next_released() {
-            if let Some((partition, ref route)) = step_down_route {
+            if let Some((partition, leader, ref route)) = step_down_route {
                 match &mut outcome {
                     Outcome::Refused(refusal) if refusal.code == RefusalCode::NotLeader => {
-                        enrich_not_leader(refusal, partition, route);
+                        enrich_not_leader(refusal, partition, leader, route);
                     }
                     Outcome::Ended { refusal, .. } if refusal.code == RefusalCode::NotLeader => {
-                        enrich_not_leader(refusal, partition, route);
+                        enrich_not_leader(refusal, partition, leader, route);
                     }
                     _ => {}
                 }
@@ -557,8 +552,8 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
                     if let Some(w) = self.queries.remove(&id) {
                         self.stats.queries_failed += 1;
                         if refusal.code == RefusalCode::NotLeader {
-                            let route = Self::committed_route(replica);
-                            enrich_not_leader(&mut refusal, replica.partition(), &route);
+                            let (leader, route) = committed_route_with_leader(replica);
+                            enrich_not_leader(&mut refusal, replica.partition(), leader, &route);
                         }
                         let inc = self.incarnation();
                         self.answers.push_back((
@@ -745,8 +740,8 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
             }
             Err(mut refusal) => {
                 if refusal.code == RefusalCode::NotLeader {
-                    let route = Self::committed_route(replica);
-                    enrich_not_leader(&mut refusal, replica.partition(), &route);
+                    let (leader, route) = committed_route_with_leader(replica);
+                    enrich_not_leader(&mut refusal, replica.partition(), leader, &route);
                 }
                 self.taken += 1;
                 let inc = self.incarnation();
@@ -1019,6 +1014,23 @@ fn judge_group(
     Judgement::Gap(gap)
 }
 
+/// Computes both the active leader hint (when known from normal primary/backup
+/// state) and the committed-record [`RefusalRoute`] built from that exact same
+/// leader so `refusal.leader` and `route.address` can never diverge.
+fn committed_route_with_leader(replica: &Replica) -> (Option<u16>, RefusalRoute) {
+    let role = replica.role();
+    let member_role = replica.member_role();
+    let own = matches!(role, Role::Primary | Role::Backup) && member_role == MemberRole::Member;
+    let (leader, view) = match role {
+        Role::Primary | Role::Backup => (replica.leader(), Some(replica.view())),
+        Role::ViewChange | Role::Recovering | Role::Stopped => (None, None),
+    };
+    (
+        leader,
+        committed_route_from_record(replica.group_record(), own, leader, view),
+    )
+}
+
 /// Builds a [`RefusalRoute`] strictly from `record`'s committed
 /// [`AddressUse::Client`] entries.
 fn committed_route_from_record(
@@ -1061,9 +1073,14 @@ fn committed_route_from_record(
     route
 }
 
-/// Attaches `partition` and committed `route` to a [`RefusalCode::NotLeader`]
-/// refusal when not already populated.
-fn enrich_not_leader(refusal: &mut Refusal, partition: PartitionId, route: &RefusalRoute) {
+/// Attaches `partition`, the matching `leader`, and committed `route` to a
+/// [`RefusalCode::NotLeader`] refusal when not already populated.
+fn enrich_not_leader(
+    refusal: &mut Refusal,
+    partition: PartitionId,
+    leader: Option<u16>,
+    route: &RefusalRoute,
+) {
     if refusal.code != RefusalCode::NotLeader {
         return;
     }
@@ -1071,6 +1088,7 @@ fn enrich_not_leader(refusal: &mut Refusal, partition: PartitionId, route: &Refu
         refusal.partition = Some(partition);
     }
     if refusal.route.is_none() && !route.is_empty() {
+        refusal.leader = leader;
         refusal.route = Some(Box::new(route.clone()));
     }
 }
@@ -1104,7 +1122,7 @@ mod tests {
     };
     use zr_core::{LogError, LogReader, Lsn, RefusalCode};
     use zr_testkit::Ledger;
-    use zr_testkit::ledger::Command;
+    use zr_testkit::ledger::{Command, Query};
     use zr_wal::SuperblockState;
 
     use super::*;
@@ -1495,5 +1513,157 @@ mod tests {
             }
         }
         assert!(saw_refused && saw_ended);
+    }
+
+    #[test]
+    fn read_failed_on_step_down_to_backup_syncs_leader_with_committed_route() {
+        // Case 1: primary with pending read-barrier query steps straight to Backup on StartView.
+        let members = addressed_members(true);
+        let (mut reps, now) = elect_three(Some(members), 0);
+        let primary_idx = reps
+            .iter()
+            .position(|r| r.role() == Role::Primary)
+            .expect("elected primary");
+        let primary = &mut reps[primary_idx];
+        let cur_view = primary.view();
+        let next_view = cur_view + 1;
+        let new_leader = (next_view % 3) as u16;
+        assert_ne!(usize::from(new_leader), primary_idx);
+
+        let cfg = EngineConfig {
+            partition: 3,
+            ..EngineConfig::default()
+        };
+        let mut member: Member<Ledger, u64> = Member::new(cfg, ReadPoint::new(), empty_open());
+        let mut out = Vec::new();
+        member.after(primary, &mut out, &mut |_, _| {});
+        assert!(
+            member
+                .promote(primary, Core::new(Arc::new(Ledger), 3, 16, 4096), ())
+                .unwrap()
+        );
+
+        member.query(
+            primary,
+            now + 10,
+            42,
+            &Caller::key(b"a"),
+            None,
+            Query::Balance,
+            &mut out,
+        );
+        member.after(primary, &mut out, &mut |_, _| {});
+        assert!(member.next_outcome().is_none(), "query waits on barrier");
+
+        // Higher-view StartView drains the pending read with `leader: None` while
+        // immediately entering Role::Backup with `leader == Some(new_leader)`.
+        primary.receive(
+            now + 1_000,
+            Message::new(
+                7,
+                3,
+                new_leader,
+                next_view,
+                Body::StartView {
+                    commit: 0,
+                    head: 0,
+                    incarnation: 0,
+                    incarnation_at: 0,
+                },
+            ),
+            &mut out,
+        );
+        assert_eq!(primary.role(), Role::Backup);
+        assert_eq!(primary.leader(), Some(new_leader));
+        member.after(primary, &mut out, &mut |_, _| {});
+
+        let expected_addr = primary
+            .group_record()
+            .members
+            .address_of(new_leader, AddressUse::Client)
+            .expect("new leader client address")
+            .to_string();
+        let mut saw_query_refusal = false;
+        while let Some((tok, outcome)) = member.next_outcome() {
+            if tok == 42 {
+                let Outcome::Refused(r) = outcome else {
+                    panic!("expected NotLeader refusal for query 42, got {outcome:?}");
+                };
+                assert_eq!(r.code, RefusalCode::NotLeader);
+                assert_eq!(r.partition, Some(3));
+                assert_eq!(r.leader, Some(new_leader));
+                let route = r.route.expect("read-failed refusal carries route");
+                assert_eq!(route.address.as_deref(), Some(expected_addr.as_str()));
+                assert_eq!(route.view, Some(next_view));
+                assert_eq!(route.epoch, Some(0));
+                assert!(route.own);
+                assert_eq!(route.members.len(), 3);
+                saw_query_refusal = true;
+            }
+        }
+        assert!(saw_query_refusal);
+
+        // Case 2: primary with pending read-barrier query enters ViewChange (leader unknown).
+        let (mut reps2, now2) = elect_three(Some(addressed_members(true)), 0);
+        let p2_idx = reps2
+            .iter()
+            .position(|r| r.role() == Role::Primary)
+            .expect("elected primary");
+        let other = if p2_idx == 0 { 1u16 } else { 0u16 };
+        let p2 = &mut reps2[p2_idx];
+        let v2 = p2.view();
+        let mut m2: Member<Ledger, u64> = Member::new(
+            EngineConfig {
+                partition: 3,
+                ..EngineConfig::default()
+            },
+            ReadPoint::new(),
+            empty_open(),
+        );
+        let mut out2 = Vec::new();
+        m2.after(p2, &mut out2, &mut |_, _| {});
+        assert!(
+            m2.promote(p2, Core::new(Arc::new(Ledger), 3, 16, 4096), ())
+                .unwrap()
+        );
+        m2.query(
+            p2,
+            now2 + 10,
+            43,
+            &Caller::key(b"a"),
+            None,
+            Query::Balance,
+            &mut out2,
+        );
+        m2.after(p2, &mut out2, &mut |_, _| {});
+        p2.receive(
+            now2 + 1_000,
+            Message::new(7, 3, other, v2 + 1, Body::StartViewChange),
+            &mut out2,
+        );
+        assert_eq!(p2.role(), Role::ViewChange);
+        m2.after(p2, &mut out2, &mut |_, _| {});
+
+        let mut saw_vc_refusal = false;
+        while let Some((tok, outcome)) = m2.next_outcome() {
+            if tok == 43 {
+                let Outcome::Refused(r) = outcome else {
+                    panic!("expected NotLeader refusal for query 43, got {outcome:?}");
+                };
+                assert_eq!(r.code, RefusalCode::NotLeader);
+                assert_eq!(r.partition, Some(3));
+                assert_eq!(r.leader, None);
+                let route = r
+                    .route
+                    .expect("view-change read-failed refusal carries route");
+                assert_eq!(route.address, None);
+                assert_eq!(route.view, None);
+                assert_eq!(route.epoch, Some(0));
+                assert!(!route.own);
+                assert_eq!(route.members.len(), 3);
+                saw_vc_refusal = true;
+            }
+        }
+        assert!(saw_vc_refusal);
     }
 }
