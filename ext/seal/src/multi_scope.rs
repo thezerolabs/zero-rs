@@ -1912,7 +1912,7 @@ impl<E: Entropy> fmt::Debug for MultiScopeKeyRing<E> {
     /// Prints scope metadata (active generation, floor, withheld status, loaded
     /// generation numbers) without ever exposing key material.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let summary: Vec<(NamespaceId, KeyScopeId, Option<u32>, u32, bool, Vec<u32>)> = self
+        let summary: Vec<_> = self
             .scopes
             .iter()
             .map(|(&(ns, sc), b)| {
@@ -1922,7 +1922,7 @@ impl<E: Entropy> fmt::Debug for MultiScopeKeyRing<E> {
                     b.active_gen,
                     b.min_gen,
                     b.withheld,
-                    b.keys.keys().copied().collect(),
+                    b.keys.keys().copied().collect::<Vec<u32>>(),
                 )
             })
             .collect();

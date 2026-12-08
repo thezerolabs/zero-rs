@@ -754,6 +754,10 @@ impl<S: StateStore> NamespacePartition<S> {
     /// suffix begins with `subprefix`.
     ///
     /// Reads remain allowed even while fenced read-only or frozen.
+    #[allow(
+        clippy::type_complexity,
+        reason = "returns owned key/value byte pairs directly without introducing a one-off alias"
+    )]
     pub fn scan_index(
         &self,
         namespace_id: NamespaceId,
