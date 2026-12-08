@@ -1060,8 +1060,8 @@ fn five_nodes_eight_partitions_moves_under_load_and_six_node_rebalance() {
     }
 
     // Build shared caller handle registry (keyed by client address) and sampler admin registry.
-    let handle_book: Arc<RwLock<BTreeMap<String, (u16, Handle<Ledger>)>>> =
-        Arc::new(RwLock::new(BTreeMap::new()));
+    type HandleBook = Arc<RwLock<BTreeMap<String, (u16, Handle<Ledger>)>>>;
+    let handle_book: HandleBook = Arc::new(RwLock::new(BTreeMap::new()));
     let admin_book: Arc<RwLock<BTreeMap<u16, AdminHandle>>> =
         Arc::new(RwLock::new(BTreeMap::new()));
     for n in &nodes {
@@ -2009,9 +2009,8 @@ fn moved_partition_view_rebuilds_on_target_and_source_forgets_cleanly() {
     assert_eq!(forgot.epoch, Some(1));
 
     // A new post-move write flows into node 3's view while retired source stops tracking it.
-    let mut after_lsn = Lsn::ZERO;
     let deadline = Instant::now() + SETTLE;
-    loop {
+    let after_lsn = loop {
         assert!(Instant::now() < deadline, "post-move deposit timed out");
         let mut accepted = None;
         for &idx in &[primary_idx, healthy_idx, 3] {
@@ -2027,11 +2026,10 @@ fn moved_partition_view_rebuilds_on_target_and_source_forgets_cleanly() {
             }
         }
         if let Some(lsn) = accepted {
-            after_lsn = lsn;
-            break;
+            break lsn;
         }
         std::thread::sleep(Duration::from_millis(10));
-    }
+    };
     wait_for("promoted target view follows post-move commit", || {
         v_target.checkpoint(0).unwrap() >= after_lsn
             && v_healthy.checkpoint(0).unwrap() >= after_lsn
