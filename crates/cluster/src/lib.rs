@@ -64,6 +64,7 @@
 
 mod blob;
 mod config;
+pub mod delta_sync;
 mod disk;
 mod erasure;
 mod log;
@@ -83,6 +84,12 @@ pub use config::{
     Config, DEFAULT_ERASE_DEADLINE, DEFAULT_INCARNATION_AUTO_WINDOW_MS, DEFAULT_MAX_UNSYNCED_AGE,
     DEFAULT_MAX_UNSYNCED_BYTES, DEFAULT_MEMORY_CLEAN_AFTER, MAX_REPLICAS,
     MIN_ELECTION_HEARTBEAT_RATIO, MemoryAcks, MemoryQuorum, OnLoss, QueryMode,
+};
+pub use delta_sync::{
+    DEFAULT_DELTA_BATCH_RECORDS, DEFAULT_DELTA_DEDUP_CAPACITY, DEFAULT_DELTA_MAX_IN_FLIGHT,
+    DEFAULT_DELTA_MAX_REORDER, DEFAULT_DELTA_RETRY_INTERVAL_US, DELTA_SYNC_MSG_MAGIC,
+    DeltaSyncCodecError, DeltaSyncConfig, DeltaSyncMsg, DeltaSyncOutput, DeltaSyncPeer,
+    DeltaSyncSession, DeltaSyncStats, negotiate_delta_wire_version,
 };
 pub use disk::{Boot, BootError, DiskDone, DiskOp, Found, FoundIncarnation};
 pub use erasure::{

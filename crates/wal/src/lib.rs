@@ -262,6 +262,7 @@
 
 pub mod archive_hook;
 pub mod batch;
+pub mod delta_stream;
 pub mod envelope;
 mod format;
 #[cfg(feature = "fuzzing")]
@@ -294,6 +295,15 @@ pub use archive_hook::{
     WormArchiveSink, replay_archived_segments, replay_archived_segments_up_to,
 };
 pub use batch::{BatchError, BatchHeader, BatchMark, check_batch, encode_batch};
+pub use delta_stream::{
+    CompactedDeltas, DELTA_BATCH_HEADER_LEN, DELTA_BATCH_MAGIC, DELTA_WAL_RECORD_MAGIC,
+    DELTA_WIRE_VER_CURRENT, DELTA_WIRE_VER_MAX, DELTA_WIRE_VER_MIN, DELTA_WIRE_VER_PREV,
+    DeltaBatch, DeltaCompactor, DeltaCursor, DeltaRecord, DeltaScopeFilter, DeltaWireError,
+    LastWriteWinsCompactor, MAX_DELTA_BATCH_BYTES, MAX_DELTA_BATCH_CURSORS,
+    MAX_DELTA_BATCH_RECORDS, NoopDeltaCompactor, compute_high_water_cursors, decode_delta_batch,
+    decode_delta_batch_with_bounds, decode_wal_delta_record, encode_delta_batch,
+    encode_wal_delta_record, merge_delta_cursor,
+};
 pub use envelope::{
     CausalEnvelope, ENVELOPE_HEADER_LEN, ENVELOPE_MAGIC, ENVELOPE_MAX_LEN, ENVELOPE_MIN_LEN,
     ENVELOPE_SCHEMA_VER, EnvelopeDecodeError, MAX_ENVELOPE_SCHEMA_VER, decode_enveloped_record,
