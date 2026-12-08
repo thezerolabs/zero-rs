@@ -465,21 +465,24 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
             self.stats.step_downs += 1;
         }
         let inc = seat.engine.incarnation();
-        let step_down_route = (!stopped).then(|| {
-            let (leader, route) = committed_route_with_leader(replica);
-            (replica.partition(), leader, route)
-        });
+        let mut step_down_route: Option<(PartitionId, Option<u16>, RefusalRoute)> = None;
         while let Some((token, mut outcome, release)) = seat.engine.next_released() {
-            if let Some((partition, leader, ref route)) = step_down_route {
-                match &mut outcome {
-                    Outcome::Refused(refusal) if refusal.code == RefusalCode::NotLeader => {
-                        enrich_not_leader(refusal, partition, leader, route);
-                    }
-                    Outcome::Ended { refusal, .. } if refusal.code == RefusalCode::NotLeader => {
-                        enrich_not_leader(refusal, partition, leader, route);
-                    }
-                    _ => {}
+            match &mut outcome {
+                Outcome::Refused(refusal) if refusal.code == RefusalCode::NotLeader => {
+                    let (partition, leader, route) = step_down_route.get_or_insert_with(|| {
+                        let (leader, route) = committed_route_with_leader(replica);
+                        (replica.partition(), leader, route)
+                    });
+                    enrich_not_leader(refusal, *partition, *leader, route);
                 }
+                Outcome::Ended { refusal, .. } if refusal.code == RefusalCode::NotLeader => {
+                    let (partition, leader, route) = step_down_route.get_or_insert_with(|| {
+                        let (leader, route) = committed_route_with_leader(replica);
+                        (replica.partition(), leader, route)
+                    });
+                    enrich_not_leader(refusal, *partition, *leader, route);
+                }
+                _ => {}
             }
             if outcome.is_answer()
                 && outcome
@@ -1665,5 +1668,78 @@ mod tests {
             }
         }
         assert!(saw_vc_refusal);
+    }
+
+    #[test]
+    fn stopped_leave_still_enriches_preexisting_not_leader_outcomes() {
+        let (mut reps, now) = elect_three(Some(addressed_members(true)), 0);
+        let primary_idx = reps
+            .iter()
+            .position(|r| r.role() == Role::Primary)
+            .expect("elected primary");
+        let other = if primary_idx == 0 { 1u16 } else { 0u16 };
+        let primary = &mut reps[primary_idx];
+        let cfg = EngineConfig {
+            partition: 3,
+            ..EngineConfig::default()
+        };
+        let mut member: Member<Ledger, u64> = Member::new(cfg, ReadPoint::new(), empty_open());
+        let mut out = Vec::new();
+        member.after(primary, &mut out, &mut |_, _| {});
+        assert!(
+            member
+                .promote(primary, Core::new(Arc::new(Ledger), 3, 16, 4096), ())
+                .unwrap()
+        );
+
+        member.subscribe(11, b"a");
+        member.after(primary, &mut out, &mut |_, _| {});
+        assert!(matches!(
+            member.next_outcome(),
+            Some((11, Outcome::Subscribed { .. }))
+        ));
+
+        // Submit an uncommitted command so a disk append is in flight, then mark
+        // the mounted engine stepped down before the replica stops on disk error.
+        member.command(10, &Caller::key(b"a"), None, Command::Deposit(5));
+        member.after(primary, &mut out, &mut |_, _| {});
+        member.engine_mut().expect("mounted").step_down(Some(other));
+
+        primary.disk_done(now + 1_000, zr_cluster::DiskDone::Failed, &mut out);
+        assert_eq!(primary.role(), Role::Stopped);
+        member.after(primary, &mut out, &mut |_, _| {});
+
+        let mut saw_refused = false;
+        let mut saw_ended = false;
+        while let Some((tok, outcome)) = member.next_outcome() {
+            match (tok, outcome) {
+                (10, Outcome::Refused(r)) => {
+                    assert_eq!(r.code, RefusalCode::NotLeader);
+                    assert_eq!(r.partition, Some(3));
+                    assert_eq!(r.leader, None);
+                    let route = r.route.expect("stopped leave still attaches route");
+                    assert_eq!(route.epoch, Some(0));
+                    assert!(!route.own);
+                    assert_eq!(route.address, None);
+                    assert_eq!(route.view, None);
+                    assert_eq!(route.members.len(), 3);
+                    saw_refused = true;
+                }
+                (11, Outcome::Ended { refusal, .. }) => {
+                    assert_eq!(refusal.code, RefusalCode::NotLeader);
+                    assert_eq!(refusal.partition, Some(3));
+                    assert_eq!(refusal.leader, None);
+                    let route = refusal.route.expect("stopped leave still attaches route");
+                    assert_eq!(route.epoch, Some(0));
+                    assert!(!route.own);
+                    assert_eq!(route.address, None);
+                    assert_eq!(route.view, None);
+                    assert_eq!(route.members.len(), 3);
+                    saw_ended = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_refused && saw_ended);
     }
 }

@@ -503,6 +503,7 @@ struct RunningNode<A: App> {
     last_installed: Lsn,
     last_replay_floor_keep: Nanos,
     last_commit_seen: u64,
+    last_drained_epoch: u32,
 }
 
 /// State of one node in the simulated pool.
@@ -1655,6 +1656,7 @@ impl<A: App> ShippedClusterWorld<A> {
             last_installed: Lsn::ZERO,
             last_replay_floor_keep: clock_now,
             last_commit_seen,
+            last_drained_epoch: boot_record.epoch,
         });
         if boot_base_known {
             self.note_base(node_id, boot_stint, boot_base);
@@ -2057,19 +2059,20 @@ impl<A: App> ShippedClusterWorld<A> {
 
     fn drain_member_outcomes(&mut self, slot: usize) {
         let mut drained = Vec::new();
-        let committed_record = self.nodes[slot]
-            .running
-            .as_ref()
-            .map(|r| r.driver.replica().group_record().clone());
-        let commit_now = self.nodes[slot]
-            .running
-            .as_ref()
-            .map_or(Lsn::ZERO, |r| r.driver.replica().commit());
-        if let Some(running) = self.nodes[slot].running.as_mut() {
-            while let Some((token, outcome)) = running.driver.member_mut().next_outcome() {
-                drained.push((token, outcome));
-            }
-        }
+        let Some((committed_record, min_epoch, commit_now)) =
+            self.nodes[slot].running.as_mut().map(|running| {
+                let record = running.driver.replica().group_record().clone();
+                let min_epoch = running.last_drained_epoch;
+                let commit_now = running.driver.replica().commit();
+                while let Some((token, outcome)) = running.driver.member_mut().next_outcome() {
+                    drained.push((token, outcome));
+                }
+                running.last_drained_epoch = record.epoch;
+                (record, min_epoch, commit_now)
+            })
+        else {
+            return;
+        };
         for (token, outcome) in drained {
             let req = self.pending_reqs.remove(&token);
             match &outcome {
@@ -2107,18 +2110,12 @@ impl<A: App> ShippedClusterWorld<A> {
                 }
                 Outcome::Refused(refusal) => {
                     self.report.refused += 1;
-                    if refusal.code == RefusalCode::NotLeader
-                        && let Some(record) = committed_record.as_ref()
-                    {
-                        self.verify_not_leader_route(slot, refusal, record);
+                    if refusal.code == RefusalCode::NotLeader {
+                        self.verify_not_leader_route(slot, refusal, min_epoch, &committed_record);
                     }
                 }
-                Outcome::Ended { refusal, .. } => {
-                    if refusal.code == RefusalCode::NotLeader
-                        && let Some(record) = committed_record.as_ref()
-                    {
-                        self.verify_not_leader_route(slot, refusal, record);
-                    }
+                Outcome::Ended { refusal, .. } if refusal.code == RefusalCode::NotLeader => {
+                    self.verify_not_leader_route(slot, refusal, min_epoch, &committed_record);
                 }
                 _ => {}
             }
@@ -2130,6 +2127,7 @@ impl<A: App> ShippedClusterWorld<A> {
         &mut self,
         slot: usize,
         refusal: &Refusal,
+        min_epoch: u32,
         current_record: &GroupRecord,
     ) {
         if refusal.partition != Some(PARTITION) {
@@ -2165,11 +2163,11 @@ impl<A: App> ShippedClusterWorld<A> {
             );
             return;
         };
-        if route_epoch > current_record.epoch {
+        if route_epoch < min_epoch || route_epoch > current_record.epoch {
             self.broke(
                 ClusterRule::Members,
                 format!(
-                    "node {} NotLeader route epoch {route_epoch} exceeds replica committed epoch {}",
+                    "node {} NotLeader route epoch {route_epoch} outside replica committed epoch window {min_epoch}..={}",
                     self.nodes[slot].node_id, current_record.epoch
                 ),
             );
