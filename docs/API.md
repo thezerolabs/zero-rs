@@ -9,13 +9,13 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Metric | Count |
 |---|---:|
 | Published crates | 32 |
-| Externally visible public items | 2550 |
-| Public `enum` types | 320 |
-| Public `struct` types with public fields | 544 |
-| Decisions — `non_exhaustive` (enums & public-field structs) | 148 |
+| Externally visible public items | 3011 |
+| Public `enum` types | 373 |
+| Public `struct` types with public fields | 631 |
+| Decisions — `non_exhaustive` (enums & public-field structs) | 158 |
 | Decisions — `private-constructor` (public-field structs) | 6 |
-| Decisions — `frozen` (enums & public-field structs) | 710 |
-| Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 363 |
+| Decisions — `frozen` (enums & public-field structs) | 840 |
+| Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 437 |
 
 ## Stability Rules
 
@@ -170,17 +170,31 @@ Source root: `ext/auth/src/lib.rs` (39 public items).
 
 ## `zero-rs-base`
 
-Source root: `crates/base/src/lib.rs` (24 public items).
+Source root: `crates/base/src/lib.rs` (39 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
 | `AtomicHistogram` | struct | opaque | opaque struct (private fields) |
 | `CachePadded` | struct | frozen | newtype/tuple value (1 pub field) |
+| `DrrConfig` | struct | frozen | config/options struct (3 pub fields); construct via `Default`/`new` |
+| `DrrPushError` | enum | frozen | error enum (2 variants) |
+| `DrrScheduler` | struct | opaque | opaque struct (private fields) |
+| `DrrTableFull` | struct | unit | unit struct |
+| `Entropy` | trait | — | trait (1 required, 3 default) |
+| `EntropyError` | struct | opaque | opaque struct (private fields) |
 | `Histogram` | struct | opaque | opaque struct (private fields) |
+| `HlcClock` | struct | opaque | opaque struct (private fields) |
+| `HlcDriftError` | struct | frozen | fixed value struct (3 pub fields) |
+| `HlcTimestamp` | struct | frozen | fixed value struct (3 pub fields) |
+| `IdParseError` | struct | unit | unit struct |
 | `Latency` | struct | frozen | fixed value struct (5 pub fields) |
+| `NamespaceTagged` | type | — | type alias |
+| `OsEntropy` | struct | unit | unit struct |
 | `Rng` | struct | opaque | opaque struct (private fields) |
+| `SimRng` | struct | opaque | opaque struct (private fields) |
 | `Slab` | struct | opaque | opaque struct (private fields) |
 | `SmallBytes` | struct | opaque | opaque struct (private fields) |
+| `TaggedCommand` | struct | frozen | fixed value struct (3 pub fields) |
 | `WaitCell` | struct | opaque | opaque struct (private fields) |
 | `Waiter` | enum | frozen | fixed enum (2 variants) |
 | `alloc::Counting` | struct | opaque | opaque struct (private fields) |
@@ -197,24 +211,43 @@ Source root: `crates/base/src/lib.rs` (24 public items).
 | `spsc::Consumer` | struct | opaque | opaque struct (private fields) |
 | `spsc::Producer` | struct | opaque | opaque struct (private fields) |
 | `spsc::channel` | fn | — | function |
+| `tagged_channel` | fn | — | function |
 | `wipe::Wiped` | struct | opaque | opaque struct (private fields) |
 
 ## `zero-rs-blob`
 
-Source root: `crates/blob/src/lib.rs` (11 public items).
+Source root: `crates/blob/src/lib.rs` (29 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
+| `BlobCacheEvictor` | trait | — | trait (2 required, 0 default) |
+| `BlobCacheStats` | struct | frozen | stats/report struct (10 pub fields); read via field access |
 | `BlobConfig` | struct | frozen | config/options struct (12 pub fields); construct via `Default`/`new` |
+| `BlobEvictionReport` | struct | frozen | stats/report struct (3 pub fields); read via field access |
 | `BlobFinding` | struct | frozen | fixed value struct (3 pub fields) |
+| `BlobRef` | struct | frozen | fixed value struct (5 pub fields) |
 | `BlobReport` | struct | non_exhaustive | `#[non_exhaustive]` struct (6 pub fields) |
 | `BlobScope` | enum | frozen | fixed enum (2 variants) |
 | `BlobSecret` | struct | opaque | opaque struct (private fields) |
+| `BlobWatermarkError` | enum | frozen | error enum (3 variants) |
+| `BlobWatermarkPolicy` | struct | frozen | fixed value struct (4 pub fields) |
+| `ContentAddressedBlobStore` | struct | opaque | opaque struct (private fields) |
+| `DEFAULT_BLOB_EVICT_TARGET_PCT` | const | — | constant |
+| `DEFAULT_BLOB_SHED_PCT` | const | — | constant |
+| `DEFAULT_BLOB_WARN_PCT` | const | — | constant |
+| `EvictableBlobCache` | struct | opaque | opaque struct (private fields) |
 | `FileBlobStore` | struct | opaque | opaque struct (private fields) |
 | `MAX_BLOB_BYTES` | const | — | constant |
 | `MIN_SECRET_BYTES` | const | — | constant |
 | `MemBlobStore` | struct | opaque | opaque struct (private fields) |
+| `MemOffWalBlobStore` | struct | opaque | opaque struct (private fields) |
+| `OFF_WAL_BLOB_HEADER_LEN` | const | — | constant |
+| `OffWalBlobError` | enum | frozen | error enum (10 variants) |
+| `OffWalBlobSink` | trait | — | trait (1 required, 1 default) |
+| `OffWalBlobSource` | trait | — | trait (2 required, 2 default) |
 | `StreamSha256` | struct | opaque | opaque struct (private fields) |
+| `WatermarkedBlobStore` | struct | opaque | opaque struct (private fields) |
+| `on_disk_blob_bytes` | fn | — | function |
 | `verify_blobs` | fn | — | function |
 
 ## `zero-rs-client`
@@ -253,7 +286,7 @@ Source root: `crates/client/src/lib.rs` (27 public items).
 
 ## `zero-rs-cluster`
 
-Source root: `crates/cluster/src/lib.rs` (112 public items).
+Source root: `crates/cluster/src/lib.rs` (144 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -284,15 +317,30 @@ Source root: `crates/cluster/src/lib.rs` (112 public items).
 | `ChangeAccepted` | enum | frozen | fixed enum (2 variants) |
 | `ChangeError` | enum | frozen | error enum (19 variants) |
 | `ChangeKind` | enum | frozen | fixed enum (4 variants) |
+| `ClusterWriteFence` | struct | opaque | opaque struct (private fields) |
 | `Config` | struct | non_exhaustive | `#[non_exhaustive]` struct (36 pub fields) |
 | `Counters` | struct | non_exhaustive | `#[non_exhaustive]` struct (40 pub fields) |
 | `DEFAULT_CHANGE_HOLD` | const | — | constant |
+| `DEFAULT_DELTA_BATCH_RECORDS` | const | — | constant |
+| `DEFAULT_DELTA_DEDUP_CAPACITY` | const | — | constant |
+| `DEFAULT_DELTA_MAX_IN_FLIGHT` | const | — | constant |
+| `DEFAULT_DELTA_MAX_REORDER` | const | — | constant |
+| `DEFAULT_DELTA_RETRY_INTERVAL_US` | const | — | constant |
 | `DEFAULT_ERASE_DEADLINE` | const | — | constant |
+| `DEFAULT_FROZEN_RETRY_AFTER_MS` | const | — | constant |
 | `DEFAULT_INCARNATION_AUTO_WINDOW_MS` | const | — | constant |
 | `DEFAULT_MAX_UNSYNCED_AGE` | const | — | constant |
 | `DEFAULT_MAX_UNSYNCED_BYTES` | const | — | constant |
 | `DEFAULT_MEMORY_CLEAN_AFTER` | const | — | constant |
+| `DELTA_SYNC_MSG_MAGIC` | const | — | constant |
 | `DecodeError` | enum | non_exhaustive | `#[non_exhaustive]` enum (3 variants) |
+| `DeltaSyncCodecError` | enum | frozen | error enum (7 variants) |
+| `DeltaSyncConfig` | struct | frozen | config/options struct (9 pub fields); construct via `Default`/`new` |
+| `DeltaSyncMsg` | enum | frozen | fixed enum (5 variants) |
+| `DeltaSyncOutput` | enum | frozen | fixed enum (4 variants) |
+| `DeltaSyncPeer` | struct | opaque | opaque struct (private fields) |
+| `DeltaSyncSession` | struct | opaque | opaque struct (private fields) |
+| `DeltaSyncStats` | struct | frozen | stats/report struct (13 pub fields); read via field access |
 | `DestroyReason` | enum | frozen | fixed enum (2 variants) |
 | `DiskDone` | enum | frozen | fixed enum (5 variants) |
 | `DiskOp` | enum | frozen | fixed enum (12 variants) |
@@ -305,6 +353,8 @@ Source root: `crates/cluster/src/lib.rs` (112 public items).
 | `ErasureGateError` | enum | frozen | error enum (3 variants) |
 | `ErasurePhase` | enum | frozen | fixed enum (3 variants) |
 | `Feed` | struct | opaque | opaque struct (private fields) |
+| `FenceEpochError` | enum | frozen | error enum (1 variant) |
+| `FencedReadOnly` | struct | frozen | fixed value struct (1 pub field) |
 | `Found` | struct | frozen | fixed value struct (4 pub fields) |
 | `FoundIncarnation` | struct | frozen | fixed value struct (2 pub fields) |
 | `GROUP_AREA_ENCODED_MAX` | const | — | constant |
@@ -336,22 +386,36 @@ Source root: `crates/cluster/src/lib.rs` (112 public items).
 | `MemoryQuorum` | enum | frozen | fixed enum (2 variants) |
 | `MemoryStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (13 pub fields) |
 | `Message` | struct | non_exhaustive | `#[non_exhaustive]` struct (7 pub fields) |
+| `MovedOrFrozen` | struct | frozen | fixed value struct (3 pub fields) |
 | `NO_NODE` | const | — | constant |
+| `NamespaceFenceError` | enum | frozen | error enum (3 variants) |
+| `NamespaceFenceTable` | struct | opaque | opaque struct (private fields) |
+| `NamespaceLifecycleState` | enum | frozen | fixed enum (3 variants) |
 | `NotConverging` | struct | frozen | fixed value struct (4 pub fields) |
 | `OnLoss` | enum | frozen | fixed enum (2 variants) |
 | `OpenEntryInfo` | struct | frozen | fixed value struct (10 pub fields) |
 | `OpenReader` | type | — | type alias |
 | `Output` | enum | frozen | fixed enum (11 variants) |
+| `PEER_WIRE_CAPS_LEN` | const | — | constant |
+| `PeerWireCaps` | struct | frozen | fixed value struct (3 pub fields) |
 | `PendingChangeInfo` | struct | frozen | fixed value struct (8 pub fields) |
 | `QueryMode` | enum | frozen | fixed enum (2 variants) |
+| `ReadOnlyFence` | struct | opaque | opaque struct (private fields) |
+| `ReadOnlyFenceStats` | struct | frozen | stats/report struct (3 pub fields); read via field access |
 | `ReadPoint` | struct | opaque | opaque struct (private fields) |
 | `Replica` | struct | opaque | opaque struct (private fields) |
 | `ReplicatedLog` | struct | opaque | opaque struct (private fields) |
 | `Role` | enum | frozen | fixed enum (5 variants) |
+| `RollingUpgradeState` | struct | opaque | opaque struct (private fields) |
 | `StorePosition` | struct | frozen | fixed value struct (6 pub fields) |
+| `SuperblockUpgradeAction` | struct | frozen | fixed value struct (2 pub fields) |
 | `TransferError` | enum | frozen | error enum (5 variants) |
 | `TransferStatus` | enum | frozen | fixed enum (2 variants) |
+| `UpgradePhase` | enum | frozen | fixed enum (3 variants) |
 | `Versions` | struct | opaque | opaque struct (private fields) |
+| `WireVersionRefusal` | enum | frozen | fixed enum (3 variants) |
+| `WriteFenceRefusal` | enum | frozen | fixed enum (2 variants) |
+| `WritePath` | enum | frozen | fixed enum (3 variants) |
 | `check_join` | fn | — | function |
 | `compute_first_view` | fn | — | function |
 | `draw_stint` | fn | — | function |
@@ -359,6 +423,7 @@ Source root: `crates/cluster/src/lib.rs` (112 public items).
 | `encode_incarnation_entry_batch` | fn | — | function |
 | `encode_marked_batch` | fn | — | function |
 | `header_hash` | fn | — | function |
+| `negotiate_delta_wire_version` | fn | — | function |
 | `parse_incarnation_batch_body` | fn | — | function |
 | `parse_marked_batch_body` | fn | — | function |
 | `plan_drain_transfers` | fn | — | function |
@@ -552,25 +617,32 @@ Source root: `crates/core/src/lib.rs` (173 public items).
 
 ## `zero-rs-engine`
 
-Source root: `crates/engine/src/lib.rs` (52 public items).
+Source root: `crates/engine/src/lib.rs` (71 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
 | `BlobPinFollower` | struct | opaque | opaque struct (private fields) |
 | `BlobPins` | struct | opaque | opaque struct (private fields) |
+| `BoundedObserverTap` | struct | opaque | opaque struct (private fields) |
 | `CATCH_UP_BATCH` | const | — | constant |
 | `Caller` | struct | non_exhaustive | `#[non_exhaustive]` struct (3 pub fields) |
 | `CatchUp` | struct | opaque | opaque struct (private fields) |
+| `CatchUpBatch` | struct | frozen | fixed value struct (4 pub fields) |
+| `CatchUpError` | enum | frozen | error enum (6 variants) |
 | `CatchUpFollower` | struct | opaque | opaque struct (private fields) |
 | `CaughtUp` | enum | frozen | fixed enum (5 variants) |
+| `CausalCommand` | struct | frozen | fixed value struct (2 pub fields) |
+| `CommandMeta` | struct | frozen | fixed value struct (1 pub field) |
+| `CommittedDelta` | struct | frozen | fixed value struct (8 pub fields) |
 | `Core` | struct | opaque | opaque struct (private fields) |
 | `DEFAULT_SPILL_THRESHOLD_BYTES` | const | — | constant |
 | `Delivery` | enum | frozen | fixed enum (3 variants) |
 | `Durability` | enum | frozen | fixed enum (2 variants) |
 | `Engine` | struct | opaque | opaque struct (private fields) |
-| `EngineConfig` | struct | frozen | config/options struct (32 pub fields); construct via `Default`/`new` |
+| `EngineConfig` | struct | frozen | config/options struct (33 pub fields); construct via `Default`/`new` |
 | `EngineError` | enum | frozen | error enum (8 variants) |
 | `EngineStats` | struct | frozen | stats/report struct (40 pub fields); read via field access |
+| `EngineTtlIdem` | struct | opaque | opaque struct (private fields) |
 | `Follower` | trait | — | trait (3 required, 13 default) |
 | `LineRun` | struct | frozen | fixed value struct (4 pub fields) |
 | `MAX_FLOOR_MEMO` | const | — | constant |
@@ -578,9 +650,16 @@ Source root: `crates/engine/src/lib.rs` (52 public items).
 | `Member` | struct | opaque | opaque struct (private fields) |
 | `MemberStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (7 pub fields) |
 | `MissingBlob` | struct | frozen | fixed value struct (3 pub fields) |
+| `NoopDecryptor` | struct | unit | unit struct |
+| `ObserverCatchUp` | trait | — | trait (2 required, 1 default) |
+| `ObserverEvent` | enum | frozen | fixed enum (2 variants) |
+| `ObserverReceiver` | struct | opaque | opaque struct (private fields) |
+| `ObserverSender` | struct | opaque | opaque struct (private fields) |
+| `ObserverTapStats` | struct | frozen | stats/report struct (9 pub fields); read via field access |
 | `Outcome` | enum | non_exhaustive | `#[non_exhaustive]` enum (13 variants) |
 | `PENDING_ERASURES_FILE` | const | — | constant |
 | `POISONED` | const | — | constant |
+| `PayloadDecryptor` | trait | — | trait (1 required, 0 default) |
 | `PendingErasures` | struct | opaque | opaque struct (private fields) |
 | `RECENT_MISSING` | const | — | constant |
 | `Replica` | struct | opaque | opaque struct (private fields) |
@@ -591,11 +670,14 @@ Source root: `crates/engine/src/lib.rs` (52 public items).
 | `SharedView` | struct | opaque | opaque struct (private fields) |
 | `SinkFollower` | struct | opaque | opaque struct (private fields) |
 | `SinkLead` | struct | opaque | opaque struct (private fields) |
+| `StateCatchUpReader` | struct | opaque | opaque struct (private fields) |
 | `SystemApplied` | struct | frozen | fixed value struct (4 pub fields) |
 | `SystemTable` | struct | opaque | opaque struct (private fields) |
 | `ViewFollower` | struct | opaque | opaque struct (private fields) |
+| `WalObserver` | trait | — | trait (1 required, 0 default) |
 | `WantOutcome` | enum | frozen | fixed enum (3 variants) |
 | `Wanted` | struct | opaque | opaque struct (private fields) |
+| `catch_up_all` | fn | — | function |
 | `erasure::PENDING_ERASURES_STAGED` | const | — | constant |
 | `erasure::PENDING_ERASURES_TMP` | const | — | constant |
 | `erasure::PENDING_FORMAT_VERSION` | const | — | constant |
@@ -604,6 +686,8 @@ Source root: `crates/engine/src/lib.rs` (52 public items).
 | `erasure::PENDING_MIN_FILE_LEN` | const | — | constant |
 | `erasure::PENDING_TRAILER_LEN` | const | — | constant |
 | `erasure::PENDING_TRAILER_MAGIC` | const | — | constant |
+| `observer_channel` | fn | — | function |
+| `timestamp_to_ms` | fn | — | function |
 | `validate_pending_erasures_file` | fn | — | function |
 | `view_checkpoint` | fn | — | function |
 | `view_get` | fn | — | function |
@@ -865,7 +949,7 @@ Source root: `protocols/http/src/lib.rs` (25 public items).
 
 ## `zero-rs-io`
 
-Source root: `crates/io/src/lib.rs` (295 public items).
+Source root: `crates/io/src/lib.rs` (332 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -899,6 +983,31 @@ Source root: `crates/io/src/lib.rs` (295 public items).
 | `check_write_unit` | fn | — | function |
 | `checked_write_unit` | fn | — | function |
 | `keep_ring_workers_on` | fn | — | function |
+| `ktls::DEFAULT_TLS_SLAB_BUF_CAP` | const | — | constant |
+| `ktls::DEFAULT_TLS_SLAB_MAX_POOLED` | const | — | constant |
+| `ktls::DEFAULT_TLS_SLAB_MAX_RETAINED_CAP` | const | — | constant |
+| `ktls::KtlsAes256GcmKeys` | struct | opaque | opaque struct (private fields) |
+| `ktls::KtlsProbeResult` | struct | frozen | fixed value struct (5 pub fields) |
+| `ktls::KtlsVersion` | enum | frozen | fixed enum (2 variants) |
+| `ktls::MIN_KTLS_KERNEL_VERSION` | const | — | constant |
+| `ktls::TLS_1_2_VERSION` | const | — | constant |
+| `ktls::TLS_1_3_VERSION` | const | — | constant |
+| `ktls::TLS_CIPHER_AES_GCM_256` | const | — | constant |
+| `ktls::TLS_RX` | const | — | constant |
+| `ktls::TLS_TX` | const | — | constant |
+| `ktls::TlsBufGuard` | struct | opaque | opaque struct (private fields) |
+| `ktls::TlsBufferSlab` | struct | opaque | opaque struct (private fields) |
+| `ktls::TlsBufferSlabStats` | struct | frozen | stats/report struct (7 pub fields); read via field access |
+| `ktls::TlsDataPath` | enum | frozen | fixed enum (2 variants) |
+| `ktls::TlsSlabConfig` | struct | frozen | config/options struct (3 pub fields); construct via `Default`/`new` |
+| `ktls::checkout_thread_tls_buf` | fn | — | function |
+| `ktls::decide_ktls_probe` | fn | — | function |
+| `ktls::drain_thread_tls_slab` | fn | — | function |
+| `ktls::install_ktls_aes256_gcm` | fn | — | function |
+| `ktls::parse_linux_kernel_version` | fn | — | function |
+| `ktls::probe_ktls_support` | fn | — | function |
+| `ktls::proc_modules_has_tls` | fn | — | function |
+| `ktls::thread_tls_slab_stats` | fn | — | function |
 | `mem::CAP_IPC_LOCK` | const | — | constant |
 | `mem::HUGE_PAGE` | const | — | constant |
 | `mem::Region` | struct | frozen | fixed value struct (2 pub fields) |
@@ -1164,6 +1273,18 @@ Source root: `crates/io/src/lib.rs` (295 public items).
 | `thread::spawn` | fn | — | function |
 | `thread::unpinned_kept_on` | fn | — | function |
 | `thread::visit` | fn | — | function |
+| `uring_buf_ring::BufLease` | struct | opaque | opaque struct (private fields) |
+| `uring_buf_ring::BufRingConfig` | struct | frozen | config/options struct (3 pub fields); construct via `Default`/`new` |
+| `uring_buf_ring::DEFAULT_BUF_COUNT` | const | — | constant |
+| `uring_buf_ring::DEFAULT_BUF_SIZE` | const | — | constant |
+| `uring_buf_ring::DEFAULT_RECV_SQ_ENTRIES` | const | — | constant |
+| `uring_buf_ring::INTERNAL_TAG_BIT` | const | — | constant |
+| `uring_buf_ring::MultishotRecvSupport` | enum | frozen | fixed enum (2 variants) |
+| `uring_buf_ring::ProvidedBufPool` | struct | opaque | opaque struct (private fields) |
+| `uring_buf_ring::ProvidedBufPoolStats` | struct | frozen | stats/report struct (11 pub fields); read via field access |
+| `uring_buf_ring::RecvCompletion` | enum | frozen | fixed enum (4 variants) |
+| `uring_buf_ring::UringRecvRing` | struct | opaque | opaque struct (private fields) |
+| `uring_buf_ring::probe_multishot_recv_support` | fn | — | function |
 
 ## `zero-rs-jmap`
 
@@ -1221,7 +1342,7 @@ Source root: `protocols/mqtt/src/lib.rs` (24 public items).
 
 ## `zero-rs-runtime`
 
-Source root: `crates/runtime/src/lib.rs` (331 public items).
+Source root: `crates/runtime/src/lib.rs` (377 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -1233,6 +1354,9 @@ Source root: `crates/runtime/src/lib.rs` (331 public items).
 | `AdminNodeSnapshot` | struct | frozen | fixed value struct (3 pub fields) |
 | `AdminOutcome` | enum | frozen | fixed enum (6 variants) |
 | `AdminQueueError` | enum | frozen | error enum (2 variants) |
+| `AdmissionClass` | enum | frozen | fixed enum (2 variants) |
+| `AdmissionShedError` | struct | frozen | fixed value struct (3 pub fields) |
+| `AdmissionShedReason` | enum | frozen | fixed enum (3 variants) |
 | `ArchiveFollowerConfig` | struct | non_exhaustive | `#[non_exhaustive]` struct (6 pub fields) |
 | `ArchiveFollowerHealth` | enum | frozen | fixed enum (4 variants) |
 | `ArchiveFollowerStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (11 pub fields) |
@@ -1240,13 +1364,25 @@ Source root: `crates/runtime/src/lib.rs` (331 public items).
 | `ArchiveRole` | enum | frozen | fixed enum (2 variants) |
 | `ArchiveScrubOutcome` | struct | frozen | fixed value struct (2 pub fields) |
 | `AtomicLatencyBreakdown` | struct | opaque | opaque struct (private fields); `cfg(feature = "latency-breakdown")` |
+| `BACKGROUND_TENANT_PREFIX` | const | — | constant |
+| `BlobEvictingWatermarkListener` | struct | opaque | opaque struct (private fields) |
 | `BreachWindow` | struct | frozen | fixed value struct (3 pub fields) |
 | `BreakdownHistogram` | struct | opaque | opaque struct (private fields); `cfg(feature = "latency-breakdown")` |
 | `Builder` | struct | opaque | opaque struct (private fields) |
+| `CATCHUP_TENANT_PREFIX` | const | — | constant |
 | `Call` | struct | opaque | opaque struct (private fields) |
 | `Cl5Status` | struct | frozen | fixed value struct (4 pub fields) |
 | `DEFAULT_ARCHIVE_CHUNK_BYTES` | const | — | constant |
 | `DEFAULT_ARCHIVE_SCRUB_INTERVAL` | const | — | constant |
+| `DEFAULT_BACKGROUND_CEILING_PCT` | const | — | constant |
+| `DEFAULT_INGRESS_MAX_DEPTH` | const | — | constant |
+| `DEFAULT_INGRESS_RETRY_AFTER_MS` | const | — | constant |
+| `DEFAULT_MAX_BACKGROUND_QUEUE` | const | — | constant |
+| `DEFAULT_MAX_ONLINE_QUEUE` | const | — | constant |
+| `DEFAULT_OBSERVER_CATCH_UP_BATCH` | const | — | constant |
+| `DEFAULT_OBSERVER_POLL_INTERVAL` | const | — | constant |
+| `DEFAULT_OBSERVER_RING_CAPACITY` | const | — | constant |
+| `DEFAULT_TICK_BUDGET` | const | — | constant |
 | `DEFAULT_VIEW_PIN_BYTES` | const | — | constant |
 | `DeviceBudgetBusy` | enum | frozen | fixed enum (2 variants) |
 | `DeviceReadPermit` | struct | opaque | opaque struct (private fields) |
@@ -1259,6 +1395,7 @@ Source root: `crates/runtime/src/lib.rs` (331 public items).
 | `DiskStep` | struct | frozen | fixed value struct (3 pub fields) |
 | `DiskTransferHub` | struct | opaque | opaque struct (private fields) |
 | `DroppedMessage` | struct | non_exhaustive | `#[non_exhaustive]` struct (3 pub fields) |
+| `DrrStats` | struct | frozen | stats/report struct (4 pub fields); read via field access |
 | `EdgeEvent` | enum | frozen | fixed enum (3 variants) |
 | `EdgePort` | struct | opaque | opaque struct (private fields) |
 | `EdgeRelease` | struct | frozen | fixed value struct (2 pub fields) |
@@ -1285,6 +1422,11 @@ Source root: `crates/runtime/src/lib.rs` (331 public items).
 | `Health` | struct | non_exhaustive | `#[non_exhaustive]` struct (38 pub fields) |
 | `IDLE_POLL_EVERY` | const | — | constant |
 | `Inbound` | trait | — | trait (1 required, 4 default) |
+| `IngressCapConfig` | struct | frozen | config/options struct (2 pub fields); construct via `Default`/`new` |
+| `IngressGate` | struct | opaque | opaque struct (private fields) |
+| `IngressOverloaded` | struct | frozen | fixed value struct (3 pub fields) |
+| `IngressPermit` | struct | opaque | opaque struct (private fields) |
+| `IngressStats` | struct | frozen | stats/report struct (6 pub fields); read via field access |
 | `JoinResult` | struct | frozen | fixed value struct (6 pub fields) |
 | `KEPT_ADMIN_OUTCOMES` | const | — | constant |
 | `KeyPlacement` | struct | frozen | fixed value struct (3 pub fields) |
@@ -1306,16 +1448,28 @@ Source root: `crates/runtime/src/lib.rs` (331 public items).
 | `MAX_RUN_BOOK` | const | — | constant |
 | `MembershipError` | enum | frozen | error enum (12 variants) |
 | `ModeDecision` | enum | frozen | fixed enum (5 variants) |
+| `NamespaceMigrationOptions` | struct | frozen | config/options struct (8 pub fields); construct via `Default`/`new` |
+| `NamespaceMigrationReport` | struct | frozen | stats/report struct (7 pub fields); read via field access |
+| `NamespacePartition` | struct | opaque | opaque struct (private fields) |
+| `NamespacePartitionConfig` | struct | frozen | config/options struct (6 pub fields); construct via `Default`/`new` |
 | `NewGroupResult` | struct | frozen | fixed value struct (4 pub fields) |
 | `Next` | struct | opaque | opaque struct (private fields) |
 | `NodePartitionRole` | struct | frozen | fixed value struct (2 pub fields) |
 | `NodePlacementSnapshot` | struct | frozen | fixed value struct (7 pub fields) |
 | `Notify` | trait | — | trait (1 required, 0 default) |
 | `NowAdmission` | enum | frozen | fixed enum (2 variants) |
+| `ObserverCatchUpDriver` | struct | opaque | opaque struct (private fields) |
+| `ObserverConfig` | struct | frozen | config/options struct (4 pub fields); construct via `Default`/`new` |
+| `ObserverDrainStats` | struct | frozen | stats/report struct (4 pub fields); read via field access |
+| `ObserverStepOutcome` | enum | frozen | fixed enum (4 variants) |
+| `ObserverWorker` | struct | opaque | opaque struct (private fields) |
 | `Origin` | struct | non_exhaustive | `#[non_exhaustive]` struct (3 pub fields) |
+| `OwnedIngressPermit` | struct | opaque | opaque struct (private fields) |
 | `PartitionArchive` | struct | opaque | opaque struct (private fields) |
 | `PartitionBlobCounters` | struct | frozen | stats/report struct (4 pub fields); read via field access |
+| `PartitionDrr` | struct | opaque | opaque struct (private fields) |
 | `PartitionMembers` | struct | frozen | fixed value struct (4 pub fields) |
+| `PartitionMigrationError` | enum | frozen | error enum (6 variants) |
 | `PartitionPlacementSnapshot` | struct | frozen | fixed value struct (9 pub fields) |
 | `PartitionSlotState` | enum | frozen | fixed enum (3 variants) |
 | `PartitionStats` | struct | frozen | stats/report struct (13 pub fields); read via field access |
@@ -1329,6 +1483,9 @@ Source root: `crates/runtime/src/lib.rs` (331 public items).
 | `PlacementGossip` | struct | opaque | opaque struct (private fields) |
 | `PlacementSnapshot` | struct | frozen | fixed value struct (7 pub fields) |
 | `PollMode` | enum | frozen | fixed enum (2 variants) |
+| `PriorityAdmissionConfig` | struct | frozen | config/options struct (5 pub fields); construct via `Default`/`new` |
+| `PriorityAdmissionController` | struct | opaque | opaque struct (private fields) |
+| `PriorityAdmissionStats` | struct | frozen | stats/report struct (13 pub fields); read via field access |
 | `Profile` | enum | frozen | fixed enum (2 variants) |
 | `RdmaConfig` | struct | frozen | config/options struct (4 pub fields); construct via `Default`/`new` |
 | `RdmaMode` | enum | frozen | fixed enum (3 variants) |
@@ -1348,7 +1505,7 @@ Source root: `crates/runtime/src/lib.rs` (331 public items).
 | `RunBook` | struct | frozen | fixed value struct (2 pub fields) |
 | `RunEntry` | struct | frozen | fixed value struct (2 pub fields) |
 | `Runtime` | struct | opaque | opaque struct (private fields) |
-| `RuntimeConfig` | struct | frozen | config/options struct (54 pub fields); construct via `Default`/`new` |
+| `RuntimeConfig` | struct | frozen | config/options struct (56 pub fields); construct via `Default`/`new` |
 | `RuntimeError` | enum | frozen | error enum (10 variants) |
 | `RuntimeErrorCode` | enum | frozen | fixed enum (10 variants) |
 | `RuntimeErrorRow` | struct | frozen | fixed value struct (4 pub fields) |
@@ -1366,6 +1523,8 @@ Source root: `crates/runtime/src/lib.rs` (331 public items).
 | `SystemFeed` | struct | opaque | opaque struct (private fields) |
 | `TRANSFER_PACED_DETAIL` | const | — | constant |
 | `TcpLinks` | struct | opaque | opaque struct (private fields) |
+| `TickCursor` | struct | opaque | opaque struct (private fields) |
+| `TickDispatchReport` | struct | frozen | stats/report struct (7 pub fields); read via field access |
 | `TimedOut` | struct | unit | unit struct |
 | `Times` | struct | opaque | opaque struct (private fields) |
 | `TransferChunkFrame` | struct | frozen | fixed value struct (3 pub fields) |
@@ -1373,7 +1532,12 @@ Source root: `crates/runtime/src/lib.rs` (331 public items).
 | `TransferStreamOffer` | struct | frozen | fixed value struct (6 pub fields) |
 | `Unanswered` | enum | non_exhaustive | `#[non_exhaustive]` enum (2 variants) |
 | `View` | struct | opaque | opaque struct (private fields) |
+| `WriteCriticality` | enum | frozen | fixed enum (2 variants) |
+| `WriteOutcome` | struct | frozen | fixed value struct (3 pub fields) |
 | `archive_overloaded_refusal` | fn | — | function |
+| `begin_namespace_migration` | fn | — | function |
+| `classify_tenant_bytes` | fn | — | function |
+| `cutover_namespace_migration` | fn | — | function |
 | `dir_tools::BackupManifest` | struct | frozen | fixed value struct (5 pub fields) |
 | `dir_tools::BackupOptions` | struct | frozen | config/options struct (4 pub fields); construct via `Default`/`new` |
 | `dir_tools::DirFinding` | struct | frozen | fixed value struct (3 pub fields) |
@@ -1420,6 +1584,8 @@ Source root: `crates/runtime/src/lib.rs` (331 public items).
 | `gossip::DEFAULT_PUSH_MAX_PAYLOAD_BYTES` | const | — | constant |
 | `gossip::DEFAULT_TABLE_INTERVAL_NS` | const | — | constant |
 | `gossip::build_unheld_refusal` | fn | — | function |
+| `migrate_namespace` | fn | — | function |
+| `namespace_for_tenant` | fn | — | function |
 | `rdma::AcceptFrame` | struct | frozen | fixed value struct (8 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
 | `rdma::AskWord` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
 | `rdma::AtomicCounters` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
@@ -1556,10 +1722,11 @@ Source root: `crates/runtime/src/lib.rs` (331 public items).
 | `view_tools::view_rebuild` | fn | — | function |
 | `view_tools::view_restore` | fn | — | function |
 | `view_tools::view_status` | fn | — | function |
+| `wal_delta_from_envelope` | fn | — | function |
 
 ## `zero-rs-seal`
 
-Source root: `ext/seal/src/lib.rs` (55 public items).
+Source root: `ext/seal/src/lib.rs` (78 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -1567,9 +1734,13 @@ Source root: `ext/seal/src/lib.rs` (55 public items).
 | `Algorithm` | enum | frozen | fixed enum (2 variants) |
 | `ContextError` | enum | non_exhaustive | `#[non_exhaustive]` enum (2 variants) |
 | `CounterNonces` | struct | opaque | opaque struct (private fields) |
+| `ERASED_MARKER_LEN` | const | — | constant |
+| `ERASED_MARKER_MAGIC` | const | — | constant |
+| `ERASED_MARKER_VERSION` | const | — | constant |
 | `FactRole` | enum | non_exhaustive | `#[non_exhaustive]` enum (3 variants) |
 | `GuardError` | enum | non_exhaustive | `#[non_exhaustive]` enum (4 variants) |
 | `Header` | struct | frozen | fixed value struct (3 pub fields) |
+| `InMemorySaltStore` | struct | opaque | opaque struct (private fields) |
 | `KeyChoice` | enum | non_exhaustive | `#[non_exhaustive]` enum (2 variants) |
 | `KeyError` | enum | frozen | error enum (5 variants) |
 | `KeyLookup` | enum | non_exhaustive | `#[non_exhaustive]` enum (3 variants) |
@@ -1578,21 +1749,39 @@ Source root: `ext/seal/src/lib.rs` (55 public items).
 | `KeyState` | enum | non_exhaustive | `#[non_exhaustive]` enum (3 variants) |
 | `KeyStore` | trait | — | trait (2 required, 1 default) |
 | `Kind` | enum | frozen | fixed enum (3 variants) |
+| `MULTI_SCOPE_KEY_LEN` | const | — | constant |
+| `MultiScopeKeyError` | enum | non_exhaustive | `#[non_exhaustive]` enum (9 variants) |
+| `MultiScopeKeyRing` | struct | opaque | opaque struct (private fields) |
 | `NONCE_LEN` | const | — | constant |
+| `NoSaltResolver` | struct | unit | unit struct |
 | `NonceSource` | trait | — | trait (1 required, 0 default) |
 | `OpenError` | enum | frozen | error enum (4 variants) |
 | `OpenV2Error` | enum | non_exhaustive | `#[non_exhaustive]` enum (6 variants) |
+| `OpenedRecord` | struct | frozen | fixed value struct (3 pub fields) |
 | `OpeningSink` | struct | opaque | opaque struct (private fields) |
+| `RECORD_HEADER_LEN` | const | — | constant |
+| `RECORD_NONCE_LEN` | const | — | constant |
+| `RECORD_OVERHEAD` | const | — | constant |
+| `RECORD_TAG_LEN` | const | — | constant |
+| `RecordInspection` | enum | frozen | fixed enum (2 variants) |
 | `References` | struct | opaque | opaque struct (private fields) |
 | `RetireError` | enum | non_exhaustive | `#[non_exhaustive]` enum (6 variants) |
+| `SUB_SALT_LEN` | const | — | constant |
+| `SaltLookup` | enum | frozen | fixed enum (3 variants) |
+| `SaltResolver` | trait | — | trait (1 required, 0 default) |
 | `SealError` | enum | frozen | error enum (2 variants) |
 | `SealKey` | struct | opaque | opaque struct (private fields) |
 | `SealMode` | enum | non_exhaustive | `#[non_exhaustive]` enum (3 variants) |
+| `SealOpenError` | enum | non_exhaustive | `#[non_exhaustive]` enum (10 variants) |
 | `SealV2Error` | enum | non_exhaustive | `#[non_exhaustive]` enum (5 variants) |
 | `Sealed` | struct | opaque | opaque struct (private fields) |
 | `SeedError` | struct | unit | unit struct |
 | `Tombstone` | struct | non_exhaustive | `#[non_exhaustive]` struct (2 pub fields) |
 | `TombstoneError` | enum | non_exhaustive | `#[non_exhaustive]` enum (3 variants) |
+| `WalReplayReport` | struct | frozen | stats/report struct (3 pub fields); read via field access |
+| `WalSealedEntry` | struct | frozen | fixed value struct (3 pub fields) |
+| `decode_erased_marker` | fn | — | function |
+| `encode_erased_marker` | fn | — | function |
 | `envelope::DOMAIN_FACT_V2` | const | — | constant |
 | `envelope::DOMAIN_REPLY_V2` | const | — | constant |
 | `envelope::DOMAIN_SNAP_V2` | const | — | constant |
@@ -1613,6 +1802,7 @@ Source root: `ext/seal/src/lib.rs` (55 public items).
 | `envelope::seal_snapshot_v2` | fn | — | function |
 | `envelope::seal_v2` | fn | — | function |
 | `envelope::seal_v2_with_key` | fn | — | function |
+| `is_erased_marker` | fn | — | function |
 | `keys::KEY_LEN` | const | — | constant |
 | `keys::MAX_KEYS` | const | — | constant |
 | `scope::choose_fact_key` | fn | — | function |
@@ -1621,7 +1811,7 @@ Source root: `ext/seal/src/lib.rs` (55 public items).
 
 ## `zero-rs-server`
 
-Source root: `crates/server/src/lib.rs` (20 public items).
+Source root: `crates/server/src/lib.rs` (29 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -1629,8 +1819,11 @@ Source root: `crates/server/src/lib.rs` (20 public items).
 | `Applied` | struct | non_exhaustive | `#[non_exhaustive]` struct (3 pub fields) |
 | `ChangeError` | enum | non_exhaustive | `#[non_exhaustive]` enum (5 variants) |
 | `EdgeFailure` | enum | frozen | fixed enum (2 variants) |
+| `EdgeIngressShedder` | struct | opaque | opaque struct (private fields) |
 | `EdgeStats` | struct | frozen | stats/report struct (14 pub fields); read via field access |
 | `Listener` | struct | frozen | fixed value struct (2 pub fields) |
+| `OVERLOADED_DETAIL` | const | — | constant |
+| `OVERLOADED_JSON_BODY` | const | — | constant |
 | `PRIMARY_WAIT` | const | — | constant |
 | `PeerTls` | struct | opaque | opaque struct (private fields) |
 | `Protocol` | enum | frozen | fixed enum (7 variants) |
@@ -1644,11 +1837,17 @@ Source root: `crates/server/src/lib.rs` (20 public items).
 | `TcpKeepalive` | struct | frozen | fixed value struct (3 pub fields) |
 | `TlsLinks` | struct | opaque | opaque struct (private fields) |
 | `TlsSettings` | struct | private-constructor | constructor-built (2 pub fields, 5 private fields) |
+| `format_overloaded_http_response` | fn | — | function |
+| `format_overloaded_ws_close` | fn | — | function |
 | `on_primary` | fn | — | function |
+| `overloaded_http_response` | fn | — | function |
+| `overloaded_refusal` | fn | — | function |
+| `write_overloaded_http_response` | fn | — | function |
+| `write_overloaded_ws_close` | fn | — | function |
 
 ## `zero-rs-sim`
 
-Source root: `crates/sim/src/lib.rs` (63 public items).
+Source root: `crates/sim/src/lib.rs` (69 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -1757,36 +1956,106 @@ Source root: `protocols/smtp/src/lib.rs` (6 public items).
 
 ## `zero-rs-state`
 
-Source root: `crates/state/src/lib.rs` (439 public items).
+Source root: `crates/state/src/lib.rs` (555 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
+| `BatchCompactionReport` | struct | frozen | stats/report struct (2 pub fields); read via field access |
 | `Behind` | struct | frozen | fixed value struct (1 pub field) |
+| `BlockContext` | struct | frozen | fixed value struct (3 pub fields) |
+| `BlockScope` | struct | frozen | fixed value struct (2 pub fields) |
+| `BlockSealError` | enum | non_exhaustive | `#[non_exhaustive]` enum (7 variants) |
+| `BlockSealHeader` | struct | frozen | fixed value struct (4 pub fields) |
+| `BlockSealer` | trait | — | trait (4 required, 1 default) |
+| `CountingBloomFilter` | struct | opaque | opaque struct (private fields) |
+| `DEFAULT_BLOOM_PARTITIONS` | const | — | constant |
+| `DEFAULT_BLOOM_SLICE_COUNTERS` | const | — | constant |
+| `DEFAULT_IDEM_RAM_CAPACITY` | const | — | constant |
+| `DEFAULT_IDEM_TTL_MS` | const | — | constant |
+| `DEFAULT_MAX_PREFETCH_ENTRIES` | const | — | constant |
+| `DEFAULT_PREFETCH_WINDOW_MS` | const | — | constant |
+| `DEFAULT_TIMER_BUDGET_US` | const | — | constant |
 | `DEVICE_RATE_ASSUMED` | const | — | constant |
+| `DecryptingBlocks` | struct | opaque | opaque struct (private fields) |
 | `DiskStore` | struct | opaque | opaque struct (private fields) |
 | `DiskStoreConfig` | struct | frozen | config/options struct (18 pub fields); construct via `Default`/`new` |
+| `DiskTimerWheel` | struct | opaque | opaque struct (private fields) |
 | `DiskVersion` | struct | opaque | opaque struct (private fields) |
+| `DrainReport` | struct | frozen | stats/report struct (4 pub fields); read via field access |
+| `DropNamespaceReport` | struct | frozen | stats/report struct (6 pub fields); read via field access |
+| `DroppedNamespaces` | struct | opaque | opaque struct (private fields) |
 | `Estimate` | struct | frozen | fixed value struct (2 pub fields) |
 | `Expired` | struct | frozen | fixed value struct (3 pub fields) |
 | `ExpiredReason` | enum | non_exhaustive | `#[non_exhaustive]` enum (3 variants) |
 | `FORMAT_VERSION` | const | — | constant |
 | `FileId` | struct | opaque | opaque struct (private fields) |
 | `FormatError` | enum | non_exhaustive | `#[non_exhaustive]` enum (7 variants) |
+| `IDEM_EXP_END` | const | — | constant |
+| `IDEM_EXP_KEY_LEN` | const | — | constant |
+| `IDEM_EXP_PREFIX` | const | — | constant |
+| `IDEM_KEY_LEN` | const | — | constant |
+| `IDEM_KEY_PREFIX` | const | — | constant |
+| `IDEM_TABLE_ID` | const | — | constant |
+| `IDX_KEY_PREFIX` | const | — | constant |
+| `IdemHit` | struct | frozen | fixed value struct (4 pub fields) |
+| `IdemRecord` | struct | frozen | fixed value struct (5 pub fields) |
 | `LOG_ROOM_FACTOR` | const | — | constant |
 | `MemStore` | struct | opaque | opaque struct (private fields) |
+| `NS_DATA_HEADER_LEN` | const | — | constant |
+| `NS_DATA_PREFIX` | const | — | constant |
+| `NS_INDEX_HEADER_LEN` | const | — | constant |
+| `NamespaceCompactionReport` | struct | frozen | stats/report struct (6 pub fields); read via field access |
+| `NamespaceExportConfig` | struct | frozen | config/options struct (8 pub fields); construct via `Default`/`new` |
+| `NamespaceImportReport` | struct | frozen | stats/report struct (10 pub fields); read via field access |
+| `NamespaceMigrationError` | enum | frozen | error enum (13 variants) |
+| `NamespaceSnapshot` | struct | frozen | fixed value struct (2 pub fields) |
+| `NamespaceSnapshotChunk` | enum | frozen | fixed enum (5 variants) |
+| `NamespaceSnapshotHeader` | struct | frozen | fixed value struct (8 pub fields) |
 | `Page` | struct | opaque | opaque struct (private fields) |
 | `Parity` | enum | frozen | fixed enum (2 variants) |
+| `PrefixCursor` | struct | opaque | opaque struct (private fields) |
+| `PrefixKey` | struct | opaque | opaque struct (private fields) |
+| `PrefixMemEntry` | enum | frozen | fixed enum (2 variants) |
+| `PrefixMemTable` | struct | opaque | opaque struct (private fields) |
+| `PrefixScan` | struct | opaque | opaque struct (private fields) |
+| `PrefixScratch` | struct | opaque | opaque struct (private fields) |
 | `ReadError` | enum | non_exhaustive | `#[non_exhaustive]` enum (6 variants) |
 | `Reader` | struct | opaque | opaque struct (private fields) |
 | `ReaderSettings` | struct | non_exhaustive | `#[non_exhaustive]` struct (6 pub fields) |
 | `ReaderStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (11 pub fields) |
 | `Readers` | struct | opaque | opaque struct (private fields) |
+| `SEALED_BLOCK_OVERHEAD` | const | — | constant |
+| `ScopeCompactionJob` | struct | frozen | fixed value struct (3 pub fields) |
+| `SealedBlocks` | struct | opaque | opaque struct (private fields) |
+| `SealedCompactionOptions` | struct | frozen | config/options struct (1 pub field); construct via `Default`/`new` |
+| `SealedCompactionOutcome` | struct | frozen | fixed value struct (7 pub fields) |
+| `SealedNamespaceCompactionReport` | struct | frozen | stats/report struct (5 pub fields); read via field access |
+| `SealedReclaimReport` | struct | frozen | stats/report struct (5 pub fields); read via field access |
+| `SealedRun` | struct | opaque | opaque struct (private fields) |
+| `SealedRunError` | enum | non_exhaustive | `#[non_exhaustive]` enum (4 variants) |
+| `SealedRunImage` | struct | frozen | fixed value struct (7 pub fields) |
+| `SetAside` | enum | non_exhaustive | `#[non_exhaustive]` enum (2 variants) |
 | `Settings` | struct | frozen | config/options struct (8 pub fields); construct via `Default`/`new` |
 | `Snapshot` | trait | — | trait (7 required, 1 default) |
+| `TIMER_ID_INDEX_LEN` | const | — | constant |
+| `TIMER_ID_INDEX_PREFIX` | const | — | constant |
+| `TIMER_KEY_END` | const | — | constant |
+| `TIMER_KEY_LEN` | const | — | constant |
+| `TIMER_KEY_PREFIX` | const | — | constant |
+| `TIMER_TABLE_ID` | const | — | constant |
 | `TableSettings` | struct | frozen | config/options struct (4 pub fields); construct via `Default`/`new` |
 | `TablesVersion` | struct | opaque | opaque struct (private fields) |
+| `TimerBudgetConfig` | struct | frozen | config/options struct (2 pub fields); construct via `Default`/`new` |
+| `TimerRecord` | struct | frozen | fixed value struct (5 pub fields) |
+| `TimerWheelConfig` | struct | frozen | config/options struct (3 pub fields); construct via `Default`/`new` |
+| `TtlIdemConfig` | struct | frozen | config/options struct (5 pub fields); construct via `Default`/`new` |
+| `TtlIdemStats` | struct | frozen | stats/report struct (8 pub fields); read via field access |
+| `TtlIdempotencyStore` | struct | opaque | opaque struct (private fields) |
+| `ValueCompaction` | enum | frozen | fixed enum (3 variants) |
 | `Version` | struct | opaque | opaque struct (private fields) |
 | `View` | struct | opaque | opaque struct (private fields) |
+| `WalDeltaEntry` | struct | frozen | fixed value struct (7 pub fields) |
+| `WalDeltaOp` | enum | frozen | fixed enum (6 variants) |
 | `Watch` | struct | opaque | opaque struct (private fields) |
 | `block::BlockKind` | enum | frozen | fixed enum (8 variants) |
 | `block::DataBlock` | struct | opaque | opaque struct (private fields) |
@@ -1844,6 +2113,12 @@ Source root: `crates/state/src/lib.rs` (439 public items).
 | `checkpoint::write_intent` | fn | — | function |
 | `checkpoint::write_seal` | fn | — | function |
 | `checkpoint_bound` | fn | — | function |
+| `compact_dropping_namespaces` | fn | — | function |
+| `compact_scopes_with_set_aside` | fn | — | function |
+| `compact_sealed_runs` | fn | — | function |
+| `compact_sealed_runs_dropping_namespaces` | fn | — | function |
+| `compact_sealed_runs_with` | fn | — | function |
+| `compute_snapshot_digest` | fn | — | function |
 | `damage::DamageTracker` | struct | opaque | opaque struct (private fields) |
 | `damage::FooterReadError` | struct | frozen | fixed value struct (5 pub fields) |
 | `damage::GroupedReadOutcome` | struct | frozen | fixed value struct (4 pub fields) |
@@ -1857,6 +2132,15 @@ Source root: `crates/state/src/lib.rs` (439 public items).
 | `damage::handle_damaged_range` | fn | — | function |
 | `damage::read_footers_with_own_buffers` | fn | — | function |
 | `damage::read_parts_grouped` | fn | — | function |
+| `decode_idem_exp_key` | fn | — | function |
+| `decode_idem_key` | fn | — | function |
+| `decode_ns_data_key` | fn | — | function |
+| `decode_ns_index_key` | fn | — | function |
+| `decode_ns_internal_key` | fn | — | function |
+| `decode_timer_id_key` | fn | — | function |
+| `decode_timer_key` | fn | — | function |
+| `decode_timer_namespace` | fn | — | function |
+| `derive_idem_key_32` | fn | — | function |
 | `disk::AdmissionController` | struct | opaque | opaque struct (private fields) |
 | `disk::AdmissionDecision` | enum | frozen | fixed enum (2 variants) |
 | `disk::DEFAULT_CACHE_SHARDS` | const | — | constant |
@@ -1875,6 +2159,14 @@ Source root: `crates/state/src/lib.rs` (439 public items).
 | `disk::SharedCacheTracker` | struct | opaque | opaque struct (private fields) |
 | `disk::encode_key` | fn | — | function |
 | `disk::settings_for_tables` | fn | — | function |
+| `drop_namespace` | fn | — | function |
+| `encode_idem_exp_key` | fn | — | function |
+| `encode_idem_key` | fn | — | function |
+| `encode_ns_data_key` | fn | — | function |
+| `encode_ns_index_key` | fn | — | function |
+| `encode_ns_internal_key` | fn | — | function |
+| `encode_timer_id_key` | fn | — | function |
+| `encode_timer_key` | fn | — | function |
 | `erase::CutOutcome` | struct | frozen | fixed value struct (4 pub fields) |
 | `erase::EraseAction` | enum | frozen | fixed enum (3 variants) |
 | `erase::KeyRange` | struct | frozen | fixed value struct (2 pub fields) |
@@ -1889,6 +2181,8 @@ Source root: `crates/state/src/lib.rs` (439 public items).
 | `erase::spans_overlap` | fn | — | function |
 | `erase::subtract` | fn | — | function |
 | `erase::validate_range` | fn | — | function |
+| `export_namespace_snapshot` | fn | — | function |
+| `export_namespace_snapshot_stream` | fn | — | function |
 | `filter::FilterPart` | struct | opaque | opaque struct (private fields) |
 | `filter::PART_BITS_MAX` | const | — | constant |
 | `filter::PART_HEADER` | const | — | constant |
@@ -1921,6 +2215,8 @@ Source root: `crates/state/src/lib.rs` (439 public items).
 | `format::UPPER_LEVEL_BITS` | const | — | constant |
 | `format::check_block_size` | fn | — | function |
 | `format::table_of` | fn | — | function |
+| `idem_table_spec` | fn | — | function |
+| `import_namespace_snapshot` | fn | — | function |
 | `index::BlockEntry` | struct | frozen | fixed value struct (4 pub fields) |
 | `index::DirEntry` | struct | frozen | fixed value struct (4 pub fields) |
 | `index::ENTRY_HEADER` | const | — | constant |
@@ -2053,6 +2349,9 @@ Source root: `crates/state/src/lib.rs` (439 public items).
 | `merge::read_thread_schedstat` | fn | — | function; `cfg(not(target_os = "linux"))` |
 | `merge::share_cap_across_devices` | fn | — | function |
 | `merge::write_device_record` | fn | — | function |
+| `ns_data_prefix` | fn | — | function |
+| `ns_data_scope_prefix` | fn | — | function |
+| `ns_index_prefix` | fn | — | function |
 | `parity::Layout` | struct | opaque | opaque struct (private fields) |
 | `parity::TRAILER_FIXED` | const | — | constant |
 | `parity::Trailer` | struct | frozen | fixed value struct (6 pub fields) |
@@ -2065,6 +2364,7 @@ Source root: `crates/state/src/lib.rs` (439 public items).
 | `parity::trailer_blocks` | fn | — | function |
 | `parity::write_trailer` | fn | — | function |
 | `parity::xor_into` | fn | — | function |
+| `reclaim_dropped_sealed_runs` | fn | — | function |
 | `rule::BUDGET_MULTIPLIER` | const | — | constant |
 | `rule::DEFAULT_FILE_BYTES` | const | — | constant |
 | `rule::DEFAULT_PIECE_BYTES` | const | — | constant |
@@ -2114,6 +2414,20 @@ Source root: `crates/state/src/lib.rs` (439 public items).
 | `scrub::scrub_run` | fn | — | function |
 | `scrub::verify_run` | fn | — | function |
 | `scrub::write_damage_mark` | fn | — | function |
+| `seal_namespace_key_scopes` | fn | — | function |
+| `sealed_block::SEALED_BLOCK_MAGIC` | const | — | constant |
+| `sealed_block::SEALED_BLOCK_VERSION` | const | — | constant |
+| `sealed_block::SEALED_HEADER_LEN` | const | — | constant |
+| `sealed_block::SEALED_HEADER_UNFRAMED_LEN` | const | — | constant |
+| `sealed_block::SEALED_NONCE_LEN` | const | — | constant |
+| `sealed_block::SEALED_RUN_FILE_MAGIC` | const | — | constant |
+| `sealed_block::SEALED_TAG_LEN` | const | — | constant |
+| `sealed_block::inspect_block_header` | fn | — | function |
+| `sealed_block::open_data_block` | fn | — | function |
+| `sealed_block::open_index_block` | fn | — | function |
+| `sealed_block::seal_data_block` | fn | — | function |
+| `sealed_block::seal_index_block` | fn | — | function |
+| `timer_table_spec` | fn | — | function |
 | `transfer::CL5_MAX_DIVERGENCES` | const | — | constant |
 | `transfer::CL5_REPORT_HISTORY_PER_PEER` | const | — | constant |
 | `transfer::CL5_SEAL_RING_CAP` | const | — | constant |
@@ -2200,6 +2514,7 @@ Source root: `crates/state/src/lib.rs` (439 public items).
 | `transfer::sweep_order_files` | fn | — | function |
 | `transfer::theoretical_pin_bound` | fn | — | function |
 | `transfer::verify_sealed_run` | fn | — | function |
+| `verify_namespace_snapshot` | fn | — | function |
 
 ## `zero-rs-store`
 
@@ -2519,10 +2834,11 @@ Source root: `crates/testkit/src/lib.rs` (47 public items).
 
 ## `zero-rs-transport`
 
-Source root: `crates/transport/src/lib.rs` (41 public items).
+Source root: `crates/transport/src/lib.rs` (56 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
+| `Aes256GcmTicketer` | struct | opaque | opaque struct (private fields) |
 | `BLOCK_SIZE` | const | — | constant |
 | `BlockId` | struct | opaque | opaque struct (private fields) |
 | `BlockPool` | struct | opaque | opaque struct (private fields) |
@@ -2530,8 +2846,11 @@ Source root: `crates/transport/src/lib.rs` (41 public items).
 | `CertTable` | struct | opaque | opaque struct (private fields) |
 | `ClientAuth` | enum | frozen | fixed enum (2 variants) |
 | `ClientCerts` | struct | opaque | opaque struct (private fields) |
+| `ClientIdentity` | struct | opaque | opaque struct (private fields) |
 | `Crls` | struct | frozen | fixed value struct (2 pub fields) |
+| `DEFAULT_CLIENT_SESSION_CACHE_SIZE` | const | — | constant |
 | `DEFAULT_SESSION_CACHE_SIZE` | const | — | constant |
+| `DEFAULT_TICKET_LIFETIME_SECS` | const | — | constant |
 | `LONGEST_DATAGRAM` | const | — | constant |
 | `LinkLimits` | struct | frozen | config/options struct (2 pub fields); construct via `Default`/`new` |
 | `MAX_BLOCKS` | const | — | constant |
@@ -2542,6 +2861,7 @@ Source root: `crates/transport/src/lib.rs` (41 public items).
 | `QuicGroup` | struct | opaque | opaque struct (private fields) |
 | `QuicHandle` | struct | opaque | opaque struct (private fields) |
 | `ServerCerts` | struct | opaque | opaque struct (private fields) |
+| `ServerRoots` | struct | opaque | opaque struct (private fields) |
 | `ShmClientConfig` | struct | frozen | config/options struct (5 pub fields); construct via `Default`/`new` |
 | `ShmHandshake` | struct | opaque | opaque struct (private fields) |
 | `ShmLink` | struct | opaque | opaque struct (private fields) |
@@ -2549,49 +2869,119 @@ Source root: `crates/transport/src/lib.rs` (41 public items).
 | `TcpLink` | struct | opaque | opaque struct (private fields) |
 | `TlsClientLink` | struct | opaque | opaque struct (private fields) |
 | `TlsLink` | struct | opaque | opaque struct (private fields) |
+| `TlsProfile` | enum | non_exhaustive | `#[non_exhaustive]` enum (3 variants) |
+| `TlsSessionResumptionConfig` | struct | frozen | config/options struct (6 pub fields); construct via `Default`/`new` |
 | `Transmit` | struct | frozen | fixed value struct (5 pub fields) |
 | `TransportError` | enum | frozen | error enum (4 variants) |
 | `accept_shm` | fn | — | function |
 | `certificate_dns_names` | fn | — | function |
 | `check_crls` | fn | — | function |
+| `classical_crypto_provider` | fn | — | function |
 | `client_config` | fn | — | function |
+| `client_config_with_resumption` | fn | — | function |
+| `client_session_cache` | fn | — | function |
 | `connect_shm` | fn | — | function |
+| `fast_resumption_client_config` | fn | — | function |
 | `insecure_client_config` | fn | — | function |
 | `mutual_client_config` | fn | — | function |
+| `mutual_client_config_from` | fn | — | function |
 | `mutual_server_config` | fn | — | function |
 | `mutual_verifiers` | fn | — | function |
+| `pq_crypto_provider` | fn | — | function |
 | `server_config` | fn | — | function |
 | `server_config_from` | fn | — | function |
+| `server_config_from_with_resumption` | fn | — | function |
 | `server_config_from_with_session_cache` | fn | — | function |
+| `server_config_with_resumption` | fn | — | function |
 | `server_config_with_session_cache` | fn | — | function |
 
 ## `zero-rs-wal`
 
-Source root: `crates/wal/src/lib.rs` (75 public items).
+Source root: `crates/wal/src/lib.rs` (149 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
+| `ArchiveHookError` | enum | frozen | error enum (5 variants) |
+| `ArchiveReplayError` | enum | frozen | error enum (6 variants) |
+| `ArchivedRecord` | struct | frozen | fixed value struct (4 pub fields) |
 | `BatchError` | struct | frozen | newtype/tuple value (1 pub field) |
 | `BatchHeader` | struct | frozen | fixed value struct (6 pub fields) |
 | `BatchInfo` | struct | frozen | fixed value struct (5 pub fields) |
 | `BatchMark` | enum | frozen | fixed enum (3 variants) |
+| `CallbackWatermarkListener` | struct | frozen | newtype/tuple value (1 pub field) |
+| `CausalEnvelope` | struct | frozen | fixed value struct (7 pub fields) |
+| `CompactedDeltas` | struct | frozen | fixed value struct (3 pub fields) |
 | `CopiedSegment` | struct | frozen | fixed value struct (9 pub fields) |
 | `CopyStatus` | enum | frozen | fixed enum (6 variants) |
+| `DEFAULT_HYSTERESIS_PCT` | const | — | constant |
+| `DEFAULT_SHED_WATERMARK_PCT` | const | — | constant |
+| `DEFAULT_WARN_WATERMARK_PCT` | const | — | constant |
+| `DEFAULT_WATERMARK_RETRY_AFTER_MS` | const | — | constant |
+| `DELTA_BATCH_HEADER_LEN` | const | — | constant |
+| `DELTA_BATCH_MAGIC` | const | — | constant |
+| `DELTA_WAL_RECORD_MAGIC` | const | — | constant |
+| `DELTA_WIRE_VER_CURRENT` | const | — | constant |
+| `DELTA_WIRE_VER_MAX` | const | — | constant |
+| `DELTA_WIRE_VER_MIN` | const | — | constant |
+| `DELTA_WIRE_VER_PREV` | const | — | constant |
+| `DeltaBatch` | struct | frozen | fixed value struct (6 pub fields) |
+| `DeltaCompactor` | trait | — | trait (1 required, 0 default) |
+| `DeltaCursor` | struct | frozen | fixed value struct (3 pub fields) |
+| `DeltaRecord` | struct | frozen | fixed value struct (6 pub fields) |
+| `DeltaScopeFilter` | struct | frozen | fixed value struct (2 pub fields) |
+| `DeltaWireError` | enum | frozen | error enum (7 variants) |
+| `DirWormArchive` | struct | opaque | opaque struct (private fields) |
+| `DiskSpaceSample` | struct | frozen | fixed value struct (2 pub fields) |
+| `DiskUsageSource` | trait | — | trait (1 required, 0 default) |
+| `ENVELOPE_HEADER_LEN` | const | — | constant |
+| `ENVELOPE_MAGIC` | const | — | constant |
+| `ENVELOPE_MAX_LEN` | const | — | constant |
+| `ENVELOPE_MIN_LEN` | const | — | constant |
+| `ENVELOPE_SCHEMA_VER` | const | — | constant |
+| `EnvelopeDecodeError` | enum | frozen | error enum (6 variants) |
 | `GROUP_AREA_MAX` | const | — | constant |
+| `LastWriteWinsCompactor` | struct | unit | unit struct |
 | `LogSecret` | struct | opaque | opaque struct (private fields) |
+| `MAX_DELTA_BATCH_BYTES` | const | — | constant |
+| `MAX_DELTA_BATCH_CURSORS` | const | — | constant |
+| `MAX_DELTA_BATCH_RECORDS` | const | — | constant |
+| `MAX_ENVELOPE_SCHEMA_VER` | const | — | constant |
+| `ManualDiskUsage` | struct | opaque | opaque struct (private fields) |
+| `MemWormArchive` | struct | opaque | opaque struct (private fields) |
+| `NoopDeltaCompactor` | struct | unit | unit struct |
+| `PathDiskUsage` | struct | opaque | opaque struct (private fields) |
+| `SEALED_ENVELOPE_HEADER_LEN` | const | — | constant |
+| `SEALED_ENVELOPE_TRAILER_LEN` | const | — | constant |
 | `SUPERBLOCK_MARK_NAME` | const | — | constant |
 | `SUPERBLOCK_NAME` | const | — | constant |
 | `SUPERBLOCK_TWIN_NAME` | const | — | constant |
+| `SealedWalSegment` | struct | frozen | fixed value struct (5 pub fields) |
 | `SegmentSummary` | struct | non_exhaustive | `#[non_exhaustive]` struct (6 pub fields) |
+| `SimDiskUsage` | struct | opaque | opaque struct (private fields) |
+| `StorageWatermarkConfig` | struct | frozen | config/options struct (4 pub fields); construct via `Default`/`new` |
+| `StorageWatermarkEvent` | struct | frozen | fixed value struct (5 pub fields) |
+| `StorageWatermarkLevel` | enum | frozen | fixed enum (3 variants) |
+| `StorageWatermarkListener` | trait | — | trait (1 required, 0 default) |
+| `StorageWatermarkMonitor` | struct | opaque | opaque struct (private fields) |
+| `StorageWatermarkStats` | struct | frozen | stats/report struct (10 pub fields); read via field access |
 | `StoreKind` | enum | frozen | fixed enum (2 variants) |
 | `Superblock` | struct | opaque | opaque struct (private fields) |
 | `SuperblockReport` | struct | non_exhaustive | `#[non_exhaustive]` struct (5 pub fields) |
 | `SuperblockState` | struct | frozen | fixed value struct (13 pub fields) |
+| `SuperblockWireVersions` | struct | frozen | fixed value struct (2 pub fields) |
 | `Wal` | struct | opaque | opaque struct (private fields) |
+| `WalArchiveCallback` | trait | — | trait (1 required, 0 default) |
 | `WalConfig` | struct | frozen | config/options struct (3 pub fields); construct via `Default`/`new` |
 | `WalFinding` | struct | frozen | fixed value struct (3 pub fields) |
 | `WalReader` | struct | opaque | opaque struct (private fields) |
 | `WalReport` | struct | non_exhaustive | `#[non_exhaustive]` struct (15 pub fields) |
+| `WatermarkConfigError` | enum | frozen | error enum (2 variants) |
+| `WatermarkDecision` | enum | frozen | fixed enum (3 variants) |
+| `WatermarkShedError` | struct | frozen | fixed value struct (5 pub fields) |
+| `WatermarkedWal` | struct | opaque | opaque struct (private fields) |
+| `WatermarkedWalError` | enum | frozen | error enum (3 variants) |
+| `WormArchiveSink` | enum | frozen | fixed enum (2 variants) |
+| `WritePriority` | enum | frozen | fixed enum (2 variants) |
 | `batch::BATCH_FLAG_GROUP` | const | — | constant |
 | `batch::BATCH_FLAG_INCARNATION` | const | — | constant |
 | `batch::BATCH_FLAG_INCARNATION_RESERVED` | const | — | constant |
@@ -2611,12 +3001,25 @@ Source root: `crates/wal/src/lib.rs` (75 public items).
 | `batch::encode_marked_batch` | fn | — | function |
 | `batch::encode_marked_batch_header` | fn | — | function |
 | `check_batch` | fn | — | function |
+| `compute_high_water_cursors` | fn | — | function |
+| `decode_delta_batch` | fn | — | function |
+| `decode_delta_batch_with_bounds` | fn | — | function |
+| `decode_enveloped_record` | fn | — | function |
+| `decode_wal_delta_record` | fn | — | function |
 | `drop_prepared_above_gap` | fn | — | function |
 | `encode_batch` | fn | — | function |
+| `encode_delta_batch` | fn | — | function |
+| `encode_enveloped_record` | fn | — | function |
+| `encode_wal_delta_record` | fn | — | function |
+| `has_envelope_magic` | fn | — | function |
 | `list_headed_segments` | fn | — | function |
 | `list_segments` | fn | — | function |
 | `mark_superblock_recovering` | fn | — | function |
+| `merge_delta_cursor` | fn | — | function |
 | `read_segment_header` | fn | — | function |
+| `read_superblock_wire_versions` | fn | — | function |
+| `replay_archived_segments` | fn | — | function |
+| `replay_archived_segments_up_to` | fn | — | function |
 | `scan_copied_segment` | fn | — | function |
 | `segments::Anchor` | struct | frozen | fixed value struct (3 pub fields) |
 | `segments::Classed` | struct | frozen | fixed value struct (9 pub fields) |
@@ -2644,16 +3047,20 @@ Source root: `crates/wal/src/lib.rs` (75 public items).
 | `segments::frame_fits` | fn | — | function |
 | `segments::replica_frame_batch` | fn | — | function |
 | `segments::scan_segment` | fn | — | function |
+| `usage_percent` | fn | — | function |
 | `verify_superblock` | fn | — | function |
 | `verify_wal` | fn | — | function |
 
 ## `zero-rs-web`
 
-Source root: `protocols/web/src/lib.rs` (73 public items).
+Source root: `protocols/web/src/lib.rs` (82 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
+| `BroadcastSink` | trait | — | trait (1 required, 0 default) |
+| `FanoutReport` | struct | frozen | stats/report struct (3 pub fields); read via field access |
 | `GatewayHandler` | struct | opaque | opaque struct (private fields) |
+| `KtlsDirectSink` | struct | opaque | opaque struct (private fields) |
 | `MediaType` | struct | opaque | opaque struct (private fields) |
 | `OriginPolicy` | struct | opaque | opaque struct (private fields) |
 | `ParsedId` | enum | frozen | fixed enum (2 variants) |
@@ -2661,11 +3068,17 @@ Source root: `protocols/web/src/lib.rs` (73 public items).
 | `PlainConfig` | struct | frozen | config/options struct (5 pub fields); construct via `Default`/`new` |
 | `PolicyError` | struct | opaque | opaque struct (private fields) |
 | `Router` | struct | opaque | opaque struct (private fields) |
+| `ScratchEncryptor` | trait | — | trait (1 required, 0 default) |
+| `ScratchTlsRecipient` | struct | opaque | opaque struct (private fields) |
+| `SharedFrame` | struct | opaque | opaque struct (private fields) |
 | `WebLimits` | struct | frozen | config/options struct (5 pub fields); construct via `Default`/`new` |
 | `WebTally` | struct | opaque | opaque struct (private fields) |
 | `error::error_body` | fn | — | function |
 | `error::json_string` | fn | — | function |
 | `error_response` | fn | — | function |
+| `fanout_shared_frame` | fn | — | function |
+| `fanout_shared_frame_tls_fallback` | fn | — | function |
+| `fanout_shared_frame_with_scratch` | fn | — | function |
 | `parse_mark` | fn | — | function |
 | `parse_mark_with_incarnation` | fn | — | function |
 | `parse_position_with_incarnation` | fn | — | function |
@@ -2729,29 +3142,67 @@ Source root: `protocols/web/src/lib.rs` (73 public items).
 
 ## `zero-rs-wire`
 
-Source root: `crates/wire/src/lib.rs` (80 public items).
+Source root: `crates/wire/src/lib.rs` (128 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
 | `ABANDONED` | const | — | constant |
+| `ALG_AES_256_GCM` | const | — | constant |
+| `ALG_CHACHA20_POLY1305` | const | — | constant |
+| `ALG_RESERVED_START` | const | — | constant |
 | `ALPN` | const | — | constant |
 | `Attached` | struct | frozen | fixed value struct (6 pub fields) |
+| `CAUSAL_ENVELOPE_FRAME` | const | — | constant |
+| `CausalEnvelope` | struct | frozen | fixed value struct (7 pub fields) |
 | `ClientCodec` | struct | opaque | opaque struct (private fields) |
 | `ClientConfig` | struct | frozen | config/options struct (2 pub fields); construct via `Default`/`new` |
 | `ClientError` | enum | frozen | error enum (7 variants) |
 | `ClientEvent` | enum | frozen | fixed enum (3 variants) |
 | `ClientFrame` | enum | frozen | fixed enum (6 variants) |
+| `CryptoError` | enum | non_exhaustive | `#[non_exhaustive]` enum (5 variants) |
 | `Direction` | enum | frozen | fixed enum (2 variants) |
+| `ENVELOPE_HEADER_LEN` | const | — | constant |
+| `ENVELOPE_MAGIC` | const | — | constant |
+| `ENVELOPE_MAX_LEN` | const | — | constant |
+| `ENVELOPE_MIN_LEN` | const | — | constant |
+| `ENVELOPE_SCHEMA_VER` | const | — | constant |
+| `Ed25519KeyPair` | struct | opaque | opaque struct (private fields) |
+| `EnvelopeDecodeError` | enum | frozen | error enum (6 variants) |
+| `Es256KeyPair` | struct | opaque | opaque struct (private fields) |
 | `Frame` | struct | frozen | fixed value struct (2 pub fields) |
 | `FrameDecoder` | struct | opaque | opaque struct (private fields) |
 | `FrameError` | enum | frozen | error enum (4 variants) |
 | `FrameLimits` | struct | frozen | config/options struct (4 pub fields); construct via `Default`/`new` |
+| `MAX_ENVELOPE_SCHEMA_VER` | const | — | constant |
+| `MlDsa65KeyPair` | struct | opaque | opaque struct (private fields) |
 | `OutboundBatch` | struct | opaque | opaque struct (private fields) |
 | `PREFACE` | const | — | constant |
 | `REFUSED_STREAM` | const | — | constant |
+| `Rs256KeyPair` | struct | opaque | opaque struct (private fields) |
+| `RsaKeySize` | enum | non_exhaustive | `#[non_exhaustive]` enum (3 variants) |
+| `SEALED_FRAME_MAGIC` | const | — | constant |
+| `SEALED_FRAME_PREFIX_LEN` | const | — | constant |
+| `SEALED_FRAME_VERSION` | const | — | constant |
+| `SealedFrameError` | enum | non_exhaustive | `#[non_exhaustive]` enum (6 variants) |
+| `SealedFrameHeader` | struct | frozen | fixed value struct (4 pub fields) |
+| `SignatureAlg` | enum | non_exhaustive | `#[non_exhaustive]` enum (5 variants) |
 | `VERSION` | const | — | constant |
 | `WireCarrier` | struct | opaque | opaque struct (private fields) |
 | `WireConfig` | struct | frozen | config/options struct (12 pub fields); construct via `Default`/`new` |
+| `WireVersionCheckError` | enum | frozen | error enum (3 variants) |
+| `WireVersionPolicy` | struct | frozen | fixed value struct (3 pub fields) |
+| `check_peer_wire_version` | fn | — | function |
+| `crypto::ED25519_PUBLIC_KEY_LEN` | const | — | constant |
+| `crypto::ED25519_SEED_LEN` | const | — | constant |
+| `crypto::ED25519_SIGNATURE_LEN` | const | — | constant |
+| `crypto::ES256_PUBLIC_KEY_LEN` | const | — | constant |
+| `crypto::ES256_SCALAR_LEN` | const | — | constant |
+| `crypto::ES256_SIGNATURE_LEN` | const | — | constant |
+| `crypto::ML_DSA_65_PUBLIC_KEY_LEN` | const | — | constant |
+| `crypto::ML_DSA_65_SEED_LEN` | const | — | constant |
+| `crypto::ML_DSA_65_SIGNATURE_LEN` | const | — | constant |
+| `crypto::RS256_MIN_MODULUS_LEN` | const | — | constant |
+| `decode_causal_envelope_frame` | fn | — | function |
 | `frame::ATTACH` | const | — | constant |
 | `frame::ATTACHED` | const | — | constant |
 | `frame::ATTACHED_MAX_BATCH` | const | — | constant |
@@ -2813,3 +3264,13 @@ Source root: `crates/wire/src/lib.rs` (80 public items).
 | `frame::put_pong` | fn | — | function |
 | `frame::put_server_hello` | fn | — | function |
 | `frame::put_store_blob` | fn | — | function |
+| `put_causal_envelope_frame` | fn | — | function |
+| `sign_ed25519` | fn | — | function |
+| `sign_es256` | fn | — | function |
+| `sign_rs256` | fn | — | function |
+| `verify_ed25519` | fn | — | function |
+| `verify_es256` | fn | — | function |
+| `verify_es256_asn1` | fn | — | function |
+| `verify_ml_dsa_65` | fn | — | function |
+| `verify_rs256` | fn | — | function |
+| `verify_signature` | fn | — | function |
