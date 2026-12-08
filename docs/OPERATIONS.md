@@ -514,7 +514,7 @@ admin listener cannot also appear in `client_auth`.
 | `/admin/placement` | Read-only (`GET` / `HEAD` only; `404` on single-node runtimes); no query | `0` B | `{"cluster_id":<u64>,"node_id":<u16>,"partitions":<u32>,"routing_seed":"<16 hex>","table_version":<u64>,"nodes":[...],"entries":[...]}` |
 | `/admin/members/<partition>` | Read-only (`GET` / `HEAD` only; strict decimal partition id without leading zeros; `404` if not held) | `0` B | Per-partition membership snapshot (`state`, `epoch`, `durable_epoch`, `view`, `leader`, `leader_admin`, `record`, `pending`, `learners`, `survives`) |
 | `/admin/commands/<id>` | Read-only (`GET` / `HEAD` only; strict positive decimal id; `404` on single-node runtimes) | `0` B | Asynchronous membership/view command status (`pending`, `done`, or `refused` with detail) |
-| `/admin/members/join` | `POST` only; `{"partition":<u32>,"record":{...},"replace":[<u16>,<u64>]\|null}` | `16,384` B | — (poll `/admin/commands/<id>`) |
+| `/admin/members/join` | `POST` only; `{"partition":<u32>,"record":{...},"replace":{"node":<u16>,"stint":<u64>}\|null}` | `16,384` B | — (poll `/admin/commands/<id>`) |
 | `/admin/members/change` | `POST` only; `{"partition":<u32>,"kind":"add"\|"remove"\|"replace"\|"new_address",...,"hold_ns":<u64>}` (`hold_ns <= 60s`) | `16,384` B | — (poll `/admin/commands/<id>`) |
 | `/admin/members/drop-change` | `POST` only; `{"partition":<u32>,"expected":{...}\|null}` | `16,384` B | — (poll `/admin/commands/<id>`) |
 | `/admin/members/drop-partition` | `POST` only; `{"partition":<u32>,"stint":<u64>\|null,"expected_move":{...}\|null}` | `16,384` B | — (poll `/admin/commands/<id>`) |
@@ -1507,7 +1507,7 @@ Multi-partition fleets place `P` partitions across `n` numbered nodes
 (`0..=65,534`) under one `cluster_id` and fixed routing seed ([PLACEMENT.md](PLACEMENT.md)).
 Each partition's authoritative membership lives inside its own replicated log
 and format-4 superblock pair; node placement tables (`GET /admin/placement`)
-and `table.hint` are hints only, and no move starts automatically.
+and `fleet.hints` are hints only, and no move starts automatically.
 
 #### 1. Formatting a fleet with an initial placement
 
@@ -1686,8 +1686,8 @@ normal primary self-correction cannot outrank it.
    peer network is not strictly private).
 2. Stop **every** node in the fleet cleanly (`server.shutdown()` then
    `runtime.shutdown()`).
-3. Delete `table.hint` at the root of **every** node's data directory. Do **not**
+3. Delete `fleet.hints` at the root of **every** node's data directory. Do **not**
    delete the fleet block or any partition superblock (`p<NNNN>/replica/meta/`).
-4. Start every node again. On startup without `table.hint`, every node seeds its
+4. Start every node again. On startup without `fleet.hints`, every node seeds its
    table exclusively from its own authoritative partition superblocks and logs
    (and the fleet block), resetting correction counts cleanly.

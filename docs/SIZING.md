@@ -62,7 +62,7 @@ time for a zero-rs deployment, given a connection count and workload mix.
 | `r_busy_4` | 4 busy plain TCP connections (4 B queries, 1 edge, 10 s) | `34,768–66,836 req/s` (0 held, p50 `53.1–59.1 µs`, p99 `152.7–948.4 µs`); `54,551–67,316 req/s` (99,996 held, p50 `51.7–55.0 µs`, p99 `161.5–432.1 µs`) | `measured` | `BENCHMARKS.md`, commit `b3ad0f2`, Linux server |
 | `t_delivery` | Edge CPU per delivered subscription push | `~15 µs` (range `5–25 µs`) | `estimated` | Not yet measured |
 | `t_sweep` | Idle-sweep latency effect on active traffic closing 100k sockets | Unmeasured; keep timeouts staggered when clients connect in bulk | `estimated` | Not yet measured |
-| `B_listen` | Default listen backlog per socket (`ServerConfig::listen_backlog`, range `128..=65,535`) | `128` (`128 × E` aggregate across `E` edges via `SO_REUSEPORT` on Linux) | `code default` | `crates/server/src/config.rs` |
+| `B_listen` | Default listen backlog per socket (`ServerConfig::listen_backlog`, range `1..=65,535`) | `128` (`128 × E` aggregate across `E` edges via `SO_REUSEPORT` on Linux) | `code default` | `crates/server/src/config.rs` |
 | `N_max_edge` | Default `ServerConfig::max_connections` **per edge** | `100,000` | `code default` | `crates/server/src/config.rs` |
 | `C_sess` | Default TLS server session cache capacity (`TlsSettings::session_cache_size`) | `4,096` entries | `code default` | `crates/transport/src/tls.rs` |
 
@@ -594,7 +594,7 @@ For a fleet of `n` nodes hosting `P` partitions with replication factor `R`
 | Replicas held per node (ring placement) | `floor(P * R / n)` to `ceil(P * R / n)` | `derived` | Partition count `P` and 16-byte routing seed are fixed at `zr-ctl format`. |
 | Initial primaries per node (ring placement) | `floor(P / n)` to `ceil(P / n)` | `derived` | Rebalanced deterministically via `preferred_leaders`. |
 | Peer links per node | `2 * (R - 1)` under ring placement; up to `(R - 1) * held_replicas` after rebalancing | `derived` | Bounded by `max_peers`; total link queue memory is bounded by `max_peers × per_peer_queue_bytes`. |
-| Placement table RAM per node | `~P` atomic `ArcSwap` slots + pre-encoded `NotLeader` TLV refusal bytes (`~1 MiB` at `P = 4,096`) | `derived` | Zero lookup and zero lock on held-partition requests. |
+| Placement table RAM per node | `~P` entries in `PlacementGossip` (`zr_core::placement::Table`) plus encoded `NotLeader` TLV refusal data (`~1 MiB` at `P = 4,096`) | `derived` | Zero placement lookup and zero lock on held-partition requests. |
 | Placement gossip bandwidth | Change-triggered pushes coalesced over `10 ms` + periodic digests (`~16 × n` bytes/s when node entries differ; `~16 KiB/s` at `n = 1,000`) | `derived` | Negligible steady-state bandwidth even at large `n`. |
 | Bulk move pacing (`move_rate`, `--max-moves`) | Default `zr-ctl rebalance --max-moves 2`; learner request back-off caps sender re-reads | `code default` | Multi-host move goodput and tail-latency impact under load are **pending dedicated hardware measurement** ([TODO.md](../TODO.md)). |
 
