@@ -20,17 +20,21 @@
 //! listens ([`wait_for_peers`]), and only then starts its replicas: the
 //! group forms as it does in one process (DX24005).
 
+use std::collections::BTreeSet;
 use std::io;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use zr_core::RefusalCode;
+use zr_core::placement::{MAX_MEMBERS, ring};
+use zr_core::{PartitionRule, RefusalCode};
 use zr_io::StdDir;
+use zr_runtime::fleet::{FleetBlock, FleetMember, FleetOpen, format_fleet_block, open_fleet_block};
 use zr_runtime::{
-    DirStorage, GroupConfig, Handle, LinkConfig, LinkStats, Outcome, PeerLinks, RdmaConfig,
-    RdmaMode, RdmaPoll, Runtime, TcpLinks,
+    AddressUse, DirStorage, GossipConfig, GroupConfig, Handle, LinkConfig, LinkStats, Member,
+    MemberAddress, Members, Outcome, PartitionSlotState, PeerLinks, RdmaConfig, RdmaMode, RdmaPoll,
+    Runtime, TcpLinks,
 };
 use zr_server::{PeerTls, Protocol, Server, TlsLinks};
 use zr_testkit::Ledger;
@@ -58,6 +62,8 @@ pub const NODE_OPTIONS: &[&str] = &[
     "cluster-id",
     "listen",
     "partitions",
+    "placement",
+    "client-addrs",
     "edges",
     "new-group",
     "wait-for-peers",
@@ -72,6 +78,131 @@ pub const NODE_OPTIONS: &[&str] = &[
     "rdma-trusted-fabric",
     "rdma-poll",
 ];
+
+/// How partitions are placed across the nodes listed in `--peers`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum NodePlacement {
+    /// Every node holds every partition `0..partitions` as a single group of
+    /// `peers.len()` replicas (the default when `--placement` is omitted).
+    #[default]
+    Full,
+    /// Ring placement (`zr_core::placement::ring`) assigning each partition to
+    /// `replicas` consecutive nodes around `0..peers.len()`.
+    Ring {
+        /// Replication factor `R` per partition (odd, `1..=15`, `<= peers.len()`).
+        replicas: usize,
+    },
+    /// Explicit per-partition member lists, one odd list per partition.
+    Explicit(Vec<Vec<u16>>),
+}
+
+impl NodePlacement {
+    /// Parses a `--placement` specification against `nodes` total fleet nodes
+    /// and `partitions` total partitions.
+    ///
+    /// Accepted forms:
+    /// - `"full"`: every node holds every partition.
+    /// - `"ring"`: ring placement with `R = 3` replicas per partition.
+    /// - `"ring:<R>"`: ring placement with odd `1 <= R <= min(15, nodes)`.
+    /// - `"<n0,n1,...>;<n0,n1,...>;..."`: explicit semicolon-separated member
+    ///   lists (one per partition, each an odd set of distinct nodes `< nodes`).
+    pub fn parse(spec: &str, nodes: usize, partitions: u32) -> Result<NodePlacement, String> {
+        let trimmed = spec.trim();
+        if trimmed.eq_ignore_ascii_case("full") {
+            return Ok(NodePlacement::Full);
+        }
+        if trimmed.eq_ignore_ascii_case("ring") {
+            return Self::validate_ring(3, nodes, partitions);
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("ring:")
+            .or_else(|| trimmed.strip_prefix("RING:"))
+        {
+            let replicas: usize = rest.trim().parse().map_err(|_| {
+                format!("--placement {spec}: expected an odd replica count after ring:")
+            })?;
+            return Self::validate_ring(replicas, nodes, partitions);
+        }
+        let mut lists = Vec::new();
+        for (p_idx, part_spec) in trimmed.split(';').enumerate() {
+            let part_spec = part_spec.trim();
+            if part_spec.is_empty() {
+                return Err(format!(
+                    "--placement {spec}: empty member list for partition {p_idx}"
+                ));
+            }
+            let mut members = Vec::new();
+            let mut seen = BTreeSet::new();
+            for raw_id in part_spec.split(',') {
+                let id: u16 = raw_id.trim().parse().map_err(|_| {
+                    format!(
+                        "--placement {spec}: invalid node id {:?} in partition {p_idx}",
+                        raw_id.trim()
+                    )
+                })?;
+                if usize::from(id) >= nodes {
+                    return Err(format!(
+                        "--placement {spec}: node {id} in partition {p_idx} is out of range for \
+                         {nodes} peers"
+                    ));
+                }
+                if !seen.insert(id) {
+                    return Err(format!(
+                        "--placement {spec}: duplicate node {id} in partition {p_idx}"
+                    ));
+                }
+                members.push(id);
+            }
+            if members.is_empty() || members.len() > MAX_MEMBERS || members.len().is_multiple_of(2)
+            {
+                return Err(format!(
+                    "--placement {spec}: partition {p_idx} must have an odd number of members \
+                     between 1 and {MAX_MEMBERS} (got {})",
+                    members.len()
+                ));
+            }
+            lists.push(members);
+        }
+        if lists.len() != partitions as usize {
+            return Err(format!(
+                "--placement {spec}: listed {} partition(s), but --partitions is {partitions}",
+                lists.len()
+            ));
+        }
+        Ok(NodePlacement::Explicit(lists))
+    }
+
+    fn validate_ring(
+        replicas: usize,
+        nodes: usize,
+        partitions: u32,
+    ) -> Result<NodePlacement, String> {
+        if partitions == 0 {
+            return Err("--partitions 0: a fleet has one partition or more".to_string());
+        }
+        if replicas == 0 || replicas > MAX_MEMBERS || replicas.is_multiple_of(2) {
+            return Err(format!(
+                "--placement ring:{replicas}: replica count must be odd and between 1 and \
+                 {MAX_MEMBERS}"
+            ));
+        }
+        if replicas > nodes {
+            return Err(format!(
+                "--placement ring:{replicas}: replica count exceeds {nodes} peers"
+            ));
+        }
+        Ok(NodePlacement::Ring { replicas })
+    }
+
+    /// Short human-readable description of this placement for startup output.
+    pub fn describe(&self) -> String {
+        match self {
+            NodePlacement::Full => "full".to_string(),
+            NodePlacement::Ring { replicas } => format!("ring:{replicas}"),
+            NodePlacement::Explicit(lists) => format!("explicit({} partitions)", lists.len()),
+        }
+    }
+}
 
 /// What the links of a node need to go over TLS that proves both ends: the
 /// name of every replica, the group's certificate authority, and this
@@ -109,6 +240,13 @@ pub struct NodeOptions {
     /// `--partitions`: how many partitions the node has, which every node
     /// of a group must agree on.
     pub partitions: u32,
+    /// `--placement`: how partitions are distributed across `--peers` (`full`,
+    /// `ring`, `ring:<R>`, or explicit `;`-separated member lists).
+    pub placement: NodePlacement,
+    /// `--client-addrs`: optional native client listener addresses of every
+    /// node in `--peers` order so placement gossip and `NotLeader` TLV
+    /// refusals advertise every fleet node's client address.
+    pub client_addrs: Option<Vec<SocketAddr>>,
     /// `--edges`: the edge threads of the server behind `--listen`.
     pub edges: usize,
     /// `--new-group`: whether storage that was never formatted starts a
@@ -223,6 +361,23 @@ impl NodeOptions {
             "busy" => RdmaPoll::Busy,
             other => panic!("--rdma-poll {other}: expected profile or busy"),
         };
+        let partitions: u32 = args.num("partitions", 4);
+        assert!(partitions > 0, "--partitions 0: a node has one or more");
+        let placement = match args.get("placement") {
+            Some(spec) => NodePlacement::parse(spec, peers.len(), partitions)
+                .unwrap_or_else(|e| panic!("{e}")),
+            None => NodePlacement::Full,
+        };
+        let client_addrs = args.get("client-addrs").map(|text| {
+            let list = addresses("client-addrs", text);
+            assert!(
+                list.len() == peers.len(),
+                "--client-addrs: {} addresses for {} peers",
+                list.len(),
+                peers.len()
+            );
+            list
+        });
         let rdma = RdmaConfig {
             mode: rdma_mode,
             trusted_fabric: args.switch("rdma-trusted-fabric", false),
@@ -234,7 +389,9 @@ impl NodeOptions {
             peers,
             cluster_id,
             listen: args.get("listen").map(|text| address("listen", text)),
-            partitions: args.num("partitions", 4),
+            partitions,
+            placement,
+            client_addrs,
             edges: args.num("edges", 1),
             new_group: args.switch("new-group", true),
             wait_for_peers: args.switch("wait-for-peers", true),
@@ -248,6 +405,46 @@ impl NodeOptions {
     /// How the links of the node go, as its first line says it.
     pub fn links(&self) -> &'static str {
         if self.tls.is_some() { "TLS" } else { "plain" }
+    }
+
+    /// Computes the ordered member list of every partition `0..self.partitions`
+    /// under [`Self::placement`].
+    pub fn partition_members(&self) -> io::Result<Vec<Vec<u16>>> {
+        let all: Vec<u16> = (0..self.peers.len())
+            .map(|i| {
+                u16::try_from(i).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "too many peers for node ids")
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        match &self.placement {
+            NodePlacement::Full => Ok(vec![all; self.partitions as usize]),
+            NodePlacement::Ring { replicas } => ring(&all, self.partitions, *replicas)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string())),
+            NodePlacement::Explicit(lists) => {
+                if lists.len() != self.partitions as usize {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "explicit placement has {} partition(s), expected {}",
+                            lists.len(),
+                            self.partitions
+                        ),
+                    ));
+                }
+                Ok(lists.clone())
+            }
+        }
+    }
+
+    /// Partitions this node holds under [`Self::placement`], in ascending order.
+    pub fn held_partitions(&self) -> io::Result<Vec<u32>> {
+        let lists = self.partition_members()?;
+        Ok(lists
+            .iter()
+            .enumerate()
+            .filter_map(|(p, members)| members.contains(&self.id).then_some(p as u32))
+            .collect())
     }
 }
 
@@ -384,36 +581,184 @@ impl Node {
         dir: Option<Arc<StdDir>>,
     ) -> io::Result<Node> {
         let me = options.id;
-        let replicas = u16::try_from(options.peers.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many peers"))?;
-        let mut cfg = GroupConfig::new(options.cluster_id, me, replicas, crate::ROUTING_SEED);
-        cfg.new_group = options.new_group;
-        let builder = Runtime::builder(Ledger).partitions(options.partitions);
-        let builder = match dir {
-            Some(dir) => builder.storage(DirStorage::new(dir)),
-            None => builder.memory(),
-        };
-        let runtime = builder
-            .group(cfg, links.shared())
-            .start()
-            .map_err(|e| io::Error::other(format!("node {me}: {e}")))?;
-        let server = match options.listen {
-            Some(listen) => {
-                let started = Server::builder(&runtime)
-                    .listen(Protocol::Native, listen)
-                    .configure(|c| c.edges = options.edges)
-                    .start();
-                match started {
-                    Ok(server) => Some(server),
+        let my_peer = links.at();
+        let my_client_hint = options
+            .client_addrs
+            .as_ref()
+            .and_then(|addrs| addrs.get(usize::from(me)).copied())
+            .or(options.listen);
+
+        let (runtime, server) = match &options.placement {
+            NodePlacement::Full => {
+                let replicas = u16::try_from(options.peers.len())
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many peers"))?;
+                let mut cfg =
+                    GroupConfig::new(options.cluster_id, me, replicas, crate::ROUTING_SEED)
+                        .with_peer_address(my_peer.to_string());
+                if let Some(client) = my_client_hint {
+                    cfg = cfg.with_client_address(client.to_string());
+                }
+                cfg.new_group = options.new_group;
+                let builder = Runtime::builder(Ledger).partitions(options.partitions);
+                let builder = match dir {
+                    Some(dir) => builder.storage(DirStorage::new(dir)),
+                    None => builder.memory(),
+                };
+                let runtime = builder
+                    .group(cfg, links.shared())
+                    .start()
+                    .map_err(|e| io::Error::other(format!("node {me}: {e}")))?;
+                let server = match start_native_server(&runtime, options, me) {
+                    Ok(server) => server,
                     Err(e) => {
                         runtime.shutdown();
-                        return Err(io::Error::other(format!(
-                            "node {me}: could not take the native protocol at {listen}: {e}"
-                        )));
+                        return Err(e);
+                    }
+                };
+                (runtime, server)
+            }
+            NodePlacement::Ring { .. } | NodePlacement::Explicit(_) => {
+                let lists = options.partition_members()?;
+                if let Some(dir) = &dir
+                    && options.new_group
+                    && matches!(
+                        open_fleet_block(&**dir)
+                            .map_err(|e| io::Error::other(format!("node {me}: {e}")))?,
+                        FleetOpen::Unformatted
+                    )
+                {
+                    let formation = lists
+                        .iter()
+                        .map(|part_members| {
+                            part_members
+                                .iter()
+                                .map(|&nid| {
+                                    let peer = options.peers[usize::from(nid)].to_string();
+                                    let client = options
+                                        .client_addrs
+                                        .as_ref()
+                                        .and_then(|a| a.get(usize::from(nid)))
+                                        .map(ToString::to_string);
+                                    FleetMember::new(nid, peer, client, None)
+                                        .map_err(|e| io::Error::other(format!("node {me}: {e}")))
+                                })
+                                .collect::<io::Result<Vec<_>>>()
+                        })
+                        .collect::<io::Result<Vec<_>>>()?;
+                    let block = FleetBlock {
+                        generation: 1,
+                        cluster_id: options.cluster_id,
+                        node_id: me,
+                        partitions: options.partitions,
+                        routing_seed: crate::ROUTING_SEED,
+                        partition_rule: PartitionRule::WholeKey,
+                        formatted_at_ms: 0,
+                        formation,
+                    };
+                    format_fleet_block(&**dir, &block)
+                        .map_err(|e| io::Error::other(format!("node {me}: {e}")))?;
+                }
+
+                let mut cfg = GroupConfig::node(options.cluster_id, me, crate::ROUTING_SEED)
+                    .with_peer_address(my_peer.to_string())
+                    .with_gossip_config(GossipConfig::default());
+                if let Some(client) = my_client_hint {
+                    cfg = cfg.with_client_address(client.to_string());
+                }
+                let builder = Runtime::builder(Ledger).partitions(options.partitions);
+                let builder = match dir {
+                    Some(dir) => builder.storage(DirStorage::new(dir)),
+                    None => builder.memory(),
+                };
+                let runtime = builder
+                    .group(cfg, links.shared())
+                    .start()
+                    .map_err(|e| io::Error::other(format!("node {me}: {e}")))?;
+                let server = match start_native_server(&runtime, options, me) {
+                    Ok(server) => server,
+                    Err(e) => {
+                        runtime.shutdown();
+                        return Err(e);
+                    }
+                };
+                let actual_client = server
+                    .as_ref()
+                    .and_then(|s| s.addr(Protocol::Native))
+                    .or(my_client_hint);
+                if let (Some(admin), Some(client)) = (runtime.admin(), actual_client) {
+                    admin.set_listener_addresses(Some(client.to_string()), None);
+                }
+                if options.new_group {
+                    for (p_idx, part_members) in lists.iter().enumerate() {
+                        if !part_members.contains(&me) {
+                            continue;
+                        }
+                        if !matches!(
+                            runtime.members(p_idx as u32),
+                            Ok(pm) if pm.state == PartitionSlotState::Empty
+                        ) {
+                            continue;
+                        }
+                        let mut member_vec = Vec::with_capacity(part_members.len());
+                        for &nid in part_members {
+                            let peer = if nid == me {
+                                my_peer
+                            } else {
+                                options.peers[usize::from(nid)]
+                            };
+                            let mut addrs = vec![MemberAddress {
+                                use_kind: AddressUse::Peer,
+                                address: peer.to_string(),
+                            }];
+                            let client_opt = if nid == me {
+                                actual_client
+                            } else {
+                                options
+                                    .client_addrs
+                                    .as_ref()
+                                    .and_then(|a| a.get(usize::from(nid)).copied())
+                            };
+                            if let Some(c) = client_opt {
+                                addrs.push(MemberAddress {
+                                    use_kind: AddressUse::Client,
+                                    address: c.to_string(),
+                                });
+                            }
+                            let member = match Member::new(nid, 0, addrs) {
+                                Ok(member) => member,
+                                Err(e) => {
+                                    if let Some(srv) = server {
+                                        srv.shutdown();
+                                    }
+                                    runtime.shutdown();
+                                    return Err(io::Error::other(format!("node {me}: {e}")));
+                                }
+                            };
+                            member_vec.push(member);
+                        }
+                        let members = match Members::from_vec(member_vec) {
+                            Ok(members) => members,
+                            Err(e) => {
+                                if let Some(srv) = server {
+                                    srv.shutdown();
+                                }
+                                runtime.shutdown();
+                                return Err(io::Error::other(format!("node {me}: {e}")));
+                            }
+                        };
+                        if let Err(e) = runtime.new_group(p_idx as u32, members) {
+                            if let Some(srv) = server {
+                                srv.shutdown();
+                            }
+                            runtime.shutdown();
+                            return Err(io::Error::other(format!(
+                                "node {me}: partition {p_idx} formation failed: {e}"
+                            )));
+                        }
                     }
                 }
+                (runtime, server)
             }
-            None => None,
         };
         Ok(Node {
             me,
@@ -510,6 +855,31 @@ impl Node {
     }
 }
 
+/// Starts the optional native-protocol server for `runtime` with routing
+/// metadata advertised in `ServerHello`.
+fn start_native_server(
+    runtime: &Runtime<Ledger>,
+    options: &NodeOptions,
+    me: u16,
+) -> io::Result<Option<Server>> {
+    match options.listen {
+        Some(listen) => {
+            let started = Server::builder(runtime)
+                .listen(Protocol::Native, listen)
+                .tell_routing(0)
+                .configure(|c| c.edges = options.edges)
+                .start();
+            match started {
+                Ok(server) => Ok(Some(server)),
+                Err(e) => Err(io::Error::other(format!(
+                    "node {me}: could not take the native protocol at {listen}: {e}"
+                ))),
+            }
+        }
+        None => Ok(None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -535,6 +905,8 @@ mod tests {
                 cluster_id: CLUSTER_ID,
                 listen: None,
                 partitions: 4,
+                placement: NodePlacement::Full,
+                client_addrs: None,
                 edges: 1,
                 new_group: true,
                 wait_for_peers: true,
@@ -656,5 +1028,140 @@ mod tests {
         );
         let off = options(&["node", "--id", "0", "--peers", PEERS, "--rdma", "off"]);
         assert_eq!(off.rdma.mode, RdmaMode::Off);
+    }
+
+    fn peer_list(n: usize) -> String {
+        (0..n)
+            .map(|i| format!("127.0.0.1:{}", 7100 + i))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    #[test]
+    fn ring_placement_scales_across_three_six_and_nine_node_fleets() {
+        for (nodes, partitions) in [(3usize, 8u32), (6, 16), (9, 24)] {
+            let peers = peer_list(nodes);
+            let p_str = partitions.to_string();
+            let mut total_held = 0usize;
+            for id in 0..nodes {
+                let id_str = id.to_string();
+                let opts = options(&[
+                    "node",
+                    "--id",
+                    &id_str,
+                    "--peers",
+                    &peers,
+                    "--partitions",
+                    &p_str,
+                    "--placement",
+                    "ring:3",
+                ]);
+                assert_eq!(opts.placement, NodePlacement::Ring { replicas: 3 });
+                let lists = opts.partition_members().unwrap();
+                assert_eq!(lists.len(), partitions as usize);
+                assert!(lists.iter().all(|m| m.len() == 3));
+                let held = opts.held_partitions().unwrap();
+                let expected_min = (partitions as usize * 3) / nodes;
+                let expected_max =
+                    expected_min + usize::from(!(partitions as usize * 3).is_multiple_of(nodes));
+                assert!(
+                    (expected_min..=expected_max).contains(&held.len()),
+                    "nodes={nodes} P={partitions} id={id}: held {} not in {expected_min}..={expected_max}",
+                    held.len()
+                );
+                total_held += held.len();
+            }
+            assert_eq!(total_held, partitions as usize * 3);
+        }
+
+        // Default `"ring"` shorthand implies R = 3.
+        let peers6 = peer_list(6);
+        let clients6 = (0..6)
+            .map(|i| format!("127.0.0.1:{}", 8100 + i))
+            .collect::<Vec<_>>()
+            .join(",");
+        let ring_default = options(&[
+            "node",
+            "--id",
+            "0",
+            "--peers",
+            &peers6,
+            "--partitions",
+            "8",
+            "--placement",
+            "ring",
+            "--client-addrs",
+            &clients6,
+        ]);
+        assert_eq!(ring_default.placement, NodePlacement::Ring { replicas: 3 });
+        assert_eq!(ring_default.client_addrs.as_ref().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn explicit_placement_is_parsed_and_validated() {
+        let peers4 = peer_list(4);
+        let opts = options(&[
+            "node",
+            "--id",
+            "2",
+            "--peers",
+            &peers4,
+            "--partitions",
+            "2",
+            "--placement",
+            "0,1,2;1,2,3",
+        ]);
+        assert_eq!(
+            opts.placement,
+            NodePlacement::Explicit(vec![vec![0, 1, 2], vec![1, 2, 3]])
+        );
+        assert_eq!(opts.held_partitions().unwrap(), vec![0, 1]);
+    }
+
+    #[test]
+    #[should_panic(expected = "replica count must be odd")]
+    fn even_ring_replica_count_is_refused() {
+        let peers4 = peer_list(4);
+        options(&[
+            "node",
+            "--id",
+            "0",
+            "--peers",
+            &peers4,
+            "--partitions",
+            "4",
+            "--placement",
+            "ring:2",
+        ]);
+    }
+
+    #[test]
+    #[should_panic(expected = "replica count exceeds")]
+    fn ring_replica_count_past_peer_count_is_refused() {
+        options(&[
+            "node",
+            "--id",
+            "0",
+            "--peers",
+            PEERS,
+            "--partitions",
+            "4",
+            "--placement",
+            "ring:5",
+        ]);
+    }
+
+    #[test]
+    #[should_panic(expected = "--client-addrs:")]
+    fn mismatched_client_addrs_count_is_refused() {
+        options(&[
+            "node",
+            "--id",
+            "0",
+            "--peers",
+            PEERS,
+            "--client-addrs",
+            "127.0.0.1:8001,127.0.0.1:8002",
+        ]);
     }
 }

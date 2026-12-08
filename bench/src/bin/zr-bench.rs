@@ -15,6 +15,7 @@
 //!          [--seconds 1800] [--warmup 60] [--grace 30] [--dir PATH]
 //!          [the options after --dir above] [--bell on|off]
 //! zr-bench node --id N --peers ADDR,ADDR,ADDR [--listen ADDR] [--partitions 4]
+//!          [--placement full|ring[:R]|P0;P1;...] [--client-addrs ADDR,...]
 //!          [--edges 1] [--new-group on|off] [--wait-for-peers on|off]
 //!          [--stop-after SECONDS] [--cluster-id N]
 //!          [--tls-names NAME,NAME,NAME --tls-ca FILE --tls-cert FILE --tls-key FILE]
@@ -302,7 +303,9 @@ use zero_rs_bench::drive::{
     CASE_OPTIONS, Cases, DRIVE_OPTIONS, DriveOptions, RemoteGroup, drive_loop,
 };
 use zero_rs_bench::link::{self, LINK_OPTIONS, LinkEnd};
-use zero_rs_bench::node::{NODE_OPTIONS, Node, NodeLinks, NodeOptions, wait_for_peers};
+use zero_rs_bench::node::{
+    NODE_OPTIONS, Node, NodeLinks, NodeOptions, NodePlacement, wait_for_peers,
+};
 use zero_rs_bench::{
     Args, Caller, Counted, Listeners, Load, LocalGroup, NetworkLink, NetworkRun, NetworkTarget,
     Options, Placement, REPLICAS, ROUTING_SEED, ServerThreadCpu, Wire, closed_loop, group_loop, h3,
@@ -1108,6 +1111,14 @@ fn run_node(args: Args) {
         wait_for_peers(&options, until).unwrap_or_else(|e| panic!("{e}"));
     }
     let node = Node::start(&options, links, dir.clone()).unwrap_or_else(|e| panic!("{e}"));
+    if options.placement != NodePlacement::Full {
+        let held = options.held_partitions().map_or(0, |v| v.len());
+        println!(
+            "node {me}: placement {}, holding {held}/{} partitions",
+            options.placement.describe(),
+            options.partitions
+        );
+    }
     if let Some(at) = node.clients_at() {
         println!("node {me}: takes the native protocol at {at}");
     }
@@ -1194,6 +1205,13 @@ fn run_drive(args: &Args) {
     let primaries = group
         .wait_ready(Duration::from_secs(30))
         .expect("the group did not become ready");
+    if group.discovered_nodes() > group.nodes() {
+        println!(
+            "fleet routing discovered {} nodes from {} seed(s)",
+            group.discovered_nodes(),
+            group.nodes()
+        );
+    }
     println!("primaries of the partitions, by node: {primaries:?}");
 
     // Warm up, as `cluster` does.

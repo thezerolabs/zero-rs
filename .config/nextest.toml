@@ -7,5 +7,5 @@ filter = "binary(timing) | binary(load) | binary(merges) | binary(rdma) | binary
 threads-required = "num-cpus"
 
 [[profile.default.overrides]]
-filter = "package(zero-rs-runtime) & binary(bulk_heartbeat)"
+filter = "package(zero-rs-runtime) & (binary(bulk_heartbeat) | binary(fleet_bulk))"
 threads-required = "num-cpus"

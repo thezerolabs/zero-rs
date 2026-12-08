@@ -1,0 +1,2019 @@
+//! Live multi-partition fleet move, snapshot transfer, quorum durability,
+//! single-seed client routing, and six-node rebalance proofs over loopback TCP.
+//!
+//! Covers:
+//! 1. Five live `Runtime<Ledger>` instances in one process over loopback
+//!    `TcpLinks` formatted with 8 partitions on ring sets of 3 (`FleetBlock`),
+//!    with continuous multi-threaded idempotent counter load where each caller
+//!    starts knowing only one seed node and follows `NotLeader` TLV redirects
+//!    through `zr_core::placement::Routes`.
+//! 2. Periodic (~1 ms) quorum-durability invariant sampling verifying that every
+//!    primary's commit position stays at or below the quorum-th highest durable
+//!    `held` position among active members of the record in force.
+//! 3. Live move of a partition whose source leads it (learner join, catch-up,
+//!    leadership transfer, atomic replace, durable commit, and `forget`), live
+//!    move of a backup-held partition after log release (requiring snapshot
+//!    transfer over TCP) plus direct verification of live backup snapshot
+//!    serving, and enrollment + `zr_core::placement::plan` rebalance onto a
+//!    sixth empty node under load.
+//! 4. Post-move exact-once verification of every acknowledged idempotent
+//!    command, deletion of forgotten source data while keeping retired
+//!    superblock tombstones, and view lifecycle across a partition move.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::net::{SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use zero_rs_runtime::fleet::{
+    FleetBlock, FleetMember, FleetOpen, format_fleet_block, open_fleet_block,
+};
+use zero_rs_runtime::{
+    ActiveMembers, AddressUse, AdminHandle, Call, ChangeAccepted, ChangeError, DEFAULT_CHANGE_HOLD,
+    DirStorage, GossipConfig, GroupConfig, Handle, Inbound, KeyPlacement, LearnerMove, LinkConfig,
+    Member, MemberAddress, MemberChange, MemberRole, Members, MembershipError, Outcome,
+    PartitionSlotState, PeerLinks, ReplicaConfig, Role, Runtime, TcpLinks, TransferError, quorum,
+};
+use zr_base::crc::crc32c;
+use zr_cluster::{Body, Message, Versions};
+use zr_core::placement::{
+    Address as PlacementAddress, Entry as PlacementEntry, Lists, MAX_HOPS, Marks,
+    Member as PlacementMember, Routes, Target, USE_CLIENT, plan,
+};
+use zr_core::{
+    IdemKey, Lsn, PartitionId, PartitionRule, Partitioner, Projection, Refusal, RefusalCode,
+    RoutingSeed, Timestamp, ViewBatch, ViewStore,
+};
+use zr_io::{StdDir, StdOptions};
+use zr_store::MemViewStore;
+use zr_testkit::ledger::{Answer, Balance, Command, Fact, Ledger, Query};
+
+const SEED: RoutingSeed = RoutingSeed::from_bytes([47; 16]);
+const MS: u64 = 1_000_000;
+const PATIENCE: Duration = Duration::from_secs(30);
+const SETTLE: Duration = Duration::from_secs(60);
+const PARTITIONS: u32 = 8;
+const REPLICAS: usize = 3;
+const WIRE_V2: u16 = Versions::RELEASED.highest();
+
+static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("zr-fleet-move-{label}-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn sub(&self, name: &str) -> PathBuf {
+        let p = self.0.join(name);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn small_log_quick(c: &mut ReplicaConfig) {
+    c.heartbeat = 20 * MS;
+    c.election_timeout = 300 * MS;
+    c.request_timeout = 50 * MS;
+    c.max_batches = 32;
+    c.release_step = 4;
+}
+
+fn fast_gossip() -> GossipConfig {
+    GossipConfig {
+        table_interval_ns: 40 * MS,
+        hint_flush_interval_ns: 200 * MS,
+        ..GossipConfig::default()
+    }
+}
+
+fn bind_ephemeral() -> TcpListener {
+    TcpListener::bind("127.0.0.1:0").unwrap()
+}
+
+fn rebind(addr: SocketAddr) -> TcpListener {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match TcpListener::bind(addr) {
+            Ok(l) => return l,
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("rebind {addr} failed: {e}"),
+        }
+    }
+}
+
+fn client_addr(node: u16) -> String {
+    format!("127.0.0.1:{}", 18_100 + node)
+}
+
+fn full_member(node: u16, stint: u64, peer: SocketAddr) -> Member {
+    Member::new(
+        node,
+        stint,
+        vec![
+            MemberAddress {
+                use_kind: AddressUse::Peer,
+                address: peer.to_string(),
+            },
+            MemberAddress {
+                use_kind: AddressUse::Client,
+                address: client_addr(node),
+            },
+        ],
+    )
+    .unwrap()
+}
+
+fn answered<T>(call: Call<T>) -> T {
+    call.wait_timeout(PATIENCE)
+        .unwrap_or_else(|_| panic!("runtime call did not settle within {PATIENCE:?}"))
+}
+
+#[track_caller]
+fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + SETTLE;
+    while !cond() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn dir_files(path: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_file())
+            && let Ok(name) = entry.file_name().into_string()
+        {
+            names.push(name);
+        }
+    }
+    names.sort();
+    names
+}
+
+/// Returns `true` once `replica_dir` holds at least one finalized `.snap` file
+/// and its `batches/` directory has released batch 1 (`<first:020>.frame` > 1).
+fn log_released_past_one(replica_dir: &Path) -> bool {
+    let has_snap = dir_files(&replica_dir.join("snap"))
+        .iter()
+        .any(|f| f.ends_with(".snap"));
+    if !has_snap {
+        return false;
+    }
+    let min_first = dir_files(&replica_dir.join("batches"))
+        .iter()
+        .filter_map(|f| f.strip_suffix(".frame"))
+        .filter_map(|stem| stem.parse::<u64>().ok())
+        .min();
+    min_first.is_some_and(|first| first > 1)
+}
+
+fn key_for_partition(partitions: u32, target: PartitionId) -> String {
+    let p = Partitioner::new(partitions, SEED);
+    for i in 0..100_000u32 {
+        let candidate = format!("fleet-acct-{i}");
+        if p.partition_of(candidate.as_bytes()) == target {
+            return candidate;
+        }
+    }
+    panic!("no key found for partition {target}");
+}
+
+// ---------------------------------------------------------------------------
+// Wire observation wrapper over live TcpLinks
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct ObservedSnapChunk {
+    from: u16,
+    to: u16,
+    partition: PartitionId,
+    snap_lsn: u64,
+    total_len: u64,
+    base: u64,
+    chunk_len: usize,
+    crc_valid: bool,
+}
+
+#[derive(Default)]
+struct WireObserver {
+    install_snaps: Mutex<Vec<ObservedSnapChunk>>,
+}
+
+impl WireObserver {
+    fn record_outbound(&self, from: u16, to: u16, version: u16, bytes: &Bytes) {
+        if bytes.first().copied() != Some(13) {
+            return;
+        }
+        let Ok(msg) = Message::decode_at(version, bytes) else {
+            return;
+        };
+        if let Body::InstallSnap {
+            snap_lsn,
+            total_len,
+            base,
+            crc,
+            chunk,
+            ..
+        } = msg.body
+            && total_len > 0
+            && !chunk.is_empty()
+        {
+            let crc_valid = crc32c(&chunk) == crc;
+            self.install_snaps
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(ObservedSnapChunk {
+                    from,
+                    to,
+                    partition: msg.partition,
+                    snap_lsn,
+                    total_len,
+                    base,
+                    chunk_len: chunk.len(),
+                    crc_valid,
+                });
+        }
+    }
+
+    fn snap_chunks_for(&self, partition: PartitionId) -> Vec<ObservedSnapChunk> {
+        self.install_snaps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|c| c.partition == partition)
+            .cloned()
+            .collect()
+    }
+
+    fn snap_chunks_from(&self, from: u16, partition: PartitionId) -> Vec<ObservedSnapChunk> {
+        self.install_snaps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|c| c.from == from && c.partition == partition)
+            .cloned()
+            .collect()
+    }
+}
+
+struct ObserveLinks {
+    me: u16,
+    inner: TcpLinks,
+    observer: Arc<WireObserver>,
+}
+
+impl ObserveLinks {
+    fn new(me: u16, listener: TcpListener, observer: Arc<WireObserver>) -> io::Result<Arc<Self>> {
+        let inner = TcpLinks::listen(me, listener, LinkConfig::default())?;
+        Ok(Arc::new(Self {
+            me,
+            inner,
+            observer,
+        }))
+    }
+
+    fn local_addr(&self) -> SocketAddr {
+        self.inner.local_addr()
+    }
+}
+
+impl PeerLinks for ObserveLinks {
+    fn start(&self, inbound: Arc<dyn Inbound>) -> io::Result<()> {
+        self.inner.start(inbound)
+    }
+
+    fn cluster(&self, cluster_id: u64) -> Result<(), u64> {
+        self.inner.cluster(cluster_id)
+    }
+
+    fn send(&self, to: u16, version: u16, message: Bytes) -> bool {
+        self.observer
+            .record_outbound(self.me, to, version, &message);
+        self.inner.send(to, version, message)
+    }
+
+    fn send_batch(&self, to: u16, messages: &[(u16, Bytes)]) -> usize {
+        for (version, msg) in messages {
+            self.observer.record_outbound(self.me, to, *version, msg);
+        }
+        self.inner.send_batch(to, messages)
+    }
+
+    fn set_spin(&self, spin: Duration) {
+        self.inner.set_spin(spin);
+    }
+
+    fn bound_failure_detection(&self, within: Duration) {
+        self.inner.bound_failure_detection(within);
+    }
+
+    fn versions(&self, into: &mut [u16]) {
+        self.inner.versions(into);
+    }
+
+    fn peer(&self, node: u16, address: Option<&str>) {
+        self.inner.peer(node, address);
+    }
+
+    fn stop(&self) {
+        self.inner.stop();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Refusal -> placement Entry bridge for Routes callers
+// ---------------------------------------------------------------------------
+
+fn refusal_to_entry(
+    partition: PartitionId,
+    from_node: u16,
+    from_addr: &str,
+    refusal: &Refusal,
+    routes: &Routes,
+) -> Option<(PlacementEntry, bool)> {
+    if let Some(route) = refusal.route.as_ref() {
+        let mut members: Vec<PlacementMember> = Vec::with_capacity(route.members.len());
+        for (node, addr) in &route.members {
+            let mut addrs = Vec::new();
+            if !addr.is_empty()
+                && let Ok(a) = PlacementAddress::new(USE_CLIENT, addr)
+            {
+                addrs.push(a);
+            } else if let Some(known) = routes.address(*node)
+                && let Ok(a) = PlacementAddress::new(USE_CLIENT, known)
+            {
+                addrs.push(a);
+            }
+            if !addrs.is_empty() {
+                members.push(PlacementMember::new(*node, 0, addrs).ok()?);
+            }
+        }
+        if members.is_empty()
+            && let Some(leader) = refusal.leader
+            && let Some(addr) = route
+                .address
+                .as_deref()
+                .filter(|a| !a.is_empty())
+                .or_else(|| routes.address(leader))
+        {
+            let a = PlacementAddress::new(USE_CLIENT, addr).ok()?;
+            members.push(PlacementMember::new(leader, 0, vec![a]).ok()?);
+        }
+        if members.is_empty() {
+            return None;
+        }
+        let leader = refusal
+            .leader
+            .filter(|l| members.iter().any(|m| m.node() == *l));
+        let entry = PlacementEntry::new(
+            refusal.partition.unwrap_or(partition),
+            route.count,
+            route.epoch.unwrap_or(0),
+            leader.and(route.view),
+            leader,
+            members,
+        )
+        .ok()?;
+        return Some((entry, route.own));
+    }
+
+    // Held-backup refusal (`route == None`): preserve known members and advance
+    // the view hint only when the named leader's client address has already
+    // been learned from a `NotLeader` TLV refusal.
+    let leader = refusal.leader.filter(|&l| l != from_node)?;
+    let leader_addr = routes.address(leader)?;
+    let prev = routes.route(partition);
+    let mut node_ids: Vec<u16> = prev.map_or_else(Vec::new, |r| r.members().to_vec());
+    if !node_ids.contains(&from_node) {
+        node_ids.push(from_node);
+    }
+    if !node_ids.contains(&leader) {
+        node_ids.push(leader);
+    }
+    let mut members = Vec::with_capacity(node_ids.len());
+    for n in node_ids {
+        let addr_opt = if n == leader {
+            Some(leader_addr)
+        } else if n == from_node {
+            Some(from_addr)
+        } else {
+            routes.address(n)
+        };
+        if let Some(a_str) = addr_opt
+            && let Ok(a) = PlacementAddress::new(USE_CLIENT, a_str)
+        {
+            members.push(PlacementMember::new(n, 0, vec![a]).ok()?);
+        }
+    }
+    if members.is_empty() {
+        return None;
+    }
+    let (count, epoch, next_view) = match prev {
+        Some(r) => (
+            r.count(),
+            r.epoch(),
+            r.view().map_or(1, |v| v.saturating_add(1)),
+        ),
+        None => (0, 0, 1),
+    };
+    let entry = PlacementEntry::new(
+        refusal.partition.unwrap_or(partition),
+        count,
+        epoch,
+        Some(next_view),
+        Some(leader),
+        members,
+    )
+    .ok()?;
+    Some((entry, false))
+}
+
+// ---------------------------------------------------------------------------
+// Fleet helpers
+// ---------------------------------------------------------------------------
+
+struct FleetNode {
+    id: u16,
+    dir: PathBuf,
+    peer_addr: SocketAddr,
+    links: Arc<ObserveLinks>,
+    runtime: Runtime<Ledger>,
+}
+
+impl FleetNode {
+    fn start(
+        cluster_id: u64,
+        id: u16,
+        partitions: u32,
+        dir: PathBuf,
+        listener: TcpListener,
+        observer: Arc<WireObserver>,
+    ) -> Self {
+        let links = ObserveLinks::new(id, listener, observer).unwrap();
+        let peer_addr = links.local_addr();
+        let mut cfg = GroupConfig::node(cluster_id, id, SEED)
+            .with_peer_address(peer_addr.to_string())
+            .with_client_address(client_addr(id))
+            .with_gossip_config(fast_gossip());
+        cfg.tune = small_log_quick;
+        let runtime = Runtime::builder(Ledger)
+            .partitions(partitions)
+            .configure(|c| {
+                c.snapshot_every = 8;
+            })
+            .storage(DirStorage::open(&dir).unwrap())
+            .group(cfg, links.clone() as Arc<dyn PeerLinks>)
+            .start()
+            .unwrap();
+        Self {
+            id,
+            dir,
+            peer_addr,
+            links,
+            runtime,
+        }
+    }
+
+    fn active(&self, partition: PartitionId) -> Option<ActiveMembers> {
+        self.runtime
+            .members(partition)
+            .ok()
+            .and_then(|pm| pm.active().cloned())
+    }
+
+    fn shutdown(self) {
+        self.runtime.shutdown();
+    }
+}
+
+fn find_primary(nodes: &[FleetNode], partition: PartitionId) -> (usize, ActiveMembers) {
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        for (idx, node) in nodes.iter().enumerate() {
+            if let Some(active) = node.active(partition)
+                && active.consensus_role == Role::Primary
+                && active.info.role == MemberRole::Member
+            {
+                return (idx, active);
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no primary elected for partition {partition}"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn find_primary_idx_by_node_id(nodes: &[FleetNode], node_id: u16) -> usize {
+    nodes
+        .iter()
+        .position(|n| n.id == node_id)
+        .unwrap_or_else(|| panic!("node {node_id} not in fleet"))
+}
+
+fn submit_replace(
+    nodes: &[FleetNode],
+    partition: PartitionId,
+    old_node: u16,
+    old_stint: u64,
+    new_member: Member,
+) {
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "replace({old_node} -> {}) on partition {partition} timed out",
+            new_member.node
+        );
+        let (p_idx, _) = find_primary(nodes, partition);
+        match nodes[p_idx].runtime.change(
+            partition,
+            MemberChange::Replace {
+                old_node,
+                old_stint,
+                new: new_member.clone(),
+            },
+            DEFAULT_CHANGE_HOLD,
+        ) {
+            Ok(ChangeAccepted::UnderWay | ChangeAccepted::Done) => return,
+            Err(MembershipError::Change {
+                error:
+                    ChangeError::NotPrimary { .. }
+                    | ChangeError::AnotherInProgress
+                    | ChangeError::EntryOpen
+                    | ChangeError::HandedOut,
+                ..
+            })
+            | Err(MembershipError::Busy(_)) => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => panic!(
+                "unexpected replace error on partition {partition} ({old_node} -> {}): {err}",
+                new_member.node
+            ),
+        }
+    }
+}
+
+fn transfer_leadership_off(nodes: &[FleetNode], partition: PartitionId, from_node: u16) -> u16 {
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "leadership transfer off node {from_node} on partition {partition} timed out"
+        );
+        let (p_idx, active) = find_primary(nodes, partition);
+        if nodes[p_idx].id != from_node {
+            return nodes[p_idx].id;
+        }
+        let target = active
+            .info
+            .record
+            .members
+            .iter()
+            .map(|m| m.node)
+            .find(|&n| n != from_node)
+            .expect("staying member exists for transfer");
+        match nodes[p_idx].runtime.transfer_leadership(partition, target) {
+            Ok(_) => {
+                wait_for("leadership moved off source node", || {
+                    nodes[p_idx]
+                        .active(partition)
+                        .is_none_or(|a| a.consensus_role != Role::Primary)
+                        && nodes.iter().any(|n| {
+                            n.id != from_node
+                                && n.active(partition).is_some_and(|a| {
+                                    a.consensus_role == Role::Primary
+                                        && a.info.role == MemberRole::Member
+                                })
+                        })
+                });
+                let (new_idx, _) = find_primary(nodes, partition);
+                return nodes[new_idx].id;
+            }
+            Err(MembershipError::Transfer {
+                error:
+                    TransferError::NotPrimary | TransferError::Busy | TransferError::ChangeInProgress,
+                ..
+            })
+            | Err(MembershipError::Busy(_)) => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => panic!(
+                "unexpected transfer_leadership error on partition {partition} ({from_node} -> {target}): {err}"
+            ),
+        }
+    }
+}
+
+fn execute_live_move(
+    nodes: &[FleetNode],
+    partition: PartitionId,
+    from_node: u16,
+    to_node: u16,
+    expect_leadership_transfer: bool,
+) {
+    let from_idx = find_primary_idx_by_node_id(nodes, from_node);
+    let to_idx = find_primary_idx_by_node_id(nodes, to_node);
+
+    let (_, primary_active) = find_primary(nodes, partition);
+    let rec = primary_active.info.record.clone();
+    let old_epoch = rec.epoch;
+    let from_stint = rec
+        .members
+        .iter()
+        .find(|m| m.node == from_node)
+        .unwrap_or_else(|| {
+            panic!("source node {from_node} is not a member of partition {partition}")
+        })
+        .stint;
+    let staying: Vec<u16> = rec
+        .members
+        .iter()
+        .map(|m| m.node)
+        .filter(|&n| n != from_node)
+        .collect();
+
+    // Step 1: Join target as learner with durable replace record.
+    let joined = nodes[to_idx]
+        .runtime
+        .join(
+            partition,
+            rec,
+            LearnerMove {
+                replace: Some((from_node, from_stint)),
+            },
+        )
+        .expect("learner join succeeds");
+    assert!(!joined.already_learner);
+    assert_ne!(joined.stint, 0);
+    let to_stint = joined.stint;
+
+    // Step 2: Wait for learner catch-up near the primary's committed head.
+    wait_for(
+        &format!("learner {to_node} catches up on partition {partition}"),
+        || {
+            let (_, p_act) = find_primary(nodes, partition);
+            nodes[to_idx].active(partition).is_some_and(|la| {
+                la.info.role == MemberRole::Learner
+                    && la.durable_epoch.is_some()
+                    && la.readable.saturating_add(16) >= p_act.commit
+            })
+        },
+    );
+
+    // Step 3: Transfer leadership off `from_node` if it currently leads.
+    let (_, cur_p) = find_primary(nodes, partition);
+    let leads_now = cur_p.leader == Some(from_node)
+        || nodes[from_idx]
+            .active(partition)
+            .is_some_and(|a| a.consensus_role == Role::Primary);
+    if expect_leadership_transfer {
+        assert!(
+            leads_now,
+            "expected source node {from_node} to lead partition {partition}"
+        );
+    }
+    if leads_now {
+        let new_leader = transfer_leadership_off(nodes, partition, from_node);
+        assert_ne!(new_leader, from_node);
+    }
+
+    // Step 4 & 5: Register atomic Replace and wait for durable new epoch + retirement.
+    let new_member = full_member(to_node, to_stint, nodes[to_idx].peer_addr);
+    submit_replace(nodes, partition, from_node, from_stint, new_member);
+
+    let target_epoch = old_epoch + 1;
+    let new_members: Vec<u16> = staying.iter().copied().chain([to_node]).collect();
+    wait_for(
+        &format!("partition {partition} epoch {target_epoch} durable on {new_members:?}"),
+        || {
+            new_members.iter().all(|&nid| {
+                let idx = find_primary_idx_by_node_id(nodes, nid);
+                nodes[idx].active(partition).is_some_and(|a| {
+                    a.info.role == MemberRole::Member
+                        && a.info.record.epoch >= target_epoch
+                        && a.durable_epoch.is_some_and(|d| d >= target_epoch)
+                })
+            })
+        },
+    );
+    wait_for(
+        &format!("source node {from_node} retires on partition {partition}"),
+        || {
+            matches!(
+                nodes[from_idx].runtime.members(partition),
+                Ok(pm) if matches!(
+                    pm.state,
+                    PartitionSlotState::Retired { durable_epoch, .. } if durable_epoch >= target_epoch
+                )
+            )
+        },
+    );
+
+    // Step 6: Forget removed source -> deletes data, preserves retired tombstone pair.
+    let forgot = nodes[from_idx]
+        .runtime
+        .forget(partition)
+        .expect("forget retired source succeeds");
+    assert!(
+        forgot.kept_tombstone,
+        "forget must keep retired tombstone on node {from_node} partition {partition}"
+    );
+    assert!(
+        forgot.epoch.is_some_and(|ep| ep >= target_epoch),
+        "unexpected tombstone epoch: {forgot:?}"
+    );
+
+    let pdir = nodes[from_idx]
+        .dir
+        .join(format!("p{partition:04}"))
+        .join("replica");
+    assert!(
+        dir_files(&pdir.join("batches")).is_empty(),
+        "forgotten source log dir must be empty on node {from_node} partition {partition}"
+    );
+    assert!(
+        dir_files(&pdir.join("snap")).is_empty(),
+        "forgotten source snapshot dir must be empty on node {from_node} partition {partition}"
+    );
+    assert!(
+        pdir.join("meta").join("superblock").is_file()
+            && pdir.join("meta").join("superblock.1").is_file(),
+        "forgotten source must retain retired superblock pair on node {from_node} partition {partition}"
+    );
+}
+
+fn direct_deposit_once(nodes: &[FleetNode], key: &str, idem: u128, amount: u64) -> u64 {
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        assert!(Instant::now() < deadline, "direct deposit({key}) timed out");
+        for node in nodes {
+            match answered(node.runtime.handle().command_once(
+                key,
+                IdemKey(idem),
+                Command::Deposit(amount),
+            )) {
+                Outcome::Accepted {
+                    reply: Balance(b), ..
+                } => return b,
+                Outcome::Refused(r)
+                    if matches!(
+                        r.code,
+                        RefusalCode::NotLeader
+                            | RefusalCode::Overloaded
+                            | RefusalCode::Unavailable
+                            | RefusalCode::Stopped
+                            | RefusalCode::ShuttingDown
+                    ) => {}
+                other => panic!("unexpected direct deposit outcome: {other:?}"),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn direct_balance(nodes: &[FleetNode], key: &str) -> u64 {
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        assert!(Instant::now() < deadline, "direct balance({key}) timed out");
+        for node in nodes {
+            match answered(node.runtime.handle().query(key, Query::Balance)) {
+                Outcome::Answer {
+                    answer: Answer(b), ..
+                } => return b,
+                Outcome::Refused(r)
+                    if matches!(
+                        r.code,
+                        RefusalCode::NotLeader
+                            | RefusalCode::Overloaded
+                            | RefusalCode::Unavailable
+                            | RefusalCode::Stopped
+                            | RefusalCode::ShuttingDown
+                    ) => {}
+                other => panic!("unexpected direct balance outcome: {other:?}"),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: 5-node 8-partition fleet, moves under load, durability sampler,
+//         single-seed Routes callers, and 6th-node rebalance
+// ---------------------------------------------------------------------------
+
+#[test]
+fn five_nodes_eight_partitions_moves_under_load_and_six_node_rebalance() {
+    let cluster_id = 7_701;
+    let root = TempDir::new("five-to-six");
+    let observer = Arc::new(WireObserver::default());
+
+    // Bind 5 peer listeners upfront so FleetBlock and epoch-0 formation carry real addresses.
+    let listeners: Vec<TcpListener> = (0..5).map(|_| bind_ephemeral()).collect();
+    let peer_addrs: Vec<SocketAddr> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+
+    let fleet_members: Vec<FleetMember> = (0..5u16)
+        .map(|n| {
+            FleetMember::new(
+                n,
+                peer_addrs[usize::from(n)].to_string(),
+                Some(client_addr(n)),
+                None,
+            )
+            .unwrap()
+        })
+        .collect();
+    let formation = FleetBlock::formation_from_ring(&fleet_members, PARTITIONS, REPLICAS).unwrap();
+    assert_eq!(formation.len(), PARTITIONS as usize);
+
+    let mut nodes: Vec<FleetNode> = Vec::with_capacity(6);
+    for (i, listener) in listeners.into_iter().enumerate() {
+        let id = i as u16;
+        let dir = root.sub(&format!("n{id}"));
+        let std_dir = StdDir::open(&dir, StdOptions::default()).unwrap();
+        let block = FleetBlock {
+            generation: 1,
+            cluster_id,
+            node_id: id,
+            partitions: PARTITIONS,
+            routing_seed: SEED,
+            partition_rule: PartitionRule::WholeKey,
+            formatted_at_ms: 1_700_000_000_000,
+            formation: formation.clone(),
+        };
+        format_fleet_block(&*std_dir, &block).unwrap();
+        assert_eq!(
+            open_fleet_block(&*std_dir).unwrap(),
+            FleetOpen::Formatted {
+                block,
+                repair: None,
+            }
+        );
+        nodes.push(FleetNode::start(
+            cluster_id,
+            id,
+            PARTITIONS,
+            dir,
+            listener,
+            observer.clone(),
+        ));
+    }
+
+    // Form all 8 partitions on their ring sets of 3 via live `new_group`.
+    for (p_idx, ring_members) in formation.iter().enumerate() {
+        let p = p_idx as PartitionId;
+        let member_vec: Vec<Member> = ring_members
+            .iter()
+            .map(|fm| full_member(fm.node_id, 0, peer_addrs[usize::from(fm.node_id)]))
+            .collect();
+        let members = Members::from_vec(member_vec).unwrap();
+        for fm in ring_members {
+            let formed = nodes[usize::from(fm.node_id)]
+                .runtime
+                .new_group(p, members.clone())
+                .unwrap();
+            assert_eq!(formed.partition, p);
+            assert_eq!(formed.epoch, 0);
+        }
+    }
+
+    // Wait for every partition to elect a primary and for placement gossip to converge on all 5 nodes.
+    let keys: Vec<String> = (0..PARTITIONS)
+        .map(|p| key_for_partition(PARTITIONS, p))
+        .collect();
+    for p in 0..PARTITIONS {
+        let _ = find_primary(&nodes, p);
+    }
+    wait_for(
+        "placement gossip converges across all 5 nodes for all 8 partitions",
+        || {
+            nodes.iter().all(|n| {
+                n.runtime.placement_snapshot().is_some_and(|snap| {
+                    snap.cluster_id == cluster_id
+                        && snap.partitions == PARTITIONS
+                        && snap.entries.len() == PARTITIONS as usize
+                        && snap
+                            .entries
+                            .iter()
+                            .all(|e| e.primary.is_some() && e.members.len() == REPLICAS)
+                })
+            })
+        },
+    );
+
+    // Prepare Move 2's partition (`p_bak = 4`): commit 40 deposits so all 3 replicas
+    // take snapshots (`snapshot_every = 8`) and release early log batches (`base > 0`).
+    let p_lead: PartitionId = 0;
+    let p_bak: PartitionId = 4;
+    let expected_sums: Arc<Vec<AtomicU64>> =
+        Arc::new((0..PARTITIONS).map(|_| AtomicU64::new(0)).collect());
+    for seq in 1..=40u128 {
+        let bal = direct_deposit_once(&nodes, &keys[p_bak as usize], seq, 1);
+        assert_eq!(bal, seq as u64);
+    }
+    expected_sums[p_bak as usize].fetch_add(40, Ordering::SeqCst);
+
+    // Wait for snapshots to appear on all 3 members of `p_bak` and for log release to run.
+    let p_bak_members: Vec<u16> = formation[p_bak as usize]
+        .iter()
+        .map(|m| m.node_id)
+        .collect();
+    wait_for(
+        "all 3 members of p_bak take snapshots and release early batches",
+        || {
+            p_bak_members.iter().all(|&nid| {
+                let rep = nodes[usize::from(nid)]
+                    .dir
+                    .join(format!("p{p_bak:04}"))
+                    .join("replica");
+                log_released_past_one(&rep)
+            })
+        },
+    );
+
+    // Direct live backup snapshot serving check: pick a live `Role::Backup` of `p_bak`,
+    // send a v2 `SnapRequest` over real `TcpLinks` from a non-member peer, and verify
+    // that the backup itself serves a valid CRC-checked `InstallSnap` chunk.
+    {
+        let (p_bak_primary_idx, p_bak_primary_act) = find_primary(&nodes, p_bak);
+        let p_bak_primary_id = nodes[p_bak_primary_idx].id;
+        let backup_id = p_bak_members
+            .iter()
+            .copied()
+            .find(|&n| n != p_bak_primary_id)
+            .expect("backup exists on p_bak");
+        let backup_idx = usize::from(backup_id);
+        let non_member_id = (0..5u16)
+            .find(|n| !p_bak_members.contains(n))
+            .expect("non-member exists in 5-node fleet");
+        let non_member_idx = usize::from(non_member_id);
+
+        assert_eq!(
+            nodes[backup_idx].active(p_bak).unwrap().consensus_role,
+            Role::Backup,
+            "chosen snapshot server must be in Role::Backup"
+        );
+        // Ensure non-member's links know backup's address and vice versa.
+        nodes[non_member_idx]
+            .links
+            .peer(backup_id, Some(&nodes[backup_idx].peer_addr.to_string()));
+        nodes[backup_idx].links.peer(
+            non_member_id,
+            Some(&nodes[non_member_idx].peer_addr.to_string()),
+        );
+
+        let snap_req = Message::in_epoch(
+            cluster_id,
+            p_bak,
+            non_member_id,
+            p_bak_primary_act.info.record.epoch,
+            0,
+            p_bak_primary_act.view,
+            Body::SnapRequest {
+                snap_lsn: 0,
+                offset: 0,
+            },
+        );
+        let mut raw = Vec::new();
+        snap_req.encode_at(WIRE_V2, &mut raw).unwrap();
+        let req_bytes = Bytes::from(raw);
+
+        wait_for(
+            "live backup replica serves verified InstallSnap chunk",
+            || {
+                let _ = nodes[non_member_idx]
+                    .links
+                    .send(backup_id, WIRE_V2, req_bytes.clone());
+                observer.snap_chunks_from(backup_id, p_bak).iter().any(|c| {
+                    c.to == non_member_id
+                        && c.crc_valid
+                        && c.snap_lsn > 0
+                        && c.total_len > 0
+                        && c.base > 0
+                        && c.chunk_len > 0
+                })
+            },
+        );
+    }
+
+    // Build shared caller handle registry (keyed by client address) and sampler admin registry.
+    let handle_book: Arc<RwLock<BTreeMap<String, (u16, Handle<Ledger>)>>> =
+        Arc::new(RwLock::new(BTreeMap::new()));
+    let admin_book: Arc<RwLock<BTreeMap<u16, AdminHandle>>> =
+        Arc::new(RwLock::new(BTreeMap::new()));
+    for n in &nodes {
+        handle_book
+            .write()
+            .unwrap()
+            .insert(client_addr(n.id), (n.id, n.runtime.handle()));
+        admin_book
+            .write()
+            .unwrap()
+            .insert(n.id, n.runtime.admin().expect("group runtime has admin"));
+    }
+
+    // Start the ~1 ms quorum-durability invariant sampler thread.
+    let stop_sampler = Arc::new(AtomicBool::new(false));
+    let sampler_checks = Arc::new(AtomicU64::new(0));
+    let sampler_violations: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sampler_handle = {
+        let stop = stop_sampler.clone();
+        let checks = sampler_checks.clone();
+        let violations = sampler_violations.clone();
+        let admins = admin_book.clone();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let snap: Vec<(u16, AdminHandle)> = {
+                    let guard = admins.read().unwrap();
+                    guard.iter().map(|(&id, h)| (id, h.clone())).collect()
+                };
+                for p in 0..PARTITIONS {
+                    let mut primary_sample: Option<(u16, u32, u64, u64, Vec<u16>)> = None;
+                    for (nid, admin) in &snap {
+                        if let Some(pm) = admin.members(p)
+                            && let Some(act) = pm.active()
+                            && act.consensus_role == Role::Primary
+                            && act.info.role == MemberRole::Member
+                        {
+                            let members: Vec<u16> =
+                                act.info.record.members.iter().map(|m| m.node).collect();
+                            primary_sample =
+                                Some((*nid, act.info.record.epoch, act.view, act.commit, members));
+                            break;
+                        }
+                    }
+                    let Some((p_node, epoch, view, commit, members)) = primary_sample else {
+                        continue;
+                    };
+                    if commit == 0 || members.is_empty() {
+                        continue;
+                    }
+                    let need = quorum(members.len());
+                    let read_quorum_held = |admins_snap: &[(u16, AdminHandle)]| -> (bool, u64) {
+                        let mut helds = Vec::with_capacity(members.len());
+                        for &m in &members {
+                            let h = admins_snap
+                                .iter()
+                                .find(|(id, _)| *id == m)
+                                .and_then(|(_, a)| a.members(p))
+                                .and_then(|pm| match pm.state {
+                                    PartitionSlotState::Active(a)
+                                        if a.info.record.epoch > epoch =>
+                                    {
+                                        Some(u64::MAX)
+                                    }
+                                    PartitionSlotState::Active(a)
+                                        if a.info.record.epoch == epoch =>
+                                    {
+                                        Some(a.held)
+                                    }
+                                    PartitionSlotState::Retired { record, .. }
+                                        if record.epoch > epoch =>
+                                    {
+                                        Some(u64::MAX)
+                                    }
+                                    _ => None,
+                                })
+                                .unwrap_or(0);
+                            helds.push(h);
+                        }
+                        helds.sort_unstable_by(|a, b| b.cmp(a));
+                        let q_held = helds.get(need.saturating_sub(1)).copied().unwrap_or(0);
+                        (q_held >= commit, q_held)
+                    };
+
+                    let (ok_now, mut q_held) = read_quorum_held(&snap);
+                    if ok_now {
+                        checks.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    // Allow the microsecond PrepareOk-before-set_positions publication gap
+                    // to settle against the frozen `commit` while confirming the primary
+                    // remained in the exact same `(epoch, view)`.
+                    let grace = Instant::now() + Duration::from_millis(500);
+                    let mut settled = false;
+                    while Instant::now() < grace {
+                        std::thread::sleep(Duration::from_millis(2));
+                        let fresh: Vec<(u16, AdminHandle)> = {
+                            let guard = admins.read().unwrap();
+                            guard.iter().map(|(&id, h)| (id, h.clone())).collect()
+                        };
+                        let still_same_primary = fresh
+                            .iter()
+                            .find(|(id, _)| *id == p_node)
+                            .and_then(|(_, a)| a.members(p))
+                            .and_then(|pm| pm.active().cloned())
+                            .is_some_and(|a| {
+                                a.consensus_role == Role::Primary
+                                    && a.info.record.epoch == epoch
+                                    && a.view == view
+                            });
+                        if !still_same_primary {
+                            settled = true;
+                            break;
+                        }
+                        let (ok, h) = read_quorum_held(&fresh);
+                        q_held = h;
+                        if ok {
+                            checks.fetch_add(1, Ordering::Relaxed);
+                            settled = true;
+                            break;
+                        }
+                    }
+                    if !settled {
+                        violations.lock().unwrap().push(format!(
+                            "partition {p} primary n{p_node} (epoch={epoch}, view={view}) commit={commit} \
+                             exceeded quorum-th durable held={q_held} among {members:?}"
+                        ));
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        })
+    };
+
+    // Start 5 multi-threaded idempotent counter callers, each seeded with ONLY ONE node.
+    let stop_load = Arc::new(AtomicBool::new(false));
+    let reached_node5 = Arc::new(AtomicBool::new(false));
+    let next_idem = Arc::new(AtomicU64::new(10_000));
+    let mut caller_threads = Vec::with_capacity(5);
+    for seed_node in 0..5u16 {
+        let stop = stop_load.clone();
+        let hit5 = reached_node5.clone();
+        let idem_gen = next_idem.clone();
+        let sums = expected_sums.clone();
+        let book = handle_book.clone();
+        let keys_clone = keys.clone();
+        caller_threads.push(std::thread::spawn(move || {
+            let mut routes = Routes::new(PARTITIONS, vec![client_addr(seed_node)]);
+            let seed_addr = client_addr(seed_node);
+            // Warm the client address book purely from the single seed node's
+            // unheld-partition `NotLeader` TLV refusals before starting load.
+            if let Some((_, seed_handle)) = book.read().unwrap().get(&seed_addr).cloned() {
+                for p in 0..PARTITIONS {
+                    if let Outcome::Refused(ref r) =
+                        answered(seed_handle.query(keys_clone[p as usize].as_str(), Query::Balance))
+                        && r.code == RefusalCode::NotLeader
+                        && r.route.is_some()
+                        && let Some((entry, own)) =
+                            refusal_to_entry(p, seed_node, &seed_addr, r, &routes)
+                    {
+                        routes.learn(&entry, own);
+                    }
+                }
+            }
+            let mut cursor = usize::from(seed_node);
+            let mut acked = 0u64;
+            let mut redirects = 0u64;
+
+            while !stop.load(Ordering::Relaxed) {
+                let p = (cursor % PARTITIONS as usize) as PartitionId;
+                cursor += 1;
+                let idem = u128::from(idem_gen.fetch_add(1, Ordering::Relaxed));
+                let key = &keys_clone[p as usize];
+                let cmd_deadline = Instant::now() + SETTLE;
+                let mut hops_this_round = 0u32;
+
+                loop {
+                    assert!(
+                        Instant::now() < cmd_deadline,
+                        "caller seeded at n{seed_node} timed out on partition {p} idem={idem}"
+                    );
+                    let (target_node_opt, target_addr) = match routes.target(p) {
+                        Target::Leader(n, a) | Target::Member(n, a) => (Some(n), a.to_string()),
+                        Target::Answered(a) | Target::Seed(a) => (None, a.to_string()),
+                        _ => (None, client_addr(seed_node)),
+                    };
+                    let handle_opt = {
+                        let guard = book.read().unwrap();
+                        guard.get(&target_addr).cloned()
+                    };
+                    let Some((actual_node, handle)) = handle_opt else {
+                        routes.failed(p, target_node_opt, &target_addr);
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    match answered(handle.command_once(
+                        key.as_str(),
+                        IdemKey(idem),
+                        Command::Deposit(1),
+                    )) {
+                        Outcome::Accepted { .. } => {
+                            routes.answered(p, Some(actual_node), &target_addr);
+                            sums[p as usize].fetch_add(1, Ordering::SeqCst);
+                            acked += 1;
+                            if actual_node == 5 {
+                                hit5.store(true, Ordering::Release);
+                            }
+                            break;
+                        }
+                        Outcome::Refused(ref refusal) if refusal.code == RefusalCode::NotLeader => {
+                            redirects += 1;
+                            hops_this_round += 1;
+                            let entry_own =
+                                refusal_to_entry(p, actual_node, &target_addr, refusal, &routes);
+                            let (entry_ref, own) = match &entry_own {
+                                Some((e, o)) => (Some(e), *o),
+                                None => (None, false),
+                            };
+                            routes.refused(p, actual_node, &target_addr, entry_ref, own);
+                            if hops_this_round > MAX_HOPS {
+                                // During an active view change / leadership transfer, back off briefly.
+                                hops_this_round = 0;
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                        }
+                        Outcome::Refused(ref refusal)
+                            if matches!(
+                                refusal.code,
+                                RefusalCode::Overloaded
+                                    | RefusalCode::Unavailable
+                                    | RefusalCode::Stopped
+                                    | RefusalCode::ShuttingDown
+                            ) =>
+                        {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        other => panic!(
+                            "caller seeded at n{seed_node} got unexpected outcome on p{p}: {other:?}"
+                        ),
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            (routes, acked, redirects)
+        }));
+    }
+
+    // Let callers warm up and discover primaries across all 8 partitions.
+    wait_for(
+        "callers commit initial load across all 8 partitions",
+        || expected_sums.iter().all(|s| s.load(Ordering::Relaxed) >= 3),
+    );
+
+    // -----------------------------------------------------------------------
+    // Move 1 under load: source currently leads `p_lead` (0).
+    // -----------------------------------------------------------------------
+    let (lead_primary_idx, lead_primary_act) = find_primary(&nodes, p_lead);
+    let from_lead = nodes[lead_primary_idx].id;
+    let lead_members: BTreeSet<u16> = lead_primary_act
+        .info
+        .record
+        .members
+        .iter()
+        .map(|m| m.node)
+        .collect();
+    let to_lead = (0..5u16)
+        .find(|n| !lead_members.contains(n))
+        .expect("target node outside p_lead members");
+    execute_live_move(&nodes, p_lead, from_lead, to_lead, true);
+
+    // -----------------------------------------------------------------------
+    // Move 2 under load: backup source on `p_bak` (4) with mandatory snapshot transfer.
+    // -----------------------------------------------------------------------
+    let (bak_primary_idx, bak_primary_act) = find_primary(&nodes, p_bak);
+    let bak_primary_id = nodes[bak_primary_idx].id;
+    let bak_members: Vec<u16> = bak_primary_act
+        .info
+        .record
+        .members
+        .iter()
+        .map(|m| m.node)
+        .collect();
+    let from_bak = bak_members
+        .iter()
+        .copied()
+        .find(|&n| n != bak_primary_id)
+        .expect("backup member on p_bak");
+    let to_bak = (0..5u16)
+        .find(|n| !bak_members.contains(n))
+        .expect("target node outside p_bak members");
+    let snap_chunks_before = observer.snap_chunks_for(p_bak).len();
+    execute_live_move(&nodes, p_bak, from_bak, to_bak, false);
+    let snap_chunks_after = observer.snap_chunks_for(p_bak);
+    assert!(
+        snap_chunks_after.len() > snap_chunks_before,
+        "Move 2 on p_bak must transfer a snapshot over TCP (before={snap_chunks_before}, after={})",
+        snap_chunks_after.len()
+    );
+    assert!(
+        snap_chunks_after.iter().all(|c| c.crc_valid),
+        "every observed InstallSnap chunk on p_bak must carry a valid CRC-32C"
+    );
+
+    // -----------------------------------------------------------------------
+    // Enroll empty 6th node (node 5) and rebalance with `zr_core::placement::plan`
+    // -----------------------------------------------------------------------
+    let n5 = FleetNode::start(
+        cluster_id,
+        5,
+        PARTITIONS,
+        root.sub("n5"),
+        bind_ephemeral(),
+        observer.clone(),
+    );
+    for p in 0..PARTITIONS {
+        assert_eq!(
+            n5.runtime.members(p).unwrap().state,
+            PartitionSlotState::Empty
+        );
+    }
+    handle_book
+        .write()
+        .unwrap()
+        .insert(client_addr(5), (5, n5.runtime.handle()));
+    admin_book
+        .write()
+        .unwrap()
+        .insert(5, n5.runtime.admin().expect("n5 admin"));
+    nodes.push(n5);
+
+    // Build current membership `Lists` across all 8 partitions and plan rebalance onto 0..6.
+    let current_lists: Vec<Vec<u16>> = (0..PARTITIONS)
+        .map(|p| {
+            let (_, act) = find_primary(&nodes, p);
+            act.info.record.members.iter().map(|m| m.node).collect()
+        })
+        .collect();
+    let lists = Lists::new(current_lists).unwrap();
+    let rebalance_plan = plan(cluster_id, &lists, &[0, 1, 2, 3, 4, 5], &[], &Marks::new())
+        .expect("rebalance plan succeeds");
+    assert!(
+        !rebalance_plan.moves().is_empty(),
+        "rebalance onto empty 6th node must schedule moves"
+    );
+    assert!(
+        rebalance_plan.moves().iter().any(|mv| mv.to == 5),
+        "rebalance plan must place replicas onto node 5: {:?}",
+        rebalance_plan.moves()
+    );
+
+    for mv in rebalance_plan.moves() {
+        execute_live_move(&nodes, mv.partition, mv.from, mv.to, false);
+    }
+
+    // Balance primaries to match `rebalance_plan.leaders()` so node 5 leads at least one partition
+    // and single-seed callers must route to node 5 via learned `NotLeader` TLV redirects.
+    for p in 0..PARTITIONS {
+        let Some(target) = rebalance_plan.leaders().get(p) else {
+            continue;
+        };
+        let (p_idx, _) = find_primary(&nodes, p);
+        if nodes[p_idx].id != target {
+            let _ = nodes[p_idx].runtime.transfer_leadership(p, target);
+            wait_for(
+                &format!("partition {p} primary moves to planned leader n{target}"),
+                || {
+                    let t_idx = find_primary_idx_by_node_id(&nodes, target);
+                    nodes[t_idx].active(p).is_some_and(|a| {
+                        a.consensus_role == Role::Primary && a.info.role == MemberRole::Member
+                    })
+                },
+            );
+        }
+    }
+
+    // Verify balanced replica counts (24 replicas / 6 nodes == 4 each) and primary bounds (1..=2).
+    let mut rep_counts: BTreeMap<u16, u32> = (0..6).map(|n| (n, 0)).collect();
+    let mut pri_counts: BTreeMap<u16, u32> = (0..6).map(|n| (n, 0)).collect();
+    for p in 0..PARTITIONS {
+        let (p_idx, act) = find_primary(&nodes, p);
+        assert_eq!(act.info.record.members.len(), REPLICAS);
+        for m in act.info.record.members.iter() {
+            *rep_counts.entry(m.node).or_default() += 1;
+        }
+        *pri_counts.entry(nodes[p_idx].id).or_default() += 1;
+    }
+    for (&nid, &reps) in &rep_counts {
+        assert_eq!(
+            reps, 4,
+            "node {nid} must hold exactly 4 replicas after 6-node rebalance: {rep_counts:?}"
+        );
+    }
+    for (&nid, &pris) in &pri_counts {
+        assert!(
+            (1..=2).contains(&pris),
+            "node {nid} primary count {pris} outside balanced range 1..=2: {pri_counts:?}"
+        );
+    }
+
+    // Wait deterministically for single-seed callers to discover and reach node 5
+    // via `NotLeader` TLV redirects after rebalance before stopping load.
+    wait_for(
+        "single-seed callers discover and route to node 5 after rebalance",
+        || reached_node5.load(Ordering::Acquire),
+    );
+    stop_load.store(true, Ordering::SeqCst);
+
+    let mut total_acked = 0u64;
+    let mut total_redirects = 0u64;
+    let mut caller_routes = Vec::with_capacity(5);
+    for t in caller_threads {
+        let (routes, acked, redirects) = t.join().expect("caller thread exited cleanly");
+        assert!(acked > 0, "every caller must commit commands");
+        total_acked += acked;
+        total_redirects += redirects;
+        caller_routes.push(routes);
+    }
+
+    stop_sampler.store(true, Ordering::SeqCst);
+    sampler_handle
+        .join()
+        .expect("sampler thread exited cleanly");
+    let violations = sampler_violations.lock().unwrap().clone();
+    assert!(
+        violations.is_empty(),
+        "quorum durability invariant violated: {violations:?}"
+    );
+    let checks_done = sampler_checks.load(Ordering::Relaxed);
+    assert!(
+        checks_done > 0,
+        "quorum durability sampler must observe live committed primaries"
+    );
+
+    // Every acknowledged idempotent command must be present in final state exactly once.
+    for p in 0..PARTITIONS {
+        let expected = expected_sums[p as usize].load(Ordering::SeqCst);
+        let actual = direct_balance(&nodes, &keys[p as usize]);
+        assert_eq!(
+            actual, expected,
+            "partition {p} final balance {actual} != acknowledged idempotent sum {expected}"
+        );
+    }
+
+    // Wait for post-rebalance placement gossip to converge across all 6 nodes
+    // before checking the settled `MAX_HOPS` bound and 0-hop steady state.
+    wait_for(
+        "post-rebalance placement gossip converges across all 6 nodes",
+        || {
+            let expected_primaries: Vec<(u32, u16)> = (0..PARTITIONS)
+                .map(|p| {
+                    let (idx, act) = find_primary(&nodes, p);
+                    (act.info.record.epoch, nodes[idx].id)
+                })
+                .collect();
+            nodes.iter().all(|n| {
+                n.runtime.placement_snapshot().is_some_and(|snap| {
+                    snap.entries.len() == PARTITIONS as usize
+                        && expected_primaries
+                            .iter()
+                            .enumerate()
+                            .all(|(p, &(ep, pri))| {
+                                snap.entries.iter().any(|e| {
+                                    e.partition == p as u32
+                                        && e.epoch >= u64::from(ep)
+                                        && e.primary == Some(pri)
+                                })
+                            })
+                })
+            })
+        },
+    );
+
+    // Verify post-rebalance single-seed callers settle within MAX_HOPS and then hit in 0 hops.
+    let book_guard = handle_book.read().unwrap();
+    for (ci, routes) in caller_routes.iter_mut().enumerate() {
+        // Warm once across all 8 partitions (each within MAX_HOPS).
+        for p in 0..PARTITIONS {
+            let mut hops = 0u32;
+            loop {
+                let addr = match routes.target(p) {
+                    Target::Leader(_, a)
+                    | Target::Member(_, a)
+                    | Target::Answered(a)
+                    | Target::Seed(a) => a.to_string(),
+                    _ => panic!("caller {ci} had Target::Nowhere on p{p}"),
+                };
+                let (actual, handle) = book_guard.get(&addr).unwrap().clone();
+                match answered(handle.query(keys[p as usize].as_str(), Query::Balance)) {
+                    Outcome::Answer {
+                        answer: Answer(val),
+                        ..
+                    } => {
+                        assert_eq!(val, expected_sums[p as usize].load(Ordering::SeqCst));
+                        routes.answered(p, Some(actual), &addr);
+                        break;
+                    }
+                    Outcome::Refused(ref r) if r.code == RefusalCode::NotLeader => {
+                        hops += 1;
+                        assert!(
+                            hops <= MAX_HOPS,
+                            "caller {ci} needed {hops} > MAX_HOPS ({MAX_HOPS}) on settled p{p}"
+                        );
+                        let eo = refusal_to_entry(p, actual, &addr, r, routes);
+                        let (e_ref, own) = match &eo {
+                            Some((e, o)) => (Some(e), *o),
+                            None => (None, false),
+                        };
+                        routes.refused(p, actual, &addr, e_ref, own);
+                    }
+                    other => {
+                        panic!("unexpected settled query outcome on p{p}: {other:?}");
+                    }
+                }
+            }
+        }
+        // Second full sweep must hit every primary directly in 0 hops.
+        for p in 0..PARTITIONS {
+            let (_, addr) = match routes.target(p) {
+                Target::Leader(n, a) => (n, a.to_string()),
+                other => panic!("caller {ci} partition {p} not settled to Leader: {other:?}"),
+            };
+            let (_, handle) = book_guard.get(&addr).unwrap().clone();
+            match answered(handle.query(keys[p as usize].as_str(), Query::Balance)) {
+                Outcome::Answer {
+                    answer: Answer(val),
+                    ..
+                } => assert_eq!(val, expected_sums[p as usize].load(Ordering::SeqCst)),
+                other => panic!("settled caller {ci} p{p} did not hit primary directly: {other:?}"),
+            }
+        }
+    }
+    drop(book_guard);
+
+    println!(
+        "fleet_move: acked={total_acked} redirects={total_redirects} durability_checks={checks_done} \
+         p_bak_snap_chunks={}",
+        snap_chunks_after.len()
+    );
+
+    for node in nodes {
+        node.shutdown();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: View lifecycle across a partition move (rebuild on target,
+//         source data cleared & tombstone preserved across restart)
+// ---------------------------------------------------------------------------
+
+struct BalancesProjection;
+
+impl Projection<Ledger> for BalancesProjection {
+    fn name(&self) -> &str {
+        "balances"
+    }
+
+    fn project(&mut self, lsn: Lsn, _at: Timestamp, key: &[u8], fact: &Fact, out: &mut ViewBatch) {
+        if let Fact::Deposited(amount) = fact {
+            let acct = String::from_utf8_lossy(key);
+            out.put(format!("acct/{acct}"), format!("{lsn}:{amount}"));
+        }
+    }
+}
+
+struct GateInbound {
+    inner: Arc<dyn Inbound>,
+    cut: Arc<AtomicBool>,
+}
+
+impl Inbound for GateInbound {
+    fn deliver(&self, version: u16, message: Bytes) {
+        if !self.cut.load(Ordering::SeqCst) {
+            self.inner.deliver(version, message);
+        }
+    }
+
+    fn deliver_deferred(&self, version: u16, message: Bytes) -> Option<u32> {
+        if self.cut.load(Ordering::SeqCst) {
+            None
+        } else {
+            self.inner.deliver_deferred(version, message)
+        }
+    }
+
+    fn wake_batch(&self, targets: &[u32]) {
+        if !self.cut.load(Ordering::SeqCst) {
+            self.inner.wake_batch(targets);
+        }
+    }
+
+    fn placement(&self) -> KeyPlacement {
+        self.inner.placement()
+    }
+
+    fn peer_refused(&self, why: String) {
+        self.inner.peer_refused(why);
+    }
+}
+
+struct GateLinks {
+    inner: TcpLinks,
+    cut: Arc<AtomicBool>,
+}
+
+impl PeerLinks for GateLinks {
+    fn start(&self, inbound: Arc<dyn Inbound>) -> io::Result<()> {
+        self.inner.start(Arc::new(GateInbound {
+            inner: inbound,
+            cut: self.cut.clone(),
+        }))
+    }
+
+    fn cluster(&self, cluster_id: u64) -> Result<(), u64> {
+        self.inner.cluster(cluster_id)
+    }
+
+    fn send(&self, to: u16, version: u16, message: Bytes) -> bool {
+        if self.cut.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.inner.send(to, version, message)
+    }
+
+    fn versions(&self, into: &mut [u16]) {
+        self.inner.versions(into);
+    }
+
+    fn peer(&self, node: u16, address: Option<&str>) {
+        self.inner.peer(node, address);
+    }
+
+    fn stop(&self) {
+        self.inner.stop();
+    }
+}
+
+#[test]
+fn moved_partition_view_rebuilds_on_target_and_source_forgets_cleanly() {
+    let cluster_id = 7_702;
+    let root = TempDir::new("move-view");
+    let dirs: Vec<PathBuf> = (0..4).map(|i| root.sub(&format!("n{i}"))).collect();
+
+    let listeners: Vec<TcpListener> = (0..3).map(|_| bind_ephemeral()).collect();
+    let addrs: Vec<SocketAddr> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+    let formation: Vec<Member> = (0..3u16)
+        .map(|i| full_member(i, 0, addrs[usize::from(i)]))
+        .collect();
+
+    let mut nodes: Vec<Option<Runtime<Ledger>>> = Vec::new();
+    for (i, listener) in listeners.into_iter().enumerate() {
+        let id = i as u16;
+        let links = Arc::new(TcpLinks::listen(id, listener, LinkConfig::default()).unwrap());
+        let mut cfg = GroupConfig::new(cluster_id, id, 3, SEED)
+            .with_formation_members(formation.clone())
+            .with_peer_address(addrs[i].to_string());
+        cfg.new_group = true;
+        cfg.tune = small_log_quick;
+        let rt = Runtime::builder(Ledger)
+            .partitions(1)
+            .configure(|c| c.snapshot_every = 8)
+            .storage(DirStorage::open(&dirs[i]).unwrap())
+            .view(|_| {
+                Ok((
+                    Box::new(BalancesProjection) as Box<dyn Projection<Ledger>>,
+                    Box::new(MemViewStore::new()) as Box<dyn ViewStore>,
+                ))
+            })
+            .group(cfg, links)
+            .start()
+            .unwrap();
+        nodes.push(Some(rt));
+    }
+
+    let deposit_on_initial =
+        |nodes: &[Option<Runtime<Ledger>>], key: &str, idem: u128, amt: u64| {
+            let deadline = Instant::now() + SETTLE;
+            loop {
+                assert!(Instant::now() < deadline, "deposit({key}) timed out");
+                for rt in nodes.iter().take(3).flatten() {
+                    if let Outcome::Accepted { position, .. } = answered(rt.handle().command_once(
+                        key,
+                        IdemKey(idem),
+                        Command::Deposit(amt),
+                    )) {
+                        return position.lsn;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+    // Commit 2 initial deposits while `base == 0` so node 3 can attach its view cleanly
+    // before falling behind snapshot release.
+    let init_lsn1 = deposit_on_initial(&nodes, "alice", 1, 10);
+    let init_lsn2 = deposit_on_initial(&nodes, "bob", 2, 20);
+    assert!(init_lsn2 > init_lsn1);
+
+    // Identify primary and a backup source to replace with node 3.
+    let (primary_idx, primary_rec) = {
+        let deadline = Instant::now() + SETTLE;
+        loop {
+            if let Some((idx, rec)) = nodes.iter().enumerate().find_map(|(i, slot)| {
+                let rt = slot.as_ref()?;
+                let act = rt.members(0).ok()?.active()?.clone();
+                (act.consensus_role == Role::Primary).then_some((i, act.info.record))
+            }) {
+                break (idx, rec);
+            }
+            assert!(Instant::now() < deadline, "no primary");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let source_idx = (primary_idx + 1) % 3;
+    let source_node = source_idx as u16;
+    let healthy_idx = (primary_idx + 2) % 3;
+
+    wait_for("initial 3 views catch up through init_lsn2", || {
+        nodes.iter().flatten().all(|rt| {
+            rt.handle()
+                .view("balances")
+                .and_then(|v| v.checkpoint(0).ok())
+                .is_some_and(|cp| cp >= init_lsn2)
+        })
+    });
+
+    // Join node 3 as learner replacing backup `source_node` while `base == 0`, then
+    // restart node 3 with `BalancesProjection` attached so it tracks live commits as a learner.
+    let l3 = bind_ephemeral();
+    let addr3 = l3.local_addr().unwrap();
+    let links3 = Arc::new(TcpLinks::listen(3, l3, LinkConfig::default()).unwrap());
+    let mut cfg3 = GroupConfig::node(cluster_id, 3, SEED).with_peer_address(addr3.to_string());
+    cfg3.tune = small_log_quick;
+    let n3_boot = Runtime::builder(Ledger)
+        .partitions(1)
+        .configure(|c| c.snapshot_every = 8)
+        .storage(DirStorage::open(&dirs[3]).unwrap())
+        .group(cfg3, links3)
+        .start()
+        .unwrap();
+    let joined3 = n3_boot
+        .join(
+            0,
+            primary_rec,
+            LearnerMove {
+                replace: Some((source_node, 0)),
+            },
+        )
+        .unwrap();
+    let stint3 = joined3.stint;
+    wait_for("learner node 3 catches up to initial commits", || {
+        n3_boot
+            .members(0)
+            .ok()
+            .and_then(|pm| pm.active().cloned())
+            .is_some_and(|a| a.readable >= init_lsn2.0)
+    });
+    n3_boot.shutdown();
+
+    let cut_n3 = Arc::new(AtomicBool::new(false));
+    let links3_v: Arc<dyn PeerLinks> = Arc::new(GateLinks {
+        inner: TcpLinks::listen(3, rebind(addr3), LinkConfig::default()).unwrap(),
+        cut: cut_n3.clone(),
+    });
+    let mut cfg3_v = GroupConfig::node(cluster_id, 3, SEED).with_peer_address(addr3.to_string());
+    cfg3_v.tune = small_log_quick;
+    let n3 = Runtime::builder(Ledger)
+        .partitions(1)
+        .configure(|c| c.snapshot_every = 8)
+        .storage(DirStorage::open(&dirs[3]).unwrap())
+        .view(|_| {
+            Ok((
+                Box::new(BalancesProjection) as Box<dyn Projection<Ledger>>,
+                Box::new(MemViewStore::new()) as Box<dyn ViewStore>,
+            ))
+        })
+        .group(cfg3_v, links3_v)
+        .start()
+        .unwrap();
+    wait_for("learner node 3 view catches up to init_lsn2", || {
+        n3.handle()
+            .view("balances")
+            .and_then(|v| v.checkpoint(0).ok())
+            .is_some_and(|cp| cp >= init_lsn2)
+    });
+
+    // Cut learner node 3 and advance the cluster past snapshot + log release so
+    // node 3 catches up via snapshot install and skips its `"balances"` view.
+    cut_n3.store(true, Ordering::SeqCst);
+    let mut last_lsn = init_lsn2;
+    for i in 1..=36u64 {
+        let acct = match i % 3 {
+            0 => "alice",
+            1 => "bob",
+            _ => "carol",
+        };
+        last_lsn = deposit_on_initial(&nodes, acct, u128::from(i + 10), 10 + i);
+    }
+    wait_for(
+        "active replicas take snapshots and release batch 1 while learner is cut",
+        || {
+            (0..3).all(|idx| {
+                let rep = dirs[idx].join("p0000").join("replica");
+                log_released_past_one(&rep)
+            })
+        },
+    );
+    wait_for("healthy peer view catches up through last_lsn", || {
+        nodes[healthy_idx]
+            .as_ref()
+            .unwrap()
+            .handle()
+            .view("balances")
+            .and_then(|v| v.checkpoint(0).ok())
+            .is_some_and(|cp| cp >= last_lsn)
+    });
+
+    // Reconnect learner node 3 -> installs snapshot and marks `"balances"` skipped.
+    cut_n3.store(false, Ordering::SeqCst);
+    wait_for(
+        "learner node 3 installs snapshot and reports skipped balances view",
+        || {
+            n3.health()
+                .followers
+                .iter()
+                .any(|(p, name, _)| *p == 0 && name == "balances")
+        },
+    );
+
+    // Rebuild the skipped view on target node 3 from a healthy peer before promotion.
+    let rebuilt = n3
+        .rebuild_view(0, "balances")
+        .expect("target learner rebuilds skipped view from peer");
+    assert!(rebuilt.checkpoint >= last_lsn);
+    assert!(
+        n3.health().is_ok(),
+        "target node 3 health should be ok after view rebuild: {:?}",
+        n3.health()
+    );
+
+    let v_healthy = nodes[healthy_idx]
+        .as_ref()
+        .unwrap()
+        .handle()
+        .view("balances")
+        .unwrap();
+    let v_target = n3.handle().view("balances").unwrap();
+    for key in [b"acct/alice".as_slice(), b"acct/bob", b"acct/carol"] {
+        assert_eq!(
+            v_target.get(0, key).unwrap(),
+            v_healthy.get(0, key).unwrap(),
+            "target view mismatch for {:?}",
+            String::from_utf8_lossy(key)
+        );
+    }
+
+    // Promote node 3 replacing `source_node`.
+    nodes.push(Some(n3));
+    let m3 = full_member(3, stint3, addr3);
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        assert!(Instant::now() < deadline, "replace timed out");
+        let Some(p_rt) = nodes.iter().flatten().find(|rt| {
+            rt.members(0)
+                .ok()
+                .and_then(|pm| pm.active().cloned())
+                .is_some_and(|a| a.consensus_role == Role::Primary)
+        }) else {
+            std::thread::sleep(Duration::from_millis(15));
+            continue;
+        };
+        match p_rt.change(
+            0,
+            MemberChange::Replace {
+                old_node: source_node,
+                old_stint: 0,
+                new: m3.clone(),
+            },
+            DEFAULT_CHANGE_HOLD,
+        ) {
+            Ok(ChangeAccepted::UnderWay | ChangeAccepted::Done) => break,
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+
+    // Wait for epoch 1 durable on [primary, healthy, 3] and retirement on `source_idx`.
+    wait_for("epoch 1 durable on new 3 members", || {
+        [primary_idx, healthy_idx, 3].iter().all(|&idx| {
+            nodes[idx]
+                .as_ref()
+                .unwrap()
+                .members(0)
+                .ok()
+                .and_then(|pm| pm.active().cloned())
+                .is_some_and(|a| {
+                    a.info.role == MemberRole::Member
+                        && a.info.record.epoch >= 1
+                        && a.durable_epoch.is_some_and(|d| d >= 1)
+                })
+        })
+    });
+    wait_for("source node retires", || {
+        matches!(
+            nodes[source_idx].as_ref().unwrap().members(0),
+            Ok(pm) if matches!(
+                pm.state,
+                PartitionSlotState::Retired { durable_epoch, .. } if durable_epoch >= 1
+            )
+        )
+    });
+
+    // Forget source: data files deleted, retired superblock pair retained.
+    let forgot = nodes[source_idx].as_ref().unwrap().forget(0).unwrap();
+    assert!(forgot.deleted_data);
+    assert!(forgot.kept_tombstone);
+    assert_eq!(forgot.epoch, Some(1));
+
+    // A new post-move write flows into node 3's view while retired source stops tracking it.
+    let mut after_lsn = Lsn::ZERO;
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        assert!(Instant::now() < deadline, "post-move deposit timed out");
+        let mut accepted = None;
+        for &idx in &[primary_idx, healthy_idx, 3] {
+            if let Outcome::Accepted { position, .. } =
+                answered(nodes[idx].as_ref().unwrap().handle().command_once(
+                    "dave",
+                    IdemKey(999),
+                    Command::Deposit(777),
+                ))
+            {
+                accepted = Some(position.lsn);
+                break;
+            }
+        }
+        if let Some(lsn) = accepted {
+            after_lsn = lsn;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    wait_for("promoted target view follows post-move commit", || {
+        v_target.checkpoint(0).unwrap() >= after_lsn
+            && v_healthy.checkpoint(0).unwrap() >= after_lsn
+    });
+    assert_eq!(
+        v_target.get(0, b"acct/dave").unwrap(),
+        v_healthy.get(0, b"acct/dave").unwrap()
+    );
+    assert!(
+        nodes[source_idx]
+            .as_ref()
+            .unwrap()
+            .handle()
+            .view("balances")
+            .unwrap()
+            .get(0, b"acct/dave")
+            .unwrap()
+            .is_none(),
+        "retired forgotten source view must not advance onto post-move writes"
+    );
+
+    // Restart retired forgotten source from disk alone -> boots cleanly as Retired+forgotten.
+    nodes[source_idx].take().unwrap().shutdown();
+    let l_src = rebind(addrs[source_idx]);
+    let links_src = Arc::new(TcpLinks::listen(source_node, l_src, LinkConfig::default()).unwrap());
+    let mut cfg_src = GroupConfig::node(cluster_id, source_node, SEED)
+        .with_peer_address(addrs[source_idx].to_string());
+    cfg_src.tune = small_log_quick;
+    let restarted_src = Runtime::builder(Ledger)
+        .partitions(1)
+        .storage(DirStorage::open(&dirs[source_idx]).unwrap())
+        .group(cfg_src, links_src)
+        .start()
+        .unwrap();
+    assert!(matches!(
+        restarted_src.members(0).unwrap().state,
+        PartitionSlotState::Retired {
+            durable_epoch: 1,
+            forgotten: true,
+            ..
+        }
+    ));
+    let p0_dir = dirs[source_idx].join("p0000").join("replica");
+    assert!(dir_files(&p0_dir.join("batches")).is_empty());
+    assert!(dir_files(&p0_dir.join("snap")).is_empty());
+    assert!(p0_dir.join("meta").join("superblock").is_file());
+    assert!(p0_dir.join("meta").join("superblock.1").is_file());
+
+    restarted_src.shutdown();
+    for rt in nodes.into_iter().flatten() {
+        rt.shutdown();
+    }
+}
