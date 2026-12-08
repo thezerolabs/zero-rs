@@ -3193,11 +3193,24 @@ fn run_archive_worker<A: App>(
             }
         }
 
-        // Periodic maintenance: second-copy uploads, scheduled scrubs, and repair timeouts.
+        // Periodic maintenance: catch-up commit polls when log visibility lagged
+        // commit notification, second-copy uploads, scheduled scrubs, and repair timeouts.
         if last_maint.elapsed() >= ARCHIVE_WORKER_POLL {
             last_maint = Instant::now();
             let now = shared.clock.now();
             for (&partition, m) in &mut mounted {
+                if let Some(sig) = handle.signals.get(partition as usize) {
+                    let target =
+                        Lsn(sig.durable_commit.load(Ordering::Acquire)).max(m.durable_commit);
+                    if m.state
+                        .archive
+                        .archive()
+                        .expected_next_lsn()
+                        .is_some_and(|next| next <= target)
+                    {
+                        poll_mounted_archive_commits(&shared, partition, m, sig, false);
+                    }
+                }
                 if let Some(ref remote) = m.state.second_copy {
                     let _ = m.state.archive.maintain_second_copy(&**remote);
                 }

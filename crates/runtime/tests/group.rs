@@ -2012,6 +2012,11 @@ fn every_replica_feeds_what_its_group_committed_and_a_backup_refuses_a_write_nam
     let (_net, nodes) = group(3, quick, |_| {});
     let (primary, _) = deposit(&nodes, "amy", 1, 1);
     let mut fed: Vec<Fed> = nodes.iter().flatten().map(Fed::new).collect();
+    for f in &mut fed {
+        f.until("initial set", |f| {
+            matches!(f.events.first(), Some(SystemEvent::Set { .. }))
+        });
+    }
     for b in (0..3).filter(|&b| b != primary) {
         let refused = nodes[b]
             .as_ref()

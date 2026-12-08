@@ -1767,11 +1767,13 @@ fn wait_for_epoch_and_condition(
     start_addr: &str,
     partition: u32,
     min_epoch: u32,
+    resubmit_body: Option<&str>,
     deadline: Instant,
     check: impl Fn(&[MemberEntry]) -> bool,
 ) -> Result<JsonVal, (i32, String)> {
     let mut addr = start_addr.to_string();
     let mut retired_addrs: Vec<String> = Vec::new();
+    let mut idle_primary_polls: u32 = 0;
     loop {
         match client.get_members(&addr, partition, deadline) {
             Ok(snap) => {
@@ -1783,13 +1785,38 @@ fn wait_for_epoch_and_condition(
                     if ep >= min_epoch && durable >= min_epoch && check(&members) {
                         return Ok(snap);
                     }
+                    let primary_idle = ep < min_epoch
+                        && snap.str_field("consensus_role") == Some("primary")
+                        && snap
+                            .get("pending")
+                            .is_none_or(|v| matches!(v, JsonVal::Null))
+                        && snap
+                            .get("open_entry")
+                            .is_none_or(|v| matches!(v, JsonVal::Null));
+                    if primary_idle {
+                        idle_primary_polls = idle_primary_polls.saturating_add(1);
+                        if idle_primary_polls >= 4
+                            && let Some(body) = resubmit_body
+                        {
+                            idle_primary_polls = 0;
+                            if let Ok((next_addr, _)) = submit_change_following_leader(
+                                client, &addr, partition, body, deadline,
+                            ) {
+                                addr = next_addr;
+                            }
+                        }
+                    } else {
+                        idle_primary_polls = 0;
+                    }
                     if let Some(leader_admin) = snap.str_field("leader_admin")
                         && leader_admin != addr
                         && !retired_addrs.iter().any(|r| r == leader_admin)
                     {
                         addr = leader_admin.to_string();
+                        idle_primary_polls = 0;
                     }
                 } else {
+                    idle_primary_polls = 0;
                     if !retired_addrs.iter().any(|r| r == &addr) {
                         retired_addrs.push(addr.clone());
                     }
@@ -1799,6 +1826,7 @@ fn wait_for_epoch_and_condition(
                 }
             }
             Err(_) => {
+                idle_primary_polls = 0;
                 if addr != start_addr {
                     addr = start_addr.to_string();
                 }
@@ -1940,6 +1968,7 @@ fn cmd_add(
         &primary_addr,
         partition,
         start_epoch.saturating_add(1),
+        Some(change_body.as_str()),
         deadline,
         |ms| ms.iter().any(|m| m.node == new_node && m.stint == stint),
     )?;
@@ -2111,13 +2140,17 @@ fn wait_for_epoch_on_admins(
     candidates: &[String],
     partition: u32,
     min_epoch: u32,
+    resubmit_body: Option<&str>,
     deadline: Instant,
     check: impl Fn(&[MemberEntry]) -> bool,
 ) -> Result<JsonVal, (i32, String)> {
     let mut addrs: Vec<String> = candidates.to_vec();
     let mut idx = 0usize;
+    let mut idle_primary_polls: u32 = 0;
     loop {
         let mut chosen_snap: Option<JsonVal> = None;
+        let mut idle_primary_addr: Option<String> = None;
+        let mut saw_progress_or_pending = false;
         let len = addrs.len().max(1);
         for step in 0..len {
             let pos = (idx + step) % len;
@@ -2152,6 +2185,18 @@ fn wait_for_epoch_on_admins(
                             chosen_snap = Some(snap);
                             break;
                         }
+                        saw_progress_or_pending = true;
+                    } else if ep >= min_epoch
+                        || snap
+                            .get("pending")
+                            .is_some_and(|v| !matches!(v, JsonVal::Null))
+                        || snap
+                            .get("open_entry")
+                            .is_some_and(|v| !matches!(v, JsonVal::Null))
+                    {
+                        saw_progress_or_pending = true;
+                    } else if snap.str_field("consensus_role") == Some("primary") {
+                        idle_primary_addr = Some(addr.clone());
                     }
                 }
                 if let Some(leader_admin) = snap.str_field("leader_admin")
@@ -2163,6 +2208,18 @@ fn wait_for_epoch_on_admins(
         }
         if let Some(snap) = chosen_snap {
             return Ok(snap);
+        }
+        if !saw_progress_or_pending
+            && let Some(primary) = idle_primary_addr
+            && let Some(body) = resubmit_body
+        {
+            idle_primary_polls = idle_primary_polls.saturating_add(1);
+            if idle_primary_polls >= 4 {
+                idle_primary_polls = 0;
+                let _ = submit_change_following_leader(client, &primary, partition, body, deadline);
+            }
+        } else {
+            idle_primary_polls = 0;
         }
         idx = idx.wrapping_add(1);
         if Instant::now() >= deadline {
@@ -2288,6 +2345,7 @@ fn cmd_remove(
         &remaining_admins,
         partition,
         start_epoch.saturating_add(1),
+        Some(change_body.as_str()),
         deadline,
         |ms| !ms.iter().any(|m| m.node == target_node && m.stint == stint),
     )?;
@@ -2416,6 +2474,7 @@ fn cmd_replace(
         poll_addr,
         partition,
         start_epoch.saturating_add(1),
+        Some(change_body.as_str()),
         deadline,
         |ms| {
             !ms.iter()
@@ -2522,6 +2581,7 @@ fn cmd_address(
         &used_addr,
         partition,
         start_epoch.saturating_add(1),
+        Some(change_body.as_str()),
         deadline,
         |ms| {
             ms.iter()

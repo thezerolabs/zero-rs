@@ -1599,6 +1599,10 @@ pub(crate) struct PartFollowers<A: App> {
     /// The position of the last snapshot installed from a peer that the
     /// standby started again from.
     restarted: Lsn,
+    /// Last installed peer snapshot position whose standby restart returned an
+    /// error, so retry back-off still throttles repeated disk failures while a
+    /// freshly installed snapshot immediately bypasses a stale log-release wait.
+    restart_failed: Lsn,
     /// Generation of committed incarnation boundaries last checked against the
     /// standby and its snapshot directory.
     pub(crate) boundaries_gen: u64,
@@ -1667,6 +1671,7 @@ impl<A: App> PartFollowers<A> {
             released: Lsn::ZERO,
             restart: None,
             restarted: Lsn::ZERO,
+            restart_failed: Lsn::ZERO,
             boundaries_gen: 0,
             catch_up,
             damage_at: None,
@@ -2217,6 +2222,7 @@ impl<A: App> PartFollowers<A> {
         }
         self.initial_snapshot = new_newest;
         self.restarted = self.restarted.min(new_newest);
+        self.restart_failed = self.restart_failed.min(new_newest);
         self.replica = Some(standby);
         self.boundaries_gen = generation;
         self.fed = 0;
@@ -2617,12 +2623,21 @@ impl<A: App> PartFollowers<A> {
                 Err(text) => self.latch_disk_stop(shared, format!("panicked: {text}")),
             }
         } else {
-            let mut replica_ok = !self.replica_wait.waits(now);
+            let has_new_install = shared.parts[self.partition as usize]
+                .group
+                .get()
+                .is_some_and(|inbox| {
+                    let inst = inbox.installed();
+                    inst > self.restarted && inst > self.restart_failed
+                });
+            let mut replica_ok = has_new_install || !self.replica_wait.waits(now);
             if replica_ok {
                 match guarded(|| self.restart(shared)) {
                     Ok(Ok(started)) => {
                         if started {
                             progress = true;
+                            self.restart_failed = Lsn::ZERO;
+                            self.set_note(shared, SNAPSHOTS, None);
                             if let Some(replica) = &self.replica {
                                 let at = replica.lag_from();
                                 let log_last = replica.last();
@@ -2634,6 +2649,9 @@ impl<A: App> PartFollowers<A> {
                         }
                     }
                     Ok(Err(e)) => {
+                        if let Some(inbox) = shared.parts[self.partition as usize].group.get() {
+                            self.restart_failed = inbox.installed();
+                        }
                         self.note(shared, SNAPSHOTS, &Err(e));
                         self.replica_wait.failed(Instant::now());
                         replica_ok = false;
