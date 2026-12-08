@@ -381,7 +381,11 @@ fn shipped_driver_blobs_across_membership_changes_acceptance() {
     let bref6 = upload_and_deliver(&mut world, b"m2", IdemKey(next_idem), body6.clone());
     expected.push((bref6, body6));
 
-    assert!(world.settle(12_000 * MS), "blob acceptance run must settle");
+    assert!(
+        world.settle(12_000 * MS),
+        "blob acceptance run must settle: {:?}",
+        world.settle_blocker()
+    );
 
     // Verify EVERY surviving member [2, 3, 4] loads EVERY committed blob byte-for-byte intact.
     for node_id in [2u16, 3, 4] {

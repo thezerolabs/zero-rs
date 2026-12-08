@@ -1181,8 +1181,13 @@ mod tests {
         Members::from_vec(vec![m0, m1, m2]).unwrap()
     }
 
-    fn make_replica(node: u16, view: u64, members: Option<Members>, learner: bool) -> Replica {
-        let mut cfg = Config::new(7, 3, node, 3, 1);
+    fn make_replica_with_out(
+        node: u16,
+        view: u64,
+        members: Option<Members>,
+        learner: bool,
+    ) -> (Replica, Vec<zr_cluster::Output>) {
+        let mut cfg = Config::new(7, 3, node, 3, 1 + u64::from(node));
         let mut out = Vec::new();
         let boot = if let Some(list) = members {
             let record = GroupRecord::formation(list.clone());
@@ -1197,36 +1202,95 @@ mod tests {
                     record,
                 }
             };
-            cfg.members = Some(list);
+            cfg.members = Some(list.as_slice().to_vec());
             Boot {
                 superblock: Some(fresh_superblock(7, 3, view)),
                 area: Some(area.to_arc()),
                 batches: Vec::new(),
-                repairs: false,
+                repairs: true,
             }
         } else {
             Boot {
                 superblock: Some(fresh_superblock(7, 3, view)),
                 area: None,
                 batches: Vec::new(),
-                repairs: false,
+                repairs: true,
             }
         };
-        Replica::new(cfg, boot, 1_000, &mut out).unwrap()
+        let replica = Replica::new(cfg, boot, 1_000, &mut out).unwrap();
+        (replica, out)
+    }
+
+    fn make_replica(node: u16, view: u64, members: Option<Members>, learner: bool) -> Replica {
+        make_replica_with_out(node, view, members, learner).0
+    }
+
+    fn elect_three(members: Option<Members>, start_view: u64) -> ([Replica; 3], u64) {
+        let (r0, o0) = make_replica_with_out(0, start_view, members.clone(), false);
+        let (r1, o1) = make_replica_with_out(1, start_view, members.clone(), false);
+        let (r2, o2) = make_replica_with_out(2, start_view, members, false);
+        let mut reps = [r0, r1, r2];
+        let mut outs = [o0, o1, o2];
+        let mut now = 1_000u64;
+        for _ in 0..80 {
+            let mut msgs = Vec::new();
+            for i in 0..3 {
+                let mut cur = std::mem::take(&mut outs[i]);
+                while !cur.is_empty() {
+                    let mut next = Vec::new();
+                    for item in cur.drain(..) {
+                        match item {
+                            zr_cluster::Output::Send { to, message } => msgs.push((to, message)),
+                            zr_cluster::Output::Disk(_) => {
+                                reps[i].disk_done(now, zr_cluster::DiskDone::Done, &mut next);
+                            }
+                            _ => {}
+                        }
+                    }
+                    cur = next;
+                }
+            }
+            for (to, msg) in msgs {
+                if let Some(target) = reps.get_mut(usize::from(to)) {
+                    target.receive(now, msg, &mut outs[usize::from(to)]);
+                }
+            }
+            let primaries = reps.iter().filter(|r| r.role() == Role::Primary).count();
+            let backups = reps.iter().filter(|r| r.role() == Role::Backup).count();
+            if primaries == 1 && backups == 2 {
+                return (reps, now);
+            }
+            now += 50_000_000;
+            for i in 0..3 {
+                reps[i].tick(now, &mut outs[i]);
+            }
+        }
+        panic!("3-node test group failed to elect primary and backups");
     }
 
     #[test]
     fn committed_route_uses_only_client_addresses_from_record() {
         let members = addressed_members(false);
-        let mut replica = make_replica(1, 0, Some(members), false);
-        assert_eq!(replica.role(), Role::Backup);
-        assert_eq!(replica.leader(), Some(0));
+        let (mut reps, _) = elect_three(Some(members), 0);
+        let primary_idx = reps
+            .iter()
+            .position(|r| r.role() == Role::Primary)
+            .expect("elected primary");
+        let backup_idx = reps
+            .iter()
+            .position(|r| r.role() == Role::Backup)
+            .expect("elected backup");
+        let replica = &mut reps[backup_idx];
+        let view = replica.view();
+        assert_eq!(replica.leader(), Some(primary_idx as u16));
 
-        let mut cfg = EngineConfig::default();
-        cfg.partition = 3;
+        let cfg = EngineConfig {
+            partition: 3,
+            ..EngineConfig::default()
+        };
         let mut member: Member<Ledger, u64> = Member::new(cfg, ReadPoint::new(), empty_open());
         let mut out = Vec::new();
-        member.after(&mut replica, &mut out, &mut |_, _| {});
+        member.after(replica, &mut out, &mut |_, _| {});
 
         member.command(1, &Caller::key(b"a"), None, Command::Deposit(1));
         let (_, outcome) = member.next_outcome().expect("backup refuses command");
@@ -1234,13 +1298,18 @@ mod tests {
             panic!("expected Refused, got {outcome:?}");
         };
         assert_eq!(refusal.code, RefusalCode::NotLeader);
-        assert_eq!(refusal.leader, Some(0));
+        assert_eq!(refusal.leader, Some(primary_idx as u16));
         assert_eq!(refusal.partition, Some(3));
         let route = refusal.route.expect("committed route attached");
         assert!(route.own);
         assert_eq!(route.epoch, Some(0));
-        assert_eq!(route.view, Some(0));
-        assert_eq!(route.address.as_deref(), Some("127.0.0.1:7200"));
+        assert_eq!(route.view, Some(view));
+        let expected_addr = match primary_idx {
+            0 => Some("127.0.0.1:7200"),
+            1 => Some("127.0.0.1:7201"),
+            _ => None,
+        };
+        assert_eq!(route.address.as_deref(), expected_addr);
         assert_eq!(
             route.members,
             vec![
@@ -1250,24 +1319,42 @@ mod tests {
             ]
         );
 
-        // When a member without a client address leads, address is omitted.
-        let replica_v2 = make_replica(1, 2, Some(addressed_members(false)), false);
-        assert_eq!(replica_v2.leader(), Some(2));
-        let route_v2 = Member::<Ledger, u64>::committed_route(&replica_v2);
+        // When a member without a client address leads (node 2 in view 2),
+        // `route.address` is omitted while committed `route.members` remain.
+        let (reps_v2, _) = elect_three(Some(addressed_members(false)), 1);
+        let backup_v2 = reps_v2
+            .iter()
+            .find(|r| r.role() == Role::Backup)
+            .expect("backup in view 2");
+        assert_eq!(backup_v2.leader(), Some(2));
+        let route_v2 = Member::<Ledger, u64>::committed_route(backup_v2);
         assert!(route_v2.own);
-        assert_eq!(route_v2.view, Some(2));
+        assert_eq!(route_v2.view, Some(backup_v2.view()));
         assert_eq!(route_v2.address, None);
         assert_eq!(route_v2.members.len(), 3);
     }
 
     #[test]
     fn committed_route_unaddressed_group_keeps_members_empty_for_index_fallback() {
-        let mut replica = make_replica(1, 0, None, false);
-        let mut cfg = EngineConfig::default();
-        cfg.partition = 3;
+        let (mut reps, _) = elect_three(None, 0);
+        let primary_idx = reps
+            .iter()
+            .position(|r| r.role() == Role::Primary)
+            .expect("elected primary");
+        let backup_idx = reps
+            .iter()
+            .position(|r| r.role() == Role::Backup)
+            .expect("elected backup");
+        let replica = &mut reps[backup_idx];
+        let view = replica.view();
+
+        let cfg = EngineConfig {
+            partition: 3,
+            ..EngineConfig::default()
+        };
         let mut member: Member<Ledger, u64> = Member::new(cfg, ReadPoint::new(), empty_open());
         let mut out = Vec::new();
-        member.after(&mut replica, &mut out, &mut |_, _| {});
+        member.after(replica, &mut out, &mut |_, _| {});
 
         member.command(1, &Caller::key(b"a"), None, Command::Deposit(1));
         let (_, outcome) = member.next_outcome().expect("backup refuses command");
@@ -1275,12 +1362,12 @@ mod tests {
             panic!("expected Refused, got {outcome:?}");
         };
         assert_eq!(refusal.code, RefusalCode::NotLeader);
-        assert_eq!(refusal.leader, Some(0));
+        assert_eq!(refusal.leader, Some(primary_idx as u16));
         assert_eq!(refusal.partition, Some(3));
         let route = refusal.route.expect("route carries epoch/view/own");
         assert!(route.own);
         assert_eq!(route.epoch, Some(0));
-        assert_eq!(route.view, Some(0));
+        assert_eq!(route.view, Some(view));
         assert_eq!(route.address, None);
         assert!(route.members.is_empty());
     }
@@ -1294,13 +1381,15 @@ mod tests {
         assert_eq!(learner_route.epoch, Some(0));
         assert_eq!(learner_route.members.len(), 3);
 
-        // Trigger view change on backup node 1 by advancing past election timeout.
+        // Fresh multi-node member starts in ViewChange until a view forms.
         let mut backup = make_replica(1, 0, Some(members), false);
         let mut out = Vec::new();
         backup.tick(10_000_000_000, &mut out);
         assert_eq!(backup.role(), Role::ViewChange);
-        let mut cfg = EngineConfig::default();
-        cfg.partition = 3;
+        let cfg = EngineConfig {
+            partition: 3,
+            ..EngineConfig::default()
+        };
         let mut member: Member<Ledger, u64> = Member::new(cfg, ReadPoint::new(), empty_open());
         member.after(&mut backup, &mut out, &mut |_, _| {});
         member.command(1, &Caller::key(b"a"), None, Command::Deposit(1));
@@ -1320,46 +1409,67 @@ mod tests {
 
     #[test]
     fn primary_after_does_not_populate_refusal_route_cache() {
-        let mut primary = make_replica(0, 0, Some(addressed_members(true)), false);
+        let (mut reps, _) = elect_three(Some(addressed_members(true)), 0);
+        let primary_idx = reps
+            .iter()
+            .position(|r| r.role() == Role::Primary)
+            .expect("elected primary");
+        let primary = &mut reps[primary_idx];
         assert_eq!(primary.role(), Role::Primary);
-        let mut cfg = EngineConfig::default();
-        cfg.partition = 3;
+        let cfg = EngineConfig {
+            partition: 3,
+            ..EngineConfig::default()
+        };
         let mut member: Member<Ledger, u64> = Member::new(cfg, ReadPoint::new(), empty_open());
         let mut out = Vec::new();
-        member.after(&mut primary, &mut out, &mut |_, _| {});
+        member.after(primary, &mut out, &mut |_, _| {});
         assert!(member.refusal_route_cache.is_none());
     }
 
     #[test]
     fn step_down_attaches_committed_route_to_not_leader_outcomes() {
         let members = addressed_members(true);
-        let mut primary = make_replica(0, 0, Some(members), false);
+        let (mut reps, now) = elect_three(Some(members), 0);
+        let primary_idx = reps
+            .iter()
+            .position(|r| r.role() == Role::Primary)
+            .expect("elected primary");
+        let other = if primary_idx == 0 { 1u16 } else { 0u16 };
+        let primary = &mut reps[primary_idx];
+        let cur_view = primary.view();
         assert_eq!(primary.role(), Role::Primary);
-        let mut cfg = EngineConfig::default();
-        cfg.partition = 3;
+        let cfg = EngineConfig {
+            partition: 3,
+            ..EngineConfig::default()
+        };
         let mut member: Member<Ledger, u64> = Member::new(cfg, ReadPoint::new(), empty_open());
         let mut out = Vec::new();
-        member.after(&mut primary, &mut out, &mut |_, _| {});
-        assert_eq!(member.wants_core(&primary), Some(Lsn::ZERO));
+        member.after(primary, &mut out, &mut |_, _| {});
+        assert_eq!(member.wants_core(primary), Some(Lsn::ZERO));
         assert!(
             member
-                .promote(&primary, Core::new(Arc::new(Ledger), 3, 16, 4096), ())
+                .promote(primary, Core::new(Arc::new(Ledger), 3, 16, 4096), ())
                 .unwrap()
         );
 
-        member.command(10, &Caller::key(b"a"), None, Command::Deposit(5));
         member.subscribe(11, b"a");
-        member.after(&mut primary, &mut out, &mut |_, _| {});
-        let _ = member.next_outcome(); // Subscribed
+        member.after(primary, &mut out, &mut |_, _| {});
+        assert!(matches!(
+            member.next_outcome(),
+            Some((11, Outcome::Subscribed { .. }))
+        ));
+
+        member.command(10, &Caller::key(b"a"), None, Command::Deposit(5));
+        member.after(primary, &mut out, &mut |_, _| {});
 
         // Force view change so the primary steps down while command 10 and sub 11 are active.
         primary.receive(
-            2_000,
-            Message::new(7, 3, 1, 1, Body::StartViewChange),
+            now + 1_000,
+            Message::new(7, 3, other, cur_view + 1, Body::StartViewChange),
             &mut out,
         );
         assert_ne!(primary.role(), Role::Primary);
-        member.after(&mut primary, &mut out, &mut |_, _| {});
+        member.after(primary, &mut out, &mut |_, _| {});
 
         let mut saw_refused = false;
         let mut saw_ended = false;

@@ -376,7 +376,7 @@ fn parse_u64(body: &[u8]) -> u64 {
 
 fn client_deposit(
     client: &mut GroupClient,
-    key: &str,
+    key: &'static str,
     idem: u128,
     amount: u64,
     expected_balance: u64,
@@ -388,7 +388,7 @@ fn client_deposit(
             Instant::now() < deadline,
             "deposit idem={idem} amount={amount} timed out"
         );
-        match client.command_idem("deposit", key, payload.as_bytes(), IdemKey(idem)) {
+        match client.command_idem("deposit", key, payload.clone(), IdemKey(idem)) {
             Ok(Reply::Accepted { body, .. }) => {
                 assert_eq!(
                     parse_u64(&body),
@@ -425,7 +425,7 @@ fn client_deposit(
     }
 }
 
-fn client_balance(client: &mut GroupClient, key: &str) -> u64 {
+fn client_balance(client: &mut GroupClient, key: &'static str) -> u64 {
     let deadline = Instant::now() + PATIENCE;
     loop {
         assert!(Instant::now() < deadline, "balance query timed out");

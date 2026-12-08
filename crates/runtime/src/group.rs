@@ -5979,14 +5979,17 @@ struct AfterSummary {
     archive_meta_dirty: bool,
 }
 
+type SendQueue = Vec<(u16, u16, Bytes)>;
+type SendBatch = Vec<(u16, Bytes)>;
+
 /// Core shipped member driver state shared directly by [`GroupPart`] (in the
 /// live runtime) and [`MemberDriver`] (in the deterministic simulator).
 struct DriverState {
     /// Encoded outbound peer messages accumulated within one `after()` call so
     /// multiple messages to the same peer issue one gathered direct write.
-    send_queue: Vec<(u16, u16, Bytes)>,
+    send_queue: SendQueue,
     /// Reusable per-peer slice passed to [`PeerLinks::send_batch`].
-    send_batch: Vec<(u16, Bytes)>,
+    send_batch: SendBatch,
     /// Set during [`Self::after`] when the replica emits `Output::Retired`.
     retired_out: Option<GroupArea>,
     /// Epoch of the superblock pair last written and synced on disk.
@@ -6009,11 +6012,7 @@ struct DriverState {
 }
 
 impl DriverState {
-    fn new(
-        durable_epoch: Option<u32>,
-        send_queue: Vec<(u16, u16, Bytes)>,
-        send_batch: Vec<(u16, Bytes)>,
-    ) -> Self {
+    fn new(durable_epoch: Option<u32>, send_queue: SendQueue, send_batch: SendBatch) -> Self {
         Self {
             send_queue,
             send_batch,
@@ -6028,7 +6027,7 @@ impl DriverState {
         }
     }
 
-    fn take_send_buffers(&mut self) -> (Vec<(u16, u16, Bytes)>, Vec<(u16, Bytes)>) {
+    fn take_send_buffers(&mut self) -> (SendQueue, SendBatch) {
         self.send_queue.clear();
         self.send_queue.shrink_to(16);
         self.send_batch.clear();
@@ -6720,7 +6719,7 @@ impl<A: App> MemberStepSink for PartStepSink<'_, A> {
 
     #[inline]
     fn on_peer_store(&mut self, from: u16, store: &StorePosition) {
-        if let Some(ref xfer) = self.transfer {
+        if let Some(xfer) = self.transfer {
             let _ = xfer.on_peer_store_position(from, store);
         }
     }
@@ -6761,7 +6760,7 @@ impl<A: App> MemberStepSink for PartStepSink<'_, A> {
         if let Some(follower) = me.catch_up.follower.get() {
             follower.unpark();
         }
-        if let Some(ref arch) = self.archive {
+        if let Some(arch) = self.archive {
             arch.note_installed_gap(lsn);
         }
     }
@@ -6775,7 +6774,7 @@ impl<A: App> MemberStepSink for PartStepSink<'_, A> {
             *self.last_commit = lsn;
             *self.last_commit_at = self.shared.clock.now();
         }
-        if let Some(ref arch) = self.archive {
+        if let Some(arch) = self.archive {
             arch.note_commit(lsn);
         }
     }
@@ -6791,7 +6790,7 @@ impl<A: App> MemberStepSink for PartStepSink<'_, A> {
                 follower.unpark();
             }
         }
-        if let Some(ref xfer) = self.transfer {
+        if let Some(xfer) = self.transfer {
             let _ = xfer.on_view_change(self.shared.clock.now(), view);
         }
     }
@@ -15501,7 +15500,7 @@ mod tests {
             }),
             area: None,
             batches: Vec::new(),
-            repairs: false,
+            repairs: true,
         };
         let replica = Replica::new(cfg, boot, clock.now(), &mut out).unwrap();
         let point = ReadPoint::new();
