@@ -1,0 +1,1354 @@
+//! Sans-IO, thread-per-core live namespace migration orchestrator and
+//! write/timer fencing coordinator.
+//!
+//! [`NamespacePartition`] wires [`ClusterWriteFence`]
+//! ([`zr_cluster::NamespaceFenceTable`] + [`zr_cluster::ReadOnlyFence`]),
+//! [`DiskTimerWheel`], [`TtlIdempotencyStore`], [`DroppedNamespaces`], and
+//! `zr-state`'s per-namespace snapshot export, atomic import, drop, and
+//! compaction space reclamation helpers into a deterministic partition
+//! coordinator.
+//!
+//! * Client commands, namespace mutations, and background durable timer commits
+//!   are all hard-gated by [`zr_cluster::ReadOnlyFence`] (`fence_read_only(epoch)`)
+//!   and [`zr_cluster::NamespaceFenceTable`] (`freeze_namespace` returning
+//!   [`MovedOrFrozen`]).
+//! * [`NamespacePartition::tick_timers`] refuses all timer commits with
+//!   [`FencedReadOnly`] when the cluster-wide read-only fence is active, and
+//!   uses [`DiskTimerWheel::drain_due_filtered`] to skip frozen or dropped
+//!   namespaces without blocking active namespaces.
+//! * [`migrate_namespace`], [`begin_namespace_migration`], and
+//!   [`cutover_namespace_migration`] coordinate complete online and cutover
+//!   migrations (`freeze_namespace` -> export snapshot + final WAL delta ->
+//!   `import_namespace` on target -> `drop_namespace` on source -> compact).
+
+use std::fmt;
+use std::io;
+use std::ops::Bound;
+
+use zr_base::{HlcClock, KeyScopeId, NamespaceId};
+use zr_cluster::{
+    ClusterWriteFence, FenceEpochError, FencedReadOnly, MovedOrFrozen, NamespaceFenceError,
+    NamespaceLifecycleState, WriteFenceRefusal,
+};
+use zr_core::{KeyRange, Lsn, Refusal, StateStore, StoreError, TableId};
+use zr_io::Dir;
+use zr_state::format::{FileId, Settings};
+use zr_state::idem_store::{IdemHit, TtlIdemConfig, TtlIdempotencyStore};
+use zr_state::ns_migration::{
+    DropNamespaceReport, DroppedNamespaces, NamespaceExportConfig, NamespaceImportReport,
+    NamespaceMigrationError, NamespaceSnapshot, NamespaceSnapshotHeader, SealedReclaimReport,
+    WalDeltaEntry, WalDeltaOp, decode_ns_index_key, drop_namespace, encode_ns_data_key,
+    encode_ns_index_key, export_namespace_snapshot, import_namespace_snapshot, ns_index_prefix,
+    reclaim_dropped_sealed_runs, seal_namespace_key_scopes,
+};
+use zr_state::prefix_index::PrefixKey;
+use zr_state::sealed_block::{BlockSealer, SealedRunImage};
+use zr_state::timer_wheel::{
+    DiskTimerWheel, DrainReport, TimerBudgetConfig, TimerRecord, TimerWheelConfig,
+};
+use zr_wal::CausalEnvelope;
+
+/// Configuration for a sans-IO [`NamespacePartition`] coordinator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NamespacePartitionConfig {
+    /// `zr-state` table identifier holding namespace key-scope data (`ns:<ns><scope><key>`).
+    pub data_table: TableId,
+    /// `zr-state` table identifier holding namespace secondary indexes (`idx:<ns><suffix>`).
+    pub index_table: TableId,
+    /// Configuration for the partition's [`DiskTimerWheel`].
+    pub timer_wheel: TimerWheelConfig,
+    /// Configuration for the partition's [`TtlIdempotencyStore`].
+    pub idem: TtlIdemConfig,
+    /// Initial monotonic cluster epoch tracked by [`zr_cluster::ReadOnlyFence`].
+    pub initial_epoch: u64,
+    /// Node tie-breaker identifier for the partition's [`HlcClock`].
+    pub hlc_node_id: u64,
+}
+
+/// Result of a fenced, optionally idempotent write on [`NamespacePartition`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriteOutcome {
+    /// Logical commit sequence number (or the original LSN when deduplicated).
+    pub lsn: u64,
+    /// `true` when deduplicated via [`TtlIdempotencyStore`].
+    pub duplicate: bool,
+    /// Cached or newly produced reply bytes.
+    pub reply: Vec<u8>,
+}
+
+/// Errors produced by [`NamespacePartition`] operations or live migration workflows.
+#[derive(Debug)]
+pub enum PartitionMigrationError {
+    /// Refused by the cluster-wide read-only fence or per-namespace freeze/drop fence.
+    Fence(WriteFenceRefusal),
+    /// Rejected by an invalid per-namespace lifecycle transition.
+    Lifecycle(NamespaceFenceError),
+    /// Rejected by a stale read-only fence epoch.
+    Epoch(FenceEpochError),
+    /// Per-namespace snapshot export, verification, import, or compaction error.
+    Migration(NamespaceMigrationError),
+    /// Underlying `zr-state` store failure.
+    Store(StoreError),
+    /// Underlying directory or file I/O failure.
+    Io(io::Error),
+}
+
+impl PartitionMigrationError {
+    /// Converts fence and epoch rejections into a canonical [`zr_core::Refusal`],
+    /// returning `None` for storage or integrity errors.
+    pub fn to_refusal(&self) -> Option<Refusal> {
+        match self {
+            PartitionMigrationError::Fence(err) => Some(err.to_refusal()),
+            PartitionMigrationError::Epoch(err) => Some(err.to_refusal()),
+            PartitionMigrationError::Lifecycle(_)
+            | PartitionMigrationError::Migration(_)
+            | PartitionMigrationError::Store(_)
+            | PartitionMigrationError::Io(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for PartitionMigrationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PartitionMigrationError::Fence(e) => write!(f, "{e}"),
+            PartitionMigrationError::Lifecycle(e) => write!(f, "{e}"),
+            PartitionMigrationError::Epoch(e) => write!(f, "{e}"),
+            PartitionMigrationError::Migration(e) => write!(f, "{e}"),
+            PartitionMigrationError::Store(e) => write!(f, "{e}"),
+            PartitionMigrationError::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for PartitionMigrationError {}
+
+impl From<WriteFenceRefusal> for PartitionMigrationError {
+    fn from(err: WriteFenceRefusal) -> Self {
+        Self::Fence(err)
+    }
+}
+
+impl From<FencedReadOnly> for PartitionMigrationError {
+    fn from(err: FencedReadOnly) -> Self {
+        Self::Fence(WriteFenceRefusal::ReadOnly(err))
+    }
+}
+
+impl From<MovedOrFrozen> for PartitionMigrationError {
+    fn from(err: MovedOrFrozen) -> Self {
+        Self::Fence(WriteFenceRefusal::Namespace(err))
+    }
+}
+
+impl From<NamespaceFenceError> for PartitionMigrationError {
+    fn from(err: NamespaceFenceError) -> Self {
+        Self::Lifecycle(err)
+    }
+}
+
+impl From<FenceEpochError> for PartitionMigrationError {
+    fn from(err: FenceEpochError) -> Self {
+        Self::Epoch(err)
+    }
+}
+
+impl From<NamespaceMigrationError> for PartitionMigrationError {
+    fn from(err: NamespaceMigrationError) -> Self {
+        Self::Migration(err)
+    }
+}
+
+impl From<StoreError> for PartitionMigrationError {
+    fn from(err: StoreError) -> Self {
+        Self::Store(err)
+    }
+}
+
+impl From<io::Error> for PartitionMigrationError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// Converts a [`CausalEnvelope`] and [`WalDeltaOp`] into a [`WalDeltaEntry`]
+/// suitable for idempotent cutover replay.
+///
+/// An all-zero `envelope.idempotency_key` is treated as `None` (no caller
+/// idempotency key).
+pub fn wal_delta_from_envelope(
+    lsn: u64,
+    envelope: &CausalEnvelope,
+    reply: Vec<u8>,
+    idem_ttl_ms: Option<u64>,
+    op: WalDeltaOp,
+) -> WalDeltaEntry {
+    let idempotency_key =
+        (envelope.idempotency_key != [0u8; 32]).then_some(envelope.idempotency_key);
+    WalDeltaEntry {
+        lsn,
+        namespace_id: envelope.namespace_id,
+        hlc_ts: envelope.hlc_ts,
+        idempotency_key,
+        reply,
+        idem_ttl_ms,
+        op,
+    }
+}
+
+/// Thread-per-core, sans-IO partition coordinator combining namespace fencing,
+/// cluster-wide read-only epoch fencing, durable timers, TTL idempotency,
+/// multi-scope sealed runs, and live namespace migration.
+pub struct NamespacePartition<S: StateStore> {
+    config: NamespacePartitionConfig,
+    fence: ClusterWriteFence,
+    store: S,
+    timers: DiskTimerWheel,
+    idem: TtlIdempotencyStore,
+    dropped: DroppedNamespaces,
+    hlc: HlcClock,
+    logical_lsn: u64,
+    wal_tail: Vec<WalDeltaEntry>,
+    sealed_runs: Vec<(String, SealedRunImage)>,
+}
+
+impl<S: StateStore> NamespacePartition<S> {
+    /// Creates a new partition coordinator owning `store`.
+    pub fn new(config: NamespacePartitionConfig, store: S) -> Self {
+        let initial_lsn = store.position().0;
+        Self {
+            fence: ClusterWriteFence::with_epoch(config.initial_epoch),
+            timers: DiskTimerWheel::new(config.timer_wheel),
+            idem: TtlIdempotencyStore::new(config.idem),
+            dropped: DroppedNamespaces::new(),
+            hlc: HlcClock::new(config.hlc_node_id),
+            logical_lsn: initial_lsn,
+            wal_tail: Vec::new(),
+            sealed_runs: Vec::new(),
+            config,
+            store,
+        }
+    }
+
+    /// Active coordinator configuration.
+    #[inline]
+    pub const fn config(&self) -> NamespacePartitionConfig {
+        self.config
+    }
+
+    /// Current highest committed logical LSN on this partition.
+    #[inline]
+    pub fn current_lsn(&self) -> u64 {
+        self.logical_lsn.max(self.store.position().0)
+    }
+
+    /// Read-only access to the underlying [`ClusterWriteFence`].
+    #[inline]
+    pub const fn fence(&self) -> &ClusterWriteFence {
+        &self.fence
+    }
+
+    /// Mutable access to the underlying [`ClusterWriteFence`].
+    #[inline]
+    pub fn fence_mut(&mut self) -> &mut ClusterWriteFence {
+        &mut self.fence
+    }
+
+    /// Read-only access to the backing [`StateStore`].
+    #[inline]
+    pub const fn store(&self) -> &S {
+        &self.store
+    }
+
+    /// Mutable access to the backing [`StateStore`].
+    #[inline]
+    pub fn store_mut(&mut self) -> &mut S {
+        &mut self.store
+    }
+
+    /// Read-only access to the partition's [`DiskTimerWheel`].
+    #[inline]
+    pub const fn timers(&self) -> &DiskTimerWheel {
+        &self.timers
+    }
+
+    /// Mutable access to the partition's [`DiskTimerWheel`].
+    #[inline]
+    pub fn timers_mut(&mut self) -> &mut DiskTimerWheel {
+        &mut self.timers
+    }
+
+    /// Read-only access to the partition's [`TtlIdempotencyStore`].
+    #[inline]
+    pub const fn idem(&self) -> &TtlIdempotencyStore {
+        &self.idem
+    }
+
+    /// Mutable access to the partition's [`TtlIdempotencyStore`].
+    #[inline]
+    pub fn idem_mut(&mut self) -> &mut TtlIdempotencyStore {
+        &mut self.idem
+    }
+
+    /// Simultaneous mutable access to `(store, timers, idem)` for callers
+    /// invoking low-level `zr-state` migration primitives directly.
+    #[inline]
+    pub fn parts_mut(&mut self) -> (&mut S, &mut DiskTimerWheel, &mut TtlIdempotencyStore) {
+        (&mut self.store, &mut self.timers, &mut self.idem)
+    }
+
+    /// Read-only access to the partition's [`DroppedNamespaces`] compaction filter.
+    #[inline]
+    pub const fn dropped_namespaces(&self) -> &DroppedNamespaces {
+        &self.dropped
+    }
+
+    /// Read-only slice of tracked `(file_name, SealedRunImage)` entries.
+    #[inline]
+    pub fn sealed_runs(&self) -> &[(String, SealedRunImage)] {
+        &self.sealed_runs
+    }
+
+    /// Hard-fences ALL write paths on this partition (client commands, namespace
+    /// mutations, and background durable timer commits) into read-only mode at
+    /// monotonic `epoch`.
+    pub fn fence_read_only(&mut self, epoch: u64) -> Result<u64, FenceEpochError> {
+        self.fence.fence_read_only(epoch)
+    }
+
+    /// Clears the cluster-wide read-only fence at a strictly higher `new_epoch`.
+    pub fn unfence_read_only(&mut self, new_epoch: u64) -> Result<u64, FenceEpochError> {
+        self.fence.unfence(new_epoch)
+    }
+
+    /// Freezes `namespace_id` at the current logical LSN so subsequent writes
+    /// and timer commits for `namespace_id` fail with [`MovedOrFrozen`] while
+    /// all other namespaces remain active.
+    pub fn freeze_namespace(
+        &mut self,
+        namespace_id: NamespaceId,
+        target_hint: Option<String>,
+    ) -> Result<u64, NamespaceFenceError> {
+        let freeze_lsn = self.current_lsn();
+        self.fence
+            .freeze_namespace(namespace_id, freeze_lsn, target_hint)?;
+        Ok(freeze_lsn)
+    }
+
+    /// Unfreezes `namespace_id` back to [`NamespaceLifecycleState::Active`].
+    pub fn unfreeze_namespace(
+        &mut self,
+        namespace_id: NamespaceId,
+    ) -> Result<(), NamespaceFenceError> {
+        self.fence.unfreeze_namespace(namespace_id)
+    }
+
+    /// Registers a sealed run image for its owning namespace (gated by write fences).
+    pub fn register_sealed_run(
+        &mut self,
+        file_name: String,
+        image: SealedRunImage,
+    ) -> Result<(), PartitionMigrationError> {
+        self.fence
+            .check_namespace_mutation(image.scope.namespace_id)?;
+        self.sealed_runs.push((file_name, image));
+        Ok(())
+    }
+
+    /// Writes `(namespace_id, key_scope, key) -> value` into `data_table`,
+    /// enforcing both cluster-wide read-only and per-namespace freeze/drop
+    /// fences plus optional TTL idempotency deduplication.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "explicit namespace, key scope, key, value, idempotency key, reply, and timestamp"
+    )]
+    pub fn put_data(
+        &mut self,
+        namespace_id: NamespaceId,
+        key_scope: KeyScopeId,
+        key: &[u8],
+        value: &[u8],
+        idempotency_key: Option<[u8; 32]>,
+        reply: &[u8],
+        now_ms: u64,
+    ) -> Result<WriteOutcome, PartitionMigrationError> {
+        self.fence.check_client_command(namespace_id)?;
+
+        if let Some(key_32) = idempotency_key
+            && let Some(hit) = self
+                .idem
+                .get(&mut self.store, namespace_id, key_32, now_ms)?
+        {
+            return Ok(WriteOutcome {
+                lsn: hit.lsn.0,
+                duplicate: true,
+                reply: hit.reply,
+            });
+        }
+
+        let lsn = self.alloc_lsn();
+        let hlc_ts = self.hlc.tick(now_ms.saturating_mul(1_000));
+        let full_key = encode_ns_data_key(namespace_id, key_scope, key);
+        let Some(writer) = self.store.record(Lsn(lsn)) else {
+            return Err(StoreError::Invalid("state store refused put_data record".into()).into());
+        };
+        writer.put(self.config.data_table, &full_key, value);
+        self.store.publish();
+
+        if let Some(key_32) = idempotency_key {
+            self.idem.record(
+                &mut self.store,
+                namespace_id,
+                key_32,
+                Lsn(lsn),
+                reply,
+                now_ms,
+            )?;
+            self.logical_lsn = self.logical_lsn.max(self.store.position().0);
+        }
+
+        self.wal_tail.push(WalDeltaEntry {
+            lsn,
+            namespace_id,
+            hlc_ts,
+            idempotency_key,
+            reply: reply.to_vec(),
+            idem_ttl_ms: None,
+            op: WalDeltaOp::PutData {
+                table: self.config.data_table,
+                key_scope,
+                key: key.to_vec(),
+                value: value.to_vec(),
+            },
+        });
+
+        Ok(WriteOutcome {
+            lsn,
+            duplicate: false,
+            reply: reply.to_vec(),
+        })
+    }
+
+    /// Deletes `(namespace_id, key_scope, key)` from `data_table`, enforcing
+    /// all write fences and optional idempotency deduplication.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "explicit namespace, key scope, key, idempotency key, reply, and timestamp"
+    )]
+    pub fn delete_data(
+        &mut self,
+        namespace_id: NamespaceId,
+        key_scope: KeyScopeId,
+        key: &[u8],
+        idempotency_key: Option<[u8; 32]>,
+        reply: &[u8],
+        now_ms: u64,
+    ) -> Result<WriteOutcome, PartitionMigrationError> {
+        self.fence.check_client_command(namespace_id)?;
+
+        if let Some(key_32) = idempotency_key
+            && let Some(hit) = self
+                .idem
+                .get(&mut self.store, namespace_id, key_32, now_ms)?
+        {
+            return Ok(WriteOutcome {
+                lsn: hit.lsn.0,
+                duplicate: true,
+                reply: hit.reply,
+            });
+        }
+
+        let lsn = self.alloc_lsn();
+        let hlc_ts = self.hlc.tick(now_ms.saturating_mul(1_000));
+        let full_key = encode_ns_data_key(namespace_id, key_scope, key);
+        let Some(writer) = self.store.record(Lsn(lsn)) else {
+            return Err(
+                StoreError::Invalid("state store refused delete_data record".into()).into(),
+            );
+        };
+        writer.delete(self.config.data_table, &full_key);
+        self.store.publish();
+
+        if let Some(key_32) = idempotency_key {
+            self.idem.record(
+                &mut self.store,
+                namespace_id,
+                key_32,
+                Lsn(lsn),
+                reply,
+                now_ms,
+            )?;
+            self.logical_lsn = self.logical_lsn.max(self.store.position().0);
+        }
+
+        self.wal_tail.push(WalDeltaEntry {
+            lsn,
+            namespace_id,
+            hlc_ts,
+            idempotency_key,
+            reply: reply.to_vec(),
+            idem_ttl_ms: None,
+            op: WalDeltaOp::DeleteData {
+                table: self.config.data_table,
+                key_scope,
+                key: key.to_vec(),
+            },
+        });
+
+        Ok(WriteOutcome {
+            lsn,
+            duplicate: false,
+            reply: reply.to_vec(),
+        })
+    }
+
+    /// Writes secondary index entry `idx:<namespace_id><suffix> -> value`,
+    /// enforcing all write fences and optional idempotency deduplication.
+    pub fn put_index(
+        &mut self,
+        namespace_id: NamespaceId,
+        suffix: &[u8],
+        value: &[u8],
+        idempotency_key: Option<[u8; 32]>,
+        reply: &[u8],
+        now_ms: u64,
+    ) -> Result<WriteOutcome, PartitionMigrationError> {
+        self.fence.check_namespace_mutation(namespace_id)?;
+
+        if let Some(key_32) = idempotency_key
+            && let Some(hit) = self
+                .idem
+                .get(&mut self.store, namespace_id, key_32, now_ms)?
+        {
+            return Ok(WriteOutcome {
+                lsn: hit.lsn.0,
+                duplicate: true,
+                reply: hit.reply,
+            });
+        }
+
+        let lsn = self.alloc_lsn();
+        let hlc_ts = self.hlc.tick(now_ms.saturating_mul(1_000));
+        let full_key = encode_ns_index_key(namespace_id, suffix);
+        let Some(writer) = self.store.record(Lsn(lsn)) else {
+            return Err(StoreError::Invalid("state store refused put_index record".into()).into());
+        };
+        writer.put(self.config.index_table, &full_key, value);
+        self.store.publish();
+
+        if let Some(key_32) = idempotency_key {
+            self.idem.record(
+                &mut self.store,
+                namespace_id,
+                key_32,
+                Lsn(lsn),
+                reply,
+                now_ms,
+            )?;
+            self.logical_lsn = self.logical_lsn.max(self.store.position().0);
+        }
+
+        self.wal_tail.push(WalDeltaEntry {
+            lsn,
+            namespace_id,
+            hlc_ts,
+            idempotency_key,
+            reply: reply.to_vec(),
+            idem_ttl_ms: None,
+            op: WalDeltaOp::PutIndex {
+                table: self.config.index_table,
+                key: full_key,
+                value: value.to_vec(),
+            },
+        });
+
+        Ok(WriteOutcome {
+            lsn,
+            duplicate: false,
+            reply: reply.to_vec(),
+        })
+    }
+
+    /// Deletes secondary index entry `idx:<namespace_id><suffix>`, enforcing all
+    /// write fences.
+    pub fn delete_index(
+        &mut self,
+        namespace_id: NamespaceId,
+        suffix: &[u8],
+        now_ms: u64,
+    ) -> Result<u64, PartitionMigrationError> {
+        self.fence.check_namespace_mutation(namespace_id)?;
+
+        let lsn = self.alloc_lsn();
+        let hlc_ts = self.hlc.tick(now_ms.saturating_mul(1_000));
+        let full_key = encode_ns_index_key(namespace_id, suffix);
+        let Some(writer) = self.store.record(Lsn(lsn)) else {
+            return Err(
+                StoreError::Invalid("state store refused delete_index record".into()).into(),
+            );
+        };
+        writer.delete(self.config.index_table, &full_key);
+        self.store.publish();
+
+        self.wal_tail.push(WalDeltaEntry {
+            lsn,
+            namespace_id,
+            hlc_ts,
+            idempotency_key: None,
+            reply: Vec::new(),
+            idem_ttl_ms: None,
+            op: WalDeltaOp::DeleteIndex {
+                table: self.config.index_table,
+                key: full_key,
+            },
+        });
+        Ok(lsn)
+    }
+
+    /// Durably schedules a timer on this partition, enforcing all write fences.
+    pub fn schedule_timer(
+        &mut self,
+        record: TimerRecord,
+        now_ms: u64,
+    ) -> Result<u64, PartitionMigrationError> {
+        self.fence.check_namespace_mutation(record.namespace_id)?;
+
+        let hlc_ts = self.hlc.tick(now_ms.saturating_mul(1_000));
+        self.timers
+            .schedule(&mut self.store, now_ms, record.clone())?;
+        let lsn = self.sync_lsn_after_store_write();
+
+        self.wal_tail.push(WalDeltaEntry {
+            lsn,
+            namespace_id: record.namespace_id,
+            hlc_ts,
+            idempotency_key: None,
+            reply: Vec::new(),
+            idem_ttl_ms: None,
+            op: WalDeltaOp::ScheduleTimer(record),
+        });
+        Ok(lsn)
+    }
+
+    /// Durably cancels `timer_id` belonging to `namespace_id`, enforcing all
+    /// write fences.
+    pub fn cancel_timer(
+        &mut self,
+        namespace_id: NamespaceId,
+        timer_id: u64,
+        now_ms: u64,
+    ) -> Result<bool, PartitionMigrationError> {
+        self.fence.check_namespace_mutation(namespace_id)?;
+
+        let hlc_ts = self.hlc.tick(now_ms.saturating_mul(1_000));
+        let existed = self.timers.cancel(&mut self.store, timer_id)?;
+        if existed {
+            let lsn = self.sync_lsn_after_store_write();
+            self.wal_tail.push(WalDeltaEntry {
+                lsn,
+                namespace_id,
+                hlc_ts,
+                idempotency_key: None,
+                reply: Vec::new(),
+                idem_ttl_ms: None,
+                op: WalDeltaOp::CancelTimer { timer_id },
+            });
+        }
+        Ok(existed)
+    }
+
+    /// Drains due background durable timers while enforcing BOTH:
+    ///
+    /// 1. Cluster-wide [`zr_cluster::ReadOnlyFence`]: when fenced read-only,
+    ///    hard-refuses with [`FencedReadOnly`] without firing any timer or
+    ///    mutating any state;
+    /// 2. Per-namespace [`zr_cluster::NamespaceFenceTable`]: skips any timer
+    ///    whose namespace is `Frozen` or `Dropped` without deleting it or
+    ///    blocking active namespaces.
+    ///
+    /// Every fired timer records a corresponding [`WalDeltaOp::CancelTimer`]
+    /// delta so concurrent online namespace migrations maintain exact-once
+    /// timer firing across source and target cells.
+    pub fn tick_timers<C, F>(
+        &mut self,
+        now_ms: u64,
+        clock_us_fn: C,
+        budget: TimerBudgetConfig,
+        mut on_fire: F,
+    ) -> Result<DrainReport, PartitionMigrationError>
+    where
+        C: FnMut() -> u64,
+        F: FnMut(&TimerRecord),
+    {
+        if let Err(err) = self.fence.read_only_mut().check_timer_commit() {
+            return Err(PartitionMigrationError::Fence(WriteFenceRefusal::ReadOnly(
+                err,
+            )));
+        }
+
+        let namespaces = self.fence.namespaces();
+        let mut fired_records: Vec<(NamespaceId, u64)> = Vec::new();
+        let report = self.timers.drain_due_filtered(
+            &mut self.store,
+            now_ms,
+            clock_us_fn,
+            budget,
+            |ns| namespaces.can_fire_timer(ns),
+            |rec| {
+                fired_records.push((rec.namespace_id, rec.timer_id));
+                on_fire(rec);
+            },
+        )?;
+
+        if !fired_records.is_empty() {
+            let lsn = self.sync_lsn_after_store_write();
+            for (namespace_id, timer_id) in fired_records {
+                let hlc_ts = self.hlc.tick(now_ms.saturating_mul(1_000));
+                self.wal_tail.push(WalDeltaEntry {
+                    lsn,
+                    namespace_id,
+                    hlc_ts,
+                    idempotency_key: None,
+                    reply: Vec::new(),
+                    idem_ttl_ms: None,
+                    op: WalDeltaOp::CancelTimer { timer_id },
+                });
+            }
+        }
+
+        Ok(report)
+    }
+
+    /// Reads `(namespace_id, key_scope, key)` from `data_table`.
+    ///
+    /// Reads remain allowed even when the cluster-wide read-only fence is active
+    /// and while `namespace_id` is frozen.
+    pub fn get_data(
+        &self,
+        namespace_id: NamespaceId,
+        key_scope: KeyScopeId,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, PartitionMigrationError> {
+        self.fence.check_read(namespace_id)?;
+        let full_key = encode_ns_data_key(namespace_id, key_scope, key);
+        let mut out = Vec::new();
+        let found = self
+            .store
+            .version()
+            .get(self.config.data_table, &full_key, &mut out)?;
+        Ok(found.then_some(out))
+    }
+
+    /// Scans secondary index entries belonging to `namespace_id` whose index
+    /// suffix begins with `subprefix`.
+    ///
+    /// Reads remain allowed even while fenced read-only or frozen.
+    pub fn scan_index(
+        &self,
+        namespace_id: NamespaceId,
+        subprefix: &[u8],
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, PartitionMigrationError> {
+        self.fence.check_read(namespace_id)?;
+        let lo = encode_ns_index_key(namespace_id, subprefix);
+        let mut hi_buf = Vec::new();
+        let hi_bound = if PrefixKey::exclusive_upper_bound(&lo, &mut hi_buf) {
+            Bound::Excluded(hi_buf.as_slice())
+        } else {
+            Bound::Unbounded
+        };
+        let mut rows = Vec::new();
+        let _ = self.store.version().range(
+            self.config.index_table,
+            KeyRange::new(Bound::Included(lo.as_slice()), hi_bound),
+            usize::MAX,
+            &mut |k, v| {
+                if let Some((kns, _)) = decode_ns_index_key(k)
+                    && kns == namespace_id
+                {
+                    rows.push((k.to_vec(), v.to_vec()));
+                }
+            },
+        )?;
+        Ok(rows)
+    }
+
+    /// Read-only idempotency lookup (allowed even while fenced read-only).
+    pub fn peek_idempotency(
+        &self,
+        namespace_id: NamespaceId,
+        key_32: [u8; 32],
+        now_ms: u64,
+    ) -> Result<Option<IdemHit>, PartitionMigrationError> {
+        self.fence.check_read(namespace_id)?;
+        Ok(self.idem.peek(&self.store, namespace_id, key_32, now_ms)?)
+    }
+
+    /// Lists live durable timers belonging to `namespace_id` (allowed even while
+    /// fenced read-only).
+    pub fn list_timers(
+        &self,
+        namespace_id: NamespaceId,
+        limit: usize,
+    ) -> Result<Vec<TimerRecord>, PartitionMigrationError> {
+        self.fence.check_read(namespace_id)?;
+        Ok(self
+            .timers
+            .list_by_namespace(&self.store, namespace_id, limit)?)
+    }
+
+    /// Returns all buffered WAL delta entries for `namespace_id` with `lsn > after_lsn`.
+    pub fn wal_delta_after(&self, namespace_id: NamespaceId, after_lsn: u64) -> Vec<WalDeltaEntry> {
+        self.wal_tail
+            .iter()
+            .filter(|e| e.namespace_id == namespace_id && e.lsn > after_lsn)
+            .cloned()
+            .collect()
+    }
+
+    /// Truncates buffered WAL delta tail entries with `lsn <= upto_lsn`.
+    pub fn truncate_wal_tail_up_to(&mut self, upto_lsn: u64) {
+        self.wal_tail.retain(|e| e.lsn > upto_lsn);
+    }
+
+    /// Exports a filtered per-[`NamespaceId`] snapshot from this partition
+    /// without touching, decrypting, or blocking any other namespace.
+    ///
+    /// Because export is a pure read, it stays permitted even while the
+    /// cluster-wide read-only fence is active.
+    pub fn export_namespace(
+        &mut self,
+        namespace_id: NamespaceId,
+        now_ms: u64,
+        sealer: Option<&dyn BlockSealer>,
+    ) -> Result<NamespaceSnapshot, PartitionMigrationError> {
+        self.fence.check_read(namespace_id)?;
+        let cutover_lsn = self.current_lsn();
+        let hlc_ts = self.hlc.tick(now_ms.saturating_mul(1_000));
+        let sealed_refs: Vec<&SealedRunImage> =
+            self.sealed_runs.iter().map(|(_, img)| img).collect();
+        let cfg = NamespaceExportConfig {
+            data_table: Some(self.config.data_table),
+            index_table: Some(self.config.index_table),
+            sealed_runs: &sealed_refs,
+            sealer,
+            index_memtables: &[],
+            now_ms,
+            cutover_lsn,
+            hlc_ts,
+        };
+        Ok(export_namespace_snapshot(
+            namespace_id,
+            &self.store,
+            &self.timers,
+            &self.idem,
+            &cfg,
+        )?)
+    }
+
+    /// Imports a validated per-[`NamespaceId`] snapshot and replays its final
+    /// cutover `wal_delta` idempotently onto this partition.
+    ///
+    /// Hard-refused with [`FencedReadOnly`] if this partition is fenced read-only.
+    pub fn import_namespace(
+        &mut self,
+        namespace_id: NamespaceId,
+        snapshot: &NamespaceSnapshot,
+        wal_delta: &[WalDeltaEntry],
+        now_ms: u64,
+    ) -> Result<NamespaceImportReport, PartitionMigrationError> {
+        self.fence.read_only_mut().check_namespace_mutation()?;
+
+        let report = import_namespace_snapshot(
+            namespace_id,
+            &snapshot.header,
+            &snapshot.chunks,
+            wal_delta,
+            &mut self.store,
+            &mut self.timers,
+            &mut self.idem,
+            now_ms,
+        )?;
+        self.fence.namespaces_mut().reactivate(namespace_id);
+        self.dropped.unmark(namespace_id);
+        let _ = self
+            .hlc
+            .observe_unbounded(now_ms.saturating_mul(1_000), snapshot.header.hlc_ts);
+        self.logical_lsn = self
+            .logical_lsn
+            .max(self.store.position().0)
+            .max(report.highest_lsn);
+        Ok(report)
+    }
+
+    /// Marks `namespace_id` as permanently [`NamespaceLifecycleState::Dropped`],
+    /// tombstones it in [`DroppedNamespaces`], and purges its live data ranges,
+    /// secondary index ranges, durable timers, and idempotency records.
+    pub fn drop_namespace(
+        &mut self,
+        namespace_id: NamespaceId,
+        target_hint: Option<String>,
+    ) -> Result<DropNamespaceReport, PartitionMigrationError> {
+        self.fence.read_only_mut().check_namespace_mutation()?;
+        let drop_lsn = self.current_lsn();
+        self.fence
+            .mark_dropped_with_hint(namespace_id, drop_lsn, target_hint);
+
+        let report = drop_namespace(
+            namespace_id,
+            drop_lsn,
+            &mut self.dropped,
+            &mut self.store,
+            Some(self.config.data_table),
+            Some(self.config.index_table),
+            &mut self.timers,
+            &mut self.idem,
+        )?;
+        self.logical_lsn = self.logical_lsn.max(self.store.position().0);
+        self.wal_tail.retain(|e| e.namespace_id != namespace_id);
+        Ok(report)
+    }
+
+    /// Physically removes and unlinks all sealed run files belonging to
+    /// namespaces recorded in [`DroppedNamespaces`], leaving every active
+    /// namespace's sealed runs untouched.
+    pub fn compact_dropped_sealed_runs(
+        &mut self,
+        dir: Option<&dyn Dir>,
+    ) -> Result<SealedReclaimReport, PartitionMigrationError> {
+        Ok(reclaim_dropped_sealed_runs(
+            &mut self.sealed_runs,
+            &self.dropped,
+            dir,
+        )?)
+    }
+
+    /// Seals all live key-scope entries for `namespace_id` into Layer-1
+    /// [`SealedRunImage`] files under `sealer`, optionally persisting each file
+    /// into `dir` and registering it in this partition's sealed-run inventory.
+    pub fn seal_namespace_runs(
+        &mut self,
+        namespace_id: NamespaceId,
+        settings: &Settings,
+        sealer: &(impl BlockSealer + ?Sized),
+        dir: Option<&dyn Dir>,
+        boundary: u64,
+    ) -> Result<Vec<String>, PartitionMigrationError> {
+        self.fence.check_namespace_mutation(namespace_id)?;
+        let pos = self.current_lsn();
+        let mut idx = 0u32;
+        let images = seal_namespace_key_scopes(
+            namespace_id,
+            self.config.data_table,
+            &self.store,
+            settings,
+            sealer,
+            |_scope| {
+                let file_id = FileId::new(boundary.max(1), 0, idx)?;
+                idx += 1;
+                Ok(file_id)
+            },
+            pos,
+        )?;
+
+        let mut names = Vec::with_capacity(images.len());
+        for image in images {
+            let name = format!(
+                "ns_{:032x}_scope_{:032x}_{:016x}.srun",
+                namespace_id.get(),
+                image.scope.key_scope.get(),
+                image.id.get()
+            );
+            if let Some(d) = dir {
+                image
+                    .write_to_dir(d, &name)
+                    .map_err(NamespaceMigrationError::from)?;
+            }
+            self.sealed_runs.push((name.clone(), image));
+            names.push(name);
+        }
+        Ok(names)
+    }
+
+    /// Counts secondary index entries belonging to `namespace_id`.
+    pub fn index_count(&self, namespace_id: NamespaceId) -> Result<usize, PartitionMigrationError> {
+        self.fence.check_read(namespace_id)?;
+        let lo = ns_index_prefix(namespace_id);
+        let mut hi_buf = Vec::new();
+        let hi_bound = if PrefixKey::exclusive_upper_bound(&lo, &mut hi_buf) {
+            Bound::Excluded(hi_buf.as_slice())
+        } else {
+            Bound::Unbounded
+        };
+        let mut count = 0usize;
+        let _ = self.store.version().range(
+            self.config.index_table,
+            KeyRange::new(Bound::Included(lo.as_slice()), hi_bound),
+            usize::MAX,
+            &mut |k, _| {
+                if decode_ns_index_key(k).is_some_and(|(kns, _)| kns == namespace_id) {
+                    count += 1;
+                }
+            },
+        )?;
+        Ok(count)
+    }
+
+    fn alloc_lsn(&mut self) -> u64 {
+        let next = self
+            .logical_lsn
+            .max(self.store.position().0)
+            .saturating_add(1);
+        self.logical_lsn = next;
+        next
+    }
+
+    fn sync_lsn_after_store_write(&mut self) -> u64 {
+        let cur = self.store.position().0;
+        self.logical_lsn = self.logical_lsn.max(cur);
+        self.logical_lsn
+    }
+}
+
+/// Options governing [`migrate_namespace`] and [`cutover_namespace_migration`].
+pub struct NamespaceMigrationOptions<'a> {
+    /// Optional target cluster/endpoint hint returned in [`MovedOrFrozen`]
+    /// refusals during the freeze cutover window and after drop.
+    pub target_hint: Option<String>,
+    /// Current logical wall time in milliseconds.
+    pub now_ms: u64,
+    /// Optional block sealer used to open sealed runs on the source partition.
+    pub source_sealer: Option<&'a dyn BlockSealer>,
+    /// Optional source directory whose dropped-namespace `.srun` files are
+    /// unlinked during compaction space reclamation.
+    pub source_dir: Option<&'a dyn Dir>,
+    /// Optional block sealer used to materialize fresh Layer-1 sealed runs on
+    /// the target partition after import.
+    pub target_sealer: Option<&'a dyn BlockSealer>,
+    /// Run layout settings used when `target_sealer` is provided.
+    pub target_seal_settings: Option<&'a Settings>,
+    /// Optional target directory where freshly sealed target `.srun` files are
+    /// written atomically.
+    pub target_dir: Option<&'a dyn Dir>,
+    /// Boundary identifier (`>= 1`) assigned to any freshly sealed target runs.
+    pub target_run_boundary: u64,
+}
+
+/// Complete report returned by [`migrate_namespace`] or
+/// [`cutover_namespace_migration`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamespaceMigrationReport {
+    /// Migrated namespace identifier.
+    pub namespace_id: NamespaceId,
+    /// Source LSN at which writes to `namespace_id` were frozen for cutover.
+    pub freeze_lsn: u64,
+    /// Header of the exported per-namespace snapshot.
+    pub snapshot_header: NamespaceSnapshotHeader,
+    /// Target import and idempotent WAL delta replay summary.
+    pub import_report: NamespaceImportReport,
+    /// Source drop summary.
+    pub drop_report: DropNamespaceReport,
+    /// Source sealed-run compaction reclamation summary.
+    pub reclaim_report: SealedReclaimReport,
+    /// File names of any Layer-1 sealed runs materialized on the target cell.
+    pub target_sealed_runs: Vec<String>,
+}
+
+/// Phase 1 of online live migration: exports a consistent per-namespace
+/// [`NamespaceSnapshot`] while `namespace_id` and all neighboring namespaces
+/// continue accepting live traffic on `source`.
+pub fn begin_namespace_migration<Src: StateStore>(
+    source: &mut NamespacePartition<Src>,
+    namespace_id: NamespaceId,
+    now_ms: u64,
+    source_sealer: Option<&dyn BlockSealer>,
+) -> Result<NamespaceSnapshot, PartitionMigrationError> {
+    source.export_namespace(namespace_id, now_ms, source_sealer)
+}
+
+/// Phase 2 of online live migration: ensures `namespace_id` is frozen on
+/// `source`, gathers the final cutover WAL delta (`lsn > snapshot.header.cutover_lsn`),
+/// imports the snapshot + delta idempotently onto `target`, optionally seals
+/// imported key scopes on `target`, drops `namespace_id` on `source`, and
+/// physically reclaims dropped sealed run files on `source`.
+///
+/// If importing onto `target` fails and this call initiated the freeze,
+/// `source` is cleanly rolled back via [`NamespacePartition::unfreeze_namespace`].
+pub fn cutover_namespace_migration<Src: StateStore, Dst: StateStore>(
+    source: &mut NamespacePartition<Src>,
+    target: &mut NamespacePartition<Dst>,
+    namespace_id: NamespaceId,
+    snapshot: &NamespaceSnapshot,
+    extra_wal_delta: &[WalDeltaEntry],
+    opts: &NamespaceMigrationOptions<'_>,
+) -> Result<NamespaceMigrationReport, PartitionMigrationError> {
+    let (freeze_lsn, froze_here) = match source.fence().namespace_state(namespace_id) {
+        NamespaceLifecycleState::Frozen { freeze_lsn, .. } => (freeze_lsn, false),
+        NamespaceLifecycleState::Active => {
+            let lsn = source.freeze_namespace(namespace_id, opts.target_hint.clone())?;
+            (lsn, true)
+        }
+        NamespaceLifecycleState::Dropped => {
+            return Err(NamespaceFenceError::AlreadyDropped { namespace_id }.into());
+        }
+    };
+
+    let mut delta = Vec::with_capacity(extra_wal_delta.len() + source.wal_tail.len());
+    delta.extend_from_slice(extra_wal_delta);
+    delta.extend(source.wal_delta_after(namespace_id, snapshot.header.cutover_lsn));
+
+    let import_report = match target.import_namespace(namespace_id, snapshot, &delta, opts.now_ms) {
+        Ok(rep) => rep,
+        Err(err) => {
+            if froze_here {
+                let _ = source.unfreeze_namespace(namespace_id);
+            }
+            return Err(err);
+        }
+    };
+
+    let target_sealed_runs = match (opts.target_sealer, opts.target_seal_settings) {
+        (Some(sealer), Some(settings)) => target.seal_namespace_runs(
+            namespace_id,
+            settings,
+            sealer,
+            opts.target_dir,
+            opts.target_run_boundary,
+        )?,
+        _ => Vec::new(),
+    };
+
+    let drop_report = source.drop_namespace(namespace_id, opts.target_hint.clone())?;
+    let reclaim_report = source.compact_dropped_sealed_runs(opts.source_dir)?;
+
+    Ok(NamespaceMigrationReport {
+        namespace_id,
+        freeze_lsn,
+        snapshot_header: snapshot.header.clone(),
+        import_report,
+        drop_report,
+        reclaim_report,
+        target_sealed_runs,
+    })
+}
+
+/// Executes a complete single-call migration workflow for `namespace_id`:
+///
+/// 1. `freeze_namespace` on `source` (`Active -> Frozen`),
+/// 2. `export_namespace_snapshot` on `source` at `freeze_lsn`,
+/// 3. `import_namespace_snapshot` on `target` (plus optional Layer-1 sealing),
+/// 4. `drop_namespace` on `source` (`Frozen -> Dropped`), and
+/// 5. Compaction space reclamation of dropped sealed runs on `source`.
+///
+/// Any failure before target import completes automatically rolls back the
+/// freeze on `source` via `unfreeze_namespace`.
+pub fn migrate_namespace<Src: StateStore, Dst: StateStore>(
+    source: &mut NamespacePartition<Src>,
+    target: &mut NamespacePartition<Dst>,
+    namespace_id: NamespaceId,
+    opts: &NamespaceMigrationOptions<'_>,
+) -> Result<NamespaceMigrationReport, PartitionMigrationError> {
+    let freeze_lsn = source.freeze_namespace(namespace_id, opts.target_hint.clone())?;
+    let snapshot = match source.export_namespace(namespace_id, opts.now_ms, opts.source_sealer) {
+        Ok(snap) => snap,
+        Err(err) => {
+            let _ = source.unfreeze_namespace(namespace_id);
+            return Err(err);
+        }
+    };
+
+    let import_report = match target.import_namespace(namespace_id, &snapshot, &[], opts.now_ms) {
+        Ok(rep) => rep,
+        Err(err) => {
+            let _ = source.unfreeze_namespace(namespace_id);
+            return Err(err);
+        }
+    };
+
+    let target_sealed_runs = match (opts.target_sealer, opts.target_seal_settings) {
+        (Some(sealer), Some(settings)) => target.seal_namespace_runs(
+            namespace_id,
+            settings,
+            sealer,
+            opts.target_dir,
+            opts.target_run_boundary,
+        )?,
+        _ => Vec::new(),
+    };
+
+    let drop_report = source.drop_namespace(namespace_id, opts.target_hint.clone())?;
+    let reclaim_report = source.compact_dropped_sealed_runs(opts.source_dir)?;
+
+    Ok(NamespaceMigrationReport {
+        namespace_id,
+        freeze_lsn,
+        snapshot_header: snapshot.header,
+        import_report,
+        drop_report,
+        reclaim_report,
+        target_sealed_runs,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zr_core::TableSpec;
+    use zr_state::MemStore;
+    use zr_state::idem_store::{IDEM_TABLE_ID, idem_table_spec};
+    use zr_state::timer_wheel::{TIMER_TABLE_ID, timer_table_spec};
+
+    const DATA_TABLE: TableId = TableId(1);
+    const IDX_TABLE: TableId = TableId(2);
+
+    fn make_partition(node_id: u64) -> NamespacePartition<MemStore> {
+        let store = MemStore::new(&[
+            TableSpec::records(DATA_TABLE, "data").filter_bits(10),
+            TableSpec::records(IDX_TABLE, "idx").filter_bits(10),
+            timer_table_spec(TIMER_TABLE_ID),
+            idem_table_spec(IDEM_TABLE_ID),
+        ]);
+        NamespacePartition::new(
+            NamespacePartitionConfig {
+                data_table: DATA_TABLE,
+                index_table: IDX_TABLE,
+                timer_wheel: TimerWheelConfig::default(),
+                idem: TtlIdemConfig::default(),
+                initial_epoch: 1,
+                hlc_node_id: node_id,
+            },
+            store,
+        )
+    }
+
+    #[test]
+    fn migrate_namespace_moves_state_and_fences_source() {
+        let mut src = make_partition(1);
+        let mut dst = make_partition(2);
+
+        let ns_move = NamespaceId::new(1);
+        let ns_stay = NamespaceId::new(2);
+        let scope = KeyScopeId::new(10);
+
+        src.put_data(
+            ns_move,
+            scope,
+            b"acct",
+            b"100",
+            Some([7u8; 32]),
+            b"ok",
+            1_000,
+        )
+        .unwrap();
+        src.put_index(ns_move, b"by_name:alice", b"acct", None, b"", 1_000)
+            .unwrap();
+        src.schedule_timer(
+            TimerRecord::new(5_000, 1, ns_move, b"acct".to_vec(), b"fire".to_vec()),
+            1_000,
+        )
+        .unwrap();
+
+        src.put_data(ns_stay, scope, b"stay", b"keep", None, b"", 1_000)
+            .unwrap();
+
+        let opts = NamespaceMigrationOptions {
+            target_hint: Some("cell-b:7070".to_string()),
+            now_ms: 1_500,
+            source_sealer: None,
+            source_dir: None,
+            target_sealer: None,
+            target_seal_settings: None,
+            target_dir: None,
+            target_run_boundary: 1,
+        };
+        let report = migrate_namespace(&mut src, &mut dst, ns_move, &opts).unwrap();
+        assert_eq!(report.import_report.records_loaded, 1);
+        assert_eq!(report.import_report.indexes_loaded, 1);
+        assert_eq!(report.import_report.timers_loaded, 1);
+        assert_eq!(report.import_report.idem_loaded, 1);
+
+        // Source rejects further writes to migrated namespace with MovedOrFrozen,
+        // while staying namespace remains active.
+        assert!(matches!(
+            src.put_data(ns_move, scope, b"acct", b"200", None, b"", 2_000),
+            Err(PartitionMigrationError::Fence(
+                WriteFenceRefusal::Namespace(MovedOrFrozen { .. })
+            ))
+        ));
+        assert!(
+            src.put_data(ns_stay, scope, b"stay2", b"ok", None, b"", 2_000)
+                .is_ok()
+        );
+
+        // Target holds all migrated data, index, idempotency, and timer.
+        assert_eq!(
+            dst.get_data(ns_move, scope, b"acct").unwrap().as_deref(),
+            Some(b"100".as_slice())
+        );
+        assert_eq!(dst.scan_index(ns_move, b"by_name:").unwrap().len(), 1);
+        let dup = dst
+            .put_data(
+                ns_move,
+                scope,
+                b"acct",
+                b"999",
+                Some([7u8; 32]),
+                b"new",
+                2_000,
+            )
+            .unwrap();
+        assert!(dup.duplicate);
+        assert_eq!(dup.reply, b"ok");
+        assert_eq!(
+            dst.get_data(ns_move, scope, b"acct").unwrap().as_deref(),
+            Some(b"100".as_slice())
+        );
+
+        let mut fired = Vec::new();
+        let drain = dst
+            .tick_timers(
+                5_000,
+                || 0,
+                TimerBudgetConfig::default(),
+                |r| fired.push(r.timer_id),
+            )
+            .unwrap();
+        assert_eq!(drain.fired, 1);
+        assert_eq!(fired, vec![1]);
+    }
+
+    #[test]
+    fn fence_read_only_blocks_writes_and_timers_but_allows_reads() {
+        let mut cell = make_partition(1);
+        let ns = NamespaceId::new(1);
+        let scope = KeyScopeId::new(1);
+
+        cell.put_data(ns, scope, b"k", b"v1", None, b"", 1_000)
+            .unwrap();
+        cell.schedule_timer(
+            TimerRecord::new(2_000, 99, ns, b"k".to_vec(), b"p".to_vec()),
+            1_000,
+        )
+        .unwrap();
+
+        assert_eq!(cell.fence_read_only(5), Ok(5));
+        assert!(matches!(
+            cell.put_data(ns, scope, b"k", b"v2", None, b"", 2_500),
+            Err(PartitionMigrationError::Fence(WriteFenceRefusal::ReadOnly(
+                FencedReadOnly { fenced_epoch: 5 }
+            )))
+        ));
+        let mut fired = 0usize;
+        assert!(matches!(
+            cell.tick_timers(2_500, || 0, TimerBudgetConfig::default(), |_| fired += 1),
+            Err(PartitionMigrationError::Fence(WriteFenceRefusal::ReadOnly(
+                FencedReadOnly { fenced_epoch: 5 }
+            )))
+        ));
+        assert_eq!(fired, 0);
+        assert_eq!(cell.list_timers(ns, 10).unwrap().len(), 1);
+        assert_eq!(
+            cell.get_data(ns, scope, b"k").unwrap().as_deref(),
+            Some(b"v1".as_slice())
+        );
+    }
+}

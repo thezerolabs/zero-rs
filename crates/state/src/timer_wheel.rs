@@ -661,6 +661,147 @@ impl DiskTimerWheel {
         })
     }
 
+    /// Drains due timers (`fire_at_ms <= now_ms`) whose owning [`NamespaceId`]
+    /// satisfies `can_fire(ns)`, respecting `budget` without allowing frozen
+    /// namespaces to head-of-line block active namespaces.
+    ///
+    /// Due timers for which `can_fire(ns)` returns `false` remain untouched in
+    /// both the RAM prefetch window and `store` so they can be migrated or
+    /// resumed cleanly later.
+    pub fn drain_due_filtered<S, C, P, F>(
+        &mut self,
+        store: &mut S,
+        now_ms: u64,
+        mut clock_us_fn: C,
+        budget: TimerBudgetConfig,
+        mut can_fire: P,
+        mut on_fire: F,
+    ) -> Result<DrainReport, StoreError>
+    where
+        S: StateStore,
+        C: FnMut() -> u64,
+        P: FnMut(NamespaceId) -> bool,
+        F: FnMut(&TimerRecord),
+    {
+        let start_us = clock_us_fn();
+        let horizon = now_ms.saturating_add(self.config.prefetch_window_ms);
+        let low_water = (self.config.max_prefetch_entries / 4).max(1);
+        let should_refill = !self.initialized
+            || (!self.disk_exhausted_to_horizon && self.prefetch.len() <= low_water)
+            || (horizon > self.prefetched_horizon_ms
+                && self.prefetch.len() < self.config.max_prefetch_entries);
+        let mut refilled = if should_refill {
+            self.refill_prefetch(store, now_ms)?
+        } else {
+            0
+        };
+        self.fired_scratch.clear();
+        let mut fired = 0usize;
+        let mut budget_exhausted = false;
+        let mut resume_after: Option<(u64, u64)> = None;
+
+        loop {
+            let next_entry = match resume_after {
+                Some(prev) if prev >= (now_ms, u64::MAX) => None,
+                Some(prev) => self
+                    .prefetch
+                    .range((Bound::Excluded(prev), Bound::Included((now_ms, u64::MAX))))
+                    .next()
+                    .map(|(&k, r)| (k, r.namespace_id)),
+                None => self
+                    .prefetch
+                    .range(..=(now_ms, u64::MAX))
+                    .next()
+                    .map(|(&k, r)| (k, r.namespace_id)),
+            };
+
+            let Some((key, ns)) = next_entry else {
+                if !self.disk_exhausted_to_horizon
+                    && self.prefetch.len() < self.config.max_prefetch_entries
+                {
+                    let more = self.refill_prefetch(store, now_ms)?;
+                    refilled += more;
+                    if more > 0 {
+                        continue;
+                    }
+                }
+                break;
+            };
+
+            if !can_fire(ns) {
+                resume_after = Some(key);
+                continue;
+            }
+            if fired >= budget.max_timers_per_tick {
+                budget_exhausted = true;
+                break;
+            }
+            let elapsed = clock_us_fn().saturating_sub(start_us);
+            if elapsed >= budget.max_us_per_tick {
+                budget_exhausted = true;
+                break;
+            }
+
+            let Some(record) = self.prefetch.remove(&key) else {
+                break;
+            };
+            on_fire(&record);
+            self.fired_scratch.push(key);
+            fired += 1;
+        }
+
+        if !self.fired_scratch.is_empty() {
+            let table = self.config.table;
+            let next_lsn = Lsn(store.position().0.saturating_add(1));
+            let Some(writer) = store.record(next_lsn) else {
+                return Err(StoreError::Invalid(
+                    "state store refused timer fire deletion record".into(),
+                ));
+            };
+            for &(due_ms, timer_id) in &self.fired_scratch {
+                writer.delete(table, &encode_timer_key(due_ms, timer_id));
+                writer.delete(table, &encode_timer_id_key(timer_id));
+            }
+            store.publish();
+            self.fired_scratch.clear();
+        }
+
+        let elapsed_us = clock_us_fn().saturating_sub(start_us);
+        Ok(DrainReport {
+            fired,
+            elapsed_us,
+            budget_exhausted,
+            refilled,
+        })
+    }
+
+    /// Durably removes every timer belonging to `namespace_id` from both
+    /// `store` and the RAM prefetch cache, returning the number of timers purged.
+    pub fn purge_namespace<S: StateStore>(
+        &mut self,
+        store: &mut S,
+        namespace_id: NamespaceId,
+    ) -> Result<usize, StoreError> {
+        let timers = self.list_by_namespace(store, namespace_id, usize::MAX)?;
+        if !timers.is_empty() {
+            let table = self.config.table;
+            let next_lsn = Lsn(store.position().0.saturating_add(1));
+            let Some(writer) = store.record(next_lsn) else {
+                return Err(StoreError::Invalid(
+                    "state store refused namespace timer purge record".into(),
+                ));
+            };
+            for rec in &timers {
+                writer.delete(table, &encode_timer_key(rec.fire_at_ms, rec.timer_id));
+                writer.delete(table, &encode_timer_id_key(rec.timer_id));
+            }
+            store.publish();
+        }
+        self.prefetch
+            .retain(|_, rec| rec.namespace_id != namespace_id);
+        Ok(timers.len())
+    }
+
     /// Scans durable timers in `store` belonging to `namespace_id` (up to `limit`
     /// records), using [`decode_timer_namespace`] to skip non-matching entries
     /// without decoding their payloads.

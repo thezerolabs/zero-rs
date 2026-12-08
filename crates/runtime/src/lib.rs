@@ -171,6 +171,7 @@ mod held;
 pub mod ingress;
 mod links;
 mod load;
+pub mod ns_migration;
 pub mod observer;
 mod partition;
 pub mod priority_admission;
@@ -238,6 +239,11 @@ pub use links::{
     Inbound, KeyPlacement, LinkConfig, LinkRefusal, LinkRefused, LinkSecurity, LinkStats,
     LinkStream, PeerLinks, RdmaConfig, RdmaMode, RdmaPoll, TcpLinks, Unanswered,
 };
+pub use ns_migration::{
+    NamespaceMigrationOptions, NamespaceMigrationReport, NamespacePartition,
+    NamespacePartitionConfig, PartitionMigrationError, WriteOutcome, begin_namespace_migration,
+    cutover_namespace_migration, migrate_namespace, wal_delta_from_envelope,
+};
 pub use observer::{
     BoundedObserverTap, CatchUpBatch, CatchUpError, CommittedDelta,
     DEFAULT_OBSERVER_CATCH_UP_BATCH, DEFAULT_OBSERVER_POLL_INTERVAL,
@@ -286,13 +292,16 @@ pub use zr_blob::{
     EvictableBlobCache, WatermarkedBlobStore, on_disk_blob_bytes,
 };
 pub use zr_cluster::{
-    AddressUse, AreaMark, ChangeAccepted, ChangeError, Config as ReplicaConfig,
-    DEFAULT_CHANGE_HOLD, DEFAULT_INCARNATION_AUTO_WINDOW_MS, DEFAULT_MAX_UNSYNCED_AGE,
-    DEFAULT_MAX_UNSYNCED_BYTES, DEFAULT_MEMORY_CLEAN_AFTER, GroupArea, GroupRecord, HealingMark,
-    IncarnationCause, IncarnationChange, JoinError, MAX_CHANGE_HOLD, Member, MemberAddress,
-    MemberChange, MemberRole, Members, MembersInfo, MemoryAcks, MemoryQuorum, MemoryStats, NO_NODE,
-    NotConverging, OnLoss, OpenEntryInfo, PendingChangeInfo, QueryMode, Role, TransferError,
-    TransferStatus, plan_drain_transfers, plan_leader_transfers, quorum,
+    AddressUse, AreaMark, ChangeAccepted, ChangeError, ClusterWriteFence, Config as ReplicaConfig,
+    DEFAULT_CHANGE_HOLD, DEFAULT_FROZEN_RETRY_AFTER_MS, DEFAULT_INCARNATION_AUTO_WINDOW_MS,
+    DEFAULT_MAX_UNSYNCED_AGE, DEFAULT_MAX_UNSYNCED_BYTES, DEFAULT_MEMORY_CLEAN_AFTER,
+    FenceEpochError, FencedReadOnly, GroupArea, GroupRecord, HealingMark, IncarnationCause,
+    IncarnationChange, JoinError, MAX_CHANGE_HOLD, Member, MemberAddress, MemberChange, MemberRole,
+    Members, MembersInfo, MemoryAcks, MemoryQuorum, MemoryStats, MovedOrFrozen, NO_NODE,
+    NamespaceFenceError, NamespaceFenceTable, NamespaceLifecycleState, NotConverging, OnLoss,
+    OpenEntryInfo, PendingChangeInfo, QueryMode, ReadOnlyFence, ReadOnlyFenceStats, Role,
+    TransferError, TransferStatus, WriteFenceRefusal, WritePath, plan_drain_transfers,
+    plan_leader_transfers, quorum,
 };
 pub use zr_core::{Promise, SinkEvent, SinkMode};
 pub use zr_engine::{

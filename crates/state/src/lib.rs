@@ -41,6 +41,7 @@ pub mod ladder;
 pub mod levels;
 pub mod listing;
 pub mod merge;
+pub mod ns_migration;
 pub mod parity;
 pub mod prefix_index;
 pub mod reader;
@@ -64,12 +65,24 @@ pub use format::{FORMAT_VERSION, FileId, FormatError, Parity, Settings, TableSet
 pub use idem_store::{
     CountingBloomFilter, DEFAULT_BLOOM_PARTITIONS, DEFAULT_BLOOM_SLICE_COUNTERS,
     DEFAULT_IDEM_RAM_CAPACITY, DEFAULT_IDEM_TTL_MS, IDEM_EXP_END, IDEM_EXP_KEY_LEN,
-    IDEM_EXP_PREFIX, IDEM_KEY_LEN, IDEM_KEY_PREFIX, IDEM_TABLE_ID, IdemHit, TtlIdemConfig,
-    TtlIdemStats, TtlIdempotencyStore, decode_idem_exp_key, decode_idem_key, derive_idem_key_32,
-    encode_idem_exp_key, encode_idem_key, idem_table_spec,
+    IDEM_EXP_PREFIX, IDEM_KEY_LEN, IDEM_KEY_PREFIX, IDEM_TABLE_ID, IdemHit, IdemRecord,
+    TtlIdemConfig, TtlIdemStats, TtlIdempotencyStore, decode_idem_exp_key, decode_idem_key,
+    derive_idem_key_32, encode_idem_exp_key, encode_idem_key, idem_table_spec,
 };
 pub use mem::{
     DEVICE_RATE_ASSUMED, LOG_ROOM_FACTOR, MemStore, Watch, check_log_room, checkpoint_bound,
+};
+pub use ns_migration::{
+    DropNamespaceReport, DroppedNamespaces, NS_DATA_HEADER_LEN, NS_DATA_PREFIX,
+    NS_INDEX_HEADER_LEN, NamespaceCompactionReport, NamespaceExportConfig, NamespaceImportReport,
+    NamespaceMigrationError, NamespaceSnapshot, NamespaceSnapshotChunk, NamespaceSnapshotHeader,
+    SealedNamespaceCompactionReport, SealedReclaimReport, WalDeltaEntry, WalDeltaOp,
+    compact_dropping_namespaces, compact_sealed_runs_dropping_namespaces, compute_snapshot_digest,
+    decode_ns_data_key, decode_ns_index_key, decode_ns_internal_key, drop_namespace,
+    encode_ns_data_key, encode_ns_index_key, encode_ns_internal_key, export_namespace_snapshot,
+    export_namespace_snapshot_stream, import_namespace_snapshot, ns_data_prefix,
+    ns_data_scope_prefix, ns_index_prefix, reclaim_dropped_sealed_runs, seal_namespace_key_scopes,
+    verify_namespace_snapshot,
 };
 pub use prefix_index::{
     DecryptingBlocks, IDX_KEY_PREFIX, PrefixCursor, PrefixKey, PrefixMemEntry, PrefixMemTable,

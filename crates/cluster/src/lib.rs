@@ -69,6 +69,7 @@ mod erasure;
 mod log;
 mod members;
 mod message;
+pub mod ns_fence;
 mod replica;
 mod replicated;
 mod rolling_upgrade;
@@ -102,6 +103,11 @@ pub use members::{
     quorum, recovery_quorum, retired_notice, valid_address,
 };
 pub use message::{Body, DecodeError, EncodeError, MarkedHeader, Message, StorePosition, Versions};
+pub use ns_fence::{
+    ClusterWriteFence, DEFAULT_FROZEN_RETRY_AFTER_MS, FenceEpochError, FencedReadOnly,
+    MovedOrFrozen, NamespaceFenceError, NamespaceFenceTable, NamespaceLifecycleState,
+    ReadOnlyFence, ReadOnlyFenceStats, WriteFenceRefusal, WritePath,
+};
 pub use replica::{
     BatchState, Counters, IncarnationCause, IncarnationChange, LAST_VIEW, MemoryStats, Output,
     Replica, Role, TransferError, TransferStatus,
