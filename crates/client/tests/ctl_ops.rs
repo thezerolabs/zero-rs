@@ -1835,7 +1835,10 @@ fn move_handles_open_entry_matching_foreign_and_retry() {
         "--at",
         fleet.addr(3),
     ]);
-    assert!(out3.contains("step 6/7 committed durably"), "{out3}");
+    assert!(
+        out3.contains("move partition 3 (0 -> 3): complete"),
+        "{out3}"
+    );
     {
         let st = fleet.state.lock().unwrap();
         let change_posts = st
