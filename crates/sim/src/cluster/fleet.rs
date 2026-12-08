@@ -1035,7 +1035,7 @@ struct LearnerDropEvent {
 enum PartHost {
     Running {
         replica: Box<Replica>,
-        store: PartStore,
+        store: Box<PartStore>,
         stint: u64,
         last_durable_epoch: Option<u32>,
         pending_hand_out: Option<(u32, u64, Bytes)>,
@@ -1784,7 +1784,7 @@ impl FleetWorld {
             };
             let host = PartHost::Running {
                 replica: Box::new(replica),
-                store,
+                store: Box::new(store),
                 stint,
                 last_durable_epoch: durable_epoch,
                 pending_hand_out: None,
@@ -4159,7 +4159,7 @@ impl FleetWorld {
             partition,
             PartHost::Running {
                 replica: Box::new(replica),
-                store,
+                store: Box::new(store),
                 stint,
                 last_durable_epoch: Some(area.record.epoch),
                 pending_hand_out: None,
