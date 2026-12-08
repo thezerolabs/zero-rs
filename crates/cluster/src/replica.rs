@@ -1498,9 +1498,14 @@ pub struct Replica {
     /// next log-view write to clear `exposed` and `q_rec` in the same pair.
     incarnations_taken_since_log_view: BTreeSet<u64>,
     /// Last incarnation pair persisted (or queued) with a log-view superblock
-    /// write. Written only as a record; never read back to decide protocol state.
+    /// write.
     sb_incarnation: u32,
     sb_incarnation_at: u64,
+    /// Whether `(sb_incarnation, sb_incarnation_at)` is guaranteed to match the
+    /// current log prefix (true after an anchored boot with no subsequent
+    /// truncation/rebase or after persisting from a fully resolved log; cleared
+    /// on any truncation, non-following snapshot rebase, or unanchoring).
+    sb_incarnation_trusted: bool,
     /// Copy of the snapshot boundary list most recently handed to
     /// [`Replica::note_time`], retained so snapshot installs can derive the
     /// base incarnation cleanly.
@@ -1941,6 +1946,7 @@ impl Replica {
             incarnations_taken_since_log_view: BTreeSet::new(),
             sb_incarnation: 0,
             sb_incarnation_at: 0,
+            sb_incarnation_trusted: false,
             noted_list: Vec::new(),
             view_inc_check: None,
             followed_view_incarnation: None,
@@ -2073,6 +2079,7 @@ impl Replica {
                 r.sb_durable = sb;
                 r.sb_incarnation = sb.incarnation;
                 r.sb_incarnation_at = sb.incarnation_at;
+                r.sb_incarnation_trusted = true;
                 r.start_voted_view = sb.voted_view;
                 r.desired_exposed = sb.exposed;
                 r.desired_q_rec = sb.q_rec;
@@ -3491,6 +3498,7 @@ impl Replica {
         self.verifying_notice = None;
         self.pending_mark = None;
         self.anchored = false;
+        self.sb_incarnation_trusted = false;
         self.idle = true;
         self.wait_reason = Some(reason);
         self.answers.fill(None);
@@ -3530,6 +3538,7 @@ impl Replica {
             .then(|| self.members.position_of(self.cfg.replica, self.stint))
             .flatten();
         self.anchored = false;
+        self.sb_incarnation_trusted = false;
         self.desired_exposed = false;
         self.desired_q_rec = 0;
         self.max_sent_mem_ack = 0;
@@ -4333,9 +4342,12 @@ impl Replica {
         self.not_exposed_noted = None;
         self.lost_memory = false;
         self.lost_goal = None;
+        let resolved = !self.has_unresolved_incarnation_for_view(self.log.head().saturating_add(1))
+            && !self.requires_noted_base();
         let (inc, inc_at) = self.log_incarnation();
         self.sb_incarnation = inc;
         self.sb_incarnation_at = inc_at;
+        self.sb_incarnation_trusted = resolved || self.sb_incarnation_trusted;
         self.incarnations_taken_since_log_view.clear();
         self.pending_install_inc_check = None;
         let base_at = self.log.base();
@@ -4546,8 +4558,11 @@ impl Replica {
         let rec = ad.record.clone();
         let raw = ad.record_bytes.clone();
         let role = ad.new_role;
+        let resolved = !self.has_unresolved_incarnation_for_view(self.log.head().saturating_add(1))
+            && !self.requires_noted_base();
         self.sb_incarnation = inc;
         self.sb_incarnation_at = inc_at;
+        self.sb_incarnation_trusted = resolved || self.sb_incarnation_trusted;
         self.incarnations_taken_since_log_view.clear();
         self.pending_install_inc_check = None;
         self.desired_exposed = false;
@@ -6566,12 +6581,14 @@ impl Replica {
     /// Returns the `(incarnation, decided_at_ms)` of this replica's log at its
     /// current head (`(0, 0)` when no incarnation entry lies at or below it).
     /// When a faulty incarnation or headerless batch still awaits repair below
-    /// the head, falls back to the trusted superblock's recorded incarnation if
+    /// the head and the superblock's recorded incarnation still describes the
+    /// untruncated log prefix, falls back to that superblock incarnation if
     /// higher so view-change metadata and observers never regress to `(0, 0)`.
     pub fn log_incarnation(&self) -> (u32, u64) {
         let head = self.log.head();
         let from_log = self.incarnation_at(head);
-        if self.sb_incarnation > from_log.0
+        if self.sb_incarnation_trusted
+            && self.sb_incarnation > from_log.0
             && self.has_unresolved_incarnation_before(head.saturating_add(1))
         {
             (self.sb_incarnation, self.sb_incarnation_at)
@@ -7179,11 +7196,29 @@ impl Replica {
         }
     }
 
+    fn incarnations_possible(&self) -> bool {
+        self.cfg.memory_acks.is_on()
+            || self.sb_durable.exposed
+            || self.sb_durable.incarnation > 0
+            || self.sb_incarnation > 0
+            || !self.log_incarnations.is_empty()
+            || self.base_incarnation.0 > 0
+    }
+
     fn has_unresolved_incarnation_before(&self, first: u64) -> bool {
         self.log.faulty().range(..first).any(|&f| {
             self.log
                 .starting(f)
                 .is_some_and(|e| e.header.is_none() || e.mark.is_incarnation())
+        })
+    }
+
+    fn has_unresolved_incarnation_for_view(&self, first: u64) -> bool {
+        let check_headerless = self.incarnations_possible();
+        self.log.faulty().range(..first).any(|&f| {
+            self.log.starting(f).is_some_and(|e| {
+                e.mark.is_incarnation() || (check_headerless && e.header.is_none())
+            })
         })
     }
 
@@ -7231,6 +7266,7 @@ impl Replica {
         let cutoff = after.saturating_add(1);
         let _ = self.log_incarnations.split_off(&cutoff);
         let _ = self.incarnations_taken_since_log_view.split_off(&cutoff);
+        self.sb_incarnation_trusted = false;
     }
 
     fn release_incarnations(&mut self, upto: u64) {
@@ -7285,13 +7321,17 @@ impl Replica {
     fn write_log_view_superblock(&mut self, out: &mut Vec<Output>) -> bool {
         let prev_inc = self.sb_incarnation;
         let prev_inc_at = self.sb_incarnation_at;
+        let prev_inc_trusted = self.sb_incarnation_trusted;
         let prev_exp = self.desired_exposed;
         let prev_q = self.desired_q_rec;
         let prev_max_ack = self.max_sent_mem_ack;
         let prev_last_at = self.last_mem_ack_at;
+        let resolved = !self.has_unresolved_incarnation_for_view(self.log.head().saturating_add(1))
+            && !self.requires_noted_base();
         let (inc, inc_at) = self.log_incarnation();
         self.sb_incarnation = inc;
         self.sb_incarnation_at = inc_at;
+        self.sb_incarnation_trusted = resolved || prev_inc_trusted;
         if !self.incarnations_taken_since_log_view.is_empty() {
             self.desired_exposed = false;
             self.desired_q_rec = 0;
@@ -7304,6 +7344,7 @@ impl Replica {
         } else {
             self.sb_incarnation = prev_inc;
             self.sb_incarnation_at = prev_inc_at;
+            self.sb_incarnation_trusted = prev_inc_trusted;
             self.desired_exposed = prev_exp;
             self.desired_q_rec = prev_q;
             self.max_sent_mem_ack = prev_max_ack;
@@ -9380,6 +9421,11 @@ impl Replica {
         if self.pending_install_inc_check.is_some() && self.requires_noted_base() {
             return;
         }
+        if self.has_unresolved_incarnation_for_view(s.matched.saturating_add(1))
+            || self.requires_noted_base()
+        {
+            return;
+        }
         if s.matched < self.commit_mem {
             self.counters.anomalies += 1;
             return;
@@ -9897,6 +9943,12 @@ impl Replica {
                 self.wait_reason = Some("waiting for snapshot note_time at or above log base");
                 return;
             }
+            if !self.sb_incarnation_trusted
+                && self.has_unresolved_incarnation_for_view(self.log.head().saturating_add(1))
+            {
+                self.wait_reason = Some("waiting to repair incarnation batch before DoViewChange");
+                return;
+            }
             let head = self.log.head();
             let (incarnation, incarnation_at) = self.log_incarnation();
             let mut flags = 0u8;
@@ -10134,6 +10186,11 @@ impl Replica {
         }
         let commit = self.commit.max(inst.commit);
         if self.log.faulty().range(commit + 1..).next().is_some() {
+            return;
+        }
+        if self.has_unresolved_incarnation_for_view(inst.head.saturating_add(1))
+            || self.requires_noted_base()
+        {
             return;
         }
         if let Some(w) = inst.waiver {
@@ -10465,7 +10522,12 @@ impl Replica {
         let (incarnation, incarnation_at) = if self.v1_peers.contains(&from) {
             (0, 0)
         } else {
-            self.incarnation_at(head)
+            if !self.sb_incarnation_trusted
+                && self.has_unresolved_incarnation_for_view(head.saturating_add(1))
+            {
+                return;
+            }
+            self.log_incarnation()
         };
         let body = Body::RecoveryResponse {
             nonce,
@@ -10780,6 +10842,9 @@ impl Replica {
             return;
         }
         if self.pending_install_inc_check.is_some() && self.requires_noted_base() {
+            return;
+        }
+        if self.requires_noted_base() {
             return;
         }
         if pr.head < self.commit.max(self.commit_mem) {
@@ -12354,6 +12419,15 @@ impl Replica {
         Some((from, from_hash, to, to_hash))
     }
 
+    fn can_probe(&self) -> bool {
+        self.has_peers()
+            && (self.status == Status::Normal
+                || (self.status == Status::ViewChange
+                    && (self.install.as_ref().is_some_and(|i| !i.written)
+                        || !self.sb_incarnation_trusted)
+                    && self.has_unresolved_incarnation_for_view(self.log.head().saturating_add(1))))
+    }
+
     /// While this replica follows no log, as a primary does, or follows one
     /// from above the run, because its source released into it, it learns
     /// from a peer where the batches of its lowest run without headers at
@@ -12367,7 +12441,7 @@ impl Replica {
     /// that start instead, proved against the first known chain hash in the
     /// run holding it.
     fn probe_progress(&mut self, now: Nanos, out: &mut Vec<Output>) {
-        let active = self.status == Status::Normal && self.has_peers();
+        let active = self.can_probe();
         let lowest = if active { self.probe_span() } else { None };
         let span = lowest.filter(|&(from, ..)| {
             // A sync that is still below the run shows where its batches
@@ -12452,11 +12526,7 @@ impl Replica {
         base_hash: u64,
         out: &mut Vec<Output>,
     ) {
-        if self.status != Status::Normal
-            || !self.has_peers()
-            || self.probe.is_some()
-            || self.probe_span().is_some()
-        {
+        if !self.can_probe() || self.probe.is_some() || self.probe_span().is_some() {
             return;
         }
         let Some(from_pos) = base.checked_sub(1) else {
@@ -12484,11 +12554,7 @@ impl Replica {
     /// for headers just below that base so its reported base hash can be
     /// proved without relying on a probeable lowest run.
     fn probe_base_from_repair(&mut self, now: Nanos, from: u16, base: u64, out: &mut Vec<Output>) {
-        if self.status != Status::Normal
-            || !self.has_peers()
-            || self.probe.is_some()
-            || self.probe_span().is_some()
-        {
+        if !self.can_probe() || self.probe.is_some() || self.probe_span().is_some() {
             return;
         }
         let Some(from_pos) = base.checked_sub(1) else {
@@ -13477,6 +13543,7 @@ impl Replica {
         if follows {
             self.release_incarnations(id.base);
         } else {
+            self.sb_incarnation_trusted = false;
             if self.anchored && kept {
                 self.log_incarnations = self
                     .log_incarnations
@@ -13626,6 +13693,7 @@ impl Replica {
         if follows {
             self.release_incarnations(id.base);
         } else {
+            self.sb_incarnation_trusted = false;
             self.log_incarnations.clear();
             self.incarnations_taken_since_log_view.clear();
             if known_diff {
@@ -13730,6 +13798,7 @@ impl Replica {
             .then(|| self.members.position_of(self.cfg.replica, self.stint))
             .flatten();
         self.anchored = false;
+        self.sb_incarnation_trusted = false;
         self.desired_exposed = false;
         self.desired_q_rec = 0;
         self.max_sent_mem_ack = 0;

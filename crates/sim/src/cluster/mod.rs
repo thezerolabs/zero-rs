@@ -6213,12 +6213,14 @@ pub fn run_served(
 /// Returns the anchored voting member slots when a `MemoryAcks::On` group is
 /// legally halted waiting for operator `accept_loss`: every active voting
 /// member is either unanchored (`Role::Recovering`) or anchored in
-/// `Role::ViewChange`, at least `q` anchored members are whole and at least
-/// `restart_quorum` are anchored, fewer than `k = n - q_min + 1` whole
-/// anchored members kept their memory, and automatic waiver is forbidden
-/// because either at least one voting member is unanchored or a faulty
-/// (`!whole`) member leads every whole log in `(log_view, head)`. Returns
-/// `None` in every other state so real liveness bugs are never masked.
+/// `Role::ViewChange`, every anchored `ViewChange` member has recorded at least
+/// one kept-memory view-change wait (`memory_view_change_waits > 0`), at least
+/// `q` anchored members are whole (`Replica::clean()`) and at least
+/// `restart_quorum` are anchored, and automatic waiver is forbidden because
+/// either an unanchored member exists while `kept_all < k` or a `!whole`
+/// member strictly leads every whole log in `(log_view, head)` while
+/// `kept_whole < k`. Returns `None` in every other state so real liveness bugs
+/// are never masked.
 fn operator_loss_waiver_slots(world: &ClusterWorld) -> Option<Vec<usize>> {
     if !world.cfg.memory_acks.is_on() {
         return None;
@@ -6232,7 +6234,9 @@ fn operator_loss_waiver_slots(world: &ClusterWorld) -> Option<Vec<usize>> {
     let mut unanchored = 0usize;
     let mut anchored_vc = Vec::new();
     let mut whole_count = 0usize;
+    let mut kept_all = 0usize;
     let mut kept_whole = 0usize;
+    let mut waited_for_kept = 0usize;
     let mut max_whole: Option<(u64, u64)> = None;
     let mut faulty_heads: Vec<(u64, u64)> = Vec::new();
     let mut q_min: Option<usize> = None;
@@ -6247,12 +6251,21 @@ fn operator_loss_waiver_slots(world: &ClusterWorld) -> Option<Vec<usize>> {
             unanchored += 1;
         } else if r.is_anchored() && r.role() == Role::ViewChange {
             anchored_vc.push(s);
+            if r.counters().memory_view_change_waits > 0 {
+                waited_for_kept += 1;
+            }
+            if !r.lost_memory() {
+                kept_all += 1;
+            }
             if r.q_rec() > 0 {
                 let qr = usize::from(r.q_rec());
                 q_min = Some(q_min.map_or(qr, |cur| cur.min(qr)));
             }
             let pos = (r.log_view(), r.head().0);
-            if r.faulty() == 0 {
+            let is_whole = !r
+                .batches()
+                .any(|b| b.hash.is_none() || (b.first.0 > r.commit().0 && !b.intact));
+            if is_whole {
                 whole_count += 1;
                 if !r.lost_memory() {
                     kept_whole += 1;
@@ -6267,12 +6280,13 @@ fn operator_loss_waiver_slots(world: &ClusterWorld) -> Option<Vec<usize>> {
     }
     let q_min = q_min?;
     let k = n.saturating_sub(q_min).saturating_add(1).max(1);
-    let blocked_by_unanchored = unanchored > 0;
-    let blocked_by_faulty = max_whole.is_some_and(|mw| faulty_heads.iter().any(|&fh| fh > mw));
+    let blocked_by_unanchored = unanchored > 0 && kept_all < k;
+    let blocked_by_faulty =
+        kept_whole < k && max_whole.is_some_and(|mw| faulty_heads.iter().any(|&fh| fh > mw));
     ((blocked_by_unanchored || blocked_by_faulty)
+        && waited_for_kept == anchored_vc.len()
         && whole_count >= q
-        && anchored_vc.len() >= restart_quorum
-        && kept_whole < k)
+        && anchored_vc.len() >= restart_quorum)
         .then_some(anchored_vc)
 }
 

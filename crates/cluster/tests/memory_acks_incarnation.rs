@@ -3550,3 +3550,245 @@ fn recovering_member_is_not_settled_until_anchoring_superblock_is_durable() {
     assert!(net.r(b).is_anchored());
     assert_eq!(net.r(b).role(), Role::ViewChange);
 }
+
+#[test]
+fn truncation_with_faulty_committed_incarnation_repairs_instead_of_leaking_stale_incarnation() {
+    // Build a 4-batch log where:
+    // - LSN 1: plain (view 1)
+    // - LSN 2: committed incarnation 1 at T1 = 6_602 (view 2)
+    // - LSN 3: plain (view 2), committed
+    // - LSN 4: uncommitted incarnation 2 at T2 = 9_900 (view 3, only on node 0)
+    let mut b1 = Vec::new();
+    let h1_hash = encode_batch(&mut b1, Lsn(1), 1, 0, &make_record_at(100, b"k1"));
+
+    let inc1 = IncarnationBody {
+        incarnation: 1,
+        boundary: Lsn(1),
+        hash: h1_hash,
+        decided_at: 6_602,
+    };
+    let mut b2 = Vec::new();
+    let h2_hash =
+        encode_incarnation_entry_batch(&mut b2, 2, 2, h1_hash, Timestamp(100), inc1).unwrap();
+    let mut b2_bad = b2.clone();
+    let last_idx = b2_bad.len() - 1;
+    b2_bad[last_idx] ^= 0xff;
+    assert!(check_replica_batch_mark(&b2_bad).is_err());
+    assert!(decode_replica_batch_header_mark(&b2_bad).is_ok());
+
+    let mut b3 = Vec::new();
+    let h3_hash = encode_batch(&mut b3, Lsn(3), 2, h2_hash, &make_record_at(110, b"k3"));
+
+    let inc2 = IncarnationBody {
+        incarnation: 2,
+        boundary: Lsn(3),
+        hash: h3_hash,
+        decided_at: 9_900,
+    };
+    let mut b4 = Vec::new();
+    let _h4_hash =
+        encode_incarnation_entry_batch(&mut b4, 4, 3, h3_hash, Timestamp(110), inc2).unwrap();
+
+    // Part 1 (Primary finish_install path): node 0 boots anchored in view 3
+    // with `sb.incarnation = 2 (T2)`, faulty committed LSN 2, and uncommitted
+    // LSN 4 (`inc 2`). Nodes 1 and 2 hold intact LSN 1..=3 (`inc 1`) in higher
+    // log_view 4 (`voted_view = 5` so the next view is 6, led by node 0!).
+    // When node 0 becomes primary of view 6 choosing log_view 4 (head 3, inc 1),
+    // it truncates LSN 4, clears `sb_incarnation_trusted`, repairs LSN 2 from
+    // peers BEFORE persisting its superblock or sending `StartView`, and never
+    // sends stale `(2, 9_900)` or `(0, 0)`.
+    let mut net = Net::new(&[0, 1, 2], |c| {
+        c.memory_acks = mem_on(MemoryQuorum::All);
+        c.on_loss = OnLoss::Automatic;
+    });
+    net.set_wall_all(1_700_000_000_000);
+    {
+        let st0 = &mut net.nodes.get_mut(&0).unwrap().store;
+        st0.superblock = Some(SuperblockState {
+            cluster_id: CLUSTER,
+            partition: 0,
+            view: 3,
+            voted_view: 5,
+            commit_lsn: Lsn(3),
+            commit_chain_hash: h3_hash,
+            base: Lsn(0),
+            base_chain_hash: 0,
+            recovering: false,
+            exposed: false,
+            q_rec: 0,
+            incarnation: 2,
+            incarnation_at: 9_900,
+        });
+        st0.batches.clear();
+        st0.batches.insert(1, Bytes::from(b1.clone()));
+        st0.batches.insert(2, Bytes::from(b2_bad.clone()));
+        st0.batches.insert(3, Bytes::from(b3.clone()));
+        st0.batches.insert(4, Bytes::from(b4.clone()));
+    }
+    for id in [1u16, 2] {
+        let st = &mut net.nodes.get_mut(&id).unwrap().store;
+        st.superblock = Some(SuperblockState {
+            cluster_id: CLUSTER,
+            partition: 0,
+            view: 4,
+            voted_view: 5,
+            commit_lsn: Lsn(3),
+            commit_chain_hash: h3_hash,
+            base: Lsn(0),
+            base_chain_hash: 0,
+            recovering: false,
+            exposed: false,
+            q_rec: 0,
+            incarnation: 1,
+            incarnation_at: 6_602,
+        });
+        st.batches.clear();
+        st.batches.insert(1, Bytes::from(b1.clone()));
+        st.batches.insert(2, Bytes::from(b2.clone()));
+        st.batches.insert(3, Bytes::from(b3.clone()));
+    }
+    for id in [0u16, 1, 2] {
+        net.restart(id);
+    }
+    assert_eq!(net.r(0).faulty(), 1);
+    assert_eq!(net.r(0).head(), Lsn(4));
+    assert_eq!(net.r(0).log_incarnation(), (2, 9_900));
+    net.sent.clear();
+    net.nodes.get_mut(&0).unwrap().disk_log.clear();
+
+    net.step_ms(600);
+    let leader = net
+        .leader()
+        .expect("cluster elects cleanly without halting backups");
+    assert_eq!(
+        leader, 0,
+        "node 0 led view 6 and repaired LSN 2 before StartView"
+    );
+    for id in [0u16, 1, 2] {
+        assert_ne!(net.r(id).role(), Role::Stopped);
+        assert_eq!(net.r(id).counters().anomalies, 0);
+        assert_eq!(net.r(id).incarnation(), 1);
+        assert_eq!(net.r(id).incarnation_at_ms(), 6_602);
+        assert_eq!(net.r(id).head(), Lsn(3));
+        assert_eq!(net.r(id).faulty(), 0);
+        assert!(net.r(id).settled());
+    }
+    for (from, _, msg) in &net.sent {
+        if *from == 0
+            && let Body::StartView {
+                incarnation,
+                incarnation_at,
+                ..
+            } = msg.body
+        {
+            assert_eq!(
+                (incarnation, incarnation_at),
+                (1, 6_602),
+                "node 0 StartView must carry repaired incarnation (1, 6_602), never stale (2, 9_900) or (0, 0)"
+            );
+        }
+    }
+    for op in &net.nodes[&0].disk_log {
+        if let DiskOp::Superblock(s) | DiskOp::SuperblockWithArea(s, _) = op
+            && s.view >= 6
+        {
+            assert_eq!(
+                (s.incarnation, s.incarnation_at),
+                (1, 6_602),
+                "node 0 view-6 superblock must persist repaired (1, 6_602)"
+            );
+        }
+    }
+
+    // Part 2 (Backup cut_after / declare path, including missed StartView):
+    // nodes 1 and 2 elect node 1 in view 4 (`inc 1`, head 3) while node 0 is
+    // isolated, then node 0 boots in view 3 with `sb.incarnation = 2`, faulty
+    // LSN 2, and uncommitted LSN 4, misses StartView, syncs via headers,
+    // truncates LSN 4, repairs LSN 2, and declares view 4 with `(1, 6_602)`.
+    let mut net2 = Net::new(&[0, 1, 2], |c| {
+        c.memory_acks = mem_on(MemoryQuorum::All);
+        c.on_loss = OnLoss::Automatic;
+    });
+    net2.set_wall_all(1_700_000_000_000);
+    for id in [1u16, 2] {
+        let st = &mut net2.nodes.get_mut(&id).unwrap().store;
+        st.superblock = Some(SuperblockState {
+            cluster_id: CLUSTER,
+            partition: 0,
+            view: 3,
+            voted_view: 3,
+            commit_lsn: Lsn(3),
+            commit_chain_hash: h3_hash,
+            base: Lsn(0),
+            base_chain_hash: 0,
+            recovering: false,
+            exposed: false,
+            q_rec: 0,
+            incarnation: 1,
+            incarnation_at: 6_602,
+        });
+        st.batches.clear();
+        st.batches.insert(1, Bytes::from(b1.clone()));
+        st.batches.insert(2, Bytes::from(b2.clone()));
+        st.batches.insert(3, Bytes::from(b3.clone()));
+    }
+    {
+        let st0 = &mut net2.nodes.get_mut(&0).unwrap().store;
+        st0.superblock = Some(SuperblockState {
+            cluster_id: CLUSTER,
+            partition: 0,
+            view: 3,
+            voted_view: 3,
+            commit_lsn: Lsn(3),
+            commit_chain_hash: h3_hash,
+            base: Lsn(0),
+            base_chain_hash: 0,
+            recovering: false,
+            exposed: false,
+            q_rec: 0,
+            incarnation: 2,
+            incarnation_at: 9_900,
+        });
+        st0.batches.clear();
+        st0.batches.insert(1, Bytes::from(b1));
+        st0.batches.insert(2, Bytes::from(b2_bad));
+        st0.batches.insert(3, Bytes::from(b3));
+        st0.batches.insert(4, Bytes::from(b4));
+    }
+    net2.isolate(0, true);
+    for id in [0u16, 1, 2] {
+        net2.restart(id);
+    }
+    net2.step_ms(400);
+    let p2 = net2.leader().expect("nodes 1 and 2 elect in view 4+");
+    assert_ne!(p2, 0);
+    assert_eq!(net2.r(p2).incarnation(), 1);
+    let p2_view = net2.r(p2).view();
+
+    // Reconnect node 0 while dropping StartView to node 0 so it follows via
+    // Commit/Prepare + Headers -> cut_after(3) -> declare().
+    net2.drop_start_view_to.insert(0);
+    net2.nodes.get_mut(&0).unwrap().disk_log.clear();
+    net2.isolate(0, false);
+    net2.step_ms(600);
+    for id in [0u16, 1, 2] {
+        assert_ne!(net2.r(id).role(), Role::Stopped);
+        assert_eq!(net2.r(id).counters().anomalies, 0);
+        assert_eq!(net2.r(id).incarnation(), 1);
+        assert_eq!(net2.r(id).incarnation_at_ms(), 6_602);
+        assert_eq!(net2.r(id).head(), Lsn(3));
+        assert_eq!(net2.r(id).faulty(), 0);
+        assert!(net2.r(id).settled());
+    }
+    for op in &net2.nodes[&0].disk_log {
+        if let DiskOp::Superblock(s) | DiskOp::SuperblockWithArea(s, _) = op
+            && s.view >= p2_view
+        {
+            assert_eq!(
+                (s.incarnation, s.incarnation_at),
+                (1, 6_602),
+                "backup view superblock after truncation must persist repaired (1, 6_602)"
+            );
+        }
+    }
+}
