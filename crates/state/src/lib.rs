@@ -35,17 +35,20 @@ pub mod erase;
 pub mod filter;
 pub mod footer;
 pub mod format;
+pub mod idem_store;
 pub mod index;
 pub mod ladder;
 pub mod levels;
 pub mod listing;
 pub mod merge;
 pub mod parity;
+pub mod prefix_index;
 pub mod reader;
 pub mod rule;
 pub mod run;
 pub mod scrub;
 pub mod sealed_block;
+pub mod timer_wheel;
 pub mod transfer;
 
 mod ledger;
@@ -58,8 +61,19 @@ mod version;
 
 pub use disk::{DiskStore, DiskStoreConfig, DiskVersion};
 pub use format::{FORMAT_VERSION, FileId, FormatError, Parity, Settings, TableSettings};
+pub use idem_store::{
+    CountingBloomFilter, DEFAULT_BLOOM_PARTITIONS, DEFAULT_BLOOM_SLICE_COUNTERS,
+    DEFAULT_IDEM_RAM_CAPACITY, DEFAULT_IDEM_TTL_MS, IDEM_EXP_END, IDEM_EXP_KEY_LEN,
+    IDEM_EXP_PREFIX, IDEM_KEY_LEN, IDEM_KEY_PREFIX, IDEM_TABLE_ID, IdemHit, TtlIdemConfig,
+    TtlIdemStats, TtlIdempotencyStore, decode_idem_exp_key, decode_idem_key, derive_idem_key_32,
+    encode_idem_exp_key, encode_idem_key, idem_table_spec,
+};
 pub use mem::{
     DEVICE_RATE_ASSUMED, LOG_ROOM_FACTOR, MemStore, Watch, check_log_room, checkpoint_bound,
+};
+pub use prefix_index::{
+    DecryptingBlocks, IDX_KEY_PREFIX, PrefixCursor, PrefixKey, PrefixMemEntry, PrefixMemTable,
+    PrefixScan, PrefixScratch,
 };
 pub use reader::{
     Behind, Estimate, Expired, ExpiredReason, Page, ReadError, Reader, ReaderSettings, ReaderStats,
@@ -75,5 +89,12 @@ pub use sealed_block::{
     SEALED_BLOCK_OVERHEAD, ScopeCompactionJob, SealedBlocks, SealedCompactionOptions,
     SealedCompactionOutcome, SealedRun, SealedRunError, SealedRunImage, SetAside, ValueCompaction,
     compact_scopes_with_set_aside, compact_sealed_runs, compact_sealed_runs_with,
+};
+pub use timer_wheel::{
+    DEFAULT_MAX_PREFETCH_ENTRIES, DEFAULT_PREFETCH_WINDOW_MS, DEFAULT_TIMER_BUDGET_US,
+    DiskTimerWheel, DrainReport, TIMER_ID_INDEX_LEN, TIMER_ID_INDEX_PREFIX, TIMER_KEY_END,
+    TIMER_KEY_LEN, TIMER_KEY_PREFIX, TIMER_TABLE_ID, TimerBudgetConfig, TimerRecord,
+    TimerWheelConfig, decode_timer_id_key, decode_timer_key, decode_timer_namespace,
+    encode_timer_id_key, encode_timer_key, timer_table_spec,
 };
 pub use version::Version;

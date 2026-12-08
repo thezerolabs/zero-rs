@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc as std_mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use zr_base::{CachePadded, Histogram, Latency, SmallBytes, mpsc};
+use zr_base::{CachePadded, DrrConfig, Histogram, Latency, SmallBytes, mpsc};
 use zr_cluster::MemoryStats;
 use zr_core::{
     App, BlobRef, BlobStore, CodecError, Hooks, IdemDeriver, IdemKey, LogError, LogHalt, LogReader,
@@ -117,6 +117,13 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
     /// Sets the limits of each partition's engine.
     pub fn engine(mut self, engine: EngineConfig) -> Self {
         self.cfg.engine = engine;
+        self
+    }
+
+    /// Enables per-namespace Deficit Round-Robin (DRR) fair queuing on each
+    /// partition's MPSC intake ring with `drr`.
+    pub fn drr(mut self, drr: DrrConfig) -> Self {
+        self.cfg.drr = Some(drr);
         self
     }
 
@@ -324,6 +331,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         cfg.check_profile(zr_io::thread::can_pin())?;
         cfg.check_stall()?;
         cfg.check_log_writes_in_flight()?;
+        cfg.check_drr()?;
         cfg.check_follower_caps()?;
         cfg.check_sink_poll()?;
         cfg.check_tables(!app.tables().is_empty())?;

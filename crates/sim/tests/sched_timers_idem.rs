@@ -1,0 +1,976 @@
+//! Deterministic simulation tests covering:
+//! 1. Deficit Round-Robin (DRR) per-`NamespaceId` fair queuing under a 100k flood
+//!    with 50 quiet namespaces sharing a partition, plus zero hot-path allocation
+//!    verification and live `Runtime` DRR integration.
+//! 2. Disk-backed time-ordered timer wheel with 60s prefetch horizon, 200 µs/tick
+//!    CPU budget across a 50,000-timer storm at identical `t_0` alongside live
+//!    OLTP writes, and simulated crash/restart mid-storm proving exactly-once
+//!    firing semantics.
+//! 3. TTL-bounded idempotency store bounded RAM ring + counting Bloom filter +
+//!    automatic `zr-state` spillover, duplicate hits inside TTL, crash recovery,
+//!    and clean expiration after TTL.
+//! 4. Zero-allocation `idx:<prefix>` range iteration and exact lookup across an
+//!    in-memory memtable + multiple sealed run files (including block-encrypted
+//!    blocks) + point tombstones and range deletions.
+#![forbid(unsafe_code)]
+
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use zr_base::alloc::Counting;
+use zr_base::{DrrConfig, NamespaceId, TaggedCommand, tagged_channel};
+use zr_core::{IdemKey, Lsn, StateStore, TableId, TableSpec, Timestamp};
+use zr_engine::{EngineTtlIdem, IDEM_TABLE_ID, Outcome, TtlIdemConfig, idem_table_spec};
+use zr_io::{SimClock, SimDisk};
+use zr_runtime::{Origin, PartitionDrr, Runtime};
+use zr_state::block::Op;
+use zr_state::disk::{DiskStore, DiskStoreConfig, encode_key, settings_for_tables};
+use zr_state::format::{FileId, Parity, Settings, TableSettings};
+use zr_state::prefix_index::{
+    DecryptingBlocks, PrefixKey, PrefixMemTable, PrefixScan, PrefixScratch,
+};
+use zr_state::run::{Image, Run, RunBuilder, RunSpec};
+use zr_state::timer_wheel::{
+    DEFAULT_PREFETCH_WINDOW_MS, DEFAULT_TIMER_BUDGET_US, DiskTimerWheel, TIMER_TABLE_ID,
+    TimerBudgetConfig, TimerRecord, TimerWheelConfig, timer_table_spec,
+};
+use zr_testkit::ledger::{Command, Ledger};
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting::new();
+
+/// Serializes `ALLOCATOR.start_here()` / `stop()` windows across parallel test
+/// threads so per-thread allocation counts are never clobbered.
+static ALLOC_GUARD: Mutex<()> = Mutex::new(());
+
+const GB: u64 = 1_000_000_000;
+
+fn drain_disk_steps(store: &mut DiskStore) {
+    let mut guard = 0usize;
+    while store.step().expect("disk store step succeeds") {
+        guard += 1;
+        assert!(guard < 10_000, "unexpected infinite disk store step loop");
+    }
+}
+
+fn sim_disk_config(tables: &[TableSpec], table_bytes: u64, snapshot_every: u64) -> DiskStoreConfig {
+    let settings = settings_for_tables(
+        tables,
+        Settings {
+            block_size: 4096,
+            table_bytes,
+            snapshot_every,
+            tier_ratio: 4,
+            piece_bytes: 64 * 4096,
+            parity: Parity::OneInSixteen,
+            rule_version: 1,
+            tables: Vec::new(),
+        },
+    );
+    DiskStoreConfig {
+        settings,
+        stated_device_rate: Some(2 * GB),
+        block_cache_bytes: Some(8 << 20),
+        cache_account_bytes: 8 << 20,
+        log_reserve_bytes: 0,
+        ..DiskStoreConfig::default()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SimCmd {
+    seq: u64,
+    enqueued_tick: u64,
+}
+
+#[test]
+fn drr_fairness_under_100k_flood_with_zero_hot_path_allocations() {
+    const NOISY_TOTAL: u64 = 100_000;
+    const QUIET_NAMESPACES: usize = 50;
+    const QUIET_PER_NS: u64 = 20;
+    const TICK_DISPATCH: usize = 16;
+
+    let noisy_ns = NamespaceId::new(1);
+    let quiet_namespaces: Vec<NamespaceId> = (0..QUIET_NAMESPACES)
+        .map(|i| NamespaceId::new(100 + i as u128))
+        .collect();
+
+    let cfg = DrrConfig {
+        default_quantum: 2,
+        max_namespaces: 64,
+        per_namespace_cap: 256,
+    };
+    let (tx, mut rx) = tagged_channel::<SimCmd>(4096);
+    let mut drr = PartitionDrr::<SimCmd>::new(cfg);
+
+    let mut noisy_sent: u64 = 0;
+    let mut noisy_served: u64 = 0;
+    let mut noisy_expected_seq: u64 = 0;
+    let mut quiet_sent = [0u64; QUIET_NAMESPACES];
+    let mut quiet_served = [0u64; QUIET_NAMESPACES];
+    let mut quiet_expected_seq = [0u64; QUIET_NAMESPACES];
+    let mut quiet_waits: Vec<u64> = Vec::with_capacity(QUIET_NAMESPACES * QUIET_PER_NS as usize);
+
+    let mut tick: u64 = 0;
+    let total_quiet = QUIET_NAMESPACES as u64 * QUIET_PER_NS;
+    let mut total_quiet_served: u64 = 0;
+
+    while noisy_served < NOISY_TOTAL || total_quiet_served < total_quiet {
+        // 1. Noisy namespace continuously attempts to flood the MPSC ring up to
+        //    its DRR per-namespace backpressure cap.
+        let mut flood_burst = 0usize;
+        while noisy_sent < NOISY_TOTAL && flood_burst < 64 {
+            let cmd = TaggedCommand::new(
+                noisy_ns,
+                SimCmd {
+                    seq: noisy_sent,
+                    enqueued_tick: tick,
+                },
+            );
+            if tx.push(cmd).is_err() {
+                break;
+            }
+            noisy_sent += 1;
+            flood_burst += 1;
+        }
+
+        // 2. Inject quiet namespace commands steadily across the flood so all
+        //    50 quiet namespaces share the same partition alongside the flood.
+        let q_idx = (tick as usize) % QUIET_NAMESPACES;
+        if quiet_sent[q_idx] < QUIET_PER_NS {
+            let seq = quiet_sent[q_idx];
+            tx.push(TaggedCommand::new(
+                quiet_namespaces[q_idx],
+                SimCmd {
+                    seq,
+                    enqueued_tick: tick,
+                },
+            ))
+            .expect("mpsc ring has room for quiet namespace");
+            quiet_sent[q_idx] += 1;
+        }
+
+        // 3. Partition pulls from the MPSC ring into DRR queues. Any flooded
+        //    noisy item hitting `NamespaceFull` is pushed back for retry on a
+        //    later tick (simulating client retry on backpressure) while quiet
+        //    namespaces are never starved.
+        let mut noisy_rejected_this_tick: u64 = 0;
+        drr.drain_mpsc(&mut rx, 256, |err| {
+            assert!(err.is_namespace_full());
+            let cmd = err.into_inner();
+            assert_eq!(
+                cmd.namespace_id, noisy_ns,
+                "quiet namespace must never hit per_namespace_cap"
+            );
+            noisy_rejected_this_tick += 1;
+        });
+        assert!(
+            rx.is_empty(),
+            "drain_mpsc must empty rx each tick so rewinding noisy_sent preserves FIFO order"
+        );
+        // Rewind `noisy_sent` for backpressured retries so all 100k noisy
+        // commands are eventually admitted and served in strict FIFO order.
+        noisy_sent -= noisy_rejected_this_tick;
+
+        // 4. Partition dispatches up to `TICK_DISPATCH` commands fairly via DRR.
+        drr.dispatch_while(
+            TICK_DISPATCH,
+            || true,
+            |cmd| {
+                if cmd.namespace_id == noisy_ns {
+                    assert_eq!(cmd.item.seq, noisy_expected_seq);
+                    noisy_expected_seq += 1;
+                    noisy_served += 1;
+                } else {
+                    let idx = (cmd.namespace_id.get() - 100) as usize;
+                    assert_eq!(cmd.item.seq, quiet_expected_seq[idx]);
+                    quiet_expected_seq[idx] += 1;
+                    quiet_served[idx] += 1;
+                    total_quiet_served += 1;
+                    quiet_waits.push(tick - cmd.item.enqueued_tick);
+                }
+            },
+        );
+        tick += 1;
+    }
+
+    assert_eq!(noisy_served, NOISY_TOTAL);
+    assert_eq!(total_quiet_served, total_quiet);
+    for (i, &cnt) in quiet_served.iter().enumerate() {
+        assert_eq!(cnt, QUIET_PER_NS, "quiet namespace {i} count mismatch");
+    }
+
+    quiet_waits.sort_unstable();
+    let p99_idx = ((quiet_waits.len() * 99) / 100).min(quiet_waits.len() - 1);
+    let p99_wait = quiet_waits[p99_idx];
+    let max_wait = *quiet_waits.last().unwrap();
+    assert!(
+        p99_wait <= 4,
+        "quiet namespace p99 wait ticks too high under 100k flood: p99={p99_wait}, max={max_wait}"
+    );
+    assert!(
+        max_wait <= 8,
+        "quiet namespace max wait ticks too high under 100k flood: max={max_wait}"
+    );
+
+    // 5. Verify ZERO heap allocations on the DRR + MPSC hot path once warmed.
+    let mut hot_drr = PartitionDrr::<SimCmd>::new(cfg);
+    let (hot_tx, mut hot_rx) = tagged_channel::<SimCmd>(1024);
+    // Warm one pass.
+    for (i, &ns) in quiet_namespaces.iter().enumerate() {
+        hot_tx
+            .push(TaggedCommand::new(
+                ns,
+                SimCmd {
+                    seq: i as u64,
+                    enqueued_tick: 0,
+                },
+            ))
+            .unwrap();
+    }
+    hot_drr.drain_mpsc(&mut hot_rx, 1024, |_| {});
+    while hot_drr.pop().is_some() {}
+
+    let allocs = {
+        let _guard = ALLOC_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        ALLOCATOR.start_here();
+        let mut dispatched = 0u64;
+        for round in 0..400u64 {
+            for k in 0..50usize {
+                let ns = if k == 0 {
+                    noisy_ns
+                } else {
+                    quiet_namespaces[k - 1]
+                };
+                let _ = hot_tx.push(TaggedCommand::new(
+                    ns,
+                    SimCmd {
+                        seq: round,
+                        enqueued_tick: round,
+                    },
+                ));
+            }
+            hot_drr.drain_mpsc(&mut hot_rx, 128, |_| {});
+            dispatched += hot_drr.dispatch_while(64, || true, |_| {}) as u64;
+        }
+        while hot_drr.pop().is_some() {
+            dispatched += 1;
+        }
+        assert_eq!(dispatched, 400 * 50);
+        ALLOCATOR.stop()
+    };
+    assert_eq!(
+        allocs, 0,
+        "DRR + MPSC hot path performed {allocs} heap allocations; expected 0"
+    );
+
+    // 6. Verify per-namespace quantum overrides yield exact proportional weight.
+    let mut weighted = PartitionDrr::<u32>::new(DrrConfig {
+        default_quantum: 2,
+        max_namespaces: 8,
+        per_namespace_cap: 64,
+    });
+    let heavy_ns = NamespaceId::new(77);
+    let normal_ns = NamespaceId::new(88);
+    weighted.set_quantum(heavy_ns, 8).unwrap();
+    for i in 0..40u32 {
+        weighted.push(TaggedCommand::new(heavy_ns, i)).unwrap();
+        weighted.push(TaggedCommand::new(normal_ns, i)).unwrap();
+    }
+    let (mut heavy_got, mut normal_got) = (0u32, 0u32);
+    weighted.dispatch_while(
+        20,
+        || true,
+        |cmd| {
+            if cmd.namespace_id == heavy_ns {
+                heavy_got += 1;
+            } else {
+                normal_got += 1;
+            }
+        },
+    );
+    assert_eq!((heavy_got, normal_got), (16, 4));
+}
+
+#[test]
+fn runtime_partition_drr_integration_serves_multi_tenant_commands() {
+    let drr_cfg = DrrConfig {
+        default_quantum: 2,
+        max_namespaces: 64,
+        per_namespace_cap: 128,
+    };
+    let runtime = Runtime::builder(Ledger)
+        .partitions(1)
+        .drr(drr_cfg)
+        .memory()
+        .start()
+        .expect("runtime with DRR starts cleanly");
+    let handle = runtime.handle();
+
+    let mut calls = Vec::new();
+    for i in 0..20u64 {
+        calls.push(handle.command_from(
+            Origin::new("acct-noisy", "u1", "tenant-noisy"),
+            None,
+            Command::Deposit(1),
+        ));
+        if i.is_multiple_of(4) {
+            let tenant = format!("tenant-quiet-{i}");
+            calls.push(handle.command_from(
+                Origin::new(format!("acct-q-{i}"), "u2", tenant),
+                None,
+                Command::Deposit(5),
+            ));
+        }
+    }
+    for call in calls {
+        assert!(matches!(call.wait(), Outcome::Accepted { .. }));
+    }
+    drop(handle);
+    runtime.shutdown();
+}
+
+#[test]
+fn durable_timer_storm_50k_at_t0_budgeted_200us_oltp_low_latency_and_crash_once() {
+    const TOTAL_TIMERS: u64 = 50_000;
+    const T0_MS: u64 = 500_000; // 500s > 60s prefetch horizon from t = 0
+    const OLTP_TABLE: TableId = TableId(1);
+    const TIMER_COST_US: u64 = 2; // 2 us/timer => 100 timers fit cleanly in 200 us/tick
+
+    let tables = vec![
+        TableSpec::records(OLTP_TABLE, "oltp").filter_bits(10),
+        timer_table_spec(TIMER_TABLE_ID),
+    ];
+    let cfg = sim_disk_config(&tables, 256 * 1024, 250);
+
+    let clock = SimClock::new(1_700_000_000_000_000_000);
+    let disk = SimDisk::new(0x151_50_000, clock.clone());
+    let mut store = DiskStore::open(
+        disk.dir("part0"),
+        disk.dir("dev0"),
+        &tables,
+        cfg.clone(),
+        Arc::new(clock.clone()),
+        0,
+    )
+    .expect("open DiskStore");
+
+    let wheel_cfg = TimerWheelConfig {
+        table: TIMER_TABLE_ID,
+        prefetch_window_ms: DEFAULT_PREFETCH_WINDOW_MS, // 60_000 ms (60s)
+        max_prefetch_entries: 4_096,
+    };
+    let mut wheel = DiskTimerWheel::new(wheel_cfg);
+
+    // 1. Schedule all 50,000 timers at identical `t_0 = 500_000` while `now_ms = 0`.
+    //    Because `500_000 > 0 + 60_000`, NONE may enter RAM yet!
+    let mut id_cursor = 0u64;
+    while id_cursor < TOTAL_TIMERS {
+        let end = (id_cursor + 5_000).min(TOTAL_TIMERS);
+        let batch = (id_cursor..end).map(|id| {
+            let ns = NamespaceId::new((id % 8) as u128 + 1);
+            TimerRecord::new(T0_MS, id, ns, b"k".to_vec(), id.to_be_bytes().to_vec())
+        });
+        wheel
+            .schedule_batch(&mut store, 0, batch)
+            .expect("schedule timer batch");
+        id_cursor = end;
+    }
+    assert_eq!(
+        wheel.prefetched_len(),
+        0,
+        "long-horizon timers (>60s out) must remain strictly on disk, not in RAM"
+    );
+
+    // Flush scheduled timers durably onto SimDisk.
+    store.freeze_boundary(true, Vec::new());
+    drain_disk_steps(&mut store);
+
+    // 2. Advance time into the 60s prefetch window (`T0_MS - 30_000`):
+    //    RAM prefetch stays strictly capped at `max_prefetch_entries`.
+    let warmed = wheel
+        .refill_prefetch(&store, T0_MS - 30_000)
+        .expect("refill prefetch");
+    assert_eq!(warmed, wheel_cfg.max_prefetch_entries);
+    assert_eq!(wheel.prefetched_len(), wheel_cfg.max_prefetch_entries);
+
+    // 3. Fire storm at `now_ms = T0_MS` with strict 200 us/tick CPU budget while
+    //    live OLTP writes execute on the SAME partition store every tick.
+    let budget = TimerBudgetConfig {
+        max_us_per_tick: DEFAULT_TIMER_BUDGET_US, // 200 us
+        max_timers_per_tick: usize::MAX,
+    };
+    let mut fire_counts = vec![0u32; TOTAL_TIMERS as usize];
+    let mut fired_total: u64 = 0;
+    let mut oltp_writes: u64 = 0;
+    let mut max_oltp_wait_us: u64 = 0;
+    let mut crashed_once = false;
+    let mut tick_count: u64 = 0;
+
+    loop {
+        tick_count += 1;
+        let cpu_us = Cell::new(0u64);
+        let report = wheel
+            .drain_due(
+                &mut store,
+                T0_MS,
+                || cpu_us.get(),
+                budget,
+                |rec| {
+                    assert_eq!(rec.fire_at_ms, T0_MS);
+                    fire_counts[rec.timer_id as usize] += 1;
+                    fired_total += 1;
+                    cpu_us.set(cpu_us.get() + TIMER_COST_US);
+                },
+            )
+            .expect("drain due timers");
+
+        assert!(
+            report.elapsed_us <= DEFAULT_TIMER_BUDGET_US,
+            "tick {tick_count} exceeded 200us CPU budget: {} us",
+            report.elapsed_us
+        );
+
+        // Live OLTP write runs on the same partition right after the timer slice:
+        // its scheduling delay behind timers is bounded by the 200us budget!
+        max_oltp_wait_us = max_oltp_wait_us.max(report.elapsed_us);
+        let oltp_key = format!("oltp-{oltp_writes:06}");
+        let oltp_val = oltp_writes.to_be_bytes();
+        let next_lsn = Lsn(store.position().0 + 1);
+        store.record(next_lsn).expect("record live OLTP write").put(
+            OLTP_TABLE,
+            oltp_key.as_bytes(),
+            &oltp_val,
+        );
+        store.publish();
+        oltp_writes += 1;
+
+        // Keep background flushes moving smoothly.
+        let _ = store.step().expect("step disk store");
+
+        // 4. Mid-storm simulated crash & restart once ~25,000 timers have fired!
+        if !crashed_once && fired_total >= TOTAL_TIMERS / 2 {
+            // Seal durable checkpoint of everything committed up to the crash.
+            store.freeze_boundary(true, Vec::new());
+            drain_disk_steps(&mut store);
+            drop(store);
+            drop(wheel);
+
+            disk.crash();
+
+            // Reopen DiskStore and a fresh DiskTimerWheel from SimDisk.
+            store = DiskStore::open(
+                disk.dir("part0"),
+                disk.dir("dev0"),
+                &tables,
+                cfg.clone(),
+                Arc::new(clock.clone()),
+                T0_MS,
+            )
+            .expect("reopen DiskStore after mid-storm crash");
+            wheel = DiskTimerWheel::new(wheel_cfg);
+            crashed_once = true;
+            continue;
+        }
+
+        if !report.budget_exhausted && report.fired == 0 {
+            break;
+        }
+    }
+
+    assert!(crashed_once, "mid-storm crash must have been exercised");
+    assert_eq!(fired_total, TOTAL_TIMERS);
+    assert!(
+        max_oltp_wait_us <= DEFAULT_TIMER_BUDGET_US,
+        "live OLTP write wait exceeded 200us budget: {max_oltp_wait_us} us"
+    );
+    assert!(
+        oltp_writes >= 400,
+        "expected hundreds of live OLTP writes interleaved across the storm, got {oltp_writes}"
+    );
+
+    // Every single one of the 50,000 timers must have fired EXACTLY ONCE!
+    for (id, &count) in fire_counts.iter().enumerate() {
+        assert_eq!(count, 1, "timer {id} fired {count} times (expected 1)");
+    }
+    assert_eq!(wheel.disk_count(&store).unwrap(), 0);
+
+    // Verify all interleaved live OLTP writes are readable and intact.
+    let ver = store.version();
+    let mut buf = Vec::new();
+    for i in 0..oltp_writes {
+        buf.clear();
+        let k = format!("oltp-{i:06}");
+        assert!(
+            ver.get(OLTP_TABLE, k.as_bytes(), &mut buf).unwrap(),
+            "missing OLTP key {k}"
+        );
+        assert_eq!(buf, i.to_be_bytes());
+    }
+}
+
+#[test]
+fn ttl_idempotency_bounded_ram_spillover_hits_and_clean_expiration() {
+    const TOTAL_KEYS: u64 = 12_000;
+    const RAM_CAP: usize = 256;
+    const TTL_MS: u64 = 86_400_000; // 24 hours
+    const START_MS: u64 = 1_000_000;
+
+    let tables = vec![idem_table_spec(IDEM_TABLE_ID)];
+    let disk_cfg = sim_disk_config(&tables, 128 * 1024, 500);
+    let clock = SimClock::new(1_700_000_000_000_000_000);
+    let disk = SimDisk::new(0x152_0001, clock.clone());
+    let store = DiskStore::open(
+        disk.dir("idem_part"),
+        disk.dir("idem_dev"),
+        &tables,
+        disk_cfg.clone(),
+        Arc::new(clock.clone()),
+        START_MS,
+    )
+    .expect("open DiskStore for idempotency");
+
+    let idem_cfg = TtlIdemConfig {
+        table: IDEM_TABLE_ID,
+        ram_capacity: RAM_CAP,
+        ttl_ms: TTL_MS,
+        bloom_partitions: 4,
+        bloom_slice_counters: 16_384,
+    };
+    let mut idem = EngineTtlIdem::new(store, idem_cfg);
+
+    let t_start = Timestamp(START_MS * 1_000_000);
+    let mut ram_after_1k = 0usize;
+
+    // 1. Insert 12,000 unique keys across 10 namespaces (46x RAM capacity).
+    for i in 0..TOTAL_KEYS {
+        let ns = NamespaceId::new((i % 10) as u128 + 1);
+        let mut reply = [0u8; 48];
+        reply[..8].copy_from_slice(&i.to_be_bytes());
+        reply[8..16].copy_from_slice(&(i ^ 0x55AA_55AA_55AA_55AA).to_be_bytes());
+        idem.remember(
+            ns,
+            IdemKey(u128::from(i) + 1),
+            b"order-key",
+            Some(b"scope-a"),
+            Lsn(i + 1),
+            &reply,
+            t_start,
+        )
+        .expect("remember idempotency key");
+
+        if i == 1_000 {
+            ram_after_1k = idem.estimated_ram_bytes();
+        }
+        if i % 1_000 == 999 {
+            drain_disk_steps(idem.store_mut());
+        }
+    }
+    let ram_after_all = idem.estimated_ram_bytes();
+
+    // RAM footprint remains strictly bounded as unique key volume scales 12x!
+    assert_eq!(idem.ram_len(), RAM_CAP);
+    assert_eq!(idem.spilled_count(), TOTAL_KEYS - RAM_CAP as u64);
+    assert!(
+        ram_after_all <= ram_after_1k + 4_096,
+        "RAM footprint grew unboundedly: 1k={ram_after_1k} bytes, 12k={ram_after_all} bytes"
+    );
+
+    // 2. O(1) negative Bloom lookups skip disk for unseen keys.
+    let inside_ttl = Timestamp((START_MS + TTL_MS - 1_000) * 1_000_000);
+    for unseen in 0..1_000u64 {
+        let ns = NamespaceId::new(99);
+        assert!(
+            idem.lookup(
+                ns,
+                IdemKey(1_000_000 + u128::from(unseen)),
+                b"order-key",
+                Some(b"scope-a"),
+                inside_ttl,
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+    assert!(
+        idem.stats().bloom_negatives > 900,
+        "counting Bloom filter should filter >90% of unseen keys in O(1), got {}",
+        idem.stats().bloom_negatives
+    );
+
+    // 3. Accurate duplicate detection inside TTL across BOTH spillover and hot RAM.
+    let sample_indices: Vec<u64> = (0..200)
+        .chain(5_000..5_200)
+        .chain((TOTAL_KEYS - RAM_CAP as u64 - 50)..TOTAL_KEYS)
+        .collect();
+    for i in sample_indices {
+        let ns = NamespaceId::new((i % 10) as u128 + 1);
+        let hit = idem
+            .lookup(
+                ns,
+                IdemKey(u128::from(i) + 1),
+                b"order-key",
+                Some(b"scope-a"),
+                inside_ttl,
+            )
+            .unwrap()
+            .unwrap_or_else(|| panic!("expected duplicate hit for key {i}"));
+        let mut expected_reply = [0u8; 48];
+        expected_reply[..8].copy_from_slice(&i.to_be_bytes());
+        expected_reply[8..16].copy_from_slice(&(i ^ 0x55AA_55AA_55AA_55AA).to_be_bytes());
+        assert_eq!(hit.reply, expected_reply);
+        assert_eq!(hit.lsn, Lsn(i + 1));
+        assert_eq!(hit.from_spillover, i < TOTAL_KEYS - RAM_CAP as u64);
+    }
+    assert!(idem.stats().spillover_hits >= 450);
+    assert!(idem.stats().ram_hits >= RAM_CAP as u64);
+
+    // 4. Crash & restart preserves all spilled entries after checkpoint seal.
+    idem.store_mut().freeze_boundary(true, Vec::new());
+    drain_disk_steps(idem.store_mut());
+    drop(idem);
+    disk.crash();
+
+    let reopened = DiskStore::open(
+        disk.dir("idem_part"),
+        disk.dir("idem_dev"),
+        &tables,
+        disk_cfg,
+        Arc::new(clock),
+        START_MS + TTL_MS - 1_000,
+    )
+    .expect("reopen DiskStore after crash");
+    let mut recovered = EngineTtlIdem::new(reopened, idem_cfg);
+    let live_spilled = recovered.recover(inside_ttl).expect("recover idem bloom");
+    assert_eq!(live_spilled as u64, TOTAL_KEYS - RAM_CAP as u64);
+
+    // Spilled duplicate is still returned accurately after crash/restart.
+    let hit = recovered
+        .lookup(
+            NamespaceId::new(1),
+            IdemKey(1),
+            b"order-key",
+            Some(b"scope-a"),
+            inside_ttl,
+        )
+        .unwrap()
+        .expect("spilled key 0 must survive crash inside TTL");
+    assert!(hit.from_spillover);
+    assert_eq!(&hit.reply[..8], &0u64.to_be_bytes());
+
+    // 5. Clean expiration past 24h TTL reclaims all spilled entries in batches.
+    let after_ttl = Timestamp((START_MS + TTL_MS + 1) * 1_000_000);
+    let mut total_reclaimed = 0usize;
+    loop {
+        let n = recovered
+            .expire_batch(after_ttl, 2_000)
+            .expect("expire batch");
+        total_reclaimed += n;
+        if n == 0 {
+            break;
+        }
+    }
+    assert_eq!(total_reclaimed as u64, TOTAL_KEYS - RAM_CAP as u64);
+    assert_eq!(recovered.spilled_count(), 0);
+
+    // Expired keys return None cleanly.
+    for i in [0u64, 500, 5_000, TOTAL_KEYS - RAM_CAP as u64 - 1] {
+        let ns = NamespaceId::new((i % 10) as u128 + 1);
+        assert!(
+            recovered
+                .lookup(
+                    ns,
+                    IdemKey(u128::from(i) + 1),
+                    b"order-key",
+                    Some(b"scope-a"),
+                    after_ttl,
+                )
+                .unwrap()
+                .is_none(),
+            "key {i} should be expired past TTL"
+        );
+    }
+}
+
+#[test]
+fn prefix_index_sorted_merge_tombstones_encryption_and_zero_entry_allocs() {
+    const TABLE: TableId = TableId(11);
+    const BS: usize = 4096;
+
+    let settings = Settings {
+        block_size: BS as u32,
+        table_bytes: 64 * 1024,
+        snapshot_every: 1_000,
+        tier_ratio: 4,
+        piece_bytes: 64 * 1024,
+        parity: Parity::OneInSixteen,
+        rule_version: 1,
+        tables: vec![TableSettings {
+            id: TABLE.0,
+            bits: 10,
+            kind: 0,
+            appended: false,
+        }],
+    };
+
+    let build_sealed_run = |boundary: u64,
+                            entries: &[(Op, Vec<u8>, Vec<u8>)],
+                            ranges: &[(Vec<u8>, Vec<u8>)]|
+     -> (Vec<u8>, Run) {
+        let spec = RunSpec {
+            id: FileId::new(boundary, 0, 0).unwrap(),
+            level: 0,
+            last_level: false,
+            last: true,
+            first_position: boundary,
+            last_position: boundary,
+            inputs: Vec::new(),
+        };
+        let mut builder = RunBuilder::with_capacity(spec, &settings, 256 * 1024);
+        for (op, k, v) in entries {
+            builder.add(*op, k, v).unwrap();
+        }
+        for (s, e) in ranges {
+            builder.add_range(s, e).unwrap();
+        }
+        let built = builder.finish().unwrap();
+        let img = Image {
+            bytes: &built.image,
+            block_size: BS,
+        };
+        let run = Run::open(
+            &img,
+            built.footer.id,
+            built.image.len() as u64,
+            BS,
+            settings.parity,
+        )
+        .unwrap();
+        (built.image, run)
+    };
+
+    let idx_ikey = |sub: &[u8], i: u32| -> Vec<u8> {
+        let mut out = Vec::new();
+        let suffix = format!("{i:04}");
+        PrefixKey::encode_table_index_key(TABLE, sub, suffix.as_bytes(), &mut out);
+        out
+    };
+    let idx_user = |sub: &[u8], i: u32| -> Vec<u8> {
+        let mut out = Vec::new();
+        PrefixKey::encode_index_prefix(sub, &mut out);
+        out.extend_from_slice(format!("{i:04}").as_bytes());
+        out
+    };
+
+    // Ground truth BTreeMap mirrors every write/delete across all layers.
+    let mut truth: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+
+    // Layer 3 (oldest sealed run): decoys + 0..500.
+    let mut r1_entries = Vec::new();
+    r1_entries.push((Op::Put, idx_ikey(b"accr:", 1), b"decoy-before".to_vec()));
+    for i in 0..500u32 {
+        let val = format!("r1-{i:04}").into_bytes();
+        r1_entries.push((Op::Put, idx_ikey(b"acct:", i), val.clone()));
+        truth.insert(idx_user(b"acct:", i), val);
+    }
+    r1_entries.push((Op::Put, idx_ikey(b"accu:", 1), b"decoy-after".to_vec()));
+    r1_entries.push((Op::Put, encode_key(TABLE, b"zzz:plain"), b"plain".to_vec()));
+    r1_entries.sort_by(|a, b| a.1.cmp(&b.1));
+    let (img1, run1) = build_sealed_run(1, &r1_entries, &[]);
+
+    // Layer 2 (middle sealed run, encrypted on disk):
+    // range delete [0200, 0250), point tombstones on %5, updates on %2, adds 500..550.
+    let mut r2_entries = Vec::new();
+    let r2_range_lo = idx_ikey(b"acct:", 200);
+    let r2_range_hi = idx_ikey(b"acct:", 250);
+    for i in 200..250u32 {
+        truth.remove(&idx_user(b"acct:", i));
+    }
+    for i in 0..550u32 {
+        if i >= 500 {
+            let val = format!("r2-{i:04}").into_bytes();
+            r2_entries.push((Op::Put, idx_ikey(b"acct:", i), val.clone()));
+            truth.insert(idx_user(b"acct:", i), val);
+        } else if (200..250).contains(&i) {
+            continue;
+        } else if i.is_multiple_of(5) {
+            r2_entries.push((Op::Delete, idx_ikey(b"acct:", i), Vec::new()));
+            truth.remove(&idx_user(b"acct:", i));
+        } else if i.is_multiple_of(2) {
+            let val = format!("r2-{i:04}").into_bytes();
+            r2_entries.push((Op::Put, idx_ikey(b"acct:", i), val.clone()));
+            truth.insert(idx_user(b"acct:", i), val);
+        }
+    }
+    r2_entries.sort_by(|a, b| a.1.cmp(&b.1));
+    let (mut img2_encrypted, run2) =
+        build_sealed_run(2, &r2_entries, &[(r2_range_lo, r2_range_hi)]);
+    // Encrypt run2 blocks in place using a deterministic block-dependent keystream.
+    for (slot, block) in img2_encrypted.chunks_exact_mut(BS).enumerate() {
+        let key_byte = ((slot as u32).wrapping_mul(37) ^ 0x5C) as u8;
+        for byte in block.iter_mut() {
+            *byte ^= key_byte;
+        }
+    }
+
+    // Layer 1 (newest sealed run): overwrites %3, resurrects 0210 & 0220 above
+    // run2's range deletion, tombstones %7.
+    let mut r3_entries = Vec::new();
+    for i in 0..550u32 {
+        if i == 210 || i == 220 {
+            let val = format!("resurrected-{i:04}").into_bytes();
+            r3_entries.push((Op::Put, idx_ikey(b"acct:", i), val.clone()));
+            truth.insert(idx_user(b"acct:", i), val);
+        } else if i.is_multiple_of(7) {
+            r3_entries.push((Op::Delete, idx_ikey(b"acct:", i), Vec::new()));
+            truth.remove(&idx_user(b"acct:", i));
+        } else if i.is_multiple_of(3) {
+            let val = format!("r3-{i:04}").into_bytes();
+            r3_entries.push((Op::Put, idx_ikey(b"acct:", i), val.clone()));
+            truth.insert(idx_user(b"acct:", i), val);
+        }
+    }
+    r3_entries.sort_by(|a, b| a.1.cmp(&b.1));
+    let (img3, run3) = build_sealed_run(3, &r3_entries, &[]);
+
+    // Layer 0 (newest in-memory memtable): range delete [0400, 0420), resurrect 0410,
+    // overwrite %11, tombstone %13, insert 550..600.
+    let mut mem = PrefixMemTable::new();
+    mem.delete_range(TABLE, &idx_user(b"acct:", 400), &idx_user(b"acct:", 420));
+    for i in 400..420u32 {
+        truth.remove(&idx_user(b"acct:", i));
+    }
+    mem.put_index(TABLE, b"acct:", b"0410", b"mem-resurrected-0410");
+    truth.insert(idx_user(b"acct:", 410), b"mem-resurrected-0410".to_vec());
+    for i in 0..600u32 {
+        if i >= 550 {
+            let suffix = format!("{i:04}");
+            let val = format!("mem-{i:04}").into_bytes();
+            mem.put_index(TABLE, b"acct:", suffix.as_bytes(), &val);
+            truth.insert(idx_user(b"acct:", i), val);
+        } else if (400..420).contains(&i) {
+            continue;
+        } else if i.is_multiple_of(13) {
+            let suffix = format!("{i:04}");
+            mem.delete_index(TABLE, b"acct:", suffix.as_bytes());
+            truth.remove(&idx_user(b"acct:", i));
+        } else if i.is_multiple_of(11) {
+            let suffix = format!("{i:04}");
+            let val = format!("mem-{i:04}").into_bytes();
+            mem.put_index(TABLE, b"acct:", suffix.as_bytes(), &val);
+            truth.insert(idx_user(b"acct:", i), val);
+        }
+    }
+
+    let blocks1 = Image {
+        bytes: &img1,
+        block_size: BS,
+    };
+    let raw_blocks2 = Image {
+        bytes: &img2_encrypted,
+        block_size: BS,
+    };
+    let dec_blocks2 = DecryptingBlocks::new(&raw_blocks2, |slot, buf| {
+        let key_byte = (slot.wrapping_mul(37) ^ 0x5C) as u8;
+        for byte in buf.iter_mut() {
+            *byte ^= key_byte;
+        }
+        Ok(())
+    });
+    let blocks3 = Image {
+        bytes: &img3,
+        block_size: BS,
+    };
+
+    let scan = PrefixScan::new()
+        .with_memtable(&mem)
+        .with_run(&run3, &blocks3)
+        .with_run(&run2, &dec_blocks2)
+        .with_run(&run1, &blocks1);
+
+    let mut scratch = PrefixScratch::new();
+    scratch.prepare(3, BS, 64, 64);
+
+    // 1. Verify exact sorted merge output matches ground truth entry-for-entry.
+    let mut got_rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    {
+        let mut cursor = scan
+            .cursor_index(TABLE, b"acct:", &mut scratch)
+            .expect("open prefix cursor");
+        while let Some((k, v)) = cursor.next_entry().expect("next prefix entry") {
+            got_rows.push((k.to_vec(), v.to_vec()));
+        }
+    }
+    let expected_rows: Vec<(Vec<u8>, Vec<u8>)> =
+        truth.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    assert_eq!(got_rows.len(), expected_rows.len());
+    assert_eq!(got_rows, expected_rows);
+    assert!(
+        got_rows.windows(2).all(|w| w[0].0 < w[1].0),
+        "merged prefix scan must be strictly ascending"
+    );
+
+    // 2. Verify exact lookups match ground truth across all 600 keys.
+    let exact_suffixes: Vec<String> = (0..600u32).map(|i| format!("{i:04}")).collect();
+    for (i, suffix) in exact_suffixes.iter().enumerate() {
+        let got = scan
+            .get_index_exact(TABLE, b"acct:", suffix.as_bytes(), &mut scratch)
+            .expect("exact lookup");
+        let want = truth.get(&idx_user(b"acct:", i as u32)).map(Vec::as_slice);
+        assert_eq!(got, want, "exact lookup mismatch for idx:acct:{suffix}");
+    }
+
+    // 3. Verify ZERO per-entry heap allocations across full prefix scan + exact
+    //    lookups once scratch buffers are warmed!
+    let expected_count = expected_rows.len();
+    let expected_checksum: u64 = expected_rows.iter().fold(0u64, |acc, (k, v)| {
+        let mut h = acc.wrapping_mul(31);
+        for &b in k.iter().chain(v.iter()) {
+            h = h.wrapping_mul(131).wrapping_add(u64::from(b));
+        }
+        h
+    });
+
+    let (scan_count, scan_checksum, exact_hits, allocs) = {
+        let _guard = ALLOC_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        ALLOCATOR.start_here();
+
+        let mut count = 0usize;
+        let mut checksum = 0u64;
+        {
+            let mut cursor = scan
+                .cursor_index(TABLE, b"acct:", &mut scratch)
+                .expect("zero-alloc cursor open");
+            while let Some((k, v)) = cursor.next_entry().expect("zero-alloc next_entry") {
+                count += 1;
+                checksum = checksum.wrapping_mul(31);
+                for &b in k.iter().chain(v.iter()) {
+                    checksum = checksum.wrapping_mul(131).wrapping_add(u64::from(b));
+                }
+            }
+        }
+
+        let mut hits = 0usize;
+        for suffix in exact_suffixes.iter().take(64) {
+            if scan
+                .get_index_exact(TABLE, b"acct:", suffix.as_bytes(), &mut scratch)
+                .expect("zero-alloc exact lookup")
+                .is_some()
+            {
+                hits += 1;
+            }
+        }
+
+        let allocs = ALLOCATOR.stop();
+        (count, checksum, hits, allocs)
+    };
+
+    assert_eq!(scan_count, expected_count);
+    assert_eq!(scan_checksum, expected_checksum);
+    assert!(exact_hits > 0);
+    assert_eq!(
+        allocs, 0,
+        "steady-state PrefixScan across memtable + 3 sealed runs (1 encrypted) allocated {allocs} times; expected 0"
+    );
+}

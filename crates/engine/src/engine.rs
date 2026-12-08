@@ -20,6 +20,7 @@ use zr_core::{
     PublishBuf, QueryCtx, ReadSet, Records, Refusal, RefusalCode, Release, Run, RunKind, StateRead,
     StateVersion, SubscriptionEnd, TableId, TableSpec, Timer, TimerPlan, Timestamp, limits,
 };
+use zr_state::TimerBudgetConfig;
 
 use crate::catchup::{
     CHECK_BIT, CatchUp, CaughtUp, EndAt, Job, Jobs, MAX_PASSES, Part, SPLICE_MAX,
@@ -220,6 +221,9 @@ pub struct EngineConfig {
     /// extracted and checked byte for byte against each command's routing key.
     /// Defaults to [`PartitionRule::WholeKey`].
     pub partition_rule: PartitionRule,
+    /// Per-tick CPU microsecond and timer-count budget applied when firing due
+    /// timers via [`Engine::tick_with_timer_clock`] (default `200` µs/tick).
+    pub timer_budget: TimerBudgetConfig,
 }
 
 impl EngineConfig {
@@ -270,6 +274,7 @@ impl Default for EngineConfig {
             max_timer_bytes: 64 << 10,
             idem_legacy_max_records: Some(65_536),
             partition_rule: PartitionRule::WholeKey,
+            timer_budget: TimerBudgetConfig::default(),
         }
     }
 }
@@ -3740,12 +3745,25 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         self.check();
         let poisoned = self.inside;
         self.inside = true;
-        let progress = self.advance();
+        let progress = self.advance(None);
         self.inside = poisoned;
         progress
     }
 
-    fn advance(&mut self) -> bool {
+    /// Drives the engine one step like [`Engine::tick`], enforcing
+    /// [`EngineConfig::timer_budget`] (`max_us_per_tick`, default `200` µs)
+    /// against elapsed microseconds sampled from `clock_us_fn` whenever due
+    /// timers fire.
+    pub fn tick_with_timer_clock(&mut self, mut clock_us_fn: impl FnMut() -> u64) -> bool {
+        self.check();
+        let poisoned = self.inside;
+        self.inside = true;
+        let progress = self.advance(Some(&mut clock_us_fn));
+        self.inside = poisoned;
+        progress
+    }
+
+    fn advance(&mut self, mut clock_us_fn: Option<&mut dyn FnMut() -> u64>) -> bool {
         if self.stopped.is_some() {
             return false;
         }
@@ -3795,6 +3813,11 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             self.run_after_commit();
             progress = true;
         }
+        let timer_limit = self
+            .cfg
+            .timer_burst
+            .min(self.cfg.timer_budget.max_timers_per_tick);
+        let mut timer_start_us: Option<u64> = None;
         let mut fired = 0;
         if self.waits_state() {
             // Nothing is decided until the state is taken again: the batch
@@ -3802,7 +3825,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             progress |= self.refuse_parked();
         } else {
             progress |= self.tables_turn();
-            fired = self.fire_timers(self.cfg.timer_burst);
+            fired = self.fire_timers_budgeted(timer_limit, &mut clock_us_fn, &mut timer_start_us);
             progress |= fired > 0;
         }
         if self.flying.is_empty()
@@ -3852,7 +3875,11 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                     // now, which is empty: no command goes ahead of them.
                     // Those that do not fit beside the ones ahead of them
                     // lead the batch after this one.
-                    self.fire_timers(self.cfg.timer_burst - fired);
+                    self.fire_timers_budgeted(
+                        timer_limit.saturating_sub(fired),
+                        &mut clock_us_fn,
+                        &mut timer_start_us,
+                    );
                     // A request set aside because its record did not fit the
                     // batch now has a new one, behind those timers.
                     self.reruns();
@@ -5218,7 +5245,19 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// for more commands (D419), or while a change of members is pending,
     /// whose batch set aside and group record go first.
     fn fire_timers(&mut self, budget: usize) -> usize {
+        let mut no_clock: Option<&mut dyn FnMut() -> u64> = None;
+        let mut no_start = None;
+        self.fire_timers_budgeted(budget, &mut no_clock, &mut no_start)
+    }
+
+    fn fire_timers_budgeted(
+        &mut self,
+        budget: usize,
+        clock_us_fn: &mut Option<&mut dyn FnMut() -> u64>,
+        timer_start_us: &mut Option<u64>,
+    ) -> usize {
         let mut fired = 0;
+        let max_us = self.cfg.timer_budget.max_us_per_tick;
         while fired < budget
             && self.batch_has_room()
             && !self.waits_state()
@@ -5227,6 +5266,13 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             let Some(timer) = self.due_timer().cloned() else {
                 break;
             };
+            if let Some(clock) = clock_us_fn.as_mut() {
+                let now_us = (**clock)();
+                let start = *timer_start_us.get_or_insert(now_us);
+                if now_us.saturating_sub(start) >= max_us {
+                    break;
+                }
+            }
             self.facts.clear();
             self.reply.clear();
             if self.tables.is_some() {

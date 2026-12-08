@@ -160,6 +160,7 @@ mod breakdown;
 mod catchup;
 mod config;
 pub mod dir_tools;
+pub mod drr;
 mod edge;
 mod error;
 pub mod fleet;
@@ -213,6 +214,7 @@ pub use config::{
     DEFAULT_VIEW_PIN_BYTES, LATENCY_CALL_SPIN, LATENCY_DISK_SPIN, LATENCY_LINK_SPIN, Profile,
     RuntimeConfig,
 };
+pub use drr::{DrrStats, PartitionDrr, namespace_for_tenant};
 pub use edge::{EdgeEvent, EdgePort, EdgeRelease, Notify, Origin};
 pub use error::{RuntimeError, RuntimeErrorCode, RuntimeErrorRow};
 pub use fleet::{FleetBlock, FleetError, FleetHintStats, FleetMember, FleetOpen, FleetRepair};
@@ -257,7 +259,10 @@ pub use transfer::{
     RemotePacingGrant, ServeOutcome, SweepHoldEvalParams, SweepHoldSink, TRANSFER_PACED_DETAIL,
     TransferChunkFrame, TransferDriverError, TransferStreamOffer,
 };
-pub use zr_base::{Histogram, Latency, SmallBytes};
+pub use zr_base::{
+    DrrConfig, DrrPushError, DrrScheduler, DrrTableFull, Histogram, Latency, NamespaceId,
+    NamespaceTagged, SmallBytes, TaggedCommand,
+};
 pub use zr_cluster::{
     AddressUse, AreaMark, ChangeAccepted, ChangeError, Config as ReplicaConfig,
     DEFAULT_CHANGE_HOLD, DEFAULT_INCARNATION_AUTO_WINDOW_MS, DEFAULT_MAX_UNSYNCED_AGE,
@@ -268,7 +273,10 @@ pub use zr_cluster::{
     TransferStatus, plan_drain_transfers, plan_leader_transfers, quorum,
 };
 pub use zr_core::{Promise, SinkEvent, SinkMode};
-pub use zr_engine::{Durability, EngineConfig, EngineStats, MissingBlob, Outcome};
+pub use zr_engine::{
+    DiskTimerWheel, DrainReport, Durability, EngineConfig, EngineStats, MissingBlob, Outcome,
+    TimerBudgetConfig, TimerRecord, TimerWheelConfig,
+};
 /// The lock that [`Storage::lock`] returns, held while a runtime runs, so
 /// that a storage of an application's own can name it.
 pub use zr_io::DirLock;

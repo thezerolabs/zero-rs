@@ -11,13 +11,14 @@ use std::sync::Arc;
 use std::sync::atomic::{Ordering, fence};
 use std::time::{Duration, Instant};
 
-use zr_base::mpsc;
+use zr_base::{TaggedCommand, mpsc};
 use zr_core::{App, Hooks, Nanos, PartitionId, Promise, Refusal, RefusalCode};
 use zr_engine::{Caller, Engine, EngineStats, Outcome};
 
 #[cfg(feature = "latency-breakdown")]
 use crate::breakdown::stamp_now;
 use crate::config::Profile;
+use crate::drr::{PartitionDrr, request_namespace};
 use crate::edge::{EdgeEvent, EdgeRelease};
 use crate::load::PartitionTables;
 use crate::request::{Request, Stamped, Token};
@@ -53,6 +54,9 @@ pub(crate) struct Partition<A: App, H: Hooks<A>> {
     shared: Arc<Shared<A>>,
     engine: Engine<A, Stamped<A>, H>,
     rx: mpsc::Receiver<Request<A>>,
+    /// Optional per-namespace Deficit Round-Robin scheduler sitting between
+    /// `rx` and `engine`.
+    drr: Option<PartitionDrr<Request<A>>>,
     /// Edges that were given something this turn and must be woken.
     touched: Vec<u32>,
     /// The edge request being decided (edge, generation, conn, request, arrival
@@ -144,11 +148,19 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         shared.parts[id as usize]
             .incarnation
             .store(engine.incarnation(), Ordering::Release);
+        let drr = shared.cfg.drr.map(|cfg| {
+            let cap = cfg
+                .max_namespaces
+                .saturating_mul(cfg.per_namespace_cap)
+                .min(shared.cfg.request_queue.max(cfg.per_namespace_cap));
+            PartitionDrr::with_item_capacity(cfg, cap)
+        });
         Partition {
             id,
             shared,
             engine,
             rx,
+            drr,
             touched: Vec::new(),
             current: None,
             taken: 0,
@@ -364,8 +376,10 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                     idle = 0;
                     continue;
                 };
+                let has_queued =
+                    !self.rx.is_empty() || self.drr.as_ref().is_some_and(|d| !d.is_empty());
                 let waiting = !res_clear
-                    || (can_take && !self.rx.is_empty())
+                    || (can_take && has_queued)
                     || me.catch_up.has_reports()
                     || self.tables.as_ref().is_some_and(PartitionTables::has_news)
                     || (self.system.is_some() && shared.system.has_news())
@@ -404,7 +418,9 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                 // Pairs with the fence in `PartShared::wake`: either this thread
                 // sees the request, or the sender sees that it sleeps, and how.
                 fence(Ordering::SeqCst);
-                let waiting = (can_take && !self.rx.is_empty())
+                let has_queued =
+                    !self.rx.is_empty() || self.drr.as_ref().is_some_and(|d| !d.is_empty());
+                let waiting = (can_take && has_queued)
                     || me.catch_up.has_reports()
                     || self.tables.as_ref().is_some_and(PartitionTables::has_news)
                     || (self.system.is_some() && shared.system.has_news())
@@ -744,32 +760,73 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             let appending = self.engine.is_appending();
             let (mut taken, mut embedded) = (0, 0);
             let mut intake_now: Option<Nanos> = None;
-            while taken < self.shared.cfg.intake_burst && self.engine.can_accept() {
-                let Some(request) = self.rx.pop() else { break };
-                #[cfg(feature = "latency-breakdown")]
-                self.stamp_dequeue_partition(&request);
-                if self.shared.parts[self.id as usize].taken() > self.sent_by_time {
-                    self.read_time();
-                    intake_now = None;
+            if self.drr.is_some() {
+                let pull_limit = self.shared.cfg.intake_burst.saturating_mul(4).max(64);
+                let mut pulled = 0usize;
+                while pulled < pull_limit {
+                    let Some(request) = self.rx.pop() else { break };
+                    pulled += 1;
+                    embedded += usize::from(from_embedding(&request));
+                    let ns = request_namespace(&request);
+                    let push_res = self
+                        .drr
+                        .as_mut()
+                        .expect("drr checked Some")
+                        .push(TaggedCommand::new(ns, request));
+                    if let Err(err) = push_res {
+                        let refusal = Refusal::overloaded(self.shared.cfg.engine.retry_after_ms);
+                        self.refuse(err.into_item(), refusal);
+                        worked = true;
+                    }
                 }
-                embedded += usize::from(from_embedding(&request));
-                self.offer(request, &mut intake_now);
-                taken += 1;
+                if pulled > 0 {
+                    self.shared.taken_from_queue(self.id, embedded);
+                }
+                while taken < self.shared.cfg.intake_burst && self.engine.can_accept() {
+                    let Some(tagged) = self.drr.as_mut().expect("drr checked Some").pop() else {
+                        break;
+                    };
+                    let request = tagged.item;
+                    #[cfg(feature = "latency-breakdown")]
+                    self.stamp_dequeue_partition(&request);
+                    if self.shared.parts[self.id as usize].taken() > self.sent_by_time {
+                        self.read_time();
+                        intake_now = None;
+                    }
+                    self.offer(request, &mut intake_now);
+                    taken += 1;
+                }
+                self.arriving |= appending && (pulled > 0 || taken > 0);
+                worked |= pulled > 0 || taken > 0;
+            } else {
+                while taken < self.shared.cfg.intake_burst && self.engine.can_accept() {
+                    let Some(request) = self.rx.pop() else { break };
+                    #[cfg(feature = "latency-breakdown")]
+                    self.stamp_dequeue_partition(&request);
+                    if self.shared.parts[self.id as usize].taken() > self.sent_by_time {
+                        self.read_time();
+                        intake_now = None;
+                    }
+                    embedded += usize::from(from_embedding(&request));
+                    self.offer(request, &mut intake_now);
+                    taken += 1;
+                }
+                if taken > 0 {
+                    // The places of the embedding program's requests come back,
+                    // once for the turn.
+                    self.shared.taken_from_queue(self.id, embedded);
+                }
+                self.arriving |= appending && taken > 0;
+                worked |= taken > 0;
             }
-            if taken > 0 {
-                // The places of the embedding program's requests come back,
-                // once for the turn.
-                self.shared.taken_from_queue(self.id, embedded);
-            }
-            self.arriving |= appending && taken > 0;
-            worked |= taken > 0;
         }
         if self.system.is_some() {
             // The system records written meanwhile go into the batch being
             // built, as the requests just taken do.
             worked |= self.take_system_writes();
         }
-        worked |= self.engine.tick();
+        let clock = &self.shared.clock;
+        worked |= self.engine.tick_with_timer_clock(|| clock.now() / 1_000);
         if self.system.is_some() {
             worked |= self.system_after_tick();
         }
@@ -1371,6 +1428,9 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         // From here on senders are told at the door that the partition
         // stopped, and whoever is in the queue is told so here.
         let mut left = Vec::new();
+        if let Some(drr) = &mut self.drr {
+            drr.drain_all(|tagged| left.push(tagged.item));
+        }
         self.rx.close(|request| left.push(request));
         for request in left {
             let refusal = Refusal::new(RefusalCode::Stopped, reason.clone());
@@ -1409,6 +1469,9 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         // From here on senders are refused at the door, and whatever is in
         // the queue is refused here.
         let mut left = Vec::new();
+        if let Some(drr) = &mut self.drr {
+            drr.drain_all(|tagged| left.push(tagged.item));
+        }
         self.rx.close(|request| left.push(request));
         // Each under a guard of its own: a request that cannot be answered
         // does not take the answers of the rest with it. What failed is

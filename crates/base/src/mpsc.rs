@@ -7,6 +7,7 @@
 
 use std::mem::MaybeUninit;
 
+pub use crate::drr::{NamespaceTagged, TaggedCommand, tagged_channel};
 use crate::pad::CachePadded;
 use crate::sync::{Arc, AtomicU64, Ordering, UnsafeCell, owned_u64, spin_loop};
 

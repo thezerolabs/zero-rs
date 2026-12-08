@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use zr_base::DrrConfig;
 use zr_core::{PartitionRule, SinkMode};
 use zr_engine::EngineConfig;
 use zr_io::MAX_WRITES_IN_FLIGHT;
@@ -504,6 +505,15 @@ pub struct RuntimeConfig {
     /// records `log_writes_in_flight` in
     /// [`Health::refused`](crate::Health::refused).
     pub log_writes_in_flight: usize,
+    /// Optional per-[`NamespaceId`](zr_base::NamespaceId) Deficit Round-Robin
+    /// (DRR) fair queuing settings for each partition's MPSC intake ring.
+    ///
+    /// When `None` (the default), partitions drain their MPSC ring in strict
+    /// arrival order. When `Some`, each partition stages bursts into a
+    /// pre-allocated [`zr_base::DrrScheduler`] with zero hot-path allocations so
+    /// a flooding namespace cannot starve quiet namespaces sharing the same
+    /// partition.
+    pub drr: Option<DrrConfig>,
 }
 
 impl Default for RuntimeConfig {
@@ -563,6 +573,7 @@ impl Default for RuntimeConfig {
             export_bytes: None,
             disk_log_max_batches: None,
             log_writes_in_flight: 1,
+            drr: None,
         }
     }
 }
@@ -614,6 +625,16 @@ impl RuntimeConfig {
                 "log_writes_in_flight must be between 1 and {MAX_WRITES_IN_FLIGHT}; it is {}",
                 self.log_writes_in_flight
             )));
+        }
+        Ok(())
+    }
+
+    /// Checks optional [`drr`](Self::drr) configuration when enabled.
+    pub(crate) fn check_drr(&self) -> Result<(), RuntimeError> {
+        if let Some(drr) = self.drr
+            && let Err(why) = drr.validate()
+        {
+            return Err(RuntimeError::Config(why.to_string()));
         }
         Ok(())
     }

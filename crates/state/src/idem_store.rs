@@ -1,0 +1,1084 @@
+//! TTL-bounded idempotency store with a bounded hot RAM ring, partitioned
+//! counting Bloom filter, and automatic `zr-state` spillover.
+//!
+//! Instead of growing an unbounded in-RAM idempotency map, [`TtlIdempotencyStore`]
+//! holds the most recent `ram_capacity` entries in a fixed-capacity ring buffer
+//! backed by a zero-allocation open-addressing index and a fixed-size
+//! partitioned counting Bloom filter ([`CountingBloomFilter`]) for O(1) negative
+//! lookups.
+//!
+//! When the hot RAM ring rotates over an unexpired entry, that entry spills
+//! automatically into `zr-state` under:
+//! - Primary entry key: `idem:<namespace_id: 16 BE><key_32: 32 bytes>` (53 bytes)
+//! - Expiry index key:  `idem_exp:<expires_at_ms: 8 BE><key_32: 32 bytes><namespace_id: 16 BE>` (65 bytes)
+//!
+//! Expired entries are reclaimed both lazily on lookup and in bounded batches
+//! via [`TtlIdempotencyStore::expire_batch`].
+
+use std::ops::Bound;
+
+use sha2::{Digest, Sha256};
+use zr_base::NamespaceId;
+use zr_core::{IdemKey, KeyRange, Lsn, StateStore, StoreError, TableId, TableSpec};
+
+/// Sentinel value for unoccupied slots in the RAM ring hash index.
+const NONE: u32 = u32::MAX;
+
+/// Default dedicated `zr-state` [`TableId`] for spilled idempotency entries.
+pub const IDEM_TABLE_ID: TableId = TableId(0xFF02);
+
+/// Key prefix for spilled idempotency entries: `idem:`.
+pub const IDEM_KEY_PREFIX: &[u8] = b"idem:";
+
+/// Fixed byte length of a primary idempotency key: `5 + 16 + 32 = 53` bytes.
+pub const IDEM_KEY_LEN: usize = 53;
+
+/// Key prefix for idempotency expiry index entries: `idem_exp:`.
+pub const IDEM_EXP_PREFIX: &[u8] = b"idem_exp:";
+
+/// Exclusive upper bound immediately following [`IDEM_EXP_PREFIX`].
+pub const IDEM_EXP_END: &[u8] = b"idem_exp;";
+
+/// Fixed byte length of an expiry index key: `9 + 8 + 32 + 16 = 65` bytes.
+pub const IDEM_EXP_KEY_LEN: usize = 65;
+
+/// Default idempotency TTL: 24 hours (`86_400_000` ms).
+pub const DEFAULT_IDEM_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
+
+/// Default capacity of the hot RAM ring in entries.
+pub const DEFAULT_IDEM_RAM_CAPACITY: usize = 4_096;
+
+/// Default number of disjoint partitions in [`CountingBloomFilter`].
+pub const DEFAULT_BLOOM_PARTITIONS: usize = 4;
+
+/// Default number of 1-byte saturating counters per Bloom partition (64 KiB
+/// total across 4 partitions).
+pub const DEFAULT_BLOOM_SLICE_COUNTERS: usize = 16_384;
+
+/// Binary value version for spilled idempotency entries.
+const VALUE_VERSION: u8 = 1;
+
+/// Fixed value header length: `1 (version) + 8 (expires_at_ms) + 8 (lsn) + 4 (reply len)`.
+const VALUE_HEADER_LEN: usize = 21;
+
+/// Maximum retained capacity for a reused reply buffer inside a RAM ring slot
+/// before shrinking back down after an unusually large reply.
+const REPLY_BUF_SHRINK_THRESHOLD: usize = 4_096;
+
+/// Returns a recommended [`TableSpec`] for storing spilled idempotency entries
+/// in `zr-state`.
+pub fn idem_table_spec(table: TableId) -> TableSpec {
+    TableSpec::records(table, "idempotency").filter_bits(10)
+}
+
+/// Derives a deterministic 32-byte key from `(idem_key, routing_key, scope)`
+/// using SHA-256, suitable for [`TtlIdempotencyStore`].
+pub fn derive_idem_key_32(idem_key: IdemKey, routing_key: &[u8], scope: Option<&[u8]>) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"zr-idem-v1:");
+    hasher.update(idem_key.0.to_be_bytes());
+    hasher.update((routing_key.len() as u64).to_be_bytes());
+    hasher.update(routing_key);
+    match scope {
+        Some(s) => {
+            hasher.update([1u8]);
+            hasher.update((s.len() as u64).to_be_bytes());
+            hasher.update(s);
+        }
+        None => {
+            hasher.update([0u8]);
+        }
+    }
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// Encodes `(namespace_id, key_32)` into the 53-byte spillover key
+/// `idem:<namespace_id: 16 BE><key_32: 32 bytes>`.
+#[inline]
+pub fn encode_idem_key(namespace_id: NamespaceId, key_32: &[u8; 32]) -> [u8; IDEM_KEY_LEN] {
+    let mut out = [0u8; IDEM_KEY_LEN];
+    out[..5].copy_from_slice(IDEM_KEY_PREFIX);
+    out[5..21].copy_from_slice(&namespace_id.to_be_bytes());
+    out[21..53].copy_from_slice(key_32);
+    out
+}
+
+/// Decodes a 53-byte primary idempotency key into `(namespace_id, key_32)`.
+#[inline]
+pub fn decode_idem_key(key: &[u8]) -> Option<(NamespaceId, [u8; 32])> {
+    if key.len() != IDEM_KEY_LEN || &key[..5] != IDEM_KEY_PREFIX {
+        return None;
+    }
+    let ns = NamespaceId::from_slice(&key[5..21])?;
+    let mut k32 = [0u8; 32];
+    k32.copy_from_slice(&key[21..53]);
+    Some((ns, k32))
+}
+
+/// Encodes `(expires_at_ms, key_32, namespace_id)` into the 65-byte expiry
+/// index key `idem_exp:<expires_at_ms: 8 BE><key_32: 32 bytes><namespace_id: 16 BE>`.
+#[inline]
+pub fn encode_idem_exp_key(
+    expires_at_ms: u64,
+    key_32: &[u8; 32],
+    namespace_id: NamespaceId,
+) -> [u8; IDEM_EXP_KEY_LEN] {
+    let mut out = [0u8; IDEM_EXP_KEY_LEN];
+    out[..9].copy_from_slice(IDEM_EXP_PREFIX);
+    out[9..17].copy_from_slice(&expires_at_ms.to_be_bytes());
+    out[17..49].copy_from_slice(key_32);
+    out[49..65].copy_from_slice(&namespace_id.to_be_bytes());
+    out
+}
+
+/// Decodes a 65-byte expiry index key into `(expires_at_ms, key_32, namespace_id)`.
+#[inline]
+pub fn decode_idem_exp_key(key: &[u8]) -> Option<(u64, [u8; 32], NamespaceId)> {
+    if key.len() != IDEM_EXP_KEY_LEN || &key[..9] != IDEM_EXP_PREFIX {
+        return None;
+    }
+    let mut exp = [0u8; 8];
+    exp.copy_from_slice(&key[9..17]);
+    let mut k32 = [0u8; 32];
+    k32.copy_from_slice(&key[17..49]);
+    let ns = NamespaceId::from_slice(&key[49..65])?;
+    Some((u64::from_be_bytes(exp), k32, ns))
+}
+
+fn encode_value_into(
+    expires_at_ms: u64,
+    lsn: Lsn,
+    reply: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), StoreError> {
+    let rlen = u32::try_from(reply.len())
+        .map_err(|_| StoreError::Invalid("idempotency reply exceeds u32::MAX bytes".into()))?;
+    out.clear();
+    out.reserve(VALUE_HEADER_LEN + reply.len());
+    out.push(VALUE_VERSION);
+    out.extend_from_slice(&expires_at_ms.to_be_bytes());
+    out.extend_from_slice(&lsn.0.to_be_bytes());
+    out.extend_from_slice(&rlen.to_be_bytes());
+    out.extend_from_slice(reply);
+    Ok(())
+}
+
+fn decode_value(bytes: &[u8]) -> Result<(u64, Lsn, Vec<u8>), StoreError> {
+    if bytes.len() < VALUE_HEADER_LEN {
+        return Err(StoreError::Corrupt(
+            "truncated idempotency spillover value".into(),
+        ));
+    }
+    if bytes[0] != VALUE_VERSION {
+        return Err(StoreError::Corrupt(format!(
+            "unsupported idempotency spillover value version {}",
+            bytes[0]
+        )));
+    }
+    let expires_at_ms = u64::from_be_bytes([
+        bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8],
+    ]);
+    let lsn = Lsn(u64::from_be_bytes([
+        bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15], bytes[16],
+    ]));
+    let rlen = u32::from_be_bytes([bytes[17], bytes[18], bytes[19], bytes[20]]) as usize;
+    let expected = VALUE_HEADER_LEN
+        .checked_add(rlen)
+        .ok_or_else(|| StoreError::Corrupt("idempotency spillover reply length overflow".into()))?;
+    if bytes.len() != expected {
+        return Err(StoreError::Corrupt(
+            "idempotency spillover reply length mismatch".into(),
+        ));
+    }
+    Ok((
+        expires_at_ms,
+        lsn,
+        bytes[VALUE_HEADER_LEN..expected].to_vec(),
+    ))
+}
+
+fn decode_value_expiry(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() < VALUE_HEADER_LEN || bytes[0] != VALUE_VERSION {
+        return None;
+    }
+    Some(u64::from_be_bytes([
+        bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8],
+    ]))
+}
+
+/// Fixed-memory partitioned counting Bloom filter using 1-byte saturating
+/// counters.
+///
+/// Each key hashes into one slot per disjoint partition (`0..partitions`).
+/// Counters saturate at `255` and never decrement from `255`, preserving the
+/// zero-false-negative invariant across insertions and removals.
+#[derive(Clone, Debug)]
+pub struct CountingBloomFilter {
+    partitions: usize,
+    slice_len: usize,
+    slice_mask: usize,
+    counters: Box<[u8]>,
+}
+
+impl CountingBloomFilter {
+    /// Creates a new zeroed partitioned counting Bloom filter.
+    ///
+    /// `partitions` is clamped to at least `1`; `slice_counters` is rounded up
+    /// to a power of two (minimum `64`).
+    pub fn new(partitions: usize, slice_counters: usize) -> Self {
+        let partitions = partitions.max(1);
+        let slice_len = slice_counters.max(64).next_power_of_two();
+        let counters = vec![0u8; partitions.saturating_mul(slice_len)].into_boxed_slice();
+        Self {
+            partitions,
+            slice_len,
+            slice_mask: slice_len - 1,
+            counters,
+        }
+    }
+
+    /// Total heap bytes occupied by the counter array.
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        self.counters.len()
+    }
+
+    /// Number of disjoint hash partitions.
+    #[inline]
+    pub const fn partitions(&self) -> usize {
+        self.partitions
+    }
+
+    /// Resets every counter back to zero.
+    pub fn clear(&mut self) {
+        self.counters.fill(0);
+    }
+
+    /// Increments the filter's counters for `(namespace_id, key_32)`.
+    pub fn insert(&mut self, namespace_id: NamespaceId, key_32: &[u8; 32]) {
+        let (h1, h2) = hash_pair(namespace_id, key_32);
+        for p in 0..self.partitions {
+            let offset = (h1.wrapping_add((p as u64).wrapping_mul(h2)) as usize) & self.slice_mask;
+            let idx = p * self.slice_len + offset;
+            self.counters[idx] = self.counters[idx].saturating_add(1);
+        }
+    }
+
+    /// Decrements the filter's counters for `(namespace_id, key_32)` unless a
+    /// counter has saturated at `255`.
+    pub fn remove(&mut self, namespace_id: NamespaceId, key_32: &[u8; 32]) {
+        let (h1, h2) = hash_pair(namespace_id, key_32);
+        for p in 0..self.partitions {
+            let offset = (h1.wrapping_add((p as u64).wrapping_mul(h2)) as usize) & self.slice_mask;
+            let idx = p * self.slice_len + offset;
+            let c = self.counters[idx];
+            if c > 0 && c < u8::MAX {
+                self.counters[idx] = c - 1;
+            }
+        }
+    }
+
+    /// Returns `false` if `(namespace_id, key_32)` is definitely absent, or
+    /// `true` if it may be present in RAM or spillover.
+    #[inline]
+    pub fn may_contain(&self, namespace_id: NamespaceId, key_32: &[u8; 32]) -> bool {
+        let (h1, h2) = hash_pair(namespace_id, key_32);
+        for p in 0..self.partitions {
+            let offset = (h1.wrapping_add((p as u64).wrapping_mul(h2)) as usize) & self.slice_mask;
+            if self.counters[p * self.slice_len + offset] == 0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[inline]
+fn mix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn hash_pair(namespace_id: NamespaceId, key_32: &[u8; 32]) -> (u64, u64) {
+    let ns_lo = namespace_id.get() as u64;
+    let ns_hi = (namespace_id.get() >> 64) as u64;
+    let k0 = u64::from_le_bytes([
+        key_32[0], key_32[1], key_32[2], key_32[3], key_32[4], key_32[5], key_32[6], key_32[7],
+    ]);
+    let k1 = u64::from_le_bytes([
+        key_32[8], key_32[9], key_32[10], key_32[11], key_32[12], key_32[13], key_32[14],
+        key_32[15],
+    ]);
+    let k2 = u64::from_le_bytes([
+        key_32[16], key_32[17], key_32[18], key_32[19], key_32[20], key_32[21], key_32[22],
+        key_32[23],
+    ]);
+    let k3 = u64::from_le_bytes([
+        key_32[24], key_32[25], key_32[26], key_32[27], key_32[28], key_32[29], key_32[30],
+        key_32[31],
+    ]);
+    let h1 = mix64(ns_lo ^ k0 ^ k2.rotate_left(17) ^ 0x9e37_79b9_7f4a_7c15);
+    let h2 = mix64(ns_hi ^ k1 ^ k3.rotate_left(29) ^ 0x517c_c1b7_2722_0a95) | 1;
+    (h1, h2)
+}
+
+/// Configuration for [`TtlIdempotencyStore`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TtlIdemConfig {
+    /// Dedicated `zr-state` table storing spilled entries and expiry keys.
+    pub table: TableId,
+    /// Maximum number of recent entries kept in the bounded hot RAM ring.
+    pub ram_capacity: usize,
+    /// Default entry time-to-live in milliseconds (default 24 hours).
+    pub ttl_ms: u64,
+    /// Number of disjoint hash partitions in the counting Bloom filter.
+    pub bloom_partitions: usize,
+    /// Number of 1-byte saturating counters per Bloom partition.
+    pub bloom_slice_counters: usize,
+}
+
+impl Default for TtlIdemConfig {
+    fn default() -> Self {
+        Self {
+            table: IDEM_TABLE_ID,
+            ram_capacity: DEFAULT_IDEM_RAM_CAPACITY,
+            ttl_ms: DEFAULT_IDEM_TTL_MS,
+            bloom_partitions: DEFAULT_BLOOM_PARTITIONS,
+            bloom_slice_counters: DEFAULT_BLOOM_SLICE_COUNTERS,
+        }
+    }
+}
+
+/// Cached duplicate entry returned by [`TtlIdempotencyStore::get`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdemHit {
+    /// Log sequence number of the original recorded command.
+    pub lsn: Lsn,
+    /// Millisecond timestamp when this entry expires.
+    pub expires_at_ms: u64,
+    /// Cached encoded reply bytes.
+    pub reply: Vec<u8>,
+    /// `true` when satisfied from `zr-state` spillover rather than the hot RAM
+    /// ring.
+    pub from_spillover: bool,
+}
+
+/// Cumulative observability counters for [`TtlIdempotencyStore`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TtlIdemStats {
+    /// Duplicate hits served directly from the hot RAM ring.
+    pub ram_hits: u64,
+    /// Duplicate hits served from `zr-state` spillover.
+    pub spillover_hits: u64,
+    /// Negative lookups filtered in O(1) by the counting Bloom filter without
+    /// touching `zr-state`.
+    pub bloom_negatives: u64,
+    /// Bloom filter false positives that checked `zr-state` and found no entry.
+    pub bloom_false_positives: u64,
+    /// Entries spilled from the hot RAM ring into `zr-state`.
+    pub spilled_total: u64,
+    /// Expired entries reclaimed lazily during [`TtlIdempotencyStore::get`].
+    pub lazy_expirations: u64,
+    /// Expired spillover entries reclaimed by [`TtlIdempotencyStore::expire_batch`].
+    pub batch_expirations: u64,
+    /// Expired hot RAM entries dropped on ring rotation without touching disk.
+    pub ram_expirations: u64,
+}
+
+/// One pre-allocated slot in the hot RAM ring.
+#[derive(Debug, Default)]
+struct RamSlot {
+    occupied: bool,
+    namespace_id: NamespaceId,
+    key: [u8; 32],
+    expires_at_ms: u64,
+    lsn: Lsn,
+    reply: Vec<u8>,
+}
+
+/// TTL-bounded idempotency store combining a fixed-capacity hot RAM ring, a
+/// partitioned counting Bloom filter, and automatic `zr-state` spillover.
+#[derive(Debug)]
+pub struct TtlIdempotencyStore {
+    config: TtlIdemConfig,
+    bloom: CountingBloomFilter,
+    /// Fixed-capacity hot RAM ring slots (`len == config.ram_capacity`).
+    ring: Vec<RamSlot>,
+    /// Fixed-capacity open-addressing index (`(ns, key_32) -> ring slot index`),
+    /// always a power of two with load factor `<= 0.5` and backward-shift delete.
+    index_table: Box<[u32]>,
+    index_mask: usize,
+    ring_cursor: usize,
+    ram_live: usize,
+    ram_reply_bytes: usize,
+    /// Number of expiry index keys currently live in `zr-state` spillover.
+    spilled_count: u64,
+    stats: TtlIdemStats,
+    /// Reusable scratch buffer for encoding and decoding `zr-state` values.
+    scratch_val: Vec<u8>,
+}
+
+impl TtlIdempotencyStore {
+    /// Creates a new TTL-bounded idempotency store with pre-allocated hot RAM
+    /// ring, fixed open-addressing index, and partitioned counting Bloom filter.
+    pub fn new(mut config: TtlIdemConfig) -> Self {
+        config.ram_capacity = config.ram_capacity.min(NONE as usize - 1);
+        let bloom = CountingBloomFilter::new(config.bloom_partitions, config.bloom_slice_counters);
+        let mut ring = Vec::with_capacity(config.ram_capacity);
+        for _ in 0..config.ram_capacity {
+            ring.push(RamSlot::default());
+        }
+        let index_len = config
+            .ram_capacity
+            .saturating_mul(2)
+            .max(4)
+            .next_power_of_two();
+        let index_table = vec![NONE; index_len].into_boxed_slice();
+        Self {
+            config,
+            bloom,
+            ring,
+            index_table,
+            index_mask: index_len - 1,
+            ring_cursor: 0,
+            ram_live: 0,
+            ram_reply_bytes: 0,
+            spilled_count: 0,
+            stats: TtlIdemStats::default(),
+            scratch_val: Vec::with_capacity(256),
+        }
+    }
+
+    /// Rebuilds the in-RAM counting Bloom filter and `spilled_count` by
+    /// scanning persisted `idem_exp:` index keys in `store` (used after crash or
+    /// restart). Returns the number of unexpired entries discovered on disk.
+    pub fn recover<S: StateStore>(&mut self, store: &S, now_ms: u64) -> Result<usize, StoreError> {
+        self.clear_ram();
+        self.bloom.clear();
+        self.spilled_count = 0;
+
+        let version = store.version();
+        let mut unexpired = 0usize;
+        let range = KeyRange::between(IDEM_EXP_PREFIX, IDEM_EXP_END);
+        let _ = version.range(self.config.table, range, usize::MAX, &mut |k, _| {
+            if let Some((expires_at_ms, key_32, ns)) = decode_idem_exp_key(k) {
+                self.bloom.insert(ns, &key_32);
+                self.spilled_count += 1;
+                if expires_at_ms > now_ms {
+                    unexpired += 1;
+                }
+            }
+        })?;
+        Ok(unexpired)
+    }
+
+    /// Returns the store's active configuration.
+    #[inline]
+    pub const fn config(&self) -> TtlIdemConfig {
+        self.config
+    }
+
+    /// Number of currently live entries held in the hot RAM ring.
+    #[inline]
+    pub const fn ram_len(&self) -> usize {
+        self.ram_live
+    }
+
+    /// Configured maximum capacity of the hot RAM ring.
+    #[inline]
+    pub const fn ram_capacity(&self) -> usize {
+        self.config.ram_capacity
+    }
+
+    /// Number of spilled expiry records currently tracked in `zr-state`.
+    #[inline]
+    pub const fn spilled_count(&self) -> u64 {
+        self.spilled_count
+    }
+
+    /// Fixed byte size of the partitioned counting Bloom filter.
+    #[inline]
+    pub fn bloom_bytes(&self) -> usize {
+        self.bloom.byte_len()
+    }
+
+    /// Total cached reply bytes currently held inside the hot RAM ring.
+    #[inline]
+    pub const fn ram_reply_bytes(&self) -> usize {
+        self.ram_reply_bytes
+    }
+
+    /// Estimated total RAM footprint in bytes across the hot RAM ring, index
+    /// table, reply buffers, and counting Bloom filter.
+    pub fn estimated_ram_bytes(&self) -> usize {
+        let ring_struct_bytes = self.ring.capacity() * std::mem::size_of::<RamSlot>();
+        let index_bytes = self.index_table.len() * std::mem::size_of::<u32>();
+        let reply_cap_bytes: usize = self.ring.iter().map(|s| s.reply.capacity()).sum();
+        ring_struct_bytes
+            .saturating_add(index_bytes)
+            .saturating_add(reply_cap_bytes)
+            .saturating_add(self.bloom.byte_len())
+            .saturating_add(self.scratch_val.capacity())
+    }
+
+    /// Returns cumulative observability counters.
+    #[inline]
+    pub const fn stats(&self) -> TtlIdemStats {
+        self.stats
+    }
+
+    /// Records `(namespace_id, key_32) -> reply` using the configured default
+    /// [`TtlIdemConfig::ttl_ms`].
+    pub fn record<S: StateStore>(
+        &mut self,
+        store: &mut S,
+        namespace_id: NamespaceId,
+        key_32: [u8; 32],
+        lsn: Lsn,
+        reply: &[u8],
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.record_with_ttl(
+            store,
+            namespace_id,
+            key_32,
+            lsn,
+            reply,
+            now_ms,
+            self.config.ttl_ms,
+        )
+    }
+
+    /// Records `(namespace_id, key_32) -> reply` with an explicit `ttl_ms`.
+    ///
+    /// Entries with `ttl_ms == 0` are immediately expired and ignored. When the
+    /// hot RAM ring rotates over an existing unexpired entry, that entry spills
+    /// automatically into `zr-state`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "explicit key, namespace, LSN, reply, timestamp, and TTL"
+    )]
+    pub fn record_with_ttl<S: StateStore>(
+        &mut self,
+        store: &mut S,
+        namespace_id: NamespaceId,
+        key_32: [u8; 32],
+        lsn: Lsn,
+        reply: &[u8],
+        now_ms: u64,
+        ttl_ms: u64,
+    ) -> Result<(), StoreError> {
+        if ttl_ms == 0 {
+            return Ok(());
+        }
+        let expires_at_ms = now_ms.saturating_add(ttl_ms);
+
+        // If RAM capacity is 0, write directly to `zr-state` spillover.
+        if self.config.ram_capacity == 0 {
+            self.spill_to_store(store, namespace_id, &key_32, expires_at_ms, lsn, reply)?;
+            self.bloom.insert(namespace_id, &key_32);
+            return Ok(());
+        }
+
+        // Update in place if this key is already resident in the hot RAM ring.
+        if let Ok((_, slot_idx)) = self.find_ram_probe(namespace_id, &key_32) {
+            let slot = &mut self.ring[slot_idx as usize];
+            self.ram_reply_bytes = self.ram_reply_bytes.saturating_sub(slot.reply.len());
+            slot.expires_at_ms = expires_at_ms;
+            slot.lsn = lsn;
+            write_reusable_reply(&mut slot.reply, reply);
+            self.ram_reply_bytes = self.ram_reply_bytes.saturating_add(slot.reply.len());
+            return Ok(());
+        }
+
+        // Rotate the next slot in the hot RAM ring.
+        let cursor = self.ring_cursor;
+        if self.ring[cursor].occupied {
+            let old_ns = self.ring[cursor].namespace_id;
+            let old_key = self.ring[cursor].key;
+            let old_exp = self.ring[cursor].expires_at_ms;
+            let old_lsn = self.ring[cursor].lsn;
+
+            if old_exp > now_ms {
+                // Unexpired entry rotates out of RAM -> spill durably into `zr-state`.
+                // Clone reply bytes only for the spill write, keeping the slot's
+                // buffer reusable; the Bloom count transfers from RAM to spillover.
+                let old_reply = self.ring[cursor].reply.clone();
+                self.spill_to_store(store, old_ns, &old_key, old_exp, old_lsn, &old_reply)?;
+            } else {
+                // Already expired: drop without touching disk and decrement Bloom.
+                self.bloom.remove(old_ns, &old_key);
+                self.stats.ram_expirations += 1;
+            }
+
+            if let Ok((pos, _)) = self.find_ram_probe(old_ns, &old_key) {
+                self.delete_ram_hash_at(pos);
+            }
+            self.ram_reply_bytes = self
+                .ram_reply_bytes
+                .saturating_sub(self.ring[cursor].reply.len());
+            self.ring[cursor].occupied = false;
+            self.ram_live -= 1;
+        }
+
+        // Insert new entry into `ring[cursor]`.
+        let empty_pos = match self.find_ram_probe(namespace_id, &key_32) {
+            Err(pos) => pos,
+            Ok((pos, _)) => pos,
+        };
+        let slot = &mut self.ring[cursor];
+        slot.occupied = true;
+        slot.namespace_id = namespace_id;
+        slot.key = key_32;
+        slot.expires_at_ms = expires_at_ms;
+        slot.lsn = lsn;
+        write_reusable_reply(&mut slot.reply, reply);
+        self.index_table[empty_pos] = cursor as u32;
+        self.ram_live += 1;
+        self.ram_reply_bytes = self.ram_reply_bytes.saturating_add(slot.reply.len());
+        self.bloom.insert(namespace_id, &key_32);
+
+        self.ring_cursor = (cursor + 1) % self.config.ram_capacity;
+        Ok(())
+    }
+
+    /// Looks up `(namespace_id, key_32)` at `now_ms`.
+    ///
+    /// Checks the counting Bloom filter first (O(1) negative fast path), then
+    /// the hot RAM ring, and finally `zr-state` spillover. Lazily expires and
+    /// reclaims any entry whose `expires_at_ms <= now_ms`.
+    pub fn get<S: StateStore>(
+        &mut self,
+        store: &mut S,
+        namespace_id: NamespaceId,
+        key_32: [u8; 32],
+        now_ms: u64,
+    ) -> Result<Option<IdemHit>, StoreError> {
+        if !self.bloom.may_contain(namespace_id, &key_32) {
+            self.stats.bloom_negatives += 1;
+            return Ok(None);
+        }
+
+        // 1. Hot RAM ring lookup.
+        if self.config.ram_capacity > 0
+            && let Ok((pos, slot_idx)) = self.find_ram_probe(namespace_id, &key_32)
+        {
+            let idx = slot_idx as usize;
+            if self.ring[idx].expires_at_ms > now_ms {
+                self.stats.ram_hits += 1;
+                return Ok(Some(IdemHit {
+                    lsn: self.ring[idx].lsn,
+                    expires_at_ms: self.ring[idx].expires_at_ms,
+                    reply: self.ring[idx].reply.clone(),
+                    from_spillover: false,
+                }));
+            }
+            // Lazy expiration in RAM.
+            self.delete_ram_hash_at(pos);
+            self.ram_reply_bytes = self
+                .ram_reply_bytes
+                .saturating_sub(self.ring[idx].reply.len());
+            self.ring[idx].occupied = false;
+            self.ring[idx].reply.clear();
+            self.ram_live -= 1;
+            self.bloom.remove(namespace_id, &key_32);
+            self.stats.lazy_expirations += 1;
+            return Ok(None);
+        }
+
+        // 2. Spillover lookup in `zr-state` (only if anything has spilled).
+        if self.spilled_count == 0 {
+            self.stats.bloom_false_positives += 1;
+            return Ok(None);
+        }
+
+        let idem_key = encode_idem_key(namespace_id, &key_32);
+        self.scratch_val.clear();
+        let found = store
+            .version()
+            .get(self.config.table, &idem_key, &mut self.scratch_val)?;
+        if !found {
+            self.stats.bloom_false_positives += 1;
+            return Ok(None);
+        }
+
+        let (expires_at_ms, lsn, reply) = decode_value(&self.scratch_val)?;
+        if expires_at_ms > now_ms {
+            self.stats.spillover_hits += 1;
+            return Ok(Some(IdemHit {
+                lsn,
+                expires_at_ms,
+                reply,
+                from_spillover: true,
+            }));
+        }
+
+        // Lazy expiration in spillover: delete both primary and expiry index keys.
+        let exp_key = encode_idem_exp_key(expires_at_ms, &key_32, namespace_id);
+        let next_lsn = Lsn(store.position().0.saturating_add(1));
+        let Some(writer) = store.record(next_lsn) else {
+            return Err(StoreError::Invalid(
+                "state store refused lazy idempotency expiry deletion".into(),
+            ));
+        };
+        writer.delete(self.config.table, &idem_key);
+        writer.delete(self.config.table, &exp_key);
+        store.publish();
+
+        self.bloom.remove(namespace_id, &key_32);
+        self.spilled_count = self.spilled_count.saturating_sub(1);
+        self.stats.lazy_expirations += 1;
+        Ok(None)
+    }
+
+    /// Read-only lookup of `(namespace_id, key_32)` at `now_ms` without
+    /// mutating RAM or `zr-state` (expired entries return `Ok(None)`).
+    pub fn peek<S: StateStore>(
+        &self,
+        store: &S,
+        namespace_id: NamespaceId,
+        key_32: [u8; 32],
+        now_ms: u64,
+    ) -> Result<Option<IdemHit>, StoreError> {
+        if !self.bloom.may_contain(namespace_id, &key_32) {
+            return Ok(None);
+        }
+        if self.config.ram_capacity > 0
+            && let Ok((_, slot_idx)) = self.find_ram_probe(namespace_id, &key_32)
+        {
+            let slot = &self.ring[slot_idx as usize];
+            return Ok((slot.expires_at_ms > now_ms).then(|| IdemHit {
+                lsn: slot.lsn,
+                expires_at_ms: slot.expires_at_ms,
+                reply: slot.reply.clone(),
+                from_spillover: false,
+            }));
+        }
+        if self.spilled_count == 0 {
+            return Ok(None);
+        }
+        let idem_key = encode_idem_key(namespace_id, &key_32);
+        let mut buf = Vec::new();
+        if !store
+            .version()
+            .get(self.config.table, &idem_key, &mut buf)?
+        {
+            return Ok(None);
+        }
+        let (expires_at_ms, lsn, reply) = decode_value(&buf)?;
+        Ok((expires_at_ms > now_ms).then_some(IdemHit {
+            lsn,
+            expires_at_ms,
+            reply,
+            from_spillover: true,
+        }))
+    }
+
+    /// Reclaims up to `max_entries` expired spillover entries (`expires_at_ms <= now_ms`)
+    /// from `zr-state` using the time-ordered `idem_exp:` index.
+    ///
+    /// Returns the number of expiry index entries reclaimed in this batch.
+    pub fn expire_batch<S: StateStore>(
+        &mut self,
+        store: &mut S,
+        now_ms: u64,
+        max_entries: usize,
+    ) -> Result<usize, StoreError> {
+        if max_entries == 0 || self.spilled_count == 0 {
+            return Ok(0);
+        }
+        let lo = encode_idem_exp_key(0, &[0u8; 32], NamespaceId::ZERO);
+        let hi = encode_idem_exp_key(now_ms, &[0xFFu8; 32], NamespaceId::new(u128::MAX));
+
+        let mut to_reclaim: Vec<(u64, [u8; 32], NamespaceId)> = Vec::new();
+        let version = store.version();
+        let _ = version.range(
+            self.config.table,
+            KeyRange::new(
+                Bound::Included(lo.as_slice()),
+                Bound::Included(hi.as_slice()),
+            ),
+            max_entries,
+            &mut |k, _| {
+                if let Some(parsed) = decode_idem_exp_key(k) {
+                    to_reclaim.push(parsed);
+                }
+            },
+        )?;
+        if to_reclaim.is_empty() {
+            return Ok(0);
+        }
+
+        // Check each primary `idem:` key before deleting it so a newer
+        // unexpired overwrite for the same `(ns, key_32)` is never removed by
+        // an older stale `idem_exp:` index entry.
+        let mut delete_primary: Vec<[u8; IDEM_KEY_LEN]> = Vec::with_capacity(to_reclaim.len());
+        for &(_, ref key_32, ns) in &to_reclaim {
+            let pk = encode_idem_key(ns, key_32);
+            self.scratch_val.clear();
+            if version.get(self.config.table, &pk, &mut self.scratch_val)?
+                && decode_value_expiry(&self.scratch_val).is_some_and(|exp| exp <= now_ms)
+            {
+                delete_primary.push(pk);
+            }
+        }
+        drop(version);
+
+        let next_lsn = Lsn(store.position().0.saturating_add(1));
+        let Some(writer) = store.record(next_lsn) else {
+            return Err(StoreError::Invalid(
+                "state store refused batch idempotency expiration".into(),
+            ));
+        };
+        for &(exp_ms, ref key_32, ns) in &to_reclaim {
+            writer.delete(self.config.table, &encode_idem_exp_key(exp_ms, key_32, ns));
+        }
+        for pk in &delete_primary {
+            writer.delete(self.config.table, pk);
+        }
+        store.publish();
+
+        let reclaimed = to_reclaim.len();
+        for &(_, ref key_32, ns) in &to_reclaim {
+            self.bloom.remove(ns, key_32);
+        }
+        self.spilled_count = self.spilled_count.saturating_sub(reclaimed as u64);
+        self.stats.batch_expirations = self
+            .stats
+            .batch_expirations
+            .saturating_add(reclaimed as u64);
+        Ok(reclaimed)
+    }
+
+    fn spill_to_store<S: StateStore>(
+        &mut self,
+        store: &mut S,
+        namespace_id: NamespaceId,
+        key_32: &[u8; 32],
+        expires_at_ms: u64,
+        lsn: Lsn,
+        reply: &[u8],
+    ) -> Result<(), StoreError> {
+        encode_value_into(expires_at_ms, lsn, reply, &mut self.scratch_val)?;
+        let idem_key = encode_idem_key(namespace_id, key_32);
+        let exp_key = encode_idem_exp_key(expires_at_ms, key_32, namespace_id);
+        let next_lsn = Lsn(store.position().0.saturating_add(1));
+        let Some(writer) = store.record(next_lsn) else {
+            return Err(StoreError::Invalid(
+                "state store refused idempotency spillover write".into(),
+            ));
+        };
+        writer.put(self.config.table, &idem_key, &self.scratch_val);
+        writer.put(self.config.table, &exp_key, &[]);
+        store.publish();
+        self.spilled_count += 1;
+        self.stats.spilled_total += 1;
+        Ok(())
+    }
+
+    fn clear_ram(&mut self) {
+        for slot in &mut self.ring {
+            slot.occupied = false;
+            slot.reply.clear();
+        }
+        self.index_table.fill(NONE);
+        self.ring_cursor = 0;
+        self.ram_live = 0;
+        self.ram_reply_bytes = 0;
+    }
+
+    #[inline]
+    fn ram_hash(&self, namespace_id: NamespaceId, key_32: &[u8; 32]) -> usize {
+        (hash_pair(namespace_id, key_32).0 as usize) & self.index_mask
+    }
+
+    #[inline]
+    fn find_ram_probe(
+        &self,
+        namespace_id: NamespaceId,
+        key_32: &[u8; 32],
+    ) -> Result<(usize, u32), usize> {
+        let mut pos = self.ram_hash(namespace_id, key_32);
+        loop {
+            let entry = self.index_table[pos];
+            if entry == NONE {
+                return Err(pos);
+            }
+            let slot = &self.ring[entry as usize];
+            if slot.occupied && slot.namespace_id == namespace_id && slot.key == *key_32 {
+                return Ok((pos, entry));
+            }
+            pos = (pos + 1) & self.index_mask;
+        }
+    }
+
+    /// Knuth Algorithm R backward-shift deletion on the fixed RAM ring index.
+    fn delete_ram_hash_at(&mut self, pos: usize) {
+        let mask = self.index_mask;
+        let mut hole = pos;
+        let mut cur = (pos + 1) & mask;
+        loop {
+            let entry = self.index_table[cur];
+            if entry == NONE {
+                self.index_table[hole] = NONE;
+                break;
+            }
+            let slot = &self.ring[entry as usize];
+            let ideal = self.ram_hash(slot.namespace_id, &slot.key);
+            let dist_hole = hole.wrapping_sub(ideal) & mask;
+            let dist_cur = cur.wrapping_sub(ideal) & mask;
+            if dist_hole < dist_cur {
+                self.index_table[hole] = entry;
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+    }
+}
+
+#[inline]
+fn write_reusable_reply(dst: &mut Vec<u8>, src: &[u8]) {
+    dst.clear();
+    dst.extend_from_slice(src);
+    if dst.capacity() > src.len().saturating_mul(4).max(REPLY_BUF_SHRINK_THRESHOLD) {
+        dst.shrink_to(src.len().max(64));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::MemStore;
+
+    use super::*;
+
+    fn key_n(n: u64) -> [u8; 32] {
+        let mut k = [0u8; 32];
+        k[..8].copy_from_slice(&n.to_be_bytes());
+        k
+    }
+
+    #[test]
+    fn ram_ring_spills_and_expires_cleanly() {
+        let mut store = MemStore::new(&[idem_table_spec(IDEM_TABLE_ID)]);
+        let cfg = TtlIdemConfig {
+            table: IDEM_TABLE_ID,
+            ram_capacity: 4,
+            ttl_ms: 1_000,
+            bloom_partitions: 4,
+            bloom_slice_counters: 256,
+        };
+        let mut idem = TtlIdempotencyStore::new(cfg);
+        let ns = NamespaceId::new(1);
+
+        for i in 0..10u64 {
+            idem.record(
+                &mut store,
+                ns,
+                key_n(i),
+                Lsn(i + 1),
+                format!("reply-{i}").as_bytes(),
+                100,
+            )
+            .unwrap();
+        }
+        assert_eq!(idem.ram_len(), 4);
+        assert_eq!(idem.spilled_count(), 6);
+
+        // Keys 0..6 hit from spillover, keys 6..10 hit from RAM ring.
+        for i in 0..10u64 {
+            let hit = idem.get(&mut store, ns, key_n(i), 500).unwrap().unwrap();
+            assert_eq!(hit.reply, format!("reply-{i}").as_bytes());
+            assert_eq!(hit.from_spillover, i < 6);
+        }
+
+        // Absent key filtered in O(1) by counting Bloom filter.
+        assert!(idem.get(&mut store, ns, key_n(999), 500).unwrap().is_none());
+        assert!(idem.stats().bloom_negatives >= 1);
+
+        // After TTL (t = 1_200), batch expiration reclaims all spilled entries.
+        let reclaimed = idem.expire_batch(&mut store, 1_200, 100).unwrap();
+        assert_eq!(reclaimed, 6);
+        assert_eq!(idem.spilled_count(), 0);
+
+        // RAM entries also expire lazily on lookup after TTL.
+        for i in 0..10u64 {
+            assert!(idem.get(&mut store, ns, key_n(i), 1_200).unwrap().is_none());
+        }
+        assert_eq!(idem.ram_len(), 0);
+    }
+
+    #[test]
+    fn key_reuse_after_ttl_is_preserved_during_stale_expiry_sweep() {
+        let mut store = MemStore::new(&[idem_table_spec(IDEM_TABLE_ID)]);
+        let cfg = TtlIdemConfig {
+            table: IDEM_TABLE_ID,
+            ram_capacity: 2,
+            ttl_ms: 100,
+            bloom_partitions: 4,
+            bloom_slice_counters: 128,
+        };
+        let mut idem = TtlIdempotencyStore::new(cfg);
+        let ns = NamespaceId::new(9);
+
+        // Insert key 1 (expires at 100), spill it via keys 2 & 3.
+        idem.record(&mut store, ns, key_n(1), Lsn(1), b"old", 0)
+            .unwrap();
+        idem.record(&mut store, ns, key_n(2), Lsn(2), b"k2", 10)
+            .unwrap();
+        idem.record(&mut store, ns, key_n(3), Lsn(3), b"k3", 20)
+            .unwrap();
+        assert_eq!(idem.spilled_count(), 1);
+
+        // After t=100, reuse key 1 with new reply (expires at 250) and spill it too.
+        idem.record(&mut store, ns, key_n(1), Lsn(4), b"new", 150)
+            .unwrap();
+        idem.record(&mut store, ns, key_n(4), Lsn(5), b"k4", 155)
+            .unwrap();
+        idem.record(&mut store, ns, key_n(5), Lsn(6), b"k5", 160)
+            .unwrap();
+
+        // Sweep expired keys at t=170: must delete stale exp(100) but KEEP new(250)!
+        let reclaimed = idem.expire_batch(&mut store, 170, 16).unwrap();
+        assert!(reclaimed >= 1);
+        let hit = idem.get(&mut store, ns, key_n(1), 170).unwrap().unwrap();
+        assert_eq!(hit.reply, b"new");
+        assert_eq!(hit.lsn, Lsn(4));
+    }
+
+    #[test]
+    fn recover_rebuilds_bloom_and_preserves_spilled_duplicates() {
+        let mut store = MemStore::new(&[idem_table_spec(IDEM_TABLE_ID)]);
+        let cfg = TtlIdemConfig {
+            table: IDEM_TABLE_ID,
+            ram_capacity: 2,
+            ttl_ms: 5_000,
+            bloom_partitions: 4,
+            bloom_slice_counters: 128,
+        };
+        let ns = NamespaceId::new(5);
+        let mut idem = TtlIdempotencyStore::new(cfg);
+        for i in 0..6u64 {
+            idem.record(&mut store, ns, key_n(i), Lsn(i + 1), b"ok", 100)
+                .unwrap();
+        }
+        assert_eq!(idem.spilled_count(), 4);
+
+        // Simulate restart with fresh store instance over the same `zr-state`.
+        let mut restarted = TtlIdempotencyStore::new(cfg);
+        let live = restarted.recover(&store, 200).unwrap();
+        assert_eq!(live, 4);
+        for i in 0..4u64 {
+            let hit = restarted
+                .get(&mut store, ns, key_n(i), 200)
+                .unwrap()
+                .unwrap();
+            assert!(hit.from_spillover);
+            assert_eq!(hit.reply, b"ok");
+        }
+    }
+}

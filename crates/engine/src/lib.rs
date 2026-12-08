@@ -39,6 +39,7 @@ mod error;
 mod follow;
 mod gather;
 mod idem;
+pub mod idem_ttl;
 mod load;
 mod member;
 mod park;
@@ -65,6 +66,11 @@ pub use follow::{
     Follower, Replica, SharedView, SinkFollower, SinkLead, ViewFollower, view_checkpoint, view_get,
     view_scan,
 };
+pub use idem_ttl::{
+    CountingBloomFilter, DEFAULT_IDEM_RAM_CAPACITY, DEFAULT_IDEM_TTL_MS, EngineTtlIdem,
+    IDEM_EXP_PREFIX, IDEM_KEY_PREFIX, IDEM_TABLE_ID, IdemHit, TtlIdemConfig, TtlIdemStats,
+    TtlIdempotencyStore, derive_idem_key_32, idem_table_spec, timestamp_to_ms,
+};
 #[doc(hidden)]
 pub use load::{LoadJob, Residency};
 pub use member::{Member, MemberStats};
@@ -73,3 +79,8 @@ pub use pins::{
     BlobPinFollower, BlobPins, MissingBlob, RECENT_MISSING, SharedBlobStore, WantOutcome, Wanted,
 };
 pub use system::{SYSTEM_ENTRIES_MAX, SystemApplied, SystemTable};
+pub use zr_state::{
+    DEFAULT_MAX_PREFETCH_ENTRIES, DEFAULT_PREFETCH_WINDOW_MS, DEFAULT_TIMER_BUDGET_US,
+    DiskTimerWheel, DrainReport, TIMER_TABLE_ID, TimerBudgetConfig, TimerRecord, TimerWheelConfig,
+    timer_table_spec,
+};

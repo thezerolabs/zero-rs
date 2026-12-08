@@ -12,6 +12,7 @@
 pub mod alloc;
 pub mod chain;
 pub mod crc;
+pub mod drr;
 pub mod entropy;
 pub mod hist;
 pub mod hlc;
@@ -30,6 +31,10 @@ pub mod wipe;
 
 pub use chain::batch_chain_hash;
 pub use crc::crc32c;
+pub use drr::{
+    DrrConfig, DrrPushError, DrrScheduler, DrrTableFull, NamespaceTagged, TaggedCommand,
+    tagged_channel,
+};
 pub use entropy::{Entropy, EntropyError, OsEntropy, SimRng};
 pub use hist::{AtomicHistogram, Histogram, Latency};
 pub use hlc::{HlcClock, HlcDriftError, HlcTimestamp};
