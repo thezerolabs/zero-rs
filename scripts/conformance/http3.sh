@@ -129,30 +129,66 @@ if command -v "$aioquic_py" > /dev/null 2>&1 && [ -n "${CONFORMANCE_AIOQUIC_CLIE
 fi
 
 # --- quiche
-# Verified: quiche-client takes the URL, `--no-verify` for a self-signed certificate, and prints the
-# response body on standard output; `--method POST` and `--body <file>` send a POST (the body comes
-# from a file). It has no `--version` flag, so the version stays unknown, and it does not print the
-# HTTP status code. Note: when curl is also built with quiche, pair with aioquic for a second
-# independent QUIC implementation.
+# Verified: quiche-client takes the URL and `--no-verify` for a self-signed certificate;
+# `--method POST` and `--body <file>` send a POST whose body is read from the file. With
+# `--dump-json` it prints, on standard output, the header fields of the request and of the response,
+# one `"name"` line and one `"value"` line each, and the response body on one line as a list of byte
+# values: `"body": [53]`. It has no `--version` flag, so the version stays unknown.
+# A body file that quiche-client cannot read is left out without a word: the POST then goes with no
+# body and no content-length, and the server rightly refuses it. The request's own fields, which
+# carry a content-length only when a body is sent, are checked so that this shows as what it is.
+# The client may run in a container that sees no more of this machine than /tmp, so the body file
+# goes there. Note: when curl is also built with quiche, pair with aioquic for a second independent
+# QUIC implementation.
 if command -v quiche-client > /dev/null 2>&1; then
   v="$(conf_probe quiche-client --version | head -n 1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)"
   ran="$ran quiche"
   versions="$versions quiche-client ${v:-unknown}"
   key="conformance-quiche-$$"
   base="https://$host:$port"
-  printf '5' > "$w/quiche.five"
-  q() { conf_run quiche-client --no-verify "$@" > "$w/quiche.out" 2> "$w/quiche.err"; }
+  quiche_tmp="$(mktemp -d /tmp/conformance-h3.XXXXXX)"
+  trap 'rm -rf "$quiche_tmp"' EXIT
+  printf '5' > "$quiche_tmp/five"
+  q() { conf_run quiche-client --no-verify --dump-json "$@" > "$w/quiche.out" 2> "$w/quiche.err"; }
+  # quiche_field <request|response> <field name>: the value of that field in what the client printed.
+  quiche_field() {
+    awk -v section="\"$1\"" -v name="\"$2\"" '
+      index($0, "\"request\"") { on = (section == "\"request\""); want = 0 }
+      index($0, "\"response\"") { on = (section == "\"response\""); want = 0 }
+      on && want && /"value"/ { sub(/^[^:]*: *"/, ""); sub(/".*$/, ""); print; exit }
+      on && /"name"/ { want = index($0, name) > 0 }
+    ' "$w/quiche.out"
+  }
+  # quiche_body: the response body, from its list of byte values.
+  quiche_body() {
+    LC_ALL=C awk '/"body": *\[/ {
+      sub(/^[^[]*\[/, ""); sub(/\].*$/, "")
+      n = split($0, b, /, */)
+      for (i = 1; i <= n; i++) if (b[i] != "") printf "%c", b[i] + 0
+      exit
+    }' "$w/quiche.out"
+  }
   for step in healthz command query; do
     case "$step" in
       healthz) q "$base/healthz" ;;
-      command) q --method POST --body "$w/quiche.five" "$base/c/deposit?key=$key" ;;
+      command) q --method POST --body "$quiche_tmp/five" "$base/c/deposit?key=$key" ;;
       query) q "$base/q/balance?key=$key" ;;
     esac
-    body="$(cat "$w/quiche.out")"
+    status="$(quiche_field response :status)"
+    body="$(quiche_body)"
+    if [ -z "$status" ]; then
+      conf_case fail "quiche: $step" "could not read the tool's output: no status in what it printed"
+      continue
+    fi
+    if [ "$step" = command ]; then
+      sent="$(quiche_field request content-length)"
+      [ "$sent" = 1 ] || conf_case fail "quiche: POST /c/deposit sent its body" \
+        "the request's content-length is '$sent', wanted 1: the client did not send the body file"
+    fi
     case "$step" in
-      healthz) check quiche "GET /healthz" "" "$body" '{"status":"ok"' begins ;;
-      command) check quiche "POST /c/deposit answers the balance" "" "$body" 5 exact ;;
-      query) check quiche "GET /q/balance shows the command applied" "" "$body" 5 exact ;;
+      healthz) check quiche "GET /healthz" "$status" "$body" '{"status":"ok"' begins ;;
+      command) check quiche "POST /c/deposit answers the balance" "$status" "$body" 5 exact ;;
+      query) check quiche "GET /q/balance shows the command applied" "$status" "$body" 5 exact ;;
     esac
   done
 fi
