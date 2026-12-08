@@ -1600,11 +1600,49 @@ fn five_nodes_eight_partitions_moves_under_load_and_six_node_rebalance() {
                 }
             }
         }
-        // Second full sweep must hit every primary directly in 0 hops.
+        // Second full sweep must hit every primary directly in 0 hops. A
+        // partition whose earlier requests always landed on its primary by
+        // luck may still hold `Target::Answered` without a cached `Entry`; if
+        // another partition overwrote `answered`, one redirect teaches its
+        // `Entry`, after which `Target::Leader` must hit in 0 hops.
         for p in 0..PARTITIONS {
-            let (_, addr) = match routes.target(p) {
-                Target::Leader(n, a) => (n, a.to_string()),
-                other => panic!("caller {ci} partition {p} not settled to Leader: {other:?}"),
+            let addr = match routes.target(p) {
+                Target::Leader(_, a) => a.to_string(),
+                Target::Answered(a) => {
+                    let a = a.to_string();
+                    let (actual, handle) = book_guard.get(&a).unwrap().clone();
+                    match answered(handle.query(keys[p as usize].as_str(), Query::Balance)) {
+                        Outcome::Answer {
+                            answer: Answer(val),
+                            ..
+                        } => {
+                            assert_eq!(val, expected_sums[p as usize].load(Ordering::SeqCst));
+                            continue;
+                        }
+                        Outcome::Refused(ref r) if r.code == RefusalCode::NotLeader => {
+                            let eo = refusal_to_entry(p, r, routes);
+                            let (e_ref, own) = match &eo {
+                                Some((e, o)) => (Some(e), *o),
+                                None => (None, false),
+                            };
+                            let _ = routes.refused(p, actual, &a, e_ref, own);
+                            match routes.target(p) {
+                                Target::Leader(_, la) => la.to_string(),
+                                other => panic!(
+                                    "caller {ci} partition {p} did not learn Leader after 1 redirect: {other:?}"
+                                ),
+                            }
+                        }
+                        other => {
+                            panic!(
+                                "settled caller {ci} p{p} unexpected outcome via Target::Answered: {other:?}"
+                            );
+                        }
+                    }
+                }
+                other => {
+                    panic!("caller {ci} partition {p} not settled to Leader/Answered: {other:?}")
+                }
             };
             let (_, handle) = book_guard.get(&addr).unwrap().clone();
             match answered(handle.query(keys[p as usize].as_str(), Query::Balance)) {
@@ -1612,7 +1650,9 @@ fn five_nodes_eight_partitions_moves_under_load_and_six_node_rebalance() {
                     answer: Answer(val),
                     ..
                 } => assert_eq!(val, expected_sums[p as usize].load(Ordering::SeqCst)),
-                other => panic!("settled caller {ci} p{p} did not hit primary directly: {other:?}"),
+                other => {
+                    panic!("settled caller {ci} p{p} did not hit primary directly: {other:?}")
+                }
             }
         }
     }
