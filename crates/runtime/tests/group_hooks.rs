@@ -278,10 +278,15 @@ fn archive_hook_backfills_corrupt_segment_from_peer_and_enforces_primary_only_ov
         leader = l;
     }
 
-    // Flush open archive segments on every node so every peer holds a closed `.zra`.
+    // Wait for every node to archive all 12 records before flushing so all
+    // peers cut identical segment boundaries before peer repair runs.
     for (idx, rt) in nodes.iter().enumerate() {
         wait_for("archive catches up before flush", || {
-            let _ = rt.archive_flush_segment(0);
+            rt.archive_stats(0)
+                .is_some_and(|s| s.records_archived >= 12)
+        });
+        let _ = rt.archive_flush_segment(0);
+        wait_for("archive closes flushed segment", || {
             rt.archive_stats(0)
                 .is_some_and(|s| s.records_archived >= 12 && s.segments_closed >= 1)
         });

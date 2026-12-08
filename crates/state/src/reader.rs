@@ -1228,9 +1228,6 @@ impl Readers {
         };
         let old = cell.replace(published);
         s.generation(kind).store(generation, Ordering::Release);
-        if kind == Kind::Fresh {
-            s.newest_position.store(position.0, Ordering::Release);
-        }
         // The holds new views were given are stale now. Each is pinned and
         // marked under the lock, so that a reader making a hold of the old
         // version either named it before, and it is marked here, or looks
@@ -1249,6 +1246,7 @@ impl Readers {
             hold.drop_view();
         }
         if kind == Kind::Fresh {
+            s.newest_position.store(position.0, Ordering::Release);
             // Pairs with the waiting reader's fence (see `wait_for`). A store
             // marked sequentially consistent cost the same full barrier.
             fence(Ordering::SeqCst);

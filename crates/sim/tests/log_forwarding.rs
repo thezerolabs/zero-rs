@@ -28,7 +28,7 @@ const WRAPPERS: [(&str, &str, &str); 1] = [("Tap", "crates/sim/src/tap.rs", "imp
 
 /// The logs outside the tests that hold their records themselves and wrap
 /// no other log.
-const OWN: [&str; 3] = ["MemLog", "ReplicatedLog", "Wal"];
+const OWN: [&str; 4] = ["DiscardLog", "MemLog", "ReplicatedLog", "Wal"];
 
 /// The methods written between the line that starts with `opening` and the
 /// next line that is a closing brace alone, by name, each with its lines
