@@ -2116,28 +2116,47 @@ impl FleetWorld {
 
     fn observe_consensus_wire_send(&mut self, from: u16, message: &Message) {
         let p = message.partition;
-        if p >= self.cfg.partitions || matches!(message.body, Body::Epoch { .. }) {
+        if p >= self.cfg.partitions {
             return;
         }
         let idx = usize::from(from);
         if idx >= self.nodes.len() {
             return;
         }
+        // A non-holder (no replica, no tombstone) must emit no group message
+        // at all; a forgotten tombstone may emit only stateless `Body::Epoch`
+        // notices; a still-running `MemberRole::Retired` replica (before
+        // `Forget`) may emit only `Body::Epoch` notices and passive read-only
+        // log/snapshot replies or higher-epoch header probes, never any voting
+        // or consensus-participation frame.
+        let is_retired_passive = matches!(
+            message.body,
+            Body::Epoch { .. }
+                | Body::Headers { .. }
+                | Body::Repair { .. }
+                | Body::InstallSnap { .. }
+                | Body::HeadersRequest { .. }
+        );
         let violation = match self.nodes[idx].partitions.get(&p) {
             None => Some(format!(
-                "non-holder node {from} emitted non-Epoch group message for partition {p}"
+                "non-holder node {from} emitted group message {:?} for partition {p}",
+                message.body
             )),
-            Some(PartHost::Tombstone { .. }) => Some(format!(
-                "tombstone node {from} emitted non-Epoch group message for partition {p}"
-            )),
-            Some(PartHost::Running { replica, .. })
-                if replica.member_role() == MemberRole::Retired =>
-            {
+            Some(PartHost::Tombstone { .. }) if !matches!(message.body, Body::Epoch { .. }) => {
                 Some(format!(
-                    "retired node {from} emitted non-Epoch group message for partition {p}"
+                    "tombstone node {from} emitted non-Epoch group message {:?} for partition {p}",
+                    message.body
                 ))
             }
-            Some(PartHost::Running { .. }) => None,
+            Some(PartHost::Running { replica, .. })
+                if replica.member_role() == MemberRole::Retired && !is_retired_passive =>
+            {
+                Some(format!(
+                    "retired node {from} emitted active consensus message {:?} for partition {p}",
+                    message.body
+                ))
+            }
+            _ => None,
         };
         if let Some(detail) = violation {
             self.broke(FleetRule::NonHolder, Some(p), Some(from), detail);
@@ -2280,10 +2299,6 @@ impl FleetWorld {
 
         let local_now = self.local(to, t);
         let wall = local_now / MS;
-        let is_retired_running = matches!(
-            self.nodes[idx].partitions.get(&p),
-            Some(PartHost::Running { replica, .. }) if replica.member_role() == MemberRole::Retired
-        );
         // Check for wrong-stint same-epoch message on an active member (Returned).
         let wrong_same_epoch_stint = matches!(
             self.nodes[idx].partitions.get(&p),
@@ -2309,20 +2324,11 @@ impl FleetWorld {
         };
 
         self.out.clear();
-        let mut retired_bad = false;
         let mut stint_bad = false;
         if let Some(PartHost::Running { replica, .. }) = self.nodes[idx].partitions.get_mut(&p) {
             replica.set_peer_version(from, version);
             replica.set_wall(wall);
             replica.receive(local_now, msg, &mut self.out);
-            if is_retired_running {
-                retired_bad = self.out.iter().any(|o| {
-                    matches!(
-                        o,
-                        Output::Send { message, .. } if !matches!(message.body, Body::Epoch { .. })
-                    )
-                });
-            }
             if wrong_same_epoch_stint {
                 let after_mm = replica.counters().stint_mismatches;
                 let bad_out = self.out.iter().any(|o| {
@@ -2335,14 +2341,6 @@ impl FleetWorld {
                     || (!was_crossing && after_mm == before_mm)
                     || (was_crossing && !self.out.is_empty() && after_mm == before_mm);
             }
-        }
-        if retired_bad {
-            self.broke(
-                FleetRule::NonHolder,
-                Some(p),
-                Some(to),
-                format!("retired node {to} sent non-Epoch group message for p={p}"),
-            );
         }
         if stint_bad {
             self.broke(
