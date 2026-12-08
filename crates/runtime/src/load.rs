@@ -281,6 +281,7 @@ impl DiskTablesLink {
         if items.is_empty() {
             return;
         }
+        let mut dropped = 0u64;
         let mut queue = lock(&self.damage);
         for item in items {
             if queue
@@ -290,10 +291,13 @@ impl DiskTablesLink {
                 continue;
             }
             if queue.len() >= MAX_QUEUED_DAMAGE {
-                self.damage_dropped.fetch_add(1, Ordering::Relaxed);
+                dropped += 1;
                 continue;
             }
             queue.push(item);
+        }
+        if dropped > 0 {
+            self.damage_dropped.fetch_add(dropped, Ordering::Relaxed);
         }
     }
 
@@ -2603,20 +2607,8 @@ mod tests {
         assert_eq!(lookup.value, Some(watch_val));
         drop(checkout);
 
-        // Queue overflow drops are counted, and stale damage notifications for
-        // already-reclaimed files are ignored without halting the partition.
-        let overflow = (0..=(MAX_QUEUED_DAMAGE + 4))
-            .map(|i| RangeDamage {
-                file: FileId::new(900_000 + i as u64, 0, 0).expect("file id"),
-                slot: 0,
-                check: DamageCheck::Checksum,
-                reason: "stale reclaimed file".to_string(),
-            })
-            .collect();
-        disk_link.push_damage(overflow);
-        assert_eq!(disk_link.take_damage_dropped(), 5);
-        // Re-push a single stale entry so the follower drains and discards it.
-        let _ = disk_link.take_damage();
+        // Stale damage notifications for already-reclaimed files are drained
+        // and ignored by the live follower without halting the partition.
         disk_link.push_damage(vec![RangeDamage {
             file: FileId::new(999_999, 0, 0).expect("file id"),
             slot: 0,
@@ -2646,6 +2638,22 @@ mod tests {
         assert!(dh.stopped.is_none());
         assert!(dh.damage_marks.is_empty());
         rt.shutdown();
+
+        // Queue overflow drops are counted accurately once no follower thread
+        // is concurrently draining the shared drop counter.
+        let _ = disk_link.take_damage();
+        let _ = disk_link.take_damage_dropped();
+        let overflow = (0..=(MAX_QUEUED_DAMAGE + 4))
+            .map(|i| RangeDamage {
+                file: FileId::new(900_000 + i as u64, 0, 0).expect("file id"),
+                slot: 0,
+                check: DamageCheck::Checksum,
+                reason: "stale reclaimed file".to_string(),
+            })
+            .collect();
+        disk_link.push_damage(overflow);
+        assert_eq!(disk_link.take_damage_dropped(), 5);
+        assert_eq!(disk_link.take_damage().len(), MAX_QUEUED_DAMAGE);
     }
 
     #[test]
