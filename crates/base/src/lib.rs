@@ -12,7 +12,10 @@
 pub mod alloc;
 pub mod chain;
 pub mod crc;
+pub mod entropy;
 pub mod hist;
+pub mod hlc;
+pub mod id;
 #[cfg(all(test, loom))]
 mod model;
 pub mod mpsc;
@@ -27,7 +30,10 @@ pub mod wipe;
 
 pub use chain::batch_chain_hash;
 pub use crc::crc32c;
+pub use entropy::{Entropy, EntropyError, OsEntropy, SimRng};
 pub use hist::{AtomicHistogram, Histogram, Latency};
+pub use hlc::{HlcClock, HlcDriftError, HlcTimestamp};
+pub use id::{IdParseError, KeyScopeId, NamespaceId, NodeId};
 pub use pad::CachePadded;
 pub use rng::Rng;
 pub use slab::Slab;

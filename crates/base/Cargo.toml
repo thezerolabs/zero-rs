@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 bytes.workspace = true
+getrandom.workspace = true
 
 # The models of the queues (src/model.rs) are built and run only with
 # RUSTFLAGS="--cfg loom". No other build asks for this crate.
