@@ -23,6 +23,8 @@ Every breaking change since `v0.2.0` across published workspace crates (verified
   - `zero-rs-auth::TokenError` gained the `IssuedLater`, `WrongAudience`, `Revoked`, `TooLongLived`, and `MissingClaims` variants and is now `#[non_exhaustive]`.
 - **`zero-rs-blob`:**
   - `zero-rs-blob::BlobConfig` gained fields for open-read limits, tenant scoping, staging caps, verification, and counted-tenant limits (`max_open_reads`, `scope`, `max_staged`, `max_staged_bytes`, `verify_on_read`, `read_back`, `max_staged_per_tenant`, `max_staged_bytes_per_tenant`, `max_added_bytes_per_tenant`, `max_counted_tenants`).
+- **`zero-rs-client`:**
+  - `zero-rs-client::ClientError` replaced the re-export of `zero-rs-wire::ClientError` with a distinct client-level error enum.
 - **`zero-rs-core`:**
   - `App` codec, publish, and snapshot methods changed signatures to pass binding context (`CodecCtx`, `SnapshotCtx`) and `Publish` / `DecodeOutcome`: `zero-rs-core::App::publish`, `zero-rs-core::App::encode_fact`, `zero-rs-core::App::decode_fact`, `zero-rs-core::App::encode_reply`, `zero-rs-core::App::decode_reply`, `zero-rs-core::App::snapshot`, and `zero-rs-core::App::restore`.
   - `zero-rs-core::Hooks::before_decide` now borrows `&A::Command` and returns `Result<Option<A::Command>, A::Rejection>` instead of mutating `&mut A::Command`.
@@ -66,7 +68,8 @@ Every breaking change since `v0.2.0` across published workspace crates (verified
   - `zero-rs-runtime::RuntimeConfig` gained fields for profiles, memory pinning, disk state/views, scrubbing, lag limits, sinks, and log pipelining.
   - `zero-rs-runtime::RuntimeError` gained `Cluster`, `Pin`, `StorageInUse`, and `StorageNotLocal`.
 - **`zero-rs-seal`:**
-  - `zero-rs-seal::CounterNonces::new` moved behind the `testing` Cargo feature.
+  - `zero-rs-seal::CounterNonces::new` is now crate-private (`pub(crate)`), replaced by `CounterNonces::seeded_by_os()`.
+  - `zero-rs-seal::Sealed::new` moved behind `#[cfg(any(test, feature = "testing"))]`, replaced by `Sealed::seeded_by_os()`.
   - Removed `zero-rs-seal::SealError::NotAppended`.
 - **`zero-rs-server`:**
   - `zero-rs-server::ServerConfig` gained listener, routing, TLS/client-auth, admin, HTTP/3, shared-memory, and partition-attachment fields.
@@ -88,7 +91,7 @@ Every breaking change since `v0.2.0` across published workspace crates (verified
 - **`zero-rs-wal`:**
   - `zero-rs-wal::WalConfig` gained `reuse_segments` and `writes_in_flight`.
 - **`zero-rs-web`:**
-  - Removed `zero-rs-web::idem_key` (idempotency keys are derived by the gateway).
+  - Removed `zero-rs-web::idem_key` and `zero-rs-web::plain::idem_key` (idempotency keys are derived by the gateway).
   - `zero-rs-web::PlainConfig` gained `command_content_type` and `event_ids`.
 - **`zero-rs-wire`:**
   - `zero-rs-wire::VERSION` bumped from `1` to `2`; `zero-rs-wire::frame::DEFAULT_MAX_FRAME` increased to `(1 << 20) + (16 << 10)` and `zero-rs-wire::frame::DEFAULT_MAX_BLOB_FRAME` increased to `(64 << 20) + MAX_BLOB_CREDENTIAL + 64`.

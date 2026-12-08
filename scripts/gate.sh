@@ -104,6 +104,10 @@ step_fmt() {
 }
 
 step_api() {
+  command -v python3 > /dev/null || {
+    echo "error: python3 is required for the api step" >&2
+    return 1
+  }
   python3 -B scripts/api-check.py --self-test &&
     python3 -B scripts/api-check.py --check
 }

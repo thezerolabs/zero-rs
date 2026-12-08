@@ -2,20 +2,25 @@
 """Public API audit and release-compatibility checker for the zero-rs workspace.
 
 Pure Python 3 standard-library tool (no external packages, no cargo build step):
-  1. Parses every published workspace crate's module tree and re-exports from
-     `src/lib.rs`, excluding `#[cfg(test)]` items and `pub(crate)`/`pub(super)`
-     items, and propagating `#[doc(hidden)]` through private/hidden re-exports.
+  1. Parses every published workspace crate's module tree, transitive `pub use`
+     re-exports, inherent `impl` methods and `pub const` items from `src/lib.rs`,
+     excluding `#[cfg(test)]` items and `pub(crate)`/`pub(super)` items, and
+     propagating `#[doc(hidden)]` and `#[cfg(...)]`.
   2. Verifies `docs/API.md` lists every published crate and every externally
-     visible public item, records an explicit stability decision
-     (`non_exhaustive`, `private-constructor`, or `frozen`) for every public
-     `enum` and every public `struct` with public fields, and confirms the
+     visible public item, verifies summary counts, records an explicit stability
+     decision (`non_exhaustive`, `private-constructor`, or `frozen`) for every
+     public `enum` and every public `struct` with public fields, and confirms
      source attributes and field visibility match each recorded decision.
-  3. Compares the public API against a baseline git ref (default `v0.2.0`) and
-     verifies that every breaking change since that release is explicitly listed
-     in `CHANGELOG.md`.
+  3. Compares the public API against the checked-in baseline JSON
+     (`docs/api-baseline-v0.2.0.json`), and whenever `.git` and `--base-ref`
+     are available locally also verifies the checked-in baseline matches the
+     git tag without drift. Fails on any breaking change not listed in
+     `CHANGELOG.md`.
 
 Usage:
-  scripts/api-check.py --check [--base-ref v0.2.0]
+  scripts/api-check.py --check [--base-ref v0.2.0] [--baseline docs/api-baseline-v0.2.0.json]
+  scripts/api-check.py --check --baseline-only
+  scripts/api-check.py --write-baseline docs/api-baseline-v0.2.0.json [--base-ref v0.2.0]
   scripts/api-check.py --self-test
   scripts/api-check.py --dump-breaks [--base-ref v0.2.0]
 """
@@ -24,18 +29,67 @@ from __future__ import annotations
 
 import argparse
 import glob
+import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
-import tomllib
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ImportError:
+    tomllib = None  # type: ignore[assignment]
 
 
 VALID_DECISIONS = {"non_exhaustive", "private-constructor", "frozen"}
 NON_FIELD_STRUCT_DECISIONS = {"opaque", "unit", "non_exhaustive"}
+DEFAULT_BASELINE_REL = "docs/api-baseline-v0.2.0.json"
+
+
+# ---------------------------------------------------------------------------
+# Minimal Cargo.toml loader (uses tomllib on Python 3.11+, stdlib fallback <3.11)
+# ---------------------------------------------------------------------------
+
+
+def parse_toml(text: str) -> Dict[str, Any]:
+    if tomllib is not None:
+        return tomllib.loads(text)
+    # Minimal fallback covering `[workspace] members` and `[package] name/publish`
+    result: Dict[str, Any] = {}
+    section: Optional[str] = None
+    in_members = False
+    members: List[str] = []
+    for raw in text.splitlines():
+        line = re.sub(r"#.*$", "", raw).strip()
+        if not line:
+            continue
+        if in_members:
+            members.extend(re.findall(r'"([^"]+)"', line))
+            if "]" in line:
+                in_members = False
+                result.setdefault("workspace", {})["members"] = members
+            continue
+        m_sec = re.match(r"^\[([^\]]+)\]$", line)
+        if m_sec:
+            section = m_sec.group(1).strip()
+            continue
+        if section == "workspace" and line.startswith("members"):
+            members = re.findall(r'"([^"]+)"', line)
+            if "]" in line:
+                result.setdefault("workspace", {})["members"] = members
+            else:
+                in_members = True
+        elif section == "package":
+            m_name = re.match(r'^name\s*=\s*"([^"]+)"', line)
+            if m_name:
+                result.setdefault("package", {})["name"] = m_name.group(1)
+            m_pub = re.match(r"^publish\s*=\s*(true|false)\b", line)
+            if m_pub:
+                result.setdefault("package", {})["publish"] = m_pub.group(1) == "true"
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -193,12 +247,21 @@ def toks_to_str(toks: List[Tok]) -> str:
 
 
 def normalize_type_str(s: str) -> str:
-    """Normalize cosmetic differences in a Rust type string."""
     s = " ".join(s.split())
     s = s.replace(", )", ")").replace(", >", ">").replace(" ,", ",")
-    # Strip crate::...:: prefixes on internal constant/type references in signatures
     s = re.sub(r"\bcrate::(?:[a-zA-Z_][a-zA-Z0-9_]*::)+", "", s)
     return s
+
+
+def combine_cfgs(a: Optional[str], b: Optional[str]) -> Optional[str]:
+    if not a:
+        return b
+    if not b:
+        return a
+    if a == b:
+        return a
+    parts = sorted(set(a.split("; ") + b.split("; ")))
+    return "; ".join(parts)
 
 
 def split_top_level(toks: List[Tok], sep: str = ",") -> List[List[Tok]]:
@@ -237,13 +300,7 @@ def split_top_level(toks: List[Tok], sep: str = ",") -> List[List[Tok]]:
 
 
 def normalize_fn_sig(sig: str) -> str:
-    """Normalize a Rust function signature for SemVer comparison.
-
-    Ignores parameter names, by-value `mut` bindings (including `mut self` vs
-    `self`), and trailing commas, while preserving receiver form (`self`,
-    `&self`, `&mut self`), qualifiers (`const`, `async`, `unsafe`), parameter
-    types, return type, and `where` bounds.
-    """
+    """Normalize a Rust function signature for SemVer comparison."""
     toks = tokenize(sig)
     n = len(toks)
     i = 0
@@ -269,19 +326,13 @@ def normalize_fn_sig(sig: str) -> str:
     if i < n and toks[i].val == "(":
         close = find_matching(toks, i, "(", ")")
         for ptoks in split_top_level(toks[i + 1 : close], ","):
-            # Handle receiver forms: self, mut self, &self, &'a self, &mut self, &'a mut self
             vals = [t.val for t in ptoks]
             if vals == ["self"] or vals == ["mut", "self"]:
                 params_norm.append("self")
                 continue
             if vals and vals[-1] == "self" and vals[0] == "&":
-                # Preserve & vs &mut, drop lifetime name difference if any
-                if "mut" in vals:
-                    params_norm.append("&mut self")
-                else:
-                    params_norm.append("&self")
+                params_norm.append("&mut self" if "mut" in vals else "&self")
                 continue
-            # Regular parameter: `[mut] pat: Type` -> keep only Type
             colon_idx = None
             dp = db = dc = da = 0
             for idx_p, pt in enumerate(ptoks):
@@ -321,7 +372,7 @@ def normalize_fn_sig(sig: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# AST records
+# AST & workspace records
 # ---------------------------------------------------------------------------
 
 
@@ -347,6 +398,14 @@ class TraitMethod:
     name: str
     sig: str
     required: bool
+
+
+@dataclass
+class ImplMember:
+    name: str
+    norm_sig: str
+    raw_sig: str
+    cfg: Optional[str] = None
 
 
 @dataclass
@@ -387,20 +446,23 @@ class ParsedMod:
     pub_uses: List[Tuple[List[str], Optional[str], Optional[str], bool]] = field(default_factory=list)
     inline_mods: Dict[str, "ParsedMod"] = field(default_factory=dict)
     impl_methods: Dict[str, List[Tuple[str, str, bool, Optional[str]]]] = field(default_factory=dict)
+    impl_consts: Dict[str, List[Tuple[str, str, bool, Optional[str]]]] = field(default_factory=dict)
 
 
 @dataclass
 class CrateApi:
     crate_dir: str
     name: str
-    # Shortest canonical exported path -> Item (owned non-doc-hidden items)
     exported: Dict[Tuple[str, ...], Item]
-    # Every externally reachable non-doc-hidden path -> Item (handles multiple re-exports)
     all_paths: Dict[Tuple[str, ...], Item]
-    # External crate re-exports (e.g., facade crate `zero-rs`)
-    ext_reexports: List[str]
-    # Inherent pub methods keyed by canonical exported path -> {method_name: [norm_sig, ...]}
-    methods: Dict[Tuple[str, ...], Dict[str, List[Tuple[str, str]]]]  # (norm_sig, raw_sig)
+    # Effective cfg per exported path (None if unconditional on at least one path)
+    path_cfgs: Dict[Tuple[str, ...], Optional[str]]
+    # External re-exports: exported path -> target path string (e.g. ("ClientError",) -> "zr_wire::ClientError")
+    ext_reexports: Dict[Tuple[str, ...], str]
+    ext_globs: List[str]
+    # Inherent pub methods & pub consts keyed by canonical exported path
+    methods: Dict[Tuple[str, ...], Dict[str, List[ImplMember]]]
+    consts: Dict[Tuple[str, ...], Dict[str, List[ImplMember]]]
 
 
 def parse_attrs(toks: List[Tok], i: int) -> Tuple[int, List[str]]:
@@ -421,7 +483,6 @@ def parse_attrs(toks: List[Tok], i: int) -> Tuple[int, List[str]]:
 
 
 def analyze_attrs(attrs: List[str]) -> Tuple[bool, bool, bool, Optional[str], Optional[str]]:
-    """Returns (is_cfg_test, is_non_exhaustive, is_doc_hidden, cfg_str, path_attr)."""
     is_test = False
     non_ex = False
     doc_hidden = False
@@ -539,7 +600,13 @@ def parse_struct_body(toks: List[Tok], i: int, end: int, is_tuple: bool) -> List
                 i += 1
             if not is_test and t_start < i:
                 fields.append(
-                    StructField(str(idx), normalize_type_str(toks_to_str(toks[t_start:i])), vis == "pub", doc_hidden, cfg)
+                    StructField(
+                        str(idx),
+                        normalize_type_str(toks_to_str(toks[t_start:i])),
+                        vis == "pub",
+                        doc_hidden,
+                        cfg,
+                    )
                 )
                 idx += 1
             if i < end and toks[i].val == ",":
@@ -579,7 +646,13 @@ def parse_struct_body(toks: List[Tok], i: int, end: int, is_tuple: bool) -> List
                 i += 1
             if not is_test:
                 fields.append(
-                    StructField(fname, normalize_type_str(toks_to_str(toks[t_start:i])), vis == "pub", doc_hidden, cfg)
+                    StructField(
+                        fname,
+                        normalize_type_str(toks_to_str(toks[t_start:i])),
+                        vis == "pub",
+                        doc_hidden,
+                        cfg,
+                    )
                 )
             if i < end and toks[i].val == ",":
                 i += 1
@@ -911,10 +984,27 @@ def parse_module_tokens(
                             nj, mname, msig, _ = parse_fn_sig(toks, j, close)
                             if mvis == "pub" and not m_test and mname:
                                 pm.impl_methods.setdefault(target_name, []).append(
-                                    (mname, msig, m_dh or doc_hidden, m_cfg or cfg)
+                                    (mname, msig, m_dh or doc_hidden, combine_cfgs(cfg, m_cfg))
                                 )
                             j = nj
-                        elif toks[j].val in ("const", "type"):
+                        elif toks[j].val == "const":
+                            c_start = j
+                            cname = toks[j + 1].val if j + 1 < close and toks[j + 1].kind == "IDENT" else ""
+                            while j < close and toks[j].val != ";":
+                                if toks[j].val == "{":
+                                    j = find_matching(toks, j, "{", "}") + 1
+                                elif toks[j].val == "(":
+                                    j = find_matching(toks, j, "(", ")") + 1
+                                else:
+                                    j += 1
+                            csig = toks_to_str(toks[c_start:j])
+                            if j < close and toks[j].val == ";":
+                                j += 1
+                            if mvis == "pub" and not m_test and cname and cname != "_":
+                                pm.impl_consts.setdefault(target_name, []).append(
+                                    (cname, csig, m_dh or doc_hidden, combine_cfgs(cfg, m_cfg))
+                                )
+                        elif toks[j].val == "type":
                             while j < close and toks[j].val != ";":
                                 if toks[j].val == "{":
                                     j = find_matching(toks, j, "{", "}") + 1
@@ -984,7 +1074,7 @@ def parse_module_tokens(
 
 
 # ---------------------------------------------------------------------------
-# Source providers (working tree and fast batched git ref)
+# Source providers (working tree and deadlock-free batched git ref)
 # ---------------------------------------------------------------------------
 
 
@@ -1008,8 +1098,8 @@ class WorktreeProvider(SourceProvider):
             return f.read()
 
     def list_crates(self) -> List[Tuple[str, str]]:
-        with open(os.path.join(self.root, "Cargo.toml"), "rb") as f:
-            ws = tomllib.load(f)
+        with open(os.path.join(self.root, "Cargo.toml"), "r", encoding="utf-8") as f:
+            ws = parse_toml(f.read())
         members = ws.get("workspace", {}).get("members", [])
         out: List[Tuple[str, str]] = []
         for m in members:
@@ -1017,19 +1107,19 @@ class WorktreeProvider(SourceProvider):
                 toml_p = os.path.join(d, "Cargo.toml")
                 if not os.path.isfile(toml_p):
                     continue
-                with open(toml_p, "rb") as f:
-                    cd = tomllib.load(f)
+                with open(toml_p, "r", encoding="utf-8") as f:
+                    cd = parse_toml(f.read())
                 pkg = cd.get("package", {})
                 if pkg.get("publish", True) is False:
                     continue
-                rel_d = os.path.relpath(d, self.root)
+                rel_d = os.path.relpath(d, self.root).replace("\\", "/")
                 if os.path.isfile(os.path.join(d, "src", "lib.rs")):
                     out.append((rel_d, pkg["name"]))
         return sorted(out, key=lambda x: x[1])
 
 
 class GitRefProvider(SourceProvider):
-    """Reads files from a git ref using a single `git cat-file --batch` pass."""
+    """Reads files from a git ref via `git cat-file --batch` using communicate()."""
 
     def __init__(self, root: str, ref: str):
         self.root = root
@@ -1046,7 +1136,6 @@ class GitRefProvider(SourceProvider):
             if len(parts) >= 3 and parts[1] == "blob":
                 self.blobs[path] = parts[2]
         self._cache: Dict[str, str] = {}
-        # Preload Cargo.toml and all .rs files under published crate directories in one batch
         wanted = [
             p
             for p in self.blobs
@@ -1057,27 +1146,34 @@ class GitRefProvider(SourceProvider):
     def _batch_load(self, paths: List[str]) -> None:
         if not paths:
             return
-        shas = [self.blobs[p] for p in paths]
+        payload = ("\n".join(self.blobs[p] for p in paths) + "\n").encode("ascii")
         with subprocess.Popen(
             ["git", "-C", self.root, "cat-file", "--batch"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         ) as proc:
-            assert proc.stdin is not None and proc.stdout is not None
-            proc.stdin.write(("\n".join(shas) + "\n").encode("ascii"))
-            proc.stdin.close()
-            for path in paths:
-                hdr = proc.stdout.readline()
-                if not hdr:
-                    break
-                fields = hdr.decode("ascii", errors="replace").strip().split()
-                if len(fields) >= 3 and fields[1] == "blob":
-                    size = int(fields[2])
-                    data = proc.stdout.read(size)
-                    proc.stdout.read(1)  # trailing newline
-                    self._cache[path] = data.decode("utf-8", errors="replace")
-            proc.wait()
+            stdout, stderr = proc.communicate(payload)
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"git cat-file --batch failed ({proc.returncode}): "
+                    f"{stderr.decode('utf-8', errors='replace').strip()}"
+                )
+        off = 0
+        total = len(stdout)
+        for path in paths:
+            nl = stdout.find(b"\n", off)
+            if nl == -1:
+                break
+            hdr = stdout[off:nl].decode("ascii", errors="replace").strip().split()
+            off = nl + 1
+            if len(hdr) >= 3 and hdr[1] == "blob":
+                size = int(hdr[2])
+                data = stdout[off : off + size]
+                off += size + 1  # skip trailing newline
+                self._cache[path] = data.decode("utf-8", errors="replace")
+            if off >= total:
+                break
 
     def read_file(self, rel: str) -> Optional[str]:
         if rel not in self.blobs:
@@ -1090,7 +1186,7 @@ class GitRefProvider(SourceProvider):
         ws_txt = self.read_file("Cargo.toml")
         if ws_txt is None:
             return []
-        ws = tomllib.loads(ws_txt)
+        ws = parse_toml(ws_txt)
         members = ws.get("workspace", {}).get("members", [])
         out: List[Tuple[str, str]] = []
         for f in sorted(self.blobs):
@@ -1109,7 +1205,7 @@ class GitRefProvider(SourceProvider):
                     matched = True
             if not matched:
                 continue
-            cd = tomllib.loads(self.read_file(f) or "")
+            cd = parse_toml(self.read_file(f) or "")
             pkg = cd.get("package", {})
             if pkg.get("publish", True) is False:
                 continue
@@ -1119,14 +1215,20 @@ class GitRefProvider(SourceProvider):
 
 
 # ---------------------------------------------------------------------------
-# Crate loading & reachability resolution
+# Transitive module resolution & crate loading
 # ---------------------------------------------------------------------------
 
 
 def load_crate(prov: SourceProvider, crate_dir: str, crate_name: str) -> CrateApi:
     mods: Dict[Tuple[str, ...], ParsedMod] = {}
+    mod_cfgs: Dict[Tuple[str, ...], Optional[str]] = {(): None}
 
-    def load_mod(mod_path: Tuple[str, ...], file_rel: str, inline: Optional[ParsedMod] = None) -> None:
+    def load_mod(
+        mod_path: Tuple[str, ...],
+        file_rel: str,
+        parent_cfg: Optional[str],
+        inline: Optional[ParsedMod] = None,
+    ) -> None:
         if inline is not None:
             pm = inline
         else:
@@ -1136,6 +1238,7 @@ def load_crate(prov: SourceProvider, crate_dir: str, crate_name: str) -> CrateAp
             toks = tokenize(txt)
             pm = parse_module_tokens(crate_name, mod_path, file_rel, toks, 0, len(toks))
         mods[mod_path] = pm
+        mod_cfgs[mod_path] = parent_cfg
         base_dir = os.path.dirname(file_rel)
         is_mod_root = os.path.basename(file_rel) in ("lib.rs", "mod.rs")
         sub_dir = (
@@ -1143,132 +1246,297 @@ def load_crate(prov: SourceProvider, crate_dir: str, crate_name: str) -> CrateAp
             if is_mod_root
             else os.path.join(base_dir, os.path.splitext(os.path.basename(file_rel))[0])
         )
-        for sm in list(pm.pub_mods.keys()) + list(pm.priv_mods.keys()):
+        all_subs: List[Tuple[str, Optional[str]]] = [
+            (sm, scfg) for sm, (scfg, _) in pm.pub_mods.items()
+        ] + [(sm, scfg) for sm, (scfg, _) in pm.priv_mods.items()]
+        for sm, scfg in all_subs:
             sub_path = mod_path + (sm,)
+            eff_cfg = combine_cfgs(parent_cfg, scfg)
             if sm in pm.inline_mods:
-                load_mod(sub_path, file_rel, inline=pm.inline_mods[sm])
+                load_mod(sub_path, file_rel, eff_cfg, inline=pm.inline_mods[sm])
                 continue
             if sm in pm.mod_paths:
                 cand = os.path.normpath(os.path.join(base_dir, pm.mod_paths[sm])).replace("\\", "/")
-                load_mod(sub_path, cand)
+                load_mod(sub_path, cand, eff_cfg)
                 continue
             c1 = f"{sub_dir}/{sm}.rs"
             c2 = f"{sub_dir}/{sm}/mod.rs"
             if prov.read_file(c1) is not None:
-                load_mod(sub_path, c1)
+                load_mod(sub_path, c1, eff_cfg)
             elif prov.read_file(c2) is not None:
-                load_mod(sub_path, c2)
+                load_mod(sub_path, c2, eff_cfg)
 
-    load_mod((), f"{crate_dir}/src/lib.rs")
+    load_mod((), f"{crate_dir}/src/lib.rs", None)
 
-    # Track visible (non-doc-hidden) export paths per owned definition
-    visible_defs: Dict[Tuple[Tuple[str, ...], str], Tuple[Item, Set[Tuple[str, ...]]]] = {}
-    ext_reexports: Set[str] = set()
-    visited: Set[Tuple[Tuple[str, ...], Tuple[str, ...], bool]] = set()
+    # Fixed-point transitive export resolution per module:
+    # mod_exports[mpath][name] = (entry_kind, payload, hidden, cfg)
+    #   entry_kind == "item": payload is Item
+    #   entry_kind == "mod":  payload is Tuple[str, ...] (target mod_path)
+    #   entry_kind == "ext":  payload is str (external path string)
+    mod_exports: Dict[Tuple[str, ...], Dict[str, Tuple[str, Any, bool, Optional[str]]]] = {}
+    mod_ext_globs: Dict[Tuple[str, ...], Set[Tuple[str, bool, Optional[str]]]] = {}
 
-    def resolve_path(from_mod: Tuple[str, ...], segs: List[str]) -> Optional[Tuple[str, ...]]:
+    for mpath, pm in mods.items():
+        ex: Dict[str, Tuple[str, Any, bool, Optional[str]]] = {}
+        for name, it in pm.items.items():
+            ex[name] = ("item", it, it.doc_hidden, combine_cfgs(mod_cfgs.get(mpath), it.cfg))
+        for sm, (scfg, sdh) in pm.pub_mods.items():
+            target_mp = mpath + (sm,)
+            if target_mp in mods:
+                ex[sm] = ("mod", target_mp, sdh, combine_cfgs(mod_cfgs.get(mpath), scfg))
+        mod_exports[mpath] = ex
+        mod_ext_globs[mpath] = set()
+
+    def resolve_local(from_mod: Tuple[str, ...], segs: List[str]) -> Optional[Tuple[str, Any, bool, Optional[str]]]:
+        """Resolve `segs` through local modules and already-resolved transitive exports."""
         if not segs:
             return None
+        starts: List[Tuple[Tuple[str, ...], List[str]]] = []
         if segs[0] == "crate":
-            return tuple(segs[1:])
-        if segs[0] == "self":
-            return from_mod + tuple(segs[1:])
-        if segs[0] == "super":
+            starts.append(((), segs[1:]))
+        elif segs[0] == "self":
+            starts.append((from_mod, segs[1:]))
+        elif segs[0] == "super":
             up = list(from_mod)
             idx = 0
             while idx < len(segs) and segs[idx] == "super":
                 if up:
                     up.pop()
                 idx += 1
-            return tuple(up) + tuple(segs[idx:])
-        cand = from_mod + tuple(segs)
-        if cand in mods or (cand[:-1] in mods and cand[-1] in mods[cand[:-1]].items):
-            return cand
-        cand2 = tuple(segs)
-        if cand2 in mods or (cand2[:-1] in mods and cand2[-1] in mods[cand2[:-1]].items):
-            return cand2
+            starts.append((tuple(up), segs[idx:]))
+        else:
+            starts.append((from_mod, segs))
+            if from_mod != ():
+                starts.append(((), segs))
+
+        for start_mod, rest in starts:
+            if not rest:
+                if start_mod in mods:
+                    return ("mod", start_mod, False, mod_cfgs.get(start_mod))
+                continue
+            cur = start_mod
+            ok = True
+            acc_hidden = False
+            acc_cfg: Optional[str] = None
+            for seg in rest[:-1]:
+                sub_mp = cur + (seg,)
+                if sub_mp in mods:
+                    cur = sub_mp
+                    continue
+                exp_entry = mod_exports.get(cur, {}).get(seg)
+                if exp_entry is not None and exp_entry[0] == "mod":
+                    cur = exp_entry[1]
+                    acc_hidden = acc_hidden or exp_entry[2]
+                    acc_cfg = combine_cfgs(acc_cfg, exp_entry[3])
+                    continue
+                ok = False
+                break
+            if not ok:
+                continue
+            last = rest[-1]
+            # Prefer resolved export in cur (covers items, pub mods, AND transitive re-exports)
+            exp_entry = mod_exports.get(cur, {}).get(last)
+            if exp_entry is not None:
+                return (
+                    exp_entry[0],
+                    exp_entry[1],
+                    acc_hidden or exp_entry[2],
+                    combine_cfgs(acc_cfg, exp_entry[3]),
+                )
+            # Also allow stepping into a private submodule (`mod inner; pub use inner::Foo;`)
+            sub_mp = cur + (last,)
+            if sub_mp in mods:
+                return ("mod", sub_mp, acc_hidden, combine_cfgs(acc_cfg, mod_cfgs.get(sub_mp)))
+            # Direct pub item inside private submodule (already in mod_exports[cur], double-check)
+            if cur in mods and last in mods[cur].items:
+                it = mods[cur].items[last]
+                return ("item", it, acc_hidden or it.doc_hidden, combine_cfgs(acc_cfg, it.cfg))
         return None
 
-    def mark_item(it: Item, export_path: Tuple[str, ...], hidden: bool) -> None:
-        if hidden or it.doc_hidden:
-            return
-        key = (it.mod_path, it.name)
-        if key not in visible_defs:
-            visible_defs[key] = (it, set())
-        visible_defs[key][1].add(export_path)
+    def merge_export(
+        ex: Dict[str, Tuple[str, Any, bool, Optional[str]]],
+        name: str,
+        entry: Tuple[str, Any, bool, Optional[str]],
+    ) -> bool:
+        prev = ex.get(name)
+        if prev is None:
+            ex[name] = entry
+            return True
+        if prev[0] == entry[0] and prev[1] is entry[1]:
+            # If any path is non-hidden or unconditional, prefer the more visible form
+            new_hidden = prev[2] and entry[2]
+            new_cfg = None if (prev[3] is None or entry[3] is None) else prev[3]
+            if new_hidden != prev[2] or new_cfg != prev[3]:
+                ex[name] = (prev[0], prev[1], new_hidden, new_cfg)
+                return True
+        return False
 
-    def walk_pub_mod(mpath: Tuple[str, ...], export_prefix: Tuple[str, ...], hidden: bool) -> None:
-        state = (mpath, export_prefix, hidden)
-        if state in visited:
+    # Run fixed-point over local pub uses first (so 2-hop / N-hop re-exports resolve before external fallback)
+    for _ in range(16):
+        changed = False
+        for mpath, pm in mods.items():
+            ex = mod_exports[mpath]
+            for segs, alias, ucfg, udh in pm.pub_uses:
+                res = resolve_local(mpath, segs)
+                if res is None:
+                    continue
+                rkind, rpay, rdh, rcfg = res
+                eff_dh = udh or rdh
+                eff_cfg = combine_cfgs(combine_cfgs(mod_cfgs.get(mpath), ucfg), rcfg)
+                if alias == "*":
+                    if rkind == "mod":
+                        for tname, (tk, tp, tdh, tcfg) in list(mod_exports.get(rpay, {}).items()):
+                            if merge_export(
+                                ex, tname, (tk, tp, eff_dh or tdh, combine_cfgs(eff_cfg, tcfg))
+                            ):
+                                changed = True
+                else:
+                    exp_name = alias if alias else segs[-1]
+                    if merge_export(ex, exp_name, (rkind, rpay, eff_dh, eff_cfg)):
+                        changed = True
+        if not changed:
+            break
+
+    # Seed genuinely external `pub use` statements, then run a short fixed-point so
+    # multi-hop local re-exports of external items (e.g. lib.rs -> mod shm -> zr_io::shm)
+    # resolve to the true external crate target instead of the intermediate module path.
+    for _ in range(8):
+        changed = False
+        for mpath, pm in mods.items():
+            ex = mod_exports[mpath]
+            for segs, alias, ucfg, udh in pm.pub_uses:
+                res = resolve_local(mpath, segs)
+                eff_cfg = combine_cfgs(mod_cfgs.get(mpath), ucfg)
+                if res is not None:
+                    rkind, rpay, rdh, rcfg = res
+                    if rkind == "ext":
+                        exp_name = alias if alias else segs[-1]
+                        if merge_export(ex, exp_name, ("ext", rpay, udh or rdh, combine_cfgs(eff_cfg, rcfg))):
+                            changed = True
+                    elif alias == "*" and rkind == "mod":
+                        for tname, (tk, tp, tdh, tcfg) in list(mod_exports.get(rpay, {}).items()):
+                            if tk == "ext":
+                                if merge_export(
+                                    ex, tname, ("ext", tp, udh or rdh or tdh, combine_cfgs(eff_cfg, combine_cfgs(rcfg, tcfg)))
+                                ):
+                                    changed = True
+                    continue
+                # First segment is an external crate (not a known local module path)
+                head = segs[0] if segs else ""
+                if head in ("crate", "self", "super") or (mpath + (head,)) in mods or (head,) in mods:
+                    # Wait for intermediate module's external re-export to populate first
+                    continue
+                if alias == "*":
+                    entry_g = ("::".join(segs) + "::*", udh, eff_cfg)
+                    if entry_g not in mod_ext_globs[mpath]:
+                        mod_ext_globs[mpath].add(entry_g)
+                        changed = True
+                else:
+                    exp_name = alias if alias else segs[-1]
+                    if exp_name not in ex:
+                        ex[exp_name] = ("ext", "::".join(segs), udh, eff_cfg)
+                        changed = True
+        if not changed:
+            break
+
+    # Walk public surface starting from crate root `()`
+    visible_defs: Dict[Tuple[Tuple[str, ...], str], Tuple[Item, Set[Tuple[str, ...]]]] = {}
+    path_cfgs: Dict[Tuple[str, ...], Optional[str]] = {}
+    ext_reexports: Dict[Tuple[str, ...], str] = {}
+    ext_globs: Set[str] = set()
+    visited_walk: Set[Tuple[Tuple[str, ...], Tuple[str, ...]]] = set()
+
+    def record_path_cfg(epath: Tuple[str, ...], cfg: Optional[str]) -> None:
+        if epath not in path_cfgs:
+            path_cfgs[epath] = cfg
+        elif path_cfgs[epath] is not None and cfg is None:
+            path_cfgs[epath] = None
+
+    def walk_root(mpath: Tuple[str, ...], prefix: Tuple[str, ...], inherited_cfg: Optional[str]) -> None:
+        state = (mpath, prefix)
+        if state in visited_walk:
             return
-        visited.add(state)
-        pm = mods.get(mpath)
-        if pm is None:
-            return
-        for name, it in pm.items.items():
-            mark_item(it, export_prefix + (name,), hidden or it.doc_hidden)
-        for sm, (_, dh) in pm.pub_mods.items():
-            walk_pub_mod(mpath + (sm,), export_prefix + (sm,), hidden or dh)
-        for segs, alias, _, dh in pm.pub_uses:
-            target = resolve_path(mpath, segs)
-            if target is None:
-                if not (hidden or dh):
-                    suffix = f"::*" if alias == "*" else (f" as {alias}" if alias else "")
-                    ext_reexports.add("::".join(segs) + suffix)
+        visited_walk.add(state)
+        for glob_s, gdh, _ in sorted(mod_ext_globs.get(mpath, set())):
+            if not gdh:
+                ext_globs.add(glob_s)
+        for name, (ekind, epay, edh, ecfg) in sorted(mod_exports.get(mpath, {}).items()):
+            if edh:
                 continue
-            if alias == "*":
-                if target in mods:
-                    tmod = mods[target]
-                    for tname, tit in tmod.items.items():
-                        mark_item(tit, export_prefix + (tname,), hidden or dh or tit.doc_hidden)
-                    for tsm, (_, tdh) in tmod.pub_mods.items():
-                        walk_pub_mod(target + (tsm,), export_prefix + (tsm,), hidden or dh or tdh)
-            else:
-                exp_name = alias if alias else target[-1]
-                if target in mods:
-                    walk_pub_mod(target, export_prefix + (exp_name,), hidden or dh)
-                elif target[:-1] in mods and target[-1] in mods[target[:-1]].items:
-                    tit = mods[target[:-1]].items[target[-1]]
-                    mark_item(tit, export_prefix + (exp_name,), hidden or dh or tit.doc_hidden)
+            epath = prefix + (name,)
+            eff_cfg = combine_cfgs(inherited_cfg, ecfg)
+            if ekind == "item":
+                it: Item = epay
+                key = (it.mod_path, it.name)
+                if key not in visible_defs:
+                    visible_defs[key] = (it, set())
+                visible_defs[key][1].add(epath)
+                record_path_cfg(epath, eff_cfg)
+            elif ekind == "mod":
+                walk_root(epay, epath, eff_cfg)
+            elif ekind == "ext":
+                ext_reexports[epath] = epay
+                record_path_cfg(epath, eff_cfg)
 
-    walk_pub_mod((), (), False)
+    walk_root((), (), None)
 
     exported: Dict[Tuple[str, ...], Item] = {}
     all_paths: Dict[Tuple[str, ...], Item] = {}
     for (_, _), (it, paths) in visible_defs.items():
         best = min(paths, key=lambda p: (len(p), p))
+        # Normalize item's effective cfg across all visible paths to it
+        any_uncond = any(path_cfgs.get(p) is None for p in paths)
+        if not any_uncond and it.cfg is None:
+            it.cfg = path_cfgs.get(best)
         exported[best] = it
         for p in paths:
             all_paths[p] = it
 
-    # Collect inherent non-doc-hidden pub fn methods per type name in this crate
-    methods_by_type: Dict[Tuple[Tuple[str, ...], str], Dict[str, List[Tuple[str, str]]]] = {}
-    # Also map simple name fallback when impl block is in a submodule of the same crate
-    methods_by_name: Dict[str, Dict[str, List[Tuple[str, str]]]] = {}
-    for mp, pm in mods.items():
-        for tname, mlist in pm.impl_methods.items():
-            for mname, msig, mdh, _ in mlist:
-                if mdh:
-                    continue
-                entry = (normalize_fn_sig(msig), msig)
-                methods_by_type.setdefault((mp, tname), {}).setdefault(mname, []).append(entry)
-                methods_by_name.setdefault(tname, {}).setdefault(mname, []).append(entry)
+    # Count owned struct/enum name occurrences to safely union split `impl` blocks across modules
+    type_name_counts: Dict[str, int] = {}
+    for pm in mods.values():
+        for it in pm.items.values():
+            if it.kind in ("struct", "enum"):
+                type_name_counts[it.name] = type_name_counts.get(it.name, 0) + 1
 
-    methods: Dict[Tuple[str, ...], Dict[str, List[Tuple[str, str]]]] = {}
-    for p, it in exported.items():
-        if it.kind not in ("struct", "enum"):
-            continue
-        found = methods_by_type.get((it.mod_path, it.name)) or methods_by_name.get(it.name)
-        if found:
-            methods[p] = found
+    def collect_impl_members(
+        is_const: bool,
+    ) -> Dict[Tuple[str, ...], Dict[str, List[ImplMember]]]:
+        out: Dict[Tuple[str, ...], Dict[str, List[ImplMember]]] = {}
+        for p, it in exported.items():
+            if it.kind not in ("struct", "enum"):
+                continue
+            unique = type_name_counts.get(it.name, 0) <= 1
+            found: Dict[str, List[ImplMember]] = {}
+            for mp, pm in mods.items():
+                if not unique:
+                    # Only include defining module or descendant submodules without their own colliding type
+                    if mp != it.mod_path:
+                        if mp[: len(it.mod_path)] != it.mod_path:
+                            continue
+                        if it.name in pm.items:
+                            continue
+                src_map = pm.impl_consts if is_const else pm.impl_methods
+                for mname, msig, mdh, mcfg in src_map.get(it.name, []):
+                    if mdh:
+                        continue
+                    eff_cfg = combine_cfgs(mod_cfgs.get(mp), mcfg)
+                    norm = normalize_type_str(msig) if is_const else normalize_fn_sig(msig)
+                    found.setdefault(mname, []).append(ImplMember(mname, norm, msig, eff_cfg))
+            if found:
+                out[p] = found
+        return out
 
     return CrateApi(
         crate_dir=crate_dir,
         name=crate_name,
         exported=exported,
         all_paths=all_paths,
-        ext_reexports=sorted(ext_reexports),
-        methods=methods,
+        path_cfgs=path_cfgs,
+        ext_reexports=ext_reexports,
+        ext_globs=sorted(ext_globs),
+        methods=collect_impl_members(is_const=False),
+        consts=collect_impl_members(is_const=True),
     )
 
 
@@ -1280,19 +1548,209 @@ def load_workspace(prov: SourceProvider) -> Dict[str, CrateApi]:
 
 
 # ---------------------------------------------------------------------------
+# Deterministic JSON baseline serialization (for .git-free / shallow CI runs)
+# ---------------------------------------------------------------------------
+
+
+def workspace_to_json_obj(ws: Dict[str, CrateApi]) -> Dict[str, Any]:
+    crates_obj: Dict[str, Any] = {}
+    for cname, capi in sorted(ws.items()):
+        canon_by_obj: Dict[int, str] = {}
+        items_obj: Dict[str, Any] = {}
+        for p, it in sorted(capi.exported.items()):
+            pkey = "::".join(p)
+            canon_by_obj[id(it)] = pkey
+            row: Dict[str, Any] = {"kind": it.kind, "name": it.name}
+            if it.non_exhaustive:
+                row["non_exhaustive"] = True
+            if it.cfg:
+                row["cfg"] = it.cfg
+            if it.kind == "struct":
+                row["struct_kind"] = it.struct_kind
+                if it.fields:
+                    row["fields"] = [
+                        {
+                            "name": f.name,
+                            "ty": f.ty,
+                            "pub": f.is_pub,
+                            **({"cfg": f.cfg} if f.cfg else {}),
+                        }
+                        for f in it.fields
+                    ]
+            elif it.kind == "enum":
+                if it.variants:
+                    row["variants"] = [
+                        {
+                            "name": v.name,
+                            "shape": v.shape,
+                            **({"non_exhaustive": True} if v.non_exhaustive else {}),
+                            **({"cfg": v.cfg} if v.cfg else {}),
+                        }
+                        for v in it.variants
+                    ]
+            elif it.kind == "trait":
+                if it.trait_methods:
+                    row["trait_methods"] = [
+                        {
+                            "name": m.name,
+                            "sig": normalize_fn_sig(m.sig),
+                            **({"raw_sig": m.sig} if m.sig != normalize_fn_sig(m.sig) else {}),
+                            "required": m.required,
+                        }
+                        for m in it.trait_methods
+                    ]
+                if it.trait_assoc:
+                    row["trait_assoc"] = list(it.trait_assoc)
+            else:
+                norm_s = normalize_fn_sig(it.sig) if it.kind == "fn" else normalize_type_str(it.sig)
+                row["sig"] = norm_s
+                if it.sig != norm_s:
+                    row["raw_sig"] = it.sig
+            items_obj[pkey] = row
+        all_paths_obj = {
+            "::".join(p): canon_by_obj[id(it)]
+            for p, it in sorted(capi.all_paths.items())
+            if id(it) in canon_by_obj
+        }
+        path_cfgs_obj = {
+            "::".join(p): cfg for p, cfg in sorted(capi.path_cfgs.items()) if cfg is not None
+        }
+        ext_re_obj = {"::".join(p): tgt for p, tgt in sorted(capi.ext_reexports.items())}
+        methods_obj = {
+            "::".join(p): {
+                mn: sorted(
+                    [
+                        {
+                            "sig": m.norm_sig,
+                            **({"raw_sig": m.raw_sig} if m.raw_sig != m.norm_sig else {}),
+                            **({"cfg": m.cfg} if m.cfg else {}),
+                        }
+                        for m in mlist
+                    ],
+                    key=lambda x: (x["sig"], x.get("cfg", "")),
+                )
+                for mn, mlist in sorted(mmap.items())
+            }
+            for p, mmap in sorted(capi.methods.items())
+        }
+        consts_obj = {
+            "::".join(p): {
+                cn: sorted(
+                    [
+                        {
+                            "sig": c.norm_sig,
+                            **({"raw_sig": c.raw_sig} if c.raw_sig != c.norm_sig else {}),
+                            **({"cfg": c.cfg} if c.cfg else {}),
+                        }
+                        for c in clist
+                    ],
+                    key=lambda x: (x["sig"], x.get("cfg", "")),
+                )
+                for cn, clist in sorted(cmap.items())
+            }
+            for p, cmap in sorted(capi.consts.items())
+        }
+        c_row: Dict[str, Any] = {
+            "crate_dir": capi.crate_dir,
+            "items": items_obj,
+            "all_paths": all_paths_obj,
+        }
+        if path_cfgs_obj:
+            c_row["path_cfgs"] = path_cfgs_obj
+        if ext_re_obj:
+            c_row["ext_reexports"] = ext_re_obj
+        if capi.ext_globs:
+            c_row["ext_globs"] = list(capi.ext_globs)
+        if methods_obj:
+            c_row["methods"] = methods_obj
+        if consts_obj:
+            c_row["consts"] = consts_obj
+        crates_obj[cname] = c_row
+    return {"schema_version": 1, "crates": crates_obj}
+
+
+def workspace_from_json_obj(obj: Dict[str, Any]) -> Dict[str, CrateApi]:
+    ws: Dict[str, CrateApi] = {}
+    for cname, cd in obj.get("crates", {}).items():
+        exported: Dict[Tuple[str, ...], Item] = {}
+        by_key: Dict[str, Item] = {}
+        for pkey, itd in cd.get("items", {}).items():
+            pt = tuple(pkey.split("::"))
+            it = Item(
+                crate=cname,
+                mod_path=pt[:-1],
+                kind=itd["kind"],
+                name=itd["name"],
+                non_exhaustive=itd.get("non_exhaustive", False),
+                cfg=itd.get("cfg"),
+                struct_kind=itd.get("struct_kind", ""),
+                fields=[
+                    StructField(f["name"], f["ty"], f["pub"], False, f.get("cfg"))
+                    for f in itd.get("fields", [])
+                ],
+                variants=[
+                    EnumVariant(v["name"], v["shape"], v.get("non_exhaustive", False), v.get("cfg"))
+                    for v in itd.get("variants", [])
+                ],
+                trait_methods=[
+                    TraitMethod(m["name"], m.get("raw_sig", m["sig"]), m["required"])
+                    for m in itd.get("trait_methods", [])
+                ],
+                trait_assoc=list(itd.get("trait_assoc", [])),
+                sig=itd.get("raw_sig", itd.get("sig", "")),
+            )
+            exported[pt] = it
+            by_key[pkey] = it
+        all_paths = {
+            tuple(pk.split("::")): by_key[canon]
+            for pk, canon in cd.get("all_paths", {}).items()
+            if canon in by_key
+        }
+        path_cfgs = {tuple(pk.split("::")): cfg for pk, cfg in cd.get("path_cfgs", {}).items()}
+        ext_re = {tuple(pk.split("::")): tgt for pk, tgt in cd.get("ext_reexports", {}).items()}
+        methods: Dict[Tuple[str, ...], Dict[str, List[ImplMember]]] = {}
+        for pk, mmap in cd.get("methods", {}).items():
+            pt = tuple(pk.split("::"))
+            methods[pt] = {
+                mn: [ImplMember(mn, m["sig"], m.get("raw_sig", m["sig"]), m.get("cfg")) for m in ml]
+                for mn, ml in mmap.items()
+            }
+        consts: Dict[Tuple[str, ...], Dict[str, List[ImplMember]]] = {}
+        for pk, cmap in cd.get("consts", {}).items():
+            pt = tuple(pk.split("::"))
+            consts[pt] = {
+                cn: [ImplMember(cn, c["sig"], c.get("raw_sig", c["sig"]), c.get("cfg")) for c in cl]
+                for cn, cl in cmap.items()
+            }
+        ws[cname] = CrateApi(
+            crate_dir=cd["crate_dir"],
+            name=cname,
+            exported=exported,
+            all_paths=all_paths,
+            path_cfgs=path_cfgs,
+            ext_reexports=ext_re,
+            ext_globs=list(cd.get("ext_globs", [])),
+            methods=methods,
+            consts=consts,
+        )
+    return ws
+
+
+# ---------------------------------------------------------------------------
 # Breaking-change comparison against baseline release
 # ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class BreakItem:
-    symbol: str  # Exact qualified symbol required in CHANGELOG.md
+    symbol: str
     kind: str
     detail: str
 
 
 def compare_apis(old_ws: Dict[str, CrateApi], new_ws: Dict[str, CrateApi]) -> List[BreakItem]:
     breaks: List[BreakItem] = []
+
     for cname in sorted(old_ws):
         if cname not in new_ws:
             breaks.append(BreakItem(cname, "removed-crate", f"published crate `{cname}` removed"))
@@ -1300,13 +1758,68 @@ def compare_apis(old_ws: Dict[str, CrateApi], new_ws: Dict[str, CrateApi]) -> Li
         old_c = old_ws[cname]
         new_c = new_ws[cname]
 
-        for path, oit in sorted(old_c.exported.items()):
+        # 1. Check EVERY exported path in old_c.all_paths (including secondary re-export paths)
+        for path, oit in sorted(old_c.all_paths.items()):
             pname = "::".join(path)
             fq = f"{cname}::{pname}"
             nit = new_c.all_paths.get(path)
             if nit is None:
                 breaks.append(BreakItem(fq, "removed-item", f"removed {oit.kind} `{fq}`"))
                 continue
+            old_pcfg = old_c.path_cfgs.get(path)
+            new_pcfg = new_c.path_cfgs.get(path)
+            if old_pcfg is None and new_pcfg is not None:
+                breaks.append(
+                    BreakItem(fq, "added-cfg-gate", f"`{fq}` gained `#[{new_pcfg}]` gate")
+                )
+
+        # 2. Check external re-exports in old_c.ext_reexports
+        for path, old_tgt in sorted(old_c.ext_reexports.items()):
+            pname = "::".join(path)
+            fq = f"{cname}::{pname}"
+            if path in new_c.ext_reexports:
+                new_tgt = new_c.ext_reexports[path]
+                old_leaf = old_tgt.split("::")[-1]
+                new_leaf = new_tgt.split("::")[-1]
+                if old_leaf != new_leaf:
+                    breaks.append(
+                        BreakItem(
+                            fq,
+                            "changed-reexport",
+                            f"re-export `{fq}` changed target `{old_tgt}` -> `{new_tgt}`",
+                        )
+                    )
+                old_pcfg = old_c.path_cfgs.get(path)
+                new_pcfg = new_c.path_cfgs.get(path)
+                if old_pcfg is None and new_pcfg is not None:
+                    breaks.append(
+                        BreakItem(fq, "added-cfg-gate", f"re-export `{fq}` gained `#[{new_pcfg}]` gate")
+                    )
+            elif path in new_c.all_paths:
+                nit = new_c.all_paths[path]
+                breaks.append(
+                    BreakItem(
+                        fq,
+                        "replaced-reexport",
+                        f"`{fq}` replaced external re-export `{old_tgt}` with local {nit.kind}",
+                    )
+                )
+            else:
+                breaks.append(
+                    BreakItem(
+                        fq,
+                        "removed-reexport",
+                        f"removed external re-export `{fq}` (was `{old_tgt}`)",
+                    )
+                )
+
+        # 3. Check owned item definitions, variants, fields, trait methods, inherent methods & consts
+        for path, oit in sorted(old_c.exported.items()):
+            pname = "::".join(path)
+            fq = f"{cname}::{pname}"
+            nit = new_c.all_paths.get(path)
+            if nit is None:
+                continue  # already reported in step 1
             if nit.kind != oit.kind:
                 breaks.append(
                     BreakItem(fq, "changed-kind", f"`{fq}` changed kind {oit.kind} -> {nit.kind}")
@@ -1321,14 +1834,23 @@ def compare_apis(old_ws: Dict[str, CrateApi], new_ws: Dict[str, CrateApi]) -> Li
                         breaks.append(
                             BreakItem(f"{fq}::{vn}", "removed-variant", f"removed variant `{fq}::{vn}`")
                         )
-                    elif nv[vn].shape != v.shape:
-                        breaks.append(
-                            BreakItem(
-                                f"{fq}::{vn}",
-                                "changed-variant",
-                                f"changed variant `{fq}::{vn}`: {v.shape} -> {nv[vn].shape}",
+                    else:
+                        if nv[vn].shape != v.shape:
+                            breaks.append(
+                                BreakItem(
+                                    f"{fq}::{vn}",
+                                    "changed-variant",
+                                    f"changed variant `{fq}::{vn}`: {v.shape} -> {nv[vn].shape}",
+                                )
                             )
-                        )
+                        if v.cfg is None and nv[vn].cfg is not None:
+                            breaks.append(
+                                BreakItem(
+                                    f"{fq}::{vn}",
+                                    "added-cfg-gate",
+                                    f"variant `{fq}::{vn}` gained `#[{nv[vn].cfg}]` gate",
+                                )
+                            )
                 if not oit.non_exhaustive:
                     added = [vn for vn in nv if vn not in ov]
                     if added:
@@ -1356,14 +1878,23 @@ def compare_apis(old_ws: Dict[str, CrateApi], new_ws: Dict[str, CrateApi]) -> Li
                         breaks.append(
                             BreakItem(f"{fq}.{fn}", "removed-field", f"removed pub field `{fq}.{fn}`")
                         )
-                    elif nf[fn].ty != f.ty:
-                        breaks.append(
-                            BreakItem(
-                                f"{fq}.{fn}",
-                                "changed-field-type",
-                                f"changed pub field `{fq}.{fn}`: `{f.ty}` -> `{nf[fn].ty}`",
+                    else:
+                        if nf[fn].ty != f.ty:
+                            breaks.append(
+                                BreakItem(
+                                    f"{fq}.{fn}",
+                                    "changed-field-type",
+                                    f"changed pub field `{fq}.{fn}`: `{f.ty}` -> `{nf[fn].ty}`",
+                                )
                             )
-                        )
+                        if f.cfg is None and nf[fn].cfg is not None:
+                            breaks.append(
+                                BreakItem(
+                                    f"{fq}.{fn}",
+                                    "added-cfg-gate",
+                                    f"pub field `{fq}.{fn}` gained `#[{nf[fn].cfg}]` gate",
+                                )
+                            )
                 constructible_old = (
                     len(oit.fields) > 0 and all(f.is_pub for f in oit.fields) and not oit.non_exhaustive
                 )
@@ -1454,34 +1985,76 @@ def compare_apis(old_ws: Dict[str, CrateApi], new_ws: Dict[str, CrateApi]) -> Li
                         )
                     )
 
-            # Inherent pub methods on public structs/enums
             if oit.kind in ("struct", "enum"):
-                omet = old_c.methods.get(path, {})
-                # Look up new methods by canonical path of `nit`
                 new_canon = None
                 for np, candidate in new_c.exported.items():
                     if candidate is nit:
                         new_canon = np
                         break
+                # Inherent pub methods
+                omet = old_c.methods.get(path, {})
                 nmet = new_c.methods.get(new_canon, {}) if new_canon is not None else {}
-                for mn, osigs in sorted(omet.items()):
+                for mn, omems in sorted(omet.items()):
                     if mn not in nmet:
                         breaks.append(
                             BreakItem(
                                 f"{fq}::{mn}",
                                 "removed-method",
-                                f"removed inherent method `{fq}::{mn}` (`{osigs[0][1]}`)",
+                                f"removed inherent method `{fq}::{mn}` (`{omems[0].raw_sig}`)",
                             )
                         )
                     else:
-                        oset = {s[0] for s in osigs}
-                        nset = {s[0] for s in nmet[mn]}
+                        nmems = nmet[mn]
+                        oset = {m.norm_sig for m in omems}
+                        nset = {m.norm_sig for m in nmems}
                         if oset != nset:
                             breaks.append(
                                 BreakItem(
                                     f"{fq}::{mn}",
                                     "changed-method",
-                                    f"changed inherent method `{fq}::{mn}`: `{osigs[0][1]}` -> `{nmet[mn][0][1]}`",
+                                    f"changed inherent method `{fq}::{mn}`: `{omems[0].raw_sig}` -> `{nmems[0].raw_sig}`",
+                                )
+                            )
+                        old_uncond = any(m.cfg is None for m in omems)
+                        new_uncond = any(m.cfg is None for m in nmems)
+                        if old_uncond and not new_uncond:
+                            cfgs = sorted({m.cfg for m in nmems if m.cfg})
+                            breaks.append(
+                                BreakItem(
+                                    f"{fq}::{mn}",
+                                    "added-cfg-gate",
+                                    f"inherent method `{fq}::{mn}` gained `#[{', '.join(cfgs)}]` gate",
+                                )
+                            )
+                # Inherent pub consts
+                ocon = old_c.consts.get(path, {})
+                ncon = new_c.consts.get(new_canon, {}) if new_canon is not None else {}
+                for cn, omems in sorted(ocon.items()):
+                    if cn not in ncon:
+                        breaks.append(
+                            BreakItem(
+                                f"{fq}::{cn}",
+                                "removed-impl-const",
+                                f"removed inherent const `{fq}::{cn}` (`{omems[0].raw_sig}`)",
+                            )
+                        )
+                    else:
+                        nmems = ncon[cn]
+                        if {c.norm_sig for c in omems} != {c.norm_sig for c in nmems}:
+                            breaks.append(
+                                BreakItem(
+                                    f"{fq}::{cn}",
+                                    "changed-impl-const",
+                                    f"changed inherent const `{fq}::{cn}`: `{omems[0].raw_sig}` -> `{nmems[0].raw_sig}`",
+                                )
+                            )
+                        if any(c.cfg is None for c in omems) and not any(c.cfg is None for c in nmems):
+                            cfgs = sorted({c.cfg for c in nmems if c.cfg})
+                            breaks.append(
+                                BreakItem(
+                                    f"{fq}::{cn}",
+                                    "added-cfg-gate",
+                                    f"inherent const `{fq}::{cn}` gained `#[{', '.join(cfgs)}]` gate",
                                 )
                             )
 
@@ -1502,28 +2075,78 @@ class DocEntry:
     line_no: int
 
 
-def parse_api_doc(text: str) -> Tuple[Set[str], Dict[Tuple[str, str], DocEntry], List[str]]:
-    r"""Parses `docs/API.md` crate sections and markdown table rows.
+def compute_summary_counts(ws: Dict[str, CrateApi]) -> Dict[str, int]:
+    total_items = sum(len(c.exported) for c in ws.values())
+    total_enums = sum(1 for c in ws.values() for it in c.exported.values() if it.kind == "enum")
+    total_pstructs = sum(1 for c in ws.values() for it in c.exported.values() if it.has_pub_fields())
+    dec_ne = sum(
+        1
+        for c in ws.values()
+        for it in c.exported.values()
+        if it.needs_stability_decision() and it.non_exhaustive
+    )
+    dec_priv = sum(
+        1
+        for c in ws.values()
+        for it in c.exported.values()
+        if it.has_pub_fields() and not it.non_exhaustive and it.has_priv_fields()
+    )
+    dec_frozen = sum(
+        1
+        for c in ws.values()
+        for it in c.exported.values()
+        if it.needs_stability_decision()
+        and not it.non_exhaustive
+        and not (it.kind == "struct" and it.has_priv_fields())
+    )
+    opaque_unit = sum(
+        1
+        for c in ws.values()
+        for it in c.exported.values()
+        if it.kind == "struct" and not it.has_pub_fields()
+    )
+    total_ne = sum(1 for c in ws.values() for it in c.exported.values() if it.non_exhaustive)
+    return {
+        "Published crates": len(ws),
+        "Externally visible public items": total_items,
+        "Public `enum` types": total_enums,
+        "Public `struct` types with public fields": total_pstructs,
+        "Decisions — `non_exhaustive` (enums & public-field structs)": dec_ne,
+        "Decisions — `private-constructor` (public-field structs)": dec_priv,
+        "Decisions — `frozen` (enums & public-field structs)": dec_frozen,
+        "Opaque / unit structs": opaque_unit,
+        "Total `#[non_exhaustive]`": total_ne,
+    }
 
-    Expected crate headings: `## `crate-name`` (or `## crate-name`).
-    Expected item table rows:
-      | `path` | kind | decision | notes |
-    """
+
+def parse_api_doc(
+    text: str,
+) -> Tuple[Set[str], Dict[Tuple[str, str], DocEntry], Dict[str, Tuple[int, int]], List[str]]:
+    r"""Parses `docs/API.md` summary table, crate sections, and item rows."""
     crates_seen: Set[str] = set()
     entries: Dict[Tuple[str, str], DocEntry] = {}
+    summary: Dict[str, Tuple[int, int]] = {}  # label -> (value, line_no)
     errors: List[str] = []
     cur_crate: Optional[str] = None
+    in_summary = False
 
     for ln, raw in enumerate(text.splitlines(), 1):
         line = raw.strip()
-        m_hdr = re.match(r"^##\s+`?([a-z0-9_-]+)`?(?:\s|$)", line)
-        if m_hdr:
-            cname = m_hdr.group(1)
-            if cname.startswith("zero-rs"):
-                cur_crate = cname
-                crates_seen.add(cname)
+        if line.startswith("## "):
+            in_summary = line == "## Summary"
+            m_hdr = re.match(r"^##\s+`?([a-z0-9_-]+)`?(?:\s|$)", line)
+            if m_hdr and m_hdr.group(1).startswith("zero-rs"):
+                cur_crate = m_hdr.group(1)
+                crates_seen.add(cur_crate)
             else:
                 cur_crate = None
+            continue
+        if in_summary and line.startswith("|"):
+            cells = [c.strip() for c in line.strip("|").split("|")]
+            if len(cells) >= 2 and cells[0].lower() != "metric" and not set(cells[0]) <= {"-", ":", " "}:
+                m_num = re.match(r"^([0-9,]+)$", cells[1])
+                if m_num:
+                    summary[cells[0]] = (int(m_num.group(1).replace(",", "")), ln)
             continue
         if cur_crate is None or not line.startswith("|"):
             continue
@@ -1531,7 +2154,6 @@ def parse_api_doc(text: str) -> Tuple[Set[str], Dict[Tuple[str, str], DocEntry],
         if len(cells) < 3:
             continue
         first = cells[0]
-        # Skip table header & separator rows
         if first.lower() in ("item", "symbol", "path") or set(first) <= {"-", ":", " "}:
             continue
         item_path = first.strip("`").strip()
@@ -1544,11 +2166,23 @@ def parse_api_doc(text: str) -> Tuple[Set[str], Dict[Tuple[str, str], DocEntry],
             errors.append(f"docs/API.md:{ln}: duplicate entry `{cur_crate}::{item_path}`")
         entries[key] = DocEntry(cur_crate, item_path, kind, decision, ln)
 
-    return crates_seen, entries, errors
+    return crates_seen, entries, summary, errors
 
 
 def check_api_doc(ws: Dict[str, CrateApi], doc_text: str) -> List[str]:
-    crates_seen, entries, errors = parse_api_doc(doc_text)
+    crates_seen, entries, summary, errors = parse_api_doc(doc_text)
+
+    # Cross-check summary table counts when a ## Summary table is present
+    if summary:
+        expected = compute_summary_counts(ws)
+        for label, (got, ln) in summary.items():
+            for exp_key, exp_val in expected.items():
+                if label == exp_key or (exp_key == "Opaque / unit structs" and label.startswith("Opaque / unit structs")):
+                    if got != exp_val:
+                        errors.append(
+                            f"docs/API.md:{ln}: summary metric `{label}` says {got}, actual is {exp_val}"
+                        )
+                    break
 
     for cname, capi in sorted(ws.items()):
         if cname not in crates_seen:
@@ -1603,7 +2237,6 @@ def check_api_doc(ws: Dict[str, CrateApi], doc_text: str) -> List[str]:
                         f"in docs/API.md but lacks `#[non_exhaustive]` in {it.file_rel}"
                     )
 
-        # Flag stale documented entries for this crate
         for (ec, ep), entry in sorted(entries.items()):
             if ec == cname and ep not in live_paths:
                 errors.append(
@@ -1622,15 +2255,19 @@ def check_api_doc(ws: Dict[str, CrateApi], doc_text: str) -> List[str]:
 # ---------------------------------------------------------------------------
 
 
-def extract_changelog_symbols(changelog_text: str) -> Set[str]:
-    """Extracts backticked qualified symbols documented in `CHANGELOG.md`.
+def extract_changelog_symbols(changelog_text: str, base_ref: str = "v0.2.0") -> Set[str]:
+    """Extracts backticked qualified symbols documented under `## Unreleased`.
 
-    Only considers content before the first historical `## 0.2.0` (or earlier)
-    release heading so entries from older releases cannot mask new breaks.
+    Stops at the first versioned release heading (`^## v?X.Y.Z`) or heading
+    matching `base_ref`, so historical releases cannot mask new breaking changes.
     """
+    base_ver = base_ref.lstrip("v")
     lines: List[str] = []
     for line in changelog_text.splitlines():
-        if re.match(r"^##\s+v?0\.2\.0\b", line.strip()):
+        stripped = line.strip()
+        if re.match(r"^##\s+v?\d+\.\d+\.\d+\b", stripped):
+            break
+        if base_ver and re.match(r"^##\s+v?" + re.escape(base_ver) + r"\b", stripped):
             break
         lines.append(line)
     active = "\n".join(lines)
@@ -1642,8 +2279,8 @@ def extract_changelog_symbols(changelog_text: str) -> Set[str]:
     return syms
 
 
-def check_changelog(breaks: List[BreakItem], changelog_text: str) -> List[str]:
-    documented = extract_changelog_symbols(changelog_text)
+def check_changelog(breaks: List[BreakItem], changelog_text: str, base_ref: str = "v0.2.0") -> List[str]:
+    documented = extract_changelog_symbols(changelog_text, base_ref)
     errors: List[str] = []
     seen: Set[Tuple[str, str]] = set()
     for b in breaks:
@@ -1666,7 +2303,6 @@ def check_changelog(breaks: List[BreakItem], changelog_text: str) -> List[str]:
 
 def run_self_test() -> int:
     with tempfile.TemporaryDirectory(prefix="api-check-selftest-") as tmp:
-        # Build a tiny synthetic two-crate workspace in `tmp`
         os.makedirs(os.path.join(tmp, "crates", "alpha", "src"))
         with open(os.path.join(tmp, "Cargo.toml"), "w", encoding="utf-8") as f:
             f.write('[workspace]\nmembers = ["crates/*"]\n')
@@ -1674,6 +2310,18 @@ def run_self_test() -> int:
             f.write('[package]\nname = "zero-rs-alpha"\nversion = "0.2.0"\nedition = "2024"\n')
 
         v1_lib = """
+mod a {
+    mod b {
+        pub struct TwoHop {
+            pub v: u32,
+        }
+    }
+    pub use b::TwoHop;
+}
+pub use a::TwoHop;
+
+pub use external_crate::ExtErr;
+
 #[non_exhaustive]
 pub enum Event {
     Started,
@@ -1698,11 +2346,19 @@ pub trait Runner {
 }
 
 impl Config {
+    pub const MAX: usize = 8;
     pub fn reset(&mut self) {}
 }
 
+mod extra_impl {
+    use super::Config;
+    impl Config {
+        pub fn from_split_mod(&self) -> usize { self.limit }
+    }
+}
+
 pub fn helper(a: u32) -> u32 {
-    let _msg = "line one \
+    let _msg = "line one \\
         line two";
     let _raw = r#"raw "quoted" text"#;
     a
@@ -1712,12 +2368,22 @@ pub fn helper(a: u32) -> u32 {
             f.write(v1_lib)
 
         old_ws = load_workspace(WorktreeProvider(tmp))
+        # Verify 2-hop transitive pub use and split impl block resolution
+        assert ("TwoHop",) in old_ws["zero-rs-alpha"].exported, old_ws["zero-rs-alpha"].exported.keys()
+        assert ("ExtErr",) in old_ws["zero-rs-alpha"].ext_reexports
+        assert "from_split_mod" in old_ws["zero-rs-alpha"].methods[("Config",)]
+        assert "MAX" in old_ws["zero-rs-alpha"].consts[("Config",)]
+
+        # Verify JSON baseline round-trip preserves exact structure
+        rt_ws = workspace_from_json_obj(workspace_to_json_obj(old_ws))
+        assert workspace_to_json_obj(rt_ws) == workspace_to_json_obj(old_ws)
 
         # 1. Undocumented public enum must fail check_api_doc
         doc_missing_enum = """# Public API
 ## `zero-rs-alpha`
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
+| `TwoHop` | struct | frozen | two-hop re-export |
 | `Event` | enum | non_exhaustive | open event enum |
 | `Config` | struct | frozen | small config |
 | `Opaque` | struct | private-constructor | has private field |
@@ -1730,13 +2396,14 @@ pub fn helper(a: u32) -> u32 {
         # 2. Missing #[non_exhaustive] in source must fail check_api_doc
         doc_fake_ne = doc_missing_enum + "| `Color` | enum | non_exhaustive | wrongly marked |\n"
         errs = check_api_doc(old_ws, doc_fake_ne)
-        assert any("lacks `#[non_exhaustive]`" in e and "Color" in e for e in errs), f"expected missing #[non_exhaustive], got {errs}"
+        assert any("lacks `#[non_exhaustive]`" in e and "Color" in e for e in errs), errs
 
         # 3. Wrong private-constructor decision on all-pub struct must fail
         doc_fake_priv = """# Public API
 ## `zero-rs-alpha`
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
+| `TwoHop` | struct | frozen | two-hop re-export |
 | `Event` | enum | non_exhaustive | open event enum |
 | `Color` | enum | frozen | fixed colors |
 | `Config` | struct | private-constructor | wrongly marked |
@@ -1745,15 +2412,40 @@ pub fn helper(a: u32) -> u32 {
 | `helper` | fn | — | helper fn |
 """
         errs = check_api_doc(old_ws, doc_fake_priv)
-        assert any("has no private fields" in e and "Config" in e for e in errs), f"expected private-constructor failure, got {errs}"
+        assert any("has no private fields" in e and "Config" in e for e in errs), errs
 
-        # 4. Valid docs/API.md passes cleanly
-        doc_valid = doc_fake_priv.replace("| `Config` | struct | private-constructor | wrongly marked |", "| `Config` | struct | frozen | fixed config |")
+        # 4. Stale summary metric must fail
+        doc_bad_sum = "## Summary\n| Metric | Count |\n|---|---:|\n| Published crates | 99 |\n" + doc_fake_priv.replace(
+            "| `Config` | struct | private-constructor | wrongly marked |",
+            "| `Config` | struct | frozen | fixed config |",
+        )
+        errs = check_api_doc(old_ws, doc_bad_sum)
+        assert any("summary metric" in e for e in errs), errs
+
+        # 5. Valid docs/API.md passes cleanly
+        doc_valid = doc_fake_priv.replace(
+            "| `Config` | struct | private-constructor | wrongly marked |",
+            "| `Config` | struct | frozen | fixed config |",
+        )
         errs = check_api_doc(old_ws, doc_valid)
         assert not errs, f"expected valid doc to pass, got {errs}"
 
-        # 5. Introduce breaking changes vs baseline and verify compare_apis + check_changelog catch all
+        # 6. Introduce breaking changes (removed variant, added field + non_exhaustive,
+        #    changed trait method, cfg-gated method, changed inherent const, replaced re-export,
+        #    removed split-impl method, removed fn)
         v2_lib = """
+mod a {
+    mod b {
+        pub struct TwoHop {
+            pub v: u32,
+        }
+    }
+    pub use b::TwoHop;
+}
+pub use a::TwoHop;
+
+pub enum ExtErr { Local }
+
 #[non_exhaustive]
 pub enum Event {
     Started,
@@ -1779,37 +2471,42 @@ pub trait Runner {
     fn run(&self, x: u64) -> bool;
 }
 
-impl Config {}
+impl Config {
+    pub const MAX: usize = 16;
+    #[cfg(any(test, feature = "testing"))]
+    pub fn reset(&mut self) {}
+}
 """
         with open(os.path.join(tmp, "crates", "alpha", "src", "lib.rs"), "w", encoding="utf-8") as f:
             f.write(v2_lib)
 
         new_ws = load_workspace(WorktreeProvider(tmp))
-        breaks = compare_apis(old_ws, new_ws)
+        breaks = compare_apis(rt_ws, new_ws)
         sym_kinds = {(b.symbol, b.kind) for b in breaks}
         assert ("zero-rs-alpha::Color::Blue", "removed-variant") in sym_kinds, sym_kinds
         assert ("zero-rs-alpha::Config", "added-field-constructible") in sym_kinds, sym_kinds
         assert ("zero-rs-alpha::Config", "added-non-exhaustive") in sym_kinds, sym_kinds
         assert ("zero-rs-alpha::Runner::run", "changed-trait-method") in sym_kinds, sym_kinds
-        assert ("zero-rs-alpha::Config::reset", "removed-method") in sym_kinds, sym_kinds
+        assert ("zero-rs-alpha::Config::reset", "added-cfg-gate") in sym_kinds, sym_kinds
+        assert ("zero-rs-alpha::Config::from_split_mod", "removed-method") in sym_kinds, sym_kinds
+        assert ("zero-rs-alpha::Config::MAX", "changed-impl-const") in sym_kinds, sym_kinds
+        assert ("zero-rs-alpha::ExtErr", "replaced-reexport") in sym_kinds, sym_kinds
         assert ("zero-rs-alpha::helper", "removed-item") in sym_kinds, sym_kinds
-        # Adding variant to #[non_exhaustive] Event must NOT be a break
         assert not any(b.symbol.startswith("zero-rs-alpha::Event") for b in breaks), sym_kinds
 
-        # Unlisted breaks fail check_changelog
         cl_errs = check_changelog(breaks, "# Changelog\n\n## Unreleased\n\n- Nothing listed.\n")
-        assert len(cl_errs) >= 5, f"expected >=5 changelog errors, got {cl_errs}"
+        assert len(cl_errs) >= 8, f"expected >=8 changelog errors, got {cl_errs}"
 
-        # Listing all broken symbols makes check_changelog pass
         cl_ok = (
             "# Changelog\n\n## Unreleased\n\n"
-            "- Removed `zero-rs-alpha::Color::Blue`, `zero-rs-alpha::Config::reset`, and `zero-rs-alpha::helper`.\n"
-            "- Updated `zero-rs-alpha::Config` and `zero-rs-alpha::Runner::run`.\n"
+            "- Updated `zero-rs-alpha::Color::Blue`, `zero-rs-alpha::Config`, "
+            "`zero-rs-alpha::Runner::run`, `zero-rs-alpha::Config::reset`, "
+            "`zero-rs-alpha::Config::from_split_mod`, `zero-rs-alpha::Config::MAX`, "
+            "`zero-rs-alpha::ExtErr`, and `zero-rs-alpha::helper`.\n"
         )
-        cl_errs2 = check_changelog(breaks, cl_ok)
-        assert not cl_errs2, f"expected documented changelog to pass, got {cl_errs2}"
+        assert not check_changelog(breaks, cl_ok)
 
-    print("api-check: self-test passed (5 negative checks + 2 positive checks)")
+    print("api-check: self-test passed (8 negative/edge checks + 3 positive checks)")
     return 0
 
 
@@ -1818,37 +2515,98 @@ impl Config {}
 # ---------------------------------------------------------------------------
 
 
+def git_ref_available(root: str, ref: str) -> bool:
+    if not os.path.exists(os.path.join(root, ".git")):
+        return False
+    res = subprocess.run(
+        ["git", "-C", root, "rev-parse", "--verify", f"{ref}^{{commit}}"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return res.returncode == 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Check zero-rs public API inventory and compatibility.")
     ap.add_argument("--root", default=None, help="Workspace root (defaults to repo root)")
     ap.add_argument("--base-ref", default="v0.2.0", help="Baseline git ref for compatibility check")
+    ap.add_argument(
+        "--baseline",
+        default=None,
+        help=f"Checked-in JSON baseline file (defaults to {DEFAULT_BASELINE_REL})",
+    )
+    ap.add_argument(
+        "--baseline-only",
+        action="store_true",
+        help="Use only the checked-in baseline JSON without consulting git",
+    )
+    ap.add_argument(
+        "--write-baseline",
+        default=None,
+        help="Write the public API snapshot of --base-ref to this JSON path and exit",
+    )
     ap.add_argument("--check", action="store_true", help="Run full docs/API.md + CHANGELOG.md checks (default)")
     ap.add_argument("--self-test", action="store_true", help="Run built-in negative and positive self-tests")
-    ap.add_argument("--dump-breaks", action="store_true", help="Print all breaking changes since --base-ref")
+    ap.add_argument("--dump-breaks", action="store_true", help="Print all breaking changes since baseline")
     args = ap.parse_args(argv)
 
     if args.self_test:
         return run_self_test()
 
     root = os.path.abspath(args.root or os.path.join(os.path.dirname(__file__), ".."))
+    baseline_path = (
+        os.path.abspath(args.baseline)
+        if args.baseline
+        else os.path.join(root, DEFAULT_BASELINE_REL)
+    )
+
+    if args.write_baseline:
+        if not git_ref_available(root, args.base_ref):
+            print(
+                f"error: git ref `{args.base_ref}` is required to write baseline snapshot",
+                file=sys.stderr,
+            )
+            return 1
+        git_ws = load_workspace(GitRefProvider(root, args.base_ref))
+        obj = workspace_to_json_obj(git_ws)
+        out_p = os.path.abspath(args.write_baseline)
+        os.makedirs(os.path.dirname(out_p), exist_ok=True)
+        with open(out_p, "w", encoding="utf-8") as f:
+            json.dump(obj, f, indent=2, sort_keys=True)
+            f.write("\n")
+        print(f"api-check: wrote baseline `{args.base_ref}` ({len(git_ws)} crates) to {args.write_baseline}")
+        return 0
+
     head_ws = load_workspace(WorktreeProvider(root))
 
-    # Load baseline release ref
-    try:
-        subprocess.check_output(
-            ["git", "-C", root, "rev-parse", "--verify", f"{args.base_ref}^{{commit}}"],
-            stderr=subprocess.PIPE,
-        )
-    except subprocess.CalledProcessError as exc:
+    # Load baseline (prefer checked-in JSON; cross-verify against git tag when present)
+    errors: List[str] = []
+    base_ws: Optional[Dict[str, CrateApi]] = None
+    baseline_src = os.path.relpath(baseline_path, root)
+
+    if os.path.isfile(baseline_path):
+        with open(baseline_path, "r", encoding="utf-8") as f:
+            json_obj = json.load(f)
+        base_ws = workspace_from_json_obj(json_obj)
+        if not args.baseline_only and git_ref_available(root, args.base_ref):
+            git_ws = load_workspace(GitRefProvider(root, args.base_ref))
+            if workspace_to_json_obj(git_ws) != json_obj:
+                errors.append(
+                    f"{baseline_src}: checked-in baseline differs from git ref `{args.base_ref}`\n"
+                    f"  Fix: regenerate with `python3 -B scripts/api-check.py --write-baseline "
+                    f"{baseline_src} --base-ref {args.base_ref}`."
+                )
+    elif not args.baseline_only and git_ref_available(root, args.base_ref):
+        base_ws = load_workspace(GitRefProvider(root, args.base_ref))
+        baseline_src = args.base_ref
+    else:
         print(
-            f"error: baseline git ref `{args.base_ref}` not found in {root} "
-            f"(fetch tags with `git fetch --tags` in shallow clones): "
-            f"{exc.stderr.decode('utf-8', errors='replace').strip()}",
+            f"error: baseline `{baseline_src}` not found and git ref `{args.base_ref}` is unavailable",
             file=sys.stderr,
         )
         return 1
 
-    base_ws = load_workspace(GitRefProvider(root, args.base_ref))
     breaks = compare_apis(base_ws, head_ws)
 
     if args.dump_breaks:
@@ -1859,7 +2617,6 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     api_doc_path = os.path.join(root, "docs", "API.md")
     changelog_path = os.path.join(root, "CHANGELOG.md")
-    errors: List[str] = []
 
     if not os.path.isfile(api_doc_path):
         errors.append("docs/API.md: file is missing")
@@ -1871,7 +2628,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         errors.append("CHANGELOG.md: file is missing")
     else:
         with open(changelog_path, "r", encoding="utf-8") as f:
-            errors.extend(check_changelog(breaks, f.read()))
+            errors.extend(check_changelog(breaks, f.read(), args.base_ref))
 
     if errors:
         for err in errors[:80]:
@@ -1880,15 +2637,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"error: ... and {len(errors) - 80} more API check errors", file=sys.stderr)
         return 1
 
-    total_items = sum(len(c.exported) for c in head_ws.values())
-    total_enums = sum(1 for c in head_ws.values() for it in c.exported.values() if it.kind == "enum")
-    total_pstructs = sum(1 for c in head_ws.values() for it in c.exported.values() if it.has_pub_fields())
-    total_ne = sum(1 for c in head_ws.values() for it in c.exported.values() if it.non_exhaustive)
+    counts = compute_summary_counts(head_ws)
     unique_breaks = len({b.symbol for b in breaks})
     print(
-        f"api-check: ok ({len(head_ws)} published crates, {total_items} public items, "
-        f"{total_enums} enums, {total_pstructs} pub-field structs, {total_ne} #[non_exhaustive], "
-        f"{len(breaks)} breaking changes across {unique_breaks} symbols vs {args.base_ref} verified in CHANGELOG.md)"
+        f"api-check: ok ({counts['Published crates']} published crates, "
+        f"{counts['Externally visible public items']} public items, "
+        f"{counts['Public `enum` types']} enums, "
+        f"{counts['Public `struct` types with public fields']} pub-field structs, "
+        f"{counts['Total `#[non_exhaustive]`']} #[non_exhaustive], "
+        f"{len(breaks)} breaking changes across {unique_breaks} symbols vs {args.base_ref} "
+        f"[baseline: {baseline_src}] verified in CHANGELOG.md)"
     )
     return 0
 

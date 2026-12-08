@@ -9,13 +9,13 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Metric | Count |
 |---|---:|
 | Published crates | 32 |
-| Externally visible public items | 2500 |
-| Public `enum` types | 309 |
-| Public `struct` types with public fields | 522 |
-| Decisions — `non_exhaustive` (enums & public-field structs) | 144 |
+| Externally visible public items | 2527 |
+| Public `enum` types | 317 |
+| Public `struct` types with public fields | 533 |
+| Decisions — `non_exhaustive` (enums & public-field structs) | 146 |
 | Decisions — `private-constructor` (public-field structs) | 6 |
-| Decisions — `frozen` (enums & public-field structs) | 681 |
-| Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 357 |
+| Decisions — `frozen` (enums & public-field structs) | 698 |
+| Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 360 |
 
 ## Stability Rules
 
@@ -35,11 +35,11 @@ Every public `enum` and every public `struct` with one or more public fields car
 
 ### Release Compatibility Gate
 
-`scripts/gate.sh api` runs `python3 scripts/api-check.py --check`, which:
+`scripts/gate.sh api` runs `python3 -B scripts/api-check.py --self-test` and `python3 -B scripts/api-check.py --check`, which:
 
-1. Extracts every externally visible public item of every published crate directly from the Rust source tree (`#[cfg(test)]`, `pub(crate)`, `pub(super)`, and `#[doc(hidden)]` excluded).
-2. Verifies 100% coverage in this file and checks that every `non_exhaustive` and `private-constructor` decision matches the Rust source.
-3. Compares the public API (items, variants, public fields, trait methods, free items, and inherent methods) against the previous release tag (`v0.2.0`) and fails if any breaking change is missing from `## Unreleased` in `CHANGELOG.md`. Before `1.0.0`, a breaking change is allowed only when listed in `CHANGELOG.md`.
+1. Extracts every externally visible public item (resolving transitive local `pub use` re-exports), inherent `impl` method, inherent `pub const`, and external re-export of every published crate directly from the Rust source tree (`#[cfg(test)]`, `pub(crate)`, `pub(super)`, and `#[doc(hidden)]` excluded).
+2. Verifies 100% coverage and summary counts in this file and checks that every `non_exhaustive` and `private-constructor` decision matches the Rust source.
+3. Compares the public API against the checked-in `v0.2.0` baseline snapshot (`docs/api-baseline-v0.2.0.json`, cross-verified against git tag `v0.2.0` whenever `.git` and the tag are present) and fails if any breaking change is missing from `## Unreleased` in `CHANGELOG.md`. Before `1.0.0`, a breaking change is allowed only when listed in `CHANGELOG.md`.
 
 ## `zero-rs`
 
@@ -99,7 +99,7 @@ Source root: `crates/archive/src/lib.rs` (68 public items).
 | `SEGMENT_TRAILER_MAGIC` | const | — | constant |
 | `SEGMENT_VERSION` | const | — | constant |
 | `STREAM_READ_BUF_LEN` | const | — | constant |
-| `SecondCopy` | trait | — | trait (3 required, 0 default methods) |
+| `SecondCopy` | trait | — | trait (3 required, 0 default) |
 | `SecondCopyKey` | struct | frozen | fixed value struct (3 pub fields) |
 | `SegmentHeader` | struct | frozen | fixed value struct (4 pub fields) |
 | `SegmentMeta` | struct | frozen | fixed value struct (10 pub fields) |
@@ -139,7 +139,7 @@ Source root: `ext/auth/src/lib.rs` (39 public items).
 | `KeyError` | enum | frozen | error enum (5 variants) |
 | `Keys` | struct | opaque | opaque struct (private fields) |
 | `Kinds` | struct | opaque | opaque struct (private fields) |
-| `LeewayError` | enum | non_exhaustive | `#[non_exhaustive]` enum (1 variants) |
+| `LeewayError` | enum | non_exhaustive | `#[non_exhaustive]` enum (1 variant) |
 | `MAX_AUDIENCES` | const | — | constant |
 | `MAX_LEEWAY` | const | — | constant |
 | `MAX_REVOKED` | const | — | constant |
@@ -175,7 +175,7 @@ Source root: `crates/base/src/lib.rs` (24 public items).
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
 | `AtomicHistogram` | struct | opaque | opaque struct (private fields) |
-| `CachePadded` | struct | frozen | newtype/tuple value (1 pub fields) |
+| `CachePadded` | struct | frozen | newtype/tuple value (1 pub field) |
 | `Histogram` | struct | opaque | opaque struct (private fields) |
 | `Latency` | struct | frozen | fixed value struct (5 pub fields) |
 | `Rng` | struct | opaque | opaque struct (private fields) |
@@ -228,7 +228,7 @@ Source root: `crates/client/src/lib.rs` (27 public items).
 | `BatchCmd` | struct | frozen | fixed value struct (4 pub fields) |
 | `Client` | struct | opaque | opaque struct (private fields) |
 | `ClientError` | enum | frozen | error enum (9 variants) |
-| `ClientEvent` | enum | frozen | fixed enum (1 variants) |
+| `ClientEvent` | enum | frozen | fixed enum (1 variant) |
 | `DEFAULT_ATTACH_BACKOFF` | const | — | constant |
 | `DEFAULT_CONNECT_TIMEOUT` | const | — | constant |
 | `DEFAULT_EXCEPTION_CACHE_MAX_ENTRIES` | const | — | constant |
@@ -241,7 +241,7 @@ Source root: `crates/client/src/lib.rs` (27 public items).
 | `GroupClient` | struct | opaque | opaque struct (private fields) |
 | `HELLO_WAIT` | const | — | constant |
 | `MAX_ATTACH_BACKOFF` | const | — | constant |
-| `OutboundExt` | trait | — | trait (2 required, 0 default methods) |
+| `OutboundExt` | trait | — | trait (2 required, 0 default) |
 | `Pipeline` | struct | opaque | opaque struct (private fields) |
 | `PromisedReply` | struct | frozen | fixed value struct (2 pub fields) |
 | `ctl::NO_NODE` | const | — | constant |
@@ -253,7 +253,7 @@ Source root: `crates/client/src/lib.rs` (27 public items).
 
 ## `zero-rs-cluster`
 
-Source root: `crates/cluster/src/lib.rs` (96 public items).
+Source root: `crates/cluster/src/lib.rs` (112 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -262,9 +262,24 @@ Source root: `crates/cluster/src/lib.rs` (96 public items).
 | `AddressUse` | enum | frozen | fixed enum (3 variants) |
 | `AreaMark` | enum | frozen | fixed enum (3 variants) |
 | `BatchState` | struct | frozen | fixed value struct (4 pub fields) |
+| `BlobBody` | enum | frozen | fixed enum (9 variants) |
+| `BlobConfig` | struct | frozen | config/options struct (19 pub fields); construct via `Default`/`new` |
+| `BlobCopier` | struct | opaque | opaque struct (private fields) |
+| `BlobCounters` | struct | frozen | stats/report struct (17 pub fields); read via field access |
+| `BlobDone` | enum | frozen | fixed enum (9 variants) |
+| `BlobMembers` | struct | opaque | opaque struct (private fields) |
+| `BlobMessage` | struct | frozen | fixed value struct (8 pub fields) |
+| `BlobName` | struct | frozen | fixed value struct (2 pub fields) |
+| `BlobOp` | enum | frozen | fixed enum (7 variants) |
+| `BlobOpId` | struct | frozen | newtype/tuple value (1 pub field) |
+| `BlobOutput` | enum | frozen | fixed enum (13 variants) |
+| `BlobRead` | struct | frozen | fixed value struct (2 pub fields) |
+| `BlobStart` | enum | frozen | fixed enum (2 variants) |
+| `BlobStat` | struct | frozen | fixed value struct (2 pub fields) |
+| `BlobWholeQuestion` | struct | frozen | fixed value struct (5 pub fields) |
 | `Body` | enum | non_exhaustive | `#[non_exhaustive]` enum (22 variants) |
 | `Boot` | struct | frozen | fixed value struct (4 pub fields) |
-| `BootError` | struct | frozen | newtype/tuple value (1 pub fields) |
+| `BootError` | struct | frozen | newtype/tuple value (1 pub field) |
 | `Bounded` | struct | opaque | opaque struct (private fields) |
 | `ChangeAccepted` | enum | frozen | fixed enum (2 variants) |
 | `ChangeError` | enum | frozen | error enum (19 variants) |
@@ -351,6 +366,7 @@ Source root: `crates/cluster/src/lib.rs` (96 public items).
 | `quorum` | fn | — | function |
 | `recovery_quorum` | fn | — | function |
 | `replicated` | fn | — | function |
+| `retired_blob_notice` | fn | — | function |
 | `retired_notice` | fn | — | function |
 | `valid_address` | fn | — | function |
 
@@ -361,15 +377,15 @@ Source root: `crates/core/src/lib.rs` (173 public items).
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
 | `Admit` | enum | non_exhaustive | `#[non_exhaustive]` enum (3 variants) |
-| `App` | trait | — | trait (8 required, 19 default methods) |
+| `App` | trait | — | trait (8 required, 19 default) |
 | `ApplyCtx` | struct | non_exhaustive | `#[non_exhaustive]` struct (6 pub fields) |
 | `BlobPin` | enum | frozen | fixed enum (3 variants) |
 | `BlobRef` | struct | frozen | fixed value struct (2 pub fields) |
 | `BlobStat` | struct | frozen | fixed value struct (2 pub fields) |
-| `BlobStore` | trait | — | trait (6 required, 29 default methods) |
-| `BlobWriteId` | struct | frozen | newtype/tuple value (1 pub fields) |
+| `BlobStore` | trait | — | trait (6 required, 29 default) |
+| `BlobWriteId` | struct | frozen | newtype/tuple value (1 pub field) |
 | `CodecCtx` | struct | non_exhaustive | `#[non_exhaustive]` struct (3 pub fields) |
-| `CodecError` | struct | frozen | newtype/tuple value (1 pub fields) |
+| `CodecError` | struct | frozen | newtype/tuple value (1 pub field) |
 | `Committed` | struct | non_exhaustive | `#[non_exhaustive]` struct (5 pub fields) |
 | `DecideCtx` | struct | non_exhaustive | `#[non_exhaustive]` struct (7 pub fields) |
 | `DecodeOutcome` | enum | non_exhaustive | `#[non_exhaustive]` enum (2 variants) |
@@ -377,18 +393,18 @@ Source root: `crates/core/src/lib.rs` (173 public items).
 | `FILTER_BITS_MAX` | const | — | constant |
 | `Fact` | struct | opaque | opaque struct (private fields) |
 | `Follow` | struct | opaque | opaque struct (private fields) |
-| `Hooks` | trait | — | trait (0 required, 2 default methods) |
+| `Hooks` | trait | — | trait (0 required, 2 default) |
 | `IdemDeriver` | struct | opaque | opaque struct (private fields) |
 | `IdemDomain` | enum | non_exhaustive | `#[non_exhaustive]` enum (4 variants) |
-| `IdemKey` | struct | frozen | newtype/tuple value (1 pub fields) |
+| `IdemKey` | struct | frozen | newtype/tuple value (1 pub field) |
 | `KERNEL_TABLES` | const | — | constant |
 | `KeyRange` | struct | opaque | opaque struct (private fields) |
-| `Log` | trait | — | trait (7 required, 15 default methods) |
+| `Log` | trait | — | trait (7 required, 15 default) |
 | `LogAnchor` | struct | frozen | fixed value struct (3 pub fields) |
 | `LogError` | enum | frozen | error enum (6 variants) |
 | `LogHalt` | struct | opaque | opaque struct (private fields) |
-| `LogReader` | trait | — | trait (3 required, 4 default methods) |
-| `Lsn` | struct | frozen | newtype/tuple value (1 pub fields) |
+| `LogReader` | trait | — | trait (3 required, 4 default) |
+| `Lsn` | struct | frozen | newtype/tuple value (1 pub field) |
 | `Mark` | struct | frozen | fixed value struct (2 pub fields) |
 | `Nanos` | type | — | type alias |
 | `Next` | enum | frozen | fixed enum (2 variants) |
@@ -401,7 +417,7 @@ Source root: `crates/core/src/lib.rs` (173 public items).
 | `Place` | struct | opaque | opaque struct (private fields) |
 | `PlacementKeyError` | enum | non_exhaustive | `#[non_exhaustive]` enum (3 variants) |
 | `Position` | struct | frozen | fixed value struct (2 pub fields) |
-| `Projection` | trait | — | trait (2 required, 1 default methods) |
+| `Projection` | trait | — | trait (2 required, 1 default) |
 | `Promise` | enum | frozen | fixed enum (2 variants) |
 | `Publish` | struct | non_exhaustive | `#[non_exhaustive]` opaque struct |
 | `PublishBuf` | struct | opaque | opaque struct (private fields) |
@@ -419,33 +435,33 @@ Source root: `crates/core/src/lib.rs` (173 public items).
 | `RoutingSeed` | struct | opaque | opaque struct (private fields) |
 | `Run` | struct | frozen | fixed value struct (4 pub fields) |
 | `RunKind` | enum | frozen | fixed enum (4 variants) |
-| `Scrub` | trait | — | trait (1 required, 0 default methods) |
+| `Scrub` | trait | — | trait (1 required, 0 default) |
 | `ScrubDamage` | struct | frozen | fixed value struct (5 pub fields) |
 | `ScrubStep` | struct | frozen | fixed value struct (4 pub fields) |
-| `Sink` | trait | — | trait (3 required, 1 default methods) |
-| `SinkError` | struct | frozen | newtype/tuple value (1 pub fields) |
-| `SinkEvent` | enum | non_exhaustive | `#[non_exhaustive]` enum (1 variants) |
+| `Sink` | trait | — | trait (3 required, 1 default) |
+| `SinkError` | struct | frozen | newtype/tuple value (1 pub field) |
+| `SinkEvent` | enum | non_exhaustive | `#[non_exhaustive]` enum (1 variant) |
 | `SinkMode` | enum | non_exhaustive | `#[non_exhaustive]` enum (2 variants) |
 | `SnapshotCtx` | struct | non_exhaustive | `#[non_exhaustive]` struct (2 pub fields) |
-| `SnapshotStore` | trait | — | trait (2 required, 2 default methods) |
-| `StateRead` | trait | — | trait (4 required, 0 default methods) |
-| `StateWrite` | trait | — | trait (6 required, 0 default methods) |
+| `SnapshotStore` | trait | — | trait (2 required, 2 default) |
+| `StateRead` | trait | — | trait (4 required, 0 default) |
+| `StateWrite` | trait | — | trait (6 required, 0 default) |
 | `StoreError` | enum | frozen | error enum (5 variants) |
 | `Submitted` | enum | frozen | fixed enum (2 variants) |
 | `SubscriptionEnd` | struct | non_exhaustive | `#[non_exhaustive]` struct (3 pub fields) |
-| `TableId` | struct | frozen | newtype/tuple value (1 pub fields) |
+| `TableId` | struct | frozen | newtype/tuple value (1 pub field) |
 | `TableKind` | enum | non_exhaustive | `#[non_exhaustive]` enum (2 variants) |
 | `TableSpec` | struct | non_exhaustive | `#[non_exhaustive]` struct (7 pub fields) |
 | `TenantUse` | struct | non_exhaustive | `#[non_exhaustive]` struct (3 pub fields) |
 | `Timer` | struct | non_exhaustive | `#[non_exhaustive]` struct (4 pub fields) |
 | `TimerChange` | enum | frozen | fixed enum (2 variants) |
-| `TimerOps` | trait | — | trait (2 required, 0 default methods) |
+| `TimerOps` | trait | — | trait (2 required, 0 default) |
 | `TimerPlan` | struct | opaque | opaque struct (private fields) |
-| `Timestamp` | struct | frozen | newtype/tuple value (1 pub fields) |
+| `Timestamp` | struct | frozen | newtype/tuple value (1 pub field) |
 | `ViewBatch` | struct | frozen | fixed value struct (2 pub fields) |
-| `ViewRead` | trait | — | trait (1 required, 0 default methods) |
-| `ViewReader` | trait | — | trait (3 required, 0 default methods) |
-| `ViewStore` | trait | — | trait (4 required, 13 default methods) |
+| `ViewRead` | trait | — | trait (1 required, 0 default) |
+| `ViewReader` | trait | — | trait (3 required, 0 default) |
+| `ViewStore` | trait | — | trait (4 required, 13 default) |
 | `hash64` | fn | — | function |
 | `limits::COUNTER_LANES` | const | — | constant |
 | `limits::FACT_NAMED` | const | — | constant |
@@ -517,7 +533,7 @@ Source root: `crates/core/src/lib.rs` (173 public items).
 | `record::INCARNATION_RECORD_LEN` | const | — | constant |
 | `record::IncarnationBody` | struct | frozen | fixed value struct (4 pub fields) |
 | `record::RECORD_FLAG_INCARNATION` | const | — | constant |
-| `record::RecordView` | struct | private-constructor | constructor-built (9 pub, 2 private fields) |
+| `record::RecordView` | struct | private-constructor | constructor-built (9 pub fields, 2 private fields) |
 | `record::RecordWriter` | struct | opaque | opaque struct (private fields) |
 | `record::SYSTEM_BODY_MAX` | const | — | constant |
 | `record::SYSTEM_KEY_MAX` | const | — | constant |
@@ -555,7 +571,7 @@ Source root: `crates/engine/src/lib.rs` (52 public items).
 | `EngineConfig` | struct | frozen | config/options struct (32 pub fields); construct via `Default`/`new` |
 | `EngineError` | enum | frozen | error enum (8 variants) |
 | `EngineStats` | struct | frozen | stats/report struct (40 pub fields); read via field access |
-| `Follower` | trait | — | trait (3 required, 13 default methods) |
+| `Follower` | trait | — | trait (3 required, 13 default) |
 | `LineRun` | struct | frozen | fixed value struct (4 pub fields) |
 | `MAX_FLOOR_MEMO` | const | — | constant |
 | `MAX_PASSES` | const | — | constant |
@@ -602,13 +618,13 @@ Source root: `crates/gateway/src/lib.rs` (87 public items).
 | `After` | enum | frozen | fixed enum (2 variants) |
 | `BLOB_LOAD` | const | — | constant |
 | `BLOB_STORE` | const | — | constant |
-| `Backend` | trait | — | trait (6 required, 5 default methods) |
+| `Backend` | trait | — | trait (6 required, 5 default) |
 | `Budget` | struct | opaque | opaque struct (private fields) |
-| `Carrier` | trait | — | trait (4 required, 3 default methods) |
+| `Carrier` | trait | — | trait (4 required, 3 default) |
 | `ChangeRefusal` | enum | non_exhaustive | `#[non_exhaustive]` enum (5 variants) |
 | `Changed` | enum | non_exhaustive | `#[non_exhaustive]` enum (3 variants) |
 | `Charge` | struct | opaque | opaque struct (private fields) |
-| `Check` | trait | — | trait (2 required, 9 default methods) |
+| `Check` | trait | — | trait (2 required, 9 default) |
 | `CheckCtx` | struct | frozen | fixed value struct (3 pub fields) |
 | `Checks` | struct | opaque | opaque struct (private fields) |
 | `CloseReason` | enum | frozen | fixed enum (4 variants) |
@@ -616,8 +632,8 @@ Source root: `crates/gateway/src/lib.rs` (87 public items).
 | `ConnGate` | struct | opaque | opaque struct (private fields) |
 | `ConnInfo` | struct | frozen | fixed value struct (8 pub fields) |
 | `ConnState` | struct | opaque | opaque struct (private fields) |
-| `Connection` | trait | — | trait (11 required, 3 default methods) |
-| `Dispatch` | trait | — | trait (7 required, 8 default methods) |
+| `Connection` | trait | — | trait (11 required, 3 default) |
+| `Dispatch` | trait | — | trait (7 required, 8 default) |
 | `Ends` | enum | non_exhaustive | `#[non_exhaustive]` enum (3 variants) |
 | `Freshness` | struct | non_exhaustive | `#[non_exhaustive]` struct (3 pub fields) |
 | `Gateway` | struct | opaque | opaque struct (private fields) |
@@ -637,17 +653,17 @@ Source root: `crates/gateway/src/lib.rs` (87 public items).
 | `Refused` | struct | frozen | fixed value struct (3 pub fields) |
 | `Reply` | enum | frozen | fixed enum (15 variants) |
 | `RequestId` | type | — | type alias |
-| `RetireKey` | struct | non_exhaustive | `#[non_exhaustive]` struct (1 pub fields) |
+| `RetireKey` | struct | non_exhaustive | `#[non_exhaustive]` struct (1 pub field) |
 | `Revocation` | struct | non_exhaustive | `#[non_exhaustive]` struct (2 pub fields) |
 | `Revoke` | struct | non_exhaustive | `#[non_exhaustive]` struct (2 pub fields) |
 | `SharedCredential` | struct | opaque | opaque struct (private fields) |
 | `Slot` | enum | frozen | fixed enum (5 variants) |
 | `StreamError` | enum | frozen | error enum (7 variants) |
-| `StreamId` | struct | frozen | newtype/tuple value (1 pub fields) |
+| `StreamId` | struct | frozen | newtype/tuple value (1 pub field) |
 | `StreamKind` | enum | frozen | fixed enum (2 variants) |
 | `Taken` | struct | non_exhaustive | `#[non_exhaustive]` struct (3 pub fields) |
 | `Transport` | enum | frozen | fixed enum (4 variants) |
-| `Unrevoke` | struct | non_exhaustive | `#[non_exhaustive]` struct (1 pub fields) |
+| `Unrevoke` | struct | non_exhaustive | `#[non_exhaustive]` struct (1 pub field) |
 | `Verdict` | enum | frozen | fixed enum (2 variants) |
 | `VerifiedName` | enum | non_exhaustive | `#[non_exhaustive]` enum (4 variants) |
 | `carrier::ATTACHED_MAX_BATCH` | const | — | constant |
@@ -799,16 +815,16 @@ Source root: `protocols/hcodec/src/lib.rs` (17 public items).
 |---|---|---|---|
 | `HuffmanError` | enum | frozen | error enum (2 variants) |
 | `SlidingCount` | struct | opaque | opaque struct (private fields) |
-| `conformance::CASES` | const | — | constant |
-| `conformance::Case` | struct | frozen | fixed value struct (2 pub fields) |
-| `conformance::Part` | enum | frozen | fixed enum (3 variants) |
+| `conformance::CASES` | const | — | constant; `cfg(feature = "conformance")` |
+| `conformance::Case` | struct | frozen | fixed value struct (2 pub fields); `cfg(feature = "conformance")` |
+| `conformance::Part` | enum | frozen | fixed enum (3 variants); `cfg(feature = "conformance")` |
 | `date::DATE_LEN` | const | — | constant |
 | `date::http_date` | fn | — | function |
 | `decode` | fn | — | function |
 | `encode` | fn | — | function |
 | `encoded_len` | fn | — | function |
 | `request::Head` | struct | frozen | fixed value struct (5 pub fields) |
-| `request::Malformed` | struct | frozen | newtype/tuple value (1 pub fields) |
+| `request::Malformed` | struct | frozen | newtype/tuple value (1 pub field) |
 | `request::check_trailers` | fn | — | function |
 | `request::content_length` | fn | — | function |
 | `request::request_head` | fn | — | function |
@@ -821,13 +837,13 @@ Source root: `protocols/http/src/lib.rs` (25 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
-| `EventFilter` | trait | — | trait (1 required, 2 default methods) |
+| `EventFilter` | trait | — | trait (1 required, 2 default) |
 | `EventIds` | enum | frozen | fixed enum (2 variants) |
 | `EventStream` | struct | non_exhaustive | `#[non_exhaustive]` struct (7 pub fields) |
 | `Filtered` | enum | frozen | fixed enum (3 variants) |
 | `Headers` | struct | opaque | opaque struct (private fields) |
-| `HttpBinding` | trait | — | trait (3 required, 9 default methods) |
-| `HttpHandler` | trait | — | trait (7 required, 3 default methods) |
+| `HttpBinding` | trait | — | trait (3 required, 9 default) |
+| `HttpHandler` | trait | — | trait (7 required, 3 default) |
 | `HttpOut` | enum | frozen | fixed enum (6 variants) |
 | `HttpRequest` | struct | frozen | fixed value struct (10 pub fields) |
 | `HttpResponse` | struct | frozen | fixed value struct (3 pub fields) |
@@ -838,7 +854,7 @@ Source root: `protocols/http/src/lib.rs` (25 public items).
 | `Step` | enum | frozen | fixed enum (7 variants) |
 | `Version` | enum | frozen | fixed enum (3 variants) |
 | `WsAction` | enum | frozen | fixed enum (3 variants) |
-| `WsSession` | trait | — | trait (3 required, 0 default methods) |
+| `WsSession` | trait | — | trait (3 required, 0 default) |
 | `body_limit_within` | fn | — | function |
 | `count_too_large` | fn | — | function |
 | `event_id` | fn | — | function |
@@ -855,19 +871,19 @@ Source root: `crates/io/src/lib.rs` (295 public items).
 |---|---|---|---|
 | `AlignedBuf` | struct | opaque | opaque struct (private fields) |
 | `AlignedPool` | struct | opaque | opaque struct (private fields) |
-| `Clock` | trait | — | trait (2 required, 0 default methods) |
-| `Dir` | trait | — | trait (12 required, 9 default methods) |
+| `Clock` | trait | — | trait (2 required, 0 default) |
+| `Dir` | trait | — | trait (12 required, 9 default) |
 | `DirLock` | struct | opaque | opaque struct (private fields) |
 | `Doorbell` | struct | opaque | opaque struct (private fields) |
 | `Faults` | struct | frozen | fixed value struct (27 pub fields) |
-| `File` | trait | — | trait (8 required, 12 default methods) |
+| `File` | trait | — | trait (8 required, 12 default) |
 | `IoBuf` | type | — | type alias |
 | `MAX_WRITES_IN_FLIGHT` | const | — | constant |
 | `MAX_WRITE_UNIT` | const | — | constant |
 | `MIN_WRITE_UNIT` | const | — | constant |
-| `Pending` | trait | — | trait (1 required, 1 default methods) |
+| `Pending` | trait | — | trait (1 required, 1 default) |
 | `ReadOnlyDir` | struct | opaque | opaque struct (private fields) |
-| `Ready` | struct | frozen | newtype/tuple value (1 pub fields) |
+| `Ready` | struct | frozen | newtype/tuple value (1 pub field) |
 | `Resubmits` | struct | frozen | fixed value struct (2 pub fields) |
 | `RingSetup` | enum | frozen | fixed enum (4 variants) |
 | `SimClock` | struct | opaque | opaque struct (private fields) |
@@ -920,7 +936,7 @@ Source root: `crates/io/src/lib.rs` (295 public items).
 | `nvme::NvmeAdminCmd` | struct | frozen | fixed value struct (18 pub fields) |
 | `nvme::NvmeError` | enum | frozen | error enum (2 variants) |
 | `nvme::NvmeGeometry` | struct | frozen | fixed value struct (4 pub fields) |
-| `nvme::NvmeNamespace` | struct | opaque | opaque struct (private fields) |
+| `nvme::NvmeNamespace` | struct | opaque | opaque struct (private fields); `cfg(target_os = "linux")` |
 | `nvme::NvmeNamespaceIdentity` | struct | frozen | fixed value struct (9 pub fields) |
 | `nvme::NvmeOptions` | struct | frozen | config/options struct (3 pub fields); construct via `Default`/`new` |
 | `nvme::NvmeStatus` | struct | opaque | opaque struct (private fields) |
@@ -941,139 +957,139 @@ Source root: `crates/io/src/lib.rs` (295 public items).
 | `nvme::parse_identify_namespace` | fn | — | function |
 | `nvme::parse_nvme_generic_name` | fn | — | function |
 | `page_size` | fn | — | function |
-| `rdma::Unavailable` | enum | frozen | fixed enum (5 variants) |
-| `rdma::buffers::BOUND` | const | — | constant |
-| `rdma::buffers::Drained` | struct | frozen | fixed value struct (3 pub fields) |
-| `rdma::buffers::FRAGMENT` | const | — | constant |
-| `rdma::buffers::Filled` | struct | opaque | opaque struct (private fields) |
-| `rdma::buffers::MIN_RNR_TIMER` | const | — | constant |
-| `rdma::buffers::NO_BUFFER` | const | — | constant |
-| `rdma::buffers::OTHER_SENDS` | const | — | constant |
-| `rdma::buffers::Outcome` | enum | frozen | fixed enum (4 variants) |
-| `rdma::buffers::Owner` | struct | opaque | opaque struct (private fields) |
-| `rdma::buffers::PROVIDER_KIB` | const | — | constant |
-| `rdma::buffers::Peer` | struct | frozen | fixed value struct (4 pub fields) |
-| `rdma::buffers::Posting` | struct | frozen | fixed value struct (3 pub fields) |
-| `rdma::buffers::RECV_MARKER` | const | — | constant |
-| `rdma::buffers::RETRY_COUNT` | const | — | constant |
-| `rdma::buffers::RNR_RETRY` | const | — | constant |
-| `rdma::buffers::SEND_MARKER` | const | — | constant |
-| `rdma::buffers::SIGNAL_EVERY` | const | — | constant |
-| `rdma::buffers::SelfTestFailed` | enum | frozen | fixed enum (6 variants) |
-| `rdma::buffers::Shape` | struct | frozen | fixed value struct (3 pub fields) |
-| `rdma::buffers::State` | enum | frozen | fixed enum (4 variants) |
-| `rdma::buffers::Stats` | struct | non_exhaustive | `#[non_exhaustive]` struct (9 pub fields) |
-| `rdma::buffers::TIMEOUT` | const | — | constant |
-| `rdma::buffers::WorkId` | struct | frozen | fixed value struct (3 pub fields) |
-| `rdma::buffers::Writing` | struct | opaque | opaque struct (private fields) |
-| `rdma::buffers::check_memlock` | fn | — | function |
-| `rdma::buffers::cq_entries` | fn | — | function |
-| `rdma::buffers::memlock_limit_kib` | fn | — | function |
-| `rdma::buffers::memlock_needed_kib` | fn | — | function |
-| `rdma::buffers::self_test` | fn | — | function |
-| `rdma::frame::AAD_LEN` | const | — | constant |
-| `rdma::frame::CREDIT_MASK` | const | — | constant |
-| `rdma::frame::CounterClosed` | enum | frozen | fixed enum (2 variants) |
-| `rdma::frame::Cursor` | struct | frozen | fixed value struct (2 pub fields) |
-| `rdma::frame::EPOCH_FRAGMENTS` | const | — | constant |
-| `rdma::frame::EPOCH_SHIFT` | const | — | constant |
-| `rdma::frame::FLAG_SEALED` | const | — | constant |
-| `rdma::frame::FrameError` | enum | frozen | error enum (22 variants) |
-| `rdma::frame::HEADER_LEN` | const | — | constant |
-| `rdma::frame::Header` | struct | frozen | fixed value struct (9 pub fields) |
-| `rdma::frame::IMMEDIATE_LEN` | const | — | constant |
-| `rdma::frame::Immediate` | struct | frozen | fixed value struct (2 pub fields) |
-| `rdma::frame::Kind` | enum | frozen | fixed enum (4 variants) |
-| `rdma::frame::Lane` | enum | frozen | fixed enum (3 variants) |
-| `rdma::frame::MAX_SEALED_PAYLOAD` | const | — | constant |
-| `rdma::frame::MAX_UNSEALED_PAYLOAD` | const | — | constant |
-| `rdma::frame::MESSAGE_LEN_PREFIX` | const | — | constant |
-| `rdma::frame::MIN_MESSAGE_LEN` | const | — | constant |
-| `rdma::frame::NONCE_LEN` | const | — | constant |
-| `rdma::frame::Parsed` | enum | frozen | fixed enum (4 variants) |
-| `rdma::frame::Reader` | struct | opaque | opaque struct (private fields) |
+| `rdma::Unavailable` | enum | frozen | fixed enum (5 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::buffers::BOUND` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::buffers::Drained` | struct | frozen | fixed value struct (3 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::buffers::FRAGMENT` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::buffers::Filled` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::buffers::MIN_RNR_TIMER` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::buffers::NO_BUFFER` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::buffers::OTHER_SENDS` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::buffers::Outcome` | enum | frozen | fixed enum (4 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::buffers::Owner` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::buffers::PROVIDER_KIB` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::buffers::Peer` | struct | frozen | fixed value struct (4 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::buffers::Posting` | struct | frozen | fixed value struct (3 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::buffers::RECV_MARKER` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::buffers::RETRY_COUNT` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::buffers::RNR_RETRY` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::buffers::SEND_MARKER` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::buffers::SIGNAL_EVERY` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::buffers::SelfTestFailed` | enum | frozen | fixed enum (6 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::buffers::Shape` | struct | frozen | fixed value struct (3 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::buffers::State` | enum | frozen | fixed enum (4 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::buffers::Stats` | struct | non_exhaustive | `#[non_exhaustive]` struct (9 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::buffers::TIMEOUT` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::buffers::WorkId` | struct | frozen | fixed value struct (3 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::buffers::Writing` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::buffers::check_memlock` | fn | — | function; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::buffers::cq_entries` | fn | — | function; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::buffers::memlock_limit_kib` | fn | — | function; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::buffers::memlock_needed_kib` | fn | — | function; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::buffers::self_test` | fn | — | function; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::AAD_LEN` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::CREDIT_MASK` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::CounterClosed` | enum | frozen | fixed enum (2 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::Cursor` | struct | frozen | fixed value struct (2 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::EPOCH_FRAGMENTS` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::EPOCH_SHIFT` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::FLAG_SEALED` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::FrameError` | enum | frozen | error enum (22 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::HEADER_LEN` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::Header` | struct | frozen | fixed value struct (9 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::IMMEDIATE_LEN` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::Immediate` | struct | frozen | fixed value struct (2 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::Kind` | enum | frozen | fixed enum (4 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::Lane` | enum | frozen | fixed enum (3 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::MAX_SEALED_PAYLOAD` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::MAX_UNSEALED_PAYLOAD` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::MESSAGE_LEN_PREFIX` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::MIN_MESSAGE_LEN` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::NONCE_LEN` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::Parsed` | enum | frozen | fixed enum (4 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::Reader` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
 | `rdma::frame::RecordingSeal` | struct | opaque | opaque struct (private fields); `cfg(any(test, feature = "rdma-stand-in"))` |
-| `rdma::frame::Refused` | struct | unit | unit struct |
-| `rdma::frame::SEALED_OVERHEAD` | const | — | constant |
-| `rdma::frame::SENDER_AT` | const | — | constant |
-| `rdma::frame::Seal` | trait | — | trait (2 required, 0 default methods) |
-| `rdma::frame::SendCounter` | struct | opaque | opaque struct (private fields) |
-| `rdma::frame::TAG_LEN` | const | — | constant |
-| `rdma::frame::UNSEALED_OVERHEAD` | const | — | constant |
-| `rdma::frame::VERSION` | const | — | constant |
-| `rdma::frame::WriteError` | enum | frozen | error enum (8 variants) |
-| `rdma::frame::Writer` | struct | opaque | opaque struct (private fields) |
-| `rdma::frame::Written` | struct | frozen | fixed value struct (5 pub fields) |
-| `rdma::frame::associated_data` | fn | — | function |
-| `rdma::frame::fragment_crc` | fn | — | function |
-| `rdma::frame::key_epoch` | fn | — | function |
-| `rdma::frame::max_payload` | fn | — | function |
-| `rdma::frame::min_fragment_len` | fn | — | function |
-| `rdma::frame::nonce` | fn | — | function |
-| `rdma::frame::sender_of` | fn | — | function |
-| `rdma::net::Interface` | struct | frozen | fixed value struct (2 pub fields) |
-| `rdma::net::SOFTWARE_VENDOR_IDS` | const | — | constant |
-| `rdma::net::SoftwareSigns` | struct | frozen | fixed value struct (2 pub fields) |
-| `rdma::net::Sysfs` | struct | opaque | opaque struct (private fields) |
-| `rdma::net::choose_gid` | fn | — | function |
-| `rdma::net::gid_of_address` | fn | — | function |
-| `rdma::net::interface_of` | fn | — | function |
-| `rdma::net::software_signs` | fn | — | function |
-| `rdma::stand_in::BadContext` | enum | frozen | fixed enum (8 variants) |
-| `rdma::stand_in::Channel` | struct | opaque | opaque struct (private fields) |
-| `rdma::stand_in::CompletionSpec` | struct | frozen | fixed value struct (6 pub fields) |
-| `rdma::stand_in::Context` | struct | opaque | opaque struct (private fields) |
-| `rdma::stand_in::Cq` | struct | opaque | opaque struct (private fields) |
-| `rdma::stand_in::DeviceSpec` | struct | frozen | fixed value struct (8 pub fields) |
-| `rdma::stand_in::Event` | enum | frozen | fixed enum (9 variants) |
-| `rdma::stand_in::Fabric` | struct | opaque | opaque struct (private fields) |
-| `rdma::stand_in::Faults` | struct | frozen | fixed value struct (19 pub fields) |
-| `rdma::stand_in::HARDWARE_VENDOR_ID` | const | — | constant |
-| `rdma::stand_in::MTU_1024` | const | — | constant |
-| `rdma::stand_in::PORT_DOWN` | const | — | constant |
-| `rdma::stand_in::Pd` | struct | opaque | opaque struct (private fields) |
-| `rdma::stand_in::PortSpec` | struct | frozen | fixed value struct (5 pub fields) |
-| `rdma::stand_in::QPS_RESET` | const | — | constant |
-| `rdma::stand_in::Qp` | struct | opaque | opaque struct (private fields) |
-| `rdma::stand_in::ReceiveSpec` | struct | frozen | fixed value struct (5 pub fields) |
-| `rdma::stand_in::RecordedSend` | struct | frozen | fixed value struct (4 pub fields) |
-| `rdma::stand_in::Region` | struct | opaque | opaque struct (private fields) |
-| `rdma::stand_in::SOFTWARE_VENDOR_ID` | const | — | constant |
-| `rdma::stand_in::StandIn` | struct | opaque | opaque struct (private fields) |
-| `rdma::stand_in::Transform` | enum | frozen | fixed enum (9 variants) |
-| `rdma::stand_in::WC_LOC_LEN_ERR` | const | — | constant |
-| `rdma::stand_in::WC_REM_INV_REQ_ERR` | const | — | constant |
-| `rdma::stand_in::WC_RETRY_EXC_ERR` | const | — | constant |
-| `rdma::verbs::About` | enum | frozen | fixed enum (4 variants) |
-| `rdma::verbs::Access` | enum | frozen | fixed enum (2 variants) |
-| `rdma::verbs::AsyncEvent` | struct | frozen | fixed value struct (2 pub fields) |
-| `rdma::verbs::Change` | enum | frozen | fixed enum (4 variants) |
-| `rdma::verbs::Channel` | struct | opaque | opaque struct (private fields) |
-| `rdma::verbs::Completion` | struct | opaque | opaque struct (private fields) |
-| `rdma::verbs::Context` | struct | opaque | opaque struct (private fields) |
-| `rdma::verbs::Cq` | struct | opaque | opaque struct (private fields) |
-| `rdma::verbs::Depths` | struct | frozen | fixed value struct (3 pub fields) |
-| `rdma::verbs::DeviceFacts` | struct | frozen | fixed value struct (6 pub fields) |
-| `rdma::verbs::Failed` | struct | opaque | opaque struct (private fields) |
-| `rdma::verbs::Gid` | struct | frozen | fixed value struct (4 pub fields) |
-| `rdma::verbs::GidKind` | enum | frozen | fixed enum (4 variants) |
-| `rdma::verbs::Kept` | enum | frozen | fixed enum (2 variants) |
-| `rdma::verbs::LibVerbs` | struct | opaque | opaque struct (private fields) |
-| `rdma::verbs::LinkLayer` | enum | frozen | fixed enum (3 variants) |
-| `rdma::verbs::Memory` | struct | opaque | opaque struct (private fields) |
-| `rdma::verbs::Pd` | struct | opaque | opaque struct (private fields) |
-| `rdma::verbs::PortFacts` | struct | frozen | fixed value struct (5 pub fields) |
-| `rdma::verbs::PostFailed` | struct | frozen | fixed value struct (2 pub fields) |
-| `rdma::verbs::Qp` | struct | opaque | opaque struct (private fields) |
-| `rdma::verbs::QpFacts` | struct | frozen | fixed value struct (5 pub fields) |
-| `rdma::verbs::RecvRequest` | struct | opaque | opaque struct (private fields) |
-| `rdma::verbs::Refused` | enum | frozen | fixed enum (8 variants) |
-| `rdma::verbs::Region` | struct | opaque | opaque struct (private fields) |
-| `rdma::verbs::Registered` | trait | — | trait (2 required, 0 default methods) |
-| `rdma::verbs::Route` | enum | frozen | fixed enum (2 variants) |
-| `rdma::verbs::SendRequest` | struct | opaque | opaque struct (private fields) |
-| `rdma::verbs::Verbs` | trait | — | trait (29 required, 0 default methods) |
-| `rdma::verbs::mtu_bytes` | fn | — | function |
+| `rdma::frame::Refused` | struct | unit | unit struct; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::SEALED_OVERHEAD` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::SENDER_AT` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::Seal` | trait | — | trait (2 required, 0 default); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::SendCounter` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::TAG_LEN` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::UNSEALED_OVERHEAD` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::VERSION` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::WriteError` | enum | frozen | error enum (8 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::Writer` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::Written` | struct | frozen | fixed value struct (5 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::associated_data` | fn | — | function; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::fragment_crc` | fn | — | function; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::key_epoch` | fn | — | function; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::max_payload` | fn | — | function; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::min_fragment_len` | fn | — | function; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::nonce` | fn | — | function; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::frame::sender_of` | fn | — | function; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::net::Interface` | struct | frozen | fixed value struct (2 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::net::SOFTWARE_VENDOR_IDS` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::net::SoftwareSigns` | struct | frozen | fixed value struct (2 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::net::Sysfs` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::net::choose_gid` | fn | — | function; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::net::gid_of_address` | fn | — | function; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::net::interface_of` | fn | — | function; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::net::software_signs` | fn | — | function; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::stand_in::BadContext` | enum | frozen | fixed enum (8 variants); `cfg(all(target_os = "linux", target_env = "gnu")); cfg(feature = "rdma-stand-in")` |
+| `rdma::stand_in::Channel` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu")); cfg(feature = "rdma-stand-in")` |
+| `rdma::stand_in::CompletionSpec` | struct | frozen | fixed value struct (6 pub fields); `cfg(all(target_os = "linux", target_env = "gnu")); cfg(feature = "rdma-stand-in")` |
+| `rdma::stand_in::Context` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu")); cfg(feature = "rdma-stand-in")` |
+| `rdma::stand_in::Cq` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu")); cfg(feature = "rdma-stand-in")` |
+| `rdma::stand_in::DeviceSpec` | struct | frozen | fixed value struct (8 pub fields); `cfg(all(target_os = "linux", target_env = "gnu")); cfg(feature = "rdma-stand-in")` |
+| `rdma::stand_in::Event` | enum | frozen | fixed enum (9 variants); `cfg(all(target_os = "linux", target_env = "gnu")); cfg(feature = "rdma-stand-in")` |
+| `rdma::stand_in::Fabric` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu")); cfg(feature = "rdma-stand-in")` |
+| `rdma::stand_in::Faults` | struct | frozen | fixed value struct (19 pub fields); `cfg(all(target_os = "linux", target_env = "gnu")); cfg(feature = "rdma-stand-in")` |
+| `rdma::stand_in::HARDWARE_VENDOR_ID` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu")); cfg(feature = "rdma-stand-in")` |
+| `rdma::stand_in::MTU_1024` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu")); cfg(feature = "rdma-stand-in")` |
+| `rdma::stand_in::PORT_DOWN` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu")); cfg(feature = "rdma-stand-in")` |
+| `rdma::stand_in::Pd` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu")); cfg(feature = "rdma-stand-in")` |
+| `rdma::stand_in::PortSpec` | struct | frozen | fixed value struct (5 pub fields); `cfg(all(target_os = "linux", target_env = "gnu")); cfg(feature = "rdma-stand-in")` |
+| `rdma::stand_in::QPS_RESET` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu")); cfg(feature = "rdma-stand-in")` |
+| `rdma::stand_in::Qp` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu")); cfg(feature = "rdma-stand-in")` |
+| `rdma::stand_in::ReceiveSpec` | struct | frozen | fixed value struct (5 pub fields); `cfg(all(target_os = "linux", target_env = "gnu")); cfg(feature = "rdma-stand-in")` |
+| `rdma::stand_in::RecordedSend` | struct | frozen | fixed value struct (4 pub fields); `cfg(all(target_os = "linux", target_env = "gnu")); cfg(feature = "rdma-stand-in")` |
+| `rdma::stand_in::Region` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu")); cfg(feature = "rdma-stand-in")` |
+| `rdma::stand_in::SOFTWARE_VENDOR_ID` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu")); cfg(feature = "rdma-stand-in")` |
+| `rdma::stand_in::StandIn` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu")); cfg(feature = "rdma-stand-in")` |
+| `rdma::stand_in::Transform` | enum | frozen | fixed enum (9 variants); `cfg(all(target_os = "linux", target_env = "gnu")); cfg(feature = "rdma-stand-in")` |
+| `rdma::stand_in::WC_LOC_LEN_ERR` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu")); cfg(feature = "rdma-stand-in")` |
+| `rdma::stand_in::WC_REM_INV_REQ_ERR` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu")); cfg(feature = "rdma-stand-in")` |
+| `rdma::stand_in::WC_RETRY_EXC_ERR` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu")); cfg(feature = "rdma-stand-in")` |
+| `rdma::verbs::About` | enum | frozen | fixed enum (4 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::verbs::Access` | enum | frozen | fixed enum (2 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::verbs::AsyncEvent` | struct | frozen | fixed value struct (2 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::verbs::Change` | enum | frozen | fixed enum (4 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::verbs::Channel` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::verbs::Completion` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::verbs::Context` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::verbs::Cq` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::verbs::Depths` | struct | frozen | fixed value struct (3 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::verbs::DeviceFacts` | struct | frozen | fixed value struct (6 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::verbs::Failed` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::verbs::Gid` | struct | frozen | fixed value struct (4 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::verbs::GidKind` | enum | frozen | fixed enum (4 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::verbs::Kept` | enum | frozen | fixed enum (2 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::verbs::LibVerbs` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::verbs::LinkLayer` | enum | frozen | fixed enum (3 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::verbs::Memory` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::verbs::Pd` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::verbs::PortFacts` | struct | frozen | fixed value struct (5 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::verbs::PostFailed` | struct | frozen | fixed value struct (2 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::verbs::Qp` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::verbs::QpFacts` | struct | frozen | fixed value struct (5 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::verbs::RecvRequest` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::verbs::Refused` | enum | frozen | fixed enum (8 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::verbs::Region` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::verbs::Registered` | trait | — | trait (2 required, 0 default); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::verbs::Route` | enum | frozen | fixed enum (2 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::verbs::SendRequest` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::verbs::Verbs` | trait | — | trait (29 required, 0 default); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::verbs::mtu_bytes` | fn | — | function; `cfg(all(target_os = "linux", target_env = "gnu"))` |
 | `resubmits` | fn | — | function |
 | `shm::CACHE_LINE` | const | — | constant |
 | `shm::DEFAULT_MAX_FRAME` | const | — | constant |
@@ -1223,9 +1239,9 @@ Source root: `crates/runtime/src/lib.rs` (328 public items).
 | `ArchivePeerContext` | struct | frozen | fixed value struct (5 pub fields) |
 | `ArchiveRole` | enum | frozen | fixed enum (2 variants) |
 | `ArchiveScrubOutcome` | struct | frozen | fixed value struct (2 pub fields) |
-| `AtomicLatencyBreakdown` | struct | opaque | opaque struct (private fields) |
+| `AtomicLatencyBreakdown` | struct | opaque | opaque struct (private fields); `cfg(feature = "latency-breakdown")` |
 | `BreachWindow` | struct | frozen | fixed value struct (3 pub fields) |
-| `BreakdownHistogram` | struct | opaque | opaque struct (private fields) |
+| `BreakdownHistogram` | struct | opaque | opaque struct (private fields); `cfg(feature = "latency-breakdown")` |
 | `Builder` | struct | opaque | opaque struct (private fields) |
 | `Call` | struct | opaque | opaque struct (private fields) |
 | `Cl5Status` | struct | frozen | fixed value struct (4 pub fields) |
@@ -1236,7 +1252,7 @@ Source root: `crates/runtime/src/lib.rs` (328 public items).
 | `DeviceReadPermit` | struct | opaque | opaque struct (private fields) |
 | `DeviceTransferConfig` | struct | frozen | config/options struct (7 pub fields); construct via `Default`/`new` |
 | `DeviceTransferStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (11 pub fields) |
-| `DirStorage` | struct | private-constructor | constructor-built (3 pub, 9 private fields) |
+| `DirStorage` | struct | private-constructor | constructor-built (3 pub fields, 9 private fields) |
 | `DiskCall` | enum | frozen | fixed enum (7 variants) |
 | `DiskCalls` | struct | frozen | fixed value struct (8 pub fields) |
 | `DiskStats` | struct | frozen | stats/report struct (11 pub fields); read via field access |
@@ -1261,29 +1277,29 @@ Source root: `crates/runtime/src/lib.rs` (328 public items).
 | `GossipHandleOutcome` | struct | frozen | fixed value struct (5 pub fields) |
 | `GossipOutbound` | struct | frozen | fixed value struct (2 pub fields) |
 | `GossipStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (18 pub fields) |
-| `GroupConfig` | struct | private-constructor | constructor-built (22 pub, 5 private fields) |
+| `GroupConfig` | struct | private-constructor | constructor-built (22 pub fields, 5 private fields) |
 | `GroupStats` | struct | frozen | stats/report struct (2 pub fields); read via field access |
 | `GroupTimeNote` | struct | frozen | fixed value struct (4 pub fields) |
 | `HandOffs` | struct | frozen | fixed value struct (15 pub fields) |
 | `Handle` | struct | opaque | opaque struct (private fields) |
 | `Health` | struct | non_exhaustive | `#[non_exhaustive]` struct (38 pub fields) |
 | `IDLE_POLL_EVERY` | const | — | constant |
-| `Inbound` | trait | — | trait (1 required, 4 default methods) |
+| `Inbound` | trait | — | trait (1 required, 4 default) |
 | `JoinResult` | struct | frozen | fixed value struct (6 pub fields) |
 | `KEPT_ADMIN_OUTCOMES` | const | — | constant |
 | `KeyPlacement` | struct | frozen | fixed value struct (3 pub fields) |
 | `LATENCY_CALL_SPIN` | const | — | constant |
 | `LATENCY_DISK_SPIN` | const | — | constant |
 | `LATENCY_LINK_SPIN` | const | — | constant |
-| `LatencyBreakdown` | struct | opaque | opaque struct (private fields) |
-| `LearnerMove` | struct | frozen | fixed value struct (1 pub fields) |
+| `LatencyBreakdown` | struct | opaque | opaque struct (private fields); `cfg(feature = "latency-breakdown")` |
+| `LearnerMove` | struct | frozen | fixed value struct (1 pub field) |
 | `LearnerMoveInfo` | struct | frozen | fixed value struct (2 pub fields) |
 | `LinkConfig` | struct | frozen | config/options struct (14 pub fields); construct via `Default`/`new` |
 | `LinkRefusal` | enum | non_exhaustive | `#[non_exhaustive]` enum (7 variants) |
 | `LinkRefused` | struct | non_exhaustive | `#[non_exhaustive]` struct (5 pub fields) |
-| `LinkSecurity` | trait | — | trait (2 required, 1 default methods) |
+| `LinkSecurity` | trait | — | trait (2 required, 1 default) |
 | `LinkStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (32 pub fields) |
-| `LinkStream` | trait | — | trait (0 required, 1 default methods) |
+| `LinkStream` | trait | — | trait (0 required, 1 default) |
 | `MAX_ADMIN_QUEUE` | const | — | constant |
 | `MAX_ARCHIVE_CHUNK_BYTES` | const | — | constant |
 | `MAX_REPAIR_SEGMENT_BYTES` | const | — | constant |
@@ -1294,7 +1310,7 @@ Source root: `crates/runtime/src/lib.rs` (328 public items).
 | `Next` | struct | opaque | opaque struct (private fields) |
 | `NodePartitionRole` | struct | frozen | fixed value struct (2 pub fields) |
 | `NodePlacementSnapshot` | struct | frozen | fixed value struct (7 pub fields) |
-| `Notify` | trait | — | trait (1 required, 0 default methods) |
+| `Notify` | trait | — | trait (1 required, 0 default) |
 | `NowAdmission` | enum | frozen | fixed enum (2 variants) |
 | `Origin` | struct | non_exhaustive | `#[non_exhaustive]` struct (3 pub fields) |
 | `PartitionArchive` | struct | opaque | opaque struct (private fields) |
@@ -1307,7 +1323,7 @@ Source root: `crates/runtime/src/lib.rs` (328 public items).
 | `PathCounts` | struct | frozen | fixed value struct (4 pub fields) |
 | `PeerFetchOutcome` | enum | frozen | fixed enum (5 variants) |
 | `PeerFetchTarget` | struct | frozen | fixed value struct (4 pub fields) |
-| `PeerLinks` | trait | — | trait (4 required, 5 default methods) |
+| `PeerLinks` | trait | — | trait (4 required, 5 default) |
 | `PlacementGossip` | struct | opaque | opaque struct (private fields) |
 | `PlacementSnapshot` | struct | frozen | fixed value struct (7 pub fields) |
 | `PollMode` | enum | frozen | fixed enum (2 variants) |
@@ -1319,12 +1335,12 @@ Source root: `crates/runtime/src/lib.rs` (328 public items).
 | `RemotePacingGrant` | struct | frozen | fixed value struct (6 pub fields) |
 | `ReplicaDirs` | struct | frozen | fixed value struct (4 pub fields) |
 | `ReplicaLagInfo` | struct | frozen | fixed value struct (7 pub fields) |
-| `RequestStamps` | struct | frozen | fixed value struct (9 pub fields) |
-| `Resident` | trait | — | trait (9 required, 2 default methods) |
+| `RequestStamps` | struct | frozen | fixed value struct (9 pub fields); `cfg(feature = "latency-breakdown")` |
+| `Resident` | trait | — | trait (9 required, 2 default) |
 | `ResidentClose` | enum | frozen | fixed enum (2 variants) |
 | `ResidentExit` | enum | frozen | fixed enum (4 variants) |
 | `ResidentHandle` | struct | opaque | opaque struct (private fields) |
-| `ResidentWaker` | trait | — | trait (1 required, 0 default methods) |
+| `ResidentWaker` | trait | — | trait (1 required, 0 default) |
 | `RunAt` | struct | frozen | fixed value struct (3 pub fields) |
 | `RunBook` | struct | frozen | fixed value struct (2 pub fields) |
 | `RunEntry` | struct | frozen | fixed value struct (2 pub fields) |
@@ -1333,15 +1349,15 @@ Source root: `crates/runtime/src/lib.rs` (328 public items).
 | `RuntimeError` | enum | frozen | error enum (10 variants) |
 | `RuntimeErrorCode` | enum | frozen | fixed enum (10 variants) |
 | `RuntimeErrorRow` | struct | frozen | fixed value struct (4 pub fields) |
-| `STEP_COUNT` | const | — | constant |
-| `STEP_NAMES` | const | — | constant |
+| `STEP_COUNT` | const | — | constant; `cfg(feature = "latency-breakdown")` |
+| `STEP_NAMES` | const | — | constant; `cfg(feature = "latency-breakdown")` |
 | `ServeOutcome` | enum | frozen | fixed enum (4 variants) |
 | `Sleeps` | struct | frozen | fixed value struct (5 pub fields) |
-| `StepLatency` | struct | frozen | fixed value struct (6 pub fields) |
-| `Storage` | trait | — | trait (5 required, 9 default methods) |
+| `StepLatency` | struct | frozen | fixed value struct (6 pub fields); `cfg(feature = "latency-breakdown")` |
+| `Storage` | trait | — | trait (5 required, 9 default) |
 | `Subscription` | struct | opaque | opaque struct (private fields) |
 | `SweepHoldEvalParams` | struct | frozen | fixed value struct (6 pub fields) |
-| `SweepHoldSink` | trait | — | trait (1 required, 0 default methods) |
+| `SweepHoldSink` | trait | — | trait (1 required, 0 default) |
 | `System` | struct | opaque | opaque struct (private fields) |
 | `SystemEvent` | enum | non_exhaustive | `#[non_exhaustive]` enum (2 variants) |
 | `SystemFeed` | struct | opaque | opaque struct (private fields) |
@@ -1358,7 +1374,7 @@ Source root: `crates/runtime/src/lib.rs` (328 public items).
 | `dir_tools::BackupManifest` | struct | frozen | fixed value struct (5 pub fields) |
 | `dir_tools::BackupOptions` | struct | frozen | config/options struct (4 pub fields); construct via `Default`/`new` |
 | `dir_tools::DirFinding` | struct | frozen | fixed value struct (3 pub fields) |
-| `dir_tools::DropPreparedOptions` | struct | frozen | config/options struct (1 pub fields); construct via `Default`/`new` |
+| `dir_tools::DropPreparedOptions` | struct | frozen | config/options struct (1 pub field); construct via `Default`/`new` |
 | `dir_tools::DropPreparedReport` | struct | non_exhaustive | `#[non_exhaustive]` struct (3 pub fields) |
 | `dir_tools::ManifestFile` | struct | frozen | fixed value struct (3 pub fields) |
 | `dir_tools::NamedViewReport` | struct | non_exhaustive | `#[non_exhaustive]` struct (2 pub fields) |
@@ -1401,108 +1417,108 @@ Source root: `crates/runtime/src/lib.rs` (328 public items).
 | `gossip::DEFAULT_PUSH_MAX_PAYLOAD_BYTES` | const | — | constant |
 | `gossip::DEFAULT_TABLE_INTERVAL_NS` | const | — | constant |
 | `gossip::build_unheld_refusal` | fn | — | function |
-| `rdma::AcceptFrame` | struct | frozen | fixed value struct (8 pub fields) |
-| `rdma::AskWord` | struct | opaque | opaque struct (private fields) |
-| `rdma::AtomicCounters` | struct | opaque | opaque struct (private fields) |
-| `rdma::BACKOFF_INITIAL` | const | — | constant |
-| `rdma::BACKOFF_MAX` | const | — | constant |
-| `rdma::BACKOFF_RESET_UPTIME` | const | — | constant |
-| `rdma::Backoff` | struct | opaque | opaque struct (private fields) |
-| `rdma::BatchDelivery` | struct | frozen | fixed value struct (3 pub fields) |
-| `rdma::CREDIT_STALL_TIMEOUT` | const | — | constant |
-| `rdma::Cause` | enum | frozen | fixed enum (34 variants) |
-| `rdma::ClassLimits` | struct | frozen | config/options struct (8 pub fields); construct via `Default`/`new` |
-| `rdma::ClassQueues` | struct | opaque | opaque struct (private fields) |
-| `rdma::CloseResult` | struct | frozen | fixed value struct (2 pub fields) |
-| `rdma::ControlError` | enum | frozen | error enum (16 variants) |
-| `rdma::ControlFrame` | enum | frozen | fixed enum (7 variants) |
-| `rdma::DEFAULT_POLL` | const | — | constant |
-| `rdma::Decoded` | enum | frozen | fixed enum (2 variants) |
-| `rdma::DeviceRejected` | struct | frozen | fixed value struct (2 pub fields) |
-| `rdma::DirectLanePoster` | struct | opaque | opaque struct (private fields) |
-| `rdma::DirectPostOutcome` | enum | frozen | fixed enum (4 variants) |
-| `rdma::Direction` | enum | frozen | fixed enum (2 variants) |
-| `rdma::Entropy` | enum | frozen | fixed enum (2 variants) |
-| `rdma::GUARD_PING_PAYLOAD_LEN` | const | — | constant |
-| `rdma::GUARD_SAMPLES` | const | — | constant |
-| `rdma::GuardMeasurement` | struct | frozen | fixed value struct (6 pub fields) |
-| `rdma::HANDOVER_BOUND` | const | — | constant |
-| `rdma::HandoverState` | enum | frozen | fixed enum (6 variants) |
-| `rdma::InboundWrap` | struct | opaque | opaque struct (private fields) |
-| `rdma::KIND_RDMA` | const | — | constant |
-| `rdma::KIND_VERSION` | const | — | constant |
-| `rdma::KeyParams` | struct | frozen | fixed value struct (10 pub fields) |
-| `rdma::LaneEndpoint` | struct | frozen | fixed value struct (2 pub fields) |
-| `rdma::NoReason` | enum | frozen | fixed enum (10 variants) |
-| `rdma::Node` | struct | opaque | opaque struct (private fields) |
-| `rdma::NodeConfig` | struct | frozen | config/options struct (21 pub fields); construct via `Default`/`new` |
-| `rdma::OfferFrame` | struct | frozen | fixed value struct (9 pub fields) |
-| `rdma::PROBE_PAYLOAD_LEN` | const | — | constant |
-| `rdma::PeerGates` | struct | opaque | opaque struct (private fields) |
-| `rdma::PeerSender` | struct | opaque | opaque struct (private fields) |
-| `rdma::PeerShared` | struct | opaque | opaque struct (private fields) |
-| `rdma::PeerState` | enum | frozen | fixed enum (5 variants) |
-| `rdma::PeerStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (5 pub fields) |
-| `rdma::PendingFragment` | struct | frozen | fixed value struct (2 pub fields) |
-| `rdma::ProbePayload` | struct | frozen | fixed value struct (5 pub fields) |
-| `rdma::QueuedMessage` | struct | frozen | fixed value struct (3 pub fields) |
-| `rdma::REPEAT_INTERVAL` | const | — | constant |
-| `rdma::RdmaCounters` | struct | non_exhaustive | `#[non_exhaustive]` struct (28 pub fields) |
-| `rdma::RdmaKeys` | trait | — | trait (2 required, 0 default methods) |
-| `rdma::RdmaStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (3 pub fields) |
-| `rdma::ResendError` | enum | frozen | error enum (3 variants) |
-| `rdma::SETUP_TIMEOUT` | const | — | constant |
-| `rdma::Sealing` | enum | frozen | fixed enum (3 variants) |
-| `rdma::SelectedDevice` | struct | frozen | fixed value struct (7 pub fields) |
-| `rdma::SessionHandle` | struct | private-constructor | constructor-built (12 pub, 16 private fields) |
-| `rdma::SessionSpec` | struct | frozen | fixed value struct (15 pub fields) |
-| `rdma::SessionState` | struct | opaque | opaque struct (private fields) |
-| `rdma::TcpWriteBatch` | struct | frozen | fixed value struct (4 pub fields) |
-| `rdma::Transport` | enum | frozen | fixed enum (3 variants) |
-| `rdma::WaitPolicy` | enum | frozen | fixed enum (3 variants) |
-| `rdma::Wake` | struct | opaque | opaque struct (private fields) |
-| `rdma::WireItem` | enum | frozen | fixed enum (5 variants) |
-| `rdma::arm_and_wait` | fn | — | function |
-| `rdma::choose_timeout` | fn | — | function |
-| `rdma::class_of` | fn | — | function |
-| `rdma::control::ACCEPT_BODY_LEN` | const | — | constant |
-| `rdma::control::DOWN_BODY_LEN` | const | — | constant |
-| `rdma::control::DOWN_FLAG_UNKNOWN` | const | — | constant |
-| `rdma::control::MAX_PING_PAYLOAD` | const | — | constant |
-| `rdma::control::NODE_FRAME` | const | — | constant |
-| `rdma::control::NODE_HEAD` | const | — | constant |
-| `rdma::control::NO_BODY_LEN` | const | — | constant |
-| `rdma::control::OFFER_BODY_LEN` | const | — | constant |
-| `rdma::control::PARTITION_AT` | const | — | constant |
-| `rdma::control::PING_FIXED_LEN` | const | — | constant |
-| `rdma::control::PONG_FIXED_LEN` | const | — | constant |
-| `rdma::control::PSN_MASK` | const | — | constant |
-| `rdma::control::SUB_ACCEPT` | const | — | constant |
-| `rdma::control::SUB_DOWN` | const | — | constant |
-| `rdma::control::SUB_NO` | const | — | constant |
-| `rdma::control::SUB_OFFER` | const | — | constant |
-| `rdma::control::SUB_PING` | const | — | constant |
-| `rdma::control::SUB_PONG` | const | — | constant |
-| `rdma::control::SUB_SWITCH` | const | — | constant |
-| `rdma::control::SWITCH_BODY_LEN` | const | — | constant |
-| `rdma::drain_async_events` | fn | — | function |
-| `rdma::encode_tcp_message` | fn | — | function |
-| `rdma::evaluate_guard` | fn | — | function |
-| `rdma::local_sealing` | fn | — | function |
-| `rdma::message_lane` | fn | — | function |
-| `rdma::message_partition` | fn | — | function |
-| `rdma::parse_tcp_wire` | fn | — | function |
-| `rdma::run_guarded` | fn | — | function |
-| `rdma::select::MAX_TIMEOUT_CODE` | const | — | constant |
-| `rdma::select::MIN_TIMEOUT_CODE` | const | — | constant |
-| `rdma::select::percentile_sorted` | fn | — | function |
-| `rdma::select_device` | fn | — | function |
-| `rdma::session::DEFAULT_GATHER` | const | — | constant |
-| `rdma::session::DEFAULT_MAX_MESSAGE` | const | — | constant |
-| `rdma::session::POLL_BATCH` | const | — | constant |
-| `rdma::session::TcpCloseHook` | type | — | type alias |
-| `rdma::timeout_worst_case_ns` | fn | — | function |
-| `stamp_now` | fn | — | function |
+| `rdma::AcceptFrame` | struct | frozen | fixed value struct (8 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::AskWord` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::AtomicCounters` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::BACKOFF_INITIAL` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::BACKOFF_MAX` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::BACKOFF_RESET_UPTIME` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::Backoff` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::BatchDelivery` | struct | frozen | fixed value struct (3 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::CREDIT_STALL_TIMEOUT` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::Cause` | enum | frozen | fixed enum (34 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::ClassLimits` | struct | frozen | config/options struct (8 pub fields); construct via `Default`/`new`; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::ClassQueues` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::CloseResult` | struct | frozen | fixed value struct (2 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::ControlError` | enum | frozen | error enum (16 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::ControlFrame` | enum | frozen | fixed enum (7 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::DEFAULT_POLL` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::Decoded` | enum | frozen | fixed enum (2 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::DeviceRejected` | struct | frozen | fixed value struct (2 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::DirectLanePoster` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::DirectPostOutcome` | enum | frozen | fixed enum (4 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::Direction` | enum | frozen | fixed enum (2 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::Entropy` | enum | frozen | fixed enum (2 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::GUARD_PING_PAYLOAD_LEN` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::GUARD_SAMPLES` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::GuardMeasurement` | struct | frozen | fixed value struct (6 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::HANDOVER_BOUND` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::HandoverState` | enum | frozen | fixed enum (6 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::InboundWrap` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::KIND_RDMA` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::KIND_VERSION` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::KeyParams` | struct | frozen | fixed value struct (10 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::LaneEndpoint` | struct | frozen | fixed value struct (2 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::NoReason` | enum | frozen | fixed enum (10 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::Node` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::NodeConfig` | struct | frozen | config/options struct (21 pub fields); construct via `Default`/`new`; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::OfferFrame` | struct | frozen | fixed value struct (9 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::PROBE_PAYLOAD_LEN` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::PeerGates` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::PeerSender` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::PeerShared` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::PeerState` | enum | frozen | fixed enum (5 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::PeerStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (5 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::PendingFragment` | struct | frozen | fixed value struct (2 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::ProbePayload` | struct | frozen | fixed value struct (5 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::QueuedMessage` | struct | frozen | fixed value struct (3 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::REPEAT_INTERVAL` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::RdmaCounters` | struct | non_exhaustive | `#[non_exhaustive]` struct (28 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::RdmaKeys` | trait | — | trait (2 required, 0 default); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::RdmaStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (3 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::ResendError` | enum | frozen | error enum (3 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::SETUP_TIMEOUT` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::Sealing` | enum | frozen | fixed enum (3 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::SelectedDevice` | struct | frozen | fixed value struct (7 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::SessionHandle` | struct | private-constructor | constructor-built (12 pub fields, 16 private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::SessionSpec` | struct | frozen | fixed value struct (15 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::SessionState` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::TcpWriteBatch` | struct | frozen | fixed value struct (4 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::Transport` | enum | frozen | fixed enum (3 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::WaitPolicy` | enum | frozen | fixed enum (3 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::Wake` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::WireItem` | enum | frozen | fixed enum (5 variants); `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::arm_and_wait` | fn | — | function; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::choose_timeout` | fn | — | function; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::class_of` | fn | — | function; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::control::ACCEPT_BODY_LEN` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::control::DOWN_BODY_LEN` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::control::DOWN_FLAG_UNKNOWN` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::control::MAX_PING_PAYLOAD` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::control::NODE_FRAME` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::control::NODE_HEAD` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::control::NO_BODY_LEN` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::control::OFFER_BODY_LEN` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::control::PARTITION_AT` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::control::PING_FIXED_LEN` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::control::PONG_FIXED_LEN` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::control::PSN_MASK` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::control::SUB_ACCEPT` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::control::SUB_DOWN` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::control::SUB_NO` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::control::SUB_OFFER` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::control::SUB_PING` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::control::SUB_PONG` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::control::SUB_SWITCH` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::control::SWITCH_BODY_LEN` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::drain_async_events` | fn | — | function; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::encode_tcp_message` | fn | — | function; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::evaluate_guard` | fn | — | function; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::local_sealing` | fn | — | function; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::message_lane` | fn | — | function; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::message_partition` | fn | — | function; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::parse_tcp_wire` | fn | — | function; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::run_guarded` | fn | — | function; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::select::MAX_TIMEOUT_CODE` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::select::MIN_TIMEOUT_CODE` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::select::percentile_sorted` | fn | — | function; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::select_device` | fn | — | function; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::session::DEFAULT_GATHER` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::session::DEFAULT_MAX_MESSAGE` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::session::POLL_BATCH` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::session::TcpCloseHook` | type | — | type alias; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rdma::timeout_worst_case_ns` | fn | — | function; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `stamp_now` | fn | — | function; `cfg(feature = "latency-breakdown")` |
 | `transfer::DEFAULT_DEVICE_RATE_BPS` | const | — | constant |
 | `transfer::DEFAULT_LINK_RATE_BPS` | const | — | constant |
 | `transfer::DEFAULT_TRANSFER_PIECE_BYTES` | const | — | constant |
@@ -1525,7 +1541,7 @@ Source root: `crates/runtime/src/lib.rs` (328 public items).
 | `view_tools::ViewCheckOutcome` | struct | frozen | fixed value struct (5 pub fields) |
 | `view_tools::ViewConfigOverrides` | struct | frozen | config/options struct (11 pub fields); construct via `Default`/`new` |
 | `view_tools::ViewPutRunOptions` | struct | frozen | config/options struct (3 pub fields); construct via `Default`/`new` |
-| `view_tools::ViewRebuildOptions` | struct | frozen | config/options struct (1 pub fields); construct via `Default`/`new` |
+| `view_tools::ViewRebuildOptions` | struct | frozen | config/options struct (1 pub field); construct via `Default`/`new` |
 | `view_tools::ViewRebuildOutcome` | struct | frozen | fixed value struct (4 pub fields) |
 | `view_tools::ViewRestoreOptions` | struct | frozen | config/options struct (4 pub fields); construct via `Default`/`new` |
 | `view_tools::ViewStatusOptions` | struct | frozen | config/options struct (5 pub fields); construct via `Default`/`new` |
@@ -1557,10 +1573,10 @@ Source root: `ext/seal/src/lib.rs` (55 public items).
 | `KeyRef` | struct | opaque | opaque struct (private fields) |
 | `KeyRing` | struct | opaque | opaque struct (private fields) |
 | `KeyState` | enum | non_exhaustive | `#[non_exhaustive]` enum (3 variants) |
-| `KeyStore` | trait | — | trait (2 required, 1 default methods) |
+| `KeyStore` | trait | — | trait (2 required, 1 default) |
 | `Kind` | enum | frozen | fixed enum (3 variants) |
 | `NONCE_LEN` | const | — | constant |
-| `NonceSource` | trait | — | trait (1 required, 0 default methods) |
+| `NonceSource` | trait | — | trait (1 required, 0 default) |
 | `OpenError` | enum | frozen | error enum (4 variants) |
 | `OpenV2Error` | enum | non_exhaustive | `#[non_exhaustive]` enum (6 variants) |
 | `OpeningSink` | struct | opaque | opaque struct (private fields) |
@@ -1624,44 +1640,55 @@ Source root: `crates/server/src/lib.rs` (20 public items).
 | `ServerHealth` | struct | frozen | fixed value struct (4 pub fields) |
 | `TcpKeepalive` | struct | frozen | fixed value struct (3 pub fields) |
 | `TlsLinks` | struct | opaque | opaque struct (private fields) |
-| `TlsSettings` | struct | private-constructor | constructor-built (2 pub, 5 private fields) |
+| `TlsSettings` | struct | private-constructor | constructor-built (2 pub fields, 5 private fields) |
 | `on_primary` | fn | — | function |
 
 ## `zero-rs-sim`
 
-Source root: `crates/sim/src/lib.rs` (38 public items).
+Source root: `crates/sim/src/lib.rs` (49 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
+| `BlobChunkDamage` | enum | frozen | fixed enum (3 variants) |
+| `BlobWorldConfig` | struct | frozen | config/options struct (19 pub fields); construct via `Default`/`new` |
+| `CLUSTER_BLOB_DIR` | const | — | constant |
+| `CLUSTER_LOG_DIR` | const | — | constant |
+| `CLUSTER_META_DIR` | const | — | constant |
+| `CLUSTER_SNAP_DIR` | const | — | constant |
 | `Checked` | struct | frozen | fixed value struct (7 pub fields) |
 | `ClusterConfig` | struct | frozen | config/options struct (20 pub fields); construct via `Default`/`new` |
 | `ClusterFailure` | struct | frozen | fixed value struct (4 pub fields) |
 | `ClusterPlan` | struct | frozen | fixed value struct (28 pub fields) |
 | `ClusterReport` | struct | frozen | stats/report struct (73 pub fields); read via field access |
+| `ClusterRule` | enum | non_exhaustive | `#[non_exhaustive]` enum (34 variants) |
+| `ClusterViolation` | struct | frozen | fixed value struct (2 pub fields) |
 | `ClusterWorld` | struct | opaque | opaque struct (private fields) |
 | `Delivered` | struct | frozen | fixed value struct (5 pub fields) |
 | `DriverStats` | struct | frozen | stats/report struct (4 pub fields); read via field access |
 | `Failure` | struct | frozen | fixed value struct (4 pub fields) |
 | `Followers` | struct | opaque | opaque struct (private fields) |
 | `LOG_DIR` | const | — | constant |
+| `LogStore` | enum | non_exhaustive | `#[non_exhaustive]` enum (2 variants) |
 | `NetFaults` | struct | frozen | fixed value struct (5 pub fields) |
 | `NetStats` | struct | frozen | stats/report struct (7 pub fields); read via field access |
 | `OracleStats` | struct | frozen | stats/report struct (9 pub fields); read via field access |
 | `Plan` | struct | frozen | fixed value struct (14 pub fields) |
 | `ReaderSteps` | struct | frozen | fixed value struct (8 pub fields) |
 | `Recovery` | struct | frozen | fixed value struct (5 pub fields) |
+| `ReplicaStore` | struct | opaque | opaque struct (private fields) |
 | `Report` | struct | frozen | stats/report struct (7 pub fields); read via field access |
 | `Rule` | enum | frozen | fixed enum (10 variants) |
 | `SIM_CLUSTER` | const | — | constant |
 | `SINK_DIR` | const | — | constant |
 | `SNAP_DIR` | const | — | constant |
+| `ServedCounts` | struct | frozen | fixed value struct (20 pub fields) |
 | `SimConfig` | struct | frozen | config/options struct (12 pub fields); construct via `Default`/`new` |
 | `SimError` | enum | frozen | error enum (6 variants) |
 | `SimNet` | struct | opaque | opaque struct (private fields) |
 | `SnapshotFiles` | struct | opaque | opaque struct (private fields) |
 | `VIEW_DIR` | const | — | constant |
 | `Violation` | struct | frozen | fixed value struct (2 pub fields) |
-| `Workload` | trait | — | trait (1 required, 2 default methods) |
+| `Workload` | trait | — | trait (1 required, 2 default) |
 | `World` | struct | opaque | opaque struct (private fields) |
 | `WorldStats` | struct | frozen | stats/report struct (16 pub fields); read via field access |
 | `drive` | fn | — | function |
@@ -1711,7 +1738,7 @@ Source root: `crates/state/src/lib.rs` (439 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
-| `Behind` | struct | frozen | fixed value struct (1 pub fields) |
+| `Behind` | struct | frozen | fixed value struct (1 pub field) |
 | `DEVICE_RATE_ASSUMED` | const | — | constant |
 | `DiskStore` | struct | opaque | opaque struct (private fields) |
 | `DiskStoreConfig` | struct | frozen | config/options struct (18 pub fields); construct via `Default`/`new` |
@@ -1732,7 +1759,7 @@ Source root: `crates/state/src/lib.rs` (439 public items).
 | `ReaderStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (11 pub fields) |
 | `Readers` | struct | opaque | opaque struct (private fields) |
 | `Settings` | struct | frozen | config/options struct (8 pub fields); construct via `Default`/`new` |
-| `Snapshot` | trait | — | trait (7 required, 1 default methods) |
+| `Snapshot` | trait | — | trait (7 required, 1 default) |
 | `TableSettings` | struct | frozen | config/options struct (4 pub fields); construct via `Default`/`new` |
 | `TablesVersion` | struct | opaque | opaque struct (private fields) |
 | `Version` | struct | opaque | opaque struct (private fields) |
@@ -1904,7 +1931,7 @@ Source root: `crates/state/src/lib.rs` (439 public items).
 | `levels::PlannedPiece` | struct | frozen | fixed value struct (3 pub fields) |
 | `levels::RunGroup` | struct | frozen | fixed value struct (2 pub fields) |
 | `levels::RunList` | struct | frozen | fixed value struct (5 pub fields) |
-| `levels::RunSource` | trait | — | trait (1 required, 0 default methods) |
+| `levels::RunSource` | trait | — | trait (1 required, 0 default) |
 | `levels::ScanRow` | type | — | type alias |
 | `levels::TableCancellation` | struct | frozen | fixed value struct (3 pub fields) |
 | `levels::remove_seal_before_files` | fn | — | function |
@@ -2031,7 +2058,7 @@ Source root: `crates/state/src/lib.rs` (439 public items).
 | `rule::level_targets` | fn | — | function |
 | `rule::partition_moved_inputs` | fn | — | function |
 | `rule::tiered_levels` | fn | — | function |
-| `run::Blocks` | trait | — | trait (1 required, 0 default methods) |
+| `run::Blocks` | trait | — | trait (1 required, 0 default) |
 | `run::BuiltRun` | struct | frozen | fixed value struct (4 pub fields) |
 | `run::Checked` | struct | frozen | fixed value struct (2 pub fields) |
 | `run::Cursor` | struct | opaque | opaque struct (private fields) |
@@ -2108,7 +2135,7 @@ Source root: `crates/state/src/lib.rs` (439 public items).
 | `transfer::ReceiverConfig` | struct | frozen | config/options struct (7 pub fields); construct via `Default`/`new` |
 | `transfer::ReceiverError` | enum | frozen | error enum (13 variants) |
 | `transfer::RoomError` | struct | frozen | fixed value struct (2 pub fields) |
-| `transfer::RoomReservation` | trait | — | trait (4 required, 0 default methods) |
+| `transfer::RoomReservation` | trait | — | trait (4 required, 0 default) |
 | `transfer::RoundDecision` | enum | frozen | fixed enum (2 variants) |
 | `transfer::RoundTracker` | struct | opaque | opaque struct (private fields) |
 | `transfer::SHARED_DEVICE_FAST_THRESHOLD_BPS` | const | — | constant |
@@ -2117,7 +2144,7 @@ Source root: `crates/state/src/lib.rs` (439 public items).
 | `transfer::SenderError` | enum | frozen | error enum (10 variants) |
 | `transfer::SenderHoldCheck` | struct | frozen | fixed value struct (8 pub fields) |
 | `transfer::StorePositionReport` | struct | frozen | stats/report struct (6 pub fields); read via field access |
-| `transfer::StreamLayout` | struct | private-constructor | constructor-built (8 pub, 3 private fields) |
+| `transfer::StreamLayout` | struct | private-constructor | constructor-built (8 pub fields, 3 private fields) |
 | `transfer::StreamSegment` | struct | frozen | fixed value struct (3 pub fields) |
 | `transfer::SweepHoldController` | struct | opaque | opaque struct (private fields) |
 | `transfer::SweepHoldDecision` | enum | frozen | fixed enum (3 variants) |
@@ -2157,15 +2184,31 @@ Source root: `crates/store/src/lib.rs` (230 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
+| `BackupRecord` | struct | frozen | fixed value struct (6 pub fields) |
+| `BackupResult` | struct | frozen | fixed value struct (8 pub fields) |
+| `BackupTicket` | struct | opaque | opaque struct (private fields) |
+| `CheckFileKind` | enum | frozen | fixed enum (6 variants) |
+| `CheckFinding` | struct | frozen | fixed value struct (9 pub fields) |
+| `CheckReport` | struct | non_exhaustive | `#[non_exhaustive]` struct (22 pub fields) |
 | `DEFAULT_KEEP` | const | — | constant |
 | `DEFAULT_MAX_SNAPSHOT_BYTES` | const | — | constant |
+| `DiskViewConfig` | struct | frozen | config/options struct (25 pub fields); construct via `Default`/`new` |
+| `DiskViewHandle` | struct | opaque | opaque struct (private fields) |
+| `DiskViewStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (33 pub fields) |
+| `DiskViewStore` | struct | opaque | opaque struct (private fields) |
 | `FileSnapshotStore` | struct | opaque | opaque struct (private fields) |
 | `FileViewStore` | struct | opaque | opaque struct (private fields) |
+| `LogOracle` | trait | — | trait (3 required, 0 default) |
+| `LogPositionConfirmation` | enum | frozen | fixed enum (2 variants) |
 | `MAX_BATCH_BYTES` | const | — | constant |
 | `MemSnapshotStore` | struct | opaque | opaque struct (private fields) |
 | `MemViewStore` | struct | opaque | opaque struct (private fields) |
+| `PEER_AHEAD_GUIDANCE` | const | — | constant |
 | `ReplicaLogReport` | struct | non_exhaustive | `#[non_exhaustive]` struct (7 pub fields) |
+| `RestorePath` | enum | frozen | fixed enum (4 variants) |
+| `RestoreReport` | struct | non_exhaustive | `#[non_exhaustive]` struct (8 pub fields) |
 | `SnapshotReport` | struct | non_exhaustive | `#[non_exhaustive]` struct (5 pub fields) |
+| `StaticLogOracle` | struct | frozen | fixed value struct (3 pub fields) |
 | `StoreFinding` | struct | frozen | fixed value struct (3 pub fields) |
 | `ViewConfig` | struct | frozen | config/options struct (9 pub fields); construct via `Default`/`new` |
 | `ViewReport` | struct | non_exhaustive | `#[non_exhaustive]` struct (8 pub fields) |
@@ -2185,7 +2228,7 @@ Source root: `crates/store/src/lib.rs` (230 public items).
 | `batches::verify_batches` | fn | — | function |
 | `block::BlockBatchInfo` | struct | frozen | fixed value struct (7 pub fields) |
 | `block::BlockConfig` | struct | frozen | config/options struct (8 pub fields); construct via `Default`/`new` |
-| `block::BlockDevice` | trait | — | trait (5 required, 0 default methods) |
+| `block::BlockDevice` | trait | — | trait (5 required, 0 default) |
 | `block::BlockGeometry` | struct | frozen | fixed value struct (8 pub fields) |
 | `block::BlockStore` | struct | opaque | opaque struct (private fields) |
 | `block::BlockStoreStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (11 pub fields) |
@@ -2194,12 +2237,12 @@ Source root: `crates/store/src/lib.rs` (230 public items).
 | `block::DeviceInspection` | struct | frozen | fixed value struct (16 pub fields) |
 | `block::FileBlockDevice` | struct | opaque | opaque struct (private fields) |
 | `block::FrameSummary` | struct | non_exhaustive | `#[non_exhaustive]` struct (8 pub fields) |
-| `block::InspectOptions` | struct | frozen | config/options struct (1 pub fields); construct via `Default`/`new` |
+| `block::InspectOptions` | struct | frozen | config/options struct (1 pub field); construct via `Default`/`new` |
 | `block::MAX_SEGMENT_SLOTS` | const | — | constant |
 | `block::MAX_SEGMENT_UNITS` | const | — | constant |
 | `block::MIN_SEGMENT_SLOTS` | const | — | constant |
 | `block::NvmeBlockDevice` | struct | opaque | opaque struct (private fields) |
-| `block::NvmeCommandRunner` | trait | — | trait (4 required, 1 default methods) |
+| `block::NvmeCommandRunner` | trait | — | trait (4 required, 1 default) |
 | `block::RecordedWrite` | struct | frozen | fixed value struct (4 pub fields) |
 | `block::RecoveryReport` | struct | non_exhaustive | `#[non_exhaustive]` struct (8 pub fields) |
 | `block::ReleaseReport` | struct | non_exhaustive | `#[non_exhaustive]` struct (2 pub fields) |
@@ -2228,14 +2271,8 @@ Source root: `crates/store/src/lib.rs` (230 public items).
 | `block::dump_device_summary` | fn | — | function |
 | `block::dump_device_summary_with` | fn | — | function |
 | `block::table_units_for` | fn | — | function |
-| `dview::BackUnderTest` | trait | — | trait (13 required, 1 default methods) |
-| `dview::BackupRecord` | struct | frozen | fixed value struct (6 pub fields) |
+| `dview::BackUnderTest` | trait | — | trait (13 required, 1 default) |
 | `dview::BackupRecordError` | struct | frozen | fixed value struct (3 pub fields) |
-| `dview::BackupResult` | struct | frozen | fixed value struct (8 pub fields) |
-| `dview::BackupTicket` | struct | opaque | opaque struct (private fields) |
-| `dview::CheckFileKind` | enum | frozen | fixed enum (6 variants) |
-| `dview::CheckFinding` | struct | frozen | fixed value struct (9 pub fields) |
-| `dview::CheckReport` | struct | non_exhaustive | `#[non_exhaustive]` struct (22 pub fields) |
 | `dview::DEFAULT_CACHE_BYTES` | const | — | constant |
 | `dview::DEFAULT_CACHE_META_SHARE` | const | — | constant |
 | `dview::DEFAULT_L0_STOP` | const | — | constant |
@@ -2243,19 +2280,9 @@ Source root: `crates/store/src/lib.rs` (230 public items).
 | `dview::DEFAULT_LEVEL_RATIO` | const | — | constant |
 | `dview::DEFAULT_OPEN_FILES` | const | — | constant |
 | `dview::DEFAULT_PACE` | const | — | constant |
-| `dview::DiskViewConfig` | struct | frozen | config/options struct (25 pub fields); construct via `Default`/`new` |
-| `dview::DiskViewHandle` | struct | opaque | opaque struct (private fields) |
-| `dview::DiskViewStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (33 pub fields) |
-| `dview::DiskViewStore` | struct | opaque | opaque struct (private fields) |
-| `dview::LogOracle` | trait | — | trait (3 required, 0 default methods) |
-| `dview::LogPositionConfirmation` | enum | frozen | fixed enum (2 variants) |
 | `dview::MemBackDisk` | struct | opaque | opaque struct (private fields) |
-| `dview::PEER_AHEAD_GUIDANCE` | const | — | constant |
-| `dview::RestorePath` | enum | frozen | fixed enum (4 variants) |
-| `dview::RestoreReport` | struct | non_exhaustive | `#[non_exhaustive]` struct (8 pub fields) |
 | `dview::RunCheckCounts` | struct | frozen | fixed value struct (7 pub fields) |
 | `dview::RunsUnderTest` | struct | opaque | opaque struct (private fields) |
-| `dview::StaticLogOracle` | struct | frozen | fixed value struct (3 pub fields) |
 | `dview::backup::BACKUP_DIR_PREFIX` | const | — | constant |
 | `dview::backup::BACKUP_HEADER_BYTES` | const | — | constant |
 | `dview::backup::BACKUP_HEADER_SEALED_BYTES` | const | — | constant |
@@ -2431,13 +2458,13 @@ Source root: `crates/testkit/src/lib.rs` (47 public items).
 | `check_log_on_disk` | fn | — | function |
 | `inbox::Closed` | struct | unit | unit struct |
 | `inbox::Command` | enum | frozen | fixed enum (2 variants) |
-| `inbox::Count` | struct | frozen | newtype/tuple value (1 pub fields) |
-| `inbox::Fact` | enum | frozen | fixed enum (1 variants) |
-| `inbox::Query` | enum | frozen | fixed enum (1 variants) |
-| `inbox::State` | struct | frozen | fixed value struct (1 pub fields) |
+| `inbox::Count` | struct | frozen | newtype/tuple value (1 pub field) |
+| `inbox::Fact` | enum | frozen | fixed enum (1 variant) |
+| `inbox::Query` | enum | frozen | fixed enum (1 variant) |
+| `inbox::State` | struct | frozen | fixed value struct (1 pub field) |
 | `inbox::is_closed` | fn | — | function |
-| `ledger::Answer` | struct | frozen | newtype/tuple value (1 pub fields) |
-| `ledger::Balance` | struct | frozen | newtype/tuple value (1 pub fields) |
+| `ledger::Answer` | struct | frozen | newtype/tuple value (1 pub field) |
+| `ledger::Balance` | struct | frozen | newtype/tuple value (1 pub field) |
 | `ledger::Command` | enum | frozen | fixed enum (8 variants) |
 | `ledger::Fact` | enum | frozen | fixed enum (6 variants) |
 | `ledger::Query` | enum | frozen | fixed enum (3 variants) |
@@ -2455,7 +2482,7 @@ Source root: `crates/testkit/src/lib.rs` (47 public items).
 | `shelf::number` | fn | — | function |
 | `state::At` | struct | frozen | fixed value struct (3 pub fields) |
 | `state::Decided` | type | — | type alias |
-| `state::TimerLog` | struct | frozen | fixed value struct (1 pub fields) |
+| `state::TimerLog` | struct | frozen | fixed value struct (1 pub field) |
 | `stores::CommitHook` | struct | opaque | opaque struct (private fields) |
 | `stores::IoSteps` | struct | opaque | opaque struct (private fields) |
 | `stores::SHA256_ABC` | const | — | constant |
@@ -2476,7 +2503,7 @@ Source root: `crates/transport/src/lib.rs` (41 public items).
 | `BLOCK_SIZE` | const | — | constant |
 | `BlockId` | struct | opaque | opaque struct (private fields) |
 | `BlockPool` | struct | opaque | opaque struct (private fields) |
-| `ByteLink` | trait | — | trait (9 required, 20 default methods) |
+| `ByteLink` | trait | — | trait (9 required, 20 default) |
 | `CertTable` | struct | opaque | opaque struct (private fields) |
 | `ClientAuth` | enum | frozen | fixed enum (2 variants) |
 | `ClientCerts` | struct | opaque | opaque struct (private fields) |
@@ -2521,7 +2548,7 @@ Source root: `crates/wal/src/lib.rs` (75 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
-| `BatchError` | struct | frozen | newtype/tuple value (1 pub fields) |
+| `BatchError` | struct | frozen | newtype/tuple value (1 pub field) |
 | `BatchHeader` | struct | frozen | fixed value struct (6 pub fields) |
 | `BatchInfo` | struct | frozen | fixed value struct (5 pub fields) |
 | `BatchMark` | enum | frozen | fixed enum (3 variants) |
@@ -2582,7 +2609,7 @@ Source root: `crates/wal/src/lib.rs` (75 public items).
 | `segments::ReplicaSegment` | struct | frozen | fixed value struct (5 pub fields) |
 | `segments::Scanned` | struct | frozen | fixed value struct (6 pub fields) |
 | `segments::Step` | enum | frozen | fixed enum (5 variants) |
-| `segments::Unsound` | struct | frozen | newtype/tuple value (1 pub fields) |
+| `segments::Unsound` | struct | frozen | newtype/tuple value (1 pub field) |
 | `segments::check_replica_frame` | fn | — | function |
 | `segments::check_replica_frame_marked` | fn | — | function |
 | `segments::check_replica_frame_with_mark` | fn | — | function |
