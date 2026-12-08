@@ -811,7 +811,7 @@ impl NonceSource for TestCounterNonces {
     fn next_nonce(&self) -> Option<[u8; NONCE_LEN]> {
         let step = self
             .issued
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .ok()?;
         let counter = self.start.wrapping_add(step);
         let mut out = [0u8; NONCE_LEN];
@@ -1203,7 +1203,7 @@ impl SimExceptionRouter {
             Target::Leader(_, a) | Target::Member(_, a) | Target::Answered(a) | Target::Seed(a) => {
                 a.to_owned()
             }
-            Target::Nowhere => String::new(),
+            _ => String::new(),
         };
         (partition, addr)
     }
@@ -1475,7 +1475,11 @@ fn run_single_node_world(seed: u64, rule: PartitionRule, victim_idx: usize) -> (
             timer: (step == 1)
                 .then_some((700 + step, Timestamp(1_700_000_000_000_000_000 + 20 * MS))),
         };
-        let _ = world.command(&tenant_key(t, "acct"), Some(IdemKey(100 + step)), cmd);
+        let _ = world.command(
+            &tenant_key(t, "acct"),
+            Some(IdemKey(u128::from(100 + step))),
+            cmd,
+        );
         let outcomes = world.settle();
         for (tok, out) in outcomes {
             if let Outcome::Push { body, .. } = out {
