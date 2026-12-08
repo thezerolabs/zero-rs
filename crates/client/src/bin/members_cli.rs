@@ -3291,10 +3291,11 @@ mod tests {
 
         // A non-timeout transport error before deadline must stay false even
         // inside `DEADLINE_SLACK`.
+        let inside_slack = Instant::now() + Duration::from_millis(40);
         let refused = io::Error::new(io::ErrorKind::ConnectionRefused, "connection refused");
-        let refused_msg = format_io_err("127.0.0.1:9999", "connecting to", &refused, near_deadline);
+        let refused_msg = format_io_err("127.0.0.1:9999", "connecting to", &refused, inside_slack);
         assert!(
-            !is_deadline_timeout(&(EXIT_CONNECT, refused_msg), near_deadline),
+            !is_deadline_timeout(&(EXIT_CONNECT, refused_msg), inside_slack),
             "ConnectionRefused before deadline must remain a transport error"
         );
 
