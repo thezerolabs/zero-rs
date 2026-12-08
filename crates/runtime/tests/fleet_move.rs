@@ -1443,24 +1443,38 @@ fn five_nodes_eight_partitions_moves_under_load_and_six_node_rebalance() {
 
     // Balance primaries to match `rebalance_plan.leaders()` so node 5 leads at least one partition
     // and single-seed callers must route to node 5 via learned `NotLeader` TLV redirects.
-    for p in 0..PARTITIONS {
-        let Some(target) = rebalance_plan.leaders().get(p) else {
-            continue;
-        };
-        transfer_leadership_to(&nodes, p, target);
-    }
-
-    // Verify balanced replica counts (24 replicas / 6 nodes == 4 each) and primary bounds (1..=2).
-    let mut rep_counts: BTreeMap<u16, u32> = (0..6).map(|n| (n, 0)).collect();
-    let mut pri_counts: BTreeMap<u16, u32> = (0..6).map(|n| (n, 0)).collect();
-    for p in 0..PARTITIONS {
-        let (p_idx, act) = find_primary(&nodes, p);
-        assert_eq!(act.info.record.members.len(), REPLICAS);
-        for m in act.info.record.members.iter() {
-            *rep_counts.entry(m.node).or_default() += 1;
+    // Under heavy concurrent load an earlier partition can change views while later partitions are
+    // transferring, so converge until all partitions sit on their planned leaders together before
+    // checking balanced counts.
+    let balance_deadline = Instant::now() + SETTLE;
+    let (rep_counts, pri_counts) = loop {
+        for p in 0..PARTITIONS {
+            let Some(target) = rebalance_plan.leaders().get(p) else {
+                continue;
+            };
+            transfer_leadership_to(&nodes, p, target);
         }
-        *pri_counts.entry(nodes[p_idx].id).or_default() += 1;
-    }
+
+        // Verify balanced replica counts (24 replicas / 6 nodes == 4 each) and primary bounds (1..=2).
+        let mut rep_counts: BTreeMap<u16, u32> = (0..6).map(|n| (n, 0)).collect();
+        let mut pri_counts: BTreeMap<u16, u32> = (0..6).map(|n| (n, 0)).collect();
+        let mut all_on_target = true;
+        for p in 0..PARTITIONS {
+            let (p_idx, act) = find_primary(&nodes, p);
+            assert_eq!(act.info.record.members.len(), REPLICAS);
+            for m in act.info.record.members.iter() {
+                *rep_counts.entry(m.node).or_default() += 1;
+            }
+            let leader = nodes[p_idx].id;
+            *pri_counts.entry(leader).or_default() += 1;
+            if rebalance_plan.leaders().get(p) != Some(leader) {
+                all_on_target = false;
+            }
+        }
+        if all_on_target || Instant::now() >= balance_deadline {
+            break (rep_counts, pri_counts);
+        }
+    };
     for (&nid, &reps) in &rep_counts {
         assert_eq!(
             reps, 4,
