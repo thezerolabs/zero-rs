@@ -1771,21 +1771,37 @@ fn wait_for_epoch_and_condition(
     check: impl Fn(&[MemberEntry]) -> bool,
 ) -> Result<JsonVal, (i32, String)> {
     let mut addr = start_addr.to_string();
+    let mut retired_addrs: Vec<String> = Vec::new();
     loop {
-        if let Ok(snap) = client.get_members(&addr, partition, deadline) {
-            if let Some(rec) = snap.get("record")
-                && let Ok(members) = parse_members_from_record(rec)
-            {
-                let ep = snap.u32_field("epoch").unwrap_or(0);
-                let durable = snap.u32_field("durable_epoch").unwrap_or(0);
-                if ep >= min_epoch && durable >= min_epoch && check(&members) {
-                    return Ok(snap);
+        match client.get_members(&addr, partition, deadline) {
+            Ok(snap) => {
+                if let Some(rec) = snap.get("record")
+                    && let Ok(members) = parse_members_from_record(rec)
+                {
+                    let ep = snap.u32_field("epoch").unwrap_or(0);
+                    let durable = snap.u32_field("durable_epoch").unwrap_or(0);
+                    if ep >= min_epoch && durable >= min_epoch && check(&members) {
+                        return Ok(snap);
+                    }
+                    if let Some(leader_admin) = snap.str_field("leader_admin")
+                        && leader_admin != addr
+                        && !retired_addrs.iter().any(|r| r == leader_admin)
+                    {
+                        addr = leader_admin.to_string();
+                    }
+                } else {
+                    if !retired_addrs.iter().any(|r| r == &addr) {
+                        retired_addrs.push(addr.clone());
+                    }
+                    if addr != start_addr {
+                        addr = start_addr.to_string();
+                    }
                 }
             }
-            if let Some(leader_admin) = snap.str_field("leader_admin")
-                && leader_admin != addr
-            {
-                addr = leader_admin.to_string();
+            Err(_) => {
+                if addr != start_addr {
+                    addr = start_addr.to_string();
+                }
             }
         }
         if Instant::now() >= deadline {

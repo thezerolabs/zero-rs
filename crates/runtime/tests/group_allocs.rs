@@ -951,6 +951,9 @@ fn replicated_commands_allocate_constantly_across_short_and_long_logs() {
     ALLOCATOR.start();
     run_pipelined(&primary_handle, &keys, &mut waiting, RT_WINDOW);
     let long_allocs = ALLOCATOR.stop();
+    // Wait for background segment zeroing/release work triggered during the
+    // window to finish before sampling retained steady-state heap bytes.
+    wait_followers_settled(&runtimes, None);
     let live_after_long = ALLOCATOR.bytes();
     let long_deltas: Vec<GroupStats> = runtimes
         .iter()
