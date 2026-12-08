@@ -712,17 +712,28 @@ fn execute_live_move(
     let to_stint = joined.stint;
 
     // Step 2: Wait for learner catch-up near the primary's committed head.
-    wait_for(
-        &format!("learner {to_node} catches up on partition {partition}"),
-        || {
-            let (_, p_act) = find_primary(nodes, partition);
-            nodes[to_idx].active(partition).is_some_and(|la| {
-                la.info.role == MemberRole::Learner
-                    && la.durable_epoch.is_some()
-                    && la.readable.saturating_add(16) >= p_act.commit
-            })
-        },
-    );
+    let catchup_deadline = Instant::now() + SETTLE;
+    loop {
+        let (p_idx, p_act) = find_primary(nodes, partition);
+        let la = nodes[to_idx].active(partition);
+        if la.as_ref().is_some_and(|la| {
+            la.info.role == MemberRole::Learner
+                && la.durable_epoch.is_some()
+                && la.readable.saturating_add(16) >= p_act.commit
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < catchup_deadline,
+            "timed out waiting for learner {to_node} catches up on partition {partition}: \
+             primary=n{} commit={} held={} view={} learner={la:?}",
+            nodes[p_idx].id,
+            p_act.commit,
+            p_act.held,
+            p_act.view,
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
 
     // Step 3: Transfer leadership off `from_node` if it currently leads.
     let (_, cur_p) = find_primary(nodes, partition);
@@ -2060,6 +2071,7 @@ fn moved_partition_view_rebuilds_on_target_and_source_forgets_cleanly() {
     cfg_src.tune = small_log_quick;
     let restarted_src = Runtime::builder(Ledger)
         .partitions(1)
+        .configure(|c| c.snapshot_every = 8)
         .storage(DirStorage::open(&dirs[source_idx]).unwrap())
         .group(cfg_src, links_src)
         .start()
