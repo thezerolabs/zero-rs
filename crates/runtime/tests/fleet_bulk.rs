@@ -9,9 +9,8 @@
 //!    `bulk_heartbeat.rs` with zero protocol drops, under both
 //!    `direct_send = true` and `direct_send = false`.
 //! 2. Move-meter timing rows over real on-disk snapshot reads and loopback
-//!    `TcpLinks` for:
-//!    - two learners on one sender at default `move_rate` (`128 MiB/s`), and
-//!    - one learner on one sender at `move_rate` `16 MiB/s`,
+//!    `TcpLinks` for two learners on one sender at default `move_rate`
+//!    (`128 MiB/s`) and one learner on one sender at `move_rate` `16 MiB/s`,
 //!    recording goodput per learner, sender snapshot bytes read and sent,
 //!    copies dropped, and transfers restarted.
 
