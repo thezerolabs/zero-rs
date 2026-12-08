@@ -323,7 +323,8 @@ impl InMemorySaltStore {
         record_id: u64,
         entropy: &E,
     ) -> Result<(), EntropyError> {
-        let salt = entropy.array::<SUB_SALT_LEN>()?;
+        let mut salt = [0u8; SUB_SALT_LEN];
+        entropy.fill_bytes(&mut salt)?;
         self.insert(namespace_id, key_scope, record_id, salt);
         Ok(())
     }
