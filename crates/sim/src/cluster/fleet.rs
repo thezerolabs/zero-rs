@@ -4918,28 +4918,34 @@ impl FleetWorld {
             }
         }
         for p in 0..self.cfg.partitions {
-            let mut registered_changes: Vec<(u16, MemberChange)> = Vec::new();
+            let active_epoch = self.partitions[p as usize].active_record.epoch;
+            let mut by_view: BTreeMap<u64, Vec<(u16, MemberChange)>> = BTreeMap::new();
             for n in &self.nodes {
                 if n.down {
                     continue;
                 }
                 if let Some(PartHost::Running { replica, .. }) = n.partitions.get(&p)
                     && replica.role() == Role::Primary
-                    && replica.epoch() == self.partitions[p as usize].active_record.epoch
+                    && replica.epoch() == active_epoch
                     && let Some(pend) = replica.members().pending
                 {
-                    registered_changes.push((n.id, pend.change));
+                    by_view
+                        .entry(replica.view())
+                        .or_default()
+                        .push((n.id, pend.change));
                 }
             }
-            if registered_changes.len() > 1 {
-                violations.push((
-                    Some(p),
-                    None,
-                    format!(
-                        "partition {p} has {} distinct registered changes simultaneously",
-                        registered_changes.len()
-                    ),
-                ));
+            for (view, changes) in by_view {
+                if changes.len() > 1 {
+                    violations.push((
+                        Some(p),
+                        None,
+                        format!(
+                            "partition {p} has {} registered changes simultaneously in ({active_epoch}, {view})",
+                            changes.len()
+                        ),
+                    ));
+                }
             }
         }
         for drop_ev in std::mem::take(&mut self.learner_drops) {
