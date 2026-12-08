@@ -13,6 +13,8 @@
 #           rust-version of Cargo.toml (see step_msrv below). When the test step ran before it in
 #           the same run, passed, and ran under that very release, msrv says so and does not run
 #           the tests again.
+#   deny    cargo deny check with deny.toml, for the workspace and for the fuzz workspace: the
+#           advisories, the yanked versions, the licences, the banned crates and the sources
 #
 #   scripts/gate.sh [<step>...]
 #       Runs the steps named. With none named, runs those of GATE_STEPS, or all of them in the
@@ -43,12 +45,17 @@
 # tests read it, and the script passes it through as it is. Set it only on a machine whose kernel
 # allows io_uring.
 #
-# Steps that wait for what they would run. Each becomes a name in `steps` and a function below:
-#   deny    cargo deny check with deny.toml, once cargo-deny is installed
+# The deny step needs cargo-deny installed (`cargo install --locked cargo-deny`); it never
+# installs it, and fails, saying so, when there is none. It also needs the network: its check of
+# the advisories downloads the advisory database (RustSec) each time it runs, and fails when it
+# cannot. Every other step works from what a build has already fetched.
+#
+# Steps that wait for what they would run: none now. Each becomes a name in `steps` and a function
+# below once what it runs is there.
 set -u
 root="$(cd "$(dirname "$0")/.." && pwd)"
 logs="${GATE_LOGS:-$root/target/gate}"
-steps="lock fmt api clippy test doc fuzz msrv"
+steps="lock fmt api clippy test doc fuzz msrv deny"
 limit="${GATE_TEST_LIMIT:-2700}"
 
 # raise_open_files: on Linux, raise the soft open-files limit to at least 524288 when the hard
@@ -192,6 +199,19 @@ step_msrv() {
   fi
   echo "msrv: testing with the toolchain $use ($have), for rust-version $want"
   run_tests env RUSTUP_AUTO_INSTALL=0 RUSTUP_TOOLCHAIN="$use"
+}
+
+# step_deny: cargo-deny with deny.toml, on the workspace and then on the fuzz workspace, which has
+# a lock file of its own. Both runs read the one deny.toml at the root.
+step_deny() {
+  command -v cargo-deny > /dev/null || {
+    echo "error: cargo-deny is required for the deny step (cargo install --locked cargo-deny)" >&2
+    return 1
+  }
+  _dn_rc=0
+  cargo deny check || _dn_rc=$?
+  cargo deny --manifest-path fuzz/Cargo.toml check || _dn_rc=$?
+  return "$_dn_rc"
 }
 
 # counts <log>: the tests a log reports, summed over its test binaries, if it reports any.

@@ -4,17 +4,15 @@
 #   cargo deny check
 #   cargo deny --manifest-path fuzz/Cargo.toml check
 #
-# The fuzz workspace has a lock file of its own and is not published, but this one file is meant
-# to serve it too: the only licence it brings that the root workspace does not is the one excepted
-# below. That cargo-deny finds this file when run with that workspace's manifest has not been
-# tried; if it does not, name the file with its --config option.
-# This file was written for the second version of the configuration format that recent releases
-# of cargo-deny read, from what `cargo metadata` reports for both workspaces. cargo-deny has not
-# been run on it, so a key that the installed release does not know is to be corrected.
+# The fuzz workspace has a lock file of its own and is not published, but this one file serves it
+# too: cargo-deny finds it when run with that workspace's manifest, and the only licence the fuzz
+# workspace brings that the root workspace does not is the one excepted below.
+# This file is in the second version of the configuration format, and cargo-deny 0.22.3 passes
+# both workspaces with it.
 #
 # `cargo deny check advisories` downloads the advisory database (RustSec) when it runs, so it
 # needs the network; the licence check reads the sources of the dependencies, which a build has
-# fetched. The gate does not run any of this yet.
+# fetched. The deny step of the gate (scripts/gate.sh deny) runs both commands above.
 
 [advisories]
 version = 2
@@ -58,7 +56,8 @@ exceptions = [
 #                 wasm-bindgen-macro-support)
 #   windows-link  0.2 (windows-sys) and 0.100 (windows-core, windows-result, windows-strings)
 #   windows-sys   0.52 (ring) and 0.61 (generator, mio, nu-ansi-term, quinn-udp, socket2)
-# None is skipped, so each shows up in a run. The fuzz workspace has none.
+# None is skipped. A run warns about cpufeatures, getrandom and windows-sys for the root workspace,
+# and about cpufeatures and getrandom, in the same two versions, for the fuzz workspace.
 multiple-versions = "warn"
 # No async runtime, in any crate of the workspace.
 deny = [

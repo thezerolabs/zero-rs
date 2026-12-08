@@ -71,8 +71,8 @@ EOF
 }
 # Steps that wait for what they would run. Each becomes a line above once it is in the repository:
 #   the tests of nodes of two versions in one group
-#   a dependency audit (cargo deny check)
 #   the public API compared with the last release's
+# The dependency audit (cargo deny check) is not here: it is the deny step of the gate.
 
 # command_of <step>: the command of a step, or nothing if there is no such step.
 command_of() {
