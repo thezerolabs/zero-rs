@@ -616,7 +616,9 @@ pub fn export_namespace_snapshot<S: StateStore>(
     idem: &TtlIdempotencyStore,
     cfg: &NamespaceExportConfig<'_>,
 ) -> Result<NamespaceSnapshot, NamespaceMigrationError> {
-    let mut data_map: BTreeMap<(KeyScopeId, TableId, Vec<u8>), (Op, Vec<u8>)> = BTreeMap::new();
+    type ScopeDataKey = (KeyScopeId, TableId, Vec<u8>);
+    type ScopeDataVal = (Op, Vec<u8>);
+    let mut data_map: BTreeMap<ScopeDataKey, ScopeDataVal> = BTreeMap::new();
     let mut index_map: BTreeMap<(TableId, Vec<u8>), Vec<u8>> = BTreeMap::new();
 
     // 1. Collect live entries from sealed runs belonging strictly to `namespace_id`.
@@ -1013,12 +1015,13 @@ pub fn import_namespace_snapshot<S: StateStore>(
     //    timers so ownership conflicts or encoding failures cannot leave a
     //    partial load in `target_store`.
     let body = &chunks[..chunks.len() - 1];
-    let mut encoded_timers: Vec<(
+    type EncodedTimerRow = (
         [u8; TIMER_KEY_LEN],
         [u8; TIMER_ID_INDEX_LEN],
         [u8; 8],
         Vec<u8>,
-    )> = Vec::with_capacity(header.timer_count as usize);
+    );
+    let mut encoded_timers: Vec<EncodedTimerRow> = Vec::with_capacity(header.timer_count as usize);
     let mut stale_timer_keys: Vec<[u8; TIMER_KEY_LEN]> = Vec::new();
     let mut idem_records: Vec<IdemRecord> = Vec::with_capacity(header.idem_count as usize);
     for chunk in body {
@@ -1085,14 +1088,9 @@ pub fn import_namespace_snapshot<S: StateStore>(
                         Op::Delete => writer.delete(*table, &full_key),
                         Op::Add => {
                             if !value.is_empty() && value.len().is_multiple_of(16) {
-                                let lanes: Vec<i128> = value
-                                    .chunks_exact(16)
-                                    .map(|c| {
-                                        let mut arr = [0u8; 16];
-                                        arr.copy_from_slice(c);
-                                        i128::from_le_bytes(arr)
-                                    })
-                                    .collect();
+                                let (chunks, _) = value.as_chunks::<16>();
+                                let lanes: Vec<i128> =
+                                    chunks.iter().map(|c| i128::from_le_bytes(*c)).collect();
                                 writer.add(*table, &full_key, &lanes);
                             } else {
                                 writer.put(*table, &full_key, value);
@@ -1269,7 +1267,8 @@ pub fn seal_namespace_key_scopes<S: StateStore>(
     mut alloc_file_id: impl FnMut(KeyScopeId) -> Result<FileId, FormatError>,
     position: u64,
 ) -> Result<Vec<SealedRunImage>, NamespaceMigrationError> {
-    let mut by_scope: BTreeMap<KeyScopeId, Vec<(Vec<u8>, Vec<u8>)>> = BTreeMap::new();
+    type ScopeKvList = Vec<(Vec<u8>, Vec<u8>)>;
+    let mut by_scope: BTreeMap<KeyScopeId, ScopeKvList> = BTreeMap::new();
     let lo = ns_data_prefix(namespace_id);
     let mut hi_buf = Vec::new();
     let hi_bound = if PrefixKey::exclusive_upper_bound(&lo, &mut hi_buf) {
@@ -1824,14 +1823,12 @@ pub fn reclaim_dropped_sealed_runs(
 fn add_counter_bytes(acc: &mut Vec<u8>, delta: &[u8]) {
     let len = acc.len().max(delta.len());
     acc.resize(len, 0);
-    for (a_chunk, d_chunk) in acc.chunks_exact_mut(16).zip(delta.chunks_exact(16)) {
-        let mut a_arr = [0u8; 16];
-        a_arr.copy_from_slice(a_chunk);
-        let mut d_arr = [0u8; 16];
-        d_arr.copy_from_slice(d_chunk);
-        let a = i128::from_le_bytes(a_arr);
-        let d = i128::from_le_bytes(d_arr);
-        a_chunk.copy_from_slice(&a.wrapping_add(d).to_le_bytes());
+    let (a_chunks, _) = acc.as_chunks_mut::<16>();
+    let (d_chunks, _) = delta.as_chunks::<16>();
+    for (a_chunk, d_chunk) in a_chunks.iter_mut().zip(d_chunks.iter()) {
+        let a = i128::from_le_bytes(*a_chunk);
+        let d = i128::from_le_bytes(*d_chunk);
+        *a_chunk = a.wrapping_add(d).to_le_bytes();
     }
 }
 

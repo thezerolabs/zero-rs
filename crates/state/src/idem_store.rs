@@ -1086,7 +1086,7 @@ impl TtlIdempotencyStore {
             }
             store.publish();
 
-            for &(_, ref key_32) in &exp_entries {
+            for (_, key_32) in &exp_entries {
                 self.bloom.remove(namespace_id, key_32);
             }
             self.spilled_count = self.spilled_count.saturating_sub(exp_entries.len() as u64);

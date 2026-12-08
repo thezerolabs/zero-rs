@@ -729,6 +729,7 @@ impl<'scan, 'a, 's> PrefixCursor<'scan, 'a, 's> {
     /// Advances the cursor and returns the next live `(user_key, value)` pair
     /// matching the scan prefix, borrowing from the caller's [`PrefixScratch`]
     /// with zero heap allocations per entry.
+    #[allow(clippy::type_complexity)]
     pub fn next_entry(&mut self) -> Result<Option<(&[u8], &[u8])>, RunError> {
         let mem_count = self.memtables.len();
         let run_count = self.runs.len();
@@ -1245,7 +1246,7 @@ mod tests {
             snapshot_every: 1000,
             tier_ratio: 4,
             piece_bytes: 64 * 1024,
-            parity: Parity::None,
+            parity: Parity::OneInSixteen,
             rule_version: 1,
             tables: vec![TableSettings {
                 id: IDX_TABLE.0,

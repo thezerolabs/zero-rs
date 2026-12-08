@@ -1347,14 +1347,12 @@ pub fn compact_sealed_runs_with(
 fn add_counter_bytes(acc: &mut Vec<u8>, delta: &[u8]) {
     let len = acc.len().max(delta.len());
     acc.resize(len, 0);
-    for (a_chunk, d_chunk) in acc.chunks_exact_mut(16).zip(delta.chunks_exact(16)) {
-        let mut a_arr = [0u8; 16];
-        a_arr.copy_from_slice(a_chunk);
-        let mut d_arr = [0u8; 16];
-        d_arr.copy_from_slice(d_chunk);
-        let a = i128::from_le_bytes(a_arr);
-        let d = i128::from_le_bytes(d_arr);
-        a_chunk.copy_from_slice(&a.wrapping_add(d).to_le_bytes());
+    let (a_chunks, _) = acc.as_chunks_mut::<16>();
+    let (d_chunks, _) = delta.as_chunks::<16>();
+    for (a_chunk, d_chunk) in a_chunks.iter_mut().zip(d_chunks.iter()) {
+        let a = i128::from_le_bytes(*a_chunk);
+        let d = i128::from_le_bytes(*d_chunk);
+        *a_chunk = a.wrapping_add(d).to_le_bytes();
     }
 }
 

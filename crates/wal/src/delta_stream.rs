@@ -984,7 +984,7 @@ pub fn decode_delta_batch_with_bounds(
     let has_key_scope = flags & BATCH_FLAG_HAS_KEY_SCOPE != 0;
 
     let total_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
-    if total_len < DELTA_BATCH_HEADER_LEN + 4 || total_len > MAX_DELTA_BATCH_BYTES {
+    if !(DELTA_BATCH_HEADER_LEN + 4..=MAX_DELTA_BATCH_BYTES).contains(&total_len) {
         return Err(DeltaWireError::Malformed(
             "delta batch total_len out of valid bounds",
         ));
@@ -1302,6 +1302,7 @@ mod tests {
     use super::*;
     use crate::envelope::has_envelope_magic;
 
+    #[allow(clippy::too_many_arguments)]
     fn sample_record(
         ns: u128,
         ks: u128,

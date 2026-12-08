@@ -74,15 +74,6 @@ pub trait Entropy: Send + Sync {
     }
 }
 
-impl dyn Entropy + '_ {
-    /// Draws a fixed-size array of random bytes from a trait object.
-    pub fn array<const N: usize>(&self) -> Result<[u8; N], EntropyError> {
-        let mut buf = [0u8; N];
-        self.fill_bytes(&mut buf)?;
-        Ok(buf)
-    }
-}
-
 impl<T: Entropy + ?Sized> Entropy for &T {
     fn fill_bytes(&self, dest: &mut [u8]) -> Result<(), EntropyError> {
         (**self).fill_bytes(dest)
