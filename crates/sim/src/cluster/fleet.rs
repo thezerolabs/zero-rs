@@ -4499,13 +4499,16 @@ impl FleetWorld {
         };
 
         let durable = self.durable_members_at_epoch(p, rec.epoch);
-        let forgotten = matches!(
-            self.nodes[usize::from(from)].partitions.get(&p),
-            None | Some(PartHost::Tombstone {
-                forgotten: true,
-                ..
-            })
-        );
+        let from_node = &self.nodes[usize::from(from)];
+        let forgotten = !from_node.down
+            && from_node.stalled_until.is_none()
+            && matches!(
+                from_node.partitions.get(&p),
+                None | Some(PartHost::Tombstone {
+                    forgotten: true,
+                    ..
+                })
+            );
         let cuts_graph = self.would_cut_sharing_graph(p, from, to);
 
         let mut state = MemberState::default();

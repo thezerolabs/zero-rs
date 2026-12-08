@@ -636,7 +636,7 @@ fn directed_empty_node_feeder_routing_and_wrong_entry_one_failure_bound() {
     // entry without gossiping it to p=0's primary during the probe.
     world.isolate_node(4, true);
     world.isolate_node(bogus_target, true);
-    let bogus = bogus_entry(0, 5, 99, Some(0), &[bogus_target], 888);
+    let bogus = bogus_entry(0, 5, 99, Some(0), &[bogus_target, backup], 888);
     assert!(world.plant_raw_entry(4, bogus.clone()));
     assert!(world.plant_raw_entry(bogus_target, bogus));
     let mut client_routes = Routes::new(
