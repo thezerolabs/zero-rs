@@ -16,8 +16,8 @@ use zero_rs_sim::fleet::{
 };
 use zr_cluster::{Body, Message};
 use zr_core::placement::{
-    Address as PlacementAddress, Entry as PlacementEntry, MAX_HOPS, Member as PlacementMember,
-    Routes, USE_ADMIN, USE_CLIENT, USE_PEER,
+    Address as PlacementAddress, Entry as PlacementEntry, JoinAnswer, MAX_HOPS,
+    Member as PlacementMember, Routes, USE_ADMIN, USE_CLIENT, USE_PEER,
 };
 use zr_core::{Nanos, RefusalCode};
 use zr_io::Faults;
@@ -374,12 +374,7 @@ fn directed_whole_fleet_restart_with_poisoned_hints_and_review_sequences() {
             .plant_wrong_entry_in_hint_only(non3, 3, WrongEntryKind::WrongRecord)
             .is_some()
     );
-    for n in 0..5 {
-        world.crash_node(n);
-    }
-    for n in 0..5 {
-        world.restart_node(n);
-    }
+    world.crash_and_restart_all_keeping_hints();
     world
         .settle(SETTLE)
         .expect("seq 5 poisoned hint healed across whole-fleet restart");
@@ -440,12 +435,19 @@ fn directed_concurrent_dual_operators_same_and_different_targets() {
     world.settle(SETTLE).expect("initial settle");
 
     // Case A: two operators targeting partition 0 with the SAME target node
-    // but different source members -> second join is refused, first completes.
+    // but different source members -> second join RPC is refused with the
+    // first move's record, and first move completes cleanly.
     let from_a1 = world.active_record(0).members.node(0);
     let from_a2 = world.active_record(0).members.node(1);
+    let from_a2_stint = world.active_record(0).members.stint(1);
     let target_a = non_member_of(&world, 0);
     assert!(world.start_move(0, from_a1, target_a).is_some());
     world.advance(40 * MS); // let m1 join target_a first
+    let refused = world.try_join_learner(0, target_a, from_a2, from_a2_stint);
+    assert!(
+        matches!(refused, Err(JoinAnswer::Refused(_))),
+        "second operator join RPC to occupied target must be refused, got {refused:?}"
+    );
     assert!(world.start_move(0, from_a2, target_a).is_some());
     wait_moves_done(&mut world, SETTLE);
     world.settle(SETTLE).expect("same-target race settled");
@@ -490,6 +492,48 @@ fn directed_concurrent_dual_operators_same_and_different_targets() {
     assert_eq!(world.active_record(2).epoch, epoch_before);
     assert!(!world.node_holds(to_c, 2));
 
+    // Case D: cancel AFTER commit (move has committed while retired source is
+    // temporarily down before Forget -> `--cancel` stops with Committed and
+    // leaves the committed epoch and new member intact).
+    let epoch_d_before = world.active_record(3).epoch;
+    let prim_d = world.primary_node(3).expect("primary for p=3");
+    let from_d = world
+        .active_record(3)
+        .members
+        .iter()
+        .map(|m| m.node)
+        .find(|&n| n != prim_d)
+        .expect("backup for p=3");
+    let to_d = non_member_of(&world, 3);
+    let md = world.start_move(3, from_d, to_d).expect("start md");
+    world.advance(20 * MS);
+    world.crash_node(from_d);
+    let commit_deadline = world.now() + SETTLE;
+    while world.now() < commit_deadline && world.active_record(3).epoch == epoch_d_before {
+        world.advance(20 * MS);
+    }
+    assert_eq!(
+        world.active_record(3).epoch,
+        epoch_d_before + 1,
+        "move must commit with the two staying members and new target while backup source is down"
+    );
+    assert!(
+        world.cancel_move(md),
+        "move awaiting Forget on down source must still be active for post-commit cancel"
+    );
+    world.advance(40 * MS);
+    assert_eq!(
+        world.active_move_count(),
+        0,
+        "post-commit cancel must stop cleanly with Stop::Committed"
+    );
+    world.restart_node(from_d);
+    world.settle(SETTLE).expect("post-commit cancel settled");
+    assert_eq!(world.active_record(3).epoch, epoch_d_before + 1);
+    assert!(world.active_record(3).members.contains_node(to_d));
+    assert!(!world.active_record(3).members.contains_node(from_d));
+    assert!(world.node_has_tombstone(from_d, 3));
+
     let _ = held(world.check());
 }
 
@@ -500,18 +544,14 @@ fn directed_lasting_asymmetric_cut_and_deposed_primary() {
     world.settle(SETTLE).expect("initial settle");
 
     let old_primary = world.primary_node(0).expect("primary for p=0");
-    let peers_of_0: Vec<u16> = world
-        .active_record(0)
-        .members
-        .iter()
-        .map(|m| m.node)
-        .filter(|&n| n != old_primary)
-        .collect();
-    // Asymmetric cut: old_primary cannot send to the rest of p=0's members,
-    // while the other 2 members can still form a quorum and elect a new primary.
-    for &peer in &peers_of_0 {
-        world.cut(old_primary, peer, true);
-        world.cut(peer, old_primary, true);
+    // Genuine one-way asymmetric cut: cut `old_primary -> other` for every
+    // other node while keeping ALL reverse links `other -> old_primary` OPEN.
+    // The other 2 members of p=0 elect a new primary, and `old_primary` cannot
+    // relay planted wrong entries to `new_primary` via non-members either.
+    for other in 0..5u16 {
+        if other != old_primary {
+            world.cut(old_primary, other, true);
+        }
     }
     // Wait for the healthy majority to elect a new primary in a higher view.
     let until = world.now() + 2_000 * MS;
@@ -527,10 +567,11 @@ fn directed_lasting_asymmetric_cut_and_deposed_primary() {
     }
     assert!(
         new_primary.is_some(),
-        "healthy majority must elect a new primary while old primary is cut off"
+        "healthy majority must elect a new primary while old primary's egress is cut one-way"
     );
-    // Plant a wrong entry directly onto the cut-off deposed primary: its read
-    // cannot be confirmed so it must NEVER raise a count.
+    // Plant a wrong entry directly onto the cut-off deposed primary: it cannot
+    // confirm a ReadReady or push the entry across the one-way cut, so no
+    // correction count may be raised while the cut lasts.
     assert!(
         world
             .plant_wrong_entry(old_primary, 0, WrongEntryKind::WrongEpoch)
@@ -540,11 +581,11 @@ fn directed_lasting_asymmetric_cut_and_deposed_primary() {
     assert_eq!(
         world.report().wrong_entries_corrected,
         0,
-        "deposed primary must not raise a correction count"
+        "deposed primary must not raise a correction count while one-way cut persists"
     );
 
-    // Heal the cut: the active primary receives the wrong entry via link-up
-    // digest, confirms via ReadReady, and heals every node.
+    // Heal the asymmetric cut: the active primary receives the wrong entry via
+    // link-up digest, confirms via ReadReady, and heals every node.
     world.heal_links();
     world
         .settle(SETTLE)
@@ -575,9 +616,10 @@ fn directed_empty_node_feeder_routing_and_wrong_entry_one_failure_bound() {
         assert_eq!(legacy.refusals[0], RefusalCode::Stopped);
     }
 
-    // Planted wrong entry on empty node 4: a client given node 4 and a real
-    // backup of p=0 fails/refuses at most once on the bogus route before
-    // following the real holder's `own = true` answer.
+    // Planted wrong entry on empty node 4 pointing to a distinct non-holder
+    // `bogus_target != 4`: a client given node 4 and a real backup of p=0
+    // fails/refuses at most once on `bogus_target` before following the real
+    // holder's `own = true` answer to `primary0`.
     let backup = world
         .active_record(0)
         .members
@@ -586,10 +628,17 @@ fn directed_empty_node_feeder_routing_and_wrong_entry_one_failure_bound() {
         .find(|&n| Some(n) != world.primary_node(0))
         .expect("backup exists");
     let primary0 = world.primary_node(0).expect("primary exists");
-    // Isolate node 4 briefly so the planted wrong entry sits on node 4 when probed.
+    let bogus_target = (0..4u16)
+        .find(|&n| !world.active_record(0).members.contains_node(n))
+        .expect("distinct non-holder node in 0..4 exists");
+    assert_ne!(bogus_target, 4);
+    // Isolate node 4 and bogus_target briefly so both serve the planted wrong
+    // entry without gossiping it to p=0's primary during the probe.
     world.isolate_node(4, true);
-    let bogus = bogus_entry(0, 5, 99, Some(0), &[4], 888);
-    assert!(world.plant_raw_entry(4, bogus));
+    world.isolate_node(bogus_target, true);
+    let bogus = bogus_entry(0, 5, 99, Some(0), &[bogus_target], 888);
+    assert!(world.plant_raw_entry(4, bogus.clone()));
+    assert!(world.plant_raw_entry(bogus_target, bogus));
     let mut client_routes = Routes::new(
         8,
         vec![
@@ -600,6 +649,12 @@ fn directed_empty_node_feeder_routing_and_wrong_entry_one_failure_bound() {
     let probe = world.probe_with_routes(&mut client_routes, 0, false);
     assert_eq!(probe.reached, Some(primary0));
     assert!(probe.hops <= MAX_HOPS);
+    assert_eq!(
+        probe.visited.iter().filter(|&&n| n == bogus_target).count(),
+        1,
+        "client must fail on bogus target {bogus_target} at most once, visited={:?}",
+        probe.visited
+    );
     assert!(
         client_routes.route(0).is_some_and(|r| r.own()),
         "real holder's own answer must override failed relayed wrong entry"
@@ -742,6 +797,7 @@ fn negative_rule_corrected_catches_suppressed_primary_correction() {
 
 #[test]
 fn negative_rule_move_limit_catches_learner_cap_bypass() {
+    // Defect A: target node bypasses `max_moves` when accepting learner joins.
     let mut cfg = FleetConfig::calm(85_000_006, 7, 7, 3);
     cfg.max_moves = 1;
     let mut world = FleetWorld::new(cfg);
@@ -767,6 +823,38 @@ fn negative_rule_move_limit_catches_learner_cap_bypass() {
     assert!(
         err.breaks(FleetRule::MoveLimit),
         "expected FleetRule::MoveLimit, got: {err}"
+    );
+
+    // Defect B: an operator drops another move's learner despite mismatched
+    // move record.
+    let mut world2 = FleetWorld::new(FleetConfig::calm(85_000_011, 7, 7, 3));
+    wait_primaries(&mut world2, 5_000 * MS);
+    world2.settle(SETTLE).expect("initial settle");
+    let from_owner = world2.active_record(0).members.node(0);
+    let from_other = world2.active_record(0).members.node(1);
+    let from_other_stint = world2.active_record(0).members.stint(1);
+    let target = non_member_of(&world2, 0);
+    assert!(world2.start_move(0, from_owner, target).is_some());
+    world2.advance(40 * MS);
+    assert!(
+        world2.node_holds(target, 0),
+        "m1 must hold learner on target"
+    );
+    // Without the defect, dropping another move's learner is refused.
+    assert!(
+        !world2.try_drop_learner(0, target, from_other, from_other_stint),
+        "mismatched move record must not drop another move's learner"
+    );
+    // With DropOtherMoveLearner armed, the drop wipes m1's learner and the
+    // independent MoveLimit auditor catches the violation.
+    world2.set_defect(FleetDefect::DropOtherMoveLearner);
+    assert!(world2.try_drop_learner(0, target, from_other, from_other_stint));
+    let err2 = world2
+        .check()
+        .expect_err("DropOtherMoveLearner must fail check");
+    assert!(
+        err2.breaks(FleetRule::MoveLimit),
+        "expected FleetRule::MoveLimit, got: {err2}"
     );
 }
 

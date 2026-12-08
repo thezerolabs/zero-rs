@@ -24,9 +24,9 @@ use zr_base::Rng;
 use zr_base::crc::crc32c;
 use zr_cluster::{
     AddressUse, AreaMark, Body, Boot, ChangeAccepted, ChangeError, Config, DiskDone, DiskOp,
-    GroupArea, GroupRecord, JoinDecision, JoinError, Member as ClusterMember, MemberAddress,
-    MemberChange, MemberRole, Members as ClusterMembers, Message, NO_NODE, Output, Replica, Role,
-    TransferError, check_join, draw_stint, quorum, retired_notice,
+    GroupArea, GroupRecord, JoinDecision, Member as ClusterMember, MemberAddress, MemberChange,
+    MemberRole, Members as ClusterMembers, Message, NO_NODE, Output, Replica, Role, TransferError,
+    check_join, draw_stint, quorum, retired_notice,
 };
 use zr_core::placement::{
     Address as PlacementAddress, Change as MoveChange, Digest, Entries, Entry as PlacementEntry,
@@ -503,6 +503,8 @@ pub struct RouteProbeResult {
     pub hops: u32,
     /// Refusal codes observed along the path.
     pub refusals: Vec<RefusalCode>,
+    /// Nodes contacted in order during the probe.
+    pub visited: Vec<u16>,
 }
 
 // ---------------------------------------------------------------------------
@@ -731,16 +733,18 @@ fn format_part_with_area(
 }
 
 fn read_tombstone_area(disk: &SimDisk, partition: u32) -> Option<GroupArea> {
-    let meta = disk.dir(&part_meta_dir(partition));
-    let sb = Superblock::open_with_area(meta).ok()?;
-    if !sb.trusted() {
-        return None;
-    }
-    let area_bytes = sb.area();
-    if area_bytes.is_empty() {
-        return None;
-    }
-    GroupArea::decode(area_bytes).ok()
+    disk.undisturbed(|| {
+        let meta = disk.dir(&part_meta_dir(partition));
+        let sb = Superblock::open_with_area(meta).ok()?;
+        if !sb.trusted() {
+            return None;
+        }
+        let area_bytes = sb.area();
+        if area_bytes.is_empty() {
+            return None;
+        }
+        GroupArea::decode(area_bytes).ok()
+    })
 }
 
 /// Snapshot of a partition's raw files on a node's disk so a removed replica
@@ -769,15 +773,17 @@ fn snapshot_dir_files(disk: &SimDisk, dir_name: &str) -> BTreeMap<String, Vec<u8
 }
 
 fn restore_dir_files(disk: &SimDisk, dir_name: &str, files: &BTreeMap<String, Vec<u8>>) {
-    disk.wipe(dir_name);
-    let dir = disk.dir(dir_name);
-    for (name, bytes) in files {
-        if let Ok(mut f) = dir.create(name) {
-            let _ = f.write_at(0, bytes);
-            let _ = f.sync();
+    disk.undisturbed(|| {
+        disk.wipe(dir_name);
+        let dir = disk.dir(dir_name);
+        for (name, bytes) in files {
+            if let Ok(mut f) = dir.create(name) {
+                let _ = f.write_at(0, bytes);
+                let _ = f.sync();
+            }
         }
-    }
-    let _ = dir.sync();
+        let _ = dir.sync();
+    });
 }
 
 fn save_table_hint_to_disk(disk: &SimDisk, cluster_id: u64, table: &Table) -> io::Result<()> {
@@ -1012,9 +1018,23 @@ struct PendingCorrection {
     view: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum ClientOutcome {
+    Accepted,
+    Refused(RefusalCode),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LearnerDropEvent {
+    partition: u32,
+    target: u16,
+    dropped_record: Option<(NodeId, u64)>,
+    requested_record: Option<(NodeId, u64)>,
+}
+
 enum PartHost {
     Running {
-        replica: Replica,
+        replica: Box<Replica>,
         store: PartStore,
         stint: u64,
         last_durable_epoch: Option<u32>,
@@ -1073,6 +1093,9 @@ struct PartitionOracle {
     durable_base: BTreeMap<(u16, u64), u64>,
     batch_frames: BTreeMap<u64, Bytes>,
     applied_to: u64,
+    applied_batches: BTreeMap<u64, u64>,
+    quorum_checked_to: u64,
+    quorum_checked_ranges: BTreeMap<u64, u64>,
     seen_idem: BTreeSet<u64>,
     committed_sum: u64,
     expected_idem: BTreeMap<u64, u64>,
@@ -1102,6 +1125,9 @@ impl PartitionOracle {
             durable_base: BTreeMap::new(),
             batch_frames: BTreeMap::new(),
             applied_to: 0,
+            applied_batches: BTreeMap::new(),
+            quorum_checked_to: 0,
+            quorum_checked_ranges: BTreeMap::new(),
             seen_idem: BTreeSet::new(),
             committed_sum: 0,
             expected_idem: BTreeMap::new(),
@@ -1201,6 +1227,8 @@ pub struct FleetWorld {
     learner_records: BTreeMap<(u16, u32, u64), Option<(NodeId, u64)>>,
     planted_wrongs: Vec<PlantedWrong>,
     planted_hashes: BTreeSet<u64>,
+    planted_entries: Vec<PlacementEntry>,
+    learner_drops: Vec<LearnerDropEvent>,
     used_stints: BTreeSet<u64>,
     next_move_id: u64,
     next_read_id: u64,
@@ -1367,6 +1395,8 @@ impl FleetWorld {
             learner_records: BTreeMap::new(),
             planted_wrongs: Vec::new(),
             planted_hashes: BTreeSet::new(),
+            planted_entries: Vec::new(),
+            learner_drops: Vec::new(),
             used_stints: BTreeSet::new(),
             next_move_id: 1,
             next_read_id: 1,
@@ -1386,6 +1416,11 @@ impl FleetWorld {
         let node_count = world.nodes.len() as u16;
         for n in 0..node_count {
             world.boot_node(n);
+        }
+        world.refresh_all_feeders();
+        let now = world.now;
+        for n in 0..node_count {
+            world.send_digests_from(n, now);
         }
         world
     }
@@ -1654,9 +1689,21 @@ impl FleetWorld {
         self.record_table_snapshot(node_id);
 
         // Scan node's disk for partition meta directories that exist and boot
-        // ONLY the partitions physically present on this node.
+        // ONLY the partitions physically present on this node. Stage booted
+        // state first so any transient disk fault aborts the boot cleanly and
+        // retries the whole node instead of dropping a partition permanently.
+        struct StagedBoot {
+            partition: u32,
+            host: PartHost,
+            stint: u64,
+            held_items: Vec<Held>,
+            learner: Option<Learner>,
+            boot_out: Vec<Output>,
+        }
         let part_count = self.cfg.partitions;
-        let mut booted_parts = Vec::new();
+        let mut staged_tombs: Vec<(u32, PartHost)> = Vec::new();
+        let mut staged_running: Vec<StagedBoot> = Vec::new();
+        let mut boot_failed = false;
         for p in 0..part_count {
             let meta_dir = part_meta_dir(p);
             let has_sb = self.nodes[idx].disk.undisturbed(|| {
@@ -1679,9 +1726,7 @@ impl FleetWorld {
                 && log_empty
             {
                 let forgotten = self.forgotten_tombstones.contains_key(&(node_id, p));
-                self.nodes[idx]
-                    .partitions
-                    .insert(p, PartHost::Tombstone { area, forgotten });
+                staged_tombs.push((p, PartHost::Tombstone { area, forgotten }));
                 continue;
             }
 
@@ -1690,7 +1735,8 @@ impl FleetWorld {
             let Ok((mut store, boot)) =
                 PartStore::boot(&self.nodes[idx].disk, p, store_seed, latency)
             else {
-                continue;
+                boot_failed = true;
+                break;
             };
             let boot_area = boot
                 .area
@@ -1702,9 +1748,10 @@ impl FleetWorld {
                 .any(|m| m.node == node_id)
                 && boot_area.as_ref().is_none_or(|a| a.stint == 0);
             let rcfg = self.replica_config(node_id, p, is_formation);
-            self.out.clear();
-            let Ok(mut replica) = Replica::new(rcfg, boot, local_now, &mut self.out) else {
-                continue;
+            let mut boot_out = Vec::new();
+            let Ok(mut replica) = Replica::new(rcfg, boot, local_now, &mut boot_out) else {
+                boot_failed = true;
+                break;
             };
             replica.set_wall(wall);
             for peer in 0..self.cfg.nodes {
@@ -1715,10 +1762,7 @@ impl FleetWorld {
             let stint = replica.stint();
             let durable_epoch = boot_area.as_ref().map(|a| a.record.epoch).or(Some(0));
             let held_items = store.take_held();
-            for h in held_items {
-                self.partitions[p as usize].note_held(node_id, stint, h);
-            }
-            if replica.member_role() == MemberRole::Learner {
+            let learner = if replica.member_role() == MemberRole::Learner {
                 let rec = self
                     .learner_records
                     .get(&(node_id, p, stint))
@@ -1734,10 +1778,12 @@ impl FleetWorld {
                             })
                             .map(|m| (m.step.from(), m.step.from_stint()))
                     });
-                self.nodes[idx].learners.insert(p, Learner::new(stint, rec));
-            }
+                Some(Learner::new(stint, rec))
+            } else {
+                None
+            };
             let host = PartHost::Running {
-                replica,
+                replica: Box::new(replica),
                 store,
                 stint,
                 last_durable_epoch: durable_epoch,
@@ -1745,8 +1791,51 @@ impl FleetWorld {
                 correction_read: None,
                 last_correction_start: None,
             };
+            staged_running.push(StagedBoot {
+                partition: p,
+                host,
+                stint,
+                held_items,
+                learner,
+                boot_out,
+            });
+        }
+
+        if boot_failed {
+            self.nodes[idx].partitions.clear();
+            self.nodes[idx].learners.clear();
+            self.nodes[idx].inbox.clear();
+            self.nodes[idx].down = true;
+            let retry = self.rng.range(10 * MS, 40 * MS);
+            self.nodes[idx].restart_at = Some(now.saturating_add(retry));
+            self.note(|| {
+                format!(
+                    "node {node_id}: boot deferred after transient disk fault, retrying in {} ms",
+                    retry / MS
+                )
+            });
+            return;
+        }
+
+        for (p, host) in staged_tombs {
             self.nodes[idx].partitions.insert(p, host);
+        }
+        let mut booted_parts = Vec::with_capacity(staged_running.len());
+        let mut pending_outs = Vec::with_capacity(staged_running.len());
+        for s in staged_running {
+            let p = s.partition;
+            for h in s.held_items {
+                self.partitions[p as usize].note_held(node_id, s.stint, h);
+            }
+            if let Some(l) = s.learner {
+                self.nodes[idx].learners.insert(p, l);
+            }
+            self.nodes[idx].partitions.insert(p, s.host);
             booted_parts.push(p);
+            pending_outs.push((p, s.boot_out));
+        }
+        for (p, boot_out) in pending_outs {
+            self.out = boot_out;
             self.carry_out(node_id, p, now);
         }
 
@@ -1758,28 +1847,29 @@ impl FleetWorld {
             .map(|(&(_, p), &ep)| (p, ep))
             .collect();
         for (p, retired_ep) in expected_tombs {
-            match self.nodes[idx].partitions.get(&p) {
+            let preserved = match self.nodes[idx].partitions.get(&p) {
                 Some(PartHost::Tombstone { area, .. })
-                    if area.role == MemberRole::Retired && area.record.epoch >= retired_ep => {}
+                    if area.role == MemberRole::Retired && area.record.epoch >= retired_ep =>
+                {
+                    true
+                }
                 Some(PartHost::Running { replica, .. })
                     if replica.member_role() == MemberRole::Learner
                         || replica.epoch() > retired_ep =>
                 {
-                    // Replaced by a strictly later join/promotion or pre-move disk restore.
+                    true
                 }
-                _ => {
-                    // Only flag if not deliberately restored to a pre-move disk.
-                    if !self.saved_pre_move.contains_key(&(node_id, p)) {
-                        self.broke(
-                            FleetRule::Forgotten,
-                            Some(p),
-                            Some(node_id),
-                            format!(
-                                "forgotten retired partition {p} on node {node_id} lost its retired superblock tombstone (epoch {retired_ep}) across restart"
-                            ),
-                        );
-                    }
-                }
+                _ => false,
+            };
+            if !preserved {
+                self.broke(
+                    FleetRule::Forgotten,
+                    Some(p),
+                    Some(node_id),
+                    format!(
+                        "forgotten retired partition {p} on node {node_id} lost its retired superblock tombstone (epoch {retired_ep}) across restart"
+                    ),
+                );
             }
         }
 
@@ -1860,14 +1950,28 @@ impl FleetWorld {
     }
 
     /// Crashes and immediately restarts every node in the fleet while keeping
-    /// their persisted `table.hint` files intact.
+    /// their persisted `table.hint` files intact. Only dirty placement tables
+    /// (`version > last_hint_version`) are flushed before crashing so poisoned
+    /// hint-only files stay intact across the restart.
     pub fn crash_and_restart_all_keeping_hints(&mut self) {
-        self.flush_all_hints();
+        for n in 0..self.cfg.nodes {
+            let idx = usize::from(n);
+            if !self.nodes[idx].down
+                && self.nodes[idx].table.version() > self.nodes[idx].last_hint_version
+            {
+                self.flush_hints(n);
+            }
+        }
         for n in 0..self.cfg.nodes {
             self.crash_node(n);
         }
         for n in 0..self.cfg.nodes {
             self.restart_node(n);
+        }
+        self.refresh_all_feeders();
+        let now = self.now;
+        for n in 0..self.cfg.nodes {
+            self.send_digests_from(n, now);
         }
         self.report.whole_fleet_restarts += 1;
         self.note(|| "whole fleet restarted keeping table.hint files".to_string());
@@ -1977,11 +2081,15 @@ impl FleetWorld {
     /// and restarts `node` so it returns believing it is still a member of the
     /// old epoch. Returns `true` if a saved pre-move disk was restored.
     pub fn return_removed_with_old_disk(&mut self, node: u16, partition: u32) -> bool {
-        // Only restore when `node` is NOT currently an active member of `partition`.
+        // Only restore when `node` is NOT currently an active member or active
+        // learner of `partition`.
         if self.partitions[partition as usize]
             .active_record
             .members
             .contains_node(node)
+            || self.nodes[usize::from(node)]
+                .learners
+                .contains_key(&partition)
         {
             return false;
         }
@@ -2006,7 +2114,43 @@ impl FleetWorld {
     // Network framing & message delivery (consensus + node-level gossip)
     // -----------------------------------------------------------------------
 
-    fn send_consensus_wire(&mut self, from: u16, to: u16, t: Nanos, message: &Message) -> bool {
+    fn observe_consensus_wire_send(&mut self, from: u16, message: &Message) {
+        let p = message.partition;
+        if p >= self.cfg.partitions || matches!(message.body, Body::Epoch { .. }) {
+            return;
+        }
+        let idx = usize::from(from);
+        if idx >= self.nodes.len() {
+            return;
+        }
+        let violation = match self.nodes[idx].partitions.get(&p) {
+            None => Some(format!(
+                "non-holder node {from} emitted non-Epoch group message for partition {p}"
+            )),
+            Some(PartHost::Tombstone { .. }) => Some(format!(
+                "tombstone node {from} emitted non-Epoch group message for partition {p}"
+            )),
+            Some(PartHost::Running { replica, .. })
+                if replica.member_role() == MemberRole::Retired =>
+            {
+                Some(format!(
+                    "retired node {from} emitted non-Epoch group message for partition {p}"
+                ))
+            }
+            Some(PartHost::Running { .. }) => None,
+        };
+        if let Some(detail) = violation {
+            self.broke(FleetRule::NonHolder, Some(p), Some(from), detail);
+        }
+    }
+
+    fn send_consensus_wire_unchecked(
+        &mut self,
+        from: u16,
+        to: u16,
+        t: Nanos,
+        message: &Message,
+    ) -> bool {
         if usize::from(to) >= self.nodes.len() || to == NO_NODE {
             return false;
         }
@@ -2020,6 +2164,11 @@ impl FleetWorld {
         let bytes = Bytes::copy_from_slice(&self.encoded);
         self.net.send(t, from, to, LINK_PROTOCOL_VERSION, bytes);
         true
+    }
+
+    fn send_consensus_wire(&mut self, from: u16, to: u16, t: Nanos, message: &Message) -> bool {
+        self.observe_consensus_wire_send(from, message);
+        self.send_consensus_wire_unchecked(from, to, t, message)
     }
 
     fn send_gossip_wire(&mut self, from: u16, to: u16, t: Nanos, body: Body) -> bool {
@@ -2056,7 +2205,7 @@ impl FleetWorld {
     /// simulated network (useful in directed tests of [`FleetRule::NonHolder`]
     /// and [`FleetRule::Returned`]).
     pub fn send_raw_group_message_to(&mut self, from: u16, to: u16, message: &Message) {
-        let _ = self.send_consensus_wire(from, to, self.now, message);
+        let _ = self.send_consensus_wire_unchecked(from, to, self.now, message);
     }
 
     fn deliver_net(&mut self, t: Nanos, from: u16, to: u16, version: u16, bytes: Bytes) {
@@ -2090,9 +2239,20 @@ impl FleetWorld {
         }
         let idx = usize::from(to);
 
-        // Non-holder / tombstone handling (FleetRule::NonHolder).
-        match self.nodes[idx].partitions.get(&p) {
-            None => {
+        // Non-holder / tombstone handling (audited independently by
+        // `observe_consensus_wire_send` whenever any node transmits).
+        enum RecvHost {
+            Missing,
+            Tombstone(GroupArea),
+            Running,
+        }
+        let recv_host = match self.nodes[idx].partitions.get(&p) {
+            None => RecvHost::Missing,
+            Some(PartHost::Tombstone { area, .. }) => RecvHost::Tombstone(area.clone()),
+            Some(PartHost::Running { .. }) => RecvHost::Running,
+        };
+        match recv_host {
+            RecvHost::Missing => {
                 if self.defect == Some(FleetDefect::NonHolderActsOnGroupMessage) {
                     let bogus = Message::in_epoch(
                         FLEET_CLUSTER,
@@ -2104,35 +2264,18 @@ impl FleetWorld {
                         Body::StartViewChange,
                     );
                     let _ = self.send_consensus_wire(to, from, t, &bogus);
-                    self.broke(
-                        FleetRule::NonHolder,
-                        Some(p),
-                        Some(to),
-                        format!(
-                            "non-holder node {to} acted on group message for partition {p} from node {from} with non-Epoch reply"
-                        ),
-                    );
                 }
                 return;
             }
-            Some(PartHost::Tombstone { area, .. }) => {
-                let area = area.clone();
-                if let Some(reply) = retired_notice(FLEET_CLUSTER, p, &area, &msg) {
-                    if !matches!(reply.body, Body::Epoch { .. }) {
-                        self.broke(
-                            FleetRule::NonHolder,
-                            Some(p),
-                            Some(to),
-                            format!("tombstone node {to} emitted non-Epoch reply for p={p}"),
-                        );
-                    }
-                    if self.send_consensus_wire(to, msg.from, t, &reply) {
-                        self.report.retired_notices_sent += 1;
-                    }
+            RecvHost::Tombstone(area) => {
+                if let Some(reply) = retired_notice(FLEET_CLUSTER, p, &area, &msg)
+                    && self.send_consensus_wire(to, msg.from, t, &reply)
+                {
+                    self.report.retired_notices_sent += 1;
                 }
                 return;
             }
-            Some(PartHost::Running { .. }) => {}
+            RecvHost::Running => {}
         }
 
         let local_now = self.local(to, t);
@@ -2166,25 +2309,19 @@ impl FleetWorld {
         };
 
         self.out.clear();
+        let mut retired_bad = false;
+        let mut stint_bad = false;
         if let Some(PartHost::Running { replica, .. }) = self.nodes[idx].partitions.get_mut(&p) {
             replica.set_peer_version(from, version);
             replica.set_wall(wall);
             replica.receive(local_now, msg, &mut self.out);
             if is_retired_running {
-                let bad = self.out.iter().any(|o| {
+                retired_bad = self.out.iter().any(|o| {
                     matches!(
                         o,
                         Output::Send { message, .. } if !matches!(message.body, Body::Epoch { .. })
                     )
                 });
-                if bad {
-                    self.broke(
-                        FleetRule::NonHolder,
-                        Some(p),
-                        Some(to),
-                        format!("retired node {to} sent non-Epoch group message for p={p}"),
-                    );
-                }
             }
             if wrong_same_epoch_stint {
                 let after_mm = replica.counters().stint_mismatches;
@@ -2194,20 +2331,26 @@ impl FleetWorld {
                         Output::Send { message, .. } if matches!(message.body, Body::Epoch { .. })
                     )
                 });
-                if bad_out
+                stint_bad = bad_out
                     || (!was_crossing && after_mm == before_mm)
-                    || (was_crossing && !self.out.is_empty() && after_mm == before_mm)
-                {
-                    self.broke(
-                        FleetRule::Returned,
-                        Some(p),
-                        Some(to),
-                        format!(
-                            "node {to} acted on a same-epoch message from wrong-stint node {from}"
-                        ),
-                    );
-                }
+                    || (was_crossing && !self.out.is_empty() && after_mm == before_mm);
             }
+        }
+        if retired_bad {
+            self.broke(
+                FleetRule::NonHolder,
+                Some(p),
+                Some(to),
+                format!("retired node {to} sent non-Epoch group message for p={p}"),
+            );
+        }
+        if stint_bad {
+            self.broke(
+                FleetRule::Returned,
+                Some(p),
+                Some(to),
+                format!("node {to} acted on a same-epoch message from wrong-stint node {from}"),
+            );
         }
         self.carry_out(to, p, t);
     }
@@ -2218,13 +2361,13 @@ impl FleetWorld {
             return;
         }
         let expected_crc = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
-        let payload = &bytes[5..];
-        if crc32c(payload) != expected_crc {
+        let payload = bytes.slice(5..);
+        if crc32c(&payload) != expected_crc {
             self.report.gossip_crc_errors += 1;
             self.mix(0xc4c0 ^ u64::from(to));
             return;
         }
-        let Ok(msg) = Message::decode_at(LINK_PROTOCOL_VERSION, payload) else {
+        let Ok(msg) = Message::decode_at(LINK_PROTOCOL_VERSION, &payload) else {
             self.report.gossip_crc_errors += 1;
             return;
         };
@@ -2353,6 +2496,7 @@ impl FleetWorld {
                             ^ role as u64
                             ^ u64::from(node_id),
                     );
+                    let mut non_member_primary: Option<(MemberRole, u64)> = None;
                     if let Some(PartHost::Running {
                         pending_hand_out,
                         correction_read,
@@ -2363,25 +2507,28 @@ impl FleetWorld {
                         *pending_hand_out = None;
                         *correction_read = None;
                         if role == Role::Primary {
-                            let is_member = replica.member_role() == MemberRole::Member;
-                            let stint = replica.stint();
-                            if !is_member {
-                                self.broke(
-                                    FleetRule::Returned,
-                                    Some(partition),
-                                    Some(node_id),
-                                    format!(
-                                        "non-member role {:?} (stint {stint}) reported Primary in ({epoch}, {view})",
-                                        replica.member_role()
-                                    ),
-                                );
+                            if replica.member_role() != MemberRole::Member {
+                                non_member_primary = Some((replica.member_role(), replica.stint()));
                             }
                             became_primary = true;
                         }
                     }
+                    if let Some((mr, stint)) = non_member_primary {
+                        self.broke(
+                            FleetRule::Returned,
+                            Some(partition),
+                            Some(node_id),
+                            format!(
+                                "non-member role {mr:?} (stint {stint}) reported Primary in ({epoch}, {view})"
+                            ),
+                        );
+                    }
                     if role == Role::Primary {
-                        let po = &mut self.partitions[partition as usize];
-                        if let Some(&prev) = po.primaries.get(&(epoch, view)) {
+                        let prev = self.partitions[partition as usize]
+                            .primaries
+                            .get(&(epoch, view))
+                            .copied();
+                        if let Some(prev) = prev {
                             if prev != node_id {
                                 self.broke(
                                     FleetRule::Agreement,
@@ -2393,7 +2540,9 @@ impl FleetWorld {
                                 );
                             }
                         } else {
-                            po.primaries.insert((epoch, view), node_id);
+                            self.partitions[partition as usize]
+                                .primaries
+                                .insert((epoch, view), node_id);
                         }
                     }
                     if matches!(role, Role::Primary | Role::Backup) {
@@ -2516,9 +2665,14 @@ impl FleetWorld {
         node_id: u16,
         record: &GroupRecord,
     ) {
-        // Core isolation check: no replica may ever adopt a planted wrong record.
-        let synthetic_check = entry_from_record(partition, 0, record, None, None);
-        if self.planted_hashes.contains(&synthetic_check.hash()) {
+        // Core isolation check: no replica may ever adopt a planted wrong record
+        // into consensus state. Compare directly via `entry_matches_record` against
+        // all planted entries that did not match a genuinely committed record.
+        let adopted_planted = self
+            .planted_entries
+            .iter()
+            .any(|pe| pe.partition() == partition && entry_matches_record(pe, record));
+        if adopted_planted {
             self.broke(
                 FleetRule::Corrected,
                 Some(partition),
@@ -2529,22 +2683,27 @@ impl FleetWorld {
                 ),
             );
         }
-        let po = &mut self.partitions[partition as usize];
-        if let Some(prev) = po.committed_records.get(&record.epoch) {
-            if prev != record {
-                self.broke(
-                    FleetRule::Agreement,
-                    Some(partition),
-                    Some(node_id),
-                    format!(
-                        "conflicting group records for epoch {} on node {node_id}",
-                        record.epoch
-                    ),
-                );
-            }
+        let conflict = self.partitions[partition as usize]
+            .committed_records
+            .get(&record.epoch)
+            .is_some_and(|prev| prev != record);
+        if conflict {
+            self.broke(
+                FleetRule::Agreement,
+                Some(partition),
+                Some(node_id),
+                format!(
+                    "conflicting group records for epoch {} on node {node_id}",
+                    record.epoch
+                ),
+            );
         } else {
-            po.committed_records.insert(record.epoch, record.clone());
+            self.partitions[partition as usize]
+                .committed_records
+                .entry(record.epoch)
+                .or_insert_with(|| record.clone());
         }
+        let po = &mut self.partitions[partition as usize];
         if record.epoch > po.active_record.epoch {
             po.active_record = record.clone();
             po.registered_owner = None;
@@ -2553,13 +2712,15 @@ impl FleetWorld {
 
     fn on_committed(&mut self, node_id: u16, partition: u32, lsn: Lsn) {
         let idx = usize::from(node_id);
-        let (batches, commit_hash, rep_epoch, rep_stint) =
+        let floor = self.partitions[partition as usize]
+            .applied_to
+            .min(self.partitions[partition as usize].quorum_checked_to);
+        let (batches, commit_hash, rep_epoch, rep_stint, rep_record) =
             match self.nodes[idx].partitions.get(&partition) {
                 Some(PartHost::Running { replica, .. }) => {
                     let mut list = Vec::new();
                     let mut cur = lsn.0;
                     let base = replica.base().0;
-                    let floor = self.partitions[partition as usize].applied_to;
                     while cur > base && cur > floor {
                         let Some(b) = replica.batch_holding(Lsn(cur)) else {
                             break;
@@ -2572,90 +2733,111 @@ impl FleetWorld {
                         cur = b.first.0.saturating_sub(1);
                     }
                     list.reverse();
-                    (list, replica.hash_at(lsn), replica.epoch(), replica.stint())
+                    (
+                        list,
+                        replica.hash_at(lsn),
+                        replica.epoch(),
+                        replica.stint(),
+                        replica.group_record().clone(),
+                    )
                 }
                 _ => return,
             };
+
+        let mut agreement_errs: Vec<String> = Vec::new();
 
         // Agreement check at commit point.
         if let Some(h) = commit_hash {
             let po = &mut self.partitions[partition as usize];
             if let Some(&prev) = po.committed_hashes.get(&lsn.0) {
                 if prev != h {
-                    self.broke(
-                        FleetRule::Agreement,
-                        Some(partition),
-                        Some(node_id),
-                        format!(
-                            "committed hash mismatch at lsn {}: {prev:#x} vs {h:#x}",
-                            lsn.0
-                        ),
-                    );
+                    agreement_errs.push(format!(
+                        "committed hash mismatch at lsn {}: {prev:#x} vs {h:#x}",
+                        lsn.0
+                    ));
                 }
             } else {
                 po.committed_hashes.insert(lsn.0, h);
             }
         }
 
-        // QuorumHeld & Returned check for every newly committed batch, plus
-        // deterministic counter application.
-        let active = self.partitions[partition as usize].active_record.clone();
-        let need = quorum(active.members.len());
-        let mut quorum_err: Option<String> = None;
-        for &(first, last, hash) in &batches {
+        // QuorumHeld (checked against the reporting replica's epoch record by
+        // exact `(node, stint)`) and contiguous counter application.
+        let epoch_record = self.partitions[partition as usize]
+            .committed_records
+            .get(&rep_epoch)
+            .cloned()
+            .unwrap_or(rep_record);
+        let need = quorum(epoch_record.members.len());
+        let in_epoch_record = epoch_record
+            .members
+            .position_of(node_id, rep_stint)
+            .is_some();
+
+        let mut duplicate_count = 0u64;
+        {
             let po = &mut self.partitions[partition as usize];
-            if let Some(&prev) = po.committed_hashes.get(&last) {
-                if prev != hash {
-                    self.broke(
-                        FleetRule::Agreement,
-                        Some(partition),
-                        Some(node_id),
-                        format!("batch hash mismatch at {last}: {prev:#x} vs {hash:#x}"),
-                    );
+            for &(first, last, hash) in &batches {
+                if let Some(&prev) = po.committed_hashes.get(&last) {
+                    if prev != hash {
+                        agreement_errs.push(format!(
+                            "batch hash mismatch at {last}: {prev:#x} vs {hash:#x}"
+                        ));
+                    }
+                } else {
+                    po.committed_hashes.insert(last, hash);
                 }
-            } else {
-                po.committed_hashes.insert(last, hash);
-            }
-            // Only enforce QuorumHeld against active list once the reporting
-            // replica is in active epoch (or check active epoch list by exact
-            // (node, stint) — never counting removed/returned stints).
-            if rep_epoch == active.epoch && active.members.position_of(node_id, rep_stint).is_some()
-            {
-                let held_by_active = active
-                    .members
-                    .iter()
-                    .filter(|m| po.holds_durable(m.node, m.stint, first, last, hash))
-                    .count();
-                if held_by_active < need {
-                    // Check if a removed/returned non-member was counted instead.
-                    quorum_err = Some(format!(
-                        "committed batch {first}..={last} (epoch {}) held durably by only {held_by_active}/{need} active members",
-                        active.epoch
-                    ));
+                if in_epoch_record
+                    && last > po.quorum_checked_to
+                    && !po.quorum_checked_ranges.contains_key(&first)
+                {
+                    let held_by_epoch = epoch_record
+                        .members
+                        .iter()
+                        .filter(|m| po.holds_durable(m.node, m.stint, first, last, hash))
+                        .count();
+                    if held_by_epoch < need {
+                        agreement_errs.push(format!(
+                            "committed batch {first}..={last} (epoch {rep_epoch}) held durably by only {held_by_epoch}/{need} epoch members"
+                        ));
+                    }
+                    po.quorum_checked_ranges.insert(first, last);
+                    while let Some(&next_last) =
+                        po.quorum_checked_ranges.get(&(po.quorum_checked_to + 1))
+                    {
+                        po.quorum_checked_ranges.remove(&(po.quorum_checked_to + 1));
+                        po.quorum_checked_to = next_last;
+                    }
                 }
-            }
-            if last > po.applied_to {
-                if let Some(frame) = po.batch_frames.get(&hash).cloned() {
+                if last > po.applied_to
+                    && !po.applied_batches.contains_key(&first)
+                    && let Some(frame) = po.batch_frames.get(&hash).cloned()
+                {
                     for rec in batch_records(&frame) {
                         if let Some((idem, delta)) = decode_counter_payload(rec) {
                             if po.seen_idem.insert(idem) {
                                 po.committed_sum = po.committed_sum.saturating_add(delta);
                             } else {
-                                self.report.commands_duplicate += 1;
+                                duplicate_count += 1;
                             }
                         }
                     }
+                    po.applied_batches.insert(first, last);
+                    while let Some(&next_last) = po.applied_batches.get(&(po.applied_to + 1)) {
+                        po.applied_batches.remove(&(po.applied_to + 1));
+                        po.applied_to = next_last;
+                    }
                 }
-                po.applied_to = last;
             }
         }
-        if let Some(detail) = quorum_err {
+        self.report.commands_duplicate += duplicate_count;
+        for detail in agreement_errs {
             self.broke(FleetRule::Agreement, Some(partition), Some(node_id), detail);
         }
 
         // Acknowledge any client command waiting on `(node_id, lsn, hash)`.
         let mut acked_cmds = Vec::new();
-        for (ci, client) in self.clients.iter_mut().enumerate() {
+        for (ci, client) in self.clients.iter().enumerate() {
             if let Some(cmd) = client.pending.as_ref()
                 && cmd.partition == partition
                 && let Some((target, wait_lsn, wait_hash, ref addr)) = cmd.in_flight
@@ -2674,6 +2856,7 @@ impl FleetWorld {
             }
         }
         for (ci, idem_key, delta, addr) in acked_cmds {
+            self.observe_client_response(node_id, partition, ClientOutcome::Accepted);
             self.clients[ci]
                 .routes
                 .answered(partition, Some(node_id), &addr);
@@ -2766,6 +2949,94 @@ impl FleetWorld {
         self.nodes[usize::from(node_id)]
             .last_table_entry
             .insert(partition, after.clone());
+    }
+
+    /// Independent periodic auditor verifying [`FleetRule::TableOrder`] across
+    /// every running node's live placement table (monotonicity against
+    /// `last_table_entry`, committed-record authenticity, and count bounds).
+    fn audit_table_invariants(&mut self) {
+        let node_count = self.cfg.nodes;
+        let part_count = self.cfg.partitions;
+        let mut violations: Vec<(u32, u16, String)> = Vec::new();
+        for n in 0..node_count {
+            let idx = usize::from(n);
+            if self.nodes[idx].down {
+                continue;
+            }
+            for p in 0..part_count {
+                let cur = self.nodes[idx].table.get(p).map(|s| s.entry().clone());
+                let prev = self.nodes[idx].last_table_entry.get(&p).cloned();
+                match (prev, cur) {
+                    (Some(prev_e), Some(cur_e)) => {
+                        if cur_e < prev_e {
+                            violations.push((
+                                p,
+                                n,
+                                format!(
+                                    "table entry decreased while running: ({}, {}, {:?}) -> ({}, {}, {:?})",
+                                    prev_e.count(),
+                                    prev_e.epoch(),
+                                    prev_e.view(),
+                                    cur_e.count(),
+                                    cur_e.epoch(),
+                                    cur_e.view()
+                                ),
+                            ));
+                        } else if cur_e > prev_e {
+                            self.nodes[idx].last_table_entry.insert(p, cur_e.clone());
+                        }
+                        if !self.planted_hashes.contains(&cur_e.hash()) {
+                            let ep = u32::try_from(cur_e.epoch()).ok();
+                            let valid_record = ep.is_some_and(|k| {
+                                self.partitions[p as usize]
+                                    .committed_records
+                                    .get(&k)
+                                    .is_some_and(|rec| entry_matches_record(&cur_e, rec))
+                            });
+                            if !valid_record {
+                                violations.push((
+                                    p,
+                                    n,
+                                    format!(
+                                        "non-planted table entry for epoch {} does not match committed record",
+                                        cur_e.epoch()
+                                    ),
+                                ));
+                            }
+                            let max_seen = self.partitions[p as usize].max_count_seen;
+                            if cur_e.count() > max_seen {
+                                violations.push((
+                                    p,
+                                    n,
+                                    format!(
+                                        "table entry count {} exceeds max confirmed/planted count {max_seen}",
+                                        cur_e.count()
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    (Some(prev_e), None) => {
+                        violations.push((
+                            p,
+                            n,
+                            format!(
+                                "table entry vanished while running (previously epoch {}, count {})",
+                                prev_e.epoch(),
+                                prev_e.count()
+                            ),
+                        ));
+                    }
+                    (None, Some(cur_e)) => {
+                        self.nodes[idx].last_table_entry.insert(p, cur_e);
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+        for (p, n, detail) in violations {
+            self.broke(FleetRule::TableOrder, Some(p), Some(n), detail);
+        }
     }
 
     fn own_entry_if_normal(&self, node_id: u16, partition: u32) -> Option<PlacementEntry> {
@@ -3017,7 +3288,7 @@ impl FleetWorld {
         }
     }
 
-    fn refresh_feeders_for(&mut self, node_id: u16) {
+    fn refresh_feeders_single(&mut self, node_id: u16) {
         let idx = usize::from(node_id);
         let holds_any = self.nodes[idx]
             .partitions
@@ -3051,6 +3322,31 @@ impl FleetWorld {
             self.nodes[usize::from(f)].feed_subscribers.insert(node_id);
         }
         self.nodes[idx].feeder_peers = candidates;
+    }
+
+    fn refresh_feeders_for(&mut self, node_id: u16) {
+        self.refresh_feeders_single(node_id);
+        let idx = usize::from(node_id);
+        let holds_any = self.nodes[idx]
+            .partitions
+            .values()
+            .any(|h| matches!(h, PartHost::Running { .. }));
+        if !holds_any {
+            // Re-wire any empty nodes that were subscribed to `node_id` now
+            // that `node_id` holds zero partitions itself.
+            let displaced: Vec<u16> = std::mem::take(&mut self.nodes[idx].feed_subscribers)
+                .into_iter()
+                .collect();
+            for sub in displaced {
+                self.refresh_feeders_single(sub);
+            }
+        }
+    }
+
+    fn refresh_all_feeders(&mut self) {
+        for n in 0..self.cfg.nodes {
+            self.refresh_feeders_single(n);
+        }
     }
 
     fn gossip_peers_of(&self, node_id: u16) -> Vec<u16> {
@@ -3427,7 +3723,7 @@ impl FleetWorld {
                 let view = base.view();
                 // Craft an entry with identical (count, epoch, view) and
                 // differing contents whose fnv1a64 hash outranks `base`.
-                for salt in 1u64..1024 {
+                for salt in 1u64..16_384 {
                     let mut members = bogus_members();
                     let leader = if view.is_some() {
                         members.first().map(PlacementMember::node)
@@ -3498,6 +3794,13 @@ impl FleetWorld {
         let hash = entry.hash();
         let count = entry.count();
         self.planted_hashes.insert(hash);
+        let matches_committed = u32::try_from(entry.epoch())
+            .ok()
+            .and_then(|ep| self.partitions[p as usize].committed_records.get(&ep))
+            .is_some_and(|rec| entry_matches_record(&entry, rec));
+        if !matches_committed {
+            self.planted_entries.push(entry.clone());
+        }
         self.partitions[p as usize].max_count_seen =
             self.partitions[p as usize].max_count_seen.max(count);
         self.planted_wrongs.push(PlantedWrong {
@@ -3545,9 +3848,22 @@ impl FleetWorld {
             return None;
         }
         save_table_hint_to_disk(&self.nodes[idx].disk, FLEET_CLUSTER, &copy).ok()?;
+        self.nodes[idx].last_hint_version = self.nodes[idx].table.version();
+        self.nodes[idx].last_hint_flush = self.now;
         let hash = entry.hash();
         let count = entry.count();
         self.planted_hashes.insert(hash);
+        let matches_committed = u32::try_from(entry.epoch())
+            .ok()
+            .and_then(|ep| {
+                self.partitions[partition as usize]
+                    .committed_records
+                    .get(&ep)
+            })
+            .is_some_and(|rec| entry_matches_record(&entry, rec));
+        if !matches_committed {
+            self.planted_entries.push(entry.clone());
+        }
         self.partitions[partition as usize].max_count_seen = self.partitions[partition as usize]
             .max_count_seen
             .max(count);
@@ -3754,6 +4070,7 @@ impl FleetWorld {
                 return Err(JoinAnswer::Overloaded);
             }
             JoinAnswer::Join => {}
+            _ => return Err(JoinAnswer::Overloaded),
         }
 
         let active_rec = self.partitions[partition as usize].active_record.clone();
@@ -3771,9 +4088,6 @@ impl FleetWorld {
                 return Ok(stint);
             }
             Ok(JoinDecision::Fresh | JoinDecision::ReplaceRetired) => {}
-            Err(JoinError::AlreadyMember { .. } | JoinError::ListedInRecord { .. }) => {
-                return Err(JoinAnswer::Overloaded);
-            }
             Err(_) => {
                 return Err(JoinAnswer::Overloaded);
             }
@@ -3783,13 +4097,23 @@ impl FleetWorld {
         let Ok(area) = GroupArea::new_learner(target, stint, active_rec) else {
             return Err(JoinAnswer::Overloaded);
         };
-        let disk = &self.nodes[idx].disk;
+        // Snapshot any existing directory state (e.g. a preserved retired
+        // superblock tombstone under `JoinDecision::ReplaceRetired`) so a
+        // transient disk fault mid-join restores it intact instead of wiping it.
+        let prev_log = snapshot_dir_files(&self.nodes[idx].disk, &part_log_dir(partition));
+        let prev_meta = snapshot_dir_files(&self.nodes[idx].disk, &part_meta_dir(partition));
+        let prev_snap = snapshot_dir_files(&self.nodes[idx].disk, &part_snap_dir(partition));
+        let restore_prev = |disk: &SimDisk| {
+            restore_dir_files(disk, &part_log_dir(partition), &prev_log);
+            restore_dir_files(disk, &part_meta_dir(partition), &prev_meta);
+            restore_dir_files(disk, &part_snap_dir(partition), &prev_snap);
+        };
         for d in [
             part_log_dir(partition),
             part_meta_dir(partition),
             part_snap_dir(partition),
         ] {
-            disk.wipe(&d);
+            self.nodes[idx].disk.wipe(&d);
         }
         let sb_state = SuperblockState {
             cluster_id: FLEET_CLUSTER,
@@ -3797,12 +4121,18 @@ impl FleetWorld {
             recovering: true,
             ..SuperblockState::default()
         };
-        if format_part_with_area(disk, partition, &sb_state, &area.to_arc()).is_err() {
+        if format_part_with_area(&self.nodes[idx].disk, partition, &sb_state, &area.to_arc())
+            .is_err()
+        {
+            restore_prev(&self.nodes[idx].disk);
             return Err(JoinAnswer::Overloaded);
         }
         let store_seed = self.rng.next_u64();
         let latency = self.cfg.disk_latency;
-        let Ok((mut store, boot)) = PartStore::boot(disk, partition, store_seed, latency) else {
+        let Ok((mut store, boot)) =
+            PartStore::boot(&self.nodes[idx].disk, partition, store_seed, latency)
+        else {
+            restore_prev(&self.nodes[idx].disk);
             return Err(JoinAnswer::Overloaded);
         };
         let rcfg = self.replica_config(target, partition, false);
@@ -3810,6 +4140,7 @@ impl FleetWorld {
         let local_now = self.local(target, now);
         self.out.clear();
         let Ok(mut replica) = Replica::new(rcfg, boot, local_now, &mut self.out) else {
+            restore_prev(&self.nodes[idx].disk);
             return Err(JoinAnswer::Overloaded);
         };
         replica.set_wall(local_now / MS);
@@ -3827,7 +4158,7 @@ impl FleetWorld {
         self.nodes[idx].partitions.insert(
             partition,
             PartHost::Running {
-                replica,
+                replica: Box::new(replica),
                 store,
                 stint,
                 last_durable_epoch: Some(area.record.epoch),
@@ -3846,6 +4177,30 @@ impl FleetWorld {
             format!("operator: joined node {target} as learner for p={partition} (stint {stint})")
         });
         Ok(stint)
+    }
+
+    /// Directly invokes the learner join RPC on `target` for `partition`
+    /// carrying the move record `(from, from_stint)`.
+    pub fn try_join_learner(
+        &mut self,
+        partition: u32,
+        target: u16,
+        from: u16,
+        from_stint: u64,
+    ) -> Result<u64, JoinAnswer> {
+        self.join_learner_for_move(partition, target, Some((from, from_stint)))
+    }
+
+    /// Directly invokes the learner drop RPC on `target` for `partition`
+    /// expecting move record `(from, from_stint)`.
+    pub fn try_drop_learner(
+        &mut self,
+        partition: u32,
+        target: u16,
+        from: u16,
+        from_stint: u64,
+    ) -> bool {
+        self.drop_learner_for_move(partition, target, Some((from, from_stint)))
     }
 
     fn safe_to_drop_learner(&self, partition: u32, target: u16, target_stint: u64) -> bool {
@@ -3894,18 +4249,7 @@ impl FleetWorld {
             return false;
         };
         if learner.record() != expected_record {
-            if self.defect == Some(FleetDefect::DropOtherMoveLearner) {
-                self.broke(
-                    FleetRule::MoveLimit,
-                    Some(partition),
-                    Some(target),
-                    format!(
-                        "move for {expected_record:?} attempted to drop another move's learner ({:?}) on node {target}",
-                        learner.record()
-                    ),
-                );
-                // Proceed to remove so negative test confirms detection.
-            } else {
+            if self.defect != Some(FleetDefect::DropOtherMoveLearner) {
                 return false;
             }
         } else if !self.safe_to_drop_learner(partition, target, learner.stint()) {
@@ -3921,7 +4265,14 @@ impl FleetWorld {
         ] {
             disk.wipe(&d);
         }
+        self.learner_drops.push(LearnerDropEvent {
+            partition,
+            target,
+            dropped_record: learner.record(),
+            requested_record: expected_record,
+        });
         self.refresh_feeders_for(target);
+        self.audit_move_limits();
         self.note(|| format!("operator: dropped learner p={partition} on node {target}"));
         true
     }
@@ -3954,6 +4305,42 @@ impl FleetWorld {
         out
     }
 
+    /// Independent observer verifying [`FleetRule::Forgotten`] after a forget
+    /// operation completes: durable majority of the retiring epoch's member list
+    /// AND preserved retired superblock tombstone on disk.
+    fn audit_forget_event(&mut self, node: u16, partition: u32, retired_epoch: u32) {
+        let need = quorum(
+            self.partitions[partition as usize]
+                .active_record
+                .members
+                .len(),
+        );
+        let durable = self.durable_members_at_epoch(partition, retired_epoch);
+        if durable.len() < need {
+            self.broke(
+                FleetRule::Forgotten,
+                Some(partition),
+                Some(node),
+                format!(
+                    "deleted retired node {node}'s data for p={partition} at epoch {retired_epoch} with only {}/{need} new-list members durable",
+                    durable.len()
+                ),
+            );
+        }
+        let tombstone_ok = read_tombstone_area(&self.nodes[usize::from(node)].disk, partition)
+            .is_some_and(|a| a.role == MemberRole::Retired && a.record.epoch >= retired_epoch);
+        if !tombstone_ok {
+            self.broke(
+                FleetRule::Forgotten,
+                Some(partition),
+                Some(node),
+                format!(
+                    "forgetting retired p={partition} on node {node} did not preserve its retired superblock tombstone"
+                ),
+            );
+        }
+    }
+
     /// Deletes a retired replica's log and snapshot data on `node` for
     /// `partition`, keeping its retired superblock tombstone intact.
     ///
@@ -3978,6 +4365,10 @@ impl FleetWorld {
             Some(PartHost::Tombstone {
                 forgotten: true, ..
             }) => return true,
+            Some(PartHost::Tombstone {
+                area,
+                forgotten: false,
+            }) => Some(area.clone()),
             _ => None,
         };
         let Some(area) = area else {
@@ -3989,20 +4380,8 @@ impl FleetWorld {
         let durable = self.durable_members_at_epoch(partition, retired_epoch);
         let majority_durable = durable.len() >= need;
 
-        if !majority_durable {
-            if self.defect == Some(FleetDefect::ForgetBeforeMajority) {
-                self.broke(
-                    FleetRule::Forgotten,
-                    Some(partition),
-                    Some(node),
-                    format!(
-                        "deleted retired node {node}'s data for p={partition} at epoch {retired_epoch} with only {}/{need} new-list members durable",
-                        durable.len()
-                    ),
-                );
-            } else {
-                return false;
-            }
+        if !majority_durable && self.defect != Some(FleetDefect::ForgetBeforeMajority) {
+            return false;
         }
 
         // Delete log and snap directories; keep meta superblock tombstone!
@@ -4011,20 +4390,6 @@ impl FleetWorld {
         disk.wipe(&part_snap_dir(partition));
         if self.defect == Some(FleetDefect::ForgetWipesTombstone) {
             disk.wipe(&part_meta_dir(partition));
-        }
-
-        // Verify tombstone superblock remains intact on disk.
-        let tombstone_ok = read_tombstone_area(&self.nodes[idx].disk, partition)
-            .is_some_and(|a| a.role == MemberRole::Retired && a.record.epoch >= retired_epoch);
-        if !tombstone_ok {
-            self.broke(
-                FleetRule::Forgotten,
-                Some(partition),
-                Some(node),
-                format!(
-                    "forgetting retired p={partition} on node {node} did not preserve its retired superblock tombstone"
-                ),
-            );
         }
 
         self.nodes[idx].partitions.insert(
@@ -4039,6 +4404,7 @@ impl FleetWorld {
             .insert((node, partition), retired_epoch);
         self.refresh_feeders_for(node);
         self.report.retired_forgotten += 1;
+        self.audit_forget_event(node, partition, retired_epoch);
         self.mix(0xF046 ^ (u64::from(partition) << 16) ^ u64::from(node));
         self.note(|| {
             format!(
@@ -4530,6 +4896,18 @@ impl FleetWorld {
                 ));
             }
         }
+        for drop_ev in std::mem::take(&mut self.learner_drops) {
+            if drop_ev.dropped_record != drop_ev.requested_record {
+                violations.push((
+                    Some(drop_ev.partition),
+                    Some(drop_ev.target),
+                    format!(
+                        "move for {:?} dropped another move's learner ({:?}) on node {}",
+                        drop_ev.requested_record, drop_ev.dropped_record, drop_ev.target
+                    ),
+                ));
+            }
+        }
         for (p, n, detail) in violations {
             self.broke(FleetRule::MoveLimit, p, n, detail);
         }
@@ -4676,6 +5054,62 @@ impl FleetWorld {
         self.probe_with_routes(&mut routes, partition, legacy)
     }
 
+    /// Independent observer auditing every client response/acknowledgement for
+    /// [`FleetRule::NonHolder`] and [`FleetRule::Returned`].
+    fn observe_client_response(&mut self, responder: u16, partition: u32, outcome: ClientOutcome) {
+        let idx = usize::from(responder);
+        if idx >= self.nodes.len() || partition >= self.cfg.partitions {
+            return;
+        }
+        let active = &self.partitions[partition as usize].active_record;
+        let (is_member_host, in_active_record) = match self.nodes[idx].partitions.get(&partition) {
+            Some(PartHost::Running { replica, .. })
+                if replica.member_role() == MemberRole::Member =>
+            {
+                let in_active = active
+                    .members
+                    .position_of(responder, replica.stint())
+                    .is_some();
+                (true, in_active)
+            }
+            _ => (false, false),
+        };
+        match outcome {
+            ClientOutcome::Accepted => {
+                if !is_member_host {
+                    self.broke(
+                        FleetRule::NonHolder,
+                        Some(partition),
+                        Some(responder),
+                        format!(
+                            "non-holder node {responder} accepted/answered client command for partition {partition} instead of refusing with NotLeader/Stopped"
+                        ),
+                    );
+                } else if !in_active_record {
+                    self.broke(
+                        FleetRule::Returned,
+                        Some(partition),
+                        Some(responder),
+                        format!(
+                            "returned stale-stint replica on node {responder} answered client command for p={partition}"
+                        ),
+                    );
+                }
+            }
+            ClientOutcome::Refused(code) => {
+                if !is_member_host && !matches!(code, RefusalCode::NotLeader | RefusalCode::Stopped)
+                {
+                    self.broke(
+                        FleetRule::NonHolder,
+                        Some(partition),
+                        Some(responder),
+                        format!("non-holder node {responder} answered client with {code:?}"),
+                    );
+                }
+            }
+        }
+    }
+
     /// Runs a single-shot client route probe using an existing [`Routes`]
     /// cache, returning the primary reached (if any), hops taken, and refusal
     /// codes observed.
@@ -4688,30 +5122,41 @@ impl FleetWorld {
         let max_hops = routes.max_hops();
         let mut hops = 0u32;
         let mut refusals = Vec::new();
+        let mut visited = Vec::new();
+        let mut hinted_hop: Option<NodeId> = None;
         loop {
-            let (target_node_opt, addr) = match routes.target(partition) {
-                Target::Leader(n, a) | Target::Member(n, a) => (Some(n), a.to_owned()),
-                Target::Answered(a) | Target::Seed(a) => (None, a.to_owned()),
-                Target::Nowhere => {
-                    return RouteProbeResult {
-                        reached: None,
-                        hops,
-                        refusals,
-                    };
+            let (target_node_opt, addr) = if let Some(h) = hinted_hop.take()
+                && let Some(a) = routes.address(h)
+            {
+                (Some(h), a.to_owned())
+            } else {
+                match routes.target(partition) {
+                    Target::Leader(n, a) | Target::Member(n, a) => (Some(n), a.to_owned()),
+                    Target::Answered(a) | Target::Seed(a) => (None, a.to_owned()),
+                    _ => {
+                        return RouteProbeResult {
+                            reached: None,
+                            hops,
+                            refusals,
+                            visited,
+                        };
+                    }
                 }
             };
             let Some(node_id) = target_node_opt.or_else(|| node_from_client_addr(&addr)) else {
                 routes.failed(partition, target_node_opt, &addr);
-                hops += 1;
-                if hops > max_hops {
+                if hops >= max_hops {
                     return RouteProbeResult {
                         reached: None,
                         hops,
                         refusals,
+                        visited,
                     };
                 }
+                hops += 1;
                 continue;
             };
+            visited.push(node_id);
             let idx = usize::from(node_id);
             if idx >= self.nodes.len()
                 || self.nodes[idx].down
@@ -4723,39 +5168,47 @@ impl FleetWorld {
                         reached: None,
                         hops,
                         refusals,
+                        visited,
                     };
                 }
                 hops += 1;
                 continue;
             }
-            let active = &self.partitions[partition as usize].active_record;
-            match self.nodes[idx].partitions.get(&partition) {
+            let host_reply = match self.nodes[idx].partitions.get(&partition) {
                 Some(PartHost::Running { replica, .. })
                     if replica.member_role() == MemberRole::Member
-                        && replica.role() == Role::Primary
-                        && active
-                            .members
-                            .position_of(node_id, replica.stint())
-                            .is_some() =>
+                        && replica.role() == Role::Primary =>
                 {
+                    0u8
+                }
+                Some(PartHost::Running { replica, .. })
+                    if replica.member_role() == MemberRole::Member =>
+                {
+                    1u8
+                }
+                _ => 2u8,
+            };
+            match host_reply {
+                0 => {
+                    self.observe_client_response(node_id, partition, ClientOutcome::Accepted);
                     routes.answered(partition, Some(node_id), &addr);
                     return RouteProbeResult {
                         reached: Some(node_id),
                         hops,
                         refusals,
+                        visited,
                     };
                 }
-                Some(PartHost::Running { replica, .. })
-                    if replica.member_role() == MemberRole::Member =>
-                {
+                1 => {
                     let code = RefusalCode::NotLeader;
+                    self.observe_client_response(node_id, partition, ClientOutcome::Refused(code));
                     refusals.push(code);
                     let own_entry = self.own_entry_if_normal(node_id, partition);
                     let (entry, own) = match own_entry {
                         Some(e) => (Some(e), true),
                         None => (self.build_non_holder_hint(node_id, partition), false),
                     };
-                    let _ = routes.refused(partition, node_id, &addr, entry.as_ref(), own);
+                    hinted_hop = routes.refused(partition, node_id, &addr, entry.as_ref(), own);
                 }
                 _ => {
                     let code = if legacy {
@@ -4763,13 +5216,14 @@ impl FleetWorld {
                     } else {
                         RefusalCode::NotLeader
                     };
+                    self.observe_client_response(node_id, partition, ClientOutcome::Refused(code));
                     refusals.push(code);
                     let hint = if legacy {
                         None
                     } else {
                         self.build_non_holder_hint(node_id, partition)
                     };
-                    let _ = routes.refused(partition, node_id, &addr, hint.as_ref(), false);
+                    hinted_hop = routes.refused(partition, node_id, &addr, hint.as_ref(), false);
                 }
             }
             if hops >= max_hops {
@@ -4777,6 +5231,7 @@ impl FleetWorld {
                     reached: None,
                     hops,
                     refusals,
+                    visited,
                 };
             }
             hops += 1;
@@ -4828,16 +5283,23 @@ impl FleetWorld {
         let legacy = self.clients[ci].legacy;
         let max_hops = self.clients[ci].routes.max_hops();
         let mut hops = 0u32;
+        let mut hinted_hop: Option<NodeId> = None;
 
         loop {
-            let (target_node_opt, addr) = match self.clients[ci].routes.target(partition) {
-                Target::Leader(n, a) | Target::Member(n, a) => (Some(n), a.to_owned()),
-                Target::Answered(a) | Target::Seed(a) => (None, a.to_owned()),
-                Target::Nowhere => {
-                    if let Some(p) = self.clients[ci].pending.as_mut() {
-                        p.next_try_at = now + 20 * MS;
+            let (target_node_opt, addr) = if let Some(h) = hinted_hop.take()
+                && let Some(a) = self.clients[ci].routes.address(h)
+            {
+                (Some(h), a.to_owned())
+            } else {
+                match self.clients[ci].routes.target(partition) {
+                    Target::Leader(n, a) | Target::Member(n, a) => (Some(n), a.to_owned()),
+                    Target::Answered(a) | Target::Seed(a) => (None, a.to_owned()),
+                    _ => {
+                        if let Some(p) = self.clients[ci].pending.as_mut() {
+                            p.next_try_at = now + 20 * MS;
+                        }
+                        return;
                     }
-                    return;
                 }
             };
             let Some(node_id) = target_node_opt.or_else(|| node_from_client_addr(&addr)) else {
@@ -4865,167 +5327,128 @@ impl FleetWorld {
                 continue;
             }
 
-            // Classify how `node_id` holds `partition`.
-            let active = self.partitions[partition as usize].active_record.clone();
-            let host_status = match self.nodes[idx].partitions.get(&partition) {
-                None => 0u8,                             // Non-holder
-                Some(PartHost::Tombstone { .. }) => 1u8, // Tombstone (non-holder)
-                Some(PartHost::Running { replica, .. }) => match replica.member_role() {
-                    MemberRole::Learner | MemberRole::Retired => 2u8, // Non-member
-                    MemberRole::Member => {
-                        let in_active = active
-                            .members
-                            .position_of(node_id, replica.stint())
-                            .is_some();
-                        if !in_active {
-                            3u8 // Returned / old-stint replica not in active record!
-                        } else if replica.role() == Role::Primary {
-                            4u8 // Active primary!
-                        } else {
-                            5u8 // Active non-primary member (backup / VC / recovering)
-                        }
-                    }
-                },
-            };
+            // Dispatch strictly according to the node's own local host state
+            // (never consulting the global oracle to short-circuit returned
+            // old-epoch replicas). All outcomes pass through the independent
+            // `observe_client_response` auditor.
+            let is_local_member = matches!(
+                self.nodes[idx].partitions.get(&partition),
+                Some(PartHost::Running { replica, .. })
+                    if replica.member_role() == MemberRole::Member
+            );
 
-            match host_status {
-                0 | 1 | 2 => {
-                    // Non-holder: must refuse ONLY with NotLeader (13) or Stopped (2).
-                    if self.defect == Some(FleetDefect::NonHolderAcceptsClient) {
-                        self.broke(
-                            FleetRule::NonHolder,
-                            Some(partition),
-                            Some(node_id),
-                            format!(
-                                "non-holder node {node_id} processed client command for partition {partition} instead of returning NotLeader/Stopped"
-                            ),
-                        );
-                        self.clients[ci].pending = None;
-                        return;
-                    }
-                    let refusal_code = if legacy {
-                        RefusalCode::Stopped
-                    } else {
-                        RefusalCode::NotLeader
-                    };
-                    if !matches!(refusal_code, RefusalCode::NotLeader | RefusalCode::Stopped) {
-                        self.broke(
-                            FleetRule::NonHolder,
-                            Some(partition),
-                            Some(node_id),
-                            format!(
-                                "non-holder node {node_id} answered client with {refusal_code:?}"
-                            ),
-                        );
-                    }
-                    let hint = if legacy {
-                        None
-                    } else {
-                        self.build_non_holder_hint(node_id, partition)
-                    };
-                    let _ = self.clients[ci].routes.refused(
-                        partition,
-                        node_id,
-                        &addr,
-                        hint.as_ref(),
-                        false,
-                    );
+            if !is_local_member {
+                // Non-holder (absent, tombstone, learner, or retired):
+                // must refuse ONLY with NotLeader (13) or Stopped (2).
+                if self.defect == Some(FleetDefect::NonHolderAcceptsClient) {
+                    self.clients[ci].pending = None;
+                    self.observe_client_response(node_id, partition, ClientOutcome::Accepted);
+                    return;
                 }
-                3 => {
-                    // Returned / stale-stint replica not in active record (FleetRule::Returned).
-                    if self.defect == Some(FleetDefect::ReturnedReplicaAnswersClient) {
-                        self.broke(
-                            FleetRule::Returned,
-                            Some(partition),
-                            Some(node_id),
-                            format!(
-                                "returned stale-stint replica on node {node_id} answered client command for p={partition}"
-                            ),
-                        );
-                        self.clients[ci].pending = None;
-                        return;
-                    }
-                    let hint = self.build_non_holder_hint(node_id, partition);
-                    let _ = self.clients[ci].routes.refused(
-                        partition,
-                        node_id,
-                        &addr,
-                        hint.as_ref(),
-                        false,
-                    );
-                }
-                5 => {
-                    // Active member, not currently primary.
-                    let own_entry = self.own_entry_if_normal(node_id, partition);
-                    let (entry, own) = match own_entry {
-                        Some(e) => (Some(e), true),
-                        None => (self.build_non_holder_hint(node_id, partition), false),
-                    };
-                    let _ = self.clients[ci].routes.refused(
-                        partition,
-                        node_id,
-                        &addr,
-                        entry.as_ref(),
-                        own,
-                    );
-                }
-                4 => {
-                    // Active primary in active record: submit counter record to Replica!
-                    let mut recs = Records::new();
-                    recs.push(&encode_counter_payload(idem_key, delta));
-                    self.out.clear();
-                    let submit_res = match self.nodes[idx].partitions.get_mut(&partition) {
+                let refusal_code = if legacy {
+                    RefusalCode::Stopped
+                } else {
+                    RefusalCode::NotLeader
+                };
+                self.observe_client_response(
+                    node_id,
+                    partition,
+                    ClientOutcome::Refused(refusal_code),
+                );
+                let hint = if legacy {
+                    None
+                } else {
+                    self.build_non_holder_hint(node_id, partition)
+                };
+                hinted_hop = self.clients[ci].routes.refused(
+                    partition,
+                    node_id,
+                    &addr,
+                    hint.as_ref(),
+                    false,
+                );
+            } else {
+                // Local member replica (whether active or a returned old-epoch
+                // replica): actually submit the command to `Replica::submit`!
+                let mut recs = Records::new();
+                recs.push(&encode_counter_payload(idem_key, delta));
+                self.out.clear();
+                let (submit_res, hash_opt, rep_epoch) =
+                    match self.nodes[idx].partitions.get_mut(&partition) {
                         Some(PartHost::Running { replica, .. }) => {
+                            let ep = replica.epoch();
                             let res = replica.submit(&recs, &mut self.out);
                             let hash = res.as_ref().ok().and_then(|&lsn| replica.hash_at(lsn));
-                            (res, hash)
+                            (res, hash, ep)
                         }
-                        _ => (Err(zr_core::Refusal::overloaded(1)), None),
+                        _ => (Err(zr_core::Refusal::overloaded(1)), None, 0),
                     };
-                    match submit_res {
-                        (Ok(lsn), Some(hash)) => {
-                            self.report.client_hops += u64::from(hops);
-                            self.report.client_max_hops_seen =
-                                self.report.client_max_hops_seen.max(hops);
-                            if hops > MAX_HOPS {
-                                self.broke(
-                                    FleetRule::Routes,
-                                    Some(partition),
-                                    Some(node_id),
-                                    format!(
-                                        "client took {hops} hops (> MAX_HOPS={MAX_HOPS}) reaching primary node {node_id}"
-                                    ),
-                                );
-                            }
-                            if let Some(p) = self.clients[ci].pending.as_mut() {
-                                p.in_flight = Some((node_id, lsn, hash, addr));
-                            }
-                            self.carry_out(node_id, partition, now);
-                            return;
-                        }
-                        (Err(refusal), _) if refusal.code == RefusalCode::Overloaded => {
-                            if let Some(p) = self.clients[ci].pending.as_mut() {
-                                p.next_try_at = now + 10 * MS;
-                            }
-                            return;
-                        }
-                        _ => {
-                            let own_entry = self.own_entry_if_normal(node_id, partition);
-                            let (entry, own) = match own_entry {
-                                Some(e) => (Some(e), true),
-                                None => (self.build_non_holder_hint(node_id, partition), false),
-                            };
-                            let _ = self.clients[ci].routes.refused(
-                                partition,
-                                node_id,
-                                &addr,
-                                entry.as_ref(),
-                                own,
+                match (submit_res, hash_opt) {
+                    (Ok(lsn), Some(hash)) => {
+                        self.report.client_hops += u64::from(hops);
+                        self.report.client_max_hops_seen =
+                            self.report.client_max_hops_seen.max(hops);
+                        if hops > MAX_HOPS {
+                            self.broke(
+                                FleetRule::Routes,
+                                Some(partition),
+                                Some(node_id),
+                                format!(
+                                    "client took {hops} hops (> MAX_HOPS={MAX_HOPS}) reaching primary node {node_id}"
+                                ),
                             );
                         }
+                        if let Some(p) = self.clients[ci].pending.as_mut() {
+                            p.in_flight = Some((node_id, lsn, hash, addr));
+                        }
+                        self.carry_out(node_id, partition, now);
+                        return;
+                    }
+                    (Err(refusal), _) if refusal.code == RefusalCode::Overloaded => {
+                        if let Some(p) = self.clients[ci].pending.as_mut() {
+                            p.next_try_at = now + 10 * MS;
+                        }
+                        return;
+                    }
+                    (Err(refusal), _) => {
+                        if self.defect == Some(FleetDefect::ReturnedReplicaAnswersClient)
+                            && rep_epoch < self.partitions[partition as usize].active_record.epoch
+                        {
+                            // Defective stale-epoch replica answers the client
+                            // directly despite `Replica::submit` refusing it.
+                            self.clients[ci].pending = None;
+                            self.observe_client_response(
+                                node_id,
+                                partition,
+                                ClientOutcome::Accepted,
+                            );
+                            return;
+                        }
+                        self.observe_client_response(
+                            node_id,
+                            partition,
+                            ClientOutcome::Refused(refusal.code),
+                        );
+                        let own_entry = self.own_entry_if_normal(node_id, partition);
+                        let (entry, own) = match own_entry {
+                            Some(e) => (Some(e), true),
+                            None => (self.build_non_holder_hint(node_id, partition), false),
+                        };
+                        hinted_hop = self.clients[ci].routes.refused(
+                            partition,
+                            node_id,
+                            &addr,
+                            entry.as_ref(),
+                            own,
+                        );
+                    }
+                    (Ok(_), None) => {
+                        if let Some(p) = self.clients[ci].pending.as_mut() {
+                            p.next_try_at = now + 10 * MS;
+                        }
+                        return;
                     }
                 }
-                _ => unreachable!(),
             }
 
             if hops >= max_hops {
@@ -5146,7 +5569,10 @@ impl FleetWorld {
             self.tick_node_gossip(n, end);
         }
 
-        // Exercise planted TableOrder downgrade defect if armed.
+        // Exercise planted TableOrder downgrade defect if armed: actually
+        // replace a running node's live placement table with a downgraded slot
+        // for partition 0 without restarting, leaving `audit_table_invariants`
+        // to detect the violation independently.
         if self.defect == Some(FleetDefect::TableOrderDowngrade) {
             for n in 0..node_count {
                 let idx = usize::from(n);
@@ -5156,7 +5582,6 @@ impl FleetWorld {
                 if let Some(slot) = self.nodes[idx].table.get(0)
                     && slot.entry().view().is_some()
                 {
-                    let prev = slot.entry().clone();
                     let lower = entry_from_record(
                         0,
                         0,
@@ -5164,8 +5589,18 @@ impl FleetWorld {
                         None,
                         None,
                     );
-                    if lower < prev {
-                        self.verify_table_transition(n, 0, Some(&prev), &lower, false, false);
+                    if &lower < slot.entry() {
+                        let mut downgraded = Table::new(self.cfg.partitions).expect("valid table");
+                        let _ = downgraded.merge(lower, Source::Formation);
+                        for q in 1..self.cfg.partitions {
+                            if let Some(s) = self.nodes[idx].table.get(q) {
+                                let _ = downgraded.merge(s.entry().clone(), Source::Sent);
+                            }
+                        }
+                        for ns in self.nodes[idx].table.nodes() {
+                            let _ = downgraded.merge_node(ns.entry().clone(), Source::Sent);
+                        }
+                        self.nodes[idx].table = downgraded;
                         break;
                     }
                 }
@@ -5174,6 +5609,7 @@ impl FleetWorld {
 
         self.step_operators();
         self.step_clients();
+        self.audit_table_invariants();
         self.audit_planted_corrections();
     }
 
@@ -5201,6 +5637,7 @@ impl FleetWorld {
                 self.boot_node(n);
             }
         }
+        self.refresh_all_feeders();
         // Send link-up digests across the healed fleet.
         let now = self.now;
         for n in 0..self.cfg.nodes {
@@ -5524,6 +5961,15 @@ impl FleetWorld {
                     _ => {}
                 }
             }
+            // Wait for any online non-member / returned old-epoch running replica
+            // to retire via `Body::Epoch` and be forgotten before declaring settled.
+            for n in &self.nodes {
+                if let Some(PartHost::Running { replica, .. }) = n.partitions.get(&p)
+                    && active.members.position_of(n.id, replica.stint()).is_none()
+                {
+                    return false;
+                }
+            }
             // Check all nodes' placement tables agree on p's committed record and leader
             // (unless an AtLimit u64::MAX entry was planted for p).
             let has_at_limit = self
@@ -5579,6 +6025,9 @@ impl FleetWorld {
                             {
                                 Some(p)
                             }
+                            PartHost::Tombstone {
+                                forgotten: false, ..
+                            } => Some(p),
                             _ => None,
                         })
                         .collect();
@@ -5632,6 +6081,7 @@ impl FleetWorld {
     /// single-partition agreement and exact counter sum.
     pub fn check(&mut self) -> Result<FleetReport, Box<FleetFailure>> {
         self.audit_move_limits();
+        self.audit_table_invariants();
         self.audit_planted_corrections();
 
         // 1. Exact committed counter sum & no lost acknowledged writes (Agreement).
@@ -5657,27 +6107,49 @@ impl FleetWorld {
         }
 
         // 2. Active-member log & record agreement + core isolation against planted entries.
+        let mut step2_errs: Vec<(FleetRule, u32, u16, String)> = Vec::new();
         for p in 0..self.cfg.partitions {
-            let active = self.partitions[p as usize].active_record.clone();
+            let active = &self.partitions[p as usize].active_record;
             let mut ref_state: Option<(u32, Lsn, Option<u64>)> = None;
+            for n in &self.nodes {
+                if n.down {
+                    continue;
+                }
+                if let Some(PartHost::Running { replica, .. }) = n.partitions.get(&p)
+                    && self.planted_entries.iter().any(|pe| {
+                        pe.partition() == p && entry_matches_record(pe, replica.group_record())
+                    })
+                {
+                    step2_errs.push((
+                        FleetRule::Corrected,
+                        p,
+                        n.id,
+                        format!(
+                            "running replica on node {} holds a planted wrong group record at epoch {}",
+                            n.id,
+                            replica.epoch()
+                        ),
+                    ));
+                }
+            }
             for m in active.members.iter() {
                 let n = &self.nodes[usize::from(m.node)];
                 if n.down {
                     continue;
                 }
                 if let Some(PartHost::Running { replica, .. }) = n.partitions.get(&p) {
-                    if replica.group_record() != &active && self.calmed {
-                        self.broke(
+                    if replica.group_record() != active && self.calmed {
+                        step2_errs.push((
                             FleetRule::Agreement,
-                            Some(p),
-                            Some(m.node),
+                            p,
+                            m.node,
                             format!(
                                 "settled active member {} holds epoch {} != active epoch {}",
                                 m.node,
                                 replica.epoch(),
                                 active.epoch
                             ),
-                        );
+                        ));
                     }
                     if self.calmed {
                         let st = (
@@ -5688,21 +6160,24 @@ impl FleetWorld {
                         match ref_state {
                             None => ref_state = Some(st),
                             Some(r) if r != st => {
-                                self.broke(
+                                step2_errs.push((
                                     FleetRule::Agreement,
-                                    Some(p),
-                                    Some(m.node),
+                                    p,
+                                    m.node,
                                     format!(
                                         "settled member {} disagreed on (epoch, commit, hash): {st:?} vs {r:?}",
                                         m.node
                                     ),
-                                );
+                                ));
                             }
                             _ => {}
                         }
                     }
                 }
             }
+        }
+        for (rule, p, node, detail) in step2_errs {
+            self.broke(rule, Some(p), Some(node), detail);
         }
 
         // 3. Check all non-AtLimit planted wrong entries healed (Corrected).
@@ -5757,29 +6232,32 @@ impl FleetWorld {
         }
 
         // 5. Verify no retired/unheld node holds a non-member replica that claims Primary (Returned).
-        for p in 0..self.cfg.partitions {
-            let active = &self.partitions[p as usize].active_record;
-            for n in &self.nodes {
-                if n.down {
-                    continue;
-                }
-                if let Some(PartHost::Running { replica, .. }) = n.partitions.get(&p)
-                    && replica.role() == Role::Primary
-                    && active.members.position_of(n.id, replica.stint()).is_none()
-                    && self.calmed
-                {
-                    self.broke(
-                        FleetRule::Returned,
-                        Some(p),
-                        Some(n.id),
-                        format!(
-                            "settled node {} (stint {}) outside active record still reported Primary for p={p}",
-                            n.id,
-                            replica.stint()
-                        ),
-                    );
+        let mut returned_primaries: Vec<(u32, u16, u64)> = Vec::new();
+        if self.calmed {
+            for p in 0..self.cfg.partitions {
+                let active = &self.partitions[p as usize].active_record;
+                for n in &self.nodes {
+                    if n.down {
+                        continue;
+                    }
+                    if let Some(PartHost::Running { replica, .. }) = n.partitions.get(&p)
+                        && replica.role() == Role::Primary
+                        && active.members.position_of(n.id, replica.stint()).is_none()
+                    {
+                        returned_primaries.push((p, n.id, replica.stint()));
+                    }
                 }
             }
+        }
+        for (p, node, stint) in returned_primaries {
+            self.broke(
+                FleetRule::Returned,
+                Some(p),
+                Some(node),
+                format!(
+                    "settled node {node} (stint {stint}) outside active record still reported Primary for p={p}"
+                ),
+            );
         }
 
         if self.violations.is_empty() {
