@@ -1908,48 +1908,6 @@ impl<E: Entropy> BlockSealer for MultiScopeKeyRing<E> {
     }
 }
 
-impl<E: Entropy> BlockSealer for RwLock<MultiScopeKeyRing<E>> {
-    fn seal_block(
-        &self,
-        scope: BlockScope,
-        context: BlockContext,
-        plaintext: &[u8],
-    ) -> Result<Vec<u8>, BlockSealError> {
-        let guard = self.read().unwrap_or_else(|e| e.into_inner());
-        guard.seal_block(scope, context, plaintext)
-    }
-
-    fn open_block(
-        &self,
-        context: BlockContext,
-        sealed: &[u8],
-        out: &mut [u8],
-    ) -> Result<BlockSealHeader, BlockSealError> {
-        let guard = self.read().unwrap_or_else(|e| e.into_inner());
-        guard.open_block(context, sealed, out)
-    }
-
-    fn needs_reencrypt(&self, header: &BlockSealHeader) -> bool {
-        let guard = self.read().unwrap_or_else(|e| e.into_inner());
-        BlockSealer::needs_reencrypt(&*guard, header)
-    }
-
-    fn active_gen(&self, scope: BlockScope) -> Result<u32, BlockSealError> {
-        let guard = self.read().unwrap_or_else(|e| e.into_inner());
-        BlockSealer::active_gen(&*guard, scope)
-    }
-
-    fn reencrypt_block(
-        &self,
-        old_context: BlockContext,
-        new_context: BlockContext,
-        sealed: &[u8],
-    ) -> Result<(Vec<u8>, BlockSealHeader), BlockSealError> {
-        let guard = self.read().unwrap_or_else(|e| e.into_inner());
-        guard.reencrypt_block(old_context, new_context, sealed)
-    }
-}
-
 impl<E: Entropy> fmt::Debug for MultiScopeKeyRing<E> {
     /// Prints scope metadata (active generation, floor, withheld status, loaded
     /// generation numbers) without ever exposing key material.

@@ -63,7 +63,7 @@ impl Default for IngressCapConfig {
 
 /// Immediate load-shedding error returned by [`IngressGate`] when the ingress
 /// queue has reached [`IngressCapConfig::max_depth`].
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct IngressOverloaded {
     /// Observed ingress queue depth when the request was shed.
     pub depth: usize,

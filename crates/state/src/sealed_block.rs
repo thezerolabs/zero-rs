@@ -601,6 +601,48 @@ impl<T: BlockSealer + ?Sized> BlockSealer for Arc<T> {
     }
 }
 
+impl<T: BlockSealer + ?Sized> BlockSealer for std::sync::RwLock<T> {
+    fn seal_block(
+        &self,
+        scope: BlockScope,
+        context: BlockContext,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, BlockSealError> {
+        let guard = self.read().unwrap_or_else(|e| e.into_inner());
+        guard.seal_block(scope, context, plaintext)
+    }
+
+    fn open_block(
+        &self,
+        context: BlockContext,
+        sealed: &[u8],
+        out: &mut [u8],
+    ) -> Result<BlockSealHeader, BlockSealError> {
+        let guard = self.read().unwrap_or_else(|e| e.into_inner());
+        guard.open_block(context, sealed, out)
+    }
+
+    fn needs_reencrypt(&self, header: &BlockSealHeader) -> bool {
+        let guard = self.read().unwrap_or_else(|e| e.into_inner());
+        guard.needs_reencrypt(header)
+    }
+
+    fn active_gen(&self, scope: BlockScope) -> Result<u32, BlockSealError> {
+        let guard = self.read().unwrap_or_else(|e| e.into_inner());
+        guard.active_gen(scope)
+    }
+
+    fn reencrypt_block(
+        &self,
+        old_context: BlockContext,
+        new_context: BlockContext,
+        sealed: &[u8],
+    ) -> Result<(Vec<u8>, BlockSealHeader), BlockSealError> {
+        let guard = self.read().unwrap_or_else(|e| e.into_inner());
+        guard.reencrypt_block(old_context, new_context, sealed)
+    }
+}
+
 /// Inspects the unauthenticated [`BlockSealHeader`] of a sealed block without decrypting it.
 pub fn inspect_block_header(sealed: &[u8]) -> Result<BlockSealHeader, BlockSealError> {
     if sealed.len() < SEALED_BLOCK_OVERHEAD {
