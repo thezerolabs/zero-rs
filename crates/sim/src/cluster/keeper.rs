@@ -136,6 +136,9 @@ pub(crate) struct Keeper {
     needs_seed: bool,
     /// Whether `newest` was just saved locally and should be recorded.
     saved_dirty: bool,
+    /// Number of peer snapshot installs (`Replica::counters().installed`) this
+    /// keeper has already restored from.
+    installed_seen: u64,
 }
 
 /// Saved snapshot metadata returned by [`Keeper::take_saved_meta`].
@@ -172,6 +175,7 @@ impl Keeper {
             newest_incarnations: Vec::new(),
             needs_seed: false,
             saved_dirty: false,
+            installed_seen: 0,
         };
         keeper.restore()?;
         Ok(keeper)
@@ -267,15 +271,18 @@ impl Keeper {
         now: Nanos,
         replica: &mut Replica,
         out: &mut Vec<Output>,
+        mut lookup_meta: impl FnMut(Lsn, u64) -> Option<(Timestamp, Vec<super::IncarnationBoundary>)>,
     ) -> Result<(), Stop> {
         self.point.set_first(replica.base().next());
         self.point.set(replica.readable());
+        let installed = replica.counters().installed;
         let need = replica.base().max(replica.snapshot_needed_at());
-        if self.at < need {
+        let restored = if self.at < need {
             if replica.needs_snapshot() {
                 return Ok(());
             }
             self.restore()?;
+            self.installed_seen = installed;
             if self.at < replica.base() {
                 if replica.need_snapshot(now, out) {
                     return Ok(());
@@ -292,8 +299,25 @@ impl Keeper {
                     self.at
                 )));
             }
-        } else if replica.snapshot() > self.at && !replica.needs_snapshot() {
+            true
+        } else if !replica.needs_snapshot()
+            && (installed > self.installed_seen
+                || replica.snapshot() > self.at
+                || replica.snapshot() > self.newest)
+        {
             self.restore()?;
+            self.installed_seen = installed;
+            true
+        } else {
+            false
+        };
+        if restored && let Some((lsn, digest)) = self.take_needs_seed() {
+            if let Some((ts, incs)) = lookup_meta(lsn, digest) {
+                self.seed_meta(ts, incs.clone());
+                replica.note_time(lsn, ts, &incs);
+            } else {
+                replica.note_time(lsn, Timestamp(0), &[]);
+            }
         }
         let (mut at, mut digest, mut gap) = (self.at, self.digest, None);
         let mut at_ts = self.at_ts;

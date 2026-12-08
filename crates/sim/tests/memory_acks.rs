@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::{soak_seeds, soak_steps};
+use common::{each, soak_seeds, soak_steps};
 use zero_rs_sim::{
     ClusterConfig, ClusterFailure, ClusterPlan, ClusterReport, ClusterWorld, LogStore, NetFaults,
     SIM_CLUSTER, run_cluster, run_served,
@@ -1363,13 +1363,13 @@ fn three_member_memory_acks_chaos_batches_and_segments() {
         .into_iter()
         .enumerate()
     {
-        for seed in soak_seeds(3000 + q_idx as u64 * 100, 4) {
+        each(soak_seeds(3000 + q_idx as u64 * 100, 4), |seed| {
             for (s_idx, store) in stores(seed).into_iter().enumerate() {
                 let cfg = memory_chaos_cfg(seed + s_idx as u64 * 1000, 3, store, quorum);
                 held(run_cluster(cfg.clone(), &plan));
                 held(run_served(cfg, &plan));
             }
-        }
+        });
     }
 }
 
@@ -1387,12 +1387,12 @@ fn five_member_memory_acks_chaos_batches_and_segments() {
         .into_iter()
         .enumerate()
     {
-        for seed in soak_seeds(5000 + q_idx as u64 * 100, 2) {
+        each(soak_seeds(5000 + q_idx as u64 * 100, 2), |seed| {
             for (s_idx, store) in stores(seed).into_iter().enumerate() {
                 let cfg = memory_chaos_cfg(seed + s_idx as u64 * 1000, 5, store, quorum);
                 held(run_cluster(cfg.clone(), &plan));
                 held(run_served(cfg, &plan));
             }
-        }
+        });
     }
 }

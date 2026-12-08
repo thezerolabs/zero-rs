@@ -501,6 +501,8 @@ struct RunningNode<A: App> {
     disk_overflowed: bool,
     blobs: Option<NodeBlobs<A>>,
     last_installed: Lsn,
+    restarted_installed: Lsn,
+    installed_seen: u64,
     last_replay_floor_keep: Nanos,
     last_commit_seen: u64,
     last_drained_epoch: u32,
@@ -1643,6 +1645,7 @@ impl<A: App> ShippedClusterWorld<A> {
                 standby.core().incarnations(),
             );
         }
+        let initial_installed = driver.replica().counters().installed;
         self.nodes[slot].links.reset_for_restart();
         self.nodes[slot].running = Some(RunningNode {
             driver,
@@ -1654,6 +1657,8 @@ impl<A: App> ShippedClusterWorld<A> {
             disk_overflowed: false,
             blobs,
             last_installed: Lsn::ZERO,
+            restarted_installed: Lsn::ZERO,
+            installed_seen: initial_installed,
             last_replay_floor_keep: clock_now,
             last_commit_seen,
             last_drained_epoch: boot_record.epoch,
@@ -2268,15 +2273,22 @@ impl<A: App> ShippedClusterWorld<A> {
             let rep_snapshot = running.driver.replica().snapshot();
             let applied = running.standby.core().applied();
             let needs_snap_flag = running.driver.replica().needs_snapshot();
-            // If a peer snapshot was installed past the standby (or log base
-            // moved past the standby), re-open local snapshots and restore
-            // `Standby` from the latest snapshot on disk.
+            // If a peer snapshot was installed (even if the standby had already
+            // folded past that LSN without saving a snapshot) or log base moved
+            // past the standby, re-open local snapshots, restore `Standby`, and
+            // deliver `note_time`.
+            let installed_count = running.driver.replica().counters().installed;
+            let new_install = installed_count > running.installed_seen
+                || running.last_installed > running.restarted_installed;
             if !needs_snap_flag
-                && (applied < base || running.last_installed > applied || rep_snapshot > applied)
+                && (applied < base
+                    || new_install
+                    || rep_snapshot > applied
+                    || rep_snapshot > running.standby.newest())
                 && let Ok(mut snap_store) = running.snapshots.open()
                 && let Ok(Some((lsn, bytes))) = snap_store.latest()
                 && lsn >= base
-                && lsn > applied
+                && (lsn > applied || new_install || lsn > running.standby.newest())
                 && let Ok(core) = Core::restore(
                     Arc::clone(&self.app),
                     PARTITION,
@@ -2290,6 +2302,8 @@ impl<A: App> ShippedClusterWorld<A> {
                 let point = running.driver.member().point().clone();
                 let reader = Box::new(Bounded::new(r, point));
                 running.standby = Standby::new(core, reader, snap_store, self.cfg.snapshot_every);
+                running.installed_seen = installed_count;
+                running.restarted_installed = running.last_installed;
                 let c = running.standby.core();
                 running
                     .driver

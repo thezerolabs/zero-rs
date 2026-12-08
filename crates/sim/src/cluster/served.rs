@@ -245,6 +245,9 @@ struct Host {
     open: OpenReader,
     /// The catch-ups of the engine, while the replica has one.
     catch_up: Option<CatchUpFollower<u64>>,
+    /// Number of peer snapshot installs (`Replica::counters().installed`) this
+    /// standby has already restored from.
+    installed_seen: u64,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -912,6 +915,7 @@ impl Served {
                     standby,
                     open,
                     catch_up: None,
+                    installed_seen: replica.counters().installed,
                 });
             }
             Err(e) => protocol.broke(
@@ -1071,9 +1075,16 @@ impl Served {
             return written;
         };
         let applied = host.standby.core().applied();
+        let newest = host.standby.newest();
+        let installed = replica.counters().installed;
         let need = replica.base().max(replica.snapshot_needed_at());
         let mut wait_snapshot = replica.needs_snapshot() && applied < need;
-        if !wait_snapshot && (applied < replica.base() || replica.snapshot() > applied) {
+        if !wait_snapshot
+            && (applied < replica.base()
+                || installed > host.installed_seen
+                || replica.snapshot() > applied
+                || replica.snapshot() > newest)
+        {
             // A snapshot from a peer was installed, or local snapshots were
             // damaged behind `replica.base()` (D376). Re-open local snapshots
             // unless a peer repair is already in flight; if still behind, ask a
@@ -1086,6 +1097,7 @@ impl Served {
                         replica.note_time(at, standby.core().at(), standby.core().incarnations());
                         if let Some(host) = self.hosts[i].as_mut() {
                             host.standby = standby;
+                            host.installed_seen = installed;
                         }
                         self.counts.restored += 1;
                         self.notes

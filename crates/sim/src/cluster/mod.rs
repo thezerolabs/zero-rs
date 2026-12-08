@@ -920,7 +920,9 @@ struct Node {
 /// [`ClusterRule::OneDecider`] (`M11`).
 #[derive(Copy, Clone, Debug, Default)]
 struct DvcFact {
-    lost: bool,
+    /// Whether this sender delivered at least one DoViewChange in this view
+    /// with `DVC_FLAG_LOST` clear (a kept-memory witness for views `< view`).
+    kept: bool,
     accept_loss: bool,
     auto_allowed: bool,
     q_rec: u8,
@@ -2010,7 +2012,7 @@ impl ClusterWorld {
                 .or_default()
                 .entry(message.from)
                 .or_default();
-            entry.lost |= flags & Body::DVC_FLAG_LOST != 0;
+            entry.kept |= (flags & Body::DVC_FLAG_LOST) == 0;
             entry.accept_loss |= flags & Body::DVC_FLAG_ACCEPT_LOSS != 0;
             entry.auto_allowed |= flags & Body::DVC_FLAG_AUTO_ALLOWED != 0;
             if q_rec > 0 {
@@ -2255,7 +2257,7 @@ impl ClusterWorld {
         {
             std::collections::btree_map::Entry::Vacant(slot) => {
                 slot.insert(DvcFact {
-                    lost: r.lost_memory(),
+                    kept: !r.lost_memory(),
                     accept_loss: r.accept_loss_set(),
                     auto_allowed,
                     q_rec: r.q_rec(),
@@ -2265,7 +2267,7 @@ impl ClusterWorld {
             }
             std::collections::btree_map::Entry::Occupied(mut slot) => {
                 let entry = slot.get_mut();
-                entry.lost |= r.lost_memory();
+                entry.kept |= !r.lost_memory();
                 entry.accept_loss |= r.accept_loss_set();
                 entry.auto_allowed |= auto_allowed;
             }
@@ -2294,13 +2296,19 @@ impl ClusterWorld {
         let inc = r.incarnation();
         let epoch = r.epoch();
         let mem_on = r.config().memory_acks.is_on();
+        let base_noted =
+            r.base() == Lsn::ZERO || r.noted_time().is_some_and(|(n, _)| n >= r.base());
+        let commit_intact = !r.batches().any(|b| b.first.0 <= c && !b.intact);
+        if c > 0 && base_noted && commit_intact {
+            history.note_durable_in_incarnation(inc, c);
+        }
         if !mem_on && cm > c {
             history.broke(
                 ClusterRule::DiskModeUnchanged,
                 format!("node {node_id} with memory_acks off had commit_mem {cm} > commit {c}"),
             );
         }
-        if cm > node.last_commit_mem {
+        if cm > node.last_commit_mem && base_noted {
             let prev_cm = node.last_commit_mem;
             node.last_commit_mem = cm;
             history.mem_committed(i, inc, cm, &|at| r.hash_at(Lsn(at)));
@@ -2544,7 +2552,9 @@ impl ClusterWorld {
         let Some(keeper) = node.keeper.as_mut() else {
             return;
         };
-        match keeper.turn(now, r, out) {
+        match keeper.turn(now, r, out, |lsn, digest| {
+            snapshot_meta.get(&(lsn, digest)).cloned()
+        }) {
             Ok(()) => {
                 if let Some((lsn, digest)) = keeper.take_needs_seed() {
                     if let Some((ts, incs)) = snapshot_meta.get(&(lsn, digest)).cloned() {
@@ -2745,9 +2755,41 @@ impl ClusterWorld {
                             .min();
                         if let Some(qm) = q_min {
                             let n = r.member_list().len();
-                            let k = n.saturating_sub(qm).saturating_add(1);
-                            let kept = dvcs.values().filter(|d| !d.lost).count();
-                            if kept < k {
+                            let q = zr_cluster::quorum(n);
+                            // Check whether ANY quorum subset `S` (`|S| >= q`)
+                            // of the received DVCs satisfies `kept(S) >= k(S)`:
+                            // the primary may lock its view-change choice on a
+                            // valid unexposed quorum before a stale lower-incarnation
+                            // DVC carrying an older `q_rec` arrives.
+                            let valid_quorum_exists = std::iter::once(None)
+                                .chain(
+                                    dvcs.values()
+                                        .filter(|d| d.q_rec > 0)
+                                        .map(|d| Some(usize::from(d.q_rec))),
+                                )
+                                .any(|thresh| {
+                                    let need_k = match thresh {
+                                        None => 1,
+                                        Some(t) => n.saturating_sub(t).saturating_add(1).max(1),
+                                    };
+                                    let (mut eligible, mut kept_e) = (0usize, 0usize);
+                                    for d in dvcs.values() {
+                                        let ok = match thresh {
+                                            None => d.q_rec == 0,
+                                            Some(t) => d.q_rec == 0 || usize::from(d.q_rec) >= t,
+                                        };
+                                        if ok {
+                                            eligible += 1;
+                                            if d.kept {
+                                                kept_e += 1;
+                                            }
+                                        }
+                                    }
+                                    eligible >= q && kept_e >= need_k
+                                });
+                            if !valid_quorum_exists {
+                                let k = n.saturating_sub(qm).saturating_add(1);
+                                let kept = dvcs.values().filter(|d| d.kept).count();
                                 let node_id = self.nodes[i].node_id;
                                 self.history.broke(
                                     ClusterRule::LostMemoryRule,
@@ -2828,7 +2870,12 @@ impl ClusterWorld {
                     };
                     let hash = r.hash_at(lsn);
                     history.committed(i, lsn.0, hash, &|at| r.hash_at(Lsn(at)));
-                    history.note_durable_in_incarnation(r.incarnation(), lsn.0);
+                    let base_noted =
+                        r.base() == Lsn::ZERO || r.noted_time().is_some_and(|(n, _)| n >= r.base());
+                    let commit_intact = !r.batches().any(|b| b.first.0 <= lsn.0 && !b.intact);
+                    if base_noted && commit_intact {
+                        history.note_durable_in_incarnation(r.incarnation(), lsn.0);
+                    }
                     let mut scanned_to = lsn.0;
                     if let Some(active) = active_record.as_ref() {
                         let base = r.base().0;
@@ -3631,6 +3678,8 @@ impl ClusterWorld {
         node.stalled_until = None;
         node.inbox.clear();
         node.pending_hand_out = None;
+        self.view_dvc_received
+            .retain(|&(collector, _, _), _| collector != i);
         self.history.left(i);
         self.history.store_gone(i);
         if let Some(s) = self.served.as_mut() {
@@ -6161,6 +6210,72 @@ pub fn run_served(
     run_group(ClusterWorld::served(cfg), plan)
 }
 
+/// Returns the anchored voting member slots when a `MemoryAcks::On` group is
+/// legally halted waiting for operator `accept_loss`: every active voting
+/// member is either unanchored (`Role::Recovering`) or anchored in
+/// `Role::ViewChange`, at least `q` anchored members are whole and at least
+/// `restart_quorum` are anchored, fewer than `k = n - q_min + 1` whole
+/// anchored members kept their memory, and automatic waiver is forbidden
+/// because either at least one voting member is unanchored or a faulty
+/// (`!whole`) member leads every whole log in `(log_view, head)`. Returns
+/// `None` in every other state so real liveness bugs are never masked.
+fn operator_loss_waiver_slots(world: &ClusterWorld) -> Option<Vec<usize>> {
+    if !world.cfg.memory_acks.is_on() {
+        return None;
+    }
+    let slots = world.active_slots();
+    let n = slots.len();
+    if n < 2 {
+        return None;
+    }
+    let q = zr_cluster::quorum(n);
+    let mut unanchored = 0usize;
+    let mut anchored_vc = Vec::new();
+    let mut whole_count = 0usize;
+    let mut kept_whole = 0usize;
+    let mut max_whole: Option<(u64, u64)> = None;
+    let mut faulty_heads: Vec<(u64, u64)> = Vec::new();
+    let mut q_min: Option<usize> = None;
+    let mut restart_quorum = q;
+    for s in slots {
+        let r = world.replica(s)?;
+        if r.member_role() != MemberRole::Member {
+            return None;
+        }
+        restart_quorum = r.config().restart_quorum.unwrap_or(q).clamp(q, n);
+        if !r.is_anchored() && r.role() == Role::Recovering {
+            unanchored += 1;
+        } else if r.is_anchored() && r.role() == Role::ViewChange {
+            anchored_vc.push(s);
+            if r.q_rec() > 0 {
+                let qr = usize::from(r.q_rec());
+                q_min = Some(q_min.map_or(qr, |cur| cur.min(qr)));
+            }
+            let pos = (r.log_view(), r.head().0);
+            if r.faulty() == 0 {
+                whole_count += 1;
+                if !r.lost_memory() {
+                    kept_whole += 1;
+                }
+                max_whole = Some(max_whole.map_or(pos, |cur| cur.max(pos)));
+            } else {
+                faulty_heads.push(pos);
+            }
+        } else {
+            return None;
+        }
+    }
+    let q_min = q_min?;
+    let k = n.saturating_sub(q_min).saturating_add(1).max(1);
+    let blocked_by_unanchored = unanchored > 0;
+    let blocked_by_faulty = max_whole.is_some_and(|mw| faulty_heads.iter().any(|&fh| fh > mw));
+    ((blocked_by_unanchored || blocked_by_faulty)
+        && whole_count >= q
+        && anchored_vc.len() >= restart_quorum
+        && kept_whole < k)
+        .then_some(anchored_vc)
+}
+
 fn run_group(
     mut world: ClusterWorld,
     plan: &ClusterPlan,
@@ -6187,6 +6302,20 @@ fn run_group(
         world.drive_operator_to_settle(plan, plan.settle_within);
     }
     let mut settled = world.settle(plan.settle_within);
+    if matches!(&settled, Err(v) if v.rule == ClusterRule::Liveness)
+        && let Some(anchored) = operator_loss_waiver_slots(&world)
+    {
+        // Under `MemoryAcks::On`, when disk corruption leaves a voting member
+        // unanchored (`Role::Recovering`) or leaves a faulty (`!whole`) member
+        // ahead of every whole log while fewer than `k` whole members kept
+        // memory, automatic waiver is forbidden (`OneDecider` / `MemoryKept`);
+        // an operator must authorize `accept_loss` on the surviving anchored
+        // quorum.
+        for s in anchored {
+            let _ = world.accept_loss(s);
+        }
+        settled = world.settle(plan.settle_within);
+    }
     if settled.is_ok() && world.served.is_some() {
         world.answer_all();
         settled = world.settle(plan.settle_within);
