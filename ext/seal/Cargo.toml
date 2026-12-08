@@ -10,6 +10,8 @@ repository.workspace = true
 [dependencies]
 zr-base.workspace = true
 zr-core.workspace = true
+zr-state.workspace = true
+zr-wire.workspace = true
 aws-lc-rs.workspace = true
 
 [features]
