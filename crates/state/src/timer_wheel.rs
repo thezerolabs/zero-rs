@@ -288,8 +288,6 @@ pub struct DiskTimerWheel {
     disk_exhausted_to_horizon: bool,
     /// Reusable scratch buffer for encoding/lookup values.
     scratch_val: Vec<u8>,
-    /// Reusable scratch list of `(fire_at_ms, timer_id)` keys fired in one tick.
-    fired_scratch: Vec<(u64, u64)>,
 }
 
 impl DiskTimerWheel {
@@ -306,7 +304,6 @@ impl DiskTimerWheel {
             prefetched_horizon_ms: 0,
             disk_exhausted_to_horizon: false,
             scratch_val: Vec::with_capacity(128),
-            fired_scratch: Vec::with_capacity(256),
         }
     }
 
@@ -449,6 +446,93 @@ impl DiskTimerWheel {
             self.maybe_cache_in_prefetch(rec, horizon);
         }
         Ok(())
+    }
+
+    /// Looks up the current `(fire_at_ms, owning_namespace)` for `timer_id` in
+    /// `store`, returning `Ok(None)` when no live timer with `timer_id` exists.
+    pub fn lookup_owner<S: StateStore>(
+        &self,
+        store: &S,
+        timer_id: u64,
+    ) -> Result<Option<(u64, NamespaceId)>, StoreError> {
+        let table = self.config.table;
+        let id_key = encode_timer_id_key(timer_id);
+        let version = store.version();
+        let mut ms_buf = Vec::with_capacity(8);
+        if !version.get(table, &id_key, &mut ms_buf)? || ms_buf.len() != 8 {
+            return Ok(None);
+        }
+        let mut ms_bytes = [0u8; 8];
+        ms_bytes.copy_from_slice(&ms_buf);
+        let fire_at_ms = u64::from_be_bytes(ms_bytes);
+
+        let mut val_buf = Vec::new();
+        let t_key = encode_timer_key(fire_at_ms, timer_id);
+        if !version.get(table, &t_key, &mut val_buf)? {
+            return Ok(None);
+        }
+        let owner = decode_timer_namespace(&val_buf).ok_or_else(|| {
+            StoreError::Corrupt("corrupt or unsupported durable timer value header".into())
+        })?;
+        Ok(Some((fire_at_ms, owner)))
+    }
+
+    /// Durably schedules (or replaces, if `record.timer_id` is already owned by
+    /// `record.namespace_id`) a single timer in `store`.
+    ///
+    /// Returns `Ok(Err(owner))` without mutating `store` or the RAM prefetch
+    /// cache when `record.timer_id` is currently owned by a different namespace
+    /// `owner != record.namespace_id`.
+    pub fn schedule_for_namespace<S: StateStore>(
+        &mut self,
+        store: &mut S,
+        now_ms: u64,
+        record: TimerRecord,
+    ) -> Result<Result<(), NamespaceId>, StoreError> {
+        if let Some((_, owner)) = self.lookup_owner(store, record.timer_id)?
+            && owner != record.namespace_id
+        {
+            return Ok(Err(owner));
+        }
+        self.schedule(store, now_ms, record)?;
+        Ok(Ok(()))
+    }
+
+    /// Cancels `timer_id` durably in `store` only if it exists and is owned by
+    /// `namespace_id`, removing it from the RAM prefetch cache if present.
+    ///
+    /// Returns `Ok(false)` without mutating `store` or the RAM prefetch cache
+    /// when `timer_id` does not exist or belongs to a different namespace.
+    pub fn cancel_for_namespace<S: StateStore>(
+        &mut self,
+        store: &mut S,
+        namespace_id: NamespaceId,
+        timer_id: u64,
+    ) -> Result<bool, StoreError> {
+        let Some((fire_at_ms, owner)) = self.lookup_owner(store, timer_id)? else {
+            return Ok(false);
+        };
+        if owner != namespace_id {
+            return Ok(false);
+        }
+        let table = self.config.table;
+        let id_key = encode_timer_id_key(timer_id);
+        let Some(next_lsn) = store.position().0.checked_add(1).map(Lsn) else {
+            return Err(StoreError::Invalid(
+                "state store LSN overflow during timer cancel".into(),
+            ));
+        };
+        let Some(writer) = store.record(next_lsn) else {
+            return Err(StoreError::Invalid(
+                "state store refused timer cancel record".into(),
+            ));
+        };
+        writer.delete(table, &encode_timer_key(fire_at_ms, timer_id));
+        writer.delete(table, &id_key);
+        store.publish();
+
+        self.prefetch.remove(&(fire_at_ms, timer_id));
+        Ok(true)
     }
 
     /// Cancels `timer_id` durably in `store` and removes it from the RAM
@@ -603,12 +687,17 @@ impl DiskTimerWheel {
         } else {
             0
         };
-        self.fired_scratch.clear();
         let mut fired = 0usize;
         let mut budget_exhausted = false;
 
         loop {
-            if self.prefetch.is_empty() && !self.disk_exhausted_to_horizon {
+            if self.prefetch.is_empty()
+                && (!self.disk_exhausted_to_horizon || horizon > self.prefetched_horizon_ms)
+            {
+                if clock_us_fn().saturating_sub(start_us) >= budget.max_us_per_tick {
+                    budget_exhausted = true;
+                    break;
+                }
                 let more = self.refill_prefetch(store, now_ms)?;
                 refilled += more;
             }
@@ -628,28 +717,45 @@ impl DiskTimerWheel {
                 break;
             }
 
-            let Some(((due_ms, timer_id), record)) = self.prefetch.pop_first() else {
-                break;
+            // Acquire the durable deletion record BEFORE popping or firing any
+            // timer so a store refusal never delivers a timer without deleting it.
+            let Some(next_lsn) = store.position().0.checked_add(1).map(Lsn) else {
+                return Err(StoreError::Invalid(
+                    "state store LSN overflow during timer fire deletion".into(),
+                ));
             };
-            on_fire(&record);
-            self.fired_scratch.push((due_ms, timer_id));
-            fired += 1;
-        }
-
-        if !self.fired_scratch.is_empty() {
-            let table = self.config.table;
-            let next_lsn = Lsn(store.position().0.saturating_add(1));
             let Some(writer) = store.record(next_lsn) else {
                 return Err(StoreError::Invalid(
                     "state store refused timer fire deletion record".into(),
                 ));
             };
-            for &(due_ms, timer_id) in &self.fired_scratch {
+            let table = self.config.table;
+            let mut batch_fired = false;
+            while let Some((&(due_ms, _), _)) = self.prefetch.first_key_value() {
+                if due_ms > now_ms {
+                    break;
+                }
+                if fired >= budget.max_timers_per_tick {
+                    budget_exhausted = true;
+                    break;
+                }
+                if batch_fired && clock_us_fn().saturating_sub(start_us) >= budget.max_us_per_tick {
+                    budget_exhausted = true;
+                    break;
+                }
+                let Some(((due_ms, timer_id), record)) = self.prefetch.pop_first() else {
+                    break;
+                };
                 writer.delete(table, &encode_timer_key(due_ms, timer_id));
                 writer.delete(table, &encode_timer_id_key(timer_id));
+                on_fire(&record);
+                fired += 1;
+                batch_fired = true;
             }
             store.publish();
-            self.fired_scratch.clear();
+            if budget_exhausted {
+                break;
+            }
         }
 
         let elapsed_us = clock_us_fn().saturating_sub(start_us);
@@ -695,75 +801,277 @@ impl DiskTimerWheel {
         } else {
             0
         };
-        self.fired_scratch.clear();
         let mut fired = 0usize;
         let mut budget_exhausted = false;
+        let mut need_disk_stream = false;
         let mut resume_after: Option<(u64, u64)> = None;
 
+        // Phase 1: Drain due fireable timers from the RAM prefetch window,
+        // checking the CPU budget BEFORE skipping any frozen-namespace timer.
         loop {
-            let next_entry = match resume_after {
-                Some(prev) if prev >= (now_ms, u64::MAX) => None,
-                Some(prev) => self
-                    .prefetch
-                    .range((Bound::Excluded(prev), Bound::Included((now_ms, u64::MAX))))
-                    .next()
-                    .map(|(&k, r)| (k, r.namespace_id)),
-                None => self
-                    .prefetch
-                    .range(..=(now_ms, u64::MAX))
-                    .next()
-                    .map(|(&k, r)| (k, r.namespace_id)),
-            };
+            let mut first_fireable: Option<(u64, u64)> = None;
+            loop {
+                let next_entry = match resume_after {
+                    Some(prev) if prev >= (now_ms, u64::MAX) => None,
+                    Some(prev) => self
+                        .prefetch
+                        .range((Bound::Excluded(prev), Bound::Included((now_ms, u64::MAX))))
+                        .next()
+                        .map(|(&k, r)| (k, r.namespace_id)),
+                    None => self
+                        .prefetch
+                        .range(..=(now_ms, u64::MAX))
+                        .next()
+                        .map(|(&k, r)| (k, r.namespace_id)),
+                };
 
-            let Some((key, ns)) = next_entry else {
-                if !self.disk_exhausted_to_horizon
-                    && self.prefetch.len() < self.config.max_prefetch_entries
-                {
-                    let more = self.refill_prefetch(store, now_ms)?;
-                    refilled += more;
-                    if more > 0 {
-                        continue;
+                let Some((key, ns)) = next_entry else {
+                    break;
+                };
+
+                if clock_us_fn().saturating_sub(start_us) >= budget.max_us_per_tick {
+                    budget_exhausted = true;
+                    break;
+                }
+                if !can_fire(ns) {
+                    resume_after = Some(key);
+                    continue;
+                }
+                if fired >= budget.max_timers_per_tick {
+                    budget_exhausted = true;
+                    break;
+                }
+                first_fireable = Some(key);
+                break;
+            }
+
+            if budget_exhausted {
+                break;
+            }
+
+            let Some(first_key) = first_fireable else {
+                let has_unscanned_to_horizon =
+                    !self.disk_exhausted_to_horizon || horizon > self.prefetched_horizon_ms;
+                let has_unscanned_to_now =
+                    !self.disk_exhausted_to_horizon || now_ms > self.prefetched_horizon_ms;
+
+                if self.prefetch.len() < self.config.max_prefetch_entries {
+                    if has_unscanned_to_horizon {
+                        if clock_us_fn().saturating_sub(start_us) >= budget.max_us_per_tick {
+                            budget_exhausted = true;
+                            break;
+                        }
+                        let more = self.refill_prefetch(store, now_ms)?;
+                        refilled += more;
+                        if more > 0 {
+                            continue;
+                        }
                     }
+                } else if has_unscanned_to_now
+                    && self
+                        .prefetched_through
+                        .is_none_or(|hwm| hwm < (now_ms, u64::MAX))
+                {
+                    need_disk_stream = true;
                 }
                 break;
             };
 
-            if !can_fire(ns) {
-                resume_after = Some(key);
-                continue;
-            }
-            if fired >= budget.max_timers_per_tick {
-                budget_exhausted = true;
-                break;
-            }
-            let elapsed = clock_us_fn().saturating_sub(start_us);
-            if elapsed >= budget.max_us_per_tick {
-                budget_exhausted = true;
-                break;
-            }
-
-            let Some(record) = self.prefetch.remove(&key) else {
-                break;
+            // Acquire the durable deletion record BEFORE popping or firing any
+            // timer so a store refusal never delivers a timer without deleting it.
+            let Some(next_lsn) = store.position().0.checked_add(1).map(Lsn) else {
+                return Err(StoreError::Invalid(
+                    "state store LSN overflow during timer fire deletion".into(),
+                ));
             };
-            on_fire(&record);
-            self.fired_scratch.push(key);
-            fired += 1;
-        }
-
-        if !self.fired_scratch.is_empty() {
-            let table = self.config.table;
-            let next_lsn = Lsn(store.position().0.saturating_add(1));
             let Some(writer) = store.record(next_lsn) else {
                 return Err(StoreError::Invalid(
                     "state store refused timer fire deletion record".into(),
                 ));
             };
-            for &(due_ms, timer_id) in &self.fired_scratch {
-                writer.delete(table, &encode_timer_key(due_ms, timer_id));
-                writer.delete(table, &encode_timer_id_key(timer_id));
+            let table = self.config.table;
+
+            if let Some(record) = self.prefetch.remove(&first_key) {
+                writer.delete(table, &encode_timer_key(first_key.0, first_key.1));
+                writer.delete(table, &encode_timer_id_key(first_key.1));
+                on_fire(&record);
+                fired += 1;
             }
+
+            loop {
+                let next_entry = match resume_after {
+                    Some(prev) if prev >= (now_ms, u64::MAX) => None,
+                    Some(prev) => self
+                        .prefetch
+                        .range((Bound::Excluded(prev), Bound::Included((now_ms, u64::MAX))))
+                        .next()
+                        .map(|(&k, r)| (k, r.namespace_id)),
+                    None => self
+                        .prefetch
+                        .range(..=(now_ms, u64::MAX))
+                        .next()
+                        .map(|(&k, r)| (k, r.namespace_id)),
+                };
+
+                let Some((key, ns)) = next_entry else {
+                    break;
+                };
+
+                if clock_us_fn().saturating_sub(start_us) >= budget.max_us_per_tick {
+                    budget_exhausted = true;
+                    break;
+                }
+                if !can_fire(ns) {
+                    resume_after = Some(key);
+                    continue;
+                }
+                if fired >= budget.max_timers_per_tick {
+                    budget_exhausted = true;
+                    break;
+                }
+                let Some(record) = self.prefetch.remove(&key) else {
+                    break;
+                };
+                writer.delete(table, &encode_timer_key(key.0, key.1));
+                writer.delete(table, &encode_timer_id_key(key.1));
+                on_fire(&record);
+                fired += 1;
+            }
+
             store.publish();
-            self.fired_scratch.clear();
+            if budget_exhausted {
+                break;
+            }
+        }
+
+        // Phase 2: When `prefetch` is saturated with skipped frozen timers,
+        // stream directly from `store` past `prefetched_through` in bounded
+        // pages while strictly honoring the CPU and timer budgets so active
+        // namespaces behind frozen namespaces on disk are never starved.
+        if need_disk_stream && !budget_exhausted {
+            const DISK_STREAM_PAGE: usize = 64;
+            let table = self.config.table;
+            let mut disk_cursor = self.prefetched_through;
+            let hi_key_buf = encode_timer_key(now_ms, u64::MAX);
+            let mut page_candidates: Vec<TimerRecord> = Vec::with_capacity(DISK_STREAM_PAGE);
+
+            loop {
+                if clock_us_fn().saturating_sub(start_us) >= budget.max_us_per_tick {
+                    budget_exhausted = true;
+                    break;
+                }
+
+                let lo_key_buf;
+                let lo_bound = match disk_cursor {
+                    Some((last_ms, last_id)) => {
+                        if (last_ms, last_id) >= (now_ms, u64::MAX) {
+                            break;
+                        }
+                        lo_key_buf = encode_timer_key(last_ms, last_id);
+                        Bound::Excluded(lo_key_buf.as_slice())
+                    }
+                    None => {
+                        lo_key_buf = encode_timer_key(0, 0);
+                        Bound::Included(lo_key_buf.as_slice())
+                    }
+                };
+                let hi_bound = Bound::Included(hi_key_buf.as_slice());
+
+                page_candidates.clear();
+                let mut last_scanned: Option<(u64, u64)> = None;
+                let mut decode_err: Option<StoreError> = None;
+                let mut page_budget_hit = false;
+
+                let version = store.version();
+                let done = version.range(
+                    table,
+                    KeyRange::new(lo_bound, hi_bound),
+                    DISK_STREAM_PAGE,
+                    &mut |k, v| {
+                        if decode_err.is_some() || page_budget_hit {
+                            return;
+                        }
+                        let Some((fire_at_ms, timer_id)) = decode_timer_key(k) else {
+                            return;
+                        };
+                        if clock_us_fn().saturating_sub(start_us) >= budget.max_us_per_tick {
+                            page_budget_hit = true;
+                            return;
+                        }
+                        let Some(ns) = decode_timer_namespace(v) else {
+                            decode_err = Some(StoreError::Corrupt(
+                                "truncated or unsupported durable timer value header".into(),
+                            ));
+                            return;
+                        };
+                        last_scanned = Some((fire_at_ms, timer_id));
+                        if !can_fire(ns) {
+                            return;
+                        }
+                        if fired.saturating_add(page_candidates.len()) >= budget.max_timers_per_tick
+                        {
+                            page_budget_hit = true;
+                            return;
+                        }
+                        match TimerRecord::decode(fire_at_ms, timer_id, v) {
+                            Ok(rec) => page_candidates.push(rec),
+                            Err(err) => decode_err = Some(err),
+                        }
+                    },
+                )?;
+                drop(version);
+
+                if let Some(err) = decode_err {
+                    return Err(err);
+                }
+
+                if !page_candidates.is_empty() {
+                    if clock_us_fn().saturating_sub(start_us) >= budget.max_us_per_tick {
+                        budget_exhausted = true;
+                        break;
+                    }
+                    let Some(next_lsn) = store.position().0.checked_add(1).map(Lsn) else {
+                        return Err(StoreError::Invalid(
+                            "state store LSN overflow during timer fire deletion".into(),
+                        ));
+                    };
+                    let Some(writer) = store.record(next_lsn) else {
+                        return Err(StoreError::Invalid(
+                            "state store refused timer fire deletion record".into(),
+                        ));
+                    };
+                    let mut batch_fired = false;
+                    for rec in &page_candidates {
+                        if fired >= budget.max_timers_per_tick {
+                            budget_exhausted = true;
+                            break;
+                        }
+                        if batch_fired
+                            && clock_us_fn().saturating_sub(start_us) >= budget.max_us_per_tick
+                        {
+                            budget_exhausted = true;
+                            break;
+                        }
+                        writer.delete(table, &encode_timer_key(rec.fire_at_ms, rec.timer_id));
+                        writer.delete(table, &encode_timer_id_key(rec.timer_id));
+                        on_fire(rec);
+                        fired += 1;
+                        batch_fired = true;
+                    }
+                    store.publish();
+                }
+
+                if page_budget_hit {
+                    budget_exhausted = true;
+                }
+                if budget_exhausted || done {
+                    break;
+                }
+                match last_scanned {
+                    Some(last) => disk_cursor = Some(last),
+                    None => break,
+                }
+            }
         }
 
         let elapsed_us = clock_us_fn().saturating_sub(start_us);
@@ -860,18 +1168,18 @@ impl DiskTimerWheel {
             // ahead of this newly written key.
             if self.prefetched_through.is_some_and(|hwm| hwm >= key) {
                 self.prefetched_horizon_ms = self.prefetched_horizon_ms.min(horizon);
-                self.prefetched_through = Some((self.prefetched_horizon_ms, u64::MAX));
+                let new_hwm = (self.prefetched_horizon_ms, u64::MAX);
+                self.prefetched_through = Some(new_hwm);
+                self.prefetch.retain(|&k, _| k <= new_hwm);
                 self.disk_exhausted_to_horizon = false;
             }
             return;
         }
 
         if self.prefetch.len() < self.config.max_prefetch_entries {
-            if self.disk_exhausted_to_horizon
-                || self.prefetched_through.is_none_or(|hwm| key <= hwm)
-            {
+            if self.prefetched_through.is_some_and(|hwm| key <= hwm) {
                 self.prefetch.insert(key, record);
-            } else {
+            } else if record.fire_at_ms <= self.prefetched_horizon_ms {
                 self.disk_exhausted_to_horizon = false;
             }
             return;
@@ -881,15 +1189,29 @@ impl DiskTimerWheel {
         // timers hot and leave later ones strictly on disk.
         if let Some((&max_key, _)) = self.prefetch.last_key_value() {
             if key < max_key {
-                self.prefetch.pop_last();
-                self.prefetch.insert(key, record);
-                self.prefetched_through = self.prefetch.last_key_value().map(|(&k, _)| k);
-                self.disk_exhausted_to_horizon = false;
+                if self.prefetched_through.is_some_and(|hwm| key <= hwm) {
+                    self.prefetch.pop_last();
+                    self.prefetch.insert(key, record);
+                    if let Some((&last, _)) = self.prefetch.last_key_value() {
+                        self.prefetched_through = Some(match self.prefetched_through {
+                            Some(old) => old.min(last),
+                            None => last,
+                        });
+                    }
+                    self.disk_exhausted_to_horizon = false;
+                } else if record.fire_at_ms <= self.prefetched_horizon_ms {
+                    self.disk_exhausted_to_horizon = false;
+                }
             } else {
                 if self.prefetched_through.is_some_and(|hwm| hwm >= key) {
-                    self.prefetched_through = Some(max_key);
+                    self.prefetched_through = Some(match self.prefetched_through {
+                        Some(old) => old.min(max_key),
+                        None => max_key,
+                    });
                 }
-                self.disk_exhausted_to_horizon = false;
+                if record.fire_at_ms <= self.prefetched_horizon_ms {
+                    self.disk_exhausted_to_horizon = false;
+                }
             }
         }
     }
@@ -898,6 +1220,9 @@ impl DiskTimerWheel {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::sync::Arc;
+
+    use zr_core::{StateVersion, StateWrite};
 
     use crate::MemStore;
 
@@ -1043,6 +1368,414 @@ mod tests {
         assert!(wheel.cancel(&mut store, 9).unwrap());
         assert!(!wheel.cancel(&mut store, 9).unwrap());
         assert_eq!(wheel.prefetched_len(), 0);
+        assert_eq!(wheel.disk_count(&store).unwrap(), 0);
+    }
+
+    #[test]
+    fn maybe_cache_does_not_skip_unscanned_disk_timers_or_jump_hwm() {
+        let mut store = MemStore::new(&[timer_table_spec(TIMER_TABLE_ID)]);
+        let mut wheel = DiskTimerWheel::new(TimerWheelConfig::default());
+        let ns = NamespaceId::new(11);
+
+        // At now=0 (horizon=60_000), timer 1 enters prefetch while timer 2 stays on disk.
+        wheel
+            .schedule(
+                &mut store,
+                0,
+                TimerRecord::new(5_000, 1, ns, vec![], vec![]),
+            )
+            .unwrap();
+        wheel
+            .schedule(
+                &mut store,
+                0,
+                TimerRecord::new(70_000, 2, ns, vec![], vec![]),
+            )
+            .unwrap();
+        assert_eq!(wheel.prefetched_len(), 1);
+
+        // At now=20_000 (horizon=80_000), timer 3 (75_000) is past `prefetched_through`
+        // (60_000, u64::MAX) and must stay on disk so timer 2 (70_000) is not bypassed.
+        wheel
+            .schedule(
+                &mut store,
+                20_000,
+                TimerRecord::new(75_000, 3, ns, vec![], vec![]),
+            )
+            .unwrap();
+        assert_eq!(wheel.prefetched_len(), 1);
+
+        let mut fired = Vec::new();
+        let rep = wheel
+            .drain_due(
+                &mut store,
+                80_000,
+                || 0,
+                TimerBudgetConfig::default(),
+                |rec| fired.push(rec.timer_id),
+            )
+            .unwrap();
+        assert_eq!(rep.fired, 3);
+        assert_eq!(fired, vec![1, 2, 3]);
+        assert_eq!(wheel.disk_count(&store).unwrap(), 0);
+
+        // Also verify backwards clock move + eviction monotonically clamps `prefetched_through`.
+        let mut store2 = MemStore::new(&[timer_table_spec(TIMER_TABLE_ID)]);
+        let mut wheel2 = DiskTimerWheel::new(TimerWheelConfig {
+            prefetch_window_ms: 100,
+            max_prefetch_entries: 2,
+            ..TimerWheelConfig::default()
+        });
+        wheel2
+            .schedule(
+                &mut store2,
+                100,
+                TimerRecord::new(110, 1, ns, vec![], vec![]),
+            )
+            .unwrap();
+        wheel2
+            .schedule(
+                &mut store2,
+                100,
+                TimerRecord::new(190, 2, ns, vec![], vec![]),
+            )
+            .unwrap();
+        assert_eq!(wheel2.prefetched_len(), 2);
+
+        // Backwards clock move: 160 > horizon(150) lowers `prefetched_through` to 150.
+        wheel2
+            .schedule(
+                &mut store2,
+                50,
+                TimerRecord::new(160, 3, ns, vec![], vec![]),
+            )
+            .unwrap();
+        // Subsequent schedule at 170 (now=80, horizon=180) must stay on disk behind 160.
+        wheel2
+            .schedule(
+                &mut store2,
+                80,
+                TimerRecord::new(170, 4, ns, vec![], vec![]),
+            )
+            .unwrap();
+        // Scheduling 105 (within `prefetched_through`) evicts into prefetch safely.
+        wheel2
+            .schedule(
+                &mut store2,
+                80,
+                TimerRecord::new(105, 5, ns, vec![], vec![]),
+            )
+            .unwrap();
+
+        let mut fired2 = Vec::new();
+        let rep2 = wheel2
+            .drain_due(
+                &mut store2,
+                200,
+                || 0,
+                TimerBudgetConfig::default(),
+                |rec| fired2.push(rec.timer_id),
+            )
+            .unwrap();
+        assert_eq!(rep2.fired, 5);
+        assert_eq!(fired2, vec![5, 1, 3, 4, 2]);
+        assert_eq!(wheel2.disk_count(&store2).unwrap(), 0);
+    }
+
+    #[test]
+    fn drain_due_filtered_enforces_cpu_budget_before_skipping_frozen_timers() {
+        let mut store = MemStore::new(&[timer_table_spec(TIMER_TABLE_ID)]);
+        let mut wheel = DiskTimerWheel::new(TimerWheelConfig {
+            max_prefetch_entries: 256,
+            ..TimerWheelConfig::default()
+        });
+        let ns_frozen = NamespaceId::new(1);
+        let ns_active = NamespaceId::new(2);
+
+        let mut batch: Vec<TimerRecord> = (0..100u64)
+            .map(|id| TimerRecord::new(1_000, id, ns_frozen, vec![], vec![]))
+            .collect();
+        batch.push(TimerRecord::new(1_000, 100, ns_active, vec![], vec![]));
+        wheel.schedule_batch(&mut store, 1_000, batch).unwrap();
+
+        let clock_us = Cell::new(0u64);
+        let inspected = Cell::new(0usize);
+        let mut fired = Vec::new();
+        let rep = wheel
+            .drain_due_filtered(
+                &mut store,
+                1_000,
+                || clock_us.get(),
+                TimerBudgetConfig {
+                    max_us_per_tick: 200,
+                    max_timers_per_tick: usize::MAX,
+                },
+                |ns| {
+                    inspected.set(inspected.get() + 1);
+                    clock_us.set(clock_us.get() + 10);
+                    ns == ns_active
+                },
+                |rec| fired.push(rec.timer_id),
+            )
+            .unwrap();
+
+        assert!(rep.budget_exhausted);
+        assert_eq!(rep.fired, 0);
+        assert_eq!(rep.elapsed_us, 200);
+        assert_eq!(inspected.get(), 20);
+        assert!(fired.is_empty());
+    }
+
+    #[test]
+    fn drain_due_filtered_streams_disk_when_prefetch_is_saturated_by_frozen_ns() {
+        let mut store = MemStore::new(&[timer_table_spec(TIMER_TABLE_ID)]);
+        let mut wheel = DiskTimerWheel::new(TimerWheelConfig {
+            prefetch_window_ms: 60_000,
+            max_prefetch_entries: 4,
+            ..TimerWheelConfig::default()
+        });
+        let ns_frozen = NamespaceId::new(1);
+        let ns_active = NamespaceId::new(2);
+
+        let mut batch: Vec<TimerRecord> = (0..8u64)
+            .map(|id| TimerRecord::new(1_000, id, ns_frozen, vec![], vec![]))
+            .collect();
+        for id in 8..12u64 {
+            batch.push(TimerRecord::new(1_000, id, ns_active, vec![], vec![]));
+        }
+        // Long-horizon active timer beyond the initial 60s window as well.
+        batch.push(TimerRecord::new(100_000, 12, ns_active, vec![], vec![]));
+        wheel.schedule_batch(&mut store, 1_000, batch).unwrap();
+        assert_eq!(wheel.prefetched_len(), 4);
+
+        // Drain active timers behind saturated frozen prefetch across budgeted ticks.
+        let mut fired = Vec::new();
+        let rep1 = wheel
+            .drain_due_filtered(
+                &mut store,
+                1_000,
+                || 0,
+                TimerBudgetConfig {
+                    max_us_per_tick: 200,
+                    max_timers_per_tick: 2,
+                },
+                |ns| ns == ns_active,
+                |rec| fired.push(rec.timer_id),
+            )
+            .unwrap();
+        assert_eq!(rep1.fired, 2);
+        assert!(rep1.budget_exhausted);
+        assert_eq!(fired, vec![8, 9]);
+
+        let rep2 = wheel
+            .drain_due_filtered(
+                &mut store,
+                1_000,
+                || 0,
+                TimerBudgetConfig {
+                    max_us_per_tick: 200,
+                    max_timers_per_tick: 10,
+                },
+                |ns| ns == ns_active,
+                |rec| fired.push(rec.timer_id),
+            )
+            .unwrap();
+        assert_eq!(rep2.fired, 2);
+        assert!(!rep2.budget_exhausted);
+        assert_eq!(fired, vec![8, 9, 10, 11]);
+
+        // Advance past `prefetched_horizon_ms` while `prefetch` is still saturated by frozen timers.
+        let rep3 = wheel
+            .drain_due_filtered(
+                &mut store,
+                100_000,
+                || 0,
+                TimerBudgetConfig::default(),
+                |ns| ns == ns_active,
+                |rec| fired.push(rec.timer_id),
+            )
+            .unwrap();
+        assert_eq!(rep3.fired, 1);
+        assert!(!rep3.budget_exhausted);
+        assert_eq!(fired, vec![8, 9, 10, 11, 12]);
+
+        // All 8 frozen timers remain completely untouched on disk.
+        assert_eq!(
+            wheel
+                .list_by_namespace(&store, ns_frozen, 100)
+                .unwrap()
+                .len(),
+            8
+        );
+        assert!(
+            wheel
+                .list_by_namespace(&store, ns_active, 100)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    struct RefusingStore {
+        inner: MemStore,
+        refuse_writes: bool,
+    }
+
+    impl StateStore for RefusingStore {
+        fn tables(&self) -> &[TableSpec] {
+            self.inner.tables()
+        }
+
+        fn recorded(&self) -> Option<&[TableSpec]> {
+            self.inner.recorded()
+        }
+
+        fn position(&self) -> Lsn {
+            self.inner.position()
+        }
+
+        fn record(&mut self, lsn: Lsn) -> Option<&mut dyn StateWrite> {
+            if self.refuse_writes {
+                return None;
+            }
+            self.inner.record(lsn)
+        }
+
+        fn publish(&mut self) -> Option<Arc<dyn StateVersion>> {
+            self.inner.publish()
+        }
+
+        fn version(&self) -> Arc<dyn StateVersion> {
+            self.inner.version()
+        }
+
+        fn wanted(&self) -> bool {
+            self.inner.wanted()
+        }
+
+        fn step(&mut self) -> Result<bool, StoreError> {
+            self.inner.step()
+        }
+
+        fn must_wait(&self) -> bool {
+            self.inner.must_wait()
+        }
+
+        fn checkpoint(&mut self, out: &mut Vec<u8>) -> Result<(), StoreError> {
+            self.inner.checkpoint(out)
+        }
+
+        fn restore(&mut self, at: Lsn, bytes: &[u8]) -> Result<usize, StoreError> {
+            self.inner.restore(at, bytes)
+        }
+    }
+
+    #[test]
+    fn store_record_refusal_never_fires_or_drops_prefetch_timers() {
+        let mut store = RefusingStore {
+            inner: MemStore::new(&[timer_table_spec(TIMER_TABLE_ID)]),
+            refuse_writes: false,
+        };
+        let mut wheel = DiskTimerWheel::new(TimerWheelConfig::default());
+        let ns = NamespaceId::new(9);
+
+        wheel
+            .schedule(&mut store, 0, TimerRecord::new(100, 1, ns, vec![], vec![]))
+            .unwrap();
+
+        store.refuse_writes = true;
+        let mut fired = 0usize;
+        assert!(
+            wheel
+                .drain_due(
+                    &mut store,
+                    200,
+                    || 0,
+                    TimerBudgetConfig::default(),
+                    |_| fired += 1,
+                )
+                .is_err()
+        );
+        assert_eq!(fired, 0);
+        assert_eq!(wheel.prefetched_len(), 1);
+        assert_eq!(wheel.disk_count(&store).unwrap(), 1);
+
+        assert!(
+            wheel
+                .drain_due_filtered(
+                    &mut store,
+                    200,
+                    || 0,
+                    TimerBudgetConfig::default(),
+                    |_| true,
+                    |_| fired += 1,
+                )
+                .is_err()
+        );
+        assert_eq!(fired, 0);
+        assert_eq!(wheel.prefetched_len(), 1);
+        assert_eq!(wheel.disk_count(&store).unwrap(), 1);
+
+        // Once writes are accepted again, the timer fires exactly once.
+        store.refuse_writes = false;
+        let rep = wheel
+            .drain_due(
+                &mut store,
+                200,
+                || 0,
+                TimerBudgetConfig::default(),
+                |_| fired += 1,
+            )
+            .unwrap();
+        assert_eq!(rep.fired, 1);
+        assert_eq!(fired, 1);
+        assert_eq!(wheel.prefetched_len(), 0);
+        assert_eq!(wheel.disk_count(&store).unwrap(), 0);
+    }
+
+    #[test]
+    fn ownership_checked_helpers_isolate_cross_namespace_timer_ids() {
+        let mut store = MemStore::new(&[timer_table_spec(TIMER_TABLE_ID)]);
+        let mut wheel = DiskTimerWheel::new(TimerWheelConfig::default());
+        let ns_a = NamespaceId::new(1);
+        let ns_b = NamespaceId::new(2);
+
+        wheel
+            .schedule(
+                &mut store,
+                0,
+                TimerRecord::new(500, 42, ns_a, vec![], vec![]),
+            )
+            .unwrap();
+        assert_eq!(wheel.lookup_owner(&store, 42).unwrap(), Some((500, ns_a)));
+
+        // Foreign namespace cannot cancel or overwrite timer 42.
+        assert!(!wheel.cancel_for_namespace(&mut store, ns_b, 42).unwrap());
+        assert_eq!(
+            wheel
+                .schedule_for_namespace(
+                    &mut store,
+                    0,
+                    TimerRecord::new(600, 42, ns_b, vec![], vec![]),
+                )
+                .unwrap(),
+            Err(ns_a)
+        );
+        assert_eq!(wheel.lookup_owner(&store, 42).unwrap(), Some((500, ns_a)));
+
+        // Owning namespace can replace and cancel its own timer.
+        assert_eq!(
+            wheel
+                .schedule_for_namespace(
+                    &mut store,
+                    0,
+                    TimerRecord::new(700, 42, ns_a, vec![], vec![]),
+                )
+                .unwrap(),
+            Ok(())
+        );
+        assert_eq!(wheel.lookup_owner(&store, 42).unwrap(), Some((700, ns_a)));
+        assert!(wheel.cancel_for_namespace(&mut store, ns_a, 42).unwrap());
+        assert_eq!(wheel.lookup_owner(&store, 42).unwrap(), None);
         assert_eq!(wheel.disk_count(&store).unwrap(), 0);
     }
 }

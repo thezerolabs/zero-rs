@@ -605,7 +605,8 @@ impl<S: StateStore> NamespacePartition<S> {
         Ok(lsn)
     }
 
-    /// Durably schedules a timer on this partition, enforcing all write fences.
+    /// Durably schedules a timer on this partition, enforcing all write fences
+    /// and cross-namespace timer ownership isolation.
     pub fn schedule_timer(
         &mut self,
         record: TimerRecord,
@@ -613,9 +614,17 @@ impl<S: StateStore> NamespacePartition<S> {
     ) -> Result<u64, PartitionMigrationError> {
         self.fence.check_namespace_mutation(record.namespace_id)?;
 
+        if let Err(owner) =
+            self.timers
+                .schedule_for_namespace(&mut self.store, now_ms, record.clone())?
+        {
+            return Err(NamespaceMigrationError::NamespaceMismatch {
+                expected: record.namespace_id,
+                found: owner,
+            }
+            .into());
+        }
         let hlc_ts = self.hlc.tick(now_ms.saturating_mul(1_000));
-        self.timers
-            .schedule(&mut self.store, now_ms, record.clone())?;
         let lsn = self.sync_lsn_after_store_write();
 
         self.wal_tail.push(WalDeltaEntry {
@@ -631,7 +640,7 @@ impl<S: StateStore> NamespacePartition<S> {
     }
 
     /// Durably cancels `timer_id` belonging to `namespace_id`, enforcing all
-    /// write fences.
+    /// write fences and cross-namespace timer ownership isolation.
     pub fn cancel_timer(
         &mut self,
         namespace_id: NamespaceId,
@@ -640,9 +649,11 @@ impl<S: StateStore> NamespacePartition<S> {
     ) -> Result<bool, PartitionMigrationError> {
         self.fence.check_namespace_mutation(namespace_id)?;
 
-        let hlc_ts = self.hlc.tick(now_ms.saturating_mul(1_000));
-        let existed = self.timers.cancel(&mut self.store, timer_id)?;
+        let existed = self
+            .timers
+            .cancel_for_namespace(&mut self.store, namespace_id, timer_id)?;
         if existed {
+            let hlc_ts = self.hlc.tick(now_ms.saturating_mul(1_000));
             let lsn = self.sync_lsn_after_store_write();
             self.wal_tail.push(WalDeltaEntry {
                 lsn,
@@ -825,7 +836,7 @@ impl<S: StateStore> NamespacePartition<S> {
         let cutover_lsn = self.current_lsn();
         let hlc_ts = self.hlc.tick(now_ms.saturating_mul(1_000));
         let sealed_refs: Vec<&SealedRunImage> =
-            self.sealed_runs.iter().map(|(_, img)| img).collect();
+            self.sealed_runs.iter().rev().map(|(_, img)| img).collect();
         let cfg = NamespaceExportConfig {
             data_table: Some(self.config.data_table),
             index_table: Some(self.config.index_table),
@@ -911,10 +922,13 @@ impl<S: StateStore> NamespacePartition<S> {
     /// Physically removes and unlinks all sealed run files belonging to
     /// namespaces recorded in [`DroppedNamespaces`], leaving every active
     /// namespace's sealed runs untouched.
+    ///
+    /// Hard-refused with [`FencedReadOnly`] if this partition is fenced read-only.
     pub fn compact_dropped_sealed_runs(
         &mut self,
         dir: Option<&dyn Dir>,
     ) -> Result<SealedReclaimReport, PartitionMigrationError> {
+        self.fence.read_only_mut().check_namespace_mutation()?;
         Ok(reclaim_dropped_sealed_runs(
             &mut self.sealed_runs,
             &self.dropped,
@@ -1004,7 +1018,7 @@ impl<S: StateStore> NamespacePartition<S> {
 
     fn sync_lsn_after_store_write(&mut self) -> u64 {
         let cur = self.store.position().0;
-        self.logical_lsn = self.logical_lsn.max(cur);
+        self.logical_lsn = self.logical_lsn.saturating_add(1).max(cur);
         self.logical_lsn
     }
 }
@@ -1194,7 +1208,15 @@ mod tests {
     use super::*;
     use zr_core::TableSpec;
     use zr_state::MemStore;
+    use zr_state::block::Op;
+    use zr_state::format::TableSettings;
     use zr_state::idem_store::{IDEM_TABLE_ID, idem_table_spec};
+    use zr_state::ns_migration::{NamespaceSnapshotChunk, encode_ns_internal_key};
+    use zr_state::run::{RunBuilder, RunSpec};
+    use zr_state::sealed_block::{
+        BlockContext, BlockScope, BlockSealError, BlockSealHeader, SEALED_BLOCK_OVERHEAD,
+        SEALED_NONCE_LEN, SEALED_TAG_LEN,
+    };
     use zr_state::timer_wheel::{TIMER_TABLE_ID, timer_table_spec};
 
     const DATA_TABLE: TableId = TableId(1);
@@ -1350,5 +1372,250 @@ mod tests {
             cell.get_data(ns, scope, b"k").unwrap().as_deref(),
             Some(b"v1".as_slice())
         );
+    }
+
+    struct TestSealer;
+
+    impl BlockSealer for TestSealer {
+        fn seal_block(
+            &self,
+            scope: BlockScope,
+            _context: BlockContext,
+            plaintext: &[u8],
+        ) -> Result<Vec<u8>, BlockSealError> {
+            let hdr = BlockSealHeader::new(scope.namespace_id, scope.key_scope, 1, 1);
+            let mut out = Vec::with_capacity(SEALED_BLOCK_OVERHEAD + plaintext.len());
+            out.extend_from_slice(&hdr.encode_framed());
+            out.extend_from_slice(&[0x11u8; SEALED_NONCE_LEN]);
+            for &b in plaintext {
+                out.push(b ^ 0x5A);
+            }
+            out.extend_from_slice(&[0xA5u8; SEALED_TAG_LEN]);
+            Ok(out)
+        }
+
+        fn open_block(
+            &self,
+            _context: BlockContext,
+            sealed: &[u8],
+            out: &mut [u8],
+        ) -> Result<BlockSealHeader, BlockSealError> {
+            if sealed.len() < SEALED_BLOCK_OVERHEAD {
+                return Err(BlockSealError::CorruptFrame("too short"));
+            }
+            let (hdr, rest) = BlockSealHeader::decode_framed(sealed)?;
+            let ct_len = rest.len() - SEALED_NONCE_LEN - SEALED_TAG_LEN;
+            if out.len() != ct_len {
+                return Err(BlockSealError::BufferLength {
+                    expected: ct_len,
+                    actual: out.len(),
+                });
+            }
+            let ct = &rest[SEALED_NONCE_LEN..SEALED_NONCE_LEN + ct_len];
+            for (dst, &src) in out.iter_mut().zip(ct.iter()) {
+                *dst = src ^ 0x5A;
+            }
+            Ok(hdr)
+        }
+
+        fn needs_reencrypt(&self, _header: &BlockSealHeader) -> bool {
+            false
+        }
+
+        fn active_gen(&self, _scope: BlockScope) -> Result<u32, BlockSealError> {
+            Ok(1)
+        }
+    }
+
+    fn build_sealed_run(
+        ns: NamespaceId,
+        scope: KeyScopeId,
+        file_boundary: u64,
+        key: &[u8],
+        value: &[u8],
+        sealer: &TestSealer,
+    ) -> SealedRunImage {
+        let settings = Settings {
+            block_size: 4096,
+            tables: vec![TableSettings::records(DATA_TABLE.0)],
+            ..Settings::default()
+        };
+        let spec = RunSpec {
+            id: FileId::new(file_boundary, 0, 0).unwrap(),
+            level: 0,
+            last_level: false,
+            last: true,
+            first_position: file_boundary,
+            last_position: file_boundary,
+            inputs: Vec::new(),
+        };
+        let mut builder = RunBuilder::with_capacity(spec, &settings, 16 * 1024);
+        let ikey = encode_ns_internal_key(DATA_TABLE, ns, scope, key);
+        builder.add(Op::Put, &ikey, value).unwrap();
+        builder
+            .finish_sealed(BlockScope::new(ns, scope), sealer)
+            .unwrap()
+    }
+
+    #[test]
+    fn cancel_and_schedule_timer_enforce_cross_namespace_ownership() {
+        let mut cell = make_partition(1);
+        let ns_a = NamespaceId::new(1);
+        let ns_b = NamespaceId::new(2);
+
+        cell.schedule_timer(
+            TimerRecord::new(2_000, 7, ns_b, b"k".to_vec(), b"p-b".to_vec()),
+            1_000,
+        )
+        .unwrap();
+
+        // ns_a must not cancel or clobber ns_b's timer 7.
+        assert!(!cell.cancel_timer(ns_a, 7, 1_100).unwrap());
+        assert!(cell.wal_delta_after(ns_a, 0).is_empty());
+        assert!(matches!(
+            cell.schedule_timer(
+                TimerRecord::new(3_000, 7, ns_a, b"k".to_vec(), b"p-a".to_vec()),
+                1_100,
+            ),
+            Err(PartitionMigrationError::Migration(
+                NamespaceMigrationError::NamespaceMismatch { expected, found }
+            )) if expected == ns_a && found == ns_b
+        ));
+        assert_eq!(cell.list_timers(ns_b, 10).unwrap().len(), 1);
+        assert_eq!(cell.list_timers(ns_b, 10).unwrap()[0].payload, b"p-b");
+
+        // ns_b can cancel its own timer cleanly.
+        assert!(cell.cancel_timer(ns_b, 7, 1_200).unwrap());
+        assert!(cell.list_timers(ns_b, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn timer_deltas_after_high_lsn_import_advance_monotonically_above_cutover() {
+        let mut src = make_partition(1);
+        let mut dst = make_partition(2);
+        let ns = NamespaceId::new(42);
+        let scope = KeyScopeId::new(1);
+
+        // Advance source LSN far ahead of fresh target's `store.position()`.
+        for i in 0..20u64 {
+            src.put_data(
+                ns,
+                scope,
+                format!("k-{i}").as_bytes(),
+                b"val",
+                None,
+                b"",
+                1_000 + i,
+            )
+            .unwrap();
+        }
+        src.schedule_timer(
+            TimerRecord::new(2_000, 1, ns, b"t1".to_vec(), b"p1".to_vec()),
+            1_050,
+        )
+        .unwrap();
+
+        let snap1 = src.export_namespace(ns, 1_100, None).unwrap();
+        assert!(snap1.header.cutover_lsn >= 21);
+
+        dst.import_namespace(ns, &snap1, &[], 1_100).unwrap();
+        let cutover2 = dst
+            .export_namespace(ns, 1_200, None)
+            .unwrap()
+            .header
+            .cutover_lsn;
+        assert_eq!(cutover2, dst.current_lsn());
+
+        // Timer mutations on `dst` after importing from a higher-LSN source must
+        // all receive strictly increasing LSNs > `cutover2`.
+        let lsn_sched = dst
+            .schedule_timer(
+                TimerRecord::new(3_000, 2, ns, b"t2".to_vec(), b"p2".to_vec()),
+                1_300,
+            )
+            .unwrap();
+        let drain = dst
+            .tick_timers(2_000, || 0, TimerBudgetConfig::default(), |_| {})
+            .unwrap();
+        assert_eq!(drain.fired, 1);
+        let cancelled = dst.cancel_timer(ns, 2, 2_100).unwrap();
+        assert!(cancelled);
+
+        let deltas = dst.wal_delta_after(ns, cutover2);
+        assert_eq!(deltas.len(), 3);
+        assert_eq!(deltas[0].lsn, lsn_sched);
+        assert!(deltas[0].lsn > cutover2);
+        assert!(deltas[1].lsn > deltas[0].lsn);
+        assert!(deltas[2].lsn > deltas[1].lsn);
+        assert!(matches!(deltas[0].op, WalDeltaOp::ScheduleTimer(_)));
+        assert!(matches!(
+            deltas[1].op,
+            WalDeltaOp::CancelTimer { timer_id: 1 }
+        ));
+        assert!(matches!(
+            deltas[2].op,
+            WalDeltaOp::CancelTimer { timer_id: 2 }
+        ));
+    }
+
+    #[test]
+    fn export_namespace_prefers_newer_sealed_runs_over_older_ones() {
+        let mut cell = make_partition(1);
+        let ns = NamespaceId::new(7);
+        let scope = KeyScopeId::new(3);
+        let sealer = TestSealer;
+
+        // Register older run ("v1") first, then newer run ("v2") second.
+        let older = build_sealed_run(ns, scope, 1, b"acct", b"v1-old", &sealer);
+        let newer = build_sealed_run(ns, scope, 2, b"acct", b"v2-new", &sealer);
+        cell.register_sealed_run("run-1.srun".into(), older)
+            .unwrap();
+        cell.register_sealed_run("run-2.srun".into(), newer)
+            .unwrap();
+
+        let snap = cell.export_namespace(ns, 1_000, Some(&sealer)).unwrap();
+        let data_values: Vec<(&[u8], &[u8])> = snap
+            .chunks
+            .iter()
+            .filter_map(|c| match c {
+                NamespaceSnapshotChunk::KeyScopeData { key, value, .. } => {
+                    Some((key.as_slice(), value.as_slice()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            data_values,
+            vec![(b"acct".as_slice(), b"v2-new".as_slice())]
+        );
+    }
+
+    #[test]
+    fn compact_dropped_sealed_runs_is_gated_by_read_only_fence() {
+        let mut cell = make_partition(1);
+        let ns = NamespaceId::new(8);
+        let scope = KeyScopeId::new(4);
+        let sealer = TestSealer;
+
+        let img = build_sealed_run(ns, scope, 1, b"k", b"v", &sealer);
+        cell.register_sealed_run("drop-me.srun".into(), img)
+            .unwrap();
+        cell.drop_namespace(ns, None).unwrap();
+
+        // Hard read-only fence must refuse destructive sealed-run compaction/unlinks.
+        assert_eq!(cell.fence_read_only(5), Ok(5));
+        assert!(matches!(
+            cell.compact_dropped_sealed_runs(None),
+            Err(PartitionMigrationError::Fence(WriteFenceRefusal::ReadOnly(
+                FencedReadOnly { fenced_epoch: 5 }
+            )))
+        ));
+        assert_eq!(cell.sealed_runs().len(), 1);
+
+        // After unfencing at a higher epoch, compaction reclaims the dropped run.
+        assert_eq!(cell.unfence_read_only(6), Ok(6));
+        let reclaim = cell.compact_dropped_sealed_runs(None).unwrap();
+        assert_eq!(reclaim.runs_removed, 1);
+        assert!(cell.sealed_runs().is_empty());
     }
 }

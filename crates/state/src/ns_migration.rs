@@ -28,7 +28,9 @@ use crate::block::Op;
 use crate::disk::encode_key;
 use crate::erase;
 use crate::format::{FileId, FormatError, Settings, table_of};
-use crate::idem_store::{IdemRecord, TtlIdempotencyStore, decode_idem_exp_key, decode_idem_key};
+use crate::idem_store::{
+    IDEM_KEY_PREFIX, IdemRecord, TtlIdempotencyStore, decode_idem_exp_key, decode_idem_key,
+};
 use crate::prefix_index::{IDX_KEY_PREFIX, PrefixKey, PrefixMemTable, PrefixScan, PrefixScratch};
 use crate::run::{Blocks, BuiltRun, Run, RunBuilder, RunError, RunSpec};
 use crate::sealed_block::{
@@ -977,6 +979,16 @@ pub fn import_namespace_snapshot<S: StateStore>(
                         found: rec.namespace_id,
                     });
                 }
+                if entry.lsn > header.cutover_lsn
+                    && let Some((_, owner)) =
+                        target_wheel.lookup_owner(target_store, rec.timer_id)?
+                    && owner != namespace_id
+                {
+                    return Err(NamespaceMigrationError::NamespaceMismatch {
+                        expected: namespace_id,
+                        found: owner,
+                    });
+                }
                 rec.encode_into(&mut scratch_timer)?;
             }
             WalDeltaOp::PutIndex { key, .. } | WalDeltaOp::DeleteIndex { key, .. } => {
@@ -997,8 +1009,9 @@ pub fn import_namespace_snapshot<S: StateStore>(
         }
     }
 
-    // 3. Pre-encode all snapshot durable timers so encoding failures cannot
-    //    leave a partial load in `target_store`.
+    // 3. Pre-validate timer ownership and pre-encode all snapshot durable
+    //    timers so ownership conflicts or encoding failures cannot leave a
+    //    partial load in `target_store`.
     let body = &chunks[..chunks.len() - 1];
     let mut encoded_timers: Vec<(
         [u8; TIMER_KEY_LEN],
@@ -1006,10 +1019,24 @@ pub fn import_namespace_snapshot<S: StateStore>(
         [u8; 8],
         Vec<u8>,
     )> = Vec::with_capacity(header.timer_count as usize);
+    let mut stale_timer_keys: Vec<[u8; TIMER_KEY_LEN]> = Vec::new();
     let mut idem_records: Vec<IdemRecord> = Vec::with_capacity(header.idem_count as usize);
     for chunk in body {
         match chunk {
             NamespaceSnapshotChunk::DurableTimer { record } => {
+                if let Some((old_fire_at_ms, owner)) =
+                    target_wheel.lookup_owner(target_store, record.timer_id)?
+                {
+                    if owner != namespace_id {
+                        return Err(NamespaceMigrationError::NamespaceMismatch {
+                            expected: namespace_id,
+                            found: owner,
+                        });
+                    }
+                    if old_fire_at_ms != record.fire_at_ms {
+                        stale_timer_keys.push(encode_timer_key(old_fire_at_ms, record.timer_id));
+                    }
+                }
                 let mut val = Vec::new();
                 record.encode_into(&mut val)?;
                 encoded_timers.push((
@@ -1084,6 +1111,9 @@ pub fn import_namespace_snapshot<S: StateStore>(
             }
         }
 
+        for stale_key in &stale_timer_keys {
+            writer.delete(timer_table, stale_key);
+        }
         for (t_key, id_key, fire_ms_bytes, val) in &encoded_timers {
             writer.put(timer_table, t_key, val);
             writer.put(timer_table, id_key, fire_ms_bytes);
@@ -1183,10 +1213,17 @@ pub fn import_namespace_snapshot<S: StateStore>(
                 target_store.publish();
             }
             WalDeltaOp::ScheduleTimer(record) => {
-                target_wheel.schedule(target_store, now_ms, record.clone())?;
+                if let Err(owner) =
+                    target_wheel.schedule_for_namespace(target_store, now_ms, record.clone())?
+                {
+                    return Err(NamespaceMigrationError::NamespaceMismatch {
+                        expected: namespace_id,
+                        found: owner,
+                    });
+                }
             }
             WalDeltaOp::CancelTimer { timer_id } => {
-                let _ = target_wheel.cancel(target_store, *timer_id)?;
+                let _ = target_wheel.cancel_for_namespace(target_store, namespace_id, *timer_id)?;
             }
         }
 
@@ -1364,6 +1401,57 @@ impl DroppedNamespaces {
             return self.is_dropped(ns);
         }
         false
+    }
+
+    /// Returns `true` if the half-open internal-key range `[start, end)` lies
+    /// strictly within namespaces marked dropped so every key covered by the
+    /// range belongs exclusively to dropped namespaces.
+    pub fn matches_internal_range(&self, start: &[u8], end: &[u8]) -> bool {
+        if self.dropped.is_empty() || start >= end {
+            return false;
+        }
+        let (Some(start_table), Some(end_table)) = (table_of(start), table_of(end)) else {
+            return false;
+        };
+        if start_table != end_table {
+            return false;
+        }
+        let su = &start[2..];
+        let eu = &end[2..];
+        self.user_range_within_dropped(su, eu, NS_DATA_PREFIX)
+            || self.user_range_within_dropped(su, eu, IDX_KEY_PREFIX)
+            || self.user_range_within_dropped(su, eu, IDEM_KEY_PREFIX)
+    }
+
+    fn user_range_within_dropped(&self, start: &[u8], end: &[u8], prefix: &[u8]) -> bool {
+        let header_len = prefix.len() + NamespaceId::ENCODED_LEN;
+        if start.len() < header_len || &start[..prefix.len()] != prefix {
+            return false;
+        }
+        let Some(mut cur_ns) = NamespaceId::from_slice(&start[prefix.len()..header_len]) else {
+            return false;
+        };
+        let mut bound = Vec::with_capacity(header_len);
+        loop {
+            if !self.is_dropped(cur_ns) {
+                return false;
+            }
+            if let Some(next_raw) = cur_ns.get().checked_add(1) {
+                bound.clear();
+                bound.extend_from_slice(prefix);
+                bound.extend_from_slice(&next_raw.to_be_bytes());
+                if end <= bound.as_slice() {
+                    return true;
+                }
+                cur_ns = NamespaceId::new(next_raw);
+            } else {
+                bound.clear();
+                bound.extend_from_slice(prefix);
+                bound.extend_from_slice(&cur_ns.to_be_bytes());
+                let mut hi = Vec::new();
+                return PrefixKey::exclusive_upper_bound(&bound, &mut hi) && end <= hi.as_slice();
+            }
+        }
     }
 
     /// Returns `true` if the `(internal_key, value)` entry belongs to a dropped
@@ -1568,11 +1656,13 @@ pub fn compact_dropping_namespaces(
         }
     }
 
-    if !drop_tombstones {
-        for (start, end) in &all_ranges {
-            if !dropped.matches_internal_key(start) {
-                builder.add_range(start, end)?;
-            }
+    // Retain all range tombstones whenever `!drop_tombstones` so lower-level keys
+    // can never resurrect; when `drop_tombstones` is set, only drop ranges whose
+    // bounds lie strictly within dropped namespaces (never dropping ranges that
+    // span into active namespaces).
+    for (start, end) in &all_ranges {
+        if !drop_tombstones || !dropped.matches_internal_range(start, end) {
+            builder.add_range(start, end)?;
         }
     }
 
@@ -2055,5 +2145,335 @@ mod tests {
         assert!(rep.output_bytes < rep.input_bytes);
         assert!(rep.bytes_reclaimed > 0);
         assert!(rep.output.is_some());
+    }
+
+    #[test]
+    fn import_isolates_cross_namespace_timer_ownership_for_snapshot_and_deltas() {
+        let mut src = make_store();
+        let mut src_wheel = DiskTimerWheel::new(TimerWheelConfig::default());
+        let src_idem = TtlIdempotencyStore::new(TtlIdemConfig::default());
+
+        let ns_a = NamespaceId::new(10);
+        let ns_b = NamespaceId::new(20);
+        let sc = KeyScopeId::new(1);
+
+        {
+            let w = src.record(Lsn(1)).unwrap();
+            w.put(DATA_TABLE, &encode_ns_data_key(ns_a, sc, b"k1"), b"v1");
+            src.publish();
+        }
+        src_wheel
+            .schedule(
+                &mut src,
+                1_000,
+                TimerRecord::new(5_000, 101, ns_a, b"k1".to_vec(), b"t-a".to_vec()),
+            )
+            .unwrap();
+
+        let snap_colliding = export_namespace_snapshot(
+            ns_a,
+            &src,
+            &src_wheel,
+            &src_idem,
+            &NamespaceExportConfig {
+                data_table: Some(DATA_TABLE),
+                index_table: Some(IDX_TABLE),
+                sealed_runs: &[],
+                sealer: None,
+                index_memtables: &[],
+                now_ms: 1_500,
+                cutover_lsn: 10,
+                hlc_ts: HlcTimestamp::new(1_500_000, 1, 1),
+            },
+        )
+        .unwrap();
+
+        // Target already has foreign timers 101 and 303 owned by `ns_b`.
+        let mut dst = make_store();
+        let mut dst_wheel = DiskTimerWheel::new(TimerWheelConfig::default());
+        let mut dst_idem = TtlIdempotencyStore::new(TtlIdemConfig::default());
+        dst_wheel
+            .schedule(
+                &mut dst,
+                1_000,
+                TimerRecord::new(5_000, 101, ns_b, b"b1".to_vec(), b"stay-101".to_vec()),
+            )
+            .unwrap();
+        dst_wheel
+            .schedule(
+                &mut dst,
+                1_000,
+                TimerRecord::new(6_000, 303, ns_b, b"b2".to_vec(), b"stay-303".to_vec()),
+            )
+            .unwrap();
+
+        // 1. Snapshot DurableTimer colliding with foreign timer 101 must fail atomically.
+        let err = import_namespace_snapshot(
+            ns_a,
+            &snap_colliding.header,
+            &snap_colliding.chunks,
+            &[],
+            &mut dst,
+            &mut dst_wheel,
+            &mut dst_idem,
+            1_500,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            NamespaceMigrationError::NamespaceMismatch {
+                expected,
+                found,
+            } if expected == ns_a && found == ns_b
+        ));
+        assert_eq!(
+            dst_wheel.lookup_owner(&dst, 101).unwrap(),
+            Some((5_000, ns_b))
+        );
+        let mut buf = Vec::new();
+        assert!(
+            !dst.version()
+                .get(DATA_TABLE, &encode_ns_data_key(ns_a, sc, b"k1"), &mut buf)
+                .unwrap()
+        );
+
+        // Export a snapshot with a non-colliding timer (202) to test WAL delta isolation.
+        src_wheel.cancel(&mut src, 101).unwrap();
+        src_wheel
+            .schedule(
+                &mut src,
+                1_000,
+                TimerRecord::new(5_500, 202, ns_a, b"k1".to_vec(), b"t-a2".to_vec()),
+            )
+            .unwrap();
+        let snap_clean = export_namespace_snapshot(
+            ns_a,
+            &src,
+            &src_wheel,
+            &src_idem,
+            &NamespaceExportConfig {
+                data_table: Some(DATA_TABLE),
+                index_table: Some(IDX_TABLE),
+                sealed_runs: &[],
+                sealer: None,
+                index_memtables: &[],
+                now_ms: 1_500,
+                cutover_lsn: 10,
+                hlc_ts: HlcTimestamp::new(1_500_000, 2, 1),
+            },
+        )
+        .unwrap();
+
+        // 2. WalDeltaOp::ScheduleTimer colliding with foreign timer 101 must fail atomically.
+        let bad_delta = vec![WalDeltaEntry {
+            lsn: 11,
+            namespace_id: ns_a,
+            hlc_ts: HlcTimestamp::new(1_500_100, 0, 1),
+            idempotency_key: None,
+            reply: Vec::new(),
+            idem_ttl_ms: None,
+            op: WalDeltaOp::ScheduleTimer(TimerRecord::new(
+                7_000,
+                101,
+                ns_a,
+                b"k1".to_vec(),
+                b"clobber".to_vec(),
+            )),
+        }];
+        let err = import_namespace_snapshot(
+            ns_a,
+            &snap_clean.header,
+            &snap_clean.chunks,
+            &bad_delta,
+            &mut dst,
+            &mut dst_wheel,
+            &mut dst_idem,
+            1_500,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            NamespaceMigrationError::NamespaceMismatch {
+                expected,
+                found,
+            } if expected == ns_a && found == ns_b
+        ));
+        assert_eq!(
+            dst_wheel.lookup_owner(&dst, 101).unwrap(),
+            Some((5_000, ns_b))
+        );
+
+        // 3. WalDeltaOp::CancelTimer for foreign timer 303 must leave ns_b's timer intact.
+        let cancel_foreign_delta = vec![WalDeltaEntry {
+            lsn: 12,
+            namespace_id: ns_a,
+            hlc_ts: HlcTimestamp::new(1_500_200, 0, 1),
+            idempotency_key: None,
+            reply: Vec::new(),
+            idem_ttl_ms: None,
+            op: WalDeltaOp::CancelTimer { timer_id: 303 },
+        }];
+        let rep = import_namespace_snapshot(
+            ns_a,
+            &snap_clean.header,
+            &snap_clean.chunks,
+            &cancel_foreign_delta,
+            &mut dst,
+            &mut dst_wheel,
+            &mut dst_idem,
+            1_500,
+        )
+        .unwrap();
+        assert_eq!(rep.timers_loaded, 1);
+        assert_eq!(
+            dst_wheel.lookup_owner(&dst, 303).unwrap(),
+            Some((6_000, ns_b))
+        );
+        assert_eq!(
+            dst_wheel.lookup_owner(&dst, 202).unwrap(),
+            Some((5_500, ns_a))
+        );
+    }
+
+    #[test]
+    fn compact_dropping_namespaces_retains_ranges_when_not_dropping_tombstones_or_spanning_active()
+    {
+        let settings = Settings {
+            block_size: 4096,
+            tables: vec![TableSettings::records(DATA_TABLE.0)],
+            ..Settings::default()
+        };
+        let ns_drop = NamespaceId::new(1);
+        let ns_keep = NamespaceId::new(2);
+        let ns_drop2 = NamespaceId::new(3);
+        let sc = KeyScopeId::new(7);
+
+        let r_dropped_start = encode_ns_internal_key(DATA_TABLE, ns_drop, sc, b"a");
+        let r_dropped_end = encode_ns_internal_key(DATA_TABLE, ns_drop, sc, b"m");
+        let r_spanning_start = encode_ns_internal_key(DATA_TABLE, ns_drop, sc, b"x");
+        let r_spanning_end = encode_ns_internal_key(DATA_TABLE, ns_keep, sc, b"d");
+
+        let spec1 = RunSpec {
+            id: FileId::new(1, 0, 0).unwrap(),
+            level: 0,
+            last_level: false,
+            last: true,
+            first_position: 1,
+            last_position: 100,
+            inputs: Vec::new(),
+        };
+        let mut builder = RunBuilder::with_capacity(spec1, &settings, 64 * 1024);
+        builder
+            .add(
+                Op::Put,
+                &encode_ns_internal_key(DATA_TABLE, ns_keep, sc, b"z"),
+                b"alive",
+            )
+            .unwrap();
+        builder.add_range(&r_dropped_start, &r_dropped_end).unwrap();
+        builder
+            .add_range(&r_spanning_start, &r_spanning_end)
+            .unwrap();
+        let built = builder.finish().unwrap();
+        let img = Image {
+            bytes: &built.image,
+            block_size: settings.block_size as usize,
+        };
+        let run = Run::open(
+            &img,
+            built.footer.id,
+            built.image.len() as u64,
+            settings.block_size as usize,
+            settings.parity,
+        )
+        .unwrap();
+
+        let mut dropped = DroppedNamespaces::new();
+        dropped.mark_dropped(ns_drop, 100);
+        dropped.mark_dropped(ns_drop2, 100);
+
+        // Verify range ownership predicate on full-namespace and cross-namespace ranges.
+        let ns_drop_lo = encode_key(DATA_TABLE, &ns_data_prefix(ns_drop));
+        let mut ns_drop_hi_u = Vec::new();
+        assert!(PrefixKey::exclusive_upper_bound(
+            &ns_data_prefix(ns_drop),
+            &mut ns_drop_hi_u
+        ));
+        let ns_drop_hi = encode_key(DATA_TABLE, &ns_drop_hi_u);
+        assert!(dropped.matches_internal_range(&ns_drop_lo, &ns_drop_hi));
+        assert!(dropped.matches_internal_range(&r_dropped_start, &r_dropped_end));
+        assert!(!dropped.matches_internal_range(&r_spanning_start, &r_spanning_end));
+        // Spanning across active ns_keep between dropped ns_drop and ns_drop2 must be false.
+        let ns_drop2_lo = encode_key(DATA_TABLE, &ns_data_prefix(ns_drop2));
+        assert!(!dropped.matches_internal_range(&ns_drop_lo, &ns_drop2_lo));
+
+        // 1. `!drop_tombstones`: BOTH range tombstones MUST be retained so lower levels
+        //    cannot resurrect deleted keys.
+        let spec_non_bottom = RunSpec {
+            id: FileId::new(2, 1, 0).unwrap(),
+            level: 1,
+            last_level: false,
+            last: true,
+            first_position: 1,
+            last_position: 100,
+            inputs: vec![built.footer.id],
+        };
+        let rep_keep = compact_dropping_namespaces(
+            &[(&run, &img)],
+            &dropped,
+            spec_non_bottom,
+            &settings,
+            false,
+        )
+        .unwrap();
+        let out_keep = rep_keep.output.expect("non-bottom compacted run");
+        let out_keep_img = Image {
+            bytes: &out_keep.image,
+            block_size: settings.block_size as usize,
+        };
+        let out_keep_run = Run::open(
+            &out_keep_img,
+            out_keep.footer.id,
+            out_keep.image.len() as u64,
+            settings.block_size as usize,
+            settings.parity,
+        )
+        .unwrap();
+        assert_eq!(
+            out_keep_run.ranges(),
+            &[
+                (r_dropped_start.clone(), r_dropped_end.clone()),
+                (r_spanning_start.clone(), r_spanning_end.clone()),
+            ]
+        );
+
+        // 2. `drop_tombstones == true`: drop the range strictly inside `ns_drop`,
+        //    but RETAIN the range spanning into active `ns_keep`.
+        let spec_bottom = RunSpec {
+            id: FileId::new(3, 1, 0).unwrap(),
+            level: 1,
+            last_level: true,
+            last: true,
+            first_position: 1,
+            last_position: 100,
+            inputs: vec![built.footer.id],
+        };
+        let rep_drop =
+            compact_dropping_namespaces(&[(&run, &img)], &dropped, spec_bottom, &settings, true)
+                .unwrap();
+        let out_drop = rep_drop.output.expect("bottom compacted run");
+        let out_drop_img = Image {
+            bytes: &out_drop.image,
+            block_size: settings.block_size as usize,
+        };
+        let out_drop_run = Run::open(
+            &out_drop_img,
+            out_drop.footer.id,
+            out_drop.image.len() as u64,
+            settings.block_size as usize,
+            settings.parity,
+        )
+        .unwrap();
+        assert_eq!(out_drop_run.ranges(), &[(r_spanning_start, r_spanning_end)]);
     }
 }

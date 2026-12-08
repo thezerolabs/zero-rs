@@ -596,13 +596,20 @@ impl TtlIdempotencyStore {
 
         // If RAM capacity is 0, write directly to `zr-state` spillover.
         if self.config.ram_capacity == 0 {
-            self.spill_to_store(store, namespace_id, &key_32, expires_at_ms, lsn, reply)?;
-            self.bloom.insert(namespace_id, &key_32);
+            let replaced =
+                self.spill_to_store(store, namespace_id, &key_32, expires_at_ms, lsn, reply)?;
+            if !replaced {
+                self.bloom.insert(namespace_id, &key_32);
+            }
             return Ok(());
         }
 
         // Update in place if this key is already resident in the hot RAM ring.
         if let Ok((_, slot_idx)) = self.find_ram_probe(namespace_id, &key_32) {
+            let old_exp = self.ring[slot_idx as usize].expires_at_ms;
+            if expires_at_ms < old_exp && self.spilled_count > 0 {
+                let _ = self.delete_shadowed_spilled_entry(store, namespace_id, &key_32)?;
+            }
             let slot = &mut self.ring[slot_idx as usize];
             self.ram_reply_bytes = self.ram_reply_bytes.saturating_sub(slot.reply.len());
             slot.expires_at_ms = expires_at_ms;
@@ -611,6 +618,10 @@ impl TtlIdempotencyStore {
             self.ram_reply_bytes = self.ram_reply_bytes.saturating_add(slot.reply.len());
             return Ok(());
         }
+
+        // Delete any older shadowed spillover entry for this key so a shorter-TTL
+        // RAM entry can never later resurrect a stale longer-TTL spillover copy.
+        let _ = self.delete_shadowed_spilled_entry(store, namespace_id, &key_32)?;
 
         // Rotate the next slot in the hot RAM ring.
         let cursor = self.ring_cursor;
@@ -623,23 +634,37 @@ impl TtlIdempotencyStore {
             if old_exp > now_ms {
                 // Unexpired entry rotates out of RAM -> spill durably into `zr-state`.
                 // Clone reply bytes only for the spill write, keeping the slot's
-                // buffer reusable; the Bloom count transfers from RAM to spillover.
+                // buffer reusable; the Bloom count transfers from RAM to spillover
+                // (or releases the duplicate RAM count when replacing an existing spill).
                 let old_reply = self.ring[cursor].reply.clone();
-                self.spill_to_store(store, old_ns, &old_key, old_exp, old_lsn, &old_reply)?;
+                let replaced =
+                    self.spill_to_store(store, old_ns, &old_key, old_exp, old_lsn, &old_reply)?;
+                if replaced {
+                    self.bloom.remove(old_ns, &old_key);
+                }
+                if let Ok((pos, _)) = self.find_ram_probe(old_ns, &old_key) {
+                    self.delete_ram_hash_at(pos);
+                }
+                self.ram_reply_bytes = self
+                    .ram_reply_bytes
+                    .saturating_sub(self.ring[cursor].reply.len());
+                self.ring[cursor].occupied = false;
+                self.ram_live -= 1;
             } else {
-                // Already expired: drop without touching disk and decrement Bloom.
+                // Already expired: drop from RAM, decrement Bloom, and clean up
+                // any shadowed spillover entry so it can never resurrect.
+                if let Ok((pos, _)) = self.find_ram_probe(old_ns, &old_key) {
+                    self.delete_ram_hash_at(pos);
+                }
+                self.ram_reply_bytes = self
+                    .ram_reply_bytes
+                    .saturating_sub(self.ring[cursor].reply.len());
+                self.ring[cursor].occupied = false;
+                self.ram_live -= 1;
                 self.bloom.remove(old_ns, &old_key);
                 self.stats.ram_expirations += 1;
+                let _ = self.delete_shadowed_spilled_entry(store, old_ns, &old_key)?;
             }
-
-            if let Ok((pos, _)) = self.find_ram_probe(old_ns, &old_key) {
-                self.delete_ram_hash_at(pos);
-            }
-            self.ram_reply_bytes = self
-                .ram_reply_bytes
-                .saturating_sub(self.ring[cursor].reply.len());
-            self.ring[cursor].occupied = false;
-            self.ram_live -= 1;
         }
 
         // Insert new entry into `ring[cursor]`.
@@ -694,7 +719,7 @@ impl TtlIdempotencyStore {
                     from_spillover: false,
                 }));
             }
-            // Lazy expiration in RAM.
+            // Lazy expiration in RAM (also clean up any shadowed spillover entry).
             self.delete_ram_hash_at(pos);
             self.ram_reply_bytes = self
                 .ram_reply_bytes
@@ -704,6 +729,7 @@ impl TtlIdempotencyStore {
             self.ram_live -= 1;
             self.bloom.remove(namespace_id, &key_32);
             self.stats.lazy_expirations += 1;
+            let _ = self.delete_shadowed_spilled_entry(store, namespace_id, &key_32)?;
             return Ok(None);
         }
 
@@ -1077,9 +1103,22 @@ impl TtlIdempotencyStore {
         expires_at_ms: u64,
         lsn: Lsn,
         reply: &[u8],
-    ) -> Result<(), StoreError> {
-        encode_value_into(expires_at_ms, lsn, reply, &mut self.scratch_val)?;
+    ) -> Result<bool, StoreError> {
         let idem_key = encode_idem_key(namespace_id, key_32);
+        let mut replaced = false;
+        let mut old_exp: Option<u64> = None;
+        if self.spilled_count > 0 {
+            self.scratch_val.clear();
+            if store
+                .version()
+                .get(self.config.table, &idem_key, &mut self.scratch_val)?
+            {
+                replaced = true;
+                old_exp = decode_value_expiry(&self.scratch_val);
+            }
+        }
+
+        encode_value_into(expires_at_ms, lsn, reply, &mut self.scratch_val)?;
         let exp_key = encode_idem_exp_key(expires_at_ms, key_32, namespace_id);
         let next_lsn = Lsn(store.position().0.saturating_add(1));
         let Some(writer) = store.record(next_lsn) else {
@@ -1087,12 +1126,59 @@ impl TtlIdempotencyStore {
                 "state store refused idempotency spillover write".into(),
             ));
         };
+        if let Some(prev_exp) = old_exp
+            && prev_exp != expires_at_ms
+        {
+            writer.delete(
+                self.config.table,
+                &encode_idem_exp_key(prev_exp, key_32, namespace_id),
+            );
+        }
         writer.put(self.config.table, &idem_key, &self.scratch_val);
         writer.put(self.config.table, &exp_key, &[]);
         store.publish();
-        self.spilled_count += 1;
+        if !replaced {
+            self.spilled_count += 1;
+        }
         self.stats.spilled_total += 1;
-        Ok(())
+        Ok(replaced)
+    }
+
+    fn delete_shadowed_spilled_entry<S: StateStore>(
+        &mut self,
+        store: &mut S,
+        namespace_id: NamespaceId,
+        key_32: &[u8; 32],
+    ) -> Result<bool, StoreError> {
+        if self.spilled_count == 0 || !self.bloom.may_contain(namespace_id, key_32) {
+            return Ok(false);
+        }
+        let idem_key = encode_idem_key(namespace_id, key_32);
+        self.scratch_val.clear();
+        if !store
+            .version()
+            .get(self.config.table, &idem_key, &mut self.scratch_val)?
+        {
+            return Ok(false);
+        }
+        let old_exp = decode_value_expiry(&self.scratch_val);
+        let next_lsn = Lsn(store.position().0.saturating_add(1));
+        let Some(writer) = store.record(next_lsn) else {
+            return Err(StoreError::Invalid(
+                "state store refused shadowed idempotency spillover deletion".into(),
+            ));
+        };
+        writer.delete(self.config.table, &idem_key);
+        if let Some(prev_exp) = old_exp {
+            writer.delete(
+                self.config.table,
+                &encode_idem_exp_key(prev_exp, key_32, namespace_id),
+            );
+        }
+        store.publish();
+        self.spilled_count = self.spilled_count.saturating_sub(1);
+        self.bloom.remove(namespace_id, key_32);
+        Ok(true)
     }
 
     fn clear_ram(&mut self) {
@@ -1256,9 +1342,11 @@ mod tests {
         idem.record(&mut store, ns, key_n(5), Lsn(6), b"k5", 160)
             .unwrap();
 
-        // Sweep expired keys at t=170: must delete stale exp(100) but KEEP new(250)!
+        // Old exp(100) was already cleaned up on reuse/replacement, so `spilled_count`
+        // does not leak, sweeping at t=170 reclaims 0, and new(250) stays intact!
+        assert_eq!(idem.spilled_count(), 1);
         let reclaimed = idem.expire_batch(&mut store, 170, 16).unwrap();
-        assert!(reclaimed >= 1);
+        assert_eq!(reclaimed, 0);
         let hit = idem.get(&mut store, ns, key_n(1), 170).unwrap().unwrap();
         assert_eq!(hit.reply, b"new");
         assert_eq!(hit.lsn, Lsn(4));
@@ -1294,5 +1382,141 @@ mod tests {
             assert!(hit.from_spillover);
             assert_eq!(hit.reply, b"ok");
         }
+    }
+
+    fn count_exp_keys(store: &MemStore) -> usize {
+        let mut count = 0usize;
+        let _ = store
+            .version()
+            .range(
+                IDEM_TABLE_ID,
+                KeyRange::between(IDEM_EXP_PREFIX, IDEM_EXP_END),
+                usize::MAX,
+                &mut |k, _| {
+                    if decode_idem_exp_key(k).is_some() {
+                        count += 1;
+                    }
+                },
+            )
+            .unwrap();
+        count
+    }
+
+    #[test]
+    fn spillover_replacement_does_not_leak_spilled_count_exp_keys_or_bloom() {
+        let mut store = MemStore::new(&[idem_table_spec(IDEM_TABLE_ID)]);
+        let cfg = TtlIdemConfig {
+            table: IDEM_TABLE_ID,
+            ram_capacity: 0,
+            ttl_ms: 1_000,
+            bloom_partitions: 4,
+            bloom_slice_counters: 128,
+        };
+        let mut idem = TtlIdempotencyStore::new(cfg);
+        let ns = NamespaceId::new(4);
+        let k = key_n(77);
+
+        for i in 0..5u64 {
+            idem.record_with_ttl(
+                &mut store,
+                ns,
+                k,
+                Lsn(i + 1),
+                format!("v-{i}").as_bytes(),
+                100 * i,
+                500 + i * 50,
+            )
+            .unwrap();
+            assert_eq!(idem.spilled_count(), 1);
+            assert_eq!(count_exp_keys(&store), 1);
+        }
+
+        // Latest value is served and after its expiry both `spilled_count` and
+        // the Bloom counters drop cleanly back to zero.
+        let hit = idem.get(&mut store, ns, k, 900).unwrap().unwrap();
+        assert_eq!(hit.reply, b"v-4");
+        let reclaimed = idem.expire_batch(&mut store, 2_000, 16).unwrap();
+        assert_eq!(reclaimed, 1);
+        assert_eq!(idem.spilled_count(), 0);
+        assert_eq!(count_exp_keys(&store), 0);
+        assert!(!idem.bloom.may_contain(ns, &k));
+    }
+
+    #[test]
+    fn shorter_ttl_ram_overwrite_never_resurrects_stale_longer_ttl_spillover() {
+        let mut store = MemStore::new(&[idem_table_spec(IDEM_TABLE_ID)]);
+        let cfg = TtlIdemConfig {
+            table: IDEM_TABLE_ID,
+            ram_capacity: 2,
+            ttl_ms: 10_000,
+            bloom_partitions: 4,
+            bloom_slice_counters: 128,
+        };
+        let mut idem = TtlIdempotencyStore::new(cfg);
+        let ns = NamespaceId::new(12);
+
+        // Case 1: Lazy RAM expiration after overwriting a longer-TTL spilled entry.
+        idem.record_with_ttl(&mut store, ns, key_n(1), Lsn(1), b"stale-long", 0, 10_000)
+            .unwrap();
+        idem.record_with_ttl(&mut store, ns, key_n(2), Lsn(2), b"k2", 10, 10_000)
+            .unwrap();
+        idem.record_with_ttl(&mut store, ns, key_n(3), Lsn(3), b"k3", 20, 10_000)
+            .unwrap();
+        assert_eq!(idem.spilled_count(), 1);
+
+        // Overwrite key 1 with a shorter TTL (expires at 150) while key 1 is on disk.
+        idem.record_with_ttl(&mut store, ns, key_n(1), Lsn(4), b"short-new", 100, 50)
+            .unwrap();
+        assert_eq!(idem.spilled_count(), 1); // key 2 spilled when key 1 entered RAM; old key 1 deleted.
+        assert_eq!(
+            idem.get(&mut store, ns, key_n(1), 120)
+                .unwrap()
+                .unwrap()
+                .reply,
+            b"short-new"
+        );
+
+        // Past t=150 (but well before t=10_000): lazy expiry must NOT resurrect `stale-long`!
+        assert!(idem.get(&mut store, ns, key_n(1), 200).unwrap().is_none());
+        assert!(idem.get(&mut store, ns, key_n(1), 201).unwrap().is_none());
+        assert!(idem.peek(&store, ns, key_n(1), 201).unwrap().is_none());
+        let mut raw = Vec::new();
+        assert!(
+            !store
+                .version()
+                .get(IDEM_TABLE_ID, &encode_idem_key(ns, &key_n(1)), &mut raw)
+                .unwrap()
+        );
+        assert_eq!(idem.spilled_count(), 1);
+        assert_eq!(count_exp_keys(&store), 1);
+
+        // Case 2: RAM ring rotation drop of an expired shorter-TTL entry must also
+        // never resurrect an older longer-TTL spillover copy.
+        idem.record_with_ttl(&mut store, ns, key_n(10), Lsn(10), b"old-10", 300, 10_000)
+            .unwrap();
+        idem.record_with_ttl(&mut store, ns, key_n(11), Lsn(11), b"k11", 310, 10_000)
+            .unwrap();
+        idem.record_with_ttl(&mut store, ns, key_n(12), Lsn(12), b"k12", 320, 10_000)
+            .unwrap();
+        // Overwrite spilled key 10 with a shorter TTL (expires at 450).
+        idem.record_with_ttl(&mut store, ns, key_n(10), Lsn(13), b"short-10", 400, 50)
+            .unwrap();
+        // Rotate past expired key 10 at t=500 without calling `get` first.
+        idem.record_with_ttl(&mut store, ns, key_n(13), Lsn(14), b"k13", 500, 10_000)
+            .unwrap();
+        idem.record_with_ttl(&mut store, ns, key_n(14), Lsn(15), b"k14", 510, 10_000)
+            .unwrap();
+
+        assert!(idem.get(&mut store, ns, key_n(10), 520).unwrap().is_none());
+        assert!(idem.peek(&store, ns, key_n(10), 520).unwrap().is_none());
+        raw.clear();
+        assert!(
+            !store
+                .version()
+                .get(IDEM_TABLE_ID, &encode_idem_key(ns, &key_n(10)), &mut raw)
+                .unwrap()
+        );
+        assert_eq!(idem.spilled_count(), 4);
+        assert_eq!(count_exp_keys(&store), 4);
     }
 }
