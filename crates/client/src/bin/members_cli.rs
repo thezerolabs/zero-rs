@@ -1864,74 +1864,132 @@ fn wait_for_epoch_and_condition(
     deadline: Instant,
     check: impl Fn(&[MemberEntry]) -> bool,
 ) -> Result<JsonVal, (i32, String)> {
+    const PER_POLL_TIMEOUT: Duration = Duration::from_secs(5);
     let mut addr = start_addr.to_string();
+    let mut known_addrs: Vec<String> = vec![start_addr.to_string()];
     let mut retired_addrs: Vec<String> = Vec::new();
     let mut idle_primary_polls: u32 = 0;
+    let mut non_primary_polls: u32 = 0;
+    let mut last_snap: Option<String> = None;
+    let mut last_err: Option<String> = None;
+    let next_candidate = |cur: &str, known: &[String], retired: &[String]| -> String {
+        let active: Vec<&String> = known
+            .iter()
+            .filter(|a| !retired.iter().any(|r| r == *a))
+            .collect();
+        if active.is_empty() {
+            return start_addr.to_string();
+        }
+        let pos = active.iter().position(|a| a.as_str() == cur);
+        match pos {
+            Some(i) => active[(i + 1) % active.len()].clone(),
+            None => active[0].clone(),
+        }
+    };
+    let format_last_state = |snap: &Option<String>, err: &Option<String>| -> String {
+        match (snap, err) {
+            (Some(s), Some(e)) => format!("{s}; {e}"),
+            (Some(s), None) => s.clone(),
+            (None, Some(e)) => e.clone(),
+            (None, None) => "no response observed".to_string(),
+        }
+    };
     loop {
-        let last_state;
-        match client.get_members(&addr, partition, deadline) {
+        let poll_deadline = deadline.min(Instant::now() + PER_POLL_TIMEOUT);
+        match client.get_members(&addr, partition, poll_deadline) {
             Ok(snap) => {
-                last_state = format!("last snapshot from {addr}: {}", snap.to_json());
+                last_snap = Some(format!("last snapshot from {addr}: {}", snap.to_json()));
                 if let Some(rec) = snap.get("record")
                     && let Ok(members) = parse_members_from_record(rec)
                 {
+                    for m in &members {
+                        if let Some(adm) = m.addr("admin")
+                            && !known_addrs.iter().any(|a| a == adm)
+                        {
+                            known_addrs.push(adm.to_string());
+                        }
+                    }
                     let ep = snap.u32_field("epoch").unwrap_or(0);
                     let durable = snap.u32_field("durable_epoch").unwrap_or(0);
                     if ep >= min_epoch && durable >= min_epoch && check(&members) {
                         return Ok(snap);
                     }
-                    let primary_idle = ep < min_epoch
-                        && snap.str_field("consensus_role") == Some("primary")
-                        && snap
-                            .get("pending")
-                            .is_none_or(|v| matches!(v, JsonVal::Null))
-                        && snap
-                            .get("open_entry")
-                            .is_none_or(|v| matches!(v, JsonVal::Null));
-                    if primary_idle {
-                        idle_primary_polls = idle_primary_polls.saturating_add(1);
-                        if idle_primary_polls >= 4
-                            && let Some(body) = resubmit_body
-                        {
-                            idle_primary_polls = 0;
-                            if let Ok((next_addr, _)) = submit_change_following_leader(
-                                client, &addr, partition, body, deadline,
-                            ) {
-                                addr = next_addr;
-                            }
+                    if snap.str_field("state") == Some("retired") {
+                        idle_primary_polls = 0;
+                        non_primary_polls = 0;
+                        if !retired_addrs.iter().any(|r| r == &addr) {
+                            retired_addrs.push(addr.clone());
                         }
+                        addr = next_candidate(&addr, &known_addrs, &retired_addrs);
                     } else {
-                        idle_primary_polls = 0;
-                    }
-                    if let Some(leader_admin) = snap.str_field("leader_admin")
-                        && leader_admin != addr
-                        && !retired_addrs.iter().any(|r| r == leader_admin)
-                    {
-                        addr = leader_admin.to_string();
-                        idle_primary_polls = 0;
+                        let is_primary = snap.str_field("consensus_role") == Some("primary");
+                        let primary_idle = ep < min_epoch
+                            && is_primary
+                            && snap
+                                .get("pending")
+                                .is_none_or(|v| matches!(v, JsonVal::Null))
+                            && snap
+                                .get("open_entry")
+                                .is_none_or(|v| matches!(v, JsonVal::Null));
+                        if primary_idle {
+                            idle_primary_polls = idle_primary_polls.saturating_add(1);
+                            if idle_primary_polls >= 4
+                                && let Some(body) = resubmit_body
+                            {
+                                idle_primary_polls = 0;
+                                if let Ok((next_addr, _)) = submit_change_following_leader(
+                                    client, &addr, partition, body, deadline,
+                                ) {
+                                    if !known_addrs.iter().any(|a| a == &next_addr) {
+                                        known_addrs.push(next_addr.clone());
+                                    }
+                                    addr = next_addr;
+                                }
+                            }
+                        } else {
+                            idle_primary_polls = 0;
+                        }
+                        if let Some(leader_admin) = snap.str_field("leader_admin")
+                            && leader_admin != addr
+                            && !retired_addrs.iter().any(|r| r == leader_admin)
+                        {
+                            if !known_addrs.iter().any(|a| a == leader_admin) {
+                                known_addrs.push(leader_admin.to_string());
+                            }
+                            addr = leader_admin.to_string();
+                            idle_primary_polls = 0;
+                            non_primary_polls = 0;
+                        } else if !is_primary {
+                            non_primary_polls = non_primary_polls.saturating_add(1);
+                            if non_primary_polls >= 4 {
+                                non_primary_polls = 0;
+                                addr = next_candidate(&addr, &known_addrs, &retired_addrs);
+                            }
+                        } else {
+                            non_primary_polls = 0;
+                        }
                     }
                 } else {
                     idle_primary_polls = 0;
+                    non_primary_polls = 0;
                     if !retired_addrs.iter().any(|r| r == &addr) {
                         retired_addrs.push(addr.clone());
                     }
-                    if addr != start_addr {
-                        addr = start_addr.to_string();
-                    }
+                    addr = next_candidate(&addr, &known_addrs, &retired_addrs);
                 }
             }
             Err(e) => {
                 let expired = is_deadline_timeout(&e, deadline);
-                last_state = format!("last error from {addr}: {}", e.1);
+                last_err = Some(format!("last error from {addr}: {}", e.1));
                 idle_primary_polls = 0;
-                if addr != start_addr {
-                    addr = start_addr.to_string();
-                }
+                non_primary_polls = 0;
+                addr = next_candidate(&addr, &known_addrs, &retired_addrs);
                 if expired {
+                    let detail = format_last_state(&last_snap, &last_err);
                     return Err((
                         EXIT_REFUSED,
                         format!(
-                            "timed out waiting for partition {partition} to adopt epoch >= {min_epoch} ({last_state})"
+                            "timed out waiting for partition {partition} to adopt epoch >= {min_epoch} ({detail})"
                         ),
                     ));
                 }
@@ -1939,10 +1997,11 @@ fn wait_for_epoch_and_condition(
         }
         sleep_bounded(Duration::from_millis(30), deadline);
         if Instant::now() >= deadline {
+            let detail = format_last_state(&last_snap, &last_err);
             return Err((
                 EXIT_REFUSED,
                 format!(
-                    "timed out waiting for partition {partition} to adopt epoch >= {min_epoch} ({last_state})"
+                    "timed out waiting for partition {partition} to adopt epoch >= {min_epoch} ({detail})"
                 ),
             ));
         }
