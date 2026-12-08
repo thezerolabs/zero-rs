@@ -1261,8 +1261,8 @@ impl SimExceptionRouter {
 fn derive_key_bytes(seed: u64, key_id: u32) -> [u8; 32] {
     let mut rng = Rng::new(seed ^ (u64::from(key_id).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
     let mut out = [0u8; 32];
-    for chunk in out.chunks_exact_mut(8) {
-        chunk.copy_from_slice(&rng.next_u64().to_le_bytes());
+    for chunk in out.as_chunks_mut::<8>().0 {
+        *chunk = rng.next_u64().to_le_bytes();
     }
     out
 }
@@ -2041,11 +2041,10 @@ fn run_stage_b(seed: u64, rule: PartitionRule, victim_idx: usize) -> StageBResul
         Some(&[10u64][..])
     );
     assert!(
-        engine
+        !engine
             .state()
             .fired_timers
-            .get(&tenant_key(victim, "acct"))
-            .is_none(),
+            .contains_key(&tenant_key(victim, "acct")),
         "erased scope timer 20 must never fire"
     );
     // Advance tip_lsn to include the TimerApplied record.
