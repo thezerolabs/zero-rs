@@ -9,13 +9,13 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Metric | Count |
 |---|---:|
 | Published crates | 32 |
-| Externally visible public items | 2544 |
+| Externally visible public items | 2550 |
 | Public `enum` types | 320 |
-| Public `struct` types with public fields | 541 |
+| Public `struct` types with public fields | 544 |
 | Decisions — `non_exhaustive` (enums & public-field structs) | 148 |
 | Decisions — `private-constructor` (public-field structs) | 6 |
-| Decisions — `frozen` (enums & public-field structs) | 707 |
-| Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 362 |
+| Decisions — `frozen` (enums & public-field structs) | 710 |
+| Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 363 |
 
 ## Stability Rules
 
@@ -1685,6 +1685,10 @@ Source root: `crates/sim/src/lib.rs` (63 public items).
 | `SINK_DIR` | const | — | constant |
 | `SNAP_DIR` | const | — | constant |
 | `ServedCounts` | struct | frozen | fixed value struct (20 pub fields) |
+| `ShippedClusterConfig` | struct | frozen | config/options struct (13 pub fields); construct via `new`/`calm` |
+| `ShippedClusterPlan` | struct | frozen | fixed value struct (11 pub fields) |
+| `ShippedClusterReport` | struct | frozen | stats/report struct (24 pub fields); read via field access |
+| `ShippedClusterWorld` | struct | opaque | opaque struct (private fields) |
 | `SimConfig` | struct | frozen | config/options struct (12 pub fields); construct via `Default`/`new` |
 | `SimError` | enum | frozen | error enum (6 variants) |
 | `SimNet` | struct | opaque | opaque struct (private fields) |
@@ -1715,6 +1719,8 @@ Source root: `crates/sim/src/lib.rs` (63 public items).
 | `run` | fn | — | function |
 | `run_cluster` | fn | — | function |
 | `run_served` | fn | — | function |
+| `run_shipped_blobs` | fn | — | function |
+| `run_shipped_cluster` | fn | — | function |
 
 ## `zero-rs-sinks`
 
