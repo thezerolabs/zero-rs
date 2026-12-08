@@ -956,7 +956,10 @@ fn a_data_directory_of_0_2_0_opens_reads_back_takes_new_records_and_opens_again(
         // Nothing went into a segment of 0.2.0, whose batches are not padded:
         // each is as 0.2.0 left it. Every batch of this build's segments is
         // padded to the write unit of the log's directory, so the next one
-        // starts on it (D294, D502).
+        // starts on it, but not past the end of its segment, after which the
+        // next one starts a segment of its own (D294, D502). Where the unit
+        // is larger than a segment, as a page of 16 KiB is larger than the
+        // segments of 4 KiB here, each batch is padded to the segment's end.
         let fixture = fixtures().join("data");
         for seq in &old[..old.len() - 1] {
             assert!(
@@ -965,17 +968,20 @@ fn a_data_directory_of_0_2_0_opens_reads_back_takes_new_records_and_opens_again(
             );
         }
         let unit = std_dir(&log_dir(&data, p)).write_unit();
+        let size = usize::try_from(x.segment_size).unwrap();
         let mut padded = 0;
         for seq in now
             .iter()
             .filter(|seq| segment_magic(&data, p, **seq) == *FORMAT_5)
         {
             let segment = segment_bytes(&data, p, *seq);
-            for (at, len) in batches_of_format_3(&segment) {
-                assert!(
-                    (at + len).is_multiple_of(unit),
-                    "p{p}: the batch at {at} of segment {seq} ends at {}, off the unit {unit}",
-                    at + len
+            for (at, len, pad) in batches_of_format_3(&segment) {
+                let end = (at + len - pad).next_multiple_of(unit).min(size);
+                assert_eq!(
+                    at + len,
+                    end,
+                    "p{p}: the batch at {at} of segment {seq} is not padded to the unit {unit} \
+                     or to the segment's end at {size}"
                 );
                 padded += 1;
             }
@@ -1516,16 +1522,17 @@ fn batches_of_format_1(segment: &[u8]) -> Vec<(usize, usize, u64)> {
 }
 
 /// The batches of a log segment of format 3, after its header of 64 bytes:
-/// where each starts and its length, padding included. The length of the
-/// padding is the high half of the flags in bytes 40 to 44 of a batch's
-/// header of 48 bytes.
-fn batches_of_format_3(segment: &[u8]) -> Vec<(usize, usize)> {
+/// where each starts, its length, padding included, and the length of its
+/// padding. The length of the padding is the high half of the flags in
+/// bytes 40 to 44 of a batch's header of 48 bytes.
+fn batches_of_format_3(segment: &[u8]) -> Vec<(usize, usize, usize)> {
     let u32_at = |at: usize| u32::from_le_bytes(segment[at..at + 4].try_into().unwrap());
     let mut batches = Vec::new();
     let mut at = 64;
     while at + 48 <= segment.len() && &segment[at..at + 4] == b"ZRB3" {
-        let len = 48 + u32_at(at + 32) as usize + (u32_at(at + 40) >> 16) as usize;
-        batches.push((at, len));
+        let pad = (u32_at(at + 40) >> 16) as usize;
+        let len = 48 + u32_at(at + 32) as usize + pad;
+        batches.push((at, len, pad));
         at += len;
     }
     batches
