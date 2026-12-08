@@ -815,9 +815,7 @@ impl UringRecvRing {
         {
             let mut st = pool.inner.lock_state();
             st.free_list.clear();
-            for slot in &mut st.slots {
-                *slot = SlotState::Provided;
-            }
+            st.slots.fill(SlotState::Provided);
             st.provided = usize::from(config.buf_count);
         }
 
@@ -1012,11 +1010,7 @@ impl UringRecvRing {
             i += usize::from(run_len);
         }
 
-        if let Err(err) = self.ring.submit() {
-            // Submission failed; kernel may not have consumed the queued SQEs,
-            // so propagate the error directly.
-            return Err(err);
-        }
+        self.ring.submit()?;
         {
             let mut st = self.pool.inner.lock_state();
             st.replenishes_total += submitted_slots as u64;
