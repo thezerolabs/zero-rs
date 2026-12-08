@@ -1203,7 +1203,7 @@ fn decode_v2_or_v3_record(
 /// [`CausalEnvelope`] (`ZREN`) followed by the scoped delta body (`ZRDR`).
 ///
 /// The resulting byte sequence is directly compatible with
-/// [`crate::Wal::begin_append`] and [`crate::has_envelope_magic`].
+/// `Wal::begin_append` and [`crate::has_envelope_magic`].
 pub fn encode_wal_delta_record(
     record: &DeltaRecord,
     out: &mut Vec<u8>,

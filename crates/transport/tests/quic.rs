@@ -707,9 +707,13 @@ fn past_a_thousand_handshakes_a_new_client_proves_its_address_first() {
     net.flush();
 
     // The next one is asked to prove its address, and nothing is kept for
-    // it until it does.
-    for datagram in first_flight(&mut flood, &client, net.now, to) {
-        net.ends[SERVER].handle_datagram(net.now, stranger(1024), Some(to.ip()), None, &datagram);
+    // it until it does. Hybrid PQ ClientHello (`X25519MLKEM768`) spans two
+    // QUIC Initial datagrams, so the stateless Retry path replies with one
+    // Retry packet per Initial datagram.
+    let flight = first_flight(&mut flood, &client, net.now, to);
+    assert!(!flight.is_empty());
+    for datagram in &flight {
+        net.ends[SERVER].handle_datagram(net.now, stranger(1024), Some(to.ip()), None, datagram);
     }
     assert_eq!(
         net.ends[SERVER].connections(),
@@ -724,8 +728,10 @@ fn past_a_thousand_handshakes_a_new_client_proves_its_address_first() {
         }
         buf.clear();
     }
-    assert_eq!(answers.len(), 1, "{answers:?}");
-    assert!(is_retry(&answers[0]), "{:x?}", &answers[0][..8]);
+    assert_eq!(answers.len(), flight.len(), "{answers:?}");
+    for answer in &answers {
+        assert!(is_retry(answer), "{:x?}", &answer[..8]);
+    }
 
     // A client that can answer goes through the Retry and gets in, past
     // the handshakes in progress.
@@ -794,12 +800,22 @@ fn a_client_that_answers_its_retry_is_taken_in_however_many_connections_are_held
         let made = clients
             .connect(now, client.clone(), to, "localhost")
             .unwrap();
-        for datagram in sent_to(&mut clients, now, to) {
-            server.handle_datagram(now, from, Some(to.ip()), None, &datagram);
+        let initial = sent_to(&mut clients, now, to);
+        assert!(!initial.is_empty());
+        for datagram in &initial {
+            server.handle_datagram(now, from, Some(to.ip()), None, datagram);
         }
         let retry = sent_to(&mut server, now, from);
-        assert_eq!(retry.len(), 1, "client {i} got {} answers", retry.len());
-        assert!(is_retry(&retry[0]), "{:x?}", &retry[0][..8]);
+        assert_eq!(
+            retry.len(),
+            initial.len(),
+            "client {i} got {} answers for {} initial datagrams",
+            retry.len(),
+            initial.len()
+        );
+        for pkt in &retry {
+            assert!(is_retry(pkt), "{:x?}", &pkt[..8]);
+        }
         assert_eq!(server.connections(), i, "client {i} was taken in at once");
 
         // The client comes back with its token, to the ID the Retry gave.

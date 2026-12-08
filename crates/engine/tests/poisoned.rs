@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use zr_base::{HlcTimestamp, NamespaceId, NodeId};
 use zr_core::{
     App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, Hooks, KeyRange, LogError, Lsn,
     NotLoaded, PartitionId, Promise, QueryCtx, Refusal, RefusalCode, StateVersion, StoreError,
@@ -15,7 +16,10 @@ use zr_core::{
 };
 use zr_testkit::MemLog;
 
-use zero_rs_engine::{Caller, CaughtUp, Core, Engine, EngineConfig, Outcome, POISONED};
+use zero_rs_engine::{
+    BoundedObserverTap, Caller, CaughtUp, CausalCommand, CausalEnvelope, CommandMeta, Core, Engine,
+    EngineConfig, Outcome, POISONED,
+};
 
 /// The command [`Moody`] cannot decide.
 const UNDECIDED: u64 = 13;
@@ -286,6 +290,13 @@ const CALLS: &[(&str, &str)] = &[
     ("subscribe_as_with", "refused"),
     ("wait_durable", "refused"),
     ("boundaries", "refused"),
+    ("command_causal", "refused"),
+    ("command_with_meta", "refused"),
+    ("tick_with_timer_clock", "nothing"),
+    ("observer", "reads"),
+    ("set_observer", "nothing"),
+    ("envelope_at", "reads"),
+    ("last_envelope", "reads"),
 ];
 
 /// Makes every call a driver can make on `e`, in which the application has
@@ -293,6 +304,14 @@ const CALLS: &[(&str, &str)] = &[
 /// [`CALLS`] says of each. Returns what came out of the engine first.
 fn every_later_call_is_refused<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)> {
     let a = Caller::key(b"a");
+    let env = CausalEnvelope::new(
+        NamespaceId::DEFAULT,
+        HlcTimestamp::ZERO,
+        NodeId::new(1),
+        1,
+        [0; 32],
+        None,
+    );
     // The panic alone poisons the engine, before any later call.
     assert!(e.is_poisoned());
     // refused
@@ -318,9 +337,25 @@ fn every_later_call_is_refused<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)>
     e.boundaries(23, None);
     e.subscribe_as(24, b"caller", b"a", None);
     e.subscribe_as_with(25, b"caller", b"a", None, None, Promise::Replicated);
+    e.command_causal(
+        26,
+        &a,
+        None,
+        CausalCommand::new(env, 1),
+        Promise::Replicated,
+    );
+    e.command_with_meta(
+        27,
+        &a,
+        None,
+        1,
+        Some(CommandMeta::new(env)),
+        Promise::Replicated,
+    );
     assert!(!e.tick());
+    assert!(!e.tick_with_timer_clock(|| 0));
     let out = drain(e);
-    for token in 10..=25 {
+    for token in 10..=27 {
         let given = answers(&out, token);
         assert_eq!(given.len(), 1, "request {token}: {out:?}");
         let refusal = given[0]
@@ -376,6 +411,10 @@ fn every_later_call_is_refused<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)>
     assert!(!e.watch_fd(Some(0)));
     e.set_wake(None);
     e.set_wake(Some(Arc::new(|| {})));
+    let _ = (e.observer(), e.last_envelope(), e.envelope_at(Lsn(1)));
+    e.set_observer(Some(Arc::new(BoundedObserverTap::new(4))));
+    assert!(e.observer().is_none());
+    e.set_observer(None);
     e.stop_gathering();
     assert!(!e.drop_subscription(&13, b"a"));
     assert!(!e.cut_subscription(&13, b"a"));

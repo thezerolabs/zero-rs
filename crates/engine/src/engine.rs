@@ -1628,6 +1628,9 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// Installs or clears the non-blocking [`WalObserver`] notified after
     /// records become durable.
     pub fn set_observer(&mut self, observer: Option<Arc<dyn WalObserver>>) {
+        if observer.is_some() && self.is_stopped() {
+            return;
+        }
         if observer.is_none() {
             self.observer_pending.clear();
         }

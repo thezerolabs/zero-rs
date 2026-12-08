@@ -2,7 +2,7 @@
 //!
 //! Production callers pass [`OsEntropy`], which draws directly from the
 //! operating system via `getrandom`. Deterministic simulations pass [`SimRng`],
-//! which wraps [`Rng`](crate::Rng) so every key generation, nonce, salt, and
+//! which wraps [`Rng`] so every key generation, nonce, salt, and
 //! randomized signature is bit-for-bit repeatable for a given seed.
 
 use std::fmt;

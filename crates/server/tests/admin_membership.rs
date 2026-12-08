@@ -508,10 +508,17 @@ fn wait_durable_epoch_http_or_resubmit(
     let deadline = Instant::now() + PATIENCE;
     let mut idle_primary_polls: u32 = 0;
     loop {
-        let ready = indices.iter().all(|&i| {
-            nodes[i].as_ref().is_some_and(|n| {
+        let mut snaps: Vec<(usize, SocketAddr, u16, Value)> = Vec::with_capacity(nodes.len());
+        for (i, slot) in nodes.iter().enumerate() {
+            if let Some(n) = slot.as_ref() {
                 let (st, m) = client.get_json(n.admin_addr, "/admin/members/0");
-                st == 200
+                snaps.push((i, n.admin_addr, st, m));
+            }
+        }
+        let ready = indices.iter().all(|&i| {
+            snaps.iter().any(|(idx, _, st, m)| {
+                *idx == i
+                    && *st == 200
                     && m["state"].as_str() == Some("active")
                     && m["role"].as_str() == Some("member")
                     && m["epoch"].as_u64().is_some_and(|e| e >= epoch)
@@ -524,9 +531,8 @@ fn wait_durable_epoch_http_or_resubmit(
         if let Some(payload) = resubmit {
             let mut saw_progress = false;
             let mut idle_primary_addr = None;
-            for n in nodes.iter().flatten() {
-                let (st, m) = client.get_json(n.admin_addr, "/admin/members/0");
-                if st != 200 || m["state"].as_str() != Some("active") {
+            for (_, addr, st, m) in &snaps {
+                if *st != 200 || m["state"].as_str() != Some("active") {
                     continue;
                 }
                 if m["epoch"].as_u64().is_some_and(|e| e >= epoch)
@@ -535,7 +541,7 @@ fn wait_durable_epoch_http_or_resubmit(
                 {
                     saw_progress = true;
                 } else if m["consensus_role"].as_str() == Some("primary") {
-                    idle_primary_addr = Some(n.admin_addr);
+                    idle_primary_addr = Some(*addr);
                 }
             }
             if !saw_progress && let Some(primary_addr) = idle_primary_addr {
@@ -552,7 +558,7 @@ fn wait_durable_epoch_http_or_resubmit(
             Instant::now() < deadline,
             "timed out waiting for durable_epoch >= {epoch} on {indices:?}"
         );
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
