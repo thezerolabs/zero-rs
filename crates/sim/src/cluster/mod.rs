@@ -28,6 +28,7 @@
 //! its own starts (D374).
 
 mod blobs;
+pub mod driver;
 pub mod fleet;
 mod history;
 mod keeper;
@@ -68,6 +69,10 @@ use crate::net::{NetFaults, NetStats, SimNet};
 use crate::snapshots::SnapshotFiles;
 pub use blobs::{BlobChunkDamage, BlobWorldConfig, CLUSTER_BLOB_DIR};
 use blobs::{OutBlobFrame, OutEpochNotice, ServedBlobs};
+pub use driver::{
+    ShippedClusterConfig, ShippedClusterPlan, ShippedClusterReport, ShippedClusterWorld,
+    run_shipped_blobs, run_shipped_cluster,
+};
 use history::{Batch, History, Read, Write, expected_change_result, payload, payload_record};
 pub use history::{ClusterRule, ClusterViolation};
 use keeper::{Keeper, Stop};

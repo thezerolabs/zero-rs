@@ -201,6 +201,8 @@ pub use archive::{
     PartitionArchive, PeerFetchOutcome, PeerFetchTarget, archive_overloaded_refusal,
 };
 pub use blob::PartitionBlobCounters;
+#[doc(hidden)]
+pub use blob::{PartitionBlobHub, PartitionBlobOutputs, PartitionWholeReport};
 #[cfg(feature = "latency-breakdown")]
 pub use breakdown::{
     AtomicLatencyBreakdown, BreakdownHistogram, LatencyBreakdown, RequestStamps, STEP_COUNT,
@@ -219,6 +221,8 @@ pub use gossip::{
     ReplicaLagInfo,
 };
 pub use group::{GroupConfig, GroupTimeNote};
+#[doc(hidden)]
+pub use group::{MemberDiskSink, MemberDriver, MemberStepSink, send_retired_peer_notice};
 #[doc(hidden)]
 pub use links::message_class_for_tag;
 pub use links::{

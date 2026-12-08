@@ -1318,6 +1318,7 @@ dependencies = [
  "zero-rs-core",
  "zero-rs-engine",
  "zero-rs-io",
+ "zero-rs-runtime",
  "zero-rs-seal",
  "zero-rs-state",
  "zero-rs-store",

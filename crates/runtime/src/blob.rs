@@ -43,12 +43,13 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use zr_base::mpsc;
 use zr_cluster::{
-    BlobCopier, BlobDone, BlobMessage, BlobName, BlobOp, BlobOpId, BlobOutput, BlobRead,
-    BlobStat as ClusterBlobStat, BlobWholeQuestion, Body, GroupArea, GroupRecord, MAX_REPLICAS,
-    MemberRole, Members, Message, Role, Versions, retired_blob_notice,
+    AddressUse, BlobCopier, BlobDone, BlobMessage, BlobName, BlobOp, BlobOpId, BlobOutput,
+    BlobRead, BlobStat as ClusterBlobStat, BlobWholeQuestion, Body, GroupArea, GroupRecord,
+    MAX_REPLICAS, MemberRole, Members, Message, Role, Versions, retired_blob_notice,
 };
 use zr_core::{
-    App, BlobRef, BlobStore, Lsn, Nanos, PartitionId, Refusal, RefusalCode, StoreError, Timestamp,
+    App, BlobRef, BlobStore, Lsn, Nanos, PartitionId, Refusal, RefusalCode, RefusalRoute,
+    StoreError, Timestamp,
 };
 use zr_engine::{BlobPins, Wanted};
 
@@ -2394,27 +2395,35 @@ pub struct PartitionBlobCounters {
 
 /// One wholeness report produced by a partition's primary [`BlobCopier`] to be
 /// forwarded to [`zr_cluster::Replica::note_blob_whole`].
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PartitionWholeReport {
-    pub(crate) partition: PartitionId,
-    pub(crate) epoch: u32,
-    pub(crate) view: u64,
-    pub(crate) node: u16,
-    pub(crate) stint: u64,
-    pub(crate) nonce: u64,
+pub struct PartitionWholeReport {
+    /// Partition identifier.
+    pub partition: PartitionId,
+    /// Membership epoch of the open change entry.
+    pub epoch: u32,
+    /// View in which the wholeness statement was confirmed.
+    pub view: u64,
+    /// Node number confirmed whole.
+    pub node: u16,
+    /// Membership stint of `node`.
+    pub stint: u64,
+    /// Nonce matching the primary's wholeness question.
+    pub nonce: u64,
 }
 
 /// Aggregated outputs produced by [`PartitionBlobHub`] operations.
+#[doc(hidden)]
 #[derive(Default)]
-pub(crate) struct PartitionBlobOutputs {
+pub struct PartitionBlobOutputs {
     /// Per-partition [`BlobOutput`]s excluding translated `EpochNotice` and
     /// `WholeReported` items.
-    pub(crate) copier_outputs: Vec<(PartitionId, BlobOutput)>,
+    pub copier_outputs: Vec<(PartitionId, BlobOutput)>,
     /// Consensus [`Body::Epoch`] notices to send back to peers speaking an
     /// earlier epoch: `(destination_node, notice_message)`.
-    pub(crate) epoch_notices: Vec<(u16, Message)>,
+    pub epoch_notices: Vec<(u16, Message)>,
     /// Wholeness statements to deliver to each partition primary's `Replica`.
-    pub(crate) whole_reports: Vec<PartitionWholeReport>,
+    pub whole_reports: Vec<PartitionWholeReport>,
 }
 
 impl PartitionBlobOutputs {
@@ -2429,11 +2438,90 @@ struct ActivePartition {
     copier: BlobCopier,
     record_bytes: Bytes,
     first_view: u64,
+    role: Role,
+    member_role: MemberRole,
+    view: u64,
 }
 
 enum PartitionSlot {
     Active(Box<ActivePartition>),
     Retired(GroupArea),
+}
+
+fn committed_blob_route(
+    record: &GroupRecord,
+    own: bool,
+    leader: Option<u16>,
+    view: Option<u64>,
+) -> RefusalRoute {
+    let any_client_addr = record
+        .members
+        .iter()
+        .any(|m| m.address(AddressUse::Client).is_some());
+    let mut route = RefusalRoute::default()
+        .with_epoch(u64::from(record.epoch))
+        .with_own(own);
+    if let (Some(_), Some(v)) = (leader, view)
+        && v != u64::MAX
+    {
+        route = route.with_view(v);
+    }
+    if any_client_addr {
+        if let Some(l) = leader
+            && let Some(addr) = record.members.address_of(l, AddressUse::Client)
+            && !addr.is_empty()
+        {
+            route = route.with_address(addr);
+        }
+        let members = record
+            .members
+            .iter()
+            .map(|m| {
+                (
+                    m.node,
+                    m.address(AddressUse::Client).unwrap_or("").to_string(),
+                )
+            })
+            .collect();
+        route = route.with_members(members);
+    }
+    route
+}
+
+fn enrich_blob_not_leader(
+    refusal: &mut Refusal,
+    partition: PartitionId,
+    slot: Option<&PartitionSlot>,
+) {
+    if refusal.code != RefusalCode::NotLeader {
+        return;
+    }
+    if refusal.partition.is_none() {
+        refusal.partition = Some(partition);
+    }
+    if refusal.route.is_some() {
+        return;
+    }
+    let route =
+        match slot {
+            Some(PartitionSlot::Retired(area)) => {
+                Some(committed_blob_route(&area.record, false, None, None))
+            }
+            Some(PartitionSlot::Active(active)) => GroupRecord::decode(&active.record_bytes)
+                .ok()
+                .map(|record| {
+                    let own = matches!(active.role, Role::Primary | Role::Backup)
+                        && active.member_role == MemberRole::Member;
+                    let view = refusal.leader.map(|_| active.view);
+                    committed_blob_route(&record, own, refusal.leader, view)
+                }),
+            None => None,
+        };
+    if let Some(route) = route
+        && !route.is_empty()
+    {
+        refusal.route = Some(Box::new(route));
+    }
 }
 
 /// Per-partition membership-aware blob replication hub.
@@ -2451,7 +2539,8 @@ enum PartitionSlot {
 ///   lower-epoch peer blob frames with rate-limited [`Body::Epoch`] notices via
 ///   [`retired_blob_notice`], while clearing [`BlobPins::set_active`] so
 ///   retired partitions never freeze staged-blob sweeps.
-pub(crate) struct PartitionBlobHub {
+#[doc(hidden)]
+pub struct PartitionBlobHub {
     cluster_id: u64,
     self_node: u16,
     notice_retry: Nanos,
@@ -2461,7 +2550,8 @@ pub(crate) struct PartitionBlobHub {
 }
 
 impl PartitionBlobHub {
-    pub(crate) fn new(cluster_id: u64, self_node: u16, notice_retry: Nanos) -> Self {
+    /// Creates an empty per-partition blob replication hub for `self_node`.
+    pub fn new(cluster_id: u64, self_node: u16, notice_retry: Nanos) -> Self {
         Self {
             cluster_id,
             self_node,
@@ -2472,18 +2562,21 @@ impl PartitionBlobHub {
         }
     }
 
-    pub(crate) fn counters(&self) -> &PartitionBlobCounters {
+    /// Returns diagnostic routing counters.
+    pub fn counters(&self) -> &PartitionBlobCounters {
         &self.counters
     }
 
-    pub(crate) fn all_active_whole(&self) -> bool {
+    /// Returns whether every currently active partition copier is whole.
+    pub fn all_active_whole(&self) -> bool {
         self.partitions.values().all(|slot| match slot {
             PartitionSlot::Active(slot) => slot.copier.is_whole(),
             PartitionSlot::Retired(_) => true,
         })
     }
 
-    pub(crate) fn any_active_stopped(&self) -> bool {
+    /// Returns whether any active partition copier has stopped.
+    pub fn any_active_stopped(&self) -> bool {
         self.partitions.values().any(|slot| match slot {
             PartitionSlot::Active(slot) => slot.copier.is_stopped(),
             PartitionSlot::Retired(_) => false,
@@ -2524,7 +2617,8 @@ impl PartitionBlobHub {
             .unwrap_or(0)
     }
 
-    pub(crate) fn enter_not_whole(
+    /// Transitions an active partition into not-whole sync mode.
+    pub fn enter_not_whole(
         &mut self,
         partition: PartitionId,
         now: Nanos,
@@ -2540,23 +2634,24 @@ impl PartitionBlobHub {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn copier(&self, partition: PartitionId) -> Option<&BlobCopier> {
+    /// Returns the active [`BlobCopier`] for `partition`, if held.
+    pub fn copier(&self, partition: PartitionId) -> Option<&BlobCopier> {
         match self.partitions.get(&partition) {
             Some(PartitionSlot::Active(slot)) => Some(&slot.copier),
             _ => None,
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_retired(&self, partition: PartitionId) -> bool {
+    /// Returns whether `partition` is currently in the stateless retired slot.
+    pub fn is_retired(&self, partition: PartitionId) -> bool {
         matches!(
             self.partitions.get(&partition),
             Some(PartitionSlot::Retired(_))
         )
     }
 
-    pub(crate) fn add_partition(
+    /// Installs an active partition copier with its initial encoded group record.
+    pub fn add_partition(
         &mut self,
         partition: PartitionId,
         copier: BlobCopier,
@@ -2570,6 +2665,9 @@ impl PartitionBlobHub {
                 copier,
                 record_bytes,
                 first_view,
+                role: Role::Backup,
+                member_role: MemberRole::Member,
+                view: first_view,
             })),
         );
         self.retired_notice_at.retain(|&(p, _), _| p != partition);
@@ -2578,8 +2676,9 @@ impl PartitionBlobHub {
         }
     }
 
+    /// Updates an active partition's committed group record and membership role.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn set_members(
+    pub fn set_members(
         &mut self,
         now: Nanos,
         partition: PartitionId,
@@ -2595,6 +2694,8 @@ impl PartitionBlobHub {
         };
         slot.record_bytes = record_bytes;
         slot.first_view = record.first_view;
+        slot.member_role = role;
+        slot.view = view;
         let mut raw = Vec::new();
         slot.copier
             .set_group_record(now, record, role, stint, view, &mut raw)?;
@@ -2602,7 +2703,8 @@ impl PartitionBlobHub {
         Ok(())
     }
 
-    pub(crate) fn set_proposed(
+    /// Updates an active partition's proposed member list for an open change entry.
+    pub fn set_proposed(
         &mut self,
         now: Nanos,
         partition: PartitionId,
@@ -2619,7 +2721,8 @@ impl PartitionBlobHub {
         Ok(())
     }
 
-    pub(crate) fn set_role(
+    /// Updates an active partition's consensus role, fence view, and open-entry loading flag.
+    pub fn set_role(
         &mut self,
         now: Nanos,
         partition: PartitionId,
@@ -2631,13 +2734,16 @@ impl PartitionBlobHub {
         let Some(PartitionSlot::Active(slot)) = self.partitions.get_mut(&partition) else {
             return;
         };
+        slot.role = role;
+        slot.view = fence_view;
         let mut raw = Vec::new();
         slot.copier
             .set_role(now, role, fence_view, loading_open_entry, &mut raw);
         self.collect_outputs(partition, raw, out);
     }
 
-    pub(crate) fn set_retired(
+    /// Replaces `partition` with a stateless retired slot answering lower-epoch notices.
+    pub fn set_retired(
         &mut self,
         partition: PartitionId,
         area: GroupArea,
@@ -2657,7 +2763,8 @@ impl PartitionBlobHub {
         }
     }
 
-    pub(crate) fn drop_partition(
+    /// Removes `partition` from the hub and deactivates its pin floor.
+    pub fn drop_partition(
         &mut self,
         partition: PartitionId,
         pins: Option<&BlobPins>,
@@ -2682,7 +2789,8 @@ impl PartitionBlobHub {
         }
     }
 
-    pub(crate) fn sync_whole_question(
+    /// Synchronizes the primary's current wholeness question with `partition`'s copier.
+    pub fn sync_whole_question(
         &mut self,
         now: Nanos,
         partition: PartitionId,
@@ -2697,15 +2805,17 @@ impl PartitionBlobHub {
         self.collect_outputs(partition, raw, out);
     }
 
-    pub(crate) fn set_pin(&mut self, partition: PartitionId, lsn: Lsn) -> Result<(), Refusal> {
+    /// Advances `partition`'s copier pin position to `lsn`.
+    pub fn set_pin(&mut self, partition: PartitionId, lsn: Lsn) -> Result<(), Refusal> {
         let Some(PartitionSlot::Active(slot)) = self.partitions.get_mut(&partition) else {
             return Ok(());
         };
         slot.copier.set_pin(partition, lsn.0)
     }
 
+    /// Submits a client upload offer to `partition`'s primary copier.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn submit_offer(
+    pub fn submit_offer(
         &mut self,
         now: Nanos,
         partition: PartitionId,
@@ -2715,21 +2825,33 @@ impl PartitionBlobHub {
         expires: u64,
         out: &mut PartitionBlobOutputs,
     ) -> Result<(), Refusal> {
-        let Some(PartitionSlot::Active(slot)) = self.partitions.get_mut(&partition) else {
-            self.counters.unknown_partition_offers_refused += 1;
-            return Err(Refusal::not_leader(
-                None,
-                "partition is not held on this node",
-            ));
-        };
         let mut raw = Vec::new();
-        slot.copier
-            .offer(now, id, blob, sha256, expires, &mut raw)?;
-        self.collect_outputs(partition, raw, out);
-        Ok(())
+        let res = match self.partitions.get_mut(&partition) {
+            Some(PartitionSlot::Active(slot)) => {
+                slot.copier.offer(now, id, blob, sha256, expires, &mut raw)
+            }
+            _ => {
+                self.counters.unknown_partition_offers_refused += 1;
+                Err(Refusal::not_leader(
+                    None,
+                    "partition is not held on this node",
+                ))
+            }
+        };
+        match res {
+            Ok(()) => {
+                self.collect_outputs(partition, raw, out);
+                Ok(())
+            }
+            Err(mut refusal) => {
+                enrich_blob_not_leader(&mut refusal, partition, self.partitions.get(&partition));
+                Err(refusal)
+            }
+        }
     }
 
-    pub(crate) fn submit_load(
+    /// Submits a remote blob load request for `partition`.
+    pub fn submit_load(
         &mut self,
         now: Nanos,
         partition: PartitionId,
@@ -2737,41 +2859,58 @@ impl PartitionBlobHub {
         blob: BlobRef,
         out: &mut PartitionBlobOutputs,
     ) -> Result<(), Refusal> {
-        let Some(PartitionSlot::Active(slot)) = self.partitions.get_mut(&partition) else {
-            return Err(Refusal::not_leader(
+        let mut raw = Vec::new();
+        let res = match self.partitions.get_mut(&partition) {
+            Some(PartitionSlot::Active(slot)) => slot.copier.load(now, id, blob, &mut raw),
+            _ => Err(Refusal::not_leader(
                 None,
                 "partition is not held on this node",
-            ));
+            )),
         };
-        let mut raw = Vec::new();
-        slot.copier.load(now, id, blob, &mut raw)?;
-        self.collect_outputs(partition, raw, out);
-        Ok(())
+        match res {
+            Ok(()) => {
+                self.collect_outputs(partition, raw, out);
+                Ok(())
+            }
+            Err(mut refusal) => {
+                enrich_blob_not_leader(&mut refusal, partition, self.partitions.get(&partition));
+                Err(refusal)
+            }
+        }
     }
 
-    pub(crate) fn submit_want(
+    /// Registers a missing blob that `partition` needs from peers.
+    pub fn submit_want(
         &mut self,
         now: Nanos,
         partition: PartitionId,
         blob: BlobRef,
         out: &mut PartitionBlobOutputs,
     ) -> Result<(), Refusal> {
-        let Some(PartitionSlot::Active(slot)) = self.partitions.get_mut(&partition) else {
-            return Err(Refusal::not_leader(
+        let mut raw = Vec::new();
+        let res = match self.partitions.get_mut(&partition) {
+            Some(PartitionSlot::Active(slot)) => slot.copier.want(now, blob, &mut raw),
+            _ => Err(Refusal::not_leader(
                 None,
                 "partition is not held on this node",
-            ));
+            )),
         };
-        let mut raw = Vec::new();
-        slot.copier.want(now, blob, &mut raw)?;
-        self.collect_outputs(partition, raw, out);
-        Ok(())
+        match res {
+            Ok(()) => {
+                self.collect_outputs(partition, raw, out);
+                Ok(())
+            }
+            Err(mut refusal) => {
+                enrich_blob_not_leader(&mut refusal, partition, self.partitions.get(&partition));
+                Err(refusal)
+            }
+        }
     }
 
     /// Routes one decoded peer [`BlobMessage`] to its target partition.
     /// Returns `true` if the partition was known (active or retired) and
     /// `false` if the partition is unheld and the frame was dropped silently.
-    pub(crate) fn deliver_peer(
+    pub fn deliver_peer(
         &mut self,
         now: Nanos,
         message: BlobMessage,
@@ -2823,7 +2962,8 @@ impl PartitionBlobHub {
         }
     }
 
-    pub(crate) fn store_done(
+    /// Completes one local blob store operation for `partition`.
+    pub fn store_done(
         &mut self,
         now: Nanos,
         partition: PartitionId,
@@ -2839,7 +2979,8 @@ impl PartitionBlobHub {
         self.collect_outputs(partition, raw, out);
     }
 
-    pub(crate) fn tick(&mut self, now: Nanos, out: &mut PartitionBlobOutputs) {
+    /// Advances timeouts and periodic retries across all active partitions.
+    pub fn tick(&mut self, now: Nanos, out: &mut PartitionBlobOutputs) {
         let active_parts: Vec<PartitionId> = self
             .partitions
             .iter()
@@ -2905,6 +3046,32 @@ impl PartitionBlobHub {
                         stint,
                         nonce,
                     });
+                }
+                BlobOutput::TimedOut {
+                    id,
+                    blob,
+                    mut refusal,
+                } => {
+                    enrich_blob_not_leader(
+                        &mut refusal,
+                        partition,
+                        self.partitions.get(&partition),
+                    );
+                    out.copier_outputs
+                        .push((partition, BlobOutput::TimedOut { id, blob, refusal }));
+                }
+                BlobOutput::LoadFailed {
+                    id,
+                    blob,
+                    mut refusal,
+                } => {
+                    enrich_blob_not_leader(
+                        &mut refusal,
+                        partition,
+                        self.partitions.get(&partition),
+                    );
+                    out.copier_outputs
+                        .push((partition, BlobOutput::LoadFailed { id, blob, refusal }));
                 }
                 other => out.copier_outputs.push((partition, other)),
             }

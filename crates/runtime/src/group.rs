@@ -56,6 +56,7 @@
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
+use std::hash::Hash;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
@@ -67,12 +68,12 @@ use zr_archive::{SecondCopy, SegmentMeta};
 use zr_base::{crc32c, mpsc};
 use zr_cluster::{
     AddressUse, AreaMark, BlobConfig as ClusterBlobConfig, BlobCopier, BlobMembers, BlobMessage,
-    BlobOutput, BlobStart, Body, Boot, Bounded, ChangeAccepted, ChangeError,
+    BlobOutput, BlobStart, BlobWholeQuestion, Body, Boot, Bounded, ChangeAccepted, ChangeError,
     Config as ReplicaConfig, DEFAULT_INCARNATION_AUTO_WINDOW_MS, DiskDone, DiskOp,
     FoundIncarnation, GroupArea, GroupRecord, JoinDecision, MAX_AREA_ADDRESSES, MAX_REPLICAS,
     Member as ClusterMember, MemberAddress, MemberChange, MemberRole, Members, MemoryAcks,
     MemoryStats, Message, NO_NODE, OnLoss, OpenReader, Output, ReadPoint, Replica, Role,
-    TransferStatus, Versions, check_join, retired_notice, valid_address,
+    StorePosition, TransferStatus, Versions, check_join, retired_notice, valid_address,
 };
 use zr_core::placement::{
     Address as PlacementAddress, Entry as PlacementEntry, Member as PlacementMember, NodeEntry,
@@ -80,7 +81,8 @@ use zr_core::placement::{
 };
 use zr_core::{
     App, BlobStore, Hooks, IdemDeriver, LogError, LogReader, Lsn, Nanos, PartitionId, Partitioner,
-    Promise, Refusal, RefusalCode, RoutingSeed, SinkMode, SnapshotStore, StoreError, Timestamp,
+    Promise, Records, Refusal, RefusalCode, RefusalRoute, RoutingSeed, SinkMode, SnapshotStore,
+    StoreError, Timestamp,
 };
 use zr_engine::{
     BlobPinFollower, BlobPins, Caller, CatchUpFollower, Core, Durability, EngineConfig,
@@ -1359,7 +1361,7 @@ fn record_to_placement_entry(
 /// Queries the negotiated peer-protocol version for any valid node id
 /// (`0..65_534`), using a zero-allocation stack slice for nodes `< MAX_REPLICAS`
 /// and falling back to an exact-length slice for higher fleet node ids.
-fn peer_version(links: &dyn PeerLinks, peer: u16) -> u16 {
+fn peer_version<L: PeerLinks + ?Sized>(links: &L, peer: u16) -> u16 {
     let idx = usize::from(peer);
     if idx < usize::from(MAX_REPLICAS) {
         let mut versions = [0u16; MAX_REPLICAS as usize];
@@ -3356,6 +3358,39 @@ struct PendingCmds<A: App> {
 }
 
 /// Encodes and sends a stateless `Epoch` notice when `message` carries a lower
+/// epoch than the retired `area`. Returns `true` when an encoded notice was
+/// handed to `links`.
+#[doc(hidden)]
+pub fn send_retired_peer_notice<L: PeerLinks + ?Sized>(
+    links: &L,
+    cluster_id: u64,
+    partition: PartitionId,
+    area: &GroupArea,
+    message: &Message,
+) -> bool {
+    let Some(notice) = retired_notice(cluster_id, partition, area, message) else {
+        return false;
+    };
+    let to = message.from;
+    let version = if usize::from(to) < usize::from(MAX_REPLICAS) {
+        let mut versions = [0u16; MAX_REPLICAS as usize];
+        links.versions(&mut versions);
+        versions
+            .get(usize::from(to))
+            .copied()
+            .filter(|&v| v != 0)
+            .unwrap_or_else(|| Versions::RELEASED.highest())
+    } else {
+        peer_version(links, to)
+    };
+    let mut bytes = Vec::new();
+    if notice.encode_at(version, &mut bytes).is_ok() {
+        return links.send(to, version, Bytes::from(bytes));
+    }
+    false
+}
+
+/// Encodes and sends a stateless `Epoch` notice when `message` carries a lower
 /// epoch than the retired `area`.
 fn send_retired_notice(
     links: &dyn PeerLinks,
@@ -3364,21 +3399,7 @@ fn send_retired_notice(
     area: &GroupArea,
     message: &Message,
 ) {
-    let Some(notice) = retired_notice(cluster_id, partition, area, message) else {
-        return;
-    };
-    let to = message.from;
-    let mut versions = [0u16; MAX_REPLICAS as usize];
-    links.versions(&mut versions);
-    let version = versions
-        .get(usize::from(to))
-        .copied()
-        .filter(|&v| v != 0)
-        .unwrap_or_else(|| Versions::RELEASED.highest());
-    let mut bytes = Vec::new();
-    if notice.encode_at(version, &mut bytes).is_ok() {
-        let _ = links.send(to, version, Bytes::from(bytes));
-    }
+    let _ = send_retired_peer_notice(links, cluster_id, partition, area, message);
 }
 
 /// What reaches a partition of a group from other threads: messages from
@@ -3456,6 +3477,8 @@ pub(crate) struct GroupInbox<A: App> {
     /// partition thread so the follower thread can fast-path the group view
     /// backup pin batch cap without listing the log directory.
     log_batches: AtomicU64,
+    /// Aggregated replay low-water mark last published by the replica thread.
+    replay_low_water: AtomicU64,
 }
 
 /// Snapshot metadata forwarded from open, durable save, or peer install to
@@ -3543,6 +3566,7 @@ impl<A: App> GroupInbox<A> {
             cap_bytes,
             counts: AtomicGroupStats::new(disk),
             log_batches: AtomicU64::new(0),
+            replay_low_water: AtomicU64::new(0),
         }
     }
 
@@ -3628,6 +3652,7 @@ impl<A: App> GroupInbox<A> {
             self.has_answer.store(false, Ordering::Release);
         }
         self.newest.store(0, Ordering::Release);
+        self.replay_low_water.store(0, Ordering::Release);
         {
             *lock(&self.pending_note) = None;
             self.has_note.store(false, Ordering::Release);
@@ -3654,6 +3679,14 @@ impl<A: App> GroupInbox<A> {
 
     fn set_log_batches(&self, count: u64) {
         self.log_batches.store(count, Ordering::Release);
+    }
+
+    fn set_replay_low_water(&self, lsn: Lsn) {
+        self.replay_low_water.store(lsn.0, Ordering::Release);
+    }
+
+    fn replay_low_water(&self) -> Lsn {
+        Lsn(self.replay_low_water.load(Ordering::Acquire))
     }
 
     /// What the replica has counted of its work so far. `sleeps` is how
@@ -5857,6 +5890,979 @@ impl ResidentHost {
     }
 }
 
+/// FIFO disk queue sink driven by the shipped group member loop.
+#[doc(hidden)]
+pub trait MemberDiskSink {
+    /// Queues one [`DiskOp`] for asynchronous execution. Returns `Some(woke)`
+    /// when accepted (preserving FIFO pairing with the matching [`DiskDone`])
+    /// or `None` when the queue refused the operation (for example after
+    /// overflow or shutdown).
+    fn give(&mut self, op: DiskOp) -> Option<bool>;
+}
+
+/// Side-effect callbacks invoked in exact shipped protocol order by
+/// [`MemberDriver`] and the live partition thread.
+#[doc(hidden)]
+pub trait MemberStepSink {
+    /// Whether this sink consumes blob replication role and wholeness updates.
+    #[inline]
+    fn wants_blob_sync(&self) -> bool {
+        false
+    }
+
+    /// Called when an inbound `PrepareOk` carries a non-empty [`StorePosition`].
+    #[inline]
+    fn on_peer_store(&mut self, _from: u16, _store: &StorePosition) {}
+
+    /// Optional local [`StorePosition`] stamped into outgoing v2+ `PrepareOk`s.
+    #[inline]
+    fn local_store_position(&self) -> Option<StorePosition> {
+        None
+    }
+
+    /// Called when an outbound [`Message`] failed to encode at its link version.
+    #[inline]
+    fn on_encode_failed(&mut self) {}
+
+    /// Called after [`MemberDiskSink::give`] accepts an operation.
+    #[inline]
+    fn on_disk_given(&mut self, _woke: bool) {}
+
+    /// Called after a batch of outbound sends finishes (`sent`, `unsent`).
+    #[inline]
+    fn on_sends_flushed(&mut self, _sent: u64, _unsent: u64) {}
+
+    /// Called on `Output::Installed { lsn }`.
+    #[inline]
+    fn on_installed(&mut self, _lsn: Lsn) {}
+
+    /// Called on `Output::Committed { lsn }`.
+    #[inline]
+    fn on_committed(&mut self, _lsn: Lsn, _is_primary: bool) {}
+
+    /// Called on `Output::Role { epoch, view, role }`.
+    #[inline]
+    fn on_role(&mut self, _epoch: u32, _view: u64, _role: Role) {}
+
+    /// Called on `Output::Members` after decoding the committed [`GroupRecord`].
+    #[inline]
+    fn on_members(
+        &mut self,
+        _role: MemberRole,
+        _stint: u64,
+        _view: u64,
+        _record: GroupRecord,
+        _record_bytes: Bytes,
+    ) {
+    }
+
+    /// Called on `Output::Proposed` after decoding the optional proposed list.
+    #[inline]
+    fn on_proposed(&mut self, _epoch: u32, _proposed: Option<Members>) {}
+
+    /// Called when the replica emits `Output::Retired`.
+    #[inline]
+    fn on_retired(&mut self, _area: GroupArea) {}
+
+    /// Called when `(role, fence_view, loading_open_entry)` changes for blob replication.
+    #[inline]
+    fn on_blob_role(&mut self, _role: Role, _fence_view: u64, _loading_open_entry: bool) {}
+
+    /// Called when [`Replica::blob_whole_question`] changes for blob replication.
+    #[inline]
+    fn on_blob_whole_question(&mut self, _question: Option<BlobWholeQuestion>) {}
+
+    /// Called when [`Member::after`] appends a batch of [`Records`] to [`Replica`].
+    #[inline]
+    fn on_written(&mut self, _first: Lsn, _records: &Records) {}
+
+    /// Called when [`Replica::replay_low_water`] changes.
+    #[inline]
+    fn on_replay_low_water(&mut self, _lsn: Lsn) {}
+}
+
+/// Summary of state changes observed during one [`DriverState::after`] pass.
+#[derive(Copy, Clone, Default)]
+struct AfterSummary {
+    publish_force: bool,
+    gossip_dirty: bool,
+    archive_meta_dirty: bool,
+}
+
+/// Core shipped member driver state shared directly by [`GroupPart`] (in the
+/// live runtime) and [`MemberDriver`] (in the deterministic simulator).
+struct DriverState {
+    /// Encoded outbound peer messages accumulated within one `after()` call so
+    /// multiple messages to the same peer issue one gathered direct write.
+    send_queue: Vec<(u16, u16, Bytes)>,
+    /// Reusable per-peer slice passed to [`PeerLinks::send_batch`].
+    send_batch: Vec<(u16, Bytes)>,
+    /// Set during [`Self::after`] when the replica emits `Output::Retired`.
+    retired_out: Option<GroupArea>,
+    /// Epoch of the superblock pair last written and synced on disk.
+    durable_epoch: Option<u32>,
+    /// FIFO mirror of `DiskOp`s given to the disk sink: `Some(epoch)` for
+    /// `DiskOp::SuperblockWithArea`, `None` for all other disk ops.
+    pending_disk_areas: VecDeque<Option<u32>>,
+    /// Last negotiated peer protocol version reported to
+    /// [`Replica::set_peer_version`] for each node number `< MAX_REPLICAS`.
+    last_peer_versions: [u16; MAX_REPLICAS as usize],
+    /// Last `(role, fence_view, loading_open_entry)` pushed to blob replication.
+    last_blob_role: Option<(Role, u64, bool)>,
+    /// Last `(epoch, view, nonce, missing_len)` blob-wholeness question pushed
+    /// to blob replication.
+    last_blob_whole_q: Option<(u32, u64, u64, usize)>,
+    /// Rolling EWMA of encoded WAL record bytes per command on this partition.
+    avg_log_record_bytes: u64,
+    /// Last aggregated [`Replica::replay_low_water`] published by this driver.
+    last_replay_low_water: Lsn,
+}
+
+impl DriverState {
+    fn new(
+        durable_epoch: Option<u32>,
+        send_queue: Vec<(u16, u16, Bytes)>,
+        send_batch: Vec<(u16, Bytes)>,
+    ) -> Self {
+        Self {
+            send_queue,
+            send_batch,
+            retired_out: None,
+            durable_epoch,
+            pending_disk_areas: VecDeque::new(),
+            last_peer_versions: [0; MAX_REPLICAS as usize],
+            last_blob_role: None,
+            last_blob_whole_q: None,
+            avg_log_record_bytes: 0,
+            last_replay_low_water: Lsn::ZERO,
+        }
+    }
+
+    fn take_send_buffers(&mut self) -> (Vec<(u16, u16, Bytes)>, Vec<(u16, Bytes)>) {
+        self.send_queue.clear();
+        self.send_queue.shrink_to(16);
+        self.send_batch.clear();
+        self.send_batch.shrink_to(16);
+        (
+            std::mem::take(&mut self.send_queue),
+            std::mem::take(&mut self.send_batch),
+        )
+    }
+
+    /// Pairs the oldest queued [`DiskOp`] completion with its recorded
+    /// superblock group-area epoch in strict FIFO order.
+    fn note_disk_done(&mut self, done: &DiskDone) {
+        let done_area_epoch = self.pending_disk_areas.pop_front().flatten();
+        if matches!(done, DiskDone::Done)
+            && let Some(epoch) = done_area_epoch
+        {
+            self.durable_epoch = Some(self.durable_epoch.map_or(epoch, |cur| cur.max(epoch)));
+        }
+    }
+
+    /// Records one peer's negotiated protocol version into [`Replica`] when it
+    /// changes.
+    fn record_peer_version(&mut self, replica: &mut Replica, peer: u16, version: u16) {
+        if version == 0 || peer == replica.config().replica || peer == NO_NODE {
+            return;
+        }
+        if let Some(slot) = self.last_peer_versions.get_mut(usize::from(peer)) {
+            if *slot == version {
+                return;
+            }
+            *slot = version;
+        }
+        replica.set_peer_version(peer, version);
+    }
+
+    /// Synchronizes peer link versions from `versions` for current members.
+    fn sync_peer_versions_from(
+        &mut self,
+        replica: &mut Replica,
+        versions: &[u16; MAX_REPLICAS as usize],
+    ) {
+        let me = replica.config().replica;
+        let mut nodes = [NO_NODE; MAX_REPLICAS as usize];
+        let mut count = 0usize;
+        for m in replica.member_list().iter() {
+            if m.node != me && count < nodes.len() {
+                nodes[count] = m.node;
+                count += 1;
+            }
+        }
+        for &node in &nodes[..count] {
+            if let Some(&ver) = versions.get(usize::from(node))
+                && ver != 0
+            {
+                self.record_peer_version(replica, node, ver);
+            }
+        }
+    }
+
+    /// Reads the peer links' negotiated protocol versions and forwards any
+    /// changes to [`Replica::set_peer_version`].
+    fn sync_peer_versions<L: PeerLinks + ?Sized>(&mut self, replica: &mut Replica, links: &L) {
+        let mut versions = [0u16; MAX_REPLICAS as usize];
+        links.versions(&mut versions);
+        self.sync_peer_versions_from(replica, &versions);
+    }
+
+    /// Runs the pre-receive version and transfer-store hooks for one inbound
+    /// peer message.
+    fn prepare_peer_message(
+        &mut self,
+        replica: &mut Replica,
+        version: u16,
+        message: &Message,
+        on_store: impl FnOnce(u16, &StorePosition),
+    ) {
+        self.record_peer_version(replica, message.from, version);
+        if let Body::PrepareOk { store, .. } = &message.body
+            && !store.is_none()
+        {
+            on_store(message.from, store);
+        }
+    }
+
+    /// Updates local snapshot availability, sets [`Replica::set_local_replay_floor`]
+    /// from the partition's retained release floor and log base, and requests
+    /// log release when permitted.
+    #[allow(clippy::too_many_arguments)]
+    fn keep_replica<A: App, T: Clone + Eq + Hash, H: Hooks<A>, S: MemberStepSink>(
+        &mut self,
+        replica: &mut Replica,
+        member: &Member<A, T, H>,
+        out: &mut Vec<Output>,
+        now: Nanos,
+        newest: Lsn,
+        reset_to: Option<Lsn>,
+        needs_snapshot: bool,
+        release_allowed: bool,
+        clamp_wanted: impl FnOnce(Lsn) -> Lsn,
+        sink: &mut S,
+    ) {
+        if let Some(reset_to) = reset_to {
+            replica.reset_snapshot(reset_to);
+        }
+        replica.snapshot_saved(newest);
+        if needs_snapshot {
+            let _ = replica.need_snapshot(now, out);
+        }
+        let base_floor = if replica.base() > Lsn::ZERO {
+            replica.base().next()
+        } else {
+            Lsn::ZERO
+        };
+        if release_allowed {
+            let wanted = clamp_wanted(member.point().release_wanted());
+            replica.set_local_replay_floor(wanted.max(base_floor));
+            replica.release(now, Lsn(wanted.0.saturating_sub(1)), out);
+        } else {
+            replica.set_local_replay_floor(base_floor);
+        }
+        self.sync_replay_low_water(replica, sink);
+    }
+
+    /// Brings `member` in line with `replica`, dispatches every [`Output`] in
+    /// exact shipped order through `links`, `disk`, and `sink`, flushes batched
+    /// sends, and syncs blob control + `replay_low_water`.
+    #[allow(clippy::too_many_arguments)]
+    fn after<
+        A: App,
+        T: Clone + Eq + Hash,
+        H: Hooks<A>,
+        L: PeerLinks + ?Sized,
+        D: MemberDiskSink,
+        S: MemberStepSink,
+    >(
+        &mut self,
+        replica: &mut Replica,
+        member: &mut Member<A, T, H>,
+        out: &mut Vec<Output>,
+        now: Nanos,
+        links: &L,
+        disk: &mut D,
+        sink: &mut S,
+    ) -> AfterSummary {
+        replica.set_now(now);
+        let mut summary = AfterSummary {
+            publish_force: out.iter().any(|o| matches!(o, Output::HandOut { .. })),
+            gossip_dirty: false,
+            archive_meta_dirty: false,
+        };
+        member.after(replica, out, &mut |first, recs| {
+            sink.on_written(first, recs);
+        });
+        // The version each peer's link speaks, read once a round, at its
+        // first message: each message is encoded at its link's version.
+        let mut versions = [0u16; MAX_REPLICAS as usize];
+        let mut read = false;
+        self.send_queue.clear();
+        for output in out.drain(..) {
+            match output {
+                Output::Send { to, mut message } => {
+                    let version = if usize::from(to) < usize::from(MAX_REPLICAS) {
+                        if !read {
+                            links.versions(&mut versions);
+                            read = true;
+                        }
+                        let v = versions[usize::from(to)];
+                        if v != 0 {
+                            v
+                        } else {
+                            Versions::RELEASED.highest()
+                        }
+                    } else {
+                        peer_version(links, to)
+                    };
+                    if version >= 2
+                        && let Body::PrepareOk { ref mut store, .. } = message.body
+                        && let Some(local_store) = sink.local_store_position()
+                    {
+                        *store = local_store;
+                    }
+                    let mut bytes = Vec::new();
+                    if message.encode_at(version, &mut bytes).is_ok() {
+                        self.send_queue.push((to, version, Bytes::from(bytes)));
+                    } else {
+                        sink.on_encode_failed();
+                    }
+                }
+                Output::Disk(op) => {
+                    if let DiskOp::Append { first, ref frame } = op
+                        && replica.role() == Role::Primary
+                    {
+                        let count = replica
+                            .head()
+                            .0
+                            .saturating_sub(first)
+                            .saturating_add(1)
+                            .max(1);
+                        let per_rec = (frame.len() as u64 / count).max(1);
+                        self.avg_log_record_bytes = if self.avg_log_record_bytes == 0 {
+                            per_rec
+                        } else {
+                            self.avg_log_record_bytes
+                                .saturating_mul(7)
+                                .saturating_add(per_rec)
+                                / 8
+                        };
+                    }
+                    let area_epoch = match &op {
+                        DiskOp::SuperblockWithArea(_, area) => {
+                            GroupArea::decode(area).ok().map(|a| a.record.epoch)
+                        }
+                        _ => None,
+                    };
+                    if let Some(woke) = disk.give(op) {
+                        self.pending_disk_areas.push_back(area_epoch);
+                        sink.on_disk_given(woke);
+                    }
+                }
+                Output::Installed { lsn } => {
+                    sink.on_installed(lsn);
+                }
+                Output::Committed { lsn } => {
+                    sink.on_committed(lsn, replica.role() == Role::Primary);
+                }
+                Output::Role { epoch, view, role } => {
+                    summary.publish_force = true;
+                    summary.gossip_dirty = true;
+                    summary.archive_meta_dirty = true;
+                    sink.on_role(epoch, view, role);
+                }
+                Output::Members {
+                    epoch: _,
+                    role,
+                    record,
+                } => {
+                    summary.publish_force = true;
+                    summary.gossip_dirty = true;
+                    summary.archive_meta_dirty = true;
+                    self.last_peer_versions.fill(0);
+                    if let Ok(rec) = GroupRecord::decode(&record) {
+                        sink.on_members(role, replica.stint(), replica.view(), rec, record);
+                    }
+                }
+                Output::Proposed { epoch, members } => {
+                    summary.publish_force = true;
+                    let decoded = members.as_deref().and_then(|b| Members::decode(b).ok());
+                    sink.on_proposed(epoch, decoded);
+                }
+                Output::Retired { epoch: _, record } => {
+                    summary.publish_force = true;
+                    if let Ok(rec) = GroupRecord::decode(&record) {
+                        let area = GroupArea {
+                            role: MemberRole::Retired,
+                            mark: AreaMark::None,
+                            node: replica.config().replica,
+                            stint: replica.stint(),
+                            record: rec,
+                        };
+                        self.retired_out = Some(area.clone());
+                        sink.on_retired(area);
+                    }
+                }
+                Output::ReadReady { .. } | Output::ReadFailed { .. } | Output::HandOut { .. } => {}
+            }
+        }
+        self.flush_sends(links, sink);
+        self.sync_blob_hub(replica, sink);
+        self.sync_replay_low_water(replica, sink);
+        if read {
+            self.sync_peer_versions_from(replica, &versions);
+        }
+        summary
+    }
+
+    /// Sends encoded messages buffered during [`Self::after`], grouping
+    /// multiple messages for the same peer into one [`PeerLinks::send_batch`]
+    /// call while keeping strict FIFO order per peer.
+    fn flush_sends<L: PeerLinks + ?Sized, S: MemberStepSink>(&mut self, links: &L, sink: &mut S) {
+        let len = self.send_queue.len();
+        if len == 0 {
+            return;
+        }
+        if len == 1 || (len == 2 && self.send_queue[0].0 != self.send_queue[1].0) {
+            let (mut sent, mut unsent) = (0u64, 0u64);
+            for (to, version, bytes) in self.send_queue.drain(..) {
+                if links.send(to, version, bytes) {
+                    sent += 1;
+                } else {
+                    unsent += 1;
+                }
+            }
+            sink.on_sends_flushed(sent, unsent);
+            return;
+        }
+        let mut i = 0;
+        let (mut sent, mut unsent) = (0u64, 0u64);
+        while i < self.send_queue.len() {
+            let target = self.send_queue[i].0;
+            if self.send_queue[..i].iter().any(|(to, _, _)| *to == target) {
+                i += 1;
+                continue;
+            }
+            self.send_batch.clear();
+            for (to, version, bytes) in &self.send_queue[i..] {
+                if *to == target {
+                    self.send_batch.push((*version, bytes.clone()));
+                }
+            }
+            let total = self.send_batch.len() as u64;
+            let accepted = if self.send_batch.len() == 1 {
+                if let Some((version, bytes)) = self.send_batch.pop() {
+                    u64::from(links.send(target, version, bytes))
+                } else {
+                    0
+                }
+            } else {
+                links.send_batch(target, &self.send_batch) as u64
+            };
+            sent += accepted;
+            unsent += total - accepted;
+            i += 1;
+        }
+        self.send_batch.clear();
+        self.send_queue.clear();
+        sink.on_sends_flushed(sent, unsent);
+    }
+
+    /// Pushes changed consensus role / fence view / blob-wholeness question
+    /// updates to `sink` without touching blob state on steady hot-path turns.
+    fn sync_blob_hub<S: MemberStepSink>(&mut self, replica: &Replica, sink: &mut S) {
+        if !sink.wants_blob_sync() {
+            return;
+        }
+        let role_sig = (
+            replica.role(),
+            replica.fence_view(),
+            replica.is_loading_open_entry(),
+        );
+        if self.last_blob_role != Some(role_sig) {
+            self.last_blob_role = Some(role_sig);
+            sink.on_blob_role(role_sig.0, role_sig.1, role_sig.2);
+        }
+        let question = replica.blob_whole_question();
+        let q_sig = question
+            .as_ref()
+            .map(|q| (q.epoch, q.view, q.nonce, q.missing.len()));
+        if self.last_blob_whole_q != q_sig {
+            self.last_blob_whole_q = q_sig;
+            sink.on_blob_whole_question(question);
+        }
+    }
+
+    /// Publishes [`Replica::replay_low_water`] to `sink` whenever it changes.
+    #[inline]
+    fn sync_replay_low_water<S: MemberStepSink>(&mut self, replica: &Replica, sink: &mut S) {
+        let lw = replica.replay_low_water();
+        if lw != self.last_replay_low_water {
+            self.last_replay_low_water = lw;
+            sink.on_replay_low_water(lw);
+        }
+    }
+}
+
+/// Shipped partition member driver exposed for deterministic simulation over
+/// trait-abstracted [`PeerLinks`], [`MemberDiskSink`], and [`Clock`].
+///
+/// Runs the exact same FIFO disk-report pairing, peer-version negotiation,
+/// batched link sending, snapshot release, `replay_low_water` floor hook,
+/// membership output dispatch, and blob control sync used by the live runtime.
+#[doc(hidden)]
+pub struct MemberDriver<A: App, T: Clone + Eq + Hash, H: Hooks<A> = ()> {
+    replica: Replica,
+    member: Member<A, T, H>,
+    out: Vec<Output>,
+    state: DriverState,
+    tick_every: Nanos,
+    next_tick: Nanos,
+    peers: VecDeque<(u16, Message)>,
+    dones: VecDeque<DiskDone>,
+    peer_cap: usize,
+}
+
+impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> MemberDriver<A, T, H> {
+    /// Creates a new shipped member driver wrapping `replica`, `member`, and
+    /// any initial `out` emitted by [`Replica::new`].
+    pub fn new(
+        replica: Replica,
+        member: Member<A, T, H>,
+        out: Vec<Output>,
+        tick_every: Nanos,
+        started: Nanos,
+        durable_epoch: Option<u32>,
+        peer_cap: usize,
+    ) -> Self {
+        let tick_every = tick_every.max(1);
+        Self {
+            replica,
+            member,
+            out,
+            state: DriverState::new(durable_epoch, Vec::new(), Vec::new()),
+            tick_every,
+            next_tick: started.saturating_add(tick_every),
+            peers: VecDeque::new(),
+            dones: VecDeque::new(),
+            peer_cap: peer_cap.max(1),
+        }
+    }
+
+    /// Runs the initial boot pass matching `GroupPart::serve`: reads time from
+    /// `clock`, syncs peer versions, and dispatches initial boot outputs.
+    pub fn start<L: PeerLinks + ?Sized, D: MemberDiskSink, S: MemberStepSink>(
+        &mut self,
+        clock: &dyn Clock,
+        links: &L,
+        disk: &mut D,
+        sink: &mut S,
+    ) {
+        let now = clock.now();
+        let wall = clock.wall();
+        self.member.set_time(wall);
+        self.replica.set_wall(wall.0 / 1_000_000);
+        self.state.sync_peer_versions(&mut self.replica, links);
+        self.state.after(
+            &mut self.replica,
+            &mut self.member,
+            &mut self.out,
+            now,
+            links,
+            disk,
+            sink,
+        );
+    }
+
+    /// Enqueues an inbound decoded peer message in FIFO order, returning
+    /// `false` if the bounded peer inbox is full.
+    pub fn push_peer(&mut self, version: u16, message: Message) -> bool {
+        if self.peers.len() >= self.peer_cap {
+            return false;
+        }
+        self.peers.push_back((version, message));
+        true
+    }
+
+    /// Enqueues one completed disk operation report in strict FIFO order.
+    pub fn push_disk_done(&mut self, done: DiskDone) {
+        self.dones.push_back(done);
+    }
+
+    /// Delivers a durable snapshot time note to [`Replica::snapshot_saved`] and
+    /// [`Replica::note_time`].
+    pub fn note_time(&mut self, lsn: Lsn, time: Timestamp, incarnations: &[(u32, Lsn, u64)]) {
+        self.replica.snapshot_saved(lsn);
+        self.replica.note_time(lsn, time, incarnations);
+    }
+
+    /// Executes one full shipped driver turn matching `GroupPart::turn`:
+    /// reads time from `clock`, drains queued FIFO disk reports (pairing
+    /// superblock group-area epochs), drains queued FIFO peer messages, and
+    /// fires [`Replica::tick`] when `clock.now() >= next_tick`.
+    pub fn step<L: PeerLinks + ?Sized, D: MemberDiskSink, S: MemberStepSink>(
+        &mut self,
+        clock: &dyn Clock,
+        links: &L,
+        disk: &mut D,
+        sink: &mut S,
+    ) -> bool {
+        let now = clock.now();
+        let wall = clock.wall();
+        self.member.set_time(wall);
+        self.replica.set_wall(wall.0 / 1_000_000);
+        let mut worked = false;
+        while let Some(done) = self.dones.pop_front() {
+            self.state.note_disk_done(&done);
+            self.replica.disk_done(now, done, &mut self.out);
+            self.state.after(
+                &mut self.replica,
+                &mut self.member,
+                &mut self.out,
+                now,
+                links,
+                disk,
+                sink,
+            );
+            worked = true;
+        }
+        while let Some((version, message)) = self.peers.pop_front() {
+            self.state
+                .prepare_peer_message(&mut self.replica, version, &message, |from, store| {
+                    sink.on_peer_store(from, store);
+                });
+            self.replica.receive(now, message, &mut self.out);
+            self.state.after(
+                &mut self.replica,
+                &mut self.member,
+                &mut self.out,
+                now,
+                links,
+                disk,
+                sink,
+            );
+            worked = true;
+        }
+        if now >= self.next_tick {
+            self.next_tick = now.saturating_add(self.tick_every);
+            self.state.sync_peer_versions(&mut self.replica, links);
+            self.replica.tick(now, &mut self.out);
+            self.state.after(
+                &mut self.replica,
+                &mut self.member,
+                &mut self.out,
+                now,
+                links,
+                disk,
+                sink,
+            );
+            worked = true;
+        }
+        worked
+    }
+
+    /// Runs the shipped snapshot-retention, `set_local_replay_floor`, and log
+    /// release pass matching `GroupPart::keep`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn keep<L: PeerLinks + ?Sized, D: MemberDiskSink, S: MemberStepSink>(
+        &mut self,
+        clock: &dyn Clock,
+        newest: Lsn,
+        reset_to: Option<Lsn>,
+        needs_snapshot: bool,
+        release_allowed: bool,
+        links: &L,
+        disk: &mut D,
+        sink: &mut S,
+    ) {
+        let now = clock.now();
+        self.state.keep_replica(
+            &mut self.replica,
+            &self.member,
+            &mut self.out,
+            now,
+            newest,
+            reset_to,
+            needs_snapshot,
+            release_allowed,
+            |w| w,
+            sink,
+        );
+        if !self.out.is_empty() {
+            self.state.after(
+                &mut self.replica,
+                &mut self.member,
+                &mut self.out,
+                now,
+                links,
+                disk,
+                sink,
+            );
+        }
+    }
+
+    /// Runs the shipped output-dispatch pass after external calls into
+    /// [`Self::replica_and_out_mut`] or [`Self::member_mut`] (such as offering
+    /// client commands, queries, membership changes, or blob wholeness
+    /// reports).
+    pub fn after<L: PeerLinks + ?Sized, D: MemberDiskSink, S: MemberStepSink>(
+        &mut self,
+        clock: &dyn Clock,
+        links: &L,
+        disk: &mut D,
+        sink: &mut S,
+    ) {
+        let now = clock.now();
+        let wall = clock.wall();
+        self.member.set_time(wall);
+        self.replica.set_wall(wall.0 / 1_000_000);
+        self.state.after(
+            &mut self.replica,
+            &mut self.member,
+            &mut self.out,
+            now,
+            links,
+            disk,
+            sink,
+        );
+    }
+
+    /// Borrows the underlying consensus [`Replica`].
+    pub fn replica(&self) -> &Replica {
+        &self.replica
+    }
+
+    /// Mutably borrows the underlying consensus [`Replica`] and its pending
+    /// output buffer (follow with [`Self::after`]).
+    pub fn replica_and_out_mut(&mut self) -> (&mut Replica, &mut Vec<Output>) {
+        (&mut self.replica, &mut self.out)
+    }
+
+    /// Borrows the underlying engine [`Member`].
+    pub fn member(&self) -> &Member<A, T, H> {
+        &self.member
+    }
+
+    /// Mutably borrows the underlying engine [`Member`].
+    pub fn member_mut(&mut self) -> &mut Member<A, T, H> {
+        &mut self.member
+    }
+
+    /// Mutably borrows `replica`, `member`, and `out` together for operations
+    /// such as [`Member::query`] and [`Member::promote`].
+    pub fn parts_mut(&mut self) -> (&mut Replica, &mut Member<A, T, H>, &mut Vec<Output>) {
+        (&mut self.replica, &mut self.member, &mut self.out)
+    }
+
+    /// Epoch of the last durably synced superblock group area.
+    pub fn durable_epoch(&self) -> Option<u32> {
+        self.state.durable_epoch
+    }
+
+    /// Number of queued disk operations awaiting FIFO [`DiskDone`] reports.
+    pub fn pending_disk_len(&self) -> usize {
+        self.state.pending_disk_areas.len()
+    }
+
+    /// Takes the retired [`GroupArea`] if the replica emitted `Output::Retired`.
+    pub fn take_retired(&mut self) -> Option<GroupArea> {
+        self.state.retired_out.take()
+    }
+
+    /// Monotonic time at which the next periodic tick is due.
+    pub fn next_tick(&self) -> Nanos {
+        self.next_tick
+    }
+
+    /// Latest aggregated replay low-water mark published by this driver.
+    pub fn replay_low_water(&self) -> Lsn {
+        self.state.last_replay_low_water
+    }
+
+    /// Whether any queued peer message or disk report awaits [`Self::step`].
+    pub fn has_pending(&self) -> bool {
+        !self.peers.is_empty() || !self.dones.is_empty()
+    }
+}
+
+struct DiskQueueSink<'a>(&'a DiskQueue);
+
+impl MemberDiskSink for DiskQueueSink<'_> {
+    #[inline]
+    fn give(&mut self, op: DiskOp) -> Option<bool> {
+        self.0.give(op)
+    }
+}
+
+struct PartStepSink<'a, A: App> {
+    id: PartitionId,
+    shared: &'a Shared<A>,
+    inbox: &'a GroupInbox<A>,
+    links: &'a dyn PeerLinks,
+    address_book: &'a AddressBook,
+    sink_lead: &'a Option<SinkLead>,
+    archive: &'a Option<Arc<ArchivePartHandle>>,
+    transfer: &'a Option<Arc<PartitionTransferHandle>>,
+    last_commit: &'a mut Lsn,
+    last_commit_at: &'a mut Nanos,
+    learner_move: &'a mut Option<LearnerMoveInfo>,
+}
+
+impl<A: App> MemberStepSink for PartStepSink<'_, A> {
+    #[inline]
+    fn wants_blob_sync(&self) -> bool {
+        self.shared
+            .blobs
+            .as_ref()
+            .and_then(|b| b.group.as_ref())
+            .is_some()
+    }
+
+    #[inline]
+    fn on_peer_store(&mut self, from: u16, store: &StorePosition) {
+        if let Some(ref xfer) = self.transfer {
+            let _ = xfer.on_peer_store_position(from, store);
+        }
+    }
+
+    #[inline]
+    fn local_store_position(&self) -> Option<StorePosition> {
+        self.transfer
+            .as_ref()
+            .filter(|xfer| xfer.has_local_store_position())
+            .map(|xfer| xfer.local_store_position())
+    }
+
+    #[inline]
+    fn on_encode_failed(&mut self) {
+        bump(&self.inbox.counts.part.unsent, 1);
+    }
+
+    #[inline]
+    fn on_disk_given(&mut self, woke: bool) {
+        bump(&self.inbox.counts.part.disk_given, 1);
+        bump(&self.inbox.counts.part.disk_woken, u64::from(woke));
+    }
+
+    #[inline]
+    fn on_sends_flushed(&mut self, sent: u64, unsent: u64) {
+        if sent > 0 {
+            bump(&self.inbox.counts.part.sent, sent);
+        }
+        if unsent > 0 {
+            bump(&self.inbox.counts.part.unsent, unsent);
+        }
+    }
+
+    #[inline]
+    fn on_installed(&mut self, lsn: Lsn) {
+        self.inbox.installed.fetch_max(lsn.0, Ordering::AcqRel);
+        let me = &self.shared.parts[self.id as usize];
+        if let Some(follower) = me.catch_up.follower.get() {
+            follower.unpark();
+        }
+        if let Some(ref arch) = self.archive {
+            arch.note_installed_gap(lsn);
+        }
+    }
+
+    #[inline]
+    fn on_committed(&mut self, lsn: Lsn, is_primary: bool) {
+        if is_primary {
+            bump(&self.inbox.counts.part.rounds, 1);
+        }
+        if self.shared.pins.is_some() && lsn > *self.last_commit {
+            *self.last_commit = lsn;
+            *self.last_commit_at = self.shared.clock.now();
+        }
+        if let Some(ref arch) = self.archive {
+            arch.note_commit(lsn);
+        }
+    }
+
+    #[inline]
+    fn on_role(&mut self, _epoch: u32, view: u64, role: Role) {
+        if let Some(lead) = self.sink_lead {
+            let next = if role == Role::Primary { view } else { 0 };
+            lead.set_view(next);
+            if next != 0
+                && let Some(follower) = self.shared.parts[self.id as usize].catch_up.follower.get()
+            {
+                follower.unpark();
+            }
+        }
+        if let Some(ref xfer) = self.transfer {
+            let _ = xfer.on_view_change(self.shared.clock.now(), view);
+        }
+    }
+
+    #[inline]
+    fn on_members(
+        &mut self,
+        role: MemberRole,
+        stint: u64,
+        view: u64,
+        record: GroupRecord,
+        record_bytes: Bytes,
+    ) {
+        self.address_book
+            .update_members(self.id, &record, self.links);
+        if let Some(gb) = self.shared.blobs.as_ref().and_then(|b| b.group.as_ref()) {
+            gb.push_control(BlobControlEvent::Members {
+                partition: self.id,
+                record,
+                record_bytes,
+                role,
+                stint,
+                view,
+            });
+        }
+        if role == MemberRole::Member {
+            *self.learner_move = None;
+        }
+    }
+
+    #[inline]
+    fn on_proposed(&mut self, epoch: u32, proposed: Option<Members>) {
+        self.address_book
+            .update_proposed(self.id, epoch, proposed.as_ref(), self.links);
+        if let Some(gb) = self.shared.blobs.as_ref().and_then(|b| b.group.as_ref()) {
+            gb.push_control(BlobControlEvent::Proposed {
+                partition: self.id,
+                epoch,
+                proposed,
+            });
+        }
+    }
+
+    #[inline]
+    fn on_blob_role(&mut self, role: Role, fence_view: u64, loading_open_entry: bool) {
+        if let Some(gb) = self.shared.blobs.as_ref().and_then(|b| b.group.as_ref()) {
+            gb.push_control(BlobControlEvent::Role {
+                partition: self.id,
+                role,
+                fence_view,
+                loading_open_entry,
+            });
+        }
+    }
+
+    #[inline]
+    fn on_blob_whole_question(&mut self, question: Option<BlobWholeQuestion>) {
+        if let Some(gb) = self.shared.blobs.as_ref().and_then(|b| b.group.as_ref()) {
+            gb.push_control(BlobControlEvent::WholeQuestion {
+                partition: self.id,
+                question,
+            });
+        }
+    }
+
+    #[inline]
+    fn on_replay_low_water(&mut self, lsn: Lsn) {
+        self.inbox.set_replay_low_water(lsn);
+    }
+}
+
 /// The thread of one partition that is a replica of its group.
 struct GroupPart<A: App, H: Hooks<A>> {
     id: PartitionId,
@@ -5922,25 +6928,16 @@ struct GroupPart<A: App, H: Hooks<A>> {
     /// Monotonic time when `last_commit` last advanced or an idle stamp record
     /// was appended.
     last_commit_at: Nanos,
-    /// Encoded outbound peer messages accumulated within one `after()` call so
-    /// multiple messages to the same peer issue one gathered direct write.
-    send_queue: Vec<(u16, u16, Bytes)>,
-    /// Reusable per-peer slice passed to [`PeerLinks::send_batch`].
-    send_batch: Vec<(u16, Bytes)>,
+    /// Shared shipped member driver state (send batching, FIFO disk pairing,
+    /// peer-version tracking, blob control sync, and `replay_low_water`).
+    driver: DriverState,
     /// Replication group identity, retained when transitioning to the empty-slot
     /// loop so retired peer notices carry the cluster id without a `Replica`.
     cluster_id: u64,
-    /// Set during [`Self::after`] when the replica emits `Output::Retired`.
-    retired_out: Option<GroupArea>,
     /// Node-wide peer address book updated from active records and proposals.
     address_book: Arc<AddressBook>,
     /// Node-wide published membership snapshot read without blocking by edge threads.
     published_node: Arc<PublishedNode>,
-    /// Epoch of the superblock pair last written and synced on disk.
-    durable_epoch: Option<u32>,
-    /// FIFO mirror of `DiskOp`s given to the disk thread: `Some(epoch)` for
-    /// `DiskOp::SuperblockWithArea`, `None` for all other disk ops.
-    pending_disk_areas: VecDeque<Option<u32>>,
     /// Durable learner move metadata when this replica is a learner.
     learner_move: Option<LearnerMoveInfo>,
     /// Compact signature of the last structural membership snapshot published.
@@ -5950,9 +6947,6 @@ struct GroupPart<A: App, H: Hooks<A>> {
     /// Partition default promise for commands from capable clients that leave
     /// the promise bit clear.
     default_promise: Promise,
-    /// Last negotiated peer protocol version reported to [`Replica::set_peer_version`]
-    /// for each node number `< MAX_REPLICAS`.
-    last_peer_versions: [u16; MAX_REPLICAS as usize],
     /// Last replicated-memory snapshot published to `inbox`.
     published_memory: MemoryStats,
     /// Last committed incarnation boundary list published to `inbox`.
@@ -5961,19 +6955,10 @@ struct GroupPart<A: App, H: Hooks<A>> {
     archive: Option<Arc<ArchivePartHandle>>,
     /// Optional per-partition disk checkpoint transfer handle.
     transfer: Option<Arc<PartitionTransferHandle>>,
-    /// Last `(role, fence_view, loading_open_entry)` pushed to `zr-blob-copy`.
-    last_blob_role: Option<(Role, u64, bool)>,
-    /// Last `(epoch, view, nonce, missing_len)` blob-wholeness question pushed
-    /// to `zr-blob-copy`.
-    last_blob_whole_q: Option<(u32, u64, u64, usize)>,
     /// Node-wide placement gossip coordinator updated on role/membership changes.
     gossip: Arc<GroupGossip>,
     /// Partition-resident network driver, when one is attached.
     resident: ResidentHost,
-    /// Rolling EWMA of encoded WAL record bytes per command on this partition,
-    /// used to meter [`TransferMode::Now`] admission pacing accurately even for
-    /// heap-backed application commands.
-    avg_log_record_bytes: u64,
 }
 
 /// Why [`GroupPart::serve`] left the active-replica loop.
@@ -6292,28 +7277,20 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
             swept: self.swept,
             last_commit,
             last_commit_at: started,
-            send_queue: self.send_queue,
-            send_batch: self.send_batch,
+            driver: DriverState::new(durable_epoch, self.send_queue, self.send_batch),
             cluster_id: self.cluster_id,
-            retired_out: None,
             address_book: self.address_book,
             published_node: self.published_node,
-            durable_epoch,
-            pending_disk_areas: VecDeque::new(),
             learner_move,
             last_pub_sig: None,
             last_pub_tick: started,
             default_promise,
-            last_peer_versions: [0; MAX_REPLICAS as usize],
             published_memory: MemoryStats::default(),
             last_committed_boundaries,
             archive: go.archive,
             transfer: self.transfer,
-            last_blob_role: None,
-            last_blob_whole_q: None,
             gossip: self.gossip,
             resident: self.resident,
-            avg_log_record_bytes: 0,
         };
         part.publish_members(true);
         part
@@ -6476,18 +7453,24 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
             }
             self.inbox.clear_disk();
             let _ = self.inbox.take_answer();
+            let mut cached_refusal: Option<Refusal> = None;
             if self.id == 0 && shared.system.has_news() {
-                let refusal = self.gossip.refusal_for_unheld(self.id);
+                let refusal = cached_refusal
+                    .get_or_insert_with(|| {
+                        unheld_slot_refusal(self.id, retired.as_ref(), &self.gossip)
+                    })
+                    .clone();
                 for write in shared.system.take_writes() {
                     let _ = write.answer.try_send(Err(refusal.clone()));
                 }
             }
             let (mut refused, mut embedded) = (false, 0);
-            let mut cached_refusal: Option<Refusal> = None;
             while let Some(request) = self.rx.pop() {
                 embedded += usize::from(from_embedding(&request));
                 let refusal = cached_refusal
-                    .get_or_insert_with(|| self.gossip.refusal_for_unheld(self.id))
+                    .get_or_insert_with(|| {
+                        unheld_slot_refusal(self.id, retired.as_ref(), &self.gossip)
+                    })
                     .clone();
                 deliver_refusal(&shared, &mut self.touched, request, refusal);
                 refused = true;
@@ -6573,6 +7556,74 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
         }
         me.sleeping.store(AWAKE, Ordering::SeqCst);
     }
+}
+
+/// Builds the [`RefusalCode::NotLeader`] refusal for an unheld or retired
+/// partition slot, preferring the durable retired successor [`GroupRecord`]'s
+/// committed client addresses whenever gossip does not hold a strictly newer
+/// epoch.
+fn unheld_slot_refusal(
+    partition: PartitionId,
+    retired: Option<&GroupArea>,
+    gossip: &GroupGossip,
+) -> Refusal {
+    let gossip_refusal = gossip.refusal_for_unheld(partition);
+    let Some(area) = retired else {
+        return gossip_refusal;
+    };
+    let retired_epoch = u64::from(area.record.epoch);
+    if gossip_refusal
+        .route
+        .as_deref()
+        .and_then(|r| r.epoch)
+        .is_some_and(|e| e > retired_epoch)
+    {
+        return gossip_refusal;
+    }
+    let record = &area.record;
+    let same_epoch_gossip = gossip_refusal
+        .route
+        .as_deref()
+        .is_some_and(|r| r.epoch == Some(retired_epoch));
+    let leader = same_epoch_gossip
+        .then_some(gossip_refusal.leader)
+        .flatten()
+        .filter(|&l| record.members.contains_node(l));
+    let view = leader
+        .and_then(|_| gossip_refusal.route.as_deref().and_then(|r| r.view))
+        .filter(|&v| v != u64::MAX);
+    let any_client_addr = record
+        .members
+        .iter()
+        .any(|m| m.address(AddressUse::Client).is_some());
+    let mut route = RefusalRoute::default()
+        .with_epoch(retired_epoch)
+        .with_own(false);
+    if let Some(v) = view {
+        route = route.with_view(v);
+    }
+    if any_client_addr {
+        if let Some(l) = leader
+            && let Some(addr) = record.members.address_of(l, AddressUse::Client)
+            && !addr.is_empty()
+        {
+            route = route.with_address(addr);
+        }
+        let members = record
+            .members
+            .iter()
+            .map(|m| {
+                (
+                    m.node,
+                    m.address(AddressUse::Client).unwrap_or("").to_string(),
+                )
+            })
+            .collect();
+        route = route.with_members(members);
+    }
+    Refusal::not_leader(leader, "this node retired from the partition")
+        .with_partition(partition)
+        .with_route(route)
 }
 
 /// Drives a partition slot's thread across alternating active [`GroupPart`]
@@ -6804,7 +7855,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             self.after_panic(&*payload);
             failed = true;
         }
-        if !failed && let Some(area) = self.retired_out.take() {
+        if !failed && let Some(area) = self.driver.retired_out.take() {
             self.inbox.set_phase(PHASE_RETIRING);
             return ServeExit::Stopped {
                 retired: Some(area),
@@ -6825,7 +7876,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             {
                 return exit;
             }
-            if let Some(area) = self.retired_out.take() {
+            if let Some(area) = self.driver.retired_out.take() {
                 self.inbox.set_phase(PHASE_RETIRING);
                 return ServeExit::Stopped {
                     retired: Some(area),
@@ -6878,7 +7929,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 }
             };
             self.report_stop();
-            if let Some(area) = self.retired_out.take() {
+            if let Some(area) = self.driver.retired_out.take() {
                 self.inbox.set_phase(PHASE_RETIRING);
                 return ServeExit::Stopped {
                     retired: Some(area),
@@ -7019,7 +8070,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         };
         ActiveMembers {
             info,
-            durable_epoch: self.durable_epoch,
+            durable_epoch: self.driver.durable_epoch,
             consensus_role: self.replica.role(),
             view: self.replica.view(),
             leader,
@@ -7050,7 +8101,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 && now.saturating_sub(self.last_pub_tick) >= self.tick_every.max(MIN_TICK);
             let quick_changed = self.last_pub_sig.is_none_or(|prev| {
                 prev.epoch != self.replica.epoch()
-                    || prev.durable_epoch != self.durable_epoch
+                    || prev.durable_epoch != self.driver.durable_epoch
                     || prev.stint != self.replica.stint()
                     || prev.member_role != self.replica.member_role()
                     || prev.consensus_role != self.replica.role()
@@ -7391,6 +8442,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         }
         me.stats.store(&EngineStats::default());
         me.incarnation.store(0, Ordering::Release);
+        self.inbox.set_replay_low_water(Lsn::ZERO);
         self.wake_edges();
     }
 
@@ -7403,10 +8455,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         self.dones.shrink_to(64);
         self.touched.clear();
         self.touched.shrink_to(16);
-        self.send_queue.clear();
-        self.send_queue.shrink_to(16);
-        self.send_batch.clear();
-        self.send_batch.shrink_to(16);
+        let (send_queue, send_batch) = self.driver.take_send_buffers();
         PartShell {
             id: self.id,
             cluster_id: self.cluster_id,
@@ -7420,8 +8469,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             peers: self.peers,
             dones: self.dones,
             touched: self.touched,
-            send_queue: self.send_queue,
-            send_batch: self.send_batch,
+            send_queue,
+            send_batch,
             swept: self.swept,
             address_book: self.address_book,
             published_node: self.published_node,
@@ -7541,47 +8590,11 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         }
     }
 
-    /// Records one peer's negotiated protocol version into [`Replica`] when it
-    /// changes.
-    fn record_peer_version(&mut self, peer: u16, version: u16) {
-        if version == 0 || peer == self.replica.config().replica || peer == NO_NODE {
-            return;
-        }
-        if let Some(slot) = self.last_peer_versions.get_mut(usize::from(peer)) {
-            if *slot == version {
-                return;
-            }
-            *slot = version;
-        }
-        self.replica.set_peer_version(peer, version);
-    }
-
-    /// Synchronizes peer link versions from `versions` for current members.
-    fn sync_peer_versions_from(&mut self, versions: &[u16; MAX_REPLICAS as usize]) {
-        let me = self.replica.config().replica;
-        let mut nodes = [NO_NODE; MAX_REPLICAS as usize];
-        let mut count = 0usize;
-        for m in self.replica.member_list().iter() {
-            if m.node != me && count < nodes.len() {
-                nodes[count] = m.node;
-                count += 1;
-            }
-        }
-        for &node in &nodes[..count] {
-            if let Some(&ver) = versions.get(usize::from(node))
-                && ver != 0
-            {
-                self.record_peer_version(node, ver);
-            }
-        }
-    }
-
     /// Reads the peer links' negotiated protocol versions and forwards any
     /// changes to [`Replica::set_peer_version`].
     fn sync_peer_versions(&mut self) {
-        let mut versions = [0u16; MAX_REPLICAS as usize];
-        self.links.versions(&mut versions);
-        self.sync_peer_versions_from(&versions);
+        self.driver
+            .sync_peer_versions(&mut self.replica, &*self.links);
     }
 
     /// Publishes replicated-memory statistics when memory acknowledgements are
@@ -7618,24 +8631,23 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             worked |= tables.before_group(self.member.engine_mut());
         }
         while let Some((done, _)) = self.dones.pop_front() {
-            let done_area_epoch = self.pending_disk_areas.pop_front().flatten();
-            if matches!(done, DiskDone::Done)
-                && let Some(epoch) = done_area_epoch
-            {
-                self.durable_epoch = Some(self.durable_epoch.map_or(epoch, |cur| cur.max(epoch)));
-            }
+            self.driver.note_disk_done(&done);
             self.replica.disk_done(now, done, &mut self.out);
             self.after();
             worked = true;
         }
         while let Some((version, message)) = self.peers.pop_front() {
-            self.record_peer_version(message.from, version);
-            if let Body::PrepareOk { store, .. } = &message.body
-                && !store.is_none()
-                && let Some(ref xfer) = self.transfer
-            {
-                let _ = xfer.on_peer_store_position(message.from, store);
-            }
+            let transfer = &self.transfer;
+            self.driver.prepare_peer_message(
+                &mut self.replica,
+                version,
+                &message,
+                |from, store| {
+                    if let Some(xfer) = transfer {
+                        let _ = xfer.on_peer_store_position(from, store);
+                    }
+                },
+            );
             self.replica.receive(now, message, &mut self.out);
             self.after();
             worked = true;
@@ -7783,6 +8795,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         let answered = side.is_waiting()
             && side.settle(replica.view(), replica.commit(), || {
                 Refusal::not_leader(replica.leader(), LEFT_VIEW)
+                    .with_partition(replica.partition())
+                    .with_route(Member::<A, Stamped<A>, H>::committed_route(replica))
             });
         if self.shared.system.feeding().is_some() {
             self.shared
@@ -7833,32 +8847,52 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     fn keep(&mut self, now: Nanos) {
         // Apply any snapshot discard reset before advertising `newest` so a
         // discarded stale snapshot is never re-advertised to peers.
-        if let Some(reset_to) = self.inbox.take_snapshot_reset() {
-            self.replica.reset_snapshot(reset_to);
-        }
+        let reset_to = self.inbox.take_snapshot_reset();
         // Load `newest` (`Acquire`) before draining `pending_note` so any note
         // published before `newest.fetch_max` (`AcqRel`) is handed to
         // `Replica::note_time` before `snapshot_saved` and `release`.
         let newest = self.inbox.newest();
         self.apply_notes();
-        self.replica.snapshot_saved(newest);
-        if self.inbox.take_needs_snapshot() {
-            let _ = self.replica.need_snapshot(now, &mut self.out);
-        }
-        if !self.shared.release_hold.is_held() {
-            let mut wanted = self.member.point().release_wanted();
-            if let Some(ref arch) = self.archive {
-                wanted = arch.clamp_release_before(wanted);
-            }
-            if let Some(ref xfer) = self.transfer {
-                let floor = xfer.log_truncation_floor();
-                if floor > 0 {
-                    wanted = wanted.min(Lsn(floor.saturating_add(1)));
+        let needs_snapshot = self.inbox.take_needs_snapshot();
+        let release_allowed = !self.shared.release_hold.is_held();
+        let archive = &self.archive;
+        let transfer = &self.transfer;
+        let mut sink = PartStepSink {
+            id: self.id,
+            shared: &self.shared,
+            inbox: &self.inbox,
+            links: &*self.links,
+            address_book: &self.address_book,
+            sink_lead: &self.sink_lead,
+            archive,
+            transfer,
+            last_commit: &mut self.last_commit,
+            last_commit_at: &mut self.last_commit_at,
+            learner_move: &mut self.learner_move,
+        };
+        self.driver.keep_replica(
+            &mut self.replica,
+            &self.member,
+            &mut self.out,
+            now,
+            newest,
+            reset_to,
+            needs_snapshot,
+            release_allowed,
+            |mut wanted| {
+                if let Some(arch) = archive {
+                    wanted = arch.clamp_release_before(wanted);
                 }
-            }
-            self.replica
-                .release(now, Lsn(wanted.0.saturating_sub(1)), &mut self.out);
-        }
+                if let Some(xfer) = transfer {
+                    let floor = xfer.log_truncation_floor();
+                    if floor > 0 {
+                        wanted = wanted.min(Lsn(floor.saturating_add(1)));
+                    }
+                }
+                wanted
+            },
+            &mut sink,
+        );
         self.inbox
             .set_log_batches(self.replica.batches().count() as u64);
         if !self.out.is_empty() {
@@ -7869,201 +8903,33 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     /// Brings the member in line with the replica after a call into it,
     /// then carries out what the replica asked for, in order.
     fn after(&mut self) {
-        self.replica.set_now(self.now());
-        let mut publish_force = self.out.iter().any(|o| matches!(o, Output::HandOut { .. }));
-        self.member
-            .after(&mut self.replica, &mut self.out, &mut |_, _| {});
+        let now = self.now();
+        let mut disk = DiskQueueSink(&self.disk);
+        let mut sink = PartStepSink {
+            id: self.id,
+            shared: &self.shared,
+            inbox: &self.inbox,
+            links: &*self.links,
+            address_book: &self.address_book,
+            sink_lead: &self.sink_lead,
+            archive: &self.archive,
+            transfer: &self.transfer,
+            last_commit: &mut self.last_commit,
+            last_commit_at: &mut self.last_commit_at,
+            learner_move: &mut self.learner_move,
+        };
+        let summary = self.driver.after(
+            &mut self.replica,
+            &mut self.member,
+            &mut self.out,
+            now,
+            &*self.links,
+            &mut disk,
+            &mut sink,
+        );
         self.inbox
             .set_log_batches(self.replica.batches().count() as u64);
-        let counts = &self.inbox.counts.part;
-        // The version each peer's link speaks, read once a round, at its
-        // first message: each message is encoded at its link's version.
-        let mut versions = [0u16; MAX_REPLICAS as usize];
-        let mut read = false;
-        self.send_queue.clear();
-        let mut archive_meta_dirty = false;
-        let mut gossip_dirty = false;
-        for output in self.out.drain(..) {
-            match output {
-                Output::Send { to, mut message } => {
-                    let version = if usize::from(to) < usize::from(MAX_REPLICAS) {
-                        if !read {
-                            self.links.versions(&mut versions);
-                            read = true;
-                        }
-                        let v = versions[usize::from(to)];
-                        if v != 0 {
-                            v
-                        } else {
-                            Versions::RELEASED.highest()
-                        }
-                    } else {
-                        peer_version(&*self.links, to)
-                    };
-                    if version >= 2
-                        && let Some(ref xfer) = self.transfer
-                        && xfer.has_local_store_position()
-                        && let Body::PrepareOk { ref mut store, .. } = message.body
-                    {
-                        *store = xfer.local_store_position();
-                    }
-                    let mut bytes = Vec::new();
-                    // A message the links drop is lost as on a network: the
-                    // protocol sends again what matters. So is one with no
-                    // form at the link's version (such as a DoViewChange
-                    // that is not whole at version 1) or for a version this
-                    // build cannot encode, which links that agree versions
-                    // never give.
-                    if message.encode_at(version, &mut bytes).is_ok() {
-                        self.send_queue.push((to, version, Bytes::from(bytes)));
-                    } else {
-                        bump(&counts.unsent, 1);
-                    }
-                }
-                Output::Disk(op) => {
-                    if let DiskOp::Append { first, ref frame } = op
-                        && self.replica.role() == Role::Primary
-                    {
-                        let count = self
-                            .replica
-                            .head()
-                            .0
-                            .saturating_sub(first)
-                            .saturating_add(1)
-                            .max(1);
-                        let per_rec = (frame.len() as u64 / count).max(1);
-                        self.avg_log_record_bytes = if self.avg_log_record_bytes == 0 {
-                            per_rec
-                        } else {
-                            self.avg_log_record_bytes
-                                .saturating_mul(7)
-                                .saturating_add(per_rec)
-                                / 8
-                        };
-                    }
-                    let area_epoch = match &op {
-                        DiskOp::SuperblockWithArea(_, area) => {
-                            GroupArea::decode(area).ok().map(|a| a.record.epoch)
-                        }
-                        _ => None,
-                    };
-                    if let Some(woke) = self.disk.give(op) {
-                        self.pending_disk_areas.push_back(area_epoch);
-                        bump(&counts.disk_given, 1);
-                        bump(&counts.disk_woken, u64::from(woke));
-                    }
-                }
-                Output::Installed { lsn } => {
-                    // The log may now start past the standby: it starts
-                    // again from the snapshot, on its own thread (D379).
-                    self.inbox.installed.fetch_max(lsn.0, Ordering::AcqRel);
-                    let me = &self.shared.parts[self.id as usize];
-                    if let Some(follower) = me.catch_up.follower.get() {
-                        follower.unpark();
-                    }
-                    if let Some(ref arch) = self.archive {
-                        arch.note_installed_gap(lsn);
-                    }
-                }
-                Output::Committed { lsn } => {
-                    // A round: the commit point moved on the replica that
-                    // leads. One move can cover several batches (DX22014).
-                    if self.replica.role() == Role::Primary {
-                        bump(&counts.rounds, 1);
-                    }
-                    if self.shared.pins.is_some() && lsn > self.last_commit {
-                        self.last_commit = lsn;
-                        self.last_commit_at = self.shared.clock.now();
-                    }
-                    if let Some(ref arch) = self.archive {
-                        arch.note_commit(lsn);
-                    }
-                }
-                Output::Role {
-                    epoch: _,
-                    view,
-                    role,
-                } => {
-                    publish_force = true;
-                    gossip_dirty = true;
-                    archive_meta_dirty = true;
-                    if let Some(lead) = &self.sink_lead {
-                        let next = if role == Role::Primary { view } else { 0 };
-                        lead.set_view(next);
-                        if next != 0
-                            && let Some(follower) =
-                                self.shared.parts[self.id as usize].catch_up.follower.get()
-                        {
-                            follower.unpark();
-                        }
-                    }
-                    if let Some(ref xfer) = self.transfer {
-                        let _ = xfer.on_view_change(self.shared.clock.now(), view);
-                    }
-                }
-                Output::Members {
-                    epoch: _,
-                    role,
-                    record,
-                } => {
-                    publish_force = true;
-                    gossip_dirty = true;
-                    archive_meta_dirty = true;
-                    self.last_peer_versions.fill(0);
-                    if let Ok(rec) = GroupRecord::decode(&record) {
-                        self.address_book
-                            .update_members(self.id, &rec, &*self.links);
-                        if let Some(gb) = self.shared.blobs.as_ref().and_then(|b| b.group.as_ref())
-                        {
-                            gb.push_control(BlobControlEvent::Members {
-                                partition: self.id,
-                                record: rec,
-                                record_bytes: record,
-                                role,
-                                stint: self.replica.stint(),
-                                view: self.replica.view(),
-                            });
-                        }
-                    }
-                    if role == MemberRole::Member {
-                        self.learner_move = None;
-                    }
-                }
-                Output::Proposed { epoch, members } => {
-                    publish_force = true;
-                    let decoded = members.as_deref().and_then(|b| Members::decode(b).ok());
-                    self.address_book.update_proposed(
-                        self.id,
-                        epoch,
-                        decoded.as_ref(),
-                        &*self.links,
-                    );
-                    if let Some(gb) = self.shared.blobs.as_ref().and_then(|b| b.group.as_ref()) {
-                        gb.push_control(BlobControlEvent::Proposed {
-                            partition: self.id,
-                            epoch,
-                            proposed: decoded,
-                        });
-                    }
-                }
-                Output::Retired { epoch: _, record } => {
-                    publish_force = true;
-                    if let Ok(rec) = GroupRecord::decode(&record) {
-                        self.retired_out = Some(GroupArea {
-                            role: MemberRole::Retired,
-                            mark: AreaMark::None,
-                            node: self.replica.config().replica,
-                            stint: self.replica.stint(),
-                            record: rec,
-                        });
-                    }
-                }
-                Output::ReadReady { .. } | Output::ReadFailed { .. } | Output::HandOut { .. } => {}
-            }
-        }
-        self.flush_sends();
-        self.sync_blob_hub();
-        if gossip_dirty {
+        if summary.gossip_dirty {
             self.gossip.note_partition(
                 self.id,
                 self.replica.group_record(),
@@ -8073,16 +8939,15 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 &*self.links,
             );
         }
-        if archive_meta_dirty && let Some(ref arch) = self.archive {
+        if summary.archive_meta_dirty
+            && let Some(ref arch) = self.archive
+        {
             let role = if self.replica.role() == Role::Primary {
                 ArchiveRole::Primary
             } else {
                 ArchiveRole::Backup
             };
             arch.note_meta(role, self.archive_ctx(), self.archive_peers());
-        }
-        if read {
-            self.sync_peer_versions_from(&versions);
         }
         if self.replica.incarnation() > 0 || !self.last_committed_boundaries.is_empty() {
             let mut changed = false;
@@ -8118,8 +8983,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         if me.leads.load(Ordering::Relaxed) != is_primary {
             me.leads.store(is_primary, Ordering::Release);
         }
-        self.publish_members(publish_force);
-        self.publish_memory(self.now(), publish_force);
+        self.publish_members(summary.publish_force);
+        self.publish_memory(self.now(), summary.publish_force);
         if self.member.engine().is_none() {
             self.catch_up = None;
             if let Some(tables) = &mut self.tables {
@@ -8128,90 +8993,6 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         }
         if let Some(at) = self.member.wants_core(&self.replica) {
             self.want_core(at);
-        }
-    }
-
-    /// Sends encoded messages buffered during [`Self::after`], grouping
-    /// multiple messages for the same peer into one [`PeerLinks::send_batch`]
-    /// call while keeping strict FIFO order per peer.
-    fn flush_sends(&mut self) {
-        let len = self.send_queue.len();
-        if len == 0 {
-            return;
-        }
-        let counts = &self.inbox.counts.part;
-        if len == 1 || (len == 2 && self.send_queue[0].0 != self.send_queue[1].0) {
-            for (to, version, bytes) in self.send_queue.drain(..) {
-                if self.links.send(to, version, bytes) {
-                    bump(&counts.sent, 1);
-                } else {
-                    bump(&counts.unsent, 1);
-                }
-            }
-            return;
-        }
-        let mut i = 0;
-        while i < self.send_queue.len() {
-            let target = self.send_queue[i].0;
-            if self.send_queue[..i].iter().any(|(to, _, _)| *to == target) {
-                i += 1;
-                continue;
-            }
-            self.send_batch.clear();
-            for (to, version, bytes) in &self.send_queue[i..] {
-                if *to == target {
-                    self.send_batch.push((*version, bytes.clone()));
-                }
-            }
-            let total = self.send_batch.len() as u64;
-            let accepted = if self.send_batch.len() == 1 {
-                if let Some((version, bytes)) = self.send_batch.pop() {
-                    u64::from(self.links.send(target, version, bytes))
-                } else {
-                    0
-                }
-            } else {
-                self.links.send_batch(target, &self.send_batch) as u64
-            };
-            bump(&counts.sent, accepted);
-            bump(&counts.unsent, total - accepted);
-            i += 1;
-        }
-        self.send_batch.clear();
-        self.send_queue.clear();
-    }
-
-    /// Pushes changed consensus role / fence view / blob-wholeness question
-    /// updates to the node-wide [`PartitionBlobHub`] without locking on steady
-    /// hot-path turns.
-    fn sync_blob_hub(&mut self) {
-        let Some(gb) = self.shared.blobs.as_ref().and_then(|b| b.group.as_ref()) else {
-            return;
-        };
-        let role_sig = (
-            self.replica.role(),
-            self.replica.fence_view(),
-            self.replica.is_loading_open_entry(),
-        );
-        if self.last_blob_role != Some(role_sig) {
-            self.last_blob_role = Some(role_sig);
-            gb.push_control(BlobControlEvent::Role {
-                partition: self.id,
-                role: role_sig.0,
-                fence_view: role_sig.1,
-                loading_open_entry: role_sig.2,
-            });
-        }
-        let question = self.replica.blob_whole_question();
-        let q_sig = question
-            .as_ref()
-            .map(|q| (q.epoch, q.view, q.nonce, q.missing.len()));
-        if self.last_blob_whole_q != q_sig {
-            self.last_blob_whole_q = q_sig;
-            gb.push_control(BlobControlEvent::WholeQuestion {
-                partition: self.id,
-                question,
-            });
         }
     }
 
@@ -8345,7 +9126,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                             .saturating_add(principal.len() as u64)
                             .saturating_add(tenant.len() as u64)
                             .saturating_add(std::mem::size_of_val(&command) as u64);
-                        let cmd_bytes = floor_bytes.max(self.avg_log_record_bytes).max(1);
+                        let cmd_bytes = floor_bytes.max(self.driver.avg_log_record_bytes).max(1);
                         if let Some(refusal) = xfer.admit_command(now, cmd_bytes).into_refusal() {
                             self.deliver(
                                 Stamped::command(to, now),
@@ -11616,6 +12397,19 @@ impl<A: App> GroupControl<A> {
         })
     }
 
+    /// Reads the last published replay low-water mark for `partition` when
+    /// running, or `None` when out of range or unheld.
+    pub(crate) fn replay_low_water(&self, partition: PartitionId) -> Option<Lsn> {
+        let slot = self.slots.get(partition as usize)?;
+        let state = lock(&slot.state);
+        match &*state {
+            SlotState::Started { inbox, .. } if inbox.phase() == PHASE_RUNNING => {
+                Some(inbox.replay_low_water())
+            }
+            _ => None,
+        }
+    }
+
     fn execute(
         &self,
         shared: &Arc<Shared<A>>,
@@ -11692,6 +12486,19 @@ impl<A: App> Runtime<A> {
     pub fn members(&self, partition: PartitionId) -> Result<PartitionMembers, MembershipError> {
         let control = self.group_control_membership()?;
         control.members_live(&self.shared, partition)
+    }
+
+    /// Returns the partition's aggregated replay low-water mark as known by
+    /// this node's replica, or `None` on a single-node runtime, out-of-range
+    /// partition, or unheld partition slot.
+    ///
+    /// On a partition's primary this is the minimum replay floor reported by
+    /// the primary and every voting member (plus any active incoming learner)
+    /// in the current view; on non-primaries, or before every peer has
+    /// reported in the current view, it returns `Some(Lsn::ZERO)`.
+    pub fn replay_low_water(&self, partition: PartitionId) -> Option<Lsn> {
+        let control = self.group_control().ok()?;
+        control.replay_low_water(partition)
     }
 
     /// Joins this node as a learner of `partition` using `record` and durable
@@ -12641,28 +13448,20 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                             swept,
                             last_commit,
                             last_commit_at: started,
-                            send_queue: Vec::new(),
-                            send_batch: Vec::new(),
+                            driver: DriverState::new(durable_epoch, Vec::new(), Vec::new()),
                             cluster_id,
-                            retired_out: None,
                             address_book: address_book_for_part,
                             published_node: published_for_part,
-                            durable_epoch,
-                            pending_disk_areas: VecDeque::new(),
                             learner_move,
                             last_pub_sig: None,
                             last_pub_tick: started,
                             default_promise,
-                            last_peer_versions: [0; MAX_REPLICAS as usize],
                             published_memory: MemoryStats::default(),
                             last_committed_boundaries,
                             archive,
                             transfer,
-                            last_blob_role: None,
-                            last_blob_whole_q: None,
                             gossip,
                             resident: ResidentHost::new(),
-                            avg_log_record_bytes: 0,
                         };
                         part.run();
                     })
@@ -13361,28 +14160,20 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                     swept,
                     last_commit,
                     last_commit_at: u.started,
-                    send_queue: Vec::new(),
-                    send_batch: Vec::new(),
+                    driver: DriverState::new(u.durable_epoch, Vec::new(), Vec::new()),
                     cluster_id: group.cluster_id,
-                    retired_out: None,
                     address_book: address_book.clone(),
                     published_node: published_node.clone(),
-                    durable_epoch: u.durable_epoch,
-                    pending_disk_areas: VecDeque::new(),
                     learner_move: u.learner_move,
                     last_pub_sig: None,
                     last_pub_tick: u.started,
                     default_promise: group.default_promise,
-                    last_peer_versions: [0; MAX_REPLICAS as usize],
                     published_memory: MemoryStats::default(),
                     last_committed_boundaries,
                     archive,
                     transfer,
-                    last_blob_role: None,
-                    last_blob_whole_q: None,
                     gossip: gossip.clone(),
                     resident: ResidentHost::new(),
-                    avg_log_record_bytes: 0,
                 };
                 let core = shared.cfg.pin_from.map(|first| first + partition);
                 let handle = lock(&runtime.lease)
@@ -14633,5 +15424,120 @@ mod tests {
         assert_eq!(inbox.newest(), Lsn(12));
         assert_eq!(inbox.take_snapshot_reset(), Some(Lsn(12)));
         assert!(!inbox.take_needs_snapshot());
+    }
+
+    #[test]
+    fn replay_low_water_hook_propagates_release_floor_and_resets_on_restart() {
+        let inbox = GroupInbox::<zr_testkit::ledger::Ledger>::new(
+            8,
+            1024,
+            Arc::new(AtomicDiskStats::default()),
+        );
+        assert_eq!(inbox.replay_low_water(), Lsn::ZERO);
+        inbox.set_replay_low_water(Lsn(42));
+        assert_eq!(inbox.replay_low_water(), Lsn(42));
+        inbox.reset_for_restart();
+        assert_eq!(inbox.replay_low_water(), Lsn::ZERO);
+
+        // Single-node primary MemberDriver wires ReadPoint::release_wanted ->
+        // Replica::set_local_replay_floor -> Replica::replay_low_water.
+        struct NoopDisk;
+        impl MemberDiskSink for NoopDisk {
+            fn give(&mut self, _op: DiskOp) -> Option<bool> {
+                Some(false)
+            }
+        }
+        #[derive(Default)]
+        struct WatchSink {
+            published: Vec<Lsn>,
+        }
+        impl MemberStepSink for WatchSink {
+            fn on_replay_low_water(&mut self, lsn: Lsn) {
+                self.published.push(lsn);
+            }
+        }
+        struct EmptyLog;
+        impl LogReader for EmptyLog {
+            fn last(&self) -> Lsn {
+                Lsn::ZERO
+            }
+            fn read(
+                &mut self,
+                from: Lsn,
+                _max: usize,
+                _visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+            ) -> Result<Lsn, LogError> {
+                Ok(from)
+            }
+            fn release_before(&mut self, _lsn: Lsn) -> Result<(), LogError> {
+                Ok(())
+            }
+        }
+
+        let clock = SimClock::new(1_000);
+        let cfg = ReplicaConfig::new(7, 0, 0, 1, 1);
+        let mut out = Vec::new();
+        let boot = Boot {
+            superblock: Some(zr_wal::SuperblockState {
+                cluster_id: 7,
+                partition: 0,
+                view: 0,
+                voted_view: 0,
+                commit_lsn: Lsn::ZERO,
+                commit_chain_hash: 0,
+                base: Lsn::ZERO,
+                base_chain_hash: 0,
+                recovering: false,
+                exposed: false,
+                q_rec: 0,
+                incarnation: 0,
+                incarnation_at: 0,
+            }),
+            area: None,
+            batches: Vec::new(),
+            repairs: false,
+        };
+        let replica = Replica::new(cfg, boot, clock.now(), &mut out).unwrap();
+        let point = ReadPoint::new();
+        let mut bounded = Bounded::new(Box::new(EmptyLog), point.clone());
+        let open: OpenReader = Arc::new(|| Ok(Box::new(EmptyLog)));
+        let member =
+            Member::<zr_testkit::ledger::Ledger, u64>::new(EngineConfig::default(), point, open);
+        let mut driver =
+            MemberDriver::new(replica, member, out, 10_000_000, clock.now(), Some(0), 64);
+        let links = SpyLinks::default();
+        let mut disk = NoopDisk;
+        let mut sink = WatchSink::default();
+        driver.start(&clock, &links, &mut disk, &mut sink);
+        assert_eq!(driver.replay_low_water(), Lsn::ZERO);
+
+        bounded.release_before(Lsn(25)).unwrap();
+        driver.keep(
+            &clock,
+            Lsn(24),
+            None,
+            false,
+            true,
+            &links,
+            &mut disk,
+            &mut sink,
+        );
+        assert_eq!(driver.replica().local_replay_floor(), Lsn(25));
+        assert_eq!(driver.replay_low_water(), Lsn(25));
+        assert_eq!(sink.published.last().copied(), Some(Lsn(25)));
+
+        // While release is held, local replay floor stays clamped to log base.
+        driver.keep(
+            &clock,
+            Lsn(24),
+            None,
+            false,
+            false,
+            &links,
+            &mut disk,
+            &mut sink,
+        );
+        assert_eq!(driver.replica().local_replay_floor(), Lsn::ZERO);
+        assert_eq!(driver.replay_low_water(), Lsn::ZERO);
     }
 }

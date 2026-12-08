@@ -26,10 +26,13 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use zr_cluster::{Feed, OpenReader, Output, ReadPoint, Replica, Role, replicated};
+use zr_cluster::{
+    AddressUse, Feed, GroupRecord, MemberRole, OpenReader, Output, ReadPoint, Replica, Role,
+    replicated,
+};
 use zr_core::{
-    App, Hooks, IdemKey, Lsn, Mark, Nanos, Promise, Records, Refusal, RefusalCode, Release,
-    StateVersion, Timestamp,
+    App, Hooks, IdemKey, Lsn, Mark, Nanos, PartitionId, Promise, Records, Refusal, RefusalCode,
+    RefusalRoute, Release, StateVersion, Timestamp,
 };
 
 use crate::engine::{Caller, Engine, EngineConfig, Outcome};
@@ -82,6 +85,16 @@ struct Seat<A: App, T, H: Hooks<A>> {
     view: u64,
 }
 
+/// Cheap scalar key tracking whether the cached [`RefusalRoute`] is fresh.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct RouteKey {
+    role: Role,
+    member_role: MemberRole,
+    leader: Option<u16>,
+    epoch: u32,
+    view: u64,
+}
+
 /// One replica of a partition's replication group, and the engine it runs
 /// while it is the primary of its view.
 pub struct Member<A: App, T: Clone + Eq + Hash, H: Hooks<A> = ()> {
@@ -96,9 +109,12 @@ pub struct Member<A: App, T: Clone + Eq + Hash, H: Hooks<A> = ()> {
     /// Answers the member gave itself, and what an engine still had to say
     /// when it was dropped.
     answers: VecDeque<(T, Outcome<A>, u32, Release)>,
-    /// Cached `(role, leader)` snapshot from the last [`Member::after`] call,
-    /// used to build a [`Refusal`] lazily only when refusing without an engine.
-    refusal_state: Option<(Role, Option<u16>)>,
+    /// Cached scalar state snapshot from the last [`Member::after`] call,
+    /// updated with zero allocations on every turn.
+    refusal_state: Option<RouteKey>,
+    /// Lazily populated committed-record routing block refreshed only when a
+    /// non-primary replica's [`RouteKey`] changes.
+    refusal_route_cache: Option<(RouteKey, RefusalRoute)>,
     /// How many requests the member took itself, and how many the engines
     /// it has dropped took ([`Member::taken`]).
     taken: u64,
@@ -134,6 +150,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
             next_read: 1,
             answers: VecDeque::new(),
             refusal_state: None,
+            refusal_route_cache: None,
             taken: 0,
             now: Timestamp::default(),
             stats: MemberStats::default(),
@@ -234,6 +251,24 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
         }
     }
 
+    /// Builds a [`RefusalRoute`] strictly from `replica`'s committed
+    /// [`GroupRecord`], reading only [`AddressUse::Client`] addresses and never
+    /// unverified gossip or link-said addresses.
+    ///
+    /// For unaddressed legacy groups (where no member in the committed record
+    /// carries an [`AddressUse::Client`] address), `members` and `address` are
+    /// left empty so clients retain node-index leader fallback compatibility.
+    pub fn committed_route(replica: &Replica) -> RefusalRoute {
+        let role = replica.role();
+        let member_role = replica.member_role();
+        let own = matches!(role, Role::Primary | Role::Backup) && member_role == MemberRole::Member;
+        let (leader, view) = match role {
+            Role::Primary | Role::Backup => (replica.leader(), Some(replica.view())),
+            Role::ViewChange | Role::Recovering | Role::Stopped => (None, None),
+        };
+        committed_route_from_record(replica.group_record(), own, leader, view)
+    }
+
     /// Brings the member in line with its replica after any call into it,
     /// before the driver carries out `out`. The read point moves; a batch a
     /// reader found damaged is read back; the queries whose barrier passed
@@ -254,7 +289,19 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
         out: &mut Vec<Output>,
         written: &mut dyn FnMut(Lsn, &Records),
     ) {
-        self.refusal_state = Some((replica.role(), replica.leader()));
+        let key = RouteKey {
+            role: replica.role(),
+            member_role: replica.member_role(),
+            leader: replica.leader(),
+            epoch: replica.epoch(),
+            view: replica.view(),
+        };
+        self.refusal_state = Some(key);
+        if matches!(key.role, Role::Backup | Role::ViewChange | Role::Recovering)
+            && self.refusal_route_cache.as_ref().map(|(k, _)| *k) != Some(key)
+        {
+            self.refusal_route_cache = Some((key, Self::committed_route(replica)));
+        }
         self.point.set_first(replica.base().next());
         self.point.set(replica.readable());
         if let Some(lsn) = self.point.take_suspect() {
@@ -279,7 +326,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
         if self.seat.is_some() && !stay {
             self.leave(replica);
         }
-        self.reads(out);
+        self.reads(replica, out);
         self.hand_outs(replica, out);
         let mut appended = false;
         if let Some(seat) = self.seat.as_mut() {
@@ -304,7 +351,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
             }
         }
         if appended {
-            self.reads(out);
+            self.reads(replica, out);
         }
     }
 
@@ -425,7 +472,20 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
             self.stats.step_downs += 1;
         }
         let inc = seat.engine.incarnation();
-        while let Some((token, outcome, release)) = seat.engine.next_released() {
+        let step_down_route =
+            (!stopped).then(|| (replica.partition(), Self::committed_route(replica)));
+        while let Some((token, mut outcome, release)) = seat.engine.next_released() {
+            if let Some((partition, ref route)) = step_down_route {
+                match &mut outcome {
+                    Outcome::Refused(refusal) if refusal.code == RefusalCode::NotLeader => {
+                        enrich_not_leader(refusal, partition, route);
+                    }
+                    Outcome::Ended { refusal, .. } if refusal.code == RefusalCode::NotLeader => {
+                        enrich_not_leader(refusal, partition, route);
+                    }
+                    _ => {}
+                }
+            }
             if outcome.is_answer()
                 && outcome
                     .refusal()
@@ -446,7 +506,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
     }
 
     /// Takes the outcomes of the member's own reads out of `out`.
-    fn reads(&mut self, out: &mut Vec<Output>) {
+    fn reads(&mut self, replica: &Replica, out: &mut Vec<Output>) {
         if self.queries.is_empty() {
             return;
         }
@@ -493,9 +553,13 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
                         }
                     }
                 }
-                Output::ReadFailed { id, refusal } if self.queries.contains_key(&id) => {
+                Output::ReadFailed { id, mut refusal } if self.queries.contains_key(&id) => {
                     if let Some(w) = self.queries.remove(&id) {
                         self.stats.queries_failed += 1;
+                        if refusal.code == RefusalCode::NotLeader {
+                            let route = Self::committed_route(replica);
+                            enrich_not_leader(&mut refusal, replica.partition(), &route);
+                        }
                         let inc = self.incarnation();
                         self.answers.push_back((
                             w.token,
@@ -543,8 +607,20 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
 
     fn refusal(&self) -> Refusal {
         match self.refusal_state {
-            None => Refusal::not_leader(None, "the replica has not joined its group yet"),
-            Some((role, leader)) => refusal_of_state(role, leader),
+            None => Refusal::not_leader(None, "the replica has not joined its group yet")
+                .with_partition(self.cfg.partition),
+            Some(key) => {
+                let mut refusal = refusal_of_state(key.role, key.leader);
+                if refusal.code == RefusalCode::NotLeader {
+                    refusal = refusal.with_partition(self.cfg.partition);
+                    if let Some((_, route)) =
+                        self.refusal_route_cache.as_ref().filter(|(k, _)| *k == key)
+                    {
+                        refusal = refusal.with_route(route.clone());
+                    }
+                }
+                refusal
+            }
         }
     }
 
@@ -665,9 +741,13 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
                 );
                 // The barrier can pass at once: a group of one replica has
                 // no one else to ask.
-                self.reads(out);
+                self.reads(replica, out);
             }
-            Err(refusal) => {
+            Err(mut refusal) => {
+                if refusal.code == RefusalCode::NotLeader {
+                    let route = Self::committed_route(replica);
+                    enrich_not_leader(&mut refusal, replica.partition(), &route);
+                }
                 self.taken += 1;
                 let inc = self.incarnation();
                 self.answers
@@ -939,6 +1019,62 @@ fn judge_group(
     Judgement::Gap(gap)
 }
 
+/// Builds a [`RefusalRoute`] strictly from `record`'s committed
+/// [`AddressUse::Client`] entries.
+fn committed_route_from_record(
+    record: &GroupRecord,
+    own: bool,
+    leader: Option<u16>,
+    view: Option<u64>,
+) -> RefusalRoute {
+    let any_client_addr = record
+        .members
+        .iter()
+        .any(|m| m.address(AddressUse::Client).is_some());
+    let mut route = RefusalRoute::default()
+        .with_epoch(u64::from(record.epoch))
+        .with_own(own);
+    if let (Some(_), Some(v)) = (leader, view)
+        && v != u64::MAX
+    {
+        route = route.with_view(v);
+    }
+    if any_client_addr {
+        if let Some(l) = leader
+            && let Some(addr) = record.members.address_of(l, AddressUse::Client)
+            && !addr.is_empty()
+        {
+            route = route.with_address(addr);
+        }
+        let members = record
+            .members
+            .iter()
+            .map(|m| {
+                (
+                    m.node,
+                    m.address(AddressUse::Client).unwrap_or("").to_string(),
+                )
+            })
+            .collect();
+        route = route.with_members(members);
+    }
+    route
+}
+
+/// Attaches `partition` and committed `route` to a [`RefusalCode::NotLeader`]
+/// refusal when not already populated.
+fn enrich_not_leader(refusal: &mut Refusal, partition: PartitionId, route: &RefusalRoute) {
+    if refusal.code != RefusalCode::NotLeader {
+        return;
+    }
+    if refusal.partition.is_none() {
+        refusal.partition = Some(partition);
+    }
+    if refusal.route.is_none() && !route.is_empty() {
+        refusal.route = Some(Box::new(route.clone()));
+    }
+}
+
 /// What a request is refused with while a replica has no engine.
 fn refusal_of_state(role: Role, leader: Option<u16>) -> Refusal {
     match role {
@@ -955,5 +1091,299 @@ fn refusal_of_state(role: Role, leader: Option<u16>) -> Refusal {
         Role::ViewChange | Role::Recovering => {
             Refusal::not_leader(None, "the group is choosing a primary")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use zr_cluster::{
+        AreaMark, Body, Boot, Config, GroupArea, GroupRecord, Member as GroupMember, MemberAddress,
+        Members, Message,
+    };
+    use zr_core::{LogError, LogReader, Lsn, RefusalCode};
+    use zr_testkit::Ledger;
+    use zr_testkit::ledger::Command;
+    use zr_wal::SuperblockState;
+
+    use super::*;
+
+    struct EmptyReader;
+
+    impl LogReader for EmptyReader {
+        fn last(&self) -> Lsn {
+            Lsn::ZERO
+        }
+
+        fn read(
+            &mut self,
+            from: Lsn,
+            _max: usize,
+            _visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+        ) -> Result<Lsn, LogError> {
+            Ok(from)
+        }
+
+        fn release_before(&mut self, _lsn: Lsn) -> Result<(), LogError> {
+            Ok(())
+        }
+    }
+
+    fn empty_open() -> OpenReader {
+        Arc::new(|| Ok(Box::new(EmptyReader)))
+    }
+
+    fn fresh_superblock(cluster_id: u64, partition: u32, view: u64) -> SuperblockState {
+        SuperblockState {
+            cluster_id,
+            partition,
+            view,
+            voted_view: view,
+            commit_lsn: Lsn::ZERO,
+            commit_chain_hash: 0,
+            base: Lsn::ZERO,
+            base_chain_hash: 0,
+            recovering: false,
+            exposed: false,
+            q_rec: 0,
+            incarnation: 0,
+            incarnation_at: 0,
+        }
+    }
+
+    fn addressed_members(include_client_on_node2: bool) -> Members {
+        let m0 = GroupMember::new(
+            0,
+            0,
+            vec![
+                MemberAddress::new(AddressUse::Peer, "127.0.0.1:7100").unwrap(),
+                MemberAddress::new(AddressUse::Client, "127.0.0.1:7200").unwrap(),
+                MemberAddress::new(AddressUse::Admin, "127.0.0.1:7300").unwrap(),
+            ],
+        )
+        .unwrap();
+        let m1 = GroupMember::new(
+            1,
+            0,
+            vec![
+                MemberAddress::new(AddressUse::Peer, "127.0.0.1:7101").unwrap(),
+                MemberAddress::new(AddressUse::Client, "127.0.0.1:7201").unwrap(),
+                MemberAddress::new(AddressUse::Admin, "127.0.0.1:7301").unwrap(),
+            ],
+        )
+        .unwrap();
+        let mut addrs2 = vec![MemberAddress::new(AddressUse::Peer, "127.0.0.1:7102").unwrap()];
+        if include_client_on_node2 {
+            addrs2.push(MemberAddress::new(AddressUse::Client, "127.0.0.1:7202").unwrap());
+        }
+        let m2 = GroupMember::new(2, 0, addrs2).unwrap();
+        Members::from_vec(vec![m0, m1, m2]).unwrap()
+    }
+
+    fn make_replica(node: u16, view: u64, members: Option<Members>, learner: bool) -> Replica {
+        let mut cfg = Config::new(7, 3, node, 3, 1);
+        let mut out = Vec::new();
+        let boot = if let Some(list) = members {
+            let record = GroupRecord::formation(list.clone());
+            let area = if learner {
+                GroupArea::new_learner(node, 42, record).unwrap()
+            } else {
+                GroupArea {
+                    role: MemberRole::Member,
+                    mark: AreaMark::None,
+                    node,
+                    stint: 0,
+                    record,
+                }
+            };
+            cfg.members = Some(list);
+            Boot {
+                superblock: Some(fresh_superblock(7, 3, view)),
+                area: Some(area.to_arc()),
+                batches: Vec::new(),
+                repairs: false,
+            }
+        } else {
+            Boot {
+                superblock: Some(fresh_superblock(7, 3, view)),
+                area: None,
+                batches: Vec::new(),
+                repairs: false,
+            }
+        };
+        Replica::new(cfg, boot, 1_000, &mut out).unwrap()
+    }
+
+    #[test]
+    fn committed_route_uses_only_client_addresses_from_record() {
+        let members = addressed_members(false);
+        let mut replica = make_replica(1, 0, Some(members), false);
+        assert_eq!(replica.role(), Role::Backup);
+        assert_eq!(replica.leader(), Some(0));
+
+        let mut cfg = EngineConfig::default();
+        cfg.partition = 3;
+        let mut member: Member<Ledger, u64> = Member::new(cfg, ReadPoint::new(), empty_open());
+        let mut out = Vec::new();
+        member.after(&mut replica, &mut out, &mut |_, _| {});
+
+        member.command(1, &Caller::key(b"a"), None, Command::Deposit(1));
+        let (_, outcome) = member.next_outcome().expect("backup refuses command");
+        let Outcome::Refused(refusal) = outcome else {
+            panic!("expected Refused, got {outcome:?}");
+        };
+        assert_eq!(refusal.code, RefusalCode::NotLeader);
+        assert_eq!(refusal.leader, Some(0));
+        assert_eq!(refusal.partition, Some(3));
+        let route = refusal.route.expect("committed route attached");
+        assert!(route.own);
+        assert_eq!(route.epoch, Some(0));
+        assert_eq!(route.view, Some(0));
+        assert_eq!(route.address.as_deref(), Some("127.0.0.1:7200"));
+        assert_eq!(
+            route.members,
+            vec![
+                (0, "127.0.0.1:7200".to_string()),
+                (1, "127.0.0.1:7201".to_string()),
+                (2, String::new()),
+            ]
+        );
+
+        // When a member without a client address leads, address is omitted.
+        let replica_v2 = make_replica(1, 2, Some(addressed_members(false)), false);
+        assert_eq!(replica_v2.leader(), Some(2));
+        let route_v2 = Member::<Ledger, u64>::committed_route(&replica_v2);
+        assert!(route_v2.own);
+        assert_eq!(route_v2.view, Some(2));
+        assert_eq!(route_v2.address, None);
+        assert_eq!(route_v2.members.len(), 3);
+    }
+
+    #[test]
+    fn committed_route_unaddressed_group_keeps_members_empty_for_index_fallback() {
+        let mut replica = make_replica(1, 0, None, false);
+        let mut cfg = EngineConfig::default();
+        cfg.partition = 3;
+        let mut member: Member<Ledger, u64> = Member::new(cfg, ReadPoint::new(), empty_open());
+        let mut out = Vec::new();
+        member.after(&mut replica, &mut out, &mut |_, _| {});
+
+        member.command(1, &Caller::key(b"a"), None, Command::Deposit(1));
+        let (_, outcome) = member.next_outcome().expect("backup refuses command");
+        let Outcome::Refused(refusal) = outcome else {
+            panic!("expected Refused, got {outcome:?}");
+        };
+        assert_eq!(refusal.code, RefusalCode::NotLeader);
+        assert_eq!(refusal.leader, Some(0));
+        assert_eq!(refusal.partition, Some(3));
+        let route = refusal.route.expect("route carries epoch/view/own");
+        assert!(route.own);
+        assert_eq!(route.epoch, Some(0));
+        assert_eq!(route.view, Some(0));
+        assert_eq!(route.address, None);
+        assert!(route.members.is_empty());
+    }
+
+    #[test]
+    fn committed_route_view_change_and_learner_mark_own_false() {
+        let members = addressed_members(true);
+        let learner = make_replica(5, 0, Some(members.clone()), true);
+        let learner_route = Member::<Ledger, u64>::committed_route(&learner);
+        assert!(!learner_route.own);
+        assert_eq!(learner_route.epoch, Some(0));
+        assert_eq!(learner_route.members.len(), 3);
+
+        // Trigger view change on backup node 1 by advancing past election timeout.
+        let mut backup = make_replica(1, 0, Some(members), false);
+        let mut out = Vec::new();
+        backup.tick(10_000_000_000, &mut out);
+        assert_eq!(backup.role(), Role::ViewChange);
+        let mut cfg = EngineConfig::default();
+        cfg.partition = 3;
+        let mut member: Member<Ledger, u64> = Member::new(cfg, ReadPoint::new(), empty_open());
+        member.after(&mut backup, &mut out, &mut |_, _| {});
+        member.command(1, &Caller::key(b"a"), None, Command::Deposit(1));
+        let (_, outcome) = member.next_outcome().expect("view-change refuses");
+        let Outcome::Refused(refusal) = outcome else {
+            panic!("expected Refused, got {outcome:?}");
+        };
+        assert_eq!(refusal.code, RefusalCode::NotLeader);
+        assert_eq!(refusal.leader, None);
+        let route = refusal.route.expect("route carries committed members");
+        assert!(!route.own);
+        assert_eq!(route.epoch, Some(0));
+        assert_eq!(route.view, None);
+        assert_eq!(route.address, None);
+        assert_eq!(route.members.len(), 3);
+    }
+
+    #[test]
+    fn primary_after_does_not_populate_refusal_route_cache() {
+        let mut primary = make_replica(0, 0, Some(addressed_members(true)), false);
+        assert_eq!(primary.role(), Role::Primary);
+        let mut cfg = EngineConfig::default();
+        cfg.partition = 3;
+        let mut member: Member<Ledger, u64> = Member::new(cfg, ReadPoint::new(), empty_open());
+        let mut out = Vec::new();
+        member.after(&mut primary, &mut out, &mut |_, _| {});
+        assert!(member.refusal_route_cache.is_none());
+    }
+
+    #[test]
+    fn step_down_attaches_committed_route_to_not_leader_outcomes() {
+        let members = addressed_members(true);
+        let mut primary = make_replica(0, 0, Some(members), false);
+        assert_eq!(primary.role(), Role::Primary);
+        let mut cfg = EngineConfig::default();
+        cfg.partition = 3;
+        let mut member: Member<Ledger, u64> = Member::new(cfg, ReadPoint::new(), empty_open());
+        let mut out = Vec::new();
+        member.after(&mut primary, &mut out, &mut |_, _| {});
+        assert_eq!(member.wants_core(&primary), Some(Lsn::ZERO));
+        assert!(
+            member
+                .promote(&primary, Core::new(Arc::new(Ledger), 3, 16, 4096), ())
+                .unwrap()
+        );
+
+        member.command(10, &Caller::key(b"a"), None, Command::Deposit(5));
+        member.subscribe(11, b"a");
+        member.after(&mut primary, &mut out, &mut |_, _| {});
+        let _ = member.next_outcome(); // Subscribed
+
+        // Force view change so the primary steps down while command 10 and sub 11 are active.
+        primary.receive(
+            2_000,
+            Message::new(7, 3, 1, 1, Body::StartViewChange),
+            &mut out,
+        );
+        assert_ne!(primary.role(), Role::Primary);
+        member.after(&mut primary, &mut out, &mut |_, _| {});
+
+        let mut saw_refused = false;
+        let mut saw_ended = false;
+        while let Some((tok, outcome)) = member.next_outcome() {
+            match (tok, outcome) {
+                (10, Outcome::Refused(r)) => {
+                    assert_eq!(r.code, RefusalCode::NotLeader);
+                    assert_eq!(r.partition, Some(3));
+                    let route = r.route.expect("step-down refusal carries route");
+                    assert_eq!(route.epoch, Some(0));
+                    assert_eq!(route.members.len(), 3);
+                    saw_refused = true;
+                }
+                (11, Outcome::Ended { refusal, .. }) => {
+                    assert_eq!(refusal.code, RefusalCode::NotLeader);
+                    assert_eq!(refusal.partition, Some(3));
+                    let route = refusal.route.expect("step-down ended carries route");
+                    assert_eq!(route.epoch, Some(0));
+                    assert_eq!(route.members.len(), 3);
+                    saw_ended = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_refused && saw_ended);
     }
 }
