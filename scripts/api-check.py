@@ -54,9 +54,7 @@ DEFAULT_BASELINE_REL = "docs/api-baseline-v0.2.0.json"
 # ---------------------------------------------------------------------------
 
 
-def parse_toml(text: str) -> Dict[str, Any]:
-    if tomllib is not None:
-        return tomllib.loads(text)
+def _parse_toml_fallback(text: str) -> Dict[str, Any]:
     # Minimal fallback covering `[workspace] members` and `[package] name/publish`
     result: Dict[str, Any] = {}
     section: Optional[str] = None
@@ -72,7 +70,7 @@ def parse_toml(text: str) -> Dict[str, Any]:
                 in_members = False
                 result.setdefault("workspace", {})["members"] = members
             continue
-        m_sec = re.match(r"^\[([^\]]+)\]$", line)
+        m_sec = re.match(r"^\[+([^\]]+)\]+$", line)
         if m_sec:
             section = m_sec.group(1).strip()
             continue
@@ -90,6 +88,12 @@ def parse_toml(text: str) -> Dict[str, Any]:
             if m_pub:
                 result.setdefault("package", {})["publish"] = m_pub.group(1) == "true"
     return result
+
+
+def parse_toml(text: str) -> Dict[str, Any]:
+    if tomllib is not None:
+        return tomllib.loads(text)
+    return _parse_toml_fallback(text)
 
 
 # ---------------------------------------------------------------------------
@@ -2506,7 +2510,14 @@ impl Config {
         )
         assert not check_changelog(breaks, cl_ok)
 
-    print("api-check: self-test passed (8 negative/edge checks + 3 positive checks)")
+        # TOML fallback must not let `[[bin]]` / array-of-tables headers overwrite `[package]`.
+        toml_fb = _parse_toml_fallback(
+            '[package]\nname = "zero-rs-client"\nversion = "0.2.0"\n\n'
+            '[[bin]]\nname = "zr-ctl"\npath = "src/bin/zr_ctl.rs"\n'
+        )
+        assert toml_fb == {"package": {"name": "zero-rs-client"}}, toml_fb
+
+    print("api-check: self-test passed (8 negative/edge checks + 4 positive checks)")
     return 0
 
 
