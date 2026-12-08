@@ -100,6 +100,14 @@ struct MockRetired {
 }
 
 #[derive(Clone, Debug)]
+struct MockOpenEntry {
+    proposed: Vec<(u16, u64)>,
+    old_member: Option<(u16, u64)>,
+    new_member: Option<(u16, u64)>,
+    polls_until_commit: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
 struct MockPartition {
     epoch: u32,
     view: u64,
@@ -108,6 +116,9 @@ struct MockPartition {
     durable_epoch: BTreeMap<u16, u32>,
     learners: BTreeMap<u16, MockLearner>,
     retired: BTreeMap<u16, MockRetired>,
+    open_entry: Option<MockOpenEntry>,
+    open_entry_polls_on_change: usize,
+    transient_change_refusals: Vec<&'static str>,
 }
 
 struct FleetState {
@@ -166,8 +177,35 @@ impl FleetState {
                 durable_epoch: durable,
                 learners: BTreeMap::new(),
                 retired: BTreeMap::new(),
+                open_entry: None,
+                open_entry_polls_on_change: 0,
+                transient_change_refusals: Vec::new(),
             },
         );
+    }
+
+    fn members_list_json(&self, members: &[(u16, u64)]) -> String {
+        let mut ms = String::from("[");
+        for (idx, &(node, stint)) in members.iter().enumerate() {
+            if idx > 0 {
+                ms.push(',');
+            }
+            let peer = self
+                .peer_addrs
+                .get(&node)
+                .map_or("127.0.0.1:17000", String::as_str);
+            let admin = self
+                .admin_addrs
+                .get(&node)
+                .map_or("127.0.0.1:18000", String::as_str);
+            ms.push_str(&format!(
+                "{{\"node\":{node},\"stint\":{stint},\"addresses\":[\
+                 {{\"use\":\"peer\",\"address\":\"{peer}\"}},\
+                 {{\"use\":\"admin\",\"address\":\"{admin}\"}}]}}"
+            ));
+        }
+        ms.push(']');
+        ms
     }
 
     fn total_learners(&self) -> usize {
@@ -231,8 +269,50 @@ impl FleetState {
         {
             l.catch_up_polls_left -= 1;
         }
+        if p.leader == node
+            && let Some(oe) = p.open_entry.as_mut()
+            && let Some(rem) = oe.polls_until_commit.as_mut()
+        {
+            if *rem == 0 {
+                let committed = p.open_entry.take().unwrap();
+                p.members = committed.proposed;
+                p.epoch += 1;
+                if let Some((new_node, _)) = committed.new_member {
+                    p.learners.remove(&new_node);
+                }
+                if let Some((old_node, old_stint)) = committed.old_member {
+                    p.retired.insert(
+                        old_node,
+                        MockRetired {
+                            stint: old_stint,
+                            epoch: p.epoch,
+                            forgotten: false,
+                        },
+                    );
+                }
+                let new_ep = p.epoch;
+                for &(m, _) in &p.members {
+                    p.durable_epoch.insert(m, new_ep);
+                }
+            } else {
+                *rem -= 1;
+            }
+        }
         let p_clone = p.clone();
         let rec_json = self.member_record_json(&p_clone);
+        let open_entry_json = match &p_clone.open_entry {
+            Some(oe) if p_clone.leader == node => {
+                let proposed_json = self.members_list_json(&oe.proposed);
+                format!(
+                    "{{\"position\":101,\"epoch\":{},\"batch_view\":{},\"proposed\":{proposed_json},\
+                     \"waiting_old\":[],\"waiting_new\":[],\"old_have\":2,\"old_need\":2,\
+                     \"new_have\":2,\"new_need\":2}}",
+                    p_clone.epoch + 1,
+                    p_clone.view
+                )
+            }
+            _ => "null".to_string(),
+        };
         let leader_admin = self
             .admin_addrs
             .get(&p_clone.leader)
@@ -255,7 +335,7 @@ impl FleetState {
                  \"epoch\":{},\"durable_epoch\":{durable},\"view\":{},\"leader\":{},\
                  \"leader_admin\":{leader_admin},\"mark\":\"none\",\"survives\":{survives},\
                  \"wait_reason\":null,\"commit\":100,\"readable\":100,\"held\":100,\
-                 \"record\":{rec_json},\"learner_move\":null,\"pending\":null,\"open_entry\":null}}",
+                 \"record\":{rec_json},\"learner_move\":null,\"pending\":null,\"open_entry\":{open_entry_json}}}",
                 self.cluster_id, p_clone.epoch, p_clone.view, p_clone.leader
             );
             return (200, body);
@@ -506,6 +586,18 @@ impl FleetState {
                     );
                     return self.record_async_cmd(msg);
                 }
+                if !p.transient_change_refusals.is_empty() {
+                    let reason = p.transient_change_refusals.remove(0);
+                    return self.record_async_cmd(format!(
+                        "{{\"status\":\"refused\",\"reason\":\"{reason}\",\"detail\":\"transient {reason}\"}}"
+                    ));
+                }
+                if p.open_entry.is_some() {
+                    return self.record_async_cmd(
+                        "{\"status\":\"refused\",\"reason\":\"entry_open\",\"detail\":\"a membership entry is already open above commit\"}"
+                            .to_string(),
+                    );
+                }
                 let Some(pos) = p
                     .members
                     .iter()
@@ -516,6 +608,20 @@ impl FleetState {
                             .to_string(),
                     );
                 };
+                if p.open_entry_polls_on_change > 0 {
+                    let mut proposed = p.members.clone();
+                    proposed[pos] = (new_node, new_stint);
+                    p.open_entry = Some(MockOpenEntry {
+                        proposed,
+                        old_member: Some((old_node, old_stint)),
+                        new_member: Some((new_node, new_stint)),
+                        polls_until_commit: Some(p.open_entry_polls_on_change),
+                    });
+                    return self.record_async_cmd(
+                        "{\"status\":\"done\",\"outcome\":{\"kind\":\"changed\",\"state\":\"under_way\"}}"
+                            .to_string(),
+                    );
+                }
                 p.members[pos] = (new_node, new_stint);
                 p.epoch += 1;
                 p.learners.remove(&new_node);
@@ -1563,4 +1669,189 @@ fn rebuild_view_handles_success_refusal_and_named_flags() {
         "extra_arg",
     ]);
     assert_eq!(code, 2);
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: `zr-ctl move` across `pending -> open_entry` & foreign open entries
+// ---------------------------------------------------------------------------
+
+#[test]
+fn move_handles_open_entry_matching_foreign_and_retry() {
+    let fleet = MockFleet::start(707, 5);
+    {
+        let mut st = fleet.state.lock().unwrap();
+        // Partition 0: replace moves immediately from pending (null) into
+        // open_entry for 3 polls before committing.
+        st.add_partition(0, &[0, 1, 2], 1);
+        st.partitions
+            .get_mut(&0)
+            .unwrap()
+            .open_entry_polls_on_change = 3;
+
+        // Partition 1: matching open_entry already open above commit; --cancel
+        // must refuse as already handed out / committed.
+        st.add_partition(1, &[0, 1, 2], 1);
+        {
+            let p1 = st.partitions.get_mut(&1).unwrap();
+            p1.learners.insert(
+                3,
+                MockLearner {
+                    stint: 200,
+                    replace: Some((0, 0)),
+                    catch_up_polls_left: 0,
+                    views_rebuilt: BTreeSet::new(),
+                    needs_views: BTreeSet::new(),
+                },
+            );
+            p1.open_entry = Some(MockOpenEntry {
+                proposed: vec![(3, 200), (1, 0), (2, 0)],
+                old_member: Some((0, 0)),
+                new_member: Some((3, 200)),
+                polls_until_commit: None,
+            });
+        }
+
+        // Partition 2: foreign open_entry (replace 2 -> 4) must NOT falsely
+        // match our move (0 -> 3).
+        st.add_partition(2, &[0, 1, 2], 1);
+        st.partitions.get_mut(&2).unwrap().open_entry = Some(MockOpenEntry {
+            proposed: vec![(0, 0), (1, 0), (4, 300)],
+            old_member: Some((2, 0)),
+            new_member: Some((4, 300)),
+            polls_until_commit: None,
+        });
+
+        // Partition 3: transient entry_open and handed_out on POST /change
+        // must retry cleanly before entering open_entry and committing.
+        st.add_partition(3, &[0, 1, 2], 1);
+        {
+            let p3 = st.partitions.get_mut(&3).unwrap();
+            p3.transient_change_refusals = vec!["entry_open", "handed_out"];
+            p3.open_entry_polls_on_change = 2;
+        }
+    }
+
+    // 7a. Matching open_entry with pending: null advances to Step::Commit
+    // without issuing a second POST /admin/members/change.
+    let (out0, _) = ok_ctl(&[
+        "--addr",
+        fleet.addr(1),
+        "move",
+        "0",
+        "0",
+        "3",
+        "--to-admin",
+        fleet.addr(3),
+    ]);
+    assert!(out0.contains("step 6/7 committed durably"), "{out0}");
+    {
+        let st = fleet.state.lock().unwrap();
+        let change_posts = st
+            .post_log
+            .iter()
+            .filter(|(_, path, body)| {
+                path == "/admin/members/change" && find_u64(body, "partition") == Some(0)
+            })
+            .count();
+        assert_eq!(
+            change_posts, 1,
+            "move must not re-register while its own open_entry is active"
+        );
+        let p0 = &st.partitions[&0];
+        assert!(p0.members.iter().any(|&(n, _)| n == 3));
+        assert!(!p0.members.iter().any(|&(n, _)| n == 0));
+        assert!(p0.retired[&0].forgotten);
+    }
+
+    // 7b. Matching open_entry is treated as handed_out: --cancel refuses cleanly.
+    let (code1, _, stderr1) = err_ctl(&[
+        "--addr",
+        fleet.addr(1),
+        "move",
+        "1",
+        "0",
+        "3",
+        "--to-admin",
+        fleet.addr(3),
+        "--cancel",
+    ]);
+    assert_eq!(code1, 1, "{stderr1}");
+    assert!(
+        stderr1.contains("already handed out or committed"),
+        "{stderr1}"
+    );
+
+    // 7c. Foreign open_entry (replace 2 -> 4) must stop with OtherChange, never
+    // matching move (0 -> 3); same for a foreign Add open_entry.
+    let (code2, _, stderr2) = err_ctl(&[
+        "--addr",
+        fleet.addr(1),
+        "move",
+        "2",
+        "0",
+        "3",
+        "--to-admin",
+        fleet.addr(3),
+    ]);
+    assert_eq!(code2, 1, "{stderr2}");
+    assert!(
+        stderr2.contains("another membership change is registered"),
+        "{stderr2}"
+    );
+    {
+        let mut st = fleet.state.lock().unwrap();
+        st.partitions.get_mut(&2).unwrap().open_entry = Some(MockOpenEntry {
+            proposed: vec![(0, 0), (1, 0), (2, 0), (4, 301)],
+            old_member: None,
+            new_member: Some((4, 301)),
+            polls_until_commit: None,
+        });
+    }
+    let (code2b, _, stderr2b) = err_ctl(&[
+        "--addr",
+        fleet.addr(1),
+        "move",
+        "2",
+        "0",
+        "3",
+        "--to-admin",
+        fleet.addr(3),
+    ]);
+    assert_eq!(code2b, 1, "{stderr2b}");
+    assert!(
+        stderr2b.contains("another membership change is registered"),
+        "{stderr2b}"
+    );
+
+    // 7d. Transient entry_open and handed_out during Step::Register retry
+    // cleanly, then open_entry commits and forgets.
+    let (out3, _) = ok_ctl(&[
+        "--addr",
+        fleet.addr(1),
+        "move",
+        "3",
+        "0",
+        "3",
+        "--to-admin",
+        fleet.addr(3),
+    ]);
+    assert!(out3.contains("step 6/7 committed durably"), "{out3}");
+    {
+        let st = fleet.state.lock().unwrap();
+        let change_posts = st
+            .post_log
+            .iter()
+            .filter(|(_, path, body)| {
+                path == "/admin/members/change" && find_u64(body, "partition") == Some(3)
+            })
+            .count();
+        assert_eq!(
+            change_posts, 3,
+            "expected 2 transient retries (entry_open, handed_out) + 1 accepted register"
+        );
+        let p3 = &st.partitions[&3];
+        assert!(p3.members.iter().any(|&(n, _)| n == 3));
+        assert!(!p3.members.iter().any(|&(n, _)| n == 0));
+        assert!(p3.retired[&0].forgotten);
+    }
 }

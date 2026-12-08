@@ -2267,6 +2267,46 @@ fn parse_pending_change(pending: &JsonVal) -> Option<(Change, bool)> {
     Some((parsed, handed_out))
 }
 
+fn parse_open_entry_change(open_entry: &JsonVal, current: &[(NodeId, u64)]) -> Option<Change> {
+    let proposed_arr = open_entry.get("proposed")?.as_arr()?;
+    let mut proposed = Vec::with_capacity(proposed_arr.len());
+    for item in proposed_arr {
+        proposed.push((item.u16_field("node")?, item.u64_field("stint")?));
+    }
+    let removed: Vec<(NodeId, u64)> = current
+        .iter()
+        .copied()
+        .filter(|m| !proposed.contains(m))
+        .collect();
+    let added: Vec<(NodeId, u64)> = proposed
+        .iter()
+        .copied()
+        .filter(|m| !current.contains(m))
+        .collect();
+    match (removed.as_slice(), added.as_slice()) {
+        (&[from], &[to]) => Some(Change::Replace { from, to }),
+        (&[], &[added_member]) => Some(Change::Add {
+            node: added_member.0,
+            stint: added_member.1,
+        }),
+        (&[removed_member], &[]) => Some(Change::Remove {
+            node: removed_member.0,
+            stint: removed_member.1,
+        }),
+        (&[], &[]) => None,
+        // Multi-member open entry: report a non-Replace foreign change so it
+        // never falsely matches a single-member Replace move.
+        (_, [first_added, ..]) => Some(Change::Add {
+            node: first_added.0,
+            stint: first_added.1,
+        }),
+        ([first_removed, ..], _) => Some(Change::Remove {
+            node: first_removed.0,
+            stint: first_removed.1,
+        }),
+    }
+}
+
 fn parse_learner_from_snap(snap: &JsonVal) -> Option<Learner> {
     if snap.str_field("state") != Some("active") || snap.str_field("role") != Some("learner") {
         return None;
@@ -2602,6 +2642,11 @@ fn execute_move(
         {
             ms.change = Some(ch);
             ms.handed_out = handed;
+        } else if let Some(open_entry) = psnap.get("open_entry")
+            && let Some(ch) = parse_open_entry_change(open_entry, &ms.members)
+        {
+            ms.change = Some(ch);
+            ms.handed_out = true;
         }
         let mut lsnap_out = None;
         if let Some(ta) = to_admin.as_deref()
@@ -3202,7 +3247,11 @@ fn execute_move(
                             });
                         }
                     }
-                    Err((code, msg)) if msg.starts_with("another_in_progress:") => {
+                    Err((code, msg))
+                        if msg.starts_with("another_in_progress:")
+                            || msg.starts_with("entry_open:")
+                            || msg.starts_with("handed_out:") =>
+                    {
                         if Instant::now() >= deadline {
                             return Err((code, msg));
                         }
