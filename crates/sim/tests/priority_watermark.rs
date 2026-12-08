@@ -510,7 +510,10 @@ fn storage_watermark_80_evicts_cached_blobs_and_90_sheds_non_critical_across_pow
                 .push(ev);
         })));
 
-        let evict_listener = Arc::new(BlobEvictingWatermarkListener::new(Arc::clone(&cache), 70));
+        let evict_listener = Arc::new(BlobEvictingWatermarkListener::new(
+            Arc::clone(&cache) as Arc<dyn BlobCacheEvictor>,
+            70,
+        ));
         monitor
             .add_listener(Arc::clone(&evict_listener) as Arc<dyn zr_wal::StorageWatermarkListener>);
 

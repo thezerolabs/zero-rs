@@ -346,7 +346,7 @@ fn sub_salt_wipe_returns_record_erased_across_wal_replay_and_compaction_preservi
     assert!(!contains_subslice(&run2.bytes, b"order/0000"));
 
     // Wipe sub_salt for 10 records (every 4th record id: 4, 8, 12, ..., 40).
-    let is_wiped = |rid: u64| rid % 4 == 0;
+    let is_wiped = |rid: u64| rid.is_multiple_of(4);
     for rid in 1..=40u64 {
         if is_wiped(rid) {
             assert!(salts.erase(ns, scope_id, rid));

@@ -255,7 +255,6 @@ fn vsr_three_node_rolling_upgrade_under_live_writes_leader_changes_and_crash_res
         // Remaining quorum elects a new primary if needed and keeps committing.
         let new_commit = commit_batches(&mut world, 4);
         assert!(new_commit > committed);
-        committed = new_commit;
         if was_primary {
             let new_primary = world.primary().expect("quorum elected new primary");
             assert_ne!(
@@ -282,16 +281,17 @@ fn vsr_three_node_rolling_upgrade_under_live_writes_leader_changes_and_crash_res
         world.set_versions(node, v_mixed);
         world.restart(node);
         committed = commit_batches(&mut world, 4);
+        assert!(committed > new_commit);
 
         // Exchange PeerWireCaps across all 3 replicas after this step.
         let caps: Vec<PeerWireCaps> = states.iter().map(RollingUpgradeState::local_caps).collect();
         let mut phase2_actions = [None; 3];
-        for i in 0..3usize {
-            for j in 0..3usize {
+        for (i, state) in states.iter_mut().enumerate() {
+            for (j, &peer_caps) in caps.iter().enumerate() {
                 if i == j {
                     continue;
                 }
-                if let Some(action) = states[i].record_peer_caps(j as u16, caps[j]).unwrap() {
+                if let Some(action) = state.record_peer_caps(j as u16, peer_caps).unwrap() {
                     phase2_actions[i] = Some(action);
                 }
             }
@@ -353,20 +353,20 @@ fn vsr_three_node_rolling_upgrade_under_live_writes_leader_changes_and_crash_res
 
     // Advance min_supported_ver to N+1 and verify refusal of a stale N-only peer.
     let stale_peer_caps = PeerWireCaps::new(old, old, old).unwrap();
-    for i in 0..3usize {
-        let min_action = states[i]
+    for (i, state) in states.iter_mut().enumerate() {
+        let min_action = state
             .advance_min_supported(new)
             .unwrap()
             .expect("min_supported_ver bump action");
         world.kill(i);
         let mut sb = Superblock::open_with_area(world.disk(i).dir(CLUSTER_META_DIR)).unwrap();
-        states[i].apply_to_superblock(&mut sb, min_action).unwrap();
+        state.apply_to_superblock(&mut sb, min_action).unwrap();
         drop(sb);
         assert_eq!(
             read_superblock_wire_versions(&*world.disk(i).dir(CLUSTER_META_DIR)).unwrap(),
             Some(SuperblockWireVersions::new(new, new).unwrap())
         );
-        let refusal = states[i]
+        let refusal = state
             .record_peer_caps(((i + 1) % 3) as u16, stale_peer_caps)
             .unwrap_err();
         assert_eq!(

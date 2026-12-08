@@ -67,11 +67,13 @@ fn commit_vsr_batches(world: &mut ClusterWorld, count: usize) -> Lsn {
     last
 }
 
+type LwwRank = (HlcTimestamp, u64, NodeId, bool);
+
 /// Deterministic Last-Write-Wins key-value oracle used to verify exact
 /// bidirectional convergence (including tombstones) between edge and hub.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct LwwKvOracle {
-    entries: BTreeMap<Vec<u8>, ((HlcTimestamp, u64, NodeId, bool), Option<Vec<u8>>)>,
+    entries: BTreeMap<Vec<u8>, (LwwRank, Option<Vec<u8>>)>,
 }
 
 impl LwwKvOracle {
@@ -1223,7 +1225,7 @@ fn small_bounded_dedup_capacity_still_suppresses_ancient_duplicate_batches() {
             .with_dedup_capacity(24),
     );
 
-    let rng = SimRng::new(0xDEAD_BEEF_156);
+    let rng = SimRng::new(0x0DEA_DBEE_F156);
     let mut first_record = None;
     let mut last_record = None;
     for seq in 1..=250u64 {

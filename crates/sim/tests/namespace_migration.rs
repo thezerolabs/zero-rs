@@ -36,7 +36,7 @@ use zr_base::{Entropy, HlcTimestamp, KeyScopeId, NamespaceId, NodeId, SimRng};
 use zr_cluster::{
     FenceEpochError, FencedReadOnly, MovedOrFrozen, NamespaceLifecycleState, WriteFenceRefusal,
 };
-use zr_core::{Nanos, Refusal, RefusalCode, TableId, TableSpec};
+use zr_core::{Nanos, Refusal, RefusalCode, StateStore, TableId, TableSpec};
 use zr_io::{Dir, SimClock, SimDisk};
 use zr_runtime::{
     NamespaceMigrationOptions, NamespacePartition, NamespacePartitionConfig,
@@ -185,15 +185,15 @@ fn live_migration_100_namespaces_zero_loss_exact_once_timers_and_reclaim() {
     const MIG_IDX: usize = 42;
     const SCOPES_PER_NS: usize = 2;
 
-    let master_rng = SimRng::new(0x031_158_0100);
+    let master_rng = SimRng::new(0x0003_1158_0100);
     let key_rng = master_rng.fork();
     let salt_rng = master_rng.fork();
     let ring_a_rng = master_rng.fork();
     let ring_b_rng = master_rng.fork();
 
     let clock = SimClock::new(1_700_000_000_000_000_000);
-    let disk_a = SimDisk::new(0xA11CE_0001, clock.clone());
-    let disk_b = SimDisk::new(0xB0B00_0002, clock.clone());
+    let disk_a = SimDisk::new(0x000A_11CE_0001, clock.clone());
+    let disk_b = SimDisk::new(0x000B_0B00_0002, clock.clone());
     let sealed_dir_a = disk_a.dir("sealed-a");
     let sealed_dir_b = disk_b.dir("sealed-b");
 
@@ -550,7 +550,6 @@ fn live_migration_100_namespaces_zero_loss_exact_once_timers_and_reclaim() {
 
     // Schedule one more timer for ns_mig during the online delta window.
     let delta_tid = next_timer_id;
-    next_timer_id += 1;
     cluster_a
         .schedule_timer(
             TimerRecord::new(
@@ -870,7 +869,6 @@ fn live_migration_100_namespaces_zero_loss_exact_once_timers_and_reclaim() {
     now_ms = 10_300;
     let post_key = b"post-cutover-write".to_vec();
     let post_rid = next_record_id;
-    next_record_id += 1;
     let post_salt = salt_rng.array::<SUB_SALT_LEN>().expect("draw post salt");
     salts_b.insert(ns_mig, scopes[0], post_rid, post_salt);
     let post_plain = b"served-live-on-cluster-b".to_vec();
@@ -1084,7 +1082,7 @@ fn live_migration_100_namespaces_zero_loss_exact_once_timers_and_reclaim() {
 fn dr_split_brain_fence_read_only_blocks_all_writes_and_timers_allows_reads() {
     // 1. Set up a 3-replica ClusterWorld and network-partition its primary to
     //    model a partitioned Primary Cell prior to DR promotion.
-    let mut cluster_cfg = ClusterConfig::new(0x031_158_D8, 3);
+    let mut cluster_cfg = ClusterConfig::new(0x0311_58D8, 3);
     cluster_cfg.net = NetFaults::none();
     let mut world = ClusterWorld::served(cluster_cfg);
     world.settle(SETTLE).expect("cluster settles");
@@ -1095,7 +1093,7 @@ fn dr_split_brain_fence_read_only_blocks_all_writes_and_timers_allows_reads() {
     // 2. Partitioned Primary Cell state coordinator with active namespaces,
     //    live records, secondary indexes, idempotency entries, and due timers.
     let clock = SimClock::new(1_700_000_000_000_000_000);
-    let disk = SimDisk::new(0xD8_FE0CE_01, clock.clone());
+    let disk = SimDisk::new(0x000D_8FE0_CE01, clock.clone());
     let mut primary_cell = open_disk_partition(&disk, &clock, "part0", "dev0", 2, 1, 32);
 
     let ns_a = NamespaceId::new(100);

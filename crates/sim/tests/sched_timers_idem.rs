@@ -345,7 +345,7 @@ fn durable_timer_storm_50k_at_t0_budgeted_200us_oltp_low_latency_and_crash_once(
     let cfg = sim_disk_config(&tables, 256 * 1024, 250);
 
     let clock = SimClock::new(1_700_000_000_000_000_000);
-    let disk = SimDisk::new(0x151_50_000, clock.clone());
+    let disk = SimDisk::new(0x1515_0000, clock.clone());
     let mut store = DiskStore::open(
         disk.dir("part0"),
         disk.dir("dev0"),
@@ -807,7 +807,12 @@ fn prefix_index_sorted_merge_tombstones_encryption_and_zero_entry_allocs() {
     let (mut img2_encrypted, run2) =
         build_sealed_run(2, &r2_entries, &[(r2_range_lo, r2_range_hi)]);
     // Encrypt run2 blocks in place using a deterministic block-dependent keystream.
-    for (slot, block) in img2_encrypted.chunks_exact_mut(BS).enumerate() {
+    for (slot, block) in img2_encrypted
+        .as_chunks_mut::<BS>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
         let key_byte = ((slot as u32).wrapping_mul(37) ^ 0x5C) as u8;
         for byte in block.iter_mut() {
             *byte ^= key_byte;
