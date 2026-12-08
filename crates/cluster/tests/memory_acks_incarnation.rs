@@ -3792,3 +3792,113 @@ fn truncation_with_faulty_committed_incarnation_repairs_instead_of_leaking_stale
         }
     }
 }
+
+#[test]
+fn not_whole_untrusted_replica_with_uncommitted_faulty_incarnation_still_sends_dvc() {
+    // Node 0 boots anchored in view 2 (`commit = 1`) with an unrepairable
+    // body-corrupt uncommitted incarnation batch at LSN 2 (`view = 2`, above
+    // commit, held by no peer) followed by a trailing uncommitted incarnation
+    // batch at LSN 3 (`view = 3 > sb.view = 2`) that boot truncation cuts
+    // (`sb_incarnation_trusted = false`). Node 1 holds the intact committed log
+    // (`commit = 1, head = 1`) in higher `log_view = 3`, and node 2 is isolated.
+    // Under D315, node 0 (`!whole`) must still send DoViewChange so the 2-of-3
+    // quorum `{0, 1}` elects a primary and truncates node 0's corrupt tail.
+    let mut b1 = Vec::new();
+    let h1_hash = encode_batch(&mut b1, Lsn(1), 1, 0, &make_record_at(100, b"k1"));
+
+    let inc1 = IncarnationBody {
+        incarnation: 1,
+        boundary: Lsn(1),
+        hash: h1_hash,
+        decided_at: 6_602,
+    };
+    let mut b2 = Vec::new();
+    let h2_hash =
+        encode_incarnation_entry_batch(&mut b2, 2, 2, h1_hash, Timestamp(100), inc1).unwrap();
+    let mut b2_bad = b2.clone();
+    let last_idx = b2_bad.len() - 1;
+    b2_bad[last_idx] ^= 0xff;
+    assert!(check_replica_batch_mark(&b2_bad).is_err());
+
+    let inc2 = IncarnationBody {
+        incarnation: 2,
+        boundary: Lsn(2),
+        hash: h2_hash,
+        decided_at: 7_700,
+    };
+    let mut b3 = Vec::new();
+    let _ = encode_incarnation_entry_batch(&mut b3, 3, 3, h2_hash, Timestamp(100), inc2).unwrap();
+
+    let mut net = Net::new(&[0, 1, 2], |c| {
+        c.memory_acks = mem_on(MemoryQuorum::Majority);
+        c.on_loss = OnLoss::Automatic;
+    });
+    net.set_wall_all(1_700_000_000_000);
+    {
+        let st0 = &mut net.nodes.get_mut(&0).unwrap().store;
+        st0.superblock = Some(SuperblockState {
+            cluster_id: CLUSTER,
+            partition: 0,
+            view: 2,
+            voted_view: 3,
+            commit_lsn: Lsn(1),
+            commit_chain_hash: h1_hash,
+            base: Lsn(0),
+            base_chain_hash: 0,
+            recovering: false,
+            exposed: false,
+            q_rec: 0,
+            incarnation: 0,
+            incarnation_at: 0,
+        });
+        st0.batches.clear();
+        st0.batches.insert(1, Bytes::from(b1.clone()));
+        st0.batches.insert(2, Bytes::from(b2_bad));
+        st0.batches.insert(3, Bytes::from(b3));
+    }
+    {
+        let st1 = &mut net.nodes.get_mut(&1).unwrap().store;
+        st1.superblock = Some(SuperblockState {
+            cluster_id: CLUSTER,
+            partition: 0,
+            view: 3,
+            voted_view: 3,
+            commit_lsn: Lsn(1),
+            commit_chain_hash: h1_hash,
+            base: Lsn(0),
+            base_chain_hash: 0,
+            recovering: false,
+            exposed: false,
+            q_rec: 0,
+            incarnation: 0,
+            incarnation_at: 0,
+        });
+        st1.batches.clear();
+        st1.batches.insert(1, Bytes::from(b1));
+    }
+    net.isolate(2, true);
+    net.restart(0);
+    net.restart(1);
+    assert_eq!(net.r(0).head(), Lsn(2));
+    assert_eq!(net.r(0).commit(), Lsn(1));
+    assert_eq!(net.r(0).faulty(), 1);
+    net.sent.clear();
+
+    net.step_ms(600);
+    let saw_dvc_from_0 = net.sent.iter().any(|(from, _, msg)| {
+        *from == 0 && matches!(msg.body, Body::DoViewChange { whole: false, .. })
+    });
+    assert!(
+        saw_dvc_from_0,
+        "node 0 (!whole with faulty uncommitted tail) must still send DoViewChange"
+    );
+    let leader = net
+        .leader()
+        .expect("2-of-3 quorum elects cleanly with !whole peer");
+    assert_eq!(net.r(leader).head(), Lsn(1));
+    for id in [0u16, 1] {
+        assert_eq!(net.r(id).faulty(), 0);
+        assert_eq!(net.r(id).head(), Lsn(1));
+        assert!(net.r(id).settled());
+    }
+}

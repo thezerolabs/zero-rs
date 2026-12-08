@@ -9944,7 +9944,7 @@ impl Replica {
                 return;
             }
             if !self.sb_incarnation_trusted
-                && self.has_unresolved_incarnation_for_view(self.log.head().saturating_add(1))
+                && self.has_unresolved_incarnation_for_view(self.commit.saturating_add(1))
             {
                 self.wait_reason = Some("waiting to repair incarnation batch before DoViewChange");
                 return;
@@ -12425,7 +12425,7 @@ impl Replica {
                 || (self.status == Status::ViewChange
                     && (self.install.as_ref().is_some_and(|i| !i.written)
                         || !self.sb_incarnation_trusted)
-                    && self.has_unresolved_incarnation_for_view(self.log.head().saturating_add(1))))
+                    && self.has_unresolved_incarnation_for_view(self.commit.saturating_add(1))))
     }
 
     /// While this replica follows no log, as a primary does, or follows one
