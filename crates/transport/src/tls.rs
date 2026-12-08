@@ -203,12 +203,16 @@ struct TicketKey {
 impl TicketKey {
     fn generate(entropy: &dyn Entropy) -> Result<Self, TransportError> {
         let map_err = |err| TransportError::Config(format!("TLS ticket entropy failed: {err}"));
-        let id = entropy.array::<TICKET_KEY_ID_LEN>().map_err(map_err)?;
-        let raw_key = Wiped::new(entropy.array::<32>().map_err(map_err)?);
+        let mut id = [0u8; TICKET_KEY_ID_LEN];
+        entropy.fill_bytes(&mut id).map_err(map_err)?;
+        let mut key_bytes = [0u8; 32];
+        entropy.fill_bytes(&mut key_bytes).map_err(map_err)?;
+        let raw_key = Wiped::new(key_bytes);
         let unbound = aead::UnboundKey::new(&aead::AES_256_GCM, &*raw_key).map_err(|_| {
             TransportError::Config("failed to initialize AES-256-GCM ticket key".into())
         })?;
-        let nonce_prefix = entropy.array::<4>().map_err(map_err)?;
+        let mut nonce_prefix = [0u8; 4];
+        entropy.fill_bytes(&mut nonce_prefix).map_err(map_err)?;
         let nonce_start = entropy.next_u64().map_err(map_err)?;
         Ok(Self {
             id,

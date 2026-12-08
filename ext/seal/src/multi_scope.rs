@@ -1393,9 +1393,9 @@ impl<E: Entropy> MultiScopeKeyRing<E> {
             }
         };
         let header = SealedFrameHeader::new(namespace_id, key_scope, key_gen, entry.alg_id);
-        let nonce = self
-            .entropy
-            .array::<RECORD_NONCE_LEN>()
+        let mut nonce = [0u8; RECORD_NONCE_LEN];
+        self.entropy
+            .fill_bytes(&mut nonce)
             .map_err(SealOpenError::Entropy)?;
         let subkey = derive_record_aead_key(
             &header,
@@ -1776,9 +1776,9 @@ impl<E: Entropy> BlockSealer for MultiScopeKeyRing<E> {
             })?;
         let header =
             SealedFrameHeader::new(scope.namespace_id, scope.key_scope, key_gen, entry.alg_id);
-        let nonce = self
-            .entropy
-            .array::<RECORD_NONCE_LEN>()
+        let mut nonce = [0u8; RECORD_NONCE_LEN];
+        self.entropy
+            .fill_bytes(&mut nonce)
             .map_err(|_| BlockSealError::EntropyFailed)?;
         let ctx_bytes = context.encode();
         let aad = header

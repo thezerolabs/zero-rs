@@ -191,7 +191,9 @@ impl TokenId {
     /// Production callers pass [`zr_base::OsEntropy`]; deterministic
     /// simulations pass [`zr_base::SimRng`].
     pub fn generate(entropy: &dyn Entropy) -> Result<TokenId, EntropyError> {
-        Ok(TokenId(entropy.array::<TOKEN_ID_LEN>()?))
+        let mut bytes = [0u8; TOKEN_ID_LEN];
+        entropy.fill_bytes(&mut bytes)?;
+        Ok(TokenId(bytes))
     }
 
     /// The bytes of the id.

@@ -1411,8 +1411,9 @@ impl QuicEndpoint {
         server: Option<Arc<rustls::ServerConfig>>,
         entropy: &dyn zr_base::Entropy,
     ) -> Result<QuicEndpoint, TransportError> {
-        let seed = entropy
-            .array::<32>()
+        let mut seed = [0u8; 32];
+        entropy
+            .fill_bytes(&mut seed)
             .map_err(|err| TransportError::Config(format!("QUIC seed entropy failed: {err}")))?;
         let lone = QuicGroup::with_entropy(1, entropy)?;
         QuicEndpoint::in_group(cfg, server, seed, &lone, 0)
@@ -1426,8 +1427,9 @@ impl QuicEndpoint {
         group: &QuicGroup,
         member: usize,
     ) -> Result<QuicEndpoint, TransportError> {
-        let seed = entropy
-            .array::<32>()
+        let mut seed = [0u8; 32];
+        entropy
+            .fill_bytes(&mut seed)
             .map_err(|err| TransportError::Config(format!("QUIC seed entropy failed: {err}")))?;
         QuicEndpoint::in_group(cfg, server, seed, group, member)
     }

@@ -121,7 +121,8 @@ impl CounterNonces {
     ///
     /// [`SeedError`] if `entropy` fails to produce twelve random bytes.
     pub fn seeded_by(entropy: &dyn Entropy) -> Result<CounterNonces, SeedError> {
-        let seed = entropy.array::<NONCE_LEN>().map_err(|_| SeedError)?;
+        let mut seed = [0u8; NONCE_LEN];
+        entropy.fill_bytes(&mut seed).map_err(|_| SeedError)?;
         Ok(CounterNonces::new(seed))
     }
 

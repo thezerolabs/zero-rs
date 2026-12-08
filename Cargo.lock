@@ -12,6 +12,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-lc-rs"
+version = "1.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "048006790404103c488e6c5616b3e7e702a71292aadda08e8f7698a9e0d2eb53"
+dependencies = [
+ "aws-lc-sys",
+ "zeroize",
+]
+
+[[package]]
+name = "aws-lc-sys"
+version = "0.47.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8bfbe32ac36b3c428696ce315464181bc4029d689fd58e3f2a4e58c252242f52"
+dependencies = [
+ "cc",
+ "cmake",
+ "dunce",
+ "fs_extra",
+ "pkg-config",
+]
+
+[[package]]
 name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -51,6 +74,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "95e45cf2980b2d467be49a9ed942c9179b701063a7ca3d037de7ee9bd67f8d66"
 dependencies = [
  "find-msvc-tools",
+ "jobserver",
+ "libc",
  "shlex",
 ]
 
@@ -75,6 +100,15 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
  "rand_core",
+]
+
+[[package]]
+name = "cmake"
+version = "0.1.58"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0f78a02292a74a88ac736019ab962ece0bc380e3f977bf72e376c5d78ff0678"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
@@ -125,10 +159,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "dunce"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
+
+[[package]]
+name = "fs_extra"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
 name = "futures-core"
@@ -225,6 +271,16 @@ name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
+name = "jobserver"
+version = "0.1.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
+dependencies = [
+ "getrandom 0.4.3",
+ "libc",
+]
 
 [[package]]
 name = "js-sys"
@@ -339,6 +395,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
+name = "pkg-config"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
+
+[[package]]
 name = "powerfmt"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -359,6 +421,7 @@ version = "0.11.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
  "getrandom 0.4.3",
  "lru-slab",
@@ -434,8 +497,8 @@ version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75e669e5202259b5314d1ea5397316ad400819437857b90861765f24c4cf80a2"
 dependencies = [
+ "aws-lc-rs",
  "pem",
- "ring",
  "rustls-pki-types",
  "time",
  "yasna",
@@ -484,9 +547,9 @@ version = "0.23.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
+ "aws-lc-rs",
  "log",
  "once_cell",
- "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -509,6 +572,7 @@ version = "0.103.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
 dependencies = [
+ "aws-lc-rs",
  "ring",
  "rustls-pki-types",
  "untrusted",
@@ -1051,7 +1115,7 @@ dependencies = [
 name = "zero-rs-auth"
 version = "0.2.0"
 dependencies = [
- "ring",
+ "aws-lc-rs",
  "zero-rs-base",
  "zero-rs-core",
  "zero-rs-gateway",
@@ -1062,6 +1126,7 @@ name = "zero-rs-base"
 version = "0.2.0"
 dependencies = [
  "bytes",
+ "getrandom 0.4.3",
  "loom",
 ]
 
@@ -1267,9 +1332,11 @@ dependencies = [
 name = "zero-rs-seal"
 version = "0.2.0"
 dependencies = [
- "ring",
+ "aws-lc-rs",
  "zero-rs-base",
  "zero-rs-core",
+ "zero-rs-state",
+ "zero-rs-wire",
 ]
 
 [[package]]
@@ -1312,6 +1379,7 @@ version = "0.2.0"
 dependencies = [
  "bytes",
  "zero-rs-archive",
+ "zero-rs-auth",
  "zero-rs-base",
  "zero-rs-blob",
  "zero-rs-cluster",
@@ -1320,10 +1388,14 @@ dependencies = [
  "zero-rs-io",
  "zero-rs-runtime",
  "zero-rs-seal",
+ "zero-rs-server",
  "zero-rs-state",
  "zero-rs-store",
  "zero-rs-testkit",
+ "zero-rs-transport",
  "zero-rs-wal",
+ "zero-rs-web",
+ "zero-rs-wire",
 ]
 
 [[package]]
@@ -1396,10 +1468,10 @@ dependencies = [
 name = "zero-rs-transport"
 version = "0.2.0"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
  "quinn-proto",
  "rcgen",
- "ring",
  "rustls",
  "zero-rs-base",
  "zero-rs-core",
@@ -1412,6 +1484,7 @@ dependencies = [
 name = "zero-rs-wal"
 version = "0.2.0"
 dependencies = [
+ "sha2",
  "zero-rs-base",
  "zero-rs-core",
  "zero-rs-io",
@@ -1435,7 +1508,9 @@ dependencies = [
 name = "zero-rs-wire"
 version = "0.2.0"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
+ "zero-rs-base",
  "zero-rs-core",
  "zero-rs-gateway",
 ]

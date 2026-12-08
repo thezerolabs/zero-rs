@@ -103,11 +103,17 @@ impl QuicGroup {
             )));
         }
         let no_random = |_| TransportError::Config("no random bytes to make keys with".into());
-        let reset_secret = Wiped::new(entropy.array::<32>().map_err(no_random)?);
+        let mut reset_raw = [0u8; 32];
+        entropy.fill_bytes(&mut reset_raw).map_err(no_random)?;
+        let reset_secret = Wiped::new(reset_raw);
         let reset_key = hmac::Key::new(hmac::HMAC_SHA256, &*reset_secret);
-        let master = Wiped::new(entropy.array::<64>().map_err(no_random)?);
+        let mut master_raw = [0u8; 64];
+        entropy.fill_bytes(&mut master_raw).map_err(no_random)?;
+        let master = Wiped::new(master_raw);
         let token_key = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]).extract(&*master);
-        let mask_secret = Wiped::new(entropy.array::<32>().map_err(no_random)?);
+        let mut mask_raw = [0u8; 32];
+        entropy.fill_bytes(&mut mask_raw).map_err(no_random)?;
+        let mask_secret = Wiped::new(mask_raw);
         let mask_key = hmac::Key::new(hmac::HMAC_SHA256, &*mask_secret);
         let cid_seed = if deterministic_cids {
             Some(entropy.next_u64().map_err(no_random)?)

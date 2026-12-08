@@ -131,6 +131,10 @@ impl CommittedDelta {
 
 /// Event delivered to a [`WalObserver`] or polled from a bounded tap.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Delta is the hot-path variant; boxing would heap-allocate on every committed WAL record"
+)]
 pub enum ObserverEvent {
     /// A committed plaintext delta in ascending cursor order.
     Delta(CommittedDelta),

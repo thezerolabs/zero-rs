@@ -460,7 +460,8 @@ impl Es256KeyPair {
     /// across call sites; `aws-lc-rs` draws the per-signature ECDSA nonce
     /// internally inside AWS-LC.
     pub fn sign(&self, entropy: &dyn Entropy, message: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        let _ = entropy.array::<32>()?;
+        let mut probe = [0u8; 32];
+        entropy.fill_bytes(&mut probe)?;
         let sig = self
             .fixed
             .sign(&SystemRandom::new(), message)
@@ -471,7 +472,8 @@ impl Es256KeyPair {
     /// Signs `message` with ECDSA P-256 SHA-256 using ASN.1 DER signature
     /// encoding.
     pub fn sign_asn1(&self, entropy: &dyn Entropy, message: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        let _ = entropy.array::<32>()?;
+        let mut probe = [0u8; 32];
+        entropy.fill_bytes(&mut probe)?;
         let sig = self
             .asn1
             .sign(&SystemRandom::new(), message)

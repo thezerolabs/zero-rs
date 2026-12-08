@@ -91,7 +91,9 @@ impl Keys {
     /// Production callers pass [`zr_base::OsEntropy`]; deterministic
     /// simulations pass [`zr_base::SimRng`].
     pub fn generate(id: u32, entropy: &dyn Entropy) -> Result<Keys, EntropyError> {
-        let secret = Wiped::new(entropy.array::<MIN_SECRET_LEN>()?);
+        let mut raw = [0u8; MIN_SECRET_LEN];
+        entropy.fill_bytes(&mut raw)?;
+        let secret = Wiped::new(raw);
         Ok(Keys::new(id, &*secret).expect("MIN_SECRET_LEN is always a valid secret length"))
     }
 
