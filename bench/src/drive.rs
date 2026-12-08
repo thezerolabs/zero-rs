@@ -606,12 +606,14 @@ fn ask(
     addr: SocketAddr,
     key: &str,
 ) -> io::Result<Reply> {
-    if !clients.contains_key(&addr) {
-        let mut made = Client::connect_timeout(&addr, CONNECT)?;
-        made.set_read_timeout(Some(CONNECT))?;
-        clients.insert(addr, made);
-    }
-    let client = clients.get_mut(&addr).ok_or(io::ErrorKind::NotConnected)?;
+    let client = match clients.entry(addr) {
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            let mut made = Client::connect_timeout(&addr, CONNECT)?;
+            made.set_read_timeout(Some(CONNECT))?;
+            e.insert(made)
+        }
+    };
     client.query("balance", key.to_owned(), "")
 }
 
