@@ -22,7 +22,9 @@ time for a zero-rs deployment, given a connection count and workload mix.
   47 GiB RAM, Linux 6.8, ext4 on a virtual disk with write-back cache,
   Rust 1.100.0, release profile (`opt-level = 3`, thin LTO, 1 codegen unit)**.
   Connection measurements ran over loopback with server and holder sharing that
-  host (2 Dec 2026); throughput measurements ran on 1 Dec 2026.
+  host (2 Dec 2026 at `b3ad0f2`, and 8 Dec 2026 at `6c7ab3cd` / `d7934849` for
+  0.3.0 per-protocol RSS and post-exchange buffer give-back); throughput
+  measurements ran on 1 Dec 2026.
 - Every input tagged `estimated` has not yet been measured in a committed
   benchmark run on current `HEAD`. Replace it with measurements from your own
   hardware and workload using the commands at the end of this guide.
@@ -31,15 +33,16 @@ time for a zero-rs deployment, given a connection count and workload mix.
 
 | Symbol | Quantity | Value / range | Status | Source |
 | :--- | :--- | :--- | :--- | :--- |
-| `m_native` | Fresh idle native plain TCP connection (user RSS) | `1,603 B` at 100k (`1,608 B` at 50k, `1,639 B` at 10k) | `measured` | `BENCHMARKS.md`, commit `b3ad0f2`, Linux server (loopback) |
-| `m_tls` | Fresh idle native TLS 1.3 connection (user RSS; `TLS13_AES_256_GCM_SHA384`, X25519, ECDSA P-256) | `10,163 B` at 100k (`10,186–10,189 B` at 50k, `10,343–10,362 B` at 10k) | `measured` | `BENCHMARKS.md`, commit `b3ad0f2`, Linux server (loopback) |
+| `m_native` | Fresh idle native plain TCP connection (user RSS) | `1,603 B` at 100k (`1,608 B` at 50k, `1,639 B` at 10k; `1,878 B` at 100k on `d7934849`) | `measured` | `BENCHMARKS.md`, commits `b3ad0f2` & `d7934849`, Linux server (loopback) |
+| `m_tls` | Fresh idle native TLS 1.3 connection (user RSS; `TLS13_AES_256_GCM_SHA384`, X25519, ECDSA P-256) | `10,163 B` at 100k (`10,186–10,189 B` at 50k, `10,343–10,362 B` at 10k; `9,893 B` at 20k on `6c7ab3cd`) | `measured` | `BENCHMARKS.md`, commits `b3ad0f2` & `6c7ab3cd`, Linux server (loopback) |
 | `m_native_pre` | Native plain TCP post-exchange RSS **before** 1 KiB buffer give-back (unchanged 20 s later) | `241,847 B` after 60,000 B (10k); `261,874 B` after 65,000 B (10k) / `261,773 B` (50k); `133,162–133,368 B` after 65,536 B (10k–100k; `133,238 B` at 100k) | `measured` | `BENCHMARKS.md`, commit `b3ad0f2`, Linux server (loopback) |
 | `m_tls_pre` | Native TLS 1.3 post-exchange RSS **before** TLS internal buffer give-back | `192,644–192,985 B` after 60,000 B (10k–50k); `227,496–228,729 B` after 65,536 B (10k–50k; 100k not held) | `measured` | `BENCHMARKS.md`, commit `b3ad0f2`, Linux server (loopback) |
-| `m_native_post` | Native plain TCP idle RSS after an exchange with 1 KiB give-back (`buffer_pool = 0`) | `m_native` + up to `4,096 B` residual (~`5,699 B` ceiling; three 1 KiB keep buffers + allocator slack) | `estimated` | Unmeasured after give-back merged |
-| `m_http1` | Fresh idle HTTP/1.1 connection (user RSS) | `~2,500 B` | `estimated` | Not yet measured |
-| `m_ws` | Fresh idle WebSocket connection (user RSS) | `~4,000 B` | `estimated` | Not yet measured |
-| `m_mqtt` | Fresh idle MQTT connection (user RSS) | `~3,500 B` | `estimated` | Not yet measured |
-| `m_sub` | Fresh idle native connection with 1 subscription (user RSS) | `~2,200 B` | `estimated` | Not yet measured |
+| `m_native_post` | Native plain TCP idle RSS 10 s after a 60–65 KiB exchange with 1 KiB give-back (`buffer_pool = 0`) | `1,962 B` after 60,000 B (`-9 B` vs fresh `1,971 B`); `2,038 B` after 65,536 B (`+72 B` vs fresh `1,966 B`), 10k held | `measured` | `BENCHMARKS.md`, commit `d7934849`, Linux server (loopback) |
+| `m_tls_post` | Native TLS 1.3 idle RSS 10 s after a 60–65 KiB exchange with idle TLS buffer reclaim (`buffer_pool = 0`) | `16,367 B` after 60,000 B (`+6,329 B` vs fresh `10,038 B`); `16,848 B` after 65,536 B (`+6,810 B` vs fresh `10,038 B`), 10k held | `measured` | `BENCHMARKS.md`, commit `d7934849`, Linux server (loopback) |
+| `m_http1` | Fresh idle HTTP/1.1 connection (user RSS) | `6,855 B` at 20k | `measured` | `BENCHMARKS.md`, commit `d7934849`, Linux server (loopback) |
+| `m_ws` | Fresh idle WebSocket connection (user RSS) | `7,422 B` at 20k | `measured` | `BENCHMARKS.md`, commit `6c7ab3cd`, Linux server (loopback) |
+| `m_mqtt` | Fresh idle MQTT 3.1.1 connection (user RSS) | `1,911 B` at 20k | `measured` | `BENCHMARKS.md`, commit `6c7ab3cd`, Linux server (loopback) |
+| `m_sub` | Fresh idle native connection with 1 subscription (user RSS) | `3,508 B` at 20k | `measured` | `BENCHMARKS.md`, commit `6c7ab3cd`, Linux server (loopback) |
 | `m_kern` | Kernel slab per TCP socket end (half of ~`8.5 KiB` loopback pair growth in `/proc/meminfo` `Slab`) | `~4,352 B` (`4.25 KiB`) | `measured` (pair) / `estimated` (single end) | `BENCHMARKS.md`, commit `b3ad0f2`, Linux server |
 | `M_base` | Base server process RSS before connections or app state (4 partitions in memory) | `~85 MiB` (`Frugal`) / `~102 MiB` (`Latency` with `prefault`) | `measured` | `TUNING.md`, Linux server (`zr-bench closed`) |
 | `M_budget` | Default shared inbound/outbound buffer budget (`ServerConfig::memory_budget`) | `1 GiB` (`1 << 30` B) | `code default` | `crates/server/src/config.rs` |
@@ -136,17 +139,19 @@ exchange inflated idle RSS by more than 20×–160× (`261,874 B` plain after
 65,000 B; `228,729 B` TLS after 65,536 B).
 
 - For **plain TCP**, current code shrinks emptied buffers back to `1 KiB`
-  (or `0` when pooled via `ServerConfig::buffer_pool`). Until re-measured on
-  the reference host, budget `m_native_post ≈ m_native + 4 KiB` (~`5,699 B`)
-  for workloads where most plain connections send large messages and stay idle,
-  or enable `buffer_pool`.
+  (or `0` when pooled via `ServerConfig::buffer_pool`). Measured at 10,000
+  connections (`d7934849`, `buffer_pool = 0`), RSS 10 s after a 60,000 B or
+  65,536 B exchange returned to `1,962 B` and `2,038 B` per connection (within
+  `72 B` of fresh, down more than 98% from pre-give-back).
 - For **TLS 1.3**, `rustls` internal read/write buffers are capped by
   `LinkLimits::DEFAULT` (`256 KiB` recv and send) and current code enables idle
-  TLS buffer reclaim once buffers drain. However, post-exchange idle TLS RSS has
-  **not yet been re-measured** on the reference host after idle reclaim landed;
-  until you measure your exact payload size, either reserve margin toward
-  `m_tls_pre` (`~228,729 B` measured before reclaim after 65,536 B) or benchmark
-  your steady-state exchange mix first.
+  TLS buffer reclaim once buffers drain. Measured at 10,000 connections
+  (`d7934849`, `buffer_pool = 0`), RSS 10 s after a 60,000 B or 65,536 B
+  exchange dropped by more than 91% (from `192,985–228,729 B` to
+  `16,367–16,848 B`), leaving `+6,329 B` to `+6,810 B` residual above fresh
+  `10,038 B`. Budget at least `m_tls_post ≈ 16.5 KiB` per TLS socket for
+  workloads with 64 KiB exchanges, and measure larger payload sizes on your
+  target hardware.
 
 ### Whole-body HTTP/2 and HTTP/3 uploads
 
@@ -393,12 +398,15 @@ NIC / auxiliary.
 | 100,000 TLS native (fresh) | **measured rung** | `969.2 MiB` (`0.95 GiB`) | `415.0 MiB` (`0.41 GiB`) | `1,384.3 MiB` (`1.35 GiB`) | `>= 0.11` / `>= 0.04` cores (`estimated` TLS framing) |
 | 250,000 plain native (fresh) | *extrapolation* | `382.2 MiB` (`0.37 GiB`) | `1,037.6 MiB` (`1.01 GiB`) | `1,419.8 MiB` (`1.39 GiB`) | `0.28` / `0.09` cores |
 
-- **Post-exchange warning (100k rung):**
-  - Pre-give-back plain TCP at `261,874 B/conn` would need **`24.39 GiB`** user
-    RSS alone — exhausting this host. With 1 KiB give-back (`~5,699 B/conn`
-    `estimated` ceiling), 100k plain fits in `~543.5 MiB` (`0.53 GiB`) user RSS.
-  - Pre-TLS-give-back TLS at `228,729 B/conn` would need **`21.30 GiB`** user
-    RSS alone — also exceeding the `12.10 GiB` pool.
+- **Post-exchange note (100k rung):**
+  - Pre-give-back plain TCP at `261,874 B/conn` would have needed **`24.39 GiB`**
+    user RSS alone — exhausting this host. With 1 KiB give-back (`2,038 B/conn`
+    measured at 10k after 65,536 B on `d7934849`), 100k plain fits in
+    **`194.4 MiB` (`0.19 GiB`)** user RSS.
+  - Pre-TLS-give-back TLS at `228,729 B/conn` would have needed **`21.30 GiB`**
+    user RSS alone. With idle TLS buffer reclaim (`16,848 B/conn` measured at
+    10k after 65,536 B on `d7934849`), 100k TLS fits in **`1,606.8 MiB`
+    (`1.57 GiB`)** user RSS.
 - **Arithmetic RAM ceiling (fresh, unmeasured extrapolation):** dividing
   `12.10 GiB` by `1,603 + 4,352 = 5,955 B` yields `~2,181,742` plain sockets;
   dividing by `10,163 + 4,352 = 14,515 B` yields `~895,093` TLS sockets. Raise
@@ -431,25 +439,27 @@ NIC / auxiliary. With default `max_connections = 100,000` per edge, capacity is
 | :--- | ---: | ---: | :--- | ---: |
 | Native plain TCP | `400,000` | `1,603 B` | `measured` (`b3ad0f2`) | `611.5 MiB` (`0.60 GiB`) |
 | Native TLS 1.3 (fresh) | `200,000` | `10,163 B` | `measured` (`b3ad0f2`) | `1,938.4 MiB` (`1.89 GiB`) |
-| HTTP/1.1 | `150,000` | `2,500 B` | `estimated` | `357.6 MiB` (`0.35 GiB`) |
-| WebSocket | `100,000` | `4,000 B` | `estimated` | `381.5 MiB` (`0.37 GiB`) |
-| MQTT | `50,000` | `3,500 B` | `estimated` | `166.9 MiB` (`0.16 GiB`) |
-| Native `sub` (1 subscription) | `100,000` | `2,200 B` | `estimated` | `209.8 MiB` (`0.20 GiB`) |
-| **User RSS subtotal** | **`1,000,000`** | | | **`3.58 GiB`** |
+| HTTP/1.1 | `150,000` | `6,855 B` | `measured` (`d7934849`) | `980.6 MiB` (`0.96 GiB`) |
+| WebSocket | `100,000` | `7,422 B` | `measured` (`6c7ab3cd`) | `707.8 MiB` (`0.69 GiB`) |
+| MQTT | `50,000` | `1,911 B` | `measured` (`6c7ab3cd`) | `91.1 MiB` (`0.09 GiB`) |
+| Native `sub` (1 subscription) | `100,000` | `3,508 B` | `measured` (`6c7ab3cd`) | `334.5 MiB` (`0.33 GiB`) |
+| **User RSS subtotal** | **`1,000,000`** | | | **`4.55 GiB`** |
 | **Kernel slab subtotal** | **`1,000,000`** | `4,352 B` | `estimated` (from pair) | **`4.05 GiB`** |
-| **Combined connection RAM** | | | | **`7.63 GiB`** |
+| **Combined connection RAM** | | | | **`8.61 GiB`** |
 
 Adding fixed node allocations (`M_os = 4.0 GiB`, `M_base = 0.2 GiB`,
 `S_app = 16.0 GiB`, `M_budget = 4.0 GiB`):
 
-- **Snapshots ON (`f_snap = 2`, `32.0 GiB` state):** **`47.83 GiB`** used,
-  **`80.17 GiB`** headroom (62.6% free).
-- **Snapshots OFF (`f_snap = 1`, `16.0 GiB` state):** **`31.83 GiB`** used,
-  **`96.17 GiB`** headroom (75.1% free).
-- **TLS post-exchange warning:** If all 200,000 TLS connections retain the
-  pre-TLS-give-back `228,729 B` after large exchanges, those 200k sockets alone
-  consume **`42.60 GiB`** user RSS (`+40.71 GiB` above fresh), pushing
-  snapshots-ON usage to **`88.54 GiB`** (`39.46 GiB` headroom).
+- **Snapshots ON (`f_snap = 2`, `32.0 GiB` state):** **`48.81 GiB`** used,
+  **`79.19 GiB`** headroom (61.9% free).
+- **Snapshots OFF (`f_snap = 1`, `16.0 GiB` state):** **`32.81 GiB`** used,
+  **`95.19 GiB`** headroom (74.4% free).
+- **TLS post-exchange margin:** At the measured `d7934849` post-65 KiB reclaim
+  figure (`16,848 B/conn`), those 200,000 TLS sockets consume **`3.14 GiB`**
+  user RSS (`+1.25 GiB` above fresh, snapshots-ON usage **`50.06 GiB`**). By
+  contrast, without TLS idle reclaim (`228,729 B` pre-give-back), those 200k
+  sockets would have consumed **`42.60 GiB`** (`+40.71 GiB` above fresh,
+  pushing snapshots-ON usage to **`89.52 GiB`**, `38.48 GiB` headroom).
 
 **Edge CPU budget (`E = 18` cores):**
 
@@ -479,7 +489,7 @@ connections unless more than `65,536` share one key (raise
 | Memory component | Plain TCP native | TLS 1.3 native | Status |
 | :--- | ---: | ---: | :--- |
 | Fresh user RSS | `14.93 GiB` (`1,603 B`) | `94.65 GiB` (`10,163 B`) | `measured` unit (`b3ad0f2`), extrapolated count |
-| Post-exchange user RSS | `53.08 GiB` (`~5,699 B` w/ 1 KiB give-back) | **`2.08 TiB`** (`228,729 B` pre-TLS-give-back!) | `estimated` (plain) / `measured` unit pre-give-back (TLS) |
+| Post-exchange user RSS (65 KiB, 10 s idle) | `18.98 GiB` (`2,038 B` w/ 1 KiB give-back) | `156.91 GiB` (`16,848 B` w/ TLS reclaim; `2.08 TiB` pre-give-back) | `measured` unit (`d7934849`), extrapolated count |
 | Kernel slab (`4.25 KiB`/sock) | `40.53 GiB` | `40.53 GiB` | `estimated` from loopback pair |
 | **Fresh user + kernel** | **`55.46 GiB`** | **`135.18 GiB`** | |
 

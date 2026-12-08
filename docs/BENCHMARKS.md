@@ -64,122 +64,384 @@ answered with a refusal, such as "overloaded" when a bounded queue is full.
 
 ## 0.3.0
 
-0.3.0's speed figures were not measured. They were to be measured on the
-Linux server of the table at the top, but timed runs there have been
-suspended since 6 December 2026: the server gave figures far below its own
-earlier ones, even with no other work running, so its timings could not be
-believed. Every speed figure that 0.3.0 needs is listed in the project's
-timing ledger, with its command, to be run on the reference hardware before
-the release. Until then, the figures in [Since 0.2.0](#since-020) stand,
-and nothing in this section replaces them.
+All 0.3.0 measurements below were taken on **8 December 2026 (UTC)** on the
+**shared Linux KVM build server backed by an SSD-backed virtual disk
+(`QEMU HARDDISK`, ext4) — not dedicated reference hardware**. Other work
+shared the host throughout every batch, with one-minute load averages between
+`4.74` and `27.91`, `RLIMIT_MEMLOCK` capped at `6,166,320 KiB` (so
+`lock_memory` was refused), and a virtual disk in place of a dedicated NVMe
+drive.
 
-What does not depend on the machine's speed was measured: allocations per
-command, and the server's resident memory for each held connection. These
-figures were measured on 8 December 2026 (UTC) on the Linux server, with a
-release build of commit `6c7ab3cd`.
+Read the tables in two categories:
 
-| | Linux server |
+- **Counts and resident memory** (allocations per command, per-connection
+  resident memory, segment write/directory-sync/listing counters, ext4
+  journal commit counts, direct-send hit rates, and queue caps) do not depend
+  on host speed and hold as reported.
+- **Throughputs, latencies, and processor timings** reflect heavy shared-host
+  contention and virtual-disk variance; they are recorded here for
+  transparency alongside their batch load averages, with every noisy spread,
+  regression, and failure flagged explicitly, and do **not** replace quiet
+  reference-hardware figures in [Since 0.2.0](#since-020). Dedicated-hardware
+  and uninstrumented items are listed at the end of this section.
+
+| | Shared Linux KVM build server (not reference hardware) |
 |---|---|
-| Machine | AMD EPYC (family 23, model 1), 12 virtual CPUs of a KVM guest, one thread a core, 47 GiB, no swap |
-| System | Linux 6.8.0 |
-| Build | Rust 1.100.0, `cargo build --locked --release -p zero-rs-bench` |
-| Background | other work shared the machine throughout: the one-minute load average was 5.3 when the runs began and 13.4 when they ended, between 5.1 and 13.4 before and after each run, and 33.7 to 35.1 GB of memory was available |
+| Machine | AMD EPYC (family 23, model 1), 12 virtual CPUs of a KVM guest, one thread a core, 8 MiB L3, 47 GiB (`48,174 MiB`), no swap |
+| System | Linux `6.8.0-151-generic`, `QEMU HARDDISK` 400G (`ROTA=0`), ext4 (`rw,relatime,discard,errors=remount-ro,commit=30`) |
+| Limits | `ulimit -n 524288`, `RLIMIT_MEMLOCK = 6,166,320 KiB` (`lock_memory` refused) |
+| Build | Rust 1.100.0, release profile (`opt-level = 3`, thin LTO, one codegen unit) |
+| Commits | 0.3.0 tip `d7934849` (and `6c7ab3cd` for batch `01`), against 0.2.0 (`975ab37`) and an earlier 0.3.0 replication baseline (`d8022b2f`, before direct peer sends and reader wake coalescing) |
 
-The runs are counts, not timings, so they were made beside other work. A
-figure here would be the same on a quiet machine. Each durable run had a
-new, empty directory on the server's disk, and the directories were removed
-at the end. The output of every run was kept. It is not reproduced here.
+Each batch ran one command at a time, using a new empty directory for every
+durable run (removed afterwards) and alternating build/arm order across rounds
+in every A/B comparison. The raw output of every batch was kept outside the
+repository and is not reproduced verbatim here.
 
-### Allocations per command
+| batch | commits | UTC window (8 Dec 2026) | 1-min load, start → end (min..max) | scope |
+|---|---|---|---|---|
+| `01` | `6c7ab3cd` | 12:26–12:30 | `5.26` → `13.38` (`5.08–13.38`) | single-node `allocs`, 20k `tls`/`ws`/`mqtt`/`sub` RSS |
+| `30` | `d7934849` | 18:24–18:40 | `10.64` → `7.84` (`4.74–10.64`) | `group_allocs`, `batch_allocs`, hand-off count, `allocs`, 60 s 1-part cluster, 20k `http1`, 100k `plain`, 10k 60k/65k give-back (plain & TLS) |
+| `20` | `975ab37` vs `d7934849` | 18:40–18:48 | `6.02` → `9.26` (`5.83–11.44`) | 4 alternating rounds: `closed` mem/full/os, `open` 1M/100k, `network` 4e×16c |
+| `21` | `d7934849` | 18:48–19:01 | `7.47` → `9.61` (`7.47–13.32`) | 4 alternating rounds: `frugal` vs `latency` (mem/open/full/`--direct-io on`), `network` d1 & d64b64 (`base`/`shm`/`affine`/`tls`/`spin 0`), `tenant`, `--idle-seconds 5` |
+| `22` | `d8022b2f` vs `d7934849` | 19:01–19:23 | `7.48` → `13.29` (`7.48–22.79`) | 3-node `cluster`: mem plain & TLS, durable 1×1 (`batches` vs `segments`, step breakdown, ext4 `jbd2`, `DATA_SYNC=off`, `REUSE=2`), durable 16×1024 (`group=on/off`), 2-part group `latency`, 20 s idle 3-node CPU |
+| `23` | `d7934849` | 19:24–19:28 | `8.49` → `25.81` (`6.36–27.91`) | 2 runs each: `store-write`, `rdma-pingpong --software` & `--seal-cpu`, `blob --matrix`, `scoped --case all`, `view`, single-host 3/6/9-node fleet |
+| `24` | `d7934849` | 19:29–19:43 | `16.24` → `6.44` (`6.44–21.94`) | `bulk_heartbeat`, `fleet_bulk`, `log::tests::`, 20k TLS handshakes, 20k busy & pings, 10k sub delivery, 20k storms (`32` & `256`), 100k idle sweep |
 
-`zr-bench allocs`: one caller keeps 64 commands on their way, and the count
-starts after a warm-up over 10,000 keys. Two runs each, in the order memory,
-`--sync full`, `--sync os`, then the same again. How many commands a run
-makes depends on the machine's speed, so it is not a figure of this release.
-Only the ratio is.
+### Allocations per command (single-node and replicated)
 
-| machine | commit | log | run 1 | run 2 |
+Single-node `zr-bench allocs` (one caller keeping 64 commands on their way,
+counted after a warm-up over 10,000 keys) stayed at `0.00` heap allocations per
+command across every run in memory and on disk (io_uring, deferred task
+running, page cache):
+
+| host | commit | log | run 1 | run 2 |
 |---|---|---|--:|--:|
-| Linux server | 6c7ab3cd | memory | 208 for 84,582: 0.00 | 187 for 69,946: 0.00 |
-| Linux server | 6c7ab3cd | `--sync full` | 0 for 20,595: 0.00 | 0 for 19,173: 0.00 |
-| Linux server | 6c7ab3cd | `--sync os` | 1 for 14,691: 0.00 | 0 for 10,774: 0.00 |
+| Shared KVM VPS (batch `01`) | `6c7ab3cd` | memory | `208` / `84,582`: `0.00` | `187` / `69,946`: `0.00` |
+| Shared KVM VPS (batch `01`) | `6c7ab3cd` | `--sync full` | `0` / `20,595`: `0.00` | `0` / `19,173`: `0.00` |
+| Shared KVM VPS (batch `01`) | `6c7ab3cd` | `--sync os` | `1` / `14,691`: `0.00` | `0` / `10,774`: `0.00` |
+| Shared KVM VPS (batch `30`) | `d7934849` | memory | `4` / `24,717`: `0.00` | — |
+| Shared KVM VPS (batch `30`) | `d7934849` | `--sync full` | `0` / `6,142`: `0.00` | — |
 
-The count is 0.00 per command in every run, as it was at `46f3cf3`. In
-memory it was one allocation in 374 to 407 commands. At `46f3cf3` the same
-server gave one in about 1,840, with 46 and 67 times as many commands in a run. These
-runs do not show whether the allocations follow the commands or the time a
-run takes, so the two ratios cannot be set against each other. On disk it
-was at most one allocation in 14,691 commands. The runs on disk wrote their log on io_uring, with the rings set
-up for one thread with deferred task running, through the page cache, which
-are the defaults.
+Replicated allocations (`group_allocs` and `batch_allocs`, batch `30`,
+`d7934849`) stayed constant across short (`1,500` batches), long (`20,000`
+batches), and post-release logs, though above zero per command:
 
-### Connections held, by protocol
+| test | scope | measured allocations |
+|---|---|---|
+| `group_allocs` (primary) | short / long / post-release | `2,165` (`2.165/cmd`) / `2,163` (`2.163/cmd`) / `2,164` (`2.164/cmd`) |
+| `group_allocs` (backup) | short / long / post-release | `165` (`0.165/cmd`) / `163` (`0.163/cmd`) / `164` (`0.164/cmd`) |
+| `group_allocs` (3-node runtime) | short (`45` rounds) / long (`56` rounds) | `3,119` (`1.560/cmd`, `69.31/round`) / `3,808` (`1.904/cmd`, `68.00/round`); `0` dropped, `0` waits |
+| `batch_allocs` | `1,000` batches (primary + backup) | `2,342` (pinned bound `4,404`) |
 
-`scripts/connections.sh 20000 KIND`: a server with one edge thread and its
-default memory budget of 1 GiB, and a holder that opens 20,000 connections
-of KIND from 4 threads, each with one request of 4 bytes answered. The
-holder then keeps them for 10 s more with nothing said. Both are processes
-of `zr-bench connections`, on the same machine, over the loopback
-interface. The holder also keeps one more connection that sends a request
-once a second throughout ("probe"), and one connection that sends small
-requests one at a time for 5 s with none held and again with all 20,000
-held ("busy"). The script fails the run if any of these goes unanswered or
-any held connection closes.
+### Core A/B: 0.2.0 (`975ab37`) against 0.3.0 (`d7934849`)
 
-A figure is the server's resident memory (`VmRSS`) with the connections
-held, less that with none, over 20,000. One run each.
+Four alternating rounds on the shared KVM VPS with the virtual SSD (batch `20`,
+1-min load `6.02 → 9.26`, range `5.83–11.44`). Medians and min–max ranges
+across the 4 rounds:
 
-| kind | carrier | server resident, none held | server resident, 20,000 held | bytes a connection, fresh | the same 10 s later | probe | busy, with 20,000 held | held at the end |
-|---|---|--:|--:|--:|--:|---|---|--:|
-| native protocol | TLS | 42,600 kB | 235,816 kB | 9,893 | 9,893 | 65 answered, 0 failed | 0 failed | 20,000 |
-| WebSocket | plain TCP | 41,192 kB | 186,152 kB | 7,422 | 7,422 | 40 answered, 0 failed | 0 failed | 20,000 |
-| MQTT 3.1.1 | plain TCP | 40,560 kB | 77,892 kB | 1,911 | 1,911 | 37 answered, 0 failed | 0 failed | 20,000 |
-| native protocol, one subscription each | plain TCP | 40,928 kB | 109,452 kB | 3,508 | 3,508 | 40 answered, 0 failed | 0 failed | 20,000 |
+| case | 0.2.0 (`975ab37`) throughput (med, range) | 0.3.0 (`d7934849`) throughput (med, range) | 0.2.0 p50 / p99 (med) | 0.3.0 p50 / p99 (med) |
+|---|--:|--:|--:|--:|
+| `closed` mem, `4 × 64` | `67,840/s` (`56,378–120,912`) | `44,062/s` (`41,079–84,556`) | `1,491.0 µs` / `33.8 ms` | `2,687.0 µs` / `43.5 ms` |
+| `closed` mem, `1 × 1` | `1,458/s` (`1,125–5,119`) | `1,060/s` (`1,011–1,577`) | `158.7 µs` / `8.7 ms` | `299.0 µs` / `11.5 ms` |
+| `open 1,000,000/s` (2 senders) | `948,875/s` (`816k–995k`; `1.15M–2.15M` refused) | `982,219/s` (`936k–991k`; `0.49M–2.36M` refused) | `482.3 ms` / `1.43 s` | `46.7 ms` / `465.6 ms` |
+| `open 100,000/s` (2 senders) | `98.1k–99.9k/s` (`0` failed) | `98.0k–100.0k/s` (`0` failed) | `3.54 ms` / `211.8 ms` | `5.77 ms` / `156.2 ms` |
+| `network` 4e×16c d1, 1 client | `458/s` (`393–555`) | `394/s` (`245–488`) | `852.0 µs` / `20.7 ms` | `991.2 µs` / `27.5 ms` |
+| `network` 4e×16c d1, 16 clients | `4,760/s` (`2,853–5,667`) | `2,915/s` (`1,760–3,758`) | `1,278.0 µs` / `34.3 ms` | `2,342.9 µs` / `55.1 ms` |
+| `closed --sync full`, `4 × 64` | `12,475/s` (`3,573–15,117`, `4.23×` spread) | `7,878/s` (`4,773–11,035`, `2.31×` spread) | `9.96 ms` / `167.8 ms` | `18.7 ms` / `211.8 ms` |
+| `closed --sync full`, `1 × 1` | `134/s` (`99–270`) | `154/s` (`53–252`) | `2.75 ms` / `93.8 ms` | `2.75 ms` / `66.1 ms` |
+| `closed --sync os`, `4 × 64` | `7,187/s` (`4,440–10,950`) | `10,048/s` (`3,839–19,698`) | `17.6 ms` / `335.5 ms` | `12.3 ms` / `216.0 ms` |
+| `closed --sync os`, `1 × 1` | `120/s` (`51–198`) | `181/s` (`79–239`) | `2.75 ms` / `144.7 ms` | `2.24 ms` / `81.8 ms` |
 
-TLS is TLS 1.3, with the server's certificate of its own making. None of
-the memory was given back or grown in the 10 s the connections were watched.
-The kernel's memory for the sockets is not in the figures. With other work
-on the machine, its `Slab` cannot be read for these connections alone.
+**Caveats and regressions on the contended host:** In-memory `closed` and
+`network` medians were 25–39% lower than 0.2.0 (`closed 4 × 64` also ran ~45×
+slower than the quiet Linux server in [Since 0.2.0](#since-020)), and
+`closed --sync full` still showed a `2.31×` round-to-round spread on the
+virtual disk (`127.8–133.1 B/record` padding at `4 × 64`, `4,010.9–4,011.4
+B/record` at `1 × 1`). Conversely, `open 1,000,000/s` and `--sync os` improved
+markedly. Re-run on dedicated Linux and macOS machines to separate genuine
+changes (including keyed SipHash-1-3 routing) from hypervisor contention.
 
-Over TLS a fresh connection kept 9,893 bytes. On 2 December 2026 it kept
-10,343 and 10,362 with 10,000 held, and 10,186 and 10,189 with 50,000 held
-(see [Resident memory over TLS](#resident-memory-over-tls)). WebSocket, MQTT
-and a held subscription had not been measured before. These rows measure
-fresh connections only. What a connection keeps after a large exchange was
-not measured again, and the figures for that under
-[Connections held](#connections-held) stand.
+### Profiles and direct I/O (`d7934849`)
 
-Plain TCP was not run in this set. The project's nightly run holds 100,000
-such connections, and the figures of 2 December stand. On a shared build
-server the script refuses more than 100,000 connections. 1,000,000 and
-10,000,000 held connections need a machine of their own and were not tried.
+Four alternating rounds comparing `--profile frugal` against `--profile
+latency --pin-from 0` (and `--direct-io on` with `--sync full`) on the shared
+KVM VPS (batch `21`, 1-min load `7.47 → 9.61`, range `7.47–13.32`). `lock_memory`
+was refused in every latency run under the `6,166,320 KiB` `RLIMIT_MEMLOCK`
+cap, and cores were **not** isolated from other workloads.
 
-### Not measured for 0.3.0, and why
+| case (4 rounds each) | `frugal` med throughput (range) | `latency --pin-from 0` med throughput (range) | `frugal` p50 / p99 (med) | `latency` p50 / p99 (med) | notes |
+|---|--:|--:|--:|--:|---|
+| `closed` mem, `1 × 1` | `997/s` (`827–1,519`) | `6,566/s` (`2,499–10,225`) | `340.0 µs` / `12.3 ms` | **`7.3 µs`** / `4.06 ms` | `0` parked sleeps in latency (`6.8–7.7 µs` p50) |
+| `closed` mem, `4 × 64` | `32,016/s` (`11.8k–52.9k`) | `27,824/s` (`5.5k–56.8k`) | — | — | `0` parked sleeps in latency |
+| `open 100,000/s` (2 senders) | `96.2k–100.0k/s` | `94.0k–99.8k/s` | `10.8 ms` / `213.9 ms` | `14.3 ms` / **`520.1 ms`** | **regressed** on unisolated vCPUs (p99.9 `662.7` vs `255.9 ms`) |
+| `closed --sync full`, `4 × 64` (buffered) | `4,482/s` | `8,098/s` | — | — | virtual disk, page cache |
+| `closed --sync full`, `1 × 1` (buffered) | — | — | `4.88 ms` / `320.9 ms` | `3.96 ms` / `145.8 ms` | overlapping ranges (`41.9–637.5 ms` p99 in latency) |
+| `closed --sync full --direct-io on`, `4 × 64` | — | `9,370/s` (`5,384–22,015`) | — | — | `0` copy writes (`100%` direct); padding `143.3–149.7 B/rec` |
+| `closed --sync full --direct-io on`, `1 × 1` | — | — | — | `1.93 ms` / `60.3 ms` | `0` copy writes; p99 `33.0–94.4 ms`; padding `4,010.9–4,011.2 B/rec` |
 
-Each of these is a timing, so each waits for the timing ledger on the
-reference hardware:
+- **Sleeping behaviour:** `Profile::Latency` recorded **`0` parked sleeps** in
+  all 16 single-node runs (versus `537–9,678` in `Profile::Frugal`). During
+  5-second idle holds (`--idle-seconds 5`, 2 runs), `Profile::Frugal` parked
+  `359–361` times and used `157.0` and `252.1 ms` of CPU (`3.141%` and `5.041%`
+  of wall time).
+- **Regression flag:** On unisolated virtual CPUs, spinning partition threads
+  in `Profile::Latency` competed directly with the `open 100,000/s` sender
+  threads, more than doubling p99 (`520.1` vs `213.9 ms`). Dedicated isolated
+  cores and `ulimit -l unlimited` are required to measure `Profile::Latency`
+  as intended.
 
-- the closed loop in memory (4 × 64 and 1 × 1), the open loop at
-  1,000,000/s from two senders, and the closed loop with `--sync full` and
-  `--sync os`;
-- the latency profile against the default, `--profile latency --pin-from N`
-  against `--profile frugal`, in memory and with `--sync full`;
-- the native protocol with sixteen clients and four edge threads, at a depth
-  of 1 and at a depth of 64 in batches of 64, and with each of these pairs:
-  `--link tcp` and `--link shm`, `--affine off` and `--affine on`,
-  `--tls off` and `--tls on`; and `tenant`;
-- the latency of the busy and probe connections and the server's processor
-  time in the held-connection runs above, which the runs printed but which
-  are times taken on a shared machine;
-- `store-write` on files and on a device, `rdma-pingpong` in software
-  (event and busy, sealed and not) and on RDMA network cards, and
-  `blob --matrix`;
-- a group of three replicas (`cluster`) in memory, with `--sync full`, and
-  over TLS;
-- a fleet of 3, 6 and 9 nodes (`node --placement ring:3` and `drive`), on
-  one host and on separate machines;
-- a view fed from the log (`view`, both stores, the log in memory and on
-  disk), and `scoped --case all`.
+### Network variants and `tenant` (`d7934849`)
+
+Four alternating rounds per arm on the shared KVM VPS (batch `21`, 4 edges,
+1 and 16 clients, in memory; plus 2 rounds of `tenant` with a 36 B tenant ID):
+
+| workload & arm | 1 client med throughput (p50 / p99) | 16 clients med throughput (p50 / p99) | 16c server CPU (µs/cmd, range) |
+|---|--:|--:|--:|
+| d1 `base` (`--link tcp --affine off`) | `348/s` (`1,048.5 µs` / `30.9 ms`) | `2,396/s` (`2,883.6 µs` / `77.1 ms`) | `443–1,219` |
+| d1 `--affine on` (`0` hand-offs, `0` wake-ups, `0%` foreign) | `356/s` (`1,261.6 µs` / `30.4 ms`) | `3,738/s` (`1,007.6 µs` / `49.8 ms`) | `483–859` |
+| d1 `--spin 0` | `497/s` (`745.5 µs` / `23.1 ms`) | `2,827/s` (`1,851.4 µs` / `64.5 ms`) | `381–545` |
+| d1 `--spin 0 --affine on` | `478/s` (`548.8 µs` / `32.2 ms`) | `3,830/s` (`1,089.5 µs` / `66.1 ms`) | `148–333` |
+| d1 `--tls on` | `369/s` (`1,007.6 µs`) | `2,529/s` (`2,555.9 µs`) | — |
+| d64b64 `base` | `9,266/s` | `55,601/s` (`35.9k–89.1k`; p50 `6.16 ms`) | `22.6–43.1` |
+| d64b64 `--affine on` | `5,493/s` | `40,787/s` (`31.1k–87.0k`; p50 `6.36 ms`) | `27.5–68.7` |
+| d64b64 `--tls on` | `7,486/s` | `39,820/s` (`22.8k–65.9k`; p50 `10.75 ms`) | `31.1–60.6` |
+| `tenant` (36 B, 2 rounds) | `323–341/s` (`1,081.3 µs` / `29.9–31.5 ms`) | `1,943–2,837/s` (`1.84–3.34 ms` / `54.5–61.9 ms`) | — |
+
+- **`--affine on`:** Recorded `0` hand-offs, `0` wake-ups, and `0.000%`
+  foreign traffic across all 8 runs. With `--spin 0`, `--affine on` beat
+  non-affine at p50 in all 4 rounds (`499.7–655.4` vs `688.1–802.8 µs` at 1
+  client; `786.4–1,310.7` vs `1,671.2–2,752.5 µs` at 16 clients) and cut
+  16-client CPU (`148–333` vs `381–545 µs/cmd`), while p99 overlapped and
+  d64b64 throughput had a lower median (`40,787` vs `55,601/s`).
+- **Failed arm (`--link shm`):** All 8 `--link shm` runs (4 × d1, 4 × d64b64)
+  exited at startup (exit code 101) before measuring any traffic because
+  `zr-bench network --link shm` leaves `max_connections` at `100,000` per edge
+  across 4 edges (2 descriptors per shared-memory connection + 12 = `800,012`
+  required against the host's `524,288` soft limit).
+
+### Three-node cluster (`d8022b2f` against `d7934849`)
+
+Three replicas in one process over loopback TCP, 4 partitions (batch `22`,
+1-min load `7.48 → 13.29`, range `7.48–22.79`, virtual SSD; plus the 60 s
+1-partition run in batch `30` and link/log tests in batch `24`).
+
+**In-memory plain and TLS (4 alternating rounds each):**
+
+| mode | `d8022b2f` 16×1024 med (range) | `d7934849` 16×1024 med (range) | `d8022b2f` 1×1 med (p50) | `d7934849` 1×1 med (p50) | direct sends / coalesced reader wakes (`d7934849`) |
+|---|--:|--:|--:|--:|---|
+| plain TCP | `170,954/s` (`158.5k–236.2k`) | `160,805/s` (`142.8k–419.3k`) | `50/s` (`6.62 ms`) | `31/s` (**`13.76 ms`**, 1 `NotLeader` in r1) | `84.3–85.6%` (`5,840–12,387` / `6,927–14,474`, `0` partial); `1,048–1,621` coalesced |
+| TLS | `130,450/s` (`88.7k–374.9k`) | `165,667/s` (`114.8k–342.3k`) | `56/s` (`5.41 ms`) | `37/s` (**`11.53 ms`**) | `66.1–73.1%` (`4,596–7,003` / `6,461–10,600`, `0` partial); `961–1,286` coalesced |
+
+- **Regressions and gaps flagged:** Under shared-VPS load up to `22.79`,
+  in-memory `1 × 1` median p50 was roughly double the earlier `d8022b2f`
+  baseline for both plain (`13.76` vs `6.62 ms`) and TLS (`11.53` vs
+  `5.41 ms`), despite direct-send hit rates of `84–86%` plain and `66–73%` TLS.
+  In addition, `zr-bench cluster` printed `0` for per-command processor time
+  (`times`), and an idle 3-node group (`zr-bench node` × 3 over 20 s, 2 rounds)
+  consumed `3,355` and `3,428` CPU ticks (`1.68–1.71` cores) at `d7934849`
+  versus `3,047` and `3,314` ticks (`1.52–1.66` cores) at `d8022b2f` (~6.6%
+  higher).
+
+**Durable 1 × 1 (`--sync full`, 2 × 20 s loops, 4 alternating rounds + 2 extra rounds):**
+
+| configuration | loop 1 / loop 2 med p50 | append start-to-end p50 | step breakdown (p50) | durable writes / dir syncs per batch | ext4 `jbd2` commits per batch (txns) |
+|---|--:|--:|---|---|---|
+| `d8022b2f` `batches` | `68.2` / `79.7 ms` | `46.1–62.9 ms` | — | — | `1.31–1.37` |
+| `d7934849` `batches` | `57.7` / `58.7 ms` | `33.6–58.7 ms` | 1st file sync `15.7–27.3 ms`, 1st dir sync `9.4–18.9 ms`, creation `73.7 µs`, write `28.7 µs` | `1.00` file + `1.00` dir | `1.31–1.36` (`618–1,655` txns / 20 s) |
+| `d7934849` `segments` | **`39.1` / `40.9 ms`** (`0.68–0.70×` tip `batches`) | `11.5–27.3 ms` | 1st write-and-sync `6.3–13.6 ms`, 2nd `3.9–7.9 ms`, `0` steady creations/dir syncs | **`1.99–2.00`** / **`0`** (`0` dir listings) | **`0.00–0.01`** (L2 `0–8`, L3 `1, 1, 1, 1` vs idle `1`/40 s) |
+| `segments` `DATA_SYNC=off` (2 rounds) | `29.4–29.9` / `11.3–31.5 ms` | `5.8–16.8 ms` | 1st sync `2.6–7.9 ms`, 2nd `2.0–5.2 ms` | `1.99–2.00` / `0` | `0.00` |
+| `segments` `REUSE=2` (2 rounds) | `20.4–38.8` / `33.0–39.8 ms` | — | `segments_reused = 0` | `1.99–2.00` / `0` | `0.00` (`1–3` txns) |
+
+- **ext4 journal elimination and virtual-disk caveat:** Against an idle ext4
+  root baseline of `1` transaction per 40 s (`/proc/fs/jbd2/sda1-8/info`),
+  `segments` cut ext4 journal commits by more than 99% — to exactly `1`
+  transaction per 20 s in every loop-3 run (`0.00/batch`, matching the idle
+  filesystem) and `0` in loop 2 whenever no new segment was prepared. Each 20 s
+  loop appended `657–1,806` replica batches (`8,601` across all 4 rounds),
+  below 10,000 in a single run on the contended virtual disk, and `1 × 1` p50
+  was `0.68–0.70×` of tip `batches` (`0.51–0.57×` of `d8022b2f`).
+
+**Durable 16 × 1,024 (`--sync full`, 4 alternating rounds):**
+
+| store | throughput med (range) | p50 / p99 (med) | failed | durable writes/batch | ext4 `jbd2`/batch |
+|---|--:|--:|--:|--:|--:|
+| `d7934849` `batches` | `54,962/s` (`28.2k–82.7k`) | `268.4 ms` / — | `1,334` (r3) | — | `0.46–0.57` |
+| `d7934849` `segments` (`group=on`) | **`69,304/s`** (`45.7k–141.1k`, +26%) | `158.3 ms` / `713.0 ms` | `0` | `1.94–1.99` (`frame_writes < frames`) | `0.01–0.04` |
+| `d7934849` `segments` (`group=off`) | `69,428/s` (`56.0k–121.5k`) | `159.4 ms` / `1,055.4 ms` | `0` | `2.00–2.01` | `0.01–0.04` |
+
+**Group latency profile, 60 s run, and link/log timing tests:**
+
+- **2-partition group `latency` (`--partitions 2 --profile latency --pin-from 0`, 2 rounds, batch `22`):**
+  `0.00` partition sleeps per round (versus `4.46–10.76` in `frugal`), `1 × 1`
+  p50 `2.56–3.41 ms` (versus `4.85–11.80 ms` in `frugal`), `16 × 1,024`
+  `231.2k–335.0k/s` (versus `239.1k–269.1k/s` in `frugal`).
+- **1-partition 60 s in-memory run (`--threads 4 --depth 64 --seconds 60`, batch `30`):**
+  `1,449,222` commands (`24,111/s`, `0` failed), committing `12,403` primary
+  rounds (`37,209` replica appends; did not reach `1 << 20` batches in 60 s on
+  the contended host).
+- **Peer link and log release tests (batch `24`, `d7934849`):**
+  - `bulk_heartbeat` (200 heartbeats behind full-rate 1 MiB chunks):
+    `direct_send=true` p50 **`1.591 ms`**, p99 **`101.289 ms`**, **`600.9 MiB/s`**
+    bulk (versus `direct_send=false` `4.607 ms` / `126.922 ms` / `208.6 MiB/s`),
+    with exact queue bounds (`32.5/33.6 MiB` bulk, `8.3/8.4 MiB` control,
+    `64/64` protocol heartbeats ahead of `0/31` bulk).
+  - `fleet_bulk`: `direct_send=true` non-moving p50 `0.152 ms` / p99
+    `45.121 ms`, shared-bulk p50 `0.118 ms` / p99 `43.002 ms`, `217.0 MiB/s`
+    aggregate (versus `direct_send=false` `0.445/99.710 ms`, `0.593/182.077 ms`,
+    `119.9 MiB/s`); move meter held `[25.0, 24.8] MiB/s` across two learners
+    (`48.2 MiB/s` aggregate) and `17.9 MiB/s` under a 16 MiB/s cap, with `0`
+    copies dropped or restarted.
+  - `log::tests::`: releasing the first quarter (`262,144`) of a `1,048,576`-entry
+    log took **`11,196 ns` (`11.2 µs`)**; trimming the full log took `19.59 ms`
+    (holding `262,144`) and `15.95 ms` (holding `0`).
+
+### Connections held, by protocol and post-exchange give-back
+
+`scripts/connections.sh COUNT KIND` (one edge thread, default 1 GiB memory
+budget, 4 holder threads, loopback, 10 s silent hold, probe every second, and
+a 5 s busy check before and after; batches `01` at `6c7ab3cd` and `30` at
+`d7934849`). Kernel socket `Slab` is excluded because other host workloads
+shared the machine.
+
+| kind | carrier | commit | held | server RSS, none held | server RSS, held | bytes/conn, fresh | 10 s later | probe | busy (with N held) |
+|---|---|---|--:|--:|--:|--:|--:|---|---|
+| native protocol | plain TCP | `d7934849` | `100,000` | `40,896 kB` | `224,264 kB` | **`1,878`** | **`1,878`** | `159` ok, `0` failed | `910/s`, p99 `11.0 ms`, `0` failed |
+| HTTP/1.1 | plain TCP | `d7934849` | `20,000` | `41,008 kB` | `174,900 kB` | **`6,855`** | **`6,855`** | `48` ok, `0` failed | `386/s`, p99 `21.3 ms`, `0` failed |
+| native protocol | TLS 1.3 | `6c7ab3cd` | `20,000` | `42,600 kB` | `235,816 kB` | **`9,893`** | **`9,893`** | `65` ok, `0` failed | `6,572/s`, p99 `2.15 ms`, `0` failed |
+| WebSocket | plain TCP | `6c7ab3cd` | `20,000` | `41,192 kB` | `186,152 kB` | **`7,422`** | **`7,422`** | `40` ok, `0` failed | `1,773/s`, p99 `4.47 ms`, `0` failed |
+| MQTT 3.1.1 | plain TCP | `6c7ab3cd` | `20,000` | `40,560 kB` | `77,892 kB` | **`1,911`** | **`1,911`** | `37` ok, `0` failed | `704/s`, p99 `14.2 ms`, `0` failed |
+| native + 1 subscription | plain TCP | `6c7ab3cd` | `20,000` | `40,928 kB` | `109,452 kB` | **`3,508`** | **`3,508`** | `40` ok, `0` failed | `6,810/s`, p99 `1.32 ms`, `0` failed |
+
+**Post-exchange buffer give-back (10,000 held, `buffer_pool = 0`, 10 s silent hold, batch `30`, `d7934849`):**
+
+| carrier | exchange each way | fresh B/conn | after exchange & 10 s idle | delta vs fresh | prior pre-give-back (`b3ad0f2`) | reduction |
+|---|--:|--:|--:|--:|--:|--:|
+| plain TCP | `60,000 B` | `1,971 B` | **`1,962 B`** | `-9 B` | `241,847 B` | `-99.2%` |
+| plain TCP | `65,536 B` | `1,966 B` | **`2,038 B`** | `+72 B` | `133,162 B` | `-98.5%` |
+| TLS 1.3 | `60,000 B` | `10,038 B` | **`16,367 B`** | **`+6,329 B`** | `192,985 B` | `-91.5%` |
+| TLS 1.3 | `65,536 B` | `10,038 B` | **`16,848 B`** | **`+6,810 B`** | `228,729 B` | `-92.6%` |
+
+- **TLS give-back miss flagged:** Plain TCP give-back returned idle RSS to
+  within `72 B` of fresh (well inside `fresh + 4 KiB`). TLS 1.3 idle reclaim
+  cut post-exchange RSS by more than 91%, from `193–229 kB` down to
+  `16.4–16.8 kB`, but still retained **`+6,329 B` and `+6,810 B` above fresh**,
+  missing the `fresh + 4,096 B` target by `2.2–2.7 KiB/conn`.
+
+**Contended-host connection timings (batch `24`, `d7934849`, 1-min load `6.44–21.94`):**
+
+- **TLS 1.3 ECDSA P-256 handshakes (`2 × 20,000`, 4 threads):** full
+  `864.0–1,229.0 µs` server CPU (`499–797/s`), resumed `986.5–1,240.0 µs`
+  (`590–757/s`, `19,996–19,997` resumed), `0` failed (4–6× slower than the
+  quiet Linux server at `b3ad0f2` due to host load).
+- **Busy traffic & keep-alive pings beside 20,000 held (4 busy connections, 10 s):**
+  busy `1,372–1,788/s` with `0` held vs `1,446–1,486/s` with `20,000` held;
+  `40,000` pings took `159.8–197.5 µs` server CPU per ping.
+- **10,000-subscriber fan-out (`--kind sub`):** `10/10` publishes delivered,
+  p50 `287.8 ms`, p99 `476.5 ms`, `33.8 µs/delivery`; **anomaly flagged:**
+  `9,942` of `10,000` connections remained open at teardown (`exit 2`).
+- **20,000-connection reconnect storms:** `storm 32` plain `8.69 s` (1 edge) /
+  `9.08 s` (4 edges), TLS `27.47 s` (1 edge) / `19.23 s` (4 edges), `0` failed;
+  `storm 256 --storm-retries 20` (1 edge, past default 128 backlog) plain
+  `5.21 s` (`228.0 µs/conn` CPU) and TLS `14.32 s` (`634.5 µs/conn` CPU), `0`
+  refusals.
+- **100,000-connection idle sweep (`--idle-timeout 60`): FAILED (`exit 2`).**
+  Under shared-VPS contention, opening 100,000 connections took `153.21 s` —
+  more than `2.5×` the 60 s idle timeout — so `76,340` held connections and the
+  4 busy connections closed before the sweep phase began (`0` busy requests,
+  `4` failed).
+
+### Storage, software RDMA, blobs, views, scoped workloads, and single-host fleet (`d7934849`)
+
+Two runs each on the shared KVM VPS with the virtual SSD (batch `23`, 1-min
+load `8.49 → 25.81`, range `6.36–27.91`).
+
+**`store-write` (4 KiB × 500, virtual SSD):**
+
+- `dsync` (`O_DIRECT + RWF_DSYNC`): `701.2` and `247.1 writes/s` (`2.7` and
+  `1.0 MiB/s`), p50 `540.67` and `966.65 µs`, p99 `13.63` and `63.96 ms`,
+  `500/500` direct (`0` staged, `0` refused).
+- `iopoll` skipped (`nvme.poll_queues` absent); `passthrough` skipped (no
+  destructible `/dev/ngXnY` NVMe namespace).
+
+**`rdma-pingpong --software` (SoftRoCE `zrrxe0`, 64 B × 1,000, `0` fallbacks, `0` lost) and `--seal-cpu`:**
+
+| mode / metric | run 1 | run 2 |
+|---|--:|--:|
+| `event` unsealed RTT p50 / p99 | `802.82 µs` / `24.64 ms` | `720.89 µs` / `22.54 ms` |
+| `event` sealed RTT p50 / p99 | `835.58 µs` / `45.09 ms` | `720.89 µs` / `23.59 ms` |
+| `busy` unsealed RTT p50 / p99 | `124.93 µs` / `33.03 ms` | `143.36 µs` / `12.85 ms` |
+| `busy` sealed RTT p50 / p99 | `129.02 µs` / `32.51 ms` | `155.65 µs` / `14.16 ms` |
+| `--seal-cpu` seal / open / combined | `122.1` / `116.0` / `238.1 ns/frag` (`499.7 MiB/s`) | `156.1` / `118.1` / `274.3 ns/frag` (`390.9 MiB/s`) |
+| `--seal-cpu` `recv_lock` | `11.5 ns/op` | `13.1 ns/op` |
+
+**`blob --matrix` (64 KiB × 200, virtual SSD):**
+
+- `read_back` on vs off: write p50 `9.18` / `10.22 ms` (`1.00×` in both runs),
+  rate `74.1 → 68.7` and `52.4 → 43.4 ops/s`.
+- `max_open_reads` 1 → 4 (4-blob working set): interleaved read p50
+  `17.92 → 0.81 µs` and `14.34 → 0.86 µs` (`22×–340×` rate); random read p50
+  `13.82 → 0.81 µs` and `12.29 → 0.91 µs` (`10×–17×` rate).
+- `verify_on_read` off → on (8-blob working set): interleaved p50
+  `14.59 → 52.22 µs` and `16.89 → 59.39 µs` (`3.5×–3.6×`); random p50
+  `13.05 → 50.17 µs` and `14.59 → 52.22 µs` (`3.6×–3.8×`).
+
+**`view` (1,000,000 records × 300 B, 240 B entries):**
+
+| store & log | take-in (rec/s) | get p50 (ns) | scan (rec/s) | RSS (B/entry) | warm open |
+|---|--:|--:|--:|--:|--:|
+| `map`, memory log | `163,400` / `85,310` | `2,943` / `2,495` | `2.99M` / `3.02M` | `352` / `350` | `3.420 s` / `3.535 s` |
+| `mem`, memory log | `261,950` / `255,497` | `2,751` / `2,175` | `7.61M` / `3.44M` | `334` / `334` | — |
+| `map`, disk log | `159,585` / `141,180` | `2,815` / `2,815` | `5.16M` / `4.01M` | `348` / `351` | `3.145 s` / `4.581 s` |
+
+**`scoped --case all --seconds 1.0 --partitions 4` (2 runs):**
+
+| case | run 1 | run 2 |
+|---|---|---|
+| `[1]` whole-key vs prefix (4 parts, mem) | whole `558/s` (p50 `540.7 µs`), prefix `908/s` (`426.0 µs`) | whole `1,601/s` (`311.3 µs`), prefix `1,922/s` (`151.6 µs`) |
+| `[2]` publish default / off-key (0 sub → `0.00 allocs`) | `3.68M` / `4.08M facts/s` | `5.07M` / `4.40M facts/s` |
+| `[2]` publish default / off-key (1 sub → `2.00 allocs`) | `1.79M` / `2.17M facts/s` | `1.96M` / `2.21M facts/s` |
+| `[3]` catch-up unsealed / AES-256-GCM sealed | `128.2` / `255.5 MiB/s` | `449.8` / `252.1 MiB/s` |
+| `[4]` archive ingest / upload / verify | `5.5 MiB/s` (`18.4k rec/s`) / `9.9` / `312.6 MiB/s` | `7.2 MiB/s` (`24.2k rec/s`) / `27.7` / `411.9 MiB/s` |
+| `[5]` erasure pass (1k / 10k / 100k timers) | `0.141` / `1.234` / `28.411 ms` | `0.103` / `1.759` / `27.659 ms` |
+| `[6]` admission `App::admit` (admit / refuse) | `3.14M/s` (`0.29 µs`) / `5.66M/s` (`0.13 µs`) | `2.74M/s` (`0.29 µs`) / `6.05M/s` (`0.13 µs`) |
+| `[7]` fan-out 1 / 100 / 1k / 10k subs (part µs/item) | `0.4` / `7.3` / `62.8` / `3,810.8` | `0.4` / `9.0` / `66.4` / `645.4` |
+| `[7]` fan-out 1 / 100 / 1k / 10k subs (socket p50) | `319.5 µs` / `3.01 ms` / `5.11 ms` / `9.44 ms` | `393.2 µs` / `2.95 ms` / `2.82 ms` / `9.96 ms` |
+
+**Single-host fleet smoke (`node --placement ring:3` + `drive`, in memory, NO SCALE CLAIM):**
+
+Running 3, 6, and 9 nodes plus `drive` simultaneously on one 12-vCPU shared KVM
+guest drove host load to `27.91` and triggered heavy `NotLeader` churn. These
+figures verify multi-node routing only and make **no claim of horizontal
+scale**:
+
+| fleet (in memory, one host) | 16 × 1,024 run 1 / run 2 (`NotLeader`) | 1 × 1 run 1 / run 2 (`NotLeader`) |
+|---|--:|--:|
+| `n = 3` (`4` partitions) | `73,392/s` (`8,145`) / `122,186/s` (`8,145`) | `56/s` (`72`) / `52/s` (`67`) |
+| `n = 6` (`8` partitions) | `38,245/s` (`50,862`) / `52,154/s` (`2,041`) | `52/s` (`51`) / `22/s` (`1`) |
+| `n = 9` (`12` partitions) | `42,447/s` (`11,530`) / `32,361/s` (`11,671`) | `24/s` (`18`) / `11/s` (`14`) |
+
+### Not measured on reference hardware, and uninstrumented items
+
+The following still require dedicated hardware or missing benchmark
+instruments before reference 0.3.0 speed or scaling claims can be made:
+
+- **Dedicated quiet hardware:** quiet Linux and macOS 0.3.0 A/B runs, isolated
+  cores with `ulimit -l unlimited` and NUMA for `Profile::Latency` and
+  `--affine on`, dedicated NVMe drives for `--direct-io on`, `store-write
+  iopoll`/`passthrough` (`/dev/ngXnY`), and ext4 + XFS segment runs (`>10,000`
+  batches per loop), real RDMA NICs, separate physical machines for 3/6/9-node
+  fleet scaling (`scripts/machines.sh`), and dedicated hosts for `1,000,000`
+  and `10,000,000` held connections.
+- **Uninstrumented or blocked in `zr-bench`:** `--link shm` FD-budget
+  adjustment (`max_connections` lowered below `100,000`/edge),
+  `cluster --memory-acks on`, per-command CPU reporting in `cluster` (`times`
+  currently prints `0`), `connections --buffer-pool` and blocks-in-use counter,
+  snapshots-on vs snapshots-off RSS, RSA-2048 handshakes, keyed-hash
+  micro-benchmark (`hash64` vs `siphash13`/`siphash24_128`), `log_writes_in_flight > 1`
+  and single-node segment reuse flags, 10×-cache partition-state restart and
+  `redb` comparison, 100-kill failover / promotion / quorum-read / 100k–1M-batch
+  seek harnesses, 100 B / 1 KiB `--idem on`, and 30-minute soak runs.
 
 ### Reproducing
 
@@ -188,14 +450,27 @@ cargo build --locked --release -p zero-rs-bench
 target/release/zr-bench allocs
 target/release/zr-bench allocs --dir DIR --sync full
 target/release/zr-bench allocs --dir DIR --sync os
+target/release/zr-bench closed
+target/release/zr-bench closed --profile latency --pin-from 0 --dir DIR --sync full --direct-io on
+target/release/zr-bench open --rate 1000000 --senders 2
+target/release/zr-bench network --edges 4 --clients 16 --depth 1 --affine on --spin 0
+target/release/zr-bench cluster --dir DIR --sync full --threads 16 --depth 1024
+target/release/zr-bench store-write --backend all --path DIR
+target/release/zr-bench rdma-pingpong --software --mode busy --sealed
+target/release/zr-bench rdma-pingpong --seal-cpu
+target/release/zr-bench blob --matrix --path DIR
+target/release/zr-bench view --store map --log disk --dir DIR
+target/release/zr-bench scoped --case all --seconds 1.0 --partitions 4
+CONNECTIONS_BIN=target/release/zr-bench scripts/connections.sh 100000 plain
+CONNECTIONS_BIN=target/release/zr-bench scripts/connections.sh 20000 http1
 CONNECTIONS_BIN=target/release/zr-bench scripts/connections.sh 20000 tls
 CONNECTIONS_BIN=target/release/zr-bench scripts/connections.sh 20000 ws
 CONNECTIONS_BIN=target/release/zr-bench scripts/connections.sh 20000 mqtt
 CONNECTIONS_BIN=target/release/zr-bench scripts/connections.sh 20000 sub
 ```
 
-Give each durable run a new, empty directory. `scripts/connections.sh`
-needs an open-file limit of at least twice the count, plus 256.
+Give each durable run a new, empty directory. `scripts/connections.sh` needs
+an open-file limit of at least twice the count, plus 256.
 
 ## Since 0.2.0
 

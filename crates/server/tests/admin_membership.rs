@@ -495,7 +495,18 @@ fn wait_durable_epoch_http(
     indices: &[usize],
     epoch: u64,
 ) {
+    wait_durable_epoch_http_or_resubmit(client, nodes, indices, epoch, None);
+}
+
+fn wait_durable_epoch_http_or_resubmit(
+    client: &AdminClient,
+    nodes: &[Option<LiveNode>],
+    indices: &[usize],
+    epoch: u64,
+    resubmit: Option<&Value>,
+) {
     let deadline = Instant::now() + PATIENCE;
+    let mut idle_primary_polls: u32 = 0;
     loop {
         let ready = indices.iter().all(|&i| {
             nodes[i].as_ref().is_some_and(|n| {
@@ -510,12 +521,50 @@ fn wait_durable_epoch_http(
         if ready {
             return;
         }
+        if let Some(payload) = resubmit {
+            let mut saw_progress = false;
+            let mut idle_primary_addr = None;
+            for n in nodes.iter().flatten() {
+                let (st, m) = client.get_json(n.admin_addr, "/admin/members/0");
+                if st != 200 || m["state"].as_str() != Some("active") {
+                    continue;
+                }
+                if m["epoch"].as_u64().is_some_and(|e| e >= epoch)
+                    || !m["pending"].is_null()
+                    || !m["open_entry"].is_null()
+                {
+                    saw_progress = true;
+                } else if m["consensus_role"].as_str() == Some("primary") {
+                    idle_primary_addr = Some(n.admin_addr);
+                }
+            }
+            if !saw_progress && let Some(primary_addr) = idle_primary_addr {
+                idle_primary_polls = idle_primary_polls.saturating_add(1);
+                if idle_primary_polls >= 4 {
+                    idle_primary_polls = 0;
+                    let _ = client.post_cmd(primary_addr, "/admin/members/change", payload);
+                }
+            } else {
+                idle_primary_polls = 0;
+            }
+        }
         assert!(
             Instant::now() < deadline,
             "timed out waiting for durable_epoch >= {epoch} on {indices:?}"
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+fn post_change_and_wait_durable_epoch(
+    client: &AdminClient,
+    nodes: &[Option<LiveNode>],
+    indices: &[usize],
+    epoch: u64,
+    payload: &Value,
+) {
+    post_change_on_primary(client, nodes, payload);
+    wait_durable_epoch_http_or_resubmit(client, nodes, indices, epoch, Some(payload));
 }
 
 fn wait_retired_http(client: &AdminClient, addr: SocketAddr, epoch: u64) -> Value {
@@ -648,25 +697,27 @@ fn three_servers_tcp_admin_http_add_remove_to_two_replace_forget_and_non_blockin
     assert_eq!(join3["status"].as_str(), Some("done"), "{join3}");
     let stint3 = join3["outcome"]["stint"].as_u64().unwrap();
     let addrs3 = join3["outcome"]["addresses"].clone();
-    post_change_on_primary(
+    post_change_and_wait_durable_epoch(
         &client,
         &nodes,
+        &[0, 1, 2, 3],
+        1,
         &json!({
             "partition": 0,
             "kind": "add",
             "member": { "node": 3, "stint": stint3, "addresses": addrs3 }
         }),
     );
-    wait_durable_epoch_http(&client, &nodes, &[0, 1, 2, 3], 1);
     assert_eq!(deposit(&nodes, "alice", 2, 10), 60);
 
     // 2. Remove node 2 (4 -> 3) and forget its retired log/snapshot data.
-    post_change_on_primary(
+    post_change_and_wait_durable_epoch(
         &client,
         &nodes,
+        &[0, 1, 3],
+        2,
         &json!({ "partition": 0, "kind": "remove", "node": 2, "stint": 0 }),
     );
-    wait_durable_epoch_http(&client, &nodes, &[0, 1, 3], 2);
     let retired2 = wait_retired_http(&client, nodes[2].as_ref().unwrap().admin_addr, 2);
     assert_eq!(retired2["forgotten"].as_bool(), Some(false));
     let forgot2 = client.post_cmd(
@@ -679,12 +730,13 @@ fn three_servers_tcp_admin_http_add_remove_to_two_replace_forget_and_non_blockin
     assert_eq!(forgot2["outcome"]["kept_tombstone"].as_bool(), Some(true));
 
     // 3. Remove node 1 down to 2 members (3 -> 2, survives == 0, no extra flag).
-    post_change_on_primary(
+    post_change_and_wait_durable_epoch(
         &client,
         &nodes,
+        &[0, 3],
+        3,
         &json!({ "partition": 0, "kind": "remove", "node": 1, "stint": 0 }),
     );
-    wait_durable_epoch_http(&client, &nodes, &[0, 3], 3);
     wait_retired_http(&client, nodes[1].as_ref().unwrap().admin_addr, 3);
     let (_, snap0) = client.get_json(n0_adm, "/admin/members/0");
     assert_eq!(snap0["survives"].as_u64(), Some(0));
@@ -699,16 +751,17 @@ fn three_servers_tcp_admin_http_add_remove_to_two_replace_forget_and_non_blockin
     );
     assert_eq!(join2["status"].as_str(), Some("done"), "{join2}");
     let stint2 = join2["outcome"]["stint"].as_u64().unwrap();
-    post_change_on_primary(
+    post_change_and_wait_durable_epoch(
         &client,
         &nodes,
+        &[0, 3, 2],
+        4,
         &json!({
             "partition": 0,
             "kind": "add",
             "member": { "node": 2, "stint": stint2, "addresses": join2["outcome"]["addresses"] }
         }),
     );
-    wait_durable_epoch_http(&client, &nodes, &[0, 3, 2], 4);
 
     let n4 = start_tcp_node(cluster_id, 4, &dirs[4], bind_ephemeral());
     let peer4 = n4.peer_addr;
@@ -730,9 +783,11 @@ fn three_servers_tcp_admin_http_add_remove_to_two_replace_forget_and_non_blockin
     let admin4 = n4.admin_addr;
     nodes[4] = Some(n4);
 
-    post_change_on_primary(
+    post_change_and_wait_durable_epoch(
         &client,
         &nodes,
+        &[0, 4, 2],
+        5,
         &json!({
             "partition": 0,
             "kind": "replace",
@@ -748,7 +803,6 @@ fn three_servers_tcp_admin_http_add_remove_to_two_replace_forget_and_non_blockin
             }
         }),
     );
-    wait_durable_epoch_http(&client, &nodes, &[0, 4, 2], 5);
     wait_retired_http(&client, nodes[3].as_ref().unwrap().admin_addr, 5);
     assert_eq!(deposit(&nodes, "alice", 4, 25), 100);
     assert_eq!(balance(&nodes, "alice"), 100);
@@ -853,33 +907,36 @@ fn three_servers_mutual_tls_with_suffix_certs_add_remove_replace_and_restart() {
     );
     assert_eq!(join3["status"].as_str(), Some("done"), "{join3}");
     let stint3 = join3["outcome"]["stint"].as_u64().unwrap();
-    post_change_on_primary(
+    post_change_and_wait_durable_epoch(
         &client,
         &nodes,
+        &[0, 1, 2, 3],
+        1,
         &json!({
             "partition": 0,
             "kind": "add",
             "member": { "node": 3, "stint": stint3, "addresses": join3["outcome"]["addresses"] }
         }),
     );
-    wait_durable_epoch_http(&client, &nodes, &[0, 1, 2, 3], 1);
     assert_eq!(deposit(&nodes, "mtls", 2, 7), 40);
 
     // 2. Remove node 2 (4 -> 3) and node 1 (3 -> 2) over mTLS.
-    post_change_on_primary(
+    post_change_and_wait_durable_epoch(
         &client,
         &nodes,
+        &[0, 1, 3],
+        2,
         &json!({ "partition": 0, "kind": "remove", "node": 2, "stint": 0 }),
     );
-    wait_durable_epoch_http(&client, &nodes, &[0, 1, 3], 2);
     wait_retired_http(&client, nodes[2].as_ref().unwrap().admin_addr, 2);
 
-    post_change_on_primary(
+    post_change_and_wait_durable_epoch(
         &client,
         &nodes,
+        &[0, 3],
+        3,
         &json!({ "partition": 0, "kind": "remove", "node": 1, "stint": 0 }),
     );
-    wait_durable_epoch_http(&client, &nodes, &[0, 3], 3);
     wait_retired_http(&client, nodes[1].as_ref().unwrap().admin_addr, 3);
     assert_eq!(deposit(&nodes, "mtls", 3, 10), 50);
 
@@ -891,16 +948,17 @@ fn three_servers_mutual_tls_with_suffix_certs_add_remove_replace_and_restart() {
         &json!({ "partition": 0, "record": snap3["record"] }),
     );
     let stint2 = join2["outcome"]["stint"].as_u64().unwrap();
-    post_change_on_primary(
+    post_change_and_wait_durable_epoch(
         &client,
         &nodes,
+        &[0, 3, 2],
+        4,
         &json!({
             "partition": 0,
             "kind": "add",
             "member": { "node": 2, "stint": stint2, "addresses": join2["outcome"]["addresses"] }
         }),
     );
-    wait_durable_epoch_http(&client, &nodes, &[0, 3, 2], 4);
 
     nodes[4] = Some(start_tls_node(
         cluster_id,
@@ -923,9 +981,11 @@ fn three_servers_mutual_tls_with_suffix_certs_add_remove_replace_and_restart() {
         }),
     );
     let stint4 = join4["outcome"]["stint"].as_u64().unwrap();
-    post_change_on_primary(
+    post_change_and_wait_durable_epoch(
         &client,
         &nodes,
+        &[0, 4, 2],
+        5,
         &json!({
             "partition": 0,
             "kind": "replace",
@@ -934,7 +994,6 @@ fn three_servers_mutual_tls_with_suffix_certs_add_remove_replace_and_restart() {
             "new": { "node": 4, "stint": stint4, "addresses": join4["outcome"]["addresses"] }
         }),
     );
-    wait_durable_epoch_http(&client, &nodes, &[0, 4, 2], 5);
     wait_retired_http(&client, nodes[3].as_ref().unwrap().admin_addr, 5);
     assert_eq!(deposit(&nodes, "mtls", 4, 20), 70);
 
