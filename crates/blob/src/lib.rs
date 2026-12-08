@@ -50,6 +50,7 @@
 mod crc;
 pub mod file;
 pub mod mem;
+pub mod off_wal;
 pub(crate) mod pins;
 pub mod scope;
 
@@ -58,4 +59,8 @@ pub use file::{
     verify_blobs,
 };
 pub use mem::MemBlobStore;
+pub use off_wal::{
+    BlobRef, ContentAddressedBlobStore, MemOffWalBlobStore, OFF_WAL_BLOB_HEADER_LEN,
+    OffWalBlobError, OffWalBlobSink, OffWalBlobSource,
+};
 pub use scope::{BlobScope, BlobSecret, MIN_SECRET_BYTES};

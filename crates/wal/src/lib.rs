@@ -260,6 +260,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod archive_hook;
 pub mod batch;
 mod format;
 #[cfg(feature = "fuzzing")]
@@ -285,6 +286,11 @@ pub mod segments {
     };
 }
 
+pub use archive_hook::{
+    ArchiveHookError, ArchiveReplayError, ArchivedRecord, DirWormArchive, MemWormArchive,
+    SEALED_ENVELOPE_HEADER_LEN, SEALED_ENVELOPE_TRAILER_LEN, SealedWalSegment, WalArchiveCallback,
+    WormArchiveSink, replay_archived_segments, replay_archived_segments_up_to,
+};
 pub use batch::{BatchError, BatchHeader, BatchMark, check_batch, encode_batch};
 pub use format::LogSecret;
 pub use reader::{BatchInfo, WalReader};

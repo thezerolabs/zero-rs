@@ -10,6 +10,7 @@ use zr_base::{batch_chain_hash, crc32c};
 use zr_core::{Log, LogError, LogHalt, LogReader, Lsn, OpenDamage, Records, ScrubDamage};
 use zr_io::{Dir, File, IoBuf, MAX_WRITES_IN_FLIGHT, Pending};
 
+use crate::archive_hook::{SealedWalSegment, WalArchiveCallback};
 use crate::format::{
     Batch, CLOSED_LEN, CLOSED_NAME, COPY_NAME, Closed, FRAME_HEADER, Format, LogSecret, MAX_PAD,
     Peek, Rewrite, SECTOR, SEG_HEADER, Scan, Seal, SegHeader, SegKind, SegReader, Torn,
@@ -485,6 +486,9 @@ pub struct Wal {
     /// Wake callback installed on the active segment file ([`Log::set_wake`]),
     /// carried forward across segment rolls.
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Optional callback notified with an immutable [`SealedWalSegment`] when a
+    /// segment rotates out of active use.
+    archive_callback: Option<Arc<dyn WalArchiveCallback>>,
 }
 
 impl Drop for Wal {
@@ -2556,6 +2560,7 @@ impl Wal {
             open_damage,
             watch_fd: None,
             wake: None,
+            archive_callback: None,
         };
         if matches!(wal.spare, Spare::None) {
             wal.prepare_spare();
@@ -2599,6 +2604,88 @@ impl Wal {
     /// also tell each batch's view and chain hash.
     pub fn wal_reader(&self) -> WalReader {
         WalReader::new(self.shared.clone())
+    }
+
+    /// Registers (or clears, with `None`) the archive callback invoked whenever
+    /// a segment rotates out of active use.
+    pub fn set_archive_callback(&mut self, callback: Option<Arc<dyn WalArchiveCallback>>) {
+        self.archive_callback = callback;
+    }
+
+    /// Builder-style helper that registers `callback` to receive immutable
+    /// [`SealedWalSegment`]s upon WAL segment rotation.
+    pub fn with_archive_callback(mut self, callback: Arc<dyn WalArchiveCallback>) -> Self {
+        self.archive_callback = Some(callback);
+        self
+    }
+
+    /// Produces an immutable, self-verifying [`SealedWalSegment`] covering all
+    /// durable batches currently in the active segment, or `Ok(None)` when the
+    /// active segment holds no durable records yet.
+    ///
+    /// Fails with [`LogError::Busy`] while appends are still in flight, or
+    /// [`LogError::Stopped`] if the log has stopped after an error or halt.
+    pub fn seal_active_segment(&self) -> Result<Option<SealedWalSegment>, LogError> {
+        if self.stopped || self.halted() {
+            return Err(LogError::Stopped);
+        }
+        if !self.in_flight.is_empty() {
+            return Err(LogError::Busy);
+        }
+        self.build_sealed_active()
+    }
+
+    /// Seals the currently active segment (when non-empty) and delivers it to
+    /// the registered [`WalArchiveCallback`], if any.
+    ///
+    /// Intended for a final archival cut before clean shutdown or failover when
+    /// no further appends will enter the current segment.
+    pub fn archive_active_segment(&self) -> Result<Option<SealedWalSegment>, LogError> {
+        let Some(sealed) = self.seal_active_segment()? else {
+            return Ok(None);
+        };
+        if let Some(callback) = &self.archive_callback {
+            callback
+                .on_segment_sealed(sealed.clone())
+                .map_err(|err| LogError::Io(io::Error::other(err)))?;
+        }
+        Ok(Some(sealed))
+    }
+
+    fn build_sealed_active(&self) -> Result<Option<SealedWalSegment>, LogError> {
+        if self.active.offset <= SEG_HEADER as u64 {
+            return Ok(None);
+        }
+        let len = usize::try_from(self.active.offset).map_err(|_| {
+            LogError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "active segment length exceeds addressable memory",
+            ))
+        })?;
+        let mut raw = vec![0u8; len];
+        let got = read_full(&*self.active.file, 0, &mut raw)?;
+        if got < len {
+            return Err(LogError::Io(io::Error::from(io::ErrorKind::UnexpectedEof)));
+        }
+        let sealed =
+            SealedWalSegment::seal(self.active.seq, self.active.first.0, self.last.0, &raw)
+                .map_err(|err| LogError::Corrupt {
+                    lsn: self.active.first,
+                    detail: err.to_string(),
+                })?;
+        Ok(Some(sealed))
+    }
+
+    fn notify_archive_on_roll(&self) -> Result<(), LogError> {
+        let Some(callback) = &self.archive_callback else {
+            return Ok(());
+        };
+        let Some(sealed) = self.build_sealed_active()? else {
+            return Ok(());
+        };
+        callback
+            .on_segment_sealed(sealed)
+            .map_err(|err| LogError::Io(io::Error::other(err)))
     }
 
     /// Whether the log was halted, from this thread or another: it begins
@@ -2756,6 +2843,7 @@ impl Wal {
         if k_changed {
             self.first_pending = true;
         }
+        self.notify_archive_on_roll()?;
         if !self.keyed {
             // The log's first keyed segment: every segment before it is of
             // an earlier format, so none holds the secret. Its header goes

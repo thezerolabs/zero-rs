@@ -1,0 +1,1371 @@
+//! Sealed WAL segment archival callback and WORM PITR/DR replay.
+//!
+//! Whenever a [`Wal`](crate::Wal) rotates out of a full segment (or when a
+//! caller explicitly seals the active segment), it can emit an immutable,
+//! self-verifying [`SealedWalSegment`] to a registered [`WalArchiveCallback`].
+//!
+//! # Envelope Format
+//!
+//! [`SealedWalSegment::bytes`] wraps the exact used WAL segment prefix
+//! (`0..used_len`, from the 64-byte WAL segment header through the end of the
+//! last durable batch, excluding unused trailing zeros or stale earlier-life
+//! bytes from reused pool segments) in a self-verifying binary envelope:
+//!
+//! | Offset | Length | Field |
+//! |--------|--------|-------|
+//! | `0` | `8` | Envelope magic `ZRWS\0\0\0\x01` |
+//! | `8` | `8` | `segment_seq` (big-endian `u64`) |
+//! | `16` | `8` | `first_lsn` (big-endian `u64`) |
+//! | `24` | `8` | `last_lsn` (big-endian `u64`) |
+//! | `32` | `8` | `payload_len` (big-endian `u64`) |
+//! | `40` | `32` | `content_sha256` (SHA-256 of the raw WAL segment bytes) |
+//! | `72` | `4` | `payload_crc32c` (CRC-32C of the raw WAL segment bytes, BE) |
+//! | `76` | `4` | `header_crc32c` (CRC-32C of header bytes `0..76`, BE) |
+//! | `80` | `payload_len` | Raw WAL segment bytes (`SegHeader` + durable batches) |
+//! | `80 + payload_len` | `4` | Trailer magic `ZRW$` |
+//! | `84 + payload_len` | `4` | `envelope_crc32c` (CRC-32C of bytes `0..84+payload_len`, BE) |
+//!
+//! [`WormArchiveSink`], [`MemWormArchive`], and [`DirWormArchive`] enforce
+//! write-once-read-many (WORM) immutability: re-archiving an already-present
+//! `segment_seq` succeeds idempotently only when byte-identical and otherwise
+//! fails with [`ArchiveHookError::WormOverwriteRejected`].
+//! [`replay_archived_segments`] validates every envelope checksum, SHA-256
+//! digest, WAL batch seal, body CRC-32C, LSN continuity, and cross-segment
+//! hash chain to reconstruct exact point-in-time state on a fresh recovery
+//! instance.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use sha2::{Digest, Sha256};
+use zr_base::{batch_chain_hash, crc32c};
+use zr_core::Lsn;
+use zr_io::{Dir, File};
+
+use crate::format::{
+    Format, LogSecret, Peek, SEG_HEADER, Seal, SegHeader, check_body, peek_frame, records_of,
+};
+
+/// Magic bytes and format version (`1`) of a sealed WAL segment envelope.
+const ENVELOPE_MAGIC: [u8; 8] = *b"ZRWS\0\0\0\x01";
+
+/// Trailing end-of-envelope sentinel bytes.
+const TRAILER_MAGIC: [u8; 4] = *b"ZRW$";
+
+/// Exact byte length of the fixed header at the front of [`SealedWalSegment::bytes`].
+pub const SEALED_ENVELOPE_HEADER_LEN: usize = 80;
+
+/// Exact byte length of the fixed trailer at the end of [`SealedWalSegment::bytes`].
+pub const SEALED_ENVELOPE_TRAILER_LEN: usize = 8;
+
+/// Maximum attempts to allocate a fresh temporary file name in a WORM directory.
+const MAX_TEMP_ATTEMPTS: usize = 1024;
+
+const _: () = assert!(SEALED_ENVELOPE_HEADER_LEN == 80);
+const _: () = assert!(SEALED_ENVELOPE_TRAILER_LEN == 8);
+
+/// Immutable, checksummed, self-verifying sealed WAL segment suitable for WORM
+/// object-lock archival and asynchronous cross-region disaster-recovery shipping.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealedWalSegment {
+    /// Monotonic WAL segment sequence number.
+    pub segment_seq: u64,
+    /// First durable LSN present in this sealed segment.
+    pub first_lsn: u64,
+    /// Last durable LSN present in this sealed segment.
+    pub last_lsn: u64,
+    /// SHA-256 digest of the raw WAL segment bytes wrapped inside [`Self::bytes`].
+    pub content_sha256: [u8; 32],
+    /// Self-verifying binary envelope containing the header, raw WAL segment
+    /// bytes, SHA-256 digest, CRC-32C checksums, and integrity trailer.
+    pub bytes: Vec<u8>,
+}
+
+impl SealedWalSegment {
+    /// Seals a raw durable WAL segment slice (`0..used_len`) into a verified
+    /// [`SealedWalSegment`] envelope.
+    pub fn seal(
+        segment_seq: u64,
+        first_lsn: u64,
+        last_lsn: u64,
+        raw_segment: &[u8],
+    ) -> Result<Self, ArchiveReplayError> {
+        if first_lsn == 0 || first_lsn > last_lsn {
+            return Err(ArchiveReplayError::InvalidEnvelope {
+                segment_seq,
+                detail: format!("invalid LSN span {first_lsn}..={last_lsn} for sealed segment"),
+            });
+        }
+        if raw_segment.len() < SEG_HEADER {
+            return Err(ArchiveReplayError::CorruptSegment {
+                segment_seq,
+                detail: format!(
+                    "raw WAL segment is {} bytes, shorter than {SEG_HEADER}-byte header",
+                    raw_segment.len()
+                ),
+            });
+        }
+        let Some(seg_hdr) = SegHeader::decode(&raw_segment[..SEG_HEADER]) else {
+            return Err(ArchiveReplayError::CorruptSegment {
+                segment_seq,
+                detail: "raw WAL segment header failed decoding or CRC-32C check".to_string(),
+            });
+        };
+        if seg_hdr.seq != segment_seq {
+            return Err(ArchiveReplayError::CorruptSegment {
+                segment_seq,
+                detail: format!(
+                    "WAL segment header carries sequence {}, expected {segment_seq}",
+                    seg_hdr.seq
+                ),
+            });
+        }
+        if seg_hdr.first.0 != first_lsn {
+            return Err(ArchiveReplayError::LsnDiscontinuity {
+                segment_seq,
+                expected: first_lsn,
+                actual: seg_hdr.first.0,
+            });
+        }
+        if (raw_segment.len() as u64) > seg_hdr.size {
+            return Err(ArchiveReplayError::CorruptSegment {
+                segment_seq,
+                detail: format!(
+                    "raw WAL segment length {} exceeds declared segment size {}",
+                    raw_segment.len(),
+                    seg_hdr.size
+                ),
+            });
+        }
+
+        let content_sha256: [u8; 32] = Sha256::digest(raw_segment).into();
+        let payload_crc = crc32c(raw_segment);
+        let payload_len = raw_segment.len() as u64;
+
+        let total_len =
+            SEALED_ENVELOPE_HEADER_LEN + raw_segment.len() + SEALED_ENVELOPE_TRAILER_LEN;
+        let mut bytes = Vec::with_capacity(total_len);
+        bytes.extend_from_slice(&ENVELOPE_MAGIC);
+        bytes.extend_from_slice(&segment_seq.to_be_bytes());
+        bytes.extend_from_slice(&first_lsn.to_be_bytes());
+        bytes.extend_from_slice(&last_lsn.to_be_bytes());
+        bytes.extend_from_slice(&payload_len.to_be_bytes());
+        bytes.extend_from_slice(&content_sha256);
+        bytes.extend_from_slice(&payload_crc.to_be_bytes());
+        let header_crc = crc32c(&bytes);
+        bytes.extend_from_slice(&header_crc.to_be_bytes());
+        debug_assert_eq!(bytes.len(), SEALED_ENVELOPE_HEADER_LEN);
+
+        bytes.extend_from_slice(raw_segment);
+        bytes.extend_from_slice(&TRAILER_MAGIC);
+        let envelope_crc = crc32c(&bytes);
+        bytes.extend_from_slice(&envelope_crc.to_be_bytes());
+        debug_assert_eq!(bytes.len(), total_len);
+
+        Ok(Self {
+            segment_seq,
+            first_lsn,
+            last_lsn,
+            content_sha256,
+            bytes,
+        })
+    }
+
+    /// Decodes and fully verifies a [`SealedWalSegment`] from raw envelope bytes
+    /// read back from WORM storage or network transit.
+    pub fn from_envelope_bytes(bytes: Vec<u8>) -> Result<Self, ArchiveReplayError> {
+        let parsed = parse_and_verify_envelope(&bytes)?;
+        let segment_seq = parsed.segment_seq;
+        let first_lsn = parsed.first_lsn;
+        let last_lsn = parsed.last_lsn;
+        let content_sha256 = parsed.content_sha256;
+        Ok(Self {
+            segment_seq,
+            first_lsn,
+            last_lsn,
+            content_sha256,
+            bytes,
+        })
+    }
+
+    /// Verifies that [`Self::bytes`] passes all envelope magic, CRC-32C, SHA-256,
+    /// and embedded WAL header checks, and matches this struct's metadata fields.
+    pub fn verify(&self) -> Result<(), ArchiveReplayError> {
+        self.verify_and_parse().map(|_| ())
+    }
+
+    fn verify_and_parse(&self) -> Result<ParsedEnvelope<'_>, ArchiveReplayError> {
+        let parsed = parse_and_verify_envelope(&self.bytes)?;
+        if parsed.segment_seq != self.segment_seq {
+            return Err(ArchiveReplayError::InvalidEnvelope {
+                segment_seq: self.segment_seq,
+                detail: format!(
+                    "envelope segment_seq {} does not match metadata {}",
+                    parsed.segment_seq, self.segment_seq
+                ),
+            });
+        }
+        if parsed.first_lsn != self.first_lsn {
+            return Err(ArchiveReplayError::InvalidEnvelope {
+                segment_seq: self.segment_seq,
+                detail: format!(
+                    "envelope first_lsn {} does not match metadata {}",
+                    parsed.first_lsn, self.first_lsn
+                ),
+            });
+        }
+        if parsed.last_lsn != self.last_lsn {
+            return Err(ArchiveReplayError::InvalidEnvelope {
+                segment_seq: self.segment_seq,
+                detail: format!(
+                    "envelope last_lsn {} does not match metadata {}",
+                    parsed.last_lsn, self.last_lsn
+                ),
+            });
+        }
+        if parsed.content_sha256 != self.content_sha256 {
+            return Err(ArchiveReplayError::InvalidEnvelope {
+                segment_seq: self.segment_seq,
+                detail: "envelope content_sha256 does not match metadata digest".to_string(),
+            });
+        }
+        Ok(parsed)
+    }
+
+    /// Verifies the envelope and returns the raw wrapped WAL segment slice.
+    pub fn raw_segment_bytes(&self) -> Result<&[u8], ArchiveReplayError> {
+        self.verify_and_parse().map(|parsed| parsed.payload)
+    }
+
+    /// Verifies the envelope and returns the CRC-32C recorded for the raw WAL
+    /// segment payload.
+    pub fn payload_crc32c(&self) -> Result<u32, ArchiveReplayError> {
+        self.verify_and_parse().map(|parsed| parsed.payload_crc32c)
+    }
+}
+
+/// Errors returned by a [`WalArchiveCallback`] or WORM archive sink.
+#[derive(Debug)]
+pub enum ArchiveHookError {
+    /// Underlying storage I/O failure.
+    Io(io::Error),
+    /// Attempted to overwrite an already-archived `segment_seq` with different
+    /// bytes, violating write-once immutability.
+    WormOverwriteRejected {
+        /// Segment sequence number that was already archived.
+        segment_seq: u64,
+        /// SHA-256 digest of the immutable segment already stored.
+        existing_sha256: [u8; 32],
+        /// SHA-256 digest of the conflicting candidate segment.
+        candidate_sha256: [u8; 32],
+    },
+    /// Sealed segment failed integrity verification on write or readback.
+    IntegrityViolation {
+        /// Segment sequence number associated with the failure.
+        segment_seq: u64,
+        /// Human-readable description of the integrity failure.
+        detail: String,
+    },
+    /// Requested segment sequence is not present in the archive.
+    NotFound(u64),
+    /// Downstream archive sink reported a custom failure.
+    Sink(String),
+}
+
+impl fmt::Display for ArchiveHookError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "WAL archive I/O error: {err}"),
+            Self::WormOverwriteRejected {
+                segment_seq,
+                existing_sha256,
+                candidate_sha256,
+            } => write!(
+                f,
+                "WORM archive rejected overwrite of immutable segment {segment_seq}: existing {}, candidate {}",
+                hex_32(existing_sha256),
+                hex_32(candidate_sha256)
+            ),
+            Self::IntegrityViolation {
+                segment_seq,
+                detail,
+            } => write!(
+                f,
+                "WAL archive integrity violation for segment {segment_seq}: {detail}"
+            ),
+            Self::NotFound(seq) => write!(f, "archived WAL segment {seq} not found"),
+            Self::Sink(msg) => write!(f, "WAL archive sink error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ArchiveHookError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for ArchiveHookError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// Callback invoked whenever a WAL segment is sealed upon rotation (or explicit
+/// archival of the active segment).
+///
+/// Implementations ship immutable [`SealedWalSegment`]s to WORM object-lock
+/// storage or a cross-region DR target.
+pub trait WalArchiveCallback: Send + Sync {
+    /// Archives a newly sealed, self-verifying WAL segment.
+    fn on_segment_sealed(&self, segment: SealedWalSegment) -> Result<(), ArchiveHookError>;
+}
+
+impl<T: WalArchiveCallback + ?Sized> WalArchiveCallback for Arc<T> {
+    fn on_segment_sealed(&self, segment: SealedWalSegment) -> Result<(), ArchiveHookError> {
+        (**self).on_segment_sealed(segment)
+    }
+}
+
+/// In-memory WORM archive enforcing write-once immutability and checksum
+/// verification on both write and readback.
+#[derive(Debug, Default)]
+pub struct MemWormArchive {
+    segments: Mutex<BTreeMap<u64, SealedWalSegment>>,
+}
+
+impl MemWormArchive {
+    /// Creates an empty in-memory WORM archive.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reads and verifies archived segment `segment_seq`.
+    pub fn get(&self, segment_seq: u64) -> Result<SealedWalSegment, ArchiveHookError> {
+        let seg = {
+            let guard = self.segments.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .get(&segment_seq)
+                .cloned()
+                .ok_or(ArchiveHookError::NotFound(segment_seq))?
+        };
+        seg.verify()
+            .map_err(|err| ArchiveHookError::IntegrityViolation {
+                segment_seq,
+                detail: err.to_string(),
+            })?;
+        Ok(seg)
+    }
+
+    /// Returns `true` if `segment_seq` is present in the archive.
+    pub fn contains(&self, segment_seq: u64) -> bool {
+        self.segments
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&segment_seq)
+    }
+
+    /// Lists all archived segment sequence numbers in ascending order.
+    pub fn list_sequences(&self) -> Vec<u64> {
+        self.segments
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .copied()
+            .collect()
+    }
+
+    /// Returns all archived segments in ascending `segment_seq` order after
+    /// verifying every envelope.
+    pub fn all_segments(&self) -> Result<Vec<SealedWalSegment>, ArchiveHookError> {
+        let list: Vec<SealedWalSegment> = self
+            .segments
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for seg in &list {
+            seg.verify()
+                .map_err(|err| ArchiveHookError::IntegrityViolation {
+                    segment_seq: seg.segment_seq,
+                    detail: err.to_string(),
+                })?;
+        }
+        Ok(list)
+    }
+
+    /// Returns the number of immutable segments stored.
+    pub fn len(&self) -> usize {
+        self.segments
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    /// Returns `true` when no segments have been archived yet.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl WalArchiveCallback for MemWormArchive {
+    fn on_segment_sealed(&self, segment: SealedWalSegment) -> Result<(), ArchiveHookError> {
+        segment
+            .verify()
+            .map_err(|err| ArchiveHookError::IntegrityViolation {
+                segment_seq: segment.segment_seq,
+                detail: err.to_string(),
+            })?;
+        let mut guard = self.segments.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get(&segment.segment_seq) {
+            if existing == &segment {
+                return Ok(());
+            }
+            return Err(ArchiveHookError::WormOverwriteRejected {
+                segment_seq: segment.segment_seq,
+                existing_sha256: existing.content_sha256,
+                candidate_sha256: segment.content_sha256,
+            });
+        }
+        guard.insert(segment.segment_seq, segment);
+        Ok(())
+    }
+}
+
+/// [`Dir`]-backed WORM archive storing each sealed segment atomically as
+/// `NNNNNNNNNN.wseg` and enforcing write-once immutability plus full checksum
+/// and SHA-256 verification on readback.
+///
+/// Runs identically on real disks ([`zr_io::StdDir`]) and deterministic
+/// simulated disks ([`zr_io::SimDisk`]).
+pub struct DirWormArchive {
+    dir: Arc<dyn Dir>,
+    write_lock: Mutex<()>,
+    next_tmp_id: AtomicU64,
+}
+
+impl DirWormArchive {
+    /// Opens a directory-backed WORM archive rooted at `dir`.
+    pub fn open(dir: Arc<dyn Dir>) -> Self {
+        Self {
+            dir,
+            write_lock: Mutex::new(()),
+            next_tmp_id: AtomicU64::new(0),
+        }
+    }
+
+    /// Returns the deterministic file name of archived segment `segment_seq`.
+    pub fn segment_file_name(segment_seq: u64) -> String {
+        format!("{segment_seq:010}.wseg")
+    }
+
+    /// Reads and verifies archived segment `segment_seq` from disk.
+    pub fn get(&self, segment_seq: u64) -> Result<SealedWalSegment, ArchiveHookError> {
+        let name = Self::segment_file_name(segment_seq);
+        let file = match self.dir.open(&name) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(ArchiveHookError::NotFound(segment_seq));
+            }
+            Err(err) => return Err(ArchiveHookError::Io(err)),
+        };
+        let bytes = read_file_all(file.as_ref())?;
+        let decoded = SealedWalSegment::from_envelope_bytes(bytes).map_err(|err| {
+            ArchiveHookError::IntegrityViolation {
+                segment_seq,
+                detail: err.to_string(),
+            }
+        })?;
+        if decoded.segment_seq != segment_seq {
+            return Err(ArchiveHookError::IntegrityViolation {
+                segment_seq,
+                detail: format!(
+                    "archive file `{name}` contains segment {} instead of {segment_seq}",
+                    decoded.segment_seq
+                ),
+            });
+        }
+        Ok(decoded)
+    }
+
+    /// Returns `true` if a file for `segment_seq` exists in the archive directory.
+    pub fn contains(&self, segment_seq: u64) -> Result<bool, ArchiveHookError> {
+        Ok(self.dir.exists(&Self::segment_file_name(segment_seq))?)
+    }
+
+    /// Lists all archived segment sequence numbers in ascending order.
+    pub fn list_sequences(&self) -> Result<Vec<u64>, ArchiveHookError> {
+        let mut seqs: Vec<u64> = self
+            .dir
+            .list()?
+            .into_iter()
+            .filter_map(|name| parse_worm_file_name(&name))
+            .collect();
+        seqs.sort_unstable();
+        Ok(seqs)
+    }
+
+    /// Reads and verifies every archived segment in ascending `segment_seq` order.
+    pub fn all_segments(&self) -> Result<Vec<SealedWalSegment>, ArchiveHookError> {
+        let seqs = self.list_sequences()?;
+        let mut out = Vec::with_capacity(seqs.len());
+        for seq in seqs {
+            out.push(self.get(seq)?);
+        }
+        Ok(out)
+    }
+
+    fn create_temp_file(
+        &self,
+        segment_seq: u64,
+    ) -> Result<(String, Box<dyn File>), ArchiveHookError> {
+        for _ in 0..MAX_TEMP_ATTEMPTS {
+            let id = self.next_tmp_id.fetch_add(1, Ordering::Relaxed);
+            let name = format!("tmp-{segment_seq:010}-{id:016x}.part");
+            match self.dir.create(&name) {
+                Ok(file) => return Ok((name, file)),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(ArchiveHookError::Io(err)),
+            }
+        }
+        Err(ArchiveHookError::Io(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "exhausted temporary file names in WORM archive directory",
+        )))
+    }
+}
+
+impl WalArchiveCallback for DirWormArchive {
+    fn on_segment_sealed(&self, segment: SealedWalSegment) -> Result<(), ArchiveHookError> {
+        segment
+            .verify()
+            .map_err(|err| ArchiveHookError::IntegrityViolation {
+                segment_seq: segment.segment_seq,
+                detail: err.to_string(),
+            })?;
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let final_name = Self::segment_file_name(segment.segment_seq);
+        if self.dir.exists(&final_name)? {
+            let existing_file = self.dir.open(&final_name)?;
+            let existing_bytes = read_file_all(existing_file.as_ref())?;
+            if existing_bytes == segment.bytes {
+                return Ok(());
+            }
+            match SealedWalSegment::from_envelope_bytes(existing_bytes) {
+                Ok(existing) => {
+                    return Err(ArchiveHookError::WormOverwriteRejected {
+                        segment_seq: segment.segment_seq,
+                        existing_sha256: existing.content_sha256,
+                        candidate_sha256: segment.content_sha256,
+                    });
+                }
+                Err(err) => {
+                    return Err(ArchiveHookError::IntegrityViolation {
+                        segment_seq: segment.segment_seq,
+                        detail: format!(
+                            "existing immutable archive file `{final_name}` is corrupt and cannot be overwritten: {err}"
+                        ),
+                    });
+                }
+            }
+        }
+
+        let (tmp_name, mut file) = self.create_temp_file(segment.segment_seq)?;
+        let write_outcome = file.write_at(0, &segment.bytes).and_then(|()| file.sync());
+        drop(file);
+        if let Err(err) = write_outcome {
+            let _ = self.dir.remove(&tmp_name);
+            return Err(ArchiveHookError::Io(err));
+        }
+        if let Err(err) = self.dir.rename(&tmp_name, &final_name) {
+            let _ = self.dir.remove(&tmp_name);
+            return Err(ArchiveHookError::Io(err));
+        }
+        self.dir.sync()?;
+        Ok(())
+    }
+}
+
+/// Unified WORM archive sink supporting both in-memory and [`Dir`]-backed
+/// storage with write-once immutability and verified readback.
+pub enum WormArchiveSink {
+    /// In-memory WORM archive backend.
+    Memory(MemWormArchive),
+    /// Directory-backed WORM archive backend (`StdDir` or `SimDisk`).
+    Dir(DirWormArchive),
+}
+
+impl WormArchiveSink {
+    /// Creates an in-memory WORM archive sink.
+    pub fn in_memory() -> Self {
+        Self::Memory(MemWormArchive::new())
+    }
+
+    /// Creates a [`Dir`]-backed WORM archive sink rooted at `dir`.
+    pub fn open_dir(dir: Arc<dyn Dir>) -> Self {
+        Self::Dir(DirWormArchive::open(dir))
+    }
+
+    /// Reads and verifies archived segment `segment_seq`.
+    pub fn get(&self, segment_seq: u64) -> Result<SealedWalSegment, ArchiveHookError> {
+        match self {
+            Self::Memory(mem) => mem.get(segment_seq),
+            Self::Dir(dir) => dir.get(segment_seq),
+        }
+    }
+
+    /// Returns `true` if `segment_seq` is present in this sink.
+    pub fn contains(&self, segment_seq: u64) -> Result<bool, ArchiveHookError> {
+        match self {
+            Self::Memory(mem) => Ok(mem.contains(segment_seq)),
+            Self::Dir(dir) => dir.contains(segment_seq),
+        }
+    }
+
+    /// Lists all archived segment sequence numbers in ascending order.
+    pub fn list_sequences(&self) -> Result<Vec<u64>, ArchiveHookError> {
+        match self {
+            Self::Memory(mem) => Ok(mem.list_sequences()),
+            Self::Dir(dir) => dir.list_sequences(),
+        }
+    }
+
+    /// Reads and verifies all archived segments in ascending `segment_seq` order.
+    pub fn all_segments(&self) -> Result<Vec<SealedWalSegment>, ArchiveHookError> {
+        match self {
+            Self::Memory(mem) => mem.all_segments(),
+            Self::Dir(dir) => dir.all_segments(),
+        }
+    }
+}
+
+impl WalArchiveCallback for WormArchiveSink {
+    fn on_segment_sealed(&self, segment: SealedWalSegment) -> Result<(), ArchiveHookError> {
+        match self {
+            Self::Memory(mem) => mem.on_segment_sealed(segment),
+            Self::Dir(dir) => dir.on_segment_sealed(segment),
+        }
+    }
+}
+
+/// A single verified WAL record extracted from a [`SealedWalSegment`] during
+/// PITR or disaster-recovery replay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchivedRecord {
+    /// Segment sequence number that held this record.
+    pub segment_seq: u64,
+    /// Log sequence number assigned to this record.
+    pub lsn: Lsn,
+    /// View number recorded on the record's batch (`0` for standalone logs).
+    pub view: u64,
+    /// Original raw record payload bytes.
+    pub payload: Vec<u8>,
+}
+
+/// Failure while validating or replaying archived [`SealedWalSegment`]s.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArchiveReplayError {
+    /// Sealed segment envelope magic, length, CRC-32C, SHA-256, or metadata
+    /// failed verification.
+    InvalidEnvelope {
+        /// Segment sequence number (or `0` when unreadable).
+        segment_seq: u64,
+        /// Human-readable description of the failure.
+        detail: String,
+    },
+    /// Internal WAL segment header, batch seal, body CRC-32C, framing, or
+    /// padding failed verification.
+    CorruptSegment {
+        /// Segment sequence number where corruption was detected.
+        segment_seq: u64,
+        /// Human-readable description of the corruption.
+        detail: String,
+    },
+    /// Archived segments are out of order, duplicated, or missing a segment.
+    SequenceGap {
+        /// Expected next segment sequence number.
+        expected: u64,
+        /// Actual segment sequence number encountered.
+        actual: u64,
+    },
+    /// LSN gap or overlap inside a segment or across a segment boundary.
+    LsnDiscontinuity {
+        /// Segment sequence number where the discontinuity occurred.
+        segment_seq: u64,
+        /// Expected LSN.
+        expected: u64,
+        /// Actual LSN found.
+        actual: u64,
+    },
+    /// Hash-chain break between consecutive batches or across a segment boundary.
+    ChainBreak {
+        /// Segment sequence number where the chain broke.
+        segment_seq: u64,
+        /// Expected parent chain hash.
+        expected: u64,
+        /// Actual parent chain hash recorded.
+        actual: u64,
+    },
+    /// Segments in the same archived log stream disagree on log format order,
+    /// cluster identity, or log secret.
+    MetadataMismatch {
+        /// Segment sequence number where the mismatch was detected.
+        segment_seq: u64,
+        /// Human-readable description of the mismatch.
+        detail: String,
+    },
+}
+
+impl fmt::Display for ArchiveReplayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidEnvelope {
+                segment_seq,
+                detail,
+            } => write!(
+                f,
+                "invalid sealed WAL segment envelope for segment {segment_seq}: {detail}"
+            ),
+            Self::CorruptSegment {
+                segment_seq,
+                detail,
+            } => write!(f, "corrupt archived WAL segment {segment_seq}: {detail}"),
+            Self::SequenceGap { expected, actual } => write!(
+                f,
+                "archived WAL segment sequence gap: expected segment {expected}, found {actual}"
+            ),
+            Self::LsnDiscontinuity {
+                segment_seq,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "LSN discontinuity in archived WAL segment {segment_seq}: expected LSN {expected}, found {actual}"
+            ),
+            Self::ChainBreak {
+                segment_seq,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "chain hash break in archived WAL segment {segment_seq}: expected {expected:#018x}, found {actual:#018x}"
+            ),
+            Self::MetadataMismatch {
+                segment_seq,
+                detail,
+            } => write!(
+                f,
+                "metadata mismatch in archived WAL segment {segment_seq}: {detail}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ArchiveReplayError {}
+
+/// Validates every sealed segment's envelope checksums, SHA-256 digest, WAL
+/// batch seals, body CRC-32C checksums, LSN continuity, and cross-segment hash
+/// chain, returning every verified [`ArchivedRecord`] in ascending LSN order.
+pub fn replay_archived_segments(
+    segments: &[SealedWalSegment],
+) -> Result<Vec<ArchivedRecord>, ArchiveReplayError> {
+    replay_segments_inner(segments, None)
+}
+
+/// Validates and replays archived segments up through `target_lsn` (inclusive)
+/// for deterministic point-in-time recovery (PITR).
+///
+/// Every segment visited (including the full segment containing `target_lsn`)
+/// is completely verified before records are returned, and any records after
+/// `target_lsn` are excluded.
+pub fn replay_archived_segments_up_to(
+    segments: &[SealedWalSegment],
+    target_lsn: Lsn,
+) -> Result<Vec<ArchivedRecord>, ArchiveReplayError> {
+    if target_lsn == Lsn::ZERO {
+        return Ok(Vec::new());
+    }
+    replay_segments_inner(segments, Some(target_lsn))
+}
+
+fn replay_segments_inner(
+    segments: &[SealedWalSegment],
+    target_lsn: Option<Lsn>,
+) -> Result<Vec<ArchivedRecord>, ArchiveReplayError> {
+    if segments.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut prev_seq: Option<u64> = None;
+    let mut prev_last_lsn: Option<u64> = None;
+    let mut prev_chain: Option<(Format, u64)> = None;
+    let mut prev_cluster_id: Option<u64> = None;
+    let mut prev_secret: Option<LogSecret> = None;
+
+    for segment in segments {
+        let parsed = segment.verify_and_parse()?;
+        let seg_hdr = parsed.seg_hdr;
+        let raw = parsed.payload;
+
+        if let Some(prev) = prev_seq {
+            let expected = prev.checked_add(1).ok_or(ArchiveReplayError::SequenceGap {
+                expected: u64::MAX,
+                actual: segment.segment_seq,
+            })?;
+            if segment.segment_seq != expected {
+                return Err(ArchiveReplayError::SequenceGap {
+                    expected,
+                    actual: segment.segment_seq,
+                });
+            }
+        }
+        if let Some(prev_last) = prev_last_lsn {
+            let expected =
+                prev_last
+                    .checked_add(1)
+                    .ok_or(ArchiveReplayError::LsnDiscontinuity {
+                        segment_seq: segment.segment_seq,
+                        expected: u64::MAX,
+                        actual: segment.first_lsn,
+                    })?;
+            if segment.first_lsn != expected {
+                return Err(ArchiveReplayError::LsnDiscontinuity {
+                    segment_seq: segment.segment_seq,
+                    expected,
+                    actual: segment.first_lsn,
+                });
+            }
+        }
+        if let Some((prev_fmt, prev_end_chain)) = prev_chain {
+            if seg_hdr.format < prev_fmt {
+                return Err(ArchiveReplayError::MetadataMismatch {
+                    segment_seq: segment.segment_seq,
+                    detail: format!(
+                        "segment format {} regressed after format {}",
+                        seg_hdr.format.number(),
+                        prev_fmt.number()
+                    ),
+                });
+            }
+            if prev_fmt.chained() && seg_hdr.format.chained() {
+                if seg_hdr.prev_chain_hash != prev_end_chain {
+                    return Err(ArchiveReplayError::ChainBreak {
+                        segment_seq: segment.segment_seq,
+                        expected: prev_end_chain,
+                        actual: seg_hdr.prev_chain_hash,
+                    });
+                }
+            } else if !prev_fmt.chained() && seg_hdr.prev_chain_hash != 0 {
+                return Err(ArchiveReplayError::ChainBreak {
+                    segment_seq: segment.segment_seq,
+                    expected: 0,
+                    actual: seg_hdr.prev_chain_hash,
+                });
+            }
+        }
+        if seg_hdr.format.chained() {
+            if seg_hdr.first == Lsn(1) && seg_hdr.prev_chain_hash != 0 {
+                return Err(ArchiveReplayError::ChainBreak {
+                    segment_seq: segment.segment_seq,
+                    expected: 0,
+                    actual: seg_hdr.prev_chain_hash,
+                });
+            }
+            match prev_cluster_id {
+                None => prev_cluster_id = Some(seg_hdr.cluster_id),
+                Some(expected) if expected != seg_hdr.cluster_id => {
+                    return Err(ArchiveReplayError::MetadataMismatch {
+                        segment_seq: segment.segment_seq,
+                        detail: format!(
+                            "cluster id {} differs from earlier segment cluster id {expected}",
+                            seg_hdr.cluster_id
+                        ),
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+        if seg_hdr.format.keyed() {
+            match prev_secret {
+                None => prev_secret = Some(seg_hdr.secret),
+                Some(expected) if expected != seg_hdr.secret => {
+                    return Err(ArchiveReplayError::MetadataMismatch {
+                        segment_seq: segment.segment_seq,
+                        detail: "log secret differs from earlier archived segment".to_string(),
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+
+        let seal = Seal::of_segment(seg_hdr.format, seg_hdr.kind, seg_hdr.secret, seg_hdr.seq);
+        let hdr_len = seg_hdr.format.frame_header();
+        let mut offset = SEG_HEADER;
+        let mut next_lsn = seg_hdr.first;
+        let mut expected_chain = seg_hdr.prev_chain_hash;
+        let mut batches_seen = 0u64;
+
+        while offset < raw.len() {
+            let hdr_end = offset
+                .checked_add(hdr_len)
+                .filter(|&e| e <= raw.len())
+                .ok_or_else(|| ArchiveReplayError::CorruptSegment {
+                    segment_seq: segment.segment_seq,
+                    detail: format!("truncated batch header at offset {offset}"),
+                })?;
+            match peek_frame(&raw[offset..hdr_end], seal) {
+                Peek::Header(hdr) => {
+                    if hdr.first != next_lsn {
+                        return Err(ArchiveReplayError::LsnDiscontinuity {
+                            segment_seq: segment.segment_seq,
+                            expected: next_lsn.0,
+                            actual: hdr.first.0,
+                        });
+                    }
+                    if seg_hdr.format.chained() && hdr.parent != expected_chain {
+                        return Err(ArchiveReplayError::ChainBreak {
+                            segment_seq: segment.segment_seq,
+                            expected: expected_chain,
+                            actual: hdr.parent,
+                        });
+                    }
+                    let body_end = hdr_end
+                        .checked_add(hdr.body_len as usize)
+                        .filter(|&e| e <= raw.len())
+                        .ok_or_else(|| ArchiveReplayError::CorruptSegment {
+                            segment_seq: segment.segment_seq,
+                            detail: format!("batch body runs past sealed end at offset {offset}"),
+                        })?;
+                    let frame_end = body_end
+                        .checked_add(hdr.pad as usize)
+                        .filter(|&e| e <= raw.len())
+                        .ok_or_else(|| ArchiveReplayError::CorruptSegment {
+                            segment_seq: segment.segment_seq,
+                            detail: format!(
+                                "batch padding runs past sealed end at offset {offset}"
+                            ),
+                        })?;
+                    let body = &raw[hdr_end..body_end];
+                    if crc32c(body) != hdr.body_crc {
+                        return Err(ArchiveReplayError::CorruptSegment {
+                            segment_seq: segment.segment_seq,
+                            detail: format!("batch body CRC-32C mismatch at LSN {}", hdr.first),
+                        });
+                    }
+                    if !check_body(body, hdr.count) {
+                        return Err(ArchiveReplayError::CorruptSegment {
+                            segment_seq: segment.segment_seq,
+                            detail: format!(
+                                "batch body is not {} framed records at LSN {}",
+                                hdr.count, hdr.first
+                            ),
+                        });
+                    }
+                    if raw[body_end..frame_end].iter().any(|&b| b != 0) {
+                        return Err(ArchiveReplayError::CorruptSegment {
+                            segment_seq: segment.segment_seq,
+                            detail: format!("non-zero batch padding at LSN {}", hdr.first),
+                        });
+                    }
+                    let next_after =
+                        hdr.first
+                            .0
+                            .checked_add(u64::from(hdr.count))
+                            .ok_or_else(|| ArchiveReplayError::CorruptSegment {
+                                segment_seq: segment.segment_seq,
+                                detail: format!("batch LSN overflow at {}", hdr.first),
+                            })?;
+                    let batch_hash = if seg_hdr.format.chained() {
+                        batch_chain_hash(hdr.parent, hdr.view, hdr.first.0, hdr.count, hdr.body_crc)
+                    } else {
+                        0
+                    };
+                    records_of::<ArchiveReplayError>(body, hdr.first, |lsn, payload| {
+                        if target_lsn.is_none_or(|limit| lsn <= limit) {
+                            out.push(ArchivedRecord {
+                                segment_seq: segment.segment_seq,
+                                lsn,
+                                view: hdr.view,
+                                payload: payload.to_vec(),
+                            });
+                        }
+                        Ok(true)
+                    })?;
+                    next_lsn = Lsn(next_after);
+                    expected_chain = batch_hash;
+                    offset = frame_end;
+                    batches_seen += 1;
+                }
+                Peek::End => {
+                    return Err(ArchiveReplayError::CorruptSegment {
+                        segment_seq: segment.segment_seq,
+                        detail: format!(
+                            "unexpected zero batch slot before sealed end at offset {offset}"
+                        ),
+                    });
+                }
+                Peek::Bad(why) | Peek::Wrong(why) => {
+                    return Err(ArchiveReplayError::CorruptSegment {
+                        segment_seq: segment.segment_seq,
+                        detail: format!("{why} at offset {offset}"),
+                    });
+                }
+            }
+        }
+
+        if batches_seen == 0 {
+            return Err(ArchiveReplayError::CorruptSegment {
+                segment_seq: segment.segment_seq,
+                detail: "sealed segment contains no durable batches".to_string(),
+            });
+        }
+        let actual_last = next_lsn.0.saturating_sub(1);
+        if actual_last != segment.last_lsn {
+            return Err(ArchiveReplayError::LsnDiscontinuity {
+                segment_seq: segment.segment_seq,
+                expected: segment.last_lsn,
+                actual: actual_last,
+            });
+        }
+
+        prev_seq = Some(segment.segment_seq);
+        prev_last_lsn = Some(segment.last_lsn);
+        prev_chain = Some((seg_hdr.format, expected_chain));
+
+        if target_lsn.is_some_and(|limit| segment.last_lsn >= limit.0) {
+            break;
+        }
+    }
+
+    Ok(out)
+}
+
+struct ParsedEnvelope<'a> {
+    segment_seq: u64,
+    first_lsn: u64,
+    last_lsn: u64,
+    content_sha256: [u8; 32],
+    payload_crc32c: u32,
+    seg_hdr: SegHeader,
+    payload: &'a [u8],
+}
+
+fn parse_and_verify_envelope(bytes: &[u8]) -> Result<ParsedEnvelope<'_>, ArchiveReplayError> {
+    let min_len = SEALED_ENVELOPE_HEADER_LEN + SEALED_ENVELOPE_TRAILER_LEN;
+    if bytes.len() < min_len {
+        return Err(ArchiveReplayError::InvalidEnvelope {
+            segment_seq: 0,
+            detail: format!(
+                "envelope is {} bytes, shorter than minimum {min_len} bytes",
+                bytes.len()
+            ),
+        });
+    }
+    if bytes[0..8] != ENVELOPE_MAGIC {
+        return Err(ArchiveReplayError::InvalidEnvelope {
+            segment_seq: 0,
+            detail: "invalid sealed WAL segment envelope magic or version".to_string(),
+        });
+    }
+    let segment_seq = u64_be(bytes, 8);
+    let expected_hdr_crc = u32_be(bytes, 76);
+    let actual_hdr_crc = crc32c(&bytes[0..76]);
+    if actual_hdr_crc != expected_hdr_crc {
+        return Err(ArchiveReplayError::InvalidEnvelope {
+            segment_seq,
+            detail: format!(
+                "envelope header CRC-32C mismatch: expected {expected_hdr_crc:#010x}, computed {actual_hdr_crc:#010x}"
+            ),
+        });
+    }
+    let first_lsn = u64_be(bytes, 16);
+    let last_lsn = u64_be(bytes, 24);
+    let payload_len = u64_be(bytes, 32);
+    let mut content_sha256 = [0u8; 32];
+    content_sha256.copy_from_slice(&bytes[40..72]);
+    let payload_crc32c = u32_be(bytes, 72);
+
+    if first_lsn == 0 || first_lsn > last_lsn {
+        return Err(ArchiveReplayError::InvalidEnvelope {
+            segment_seq,
+            detail: format!("invalid LSN span {first_lsn}..={last_lsn}"),
+        });
+    }
+    let expected_payload_len = (bytes.len() - min_len) as u64;
+    if payload_len != expected_payload_len {
+        return Err(ArchiveReplayError::InvalidEnvelope {
+            segment_seq,
+            detail: format!(
+                "envelope payload_len {payload_len} does not match actual payload length {expected_payload_len}"
+            ),
+        });
+    }
+    let trailer_start = SEALED_ENVELOPE_HEADER_LEN + payload_len as usize;
+    if bytes[trailer_start..trailer_start + 4] != TRAILER_MAGIC {
+        return Err(ArchiveReplayError::InvalidEnvelope {
+            segment_seq,
+            detail: "invalid sealed WAL segment trailer magic".to_string(),
+        });
+    }
+    let expected_env_crc = u32_be(bytes, trailer_start + 4);
+    let actual_env_crc = crc32c(&bytes[0..trailer_start + 4]);
+    if actual_env_crc != expected_env_crc {
+        return Err(ArchiveReplayError::InvalidEnvelope {
+            segment_seq,
+            detail: format!(
+                "envelope trailer CRC-32C mismatch: expected {expected_env_crc:#010x}, computed {actual_env_crc:#010x}"
+            ),
+        });
+    }
+
+    let payload = &bytes[SEALED_ENVELOPE_HEADER_LEN..trailer_start];
+    let actual_payload_crc = crc32c(payload);
+    if actual_payload_crc != payload_crc32c {
+        return Err(ArchiveReplayError::InvalidEnvelope {
+            segment_seq,
+            detail: format!(
+                "payload CRC-32C mismatch: expected {payload_crc32c:#010x}, computed {actual_payload_crc:#010x}"
+            ),
+        });
+    }
+    let actual_sha256: [u8; 32] = Sha256::digest(payload).into();
+    if actual_sha256 != content_sha256 {
+        return Err(ArchiveReplayError::InvalidEnvelope {
+            segment_seq,
+            detail: format!(
+                "payload SHA-256 mismatch: expected {}, computed {}",
+                hex_32(&content_sha256),
+                hex_32(&actual_sha256)
+            ),
+        });
+    }
+    if payload.len() < SEG_HEADER {
+        return Err(ArchiveReplayError::CorruptSegment {
+            segment_seq,
+            detail: format!(
+                "wrapped WAL segment is {} bytes, shorter than {SEG_HEADER}-byte header",
+                payload.len()
+            ),
+        });
+    }
+    let Some(seg_hdr) = SegHeader::decode(&payload[..SEG_HEADER]) else {
+        return Err(ArchiveReplayError::CorruptSegment {
+            segment_seq,
+            detail: "wrapped WAL segment header failed decoding or CRC-32C check".to_string(),
+        });
+    };
+    if seg_hdr.seq != segment_seq {
+        return Err(ArchiveReplayError::CorruptSegment {
+            segment_seq,
+            detail: format!(
+                "wrapped WAL segment header sequence {} does not match envelope {segment_seq}",
+                seg_hdr.seq
+            ),
+        });
+    }
+    if seg_hdr.first.0 != first_lsn {
+        return Err(ArchiveReplayError::LsnDiscontinuity {
+            segment_seq,
+            expected: first_lsn,
+            actual: seg_hdr.first.0,
+        });
+    }
+    if (payload.len() as u64) > seg_hdr.size {
+        return Err(ArchiveReplayError::CorruptSegment {
+            segment_seq,
+            detail: format!(
+                "wrapped WAL segment length {} exceeds declared header size {}",
+                payload.len(),
+                seg_hdr.size
+            ),
+        });
+    }
+
+    Ok(ParsedEnvelope {
+        segment_seq,
+        first_lsn,
+        last_lsn,
+        content_sha256,
+        payload_crc32c,
+        seg_hdr,
+        payload,
+    })
+}
+
+fn parse_worm_file_name(name: &str) -> Option<u64> {
+    let digits = name.strip_suffix(".wseg")?;
+    if digits.len() != 10 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+fn read_file_all(file: &dyn File) -> io::Result<Vec<u8>> {
+    let len = usize::try_from(file.len()?).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "archived segment file exceeds addressable memory",
+        )
+    })?;
+    let mut out = vec![0u8; len];
+    let mut done = 0usize;
+    while done < len {
+        let n = file.read_at(done as u64, &mut out[done..])?;
+        if n == 0 {
+            out.truncate(done);
+            break;
+        }
+        done += n;
+    }
+    Ok(out)
+}
+
+fn u32_be(bytes: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+fn u64_be(bytes: &[u8], at: usize) -> u64 {
+    u64::from_be_bytes([
+        bytes[at],
+        bytes[at + 1],
+        bytes[at + 2],
+        bytes[at + 3],
+        bytes[at + 4],
+        bytes[at + 5],
+        bytes[at + 6],
+        bytes[at + 7],
+    ])
+}
+
+fn hex_32(bytes: &[u8; 32]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &b in bytes {
+        out.push(DIGITS[(b >> 4) as usize] as char);
+        out.push(DIGITS[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Wal, WalConfig};
+    use zr_core::{Log, Records};
+    use zr_io::{SimClock, SimDisk};
+
+    fn append_sync(wal: &mut Wal, clock: &SimClock, payloads: &[&[u8]]) -> Lsn {
+        let mut records = Records::new();
+        for payload in payloads {
+            records.push(payload);
+        }
+        wal.begin_append(&records).unwrap();
+        loop {
+            if let Some(res) = wal.poll_append() {
+                return res.unwrap();
+            }
+            clock.advance(25_000);
+        }
+    }
+
+    #[test]
+    fn rotation_invokes_worm_archive_and_replays_exact_records() {
+        let clock = SimClock::new(0);
+        let disk = SimDisk::new(41, clock.clone());
+        let sink = Arc::new(WormArchiveSink::open_dir(disk.dir("worm")));
+        let mut wal = Wal::open_with_secret(
+            disk.dir("wal"),
+            WalConfig {
+                segment_size: 4096,
+                ..WalConfig::default()
+            },
+            LogSecret::new(0x0102_0304_0506_0708),
+        )
+        .unwrap()
+        .with_archive_callback(sink.clone());
+
+        let mut expected = Vec::new();
+        for i in 0u32..24 {
+            let payload = vec![(i % 251) as u8; 500];
+            let lsn = append_sync(&mut wal, &clock, &[payload.as_slice()]);
+            expected.push((lsn, payload));
+        }
+        assert!(wal.segments() >= 3);
+        let tail = wal.archive_active_segment().unwrap();
+        assert!(tail.is_some());
+
+        let archived = sink.all_segments().unwrap();
+        assert_eq!(archived.len(), wal.segments());
+
+        let replayed = replay_archived_segments(&archived).unwrap();
+        assert_eq!(replayed.len(), expected.len());
+        for (rec, (lsn, payload)) in replayed.iter().zip(expected.iter()) {
+            assert_eq!(rec.lsn, *lsn);
+            assert_eq!(rec.payload, *payload);
+        }
+
+        // Point-in-time recovery up to LSN 10.
+        let pitr = replay_archived_segments_up_to(&archived, Lsn(10)).unwrap();
+        assert_eq!(pitr.len(), 10);
+        assert_eq!(pitr.last().unwrap().lsn, Lsn(10));
+    }
+
+    #[test]
+    fn worm_sink_allows_identical_retry_and_rejects_overwrite_or_tamper() {
+        let clock = SimClock::new(0);
+        let disk = SimDisk::new(42, clock.clone());
+        let sink_a = Arc::new(WormArchiveSink::in_memory());
+        let mut wal_a = Wal::open(
+            disk.dir("wal_a"),
+            WalConfig {
+                segment_size: 4096,
+                ..WalConfig::default()
+            },
+        )
+        .unwrap()
+        .with_archive_callback(sink_a.clone());
+        append_sync(&mut wal_a, &clock, &[&[0xaa; 600]]);
+        let seg_a = wal_a.seal_active_segment().unwrap().unwrap();
+
+        // First write succeeds; byte-identical retry succeeds idempotently.
+        sink_a.on_segment_sealed(seg_a.clone()).unwrap();
+        sink_a.on_segment_sealed(seg_a.clone()).unwrap();
+
+        // Different segment with same sequence number must be rejected.
+        let mut wal_b = Wal::open(
+            disk.dir("wal_b"),
+            WalConfig {
+                segment_size: 4096,
+                ..WalConfig::default()
+            },
+        )
+        .unwrap();
+        append_sync(&mut wal_b, &clock, &[&[0xbb; 600]]);
+        let seg_b = wal_b.seal_active_segment().unwrap().unwrap();
+        assert_eq!(seg_a.segment_seq, seg_b.segment_seq);
+        assert!(matches!(
+            sink_a.on_segment_sealed(seg_b),
+            Err(ArchiveHookError::WormOverwriteRejected { segment_seq: 1, .. })
+        ));
+
+        // Tampered envelope bytes must be rejected by verify and replay.
+        let mut tampered = seg_a;
+        let last_idx = tampered.bytes.len() - 10;
+        tampered.bytes[last_idx] ^= 0x01;
+        assert!(matches!(
+            tampered.verify(),
+            Err(ArchiveReplayError::InvalidEnvelope { segment_seq: 1, .. })
+        ));
+        assert!(matches!(
+            replay_archived_segments(&[tampered]),
+            Err(ArchiveReplayError::InvalidEnvelope { segment_seq: 1, .. })
+        ));
+    }
+}
