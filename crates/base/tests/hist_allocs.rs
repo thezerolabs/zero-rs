@@ -1,6 +1,6 @@
 //! Recording into [`AtomicHistogram`] performs no heap allocations.
-//! The allocator counts for the whole process, so this binary holds this one
-//! test only.
+//! Counting is scoped to the calling thread so test-harness activity on other
+//! threads does not perturb the count.
 
 use zero_rs_base::AtomicHistogram;
 use zero_rs_base::alloc::Counting;
@@ -16,7 +16,7 @@ fn atomic_histogram_record_allocates_nothing() {
     hist.record(100);
     hist.record(u64::MAX);
 
-    ALLOCATOR.start();
+    ALLOCATOR.start_here();
     for i in 0..100_000u64 {
         hist.record(i);
         hist.record(i.wrapping_mul(2654435761));
