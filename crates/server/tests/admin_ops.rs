@@ -25,7 +25,7 @@ use zr_runtime::{
     Call, GossipConfig, GroupConfig, Inbound, LinkConfig, Outcome, PeerLinks, ReplicaConfig,
     Runtime, TcpLinks,
 };
-use zr_testkit::ledger::{Answer, Balance, Command, Fact, Ledger, Query};
+use zr_testkit::ledger::{Answer, Command, Fact, Ledger, Query};
 use zr_wire::ClientEvent;
 use zr_wire::frame::{
     self, Attached, ClientHello, Direction, FrameDecoder, FrameLimits, OutboundBatch, ServerHello,
@@ -160,7 +160,7 @@ fn ask_deposit(nodes: &[Node], key: &str, amount: u64) -> (usize, Lsn) {
                 .handle()
                 .command(key, Command::Deposit(amount)),
         ) {
-            Outcome::Accepted { at: lsn, .. } => return (at, lsn),
+            Outcome::Accepted { position, .. } => return (at, position.lsn),
             Outcome::Refused(r) => {
                 if let Some(hint) = r.leader.map(usize::from)
                     && hint < nodes.len()
@@ -184,8 +184,7 @@ fn ask_balance(nodes: &[Node], key: &str) -> u64 {
         assert!(Instant::now() < deadline, "no node answered balance({key})");
         match answered(nodes[at].runtime.handle().query(key, Query::Balance)) {
             Outcome::Answer {
-                answer: Answer::Balance(Balance(n)),
-                ..
+                answer: Answer(n), ..
             } => return n,
             Outcome::Refused(r) => {
                 if let Some(hint) = r.leader.map(usize::from)
@@ -641,6 +640,7 @@ fn admin_views_rebuild_endpoint_recovers_skipped_view_via_http() {
     wait_for("all three servers observe initial view checkpoint", || {
         nodes.iter().all(|n| {
             n.runtime
+                .handle()
                 .view("balances")
                 .and_then(|v| v.checkpoint(0).ok())
                 .is_some_and(|cp| cp >= Lsn(2))
@@ -676,6 +676,7 @@ fn admin_views_rebuild_endpoint_recovers_skipped_view_via_http() {
     wait_for("healthy peer view catches up through last_lsn", || {
         nodes[healthy]
             .runtime
+            .handle()
             .view("balances")
             .and_then(|v| v.checkpoint(0).ok())
             .is_some_and(|cp| cp >= last_lsn)
@@ -714,8 +715,8 @@ fn admin_views_rebuild_endpoint_recovers_skipped_view_via_http() {
         "health should recover: {:?}",
         nodes[lagged].runtime.health()
     );
-    let v_healthy = nodes[healthy].runtime.view("balances").unwrap();
-    let v_rebuilt = nodes[lagged].runtime.view("balances").unwrap();
+    let v_healthy = nodes[healthy].runtime.handle().view("balances").unwrap();
+    let v_rebuilt = nodes[lagged].runtime.handle().view("balances").unwrap();
     for key in [b"acct/alice".as_slice(), b"acct/bob", b"acct/carol"] {
         assert_eq!(
             v_rebuilt.get(0, key).unwrap(),

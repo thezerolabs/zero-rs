@@ -2810,25 +2810,62 @@ fn a_group_of_three_over_file_blob_store_replicates_uploads_loads_across_nodes_a
         assert_eq!(h.blobs_wanted, 0);
     }
 
-    // Isolate backup node 1 so upload on primary node 0 replicates to node 2 alone (2 of 3).
-    net.cut(1, true);
+    // Wait until the group has elected a primary and its blob copier has
+    // learned its `Role::Primary` state before cutting a backup.
+    let deadline = Instant::now() + SETTLE;
     let body1 = Bytes::from(vec![0x5Au8; 18_000]);
-    let blob1 = nodes[0]
-        .as_ref()
-        .unwrap()
-        .handle()
-        .store_blob(body1.clone())
-        .wait_timeout(PATIENCE)
-        .unwrap_or_else(|_| panic!("store_blob timed out"))
-        .expect("upload succeeds on primary with 2 of 3 replicas");
+    let mut primary = None;
+    let mut blob1 = None;
+    while primary.is_none() {
+        assert!(Instant::now() < deadline, "no primary accepted blob1");
+        for (i, slot) in nodes.iter().enumerate() {
+            let Some(rt) = slot.as_ref() else {
+                continue;
+            };
+            if rt
+                .members(0)
+                .ok()
+                .and_then(|m| m.active().map(|a| a.consensus_role))
+                != Some(zr_cluster::Role::Primary)
+            {
+                continue;
+            }
+            let backup = (i + 1) % 3;
+            net.cut(backup, true);
+            match rt
+                .handle()
+                .store_blob(body1.clone())
+                .wait_timeout(PATIENCE)
+                .unwrap_or_else(|_| panic!("store_blob timed out"))
+            {
+                Ok(b) => {
+                    primary = Some(i);
+                    blob1 = Some(b);
+                    break;
+                }
+                Err(r) if r.code == RefusalCode::NotLeader => {
+                    net.cut(backup, false);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(r) => panic!("unexpected store_blob refusal on primary {i}: {r:?}"),
+            }
+        }
+        if primary.is_none() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let primary = primary.unwrap();
+    let backup = (primary + 1) % 3;
+    let other = (primary + 2) % 3;
+    let blob1 = blob1.unwrap();
 
-    // Node 1 does not hold blob1 locally yet.
-    let rep1 = zr_blob::verify_blobs(disks[1].dir("blobs").as_ref(), false).unwrap();
+    // Isolated backup does not hold blob1 locally yet.
+    let rep1 = zr_blob::verify_blobs(disks[backup].dir("blobs").as_ref(), false).unwrap();
     assert!(rep1.is_clean());
     assert_eq!((rep1.blobs_checked, rep1.staged_checked), (0, 0));
 
-    // Uploading on backup node 1 is refused immediately with NotLeader.
-    let backup_err = nodes[1]
+    // Uploading on isolated backup is refused immediately with NotLeader.
+    let backup_err = nodes[backup]
         .as_ref()
         .unwrap()
         .handle()
@@ -2839,8 +2876,8 @@ fn a_group_of_three_over_file_blob_store_replicates_uploads_loads_across_nodes_a
     assert_eq!(backup_err.code, RefusalCode::NotLeader);
 
     // Isolating the primary (1 of 3 reachable) refuses uploads with Overloaded on timeout.
-    net.cut(2, true);
-    let iso_err = nodes[0]
+    net.cut(other, true);
+    let iso_err = nodes[primary]
         .as_ref()
         .unwrap()
         .handle()
@@ -2850,10 +2887,10 @@ fn a_group_of_three_over_file_blob_store_replicates_uploads_loads_across_nodes_a
         .expect_err("isolated primary upload must not succeed");
     assert_eq!(iso_err.code, RefusalCode::Overloaded);
 
-    // Reconnect nodes 1 and 2 and load blob1 from node 1 over peer links.
-    net.cut(2, false);
-    net.cut(1, false);
-    let loaded = nodes[1]
+    // Reconnect both peers and load blob1 from the backup over peer links.
+    net.cut(other, false);
+    net.cut(backup, false);
+    let loaded = nodes[backup]
         .as_ref()
         .unwrap()
         .handle()
@@ -2868,7 +2905,7 @@ fn a_group_of_three_over_file_blob_store_replicates_uploads_loads_across_nodes_a
         hash: [0xCD; 32],
         len: 55,
     };
-    let miss_err = nodes[1]
+    let miss_err = nodes[backup]
         .as_ref()
         .unwrap()
         .handle()
@@ -2994,12 +3031,30 @@ fn an_idle_group_sweeps_an_unnamed_staged_blob_on_every_replica() {
         })
         .collect();
 
-    let blob = nodes[0]
-        .handle()
-        .store_blob(Bytes::from_static(b"ephemeral-staged-body"))
-        .wait_timeout(PATIENCE)
-        .unwrap_or_else(|_| panic!("store_blob timed out"))
-        .expect("upload succeeds");
+    let deadline = Instant::now() + SETTLE;
+    let blob = loop {
+        assert!(Instant::now() < deadline, "no primary accepted staged blob");
+        let mut stored = None;
+        for rt in &nodes {
+            match rt
+                .handle()
+                .store_blob(Bytes::from_static(b"ephemeral-staged-body"))
+                .wait_timeout(PATIENCE)
+                .unwrap_or_else(|_| panic!("store_blob timed out"))
+            {
+                Ok(b) => {
+                    stored = Some(b);
+                    break;
+                }
+                Err(r) if r.code == RefusalCode::NotLeader => {}
+                Err(r) => panic!("unexpected store_blob refusal: {r:?}"),
+            }
+        }
+        if let Some(b) = stored {
+            break b;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
 
     // Issue no commands: automatic idle stamping advances the commit horizon
     // so every replica sweeps the staged body.
@@ -3266,14 +3321,24 @@ fn live_join_after_start_opens_closed_slot_and_joins_quorum() {
         })
         .collect();
 
-    // Node 2 holds partition 0, not partition 1.
+    // Node 2 holds partition 0, not partition 1. Unheld partition 1 returns
+    // NotLeader (optionally carrying a gossip redirect to another member, never
+    // self-redirecting to node 2).
     let node2 = nodes[2].as_ref().unwrap();
     assert!(node2.replica_running(0));
     assert!(!node2.replica_running(1));
-    assert_not_leader_no_hint(answered(
-        node2.handle().command(k1.as_str(), Command::Deposit(1)),
-    ));
-    assert_not_leader_no_hint(answered(node2.handle().query(k1.as_str(), Query::Balance)));
+    for outcome in [
+        answered(node2.handle().command(k1.as_str(), Command::Deposit(1))),
+        answered(node2.handle().query(k1.as_str(), Query::Balance)),
+    ] {
+        match outcome {
+            Outcome::Refused(refusal) => {
+                assert_eq!(refusal.code, RefusalCode::NotLeader, "{refusal:?}");
+                assert_ne!(refusal.leader, Some(2), "{refusal:?}");
+            }
+            other => panic!("expected NotLeader on unheld partition 1, got {other:?}"),
+        }
+    }
 
     // Commit on both partitions (partition 1 reaches quorum via nodes 0 and 1).
     assert_eq!(deposit(&nodes, &k0, 1, 5).1, 5);
@@ -3753,7 +3818,13 @@ fn autonomous_output_retired_drops_replica_and_answers_lower_epoch_notices() {
             .followers
             .is_empty()
     );
-    assert_not_leader_no_hint(answered(node.handle().command("k", Command::Deposit(1))));
+    match answered(node.handle().command("k", Command::Deposit(1))) {
+        Outcome::Refused(refusal) => {
+            assert_eq!(refusal.code, RefusalCode::NotLeader, "{refusal:?}");
+            assert_ne!(refusal.leader, Some(0), "{refusal:?}");
+        }
+        other => panic!("expected NotLeader on retired partition 0, got {other:?}"),
+    }
 
     // Lower-epoch peer message gets the epoch-2 notice back from the empty-slot loop.
     let _ = links.take_sent();

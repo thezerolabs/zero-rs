@@ -31,7 +31,7 @@ use zr_io::{Faults, SimClock, SimDisk};
 use zr_state::transfer::{DiskRoomLedger, PacingPlan};
 use zr_store::MemViewStore;
 use zr_testkit::inbox::{Command as InboxCommand, Inbox, Query as InboxQuery};
-use zr_testkit::ledger::{Answer, Balance, Command, Fact, Ledger, Query};
+use zr_testkit::ledger::{Answer, Command, Fact, Ledger, Query};
 
 const GROUP_SEED: RoutingSeed = RoutingSeed::from_bytes([19; 16]);
 const MS: u64 = 1_000_000;
@@ -190,7 +190,7 @@ fn deposit(nodes: &[Runtime<Ledger>], key: &str, amount: u64) -> (usize, Lsn) {
         answered(rt.handle().command(key, Command::Deposit(amount)))
     });
     match out {
-        Outcome::Accepted { at, .. } => (leader, at),
+        Outcome::Accepted { position, .. } => (leader, position.lsn),
         other => panic!("expected Accepted for deposit({key}, {amount}), got {other:?}"),
     }
 }
@@ -199,8 +199,7 @@ fn balance(nodes: &[Runtime<Ledger>], key: &str) -> u64 {
     let (_, out) = ask_ledger(nodes, |rt| answered(rt.handle().query(key, Query::Balance)));
     match out {
         Outcome::Answer {
-            answer: Answer::Balance(Balance(n)),
-            ..
+            answer: Answer(n), ..
         } => n,
         other => panic!("expected Balance for {key}, got {other:?}"),
     }
@@ -903,7 +902,8 @@ fn rebuild_view_recovers_skipped_view_from_healthy_peer_and_follows_new_writes()
     // Wait for every node's view to observe the initial two deposits.
     wait_for("initial views reach checkpoint 2", || {
         nodes.iter().all(|rt| {
-            rt.view("balances")
+            rt.handle()
+                .view("balances")
                 .and_then(|v| v.checkpoint(0).ok())
                 .is_some_and(|cp| cp >= Lsn(2))
         })
@@ -939,6 +939,7 @@ fn rebuild_view_recovers_skipped_view_from_healthy_peer_and_follows_new_writes()
     let healthy = (lagged + 1) % 3;
     wait_for("healthy peer view catches up through last_lsn", || {
         nodes[healthy]
+            .handle()
             .view("balances")
             .and_then(|v| v.checkpoint(0).ok())
             .is_some_and(|cp| cp >= last_lsn)
@@ -962,8 +963,8 @@ fn rebuild_view_recovers_skipped_view_from_healthy_peer_and_follows_new_writes()
         h_after.is_ok(),
         "rebuilt view health should be ok: {h_after:?}"
     );
-    let v_healthy = nodes[healthy].view("balances").unwrap();
-    let v_rebuilt = nodes[lagged].view("balances").unwrap();
+    let v_healthy = nodes[healthy].handle().view("balances").unwrap();
+    let v_rebuilt = nodes[lagged].handle().view("balances").unwrap();
     for key in [b"acct/alice".as_slice(), b"acct/bob", b"acct/carol"] {
         assert_eq!(
             v_rebuilt.get(0, key).unwrap(),
@@ -1013,9 +1014,7 @@ mod group_resident {
         EdgeEvent, EdgePort, IDLE_POLL_EVERY, Origin, PartitionStats, PollMode, Resident,
         ResidentClose, ResidentExit, ResidentWaker, RuntimeConfig, RuntimeError,
     };
-    use zr_core::{
-        App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, IdemKey, QueryCtx,
-    };
+    use zr_core::{App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, QueryCtx};
 
     struct PipePoller {
         rx: UnixStream,
@@ -1158,6 +1157,7 @@ mod group_resident {
     }
 
     impl<A: App> IdleResident<A> {
+        #[allow(clippy::type_complexity)]
         fn new(
             port: EdgePort<A>,
         ) -> (
@@ -1274,16 +1274,8 @@ mod group_resident {
                 if let Some((req, key, val)) = next {
                     lock(&self.events).push("N1");
                     let port = self.port.as_mut().unwrap();
-                    let ok = port.send_command(
-                        1,
-                        req,
-                        &key,
-                        val,
-                        IdemKey::NONE,
-                        None,
-                        Origin::default(),
-                    );
-                    assert!(ok, "resident send_command should succeed");
+                    port.command(1, req, Origin::key(key), None, val)
+                        .expect("resident command should succeed");
                     port.flush();
                     return true;
                 }
@@ -1676,7 +1668,7 @@ mod group_resident {
                 g.hand.undelivered,
                 g.hand.disk_given,
                 g.hand.disk_done,
-                g.disk.appends(),
+                g.disk.appends,
             ]
         }
 
@@ -1763,7 +1755,7 @@ mod group_resident {
                 sum[4] += ga.hand.undelivered - gb.hand.undelivered;
                 sum[5] += ga.hand.disk_given - gb.hand.disk_given;
                 sum[6] += ga.hand.disk_done - gb.hand.disk_done;
-                sum[7] += ga.disk.appends() - gb.disk.appends();
+                sum[7] += ga.disk.appends - gb.disk.appends;
                 total_sleeps += ga.hand.sleeps - gb.hand.sleeps;
                 total_woken_readers += ga.hand.woken_by_readers - gb.hand.woken_by_readers;
                 total_woken_disk += ga.hand.woken_by_disk - gb.hand.woken_by_disk;

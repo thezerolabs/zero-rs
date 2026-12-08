@@ -1302,26 +1302,26 @@ fn record_to_placement_entry(
     address_book: &AddressBook,
     published_node: &PublishedNode,
 ) -> Option<PlacementEntry> {
+    fn push_placement_addr(addrs: &mut Vec<PlacementAddress>, usage: u8, text: &str) {
+        if addrs.len() < 3
+            && !addrs.iter().any(|a| a.usage() == usage)
+            && let Ok(a) = PlacementAddress::new(usage, text)
+        {
+            addrs.push(a);
+        }
+    }
     let own_node = published_node.node();
     let own_addrs = published_node.own_addresses();
     let mut members = Vec::with_capacity(record.members.len());
     for m in record.members.iter() {
         let mut addrs: Vec<PlacementAddress> = Vec::new();
-        let mut push_addr = |usage: u8, text: &str| {
-            if addrs.len() < 3
-                && !addrs.iter().any(|a| a.usage() == usage)
-                && let Ok(a) = PlacementAddress::new(usage, text)
-            {
-                addrs.push(a);
-            }
-        };
         for a in &m.addresses {
             let usage = match a.use_kind {
                 AddressUse::Peer => USE_PEER,
                 AddressUse::Client => USE_CLIENT,
                 AddressUse::Admin => USE_ADMIN,
             };
-            push_addr(usage, &a.address);
+            push_placement_addr(&mut addrs, usage, &a.address);
         }
         if m.node == own_node {
             for a in &own_addrs {
@@ -1330,16 +1330,16 @@ fn record_to_placement_entry(
                     AddressUse::Client => USE_CLIENT,
                     AddressUse::Admin => USE_ADMIN,
                 };
-                push_addr(usage, &a.address);
+                push_placement_addr(&mut addrs, usage, &a.address);
             }
         }
         if addrs.is_empty()
             && let Some(peer) = address_book.peer_addr(m.node)
         {
-            push_addr(USE_PEER, &peer);
+            push_placement_addr(&mut addrs, USE_PEER, &peer);
         }
         if addrs.is_empty() {
-            push_addr(USE_PEER, &format!("node-{}", m.node));
+            push_placement_addr(&mut addrs, USE_PEER, &format!("node-{}", m.node));
         }
         members.push(PlacementMember::new(m.node, m.stint, addrs).ok()?);
     }
@@ -1408,6 +1408,7 @@ struct GroupGossip {
 }
 
 impl GroupGossip {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         me: u16,
         cluster_id: u64,
@@ -1744,13 +1745,18 @@ const VIEW_TRANSFER_MAX_REQUESTS: usize = 64;
 /// Per-peer timeout while fetching a view snapshot over peer links.
 const VIEW_TRANSFER_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Key-value entries belonging to one page of a peer view snapshot transfer.
+type ViewPageEntries = Vec<(Vec<u8>, Vec<u8>)>;
+/// Registered view rebuild cells keyed by view name and indexed by partition.
+type ViewCellMap = Vec<(String, Vec<Option<Arc<RebuildableViewCell>>>)>;
+
 struct PendingViewTransfer {
     from_peer: u16,
     partition: PartitionId,
     checkpoint: Option<Lsn>,
     total_pages: Option<u32>,
     total_bytes: usize,
-    pages: BTreeMap<u32, Vec<(Vec<u8>, Vec<u8>)>>,
+    pages: BTreeMap<u32, ViewPageEntries>,
     done: bool,
     failed: bool,
 }
@@ -2274,9 +2280,7 @@ impl PeerViewExchange {
             if self.stopped.load(Ordering::Acquire) || shutdown.load(Ordering::SeqCst) {
                 return None;
             }
-            let Some(slot) = pending.get(&req_id) else {
-                return None;
-            };
+            let slot = pending.get(&req_id)?;
             if slot.failed {
                 return None;
             }
@@ -2316,7 +2320,7 @@ fn run_view_exchange_worker<A: App>(
     shared: Arc<Shared<A>>,
     links: Arc<dyn PeerLinks>,
     exchange: Arc<PeerViewExchange>,
-    view_cells: Arc<Vec<(String, Vec<Option<Arc<RebuildableViewCell>>>)>>,
+    view_cells: Arc<ViewCellMap>,
     published_node: Arc<PublishedNode>,
     cluster_id: u64,
     me: u16,
@@ -5401,7 +5405,6 @@ fn committed_reader(open: &OpenReader, point: &ReadPoint) -> Result<Box<dyn LogR
 struct GroupInbound<A: App> {
     shared: Arc<Shared<A>>,
     cluster_id: u64,
-    me: u16,
     /// How this replica places keys.
     told: KeyPlacement,
     /// Bounded peer blob inbox when this node replicates blobs over links.
@@ -7982,7 +7985,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                         }
                     }
                     if let Some(ref xfer) = self.transfer {
-                        let _ = xfer.on_view_change(self.now(), view);
+                        let _ = xfer.on_view_change(self.shared.clock.now(), view);
                     }
                 }
                 Output::Members {
@@ -12253,7 +12256,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             group
                 .transfer_hub
                 .as_ref()
-                .map(|hub| PartitionTransferHandle::new(p, hub.clone()))
+                .map(|hub| PartitionTransferHandle::new(u64::from(p), hub.clone()))
         })
         .collect();
     let archives_published: Arc<[Mutex<Option<Arc<ArchivePublished>>>]> = (0..cfg.partitions)
@@ -13487,7 +13490,6 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
     let inbound = Arc::new(GroupInbound {
         shared: shared.clone(),
         cluster_id: group.cluster_id,
-        me: group.me,
         told,
         blobs: group_blobs,
         gossip: gossip.clone(),

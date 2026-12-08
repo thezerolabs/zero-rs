@@ -1797,11 +1797,12 @@ impl<A: App> PartFollowers<A> {
         }
         if self.out_of_service[at] {
             self.out_of_service[at] = false;
-            let _ = shared.views_out_of_service.fetch_update(
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-                |n| Some(n.saturating_sub(1)),
-            );
+            let _ =
+                shared
+                    .views_out_of_service
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        Some(n.saturating_sub(1))
+                    });
         }
         cell.set_out_of_service(false);
         if let Some(wait) = self.waits.get_mut(at) {

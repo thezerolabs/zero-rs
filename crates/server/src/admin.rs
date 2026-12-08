@@ -2791,6 +2791,7 @@ fn placement_source_name(source: PlacementSource) -> &'static str {
         PlacementSource::Hint => "hint",
         PlacementSource::Sent => "sent",
         PlacementSource::Own => "own",
+        _ => "unknown",
     }
 }
 
