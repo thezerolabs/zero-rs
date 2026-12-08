@@ -4202,9 +4202,24 @@ impl FleetWorld {
     }
 
     fn safe_to_drop_learner(&self, partition: u32, target: u16, target_stint: u64) -> bool {
-        // Check that no active member has a pending registration or open entry
-        // naming `(target, target_stint)`.
-        let active = &self.partitions[partition as usize].active_record;
+        // Never drop a learner whose `(target, target_stint)` has already been
+        // promoted into a committed group record (even if `target` itself has
+        // not yet received the epoch notice and still appears in `learners`).
+        let po = &self.partitions[partition as usize];
+        if po
+            .committed_records
+            .values()
+            .any(|rec| rec.members.position_of(target, target_stint).is_some())
+        {
+            return false;
+        }
+        // Require a quorum of active members to be up, unstalled, and at the
+        // active epoch, with NO up member holding a pending registration or
+        // open entry naming `(target, target_stint)`. Without a live quorum,
+        // an unreachable majority could have already committed this learner.
+        let active = &po.active_record;
+        let need = quorum(active.members.len());
+        let mut attested = 0usize;
         for m in active.members.iter() {
             let n = &self.nodes[usize::from(m.node)];
             if n.down || n.stalled_until.is_some() {
@@ -4225,10 +4240,18 @@ impl FleetWorld {
                 {
                     return false;
                 }
+                if replica.stint() == m.stint && replica.epoch() >= active.epoch {
+                    attested += 1;
+                }
             }
         }
+        if attested < need {
+            return false;
+        }
         match self.nodes[usize::from(target)].partitions.get(&partition) {
-            Some(PartHost::Running { replica, .. }) => replica.can_drop_partition().is_ok(),
+            Some(PartHost::Running { replica, .. }) => {
+                replica.member_role() == MemberRole::Learner && replica.can_drop_partition().is_ok()
+            }
             _ => false,
         }
     }
@@ -5906,29 +5929,31 @@ impl FleetWorld {
         })
     }
 
-    fn fleet_settled(&self) -> bool {
+    fn fleet_unsettled_reason(&self) -> Option<String> {
         if self.net.partitioned() {
-            return false;
+            return Some("network partitioned".to_string());
         }
-        if self
-            .nodes
-            .iter()
-            .any(|n| n.down || n.stalled_until.is_some())
-        {
-            return false;
+        for n in &self.nodes {
+            if n.down {
+                return Some(format!("node {} still down", n.id));
+            }
+            if n.stalled_until.is_some() {
+                return Some(format!("node {} still stalled", n.id));
+            }
         }
         if !self.active_moves.is_empty() {
-            return false;
+            return Some(format!("{} active move(s)", self.active_moves.len()));
         }
-        if self.clients.iter().any(|c| c.pending.is_some()) {
-            return false;
+        let open_clients = self.clients.iter().filter(|c| c.pending.is_some()).count();
+        if open_clients > 0 {
+            return Some(format!("{open_clients} open client(s)"));
         }
         // Every partition has a primary in normal status and all active members agree.
         for po in &self.partitions {
             let p = po.id;
             let active = &po.active_record;
             let Some(lead) = self.primary_node(p) else {
-                return false;
+                return Some(format!("p={p} has no primary (epoch={})", active.epoch));
             };
             let mut first: Option<(u32, u64, Lsn, Option<u64>)> = None;
             for m in active.members.iter() {
@@ -5940,7 +5965,7 @@ impl FleetWorld {
                     ..
                 }) = n.partitions.get(&p)
                 else {
-                    return false;
+                    return Some(format!("p={p} active member {} not running", m.node));
                 };
                 if store.has_pending_ops()
                     || replica.member_role() != MemberRole::Member
@@ -5953,7 +5978,21 @@ impl FleetWorld {
                     || replica.members().pending.is_some()
                     || replica.leader() != Some(lead)
                 {
-                    return false;
+                    return Some(format!(
+                        "p={p} member {} unsettled (role={:?}, mrole={:?}, ep={}/{}, durable={:?}, crossing={}, settled={}, open={}, pending={}, lead={:?}/{lead}, disk={})",
+                        m.node,
+                        replica.role(),
+                        replica.member_role(),
+                        replica.epoch(),
+                        active.epoch,
+                        last_durable_epoch,
+                        replica.is_crossing(),
+                        replica.settled(),
+                        replica.members().open_entry.is_some(),
+                        replica.members().pending.is_some(),
+                        replica.leader(),
+                        store.has_pending_ops()
+                    ));
                 }
                 let state = (
                     replica.epoch(),
@@ -5963,7 +6002,12 @@ impl FleetWorld {
                 );
                 match first {
                     None => first = Some(state),
-                    Some(prev) if prev != state => return false,
+                    Some(prev) if prev != state => {
+                        return Some(format!(
+                            "p={p} member {} state {state:?} != {prev:?}",
+                            m.node
+                        ));
+                    }
                     _ => {}
                 }
             }
@@ -5973,7 +6017,14 @@ impl FleetWorld {
                 if let Some(PartHost::Running { replica, .. }) = n.partitions.get(&p)
                     && active.members.position_of(n.id, replica.stint()).is_none()
                 {
-                    return false;
+                    return Some(format!(
+                        "p={p} non-member node {} still running (mrole={:?}, role={:?}, ep={}, stint={})",
+                        n.id,
+                        replica.member_role(),
+                        replica.role(),
+                        replica.epoch(),
+                        replica.stint()
+                    ));
                 }
             }
             // Check all nodes' placement tables agree on p's committed record and leader
@@ -5986,24 +6037,44 @@ impl FleetWorld {
                 let mut table_bytes: Option<&[u8]> = None;
                 for n in &self.nodes {
                     let Some(slot) = n.table.get(p) else {
-                        return false;
+                        return Some(format!("p={p} node {} missing table slot", n.id));
                     };
                     let e = slot.entry();
                     if self.planted_hashes.contains(&e.hash())
                         || !entry_matches_record(e, active)
                         || e.leader() != Some(lead)
                     {
-                        return false;
+                        return Some(format!(
+                            "p={p} node {} table mismatch (planted={}, ep={}/{}, count={}, lead={:?}/{lead})",
+                            n.id,
+                            self.planted_hashes.contains(&e.hash()),
+                            e.epoch(),
+                            active.epoch,
+                            e.count(),
+                            e.leader()
+                        ));
                     }
                     match table_bytes {
                         None => table_bytes = Some(e.bytes()),
-                        Some(tb) if tb != e.bytes() => return false,
+                        Some(tb) if tb != e.bytes() => {
+                            return Some(format!(
+                                "p={p} node {} table bytes differ (count={}, ep={}, view={:?})",
+                                n.id,
+                                e.count(),
+                                e.epoch(),
+                                e.view()
+                            ));
+                        }
                         _ => {}
                     }
                 }
             }
         }
-        true
+        None
+    }
+
+    fn fleet_settled(&self) -> bool {
+        self.fleet_unsettled_reason().is_none()
     }
 
     /// Calms all faults, drives active moves and open client commands to
@@ -6067,8 +6138,11 @@ impl FleetWorld {
         // If any planted defect prevented healing, let `audit_planted_corrections`
         // record `FleetRule::Corrected` before returning `Liveness`.
         self.audit_planted_corrections();
+        let reason = self
+            .fleet_unsettled_reason()
+            .unwrap_or_else(|| "quiet interval not reached".to_string());
         let detail = format!(
-            "fleet did not settle within {} ms (active_moves={}, open_clients={})",
+            "fleet did not settle within {} ms (active_moves={}, open_clients={}, reason={reason})",
             within / MS,
             self.active_moves.len(),
             self.clients.iter().filter(|c| c.pending.is_some()).count()
