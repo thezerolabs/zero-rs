@@ -89,7 +89,9 @@ macro_rules! define_id128 {
 
             /// Generates a random 128-bit identifier from `entropy`.
             pub fn generate<E: Entropy + ?Sized>(entropy: &E) -> Result<Self, EntropyError> {
-                Ok(Self::from_be_bytes(entropy.array::<16>()?))
+                let mut bytes = [0u8; 16];
+                entropy.fill_bytes(&mut bytes)?;
+                Ok(Self::from_be_bytes(bytes))
             }
         }
 
