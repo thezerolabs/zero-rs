@@ -493,7 +493,10 @@ mod tests {
             Some(5),
         );
         scratch.clear();
-        encode_enveloped_record(&torn_env, &[0xEE; 1024], &mut scratch);
+        // Span multiple 4 KiB write units so a SimDisk crash tear cannot land
+        // purely in trailing alignment padding past the record CRC.
+        let large_payload = vec![0xEE; 16 * 1024];
+        encode_enveloped_record(&torn_env, &large_payload, &mut scratch);
         let mut torn_batch = Records::new();
         torn_batch.push(&scratch);
         wal.begin_append(&torn_batch).unwrap();

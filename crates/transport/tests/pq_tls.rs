@@ -214,16 +214,8 @@ fn psk_session_resumption_skips_mlkem_on_reconnect_with_256bit_tickets() {
     .unwrap();
 
     let store = client_session_cache(DEFAULT_CLIENT_SESSION_CACHE_SIZE);
-    let pq_client = client_config_with_resumption(
-        roots.clone(),
-        ALPN,
-        TlsProfile::HybridPq256,
-        store.clone(),
-        false,
-    )
-    .unwrap();
-    let fast_resume_client =
-        fast_resumption_client_config(roots.clone(), ALPN, store.clone(), false).unwrap();
+    let (pq_client, fast_resume_client) =
+        fast_resumption_client_config(roots.clone(), ALPN, store, false).unwrap();
 
     // 1. Fresh handshake establishes X25519MLKEM768 + 256-bit AEAD and issues
     //    stateless AES-256-GCM tickets into the shared client session store.
@@ -292,15 +284,8 @@ fn psk_session_resumption_skips_mlkem_on_reconnect_with_256bit_tickets() {
     )
     .unwrap();
     let reload_store = client_session_cache(16);
-    let reload_cli = client_config_with_resumption(
-        roots.clone(),
-        ALPN,
-        TlsProfile::HybridPq256,
-        reload_store.clone(),
-        false,
-    )
-    .unwrap();
-    let reload_fast = fast_resumption_client_config(roots, ALPN, reload_store, false).unwrap();
+    let (reload_cli, reload_fast) =
+        fast_resumption_client_config(roots, ALPN, reload_store, false).unwrap();
     let (c_a, s_a, _, _, _) = connect(&reloadable, &reload_cli);
     assert!(!c_a.is_resumed() && !s_a.is_resumed());
     assert_eq!(
@@ -402,15 +387,7 @@ fn aes256_gcm_ticketer_supports_deterministic_seeding_rotation_and_tamper_reject
     let server = Arc::new(rotated_cfg);
 
     let store = client_session_cache(16);
-    let pq_cli = client_config_with_resumption(
-        roots.clone(),
-        ALPN,
-        TlsProfile::HybridPq256,
-        store.clone(),
-        false,
-    )
-    .unwrap();
-    let fast_cli = fast_resumption_client_config(roots, ALPN, store, false).unwrap();
+    let (pq_cli, fast_cli) = fast_resumption_client_config(roots, ALPN, store, false).unwrap();
 
     let (c1, s1, _, _, _) = connect(&server, &pq_cli);
     assert!(!c1.is_resumed() && !s1.is_resumed());

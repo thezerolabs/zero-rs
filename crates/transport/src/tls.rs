@@ -1602,34 +1602,59 @@ pub fn client_config_with_resumption(
     Ok(Arc::new(config))
 }
 
-/// Builds a fast PSK-resumption TLS 1.3 client configuration sharing
-/// `session_store` with an initial [`TlsProfile::HybridPq`] or
-/// [`TlsProfile::HybridPq256`] client.
+/// Builds a paired `(initial_pq, fast_resume)` TLS 1.3 client configuration
+/// sharing one certificate verifier, one client-credential resolver, and
+/// `session_store`.
 ///
-/// When `session_store` holds a 256-bit symmetric PSK ticket established by an
-/// earlier `X25519MLKEM768` handshake, reconnecting with this configuration
-/// resumes over `X25519` + 256-bit PSK — skipping ML-KEM encapsulation and
-/// decapsulation during reconnect storms while remaining post-quantum safe.
+/// `initial_pq` negotiates `X25519MLKEM768` + 256-bit AEAD on a fresh
+/// handshake and stores stateless 256-bit PSK tickets in `session_store`.
+/// Reconnecting with `fast_resume` resumes over `X25519` + 256-bit PSK —
+/// skipping ML-KEM encapsulation and decapsulation during reconnect storms
+/// while keeping post-quantum security and satisfying `rustls`'s `Arc::ptr_eq`
+/// verifier and credential identity check for cross-config resumption.
 pub fn fast_resumption_client_config(
     roots: rustls::RootCertStore,
     alpn: &[&[u8]],
     session_store: Arc<dyn ClientSessionStore>,
     early_data: bool,
-) -> Result<Arc<rustls::ClientConfig>, TransportError> {
-    let mut provider = classical_crypto_provider();
-    provider.cipher_suites = vec![
+) -> Result<(Arc<rustls::ClientConfig>, Arc<rustls::ClientConfig>), TransportError> {
+    let pq_provider = Arc::new(TlsProfile::HybridPq256.crypto_provider());
+    let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> =
+        rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::clone(&pq_provider),
+        )
+        .build()
+        .map_err(|err| TransportError::Config(err.to_string()))?;
+
+    let mut initial = rustls::ClientConfig::builder_with_provider(pq_provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(config_error)?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::clone(&verifier))
+        .with_no_client_auth();
+    initial.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    initial.resumption = Resumption::store(Arc::clone(&session_store));
+    initial.enable_early_data = early_data;
+
+    let shared_creds = Arc::clone(&initial.client_auth_cert_resolver);
+
+    let mut fast_provider = classical_crypto_provider();
+    fast_provider.cipher_suites = vec![
         rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
         rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
     ];
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+    let mut resume = rustls::ClientConfig::builder_with_provider(Arc::new(fast_provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(config_error)?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
-    config.resumption = Resumption::store(session_store);
-    config.enable_early_data = early_data;
-    Ok(Arc::new(config))
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_client_cert_resolver(shared_creds);
+    resume.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    resume.resumption = Resumption::store(session_store);
+    resume.enable_early_data = early_data;
+
+    Ok((Arc::new(initial), Arc::new(resume)))
 }
 
 /// The provider the configurations are built with: rustls's process-wide

@@ -84,7 +84,7 @@ fn hlc_monotonic_over_100k_burst_within_1ms_with_backward_skew_and_torn_wal_enve
             // Stay strictly within 1 ms [base_us, base_us + 999].
             base_us + (i % 1_000)
         };
-        let ts = if i % 10_000 == 5_000 {
+        let ts = if i % 10_000 == 5_001 {
             let remote = HlcTimestamp::new(base_us + 250, 99, 99);
             clock.observe(wall_us, remote).unwrap()
         } else {
