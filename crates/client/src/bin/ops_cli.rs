@@ -27,10 +27,10 @@ use zr_io::{Dir, StdDir, StdOptions, check_write_unit};
 use crate::members_cli::{
     DEFAULT_HOLD_NS, EXIT_CONNECT, EXIT_CREDENTIAL, EXIT_OK, EXIT_REFUSED, EXIT_USAGE, HttpClient,
     HttpOpts, JsonVal, MAX_HOLD_NS, MemberAddr, MemberEntry, drop_change_on_primary,
-    extract_error_detail, format_members_summary, http_err_code, merge_addresses,
-    parse_addresses_val, parse_duration, parse_json, parse_member_spec, parse_members_from_record,
-    parse_node_pos, parse_u32_pos, quorum, resolve_primary, submit_change_following_leader,
-    survives, write_json_str,
+    extract_error_detail, format_members_summary, http_err_code, is_deadline_timeout,
+    merge_addresses, parse_addresses_val, parse_duration, parse_json, parse_member_spec,
+    parse_members_from_record, parse_node_pos, parse_u32_pos, quorum, resolve_primary,
+    sleep_bounded, submit_change_following_leader, survives, write_json_str,
 };
 
 const OPS_SUBCOMMANDS: &[&str] = &[
@@ -644,10 +644,15 @@ fn require_addr(parsed: &OpsArgs) -> Result<&str, (i32, String)> {
 // Shared HTTP admin command & placement helpers
 // ---------------------------------------------------------------------------
 
-fn sleep_bounded(dur: Duration, deadline: Instant) {
-    let now = Instant::now();
-    if now < deadline {
-        std::thread::sleep(dur.min(deadline - now));
+fn map_deadline<T>(
+    res: Result<T, (i32, String)>,
+    deadline: Instant,
+    on_timeout: impl FnOnce() -> (i32, String),
+) -> Result<T, (i32, String)> {
+    match res {
+        Ok(v) => Ok(v),
+        Err(err) if is_deadline_timeout(&err, deadline) => Err(on_timeout()),
+        Err(err) => Err(err),
     }
 }
 
@@ -698,9 +703,19 @@ fn post_admin_cmd(
     let mut tried_fallback = false;
     let mut backoff = Duration::from_millis(10);
     loop {
-        let status_reply = client
-            .request(addr, "GET", &poll_path, None, deadline)
-            .map_err(|e| (EXIT_CONNECT, e))?;
+        let status_reply = match client.request(addr, "GET", &poll_path, None, deadline) {
+            Ok(r) => r,
+            Err(e) => {
+                let err = (EXIT_CONNECT, e);
+                if is_deadline_timeout(&err, deadline) {
+                    return Err((
+                        EXIT_REFUSED,
+                        format!("timed out waiting for command {cmd_id} on {addr}"),
+                    ));
+                }
+                return Err(err);
+            }
+        };
         if status_reply.status == 404 && !tried_fallback {
             tried_fallback = true;
             poll_path = format!("/admin/members/status/{cmd_id}");
@@ -720,13 +735,13 @@ fn post_admin_cmd(
             .map_err(|e| (EXIT_REFUSED, format!("{addr} GET {poll_path}: {e}")))?;
         match val.str_field("status") {
             Some("pending") => {
+                sleep_bounded(backoff, deadline);
                 if Instant::now() >= deadline {
                     return Err((
                         EXIT_REFUSED,
                         format!("timed out waiting for command {cmd_id} on {addr}"),
                     ));
                 }
-                sleep_bounded(backoff, deadline);
                 backoff = (backoff * 2).min(Duration::from_millis(100));
             }
             Some("done" | "refused") => return Ok(val),
@@ -751,14 +766,23 @@ fn post_transfer_following_leader(
 ) -> Result<(String, JsonVal), (i32, String)> {
     let body = format!("{{\"partition\":{partition},\"target\":{target}}}");
     let mut cur_addr = start_addr.to_string();
-    for _ in 0..10 {
-        let res = post_admin_cmd(
+    for attempt in 0..10 {
+        let res = match post_admin_cmd(
             client,
             &cur_addr,
             "/admin/members/transfer-leadership",
             &body,
             deadline,
-        )?;
+        ) {
+            Ok(r) => r,
+            Err(err) if attempt > 0 && is_deadline_timeout(&err, deadline) => {
+                return Err((
+                    EXIT_REFUSED,
+                    format!("timed out waiting for primary for partition {partition}"),
+                ));
+            }
+            Err(err) => return Err(err),
+        };
         if res.str_field("status") == Some("done") {
             return Ok((cur_addr, res));
         }
@@ -771,13 +795,16 @@ fn post_transfer_following_leader(
                 cur_addr = leader_admin.to_string();
                 continue;
             }
-            if Instant::now() < deadline {
-                sleep_bounded(Duration::from_millis(25), deadline);
-                if let Ok((next_addr, _)) = resolve_primary(client, &cur_addr, partition, deadline)
-                {
-                    cur_addr = next_addr;
-                    continue;
-                }
+            sleep_bounded(Duration::from_millis(25), deadline);
+            if Instant::now() >= deadline {
+                return Err((
+                    EXIT_REFUSED,
+                    format!("timed out waiting for primary for partition {partition}"),
+                ));
+            }
+            if let Ok((next_addr, _)) = resolve_primary(client, &cur_addr, partition, deadline) {
+                cur_addr = next_addr;
+                continue;
             }
         }
         let detail = res
@@ -1855,13 +1882,26 @@ fn wait_leader_changed(
     deadline: Instant,
 ) -> Result<u16, (i32, String)> {
     loop {
-        if let Ok((_, snap)) = resolve_primary(client, seed_addr, partition, deadline)
-            && snap.str_field("state") == Some("active")
-            && let Some(leader) = snap.u16_field("leader")
-            && leader != avoid_node
-        {
-            return Ok(leader);
+        match resolve_primary(client, seed_addr, partition, deadline) {
+            Ok((_, snap))
+                if snap.str_field("state") == Some("active")
+                    && let Some(leader) = snap.u16_field("leader")
+                    && leader != avoid_node =>
+            {
+                return Ok(leader);
+            }
+            Err(err) if is_deadline_timeout(&err, deadline) => {
+                return Err((
+                    EXIT_REFUSED,
+                    format!(
+                        "timed out waiting for partition {partition} leadership to leave node \
+                         {avoid_node}"
+                    ),
+                ));
+            }
+            _ => {}
         }
+        sleep_bounded(Duration::from_millis(20), deadline);
         if Instant::now() >= deadline {
             return Err((
                 EXIT_REFUSED,
@@ -1871,7 +1911,6 @@ fn wait_leader_changed(
                 ),
             ));
         }
-        sleep_bounded(Duration::from_millis(20), deadline);
     }
 }
 
@@ -2463,6 +2502,9 @@ fn durable_members_for_epoch(
             .or_else(|| admin_map.get(&m.node).map(String::as_str))
             .or(if m.node == to_node { to_admin } else { None });
         if let Some(ma) = m_admin {
+            if Instant::now() >= deadline {
+                break;
+            }
             if let Ok(msnap) = client.get_members(ma, partition, deadline)
                 && matches_snap(&msnap, m.node)
             {
@@ -2536,11 +2578,15 @@ fn durable_view_members(
         let m_admin = m
             .addr("admin")
             .or_else(|| admin_map.get(&m.node).map(String::as_str));
-        if let Some(ma) = m_admin
-            && let Ok(msnap) = client.get_members(ma, partition, deadline)
-            && matches_snap(&msnap, m)
-        {
-            attested.push(m.node);
+        if let Some(ma) = m_admin {
+            if Instant::now() >= deadline {
+                break;
+            }
+            if let Ok(msnap) = client.get_members(ma, partition, deadline)
+                && matches_snap(&msnap, m)
+            {
+                attested.push(m.node);
+            }
         }
     }
     attested
@@ -2729,20 +2775,30 @@ fn execute_move(
             ms.handed_out = true;
         }
         let mut lsnap_out = None;
-        if let Some(ta) = to_admin.as_deref()
-            && let Ok(lsnap) = client.get_members(ta, params.partition, deadline)
-        {
-            if let Some(learner) = parse_learner_from_snap(&lsnap) {
-                ms.caught_up = learner_is_caught_up(&lsnap, &psnap);
-                let server_views_live = lsnap.bool_field("views_live");
-                let pending_views = !params.views.iter().all(|v| rebuilt.contains(v));
-                ms.views_live = match server_views_live {
-                    Some(false) => false,
-                    _ => !pending_views,
-                };
-                ms.learner = Some(learner);
+        if let Some(ta) = to_admin.as_deref() {
+            match client.get_members(ta, params.partition, deadline) {
+                Ok(lsnap) => {
+                    if let Some(learner) = parse_learner_from_snap(&lsnap) {
+                        ms.caught_up = learner_is_caught_up(&lsnap, &psnap);
+                        let server_views_live = lsnap.bool_field("views_live");
+                        let pending_views = !params.views.iter().all(|v| rebuilt.contains(v));
+                        ms.views_live = match server_views_live {
+                            Some(false) => false,
+                            _ => !pending_views,
+                        };
+                        ms.learner = Some(learner);
+                    }
+                    lsnap_out = Some(lsnap);
+                }
+                Err(err) if is_deadline_timeout(&err, deadline) => return Err(err),
+                Err((EXIT_CREDENTIAL, msg)) => return Err((EXIT_CREDENTIAL, msg)),
+                Err((EXIT_CONNECT, msg)) if !ms.members.iter().any(|&(n, _)| n == params.to) => {
+                    return Err((EXIT_CONNECT, msg));
+                }
+                Err(_) => {
+                    // 404 (not held on target yet / already dropped) leaves `ms.learner == None`.
+                }
             }
-            lsnap_out = Some(lsnap);
         }
 
         // Before dropping a learner while `from` is still a member (on cancel
@@ -2808,11 +2864,22 @@ fn execute_move(
         })
     };
 
+    let move_timed_out = || {
+        (
+            EXIT_REFUSED,
+            stop_reason_text(&Stop::TimedOut, params.partition, params.from, params.to),
+        )
+    };
+
     // Handle `--cancel` mode using `MoveStep::cancel`.
     if params.cancel {
         let mut drop_refused = false;
         loop {
-            let obs = read_state(&mut primary_addr, &mut from_admin, &rebuilt_views)?;
+            let obs = match read_state(&mut primary_addr, &mut from_admin, &rebuilt_views) {
+                Ok(obs) => obs,
+                Err(err) if is_deadline_timeout(&err, deadline) => return Err(move_timed_out()),
+                Err(err) => return Err(err),
+            };
             let state = obs.state;
             if let Some(l) = state.learner
                 && l.record() == Some((params.from, from_stint))
@@ -2837,6 +2904,13 @@ fn execute_move(
                         Ok(_) => {
                             steps_run.push("drop-change".to_string());
                         }
+                        Err(err)
+                            if is_deadline_timeout(&err, deadline)
+                                || (err.0 == EXIT_REFUSED && err.1.contains("timed out")) =>
+                        {
+                            return Err(move_timed_out());
+                        }
+                        Err(err @ (EXIT_CONNECT | EXIT_CREDENTIAL, _)) => return Err(err),
                         Err(_) => {
                             drop_refused = true;
                         }
@@ -2854,13 +2928,19 @@ fn execute_move(
                         .or_else(|| state.learner.map(|l| l.stint()))
                         .unwrap_or(0);
                     let body = drop_learner_body(params.partition, ts, params.from, from_stint);
-                    let res = post_admin_cmd(
+                    let res = match post_admin_cmd(
                         client,
                         ta,
                         "/admin/members/drop-partition",
                         &body,
                         deadline,
-                    )?;
+                    ) {
+                        Ok(res) => res,
+                        Err(err) if is_deadline_timeout(&err, deadline) => {
+                            return Err(move_timed_out());
+                        }
+                        Err(err) => return Err(err),
+                    };
                     if res.str_field("status") != Some("done") {
                         let reason = res.str_field("reason").unwrap_or("refused");
                         let detail = res.str_field("detail").unwrap_or("drop-partition refused");
@@ -2884,15 +2964,7 @@ fn execute_move(
                 Step::Wait(Wait::Leader) | Step::Wait(Wait::OtherChange(_)) => {
                     sleep_bounded(Duration::from_millis(30), deadline);
                     if Instant::now() >= deadline {
-                        return Err((
-                            EXIT_REFUSED,
-                            stop_reason_text(
-                                &Stop::TimedOut,
-                                params.partition,
-                                params.from,
-                                params.to,
-                            ),
-                        ));
+                        return Err(move_timed_out());
                     }
                 }
                 Step::Stop(stop) => {
@@ -2908,14 +2980,57 @@ fn execute_move(
         }
     }
 
+    let give_up_and_timeout = |step: &MoveStep,
+                               wait_state: Option<&MemberState>,
+                               custom_msg: Option<String>|
+     -> (i32, String) {
+        if let Some(st) = wait_state
+            && step.give_up(st) == Step::DropLearner
+            && let Some(ta) = to_admin.as_deref()
+        {
+            let ts = step
+                .to_stint()
+                .or_else(|| st.learner.map(|l| l.stint()))
+                .unwrap_or(0);
+            let body = drop_learner_body(params.partition, ts, params.from, from_stint);
+            let _ = post_admin_cmd(
+                client,
+                ta,
+                "/admin/members/drop-partition",
+                &body,
+                Instant::now() + Duration::from_secs(5),
+            );
+        }
+        (
+            EXIT_REFUSED,
+            custom_msg.unwrap_or_else(|| {
+                stop_reason_text(&Stop::TimedOut, params.partition, params.from, params.to)
+            }),
+        )
+    };
+
     // Normal 7-step resumable execution loop.
+    let mut last_wait_state: Option<MemberState> = None;
+    let mut last_timeout_msg: Option<String> = None;
     loop {
         let ObservedMove {
             psnap,
             members,
             lsnap: lsnap_opt,
             state,
-        } = read_state(&mut primary_addr, &mut from_admin, &rebuilt_views)?;
+        } = match read_state(&mut primary_addr, &mut from_admin, &rebuilt_views) {
+            Ok(obs) => obs,
+            Err(err) if is_deadline_timeout(&err, deadline) => {
+                return Err(give_up_and_timeout(
+                    &move_step,
+                    last_wait_state.as_ref(),
+                    last_timeout_msg,
+                ));
+            }
+            Err(err) => return Err(err),
+        };
+        last_wait_state = None;
+        last_timeout_msg = None;
         if let Some(l) = state.learner
             && l.record() == Some((params.from, from_stint))
             && move_step.to_stint().is_none()
@@ -2977,7 +3092,8 @@ fn execute_move(
                     ));
                 };
                 // Enforce `--max-moves` concurrent learners per target node.
-                let to_info = client.get_node(ta, deadline)?;
+                let to_info =
+                    map_deadline(client.get_node(ta, deadline), deadline, move_timed_out)?;
                 verify_node_number(ta, &to_info, params.to).map_err(|e| (EXIT_REFUSED, e))?;
                 let active_learners = to_info
                     .partitions
@@ -3028,12 +3144,10 @@ fn execute_move(
                             rec.to_json(),
                             params.from
                         );
-                        let join_res = post_admin_cmd(
-                            client,
-                            ta,
-                            "/admin/members/join",
-                            &join_body,
+                        let join_res = map_deadline(
+                            post_admin_cmd(client, ta, "/admin/members/join", &join_body, deadline),
                             deadline,
+                            move_timed_out,
                         )?;
                         if join_res.str_field("status") != Some("done") {
                             let reason = join_res.str_field("reason").unwrap_or("refused");
@@ -3079,20 +3193,27 @@ fn execute_move(
                 }
             }
             Step::CatchUp => {
+                let timeout_msg = format!(
+                    "timed out waiting for learner node {} on partition {} to catch up",
+                    params.to, params.partition
+                );
                 if Instant::now() >= deadline {
-                    return Err((
-                        EXIT_REFUSED,
-                        format!(
-                            "timed out waiting for learner node {} on partition {} to catch up",
-                            params.to, params.partition
-                        ),
-                    ));
+                    return Err((EXIT_REFUSED, timeout_msg));
                 }
                 sleep_bounded(Duration::from_millis(25), deadline);
-                if let Some(ta) = to_admin.as_deref()
-                    && let Ok(lsnap) = client.get_members(ta, params.partition, deadline)
-                    && learner_is_caught_up(&lsnap, &psnap)
-                {
+                let mut caught_up_now = false;
+                if let Some(ta) = to_admin.as_deref() {
+                    match client.get_members(ta, params.partition, deadline) {
+                        Ok(lsnap) if learner_is_caught_up(&lsnap, &psnap) => {
+                            caught_up_now = true;
+                        }
+                        Err(err) if is_deadline_timeout(&err, deadline) => {
+                            return Err((EXIT_REFUSED, timeout_msg));
+                        }
+                        _ => {}
+                    }
+                }
+                if caught_up_now {
                     steps_run.push("catch-up".to_string());
                     if !params.json {
                         let _ = writeln!(
@@ -3114,6 +3235,10 @@ fn execute_move(
                             forget_pending: false,
                         });
                     }
+                } else if Instant::now() >= deadline {
+                    return Err((EXIT_REFUSED, timeout_msg));
+                } else {
+                    last_timeout_msg = Some(timeout_msg);
                 }
             }
             Step::ViewsAndSinks => {
@@ -3123,6 +3248,11 @@ fn execute_move(
                         "views rebuild requires --at <target-admin-addr>".to_string(),
                     ));
                 };
+                let views_timeout_msg = format!(
+                    "timed out waiting for views and sinks on learner node {} for partition {} to \
+                     become live",
+                    params.to, params.partition
+                );
                 let mut to_rebuild: Vec<String> = params
                     .views
                     .iter()
@@ -3144,28 +3274,34 @@ fn execute_move(
                 let mut views_now_live = false;
                 if to_rebuild.is_empty() {
                     if Instant::now() >= deadline {
-                        return Err((
-                            EXIT_REFUSED,
-                            format!(
-                                "timed out waiting for views and sinks on learner node {} for \
-                                 partition {} to become live",
-                                params.to, params.partition
-                            ),
-                        ));
+                        return Err((EXIT_REFUSED, views_timeout_msg));
                     }
                     sleep_bounded(Duration::from_millis(25), deadline);
-                    if let Ok(lsnap) = client.get_members(ta, params.partition, deadline)
-                        && lsnap.bool_field("views_live") != Some(false)
-                    {
-                        views_now_live = true;
+                    match client.get_members(ta, params.partition, deadline) {
+                        Ok(lsnap) if lsnap.bool_field("views_live") != Some(false) => {
+                            views_now_live = true;
+                        }
+                        Err(err) if is_deadline_timeout(&err, deadline) => {
+                            return Err((EXIT_REFUSED, views_timeout_msg));
+                        }
+                        _ => {}
+                    }
+                    if !views_now_live {
+                        if Instant::now() >= deadline {
+                            return Err((EXIT_REFUSED, views_timeout_msg));
+                        }
+                        last_timeout_msg = Some(views_timeout_msg);
                     }
                 } else {
                     for view_name in to_rebuild {
                         let mut body = format!("{{\"partition\":{},\"view\":", params.partition);
                         write_json_str(&mut body, &view_name);
                         body.push('}');
-                        let res =
-                            post_admin_cmd(client, ta, "/admin/views/rebuild", &body, deadline)?;
+                        let res = map_deadline(
+                            post_admin_cmd(client, ta, "/admin/views/rebuild", &body, deadline),
+                            deadline,
+                            || (EXIT_REFUSED, views_timeout_msg.clone()),
+                        )?;
                         if res.str_field("status") != Some("done") {
                             let reason = res.str_field("reason").unwrap_or("refused");
                             let detail = res.str_field("detail").unwrap_or("view rebuild refused");
@@ -3180,6 +3316,9 @@ fn execute_move(
                     }
                     views_now_live = match client.get_members(ta, params.partition, deadline) {
                         Ok(ls) => ls.bool_field("views_live") != Some(false),
+                        Err(err) if is_deadline_timeout(&err, deadline) => {
+                            return Err((EXIT_REFUSED, views_timeout_msg));
+                        }
                         Err(_) => true,
                     };
                 }
@@ -3225,12 +3364,16 @@ fn execute_move(
                         ),
                     )
                 })?;
-                let (used_addr, _) = post_transfer_following_leader(
-                    client,
-                    &primary_addr,
-                    params.partition,
-                    target,
+                let (used_addr, _) = map_deadline(
+                    post_transfer_following_leader(
+                        client,
+                        &primary_addr,
+                        params.partition,
+                        target,
+                        deadline,
+                    ),
                     deadline,
+                    move_timed_out,
                 )?;
                 let poll_addr = members
                     .iter()
@@ -3275,8 +3418,11 @@ fn execute_move(
             }
             Step::Register => {
                 // Re-read leader immediately before registering replace.
-                let (fresh_primary, fresh_snap) =
-                    resolve_primary(client, &primary_addr, params.partition, deadline)?;
+                let (fresh_primary, fresh_snap) = map_deadline(
+                    resolve_primary(client, &primary_addr, params.partition, deadline),
+                    deadline,
+                    move_timed_out,
+                )?;
                 primary_addr = fresh_primary;
                 if fresh_snap.u16_field("leader") == Some(params.from) {
                     continue;
@@ -3373,65 +3519,79 @@ fn execute_move(
                             || msg.starts_with("entry_open:")
                             || msg.starts_with("handed_out:") =>
                     {
+                        sleep_bounded(Duration::from_millis(30), deadline);
                         if Instant::now() >= deadline {
                             return Err((code, msg));
                         }
-                        sleep_bounded(Duration::from_millis(30), deadline);
+                    }
+                    Err(err) if is_deadline_timeout(&err, deadline) => {
+                        return Err(move_timed_out());
                     }
                     Err(e) => return Err(e),
                 }
             }
             Step::Commit => {
+                let timeout_msg = format!(
+                    "timed out waiting for partition {} replace ({} -> {}) to commit durably on a \
+                     majority",
+                    params.partition, params.from, params.to
+                );
                 if Instant::now() >= deadline {
-                    return Err((
-                        EXIT_REFUSED,
-                        format!(
-                            "timed out waiting for partition {} replace ({} -> {}) to commit \
-                             durably on a majority",
-                            params.partition, params.from, params.to
-                        ),
-                    ));
+                    return Err((EXIT_REFUSED, timeout_msg));
                 }
                 sleep_bounded(Duration::from_millis(25), deadline);
-                if let Ok(ObservedMove {
-                    psnap: ps2,
-                    members: ms2,
-                    state: st2,
-                    ..
-                }) = read_state(&mut primary_addr, &mut from_admin, &rebuilt_views)
-                {
-                    let committed = !st2.members.contains(&(params.from, from_stint))
-                        && st2.members.iter().any(|&(n, _)| n == params.to);
-                    let durable_ok = st2
-                        .members
-                        .iter()
-                        .filter(|m| st2.durable.contains(&m.0))
-                        .count()
-                        >= quorum(ms2.len());
-                    if committed && durable_ok {
-                        steps_run.push("commit".to_string());
-                        if !params.json {
-                            let _ = writeln!(
-                                out,
-                                "move partition {}: step 6/7 committed durably (epoch={})",
-                                params.partition,
-                                ps2.u32_field("epoch").unwrap_or(0)
-                            );
-                        }
-                        if params.stop_after == Some(MoveStopAfter::Commit) {
-                            return Ok(MoveSummary {
-                                partition: params.partition,
-                                from: params.from,
-                                to: params.to,
-                                from_stint,
-                                to_stint: move_step.to_stint(),
-                                steps_run,
-                                stopped_after: Some(MoveStopAfter::Commit.name().to_string()),
-                                final_epoch: ps2.u32_field("epoch"),
-                                forget_pending: false,
-                            });
+                let mut committed_now = false;
+                match read_state(&mut primary_addr, &mut from_admin, &rebuilt_views) {
+                    Ok(ObservedMove {
+                        psnap: ps2,
+                        members: ms2,
+                        state: st2,
+                        ..
+                    }) => {
+                        let committed = !st2.members.contains(&(params.from, from_stint))
+                            && st2.members.iter().any(|&(n, _)| n == params.to);
+                        let durable_ok = st2
+                            .members
+                            .iter()
+                            .filter(|m| st2.durable.contains(&m.0))
+                            .count()
+                            >= quorum(ms2.len());
+                        if committed && durable_ok {
+                            committed_now = true;
+                            steps_run.push("commit".to_string());
+                            if !params.json {
+                                let _ = writeln!(
+                                    out,
+                                    "move partition {}: step 6/7 committed durably (epoch={})",
+                                    params.partition,
+                                    ps2.u32_field("epoch").unwrap_or(0)
+                                );
+                            }
+                            if params.stop_after == Some(MoveStopAfter::Commit) {
+                                return Ok(MoveSummary {
+                                    partition: params.partition,
+                                    from: params.from,
+                                    to: params.to,
+                                    from_stint,
+                                    to_stint: move_step.to_stint(),
+                                    steps_run,
+                                    stopped_after: Some(MoveStopAfter::Commit.name().to_string()),
+                                    final_epoch: ps2.u32_field("epoch"),
+                                    forget_pending: false,
+                                });
+                            }
                         }
                     }
+                    Err(err) if is_deadline_timeout(&err, deadline) => {
+                        return Err((EXIT_REFUSED, timeout_msg));
+                    }
+                    Err(_) => {}
+                }
+                if !committed_now {
+                    if Instant::now() >= deadline {
+                        return Err((EXIT_REFUSED, timeout_msg));
+                    }
+                    last_timeout_msg = Some(timeout_msg);
                 }
             }
             Step::Forget => {
@@ -3466,17 +3626,16 @@ fn execute_move(
                 );
                 let have = durable.len();
                 if have < need {
-                    if Instant::now() >= deadline {
-                        return Err((
-                            EXIT_REFUSED,
-                            format!(
-                                "refusing forget on partition {}: only {have}/{need} members \
-                                 report durable_epoch >= {committed_epoch}",
-                                params.partition
-                            ),
-                        ));
-                    }
+                    let forget_refuse_msg = format!(
+                        "refusing forget on partition {}: only {have}/{need} members report \
+                         durable_epoch >= {committed_epoch}",
+                        params.partition
+                    );
                     sleep_bounded(Duration::from_millis(25), deadline);
+                    if Instant::now() >= deadline {
+                        return Err((EXIT_REFUSED, forget_refuse_msg));
+                    }
+                    last_timeout_msg = Some(forget_refuse_msg);
                     continue;
                 }
                 let body = format!("{{\"partition\":{}}}", params.partition);
@@ -3507,9 +3666,11 @@ fn execute_move(
                     Ok(res) => {
                         let reason = res.str_field("reason").unwrap_or("refused");
                         let detail = res.str_field("detail").unwrap_or("forget refused");
-                        if reason == "busy" && Instant::now() < deadline {
+                        if reason == "busy" {
                             sleep_bounded(Duration::from_millis(25), deadline);
-                            continue;
+                            if Instant::now() < deadline {
+                                continue;
+                            }
                         }
                         return Err((
                             EXIT_REFUSED,
@@ -3544,29 +3705,11 @@ fn execute_move(
                 }
             }
             Step::Wait(Wait::OtherChange(_)) | Step::Wait(Wait::Leader) => {
-                if Instant::now() >= deadline {
-                    if move_step.give_up(&state) == Step::DropLearner
-                        && let Some(ta) = to_admin.as_deref()
-                    {
-                        let ts = move_step
-                            .to_stint()
-                            .or_else(|| state.learner.map(|l| l.stint()))
-                            .unwrap_or(0);
-                        let body = drop_learner_body(params.partition, ts, params.from, from_stint);
-                        let _ = post_admin_cmd(
-                            client,
-                            ta,
-                            "/admin/members/drop-partition",
-                            &body,
-                            Instant::now() + Duration::from_secs(5),
-                        );
-                    }
-                    return Err((
-                        EXIT_REFUSED,
-                        stop_reason_text(&Stop::TimedOut, params.partition, params.from, params.to),
-                    ));
-                }
                 sleep_bounded(Duration::from_millis(30), deadline);
+                if Instant::now() >= deadline {
+                    return Err(give_up_and_timeout(&move_step, Some(&state), None));
+                }
+                last_wait_state = Some(state);
             }
             Step::DropLearner => {
                 if let Some(ta) = to_admin.as_deref() {
@@ -3575,12 +3718,16 @@ fn execute_move(
                         .or_else(|| state.learner.map(|l| l.stint()))
                         .unwrap_or(0);
                     let body = drop_learner_body(params.partition, ts, params.from, from_stint);
-                    let _ = post_admin_cmd(
-                        client,
-                        ta,
-                        "/admin/members/drop-partition",
-                        &body,
+                    let _ = map_deadline(
+                        post_admin_cmd(
+                            client,
+                            ta,
+                            "/admin/members/drop-partition",
+                            &body,
+                            deadline,
+                        ),
                         deadline,
+                        move_timed_out,
                     )?;
                 }
                 return Err((

@@ -138,6 +138,8 @@ struct FleetState {
     use_sync_transfer: bool,
     initial_catch_up_polls: usize,
     initial_needs_views: BTreeMap<u32, BTreeSet<String>>,
+    members_reply_delay: BTreeMap<(u16, u32), (usize, Duration)>,
+    members_drop_conn: BTreeMap<(u16, u32), usize>,
 }
 
 impl FleetState {
@@ -163,6 +165,8 @@ impl FleetState {
             use_sync_transfer: false,
             initial_catch_up_polls: 0,
             initial_needs_views: BTreeMap::new(),
+            members_reply_delay: BTreeMap::new(),
+            members_drop_conn: BTreeMap::new(),
         }
     }
 
@@ -800,7 +804,7 @@ impl MockFleet {
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                            serve_conn(node, stream, &st);
+                            serve_conn(node, stream, &st, &flag);
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(5));
@@ -832,7 +836,7 @@ impl Drop for MockFleet {
     }
 }
 
-fn serve_conn(node: u16, mut stream: TcpStream, state: &Arc<Mutex<FleetState>>) {
+fn serve_conn(node: u16, mut stream: TcpStream, state: &Arc<Mutex<FleetState>>, stop: &AtomicBool) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut req_line = String::new();
     if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
@@ -863,8 +867,28 @@ fn serve_conn(node: u16, mut stream: TcpStream, state: &Arc<Mutex<FleetState>>) 
     }
     let body = String::from_utf8_lossy(&body_bytes).into_owned();
 
+    let mut reply_delay: Option<Duration> = None;
     let (status, resp_body) = {
         let mut st = state.lock().unwrap();
+        if method == "GET"
+            && let Some(rest) = path.strip_prefix("/admin/members/")
+            && let Ok(pid) = rest.parse::<u32>()
+        {
+            if let Some(skip) = st.members_drop_conn.get_mut(&(node, pid)) {
+                if *skip > 0 {
+                    *skip -= 1;
+                } else {
+                    return;
+                }
+            }
+            if let Some((skip, dur)) = st.members_reply_delay.get_mut(&(node, pid)) {
+                if *skip > 0 {
+                    *skip -= 1;
+                } else {
+                    reply_delay = Some(*dur);
+                }
+            }
+        }
         match method {
             "GET" => {
                 if path == "/admin/node" {
@@ -897,6 +921,16 @@ fn serve_conn(node: u16, mut stream: TcpStream, state: &Arc<Mutex<FleetState>>) 
             _ => (405, "{\"detail\":\"method not allowed\"}".to_string()),
         }
     };
+
+    if let Some(dur) = reply_delay {
+        let until = std::time::Instant::now() + dur;
+        while std::time::Instant::now() < until && !stop.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+    }
 
     let reason = match status {
         200 => "OK",
@@ -2053,5 +2087,181 @@ fn move_cancel_waits_for_settling_primary_and_durable_view_quorum() {
             })
             .count();
         assert_eq!(drops_p2, 0);
+    }
+}
+
+#[test]
+fn move_and_cancel_report_refused_on_delayed_deadline_and_connect_on_transport_error() {
+    let setup_learner_fleet = |cluster_id: u64, catch_up_polls: usize| {
+        let fleet = MockFleet::start(cluster_id, 4);
+        {
+            let mut st = fleet.state.lock().unwrap();
+            st.add_partition(0, &[0, 1, 2], 1);
+            let p0 = st.partitions.get_mut(&0).unwrap();
+            p0.view = 2;
+            p0.durable_view_polls_left = 100;
+            p0.learners.insert(
+                3,
+                MockLearner {
+                    stint: 101,
+                    replace: Some((0, 0)),
+                    catch_up_polls_left: catch_up_polls,
+                    needs_views: BTreeSet::new(),
+                    views_rebuilt: BTreeSet::new(),
+                },
+            );
+        }
+        fleet
+    };
+
+    // 1. Cancel wait loop: overall deadline expires *inside* primary's
+    // `GET /admin/members/0` reply (delayed 300ms past a 120ms `--timeout`).
+    {
+        let fleet = setup_learner_fleet(7011, 0);
+        fleet
+            .state
+            .lock()
+            .unwrap()
+            .members_reply_delay
+            .insert((1, 0), (1, Duration::from_millis(300)));
+        let (code, _, stderr) = err_ctl(&[
+            "--addr",
+            fleet.addr(1),
+            "move",
+            "0",
+            "0",
+            "3",
+            "--at",
+            fleet.addr(3),
+            "--cancel",
+            "--timeout",
+            "120ms",
+        ]);
+        assert_eq!(
+            code, 1,
+            "deadline inside cancel primary poll must exit 1: {stderr}"
+        );
+        assert!(stderr.contains("timed out"), "{stderr}");
+        let st = fleet.state.lock().unwrap();
+        assert!(st.partitions[&0].learners.contains_key(&3));
+        assert!(st.post_log.is_empty());
+    }
+
+    // 2. Cancel wait loop: overall deadline expires *inside* target learner's
+    // `GET /admin/members/0` reply (must report timed-out exit 1, never false Done).
+    {
+        let fleet = setup_learner_fleet(7012, 0);
+        fleet
+            .state
+            .lock()
+            .unwrap()
+            .members_reply_delay
+            .insert((3, 0), (0, Duration::from_millis(300)));
+        let (code, _, stderr) = err_ctl(&[
+            "--addr",
+            fleet.addr(1),
+            "move",
+            "0",
+            "0",
+            "3",
+            "--at",
+            fleet.addr(3),
+            "--cancel",
+            "--timeout",
+            "120ms",
+        ]);
+        assert_eq!(
+            code, 1,
+            "deadline inside cancel learner poll must exit 1: {stderr}"
+        );
+        assert!(stderr.contains("timed out"), "{stderr}");
+        let st = fleet.state.lock().unwrap();
+        assert!(st.partitions[&0].learners.contains_key(&3));
+        assert!(st.post_log.is_empty());
+    }
+
+    // 3. Normal move wait loop: overall deadline expires *inside* primary's
+    // `GET /admin/members/0` reply while waiting on learner catch-up.
+    {
+        let fleet = setup_learner_fleet(7013, 100);
+        fleet
+            .state
+            .lock()
+            .unwrap()
+            .members_reply_delay
+            .insert((1, 0), (2, Duration::from_millis(300)));
+        let (code, _, stderr) = err_ctl(&[
+            "--addr",
+            fleet.addr(1),
+            "move",
+            "0",
+            "0",
+            "3",
+            "--at",
+            fleet.addr(3),
+            "--timeout",
+            "120ms",
+        ]);
+        assert_eq!(
+            code, 1,
+            "deadline inside move wait poll must exit 1: {stderr}"
+        );
+        assert!(stderr.contains("timed out"), "{stderr}");
+    }
+
+    // 4a. Real transport error before deadline (closed port) must still exit 3.
+    {
+        let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead.local_addr().unwrap().to_string();
+        drop(dead);
+        let (code, _, stderr) = err_ctl(&[
+            "--addr",
+            &dead_addr,
+            "move",
+            "0",
+            "0",
+            "3",
+            "--at",
+            &dead_addr,
+            "--cancel",
+            "--timeout",
+            "5s",
+        ]);
+        assert_eq!(
+            code, 3,
+            "connection refused before deadline must exit 3: {stderr}"
+        );
+    }
+
+    // 4b. Real mid-cancel transport error before deadline (EOF / dropped
+    // connection from target learner) must still exit 3.
+    {
+        let fleet = setup_learner_fleet(7014, 0);
+        fleet
+            .state
+            .lock()
+            .unwrap()
+            .members_drop_conn
+            .insert((3, 0), 0);
+        let (code, _, stderr) = err_ctl(&[
+            "--addr",
+            fleet.addr(1),
+            "move",
+            "0",
+            "0",
+            "3",
+            "--at",
+            fleet.addr(3),
+            "--cancel",
+            "--timeout",
+            "5s",
+        ]);
+        assert_eq!(
+            code, 3,
+            "mid-cancel dropped connection before deadline must exit 3: {stderr}"
+        );
+        let st = fleet.state.lock().unwrap();
+        assert!(st.partitions[&0].learners.contains_key(&3));
+        assert!(st.post_log.is_empty());
     }
 }

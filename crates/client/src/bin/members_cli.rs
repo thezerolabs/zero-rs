@@ -40,6 +40,33 @@ pub(crate) fn http_err_code(status: u16) -> i32 {
     }
 }
 
+pub(crate) fn sleep_bounded(dur: Duration, deadline: Instant) {
+    let now = Instant::now();
+    if now < deadline {
+        std::thread::sleep(dur.min(deadline - now));
+    }
+}
+
+fn format_io_err(addr: &str, action: &str, e: &io::Error) -> String {
+    if matches!(
+        e.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    ) {
+        format!("timed out contacting {addr}")
+    } else {
+        format!("{action} {addr}: {e}")
+    }
+}
+
+/// Returns true when a transport error represents overall deadline expiry
+/// (either `deadline` has passed or the socket timeout clipped to the remaining
+/// deadline fired). Real transport errors occurring before `deadline` (such as
+/// `ConnectionRefused` or unexpected EOF) return `false`.
+pub(crate) fn is_deadline_timeout(err: &(i32, String), deadline: Instant) -> bool {
+    err.0 == EXIT_CONNECT
+        && (Instant::now() >= deadline || err.1.starts_with("timed out contacting "))
+}
+
 const MEMBERSHIP_SUBCOMMANDS: &[&str] = &[
     "members",
     "add",
@@ -257,20 +284,20 @@ impl HttpClient {
             let mut stream = zero_rs_client::rustls::StreamOwned::new(conn, sock);
             stream
                 .write_all(&req)
-                .map_err(|e| format!("writing request to {addr}: {e}"))?;
+                .map_err(|e| format_io_err(addr, "writing request to", &e))?;
             stream
                 .flush()
-                .map_err(|e| format!("flushing request to {addr}: {e}"))?;
+                .map_err(|e| format_io_err(addr, "flushing request to", &e))?;
             return read_http_reply(&mut stream, addr);
         }
 
         let mut stream = sock;
         stream
             .write_all(&req)
-            .map_err(|e| format!("writing request to {addr}: {e}"))?;
+            .map_err(|e| format_io_err(addr, "writing request to", &e))?;
         stream
             .flush()
-            .map_err(|e| format!("flushing request to {addr}: {e}"))?;
+            .map_err(|e| format_io_err(addr, "flushing request to", &e))?;
         read_http_reply(&mut stream, addr)
     }
 
@@ -349,9 +376,19 @@ impl HttpClient {
         let poll_path = format!("/admin/commands/{cmd_id}");
         let mut backoff = Duration::from_millis(10);
         loop {
-            let status_reply = self
-                .request(addr, "GET", &poll_path, None, deadline)
-                .map_err(|e| (EXIT_CONNECT, e))?;
+            let status_reply = match self.request(addr, "GET", &poll_path, None, deadline) {
+                Ok(r) => r,
+                Err(e) => {
+                    let err = (EXIT_CONNECT, e);
+                    if is_deadline_timeout(&err, deadline) {
+                        return Err((
+                            EXIT_REFUSED,
+                            format!("timed out waiting for command {cmd_id} on {addr}"),
+                        ));
+                    }
+                    return Err(err);
+                }
+            };
             if status_reply.status != 200 {
                 return Err((
                     http_err_code(status_reply.status),
@@ -366,13 +403,13 @@ impl HttpClient {
                 .map_err(|e| (EXIT_REFUSED, format!("{addr} GET {poll_path}: {e}")))?;
             match val.str_field("status") {
                 Some("pending") => {
+                    sleep_bounded(backoff, deadline);
                     if Instant::now() >= deadline {
                         return Err((
                             EXIT_REFUSED,
                             format!("timed out waiting for command {cmd_id} on {addr}"),
                         ));
                     }
-                    std::thread::sleep(backoff);
                     backoff = (backoff * 2).min(Duration::from_millis(100));
                 }
                 Some("done") | Some("refused") => return Ok(val),
@@ -472,10 +509,10 @@ fn connect_addr(addr: &str, timeout: Duration) -> Result<TcpStream, String> {
             Err(e) => last_err = Some(e),
         }
     }
-    Err(format!(
-        "connecting to {addr}: {}",
-        last_err.map_or_else(|| "connection failed".to_string(), |e| e.to_string())
-    ))
+    Err(match last_err {
+        Some(e) => format_io_err(addr, "connecting to", &e),
+        None => format!("connecting to {addr}: connection failed"),
+    })
 }
 
 fn host_header(addr: &str) -> &str {
@@ -501,7 +538,7 @@ fn read_bounded_line(
         .by_ref()
         .take((max_bytes + 1) as u64)
         .read_line(&mut line)
-        .map_err(|e| format!("reading {what} from {addr}: {e}"))?;
+        .map_err(|e| format_io_err(addr, &format!("reading {what} from"), &e))?;
     if n > max_bytes || (n == max_bytes && !line.ends_with('\n')) {
         return Err(format!("{addr}: {what} exceeded maximum length"));
     }
@@ -570,14 +607,14 @@ fn read_http_reply(stream: &mut impl Read, addr: &str) -> Result<HttpReply, Stri
         let mut buf = vec![0u8; len];
         reader
             .read_exact(&mut buf)
-            .map_err(|e| format!("reading response body from {addr}: {e}"))?;
+            .map_err(|e| format_io_err(addr, "reading response body from", &e))?;
         buf
     } else {
         let mut buf = Vec::new();
         reader
             .take((MAX_HTTP_RESPONSE + 1) as u64)
             .read_to_end(&mut buf)
-            .map_err(|e| format!("reading response body from {addr}: {e}"))?;
+            .map_err(|e| format_io_err(addr, "reading response body from", &e))?;
         if buf.len() > MAX_HTTP_RESPONSE {
             return Err(format!("{addr}: response body exceeded maximum size"));
         }
@@ -619,11 +656,11 @@ fn read_chunked(reader: &mut impl BufRead, addr: &str) -> Result<Vec<u8>, String
         out.resize(start + size, 0);
         reader
             .read_exact(&mut out[start..])
-            .map_err(|e| format!("reading chunk body from {addr}: {e}"))?;
+            .map_err(|e| format_io_err(addr, "reading chunk body from", &e))?;
         let mut crlf = [0u8; 2];
         reader
             .read_exact(&mut crlf)
-            .map_err(|e| format!("reading chunk terminator from {addr}: {e}"))?;
+            .map_err(|e| format_io_err(addr, "reading chunk terminator from", &e))?;
         if crlf != *b"\r\n" {
             return Err(format!("{addr}: invalid chunk terminator"));
         }
@@ -1103,7 +1140,7 @@ pub(crate) fn resolve_primary(
             Err(err) => {
                 // Propagate credential errors immediately; otherwise scan other
                 // known members if the redirected leader died.
-                if err.0 == EXIT_CREDENTIAL || Instant::now() >= deadline {
+                if err.0 == EXIT_CREDENTIAL || is_deadline_timeout(&err, deadline) {
                     return match last_snap {
                         Some(prev) if err.0 != EXIT_CREDENTIAL => Ok(prev),
                         _ => Err(err),
@@ -1114,6 +1151,9 @@ pub(crate) fn resolve_primary(
                     if alt == &current_addr {
                         continue;
                     }
+                    if Instant::now() >= deadline {
+                        break;
+                    }
                     if let Ok(s) = client.get_members(alt, partition, deadline) {
                         recovered = Some((alt.clone(), s));
                         break;
@@ -1123,7 +1163,13 @@ pub(crate) fn resolve_primary(
                     current_addr = alt;
                     s
                 } else {
-                    std::thread::sleep(Duration::from_millis(50));
+                    sleep_bounded(Duration::from_millis(50), deadline);
+                    if Instant::now() >= deadline {
+                        return match last_snap {
+                            Some(prev) => Ok(prev),
+                            None => Err(err),
+                        };
+                    }
                     continue;
                 }
             }
@@ -1159,7 +1205,7 @@ pub(crate) fn resolve_primary(
                     current_addr = next_addr;
                     hops = hops.saturating_add(1);
                     if hops > 4 {
-                        std::thread::sleep(Duration::from_millis(25));
+                        sleep_bounded(Duration::from_millis(25), deadline);
                     }
                     continue;
                 }
@@ -1175,6 +1221,9 @@ pub(crate) fn resolve_primary(
             if admin == &current_addr {
                 continue;
             }
+            if Instant::now() >= deadline {
+                break;
+            }
             if let Ok(other) = client.get_members(admin, partition, deadline)
                 && other.str_field("state") == Some("active")
                 && other.str_field("consensus_role") == Some("primary")
@@ -1184,10 +1233,10 @@ pub(crate) fn resolve_primary(
             }
         }
         last_snap = Some((current_addr.clone(), snap.clone()));
+        sleep_bounded(Duration::from_millis(50), deadline);
         if Instant::now() >= deadline {
             return Ok((current_addr, snap));
         }
-        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -1729,8 +1778,17 @@ pub(crate) fn submit_change_following_leader(
     deadline: Instant,
 ) -> Result<(String, JsonVal), (i32, String)> {
     let mut addr = start_addr.to_string();
-    for _ in 0..10 {
-        let res = client.submit_and_wait(&addr, "/admin/members/change", body, deadline)?;
+    for attempt in 0..10 {
+        let res = match client.submit_and_wait(&addr, "/admin/members/change", body, deadline) {
+            Ok(r) => r,
+            Err(err) if attempt > 0 && is_deadline_timeout(&err, deadline) => {
+                return Err((
+                    EXIT_REFUSED,
+                    format!("timed out waiting for primary for partition {partition}"),
+                ));
+            }
+            Err(err) => return Err(err),
+        };
         if res.str_field("status") == Some("done") {
             return Ok((addr, res));
         }
@@ -1739,16 +1797,29 @@ pub(crate) fn submit_change_following_leader(
             if let Some(leader_admin) = res.str_field("leader_admin")
                 && leader_admin != addr
             {
-                let _ = client.get_node(leader_admin, deadline)?;
+                match client.get_node(leader_admin, deadline) {
+                    Ok(_) => {}
+                    Err(err) if is_deadline_timeout(&err, deadline) => {
+                        return Err((
+                            EXIT_REFUSED,
+                            format!("timed out waiting for primary for partition {partition}"),
+                        ));
+                    }
+                    Err(err) => return Err(err),
+                }
                 addr = leader_admin.to_string();
                 continue;
             }
-            if Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(50));
-                if let Ok((next_addr, _)) = resolve_primary(client, &addr, partition, deadline) {
-                    addr = next_addr;
-                    continue;
-                }
+            sleep_bounded(Duration::from_millis(50), deadline);
+            if Instant::now() >= deadline {
+                return Err((
+                    EXIT_REFUSED,
+                    format!("timed out waiting for primary for partition {partition}"),
+                ));
+            }
+            if let Ok((next_addr, _)) = resolve_primary(client, &addr, partition, deadline) {
+                addr = next_addr;
+                continue;
             }
         }
         let detail = res
@@ -1828,13 +1899,23 @@ fn wait_for_epoch_and_condition(
                 }
             }
             Err(e) => {
+                let expired = is_deadline_timeout(&e, deadline);
                 last_state = format!("last error from {addr}: {}", e.1);
                 idle_primary_polls = 0;
                 if addr != start_addr {
                     addr = start_addr.to_string();
                 }
+                if expired {
+                    return Err((
+                        EXIT_REFUSED,
+                        format!(
+                            "timed out waiting for partition {partition} to adopt epoch >= {min_epoch} ({last_state})"
+                        ),
+                    ));
+                }
             }
         }
+        sleep_bounded(Duration::from_millis(30), deadline);
         if Instant::now() >= deadline {
             return Err((
                 EXIT_REFUSED,
@@ -1843,7 +1924,6 @@ fn wait_for_epoch_and_condition(
                 ),
             ));
         }
-        std::thread::sleep(Duration::from_millis(30));
     }
 }
 
@@ -2001,7 +2081,7 @@ pub(crate) fn drop_change_on_primary(
 ) -> Result<JsonVal, (i32, String)> {
     let body = format!("{{\"partition\":{partition},\"expected\":{expected_json}}}");
     let mut cur_addr = start_addr.to_string();
-    for _ in 0..16 {
+    for attempt in 0..16 {
         let r = match client.submit_and_wait(
             &cur_addr,
             "/admin/members/drop-change",
@@ -2011,7 +2091,15 @@ pub(crate) fn drop_change_on_primary(
             Ok(v) => v,
             Err((EXIT_CREDENTIAL, msg)) => return Err((EXIT_CREDENTIAL, msg)),
             Err(err) => {
-                if Instant::now() >= deadline {
+                if is_deadline_timeout(&err, deadline) {
+                    if attempt > 0 {
+                        return Err((
+                            EXIT_REFUSED,
+                            format!(
+                                "timed out waiting for primary to drop change on partition {partition}"
+                            ),
+                        ));
+                    }
                     return Err(err);
                 }
                 if let Ok((next_addr, _)) = resolve_primary(client, start_addr, partition, deadline)
@@ -2026,7 +2114,15 @@ pub(crate) fn drop_change_on_primary(
             return Ok(r);
         }
         let reason = r.str_field("reason").unwrap_or("refused");
-        if reason == "not_primary" && Instant::now() < deadline {
+        if reason == "not_primary" {
+            if Instant::now() >= deadline {
+                return Err((
+                    EXIT_REFUSED,
+                    format!(
+                        "timed out waiting for primary to drop change on partition {partition}"
+                    ),
+                ));
+            }
             if let Some(leader_admin) = r.str_field("leader_admin")
                 && leader_admin != cur_addr
                 && client.get_node(leader_admin, deadline).is_ok()
@@ -2034,7 +2130,15 @@ pub(crate) fn drop_change_on_primary(
                 cur_addr = leader_admin.to_string();
                 continue;
             }
-            std::thread::sleep(Duration::from_millis(50));
+            sleep_bounded(Duration::from_millis(50), deadline);
+            if Instant::now() >= deadline {
+                return Err((
+                    EXIT_REFUSED,
+                    format!(
+                        "timed out waiting for primary to drop change on partition {partition}"
+                    ),
+                ));
+            }
             if let Ok((next_addr, _)) = resolve_primary(client, &cur_addr, partition, deadline) {
                 cur_addr = next_addr;
                 continue;
@@ -2156,57 +2260,64 @@ fn wait_for_epoch_on_admins(
         let mut saw_progress_or_pending = false;
         let len = addrs.len().max(1);
         for step in 0..len {
+            if Instant::now() >= deadline {
+                break;
+            }
             let pos = (idx + step) % len;
             let Some(addr) = addrs.get(pos).cloned() else {
                 continue;
             };
-            if let Ok(snap) = client.get_members(&addr, partition, deadline) {
-                if let Some(rec) = snap.get("record")
-                    && let Ok(members) = parse_members_from_record(rec)
-                {
-                    for m in &members {
-                        if let Some(a) = m.addr("admin")
-                            && !addrs.iter().any(|cur| cur == a)
-                        {
-                            addrs.push(a.to_string());
-                        }
-                    }
-                    let ep = snap.u32_field("epoch").unwrap_or(0);
-                    let durable = snap.u32_field("durable_epoch").unwrap_or(0);
-                    if ep >= min_epoch && durable >= min_epoch && check(&members) {
-                        let cluster = snap.u64_field("cluster");
-                        let members_with_admin =
-                            members.iter().filter(|m| m.addr("admin").is_some()).count();
-                        if members_with_admin >= quorum(members.len()) {
-                            let (have, need) = count_durable_epoch(
-                                client, partition, cluster, min_epoch, &members, deadline,
-                            );
-                            if have >= need {
-                                return Ok(snap);
-                            }
-                        } else {
-                            chosen_snap = Some(snap);
-                            break;
-                        }
-                        saw_progress_or_pending = true;
-                    } else if ep >= min_epoch
-                        || snap
-                            .get("pending")
-                            .is_some_and(|v| !matches!(v, JsonVal::Null))
-                        || snap
-                            .get("open_entry")
-                            .is_some_and(|v| !matches!(v, JsonVal::Null))
+            match client.get_members(&addr, partition, deadline) {
+                Ok(snap) => {
+                    if let Some(rec) = snap.get("record")
+                        && let Ok(members) = parse_members_from_record(rec)
                     {
-                        saw_progress_or_pending = true;
-                    } else if snap.str_field("consensus_role") == Some("primary") {
-                        idle_primary_addr = Some(addr.clone());
+                        for m in &members {
+                            if let Some(a) = m.addr("admin")
+                                && !addrs.iter().any(|cur| cur == a)
+                            {
+                                addrs.push(a.to_string());
+                            }
+                        }
+                        let ep = snap.u32_field("epoch").unwrap_or(0);
+                        let durable = snap.u32_field("durable_epoch").unwrap_or(0);
+                        if ep >= min_epoch && durable >= min_epoch && check(&members) {
+                            let cluster = snap.u64_field("cluster");
+                            let members_with_admin =
+                                members.iter().filter(|m| m.addr("admin").is_some()).count();
+                            if members_with_admin >= quorum(members.len()) {
+                                let (have, need) = count_durable_epoch(
+                                    client, partition, cluster, min_epoch, &members, deadline,
+                                );
+                                if have >= need {
+                                    return Ok(snap);
+                                }
+                            } else {
+                                chosen_snap = Some(snap);
+                                break;
+                            }
+                            saw_progress_or_pending = true;
+                        } else if ep >= min_epoch
+                            || snap
+                                .get("pending")
+                                .is_some_and(|v| !matches!(v, JsonVal::Null))
+                            || snap
+                                .get("open_entry")
+                                .is_some_and(|v| !matches!(v, JsonVal::Null))
+                        {
+                            saw_progress_or_pending = true;
+                        } else if snap.str_field("consensus_role") == Some("primary") {
+                            idle_primary_addr = Some(addr.clone());
+                        }
+                    }
+                    if let Some(leader_admin) = snap.str_field("leader_admin")
+                        && !addrs.iter().any(|cur| cur == leader_admin)
+                    {
+                        addrs.push(leader_admin.to_string());
                     }
                 }
-                if let Some(leader_admin) = snap.str_field("leader_admin")
-                    && !addrs.iter().any(|cur| cur == leader_admin)
-                {
-                    addrs.push(leader_admin.to_string());
-                }
+                Err(err) if is_deadline_timeout(&err, deadline) => break,
+                Err(_) => {}
             }
         }
         if let Some(snap) = chosen_snap {
@@ -2225,6 +2336,7 @@ fn wait_for_epoch_on_admins(
             idle_primary_polls = 0;
         }
         idx = idx.wrapping_add(1);
+        sleep_bounded(Duration::from_millis(50), deadline);
         if Instant::now() >= deadline {
             return Err((
                 EXIT_REFUSED,
@@ -2234,7 +2346,6 @@ fn wait_for_epoch_on_admins(
                 ),
             ));
         }
-        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
