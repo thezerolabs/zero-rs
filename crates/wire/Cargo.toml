@@ -11,6 +11,5 @@ repository.workspace = true
 zr-base.workspace = true
 zr-gateway.workspace = true
 zr-core.workspace = true
-zr-base.workspace = true
 bytes.workspace = true
 aws-lc-rs.workspace = true

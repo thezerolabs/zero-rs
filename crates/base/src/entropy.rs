@@ -50,7 +50,10 @@ pub trait Entropy: Send + Sync {
     fn fill_bytes(&self, dest: &mut [u8]) -> Result<(), EntropyError>;
 
     /// Draws a fixed-size array of random bytes.
-    fn array<const N: usize>(&self) -> Result<[u8; N], EntropyError> {
+    fn array<const N: usize>(&self) -> Result<[u8; N], EntropyError>
+    where
+        Self: Sized,
+    {
         let mut buf = [0u8; N];
         self.fill_bytes(&mut buf)?;
         Ok(buf)
@@ -58,12 +61,16 @@ pub trait Entropy: Send + Sync {
 
     /// Draws a random `u64`.
     fn next_u64(&self) -> Result<u64, EntropyError> {
-        Ok(u64::from_le_bytes(self.array::<8>()?))
+        let mut buf = [0u8; 8];
+        self.fill_bytes(&mut buf)?;
+        Ok(u64::from_le_bytes(buf))
     }
 
     /// Draws a random `u128`.
     fn next_u128(&self) -> Result<u128, EntropyError> {
-        Ok(u128::from_le_bytes(self.array::<16>()?))
+        let mut buf = [0u8; 16];
+        self.fill_bytes(&mut buf)?;
+        Ok(u128::from_le_bytes(buf))
     }
 }
 

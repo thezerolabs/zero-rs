@@ -777,8 +777,10 @@ impl UringRecvRing {
             ));
         }
         let entries = sq_entries.max(16).next_power_of_two();
-        let mut ring = IoUring::new(entries)?;
+        // Declare `pool` before `ring` so on any early error return `ring` is
+        // dropped (closed) strictly before `pool` frees its backing allocation.
         let pool = ProvidedBufPool::new(config)?;
+        let mut ring = IoUring::new(entries)?;
 
         let base_ptr = pool.inner.backing.slot_ptr(0);
         let provide = opcode::ProvideBuffers::new(
@@ -977,15 +979,22 @@ impl UringRecvRing {
             // by a dropped `BufLease` (no user reference exists), is backed by
             // `self.pool` which outlives `self.ring`, and is contiguous in the
             // backing allocation.
-            let push_res = unsafe {
+            let push_err: Option<io::Error> = unsafe {
                 if self.ring.submission().push(&sqe).is_err() {
-                    self.ring.submit()?;
-                    self.ring.submission().push(&sqe)
+                    match self.ring.submit() {
+                        Ok(_) => self
+                            .ring
+                            .submission()
+                            .push(&sqe)
+                            .err()
+                            .map(|_| io::Error::other("io_uring submission queue full")),
+                        Err(err) => Some(err),
+                    }
                 } else {
-                    Ok(())
+                    None
                 }
             };
-            if push_res.is_err() {
+            if let Some(err) = push_err {
                 // Roll back this run and every remaining unsubmitted slot.
                 let mut st = self.pool.inner.lock_state();
                 for offset in 0..run_len {
@@ -997,7 +1006,7 @@ impl UringRecvRing {
                 for &rem in &to_provide[i + usize::from(run_len)..] {
                     st.pending_replenish.push(rem);
                 }
-                return Err(io::Error::other("io_uring submission queue full"));
+                return Err(err);
             }
             submitted_slots += usize::from(run_len);
             i += usize::from(run_len);
