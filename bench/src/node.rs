@@ -114,10 +114,11 @@ impl NodePlacement {
         if trimmed.eq_ignore_ascii_case("ring") {
             return Self::validate_ring(3, nodes, partitions);
         }
-        if let Some(rest) = trimmed
-            .strip_prefix("ring:")
-            .or_else(|| trimmed.strip_prefix("RING:"))
+        if trimmed
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ring:"))
         {
+            let rest = &trimmed[5..];
             let replicas: usize = rest.trim().parse().map_err(|_| {
                 format!("--placement {spec}: expected an odd replica count after ring:")
             })?;
@@ -140,7 +141,7 @@ impl NodePlacement {
                         raw_id.trim()
                     )
                 })?;
-                if usize::from(id) >= nodes {
+                if id == u16::MAX || usize::from(id) >= nodes {
                     return Err(format!(
                         "--placement {spec}: node {id} in partition {p_idx} is out of range for \
                          {nodes} peers"
@@ -302,12 +303,17 @@ impl NodeOptions {
             Some(text) => addresses("peers", text),
             None => panic!("--peers: the addresses the nodes listen at for each other, by number"),
         };
+        assert!(
+            peers.len() <= usize::from(u16::MAX),
+            "--peers: at most {} nodes are supported",
+            u16::MAX
+        );
         let id: u16 = match args.get("id") {
             Some(_) => args.num("id", 0),
             None => panic!("--id: the number of this node in the group, from 0"),
         };
         assert!(
-            usize::from(id) < peers.len(),
+            id != u16::MAX && usize::from(id) < peers.len(),
             "--id {id}: --peers lists {} nodes, numbered from 0",
             peers.len()
         );
@@ -376,6 +382,10 @@ impl NodeOptions {
                 list.len(),
                 peers.len()
             );
+            assert!(
+                list.iter().all(|a| a.port() != 0),
+                "--client-addrs: every address must carry a non-zero port"
+            );
             list
         });
         let rdma = RdmaConfig {
@@ -410,11 +420,20 @@ impl NodeOptions {
     /// Computes the ordered member list of every partition `0..self.partitions`
     /// under [`Self::placement`].
     pub fn partition_members(&self) -> io::Result<Vec<Vec<u16>>> {
+        if self.peers.len() > usize::from(u16::MAX) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many peers for node ids",
+            ));
+        }
         let all: Vec<u16> = (0..self.peers.len())
             .map(|i| {
-                u16::try_from(i).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "too many peers for node ids")
-                })
+                u16::try_from(i)
+                    .ok()
+                    .filter(|&n| n != u16::MAX)
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "too many peers for node ids")
+                    })
             })
             .collect::<io::Result<Vec<_>>>()?;
         match &self.placement {
@@ -586,7 +605,8 @@ impl Node {
             .client_addrs
             .as_ref()
             .and_then(|addrs| addrs.get(usize::from(me)).copied())
-            .or(options.listen);
+            .or(options.listen)
+            .filter(|a| a.port() != 0);
 
         let (runtime, server) = match &options.placement {
             NodePlacement::Full => {
@@ -615,6 +635,14 @@ impl Node {
                         return Err(e);
                     }
                 };
+                let actual_client = server
+                    .as_ref()
+                    .and_then(|s| s.addr(Protocol::Native))
+                    .or(my_client_hint)
+                    .filter(|a| a.port() != 0);
+                if let (Some(admin), Some(client)) = (runtime.admin(), actual_client) {
+                    admin.set_listener_addresses(Some(client.to_string()), None);
+                }
                 (runtime, server)
             }
             NodePlacement::Ring { .. } | NodePlacement::Explicit(_) => {
@@ -633,12 +661,18 @@ impl Node {
                             part_members
                                 .iter()
                                 .map(|&nid| {
-                                    let peer = options.peers[usize::from(nid)].to_string();
+                                    let peer = if nid == me {
+                                        my_peer
+                                    } else {
+                                        options.peers[usize::from(nid)]
+                                    }
+                                    .to_string();
                                     let client = options
                                         .client_addrs
                                         .as_ref()
-                                        .and_then(|a| a.get(usize::from(nid)))
-                                        .map(ToString::to_string);
+                                        .and_then(|a| a.get(usize::from(nid)).copied())
+                                        .filter(|a| a.port() != 0)
+                                        .map(|a| a.to_string());
                                     FleetMember::new(nid, peer, client, None)
                                         .map_err(|e| io::Error::other(format!("node {me}: {e}")))
                                 })
@@ -684,7 +718,8 @@ impl Node {
                 let actual_client = server
                     .as_ref()
                     .and_then(|s| s.addr(Protocol::Native))
-                    .or(my_client_hint);
+                    .or(my_client_hint)
+                    .filter(|a| a.port() != 0);
                 if let (Some(admin), Some(client)) = (runtime.admin(), actual_client) {
                     admin.set_listener_addresses(Some(client.to_string()), None);
                 }
@@ -717,6 +752,7 @@ impl Node {
                                     .client_addrs
                                     .as_ref()
                                     .and_then(|a| a.get(usize::from(nid)).copied())
+                                    .filter(|a| a.port() != 0)
                             };
                             if let Some(c) = client_opt {
                                 addrs.push(MemberAddress {
@@ -1163,5 +1199,36 @@ mod tests {
             "--client-addrs",
             "127.0.0.1:8001,127.0.0.1:8002",
         ]);
+    }
+
+    #[test]
+    #[should_panic(expected = "non-zero port")]
+    fn zero_port_in_client_addrs_is_refused() {
+        options(&[
+            "node",
+            "--id",
+            "0",
+            "--peers",
+            PEERS,
+            "--client-addrs",
+            "127.0.0.1:8001,127.0.0.1:0,127.0.0.1:8003",
+        ]);
+    }
+
+    #[test]
+    fn mixed_case_ring_prefix_is_accepted() {
+        let peers4 = peer_list(4);
+        let opts = options(&[
+            "node",
+            "--id",
+            "0",
+            "--peers",
+            &peers4,
+            "--partitions",
+            "4",
+            "--placement",
+            "Ring:3",
+        ]);
+        assert_eq!(opts.placement, NodePlacement::Ring { replicas: 3 });
     }
 }

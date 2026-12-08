@@ -32,15 +32,15 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use zero_rs_client::{GroupClient, MAX_HOPS, Reply};
-use zr_core::placement::ring;
+use zr_core::placement::{Lists, Marks, plan, ring};
 use zr_core::{
     IdemKey, Lsn, PartitionId, Partitioner, Projection, RefusalCode, RoutingSeed, StoreError,
     Timestamp, ViewBatch, ViewStore,
 };
 use zr_runtime::{
     ActiveMembers, AddressUse, Call, DirStorage, GossipConfig, GroupConfig, Inbound, LinkConfig,
-    Member, MemberAddress, MemberRole, Members, Outcome, PartitionSlotState, PeerLinks,
-    ReplicaConfig, Role, Runtime, TcpLinks,
+    Member, MemberAddress, MemberRole, Members, MembershipError, Outcome, PartitionSlotState,
+    PeerLinks, ReplicaConfig, Role, Runtime, TcpLinks, TransferError,
 };
 use zr_server::{AdminToken, Protocol, Server};
 use zr_testkit::ledger::{Answer, Balance, Command as LedgerCommand, Fact, Ledger, Query};
@@ -198,8 +198,10 @@ fn key_for_partition(partitions: u32, target: PartitionId) -> String {
 struct LiveServerNode {
     id: u16,
     dir: PathBuf,
-    runtime: Runtime<Ledger>,
+    // Declare `server` before `runtime` so implicit Drop order on unwind
+    // shuts down HTTP/native listeners before stopping the runtime.
     server: Server,
+    runtime: Runtime<Ledger>,
     peer_addr: SocketAddr,
     native_addr: SocketAddr,
     admin_addr: SocketAddr,
@@ -247,8 +249,8 @@ impl LiveServerNode {
         Self {
             id,
             dir,
-            runtime,
             server,
+            runtime,
             peer_addr,
             native_addr,
             admin_addr,
@@ -265,6 +267,55 @@ impl LiveServerNode {
     fn shutdown(self) {
         self.server.shutdown();
         self.runtime.shutdown();
+    }
+}
+
+fn transfer_leadership_to(nodes: &[LiveServerNode], partition: PartitionId, target: u16) {
+    let deadline = Instant::now() + SETTLE;
+    let target_idx = nodes
+        .iter()
+        .position(|n| n.id == target)
+        .unwrap_or_else(|| panic!("target node {target} not in fleet"));
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "leadership transfer to node {target} on partition {partition} timed out"
+        );
+        if nodes[target_idx]
+            .active(partition)
+            .is_some_and(|a| a.consensus_role == Role::Primary && a.info.role == MemberRole::Member)
+        {
+            return;
+        }
+        let (p_idx, _) = find_primary(nodes, partition);
+        if nodes[p_idx].id == target {
+            return;
+        }
+        match nodes[p_idx].runtime.transfer_leadership(partition, target) {
+            Ok(_) => {
+                let step_wait = Instant::now() + Duration::from_millis(500);
+                while Instant::now() < step_wait {
+                    if nodes[target_idx].active(partition).is_some_and(|a| {
+                        a.consensus_role == Role::Primary && a.info.role == MemberRole::Member
+                    }) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            }
+            Err(MembershipError::Transfer {
+                error:
+                    TransferError::NotPrimary | TransferError::Busy | TransferError::ChangeInProgress,
+                ..
+            })
+            | Err(MembershipError::Busy(_)) => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => panic!(
+                "unexpected transfer_leadership error on partition {partition} ({} -> {target}): {err}",
+                nodes[p_idx].id
+            ),
+        }
     }
 }
 
@@ -949,26 +1000,50 @@ fn live_zr_ctl_drain_move_rebalance_and_group_client_routing() {
         "{apply_out}"
     );
 
-    // Verify balanced 6-node 6-partition R=3 layout: exactly 3 replicas and 1 primary per node.
+    // Verify balanced 6-node 6-partition R=3 layout: exactly 3 replicas per node.
     let mut rep_counts: BTreeMap<u16, u32> = (0..6).map(|n| (n, 0)).collect();
-    let mut pri_counts: BTreeMap<u16, u32> = (0..6).map(|n| (n, 0)).collect();
-    let mut node5_primary_part = None;
+    let mut final_lists: Vec<Vec<u16>> = Vec::with_capacity(partitions as usize);
     for p in 0..partitions {
-        let (p_idx, act) = find_primary(&nodes, p);
+        let (_, act) = find_primary(&nodes, p);
         assert_eq!(act.info.record.members.len(), replicas);
-        for m in act.info.record.members.iter() {
-            *rep_counts.entry(m.node).or_default() += 1;
+        let ids: Vec<u16> = act.info.record.members.iter().map(|m| m.node).collect();
+        for &nid in &ids {
+            *rep_counts.entry(nid).or_default() += 1;
         }
-        *pri_counts.entry(nodes[p_idx].id).or_default() += 1;
-        if nodes[p_idx].id == 5 {
-            node5_primary_part = Some(p);
-        }
+        final_lists.push(ids);
     }
     for (&nid, &reps) in &rep_counts {
         assert_eq!(
             reps, 3,
             "node {nid} replica count {reps} != 3 after 6-node rebalance: {rep_counts:?}"
         );
+    }
+
+    // Check primary balance; if a non-target backup transiently won a view change
+    // during `rebalance --apply`'s `wait_leader_changed`, settle each partition onto
+    // its canonical planned leader with retry before asserting 1 primary per node.
+    let measure_primaries = |nodes: &[LiveServerNode]| -> (BTreeMap<u16, u32>, Option<u32>) {
+        let mut counts: BTreeMap<u16, u32> = (0..6).map(|n| (n, 0)).collect();
+        let mut n5_part = None;
+        for p in 0..partitions {
+            let (p_idx, _) = find_primary(nodes, p);
+            *counts.entry(nodes[p_idx].id).or_default() += 1;
+            if nodes[p_idx].id == 5 {
+                n5_part = Some(p);
+            }
+        }
+        (counts, n5_part)
+    };
+    let (mut pri_counts, mut node5_primary_part) = measure_primaries(&nodes);
+    if pri_counts.values().any(|&c| c != 1) {
+        let lists = Lists::new(final_lists).unwrap();
+        let canonical = plan(cluster_id, &lists, &[0, 1, 2, 3, 4, 5], &[], &Marks::new()).unwrap();
+        for p in 0..partitions {
+            if let Some(target) = canonical.leaders().get(p) {
+                transfer_leadership_to(&nodes, p, target);
+            }
+        }
+        (pri_counts, node5_primary_part) = measure_primaries(&nodes);
     }
     for (&nid, &pris) in &pri_counts {
         assert_eq!(
@@ -1025,6 +1100,14 @@ impl PeerLinks for CutLinks {
             return false;
         }
         self.inner.send(to, version, message)
+    }
+
+    fn set_spin(&self, spin: Duration) {
+        self.inner.set_spin(spin);
+    }
+
+    fn bound_failure_detection(&self, within: Duration) {
+        self.inner.bound_failure_detection(within);
     }
 
     fn versions(&self, into: &mut [u16]) {

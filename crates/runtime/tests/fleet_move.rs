@@ -344,112 +344,103 @@ impl PeerLinks for ObserveLinks {
     }
 }
 
+/// RAII guard that flips `stop` and joins all background worker threads on
+/// drop so a test assertion panic never leaves threads running while nodes
+/// or temporary directories tear down.
+struct ThreadGuard<T> {
+    stop: Arc<AtomicBool>,
+    handles: Vec<std::thread::JoinHandle<T>>,
+}
+
+impl<T> ThreadGuard<T> {
+    fn new(stop: Arc<AtomicBool>, handles: Vec<std::thread::JoinHandle<T>>) -> Self {
+        Self { stop, handles }
+    }
+
+    fn stop_and_collect(&mut self) -> Vec<T> {
+        self.stop.store(true, Ordering::SeqCst);
+        let mut results = Vec::with_capacity(self.handles.len());
+        for handle in self.handles.drain(..) {
+            results.push(
+                handle
+                    .join()
+                    .expect("background test thread exited cleanly"),
+            );
+        }
+        results
+    }
+}
+
+impl<T> Drop for ThreadGuard<T> {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Refusal -> placement Entry bridge for Routes callers
 // ---------------------------------------------------------------------------
 
+/// Decodes a `NotLeader` refusal carrying a `RefusalRoute` TLV into a
+/// placement [`PlacementEntry`] and `own` flag. Returns `None` for cross-
+/// partition mismatches or held-backup refusals without a TLV route so callers
+/// never fabricate synthetic views that outrank real gossip entries.
 fn refusal_to_entry(
     partition: PartitionId,
-    from_node: u16,
-    from_addr: &str,
     refusal: &Refusal,
     routes: &Routes,
 ) -> Option<(PlacementEntry, bool)> {
-    if let Some(route) = refusal.route.as_ref() {
-        let mut members: Vec<PlacementMember> = Vec::with_capacity(route.members.len());
-        for (node, addr) in &route.members {
-            let mut addrs = Vec::new();
-            if !addr.is_empty()
-                && let Ok(a) = PlacementAddress::new(USE_CLIENT, addr)
-            {
-                addrs.push(a);
-            } else if let Some(known) = routes.address(*node)
-                && let Ok(a) = PlacementAddress::new(USE_CLIENT, known)
-            {
-                addrs.push(a);
-            }
-            if !addrs.is_empty() {
-                members.push(PlacementMember::new(*node, 0, addrs).ok()?);
-            }
-        }
-        if members.is_empty()
-            && let Some(leader) = refusal.leader
-            && let Some(addr) = route
-                .address
-                .as_deref()
-                .filter(|a| !a.is_empty())
-                .or_else(|| routes.address(leader))
+    if refusal.partition.is_some_and(|p| p != partition) {
+        return None;
+    }
+    let route = refusal.route.as_ref()?;
+    let mut members: Vec<PlacementMember> = Vec::with_capacity(route.members.len());
+    for (node, addr) in &route.members {
+        let resolved = if !addr.is_empty() {
+            Some(addr.as_str())
+        } else if refusal.leader == Some(*node)
+            && let Some(leader_addr) = route.address.as_deref().filter(|a| !a.is_empty())
         {
-            let a = PlacementAddress::new(USE_CLIENT, addr).ok()?;
-            members.push(PlacementMember::new(leader, 0, vec![a]).ok()?);
-        }
-        if members.is_empty() {
-            return None;
-        }
-        let leader = refusal
-            .leader
-            .filter(|l| members.iter().any(|m| m.node() == *l));
-        let entry = PlacementEntry::new(
-            refusal.partition.unwrap_or(partition),
-            route.count,
-            route.epoch.unwrap_or(0),
-            leader.and(route.view),
-            leader,
-            members,
-        )
-        .ok()?;
-        return Some((entry, route.own));
-    }
-
-    // Held-backup refusal (`route == None`): preserve known members and advance
-    // the view hint only when the named leader's client address has already
-    // been learned from a `NotLeader` TLV refusal.
-    let leader = refusal.leader.filter(|&l| l != from_node)?;
-    let leader_addr = routes.address(leader)?;
-    let prev = routes.route(partition);
-    let mut node_ids: Vec<u16> = prev.map_or_else(Vec::new, |r| r.members().to_vec());
-    if !node_ids.contains(&from_node) {
-        node_ids.push(from_node);
-    }
-    if !node_ids.contains(&leader) {
-        node_ids.push(leader);
-    }
-    let mut members = Vec::with_capacity(node_ids.len());
-    for n in node_ids {
-        let addr_opt = if n == leader {
             Some(leader_addr)
-        } else if n == from_node {
-            Some(from_addr)
         } else {
-            routes.address(n)
+            routes.address(*node)
         };
-        if let Some(a_str) = addr_opt
+        if let Some(a_str) = resolved
             && let Ok(a) = PlacementAddress::new(USE_CLIENT, a_str)
         {
-            members.push(PlacementMember::new(n, 0, vec![a]).ok()?);
+            members.push(PlacementMember::new(*node, 0, vec![a]).ok()?);
         }
+    }
+    if members.is_empty()
+        && let Some(leader) = refusal.leader
+        && let Some(addr) = route
+            .address
+            .as_deref()
+            .filter(|a| !a.is_empty())
+            .or_else(|| routes.address(leader))
+    {
+        let a = PlacementAddress::new(USE_CLIENT, addr).ok()?;
+        members.push(PlacementMember::new(leader, 0, vec![a]).ok()?);
     }
     if members.is_empty() {
         return None;
     }
-    let (count, epoch, next_view) = match prev {
-        Some(r) => (
-            r.count(),
-            r.epoch(),
-            r.view().map_or(1, |v| v.saturating_add(1)),
-        ),
-        None => (0, 0, 1),
-    };
+    let leader = refusal
+        .leader
+        .filter(|l| members.iter().any(|m| m.node() == *l));
     let entry = PlacementEntry::new(
-        refusal.partition.unwrap_or(partition),
-        count,
-        epoch,
-        Some(next_view),
-        Some(leader),
+        partition,
+        route.count,
+        route.epoch.unwrap_or(0),
+        leader.and(route.view),
+        leader,
         members,
     )
     .ok()?;
-    Some((entry, false))
+    Some((entry, route.own))
 }
 
 // ---------------------------------------------------------------------------
@@ -626,6 +617,52 @@ fn transfer_leadership_off(nodes: &[FleetNode], partition: PartitionId, from_nod
             }
             Err(err) => panic!(
                 "unexpected transfer_leadership error on partition {partition} ({from_node} -> {target}): {err}"
+            ),
+        }
+    }
+}
+
+fn transfer_leadership_to(nodes: &[FleetNode], partition: PartitionId, target: u16) {
+    let deadline = Instant::now() + SETTLE;
+    let target_idx = find_primary_idx_by_node_id(nodes, target);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "leadership transfer to node {target} on partition {partition} timed out"
+        );
+        if nodes[target_idx]
+            .active(partition)
+            .is_some_and(|a| a.consensus_role == Role::Primary && a.info.role == MemberRole::Member)
+        {
+            return;
+        }
+        let (p_idx, _) = find_primary(nodes, partition);
+        if nodes[p_idx].id == target {
+            return;
+        }
+        match nodes[p_idx].runtime.transfer_leadership(partition, target) {
+            Ok(_) => {
+                let step_wait = Instant::now() + Duration::from_millis(500);
+                while Instant::now() < step_wait {
+                    if nodes[target_idx].active(partition).is_some_and(|a| {
+                        a.consensus_role == Role::Primary && a.info.role == MemberRole::Member
+                    }) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            }
+            Err(MembershipError::Transfer {
+                error:
+                    TransferError::NotPrimary | TransferError::Busy | TransferError::ChangeInProgress,
+                ..
+            })
+            | Err(MembershipError::Busy(_)) => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => panic!(
+                "unexpected transfer_leadership error on partition {partition} ({} -> {target}): {err}",
+                nodes[p_idx].id
             ),
         }
     }
@@ -1158,11 +1195,14 @@ fn five_nodes_eight_partitions_moves_under_load_and_six_node_rebalance() {
         })
     };
 
+    let mut sampler_guard = ThreadGuard::new(stop_sampler.clone(), vec![sampler_handle]);
+
     // Start 5 multi-threaded idempotent counter callers, each seeded with ONLY ONE node.
     let stop_load = Arc::new(AtomicBool::new(false));
-    let reached_node5 = Arc::new(AtomicBool::new(false));
+    let reached_node5: Arc<[AtomicBool; 5]> =
+        Arc::new(std::array::from_fn(|_| AtomicBool::new(false)));
     let next_idem = Arc::new(AtomicU64::new(10_000));
-    let mut caller_threads = Vec::with_capacity(5);
+    let mut caller_handles = Vec::with_capacity(5);
     for seed_node in 0..5u16 {
         let stop = stop_load.clone();
         let hit5 = reached_node5.clone();
@@ -1170,7 +1210,7 @@ fn five_nodes_eight_partitions_moves_under_load_and_six_node_rebalance() {
         let sums = expected_sums.clone();
         let book = handle_book.clone();
         let keys_clone = keys.clone();
-        caller_threads.push(std::thread::spawn(move || {
+        caller_handles.push(std::thread::spawn(move || {
             let mut routes = Routes::new(PARTITIONS, vec![client_addr(seed_node)]);
             let seed_addr = client_addr(seed_node);
             // Warm the client address book purely from the single seed node's
@@ -1181,8 +1221,7 @@ fn five_nodes_eight_partitions_moves_under_load_and_six_node_rebalance() {
                         answered(seed_handle.query(keys_clone[p as usize].as_str(), Query::Balance))
                         && r.code == RefusalCode::NotLeader
                         && r.route.is_some()
-                        && let Some((entry, own)) =
-                            refusal_to_entry(p, seed_node, &seed_addr, r, &routes)
+                        && let Some((entry, own)) = refusal_to_entry(p, r, &routes)
                     {
                         routes.learn(&entry, own);
                     }
@@ -1199,16 +1238,23 @@ fn five_nodes_eight_partitions_moves_under_load_and_six_node_rebalance() {
                 let key = &keys_clone[p as usize];
                 let cmd_deadline = Instant::now() + SETTLE;
                 let mut hops_this_round = 0u32;
+                let mut hinted_hop: Option<u16> = None;
 
                 loop {
                     assert!(
                         Instant::now() < cmd_deadline,
                         "caller seeded at n{seed_node} timed out on partition {p} idem={idem}"
                     );
-                    let (target_node_opt, target_addr) = match routes.target(p) {
-                        Target::Leader(n, a) | Target::Member(n, a) => (Some(n), a.to_string()),
-                        Target::Answered(a) | Target::Seed(a) => (None, a.to_string()),
-                        _ => (None, client_addr(seed_node)),
+                    let (target_node_opt, target_addr) = if let Some(h) = hinted_hop.take()
+                        && let Some(a) = routes.address(h)
+                    {
+                        (Some(h), a.to_string())
+                    } else {
+                        match routes.target(p) {
+                            Target::Leader(n, a) | Target::Member(n, a) => (Some(n), a.to_string()),
+                            Target::Answered(a) | Target::Seed(a) => (None, a.to_string()),
+                            _ => (None, client_addr(seed_node)),
+                        }
                     };
                     let handle_opt = {
                         let guard = book.read().unwrap();
@@ -1229,22 +1275,27 @@ fn five_nodes_eight_partitions_moves_under_load_and_six_node_rebalance() {
                             sums[p as usize].fetch_add(1, Ordering::SeqCst);
                             acked += 1;
                             if actual_node == 5 {
-                                hit5.store(true, Ordering::Release);
+                                hit5[usize::from(seed_node)].store(true, Ordering::Release);
                             }
                             break;
                         }
                         Outcome::Refused(ref refusal) if refusal.code == RefusalCode::NotLeader => {
                             redirects += 1;
                             hops_this_round += 1;
-                            let entry_own =
-                                refusal_to_entry(p, actual_node, &target_addr, refusal, &routes);
+                            let entry_own = refusal_to_entry(p, refusal, &routes);
                             let (entry_ref, own) = match &entry_own {
                                 Some((e, o)) => (Some(e), *o),
                                 None => (None, false),
                             };
-                            routes.refused(p, actual_node, &target_addr, entry_ref, own);
+                            let hop = routes.refused(p, actual_node, &target_addr, entry_ref, own);
+                            hinted_hop = hop.or_else(|| {
+                                refusal.leader.filter(|&l| {
+                                    l != actual_node && routes.address(l).is_some()
+                                })
+                            });
                             if hops_this_round > MAX_HOPS {
                                 // During an active view change / leadership transfer, back off briefly.
+                                hinted_hop = None;
                                 hops_this_round = 0;
                                 std::thread::sleep(Duration::from_millis(10));
                             }
@@ -1270,6 +1321,7 @@ fn five_nodes_eight_partitions_moves_under_load_and_six_node_rebalance() {
             (routes, acked, redirects)
         }));
     }
+    let mut caller_guard = ThreadGuard::new(stop_load.clone(), caller_handles);
 
     // Let callers warm up and discover primaries across all 8 partitions.
     wait_for(
@@ -1384,19 +1436,7 @@ fn five_nodes_eight_partitions_moves_under_load_and_six_node_rebalance() {
         let Some(target) = rebalance_plan.leaders().get(p) else {
             continue;
         };
-        let (p_idx, _) = find_primary(&nodes, p);
-        if nodes[p_idx].id != target {
-            let _ = nodes[p_idx].runtime.transfer_leadership(p, target);
-            wait_for(
-                &format!("partition {p} primary moves to planned leader n{target}"),
-                || {
-                    let t_idx = find_primary_idx_by_node_id(&nodes, target);
-                    nodes[t_idx].active(p).is_some_and(|a| {
-                        a.consensus_role == Role::Primary && a.info.role == MemberRole::Member
-                    })
-                },
-            );
-        }
+        transfer_leadership_to(&nodes, p, target);
     }
 
     // Verify balanced replica counts (24 replicas / 6 nodes == 4 each) and primary bounds (1..=2).
@@ -1423,29 +1463,28 @@ fn five_nodes_eight_partitions_moves_under_load_and_six_node_rebalance() {
         );
     }
 
-    // Wait deterministically for single-seed callers to discover and reach node 5
+    // Wait deterministically for ALL 5 single-seed callers to discover and reach node 5
     // via `NotLeader` TLV redirects after rebalance before stopping load.
     wait_for(
-        "single-seed callers discover and route to node 5 after rebalance",
-        || reached_node5.load(Ordering::Acquire),
+        "all 5 single-seed callers discover and route to node 5 after rebalance",
+        || {
+            reached_node5
+                .iter()
+                .all(|flag| flag.load(Ordering::Acquire))
+        },
     );
-    stop_load.store(true, Ordering::SeqCst);
 
     let mut total_acked = 0u64;
     let mut total_redirects = 0u64;
     let mut caller_routes = Vec::with_capacity(5);
-    for t in caller_threads {
-        let (routes, acked, redirects) = t.join().expect("caller thread exited cleanly");
+    for (routes, acked, redirects) in caller_guard.stop_and_collect() {
         assert!(acked > 0, "every caller must commit commands");
         total_acked += acked;
         total_redirects += redirects;
         caller_routes.push(routes);
     }
 
-    stop_sampler.store(true, Ordering::SeqCst);
-    sampler_handle
-        .join()
-        .expect("sampler thread exited cleanly");
+    let _ = sampler_guard.stop_and_collect();
     let violations = sampler_violations.lock().unwrap().clone();
     assert!(
         violations.is_empty(),
@@ -1502,13 +1541,20 @@ fn five_nodes_eight_partitions_moves_under_load_and_six_node_rebalance() {
         // Warm once across all 8 partitions (each within MAX_HOPS).
         for p in 0..PARTITIONS {
             let mut hops = 0u32;
+            let mut hinted_hop: Option<u16> = None;
             loop {
-                let addr = match routes.target(p) {
-                    Target::Leader(_, a)
-                    | Target::Member(_, a)
-                    | Target::Answered(a)
-                    | Target::Seed(a) => a.to_string(),
-                    _ => panic!("caller {ci} had Target::Nowhere on p{p}"),
+                let addr = if let Some(h) = hinted_hop.take()
+                    && let Some(a) = routes.address(h)
+                {
+                    a.to_string()
+                } else {
+                    match routes.target(p) {
+                        Target::Leader(_, a)
+                        | Target::Member(_, a)
+                        | Target::Answered(a)
+                        | Target::Seed(a) => a.to_string(),
+                        _ => panic!("caller {ci} had Target::Nowhere on p{p}"),
+                    }
                 };
                 let (actual, handle) = book_guard.get(&addr).unwrap().clone();
                 match answered(handle.query(keys[p as usize].as_str(), Query::Balance)) {
@@ -1526,12 +1572,16 @@ fn five_nodes_eight_partitions_moves_under_load_and_six_node_rebalance() {
                             hops <= MAX_HOPS,
                             "caller {ci} needed {hops} > MAX_HOPS ({MAX_HOPS}) on settled p{p}"
                         );
-                        let eo = refusal_to_entry(p, actual, &addr, r, routes);
+                        let eo = refusal_to_entry(p, r, routes);
                         let (e_ref, own) = match &eo {
                             Some((e, o)) => (Some(e), *o),
                             None => (None, false),
                         };
-                        routes.refused(p, actual, &addr, e_ref, own);
+                        let hop = routes.refused(p, actual, &addr, e_ref, own);
+                        hinted_hop = hop.or_else(|| {
+                            r.leader
+                                .filter(|&l| l != actual && routes.address(l).is_some())
+                        });
                     }
                     other => {
                         panic!("unexpected settled query outcome on p{p}: {other:?}");
@@ -1645,6 +1695,14 @@ impl PeerLinks for GateLinks {
             return false;
         }
         self.inner.send(to, version, message)
+    }
+
+    fn set_spin(&self, spin: Duration) {
+        self.inner.set_spin(spin);
+    }
+
+    fn bound_failure_detection(&self, within: Duration) {
+        self.inner.bound_failure_detection(within);
     }
 
     fn versions(&self, into: &mut [u16]) {
@@ -1852,23 +1910,24 @@ fn moved_partition_view_rebuilds_on_target_and_source_forgets_cleanly() {
         },
     );
 
-    // Rebuild the skipped view on target node 3 from a healthy peer before promotion.
-    let rebuilt = n3
-        .rebuild_view(0, "balances")
-        .expect("target learner rebuilds skipped view from peer");
-    assert!(rebuilt.checkpoint >= last_lsn);
-    assert!(
-        n3.health().is_ok(),
-        "target node 3 health should be ok after view rebuild: {:?}",
-        n3.health()
-    );
-
+    // Rebuild the skipped view on the pre-promotion learner target from the healthy peer's
+    // view before promotion (`rebuild_view_from` seeds the unregistered learner directly).
     let v_healthy = nodes[healthy_idx]
         .as_ref()
         .unwrap()
         .handle()
         .view("balances")
         .unwrap();
+    let rebuilt = n3
+        .rebuild_view_from(0, "balances", &v_healthy)
+        .expect("target learner rebuilds skipped view from healthy source");
+    assert!(rebuilt.checkpoint >= last_lsn);
+    assert!(
+        n3.health().is_ok(),
+        "target node 3 health should be ok after pre-promotion view rebuild: {:?}",
+        n3.health()
+    );
+
     let v_target = n3.handle().view("balances").unwrap();
     for key in [b"acct/alice".as_slice(), b"acct/bob", b"acct/carol"] {
         assert_eq!(
@@ -1924,6 +1983,15 @@ fn moved_partition_view_rebuilds_on_target_and_source_forgets_cleanly() {
                 })
         })
     });
+    // Now that node 3 is an authorized epoch-1 member, also prove peer-link `rebuild_view`
+    // fetches cleanly over live TCP from a healthy epoch-1 peer.
+    let peer_rebuilt = nodes[3]
+        .as_ref()
+        .unwrap()
+        .rebuild_view(0, "balances")
+        .expect("promoted target node 3 rebuilds view over live peer links");
+    assert!(peer_rebuilt.checkpoint >= last_lsn);
+    assert!(nodes[3].as_ref().unwrap().health().is_ok());
     wait_for("source node retires", || {
         matches!(
             nodes[source_idx].as_ref().unwrap().members(0),

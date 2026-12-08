@@ -21,14 +21,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use zr_base::Histogram;
 use zr_client::{Client, Message, Refusal, RefusalCode, Reply, RequestId};
 use zr_core::placement::{
-    Address as PlacementAddress, Entry as PlacementEntry, Member as PlacementMember, NodeId, Route,
-    Routes, Target, USE_CLIENT,
+    Address as PlacementAddress, Entry as PlacementEntry, MAX_HOPS, Member as PlacementMember,
+    NodeId, Route, Routes, Target, USE_CLIENT,
 };
 use zr_core::{PartitionRule, Partitioner, PlacementKeyError};
 
@@ -145,8 +146,11 @@ pub struct RemoteGroup {
     /// Shared placement routes discovered during [`Self::wait_ready`] and
     /// cloned into each caller thread of [`drive_loop`].
     routes: Arc<Mutex<Routes>>,
-    /// Reverse lookup of known client addresses to their node numbers.
+    /// Reverse lookup of TLV-verified client addresses to their node numbers.
     addr_to_node: Arc<Mutex<HashMap<SocketAddr, NodeId>>>,
+    /// Whether any `NotLeader` refusal has carried a `RefusalRoute` TLV
+    /// revealing fleet membership (disabling legacy seed-index guessing).
+    tlv_seen: Arc<AtomicBool>,
 }
 
 impl RemoteGroup {
@@ -163,6 +167,7 @@ impl RemoteGroup {
             placement: Partitioner::new(partitions, ROUTING_SEED),
             routes: Arc::new(Mutex::new(Routes::new(partitions, seeds))),
             addr_to_node: Arc::new(Mutex::new(HashMap::new())),
+            tlv_seen: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -181,6 +186,7 @@ impl RemoteGroup {
             placement,
             routes: Arc::new(Mutex::new(Routes::new(partitions, seeds))),
             addr_to_node: Arc::new(Mutex::new(HashMap::new())),
+            tlv_seen: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -229,6 +235,7 @@ impl RemoteGroup {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let mut tlv_seen = self.tlv_seen.load(Ordering::Acquire);
         let mut clients: HashMap<SocketAddr, Client> = HashMap::new();
         let keys: Vec<String> = (0..partitions)
             .map(|partition| {
@@ -243,51 +250,76 @@ impl RemoteGroup {
         // partition 0 as a backup without an inline TLV route.
         let mut winners: Vec<Option<(Option<NodeId>, SocketAddr)>> =
             vec![None; partitions as usize];
+        let mut hinted_hops: Vec<Option<NodeId>> = vec![None; partitions as usize];
+        let mut hop_counts: Vec<u32> = vec![0; partitions as usize];
         let mut remaining = partitions as usize;
 
         while remaining > 0 {
             let mut progressed = false;
             for partition in 0..partitions {
-                if winners[partition as usize].is_some() {
+                let p_idx = partition as usize;
+                if winners[p_idx].is_some() {
                     continue;
                 }
-                let (target_node, addr, addr_str) = resolve_target(&routes, partition, &self.nodes);
-                let from_node = target_node
-                    .or_else(|| addr_to_node.get(&addr).copied())
-                    .or_else(|| seed_node_id(&self.nodes, addr));
+                let (target_node, addr, addr_str) = resolve_partition_target(
+                    &routes,
+                    partition,
+                    &self.nodes,
+                    &mut hinted_hops[p_idx],
+                    &mut hop_counts[p_idx],
+                );
+                // Only verified node IDs (from route targets or TLV entries) are
+                // recorded into `routes.answered` / `addr_to_node`.
+                let verified_node = target_node.or_else(|| addr_to_node.get(&addr).copied());
                 let known_before = addr_to_node.len();
-                match ask(&mut clients, addr, &keys[partition as usize]) {
+                match ask(&mut clients, addr, &keys[p_idx]) {
                     Ok(Reply::Answer { .. }) => {
-                        routes.answered(partition, from_node, &addr_str);
-                        if let Some(nid) = from_node {
+                        routes.answered(partition, verified_node, &addr_str);
+                        if let Some(nid) = verified_node {
                             addr_to_node.entry(addr).or_insert(nid);
                         }
-                        winners[partition as usize] = Some((from_node, addr));
+                        hinted_hops[p_idx] = None;
+                        hop_counts[p_idx] = 0;
+                        winners[p_idx] = Some((verified_node, addr));
                         remaining -= 1;
                         progressed = true;
                     }
                     Ok(Reply::Refused(refusal)) if refusal.code == RefusalCode::NotLeader => {
-                        apply_not_leader(
+                        let hop = apply_not_leader(
                             &mut routes,
                             &mut addr_to_node,
+                            &mut tlv_seen,
                             &self.nodes,
                             partition,
-                            from_node,
+                            verified_node,
                             addr,
                             &addr_str,
                             &refusal,
                         );
+                        if hop.is_some() && hop_counts[p_idx] < MAX_HOPS {
+                            hinted_hops[p_idx] = hop;
+                        } else {
+                            hinted_hops[p_idx] = None;
+                            hop_counts[p_idx] = 0;
+                        }
                         let (_, next_addr, _) = resolve_target(&routes, partition, &self.nodes);
-                        if addr_to_node.len() > known_before || next_addr != addr {
+                        if addr_to_node.len() > known_before
+                            || hinted_hops[p_idx].is_some()
+                            || next_addr != addr
+                        {
                             progressed = true;
                         }
                     }
                     Ok(_) => {
-                        routes.failed(partition, from_node, &addr_str);
+                        hinted_hops[p_idx] = None;
+                        hop_counts[p_idx] = 0;
+                        routes.failed(partition, target_node, &addr_str);
                     }
                     Err(_) => {
                         clients.remove(&addr);
-                        routes.failed(partition, from_node, &addr_str);
+                        hinted_hops[p_idx] = None;
+                        hop_counts[p_idx] = 0;
+                        routes.failed(partition, target_node, &addr_str);
                     }
                 }
             }
@@ -312,7 +344,11 @@ impl RemoteGroup {
                 let (node_opt, addr) = winner.expect("every partition resolved");
                 let resolved = node_opt
                     .or_else(|| addr_to_node.get(&addr).copied())
-                    .or_else(|| seed_node_id(&self.nodes, addr))
+                    .or_else(|| {
+                        (!tlv_seen)
+                            .then(|| seed_node_id(&self.nodes, addr))
+                            .flatten()
+                    })
                     .unwrap_or(0);
                 usize::from(resolved)
             })
@@ -320,8 +356,32 @@ impl RemoteGroup {
 
         *self.routes.lock().unwrap_or_else(|e| e.into_inner()) = routes;
         *self.addr_to_node.lock().unwrap_or_else(|e| e.into_inner()) = addr_to_node;
+        self.tlv_seen.store(tlv_seen, Ordering::Release);
         Ok(primaries)
     }
+}
+
+/// Resolves the next destination for `partition`: consumes a pending
+/// `Routes::refused` hop up to [`MAX_HOPS`] consecutive redirects before
+/// falling back cleanly to [`Routes::target`].
+fn resolve_partition_target(
+    routes: &Routes,
+    partition: u32,
+    seeds: &[SocketAddr],
+    hinted_hop: &mut Option<NodeId>,
+    consecutive_hops: &mut u32,
+) -> (Option<NodeId>, SocketAddr, String) {
+    if let Some(hop) = hinted_hop.take() {
+        if *consecutive_hops < MAX_HOPS
+            && let Some(addr_str) = routes.address(hop)
+            && let Ok(sock) = addr_str.parse::<SocketAddr>()
+        {
+            *consecutive_hops += 1;
+            return (Some(hop), sock, addr_str.to_string());
+        }
+        *consecutive_hops = 0;
+    }
+    resolve_target(routes, partition, seeds)
 }
 
 /// Resolves [`Routes::target`] into `(optional_node_id, socket_addr, text)`.
@@ -364,20 +424,30 @@ fn seed_node_id(seeds: &[SocketAddr], addr: SocketAddr) -> Option<NodeId> {
 }
 
 /// Converts a `NotLeader` [`Refusal`] into a placement [`PlacementEntry`] and
-/// `own` flag, learning any `USE_CLIENT` addresses carried in `refusal.route`.
+/// `own` flag, learning any `USE_CLIENT` addresses carried in `refusal.route`,
+/// and returns the next hop suggested by [`Routes::refused`].
 #[allow(clippy::too_many_arguments)]
 fn apply_not_leader(
     routes: &mut Routes,
     addr_to_node: &mut HashMap<SocketAddr, NodeId>,
+    tlv_seen: &mut bool,
     seeds: &[SocketAddr],
     partition: u32,
-    from_node: Option<NodeId>,
+    verified_from: Option<NodeId>,
     from_addr: SocketAddr,
     from_addr_str: &str,
     refusal: &Refusal,
-) {
-    let from = from_node.unwrap_or(u16::MAX);
+) -> Option<NodeId> {
+    let from = verified_from.unwrap_or(u16::MAX);
+    // Guard against cross-partition misrouted refusals: ignore any route payload
+    // naming another partition rather than poisoning `partition`'s route.
+    if refusal.partition.is_some_and(|p| p != partition) {
+        return routes.refused(partition, from, from_addr_str, None, false);
+    }
     if let Some(rt) = refusal.route.as_deref() {
+        if !rt.members.is_empty() || rt.address.is_some() {
+            *tlv_seen = true;
+        }
         let mut members: Vec<PlacementMember> = Vec::with_capacity(rt.members.len());
         for (node, addr_str) in &rt.members {
             let resolved = if !addr_str.is_empty() {
@@ -389,15 +459,21 @@ fn apply_not_leader(
                     }
                 }
                 Some(addr_str.as_str())
+            } else if refusal.leader == Some(*node)
+                && let Some(leader_addr) = rt.address.as_deref().filter(|a| !a.is_empty())
+            {
+                if let Ok(sock) = leader_addr.parse::<SocketAddr>() {
+                    if rt.own {
+                        addr_to_node.insert(sock, *node);
+                    } else {
+                        addr_to_node.entry(sock).or_insert(*node);
+                    }
+                }
+                Some(leader_addr)
             } else {
                 routes.address(*node)
             };
-            let fallback_seed = if resolved.is_none() && seeds.len() > 1 {
-                seeds.get(usize::from(*node)).map(ToString::to_string)
-            } else {
-                None
-            };
-            if let Some(a_str) = resolved.or(fallback_seed.as_deref())
+            if let Some(a_str) = resolved
                 && let Ok(pa) = PlacementAddress::new(USE_CLIENT, a_str)
                 && let Ok(pm) = PlacementMember::new(*node, 0, vec![pa])
             {
@@ -422,12 +498,7 @@ fn apply_not_leader(
                 .as_deref()
                 .filter(|a| !a.is_empty())
                 .or_else(|| routes.address(leader));
-            let fallback_seed = if leader_addr.is_none() && seeds.len() > 1 {
-                seeds.get(usize::from(leader)).map(ToString::to_string)
-            } else {
-                None
-            };
-            if let Some(a_str) = leader_addr.or(fallback_seed.as_deref())
+            if let Some(a_str) = leader_addr
                 && let Ok(pa) = PlacementAddress::new(USE_CLIENT, a_str)
                 && let Ok(pm) = PlacementMember::new(leader, 0, vec![pa])
             {
@@ -440,7 +511,7 @@ fn apply_not_leader(
         let entry = (!members.is_empty())
             .then(|| {
                 PlacementEntry::new(
-                    refusal.partition.unwrap_or(partition),
+                    partition,
                     rt.count,
                     rt.epoch.unwrap_or(0),
                     leader.and(rt.view),
@@ -450,33 +521,38 @@ fn apply_not_leader(
                 .ok()
             })
             .flatten();
-        let _ = routes.refused(partition, from, from_addr_str, entry.as_ref(), rt.own);
-        return;
+        return routes.refused(partition, from, from_addr_str, entry.as_ref(), rt.own);
     }
 
     // Legacy or held-backup refusal without `RefusalRoute` TLV.
-    let target_leader = refusal.leader.filter(|&l| l != from).or_else(|| {
-        if seeds.len() > 1 {
+    // Restrict index-based seed guessing strictly to legacy no-TLV groups.
+    let allow_legacy_seed_guess = !*tlv_seen && seeds.len() > 1;
+    let legacy_from = if from != u16::MAX {
+        from
+    } else if allow_legacy_seed_guess {
+        seed_node_id(seeds, from_addr).unwrap_or(u16::MAX)
+    } else {
+        u16::MAX
+    };
+    let target_leader = refusal.leader.filter(|&l| l != legacy_from).or_else(|| {
+        if allow_legacy_seed_guess {
             let cur_idx = seeds.iter().position(|&s| s == from_addr).unwrap_or(0);
             let next = next_node(cur_idx, refusal.leader, seeds.len());
-            u16::try_from(next).ok()
+            u16::try_from(next).ok().filter(|&n| n != u16::MAX)
         } else {
             None
         }
     });
     let entry = target_leader.and_then(|leader| {
         let leader_addr = routes.address(leader).map(str::to_string).or_else(|| {
-            (seeds.len() > 1)
+            allow_legacy_seed_guess
                 .then(|| seeds.get(usize::from(leader)).map(ToString::to_string))
                 .flatten()
         })?;
-        if let Ok(sock) = leader_addr.parse::<SocketAddr>() {
-            addr_to_node.entry(sock).or_insert(leader);
-        }
         let prev = routes.route(partition);
         let mut ids: Vec<NodeId> = prev.map_or_else(Vec::new, |r| r.members().to_vec());
-        if from != u16::MAX && !ids.contains(&from) {
-            ids.push(from);
+        if legacy_from != u16::MAX && !ids.contains(&legacy_from) {
+            ids.push(legacy_from);
         }
         if !ids.contains(&leader) {
             ids.push(leader);
@@ -485,11 +561,11 @@ fn apply_not_leader(
         for nid in ids {
             let addr_opt = if nid == leader {
                 Some(leader_addr.clone())
-            } else if nid == from {
+            } else if nid == legacy_from {
                 Some(from_addr_str.to_string())
             } else {
                 routes.address(nid).map(str::to_string).or_else(|| {
-                    (seeds.len() > 1)
+                    allow_legacy_seed_guess
                         .then(|| seeds.get(usize::from(nid)).map(ToString::to_string))
                         .flatten()
                 })
@@ -509,24 +585,18 @@ fn apply_not_leader(
                 r.count(),
                 r.epoch(),
                 if r.leader() == Some(leader) {
-                    r.view().unwrap_or(1)
+                    r.view().unwrap_or(0).min(u64::MAX - 1)
                 } else {
-                    r.view().map_or(1, |v| v.saturating_add(1))
+                    r.view()
+                        .map_or(0, |v| v.saturating_add(1))
+                        .min(u64::MAX - 1)
                 },
             ),
-            None => (0, 0, 1),
+            None => (0, 0, 0),
         };
-        PlacementEntry::new(
-            refusal.partition.unwrap_or(partition),
-            count,
-            epoch,
-            Some(view),
-            Some(leader),
-            members,
-        )
-        .ok()
+        PlacementEntry::new(partition, count, epoch, Some(view), Some(leader), members).ok()
     });
-    let _ = routes.refused(partition, from, from_addr_str, entry.as_ref(), false);
+    routes.refused(partition, legacy_from, from_addr_str, entry.as_ref(), false)
 }
 
 /// Asks the node at `addr` for the balance of `key`, over the connection
@@ -577,12 +647,29 @@ impl Lines {
     }
 
     /// Queues `message` for `addr`, on a connection that is made if the
-    /// caller has none to that address. It goes out when the caller next
-    /// waits for a reply.
-    fn send(&mut self, addr: SocketAddr, message: Message) -> io::Result<RequestId> {
+    /// caller has none to that address. Evicts an idle connection when at
+    /// [`MAX_CALLER_CONNS`]. It goes out when the caller next waits for a
+    /// reply.
+    fn send(
+        &mut self,
+        addr: SocketAddr,
+        message: Message,
+        is_in_flight: impl Fn(SocketAddr) -> bool,
+    ) -> io::Result<RequestId> {
         if !self.conns.contains_key(&addr) {
             if self.conns.len() >= MAX_CALLER_CONNS {
-                return Err(io::Error::other("caller connection table full"));
+                let victim = self
+                    .conns
+                    .iter()
+                    .find(|&(&cand, slot)| {
+                        slot.client.unsent() == 0 && slot.early.is_empty() && !is_in_flight(cand)
+                    })
+                    .map(|(&cand, _)| cand);
+                if let Some(evict) = victim {
+                    self.conns.remove(&evict);
+                } else {
+                    return Err(io::Error::other("caller connection table full"));
+                }
             }
             let mut made = Client::connect_timeout(&addr, CONNECT)?;
             made.set_read_timeout(Some(REPLY_PATIENCE))?;
@@ -653,6 +740,7 @@ fn caller(
     seeds: Arc<[SocketAddr]>,
     mut routes: Routes,
     mut addr_to_node: HashMap<SocketAddr, NodeId>,
+    mut tlv_seen: bool,
     placement: Partitioner,
     thread: usize,
     depth: usize,
@@ -667,6 +755,9 @@ fn caller(
     let mut refused = BTreeMap::new();
     let mut next = thread as u64 * 1_000_003;
     let mut idem = load.idem_keys();
+    let partitions = placement.partitions() as usize;
+    let mut hinted_hops: Vec<Option<NodeId>> = vec![None; partitions];
+    let mut hop_counts: Vec<u32> = vec![0; partitions];
     let mut waiting: VecDeque<(Instant, u32, Option<NodeId>, SocketAddr, String, RequestId)> =
         VecDeque::new();
     // Commands that were given up without an answer.
@@ -680,12 +771,23 @@ fn caller(
                 next += 1;
                 let key = KeyBuf::new(next, load.keys);
                 let partition = placement.partition_of(key.as_bytes());
-                let (node_opt, addr, addr_str) = resolve_target(&routes, partition, &seeds);
-                match lines.send(addr, load.message(&key, &mut idem)) {
+                let p_idx = partition as usize;
+                let (node_opt, addr, addr_str) = resolve_partition_target(
+                    &routes,
+                    partition,
+                    &seeds,
+                    &mut hinted_hops[p_idx],
+                    &mut hop_counts[p_idx],
+                );
+                match lines.send(addr, load.message(&key, &mut idem), |cand| {
+                    waiting.iter().any(|w| w.3 == cand)
+                }) {
                     Ok(request) => {
                         waiting.push_back((sent, partition, node_opt, addr, addr_str, request))
                     }
                     Err(_) => {
+                        hinted_hops[p_idx] = None;
+                        hop_counts[p_idx] = 0;
                         routes.failed(partition, node_opt, &addr_str);
                         unanswered += 1;
                         break 'run;
@@ -696,34 +798,44 @@ fn caller(
         let Some((sent, partition, node_opt, addr, addr_str, request)) = waiting.pop_front() else {
             break;
         };
+        let p_idx = partition as usize;
         let Ok(reply) = lines.reply(addr, request) else {
+            hinted_hops[p_idx] = None;
+            hop_counts[p_idx] = 0;
             routes.failed(partition, node_opt, &addr_str);
             unanswered += 1;
             break;
         };
         latency.record(sent.elapsed().as_nanos() as u64);
         ops += 1;
-        let from_node = node_opt
-            .or_else(|| addr_to_node.get(&addr).copied())
-            .or_else(|| seed_node_id(&seeds, addr));
+        let verified_node = node_opt.or_else(|| addr_to_node.get(&addr).copied());
         let why = match &reply {
             Reply::Accepted { .. } => {
-                routes.answered(partition, from_node, &addr_str);
+                routes.answered(partition, verified_node, &addr_str);
+                hinted_hops[p_idx] = None;
+                hop_counts[p_idx] = 0;
                 continue;
             }
             Reply::Rejected { .. } => "Rejected".to_string(),
             Reply::Refused(refusal) => {
                 if refusal.code == RefusalCode::NotLeader {
-                    apply_not_leader(
+                    let hop = apply_not_leader(
                         &mut routes,
                         &mut addr_to_node,
+                        &mut tlv_seen,
                         &seeds,
                         partition,
-                        from_node,
+                        verified_node,
                         addr,
                         &addr_str,
                         refusal,
                     );
+                    if hop.is_some() && hop_counts[p_idx] < MAX_HOPS {
+                        hinted_hops[p_idx] = hop;
+                    } else {
+                        hinted_hops[p_idx] = None;
+                        hop_counts[p_idx] = 0;
+                    }
                 }
                 format!("{:?}", refusal.code)
             }
@@ -768,6 +880,7 @@ pub fn drive_loop(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    let base_tlv_seen = group.tlv_seen.load(Ordering::Acquire);
     let workers: Vec<_> = (0..threads.max(1))
         .map(|t| {
             let lines = Lines::new(depth);
@@ -777,7 +890,16 @@ pub fn drive_loop(
             let placement = group.placement;
             std::thread::spawn(move || {
                 caller(
-                    lines, seeds, routes, addr_map, placement, t, depth, load, duration,
+                    lines,
+                    seeds,
+                    routes,
+                    addr_map,
+                    base_tlv_seen,
+                    placement,
+                    t,
+                    depth,
+                    load,
+                    duration,
                 )
             })
         })
@@ -943,6 +1065,7 @@ mod tests {
         let seeds = vec![seed0];
         let mut routes = Routes::new(8, vec![seed0.to_string()]);
         let mut addr_to_node = HashMap::new();
+        let mut tlv_seen = false;
 
         let refusal = Refusal::not_leader(Some(4), "not held")
             .with_partition(5)
@@ -959,9 +1082,10 @@ mod tests {
                     .with_own(false),
             );
 
-        apply_not_leader(
+        let hop = apply_not_leader(
             &mut routes,
             &mut addr_to_node,
+            &mut tlv_seen,
             &seeds,
             5,
             None,
@@ -969,10 +1093,17 @@ mod tests {
             &seed0.to_string(),
             &refusal,
         );
+        assert_eq!(hop, Some(4));
+        assert!(tlv_seen);
 
-        let (target_node, target_addr, _) = resolve_target(&routes, 5, &seeds);
+        let mut hinted = hop;
+        let mut hop_count = 0u32;
+        let (target_node, target_addr, _) =
+            resolve_partition_target(&routes, 5, &seeds, &mut hinted, &mut hop_count);
         assert_eq!(target_node, Some(4));
         assert_eq!(target_addr, node4);
+        assert_eq!(hop_count, 1);
+        assert!(hinted.is_none());
         assert_eq!(addr_to_node.get(&node3), Some(&3));
         assert_eq!(addr_to_node.get(&node4), Some(&4));
         assert_eq!(addr_to_node.get(&node5), Some(&5));
@@ -993,19 +1124,26 @@ mod tests {
         let seeds = vec![seed0, node1, node2];
         let mut routes = Routes::new(4, seeds.iter().map(ToString::to_string).collect());
         let mut addr_to_node = HashMap::new();
+        let mut tlv_seen = false;
 
-        // Held-backup refusal without inline TLV redirects to leader 2.
+        // Held-backup refusal without inline TLV redirects to leader 2 without
+        // poisoning `addr_to_node` with unverified seed-index guesses.
         let backup_refusal = Refusal::not_leader(Some(2), "backup");
-        apply_not_leader(
+        let hop = apply_not_leader(
             &mut routes,
             &mut addr_to_node,
+            &mut tlv_seen,
             &seeds,
             0,
-            Some(0),
+            None,
             seed0,
             &seed0.to_string(),
             &backup_refusal,
         );
+        assert_eq!(hop, Some(2));
+        assert!(!tlv_seen);
+        assert!(addr_to_node.is_empty());
+        assert_eq!(routes.route(0).and_then(Route::view), Some(0));
         let (target_node, target_addr, _) = resolve_target(&routes, 0, &seeds);
         assert_eq!(target_node, Some(2));
         assert_eq!(target_addr, node2);
@@ -1026,9 +1164,10 @@ mod tests {
                     ])
                     .with_own(false),
             );
-        apply_not_leader(
+        let hop = apply_not_leader(
             &mut routes,
             &mut addr_to_node,
+            &mut tlv_seen,
             &seeds,
             0,
             Some(2),
@@ -1036,10 +1175,90 @@ mod tests {
             &node2.to_string(),
             &move_refusal,
         );
+        assert_eq!(hop, Some(5));
+        assert!(tlv_seen);
         let (target_node, target_addr, _) = resolve_target(&routes, 0, &seeds);
         assert_eq!(target_node, Some(5));
         assert_eq!(target_addr, node5);
         assert_eq!(addr_to_node.get(&node5), Some(&5));
+    }
+
+    #[test]
+    fn apply_not_leader_guards_partition_mismatch_and_uses_leader_address_fallback() {
+        use zr_core::RefusalRoute;
+
+        let seed0 = SocketAddr::from(([127, 0, 0, 1], 7250));
+        let node3 = SocketAddr::from(([127, 0, 0, 1], 7253));
+        let node4 = SocketAddr::from(([127, 0, 0, 1], 7254));
+        let seeds = vec![seed0];
+        let mut routes = Routes::new(4, vec![seed0.to_string()]);
+        let mut addr_to_node = HashMap::new();
+        let mut tlv_seen = false;
+
+        // Mismatched `refusal.partition` must not poison partition 1's route.
+        let wrong_part = Refusal::not_leader(Some(4), "wrong part")
+            .with_partition(3)
+            .with_route(
+                RefusalRoute::default()
+                    .with_address(node4.to_string())
+                    .with_epoch(5)
+                    .with_view(2)
+                    .with_members(vec![(4, node4.to_string())])
+                    .with_own(false),
+            );
+        let hop = apply_not_leader(
+            &mut routes,
+            &mut addr_to_node,
+            &mut tlv_seen,
+            &seeds,
+            1,
+            None,
+            seed0,
+            &seed0.to_string(),
+            &wrong_part,
+        );
+        assert!(hop.is_none());
+        assert!(routes.route(1).is_none());
+        assert!(addr_to_node.is_empty());
+
+        // Leader listed with empty address in `rt.members` falls back to `rt.address`.
+        let empty_leader_member = Refusal::not_leader(Some(4), "not held")
+            .with_partition(1)
+            .with_route(
+                RefusalRoute::default()
+                    .with_address(node4.to_string())
+                    .with_epoch(2)
+                    .with_view(1)
+                    .with_members(vec![(3, node3.to_string()), (4, String::new())])
+                    .with_own(false),
+            );
+        let hop = apply_not_leader(
+            &mut routes,
+            &mut addr_to_node,
+            &mut tlv_seen,
+            &seeds,
+            1,
+            None,
+            seed0,
+            &seed0.to_string(),
+            &empty_leader_member,
+        );
+        assert_eq!(hop, Some(4));
+        assert_eq!(addr_to_node.get(&node4), Some(&4));
+        let (target_node, target_addr, _) = resolve_target(&routes, 1, &seeds);
+        assert_eq!(target_node, Some(4));
+        assert_eq!(target_addr, node4);
+
+        // Once consecutive hinted hops reach MAX_HOPS, resolve_partition_target resets and
+        // falls back cleanly to `Routes::target`.
+        let mut hinted = Some(3u16);
+        let mut hops = MAX_HOPS;
+        let (fallback_node, fallback_addr, _) =
+            resolve_partition_target(&routes, 1, &seeds, &mut hinted, &mut hops);
+        assert_eq!(fallback_node, Some(4));
+        assert_eq!(fallback_addr, node4);
+        assert_eq!(hops, 0);
+        assert!(hinted.is_none());
     }
 
     #[test]
@@ -1067,9 +1286,11 @@ mod tests {
         {
             let mut routes = group.routes.lock().unwrap_or_else(|e| e.into_inner());
             let mut map = group.addr_to_node.lock().unwrap_or_else(|e| e.into_inner());
-            apply_not_leader(
+            let mut tlv_seen = false;
+            let _ = apply_not_leader(
                 &mut routes,
                 &mut map,
+                &mut tlv_seen,
                 &group.nodes,
                 2,
                 None,
@@ -1077,6 +1298,7 @@ mod tests {
                 &seed0.to_string(),
                 &refusal,
             );
+            group.tlv_seen.store(tlv_seen, Ordering::Release);
         }
 
         assert_eq!(group.nodes(), 1);
