@@ -24,32 +24,63 @@ protocol into the same messages and puts them through the same checks.
 
 ## Status
 
-Version 0.2.0 is the first version with the engine. The API is not yet
-stable. It needs Rust 1.100 or later.
+Version 0.2.0 is the first published release with the engine. The API is not yet
+stable (`0.x`, documented in [docs/API.md](docs/API.md) and tracked in
+[CHANGELOG.md](CHANGELOG.md)). It needs Rust 1.100 or later.
 
-- **Built and tested:** the engine, the log, the stores, the runtime, the
-  gateway, the HTTP/1.1, HTTP/2, HTTP/3 (QUIC), WebSocket, MQTT, SMTP and
-  native protocols, the JMAP core envelope, and server mode.
-- **Built and tested since 0.2.0, not yet released:**
-  - each partition's log replicated over a group of three or five nodes,
-    by Viewstamped Replication with protocol-aware recovery
-    (`zero-rs-cluster`);
-  - subscriptions that resume from a position, catching up from the log
-    before they go live;
-  - log format 2, whose batches are chained by hash;
-  - options to write the log past the page cache on Linux, and to share
-    full flushes between partitions on macOS;
-  - blobs scoped to a tenant, and uploads that no fact names in time
-    swept away;
-  - commands batched in one frame of the native protocol;
-  - commands that allocate nothing once the runtime is warm;
-  - counters at `GET /metrics`, and the `zr-ctl` tool;
-  - twelve fuzz targets, and Miri over the code that uses `unsafe`.
+- **Core engine and server mode (0.2.0):** the partitioned engine, write-ahead
+  log, snapshot/view/blob stores, runtime, gateway, HTTP/1.1, HTTP/2, HTTP/3
+  (QUIC), WebSocket, server-sent events, MQTT, SMTP, JMAP core envelope, and
+  native protocol.
+- **Built and tested for 0.3.0 (unreleased):**
+  - **Replicated consensus groups:** Viewstamped Replication with protocol-aware
+    recovery (`zero-rs-cluster`), segment-backed and layout-2 batch-file replica
+    logs, direct-send peer links, replicated blob stores, and opt-in
+    replicated-memory acknowledgements (`CAP_PROMISE`, `wait_durable`, and
+    incarnation tracking).
+  - **Online membership changes and fleet placement:** adding, removing,
+    replacing, and moving partition replicas online (`zero-rs-core` placement
+    engine, binary fleet block, peer placement gossip, graceful leadership
+    transfer, `zr-ctl` fleet commands, and `cluster_id`-pinned client routing).
+  - **Disk-backed state store and durable views:** partition state larger than
+    memory via `App::tables` and `zero-rs-state` (`DiskStore` lazy-levelling
+    with 15+1 parity, direct read-back, `ViewPool` readers, batched `io_uring`
+    multi-range reads, and streaming catch-up transfers), plus `DiskViewStore`
+    for views larger than memory and online/offline view rebuilds.
+  - **Per-scope sealing, cryptographic erasure, and continuous archive:**
+    envelope v2 per-scope sealing (`zero-rs-seal`), `CodecCtx` /
+    `DecodeOutcome::Erased`, durable erasure low-water marks, and the
+    hash-chained immutable partition archive (`zero-rs-archive`) with verified
+    second-copy eviction and `zr-ctl archive`.
+  - **Low-latency links and scale hardening:** partition-affine TCP hand-over
+    (`CAP_AFFINE`), same-host shared-memory (`SHM`) ring-pair links, optional
+    Linux RDMA peer links with TLS 1.3 sealing and automatic TCP fallback,
+    Linux NVMe `io_uring` pass-through block store, write-unit padding,
+    pipelined log writes, buffer give-back and per-edge buffer pools,
+    minimum-rate back-pressure across all protocol bindings, and zero
+    allocations per command once warm.
+  - **Operations and verification:** live TLS/CRL and token key rotation,
+    `/healthz`, `/metrics`, `/admin/*`, `zr-ctl` live and offline tools, WAL
+    and blob scrubbing, automated API compatibility checks, fuzz targets, Miri
+    checks, and deterministic fault-injection simulators.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how it is built,
-[docs/GUARANTEES.md](docs/GUARANTEES.md) for what it promises,
-[docs/DECISIONS.md](docs/DECISIONS.md) for every decision and the reason
-for it, and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for what it measures.
+## Documentation
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — system architecture and crate layering
+- [docs/GUARANTEES.md](docs/GUARANTEES.md) — durability, ordering, replication, and isolation guarantees
+- [docs/API.md](docs/API.md) — public API inventory, stability policy, and release compatibility gate
+- [docs/OPERATIONS.md](docs/OPERATIONS.md) — health, Prometheus metrics, `/admin/*` endpoints, `zr-ctl`, and runbooks
+- [docs/FORMATS.md](docs/FORMATS.md) — on-disk WAL, superblock, snapshot, view, blob, and backup formats
+- [docs/STATE_STORE.md](docs/STATE_STORE.md) — disk-backed partition state store design and sizing bounds
+- [docs/PLACEMENT.md](docs/PLACEMENT.md) — multi-partition fleet placement, gossip, moves, and routing
+- [docs/ERASURE.md](docs/ERASURE.md) — per-scope sealing and cryptographic erasure design
+- [docs/ARCHIVE.md](docs/ARCHIVE.md) — hash-chained immutable partition archive design
+- [docs/WIRE.md](docs/WIRE.md) — native wire protocol, capabilities, and peer framing
+- [docs/PROTOCOLS.md](docs/PROTOCOLS.md) — HTTP/1.1, HTTP/2, HTTP/3, WebSocket, MQTT, SMTP, and JMAP bindings
+- [docs/SIZING.md](docs/SIZING.md) & [docs/TUNING.md](docs/TUNING.md) — capacity formulas, host limits, and latency tuning
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — reproducible benchmark method and measured numbers
+- [docs/DECISIONS.md](docs/DECISIONS.md) — permanent record of every design decision and its rationale
+- [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md) — release history, development gate rules, and security reporting policy
 
 ## Embedded
 

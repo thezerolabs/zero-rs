@@ -454,7 +454,7 @@ wire):
 
 ## Operator HTTP endpoints and `zr-ctl`
 
-All six `/admin/*` endpoints are served **only** on listeners listed in
+All `/admin/*` endpoints are served **only** on listeners listed in
 `ServerConfig::admin_listeners` (duplicate listener indices are refused at
 startup; other listeners return `404`). Every admin listener must be bound to a
 loopback address (`127.0.0.0/8` or `::1`; IPv4-mapped IPv6 such as
@@ -482,30 +482,46 @@ admin listener cannot also appear in `client_auth`.
   with `403`. Every `POST` must carry `x-zr-admin` (e.g., `x-zr-admin: 1`),
   otherwise `403`.
 - **Early data**: `POST` arriving as TLS 0-RTT early data is rejected with `425`.
-- **Methods & caching**: `/admin/node` allows `GET` and `HEAD` only (others
-  return `405` with `allow: GET, HEAD`); the mutating routes allow `GET`,
-  `HEAD`, and `POST` only (others return `405` with `allow: GET, HEAD, POST`).
-  Every response sets `cache-control: no-store`.
+- **Methods & caching**: read-only routes (`/admin/node`, `/admin/placement`,
+  `/admin/members/<partition>`, `/admin/commands/<id>`) allow `GET` and `HEAD`
+  only (others return `405` with `allow: GET, HEAD`); TLS and token routes allow
+  `GET`, `HEAD`, and `POST` only (`allow: GET, HEAD, POST`); membership and
+  view-rebuild mutation routes (`/admin/members/*` and `/admin/views/rebuild`)
+  allow `POST` only (`allow: POST`). Every response sets
+  `cache-control: no-store`.
 - **No secrets over HTTP**: `/admin/reload-tls` and `/admin/rotate-token-keys`
   enforce a `0`-byte `POST` body limit (`413` on non-empty bodies). Private keys
   and token signing secrets are always read locally on the `zr-admin` thread.
-- **Strict JSON**: token admin `POST`s with bodies require
+- **Strict JSON**: admin `POST`s with bodies require
   `content-type: application/json` (`415` otherwise), reject any query string
   (`400`), and reject unknown fields, duplicate fields, leading zeros, escapes,
   negative numbers, floats, trailing commas, and trailing bytes (`400`).
-- **Async queueing**: `POST` returns `202 Accepted` with `{"reload":N}` (TLS)
-  or `{"job":N}` (token routes). At most `16` TLS jobs (`MOST_WAITING`) and
-  `64` total token jobs (`MOST_WAITING_TOKEN`) may wait; overflow returns `503`.
-  Adjacent back-of-queue identical TLS reloads and `rotate-token-keys` jobs
-  coalesce. Each token route retains the last `64` completed outcomes for
-  `GET ?id=N` (`200` `pending`/`applied`/`refused`, `404` if `id > asked`, `410`
-  if evicted, `400` if invalid).
+- **Async queueing**: `POST` returns `202 Accepted` with `{"reload":N}` (TLS),
+  `{"job":N}` (token routes), or `{"command":N}` (runtime membership/view
+  routes, polled via `GET /admin/commands/<id>`, or `200` when answered
+  synchronously). At most `16` TLS jobs (`MOST_WAITING`) and `64` total token
+  jobs (`MOST_WAITING_TOKEN`) may wait; overflow returns `503`. Adjacent
+  back-of-queue identical TLS reloads and `rotate-token-keys` jobs coalesce.
+  Each token route retains the last `64` completed outcomes for `GET ?id=N`
+  (`200` `pending`/`applied`/`refused`, `404` if `id > asked`, `410` if evicted,
+  `400` if invalid).
 
 ### Admin endpoints
 
 | Path | `POST` query / body | Max body | `GET` response |
 |---|---|---|---|
 | `/admin/node` | Read-only (`GET` / `HEAD` only; `POST` returns `405` with `allow: GET, HEAD`); no query | `0` B | `{"node":<u16\|null>,"cluster":<u64\|null>,"partitions":[{"partition":<u32>,"role":"..."}]}` |
+| `/admin/placement` | Read-only (`GET` / `HEAD` only; `404` on single-node runtimes); no query | `0` B | `{"cluster_id":<u64>,"node_id":<u16>,"partitions":<u32>,"routing_seed":"<16 hex>","table_version":<u64>,"nodes":[...],"entries":[...]}` |
+| `/admin/members/<partition>` | Read-only (`GET` / `HEAD` only; strict decimal partition id without leading zeros; `404` if not held) | `0` B | Per-partition membership snapshot (`state`, `epoch`, `durable_epoch`, `view`, `leader`, `leader_admin`, `record`, `pending`, `learners`, `survives`) |
+| `/admin/commands/<id>` | Read-only (`GET` / `HEAD` only; strict positive decimal id; `404` on single-node runtimes) | `0` B | Asynchronous membership/view command status (`pending`, `done`, or `refused` with detail) |
+| `/admin/members/join` | `POST` only; `{"partition":<u32>,"record":{...},"replace":[<u16>,<u64>]\|null}` | `16,384` B | — (poll `/admin/commands/<id>`) |
+| `/admin/members/change` | `POST` only; `{"partition":<u32>,"kind":"add"\|"remove"\|"replace"\|"new_address",...,"hold_ns":<u64>}` (`hold_ns <= 60s`) | `16,384` B | — (poll `/admin/commands/<id>`) |
+| `/admin/members/drop-change` | `POST` only; `{"partition":<u32>,"expected":{...}\|null}` | `16,384` B | — (poll `/admin/commands/<id>`) |
+| `/admin/members/drop-partition` | `POST` only; `{"partition":<u32>,"stint":<u64>\|null,"expected_move":{...}\|null}` | `16,384` B | — (poll `/admin/commands/<id>`) |
+| `/admin/members/forget` | `POST` only; `{"partition":<u32>}` (deletes retired partition log/snapshots, leaves tombstone) | `16,384` B | — (poll `/admin/commands/<id>`) |
+| `/admin/members/new-group` | `POST` only; `{"partition":<u32>,"members":[...]}` (up to `32` members, `3` addresses each) | `16,384` B | — (poll `/admin/commands/<id>`) |
+| `/admin/members/transfer-leadership` | `POST` only; `{"partition":<u32>,"target":<u16>}` (`target != 65535`) | `16,384` B | — (poll `/admin/commands/<id>`) |
+| `/admin/views/rebuild` | `POST` only; `{"partition":<u32>,"view":"<name>"}` (or `"name"`, mutually exclusive, non-empty) | `16,384` B | — (poll `/admin/commands/<id>`) |
 | `/admin/reload-tls` | Optional `?client-crls=<path>&peer-crls=<path>` (paths on server host); empty body | `0` B | `{"asked":N,"begun":N,"done":N,"result":"none\|reloaded\|unchanged\|refused","detail":"..."}` |
 | `/admin/rotate-token-keys` | No query; empty body (invokes `ServerBuilder::token_keys_loader`) | `0` B | Optional `?id=N`; `result` is `none`, `pending`, `applied` (`edges`, `checks`, `dead`), or `refused` (`reason`, optional `refusal_code`, `leader`, `unwritten_keys`, `detail`) |
 | `/admin/retire-token-keys` | No query; `{"keys":[<u32>,...]}` (1–256 ids) | `4,096` B | Same token job report schema (with optional `?id=N`) |
@@ -519,11 +535,12 @@ Refusal `reason` values on token admin reports: `full`, `passed`, `rebound`,
 
 ### `zr-ctl` subcommands
 
-Defaults: `--addr 127.0.0.1:8080`, `--timeout 5` (seconds). Pass `--json` for
-single-line JSON output. For HTTPS, pass `--tls --roots <CA_PEM>` (or `--ca <CA_PEM>`,
-an alias for `--roots`, or an `https://` address with `--roots` / `--ca`), plus
-optional `--server-name <NAME>` and `--cert <PEM> --key <PEM>` (requires default
-feature `tls`; HTTP/3-only listeners are not supported by `zr-ctl`). Local directory
+Defaults: `--addr 127.0.0.1:8080`, `--timeout 5` (seconds; `60` s for online
+membership and operational fleet commands). Pass `--json` for single-line JSON
+output. For HTTPS, pass `--tls --roots <CA_PEM>` (or `--ca <CA_PEM>`, an alias
+for `--roots`, or an `https://` address with `--roots` / `--ca`), plus optional
+`--server-name <NAME>` and `--cert <PEM> --key <PEM>` (requires default feature
+`tls`; HTTP/3-only listeners are not supported by `zr-ctl`). Local directory
 commands require default feature `dir` and reject HTTP/TLS options (exit `2`).
 
 | Subcommand | Arguments & specific flags | Purpose |
@@ -540,6 +557,22 @@ commands require default feature `dir` and reject HTTP/TLS options (exit `2`).
 | `backup` | `<SRC> <DST>`, optional `--blobs <DIR>`, repeatable `--view <DIR>`, `--keyed-blobs`, `--live` | Streaming backup with `ZRBK 1` self-checksummed manifest. |
 | `restore` | `<BACKUP> <DST>` | Verifies manifest/SHA-256, restores fresh directory, reseals replica superblocks with `recovering = true`. |
 | `drop-prepared-above-gap` | `<DIR>`, `--partition <N>` (when `<DIR>` is a node root with `partitions`) | Removes all-zero prepared WAL segments left strictly above a gap by an earlier 0.2.0 build. |
+| `view` | `status \| check \| backup \| restore \| put-run \| rebuild <DIR> ...` | Offline inspection, checksum/chain-hash verification (`--clear-mark`), hard-linked backup, repair paths `(a)`/`(b)`/`(b')`/`(c)`/`(d)`, and rebuild of stopped `DiskViewStore` directories. |
+| `archive` | `verify \| head \| compare \| restore ...` | Strictly read-only inspection, SHA-256 chain verification, head comparison, and verified record-stream restore of partition archive directories. |
+| `members` | `--addr <admin> [<partition>]` | Calls `GET /admin/members/<partition>` (or lists all partitions from `GET /admin/node`) to show epochs, members, pending changes, and learners. |
+| `add` | `<partition> <node> --at <new-admin> [--peer <addr>] [--client <addr>] [--admin-addr <addr>] [--hold <dur>] [--no-wait] [--yes]` | Joins a learner on `<node>` and commits an `add` membership change via `/admin/members/join` and `/admin/members/change`. |
+| `remove` | `<partition> <node> [--stint <u64>] [--at <learner-admin>] [--hold <dur>] [--no-wait] [--yes]` | Removes a voting member (or drops a learner) from `<partition>`; requires `--yes` when fault tolerance drops. |
+| `replace` | `<partition> <old-node> <new-node> --at <new-admin> [--old-stint <u64>] [--peer/--client/--admin-addr] [--hold <dur>] [--no-wait] [--yes]` | Atomically replaces `<old-node>` with caught-up learner `<new-node>` in a single epoch transition. |
+| `address` | `<partition> <node> [--stint <u64>] [--peer/--client/--admin-addr] [--hold <dur>] [--no-wait] [--yes]` | Updates a member's advertised peer, client, or admin addresses in the group record. |
+| `drop-change` | `<partition> [--node <u16> --stint <u64>] [--at <learner-admin>]` | Cancels an uncommitted pending membership change via `/admin/members/drop-change` (and optionally drops the learner). |
+| `forget` | `(<partition> [--force] \| --all-safe)` | Verifies `durable_epoch` on peers and calls `POST /admin/members/forget` to delete retired partition data while preserving the tombstone. |
+| `new-group` | `<partition> --member <node,peer[,admin[,client]]> ... [--addr <admin>] [--all-members] [--yes]` | Forms a new group on an unformed partition via `POST /admin/members/new-group`. |
+| `format` | `--dir <path> --cluster-id <id> --partition <p> --node <id> --members <spec> [--peer-admin <addr>...] [--store <batches\|segments>] [--confirm-unreachable]` | Formats initial format-4 superblock pair and `GroupArea` v1 after verifying no peer already holds a formed group for that `cluster_id`. |
+| `drain` | `<node> [--partitions <n>] [--timeout <dur>]` | Transfers leadership off `<node>` across every partition it currently leads using `POST /admin/members/transfer-leadership` and `preferred_leaders`. |
+| `placement` | `--addr <admin> [--timeout <dur>]` | Calls `GET /admin/placement` and prints the node's fleet table, node marks, correction counts, and per-partition holders/learners. |
+| `move` | `<partition> <from> <to> [--at <to-admin>] [--from-admin <addr>] [--peer/--client/--admin-addr] [--from-stint <u64>] [--hold <dur>] [--max-moves <n>] [--views <v1,v2>] [--keep] [--keep-learner] [--yes] [--cancel] [--stop-after <step>]` | Runs the idempotent 8-step `MoveStep` workflow (join learner, catch up, seed views/sinks, transfer leadership if needed, register/commit `replace`, forget retired replica). |
+| `rebalance` | `(--plan \| --apply) [--without <node>...] [--node <id=admin>...] [--max-moves <n>] [--hold <dur>] [--keep] [--yes]` | Computes (`--plan`) or executes (`--apply`) deterministic partition moves via `zr_core::placement::plan` to even replica counts and spread primaries without disconnecting the sharing graph. |
+| `rebuild-view` | `<partition> <view> [--timeout <dur>]` | Triggers an online view rebuild on a running node via `POST /admin/views/rebuild` and polls `/admin/commands/<id>` until complete. |
 
 **`zr-ctl` exit statuses:**
 
@@ -833,6 +866,25 @@ while running, `RuntimeError::Behind` on restart), or projection code changed.
 5. Start the node, then poll `zr-ctl --json health` until every `follower_lag`
    entry with `kind: "view"` reports `records: 0`, `slow: false`, and no entry
    remains in `followers`.
+
+**Online rebuild (`POST /admin/views/rebuild`) and disk-backed views (`DiskViewStore`):**
+
+- On a running replication-group node whose partition log still retains the
+  starting position needed to rebuild a skipped view (D380), trigger an online
+  rebuild without restarting the process:
+  ```sh
+  zr-ctl --addr 127.0.0.1:8080 --token-file admin.tok rebuild-view <partition> <view>
+  ```
+  This submits `POST /admin/views/rebuild` (`{"partition":<p>,"view":"<name>"}`)
+  and polls `GET /admin/commands/<id>` until the rebuilt `RebuildableViewCell`
+  catches up or returns a structured refusal.
+- For stopped `DiskViewStore` directories, use `zr-ctl view status <DIR>`
+  (strictly read-only), `zr-ctl view check <DIR>` (add `--clear-mark` with
+  `--data <DIR>` or `--log <DIR>` only after verifying the view is clean),
+  `zr-ctl view backup`, `zr-ctl view restore` (local backup `--backup <GEN>`,
+  off-device copy `--from <DIR>`, or peer backup `--from <DIR> --peer`),
+  `zr-ctl view put-run` (single-run repair), or `zr-ctl view rebuild` (empty for
+  replay from position `1` while the log still starts at `1`).
 
 ### Lost or damaged replica
 
@@ -1448,3 +1500,194 @@ enumerated safely.
   `1,024`). If a worker's store panics, it stops serving and its index appears
   in `/healthz` `blob_workers` (panic text in `Health::blob_workers`). Restart
   the node after diagnosing; if every worker stops, all blob requests fail.
+
+### Fleet placement, membership, and move operations
+
+Multi-partition fleets place `P` partitions across `n` numbered nodes
+(`0..=65,534`) under one `cluster_id` and fixed routing seed ([PLACEMENT.md](PLACEMENT.md)).
+Each partition's authoritative membership lives inside its own replicated log
+and format-4 superblock pair; node placement tables (`GET /admin/placement`)
+and `table.hint` are hints only, and no move starts automatically.
+
+#### 1. Formatting a fleet with an initial placement
+
+Never let a server auto-format a production cluster. Format each initial
+partition replica offline with `zr-ctl format` before starting nodes:
+
+```sh
+zr-ctl format \
+  --dir /var/lib/zero-rs/data \
+  --cluster-id <ID> \
+  --partition <P> \
+  --node <NODE_ID> \
+  --members 0,10.0.0.10:7000,10.0.0.10:8080,10.0.0.10:7070 \
+  --members 1,10.0.0.11:7000,10.0.0.11:8080,10.0.0.11:7070 \
+  --members 2,10.0.0.12:7000,10.0.0.12:8080,10.0.0.12:7070 \
+  --peer-admin 10.0.0.11:8080,10.0.0.12:8080 \
+  --store segments
+```
+
+- `zr-ctl format` queries every `--peer-admin` and refuses to write if any peer
+  already belongs to a formed group with the same `cluster_id`. Pass
+  `--confirm-unreachable` only during a brand-new cold cluster bootstrap when
+  peers are not yet listening.
+- Keep `P` and the 16-byte routing seed identical across every node in the
+  fleet; neither can change after format. Use `--store batches` (default) or
+  `--store segments` (`SegmentStore`, format-4 `.rseg` files) consistently.
+- Spread initial partition members across nodes using ring placement (each node
+  holds within one replica and leads within one primary of even, keeping the
+  peer sharing graph connected).
+
+#### 2. Enrolling a new node into an existing fleet
+
+1. Provision a fresh node with an unused `NodeId` (`0..=65,534`) and a TLS
+   certificate chaining to the fleet CA whose DNS SAN is
+   `n<node_id>.<fleet_suffix>`.
+2. Start the node with the fleet's exact `cluster_id`, `P`, routing seed, and
+   `GroupConfig::node(...)` (empty partition set; no local partition superblocks
+   yet).
+3. Point the new node at at least one existing fleet member (feeder link) and
+   verify `zr-ctl --addr <NEW_ADMIN> node --expect-node <NODE_ID>` and
+   `zr-ctl --addr <NEW_ADMIN> placement` report the fleet's `cluster_id`,
+   `routing_seed`, and current placement entries.
+4. Once enrolled, move or rebalance partitions onto the new node using
+   `zr-ctl move` or `zr-ctl rebalance`.
+
+#### 3. Moving a partition (`zr-ctl move`), cancelling (`--cancel`), and `--keep-learner`
+
+`zr-ctl move` moves one replica of `<partition>` from `<from>` to `<to>` via a
+single `replace` reconfiguration (never widening a 3-node group to 4 voters):
+
+```sh
+zr-ctl --addr <ADMIN> --token-file admin.tok \
+  move <partition> <from> <to> \
+  --at <to-admin> \
+  --peer <to-peer-addr> --client <to-client-addr> --admin-addr <to-admin-addr> \
+  --views <v1,v2>
+```
+
+- **Idempotent 8-step sequence (`MoveStep`):** join `<to>` as a learner
+  (`POST /admin/members/join` with `learner.move` metadata), wait for log and
+  snapshot catch-up, wait for requested `--views` and sinks to catch up,
+  transfer leadership away from `<from>` if it currently leads
+  (`POST /admin/members/transfer-leadership`), register and commit `replace`
+  (`POST /admin/members/change`), verify `durable_epoch`, and call `forget` on
+  `<from>` (skipped when `--keep` is passed). Re-running the same `move`
+  command after an interruption resumes from the last completed step.
+- **Inspecting or stopping partway:** use `--stop-after <join|catch-up|views|transfer|register|commit|forget>`
+  to pause at a specific phase, and `--hold <dur>` (up to `60s`) to bound the
+  commit hold window.
+- **Cancelling a move (`--cancel`):** run the same `move <partition> <from> <to>`
+  command with `--cancel` to drop any uncommitted pending change for that move
+  and drop the learner on `<to>`. If the pending change cannot be dropped
+  (already committed or owned by another change), `--cancel` refuses without
+  dropping the learner.
+- **Keeping the learner (`--keep-learner`):** pass `--keep-learner` with
+  `--cancel` when you want to cancel the pending reconfiguration while leaving
+  the caught-up learner running on `<to>` (for example, to retry after a
+  maintenance window).
+- **Clearing an abandoned move's learner:** if an earlier `move` was interrupted
+  before commit and a learner remains on `<to>` (visible in
+  `zr-ctl placement` and `zr-ctl members <partition>`), either:
+  1. Re-run that exact move with `--cancel` (`zr-ctl --addr <ADMIN> move <partition> <from> <to> --at <to-admin> --cancel`), or
+  2. Drop the pending change (if any) and remove the learner explicitly:
+     ```sh
+     zr-ctl --addr <ADMIN> drop-change <partition> --node <to> --stint <stint> --at <to-admin>
+     zr-ctl --addr <ADMIN> remove <partition> <to> --stint <stint> --at <to-admin>
+     ```
+
+#### 4. Draining leadership and rebalancing a fleet
+
+- **Drain leadership before node maintenance:**
+  ```sh
+  zr-ctl --addr <ADMIN> drain <node>
+  ```
+  Transfers leadership of every partition led by `<node>` to the highest-ranked
+  caught-up member selected by `preferred_leaders`, without moving replica data.
+- **Plan and apply fleet rebalancing:**
+  ```sh
+  zr-ctl --addr <ADMIN> rebalance --plan [--without <draining-node>...]
+  zr-ctl --addr <ADMIN> rebalance --apply [--without <draining-node>...] \
+    --node <id=admin> --max-moves 2
+  ```
+  Always review `--plan` first. `rebalance` never generates a move that would
+  disconnect the peer sharing graph (an explicit `move` that would cut the graph
+  requires `--yes`). Keep `--max-moves` conservative (default `2`) so bulk
+  learner catch-up stays within `move_rate` and disk bandwidth budgets.
+
+#### 5. Forgetting retired partitions (`zr-ctl forget`)
+
+Removing or moving a replica off a node retires the local partition without
+deleting its files immediately. Reclaim disk space only once a quorum has
+durably advanced past the removal epoch:
+
+```sh
+zr-ctl --addr <ADMIN> forget <partition>
+zr-ctl --addr <ADMIN> forget --all-safe
+```
+
+`zr-ctl forget` queries peers and verifies `durable_epoch` (never in-memory
+`epoch` alone) before calling `POST /admin/members/forget`. `forget` deletes the
+retired partition's WAL, snapshots, and `learner.move`, while keeping a retired
+superblock tombstone so a late-arriving peer message or restart can never
+resurrect the old replica. Pass `--force` only when the group itself has been
+decommissioned and peers are permanently gone.
+
+#### 6. Recovering a node lost whole
+
+When an entire node and its local disk are lost permanently across multiple
+partitions:
+
+1. Verify every partition held by the lost node still has a live quorum
+   (`>= f + 1` healthy members) via `zr-ctl --addr <HEALTHY_ADMIN> placement`
+   and `zr-ctl --addr <HEALTHY_ADMIN> members <partition>`.
+2. Provision a replacement node (prefer a fresh `NodeId`; reusing the old
+   `NodeId` is safe for data because the new learner draws a fresh `stint`, but
+   over peer TLS reuse a retired `NodeId` only after the old node's certificate
+   has expired or the fleet CA trust roots have been rotated, because peer TLS
+   does not rely on CRLs for every peer).
+3. Enroll the replacement node (or select healthy surviving nodes with capacity).
+4. For each affected partition, **one partition at a time** (or bounded by
+   `--max-moves`), either run:
+   ```sh
+   zr-ctl --addr <HEALTHY_ADMIN> replace <partition> <lost-node> <new-node> \
+     --at <new-admin> --peer <new-peer> --client <new-client> --admin-addr <new-admin>
+   ```
+   or run `zr-ctl --addr <HEALTHY_ADMIN> rebalance --plan --without <lost-node>`
+   followed by `--apply`.
+5. Wait for each partition to catch up and confirm `zr-ctl placement` and
+   `zr-ctl health` report every group whole with no lingering learners.
+
+#### 7. Fleet TLS naming and plain peer link boundaries
+
+- **One TLS DNS name suffix per fleet:** assign each fleet its own distinct
+  trust root or distinct certificate DNS suffix (`PeerTls::with_suffix` and
+  `ServerConfig::admin_cluster_suffix`, issuing `n<node_id>.<fleet_suffix>`
+  certificates). Never share one certificate suffix and root CA across two
+  separate fleets.
+- **`cluster_id` is an identity, not a credential:** `cluster_id` protects
+  against accidental misconfiguration on plain links and pins `GroupClient`
+  against mixed-fleet seeds, but over **plain (non-TLS) peer links** any sender
+  that can reach a peer port can forge placement gossip frames, steer clients
+  following learned addresses, or pin an entry's correction count. Run plain
+  peer links strictly on an isolated, trusted private network; use mutual TLS
+  on peer and admin listeners everywhere else.
+
+#### 8. Remedy for a placement entry pinned at the largest correction count
+
+Each placement table entry carries a monotonic correction counter so
+authoritative holders outrank stale hints. If a misconfigured or hostile plain
+peer injects a placement entry pinned at the maximum correction count (`u64::MAX`),
+normal primary self-correction cannot outrank it.
+
+**Procedure:**
+
+1. Isolate or fix the misconfigured/hostile sender (and enable peer mTLS if the
+   peer network is not strictly private).
+2. Stop **every** node in the fleet cleanly (`server.shutdown()` then
+   `runtime.shutdown()`).
+3. Delete `table.hint` at the root of **every** node's data directory. Do **not**
+   delete the fleet block or any partition superblock (`p<NNNN>/replica/meta/`).
+4. Start every node again. On startup without `table.hint`, every node seeds its
+   table exclusively from its own authoritative partition superblocks and logs
+   (and the fleet block), resetting correction counts cleanly.

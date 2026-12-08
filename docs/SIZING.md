@@ -62,9 +62,9 @@ time for a zero-rs deployment, given a connection count and workload mix.
 | `r_busy_4` | 4 busy plain TCP connections (4 B queries, 1 edge, 10 s) | `34,768–66,836 req/s` (0 held, p50 `53.1–59.1 µs`, p99 `152.7–948.4 µs`); `54,551–67,316 req/s` (99,996 held, p50 `51.7–55.0 µs`, p99 `161.5–432.1 µs`) | `measured` | `BENCHMARKS.md`, commit `b3ad0f2`, Linux server |
 | `t_delivery` | Edge CPU per delivered subscription push | `~15 µs` (range `5–25 µs`) | `estimated` | Not yet measured |
 | `t_sweep` | Idle-sweep latency effect on active traffic closing 100k sockets | Unmeasured; keep timeouts staggered when clients connect in bulk | `estimated` | Not yet measured |
-| `B_listen` | Fixed listen backlog per socket (`listen.rs`) | `128` (`128 × E` aggregate across `E` edges via `SO_REUSEPORT` on Linux) | `code default` | `crates/server/src/listen.rs` |
+| `B_listen` | Default listen backlog per socket (`ServerConfig::listen_backlog`, range `128..=65,535`) | `128` (`128 × E` aggregate across `E` edges via `SO_REUSEPORT` on Linux) | `code default` | `crates/server/src/config.rs` |
 | `N_max_edge` | Default `ServerConfig::max_connections` **per edge** | `100,000` | `code default` | `crates/server/src/config.rs` |
-| `C_sess` | TLS server session cache capacity | `4,096` entries | `code default` | `crates/transport/src/tls.rs` |
+| `C_sess` | Default TLS server session cache capacity (`TlsSettings::session_cache_size`) | `4,096` entries | `code default` | `crates/transport/src/tls.rs` |
 
 Internal connection table entry sizes are verified on 64-bit builds to stay at
 or below `440 B` (`Conn` and table `Entry`) and `296 B` (`QConn`).
@@ -141,10 +141,12 @@ exchange inflated idle RSS by more than 20×–160× (`261,874 B` plain after
   for workloads where most plain connections send large messages and stay idle,
   or enable `buffer_pool`.
 - For **TLS 1.3**, `rustls` internal read/write buffers are capped by
-  `LinkLimits::DEFAULT` (`256 KiB` recv and send), but if your TLS connections
-  perform large exchanges and sit idle without TLS-internal shrinking, plan
-  against `m_tls_pre` (`~228,729 B` measured after 65,536 B) rather than
-  `m_tls` (`10,163 B` fresh) — or measure your exact payload size first.
+  `LinkLimits::DEFAULT` (`256 KiB` recv and send) and current code enables idle
+  TLS buffer reclaim once buffers drain. However, post-exchange idle TLS RSS has
+  **not yet been re-measured** on the reference host after idle reclaim landed;
+  until you measure your exact payload size, either reserve margin toward
+  `m_tls_pre` (`~228,729 B` measured before reclaim after 65,536 B) or benchmark
+  your steady-state exchange mix first.
 
 ### Whole-body HTTP/2 and HTTP/3 uploads
 
@@ -273,15 +275,20 @@ default) and drops packets silently once full. Either raise
 size) or bypass tracking for server listener ports using `NOTRACK` / `raw`
 table rules.
 
-### Listen backlog
+### Listen backlog and TCP keep-alive
 
-zero-rs passes a fixed listen backlog of **`128`** per socket
-(`crates/server/src/listen.rs`). On Linux with `SO_REUSEPORT`, each edge opens
-its own socket, giving an aggregate pending-accept queue of **`128 × E`**
-(for example, `512` on 4 edges, `2,304` on 18 edges). Raise
-`net.core.somaxconn` and `net.ipv4.tcp_max_syn_backlog` above `128` (and higher
-if an external proxy terminates TCP in front) so the kernel does not clamp the
-backlog below what zero-rs requests.
+`ServerConfig::listen_backlog` defaults to **`128`** and is configurable up to
+**`65,535`** (`crates/server/src/config.rs`). On Linux with `SO_REUSEPORT`, each
+edge opens its own socket, giving an aggregate pending-accept queue of
+**`listen_backlog × E`** (for example, `512` on 4 edges at default `128`).
+Raise `net.core.somaxconn` and `net.ipv4.tcp_max_syn_backlog` to at least
+`listen_backlog` (and higher if an external proxy terminates TCP in front) so
+the kernel does not clamp the backlog below what zero-rs requests. On Linux,
+server startup also validates `/proc/self/limits` (`Max open files`) and fails
+closed if the soft descriptor limit cannot cover `edges * max_connections` plus
+runtime overhead. Use `ServerConfig::tcp_keepalive` and
+`ServerConfig::tcp_user_timeout` to detect dead silent peers without shortening
+application-level ping intervals.
 
 ### Kernel TCP memory (`tcp_mem`, `tcp_rmem`, `tcp_wmem`)
 
@@ -343,15 +350,16 @@ serving normal traffic).
   **exponential backoff and full jitter** (`zr-bench connections --storm-retries`
   exercises bounded retry backoff). Storm behavior past the `128` backlog has
   not yet been timed on the reference server.
-- **TLS 1.3 resumption limits.** The server's TLS session cache holds `4,096`
-  entries (`crates/transport/src/tls.rs`), and on ECDSA P-256 measured resumed
-  handshakes (`188 µs` mean) were nearly identical to full handshakes
-  (`194 µs` mean) because key exchange dominates. Furthermore, `zr_client`
-  currently creates a fresh `rustls::ClientConfig` per connection and does not
-  reuse sessions across reconnects, and losing a node invalidates any
-  in-memory-only session cache on that node. Plan TLS storms using **full**
-  handshake cost (`t_storm_tls`). If you deploy RSA-2048 certificates instead of
-  ECDSA P-256, measure `t_hs_rsa` before sizing storm recovery.
+- **TLS 1.3 resumption limits.** `TlsSettings::session_cache_size` defaults to
+  `4,096` entries (`crates/transport/src/tls.rs`) and can be raised for larger
+  fleets, though on ECDSA P-256 measured resumed handshakes (`188 µs` mean) were
+  nearly identical to full handshakes (`194 µs` mean) because key exchange
+  dominates. Furthermore, `zr_client` currently creates a fresh
+  `rustls::ClientConfig` per connection and does not reuse sessions across
+  reconnects, and losing a node invalidates any in-memory-only session cache on
+  that node. Plan TLS storms using **full** handshake cost (`t_storm_tls`). If
+  you deploy RSA-2048 certificates instead of ECDSA P-256, measure `t_hs_rsa`
+  before sizing storm recovery.
 
 ---
 
@@ -505,6 +513,90 @@ connections unless more than `65,536` share one key (raise
     across `dst_ports` listener ports and multiple dedicated generator hosts).
   - Bypass or raise `nf_conntrack_max` above `10,000,000` on every host and
     middlebox along the path.
+
+---
+
+## Disk-backed state store (`DiskStore`) and views (`DiskViewStore`)
+
+When application state or secondary views exceed RAM, add the `DiskStore` and
+`DiskViewStore` memory and storage budgets to `M_total` above. All `DiskStore`
+and `DiskViewStore` throughput and amplification figures below are **derived**
+from the storage format and merge rules or **estimated** from design assumptions
+in [STATE_STORE.md](STATE_STORE.md) — **none has been measured yet on dedicated
+datacenter NVMe hardware** (see [TODO.md](../TODO.md)).
+
+### Memory overhead (`DiskStore` and `DiskViewStore`)
+
+| Component | Sizing formula / default | Status | Notes |
+| :--- | :--- | :--- | :--- |
+| Resident Bloom filters & index blocks | `~0.59–0.66%` of on-disk state for filters (`~0.93–1.0%` with index blocks, assuming `240 B` entries) | `estimated` | Keeps cold point lookups to one device read; without resident filters/index, lazy levelling can issue `10–19` reads at `100 GiB`. |
+| Two-share block cache (`BlockCache`) | `DiskViewStore` default `256 MiB` (`cache_meta_share = 75%` for filters/index, `25%` data); size `DiskStore` cache for working set + `>= 1%` of total disk state | `code default` / `estimated` | Unused metadata share borrows cleanly into data blocks until metadata fills. |
+| Active & frozen memory tables | `64 MiB` per flush table (bounded by `frozen_max`, plus engine hot table) | `derived` | Reserve `2–4 × 64 MiB` per actively written partition for burst absorption while flushes write and read back. |
+| Cross-thread reader pinning (`ViewPool`) | Bounded explicitly by birth-stamp version budget | `derived` | Long-lived snapshots/scans pin superseded versions until dropped; cap scan duration or budget extra RAM for concurrent readers. |
+
+### Disk space and I/O overhead (`DiskStore`)
+
+Under lazy levelling (`T = 6`, `64 MiB` last-level pieces, 15+1 XOR parity =
+`+6.7%` bytes, and direct read-back verification before committing flushes or
+merges; [STATE_STORE.md](STATE_STORE.md) §1.2):
+
+- **Peak disk space:** **`1.17–1.28×`** live logical state size per replica
+  (`estimated`, including 15+1 parity and active merge working files) plus WAL
+  segments retained between checkpoints (`snapshot_every`, default `100,000`
+  records) and any pinned `SweepHold` during streaming catch-up transfers. Add
+  at least `25%` free filesystem headroom on top of peak disk space.
+- **Sustained write amplification (`100 GiB` full store, uniform overwrite):**
+  - Logical write amplification `W = 11` (`derived`: `1` WAL + `1` flush + `9`
+    merges across tiered levels and levelled last level).
+  - Total device traffic **`~32.3` device bytes per changed byte** (`estimated`:
+    `1` log + `10.67` parity-expanded writes + `10` merge reads + `10.67`
+    read-back verification).
+- **Device isolation:** paced merges, direct read-backs, checkpoints, and
+  background scrubs compete with WAL `fdatasync` if they share one block device.
+  Place WAL directories on a dedicated NVMe device (or measure tail-latency
+  isolation under full merge load before co-locating).
+
+---
+
+## Continuous partition archive (`PartitionArchive`)
+
+Every replica in a group writes its own hash-chained immutable archive
+(`zero-rs-archive`) independently off the partition thread ([ARCHIVE.md](ARCHIVE.md)).
+Archive figures below are **derived** from the binary format or **estimated**
+from ingest assumptions and are **pending final hardware measurement**.
+
+| Parameter / quantity | Formula / threshold | Status | Notes |
+| :--- | :--- | :--- | :--- |
+| Segment framing overhead | `132 B` per segment (`64 B` header + `68 B` trailer) + `20 B` per record | `derived` | Omits per-log WAL batch secrets so every replica writes byte-identical segments and SHA-256 chain heads. |
+| Manifest overhead (`manifest.zrm`) | `88 B` fixed + `113 B` per tracked segment + `48 B` per gap span | `derived` | Single streaming SHA-256 covers the whole manifest. |
+| Local quota thresholds (`archive_local_max`) | `>= 80%` → `ArchiveHealth::Degraded`; `>= 95%` → primary refuses writes with `Overloaded` (`archive`) | `code default` | WAL release pins at `log_floor` (newest closed archive segment); keep `archive_local_max` sized for `>= 24–48 h` of second-copy outage headroom. |
+| Local eviction prerequisite | Full `SecondCopy` upload + full read-back SHA-256 match + durable manifest update (`local = false`) | `derived` | Local disk cannot reclaim segments while the second copy is unreachable or failing verification. |
+
+**Illustrative daily volume and second-copy egress (`estimated`, from [ARCHIVE.md](ARCHIVE.md) §1.2):**
+
+| Workload assumption | Sustained ingest | Daily volume | Time to `95%` of `4 TB` local cap (no second copy) | Second-copy egress (per member) |
+| :--- | ---: | ---: | ---: | ---: |
+| `100,000 cmd/s × 200 B` | `20 MB/s` (`derived`) | `~1.7 TB/day` | `~53 hours` | `~160 Mbit/s` |
+| `800,000 rec/s × 180 B` (node total) | `144 MB/s` (`derived`) | `~12.4 TB/day` | `~7.3 hours` | `~1.15 Gbit/s` |
+
+Deployments at sustained write rates require a configured `SecondCopy` backend
+with network egress headroom above peak ingest plus catch-up burst margin.
+
+---
+
+## Multi-partition fleet placement
+
+For a fleet of `n` nodes hosting `P` partitions with replication factor `R`
+(`R <= n`; see [PLACEMENT.md](PLACEMENT.md)):
+
+| Quantity | Formula / bound | Status | Notes |
+| :--- | :--- | :--- | :--- |
+| Replicas held per node (ring placement) | `floor(P * R / n)` to `ceil(P * R / n)` | `derived` | Partition count `P` and 16-byte routing seed are fixed at `zr-ctl format`. |
+| Initial primaries per node (ring placement) | `floor(P / n)` to `ceil(P / n)` | `derived` | Rebalanced deterministically via `preferred_leaders`. |
+| Peer links per node | `2 * (R - 1)` under ring placement; up to `(R - 1) * held_replicas` after rebalancing | `derived` | Bounded by `max_peers`; total link queue memory is bounded by `max_peers × per_peer_queue_bytes`. |
+| Placement table RAM per node | `~P` atomic `ArcSwap` slots + pre-encoded `NotLeader` TLV refusal bytes (`~1 MiB` at `P = 4,096`) | `derived` | Zero lookup and zero lock on held-partition requests. |
+| Placement gossip bandwidth | Change-triggered pushes coalesced over `10 ms` + periodic digests (`~16 × n` bytes/s when node entries differ; `~16 KiB/s` at `n = 1,000`) | `derived` | Negligible steady-state bandwidth even at large `n`. |
+| Bulk move pacing (`move_rate`, `--max-moves`) | Default `zr-ctl rebalance --max-moves 2`; learner request back-off caps sender re-reads | `code default` | Multi-host move goodput and tail-latency impact under load are **pending dedicated hardware measurement** ([TODO.md](../TODO.md)). |
 
 ---
 

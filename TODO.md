@@ -80,11 +80,11 @@ estimate with a figure when it is done.
    connection and for a TLS handshake through a network card, in place of
    loopback. Then the sizing figures that are estimates today are replaced
    by measured ones.
-5. **RDMA peer links on RDMA network cards.** The links between the
-   replicas of a group are to use RDMA where a node finds it, and TCP
-   everywhere else. Building that needs no hardware. What needs it is their
-   run over cards that support RDMA (InfiniBand, or RoCE on a lossless
-   network), and a replicated write over them reported beside the TCP
+5. **RDMA peer links on RDMA network cards.** RDMA peer links (dynamic
+   `libibverbs` loading, traffic-class framing, TLS 1.3 sealing, and automatic
+   TCP fallback) are built and tested against the stand-in and fuzzer. What
+   remains is running them over real RDMA hardware (InfiniBand, or RoCE on a
+   lossless network) and reporting a replicated write over RDMA beside the TCP
    figures of item 3 on the same machines.
 
    On each card, and on the software device rxe on the same machines, the
@@ -102,3 +102,32 @@ estimate with a figure when it is done.
    change, in at least 8 interleaved rounds, at p50, p99, p99.9 and p99.99.
    Each change is kept only if it improves p99 and p99.9 beyond the range
    between rounds, and is taken out if it does not.
+7. **Disk-backed state store, `DiskViewStore`, continuous archive, and NVMe
+   pass-through on datacenter NVMe drives.** Measure the sustained write,
+   point-read, range-scan, flush/merge tail-latency, archive ingest/scrub, and
+   `zr-bench store-write` / `rdma-pingpong` figures on real NVMe drives and
+   replace the derived/estimated rows in `docs/STATE_STORE.md`,
+   `docs/ARCHIVE.md`, and `docs/SIZING.md` with measured numbers.
+8. **Multi-partition fleet moves under load on separate servers.** Measure live
+   `zr-ctl move` and `zr-ctl rebalance` goodput, learner catch-up duration,
+   sender disk reads, and foreground p99 latency under default and tuned
+   `move_rate` across separate hosts.
+
+## Post-0.3.0 work
+
+Items intentionally deferred past 0.3.0:
+
+1. **Failure-domain-aware placement (zones and racks).** Extend `zr-ctl format`
+   and `zr-ctl rebalance` (`zr_core::placement`) with rack/zone spread
+   constraints so replicas of a partition are placed across distinct failure
+   domains (noted in `docs/PLACEMENT.md`).
+2. **Post-give-back and protocol-mix connection measurements.** Re-measure
+   post-exchange idle RSS (plain TCP with 1 KiB give-back / `buffer_pool` and
+   TLS 1.3 with idle buffer reclaim) plus HTTP/1.1, WebSocket, MQTT, `sub`
+   fan-out delivery, idle sweep, and post-backlog reconnect storms to replace
+   the remaining `estimated` rows in `docs/SIZING.md`.
+3. **Pre-1.0.0 public API stabilization.** Migrate remaining `frozen` stats and
+   config structs that still have external struct-literal or exhaustive-match
+   callers (and apply `#[non_exhaustive]` to remaining stats/config structs
+   such as `GroupConfig`, `ClusterConfig`, `ClusterReport`, `DriverStats`,
+   `NetStats`, `OracleStats`, and `WorldStats`, updating `docs/API.md` together).
