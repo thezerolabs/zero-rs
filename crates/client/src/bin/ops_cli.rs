@@ -3386,6 +3386,10 @@ fn execute_move(
                     Ok(res) => {
                         let reason = res.str_field("reason").unwrap_or("refused");
                         let detail = res.str_field("detail").unwrap_or("forget refused");
+                        if reason == "busy" && Instant::now() < deadline {
+                            sleep_bounded(Duration::from_millis(25), deadline);
+                            continue;
+                        }
                         return Err((
                             EXIT_REFUSED,
                             format!("forget on {fa} refused ({reason}): {detail}"),
