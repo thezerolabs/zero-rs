@@ -167,6 +167,7 @@ mod follow;
 pub mod gossip;
 mod group;
 mod held;
+pub mod ingress;
 mod links;
 mod load;
 mod partition;
@@ -223,6 +224,10 @@ pub use gossip::{
 pub use group::{GroupConfig, GroupTimeNote};
 #[doc(hidden)]
 pub use group::{MemberDiskSink, MemberDriver, MemberStepSink, send_retired_peer_notice};
+pub use ingress::{
+    DEFAULT_INGRESS_MAX_DEPTH, DEFAULT_INGRESS_RETRY_AFTER_MS, IngressCapConfig, IngressGate,
+    IngressOverloaded, IngressPermit, IngressStats, OwnedIngressPermit,
+};
 #[doc(hidden)]
 pub use links::message_class_for_tag;
 pub use links::{

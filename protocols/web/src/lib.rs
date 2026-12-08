@@ -92,6 +92,7 @@ pub mod handler;
 pub mod plain;
 pub mod policy;
 pub mod router;
+pub mod shared_frame;
 pub mod sse;
 pub mod ws;
 
@@ -105,3 +106,8 @@ pub use plain::{
 };
 pub use policy::{OriginPolicy, PolicyError};
 pub use router::Router;
+pub use shared_frame::{
+    BroadcastSink, FanoutReport, KtlsDirectSink, ScratchEncryptor, ScratchTlsRecipient,
+    SharedFrame, fanout_shared_frame, fanout_shared_frame_tls_fallback,
+    fanout_shared_frame_with_scratch,
+};

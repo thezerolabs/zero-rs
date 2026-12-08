@@ -1,0 +1,458 @@
+//! Integration and allocation tests for:
+//! 1. 1-to-10,000 subscriber [`SharedFrame`] WebSocket broadcast fan-out
+//!    proving the frame is encoded and allocated exactly once (verified via
+//!    `Arc::strong_count` and [`zr_base::alloc::Counting`]) with zero per-
+//!    recipient allocations across both the `kTLS` direct path and the
+//!    slab-pooled user-space TLS scratch fallback path.
+//! 2. 5x saturation ingress overload shedding verifying hard queue-depth cap
+//!    enforcement, bounded wait latency, zero-allocation `503 Service
+//!    Unavailable` / `Retry-After` shedding, typed `RefusalCode::Overloaded`
+//!    mapping, and RFC 6455 `1013 Try Again Later` WebSocket close framing.
+//! 3. Startup probe invariants and zero idle per-connection buffer retention
+//!    across [`ProvidedBufPool`] and [`TlsBufferSlab`].
+
+#![forbid(unsafe_code)]
+
+use std::collections::VecDeque;
+use std::io;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use zr_base::alloc::Counting;
+use zr_base::{Entropy, SimRng};
+use zr_core::RefusalCode;
+use zr_io::ktls::{TlsBufferSlab, TlsDataPath, TlsSlabConfig, probe_ktls_support};
+use zr_io::uring_buf_ring::{BufRingConfig, ProvidedBufPool, probe_multishot_recv_support};
+use zr_io::{Clock, SimClock};
+use zr_runtime::{IngressCapConfig, IngressGate, IngressOverloaded, OwnedIngressPermit};
+use zr_server::{
+    EdgeIngressShedder, OVERLOADED_JSON_BODY, format_overloaded_http_response,
+    format_overloaded_ws_close, overloaded_http_response, overloaded_refusal,
+    write_overloaded_http_response,
+};
+use zr_web::{
+    KtlsDirectSink, ScratchEncryptor, ScratchTlsRecipient, SharedFrame, fanout_shared_frame,
+    fanout_shared_frame_with_scratch, ws,
+};
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting::new();
+
+/// Serializes tests that toggle [`ALLOCATOR`] so `start_here()`/`stop()` never
+/// contend across parallel test threads.
+static ALLOC_LOCK: Mutex<()> = Mutex::new(());
+
+/// Fixed-capacity inline writer representing a pre-allocated kernel socket
+/// send buffer so sink writes perform zero heap allocations.
+struct FixedBufWriter {
+    buf: [u8; 128],
+    len: usize,
+}
+
+impl FixedBufWriter {
+    const fn new() -> FixedBufWriter {
+        FixedBufWriter {
+            buf: [0u8; 128],
+            len: 0,
+        }
+    }
+
+    fn written(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl io::Write for FixedBufWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let end = self.len + data.len();
+        if end > self.buf.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "fixed test writer capacity exceeded",
+            ));
+        }
+        self.buf[self.len..end].copy_from_slice(data);
+        self.len = end;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Deterministic per-recipient stream encryptor that tags and XORs plaintext
+/// into the shared per-edge scratch buffer without owning any buffer of its own.
+struct XorRecordEncryptor {
+    key: u8,
+}
+
+impl ScratchEncryptor for XorRecordEncryptor {
+    fn encrypt_into(&mut self, plaintext: &[u8], scratch: &mut Vec<u8>) -> io::Result<usize> {
+        scratch.push(self.key);
+        for &b in plaintext {
+            scratch.push(b ^ self.key);
+        }
+        Ok(scratch.len())
+    }
+}
+
+fn decrypt_xor_record(wire: &[u8]) -> Vec<u8> {
+    let (&key, body) = wire.split_first().expect("key tag byte");
+    body.iter().map(|&b| b ^ key).collect()
+}
+
+fn decode_single_ws_text(wire: &[u8]) -> String {
+    let mut decoder = ws::Decoder::client(64 * 1024);
+    let mut input = wire;
+    let ev = decoder
+        .decode(&mut input)
+        .expect("valid server ws frame")
+        .expect("complete ws message");
+    assert!(input.is_empty());
+    match ev {
+        ws::WsEvent::Message { data, binary } => {
+            assert!(!binary);
+            String::from_utf8(data.to_vec()).expect("valid UTF-8")
+        }
+        other => panic!("expected text WsEvent::Message, got {other:?}"),
+    }
+}
+
+#[test]
+fn shared_frame_fanout_to_10000_subscribers_encodes_and_allocates_once() {
+    const SUBSCRIBERS: usize = 10_000;
+    let payload = r#"{"topic":"market.tick","seq":100001,"px":421950,"qty":12}"#;
+
+    let _alloc_guard = ALLOC_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+
+    // Pre-size subscriber handle slots so only frame encoding / cloning is counted.
+    let mut held_clones: Vec<SharedFrame> = Vec::with_capacity(SUBSCRIBERS);
+
+    ALLOCATOR.start_here();
+    let frame = SharedFrame::encode_ws_text(payload);
+    for _ in 0..SUBSCRIBERS {
+        held_clones.push(frame.clone());
+    }
+    let encode_and_clone_allocs = ALLOCATOR.stop();
+
+    assert_eq!(
+        encode_and_clone_allocs, 1,
+        "encoding SharedFrame and cloning across 10,000 subscribers must make exactly 1 heap allocation"
+    );
+    assert_eq!(frame.ref_count(), SUBSCRIBERS + 1);
+    assert!(held_clones.iter().all(|c| frame.ptr_eq(c)));
+    drop(held_clones);
+    assert_eq!(frame.ref_count(), 1);
+
+    // Path A: 10,000-subscriber direct kTLS zero-copy fan-out (0 allocations).
+    let mut ktls_sinks: Vec<KtlsDirectSink<FixedBufWriter>> = (0..SUBSCRIBERS)
+        .map(|_| KtlsDirectSink::new(FixedBufWriter::new()))
+        .collect();
+
+    ALLOCATOR.start_here();
+    let ktls_report = fanout_shared_frame(&frame, &mut ktls_sinks);
+    let ktls_fanout_allocs = ALLOCATOR.stop();
+
+    assert_eq!(
+        ktls_fanout_allocs, 0,
+        "kTLS direct fan-out must not allocate"
+    );
+    assert_eq!(ktls_report.delivered, SUBSCRIBERS);
+    assert_eq!(ktls_report.failed, 0);
+    assert_eq!(ktls_report.bytes_written, SUBSCRIBERS * frame.len());
+    for sink in &ktls_sinks {
+        assert_eq!(sink.inner().written(), frame.as_bytes());
+    }
+
+    // Path B: 10,000-subscriber slab-pooled TLS fallback reusing ONE scratch buffer (0 allocations).
+    let slab = TlsBufferSlab::new(TlsSlabConfig::new(4096, 4));
+    let mut scratch = slab.checkout();
+    let scratch_ptr_before = scratch.as_ptr();
+    let mut tls_recipients: Vec<ScratchTlsRecipient<XorRecordEncryptor, FixedBufWriter>> = (0
+        ..SUBSCRIBERS)
+        .map(|i| {
+            ScratchTlsRecipient::new(
+                XorRecordEncryptor {
+                    key: ((i % 251) + 1) as u8,
+                },
+                FixedBufWriter::new(),
+            )
+        })
+        .collect();
+
+    ALLOCATOR.start_here();
+    let tls_report =
+        fanout_shared_frame_with_scratch(&frame, &mut tls_recipients, scratch.buf_mut());
+    let tls_fanout_allocs = ALLOCATOR.stop();
+
+    assert_eq!(
+        tls_fanout_allocs, 0,
+        "slab-pooled TLS fallback fan-out must reuse 1 scratch buffer with 0 allocations"
+    );
+    assert_eq!(tls_report.delivered, SUBSCRIBERS);
+    assert_eq!(tls_report.failed, 0);
+    assert_eq!(tls_report.bytes_written, SUBSCRIBERS * (frame.len() + 1));
+    assert_eq!(
+        scratch.as_ptr(),
+        scratch_ptr_before,
+        "scratch buffer must never reallocate across 10,000 recipients"
+    );
+
+    // Dropping the single scratch guard leaves idle connections with 0 retained bytes.
+    drop(scratch);
+    let slab_stats = slab.stats();
+    assert_eq!(slab_stats.idle_conn_bytes, 0);
+    assert_eq!(slab_stats.checked_out, 0);
+    assert_eq!(slab_stats.active_slabs, 1);
+    assert_eq!(slab_stats.pooled, 1);
+
+    // Verify exact plaintext + RFC 6455 WebSocket parity across kTLS and fallback paths.
+    for (i, recipient) in tls_recipients.iter().enumerate() {
+        let decrypted = decrypt_xor_record(recipient.writer().written());
+        assert_eq!(decrypted.as_slice(), ktls_sinks[i].inner().written());
+        if i % 1000 == 0 || i == SUBSCRIBERS - 1 {
+            assert_eq!(decode_single_ws_text(&decrypted), payload);
+        }
+    }
+}
+
+#[test]
+fn ingress_5x_saturation_bounds_queue_depth_latency_and_sheds_503_retry_after() {
+    const MAX_DEPTH: usize = 64;
+    const RETRY_AFTER_MS: u32 = 250;
+    const SERVICE_PER_TICK: usize = 16;
+    const ARRIVALS_PER_TICK: usize = SERVICE_PER_TICK * 5; // 5x saturation
+    const TICKS: usize = 200;
+    const TICK_NS: u64 = 1_000_000; // 1 ms
+
+    let clock = SimClock::new(1_000_000_000);
+    let rng = SimRng::new(0x0310_0154);
+    let shedder = EdgeIngressShedder::new(IngressCapConfig::new(MAX_DEPTH, RETRY_AFTER_MS));
+
+    let mut queue: VecDeque<(OwnedIngressPermit, u64)> = VecDeque::with_capacity(MAX_DEPTH);
+    let mut shed_wire_buf = Vec::with_capacity(256);
+    let mut max_queue_len = 0usize;
+    let mut max_wait_ns = 0u64;
+    let mut total_arrivals = 0u64;
+    let mut checked_responses = 0u64;
+
+    for _tick in 0..TICKS {
+        // 1. Service drains up to SERVICE_PER_TICK requests per 1 ms tick.
+        for _ in 0..SERVICE_PER_TICK {
+            if let Some((permit, admitted_at)) = queue.pop_front() {
+                let wait_ns = clock.now().saturating_sub(admitted_at);
+                max_wait_ns = max_wait_ns.max(wait_ns);
+                drop(permit);
+            }
+        }
+
+        // 2. 5x oversubscribed burst arrives within the same tick.
+        for _ in 0..ARRIVALS_PER_TICK {
+            total_arrivals += 1;
+            let sample_check = (rng.next_u64().expect("sim rng") & 0x3f) == 0;
+            match shedder.admit_owned() {
+                Ok(permit) => {
+                    assert!(permit.depth_after_admit() <= MAX_DEPTH);
+                    assert!(shedder.gate().depth() <= MAX_DEPTH);
+                    queue.push_back((permit, clock.now()));
+                    max_queue_len = max_queue_len.max(queue.len());
+                }
+                Err(overloaded) => {
+                    assert_eq!(
+                        overloaded,
+                        IngressOverloaded {
+                            depth: MAX_DEPTH,
+                            cap: MAX_DEPTH,
+                            retry_after_ms: RETRY_AFTER_MS,
+                        }
+                    );
+                    shed_wire_buf.clear();
+                    write_overloaded_http_response(overloaded, &mut shed_wire_buf);
+                    if sample_check {
+                        let text = std::str::from_utf8(&shed_wire_buf).expect("valid HTTP/1.1");
+                        assert!(text.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+                        assert!(text.contains("Retry-After: 1\r\n"));
+                        assert!(text.contains("Zr-Retry-After-Ms: 250\r\n"));
+                        assert!(text.ends_with(OVERLOADED_JSON_BODY));
+
+                        let refusal = overloaded_refusal(overloaded);
+                        assert_eq!(refusal.code, RefusalCode::Overloaded);
+                        assert_eq!(refusal.retry_after_ms, RETRY_AFTER_MS);
+
+                        let http_resp = overloaded_http_response(overloaded);
+                        assert_eq!(http_resp.status, 503);
+                        assert_eq!(http_resp.headers.get_str("retry-after"), Some("1"));
+                        checked_responses += 1;
+                    }
+                }
+            }
+        }
+
+        clock.advance(TICK_NS);
+    }
+
+    // Drain any remaining queued requests at service rate.
+    while !queue.is_empty() {
+        for _ in 0..SERVICE_PER_TICK {
+            if let Some((permit, admitted_at)) = queue.pop_front() {
+                let wait_ns = clock.now().saturating_sub(admitted_at);
+                max_wait_ns = max_wait_ns.max(wait_ns);
+                drop(permit);
+            }
+        }
+        clock.advance(TICK_NS);
+    }
+
+    let stats = shedder.stats();
+    assert_eq!(stats.depth, 0);
+    assert_eq!(max_queue_len, MAX_DEPTH);
+    assert_eq!(stats.high_water, MAX_DEPTH);
+    assert_eq!(stats.admitted_total + stats.shed_total, total_arrivals);
+    assert_eq!(stats.completed_total, stats.admitted_total);
+    assert!(
+        stats.shed_total >= (total_arrivals * 7) / 10,
+        "at 5x saturation most excess traffic must shed cleanly: {stats:?}"
+    );
+    assert!(checked_responses > 0);
+
+    // Hard depth cap of 64 at 16 req/ms bounds worst-case queueing wait to <= 5 ms
+    // (compared to ~800 ms without shedding under 5x saturation).
+    let max_expected_wait_ns = ((MAX_DEPTH / SERVICE_PER_TICK) as u64 + 1) * TICK_NS;
+    assert!(
+        max_wait_ns <= max_expected_wait_ns,
+        "queue wait latency spiraled: observed {max_wait_ns} ns > bound {max_expected_wait_ns} ns"
+    );
+
+    // Verify WS close shedding frame (1013 Try Again Later) and standalone HTTP formatter.
+    let overloaded = IngressOverloaded {
+        depth: MAX_DEPTH,
+        cap: MAX_DEPTH,
+        retry_after_ms: RETRY_AFTER_MS,
+    };
+    let wire = format_overloaded_http_response(overloaded);
+    assert!(wire.starts_with(b"HTTP/1.1 503 Service Unavailable\r\n"));
+    let ws_close = format_overloaded_ws_close(overloaded);
+    let mut dec = ws::Decoder::client(1024);
+    let mut slice = ws_close.as_bytes();
+    assert_eq!(
+        dec.decode(&mut slice).unwrap().unwrap(),
+        ws::WsEvent::Close {
+            code: Some(ws::close::TRY_AGAIN_LATER),
+            reason: "overloaded".to_string(),
+        }
+    );
+
+    // Verify zero-allocation shedding on the HTTP/1.1 fast path while saturated.
+    let _alloc_guard = ALLOC_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let held: Vec<OwnedIngressPermit> = (0..MAX_DEPTH)
+        .map(|_| shedder.admit_owned().expect("fill to cap"))
+        .collect();
+    let mut reuse_out = Vec::with_capacity(256);
+
+    ALLOCATOR.start_here();
+    for _ in 0..1000 {
+        assert!(shedder.admit_or_http_503(&mut reuse_out).is_none());
+    }
+    let shed_allocs = ALLOCATOR.stop();
+    assert_eq!(
+        shed_allocs, 0,
+        "saturated HTTP 503 shedding into a reused buffer must perform 0 heap allocations"
+    );
+    drop(held);
+    assert_eq!(shedder.stats().depth, 0);
+}
+
+#[test]
+fn ingress_gate_multithreaded_contention_never_exceeds_hard_cap() {
+    const CAP: usize = 32;
+    let gate = IngressGate::shared(IngressCapConfig::new(CAP, 100));
+
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let g = Arc::clone(&gate);
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..2000 {
+                match g.try_admit() {
+                    Ok(permit) => {
+                        assert!(permit.depth_after_admit() <= CAP);
+                        assert!(g.depth() <= CAP);
+                        drop(permit);
+                    }
+                    Err(overloaded) => {
+                        assert_eq!(overloaded.cap, CAP);
+                        assert_eq!(overloaded.depth, CAP);
+                    }
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("worker joined");
+    }
+    let st = gate.stats();
+    assert_eq!(st.depth, 0);
+    assert!(st.high_water <= CAP);
+    assert_eq!(st.admitted_total + st.shed_total, 16_000);
+    assert_eq!(st.completed_total, st.admitted_total);
+}
+
+#[test]
+fn ktls_probe_and_uring_buf_pool_idle_zero_memory_parity() {
+    let ktls_probe = probe_ktls_support();
+    let uring_probe = probe_multishot_recv_support();
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert_eq!(ktls_probe.data_path, TlsDataPath::SlabPooledFallback);
+        assert!(!ktls_probe.is_ktls_available());
+        assert!(!uring_probe.is_supported());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if ktls_probe.is_ktls_available() {
+            assert_eq!(ktls_probe.data_path, TlsDataPath::KernelTls);
+        } else {
+            assert_eq!(ktls_probe.data_path, TlsDataPath::SlabPooledFallback);
+        }
+        let _ = uring_probe.is_supported();
+    }
+
+    // ProvidedBufPool retains 0 bytes per idle connection across lease/reclaim cycles.
+    let pool = ProvidedBufPool::new(BufRingConfig::new(0, 16, 4096)).expect("create pool");
+    assert_eq!(pool.idle_conn_bytes(), 0);
+    {
+        let lease = pool.lease_copy(b"ws-frame-bytes").expect("lease");
+        assert_eq!(lease.as_slice(), b"ws-frame-bytes");
+        assert_eq!(pool.leased_count(), 1);
+    }
+    assert_eq!(pool.leased_count(), 0);
+    assert_eq!(pool.reclaim_returned(), 1);
+    assert_eq!(pool.stats().idle_conn_bytes, 0);
+
+    // TlsBufferSlab retains 0 bytes per idle connection and makes 0 steady-state
+    // heap allocations on repeated checkout/return cycles after warm-up.
+    let slab = TlsBufferSlab::new(TlsSlabConfig::new(16 * 1024, 8));
+    {
+        let mut warm = slab.checkout();
+        warm.extend_from_slice(b"warm");
+    }
+    assert_eq!(slab.idle_conn_bytes(), 0);
+
+    let _alloc_guard = ALLOC_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    ALLOCATOR.start_here();
+    for _ in 0..500 {
+        let mut guard = slab.checkout();
+        guard.extend_from_slice(b"encrypted-tls-record");
+    }
+    let steady_allocs = ALLOCATOR.stop();
+    assert_eq!(
+        steady_allocs, 0,
+        "TlsBufferSlab steady-state checkouts must make 0 heap allocations"
+    );
+    let st = slab.stats();
+    assert_eq!(st.idle_conn_bytes, 0);
+    assert_eq!(st.checked_out, 0);
+    assert_eq!(st.misses, 1);
+    assert_eq!(st.reuses, 500);
+    assert_eq!(st.active_slabs, 1);
+}

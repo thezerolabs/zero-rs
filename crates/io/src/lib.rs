@@ -28,6 +28,7 @@ mod clock;
 mod direct_read;
 mod flush;
 mod fs;
+pub mod ktls;
 pub mod mem;
 pub mod nvme;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -41,6 +42,7 @@ pub mod thread;
 mod unit;
 #[cfg(target_os = "linux")]
 mod uring;
+pub mod uring_buf_ring;
 
 pub use aligned::{AlignedBuf, AlignedPool};
 pub use bell::Doorbell;

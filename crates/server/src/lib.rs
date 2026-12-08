@@ -77,6 +77,7 @@ mod error;
 #[cfg(test)]
 mod faulty;
 mod health;
+pub mod ingress_shed;
 mod listen;
 mod metrics;
 mod open_files;
@@ -100,6 +101,11 @@ pub use dock::ResidentStats;
 pub use edge::edge_turn;
 pub use error::ServerError;
 pub use health::ServerHealth;
+pub use ingress_shed::{
+    EdgeIngressShedder, OVERLOADED_DETAIL, OVERLOADED_JSON_BODY, format_overloaded_http_response,
+    format_overloaded_ws_close, overloaded_http_response, overloaded_refusal,
+    write_overloaded_http_response, write_overloaded_ws_close,
+};
 pub use peer::{PeerTls, TlsLinks};
 pub use revokes::{PRIMARY_WAIT, on_primary};
 pub use server::{Applied, ChangeError, Server, ServerBuilder};
