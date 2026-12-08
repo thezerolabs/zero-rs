@@ -3009,6 +3009,10 @@ struct State {
     said_address: RwLock<Option<String>>,
     /// Bumped whenever `said_address` changes.
     said_gen: AtomicU64,
+    /// Bumped whenever `clear_record` or `rollback_entry` removes a peer entry
+    /// so still-open inbound readers can restore a peer's way-back address
+    /// without locking on the steady-state hot path.
+    peers_cleared_gen: AtomicU64,
     /// Inbound connections being read and admission rules for new ones.
     inbound: Mutex<InboundGate>,
     /// Lock-free cache of agreed peer-protocol versions for node numbers
@@ -3043,6 +3047,10 @@ impl State {
             .entries
             .get(&node)
             .is_some_and(|entry| entry.record.is_some())
+    }
+
+    fn has_peer(&self, node: u16) -> bool {
+        read_lock(&self.peers).entries.contains_key(&node)
     }
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -3106,6 +3114,7 @@ impl State {
             match table.rollback_entry(node, id) {
                 Some((record_ip, removed)) => {
                     self.reset_fast_version(node);
+                    self.peers_cleared_gen.fetch_add(1, Ordering::Release);
                     self.update_replica_ip(record_ip, None);
                     Some(removed)
                 }
@@ -4497,6 +4506,7 @@ impl PeerLinks for TcpLinks {
                     let (old_ip, removed) = table.clear_record(node);
                     if removed.is_some() {
                         self.state.reset_fast_version(node);
+                        self.state.peers_cleared_gen.fetch_add(1, Ordering::Release);
                     }
                     self.state.update_replica_ip(old_ip, None);
                     removed
@@ -4771,7 +4781,7 @@ fn take(state: &Arc<State>, tcp: TcpStream, inbound: &dyn Inbound, node: &Node, 
     };
     let conn = if let Some(peer) = proved {
         let proof_seq = slot.prove(peer);
-        if let Some(addr) = hello.address {
+        if let Some(addr) = hello.address.clone() {
             install_said(state, &mut slot, peer, addr, true, proof_seq);
         } else {
             write_lock(&state.peers).note_proof(peer, proof_seq);
@@ -4780,7 +4790,7 @@ fn take(state: &Arc<State>, tcp: TcpStream, inbound: &dyn Inbound, node: &Node, 
             peer,
             tls: true,
             version,
-            said_address: None,
+            said_address: hello.address,
             keep_alive_ms: hello.keep_alive_ms,
             setup_deadline: deadline,
         }
@@ -5441,7 +5451,8 @@ fn read<S: LinkStream + ?Sized>(
     } else {
         None
     };
-    let mut said_address = conn.said_address;
+    let hello_said = conn.said_address;
+    let mut last_cleared_gen = state.peers_cleared_gen.load(Ordering::Acquire);
     let initial_cap = if verified {
         PROVEN_READ_BUF
     } else {
@@ -5543,18 +5554,34 @@ fn read<S: LinkStream + ?Sized>(
         }
         if !verified {
             verified = true;
+            // Capture the clear generation before checking or installing the
+            // route so a concurrent `clear_record` that removes `conn.peer`
+            // right after this check bumps the counter past `last_cleared_gen`.
+            last_cleared_gen = state.peers_cleared_gen.load(Ordering::Acquire);
             // Proof and way-back installation happen before delivery so a
             // receiver that immediately replies already sees the route.
             if state.has_record(conn.peer) {
                 slot.prove(conn.peer);
-                said_address = None;
-            } else if let Some(addr) = said_address.take() {
+            } else if let Some(addr) = hello_said.as_ref() {
                 let proof_seq = slot.number;
-                install_said(state, slot, conn.peer, addr, false, proof_seq);
+                install_said(state, slot, conn.peer, addr.clone(), false, proof_seq);
             }
             rbuf.grow_to(PROVEN_READ_BUF);
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
             in_guard.activate();
+        } else if let Some(addr) = hello_said.as_ref() {
+            let cleared = state.peers_cleared_gen.load(Ordering::Acquire);
+            if cleared != last_cleared_gen {
+                last_cleared_gen = cleared;
+                if !state.has_peer(conn.peer) {
+                    let proof_seq = if conn.tls {
+                        slot.proof_seq
+                    } else {
+                        slot.number
+                    };
+                    install_said(state, slot, conn.peer, addr.clone(), conn.tls, proof_seq);
+                }
+            }
         }
         idle_by = idle_deadline(idle_timeout);
         state.received.fetch_add(1, Ordering::Relaxed);
@@ -9155,5 +9182,96 @@ mod tests {
             }) > 0
         );
         assert!(turn4.iter().all(|&t| t == proto_tag), "{turn4:?}");
+    }
+
+    #[test]
+    fn plain_tcp_clear_record_restores_way_back_route_on_still_open_inbound_link() {
+        let cfg = LinkConfig {
+            queue: 16,
+            ..LinkConfig::default()
+        };
+        let listener_a = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_a = listener_a.local_addr().unwrap().to_string();
+        let listener_b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_b = listener_b.local_addr().unwrap().to_string();
+        let listener_c = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_c = listener_c.local_addr().unwrap().to_string();
+
+        let la = TcpLinks::listen(0, listener_a, cfg).unwrap();
+        let lb = TcpLinks::listen(1, listener_b, cfg).unwrap();
+        let lc = TcpLinks::listen(2, listener_c, cfg).unwrap();
+
+        let ca = Arc::new(Collect(Mutex::new(Vec::new())));
+        let cb = Arc::new(Collect(Mutex::new(Vec::new())));
+        let cc = Arc::new(Collect(Mutex::new(Vec::new())));
+
+        // Node 1 announces its own listening address and knows node 0, while
+        // node 0 initially has no record for node 1.
+        lb.peer(1, Some(&addr_b));
+        lb.peer(0, Some(&addr_a));
+
+        // Node 2 announces its own listening address and already has a record
+        // on node 0 before connecting.
+        lc.peer(2, Some(&addr_c));
+        lc.peer(0, Some(&addr_a));
+        la.peer(2, Some(&addr_c));
+
+        la.start(ca.clone()).unwrap();
+        lb.start(cb.clone()).unwrap();
+        lc.start(cc.clone()).unwrap();
+
+        // Scenario A: initial said -> set_record (wipes said) -> clear_record
+        // (drops peer entry) -> subsequent frame on the same open socket
+        // restores the way-back route without reconnecting.
+        assert!(lb.send(0, AT, numbered(1, 1)));
+        wait_for(|| lock(&ca.0).iter().any(|m| *m == numbered(1, 1)));
+        assert!(la.state.has_peer(1));
+        assert!(la.send(1, AT, numbered(0, 10)));
+        wait_for(|| lock(&cb.0).iter().any(|m| *m == numbered(0, 10)));
+        let connects_b = lb.stats().connects;
+        assert!(connects_b >= 1);
+
+        la.peer(1, Some(&addr_b));
+        la.peer(1, None);
+        assert!(!la.state.has_peer(1));
+        assert_eq!(la.state.peers_cleared_gen.load(Ordering::Acquire), 1);
+        assert!(!la.send(1, AT, numbered(0, 19)));
+
+        assert!(lb.send(0, AT, numbered(1, 2)));
+        wait_for(|| lock(&ca.0).iter().any(|m| *m == numbered(1, 2)));
+        assert!(la.state.has_peer(1));
+        assert!(la.send(1, AT, numbered(0, 20)));
+        wait_for(|| lock(&cb.0).iter().any(|m| *m == numbered(0, 20)));
+        assert_eq!(lb.stats().connects, connects_b);
+
+        // Scenario B: connection verified while a record existed -> clear_record
+        // removes the peer -> subsequent frame on the same open socket restores
+        // the way-back route from the hello's said address.
+        assert!(lc.send(0, AT, numbered(2, 1)));
+        wait_for(|| lock(&ca.0).iter().any(|m| *m == numbered(2, 1)));
+        assert!(la.send(2, AT, numbered(0, 30)));
+        wait_for(|| lock(&cc.0).iter().any(|m| *m == numbered(0, 30)));
+        let connects_c = lc.stats().connects;
+        assert!(connects_c >= 1);
+
+        la.peer(2, None);
+        assert!(!la.state.has_peer(2));
+        assert_eq!(la.state.peers_cleared_gen.load(Ordering::Acquire), 2);
+        assert!(!la.send(2, AT, numbered(0, 39)));
+
+        assert!(lc.send(0, AT, numbered(2, 2)));
+        wait_for(|| lock(&ca.0).iter().any(|m| *m == numbered(2, 2)));
+        assert!(la.state.has_peer(2));
+        assert!(la.send(2, AT, numbered(0, 40)));
+        wait_for(|| lock(&cc.0).iter().any(|m| *m == numbered(0, 40)));
+        assert_eq!(lc.stats().connects, connects_c);
+
+        // Closing the inbound peers cleans up both restored said entries via Slot::drop.
+        lb.stop();
+        lc.stop();
+        wait_for(|| la.stats().inbound == 0);
+        assert!(!la.state.has_peer(1));
+        assert!(!la.state.has_peer(2));
+        la.stop();
     }
 }
