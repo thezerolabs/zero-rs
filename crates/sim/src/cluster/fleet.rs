@@ -4793,11 +4793,16 @@ impl FleetWorld {
                 }
                 MoveAction::DropLearner => {
                     let dropped = self.drop_learner_for_move(p, to, Some((from, from_stint)));
-                    if !dropped
-                        && op_snapshot.cancelling
-                        && !self.nodes[usize::from(to)].learners.contains_key(&p)
-                    {
-                        self.report.moves_cancelled += 1;
+                    let to_node = &self.nodes[usize::from(to)];
+                    let learner_already_gone = !to_node.down
+                        && to_node.stalled_until.is_none()
+                        && !to_node.learners.contains_key(&p);
+                    if dropped || (op_snapshot.cancelling && learner_already_gone) {
+                        if op_snapshot.cancelling {
+                            self.report.moves_cancelled += 1;
+                        } else {
+                            self.report.moves_stopped += 1;
+                        }
                         finished = true;
                     }
                 }
