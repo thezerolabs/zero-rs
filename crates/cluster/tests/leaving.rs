@@ -1596,3 +1596,178 @@ fn s2_can_drop_partition_refuses_straddling_headerless_and_non_following_snap() 
         Err(ChangeError::DropRefusedCounted { position: 2 })
     );
 }
+
+#[test]
+fn retired_replica_stays_passive_with_faulty_log_and_consensus_traffic() {
+    let mut net = Net::formation(&[0, 1, 2]);
+    let p = net.primary().unwrap();
+    let victim = [0u16, 1, 2].into_iter().find(|&n| n != p).unwrap();
+    let stay = [0u16, 1, 2]
+        .into_iter()
+        .find(|&n| n != p && n != victim)
+        .unwrap();
+    let lsn1 = net.submit(p, b"batch-1");
+    let lsn2 = net.submit(p, b"batch-2");
+    net.settle(40);
+    assert_eq!(net.r(victim).commit(), lsn2);
+
+    // Corrupt batch 2 on `victim`'s disk before retiring it so the retired
+    // replica has a faulty entry in its log.
+    {
+        let node = net.nodes.get_mut(&victim).unwrap();
+        let corrupt = node
+            .store
+            .batches
+            .get(&lsn2.0)
+            .expect("victim holds batch 2")
+            .clone();
+        let mut flipped = corrupt.to_vec();
+        *flipped.last_mut().unwrap() ^= 0xff;
+        node.store.batches.insert(lsn2.0, Bytes::from(flipped));
+    }
+    let mut sout = Vec::new();
+    net.nodes
+        .get_mut(&victim)
+        .unwrap()
+        .replica
+        .suspect(lsn2, &mut sout);
+    net.ingest(victim, sout);
+    while net.flush_disk_one(victim) {}
+
+    // Remove `victim` so it transitions to `MemberRole::Retired` while holding
+    // a faulty batch in its log.
+    net.change(
+        p,
+        MemberChange::Remove {
+            node: victim,
+            stint: 0,
+        },
+    )
+    .unwrap();
+    net.settle(80);
+    assert_eq!(net.r(victim).member_role(), MemberRole::Retired);
+    assert_eq!(net.r(victim).epoch(), 1);
+
+    // Enable scrubbing on a freshly rebooted copy of `victim`'s retired disk
+    // (still containing the corrupted batch 2) and verify BOTH the live retired
+    // replica and the rebooted retired replica stay strictly passive.
+    let mut boot_cfg = Config::new(CLUSTER, 0, victim, 3, 99);
+    quick(&mut boot_cfg);
+    boot_cfg.scrub_interval = 10 * MS;
+    let boot = net.nodes[&victim].store.boot();
+    let mut init_out = Vec::new();
+    let mut rebooted = Replica::new(boot_cfg, boot, net.now, &mut init_out).unwrap();
+    assert_eq!(rebooted.member_role(), MemberRole::Retired);
+
+    let is_passive_body = |body: &Body| {
+        matches!(
+            body,
+            Body::Epoch { .. }
+                | Body::Headers { .. }
+                | Body::Repair { .. }
+                | Body::InstallSnap { .. }
+        )
+    };
+    for o in &init_out {
+        if let Output::Send { message, .. } = o {
+            assert!(
+                is_passive_body(&message.body),
+                "rebooted retired replica emitted non-passive message on start: {:?}",
+                message.body
+            );
+        }
+    }
+
+    let check_passive = |rep: &mut Replica, now: &mut u64| {
+        let mut out = Vec::new();
+        for _ in 0..20 {
+            *now += 15 * MS;
+            rep.tick(*now, &mut out);
+        }
+        rep.suspect(lsn1, &mut out);
+        // Same-epoch consensus frames from a real member must produce zero output.
+        let v = rep.view();
+        for body in [
+            Body::StartViewChange,
+            Body::PreVote { nonce: 7 },
+            Body::Commit {
+                commit: lsn2.0,
+                commit_mem: lsn2.0,
+                head: lsn2.0,
+                round: 1,
+            },
+            Body::Recovery { nonce: 9 },
+        ] {
+            rep.receive(
+                *now,
+                Message::in_epoch(CLUSTER, 0, stay, 1, 0, v, body),
+                &mut out,
+            );
+        }
+        // Higher-epoch traffic must NEVER trigger a `HeadersRequest` probe.
+        rep.receive(
+            *now,
+            Message::in_epoch(
+                CLUSTER,
+                0,
+                stay,
+                2,
+                0,
+                v + 1,
+                Body::Commit {
+                    commit: lsn2.0,
+                    commit_mem: lsn2.0,
+                    head: lsn2.0,
+                    round: 2,
+                },
+            ),
+            &mut out,
+        );
+        for o in &out {
+            match o {
+                Output::Send { message, .. } => {
+                    assert!(
+                        is_passive_body(&message.body),
+                        "retired replica emitted active message {:?}",
+                        message.body
+                    );
+                }
+                Output::Disk(DiskOp::Read { .. }) => {
+                    panic!("retired replica must not initiate scrub or suspect disk reads");
+                }
+                _ => {}
+            }
+        }
+        // Lower-epoch sender still receives `Body::Epoch` notice, and read-only
+        // `HeadersRequest` from a member still gets a passive `Body::Headers` reply.
+        let mut ro_out = Vec::new();
+        *now += 100 * MS;
+        rep.receive(
+            *now,
+            Message::in_epoch(CLUSTER, 0, stay, 0, 0, 1, Body::StartViewChange),
+            &mut ro_out,
+        );
+        assert!(
+            ro_out
+                .iter()
+                .any(|o| matches!(o, Output::Send { message, .. } if matches!(message.body, Body::Epoch { .. }))),
+            "retired replica must still send Body::Epoch notice to older-epoch peer"
+        );
+        ro_out.clear();
+        rep.receive(
+            *now,
+            Message::in_epoch(CLUSTER, 0, stay, 1, 0, v, Body::HeadersRequest { after: 0 }),
+            &mut ro_out,
+        );
+        assert!(
+            ro_out
+                .iter()
+                .any(|o| matches!(o, Output::Send { message, .. } if matches!(message.body, Body::Headers { .. }))),
+            "retired replica must still passively answer HeadersRequest"
+        );
+    };
+
+    let mut now = net.now;
+    check_passive(&mut net.nodes.get_mut(&victim).unwrap().replica, &mut now);
+    check_passive(&mut rebooted, &mut now);
+}

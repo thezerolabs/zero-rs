@@ -732,25 +732,36 @@ fn format_part_with_area(
     log.sync()
 }
 
+fn read_area_from_meta_files(meta_files: &BTreeMap<String, Vec<u8>>) -> Option<GroupArea> {
+    if meta_files.is_empty() {
+        return None;
+    }
+    // Inspect on a throwaway scratch disk so `Superblock::open_with_area`
+    // (which repairs mismatched copies / marks on open) NEVER mutates a live
+    // node's `SimDisk` underneath a running `BatchStore`.
+    let scratch = SimDisk::new(0, SimClock::new(0));
+    restore_dir_files(&scratch, "meta", meta_files);
+    let sb = Superblock::open_with_area(scratch.dir("meta")).ok()?;
+    if !sb.trusted() {
+        return None;
+    }
+    let area_bytes = sb.area();
+    if area_bytes.is_empty() {
+        return None;
+    }
+    GroupArea::decode(area_bytes).ok()
+}
+
 fn read_tombstone_area(disk: &SimDisk, partition: u32) -> Option<GroupArea> {
-    disk.undisturbed(|| {
-        let meta = disk.dir(&part_meta_dir(partition));
-        let sb = Superblock::open_with_area(meta).ok()?;
-        if !sb.trusted() {
-            return None;
-        }
-        let area_bytes = sb.area();
-        if area_bytes.is_empty() {
-            return None;
-        }
-        GroupArea::decode(area_bytes).ok()
-    })
+    let meta_files = snapshot_dir_files(disk, &part_meta_dir(partition));
+    read_area_from_meta_files(&meta_files)
 }
 
 /// Snapshot of a partition's raw files on a node's disk so a removed replica
 /// can later be restarted with its pre-move disk state.
 #[derive(Clone)]
 struct SavedPartitionDisk {
+    epoch: u32,
     log_files: BTreeMap<String, Vec<u8>>,
     meta_files: BTreeMap<String, Vec<u8>>,
     snap_files: BTreeMap<String, Vec<u8>>,
@@ -1016,6 +1027,8 @@ struct PendingCorrection {
     read_id: u64,
     epoch: u32,
     view: u64,
+    target_hash: u64,
+    deposed_at_start: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1038,6 +1051,7 @@ enum PartHost {
         store: Box<PartStore>,
         stint: u64,
         last_durable_epoch: Option<u32>,
+        last_durable_view: Option<(u32, u64)>,
         pending_hand_out: Option<(u32, u64, Bytes)>,
         correction_read: Option<PendingCorrection>,
         last_correction_start: Option<Nanos>,
@@ -1102,6 +1116,8 @@ struct PartitionOracle {
     max_count_seen: u64,
     /// Registered change for `MoveLimit` ownership auditing.
     registered_owner: Option<MoveChange>,
+    /// Last operator-initiated leadership transfer timestamp on this partition.
+    last_transfer_at: Nanos,
 }
 
 impl PartitionOracle {
@@ -1133,6 +1149,7 @@ impl PartitionOracle {
             expected_idem: BTreeMap::new(),
             max_count_seen: 0,
             registered_owner: None,
+            last_transfer_at: 0,
         }
     }
 
@@ -1742,6 +1759,10 @@ impl FleetWorld {
                 .area
                 .as_deref()
                 .and_then(|bytes| GroupArea::decode(bytes).ok());
+            let boot_sb_view = boot
+                .superblock
+                .filter(|sb| !sb.recovering)
+                .map(|sb| sb.view);
             let is_formation = self.partitions[p as usize]
                 .formation_members
                 .iter()
@@ -1761,6 +1782,11 @@ impl FleetWorld {
             }
             let stint = replica.stint();
             let durable_epoch = boot_area.as_ref().map(|a| a.record.epoch).or(Some(0));
+            let durable_view = match (durable_epoch, boot_sb_view) {
+                (Some(ep), Some(v)) => Some((ep, v)),
+                (Some(0), None) if replica.is_anchored() => Some((0, replica.log_view())),
+                _ => None,
+            };
             let held_items = store.take_held();
             let learner = if replica.member_role() == MemberRole::Learner {
                 let rec = self
@@ -1787,6 +1813,7 @@ impl FleetWorld {
                 store: Box::new(store),
                 stint,
                 last_durable_epoch: durable_epoch,
+                last_durable_view: durable_view,
                 pending_hand_out: None,
                 correction_read: None,
                 last_correction_start: None,
@@ -2067,9 +2094,12 @@ impl FleetWorld {
     /// removes it, enabling [`Self::return_removed_with_old_disk`].
     pub fn snapshot_pre_move_disk(&mut self, node: u16, partition: u32) {
         let disk = &self.nodes[usize::from(node)].disk;
+        let meta_files = snapshot_dir_files(disk, &part_meta_dir(partition));
+        let epoch = read_area_from_meta_files(&meta_files).map_or(0, |a| a.record.epoch);
         let snap = SavedPartitionDisk {
+            epoch,
             log_files: snapshot_dir_files(disk, &part_log_dir(partition)),
-            meta_files: snapshot_dir_files(disk, &part_meta_dir(partition)),
+            meta_files,
             snap_files: snapshot_dir_files(disk, &part_snap_dir(partition)),
         };
         if !snap.meta_files.is_empty() {
@@ -2082,7 +2112,8 @@ impl FleetWorld {
     /// old epoch. Returns `true` if a saved pre-move disk was restored.
     pub fn return_removed_with_old_disk(&mut self, node: u16, partition: u32) -> bool {
         // Only restore when `node` is NOT currently an active member or active
-        // learner of `partition`.
+        // learner of `partition` (including while `node` is temporarily crashed
+        // or targeted by an in-flight move).
         if self.partitions[partition as usize]
             .active_record
             .members
@@ -2090,12 +2121,59 @@ impl FleetWorld {
             || self.nodes[usize::from(node)]
                 .learners
                 .contains_key(&partition)
+            || self
+                .active_moves
+                .iter()
+                .any(|m| m.step.partition() == partition && m.step.to() == node)
+            || read_tombstone_area(&self.nodes[usize::from(node)].disk, partition)
+                .is_some_and(|a| a.role == MemberRole::Learner)
         {
             return false;
         }
         let Some(snap) = self.saved_pre_move.get(&(node, partition)).cloned() else {
             return false;
         };
+        // Restoring a removed node's pre-move disk rewinds that single node's
+        // durable superblock back to `snap.epoch`. To model a valid single-node
+        // stale-disk return rather than a quorum-rollback split brain, require
+        // a quorum of `snap.epoch`'s OTHER members to have already durably
+        // advanced past `(snap.epoch, old_stint)`.
+        if let Some(old_rec) = self.partitions[partition as usize]
+            .committed_records
+            .get(&snap.epoch)
+        {
+            let need = quorum(old_rec.members.len());
+            let past_other = old_rec
+                .members
+                .iter()
+                .filter(|m| m.node != node)
+                .filter(|m| {
+                    let n = &self.nodes[usize::from(m.node)];
+                    if !n.down {
+                        match n.partitions.get(&partition) {
+                            None => true,
+                            Some(PartHost::Tombstone { area, .. }) => {
+                                area.record.epoch > snap.epoch || area.stint != m.stint
+                            }
+                            Some(PartHost::Running {
+                                last_durable_epoch,
+                                stint,
+                                ..
+                            }) => {
+                                last_durable_epoch.is_some_and(|ep| ep > snap.epoch)
+                                    || *stint != m.stint
+                            }
+                        }
+                    } else {
+                        read_tombstone_area(&n.disk, partition)
+                            .is_some_and(|a| a.record.epoch > snap.epoch || a.stint != m.stint)
+                    }
+                })
+                .count();
+            if past_other < need {
+                return false;
+            }
+        }
         self.crash_node(node);
         let disk = &self.nodes[usize::from(node)].disk;
         restore_dir_files(disk, &part_log_dir(partition), &snap.log_files);
@@ -2127,7 +2205,7 @@ impl FleetWorld {
         // at all; a forgotten tombstone may emit only stateless `Body::Epoch`
         // notices; a still-running `MemberRole::Retired` replica (before
         // `Forget`) may emit only `Body::Epoch` notices and passive read-only
-        // log/snapshot replies or higher-epoch header probes, never any voting
+        // log/snapshot replies, never any voting, probing, repair-requesting,
         // or consensus-participation frame.
         let is_retired_passive = matches!(
             message.body,
@@ -2135,7 +2213,6 @@ impl FleetWorld {
                 | Body::Headers { .. }
                 | Body::Repair { .. }
                 | Body::InstallSnap { .. }
-                | Body::HeadersRequest { .. }
         );
         let violation = match self.nodes[idx].partitions.get(&p) {
             None => Some(format!(
@@ -2397,16 +2474,20 @@ impl FleetWorld {
         let Some(done) = done else {
             return;
         };
-        if let Some((_state, area_opt)) = sb_ans {
+        if let Some((state, area_opt)) = sb_ans {
             if let Some(area_bytes) = area_opt
                 && let Ok(area) = GroupArea::decode(&area_bytes)
             {
                 self.record_committed_group_record(partition, node_id, &area.record);
                 if let Some(PartHost::Running {
-                    last_durable_epoch, ..
+                    last_durable_epoch,
+                    last_durable_view,
+                    ..
                 }) = self.nodes[idx].partitions.get_mut(&partition)
                 {
                     *last_durable_epoch = Some(area.record.epoch);
+                    *last_durable_view =
+                        (!state.recovering).then_some((area.record.epoch, state.view));
                 }
                 if area.role == MemberRole::Member {
                     // Promoted learner is no longer a learner.
@@ -2414,11 +2495,13 @@ impl FleetWorld {
                     self.refresh_feeders_for(node_id);
                 }
             } else if let Some(PartHost::Running {
-                last_durable_epoch, ..
+                last_durable_epoch,
+                last_durable_view,
+                ..
             }) = self.nodes[idx].partitions.get_mut(&partition)
-                && last_durable_epoch.is_none()
             {
-                *last_durable_epoch = Some(0);
+                let ep = *last_durable_epoch.get_or_insert(0);
+                *last_durable_view = (!state.recovering).then_some((ep, state.view));
             }
         }
         let local_now = self.local(node_id, t);
@@ -3159,6 +3242,19 @@ impl FleetWorld {
         if !is_primary || !can_start {
             return;
         }
+        let Some(target_hash) = self.nodes[idx]
+            .table
+            .get(partition)
+            .map(|s| s.entry().hash())
+        else {
+            return;
+        };
+        let po = &self.partitions[partition as usize];
+        let deposed_at_start = po.active_record.epoch > epoch
+            || po
+                .primaries
+                .keys()
+                .any(|&(ep, v)| ep > epoch || (ep == epoch && v > view));
         let read_id = self.next_read_id;
         self.next_read_id += 1;
         let local_now = self.local(node_id, t);
@@ -3178,6 +3274,8 @@ impl FleetWorld {
                         read_id,
                         epoch,
                         view,
+                        target_hash,
+                        deposed_at_start,
                     });
                     true
                 } else {
@@ -3221,23 +3319,32 @@ impl FleetWorld {
         if self.defect == Some(FleetDefect::SuppressPrimaryCorrection) {
             return;
         }
-        // Check deposed-primary invariant: a deposed primary must never raise count.
-        let po = &self.partitions[partition as usize];
-        let higher_epoch = po.active_record.epoch > c.epoch;
-        let higher_view = po
-            .primaries
-            .keys()
-            .any(|&(ep, v)| ep > c.epoch || (ep == c.epoch && v > c.view));
-        if higher_epoch || higher_view {
+        // Check deposed-primary invariant: a read started after a higher
+        // (epoch, view) already existed can never complete ReadReady under
+        // quorum intersection. (A read started *before* depose whose quorum
+        // reply was generated before depose and delayed across a node stall
+        // legitimately linearizes before depose; any newer primary adopts the
+        // raised count via `Table::write_own`.)
+        if c.deposed_at_start {
             self.broke(
                 FleetRule::Corrected,
                 Some(partition),
                 Some(node_id),
                 format!(
-                    "deposed primary node {node_id} at ({}, {}) received ReadReady and attempted count raise",
+                    "deposed primary node {node_id} at ({}, {}) started read after depose and received ReadReady",
                     c.epoch, c.view
                 ),
             );
+            return;
+        }
+        // Only correct the exact disagreeing entry that armed this read; if a
+        // newer entry already replaced the slot in the meantime, do not raise
+        // count over it using an earlier read barrier.
+        if !self.nodes[idx]
+            .table
+            .get(partition)
+            .is_some_and(|s| s.entry().hash() == c.target_hash)
+        {
             return;
         }
 
@@ -4160,6 +4267,7 @@ impl FleetWorld {
                 store: Box::new(store),
                 stint,
                 last_durable_epoch: Some(area.record.epoch),
+                last_durable_view: Some((area.record.epoch, area.record.first_view)),
                 pending_hand_out: None,
                 correction_read: None,
                 last_correction_start: None,
@@ -4202,22 +4310,46 @@ impl FleetWorld {
     }
 
     fn safe_to_drop_learner(&self, partition: u32, target: u16, target_stint: u64) -> bool {
-        // Never drop a learner whose `(target, target_stint)` has already been
-        // promoted into a committed group record (even if `target` itself has
-        // not yet received the epoch notice and still appears in `learners`).
+        // Never drop a learner whose `(target, target_stint)` is a member of
+        // the current active group record (even if `target` itself has not yet
+        // received the epoch notice and still appears in `learners`). If it
+        // was promoted in an older epoch that has already been superseded by a
+        // newer epoch not listing it, dropping is safe once the newer epoch has
+        // a live primary and durable quorum below.
         let po = &self.partitions[partition as usize];
         if po
-            .committed_records
-            .values()
-            .any(|rec| rec.members.position_of(target, target_stint).is_some())
+            .active_record
+            .members
+            .position_of(target, target_stint)
+            .is_some()
         {
             return false;
         }
-        // Require a quorum of active members to be up, unstalled, and at the
-        // active epoch, with NO up member holding a pending registration or
-        // open entry naming `(target, target_stint)`. Without a live quorum,
-        // an unreachable majority could have already committed this learner.
+        // Require a live normal-status primary at `active.epoch` (not crossing
+        // and not still loading an inherited open entry from disk) AND a
+        // durable quorum of active members whose accepted `log_view` and
+        // durable superblock view have reached the primary's view, with NO up
+        // member holding a pending registration or open entry naming
+        // `(target, target_stint)`. Without a live primary and durable
+        // view-quorum attestation, an uncommitted marked batch from an older
+        // view could survive a view change and commit this learner after its
+        // disk is wiped.
         let active = &po.active_record;
+        let Some(lead) = self.primary_node(partition) else {
+            return false;
+        };
+        let lead_view = match self.nodes[usize::from(lead)].partitions.get(&partition) {
+            Some(PartHost::Running { replica, .. })
+                if replica.role() == Role::Primary
+                    && replica.member_role() == MemberRole::Member
+                    && replica.epoch() == active.epoch
+                    && !replica.is_crossing()
+                    && !replica.is_loading_open_entry() =>
+            {
+                replica.view()
+            }
+            _ => return false,
+        };
         let need = quorum(active.members.len());
         let mut attested = 0usize;
         for m in active.members.iter() {
@@ -4225,7 +4357,16 @@ impl FleetWorld {
             if n.down || n.stalled_until.is_some() {
                 continue;
             }
-            if let Some(PartHost::Running { replica, .. }) = n.partitions.get(&partition) {
+            if let Some(PartHost::Running {
+                replica,
+                last_durable_epoch,
+                last_durable_view,
+                ..
+            }) = n.partitions.get(&partition)
+            {
+                if replica.is_loading_open_entry() {
+                    return false;
+                }
                 let info = replica.members();
                 if let Some(pend) = info.pending
                     && pend
@@ -4240,7 +4381,17 @@ impl FleetWorld {
                 {
                     return false;
                 }
-                if replica.stint() == m.stint && replica.epoch() >= active.epoch {
+                let view_durable = last_durable_view.is_some_and(|(ep, v)| {
+                    ep > active.epoch || (ep == active.epoch && v >= lead_view)
+                });
+                if replica.stint() == m.stint
+                    && replica.epoch() == active.epoch
+                    && last_durable_epoch.is_some_and(|ep| ep >= active.epoch)
+                    && replica.log_view() >= lead_view
+                    && view_durable
+                    && replica.is_anchored()
+                    && !replica.is_crossing()
+                {
                     attested += 1;
                 }
             }
@@ -4462,6 +4613,9 @@ impl FleetWorld {
             && let Some(PartHost::Running { replica, .. }) =
                 self.nodes[usize::from(lead)].partitions.get(&p)
         {
+            if replica.is_crossing() || replica.is_loading_open_entry() {
+                return None;
+            }
             let info = replica.members();
             if let Some(pend) = info.pending {
                 (
@@ -4523,13 +4677,13 @@ impl FleetWorld {
         let from_node = &self.nodes[usize::from(from)];
         let forgotten = !from_node.down
             && from_node.stalled_until.is_none()
-            && matches!(
-                from_node.partitions.get(&p),
-                None | Some(PartHost::Tombstone {
-                    forgotten: true,
-                    ..
-                })
-            );
+            && match from_node.partitions.get(&p) {
+                None => true,
+                Some(PartHost::Tombstone { forgotten, area }) => {
+                    *forgotten || area.stint != op.step.from_stint()
+                }
+                Some(PartHost::Running { replica, .. }) => replica.stint() != op.step.from_stint(),
+            };
         let cuts_graph = self.would_cut_sharing_graph(p, from, to);
 
         let mut state = MemberState::default();
@@ -4726,13 +4880,34 @@ impl FleetWorld {
                 MoveAction::Transfer => {
                     if let Some(lead) = state.leader
                         && lead == from
+                        && now
+                            >= self.partitions[p as usize]
+                                .last_transfer_at
+                                .saturating_add(120 * MS)
                     {
-                        // Pick a staying member via preferred_leaders (or first healthy staying member).
-                        let target = state.members.iter().map(|&(n, _)| n).find(|&n| {
-                            n != from
-                                && !self.nodes[usize::from(n)].down
-                                && self.nodes[usize::from(n)].stalled_until.is_none()
-                        });
+                        // Prefer a healthy staying member that is not itself
+                        // being moved off `p` by a concurrent operator move,
+                        // avoiding symmetric transfer ping-pong.
+                        let target = state
+                            .members
+                            .iter()
+                            .map(|&(n, _)| n)
+                            .find(|&n| {
+                                n != from
+                                    && !self.nodes[usize::from(n)].down
+                                    && self.nodes[usize::from(n)].stalled_until.is_none()
+                                    && !self
+                                        .active_moves
+                                        .iter()
+                                        .any(|m| m.step.partition() == p && m.step.from() == n)
+                            })
+                            .or_else(|| {
+                                state.members.iter().map(|&(n, _)| n).find(|&n| {
+                                    n != from
+                                        && !self.nodes[usize::from(n)].down
+                                        && self.nodes[usize::from(n)].stalled_until.is_none()
+                                })
+                            });
                         if let Some(target_lead) = target {
                             let local_now = self.local(lead, now);
                             self.out.clear();
@@ -4746,6 +4921,7 @@ impl FleetWorld {
                                 _ => false,
                             };
                             if ok {
+                                self.partitions[p as usize].last_transfer_at = now;
                                 self.report.leader_transfers += 1;
                                 self.carry_out(lead, p, now);
                             }
@@ -5970,7 +6146,59 @@ impl FleetWorld {
             }
         }
         if !self.active_moves.is_empty() {
-            return Some(format!("{} active move(s)", self.active_moves.len()));
+            let op = &self.active_moves[0];
+            let p = op.step.partition();
+            let from = op.step.from();
+            let to = op.step.to();
+            let state = self.build_member_state(op);
+            let action = state.as_ref().map(|s| {
+                if op.cancelling {
+                    op.step.cancel(s, op.cancel_refused)
+                } else {
+                    op.step.next(s)
+                }
+            });
+            let to_diag = match self.nodes[usize::from(to)].partitions.get(&p) {
+                Some(PartHost::Running { replica, .. }) => format!(
+                    "role={:?} mrole={:?} ep={} v={} held={} cross={} drop={:?}",
+                    replica.role(),
+                    replica.member_role(),
+                    replica.epoch(),
+                    replica.view(),
+                    replica.held().0,
+                    replica.is_crossing(),
+                    replica.can_drop_partition()
+                ),
+                Some(PartHost::Tombstone { forgotten, .. }) => format!("tomb(f={forgotten})"),
+                None => "none".to_string(),
+            };
+            let lead_diag = self.primary_node(p).map(|lead| {
+                match self.nodes[usize::from(lead)].partitions.get(&p) {
+                    Some(PartHost::Running {
+                        replica,
+                        last_durable_view,
+                        ..
+                    }) => format!(
+                        "lead={lead}(ep={} v={} lv={} dview={:?} commit={} open={} pend={} load={})",
+                        replica.epoch(),
+                        replica.view(),
+                        replica.log_view(),
+                        last_durable_view,
+                        replica.commit().0,
+                        replica.members().open_entry.is_some(),
+                        replica.members().pending.is_some(),
+                        replica.is_loading_open_entry()
+                    ),
+                    _ => format!("lead={lead}(missing)"),
+                }
+            });
+            return Some(format!(
+                "{} active move(s) [first: #{} p={p} {from}->{} cancel={} action={action:?} state={state:?} {lead_diag:?} to=({to_diag})]",
+                self.active_moves.len(),
+                op.id,
+                to,
+                op.cancelling
+            ));
         }
         let open_clients = self.clients.iter().filter(|c| c.pending.is_some()).count();
         if open_clients > 0 {
@@ -6045,12 +6273,19 @@ impl FleetWorld {
                 if let Some(PartHost::Running { replica, .. }) = n.partitions.get(&p)
                     && active.members.position_of(n.id, replica.stint()).is_none()
                 {
+                    let drop_res = replica.can_drop_partition();
+                    let safe_drop = self.safe_to_drop_learner(p, n.id, replica.stint());
+                    let has_l = n.learners.get(&p).copied();
                     return Some(format!(
-                        "p={p} non-member node {} still running (mrole={:?}, role={:?}, ep={}, stint={})",
+                        "p={p} non-member node {} still running (mrole={:?}, role={:?}, ep={}/{}, q={}, head={}, commit={}, stint={}, learner={has_l:?}, drop={drop_res:?}, safe_drop={safe_drop})",
                         n.id,
                         replica.member_role(),
                         replica.role(),
                         replica.epoch(),
+                        active.epoch,
+                        replica.group_record().q,
+                        replica.head().0,
+                        replica.commit().0,
                         replica.stint()
                     ));
                 }

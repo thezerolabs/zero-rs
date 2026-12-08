@@ -380,7 +380,8 @@ impl MoveStep {
         if refused {
             return Step::Stop(Stop::ChangeDropRefused);
         }
-        if matches!(self.ends(s), Ends::Committed) {
+        let ends = self.ends(s);
+        if matches!(ends, Ends::Committed) {
             return Step::Stop(Stop::Committed);
         }
         if let Some(c) = &s.change
@@ -393,6 +394,13 @@ impl MoveStep {
             };
         }
         if self.has_learner(s) {
+            // While `from` is still a member and no leader is known, a view
+            // change may still inherit and commit an already-appended marked
+            // entry for this move; wait for a leader before dropping the
+            // learner.
+            if matches!(ends, Ends::Open) && s.leader.is_none() {
+                return Step::Wait(Wait::Leader);
+            }
             return Step::DropLearner;
         }
         Step::Done

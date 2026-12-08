@@ -2348,6 +2348,18 @@ fn a_cancel_drops_only_this_moves_change_and_nothing_after_a_refused_drop() {
         m.clone().with_to_stint(40).cancel(&committed, false),
         Step::Stop(Stop::Committed)
     );
+    // While `from` is still a member and no leader is known, cancel waits for
+    // a leader instead of dropping a learner whose handed-out entry may still
+    // survive a view change.
+    let mut no_leader = ready();
+    no_leader.leader = None;
+    assert_eq!(m.cancel(&no_leader, false), Step::Wait(Wait::Leader));
+    // Once `from` has left by another change, this move can never commit, so
+    // dropping its learner does not need a leader.
+    let mut gone_no_leader = ready();
+    gone_no_leader.members = vec![(2, 20), (3, 30), (5, 50)];
+    gone_no_leader.leader = None;
+    assert_eq!(m.cancel(&gone_no_leader, false), Step::DropLearner);
 }
 
 #[test]

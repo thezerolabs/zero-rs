@@ -2688,7 +2688,11 @@ fn execute_move(
             {
                 ms.forgotten = match fsnap.str_field("state") {
                     Some("empty") => true,
-                    Some("retired") => fsnap.bool_field("forgotten") == Some(true),
+                    Some("retired") => {
+                        fsnap.bool_field("forgotten") == Some(true)
+                            || fsnap.u64_field("stint").is_some_and(|s| s != from_stint)
+                    }
+                    Some("active") => fsnap.u64_field("stint").is_some_and(|s| s != from_stint),
                     _ => false,
                 };
             }
@@ -2773,6 +2777,20 @@ fn execute_move(
                         final_epoch: None,
                         forget_pending: false,
                     });
+                }
+                Step::Wait(Wait::Leader) | Step::Wait(Wait::OtherChange(_)) => {
+                    if Instant::now() >= deadline {
+                        return Err((
+                            EXIT_REFUSED,
+                            stop_reason_text(
+                                &Stop::TimedOut,
+                                params.partition,
+                                params.from,
+                                params.to,
+                            ),
+                        ));
+                    }
+                    sleep_bounded(Duration::from_millis(30), deadline);
                 }
                 Step::Stop(stop) => {
                     return Err((

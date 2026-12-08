@@ -964,3 +964,45 @@ fn negative_rule_returned_catches_stale_stint_client_answer() {
         "expected FleetRule::Returned, got: {err}"
     );
 }
+
+#[test]
+fn regression_pinned_fleet_chaos_seeds() {
+    let plan = chaos_plan(360);
+    for (label, cfg) in [
+        (
+            "retired-silence-and-learner-disk",
+            chaos_seven_cfg(82_000_725),
+        ),
+        (
+            "pre-depose-quorum-read-across-stall",
+            chaos_five_cfg(81_000_156),
+        ),
+        (
+            "cancel-during-view-change-marked-batch",
+            chaos_five_cfg(81_000_191),
+        ),
+        ("forget-after-replace-retired", chaos_five_cfg(81_000_482)),
+        (
+            "concurrent-move-transfer-ping-pong",
+            chaos_seven_cfg(82_001_053),
+        ),
+        (
+            "stale-disk-return-quorum-guard",
+            chaos_seven_cfg(82_000_987),
+        ),
+        (
+            "superseded-epoch-orphan-learner-drop",
+            chaos_five_cfg(81_001_256),
+        ),
+        (
+            "read-only-superblock-inspection",
+            chaos_five_cfg(81_000_015),
+        ),
+    ] {
+        let report = held(run_fleet(cfg, &plan));
+        assert_eq!(
+            report.committed_sum, report.expected_sum,
+            "committed counter mismatch on pinned seed {label}"
+        );
+    }
+}

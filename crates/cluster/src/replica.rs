@@ -2370,7 +2370,16 @@ impl Replica {
     /// reading back the log.
     pub fn tick(&mut self, now: Nanos, out: &mut Vec<Output>) {
         self.last_now = self.last_now.max(now);
-        if self.idle {
+        if self.idle || self.status == Status::Stopped {
+            return;
+        }
+        if self.member_role == MemberRole::Retired {
+            // A retired replica stays strictly passive: never run timers,
+            // retries, scrubbing, recovery, repair requests, or sync.
+            self.check_noted_base();
+            self.advance_held();
+            self.advance_readable();
+            self.trim(now);
             return;
         }
         match self.status {
@@ -2539,6 +2548,16 @@ impl Replica {
             return;
         }
         if epoch > self.record.epoch {
+            if self.member_role == MemberRole::Retired {
+                if is_read_only(&body) {
+                    if self.wrong_stint(from, stint) {
+                        self.counters.stint_mismatches += 1;
+                        return;
+                    }
+                    self.serve_read_only(now, from, view, false, false, body, out);
+                }
+                return;
+            }
             if let Body::Epoch { record } = body {
                 match GroupRecord::decode(&record) {
                     Ok(rec) if rec.epoch == epoch => {
@@ -2633,6 +2652,18 @@ impl Replica {
         }
         // Same epoch.
         if matches!(body, Body::Epoch { .. }) {
+            return;
+        }
+        if self.member_role == MemberRole::Retired {
+            if is_read_only(&body) {
+                if self.wrong_stint(from, stint) {
+                    self.counters.stint_mismatches += 1;
+                    self.send_notice(now, from, out);
+                    return;
+                }
+                let disk_member = self.members.position_of(from, stint).is_some();
+                self.serve_read_only(now, from, view, false, disk_member, body, out);
+            }
             return;
         }
         if self.status == Status::Crossing || self.adopting.is_some() {
@@ -2893,6 +2924,9 @@ impl Replica {
     }
 
     fn probe_higher_epoch(&mut self, now: Nanos, to: u16, out: &mut Vec<Output>) {
+        if self.member_role == MemberRole::Retired {
+            return;
+        }
         if !Self::allow_rate_limited(&mut self.last_notice_asked, to, now, self.cfg.heartbeat) {
             return;
         }
@@ -4280,6 +4314,11 @@ impl Replica {
         self.transfer = None;
         self.crossing = None;
         self.verifying_notice = None;
+        self.probe = None;
+        self.sync = None;
+        self.snapshot_needed = false;
+        self.snapshot_needed_at = Lsn::ZERO;
+        self.checking = None;
         if self.status != Status::Crossing {
             self.note_left_normal(self.last_now);
         }
@@ -4672,6 +4711,10 @@ impl Replica {
                 self.status = Status::Normal;
                 self.left_normal_at = None;
                 self.accept_loss = false;
+                self.transfer = None;
+                self.snapshot_needed = false;
+                self.snapshot_needed_at = Lsn::ZERO;
+                self.checking = None;
                 out.push(Output::Retired {
                     epoch: self.record.epoch,
                     record: self.notice_bytes.clone(),
@@ -6297,7 +6340,11 @@ impl Replica {
     /// batch that reads back damaged is faulty, and is repaired from the
     /// peers (D319). One such read is on its way at a time.
     pub fn suspect(&mut self, lsn: Lsn, out: &mut Vec<Output>) {
-        if self.status == Status::Stopped || self.checking.is_some() || !self.room() {
+        if self.status == Status::Stopped
+            || self.member_role == MemberRole::Retired
+            || self.checking.is_some()
+            || !self.room()
+        {
             return;
         }
         let Some(i) = self.log.index_holding(lsn.0) else {
@@ -8231,6 +8278,11 @@ impl Replica {
             return;
         }
         self.advance_held();
+        if self.member_role == MemberRole::Retired {
+            self.advance_readable();
+            self.maybe_clear_exposure_for_shutdown(out);
+            return;
+        }
         match self.status {
             Status::Stopped => return,
             Status::Crossing => {
@@ -10260,6 +10312,9 @@ impl Replica {
     // ----- Recovery -----
 
     fn begin_recovery(&mut self, now: Nanos, out: &mut Vec<Output>) {
+        if self.member_role == MemberRole::Retired {
+            return;
+        }
         self.counters.recoveries += 1;
         self.pending_mark = None;
         if self.pair_recovery.is_some() {
@@ -12598,7 +12653,12 @@ impl Replica {
     /// Reads back the next batch of the log, to find damage while running
     /// (D319).
     fn scrub(&mut self, now: Nanos, out: &mut Vec<Output>) {
-        if self.cfg.scrub_interval == 0
+        if self.member_role == MemberRole::Retired
+            || self
+                .adopting
+                .as_ref()
+                .is_some_and(|a| a.new_role == MemberRole::Retired)
+            || self.cfg.scrub_interval == 0
             || now < self.next_scrub
             || self.log.len() == 0
             || !self.room()
