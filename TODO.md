@@ -13,7 +13,13 @@ loopback, and each says which machine it was.
 The items below need machines the project does not have yet: separate
 servers with datacenter NVMe drives that have power-loss protection, and
 25 GbE between them. None of them holds up a release. Each replaces an
-estimate with a figure when it is done.
+estimate with a figure when it is done. Those that need real hardware
+(datacenter NVMe drives, RDMA network cards, separate servers) stay held
+by the owner until the owner runs them on such machines.
+
+Timed runs on the shared Linux build server are suspended. The speed
+figures of 0.3.0 are to be measured on the owner's reference hardware
+(item 1) and recorded through the timing ledger, not on the build server.
 
 1. **A reference machine, and the baseline on it.** Run the published
    benchmark rows on one named machine that stays the same from release to
@@ -79,7 +85,8 @@ estimate with a figure when it is done.
    held by one node. The server's processor time for a ping, for taking a
    connection and for a TLS handshake through a network card, in place of
    loopback. Then the sizing figures that are estimates today are replaced
-   by measured ones.
+   by measured ones. Connection scale above 100,000 is run on the owner's
+   machines only.
 5. **RDMA peer links on RDMA network cards.** RDMA peer links (dynamic
    `libibverbs` loading, traffic-class framing, TLS 1.3 sealing, and automatic
    TCP fallback) are built and tested against the stand-in and fuzzer. What

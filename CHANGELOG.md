@@ -12,6 +12,12 @@
 - A data directory that zero-rs 0.2.0 wrote is kept in the repository; every commit's tests open it, check that it answers what 0.2.0 answered, and write to it, and a nightly step has 0.2.0 read what this version writes.
 - A partition's snapshot of a version this build does not read is refused with the version it has and the versions that are read.
 - An open of a log closed in order that has nothing else to write leaves the close record in place; the first append removes it, before its batch. An open that appends nothing, or that a later check refuses, leaves the log as it was.
+- A replica that steps down names in its `NotLeader` refusals the same leader as the committed route it attaches, and a member that has stopped still attaches the partition, the leader and the route to the `NotLeader` refusals it gives, so a client is no longer sent one node in the hint and another in the route.
+- A retired replica is strictly passive: it sends only notices of its epoch and replies to what it is asked, and runs no timers, retries, scrubbing, recovery, repair or sync.
+- `GET /admin/members/<partition>` gains `settling`, true while the replica crosses an epoch or still loads an open membership entry it inherited, and `durable_log_view`, the highest view of the current epoch whose log its superblock durably anchors, or null; `MembersInfo` gains the same two fields, `Replica::durable_log_view` gives the second, and `placement::MemberState` gains `leader_settling` and `view_durable`.
+- `MoveStep::next`, `give_up` and `cancel` wait for a settled primary, and drop the learner of a move while its source is still a member only once a majority of the members report that primary's view as their `durable_log_view`. `zr-ctl move` with a cancel waits for a leader where there is none, and takes a source that has been replaced by a replica of another stint as already forgotten.
+- With memory acknowledgements, a replica whose damaged log leads every whole log is no longer passed over by the automatic loss waiver; only the operator's `accept_loss` may drop what that log holds past the others.
+- A replica trusts the incarnation its superblock records only until its log is next truncated; a recovering voting member is not settled until the superblock that anchors it is durable; and the scan of a segment checks the body of every incarnation entry against its checksum, so a damaged one is repaired and not read as whole.
 
 ### Breaking API changes
 
