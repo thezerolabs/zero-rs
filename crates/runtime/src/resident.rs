@@ -502,12 +502,14 @@ impl ResidentSlot {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let pending = inner.pending.take()?;
-        inner.occupied = false;
+        let pending = inner.pending.take();
+        if pending.is_some() {
+            inner.occupied = false;
+            inner.active_done = None;
+        }
         inner.close = None;
-        inner.active_done = None;
         self.has_command.store(false, Ordering::Release);
-        Some(pending)
+        pending
     }
 
     /// Takes any pending install and close command on the partition thread.

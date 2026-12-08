@@ -2962,21 +2962,33 @@ fn poll_mounted_archive_commits<A: App>(
     partition: PartitionId,
     mounted: &mut MountedArchive,
     signal: &ArchiveSlotSignal,
+    drain_all: bool,
 ) {
     let target = Lsn(signal.durable_commit.load(Ordering::Acquire));
     if target > mounted.durable_commit {
         mounted.durable_commit = target;
         mounted.state.archive.advance_durable_commit(target);
     }
-    for _ in 0..8 {
+    let mut batches = 0usize;
+    let mut more_pending = false;
+    loop {
         match mounted.state.archive.poll_from_log(
             &mut *mounted.state.reader,
             mounted.durable_commit,
             ARCHIVE_POLL_BATCH,
         ) {
-            Ok(n) if n == ARCHIVE_POLL_BATCH => {}
+            Ok(n) if n == ARCHIVE_POLL_BATCH => {
+                batches += 1;
+                if !drain_all && batches >= 8 {
+                    more_pending = true;
+                    break;
+                }
+            }
             _ => break,
         }
+    }
+    if more_pending {
+        signal.dirty.store(true, Ordering::Release);
     }
     sync_archive_health(shared, partition, &mut mounted.state);
 }
@@ -3122,7 +3134,7 @@ fn run_archive_worker<A: App>(
                         Some(m) => {
                             if let Some(sig) = handle.signals.get(partition as usize) {
                                 sig.dirty.store(false, Ordering::Release);
-                                poll_mounted_archive_commits(&shared, partition, m, sig);
+                                poll_mounted_archive_commits(&shared, partition, m, sig, true);
                             }
                             let outcome = m
                                 .state
@@ -3149,7 +3161,7 @@ fn run_archive_worker<A: App>(
                         Some(m) => {
                             if let Some(sig) = handle.signals.get(partition as usize) {
                                 sig.dirty.store(false, Ordering::Release);
-                                poll_mounted_archive_commits(&shared, partition, m, sig);
+                                poll_mounted_archive_commits(&shared, partition, m, sig, true);
                             }
                             let out = m
                                 .state
@@ -3173,7 +3185,7 @@ fn run_archive_worker<A: App>(
             if let Some(sig) = handle.signals.get(partition as usize)
                 && sig.dirty.swap(false, Ordering::AcqRel)
             {
-                poll_mounted_archive_commits(&shared, partition, m, sig);
+                poll_mounted_archive_commits(&shared, partition, m, sig, false);
             }
         }
 
@@ -6305,18 +6317,16 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
         let mut check_gossip = true;
         let mut last_gossip_check = Instant::now();
         while !shared.shutdown.load(Ordering::Relaxed) {
-            if me.resident.has_command() {
-                if let Some(mut pending) = me.resident.take_pending() {
-                    let _ = catch_unwind(AssertUnwindSafe(|| {
-                        pending.resident.close(ResidentClose::Immediate);
-                    }));
-                    let _ = catch_unwind(AssertUnwindSafe(|| {
-                        drop(pending.resident);
-                    }));
-                    pending.done.complete(ResidentExit::EngineStopped);
-                } else {
-                    let _ = me.resident.take_commands();
-                }
+            if me.resident.has_command()
+                && let Some(mut pending) = me.resident.take_pending()
+            {
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    pending.resident.close(ResidentClose::Immediate);
+                }));
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    drop(pending.resident);
+                }));
+                pending.done.complete(ResidentExit::EngineStopped);
             }
             if let Some(cmd) = self.inbox.take_cmd() {
                 match cmd {
