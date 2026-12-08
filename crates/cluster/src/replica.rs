@@ -6565,8 +6565,19 @@ impl Replica {
 
     /// Returns the `(incarnation, decided_at_ms)` of this replica's log at its
     /// current head (`(0, 0)` when no incarnation entry lies at or below it).
+    /// When a faulty incarnation or headerless batch still awaits repair below
+    /// the head, falls back to the trusted superblock's recorded incarnation if
+    /// higher so view-change metadata and observers never regress to `(0, 0)`.
     pub fn log_incarnation(&self) -> (u32, u64) {
-        self.incarnation_at(self.log.head())
+        let head = self.log.head();
+        let from_log = self.incarnation_at(head);
+        if self.sb_incarnation > from_log.0
+            && self.has_unresolved_incarnation_before(head.saturating_add(1))
+        {
+            (self.sb_incarnation, self.sb_incarnation_at)
+        } else {
+            from_log
+        }
     }
 
     /// Returns the incarnation number of this replica's log at its head.
@@ -6864,9 +6875,14 @@ impl Replica {
 
     /// Whether it is in normal status with its log in line with its
     /// primary's: the primary itself, or a backup that has accepted the
-    /// primary's log and holds all it has been shown of it.
+    /// primary's log, durably anchored its superblock (for voting members),
+    /// and holds all it has been shown of it.
     pub fn settled(&self) -> bool {
         if self.snapshot_needed || self.leadership_transfer.is_some() {
+            return false;
+        }
+        if self.member_role == MemberRole::Member && (!self.anchored || self.sb_durable.recovering)
+        {
             return false;
         }
         match self.status {
@@ -7311,7 +7327,7 @@ impl Replica {
                 || !self.log_incarnations.is_empty())
     }
 
-    fn check_waiver(&self, offered: &[(u16, Dvc)]) -> Option<IncarnationCause> {
+    fn check_operator_waiver(&self, offered: &[(u16, Dvc)]) -> Option<IncarnationCause> {
         if !self.v1_peers.is_empty() {
             return None;
         }
@@ -7319,8 +7335,15 @@ impl Replica {
             .iter()
             .filter(|(_, d)| d.flags & Body::DVC_FLAG_ACCEPT_LOSS != 0)
             .count();
-        if accept_count >= self.effective_restart_quorum() {
-            return Some(IncarnationCause::Operator);
+        (accept_count >= self.effective_restart_quorum()).then_some(IncarnationCause::Operator)
+    }
+
+    fn check_waiver(&self, offered: &[(u16, Dvc)]) -> Option<IncarnationCause> {
+        if let Some(cause) = self.check_operator_waiver(offered) {
+            return Some(cause);
+        }
+        if !self.v1_peers.is_empty() {
+            return None;
         }
         let n = self.members.len();
         if offered.len() == n
@@ -10010,7 +10033,14 @@ impl Replica {
             }
             let k_whole = required_k(&whole).max(k);
             if kept_count(&whole) < k_whole {
-                match self.check_waiver(&whole) {
+                // Excluding a `!whole` member whose `(log_view, head)` exceeds
+                // `greatest(&whole)` could discard intact, durably-synced
+                // memory-acknowledged batches held only on that member's disk,
+                // so `OnLoss::Automatic` must not waive `k` when
+                // `whole.len() < n`. Only an explicit operator `accept_loss`
+                // quorum over the anchored `DoViewChange` set `got` may
+                // authorize dropping that damaged tail.
+                match self.check_operator_waiver(&got) {
                     Some(cause) => waiver_cause = Some(cause),
                     None => {
                         self.note_waiting_for_kept();

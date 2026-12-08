@@ -3236,3 +3236,317 @@ fn anchored_boot_tolerates_headerless_or_faulty_incarnation_batch_before_intact_
     assert_eq!(rc.role(), Role::Recovering);
     assert_eq!(rc.counters().distrusted_logs, 1);
 }
+
+#[test]
+fn faulty_highest_dvc_blocks_automatic_waiver_and_allows_operator_waiver() {
+    // Part A (3 members, Automatic): all 3 exposed members crash and carry
+    // `DVC_FLAG_LOST | DVC_FLAG_AUTO_ALLOWED`, while the member with the
+    // highest head holds an intact batch 3 above the whole quorum (head 2)
+    // followed by an unrepairable faulty batch 4 (`whole = false`).
+    // `OnLoss::Automatic` must NOT waive `k` over `whole` (len 2 < n) because
+    // choosing `greatest(&whole)` would silently drop intact durable batch 3;
+    // the group must wait until an explicit operator `accept_loss` quorum
+    // authorizes incarnation 1.
+    let mut net = Net::new(&[0, 1, 2], |c| {
+        c.memory_acks = mem_on(MemoryQuorum::Majority);
+        c.on_loss = OnLoss::Automatic;
+    });
+    net.set_wall_all(1_700_000_000_000);
+    let p = net.elect();
+    net.submit_at(p, 10_000, b"a", Promise::Replicated).unwrap();
+    net.submit_at(p, 10_010, b"b", Promise::Replicated).unwrap();
+    net.step_ms(120);
+    assert_eq!(net.r(p).commit(), Lsn(2));
+    for id in [0, 1, 2] {
+        assert!(net.r(id).exposed());
+    }
+    // Append an intact batch 3 and a corrupt batch 4 on `p`'s disk only so it
+    // boots with `head = 4, faulty = 1 (whole = false)` above whole peers at 2.
+    net.hold_all_disks(true);
+    let mut b3 = Vec::new();
+    let parent2 = net.r(p).hash_at(Lsn(2)).expect("hash at 2");
+    let rec3 = make_record_at(10_020, b"c");
+    let h3 = encode_batch(&mut b3, Lsn(3), net.r(p).view(), parent2, &rec3);
+    let mut b4 = Vec::new();
+    let rec4 = make_record_at(10_030, b"d");
+    let _ = encode_batch(&mut b4, Lsn(4), net.r(p).view(), h3, &rec4);
+    let last = b4.len() - 1;
+    b4[last] ^= 0xff;
+    {
+        let batches = &mut net.nodes.get_mut(&p).unwrap().store.batches;
+        batches.insert(3, Bytes::from(b3));
+        batches.insert(4, Bytes::from(b4));
+    }
+    net.hold_all_disks(false);
+    for id in [0, 1, 2] {
+        net.restart(id);
+    }
+    assert_eq!(net.r(p).head(), Lsn(4));
+    assert_eq!(net.r(p).faulty(), 1);
+    net.step_ms(600);
+    assert!(
+        net.leader().is_none(),
+        "automatic waiver must not drop a leading faulty member's intact durable suffix"
+    );
+    // Explicit operator authorization over a restart quorum opens incarnation 1.
+    for id in [0, 1, 2] {
+        net.accept_loss(id).expect("accept_loss");
+    }
+    net.step_ms(600);
+    let p2 = net
+        .leader()
+        .expect("operator waiver opens incarnation 1 once authorized");
+    assert_eq!(net.r(p2).incarnation(), 1);
+    for id in [0, 1, 2] {
+        assert_eq!(net.r(id).incarnation(), 1);
+        assert_eq!(net.r(id).faulty(), 0);
+        assert!(net.r(id).settled());
+    }
+
+    // Part B (5 members, Majority, Operator): member with highest head has a
+    // faulty tail (`whole = false`) and KEPT memory (`kept(&got) = 3 >= k = 3`),
+    // while `whole` has only 2 kept-memory members (`kept(&whole) = 2 < k = 3`).
+    // Under `OnLoss::Operator`, the cluster must wait until operator `accept_loss`
+    // covers a restart quorum (`3`) of `got` (even when one of those 3 is the
+    // `!whole` member so `whole` alone has only `2` accept_loss flags).
+    let mut net5 = Net::new(&[0, 1, 2, 3, 4], |c| {
+        c.memory_acks = mem_on(MemoryQuorum::Majority);
+        c.on_loss = OnLoss::Operator;
+    });
+    net5.set_wall_all(1_700_000_000_000);
+    let p5 = net5.elect();
+    net5.submit_at(p5, 20_000, b"a", Promise::Replicated)
+        .unwrap();
+    net5.submit_at(p5, 20_010, b"b", Promise::Replicated)
+        .unwrap();
+    net5.step_ms(160);
+    assert_eq!(net5.r(p5).commit(), Lsn(2));
+    // Pick 2 members to crash (lose memory), keep 2 whole members live, and
+    // give the 5th (kept-memory) member a higher faulty batch at LSN 3 via a
+    // failed disk read on its own corrupt batch.
+    let peers: Vec<u16> = (0..5u16).filter(|&id| id != p5).collect();
+    let (faulty_kept, lost_a, lost_b, whole_kept) = (peers[0], peers[1], peers[2], peers[3]);
+    // Deliver batch 3 to `faulty_kept` only by submitting on `p5` while others
+    // are isolated, then corrupting batch 3 on `faulty_kept` and suspecting it
+    // without losing `faulty_kept`'s memory.
+    net5.isolate(lost_a, true);
+    net5.isolate(lost_b, true);
+    net5.isolate(whole_kept, true);
+    net5.submit_at(p5, 20_020, b"c", Promise::Replicated)
+        .unwrap();
+    net5.step_ms(60);
+    assert_eq!(net5.r(faulty_kept).head(), Lsn(3));
+    // Corrupt batch 3 on `faulty_kept`, remove it from `p5`, and crash
+    // `{p5, lost_a}` so `faulty_kept` cannot repair batch 3 from `p5`.
+    // Then trigger a readback (`suspect`) on `faulty_kept` so it marks batch 3
+    // faulty while keeping its memory. After reconnecting, the 5 members are:
+    // 2 lost (`p5`, `lost_a`) and 3 kept (`faulty_kept` with `!whole`, plus
+    // whole `lost_b` and `whole_kept`).
+    net5.nodes.get_mut(&p5).unwrap().store.batches.remove(&3);
+    net5.restart(p5);
+    net5.restart(lost_a);
+    if let Some(frame) = net5
+        .nodes
+        .get_mut(&faulty_kept)
+        .unwrap()
+        .store
+        .batches
+        .get_mut(&3)
+    {
+        let mut owned = frame.to_vec();
+        let idx = owned.len() - 1;
+        owned[idx] ^= 0xff;
+        *frame = Bytes::from(owned);
+    }
+    let mut out = Vec::new();
+    net5.nodes
+        .get_mut(&faulty_kept)
+        .unwrap()
+        .replica
+        .suspect(Lsn(3), &mut out);
+    net5.ingest(faulty_kept, out);
+    net5.step_ms(40);
+    assert_eq!(net5.r(faulty_kept).faulty(), 1);
+    assert!(!net5.r(faulty_kept).lost_memory());
+
+    net5.isolate(lost_a, false);
+    net5.isolate(lost_b, false);
+    net5.isolate(whole_kept, false);
+    net5.step_ms(400);
+    assert!(
+        net5.leader().is_none(),
+        "must wait for operator waiver when kept(&whole)=2 < k=3"
+    );
+
+    // Authorize loss on `{faulty_kept, p5, lost_a}`: 3 == restart_quorum in
+    // `got`, even though `whole` alone only contains 2 accept_loss flags.
+    for id in [faulty_kept, p5, lost_a] {
+        net5.accept_loss(id).expect("accept_loss");
+    }
+    net5.step_ms(600);
+    let leader5 = net5
+        .leader()
+        .expect("operator waiver over full DVC set opens incarnation 1");
+    assert_eq!(net5.r(leader5).incarnation(), 1);
+    for id in 0..5u16 {
+        assert_eq!(net5.r(id).incarnation(), 1);
+        assert_eq!(net5.r(id).faulty(), 0);
+        assert!(net5.r(id).settled());
+    }
+}
+
+#[test]
+fn log_incarnation_preserves_superblock_incarnation_while_incarnation_batch_is_faulty() {
+    let mut b1 = Vec::new();
+    let h1_hash = encode_batch(&mut b1, Lsn(1), 1, 0, &make_record_at(100, b"k1"));
+    let (h1, _) = decode_replica_batch_header_mark(&b1).unwrap();
+
+    let inc1 = IncarnationBody {
+        incarnation: 1,
+        boundary: Lsn(1),
+        hash: h1_hash,
+        decided_at: 6_602,
+    };
+    let mut b2 = Vec::new();
+    let h2_hash =
+        encode_incarnation_entry_batch(&mut b2, 2, 2, h1_hash, Timestamp(100), inc1).unwrap();
+    let (h2, _) = decode_replica_batch_header_mark(&b2).unwrap();
+
+    let mut b3 = Vec::new();
+    let h3_hash = encode_batch(&mut b3, Lsn(3), 2, h2_hash, &make_record_at(110, b"k3"));
+    let (h3, _) = decode_replica_batch_header_mark(&b3).unwrap();
+
+    let mut cfg = Config::new(CLUSTER, 0, 0, 3, 77);
+    quick_base(&mut cfg);
+    cfg.memory_acks = mem_on(MemoryQuorum::All);
+    cfg.members = Some([0, 1, 2].into_iter().map(|id| make_member(id, 0)).collect());
+    let sb = SuperblockState {
+        cluster_id: CLUSTER,
+        partition: 0,
+        view: 2,
+        voted_view: 3,
+        commit_lsn: Lsn(3),
+        commit_chain_hash: h3_hash,
+        base: Lsn(0),
+        base_chain_hash: 0,
+        recovering: false,
+        exposed: true,
+        q_rec: 3,
+        incarnation: 1,
+        incarnation_at: 6_602,
+    };
+    let boot = Boot {
+        superblock: Some(sb),
+        area: None,
+        batches: vec![
+            Found {
+                first: 1,
+                header: Some(h1),
+                intact: true,
+                marked: false,
+            },
+            Found {
+                first: 2,
+                header: Some(h2),
+                intact: false,
+                marked: false,
+            },
+            Found {
+                first: 3,
+                header: Some(h3),
+                intact: true,
+                marked: false,
+            },
+        ],
+        repairs: true,
+    };
+    let mut out = Vec::new();
+    let r = Replica::new_with_incarnations(
+        cfg,
+        boot,
+        &[FoundIncarnation {
+            first: 2,
+            body: None,
+        }],
+        1_000 * MS,
+        &mut out,
+    )
+    .expect("stays anchored with faulty incarnation batch");
+    assert_eq!(r.counters().distrusted_logs, 0);
+    assert_eq!(r.role(), Role::ViewChange);
+    assert_eq!(r.log_incarnation(), (1, 6_602));
+    assert_eq!(r.incarnation(), 1);
+    assert_eq!(r.incarnation_at_ms(), 6_602);
+}
+
+#[test]
+fn recovering_member_is_not_settled_until_anchoring_superblock_is_durable() {
+    let mut net = Net::new(&[0, 1, 2], |c| {
+        c.memory_acks = mem_on(MemoryQuorum::Majority);
+        c.on_loss = OnLoss::Automatic;
+    });
+    net.set_wall_all(1_700_000_000_000);
+    let p = net.elect();
+    net.submit_at(p, 10_000, b"a", Promise::Replicated).unwrap();
+    net.submit_at(p, 10_010, b"b", Promise::Replicated).unwrap();
+    net.step_ms(120);
+    assert_eq!(net.r(p).commit(), Lsn(2));
+
+    let b = (0..3u16).find(|&id| id != p).unwrap();
+    {
+        let st = &mut net.nodes.get_mut(&b).unwrap().store;
+        st.superblock.as_mut().expect("sb").recovering = true;
+        st.batches.clear();
+    }
+    net.restart(b);
+    assert_eq!(net.r(b).role(), Role::Recovering);
+    assert!(!net.r(b).is_anchored());
+
+    // Hold `b`'s disk and manually flush every disk op EXCEPT the anchoring
+    // `DiskOp::Superblock { recovering: false }`.
+    net.nodes.get_mut(&b).unwrap().hold_disk = true;
+    let mut saw_anchoring_sb = false;
+    for _ in 0..400 {
+        net.drain();
+        net.tick(MS);
+        net.drain();
+        while let Some(op) = net.nodes[&b].pending_disk.front() {
+            let is_anchoring_sb = matches!(
+                op,
+                DiskOp::Superblock(s) | DiskOp::SuperblockWithArea(s, _) if !s.recovering
+            );
+            if is_anchoring_sb {
+                saw_anchoring_sb = true;
+                break;
+            }
+            assert!(net.flush_disk_one(b, true));
+            net.drain();
+        }
+        if saw_anchoring_sb {
+            break;
+        }
+    }
+    assert!(
+        saw_anchoring_sb,
+        "recovering backup must issue anchoring superblock"
+    );
+    // While the anchoring superblock is still in flight on disk, `b` has
+    // already caught up in memory (`Backup`, `head == 2`, `is_anchored`) but
+    // MUST NOT report `settled() == true`.
+    assert_eq!(net.r(b).role(), Role::Backup);
+    assert_eq!(net.r(b).head(), Lsn(2));
+    assert!(net.r(b).is_anchored());
+    assert!(
+        !net.r(b).settled(),
+        "voting member must not report settled while sb_durable.recovering is still true"
+    );
+
+    // Once the anchoring superblock completes on disk, `settled()` becomes
+    // true and an immediate crash/restart boots anchored.
+    net.nodes.get_mut(&b).unwrap().hold_disk = false;
+    net.step_ms(40);
+    assert!(net.r(b).settled());
+    net.restart(b);
+    assert!(net.r(b).is_anchored());
+    assert_eq!(net.r(b).role(), Role::ViewChange);
+}

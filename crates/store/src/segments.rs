@@ -2553,7 +2553,7 @@ impl SegmentStore {
                 parked.mark,
             )
         });
-        let mut inc_candidates: Vec<(u64, bool)> = Vec::new();
+        let mut inc_candidates: BTreeMap<u64, bool> = BTreeMap::new();
         for (found, mark) in segments.chain(parked) {
             if !found.intact {
                 stats.faulty += 1;
@@ -2564,11 +2564,13 @@ impl SegmentStore {
                 });
             }
             if mark.is_incarnation() {
-                inc_candidates.push((found.first, found.intact));
+                inc_candidates
+                    .entry(found.first)
+                    .and_modify(|intact| *intact |= found.intact)
+                    .or_insert(found.intact);
             }
             batches.push(found);
         }
-        inc_candidates.sort_unstable_by_key(|&(first, _)| first);
         for (first, intact) in inc_candidates {
             let body = store.read_incarnation_body(first, intact)?;
             store

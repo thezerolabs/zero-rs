@@ -638,7 +638,8 @@ says so.
    serves again by itself, and it does so at most once in `auto_window` (an
    hour by default); otherwise the operator's command with `restart_quorum`
    replicas (a majority by default). Without the mode a majority would do. A
-   replica whose superblock is damaged leaves only the operator's command.
+   replica whose superblock is damaged, or whose damaged log leads the whole
+   logs, leaves only the operator's command.
    This holds for every client of the partition. A partition where no
    command asks for `Replicated` is never in this state.
 5. **With `Majority`**, a change of primary needs a majority of replicas

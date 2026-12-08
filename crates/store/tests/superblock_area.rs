@@ -1049,4 +1049,87 @@ fn incarnation_entry_batch_round_trips_batch_segment_and_block_stores() {
     assert_eq!(infos[1].mark, BatchMark::Incarnation);
     assert_eq!(infos[1].chain_hash(), h2);
     assert_eq!(reopened.read_batch(Lsn(2)).expect("blk reopen read 2"), f2);
+
+    // 5. Corrupting ONLY the body of a committed incarnation batch below
+    // `sb.commit_lsn` on `SegmentStore` must still mark it `!intact` (faulty,
+    // repairable) instead of returning `intact: true` with `body: None` (which
+    // would make `Replica::new_with_incarnations` distrust the log).
+    let bdisk = SimDisk::new(604, SimClock::new(0));
+    SegmentStore::format(&*bdisk.dir(LOG), bdisk.dir(META), CLUSTER, PARTITION).expect("format");
+    let (mut bseg, _, _) =
+        SegmentStore::boot(bdisk.dir(LOG), bdisk.dir(META), shape()).expect("bseg boot 0");
+    assert_eq!(
+        bseg.run(DiskOp::Append {
+            first: 1,
+            frame: Bytes::from(f1.clone()),
+        }),
+        DiskDone::Done
+    );
+    assert_eq!(
+        bseg.run(DiskOp::Append {
+            first: 2,
+            frame: Bytes::from(f2.clone()),
+        }),
+        DiskDone::Done
+    );
+    assert_eq!(
+        bseg.run(DiskOp::Append {
+            first: 3,
+            frame: Bytes::from(f3.clone()),
+        }),
+        DiskDone::Done
+    );
+    assert_eq!(bseg.run(DiskOp::Superblock(sb3)), DiskDone::Done);
+    drop(bseg);
+
+    let bseg_name = bdisk
+        .dir(LOG)
+        .list()
+        .expect("list")
+        .into_iter()
+        .find(|n| n.ends_with(".rseg"))
+        .expect("segment file");
+    // Unit 5 holds frame 2; byte +64 lies inside the body while leaving the
+    // 64-byte frame header intact.
+    assert!(bdisk.corrupt(LOG, &bseg_name, 5 * 4096 + 64, 0xff));
+    let (bseg2, bboot2, bstats2) =
+        SegmentStore::boot(bdisk.dir(LOG), bdisk.dir(META), shape()).expect("bseg boot body dmg");
+    assert_eq!(bboot2.batches.len(), 3);
+    assert_eq!(bboot2.batches[1].first, 2);
+    assert!(
+        !bboot2.batches[1].intact,
+        "body corruption in a committed incarnation batch must report intact=false"
+    );
+    assert_eq!(bstats2.faulty, 1);
+    assert_eq!(
+        bseg2.boot_incarnations(),
+        &[FoundIncarnation {
+            first: 2,
+            body: None
+        }]
+    );
+    let mut cfg3 = Config::new(CLUSTER, PARTITION, 0, 3, 99);
+    cfg3.members = Some(vec![
+        zr_cluster::Member {
+            node: 0,
+            stint: 0,
+            addresses: vec![],
+        },
+        zr_cluster::Member {
+            node: 1,
+            stint: 0,
+            addresses: vec![],
+        },
+        zr_cluster::Member {
+            node: 2,
+            stint: 0,
+            addresses: vec![],
+        },
+    ]);
+    let mut out3 = Vec::new();
+    let rep3 =
+        Replica::new_with_incarnations(cfg3, bboot2, bseg2.boot_incarnations(), 1_000, &mut out3)
+            .expect("replica stays anchored on body-corrupt committed incarnation batch");
+    assert_eq!(rep3.counters().distrusted_logs, 0);
+    assert_eq!(rep3.faulty(), 1);
 }

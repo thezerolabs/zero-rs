@@ -2160,7 +2160,12 @@ pub fn scan_segment<E>(
             Some((header, mark, taken))
                 if taken <= units - at && taken <= segment_units.saturating_sub(at) =>
             {
-                let whole = if header.first.0 < bodies_from {
+                // Always check the body of incarnation-marked frames even below
+                // `bodies_from`: they are single-unit control entries whose body
+                // must be parsed at boot, and silent bit-rot in one must report
+                // `whole = false` (faulty, repairable) rather than `whole = true`
+                // with an unparseable body.
+                let whole = if header.first.0 < bodies_from && !mark.is_incarnation() {
                     true
                 } else if taken == 1 {
                     check_replica_frame_with_mark(&buf, layout).is_some()
