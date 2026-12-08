@@ -807,7 +807,7 @@ impl MockFleet {
                             serve_conn(node, stream, &st, &flag);
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(5));
+                            thread::sleep(Duration::from_millis(1));
                         }
                         Err(_) => break,
                     }
@@ -2069,7 +2069,7 @@ fn move_cancel_waits_for_settling_primary_and_durable_view_quorum() {
         fleet.addr(3),
         "--cancel",
         "--timeout",
-        "150ms",
+        "500ms",
     ]);
     assert_eq!(code2, 1, "{stderr2}");
     assert!(stderr2.contains("timed out"), "{stderr2}");
@@ -2115,7 +2115,7 @@ fn move_and_cancel_report_refused_on_delayed_deadline_and_connect_on_transport_e
     };
 
     // 1. Cancel wait loop: overall deadline expires *inside* primary's
-    // `GET /admin/members/0` reply (delayed 300ms past a 120ms `--timeout`).
+    // `GET /admin/members/0` reply (delayed 2s past a 500ms `--timeout`).
     {
         let fleet = setup_learner_fleet(7011, 0);
         fleet
@@ -2123,7 +2123,7 @@ fn move_and_cancel_report_refused_on_delayed_deadline_and_connect_on_transport_e
             .lock()
             .unwrap()
             .members_reply_delay
-            .insert((1, 0), (1, Duration::from_millis(300)));
+            .insert((1, 0), (1, Duration::from_secs(2)));
         let (code, _, stderr) = err_ctl(&[
             "--addr",
             fleet.addr(1),
@@ -2135,7 +2135,7 @@ fn move_and_cancel_report_refused_on_delayed_deadline_and_connect_on_transport_e
             fleet.addr(3),
             "--cancel",
             "--timeout",
-            "120ms",
+            "500ms",
         ]);
         assert_eq!(
             code, 1,
@@ -2156,7 +2156,7 @@ fn move_and_cancel_report_refused_on_delayed_deadline_and_connect_on_transport_e
             .lock()
             .unwrap()
             .members_reply_delay
-            .insert((3, 0), (0, Duration::from_millis(300)));
+            .insert((3, 0), (0, Duration::from_secs(2)));
         let (code, _, stderr) = err_ctl(&[
             "--addr",
             fleet.addr(1),
@@ -2168,7 +2168,7 @@ fn move_and_cancel_report_refused_on_delayed_deadline_and_connect_on_transport_e
             fleet.addr(3),
             "--cancel",
             "--timeout",
-            "120ms",
+            "500ms",
         ]);
         assert_eq!(
             code, 1,
@@ -2180,7 +2180,7 @@ fn move_and_cancel_report_refused_on_delayed_deadline_and_connect_on_transport_e
         assert!(st.post_log.is_empty());
     }
 
-    // 3. Normal move wait loop: overall deadline expires *inside* primary's
+    // 3a. Normal move wait loop: overall deadline expires *inside* primary's
     // `GET /admin/members/0` reply while waiting on learner catch-up.
     {
         let fleet = setup_learner_fleet(7013, 100);
@@ -2189,7 +2189,7 @@ fn move_and_cancel_report_refused_on_delayed_deadline_and_connect_on_transport_e
             .lock()
             .unwrap()
             .members_reply_delay
-            .insert((1, 0), (2, Duration::from_millis(300)));
+            .insert((1, 0), (2, Duration::from_secs(2)));
         let (code, _, stderr) = err_ctl(&[
             "--addr",
             fleet.addr(1),
@@ -2200,13 +2200,61 @@ fn move_and_cancel_report_refused_on_delayed_deadline_and_connect_on_transport_e
             "--at",
             fleet.addr(3),
             "--timeout",
-            "120ms",
+            "500ms",
         ]);
         assert_eq!(
             code, 1,
             "deadline inside move wait poll must exit 1: {stderr}"
         );
         assert!(stderr.contains("timed out"), "{stderr}");
+    }
+
+    // 3b. Stale-state safety: during `Step::Wait(Wait::OtherChange(_))` with a
+    // full durable view quorum (where `MoveStep::give_up` would drop the learner
+    // on fresh state), a timed-out re-read MUST keep the learner and NOT drop it
+    // from stale cached state.
+    {
+        let fleet = setup_learner_fleet(7015, 0);
+        {
+            let mut st = fleet.state.lock().unwrap();
+            let p0 = st.partitions.get_mut(&0).unwrap();
+            p0.durable_view_polls_left = 0;
+            p0.open_entry = Some(MockOpenEntry {
+                proposed: vec![(0, 0), (1, 0), (2, 0), (4, 301)],
+                old_member: None,
+                new_member: Some((4, 301)),
+                polls_until_commit: None,
+            });
+            st.members_reply_delay
+                .insert((1, 0), (2, Duration::from_secs(2)));
+        }
+        let (code, _, stderr) = err_ctl(&[
+            "--addr",
+            fleet.addr(1),
+            "move",
+            "0",
+            "0",
+            "3",
+            "--at",
+            fleet.addr(3),
+            "--timeout",
+            "500ms",
+        ]);
+        assert_eq!(
+            code, 1,
+            "timed-out re-read in Step::Wait must exit 1: {stderr}"
+        );
+        assert!(stderr.contains("timed out"), "{stderr}");
+        let st = fleet.state.lock().unwrap();
+        assert!(
+            st.partitions[&0].learners.contains_key(&3),
+            "timed-out re-read must keep learner intact instead of dropping from stale state"
+        );
+        assert!(
+            st.post_log.is_empty(),
+            "expected zero drop-partition posts on timed-out re-read, got {:?}",
+            st.post_log
+        );
     }
 
     // 4a. Real transport error before deadline (closed port) must still exit 3.

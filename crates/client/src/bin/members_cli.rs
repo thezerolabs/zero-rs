@@ -47,11 +47,20 @@ pub(crate) fn sleep_bounded(dur: Duration, deadline: Instant) {
     }
 }
 
-fn format_io_err(addr: &str, action: &str, e: &io::Error) -> String {
+/// Slack for OS socket timeouts (`SO_RCVTIMEO` / `SO_SNDTIMEO` / `connect_timeout`)
+/// clipped to `deadline` waking up slightly before `Instant::now() >= deadline`.
+const DEADLINE_SLACK: Duration = Duration::from_millis(50);
+
+fn deadline_reached(deadline: Instant) -> bool {
+    deadline.saturating_duration_since(Instant::now()) <= DEADLINE_SLACK
+}
+
+fn format_io_err(addr: &str, action: &str, e: &io::Error, deadline: Instant) -> String {
     if matches!(
         e.kind(),
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-    ) {
+    ) && deadline_reached(deadline)
+    {
         format!("timed out contacting {addr}")
     } else {
         format!("{action} {addr}: {e}")
@@ -59,12 +68,13 @@ fn format_io_err(addr: &str, action: &str, e: &io::Error) -> String {
 }
 
 /// Returns true when a transport error represents overall deadline expiry
-/// (either `deadline` has passed or the socket timeout clipped to the remaining
-/// deadline fired). Real transport errors occurring before `deadline` (such as
-/// `ConnectionRefused` or unexpected EOF) return `false`.
+/// (either `deadline` has passed, or a socket timeout clipped to `deadline`
+/// fired within [`DEADLINE_SLACK`] of `deadline`). Real transport errors and
+/// early kernel I/O timeouts well before `deadline` return `false`.
 pub(crate) fn is_deadline_timeout(err: &(i32, String), deadline: Instant) -> bool {
     err.0 == EXIT_CONNECT
-        && (Instant::now() >= deadline || err.1.starts_with("timed out contacting "))
+        && (Instant::now() >= deadline
+            || (err.1.starts_with("timed out contacting ") && deadline_reached(deadline)))
 }
 
 const MEMBERSHIP_SUBCOMMANDS: &[&str] = &[
@@ -247,7 +257,7 @@ impl HttpClient {
             .checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())
             .ok_or_else(|| format!("timed out contacting {addr}"))?;
-        let sock = connect_addr(addr, left)?;
+        let sock = connect_addr(addr, left, deadline)?;
         let _ = sock.set_read_timeout(Some(left));
         let _ = sock.set_write_timeout(Some(left));
         let host = host_header(addr);
@@ -284,21 +294,21 @@ impl HttpClient {
             let mut stream = zero_rs_client::rustls::StreamOwned::new(conn, sock);
             stream
                 .write_all(&req)
-                .map_err(|e| format_io_err(addr, "writing request to", &e))?;
+                .map_err(|e| format_io_err(addr, "writing request to", &e, deadline))?;
             stream
                 .flush()
-                .map_err(|e| format_io_err(addr, "flushing request to", &e))?;
-            return read_http_reply(&mut stream, addr);
+                .map_err(|e| format_io_err(addr, "flushing request to", &e, deadline))?;
+            return read_http_reply(&mut stream, addr, deadline);
         }
 
         let mut stream = sock;
         stream
             .write_all(&req)
-            .map_err(|e| format_io_err(addr, "writing request to", &e))?;
+            .map_err(|e| format_io_err(addr, "writing request to", &e, deadline))?;
         stream
             .flush()
-            .map_err(|e| format_io_err(addr, "flushing request to", &e))?;
-        read_http_reply(&mut stream, addr)
+            .map_err(|e| format_io_err(addr, "flushing request to", &e, deadline))?;
+        read_http_reply(&mut stream, addr, deadline)
     }
 
     pub(crate) fn get_node(
@@ -494,7 +504,7 @@ fn build_tls_config(
     Ok(std::sync::Arc::new(config))
 }
 
-fn connect_addr(addr: &str, timeout: Duration) -> Result<TcpStream, String> {
+fn connect_addr(addr: &str, timeout: Duration, deadline: Instant) -> Result<TcpStream, String> {
     let mut last_err = None;
     let resolved: Vec<_> = addr
         .to_socket_addrs()
@@ -510,7 +520,7 @@ fn connect_addr(addr: &str, timeout: Duration) -> Result<TcpStream, String> {
         }
     }
     Err(match last_err {
-        Some(e) => format_io_err(addr, "connecting to", &e),
+        Some(e) => format_io_err(addr, "connecting to", &e, deadline),
         None => format!("connecting to {addr}: connection failed"),
     })
 }
@@ -532,23 +542,29 @@ fn read_bounded_line(
     max_bytes: usize,
     addr: &str,
     what: &str,
+    deadline: Instant,
 ) -> Result<(String, usize), String> {
     let mut line = String::new();
     let n = reader
         .by_ref()
         .take((max_bytes + 1) as u64)
         .read_line(&mut line)
-        .map_err(|e| format_io_err(addr, &format!("reading {what} from"), &e))?;
+        .map_err(|e| format_io_err(addr, &format!("reading {what} from"), &e, deadline))?;
     if n > max_bytes || (n == max_bytes && !line.ends_with('\n')) {
         return Err(format!("{addr}: {what} exceeded maximum length"));
     }
     Ok((line, n))
 }
 
-fn read_http_reply(stream: &mut impl Read, addr: &str) -> Result<HttpReply, String> {
+fn read_http_reply(
+    stream: &mut impl Read,
+    addr: &str,
+    deadline: Instant,
+) -> Result<HttpReply, String> {
     let mut reader = BufReader::new(stream);
     let mut head_bytes = 0usize;
-    let (status_line, n) = read_bounded_line(&mut reader, MAX_HTTP_HEAD, addr, "status line")?;
+    let (status_line, n) =
+        read_bounded_line(&mut reader, MAX_HTTP_HEAD, addr, "status line", deadline)?;
     head_bytes = head_bytes.saturating_add(n);
     let mut parts = status_line.split_whitespace();
     let _proto = parts
@@ -565,7 +581,7 @@ fn read_http_reply(stream: &mut impl Read, addr: &str) -> Result<HttpReply, Stri
         if remaining == 0 {
             return Err(format!("{addr}: response headers exceeded maximum size"));
         }
-        let (line, n) = read_bounded_line(&mut reader, remaining, addr, "headers")?;
+        let (line, n) = read_bounded_line(&mut reader, remaining, addr, "headers", deadline)?;
         if n == 0 {
             break;
         }
@@ -599,7 +615,7 @@ fn read_http_reply(stream: &mut impl Read, addr: &str) -> Result<HttpReply, Stri
         }
     }
     let body = if chunked {
-        read_chunked(&mut reader, addr)?
+        read_chunked(&mut reader, addr, deadline)?
     } else if let Some(len) = content_length {
         if len > MAX_HTTP_RESPONSE {
             return Err(format!("{addr}: response body too large ({len} bytes)"));
@@ -607,14 +623,14 @@ fn read_http_reply(stream: &mut impl Read, addr: &str) -> Result<HttpReply, Stri
         let mut buf = vec![0u8; len];
         reader
             .read_exact(&mut buf)
-            .map_err(|e| format_io_err(addr, "reading response body from", &e))?;
+            .map_err(|e| format_io_err(addr, "reading response body from", &e, deadline))?;
         buf
     } else {
         let mut buf = Vec::new();
         reader
             .take((MAX_HTTP_RESPONSE + 1) as u64)
             .read_to_end(&mut buf)
-            .map_err(|e| format_io_err(addr, "reading response body from", &e))?;
+            .map_err(|e| format_io_err(addr, "reading response body from", &e, deadline))?;
         if buf.len() > MAX_HTTP_RESPONSE {
             return Err(format!("{addr}: response body exceeded maximum size"));
         }
@@ -623,10 +639,15 @@ fn read_http_reply(stream: &mut impl Read, addr: &str) -> Result<HttpReply, Stri
     Ok(HttpReply { status, body })
 }
 
-fn read_chunked(reader: &mut impl BufRead, addr: &str) -> Result<Vec<u8>, String> {
+fn read_chunked(
+    reader: &mut impl BufRead,
+    addr: &str,
+    deadline: Instant,
+) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     loop {
-        let (size_line, n) = read_bounded_line(reader, MAX_CHUNK_LINE, addr, "chunk size")?;
+        let (size_line, n) =
+            read_bounded_line(reader, MAX_CHUNK_LINE, addr, "chunk size", deadline)?;
         if n == 0 {
             return Err(format!("{addr}: unexpected EOF reading chunk size"));
         }
@@ -641,7 +662,8 @@ fn read_chunked(reader: &mut impl BufRead, addr: &str) -> Result<Vec<u8>, String
                 if remaining == 0 {
                     return Err(format!("{addr}: chunk trailers exceeded maximum size"));
                 }
-                let (line, tn) = read_bounded_line(reader, remaining, addr, "chunk trailer")?;
+                let (line, tn) =
+                    read_bounded_line(reader, remaining, addr, "chunk trailer", deadline)?;
                 trailer_bytes = trailer_bytes.saturating_add(tn);
                 if tn == 0 || line.trim_end_matches(['\r', '\n']).is_empty() {
                     break;
@@ -656,11 +678,11 @@ fn read_chunked(reader: &mut impl BufRead, addr: &str) -> Result<Vec<u8>, String
         out.resize(start + size, 0);
         reader
             .read_exact(&mut out[start..])
-            .map_err(|e| format_io_err(addr, "reading chunk body from", &e))?;
+            .map_err(|e| format_io_err(addr, "reading chunk body from", &e, deadline))?;
         let mut crlf = [0u8; 2];
         reader
             .read_exact(&mut crlf)
-            .map_err(|e| format_io_err(addr, "reading chunk terminator from", &e))?;
+            .map_err(|e| format_io_err(addr, "reading chunk terminator from", &e, deadline))?;
         if crlf != *b"\r\n" {
             return Err(format!("{addr}: invalid chunk terminator"));
         }
@@ -3194,16 +3216,160 @@ mod tests {
                 .all_members
         );
 
+        let far_deadline = Instant::now() + Duration::from_secs(60);
         let mut bad_cl =
             &b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nContent-Length: 20\r\n\r\n"[..];
-        assert!(read_http_reply(&mut bad_cl, "test").is_err());
+        assert!(read_http_reply(&mut bad_cl, "test", far_deadline).is_err());
 
         let mut non_num = &b"HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\n"[..];
-        assert!(read_http_reply(&mut non_num, "test").is_err());
+        assert!(read_http_reply(&mut non_num, "test", far_deadline).is_err());
 
         let mut bad_chunk =
             &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhiXX0\r\n\r\n"[..];
-        assert!(read_http_reply(&mut bad_chunk, "test").is_err());
+        assert!(read_http_reply(&mut bad_chunk, "test", far_deadline).is_err());
+    }
+
+    #[test]
+    fn early_io_timeout_before_long_deadline_is_not_deadline_expiry() {
+        struct AlwaysTimeoutReader(io::ErrorKind);
+        impl Read for AlwaysTimeoutReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(self.0, "simulated kernel timeout"))
+            }
+        }
+
+        let long_deadline = Instant::now() + Duration::from_secs(60);
+        for kind in [io::ErrorKind::TimedOut, io::ErrorKind::WouldBlock] {
+            let io_err = io::Error::new(kind, "connection timed out");
+            let msg = format_io_err("127.0.0.1:9999", "connecting to", &io_err, long_deadline);
+            assert!(
+                !msg.starts_with("timed out contacting "),
+                "early I/O timeout before long deadline must keep real I/O error: {msg}"
+            );
+            assert!(
+                !is_deadline_timeout(&(EXIT_CONNECT, msg), long_deadline),
+                "early I/O timeout before long deadline must not trigger deadline expiry"
+            );
+
+            let mut reader = AlwaysTimeoutReader(kind);
+            let read_err = read_http_reply(&mut reader, "127.0.0.1:9999", long_deadline)
+                .err()
+                .expect("expected read timeout");
+            assert!(
+                !read_err.starts_with("timed out contacting "),
+                "early read timeout before long deadline must keep real I/O error: {read_err}"
+            );
+            assert!(!is_deadline_timeout(
+                &(EXIT_CONNECT, read_err),
+                long_deadline
+            ));
+        }
+
+        // Even a pre-formatted marker must not trigger while far from `deadline`.
+        assert!(!is_deadline_timeout(
+            &(
+                EXIT_CONNECT,
+                "timed out contacting 127.0.0.1:9999".to_string()
+            ),
+            long_deadline
+        ));
+
+        // Within `DEADLINE_SLACK` (or past `deadline`), clipped socket timeouts
+        // emit the deadline marker and `is_deadline_timeout` returns true.
+        let near_deadline = Instant::now() + Duration::from_millis(10);
+        for kind in [io::ErrorKind::TimedOut, io::ErrorKind::WouldBlock] {
+            let mut reader = AlwaysTimeoutReader(kind);
+            let read_err = read_http_reply(&mut reader, "127.0.0.1:9999", near_deadline)
+                .err()
+                .expect("expected read timeout");
+            assert!(read_err.starts_with("timed out contacting "), "{read_err}");
+            assert!(is_deadline_timeout(
+                &(EXIT_CONNECT, read_err),
+                near_deadline
+            ));
+        }
+
+        // A non-timeout transport error before deadline must stay false even
+        // inside `DEADLINE_SLACK`.
+        let refused = io::Error::new(io::ErrorKind::ConnectionRefused, "connection refused");
+        let refused_msg = format_io_err("127.0.0.1:9999", "connecting to", &refused, near_deadline);
+        assert!(
+            !is_deadline_timeout(&(EXIT_CONNECT, refused_msg), near_deadline),
+            "ConnectionRefused before deadline must remain a transport error"
+        );
+
+        // Real socket failover: when a redirected leader fails with a transport
+        // error well before a long deadline, `resolve_primary` must fail over to
+        // another live member instead of treating it as deadline expiry.
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead.local_addr().unwrap().to_string();
+        drop(dead);
+
+        let backup_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let backup_addr = backup_l.local_addr().unwrap().to_string();
+        let primary_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let primary_addr = primary_l.local_addr().unwrap().to_string();
+
+        let rec = format!(
+            "{{\"epoch\":1,\"q\":1,\"hash\":1,\"first_view\":0,\"members\":[\
+             {{\"node\":0,\"stint\":0,\"addresses\":[{{\"use\":\"admin\",\"address\":\"{backup_addr}\"}}]}},\
+             {{\"node\":1,\"stint\":0,\"addresses\":[{{\"use\":\"admin\",\"address\":\"{dead_addr}\"}}]}},\
+             {{\"node\":2,\"stint\":0,\"addresses\":[{{\"use\":\"admin\",\"address\":\"{primary_addr}\"}}]}}]}}"
+        );
+        let backup_members = format!(
+            "{{\"partition\":0,\"node\":0,\"state\":\"active\",\"role\":\"member\",\
+             \"consensus_role\":\"backup\",\"stint\":0,\"epoch\":1,\"durable_epoch\":1,\
+             \"view\":1,\"leader\":1,\"leader_admin\":\"{dead_addr}\",\"record\":{rec}}}"
+        );
+        let primary_members = format!(
+            "{{\"partition\":0,\"node\":2,\"state\":\"active\",\"role\":\"member\",\
+             \"consensus_role\":\"primary\",\"stint\":0,\"epoch\":1,\"durable_epoch\":1,\
+             \"view\":2,\"leader\":2,\"leader_admin\":\"{primary_addr}\",\"record\":{rec}}}"
+        );
+        let spawn_mock = |listener: std::net::TcpListener, node_id: u16, members_json: String| {
+            std::thread::spawn(move || {
+                for _ in 0..4 {
+                    let Ok((mut s, _)) = listener.accept() else {
+                        break;
+                    };
+                    let mut req = [0u8; 512];
+                    let n = s.read(&mut req).unwrap_or(0);
+                    let line = String::from_utf8_lossy(&req[..n]);
+                    let body = if line.starts_with("GET /admin/node ") {
+                        format!(
+                            "{{\"node\":{node_id},\"cluster\":1,\"partitions\":[{{\"partition\":0,\"role\":\"member\"}}]}}"
+                        )
+                    } else {
+                        members_json.clone()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            })
+        };
+        let b_thread = spawn_mock(backup_l, 0, backup_members);
+        let p_thread = spawn_mock(primary_l, 2, primary_members);
+
+        let client = HttpClient::build(&HttpOpts::default()).unwrap();
+        let (resolved_addr, snap) = resolve_primary(
+            &client,
+            &backup_addr,
+            0,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .expect("resolve_primary must fail over past unreachable leader_admin");
+        assert_eq!(resolved_addr, primary_addr);
+        assert_eq!(snap.u16_field("node"), Some(2));
+        // Wake any remaining accept slots cleanly.
+        for _ in 0..4 {
+            let _ = std::net::TcpStream::connect(&backup_addr);
+            let _ = std::net::TcpStream::connect(&primary_addr);
+        }
+        let _ = b_thread.join();
+        let _ = p_thread.join();
     }
 
     #[test]

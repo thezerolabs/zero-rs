@@ -2980,37 +2980,7 @@ fn execute_move(
         }
     }
 
-    let give_up_and_timeout = |step: &MoveStep,
-                               wait_state: Option<&MemberState>,
-                               custom_msg: Option<String>|
-     -> (i32, String) {
-        if let Some(st) = wait_state
-            && step.give_up(st) == Step::DropLearner
-            && let Some(ta) = to_admin.as_deref()
-        {
-            let ts = step
-                .to_stint()
-                .or_else(|| st.learner.map(|l| l.stint()))
-                .unwrap_or(0);
-            let body = drop_learner_body(params.partition, ts, params.from, from_stint);
-            let _ = post_admin_cmd(
-                client,
-                ta,
-                "/admin/members/drop-partition",
-                &body,
-                Instant::now() + Duration::from_secs(5),
-            );
-        }
-        (
-            EXIT_REFUSED,
-            custom_msg.unwrap_or_else(|| {
-                stop_reason_text(&Stop::TimedOut, params.partition, params.from, params.to)
-            }),
-        )
-    };
-
     // Normal 7-step resumable execution loop.
-    let mut last_wait_state: Option<MemberState> = None;
     let mut last_timeout_msg: Option<String> = None;
     loop {
         let ObservedMove {
@@ -3021,15 +2991,15 @@ fn execute_move(
         } = match read_state(&mut primary_addr, &mut from_admin, &rebuilt_views) {
             Ok(obs) => obs,
             Err(err) if is_deadline_timeout(&err, deadline) => {
-                return Err(give_up_and_timeout(
-                    &move_step,
-                    last_wait_state.as_ref(),
-                    last_timeout_msg,
-                ));
+                // Never drop a learner without a fresh state read; keep the
+                // learner and report the move timeout.
+                return Err(match last_timeout_msg {
+                    Some(msg) => (EXIT_REFUSED, msg),
+                    None => move_timed_out(),
+                });
             }
             Err(err) => return Err(err),
         };
-        last_wait_state = None;
         last_timeout_msg = None;
         if let Some(l) = state.learner
             && l.record() == Some((params.from, from_stint))
@@ -3705,11 +3675,32 @@ fn execute_move(
                 }
             }
             Step::Wait(Wait::OtherChange(_)) | Step::Wait(Wait::Leader) => {
+                // Only call `MoveStep::give_up` on the fresh `state` just read
+                // above; if the deadline expires during the sleep below without
+                // a fresh re-read, keep the learner and report TimedOut.
+                if Instant::now() >= deadline {
+                    if move_step.give_up(&state) == Step::DropLearner
+                        && let Some(ta) = to_admin.as_deref()
+                    {
+                        let ts = move_step
+                            .to_stint()
+                            .or_else(|| state.learner.map(|l| l.stint()))
+                            .unwrap_or(0);
+                        let body = drop_learner_body(params.partition, ts, params.from, from_stint);
+                        let _ = post_admin_cmd(
+                            client,
+                            ta,
+                            "/admin/members/drop-partition",
+                            &body,
+                            Instant::now() + Duration::from_secs(5),
+                        );
+                    }
+                    return Err(move_timed_out());
+                }
                 sleep_bounded(Duration::from_millis(30), deadline);
                 if Instant::now() >= deadline {
-                    return Err(give_up_and_timeout(&move_step, Some(&state), None));
+                    return Err(move_timed_out());
                 }
-                last_wait_state = Some(state);
             }
             Step::DropLearner => {
                 if let Some(ta) = to_admin.as_deref() {
