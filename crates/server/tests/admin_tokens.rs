@@ -205,8 +205,22 @@ fn raw_http(
     if !body.is_empty() {
         tcp.write_all(body).unwrap();
     }
-    let mut response = String::new();
-    tcp.read_to_string(&mut response).unwrap();
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match tcp.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ConnectionReset
+                    && raw.windows(4).any(|w| w == b"\r\n\r\n") =>
+            {
+                break;
+            }
+            Err(e) => panic!("reading response from {method} {path}: {e}"),
+        }
+    }
+    let response = String::from_utf8(raw).unwrap();
     let (res_head, res_body) = response.split_once("\r\n\r\n").unwrap();
     let status = res_head.split(' ').nth(1).unwrap().parse().unwrap();
     (status, res_head.to_string(), res_body.to_string())

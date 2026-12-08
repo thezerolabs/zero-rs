@@ -328,22 +328,49 @@ fn a_connection_cut_off_by_the_turns_budget_is_served_in_the_next_turn_without_a
     assert!(batch.len() > 4096, "batch len {}", batch.len());
     client.send(&batch);
 
-    // Observe the single readiness edge from the OS poller once, then never
-    // poll again while draining every queued byte under the turn budget.
-    let stop = Instant::now() + DEADLINE;
-    while !edge.has_more() {
-        assert!(Instant::now() < stop, "timed out waiting for initial event");
-        edge.poll_once(Some(Duration::from_millis(10))).unwrap();
-    }
-
+    // Wait for the burst to become readable and take the first capped slice.
+    // On kqueue a writable readiness edge can wake the edge before loopback
+    // bytes land in the receive buffer, so polling stops once the first
+    // budgeted read sees data; every remaining byte must then drain under the
+    // turn budget without another OS poll.
     let read_cap = 512usize;
     let budget = TakeInBudget {
         max_read_bytes: read_cap,
         ..TakeInBudget::default()
     };
+    let stop = Instant::now() + DEADLINE;
     let mut total_read = 0usize;
     let mut read_turns = 0usize;
     let mut saw_cutoff_more = false;
+    while total_read == 0 {
+        assert!(Instant::now() < stop, "timed out waiting for initial read");
+        while !edge.has_more() {
+            assert!(Instant::now() < stop, "timed out waiting for initial event");
+            edge.poll_once(Some(Duration::from_millis(10))).unwrap();
+        }
+        let calls_before = edge.open_read_calls();
+        let report = edge.take_in(false, None, Some(budget)).unwrap();
+        assert!(
+            edge.open_read_calls() - calls_before <= 1,
+            "budgeted take_in issues at most one read per connection"
+        );
+        assert!(
+            report.bytes_read <= read_cap,
+            "read {} exceeded cap {read_cap}",
+            report.bytes_read
+        );
+        if report.bytes_read > 0 {
+            total_read += report.bytes_read;
+            read_turns += 1;
+            if total_read < batch.len() {
+                assert!(
+                    report.has_more,
+                    "cut-off connection must stay queued for the next turn"
+                );
+                saw_cutoff_more = true;
+            }
+        }
+    }
     while total_read < batch.len() {
         assert!(
             Instant::now() < stop,

@@ -1733,21 +1733,22 @@ pub fn recv_fds(
     let mut msg: libc::msghdr = unsafe { zeroed() };
     msg.msg_iov = &raw mut iov;
     msg.msg_iovlen = 1;
-    let space = if max_fds > 0 {
-        let cap_bytes = u32::try_from(max_fds * size_of::<RawFd>())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "max_fds overflow"))?;
-        // SAFETY: pure size arithmetic.
-        let s = unsafe { libc::CMSG_SPACE(cap_bytes) } as usize;
-        if s > CMSG_BUF_LEN {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "control message buffer too small for max_fds",
-            ));
-        }
-        s
-    } else {
-        0
-    };
+    // Probe at least one descriptor slot even when `max_fds == 0`: BSD/macOS
+    // silently drops ancillary `SCM_RIGHTS` messages without setting
+    // `MSG_CTRUNC` when `msg_control` is null, whereas a non-empty buffer
+    // delivers any unexpected descriptor so we can close it and reject the
+    // peer below.
+    let probe_fds = max_fds.max(1);
+    let cap_bytes = u32::try_from(probe_fds * size_of::<RawFd>())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "max_fds overflow"))?;
+    // SAFETY: pure size arithmetic.
+    let space = unsafe { libc::CMSG_SPACE(cap_bytes) } as usize;
+    if space > CMSG_BUF_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "control message buffer too small for max_fds",
+        ));
+    }
 
     #[cfg(target_os = "linux")]
     let flags = libc::MSG_CMSG_CLOEXEC;
@@ -1756,18 +1757,13 @@ pub fn recv_fds(
 
     let n = loop {
         msg.msg_flags = 0;
-        if space > 0 {
-            msg.msg_control = (&raw mut cmsg_buf.bytes).cast();
-            #[allow(
-                clippy::unnecessary_cast,
-                reason = "msg_controllen is usize on glibc and socklen_t on macOS/musl"
-            )]
-            {
-                msg.msg_controllen = space as _;
-            }
-        } else {
-            msg.msg_control = ptr::null_mut();
-            msg.msg_controllen = 0;
+        msg.msg_control = (&raw mut cmsg_buf.bytes).cast();
+        #[allow(
+            clippy::unnecessary_cast,
+            reason = "msg_controllen is usize on glibc and socklen_t on macOS/musl"
+        )]
+        {
+            msg.msg_controllen = space as _;
         }
         // SAFETY: `msg`, `iov`, `payload`, and `cmsg_buf` all remain valid for
         // the duration of `recvmsg`; `stream` owns a valid socket descriptor.

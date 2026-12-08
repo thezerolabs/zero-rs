@@ -1193,7 +1193,13 @@ fn segment_replica_backup_and_restore_include_park_subdir() {
 
     let meta = StdDir::open(src.join("p0000/replica/meta"), StdOptions::default()).unwrap();
     let log = StdDir::open(src.join("p0000/replica/batches"), StdOptions::default()).unwrap();
-    let shape = Shape::new(4096, 16, LogSecret::new(0x1122_3344_5566_7788), 55).unwrap();
+    let shape = Shape::new(
+        Shape::unit_for(log.write_unit()),
+        16,
+        LogSecret::new(0x1122_3344_5566_7788),
+        55,
+    )
+    .unwrap();
     SegmentStore::format(&*log, meta.clone(), 55, 0).unwrap();
     let (mut store, _, _) = SegmentStore::boot(log, meta, shape).unwrap();
 
