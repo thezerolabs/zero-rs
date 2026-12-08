@@ -512,7 +512,7 @@ admin listener cannot also appear in `client_auth`.
 |---|---|---|---|
 | `/admin/node` | Read-only (`GET` / `HEAD` only; `POST` returns `405` with `allow: GET, HEAD`); no query | `0` B | `{"node":<u16\|null>,"cluster":<u64\|null>,"partitions":[{"partition":<u32>,"role":"..."}]}` |
 | `/admin/placement` | Read-only (`GET` / `HEAD` only; `404` on single-node runtimes); no query | `0` B | `{"cluster_id":<u64>,"node_id":<u16>,"partitions":<u32>,"routing_seed":"<16 hex>","table_version":<u64>,"nodes":[...],"entries":[...]}` |
-| `/admin/members/<partition>` | Read-only (`GET` / `HEAD` only; strict decimal partition id without leading zeros; `404` if not held) | `0` B | Per-partition membership snapshot (`state`, `epoch`, `durable_epoch`, `view`, `leader`, `leader_admin`, `record`, `pending`, `learners`, `survives`) |
+| `/admin/members/<partition>` | Read-only (`GET` / `HEAD` only; strict decimal partition id without leading zeros; `404` if not held) | `0` B | Per-partition membership snapshot (`state`, `epoch`, `durable_epoch`, `view`, `durable_log_view`, `settling`, `leader`, `leader_admin`, `record`, `pending`, `open_entry`, `learners`, `survives`) |
 | `/admin/commands/<id>` | Read-only (`GET` / `HEAD` only; strict positive decimal id; `404` on single-node runtimes) | `0` B | Asynchronous membership/view command status (`pending`, `done`, or `refused` with detail) |
 | `/admin/members/join` | `POST` only; `{"partition":<u32>,"record":{...},"replace":{"node":<u16>,"stint":<u64>}\|null}` | `16,384` B | — (poll `/admin/commands/<id>`) |
 | `/admin/members/change` | `POST` only; `{"partition":<u32>,"kind":"add"\|"remove"\|"replace"\|"new_address",...,"hold_ns":<u64>}` (`hold_ns <= 60s`) | `16,384` B | — (poll `/admin/commands/<id>`) |

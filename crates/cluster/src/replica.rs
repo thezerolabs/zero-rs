@@ -2395,9 +2395,7 @@ impl Replica {
                     {
                         self.begin_recovery(now, out);
                     }
-                } else if self.member_role != MemberRole::Retired
-                    && now >= self.recovery_sent + self.cfg.request_timeout
-                {
+                } else if now >= self.recovery_sent + self.cfg.request_timeout {
                     self.send_all(Body::Recovery { nonce: self.nonce }, out);
                     self.recovery_sent = now;
                 }
@@ -2441,8 +2439,6 @@ impl Replica {
                     } else if now >= self.next_heartbeat {
                         self.heartbeat(now, out);
                     }
-                } else if self.member_role == MemberRole::Retired {
-                    // A retired node stays silent unless answering read-only requests.
                 } else if now >= self.last_heard + self.patience && !self.promised(now) {
                     if self.member_role == MemberRole::Member && self.anchored {
                         self.ask(now, out);
@@ -6159,6 +6155,8 @@ impl Replica {
             wait_reason: self.wait_reason,
             pending,
             open_entry,
+            settling: self.is_crossing() || self.is_loading_open_entry(),
+            durable_log_view: self.durable_log_view(),
         }
     }
 
@@ -6342,6 +6340,10 @@ impl Replica {
     pub fn suspect(&mut self, lsn: Lsn, out: &mut Vec<Output>) {
         if self.status == Status::Stopped
             || self.member_role == MemberRole::Retired
+            || self
+                .adopting
+                .as_ref()
+                .is_some_and(|a| a.new_role == MemberRole::Retired)
             || self.checking.is_some()
             || !self.room()
         {
@@ -6375,6 +6377,25 @@ impl Replica {
     /// The last view in which its log was accepted as that view's.
     pub fn log_view(&self) -> u64 {
         self.log_view
+    }
+
+    /// Highest view in the current epoch whose log has been durably anchored
+    /// in the superblock (`!recovering`), or `None` while unanchored,
+    /// recovering, crossing epochs, or not a member.
+    ///
+    /// A majority of active members reporting `durable_log_view() == Some(v)`
+    /// at `view() == v` guarantees by quorum intersection that no uncommitted
+    /// entry from any earlier view `< v` can win a future view change.
+    pub fn durable_log_view(&self) -> Option<u64> {
+        if self.member_role != MemberRole::Member
+            || !self.anchored
+            || !self.epoch_durable()
+            || self.sb_durable.recovering
+            || self.is_crossing()
+        {
+            return None;
+        }
+        Some(self.sb_durable.view.min(self.log_view))
     }
 
     /// What it is doing.

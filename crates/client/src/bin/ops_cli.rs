@@ -2475,6 +2475,77 @@ fn durable_members_for_epoch(
     durable
 }
 
+#[allow(clippy::too_many_arguments)]
+fn durable_view_members(
+    client: &HttpClient,
+    partition: u32,
+    expected_cluster: Option<u64>,
+    required_epoch: u32,
+    required_view: u64,
+    members: &[MemberEntry],
+    admin_map: &BTreeMap<u16, String>,
+    psnap: &JsonVal,
+    deadline: Instant,
+) -> Vec<u16> {
+    let matches_snap = |snap: &JsonVal, m: &MemberEntry| -> bool {
+        if snap.u32_field("partition") != Some(partition) {
+            return false;
+        }
+        if let Some(ec) = expected_cluster
+            && snap
+                .u64_field("cluster")
+                .or_else(|| snap.u64_field("cluster_id"))
+                != Some(ec)
+        {
+            return false;
+        }
+        if snap.u16_field("node") != Some(m.node) {
+            return false;
+        }
+        if snap.str_field("state") != Some("active") || snap.str_field("role") != Some("member") {
+            return false;
+        }
+        if snap.u64_field("stint") != Some(m.stint) {
+            return false;
+        }
+        if snap.u32_field("epoch") != Some(required_epoch)
+            || snap.u32_field("durable_epoch") != Some(required_epoch)
+        {
+            return false;
+        }
+        if snap.bool_field("settling") != Some(false) {
+            return false;
+        }
+        snap.u64_field("view") == Some(required_view)
+            && snap.u64_field("durable_log_view") == Some(required_view)
+    };
+
+    let psnap_node = psnap.u16_field("node");
+    let mut attested = Vec::new();
+    let mut seen = BTreeSet::new();
+    for m in members {
+        if !seen.insert(m.node) {
+            continue;
+        }
+        if psnap_node == Some(m.node) {
+            if matches_snap(psnap, m) {
+                attested.push(m.node);
+            }
+            continue;
+        }
+        let m_admin = m
+            .addr("admin")
+            .or_else(|| admin_map.get(&m.node).map(String::as_str));
+        if let Some(ma) = m_admin
+            && let Ok(msnap) = client.get_members(ma, partition, deadline)
+            && matches_snap(&msnap, m)
+        {
+            attested.push(m.node);
+        }
+    }
+    attested
+}
+
 fn execute_move(
     client: &HttpClient,
     params: &MoveParams,
@@ -2635,7 +2706,16 @@ fn execute_move(
         }
         let mut ms = MemberState::default();
         ms.members = members.iter().map(|m| (m.node, m.stint)).collect();
-        ms.leader = psnap.u16_field("leader");
+        let is_primary_snap = psnap.str_field("state") == Some("active")
+            && psnap.str_field("consensus_role") == Some("primary")
+            && psnap.u16_field("node").is_some()
+            && psnap.u16_field("leader") == psnap.u16_field("node");
+        ms.leader = if is_primary_snap {
+            psnap.u16_field("leader")
+        } else {
+            None
+        };
+        ms.leader_settling = !is_primary_snap || psnap.bool_field("settling") != Some(false);
         ms.cuts_graph = cuts_graph;
         if let Some(pending) = psnap.get("pending")
             && let Some((ch, handed)) = parse_pending_change(pending)
@@ -2663,6 +2743,29 @@ fn execute_move(
                 ms.learner = Some(learner);
             }
             lsnap_out = Some(lsnap);
+        }
+
+        // Before dropping a learner while `from` is still a member (on cancel
+        // or timed-out `give_up`), verify a durable majority of `members` has
+        // anchored the settled primary's view in its superblock.
+        if (params.cancel || ms.change.is_some())
+            && is_primary_snap
+            && !ms.leader_settling
+            && ms.learner.is_some()
+            && ms.members.contains(&(params.from, from_stint))
+            && let (Some(ep), Some(view)) = (psnap.u32_field("epoch"), psnap.u64_field("view"))
+        {
+            ms.view_durable = durable_view_members(
+                client,
+                params.partition,
+                Some(cluster_id).filter(|&c| c != 0),
+                ep,
+                view,
+                &members,
+                &admin_map,
+                &psnap,
+                deadline,
+            );
         }
 
         // If `from` is no longer in `members` and `to` is in `members`, check
@@ -2779,6 +2882,7 @@ fn execute_move(
                     });
                 }
                 Step::Wait(Wait::Leader) | Step::Wait(Wait::OtherChange(_)) => {
+                    sleep_bounded(Duration::from_millis(30), deadline);
                     if Instant::now() >= deadline {
                         return Err((
                             EXIT_REFUSED,
@@ -2790,7 +2894,6 @@ fn execute_move(
                             ),
                         ));
                     }
-                    sleep_bounded(Duration::from_millis(30), deadline);
                 }
                 Step::Stop(stop) => {
                     return Err((

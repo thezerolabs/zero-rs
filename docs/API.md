@@ -331,7 +331,7 @@ Source root: `crates/cluster/src/lib.rs` (112 public items).
 | `MemberChange` | enum | frozen | fixed enum (4 variants) |
 | `MemberRole` | enum | frozen | fixed enum (3 variants) |
 | `Members` | struct | opaque | opaque struct (private fields) |
-| `MembersInfo` | struct | frozen | fixed value struct (9 pub fields) |
+| `MembersInfo` | struct | frozen | fixed value struct (11 pub fields) |
 | `MemoryAcks` | enum | frozen | fixed enum (2 variants) |
 | `MemoryQuorum` | enum | frozen | fixed enum (2 variants) |
 | `MemoryStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (13 pub fields) |
@@ -498,7 +498,7 @@ Source root: `crates/core/src/lib.rs` (173 public items).
 | `placement::MIN_DIGEST` | const | — | constant |
 | `placement::Marks` | struct | opaque | opaque struct (private fields) |
 | `placement::Member` | struct | opaque | opaque struct (private fields) |
-| `placement::MemberState` | struct | non_exhaustive | `#[non_exhaustive]` struct (10 pub fields) |
+| `placement::MemberState` | struct | non_exhaustive | `#[non_exhaustive]` struct (12 pub fields) |
 | `placement::Merged` | enum | non_exhaustive | `#[non_exhaustive]` enum (4 variants) |
 | `placement::Move` | struct | non_exhaustive | `#[non_exhaustive]` struct (3 pub fields) |
 | `placement::MoveStep` | struct | opaque | opaque struct (private fields) |

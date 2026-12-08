@@ -1771,3 +1771,331 @@ fn retired_replica_stays_passive_with_faulty_log_and_consensus_traffic() {
     check_passive(&mut net.nodes.get_mut(&victim).unwrap().replica, &mut now);
     check_passive(&mut rebooted, &mut now);
 }
+
+#[test]
+fn members_info_exposes_settling_and_durable_log_view_across_view_change_and_adoption() {
+    let init_rec = GroupRecord {
+        epoch: 0,
+        q: 0,
+        hash: 0,
+        first_view: 0,
+        members: members(&[(0, 0), (1, 0), (2, 0)]),
+    };
+    let mut net = Net::from_record(&init_rec);
+    let p = net.primary().unwrap();
+    let backups: Vec<u16> = [0u16, 1, 2].into_iter().filter(|&n| n != p).collect();
+    let (b1, b2) = (backups[0], backups[1]);
+    net.submit(p, b"init");
+    net.settle(30);
+    let init_view = net.r(p).view();
+    for n in [0u16, 1, 2] {
+        let info = net.r(n).members();
+        assert!(!info.settling, "settled member {n} must not be settling");
+        assert_eq!(
+            info.durable_log_view,
+            Some(init_view),
+            "settled member {n} must report durable_log_view == view"
+        );
+    }
+
+    let tick_only = |net: &mut Net, ms: u64| {
+        net.now += ms * MS;
+        let ids: Vec<u16> = net.nodes.keys().copied().collect();
+        for id in ids {
+            if net.down.contains(&id) {
+                continue;
+            }
+            let mut out = Vec::new();
+            net.nodes
+                .get_mut(&id)
+                .unwrap()
+                .replica
+                .tick(net.now, &mut out);
+            net.ingest(id, out);
+        }
+    };
+
+    // Part A — durable_log_view lag across view change: after a view change to
+    // `new_view`, a backup whose `declare()` superblock write has not yet
+    // finished MUST report `durable_log_view < Some(new_view)` until its
+    // superblock disk op finishes.
+    net.down.insert(p);
+    let mut new_primary = None;
+    for _ in 0..80 {
+        net.step_ms(10);
+        for &id in &[b1, b2] {
+            if net.r(id).role() == Role::Primary && net.r(id).view() > init_view {
+                new_primary = Some(id);
+                break;
+            }
+        }
+        if new_primary.is_some() {
+            break;
+        }
+    }
+    let np = new_primary.expect("staying pair must elect new primary");
+    let new_view = net.r(np).view();
+    assert!(new_view > init_view);
+    assert_eq!(net.r(np).durable_log_view(), Some(new_view));
+    // Bring old primary `p` back with disk held so it receives `StartView` and
+    // queues `declare()`'s superblock without flushing it yet.
+    net.down.remove(&p);
+    net.nodes.get_mut(&p).unwrap().hold_disk = true;
+    for _ in 0..10 {
+        net.step_ms(10);
+    }
+    assert_eq!(net.r(p).view(), new_view);
+    assert!(
+        net.r(p).durable_log_view().is_none_or(|v| v < new_view),
+        "backup must NOT report durable_log_view == {new_view} before declare superblock completes, got {:?}",
+        net.r(p).durable_log_view()
+    );
+    net.nodes.get_mut(&p).unwrap().hold_disk = false;
+    net.settle(30);
+    assert_eq!(
+        net.r(p).durable_log_view(),
+        Some(new_view),
+        "backup must report durable_log_view == {new_view} once superblock completes"
+    );
+
+    // Part B — `loading_open_entry`: primary registers a Replace (`victim -> 10`),
+    // waits for `Output::HandOut` while learner 10 is live, then isolates
+    // `survivor` and learner `10` before submitting the marked batch so it
+    // replicates to `{cur_p, victim}` (2/3 of old list, only 1/3 of new list
+    // `{cur_p, survivor, 10}`) without committing. When `cur_p` crashes and
+    // `{victim, survivor}` elect a new primary, while its `LoadOpenEntry` disk
+    // read is in flight it reports `Role::Primary`, `open_entry == None`, AND
+    // `settling == true`.
+    let cur_p = net.primary().unwrap();
+    // Choose `victim` to be the next view's primary (`(cur_p + 1) % 3`) so
+    // after `cur_p` crashes, `victim` becomes primary with the marked batch
+    // already intact on disk (evicted from cache) and issues `LoadOpenEntry`.
+    let victim = (cur_p + 1) % 3;
+    let survivor = (cur_p + 2) % 3;
+    let rec0 = net.r(cur_p).group_record().clone();
+    net.join_learner(10, 1001, rec0);
+    net.settle(40);
+    net.auto_submit = false;
+    net.nodes.get_mut(&cur_p).unwrap().hand_outs.clear();
+    net.change(
+        cur_p,
+        MemberChange::Replace {
+            old_node: victim,
+            old_stint: 0,
+            new: member(10, 1001),
+        },
+    )
+    .unwrap();
+    for _ in 0..30 {
+        if !net.nodes[&cur_p].hand_outs.is_empty() {
+            break;
+        }
+        net.step_ms(10);
+    }
+    let (_, body) = net.nodes[&cur_p]
+        .hand_outs
+        .last()
+        .cloned()
+        .expect("primary must emit Output::HandOut once learner is caught up");
+    // Cut `survivor` and learner `10` before submitting the marked batch so
+    // only `{cur_p, victim}` hold it (`new_have == 1 < 2`, uncommitted!).
+    for n in [0u16, 1, 2] {
+        net.cut.insert((n, 10));
+        net.cut.insert((10, n));
+    }
+    net.cut.insert((cur_p, survivor));
+    net.cut.insert((survivor, cur_p));
+    let rec_bytes = group_record_bytes(net.now, &body);
+    let mut sub_out = Vec::new();
+    net.nodes
+        .get_mut(&cur_p)
+        .unwrap()
+        .replica
+        .submit_change(&rec_bytes, &mut sub_out)
+        .expect("submit_change");
+    net.ingest(cur_p, sub_out);
+    net.auto_submit = true;
+    for _ in 0..15 {
+        net.step_ms(10);
+    }
+    assert!(
+        net.r(cur_p).members().open_entry.is_some(),
+        "primary must hold the uncommitted open_entry"
+    );
+    assert_eq!(
+        net.r(cur_p).epoch(),
+        0,
+        "must not have committed without a new-list majority"
+    );
+    assert!(
+        net.r(victim).head() >= net.r(cur_p).head(),
+        "victim must have replicated the marked batch before cur_p crashes"
+    );
+    // Restart `victim` from disk (evicting its in-memory batch cache while
+    // keeping the uncommitted marked batch on disk) so the new primary MUST
+    // issue `DiskOp::Read` (`LoadOpenEntry`), crash `cur_p`, restore
+    // `cur_p <-> survivor`, and pause right before `DiskOp::Read` completes!
+    net.restart(victim);
+    net.down.insert(cur_p);
+    net.cut.remove(&(cur_p, survivor));
+    net.cut.remove(&(survivor, cur_p));
+    let mut saw_loading_settling = false;
+    let mut next_p = None;
+    for _ in 0..80 {
+        tick_only(&mut net, 10);
+        // Step wire without flushing `DiskOp::Read` so we catch `LoadOpenEntry`.
+        while let Some((to, msg)) = net.wire.pop_front() {
+            if net.down.contains(&to) || net.cut.contains(&(msg.from, to)) {
+                continue;
+            }
+            let mut out = Vec::new();
+            net.nodes
+                .get_mut(&to)
+                .unwrap()
+                .replica
+                .receive(net.now, msg, &mut out);
+            net.ingest(to, out);
+        }
+        for &id in &[victim, survivor] {
+            loop {
+                let is_read = matches!(
+                    net.nodes[&id].pending_disk.front(),
+                    Some(DiskOp::Read { .. })
+                );
+                if is_read {
+                    break;
+                }
+                if !net.flush_disk_one(id) {
+                    break;
+                }
+            }
+            let r = net.r(id);
+            if r.role() == Role::Primary {
+                next_p = Some(id);
+                let info = r.members();
+                if info.open_entry.is_none() && info.settling {
+                    saw_loading_settling = true;
+                }
+            }
+        }
+        if saw_loading_settling {
+            break;
+        }
+    }
+    let np2 = next_p.expect("survivors must elect a primary inheriting the marked batch");
+    assert_eq!(np2, victim);
+    assert!(
+        saw_loading_settling,
+        "newly elected primary loading inherited open entry must report MembersInfo::settling == true while open_entry is None"
+    );
+    assert!(matches!(
+        net.nodes[&np2].pending_disk.front(),
+        Some(DiskOp::Read { .. })
+    ));
+    assert!(net.r(np2).members().settling);
+    assert!(net.r(np2).members().open_entry.is_none());
+    // Flush the `LoadOpenEntry` read: `settling` flips false and `open_entry` appears.
+    while net.flush_disk_one(np2) {}
+    let loaded = net.r(np2).members();
+    assert!(
+        !loaded.settling,
+        "expected !settling after flush, got loaded={loaded:?}, crossing={}, loading={}, head={}, commit={}, epoch={}",
+        net.r(np2).is_crossing(),
+        net.r(np2).is_loading_open_entry(),
+        net.r(np2).head(),
+        net.r(np2).commit().0,
+        net.r(np2).epoch()
+    );
+    assert!(loaded.open_entry.is_some());
+
+    // Part C — `stay_primary` adoption: reconnect learner 10 and `cur_p` so
+    // epoch 1 commits, then verify deterministic `stay_primary` adoption on a
+    // 2-to-1 removal where the sole remaining primary stays primary across the
+    // epoch boundary and reports `settling == true` and `durable_log_view == None`
+    // while `SuperblockWithArea` is in flight.
+    for n in [0u16, 1, 2] {
+        net.cut.remove(&(n, 10));
+        net.cut.remove(&(10, n));
+    }
+    net.down.remove(&cur_p);
+    net.settle(60);
+    let p_ep1 = net.primary().expect("epoch-1 primary");
+    assert_eq!(net.r(p_ep1).epoch(), 1);
+    let ep1_info = net.r(p_ep1).members();
+    assert!(!ep1_info.settling);
+    assert_eq!(ep1_info.durable_log_view, Some(net.r(p_ep1).view()));
+    // Explicitly test deterministic `stay_primary` adoption on a 2-to-1 removal
+    // where the sole remaining primary ALWAYS stays primary across the epoch.
+    let solo_rec = GroupRecord {
+        epoch: 0,
+        q: 0,
+        hash: 0,
+        first_view: 0,
+        members: members(&[(0, 0), (1, 0)]),
+    };
+    let mut solo_net = Net::from_record(&solo_rec);
+    let sp = solo_net.primary().unwrap();
+    let other = if sp == 0 { 1 } else { 0 };
+    solo_net.submit(sp, b"s1");
+    solo_net.settle(30);
+    solo_net
+        .change(
+            sp,
+            MemberChange::Remove {
+                node: other,
+                stint: 0,
+            },
+        )
+        .unwrap();
+    let mut saw_solo_stay = false;
+    for _ in 0..80 {
+        tick_only(&mut solo_net, 10);
+        while let Some((to, msg)) = solo_net.wire.pop_front() {
+            if solo_net.down.contains(&to) || solo_net.cut.contains(&(msg.from, to)) {
+                continue;
+            }
+            let mut out = Vec::new();
+            solo_net
+                .nodes
+                .get_mut(&to)
+                .unwrap()
+                .replica
+                .receive(solo_net.now, msg, &mut out);
+            solo_net.ingest(to, out);
+        }
+        for &id in &[0u16, 1] {
+            loop {
+                let is_adopt_sb = matches!(
+                    solo_net.nodes[&id].pending_disk.front(),
+                    Some(DiskOp::SuperblockWithArea(_, _))
+                );
+                if is_adopt_sb && id == sp && solo_net.r(id).role() == Role::Primary {
+                    let info = solo_net.r(id).members();
+                    assert!(info.settling);
+                    assert!(info.durable_log_view.is_none());
+                    assert!(info.pending.is_none());
+                    assert!(info.open_entry.is_none());
+                    saw_solo_stay = true;
+                    break;
+                }
+                if !solo_net.flush_disk_one(id) {
+                    break;
+                }
+            }
+        }
+        if saw_solo_stay {
+            break;
+        }
+    }
+    assert!(
+        saw_solo_stay,
+        "2-to-1 removal must exercise stay_primary adoption with settling == true and durable_log_view == None"
+    );
+    solo_net.settle(40);
+    assert_eq!(solo_net.r(sp).epoch(), 1);
+    assert!(!solo_net.r(sp).members().settling);
+    assert_eq!(
+        solo_net.r(sp).members().durable_log_view,
+        Some(solo_net.r(sp).view())
+    );
+}

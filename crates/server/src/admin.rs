@@ -2643,7 +2643,14 @@ fn push_active_members(out: &mut String, active: &ActiveMembers) {
         }
         None => out.push_str("null"),
     }
-    let _ = write!(out, ",\"view\":{},\"leader\":", active.view);
+    let _ = write!(out, ",\"view\":{},\"durable_log_view\":", active.view);
+    match info.durable_log_view {
+        Some(v) => {
+            let _ = write!(out, "{v}");
+        }
+        None => out.push_str("null"),
+    }
+    let _ = write!(out, ",\"settling\":{},\"leader\":", info.settling);
     match active.leader {
         Some(node) => {
             let _ = write!(out, "{node}");
@@ -4097,6 +4104,8 @@ mod tests {
                     wait_reason: None,
                     pending: None,
                     open_entry: None,
+                    settling: false,
+                    durable_log_view: Some(3),
                 },
                 durable_epoch: Some(1),
                 consensus_role: Role::Primary,
@@ -4116,8 +4125,22 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&formatted).unwrap();
         assert_eq!(parsed["epoch"], 2);
         assert_eq!(parsed["durable_epoch"], 1);
+        assert_eq!(parsed["view"], 3);
+        assert_eq!(parsed["durable_log_view"], 3);
+        assert_eq!(parsed["settling"], false);
         assert_eq!(parsed["leader"], 0);
         assert_eq!(parsed["leader_admin"], "127.0.0.1:8000");
+
+        // Verify settling / unanchored view serialization (`null` + `true`).
+        let mut settling_snap = snap.clone();
+        if let PartitionSlotState::Active(ref mut active) = settling_snap.state {
+            active.info.settling = true;
+            active.info.durable_log_view = None;
+        }
+        let settling_parsed: serde_json::Value =
+            serde_json::from_str(&format_partition_members(&settling_snap)).unwrap();
+        assert_eq!(settling_parsed["settling"], true);
+        assert!(settling_parsed["durable_log_view"].is_null());
 
         let done_resp = format_command_status(
             5,

@@ -2355,6 +2355,8 @@ fn run_view_exchange_worker<A: App>(
 struct PubSig {
     epoch: u32,
     durable_epoch: Option<u32>,
+    durable_log_view: Option<u64>,
+    settling: bool,
     stint: u64,
     member_role: MemberRole,
     consensus_role: Role,
@@ -8101,6 +8103,9 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             let quick_changed = self.last_pub_sig.is_none_or(|prev| {
                 prev.epoch != self.replica.epoch()
                     || prev.durable_epoch != self.driver.durable_epoch
+                    || prev.durable_log_view != self.replica.durable_log_view()
+                    || prev.settling
+                        != (self.replica.is_crossing() || self.replica.is_loading_open_entry())
                     || prev.stint != self.replica.stint()
                     || prev.member_role != self.replica.member_role()
                     || prev.consensus_role != self.replica.role()
@@ -8118,6 +8123,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             let sig = PubSig {
                 epoch: active.info.record.epoch,
                 durable_epoch: active.durable_epoch,
+                durable_log_view: active.info.durable_log_view,
+                settling: active.info.settling,
                 stint: active.info.stint,
                 member_role: active.info.role,
                 consensus_role: active.consensus_role,

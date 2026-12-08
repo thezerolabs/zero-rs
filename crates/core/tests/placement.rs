@@ -1993,11 +1993,12 @@ fn own_change() -> Change {
     }
 }
 
-/// `members` before the move: [1, 2, 3], led by 2.
+/// `members` before the move: [1, 2, 3], led by 2 with durable view quorum.
 fn before() -> MemberState {
     let mut s = MemberState::default();
     s.members = vec![(1, 10), (2, 20), (3, 30)];
     s.leader = Some(2);
+    s.view_durable = vec![1, 2, 3];
     s
 }
 
@@ -2354,11 +2355,50 @@ fn a_cancel_drops_only_this_moves_change_and_nothing_after_a_refused_drop() {
     let mut no_leader = ready();
     no_leader.leader = None;
     assert_eq!(m.cancel(&no_leader, false), Step::Wait(Wait::Leader));
+    // While the leader is settling (crossing/adopting or loading an inherited
+    // open entry from disk), cancel and next both wait for the leader.
+    let mut settling = ready();
+    settling.leader_settling = true;
+    assert_eq!(m.cancel(&settling, false), Step::Wait(Wait::Leader));
+    assert_eq!(m.next(&settling), Step::Wait(Wait::Leader));
+    // While fewer than a majority of `members` have durably anchored the
+    // leader's view (counting only distinct current members), cancel waits and
+    // give_up refuses to drop the learner.
+    for weak in [vec![], vec![2], vec![2, 2], vec![2, 9]] {
+        let mut s = ready();
+        s.view_durable = weak.clone();
+        assert_eq!(
+            m.cancel(&s, false),
+            Step::Wait(Wait::Leader),
+            "cancel with weak view_durable={weak:?}"
+        );
+        s.change = Some(Change::Replace {
+            from: (3, 30),
+            to: (5, 50),
+        });
+        assert_eq!(
+            m.give_up(&s),
+            Step::Stop(Stop::TimedOut),
+            "give_up with weak view_durable={weak:?}"
+        );
+    }
+    // Once a majority (2 of 3) has durably anchored the leader's view, cancel
+    // and give_up may drop the learner.
+    let mut majority = ready();
+    majority.view_durable = vec![2, 3];
+    assert_eq!(m.cancel(&majority, false), Step::DropLearner);
+    majority.change = Some(Change::Replace {
+        from: (3, 30),
+        to: (5, 50),
+    });
+    assert_eq!(m.give_up(&majority), Step::DropLearner);
     // Once `from` has left by another change, this move can never commit, so
-    // dropping its learner does not need a leader.
+    // dropping its learner needs neither a settled leader nor view quorum.
     let mut gone_no_leader = ready();
     gone_no_leader.members = vec![(2, 20), (3, 30), (5, 50)];
     gone_no_leader.leader = None;
+    gone_no_leader.leader_settling = true;
+    gone_no_leader.view_durable = vec![];
     assert_eq!(m.cancel(&gone_no_leader, false), Step::DropLearner);
 }
 

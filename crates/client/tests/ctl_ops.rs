@@ -119,6 +119,8 @@ struct MockPartition {
     open_entry: Option<MockOpenEntry>,
     open_entry_polls_on_change: usize,
     transient_change_refusals: Vec<&'static str>,
+    settling_polls_left: usize,
+    durable_view_polls_left: usize,
 }
 
 struct FleetState {
@@ -180,6 +182,8 @@ impl FleetState {
                 open_entry: None,
                 open_entry_polls_on_change: 0,
                 transient_change_refusals: Vec::new(),
+                settling_polls_left: 0,
+                durable_view_polls_left: 0,
             },
         );
     }
@@ -269,7 +273,22 @@ impl FleetState {
         {
             l.catch_up_polls_left -= 1;
         }
+        let primary_settling = if p.leader == node && p.settling_polls_left > 0 {
+            p.settling_polls_left -= 1;
+            true
+        } else {
+            false
+        };
+        let backup_view_behind = if p.leader != node && p.durable_view_polls_left > 0 {
+            if p.durable_view_polls_left != usize::MAX {
+                p.durable_view_polls_left -= 1;
+            }
+            true
+        } else {
+            false
+        };
         if p.leader == node
+            && !primary_settling
             && let Some(oe) = p.open_entry.as_mut()
             && let Some(rem) = oe.polls_until_commit.as_mut()
         {
@@ -301,7 +320,7 @@ impl FleetState {
         let p_clone = p.clone();
         let rec_json = self.member_record_json(&p_clone);
         let open_entry_json = match &p_clone.open_entry {
-            Some(oe) if p_clone.leader == node => {
+            Some(oe) if p_clone.leader == node && !primary_settling => {
                 let proposed_json = self.members_list_json(&oe.proposed);
                 format!(
                     "{{\"position\":101,\"epoch\":{},\"batch_view\":{},\"proposed\":{proposed_json},\
@@ -329,10 +348,18 @@ impl FleetState {
                 "backup"
             };
             let durable = p_clone.durable_epoch.get(&node).copied().unwrap_or(0);
+            let dlv_json = if primary_settling {
+                "null".to_string()
+            } else if backup_view_behind {
+                p_clone.view.saturating_sub(1).to_string()
+            } else {
+                p_clone.view.to_string()
+            };
             let body = format!(
                 "{{\"partition\":{pid},\"cluster\":{},\"node\":{node},\"state\":\"active\",\
                  \"role\":\"member\",\"consensus_role\":\"{crole}\",\"stint\":{stint},\
-                 \"epoch\":{},\"durable_epoch\":{durable},\"view\":{},\"leader\":{},\
+                 \"epoch\":{},\"durable_epoch\":{durable},\"view\":{},\"durable_log_view\":{dlv_json},\
+                 \"settling\":{primary_settling},\"leader\":{},\
                  \"leader_admin\":{leader_admin},\"mark\":\"none\",\"survives\":{survives},\
                  \"wait_reason\":null,\"commit\":100,\"readable\":100,\"held\":100,\
                  \"record\":{rec_json},\"learner_move\":null,\"pending\":null,\"open_entry\":{open_entry_json}}}",
@@ -1856,5 +1883,175 @@ fn move_handles_open_entry_matching_foreign_and_retry() {
         assert!(p3.members.iter().any(|&(n, _)| n == 3));
         assert!(!p3.members.iter().any(|&(n, _)| n == 0));
         assert!(p3.retired[&0].forgotten);
+    }
+}
+
+#[test]
+fn move_cancel_waits_for_settling_primary_and_durable_view_quorum() {
+    let fleet = MockFleet::start(7_009, 4);
+    {
+        let mut st = fleet.state.lock().unwrap();
+        // Partition 0: primary is still settling (`loading_open_entry`) for 2
+        // polls, after which `open_entry` for move (0 -> 3) appears -> cancel
+        // MUST wait while settling and refuse with Committed, NEVER dropping 3!
+        st.add_partition(0, &[0, 1, 2], 1);
+        {
+            let p0 = st.partitions.get_mut(&0).unwrap();
+            p0.view = 2;
+            p0.settling_polls_left = 3;
+            p0.learners.insert(
+                3,
+                MockLearner {
+                    stint: 401,
+                    replace: Some((0, 0)),
+                    catch_up_polls_left: 0,
+                    needs_views: BTreeSet::new(),
+                    views_rebuilt: BTreeSet::new(),
+                },
+            );
+            p0.open_entry = Some(MockOpenEntry {
+                proposed: vec![(1, 0), (2, 0), (3, 401)],
+                old_member: Some((0, 0)),
+                new_member: Some((3, 401)),
+                polls_until_commit: None,
+            });
+        }
+        // Partition 1: primary is settled in view 2 with NO open entry, but
+        // backups still report durable_log_view == 1 (< 2) for 4 polls before
+        // reaching durable_log_view == 2 -> cancel MUST wait until durable view
+        // quorum is reached, then drop learner 3.
+        st.add_partition(1, &[0, 1, 2], 1);
+        {
+            let p1 = st.partitions.get_mut(&1).unwrap();
+            p1.view = 2;
+            p1.durable_view_polls_left = 4;
+            p1.learners.insert(
+                3,
+                MockLearner {
+                    stint: 402,
+                    replace: Some((0, 0)),
+                    catch_up_polls_left: 0,
+                    needs_views: BTreeSet::new(),
+                    views_rebuilt: BTreeSet::new(),
+                },
+            );
+        }
+        // Partition 2: backups NEVER reach durable_log_view == 2 -> cancel with
+        // short timeout MUST time out without ever calling drop-partition!
+        st.add_partition(2, &[0, 1, 2], 1);
+        {
+            let p2 = st.partitions.get_mut(&2).unwrap();
+            p2.view = 2;
+            p2.durable_view_polls_left = usize::MAX;
+            p2.learners.insert(
+                3,
+                MockLearner {
+                    stint: 403,
+                    replace: Some((0, 0)),
+                    catch_up_polls_left: 0,
+                    needs_views: BTreeSet::new(),
+                    views_rebuilt: BTreeSet::new(),
+                },
+            );
+        }
+    }
+
+    // 1. Settling primary hides open_entry for 2 polls, then reveals it ->
+    // cancel stops with Committed and never drops learner 3.
+    let (code0, _, stderr0) = err_ctl(&[
+        "--addr",
+        fleet.addr(1),
+        "move",
+        "0",
+        "0",
+        "3",
+        "--at",
+        fleet.addr(3),
+        "--cancel",
+    ]);
+    assert_eq!(code0, 1, "{stderr0}");
+    assert!(
+        stderr0.contains("already handed out or committed"),
+        "{stderr0}"
+    );
+    {
+        let st = fleet.state.lock().unwrap();
+        assert_eq!(st.partitions[&0].settling_polls_left, 0);
+        assert!(
+            st.partitions[&0].learners.contains_key(&3),
+            "learner 3 on p=0 must NOT have been dropped while primary was settling"
+        );
+        let drops_p0 = st
+            .post_log
+            .iter()
+            .filter(|(_, path, body)| {
+                path == "/admin/members/drop-partition" && find_u64(body, "partition") == Some(0)
+            })
+            .count();
+        assert_eq!(drops_p0, 0);
+    }
+
+    // 2. Backups lag behind view 2 for 4 polls, then durably anchor view 2 ->
+    // cancel waits until durable view quorum and then drops learner 3 cleanly.
+    let (out1, _) = ok_ctl(&[
+        "--addr",
+        fleet.addr(1),
+        "move",
+        "1",
+        "0",
+        "3",
+        "--at",
+        fleet.addr(3),
+        "--cancel",
+    ]);
+    assert!(out1.contains("move partition 1"), "{out1}");
+    {
+        let st = fleet.state.lock().unwrap();
+        assert_eq!(
+            st.partitions[&1].durable_view_polls_left, 0,
+            "cancel must have waited until backups durably anchored view 2"
+        );
+        assert!(!st.partitions[&1].learners.contains_key(&3));
+        let drops_p1 = st
+            .post_log
+            .iter()
+            .filter(|(_, path, body)| {
+                path == "/admin/members/drop-partition" && find_u64(body, "partition") == Some(1)
+            })
+            .count();
+        assert_eq!(drops_p1, 1);
+    }
+
+    // 3. Backups never durably anchor view 2 -> cancel times out without ever
+    // calling drop-partition!
+    let (code2, _, stderr2) = err_ctl(&[
+        "--addr",
+        fleet.addr(1),
+        "move",
+        "2",
+        "0",
+        "3",
+        "--at",
+        fleet.addr(3),
+        "--cancel",
+        "--timeout",
+        "150ms",
+    ]);
+    assert_eq!(code2, 1, "{stderr2}");
+    assert!(stderr2.contains("timed out"), "{stderr2}");
+    {
+        let st = fleet.state.lock().unwrap();
+        assert!(
+            st.partitions[&2].learners.contains_key(&3),
+            "learner 3 on p=2 must remain intact without durable view quorum"
+        );
+        let drops_p2 = st
+            .post_log
+            .iter()
+            .filter(|(_, path, body)| {
+                path == "/admin/members/drop-partition" && find_u64(body, "partition") == Some(2)
+            })
+            .count();
+        assert_eq!(drops_p2, 0);
     }
 }

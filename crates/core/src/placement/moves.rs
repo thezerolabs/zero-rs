@@ -65,6 +65,10 @@ pub struct MemberState {
     pub members: Vec<(NodeId, u64)>,
     /// The leader, if one is known.
     pub leader: Option<NodeId>,
+    /// Whether the leader is still crossing/adopting an epoch or loading an
+    /// inherited open membership entry from disk (so `change` and `handed_out`
+    /// are not yet authoritative).
+    pub leader_settling: bool,
     /// The change registered with the primary, if any.
     pub change: Option<Change>,
     /// Whether the registered change has been handed to the log.
@@ -79,6 +83,13 @@ pub struct MemberState {
     /// durable. Only those in `members` count toward the majority; `from`,
     /// which adopted the entry that removed it, never does.
     pub durable: Vec<NodeId>,
+    /// The nodes in `members` that durably report the leader's current view
+    /// anchored in their superblock (`durable_log_view == view` in the active
+    /// epoch and not settling). A majority proves that no uncommitted marked
+    /// entry from an earlier view can win a future view change, making it safe
+    /// to drop a cancelled or timed-out move's learner while `from` is still a
+    /// member.
+    pub view_durable: Vec<NodeId>,
     /// Whether the member that left has forgotten the partition.
     pub forgotten: bool,
     /// Whether the move would cut the sharing graph.
@@ -283,6 +294,20 @@ impl MoveStep {
         }
     }
 
+    /// Whether a settled leader is known and a majority of `s.members` have
+    /// durably anchored that leader's current view in their superblock.
+    fn has_durable_view_quorum(s: &MemberState) -> bool {
+        if s.leader.is_none() || s.leader_settling {
+            return false;
+        }
+        let have = s
+            .members
+            .iter()
+            .filter(|m| s.view_durable.contains(&m.0))
+            .count();
+        have > s.members.len() / 2
+    }
+
     /// The next step, from what the members show now.
     pub fn next(&self, s: &MemberState) -> Step {
         match self.ends(s) {
@@ -345,6 +370,8 @@ impl MoveStep {
             Step::ViewsAndSinks
         } else if let Some(c) = s.change {
             Step::Wait(Wait::OtherChange(c))
+        } else if s.leader_settling {
+            Step::Wait(Wait::Leader)
         } else {
             match s.leader {
                 None => Step::Wait(Wait::Leader),
@@ -358,14 +385,17 @@ impl MoveStep {
     /// members show now.
     ///
     /// While it waits for another change to end before its transfer or its
-    /// registration, it drops its own learner, unless told to keep it.
-    /// Anywhere else it stops and keeps the learner: one catching up goes on
-    /// following until the rate is raised or the move is cancelled, and once
-    /// this move's change is registered the primary refuses the drop.
+    /// registration, it drops its own learner (once a settled leader and
+    /// durable view quorum confirm no earlier-view entry of this move can
+    /// survive), unless told to keep it. Anywhere else it stops and keeps the
+    /// learner: one catching up goes on following until the rate is raised or
+    /// the move is cancelled, and once this move's change is registered the
+    /// primary refuses the drop.
     pub fn give_up(&self, s: &MemberState) -> Step {
         if !self.keep_learner
             && self.has_learner(s)
             && matches!(self.next(s), Step::Wait(Wait::OtherChange(_)))
+            && Self::has_durable_view_quorum(s)
         {
             Step::DropLearner
         } else {
@@ -394,11 +424,12 @@ impl MoveStep {
             };
         }
         if self.has_learner(s) {
-            // While `from` is still a member and no leader is known, a view
-            // change may still inherit and commit an already-appended marked
-            // entry for this move; wait for a leader before dropping the
-            // learner.
-            if matches!(ends, Ends::Open) && s.leader.is_none() {
+            // While `from` is still a member, wait until a settled leader is
+            // known (not crossing/adopting or loading an inherited open entry)
+            // and a majority of `members` have durably anchored that leader's
+            // view so no uncommitted marked entry for this move from an earlier
+            // view can survive a view change.
+            if matches!(ends, Ends::Open) && !Self::has_durable_view_quorum(s) {
                 return Step::Wait(Wait::Leader);
             }
             return Step::DropLearner;

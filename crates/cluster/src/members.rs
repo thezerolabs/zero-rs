@@ -1678,6 +1678,14 @@ pub struct MembersInfo {
     pub pending: Option<PendingChangeInfo>,
     /// Open marked entry above `commit` on a primary, once loaded.
     pub open_entry: Option<OpenEntryInfo>,
+    /// Whether this replica is crossing/adopting an epoch or still loading an
+    /// inherited open membership entry from disk (so `pending` and `open_entry`
+    /// are not yet authoritative).
+    pub settling: bool,
+    /// Highest view in `record.epoch` whose log has been durably anchored in
+    /// the superblock (`!recovering`), or `None` while unanchored, recovering,
+    /// crossing epochs, or not a member.
+    pub durable_log_view: Option<u64>,
 }
 
 /// Outcome of validating a learner join request on a target node.
