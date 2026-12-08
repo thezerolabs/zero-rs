@@ -53,6 +53,7 @@ pub mod mem;
 pub mod off_wal;
 pub(crate) mod pins;
 pub mod scope;
+pub mod watermark;
 
 pub use file::{
     BlobConfig, BlobFinding, BlobReport, FileBlobStore, MAX_BLOB_BYTES, StreamSha256, TenantUse,
@@ -64,3 +65,8 @@ pub use off_wal::{
     OffWalBlobError, OffWalBlobSink, OffWalBlobSource,
 };
 pub use scope::{BlobScope, BlobSecret, MIN_SECRET_BYTES};
+pub use watermark::{
+    BlobCacheEvictor, BlobCacheStats, BlobEvictionReport, BlobWatermarkError, BlobWatermarkPolicy,
+    DEFAULT_BLOB_EVICT_TARGET_PCT, DEFAULT_BLOB_SHED_PCT, DEFAULT_BLOB_WARN_PCT,
+    EvictableBlobCache, WatermarkedBlobStore, on_disk_blob_bytes,
+};

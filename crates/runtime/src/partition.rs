@@ -21,6 +21,7 @@ use crate::config::Profile;
 use crate::drr::{PartitionDrr, request_namespace};
 use crate::edge::{EdgeEvent, EdgeRelease};
 use crate::load::PartitionTables;
+use crate::priority_admission::{PriorityAdmissionController, request_admission_class};
 use crate::request::{Request, Stamped, Token};
 use crate::resident::{
     DoneSignal, IDLE_POLL_EVERY, PollMode, Resident, ResidentClose, ResidentExit,
@@ -57,6 +58,9 @@ pub(crate) struct Partition<A: App, H: Hooks<A>> {
     /// Optional per-namespace Deficit Round-Robin scheduler sitting between
     /// `rx` and `engine`.
     drr: Option<PartitionDrr<Request<A>>>,
+    /// Optional priority admission controller separating live online traffic
+    /// from capped background catch-up work (`<= background_ceiling_pct`).
+    priority_admission: Option<PriorityAdmissionController<Request<A>>>,
     /// Edges that were given something this turn and must be woken.
     touched: Vec<u32>,
     /// The edge request being decided (edge, generation, conn, request, arrival
@@ -148,19 +152,30 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         shared.parts[id as usize]
             .incarnation
             .store(engine.incarnation(), Ordering::Release);
-        let drr = shared.cfg.drr.map(|cfg| {
-            let cap = cfg
-                .max_namespaces
-                .saturating_mul(cfg.per_namespace_cap)
-                .min(shared.cfg.request_queue.max(cfg.per_namespace_cap));
-            PartitionDrr::with_item_capacity(cfg, cap)
-        });
+        let (drr, priority_admission) = match (shared.cfg.priority_admission, shared.cfg.drr) {
+            (Some(pa_cfg), Some(drr_cfg)) => (
+                None,
+                Some(PriorityAdmissionController::with_drr(
+                    pa_cfg, drr_cfg, drr_cfg,
+                )),
+            ),
+            (Some(pa_cfg), None) => (None, Some(PriorityAdmissionController::new(pa_cfg))),
+            (None, Some(cfg)) => {
+                let cap = cfg
+                    .max_namespaces
+                    .saturating_mul(cfg.per_namespace_cap)
+                    .min(shared.cfg.request_queue.max(cfg.per_namespace_cap));
+                (Some(PartitionDrr::with_item_capacity(cfg, cap)), None)
+            }
+            (None, None) => (None, None),
+        };
         Partition {
             id,
             shared,
             engine,
             rx,
             drr,
+            priority_admission,
             touched: Vec::new(),
             current: None,
             taken: 0,
@@ -376,8 +391,12 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                     idle = 0;
                     continue;
                 };
-                let has_queued =
-                    !self.rx.is_empty() || self.drr.as_ref().is_some_and(|d| !d.is_empty());
+                let has_queued = !self.rx.is_empty()
+                    || self.drr.as_ref().is_some_and(|d| !d.is_empty())
+                    || self
+                        .priority_admission
+                        .as_ref()
+                        .is_some_and(|pa| !pa.is_empty());
                 let waiting = !res_clear
                     || (can_take && has_queued)
                     || me.catch_up.has_reports()
@@ -418,8 +437,12 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                 // Pairs with the fence in `PartShared::wake`: either this thread
                 // sees the request, or the sender sees that it sleeps, and how.
                 fence(Ordering::SeqCst);
-                let has_queued =
-                    !self.rx.is_empty() || self.drr.as_ref().is_some_and(|d| !d.is_empty());
+                let has_queued = !self.rx.is_empty()
+                    || self.drr.as_ref().is_some_and(|d| !d.is_empty())
+                    || self
+                        .priority_admission
+                        .as_ref()
+                        .is_some_and(|pa| !pa.is_empty());
                 let waiting = (can_take && has_queued)
                     || me.catch_up.has_reports()
                     || self.tables.as_ref().is_some_and(PartitionTables::has_news)
@@ -760,7 +783,67 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             let appending = self.engine.is_appending();
             let (mut taken, mut embedded) = (0, 0);
             let mut intake_now: Option<Nanos> = None;
-            if self.drr.is_some() {
+            if self.priority_admission.is_some() {
+                let pull_limit = self.shared.cfg.intake_burst.saturating_mul(4).max(64);
+                let mut pulled = 0usize;
+                while pulled < pull_limit {
+                    let Some(request) = self.rx.pop() else { break };
+                    pulled += 1;
+                    embedded += usize::from(from_embedding(&request));
+                    let ns = request_namespace(&request);
+                    let class = request_admission_class(&request);
+                    let admit_res = self
+                        .priority_admission
+                        .as_mut()
+                        .expect("priority_admission checked Some")
+                        .admit_tagged(class, ns, request);
+                    if let Err(err) = admit_res {
+                        let refusal = err.to_refusal(self.shared.cfg.engine.retry_after_ms);
+                        self.refuse(err.into_item(), refusal);
+                        worked = true;
+                    }
+                }
+                if pulled > 0 {
+                    self.shared.taken_from_queue(self.id, embedded);
+                }
+                let tick_budget = self
+                    .priority_admission
+                    .as_ref()
+                    .expect("priority_admission checked Some")
+                    .config()
+                    .tick_budget
+                    .min(u32::try_from(self.shared.cfg.intake_burst).unwrap_or(u32::MAX));
+                let mut cursor = self
+                    .priority_admission
+                    .as_mut()
+                    .expect("priority_admission checked Some")
+                    .begin_tick_with_budget(tick_budget);
+                while taken < self.shared.cfg.intake_burst && self.engine.can_accept() {
+                    let Some((request, _class)) = self
+                        .priority_admission
+                        .as_mut()
+                        .expect("priority_admission checked Some")
+                        .next_for_tick(&mut cursor)
+                    else {
+                        break;
+                    };
+                    #[cfg(feature = "latency-breakdown")]
+                    self.stamp_dequeue_partition(&request);
+                    if self.shared.parts[self.id as usize].taken() > self.sent_by_time {
+                        self.read_time();
+                        intake_now = None;
+                    }
+                    self.offer(request, &mut intake_now);
+                    taken += 1;
+                }
+                let _report = self
+                    .priority_admission
+                    .as_mut()
+                    .expect("priority_admission checked Some")
+                    .finish_tick(cursor);
+                self.arriving |= appending && (pulled > 0 || taken > 0);
+                worked |= pulled > 0 || taken > 0;
+            } else if self.drr.is_some() {
                 let pull_limit = self.shared.cfg.intake_burst.saturating_mul(4).max(64);
                 let mut pulled = 0usize;
                 while pulled < pull_limit {
@@ -1431,6 +1514,9 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         if let Some(drr) = &mut self.drr {
             drr.drain_all(|tagged| left.push(tagged.item));
         }
+        if let Some(pa) = &mut self.priority_admission {
+            pa.drain_all(|request| left.push(request));
+        }
         self.rx.close(|request| left.push(request));
         for request in left {
             let refusal = Refusal::new(RefusalCode::Stopped, reason.clone());
@@ -1471,6 +1557,9 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         let mut left = Vec::new();
         if let Some(drr) = &mut self.drr {
             drr.drain_all(|tagged| left.push(tagged.item));
+        }
+        if let Some(pa) = &mut self.priority_admission {
+            pa.drain_all(|request| left.push(request));
         }
         self.rx.close(|request| left.push(request));
         // Each under a guard of its own: a request that cannot be answered

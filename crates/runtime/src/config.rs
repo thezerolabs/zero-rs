@@ -11,6 +11,7 @@ use zr_io::thread::{CoreSet, MAX_CORES};
 use zr_state::{DiskStoreConfig, ReaderSettings, Settings};
 
 use crate::error::RuntimeError;
+use crate::priority_admission::PriorityAdmissionConfig;
 
 /// How long a caller that waits for an answer looks for it before it
 /// sleeps, in the latency profile.
@@ -514,6 +515,14 @@ pub struct RuntimeConfig {
     /// a flooding namespace cannot starve quiet namespaces sharing the same
     /// partition.
     pub drr: Option<DrrConfig>,
+    /// Optional priority admission controller configuration capping background
+    /// catch-up traffic at `<= background_ceiling_pct` (default `30%`) of each
+    /// partition tick whenever live online requests are active.
+    ///
+    /// When `None` (the default), partitions serve requests without priority
+    /// admission separation. When `Some` together with [`drr`](Self::drr), both
+    /// online and background classes use per-namespace DRR fair queuing.
+    pub priority_admission: Option<PriorityAdmissionConfig>,
 }
 
 impl Default for RuntimeConfig {
@@ -574,6 +583,7 @@ impl Default for RuntimeConfig {
             disk_log_max_batches: None,
             log_writes_in_flight: 1,
             drr: None,
+            priority_admission: None,
         }
     }
 }
@@ -633,6 +643,17 @@ impl RuntimeConfig {
     pub(crate) fn check_drr(&self) -> Result<(), RuntimeError> {
         if let Some(drr) = self.drr
             && let Err(why) = drr.validate()
+        {
+            return Err(RuntimeError::Config(why.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Checks optional [`priority_admission`](Self::priority_admission)
+    /// configuration when enabled.
+    pub(crate) fn check_priority_admission(&self) -> Result<(), RuntimeError> {
+        if let Some(pa) = self.priority_admission
+            && let Err(why) = pa.validate()
         {
             return Err(RuntimeError::Config(why.to_string()));
         }

@@ -173,6 +173,7 @@ mod links;
 mod load;
 pub mod observer;
 mod partition;
+pub mod priority_admission;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub mod rdma;
 mod request;
@@ -245,6 +246,13 @@ pub use observer::{
     ObserverStepOutcome, ObserverTapStats, ObserverWorker, PayloadDecryptor, StateCatchUpReader,
     WalObserver, catch_up_all, observer_channel,
 };
+pub use priority_admission::{
+    AdmissionClass, AdmissionShedError, AdmissionShedReason, BACKGROUND_TENANT_PREFIX,
+    BlobEvictingWatermarkListener, CATCHUP_TENANT_PREFIX, DEFAULT_BACKGROUND_CEILING_PCT,
+    DEFAULT_MAX_BACKGROUND_QUEUE, DEFAULT_MAX_ONLINE_QUEUE, DEFAULT_TICK_BUDGET,
+    PriorityAdmissionConfig, PriorityAdmissionController, PriorityAdmissionStats, TickCursor,
+    TickDispatchReport, WriteCriticality, classify_tenant_bytes,
+};
 pub use resident::{
     IDLE_POLL_EVERY, PartitionWake, PathCounts, PollMode, Resident, ResidentClose, ResidentExit,
     ResidentHandle, ResidentWaker,
@@ -272,6 +280,11 @@ pub use zr_base::{
     DrrConfig, DrrPushError, DrrScheduler, DrrTableFull, Histogram, Latency, NamespaceId,
     NamespaceTagged, SmallBytes, TaggedCommand,
 };
+pub use zr_blob::{
+    BlobCacheEvictor, BlobCacheStats, BlobEvictionReport, BlobWatermarkError, BlobWatermarkPolicy,
+    DEFAULT_BLOB_EVICT_TARGET_PCT, DEFAULT_BLOB_SHED_PCT, DEFAULT_BLOB_WARN_PCT,
+    EvictableBlobCache, WatermarkedBlobStore, on_disk_blob_bytes,
+};
 pub use zr_cluster::{
     AddressUse, AreaMark, ChangeAccepted, ChangeError, Config as ReplicaConfig,
     DEFAULT_CHANGE_HOLD, DEFAULT_INCARNATION_AUTO_WINDOW_MS, DEFAULT_MAX_UNSYNCED_AGE,
@@ -293,3 +306,11 @@ pub use zr_io::DirLock;
 pub use zr_io::thread::CoreSet;
 /// The settings of a partition's readers, as [`RuntimeConfig::readers`] takes them.
 pub use zr_state::ReaderSettings;
+pub use zr_wal::{
+    CallbackWatermarkListener, DEFAULT_HYSTERESIS_PCT, DEFAULT_SHED_WATERMARK_PCT,
+    DEFAULT_WARN_WATERMARK_PCT, DEFAULT_WATERMARK_RETRY_AFTER_MS, DiskSpaceSample, DiskUsageSource,
+    ManualDiskUsage, PathDiskUsage, SimDiskUsage, StorageWatermarkConfig, StorageWatermarkEvent,
+    StorageWatermarkLevel, StorageWatermarkListener, StorageWatermarkMonitor,
+    StorageWatermarkStats, WatermarkConfigError, WatermarkDecision, WatermarkShedError,
+    WatermarkedWal, WatermarkedWalError, WritePriority, usage_percent,
+};

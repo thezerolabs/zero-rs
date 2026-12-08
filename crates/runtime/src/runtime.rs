@@ -44,6 +44,7 @@ use crate::held::{Lease, Thread};
 use crate::links::{KeyPlacement, PeerLinks};
 use crate::load::{self, PartitionTables, SharedDeviceState, TablesConfig};
 use crate::partition::Partition;
+use crate::priority_admission::PriorityAdmissionConfig;
 use crate::request::{CommandMeta, QueryMeta, Request, Stamped, Token};
 use crate::resident::{
     PartitionWake, PathCounts, Resident, ResidentClose, ResidentExit, ResidentHandle,
@@ -125,6 +126,14 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
     /// partition's MPSC intake ring with `drr`.
     pub fn drr(mut self, drr: DrrConfig) -> Self {
         self.cfg.drr = Some(drr);
+        self
+    }
+
+    /// Enables priority admission control on each partition, capping background
+    /// catch-up traffic at `<= background_ceiling_pct` (default `30%`) per
+    /// partition tick whenever live online requests are active.
+    pub fn priority_admission(mut self, priority_admission: PriorityAdmissionConfig) -> Self {
+        self.cfg.priority_admission = Some(priority_admission);
         self
     }
 
@@ -342,6 +351,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         cfg.check_stall()?;
         cfg.check_log_writes_in_flight()?;
         cfg.check_drr()?;
+        cfg.check_priority_admission()?;
         cfg.check_follower_caps()?;
         cfg.check_sink_poll()?;
         cfg.check_tables(!app.tables().is_empty())?;

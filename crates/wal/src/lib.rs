@@ -272,6 +272,7 @@ mod scrub;
 mod superblock;
 mod verify;
 mod wal;
+pub mod watermark;
 
 /// The format of a replica's log in segments, and the rule for the end of
 /// such a log at a start, as functions over bytes. See the crate's
@@ -310,3 +311,11 @@ pub use verify::{
     list_headed_segments, list_segments, read_segment_header, scan_copied_segment, verify_wal,
 };
 pub use wal::{Wal, WalConfig};
+pub use watermark::{
+    CallbackWatermarkListener, DEFAULT_HYSTERESIS_PCT, DEFAULT_SHED_WATERMARK_PCT,
+    DEFAULT_WARN_WATERMARK_PCT, DEFAULT_WATERMARK_RETRY_AFTER_MS, DiskSpaceSample, DiskUsageSource,
+    ManualDiskUsage, PathDiskUsage, SimDiskUsage, StorageWatermarkConfig, StorageWatermarkEvent,
+    StorageWatermarkLevel, StorageWatermarkListener, StorageWatermarkMonitor,
+    StorageWatermarkStats, WatermarkConfigError, WatermarkDecision, WatermarkShedError,
+    WatermarkedWal, WatermarkedWalError, WritePriority, usage_percent,
+};
