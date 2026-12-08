@@ -4601,15 +4601,32 @@ impl FleetWorld {
         Some(id)
     }
 
-    /// Requests cancellation (`--cancel`) of active move `move_id`.
+    /// Requests cancellation (`--cancel`) of active move `move_id` (and any
+    /// duplicate handle targeting the exact same `(partition, from, from_stint, to)`).
     pub fn cancel_move(&mut self, move_id: u64) -> bool {
-        if let Some(op) = self.active_moves.iter_mut().find(|m| m.id == move_id) {
-            op.cancelling = true;
-            self.note(|| format!("operator: cancelling move #{move_id}"));
-            true
-        } else {
-            false
+        let Some(key) = self.active_moves.iter().find(|m| m.id == move_id).map(|m| {
+            (
+                m.step.partition(),
+                m.step.from(),
+                m.step.from_stint(),
+                m.step.to(),
+            )
+        }) else {
+            return false;
+        };
+        for op in &mut self.active_moves {
+            if (
+                op.step.partition(),
+                op.step.from(),
+                op.step.from_stint(),
+                op.step.to(),
+            ) == key
+            {
+                op.cancelling = true;
+            }
         }
+        self.note(|| format!("operator: cancelling move #{move_id}"));
+        true
     }
 
     /// Advances every active operator move by one [`MoveStep`] evaluation.
@@ -5736,7 +5753,11 @@ impl FleetWorld {
                 } else {
                     self.random_valid_move()
                 };
-                if let Some((p, from, to)) = picked {
+                if let Some((p, from, to)) = picked
+                    && !self.active_moves.iter().any(|m| {
+                        m.step.partition() == p && m.step.from() == from && m.step.to() == to
+                    })
+                {
                     let _ = self.start_move(p, from, to);
                 }
             }
@@ -5753,15 +5774,13 @@ impl FleetWorld {
                 let active = self.partitions[p as usize].active_record.clone();
                 let same_target = self.rng.chance(1, 2);
                 if same_target {
-                    // Pick a different `from2` to the SAME target `to1` (tests join refusal),
-                    // or same `from1` to `to1` (tests idempotent join).
-                    let from2 = active
-                        .members
-                        .iter()
-                        .map(|m| m.node)
-                        .find(|&n| n != from1)
-                        .unwrap_or(from1);
-                    if self.start_move(p, from2, to1).is_some() {
+                    // Pick a distinct `from2 != from1` to the SAME target `to1` (tests join refusal).
+                    if let Some(from2) = active.members.iter().map(|m| m.node).find(|&n| n != from1)
+                        && !self.active_moves.iter().any(|m| {
+                            m.step.partition() == p && m.step.from() == from2 && m.step.to() == to1
+                        })
+                        && self.start_move(p, from2, to1).is_some()
+                    {
                         self.report.dual_operator_races += 1;
                     }
                 } else {
@@ -5769,6 +5788,9 @@ impl FleetWorld {
                     let to2 =
                         (0..self.cfg.nodes).find(|&n| n != to1 && !active.members.contains_node(n));
                     if let Some(t2) = to2
+                        && !self.active_moves.iter().any(|m| {
+                            m.step.partition() == p && m.step.from() == from1 && m.step.to() == t2
+                        })
                         && self.start_move(p, from1, t2).is_some()
                     {
                         self.report.dual_operator_races += 1;
