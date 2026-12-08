@@ -2045,8 +2045,8 @@ impl OutQueue {
         } else {
             buf.starved_since[1].get_or_insert(now);
         }
-        for c in 0..NUM_CLASSES {
-            self.counts[c].store(buf.class_len(c), Ordering::Release);
+        for (c, slot) in self.counts.iter().enumerate() {
+            slot.store(buf.class_len(c), Ordering::Release);
         }
         count
     }

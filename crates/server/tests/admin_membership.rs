@@ -529,22 +529,21 @@ fn wait_durable_epoch_http_or_resubmit(
             return;
         }
         if let Some(payload) = resubmit {
-            let mut saw_progress = false;
-            let mut idle_primary_addr = None;
-            for (_, addr, st, m) in &snaps {
-                if *st != 200 || m["state"].as_str() != Some("active") {
-                    continue;
-                }
-                if m["epoch"].as_u64().is_some_and(|e| e >= epoch)
-                    || !m["pending"].is_null()
-                    || !m["open_entry"].is_null()
-                {
-                    saw_progress = true;
-                } else if m["consensus_role"].as_str() == Some("primary") {
-                    idle_primary_addr = Some(*addr);
-                }
-            }
-            if !saw_progress && let Some(primary_addr) = idle_primary_addr {
+            let any_reached_epoch = snaps.iter().any(|(_, _, st, m)| {
+                *st == 200
+                    && m["state"].as_str() == Some("active")
+                    && m["epoch"].as_u64().is_some_and(|e| e >= epoch)
+            });
+            let idle_primary_addr = snaps.iter().find_map(|(_, addr, st, m)| {
+                (*st == 200
+                    && m["state"].as_str() == Some("active")
+                    && m["consensus_role"].as_str() == Some("primary")
+                    && m["epoch"].as_u64().is_some_and(|e| e < epoch)
+                    && m["pending"].is_null()
+                    && m["open_entry"].is_null())
+                .then_some(*addr)
+            });
+            if !any_reached_epoch && let Some(primary_addr) = idle_primary_addr {
                 idle_primary_polls = idle_primary_polls.saturating_add(1);
                 if idle_primary_polls >= 4 {
                     idle_primary_polls = 0;
@@ -556,7 +555,7 @@ fn wait_durable_epoch_http_or_resubmit(
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for durable_epoch >= {epoch} on {indices:?}"
+            "timed out waiting for durable_epoch >= {epoch} on {indices:?}; snapshots={snaps:?}"
         );
         std::thread::sleep(Duration::from_millis(50));
     }

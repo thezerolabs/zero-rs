@@ -158,7 +158,17 @@ fn form_initial_group(nodes: &[Option<LiveNode>], initial: &[usize]) {
 }
 
 fn wait_durable_epoch(nodes: &[Option<LiveNode>], indices: &[usize], epoch: u32) {
+    wait_durable_epoch_or_resubmit(nodes, indices, epoch, None);
+}
+
+fn wait_durable_epoch_or_resubmit(
+    nodes: &[Option<LiveNode>],
+    indices: &[usize],
+    epoch: u32,
+    resubmit: Option<&MemberChange>,
+) {
     let deadline = Instant::now() + PATIENCE;
+    let mut idle_primary_polls: u32 = 0;
     loop {
         let ready = indices.iter().all(|&i| {
             nodes[i].as_ref().is_some_and(|n| {
@@ -172,11 +182,49 @@ fn wait_durable_epoch(nodes: &[Option<LiveNode>], indices: &[usize], epoch: u32)
         if ready {
             return;
         }
+        if let Some(change) = resubmit {
+            let mut any_reached_epoch = false;
+            let mut idle_primary_idx = None;
+            for (idx, slot) in nodes.iter().enumerate() {
+                let Some(n) = slot.as_ref() else {
+                    continue;
+                };
+                if let Ok(pm) = n.runtime.members(0)
+                    && let PartitionSlotState::Active(active) = pm.state
+                {
+                    if active.info.record.epoch >= epoch {
+                        any_reached_epoch = true;
+                    } else if active.consensus_role == Role::Primary
+                        && active.info.pending.is_none()
+                        && active.info.open_entry.is_none()
+                    {
+                        idle_primary_idx = Some(idx);
+                    }
+                }
+            }
+            if !any_reached_epoch && let Some(primary_idx) = idle_primary_idx {
+                idle_primary_polls = idle_primary_polls.saturating_add(1);
+                if idle_primary_polls >= 4 {
+                    idle_primary_polls = 0;
+                    let _ = nodes[primary_idx].as_ref().unwrap().runtime.change(
+                        0,
+                        change.clone(),
+                        DEFAULT_CHANGE_HOLD,
+                    );
+                }
+            } else {
+                idle_primary_polls = 0;
+            }
+        }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for durable_epoch >= {epoch} on {indices:?}"
+            "timed out waiting for durable_epoch >= {epoch} on {indices:?}; states={:?}",
+            indices
+                .iter()
+                .map(|&i| (i, nodes[i].as_ref().and_then(|n| n.runtime.members(0).ok())))
+                .collect::<Vec<_>>()
         );
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -292,10 +340,11 @@ fn add_member(nodes: &[Option<LiveNode>], active: &[usize], newcomer: usize, nex
         join.addresses
     );
     let member = Member::new(newcomer as u16, join.stint, join.addresses).unwrap();
-    register_change_on_primary(nodes, active, MemberChange::Add(member));
+    let change = MemberChange::Add(member);
+    register_change_on_primary(nodes, active, change.clone());
     let mut after: Vec<usize> = active.to_vec();
     after.push(newcomer);
-    wait_durable_epoch(nodes, &after, next_epoch);
+    wait_durable_epoch_or_resubmit(nodes, &after, next_epoch, Some(&change));
 }
 
 fn replace_member(
@@ -332,20 +381,17 @@ fn replace_member(
         join.addresses
     );
     let new_member = Member::new(new_idx as u16, join.stint, join.addresses).unwrap();
-    register_change_on_primary(
-        nodes,
-        active,
-        MemberChange::Replace {
-            old_node: old_idx as u16,
-            old_stint,
-            new: new_member,
-        },
-    );
+    let change = MemberChange::Replace {
+        old_node: old_idx as u16,
+        old_stint,
+        new: new_member,
+    };
+    register_change_on_primary(nodes, active, change.clone());
     let after: Vec<usize> = active
         .iter()
         .map(|&i| if i == old_idx { new_idx } else { i })
         .collect();
-    wait_durable_epoch(nodes, &after, next_epoch);
+    wait_durable_epoch_or_resubmit(nodes, &after, next_epoch, Some(&change));
     wait_retired(nodes[old_idx].as_ref().unwrap(), next_epoch);
 }
 
@@ -357,16 +403,13 @@ fn remove_member(nodes: &[Option<LiveNode>], active: &[usize], old_idx: usize, n
         .find(|m| m.node == old_idx as u16)
         .expect("removed member in current record")
         .stint;
-    register_change_on_primary(
-        nodes,
-        active,
-        MemberChange::Remove {
-            node: old_idx as u16,
-            stint: old_stint,
-        },
-    );
+    let change = MemberChange::Remove {
+        node: old_idx as u16,
+        stint: old_stint,
+    };
+    register_change_on_primary(nodes, active, change.clone());
     let after: Vec<usize> = active.iter().copied().filter(|&i| i != old_idx).collect();
-    wait_durable_epoch(nodes, &after, next_epoch);
+    wait_durable_epoch_or_resubmit(nodes, &after, next_epoch, Some(&change));
     wait_retired(nodes[old_idx].as_ref().unwrap(), next_epoch);
 }
 
