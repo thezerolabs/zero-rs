@@ -324,7 +324,7 @@ mod tests {
         let cases = [
             (0, 0),
             (1, 10),
-            (a - 5, 10),
+            (a.saturating_sub(5), 10),
             (a, a + 1),
             (a - 1, 2 * a + 2),
             (STAGE - 3, STAGE + 7),
