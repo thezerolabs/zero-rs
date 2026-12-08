@@ -934,3 +934,64 @@ fn a_lowered_limit_refuses_new_clients_and_keeps_the_ones_held() {
     establish(&mut net, &tls);
     assert_eq!(net.ends[SERVER].connections(), 2);
 }
+
+#[test]
+fn trailing_initial_fragment_after_refusal_does_not_leak_connection_slot() {
+    let tls = Tls::new();
+    let mut net = Net::pair(&tls, QuicConfig::default(), QuicConfig::default());
+    let (_held, _) = establish(&mut net, &tls);
+
+    // Fill the server to its connection limit and start a second PQ handshake
+    // whose ClientHello spans multiple Initial datagrams.
+    net.ends[SERVER].set_max_connections(1);
+    let to = net.addrs[SERVER];
+    let refused = net.ends[CLIENT]
+        .connect(net.now, tls.client.clone(), to, "localhost")
+        .unwrap();
+    let mut flight = Vec::new();
+    loop {
+        let mut buf = Vec::new();
+        let Some(tx) = net.ends[CLIENT].poll_transmit(net.now, &mut buf) else {
+            break;
+        };
+        flight.push((tx, buf));
+    }
+    assert!(
+        flight.len() >= 2,
+        "expected multi-datagram PQ ClientHello, got {} datagram(s)",
+        flight.len()
+    );
+
+    // Deliver only the first Initial datagram while full -> server refuses it.
+    let (t0, b0) = &flight[0];
+    let from = net.addrs[CLIENT];
+    net.ends[SERVER].handle_datagram(net.now, from, None, t0.ecn, &b0[..t0.len]);
+    assert_eq!(net.ends[SERVER].connections(), 1);
+
+    // Free room on the server BEFORE the trailing Initial fragment(s) arrive.
+    net.ends[SERVER].set_max_connections(2);
+    for (t, b) in &flight[1..] {
+        net.ends[SERVER].handle_datagram(net.now, from, None, t.ecn, &b[..t.len]);
+    }
+    assert_eq!(
+        net.ends[SERVER].connections(),
+        1,
+        "trailing Initial fragment of an already-refused handshake must not open a zombie slot"
+    );
+
+    // Deliver the server's refusal back to the refused client attempt.
+    let mut closed = false;
+    net.run_until("refused handshake closes", |net| {
+        net.take(SERVER);
+        for (handle, event) in net.take(CLIENT) {
+            assert_eq!(handle, refused, "{event:?}");
+            assert!(matches!(event, ConnEvent::Closed { .. }), "{event:?}");
+            closed = true;
+        }
+        closed
+    });
+
+    // A genuinely fresh connection immediately takes the freed slot.
+    establish(&mut net, &tls);
+    assert_eq!(net.ends[SERVER].connections(), 2);
+}

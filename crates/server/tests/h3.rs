@@ -567,6 +567,7 @@ fn one_connection_limit_counts_tcp_and_http3_together() {
             break h3;
         }
         assert!(Instant::now() < deadline, "the place never came free");
+        std::thread::sleep(Duration::from_millis(5));
     };
     let response = h3.request("GET", "/healthz", "");
     assert_eq!(response.status, 200, "{response:?}");

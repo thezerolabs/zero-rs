@@ -42,6 +42,15 @@ pub const LONGEST_DATAGRAM: u16 = 1472;
 /// resets, version negotiation) may wait to be sent. More are dropped.
 const MAX_RESPONSES: usize = 256;
 
+/// How many recently refused `(orig_dst_cid, peer)` Initial flights are
+/// remembered so trailing fragments of a multi-datagram ClientHello refused at
+/// capacity cannot allocate zombie half-open slots if room frees before those
+/// trailing fragments arrive.
+const MAX_RECENT_REFUSED: usize = 256;
+
+/// How long a refused `(orig_dst_cid, peer)` entry is retained before expiring.
+const RECENT_REFUSED_TTL: Nanos = 5 * SECOND;
+
 /// The latest time the endpoint follows the caller's clock to, about 146
 /// years. It keeps the time arithmetic far from overflow.
 const MAX_NANOS: Nanos = 1 << 62;
@@ -1366,6 +1375,10 @@ pub struct QuicEndpoint {
     /// Drained connections the caller has not been told about yet.
     drained: BTreeSet<u64>,
     responses: VecDeque<Response>,
+    /// Bounded FIFO of recently refused `(orig_dst_cid, peer, at)` Initial
+    /// flights so trailing fragments of a refused multi-datagram ClientHello
+    /// cannot open a zombie connection if capacity frees immediately after.
+    recently_refused: VecDeque<(quinn::ConnectionId, SocketAddr, Nanos)>,
     /// Working space for the protocol library, which wants an empty buffer.
     scratch: Vec<u8>,
     /// Working space for `handle_timeout`.
@@ -1506,6 +1519,7 @@ impl QuicEndpoint {
             accepted: BTreeSet::new(),
             drained: BTreeSet::new(),
             responses: VecDeque::new(),
+            recently_refused: VecDeque::new(),
             scratch: Vec::new(),
             due: Vec::new(),
             client: None,
@@ -1584,7 +1598,16 @@ impl QuicEndpoint {
             }
             Some(quinn::DatagramEvent::NewConnection(incoming)) => {
                 self.scratch.clear();
+                let now = self.now;
+                let cid = *incoming.orig_dst_cid();
+                let peer = incoming.remote_address();
+                if self.was_recently_refused(now, cid, peer) {
+                    let refusal = self.inner.refuse(incoming, &mut self.scratch);
+                    self.respond(&refusal);
+                    return;
+                }
                 if self.is_full() {
+                    self.note_refused(now, cid, peer);
                     let refusal = self.inner.refuse(incoming, &mut self.scratch);
                     self.respond(&refusal);
                     return;
@@ -1849,6 +1872,43 @@ impl QuicEndpoint {
     /// Whether the endpoint holds as many connections as it may.
     fn is_full(&self) -> bool {
         self.conns.len() >= self.limit || self.conns.is_full()
+    }
+
+    fn prune_recently_refused(&mut self, now: Nanos) {
+        while let Some(&(_, _, at)) = self.recently_refused.front() {
+            if now.saturating_sub(at) >= RECENT_REFUSED_TTL {
+                self.recently_refused.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn was_recently_refused(
+        &mut self,
+        now: Nanos,
+        cid: quinn::ConnectionId,
+        peer: SocketAddr,
+    ) -> bool {
+        self.prune_recently_refused(now);
+        self.recently_refused
+            .iter()
+            .any(|&(c, p, _)| c == cid && p == peer)
+    }
+
+    fn note_refused(&mut self, now: Nanos, cid: quinn::ConnectionId, peer: SocketAddr) {
+        self.prune_recently_refused(now);
+        if self
+            .recently_refused
+            .iter()
+            .any(|&(c, p, _)| c == cid && p == peer)
+        {
+            return;
+        }
+        if self.recently_refused.len() == MAX_RECENT_REFUSED {
+            self.recently_refused.pop_front();
+        }
+        self.recently_refused.push_back((cid, peer, now));
     }
 
     /// Follows the caller's clock, which may not go back, and returns the
