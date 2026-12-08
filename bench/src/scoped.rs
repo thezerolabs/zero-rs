@@ -27,8 +27,8 @@ use std::fmt;
 use std::fs;
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -37,13 +37,13 @@ use zr_base::Histogram;
 use zr_base::alloc::Counting;
 use zr_client::{Client, Reply};
 use zr_core::{
-    Admit, App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, Log, Lsn, Mark,
-    PartitionId, PartitionRule, Position, Publish, QueryCtx, Refusal, RefusalCode, StateRead,
-    Timer, Timestamp,
+    Admit, App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, Log, LogError, LogReader,
+    Lsn, Mark, PartitionId, PartitionRule, Position, Publish, QueryCtx, Records, Refusal,
+    RefusalCode, StateRead, Timer, Timestamp,
 };
-use zr_engine::{Caller, CatchUpFollower, Delivery, Engine, EngineConfig, Outcome};
+use zr_engine::{Caller, CatchUpFollower, CaughtUp, Delivery, Engine, EngineConfig, Outcome};
 use zr_io::{Dir, StdDir, StdOptions, SyncMode};
-use zr_runtime::{ArchiveFollowerConfig, ArchiveRole, PartitionArchive, Runtime};
+use zr_runtime::{ArchiveFollowerConfig, ArchiveRole, DirStorage, PartitionArchive, Runtime};
 use zr_seal::{Algorithm, KeyRing, Sealed};
 use zr_server::{Protocol, Server};
 use zr_testkit::ledger::Command as LedgerCommand;
@@ -330,6 +330,123 @@ fn settle_engine<A: App>(engine: &mut Engine<A, u64, ()>) -> usize {
     }
 }
 
+/// Zero-allocation reader paired with [`DiscardLog`].
+struct DiscardReader {
+    last: Arc<AtomicU64>,
+}
+
+impl LogReader for DiscardReader {
+    fn last(&self) -> Lsn {
+        Lsn(self.last.load(Ordering::Acquire))
+    }
+
+    fn read(
+        &mut self,
+        from: Lsn,
+        _max: usize,
+        _visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+    ) -> Result<Lsn, LogError> {
+        Ok(from)
+    }
+
+    fn release_before(&mut self, _lsn: Lsn) -> Result<(), LogError> {
+        Ok(())
+    }
+}
+
+/// Zero-allocation in-memory log that advances LSNs without copying or
+/// retaining record bytes, isolating partition-thread publish allocations and
+/// preventing unbounded heap growth on long runs.
+struct DiscardLog {
+    last: Arc<AtomicU64>,
+    pending: Option<u64>,
+}
+
+impl DiscardLog {
+    fn new() -> DiscardLog {
+        DiscardLog {
+            last: Arc::new(AtomicU64::new(0)),
+            pending: None,
+        }
+    }
+}
+
+impl Log for DiscardLog {
+    fn last(&self) -> Lsn {
+        Lsn(self.last.load(Ordering::Acquire))
+    }
+
+    fn first(&self) -> Lsn {
+        Lsn(self.last.load(Ordering::Acquire).saturating_add(1))
+    }
+
+    fn begin_append(&mut self, records: &Records) -> Result<(), LogError> {
+        if self.pending.is_some() {
+            return Err(LogError::Busy);
+        }
+        self.pending = Some(records.len() as u64);
+        Ok(())
+    }
+
+    fn poll_append(&mut self) -> Option<Result<Lsn, LogError>> {
+        let count = self.pending.take()?;
+        let next = self.last.load(Ordering::Relaxed).saturating_add(count);
+        self.last.store(next, Ordering::Release);
+        Some(Ok(Lsn(next)))
+    }
+
+    fn replay(
+        &mut self,
+        _from: Lsn,
+        _visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+    ) -> Result<(), LogError> {
+        Ok(())
+    }
+
+    fn release_before(&mut self, _lsn: Lsn) -> Result<(), LogError> {
+        Ok(())
+    }
+
+    fn reader(&self) -> Result<Box<dyn LogReader>, LogError> {
+        Ok(Box::new(DiscardReader {
+            last: Arc::clone(&self.last),
+        }))
+    }
+}
+
+/// RAII guard guaranteeing `Counting::stop` runs even if a measured loop panics.
+struct AllocScope<'a> {
+    counter: Option<&'a Counting>,
+    stopped: bool,
+}
+
+impl<'a> AllocScope<'a> {
+    fn start(counter: Option<&'a Counting>) -> AllocScope<'a> {
+        if let Some(c) = counter {
+            c.start_here();
+        }
+        AllocScope {
+            counter,
+            stopped: false,
+        }
+    }
+
+    fn finish(mut self) -> Option<u64> {
+        self.stopped = true;
+        self.counter.map(Counting::stop)
+    }
+}
+
+impl Drop for AllocScope<'_> {
+    fn drop(&mut self) {
+        if !self.stopped
+            && let Some(c) = self.counter
+        {
+            let _ = c.stop();
+        }
+    }
+}
+
 // --- App for publish / catchup / archive benchmarks ---
 
 #[derive(Clone, Debug)]
@@ -389,10 +506,10 @@ impl App for BenchPublishApp {
         bytes: &[u8],
         _ctx: &CodecCtx<'_>,
     ) -> Result<DecodeOutcome<u64>, CodecError> {
-        if bytes.len() < 8 {
-            return Err(CodecError::new("short bench fact"));
-        }
-        let arr: [u8; 8] = bytes[..8].try_into().unwrap();
+        let arr: [u8; 8] = bytes
+            .get(..8)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| CodecError::new("short bench fact"))?;
         Ok(DecodeOutcome::Value(u64::from_le_bytes(arr)))
     }
 
@@ -527,19 +644,41 @@ impl App for TimerBenchApp {
             .ok_or_else(|| CodecError::new("empty timer fact"))?;
         match tag {
             1 if rest.len() == 20 => {
-                let first_id = u64::from_le_bytes(rest[0..8].try_into().unwrap());
-                let count = u32::from_le_bytes(rest[8..12].try_into().unwrap());
-                let due = Timestamp(u64::from_le_bytes(rest[12..20].try_into().unwrap()));
+                let first_id = u64::from_le_bytes(
+                    rest.get(0..8)
+                        .and_then(|s| s.try_into().ok())
+                        .ok_or_else(|| CodecError::new("truncated timer first_id"))?,
+                );
+                let count = u32::from_le_bytes(
+                    rest.get(8..12)
+                        .and_then(|s| s.try_into().ok())
+                        .ok_or_else(|| CodecError::new("truncated timer count"))?,
+                );
+                let due = Timestamp(u64::from_le_bytes(
+                    rest.get(12..20)
+                        .and_then(|s| s.try_into().ok())
+                        .ok_or_else(|| CodecError::new("truncated timer due"))?,
+                ));
                 Ok(DecodeOutcome::Value(TimerBenchFact::AddedBatch {
                     first_id,
                     count,
                     due,
                 }))
             }
-            2 if rest.len() >= 4 => {
-                let len = u32::from_le_bytes(rest[0..4].try_into().unwrap()) as usize;
+            2 => {
+                let len = u32::from_le_bytes(
+                    rest.get(0..4)
+                        .and_then(|s| s.try_into().ok())
+                        .ok_or_else(|| CodecError::new("truncated erase key length"))?,
+                ) as usize;
+                let pk = rest
+                    .get(4..4usize.saturating_add(len))
+                    .ok_or_else(|| CodecError::new("truncated erase key"))?;
+                if rest.len() != 4usize.saturating_add(len) {
+                    return Err(CodecError::new("trailing bytes in erase fact"));
+                }
                 Ok(DecodeOutcome::Value(TimerBenchFact::Erased {
-                    pk: rest[4..4 + len].to_vec(),
+                    pk: pk.to_vec(),
                 }))
             }
             _ => Err(CodecError::new("invalid timer fact")),
@@ -639,15 +778,37 @@ impl App for AdmitBenchApp {
         bytes: &[u8],
         _ctx: &CodecCtx<'_>,
     ) -> Result<DecodeOutcome<(Vec<u8>, Vec<u8>)>, CodecError> {
-        if bytes.len() < 8 {
-            return Err(CodecError::new("short admit fact"));
+        let a = u32::from_le_bytes(
+            bytes
+                .get(0..4)
+                .and_then(|s| s.try_into().ok())
+                .ok_or_else(|| CodecError::new("short admit fact pk len"))?,
+        ) as usize;
+        let pk_end = 4usize
+            .checked_add(a)
+            .ok_or_else(|| CodecError::new("admit fact pk length overflow"))?;
+        let pk = bytes
+            .get(4..pk_end)
+            .ok_or_else(|| CodecError::new("truncated admit fact pk"))?;
+        let b_end = pk_end
+            .checked_add(4)
+            .ok_or_else(|| CodecError::new("admit fact caller len overflow"))?;
+        let b = u32::from_le_bytes(
+            bytes
+                .get(pk_end..b_end)
+                .and_then(|s| s.try_into().ok())
+                .ok_or_else(|| CodecError::new("truncated admit fact caller len"))?,
+        ) as usize;
+        let caller_end = b_end
+            .checked_add(b)
+            .ok_or_else(|| CodecError::new("admit fact caller length overflow"))?;
+        let caller = bytes
+            .get(b_end..caller_end)
+            .ok_or_else(|| CodecError::new("truncated admit fact caller"))?;
+        if bytes.len() != caller_end {
+            return Err(CodecError::new("trailing bytes in admit fact"));
         }
-        let a = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
-        let pk = bytes[4..4 + a].to_vec();
-        let off = 4 + a;
-        let b = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
-        let caller = bytes[off + 4..off + 4 + b].to_vec();
-        Ok(DecodeOutcome::Value((pk, caller)))
+        Ok(DecodeOutcome::Value((pk.to_vec(), caller.to_vec())))
     }
 
     fn encode_reply(&self, _reply: &(), _ctx: &CodecCtx<'_>, _out: &mut Vec<u8>) {}
@@ -797,7 +958,7 @@ pub fn bench_partition(duration: Duration, partitions: u32) -> PartitionReport {
         let rt = Runtime::builder(Ledger)
             .partitions(partitions)
             .partition_rule(rule)
-            .memory()
+            .storage(DirStorage::memory().routing_seed(crate::ROUTING_SEED))
             .start()
             .expect("start partition bench runtime");
         let handle = rt.handle();
@@ -906,7 +1067,8 @@ pub fn bench_publish(duration: Duration, alloc: Option<&'static Counting>) -> Pu
             ..EngineConfig::default()
         };
         let mut engine: Engine<BenchPublishApp, u64, ()> =
-            Engine::open(app, (), Box::new(MemLog::new()), None, cfg).expect("open publish engine");
+            Engine::open(app, (), Box::new(DiscardLog::new()), None, cfg)
+                .expect("open publish engine");
         engine.set_time(Timestamp(1_000));
 
         if subscribe {
@@ -920,24 +1082,24 @@ pub fn bench_publish(duration: Duration, alloc: Option<&'static Counting>) -> Pu
         }
 
         let caller = Caller::key(b"t0:acct");
+        let expected_outcomes = if subscribe { 2 } else { 1 };
         // Warm-up (pre-grows internal engine buffers before allocation counting).
         for i in 0..256u64 {
             engine.command(10 + i, &caller, None, i);
-            let _ = settle_engine(&mut engine);
+            assert_eq!(settle_engine(&mut engine), expected_outcomes);
         }
 
-        if let Some(counter) = alloc {
-            counter.start_here();
-        }
+        let alloc_scope = AllocScope::start(alloc);
         let start = Instant::now();
         let mut facts = 0u64;
         while start.elapsed() < duration || facts < 256 {
             engine.command(1_000 + facts, &caller, None, facts);
-            black_box(settle_engine(&mut engine));
+            let count = black_box(settle_engine(&mut engine));
+            assert_eq!(count, expected_outcomes);
             facts += 1;
         }
         let elapsed = start.elapsed();
-        let allocs_per_fact = alloc.map(|counter| counter.stop() as f64 / facts.max(1) as f64);
+        let allocs_per_fact = alloc_scope.finish().map(|n| n as f64 / facts.max(1) as f64);
         assert_eq!(engine.stats().publish_topic_mismatches, 0);
 
         rows.push(PublishRow {
@@ -1066,11 +1228,17 @@ fn run_catchup_for<A: App<Command = u64>>(
     let start = Instant::now();
     loop {
         let progressed = follower.step(app.as_ref(), &mut |_tok, _key, _place, body| {
+            black_box(body);
             delivered += 1;
             payload_bytes += body.len() as u64;
             Delivery::Taken
         });
         if let Some((id, through, how)) = follower.take_done() {
+            assert_eq!(
+                how,
+                CaughtUp::Done,
+                "catch-up must finish with CaughtUp::Done"
+            );
             engine.caught_up(id, through, how);
             break;
         }
@@ -1250,7 +1418,9 @@ pub fn bench_archive(record_count: usize) -> ArchiveReport {
     let follower_cfg = ArchiveFollowerConfig::new(arch_cfg, ArchiveRole::Primary);
     let mut follower = PartitionArchive::open(dir, follower_cfg).expect("open PartitionArchive");
 
-    let lag_before = durable_tip.0.saturating_sub(follower.durable_commit().0);
+    let lag_before = durable_tip
+        .0
+        .saturating_sub(follower.log_floor().map_or(0, |l| l.0));
     let ingest_start = Instant::now();
     while follower
         .poll_from_log(&mut *reader, durable_tip, 1_024)
@@ -1518,6 +1688,17 @@ pub fn bench_admit(duration: Duration) -> AdmitReport {
 
     // Path 1: Admitted subscribe (+ unsubscribe cleanup outside the measured span).
     {
+        for _ in 0..256u64 {
+            let tok = next_tok;
+            next_tok += 1;
+            engine.subscribe_as(tok, b"member-7", b"t0:events", None);
+            engine.tick();
+            let out = engine.next_outcome().expect("admit warmup outcome");
+            assert!(matches!(out.1, Outcome::Subscribed { .. }));
+            engine.unsubscribe(tok, b"t0:events");
+            let _ = settle_engine(&mut engine);
+        }
+
         let mut hist = Histogram::new();
         let start = Instant::now();
         let mut ops = 0u64;
@@ -1545,11 +1726,21 @@ pub fn bench_admit(duration: Duration) -> AdmitReport {
         });
     }
 
-    // Path 2: Refused subscribe (`Admit::Refuse(Forbidden)`).
+    // Path 2: Refused subscribe (`Admit::Refuse(Forbidden)`), timed symmetrically.
     {
+        for _ in 0..256u64 {
+            let tok = next_tok;
+            next_tok += 1;
+            engine.subscribe_as(tok, b"mallory", b"t0:events", None);
+            engine.tick();
+            let out = engine.next_outcome().expect("refuse warmup outcome");
+            assert!(matches!(out.1, Outcome::Refused(r) if r.code == RefusalCode::Forbidden));
+        }
+
         let mut hist = Histogram::new();
         let start = Instant::now();
         let mut ops = 0u64;
+        let mut measured_ns = 0u128;
         while start.elapsed() < duration || ops < 256 {
             let tok = next_tok;
             next_tok += 1;
@@ -1557,16 +1748,16 @@ pub fn bench_admit(duration: Duration) -> AdmitReport {
             engine.subscribe_as(tok, b"mallory", b"t0:events", None);
             engine.tick();
             let out = engine.next_outcome().expect("refuse outcome");
-            let dt = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            let dt = t0.elapsed().as_nanos();
             assert!(matches!(out.1, Outcome::Refused(r) if r.code == RefusalCode::Forbidden));
-            hist.record(dt);
+            hist.record(dt.min(u64::MAX as u128) as u64);
+            measured_ns += dt;
             ops += 1;
         }
-        let elapsed = start.elapsed();
         rows.push(AdmitRow {
             label: "refuse",
             ops,
-            elapsed,
+            elapsed: Duration::from_nanos(measured_ns.min(u64::MAX as u128) as u64),
             latency: hist,
         });
     }
@@ -1637,7 +1828,7 @@ fn measure_partition_fanout(subscribers: usize, items: usize) -> (f64, f64) {
     let mut engine: Engine<FanoutBenchApp, u64, ()> = Engine::open(
         Arc::new(FanoutBenchApp),
         (),
-        Box::new(MemLog::new()),
+        Box::new(DiscardLog::new()),
         None,
         cfg,
     )
@@ -1671,7 +1862,68 @@ fn measure_partition_fanout(subscribers: usize, items: usize) -> (f64, f64) {
     (ns_per_item, ns_per_sub)
 }
 
+/// Shared panic-safe synchronization state for [`measure_socket_fanout`].
+struct FanoutSyncState {
+    ready: usize,
+    seen: usize,
+    completed: usize,
+    failed: bool,
+}
+
+/// Drop guard that marks [`FanoutSyncState::failed`] and wakes all waiters if a
+/// fan-out worker exits early or unwinds on panic, preventing deadlocks.
+struct WorkerFailureGuard {
+    sync: Arc<(Mutex<FanoutSyncState>, Condvar)>,
+    disarmed: bool,
+}
+
+impl Drop for WorkerFailureGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let (lock, cv) = &*self.sync;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.failed = true;
+            cv.notify_all();
+        }
+    }
+}
+
+fn wait_until_or_fail(
+    sync: &(Mutex<FanoutSyncState>, Condvar),
+    timeout: Duration,
+    pred: impl Fn(&FanoutSyncState) -> bool,
+) -> Result<(), &'static str> {
+    let (lock, cv) = sync;
+    let deadline = Instant::now() + timeout;
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !pred(&state) {
+        if state.failed {
+            return Err("fanout worker failed or panicked");
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            state.failed = true;
+            cv.notify_all();
+            return Err("fanout timed out waiting for workers");
+        };
+        let (next, wait_res) = cv
+            .wait_timeout(state, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+        state = next;
+        if wait_res.timed_out() && !pred(&state) {
+            state.failed = true;
+            cv.notify_all();
+            return Err("fanout timed out waiting for workers");
+        }
+    }
+    if state.failed {
+        return Err("fanout worker failed or panicked");
+    }
+    Ok(())
+}
+
 fn measure_socket_fanout(subscribers: usize, measured_items: usize) -> (usize, Histogram) {
+    const FANOUT_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
+
     let rule = PartitionRule::prefix(b':', 1).expect("prefix rule");
     let conns = subscribers.clamp(1, 32);
     let max_per_conn = subscribers.div_ceil(conns);
@@ -1697,14 +1949,21 @@ fn measure_socket_fanout(subscribers: usize, measured_items: usize) -> (usize, H
             c.edges = 1;
             c.max_connections = (conns + 16).max(64);
             c.limits.max_subscriptions = (max_per_conn + 64).max(1_024);
+            c.wire.max_subscriptions = c.limits.max_subscriptions;
         })
         .start()
         .expect("start fanout server");
     let addr = server.addr(Protocol::Native).expect("native listener addr");
 
-    let ready_barrier = Arc::new(Barrier::new(conns + 1));
-    let round_seen = Arc::new(AtomicUsize::new(0));
-    let round_done = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let sync = Arc::new((
+        Mutex::new(FanoutSyncState {
+            ready: 0,
+            seen: 0,
+            completed: 0,
+            failed: false,
+        }),
+        Condvar::new(),
+    ));
 
     let mut handles = Vec::with_capacity(conns);
     let base_per_conn = subscribers / conns;
@@ -1712,72 +1971,134 @@ fn measure_socket_fanout(subscribers: usize, measured_items: usize) -> (usize, H
 
     for c in 0..conns {
         let my_subs = base_per_conn + usize::from(c < remainder);
-        let ready = Arc::clone(&ready_barrier);
-        let seen = Arc::clone(&round_seen);
-        let done = Arc::clone(&round_done);
-        handles.push(thread::spawn(move || {
-            let mut client = Client::connect(addr).expect("connect fanout client");
+        let worker_sync = Arc::clone(&sync);
+        handles.push(thread::spawn(move || -> Result<Histogram, String> {
+            let mut guard = WorkerFailureGuard {
+                sync: Arc::clone(&worker_sync),
+                disarmed: false,
+            };
+            let mut client =
+                Client::connect(addr).map_err(|e| format!("connect fanout client: {e}"))?;
             client.set_max_queued(my_subs * 4 + 1_024);
             client.set_max_queued_bytes(16 << 20);
             client
                 .set_read_timeout(Some(Duration::from_secs(15)))
-                .expect("set read timeout");
+                .map_err(|e| format!("set read timeout: {e}"))?;
             for _ in 0..my_subs {
-                let (_req, reply) = client.subscribe("t0:feed").expect("subscribe t0:feed");
-                assert!(
-                    matches!(reply, Reply::Subscribed { .. }),
-                    "expected Subscribed, got {reply:?}"
-                );
+                let (_req, reply) = client
+                    .subscribe("t0:feed")
+                    .map_err(|e| format!("subscribe t0:feed: {e}"))?;
+                if !matches!(reply, Reply::Subscribed { .. }) {
+                    return Err(format!("expected Subscribed, got {reply:?}"));
+                }
             }
-            ready.wait();
+
+            {
+                let (lock, cv) = &*worker_sync;
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                state.ready += 1;
+                cv.notify_all();
+            }
+            wait_until_or_fail(&worker_sync, FANOUT_WAIT_TIMEOUT, |s| s.ready == conns)
+                .map_err(str::to_owned)?;
 
             let mut hist = Histogram::new();
             let expected = my_subs * total_items;
             for _ in 0..expected {
-                let out = client.recv().expect("recv fanout push");
+                let out = client
+                    .recv()
+                    .map_err(|e| format!("recv fanout push: {e}"))?;
                 let Reply::Push { body, .. } = out.reply else {
-                    panic!("unexpected reply during fanout: {:?}", out.reply);
+                    return Err(format!("unexpected reply during fanout: {:?}", out.reply));
                 };
-                assert_eq!(body.len(), 16);
+                if body.len() != 16 {
+                    return Err(format!("expected 16-byte push body, got {}", body.len()));
+                }
                 let sent_ns = u64::from_le_bytes(body[0..8].try_into().unwrap());
                 let seq = u64::from_le_bytes(body[8..16].try_into().unwrap()) as usize;
                 if seq >= FANOUT_WARMUP_ITEMS {
                     hist.record(monotonic_ns().saturating_sub(sent_ns));
                 }
-                if seen.fetch_add(1, Ordering::AcqRel) + 1 == subscribers {
-                    let (lock, cv) = &*done;
-                    let mut completed = lock.lock().expect("round_done lock");
-                    *completed += 1;
-                    cv.notify_one();
+                let (lock, cv) = &*worker_sync;
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if state.failed {
+                    return Err("fanout aborted by peer or coordinator".to_owned());
+                }
+                state.seen += 1;
+                if state.seen == subscribers {
+                    state.seen = 0;
+                    state.completed += 1;
+                    cv.notify_all();
                 }
             }
-            hist
+
+            guard.disarmed = true;
+            Ok(hist)
         }));
     }
 
-    // Wait until every subscriber connection has registered all subscriptions.
-    ready_barrier.wait();
+    let mut run_error: Option<String> = None;
 
-    for seq in 0..total_items {
-        round_seen.store(0, Ordering::Release);
-        let out = handle.command("t0:pub", seq as u64).wait();
-        assert!(matches!(out, Outcome::Accepted { .. }));
-
-        let (lock, cv) = &*round_done;
-        let mut completed = lock.lock().expect("round_done lock");
-        while *completed <= seq {
-            completed = cv.wait(completed).expect("round_done wait");
+    if let Err(err) = wait_until_or_fail(&sync, FANOUT_WAIT_TIMEOUT, |s| s.ready == conns) {
+        run_error = Some(err.to_owned());
+    } else {
+        for seq in 0..total_items {
+            let out = handle.command("t0:pub", seq as u64).wait();
+            if !matches!(out, Outcome::Accepted { .. }) {
+                let (lock, cv) = &*sync;
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                state.failed = true;
+                cv.notify_all();
+                run_error = Some(format!("publish command refused or rejected: {out:?}"));
+                break;
+            }
+            if let Err(err) = wait_until_or_fail(&sync, FANOUT_WAIT_TIMEOUT, |s| s.completed > seq)
+            {
+                run_error = Some(err.to_owned());
+                break;
+            }
         }
     }
 
+    // Always shut down the server before joining workers on error so blocked
+    // socket reads unblock immediately, then shut down runtime cleanly.
+    if let Some(err) = run_error {
+        let (lock, cv) = &*sync;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.failed = true;
+        cv.notify_all();
+        drop(state);
+        server.shutdown();
+        let mut worker_errors = Vec::new();
+        for h in handles {
+            match h.join() {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => worker_errors.push(e),
+                Err(_) => worker_errors.push("worker panicked".to_owned()),
+            }
+        }
+        rt.shutdown();
+        panic!(
+            "socket fanout failed ({subscribers} subscribers): {err}; worker errors: {worker_errors:?}"
+        );
+    }
+
     let mut merged = Histogram::new();
+    let mut worker_errors = Vec::new();
     for h in handles {
-        let sub_hist = h.join().expect("fanout reader thread panicked");
-        merged.merge(&sub_hist);
+        match h.join() {
+            Ok(Ok(sub_hist)) => merged.merge(&sub_hist),
+            Ok(Err(e)) => worker_errors.push(e),
+            Err(_) => worker_errors.push("worker panicked".to_owned()),
+        }
     }
 
     server.shutdown();
     rt.shutdown();
+    assert!(
+        worker_errors.is_empty(),
+        "fanout reader workers failed: {worker_errors:?}"
+    );
     (conns, merged)
 }
 

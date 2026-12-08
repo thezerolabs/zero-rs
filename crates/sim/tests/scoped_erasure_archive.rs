@@ -64,7 +64,7 @@ use zr_seal::scope::{
     FactRole, GuardError, KeyChoice, SealMode, choose_fact_key, reject_self_destroying_key,
     reject_self_destroying_placement,
 };
-use zr_seal::{Algorithm, CounterNonces, KeyRing, KeyState, NONCE_LEN, NonceSource, Sealed};
+use zr_seal::{Algorithm, KeyRing, KeyState, NONCE_LEN, NonceSource, Sealed};
 use zr_store::MemSnapshotStore;
 use zr_testkit::MemLog;
 use zr_wal::{Wal, WalConfig};
@@ -782,11 +782,49 @@ impl App for ScopedProofApp {
 // ScopeSealed: per-placement-key AEAD sealing wrapper built on zr_seal v2
 // ---------------------------------------------------------------------------
 
-/// Deterministic single-use nonce for snapshots, separated from `CounterNonces`
-/// by setting the high bit of byte 0 (`0x80`) so snapshot and fact/reply nonces
-/// under `DEPLOYMENT_KEY_ID` are strictly disjoint while snapshots taken at the
-/// same `(partition, lsn)` on replicas with vs. without a destroyed scope key
-/// remain byte-for-byte comparable.
+/// Deterministic counter-based [`NonceSource`] for test sealing.
+///
+/// The top two bits of nonce byte 0 partition the 96-bit nonce space into
+/// strictly disjoint domains under any shared key:
+/// - `0x00` (`00xxxxxx`): per-fact nonces from `TestCounterNonces`
+/// - `0x40` (`01xxxxxx`): per-`(partition, lsn)` deterministic reply nonces
+/// - `0x80` (`10xxxxxx`): per-`(partition, lsn)` deterministic snapshot nonces
+struct TestCounterNonces {
+    prefix: [u8; 4],
+    start: u64,
+    issued: AtomicU64,
+}
+
+impl TestCounterNonces {
+    fn new(seed: [u8; NONCE_LEN]) -> TestCounterNonces {
+        let prefix = [seed[0] & 0x3F, seed[1], seed[2], seed[3]];
+        let start = u64::from_be_bytes(seed[4..12].try_into().unwrap());
+        TestCounterNonces {
+            prefix,
+            start,
+            issued: AtomicU64::new(0),
+        }
+    }
+}
+
+impl NonceSource for TestCounterNonces {
+    fn next_nonce(&self) -> Option<[u8; NONCE_LEN]> {
+        let step = self
+            .issued
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .ok()?;
+        let counter = self.start.wrapping_add(step);
+        let mut out = [0u8; NONCE_LEN];
+        out[0..4].copy_from_slice(&self.prefix);
+        out[4..12].copy_from_slice(&counter.to_be_bytes());
+        Some(out)
+    }
+}
+
+/// Deterministic single-use nonce for per-`(partition, lsn)` replies (`0x40`)
+/// and snapshots (`0x80`), strictly disjoint from [`TestCounterNonces`] (`0x00`)
+/// so snapshots and replies at identical `(partition, lsn)` remain byte-for-byte
+/// comparable across replicas and `World::check()`.
 struct FixedNonce([u8; NONCE_LEN]);
 
 impl NonceSource for FixedNonce {
@@ -800,8 +838,8 @@ struct ScopeSealed {
     mode: SealMode,
     keys: Arc<RwLock<KeyRing>>,
     scope_keys: BTreeMap<Vec<u8>, u32>,
-    nonces: CounterNonces,
-    snap_prefix: [u8; 3],
+    nonces: TestCounterNonces,
+    domain_prefix: [u8; 3],
 }
 
 impl ScopeSealed {
@@ -814,12 +852,11 @@ impl ScopeSealed {
         let mut rng = Rng::new(seed ^ 0x5ea1_5c00_e000_0001);
         let lo = rng.next_u64().to_le_bytes();
         let hi = rng.next_u64().to_le_bytes();
-        // High bit of byte 0 is 0 for CounterNonces and 1 for snapshot nonces.
         let mut nonce_seed = [0u8; NONCE_LEN];
-        nonce_seed[0] = lo[0] & 0x7F;
+        nonce_seed[0] = lo[0] & 0x3F;
         nonce_seed[1..4].copy_from_slice(&lo[1..4]);
         nonce_seed[4..12].copy_from_slice(&hi);
-        let snap_prefix = [lo[5], lo[6], lo[7]];
+        let domain_prefix = [lo[5], lo[6], lo[7]];
         ScopeSealed {
             inner,
             mode: SealMode::AllScope {
@@ -827,8 +864,8 @@ impl ScopeSealed {
             },
             keys,
             scope_keys,
-            nonces: CounterNonces::new(nonce_seed),
-            snap_prefix,
+            nonces: TestCounterNonces::new(nonce_seed),
+            domain_prefix,
         }
     }
 
@@ -836,12 +873,18 @@ impl ScopeSealed {
         self.scope_keys.get(pk).copied()
     }
 
+    fn reply_nonce(&self, ctx: &CodecCtx<'_>) -> FixedNonce {
+        let mut nonce = [0u8; NONCE_LEN];
+        nonce[0] = 0x40 | ((ctx.partition as u8) & 0x3F);
+        nonce[1..4].copy_from_slice(&self.domain_prefix);
+        nonce[4..12].copy_from_slice(&ctx.position.lsn.0.to_be_bytes());
+        FixedNonce(nonce)
+    }
+
     fn snapshot_nonce(&self, ctx: SnapshotCtx) -> FixedNonce {
         let mut nonce = [0u8; NONCE_LEN];
-        nonce[0] = 0x80 | ((ctx.partition as u8) & 0x7F);
-        nonce[1] = self.snap_prefix[0];
-        nonce[2] = self.snap_prefix[1];
-        nonce[3] = self.snap_prefix[2];
+        nonce[0] = 0x80 | ((ctx.partition as u8) & 0x3F);
+        nonce[1..4].copy_from_slice(&self.domain_prefix);
         nonce[4..12].copy_from_slice(&ctx.position.lsn.0.to_be_bytes());
         FixedNonce(nonce)
     }
@@ -974,15 +1017,9 @@ impl App for ScopeSealed {
         let mut plain = Vec::new();
         self.inner.encode_reply(reply, ctx, &mut plain);
         let ring = self.keys.read().expect("key ring read lock");
-        seal_v2_with_key(
-            &*ring,
-            key_id,
-            &self.nonces,
-            AadContext::Reply(*ctx),
-            &plain,
-            out,
-        )
-        .expect("seal v2 reply");
+        let nonce = self.reply_nonce(ctx);
+        seal_v2_with_key(&*ring, key_id, &nonce, AadContext::Reply(*ctx), &plain, out)
+            .expect("seal v2 reply");
     }
 
     fn decode_reply(
@@ -1120,8 +1157,9 @@ impl SimExceptionRouter {
         let mut seed_bytes = [0u8; 16];
         seed_bytes[..8].copy_from_slice(&seed.to_le_bytes());
         seed_bytes[8..].copy_from_slice(&(seed ^ 0xA5A5_5A5A_1234_5678).to_le_bytes());
-        let partitioner =
-            Partitioner::new(partitions, RoutingSeed::from_bytes(seed_bytes)).with_rule(rule);
+        let partitioner = Partitioner::new(partitions, RoutingSeed::from_bytes(seed_bytes))
+            .with_rule(rule)
+            .expect("valid partition rule");
         let mut routes = Routes::new(partitions, vec!["10.0.0.10:7000".to_owned()]);
         for p in 0..partitions {
             let leader = (p % 3) as u16;
@@ -1275,12 +1313,10 @@ fn append_memlog_records(log: &mut MemLog, records: &[(Lsn, Timestamp, Vec<u8>)]
 fn drive_sim_engine<A: App>(
     engine: &mut Engine<A, u64, ()>,
     clock: &SimClock,
-    disk: &SimDisk,
     max_ticks: usize,
 ) -> Vec<(u64, Outcome<A>)> {
     let mut out = Vec::new();
     for _ in 0..max_ticks {
-        disk.tick();
         engine.tick();
         while let Some(item) = engine.next_outcome() {
             out.push(item);
@@ -1334,10 +1370,16 @@ fn commit_until_lsn(world: &mut ClusterWorld, target: Lsn) -> Lsn {
 
 fn cluster_cfg(seed: u64) -> ClusterConfig {
     let mut cfg = ClusterConfig::new(seed, 3);
-    cfg.net = NetFaults::none();
+    cfg.net = NetFaults {
+        latency: (100_000, 1_500_000),
+        drop: (1, 40),
+        duplicate: (1, 50),
+        hold: (1, 30),
+        max_hold: 2 * MS,
+    };
     cfg.disk = Faults::default();
-    cfg.max_drift_ppm = 0;
-    cfg.max_offset = 0;
+    cfg.max_drift_ppm = 50_000;
+    cfg.max_offset = 100 * MS;
     cfg.snapshot_every = 8;
     cfg.snapshot_pad = 64;
     cfg.store = LogStore::Batches;
@@ -1383,7 +1425,13 @@ fn run_single_node_world(seed: u64, rule: PartitionRule, victim_idx: usize) -> (
     let victim = TENANTS[victim_idx];
     let survivor = TENANTS[survivor_idx];
 
-    let app = ScopedProofApp::new(rule);
+    let (ring, scope_keys) = build_key_ring(seed ^ 0xA000);
+    let sealed_scoped = ScopeSealed::new(
+        ScopedProofApp::new(rule),
+        Arc::new(RwLock::new(ring)),
+        scope_keys,
+        seed ^ 0xA000,
+    );
     let cfg = SimConfig {
         seed,
         faults: Faults {
@@ -1399,11 +1447,11 @@ fn run_single_node_world(seed: u64, rule: PartitionRule, victim_idx: usize) -> (
         snapshot_every: 4,
         ..SimConfig::default()
     };
-    let mut world = World::new(app.clone(), cfg.clone()).expect("open scoped World");
+    let mut world = World::new(sealed_scoped, cfg.clone()).expect("open ScopeSealed World");
 
     // Subscribe to off-key topics under the same placement keys.
-    let sub_victim = world.subscribe(&tenant_key(victim, "events"));
-    let sub_survivor = world.subscribe(&tenant_key(survivor, "events"));
+    let mut sub_victim = world.subscribe(&tenant_key(victim, "events"));
+    let mut sub_survivor = world.subscribe(&tenant_key(survivor, "events"));
     let _ = world.settle();
 
     // Commands publishing off-key topics + deliberate cross-placement hijack + timer.
@@ -1443,10 +1491,16 @@ fn run_single_node_world(seed: u64, rule: PartitionRule, victim_idx: usize) -> (
         }
         if step == 2 {
             total_mismatches += world.engine().stats().publish_topic_mismatches;
-            world.crash().expect("crash scoped World");
+            world.crash().expect("crash ScopeSealed World");
+            sub_victim = world.subscribe(&tenant_key(victim, "events"));
+            sub_survivor = world.subscribe(&tenant_key(survivor, "events"));
+            let _ = world.settle();
         } else if step == 4 {
             total_mismatches += world.engine().stats().publish_topic_mismatches;
-            world.restart().expect("restart scoped World");
+            world.restart().expect("restart ScopeSealed World");
+            sub_victim = world.subscribe(&tenant_key(victim, "events"));
+            sub_survivor = world.subscribe(&tenant_key(survivor, "events"));
+            let _ = world.settle();
         }
     }
     total_mismatches += world.engine().stats().publish_topic_mismatches;
@@ -1454,7 +1508,8 @@ fn run_single_node_world(seed: u64, rule: PartitionRule, victim_idx: usize) -> (
         !hijack_seen,
         "cross-placement-key hijack must never deliver"
     );
-    assert!(victim_pushes >= 1 && survivor_pushes >= 1);
+    assert_eq!(victim_pushes, 3);
+    assert_eq!(survivor_pushes, 3);
     let mismatches = total_mismatches;
     assert!(
         mismatches >= 6,
@@ -1464,9 +1519,7 @@ fn run_single_node_world(seed: u64, rule: PartitionRule, victim_idx: usize) -> (
     // Advance clock past timer due time and verify firing & World oracle rules.
     let _ = world.advance(50 * MS);
     let _ = world.settle();
-    world
-        .check()
-        .expect("single-node ScopedProofApp World check");
+    world.check().expect("single-node ScopeSealed World check");
     let recoveries = world.stats().recoveries;
 
     // Also verify `zr_seal::Sealed<A>` survives crash/restart under `World::check()`.
@@ -1518,6 +1571,7 @@ struct LiveSubSink {
     alice_live_audit: Vec<(Vec<u8>, Vec<u8>)>,
     bob_items: Vec<Vec<u8>>,
     bob_ended: bool,
+    moved_items: Vec<Vec<u8>>,
     moved_ended_refusal: Option<Refusal>,
     mallory_pushes: usize,
     hijack_pushes: usize,
@@ -1549,6 +1603,12 @@ impl LiveSubSink {
                             "bob must receive zero pushes after revocation"
                         );
                         self.bob_items.push(body.to_vec());
+                    } else if t == self.tok_moved {
+                        assert!(
+                            self.moved_ended_refusal.is_none(),
+                            "moved subscriber must receive zero pushes after Ended(Moved)"
+                        );
+                        self.moved_items.push(body.to_vec());
                     }
                 }
                 Outcome::Ended { refusal, .. } => {
@@ -1673,7 +1733,7 @@ fn run_stage_b(seed: u64, rule: PartitionRule, victim_idx: usize) -> StageBResul
             },
         );
     }
-    let _ = drive_sim_engine(&mut engine, &clock, &disk, 2_000);
+    let _ = drive_sim_engine(&mut engine, &clock, 2_000);
 
     // 2. Baseline survivor write BEFORE checkpoint (< q) with surviving timer & blob.
     let t_init = tok();
@@ -1688,7 +1748,7 @@ fn run_stage_b(seed: u64, rule: PartitionRule, victim_idx: usize) -> StageBResul
             timer: Some((10, Timestamp(80_000))),
         },
     );
-    let init_out = drive_sim_engine(&mut engine, &clock, &disk, 2_000);
+    let init_out = drive_sim_engine(&mut engine, &clock, 2_000);
     let ckpt_lsn = match init_out.iter().find(|(t, _)| *t == t_init).map(|(_, o)| o) {
         Some(Outcome::Accepted { position, .. }) => position.lsn,
         other => panic!("expected baseline Accepted, got {other:?}"),
@@ -1730,7 +1790,7 @@ fn run_stage_b(seed: u64, rule: PartitionRule, victim_idx: usize) -> StageBResul
         None,
     );
     engine.subscribe_as(tok_moved, b"alice", &tenant_key(moved, "events"), None);
-    let sub_outcomes = drive_sim_engine(&mut engine, &clock, &disk, 2_000);
+    let sub_outcomes = drive_sim_engine(&mut engine, &clock, 2_000);
 
     let mut mallory_refused = false;
     for &(t, ref out) in &sub_outcomes {
@@ -1757,6 +1817,7 @@ fn run_stage_b(seed: u64, rule: PartitionRule, victim_idx: usize) -> StageBResul
         alice_live_audit: Vec::new(),
         bob_items: Vec::new(),
         bob_ended: false,
+        moved_items: Vec::new(),
         moved_ended_refusal: None,
         mallory_pushes: 0,
         hijack_pushes: 0,
@@ -1784,7 +1845,7 @@ fn run_stage_b(seed: u64, rule: PartitionRule, victim_idx: usize) -> StageBResul
             timer: Some((20, Timestamp(60_000))),
         },
     );
-    let victim_w_out = drive_sim_engine(&mut engine, &clock, &disk, 2_000);
+    let victim_w_out = drive_sim_engine(&mut engine, &clock, 2_000);
     let victim_write_lsn = match victim_w_out
         .iter()
         .find(|(t, _)| *t == t_victim_w)
@@ -1814,7 +1875,7 @@ fn run_stage_b(seed: u64, rule: PartitionRule, victim_idx: usize) -> StageBResul
             timer: None,
         },
     );
-    let surv_w_out = drive_sim_engine(&mut engine, &clock, &disk, 2_000);
+    let surv_w_out = drive_sim_engine(&mut engine, &clock, 2_000);
     sink.absorb(surv_w_out);
 
     // 5. Revoke bob (must receive final revocation item and ZERO items afterwards)
@@ -1841,7 +1902,7 @@ fn run_stage_b(seed: u64, rule: PartitionRule, victim_idx: usize) -> StageBResul
             from: ckpt_lsn,
         },
     );
-    sink.absorb(drive_sim_engine(&mut engine, &clock, &disk, 2_000));
+    sink.absorb(drive_sim_engine(&mut engine, &clock, 2_000));
     assert!(sink.bob_ended, "bob subscription must end on RevokeMember");
     let bob_items_before_revoke = sink.bob_items.len();
     assert_eq!(bob_items_before_revoke, 2, "bob sees s-pre-q and bob-final");
@@ -1860,17 +1921,22 @@ fn run_stage_b(seed: u64, rule: PartitionRule, victim_idx: usize) -> StageBResul
             items: vec![(tenant_key(moved, "events"), b"moved-bye".to_vec())],
         },
     );
-    sink.absorb(drive_sim_engine(&mut engine, &clock, &disk, 2_000));
+    sink.absorb(drive_sim_engine(&mut engine, &clock, 2_000));
     let moved_refusal = sink
         .moved_ended_refusal
         .clone()
         .expect("moved scope must emit Ended(Moved)");
     assert_eq!(moved_refusal.partition, Some(target_partition));
+    assert_eq!(
+        sink.moved_items,
+        vec![b"moved-bye".to_vec()],
+        "moved subscriber must receive final moved-bye item strictly before Ended(Moved)"
+    );
 
     // Late subscribe to moved scope is refused with Moved(Some(2)).
     let tok_moved_late = tok();
     engine.subscribe_as(tok_moved_late, b"alice", &tenant_key(moved, "events"), None);
-    let moved_late_out = drive_sim_engine(&mut engine, &clock, &disk, 2_000);
+    let moved_late_out = drive_sim_engine(&mut engine, &clock, 2_000);
     assert!(moved_late_out.iter().any(|(t, o)| {
         *t == tok_moved_late
             && matches!(o, Outcome::Refused(r) if r.code == RefusalCode::Moved && r.partition == Some(target_partition))
@@ -1906,7 +1972,7 @@ fn run_stage_b(seed: u64, rule: PartitionRule, victim_idx: usize) -> StageBResul
             pk: victim.to_vec(),
         },
     );
-    let erase_out = drive_sim_engine(&mut engine, &clock, &disk, 2_000);
+    let erase_out = drive_sim_engine(&mut engine, &clock, 2_000);
     let q_lsn = match erase_out
         .iter()
         .find(|(t, _)| *t == t_erase)
@@ -1949,14 +2015,14 @@ fn run_stage_b(seed: u64, rule: PartitionRule, victim_idx: usize) -> StageBResul
                 timer: None,
             },
         );
-        let post_out = drive_sim_engine(&mut engine, &clock, &disk, 2_000);
+        let post_out = drive_sim_engine(&mut engine, &clock, 2_000);
         sink.absorb(post_out);
     }
 
     // 8. Advance engine clock past BOTH T_VICTIM (60_000) and T_SURVIVOR (80_000):
     //    victim timer 20 must have been cancelled; survivor timer 10 must fire!
     engine.set_time(Timestamp(120_000));
-    let timer_out = drive_sim_engine(&mut engine, &clock, &disk, 2_000);
+    let timer_out = drive_sim_engine(&mut engine, &clock, 2_000);
     sink.absorb(timer_out);
     assert!(
         engine.stats().timers_fired >= 1,
@@ -2044,7 +2110,6 @@ fn run_stage_b(seed: u64, rule: PartitionRule, victim_idx: usize) -> StageBResul
     let mut catchup_done = 0usize;
 
     for _ in 0..2_000 {
-        disk.tick();
         engine.tick();
         while let Some(job) = engine.take_catch_up() {
             follower.add(job);
@@ -2398,13 +2463,23 @@ fn run_stage_c_cluster_and_archive(
         lsn: cluster_q,
     };
     let _ = commit_until_lsn(&mut world, Lsn(cluster_q.0 + 12));
-    world.advance(100 * MS);
-    assert!(
-        world.replica(primary).expect("primary").snapshot() >= cluster_q,
-        "live primary must hold snapshot >= q"
-    );
+    let snap_until = world.now() + 2_000 * MS;
+    let active_primary = loop {
+        let p = wait_primary(&mut world, 5_000 * MS);
+        if world.replica(p).is_some_and(|r| r.snapshot() >= cluster_q) {
+            break p;
+        }
+        assert!(
+            world.now() < snap_until,
+            "live primary must hold snapshot >= q ({cluster_q})"
+        );
+        world.advance(10 * MS);
+    };
 
-    let deadline = world.replica(primary).expect("primary").erase_deadline();
+    let deadline = world
+        .replica(active_primary)
+        .expect("active primary")
+        .erase_deadline();
     let mut gate = ErasureGate::new(deadline).expect("create ErasureGate");
     let gate_key = format!("scope-key-{victim_key_id}").into_bytes();
     gate.schedule(gate_key.clone(), cluster_q_pos)
@@ -2413,7 +2488,7 @@ fn run_stage_c_cluster_and_archive(
     let mut actions = Vec::new();
     let t_durable = world.now();
     gate.step_replica(
-        world.replica(primary).expect("primary"),
+        world.replica(active_primary).expect("active primary"),
         t_durable,
         &mut actions,
     );
@@ -2427,8 +2502,9 @@ fn run_stage_c_cluster_and_archive(
 
     actions.clear();
     world.advance(deadline / 2);
+    let mid_primary = wait_primary(&mut world, 5_000 * MS);
     gate.step_replica(
-        world.replica(primary).expect("primary"),
+        world.replica(mid_primary).expect("mid primary"),
         world.now(),
         &mut actions,
     );
@@ -2441,8 +2517,9 @@ fn run_stage_c_cluster_and_archive(
     );
 
     world.advance(deadline);
+    let end_primary = wait_primary(&mut world, 5_000 * MS);
     gate.step_replica(
-        world.replica(primary).expect("primary"),
+        world.replica(end_primary).expect("end primary"),
         world.now(),
         &mut actions,
     );
@@ -2771,10 +2848,11 @@ fn combined_scoped_erasure_archive_single_node_and_cluster_matrix() {
     for report in &reports {
         assert!(report.world_recoveries >= 3);
         assert!(report.world_topic_mismatches >= 6);
-        assert!(report.live_topic_mismatches >= 1);
-        assert!(report.alice_live_items == 10);
-        assert!(report.alice_catchup_items == 11);
-        assert!(report.bob_items_before_revoke == 2);
+        assert!(report.live_topic_mismatches >= 2);
+        assert!(report.catchup_topic_mismatches >= 2);
+        assert_eq!(report.alice_live_items, 10);
+        assert_eq!(report.alice_catchup_items, 11);
+        assert_eq!(report.bob_items_before_revoke, 2);
         assert!(report.tip_lsn > report.q_lsn);
         assert!(report.archive_segments >= 3);
         assert!(report.archive_evicted >= 1);
