@@ -362,10 +362,17 @@ impl Default for WireVersionPolicy {
     }
 }
 
-/// Typed refusal produced when checking a peer's maximum wire version against a
+/// Typed refusal produced when checking a peer's wire version range against a
 /// [`WireVersionPolicy`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum WireVersionCheckError {
+    /// Peer advertised an invalid wire version range (`peer_min > peer_max`).
+    InvalidPeerRange {
+        /// Peer's advertised minimum wire version.
+        peer_min: u16,
+        /// Peer's advertised maximum wire version.
+        peer_max: u16,
+    },
     /// Peer's maximum supported wire version is below `min_supported`.
     PeerTooOld {
         /// Peer's advertised maximum wire version.
@@ -386,7 +393,11 @@ impl WireVersionCheckError {
     /// Returns the wire [`RefusalCode`] suitable for a `GOAWAY` or handshake
     /// rejection frame.
     pub const fn refusal_code(self) -> RefusalCode {
-        RefusalCode::Unsupported
+        match self {
+            WireVersionCheckError::InvalidPeerRange { .. } => RefusalCode::BadMessage,
+            WireVersionCheckError::PeerTooOld { .. }
+            | WireVersionCheckError::LocalTooOld { .. } => RefusalCode::Unsupported,
+        }
     }
 
     /// Converts this refusal into a structured [`Refusal`].
@@ -398,6 +409,10 @@ impl WireVersionCheckError {
 impl fmt::Display for WireVersionCheckError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            WireVersionCheckError::InvalidPeerRange { peer_min, peer_max } => write!(
+                f,
+                "invalid peer wire version range: min {peer_min} exceeds max {peer_max}"
+            ),
             WireVersionCheckError::PeerTooOld {
                 peer_max,
                 min_supported,
@@ -425,6 +440,9 @@ pub fn check_peer_wire_version(
     peer_min: u16,
     peer_max: u16,
 ) -> Result<u16, WireVersionCheckError> {
+    if peer_min > peer_max {
+        return Err(WireVersionCheckError::InvalidPeerRange { peer_min, peer_max });
+    }
     if peer_max < policy.min_supported_ver {
         return Err(WireVersionCheckError::PeerTooOld {
             peer_max,
@@ -487,5 +505,37 @@ mod tests {
             .to_refusal();
         assert_eq!(refusal.code, RefusalCode::Unsupported);
         assert_eq!(check_peer_wire_version(policy, 2, 3), Ok(2));
+    }
+
+    #[test]
+    fn wire_version_policy_rejects_inverted_peer_range() {
+        let policy = WireVersionPolicy {
+            min_supported_ver: 2,
+            active_wire_ver: 2,
+            max_supported_ver: 3,
+        };
+        let err = check_peer_wire_version(policy, 3, 2).unwrap_err();
+        assert_eq!(
+            err,
+            WireVersionCheckError::InvalidPeerRange {
+                peer_min: 3,
+                peer_max: 2,
+            }
+        );
+        assert_eq!(err.to_refusal().code, RefusalCode::BadMessage);
+        assert_eq!(
+            check_peer_wire_version(policy, 5, 1),
+            Err(WireVersionCheckError::InvalidPeerRange {
+                peer_min: 5,
+                peer_max: 1,
+            })
+        );
+        assert_eq!(
+            check_peer_wire_version(policy, 4, 5),
+            Err(WireVersionCheckError::LocalTooOld {
+                peer_min: 4,
+                local_max: 3,
+            })
+        );
     }
 }

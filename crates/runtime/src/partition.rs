@@ -21,7 +21,7 @@ use crate::config::Profile;
 use crate::drr::{PartitionDrr, request_namespace};
 use crate::edge::{EdgeEvent, EdgeRelease};
 use crate::load::PartitionTables;
-use crate::priority_admission::{PriorityAdmissionController, request_admission_class};
+use crate::priority_admission::{PriorityAdmissionController, TickCursor, request_admission_class};
 use crate::request::{Request, Stamped, Token};
 use crate::resident::{
     DoneSignal, IDLE_POLL_EVERY, PollMode, Resident, ResidentClose, ResidentExit,
@@ -123,6 +123,26 @@ pub(crate) fn resolve_command_promise(
 #[inline]
 pub(crate) fn resolve_read_point(promise: Option<Promise>) -> Promise {
     promise.unwrap_or(Promise::Durable)
+}
+
+/// Starts a priority-admission dispatch tick only when at least one queued
+/// item is waiting and the engine can accept work, preventing idle spin loops
+/// and WAL-sync stalls from advancing controller ticks, wait-tick metrics,
+/// capped budget totals, or fractional small-budget credit.
+#[inline]
+fn begin_priority_admission_tick<T>(
+    pa: &mut PriorityAdmissionController<T>,
+    intake_burst: usize,
+    can_accept: bool,
+) -> Option<TickCursor> {
+    if pa.is_empty() || !can_accept || intake_burst == 0 {
+        return None;
+    }
+    let tick_budget = pa
+        .config()
+        .tick_budget
+        .min(u32::try_from(intake_burst).unwrap_or(u32::MAX));
+    Some(pa.begin_tick_with_budget(tick_budget))
 }
 
 /// What a panic said, for whoever is told of it.
@@ -806,41 +826,38 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                 if pulled > 0 {
                     self.shared.taken_from_queue(self.id, embedded);
                 }
-                let tick_budget = self
-                    .priority_admission
-                    .as_ref()
-                    .expect("priority_admission checked Some")
-                    .config()
-                    .tick_budget
-                    .min(u32::try_from(self.shared.cfg.intake_burst).unwrap_or(u32::MAX));
-                let mut cursor = self
-                    .priority_admission
-                    .as_mut()
-                    .expect("priority_admission checked Some")
-                    .begin_tick_with_budget(tick_budget);
-                while taken < self.shared.cfg.intake_burst && self.engine.can_accept() {
-                    let Some((request, _class)) = self
+                let can_accept = self.engine.can_accept();
+                if let Some(mut cursor) = begin_priority_admission_tick(
+                    self.priority_admission
+                        .as_mut()
+                        .expect("priority_admission checked Some"),
+                    self.shared.cfg.intake_burst,
+                    can_accept,
+                ) {
+                    while taken < self.shared.cfg.intake_burst && self.engine.can_accept() {
+                        let Some((request, _class)) = self
+                            .priority_admission
+                            .as_mut()
+                            .expect("priority_admission checked Some")
+                            .next_for_tick(&mut cursor)
+                        else {
+                            break;
+                        };
+                        #[cfg(feature = "latency-breakdown")]
+                        self.stamp_dequeue_partition(&request);
+                        if self.shared.parts[self.id as usize].taken() > self.sent_by_time {
+                            self.read_time();
+                            intake_now = None;
+                        }
+                        self.offer(request, &mut intake_now);
+                        taken += 1;
+                    }
+                    let _report = self
                         .priority_admission
                         .as_mut()
                         .expect("priority_admission checked Some")
-                        .next_for_tick(&mut cursor)
-                    else {
-                        break;
-                    };
-                    #[cfg(feature = "latency-breakdown")]
-                    self.stamp_dequeue_partition(&request);
-                    if self.shared.parts[self.id as usize].taken() > self.sent_by_time {
-                        self.read_time();
-                        intake_now = None;
-                    }
-                    self.offer(request, &mut intake_now);
-                    taken += 1;
+                        .finish_tick(cursor);
                 }
-                let _report = self
-                    .priority_admission
-                    .as_mut()
-                    .expect("priority_admission checked Some")
-                    .finish_tick(cursor);
                 self.arriving |= appending && (pulled > 0 || taken > 0);
                 worked |= pulled > 0 || taken > 0;
             } else if self.drr.is_some() {
@@ -1668,5 +1685,54 @@ mod tests {
         );
         assert_eq!(resolve_read_point(Some(Promise::Durable)), Promise::Durable);
         assert_eq!(resolve_read_point(None), Promise::Durable);
+    }
+
+    #[test]
+    fn priority_admission_tick_skips_idle_spins_and_engine_stalls() {
+        use crate::priority_admission::{AdmissionClass, PriorityAdmissionConfig};
+
+        let cfg = PriorityAdmissionConfig::new(30, 2, 16, 16).with_strict_cap(true);
+        let mut pa = PriorityAdmissionController::<u32>::new(cfg);
+
+        // Idle spins with empty queues must never advance ticks, budgets, or
+        // fractional small-budget credit.
+        for _ in 0..200 {
+            assert!(begin_priority_admission_tick(&mut pa, 64, true).is_none());
+        }
+        assert_eq!(pa.current_tick(), 0);
+        assert_eq!(pa.stats().ticks_executed, 0);
+        assert_eq!(pa.stats().capped_tick_budget_total, 0);
+
+        pa.admit(AdmissionClass::Online, 100).unwrap();
+        pa.admit(AdmissionClass::BackgroundCatchUp, 1).unwrap();
+        pa.admit(AdmissionClass::BackgroundCatchUp, 2).unwrap();
+
+        // Stalled spins while the engine cannot accept must not advance ticks
+        // or inflate online wait ticks or small-budget credit.
+        for _ in 0..200 {
+            assert!(begin_priority_admission_tick(&mut pa, 64, false).is_none());
+        }
+        assert_eq!(pa.current_tick(), 0);
+        assert_eq!(pa.stats().ticks_executed, 0);
+        assert_eq!(pa.stats().capped_tick_budget_total, 0);
+        assert_eq!(pa.len(), 3);
+
+        // First real tick dispatches online with zero inflated wait and zero
+        // spurious small-budget background credit (2 * 30 = 60 < 100).
+        let mut cursor = begin_priority_admission_tick(&mut pa, 64, true)
+            .expect("tick starts once work is queued and engine can accept");
+        assert_eq!(
+            pa.next_for_tick(&mut cursor),
+            Some((100, AdmissionClass::Online))
+        );
+        assert_eq!(pa.next_for_tick(&mut cursor), None);
+        let report = pa.finish_tick(cursor);
+        assert_eq!(report.tick, 0);
+        assert_eq!(report.online_dispatched, 1);
+        assert_eq!(report.background_dispatched, 0);
+        assert_eq!(pa.current_tick(), 1);
+        assert_eq!(pa.stats().ticks_executed, 1);
+        assert_eq!(pa.stats().peak_online_wait_ticks, 0);
+        assert_eq!(pa.stats().capped_tick_budget_total, 2);
     }
 }

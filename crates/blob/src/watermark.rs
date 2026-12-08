@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use zr_base::{KeyScopeId, NamespaceId};
 use zr_io::Dir;
@@ -236,10 +236,17 @@ impl LruCacheState {
 
     fn restore_victims(&mut self, victims: &[(BlobRef, CacheEntryMeta)]) {
         for &(blob_ref, meta) in victims {
-            self.entries.insert(blob_ref, meta);
-            self.lru_order.insert(meta.lru_seq, blob_ref);
+            if self.entries.contains_key(&blob_ref) {
+                continue;
+            }
+            let restored = CacheEntryMeta {
+                pinned: false,
+                ..meta
+            };
+            self.entries.insert(blob_ref, restored);
+            self.lru_order.insert(restored.lru_seq, blob_ref);
             self.evictable_blobs += 1;
-            self.evictable_bytes = self.evictable_bytes.saturating_add(meta.disk_bytes);
+            self.evictable_bytes = self.evictable_bytes.saturating_add(restored.disk_bytes);
         }
     }
 
@@ -275,6 +282,11 @@ pub const fn on_disk_blob_bytes(payload_size: u64) -> u64 {
 pub struct EvictableBlobCache {
     root: Arc<dyn Dir>,
     store: ContentAddressedBlobStore,
+    /// Coordinates concurrent blob writes/registrations (shared read lock)
+    /// against watermark eviction unlinks (exclusive write lock) so an
+    /// in-flight eviction can never remove a content-addressed file being
+    /// concurrently written or pinned.
+    evict_gate: RwLock<()>,
     state: Mutex<LruCacheState>,
 }
 
@@ -294,6 +306,7 @@ impl EvictableBlobCache {
         Self {
             root,
             store,
+            evict_gate: RwLock::new(()),
             state: Mutex::new(LruCacheState::default()),
         }
     }
@@ -305,6 +318,7 @@ impl EvictableBlobCache {
         Self {
             root,
             store,
+            evict_gate: RwLock::new(()),
             state: Mutex::new(LruCacheState::default()),
         }
     }
@@ -317,6 +331,7 @@ impl EvictableBlobCache {
         key_gen: u32,
         bytes: &[u8],
     ) -> Result<BlobRef, OffWalBlobError> {
+        let _io = self.evict_gate.read().unwrap_or_else(|e| e.into_inner());
         let blob_ref = self
             .store
             .put_bytes(namespace_id, key_scope, key_gen, bytes)?;
@@ -336,6 +351,7 @@ impl EvictableBlobCache {
         key_gen: u32,
         bytes: &[u8],
     ) -> Result<BlobRef, OffWalBlobError> {
+        let _io = self.evict_gate.read().unwrap_or_else(|e| e.into_inner());
         let blob_ref = self
             .store
             .put_bytes(namespace_id, key_scope, key_gen, bytes)?;
@@ -354,6 +370,7 @@ impl EvictableBlobCache {
         blob_ref: BlobRef,
         pinned: bool,
     ) -> Result<bool, OffWalBlobError> {
+        let _io = self.evict_gate.read().unwrap_or_else(|e| e.into_inner());
         if !self.store.contains(&blob_ref)? {
             return Ok(false);
         }
@@ -419,6 +436,7 @@ impl OffWalBlobSink for EvictableBlobCache {
         key_gen: u32,
         reader: &mut dyn io::Read,
     ) -> Result<BlobRef, OffWalBlobError> {
+        let _io = self.evict_gate.read().unwrap_or_else(|e| e.into_inner());
         let blob_ref = self
             .store
             .put_stream(namespace_id, key_scope, key_gen, reader)?;
@@ -455,17 +473,19 @@ impl BlobCacheEvictor for EvictableBlobCache {
             });
         }
 
-        let victims = self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop_lru_victims(target_reclaim_bytes);
+        let _io = self.evict_gate.write().unwrap_or_else(|e| e.into_inner());
+        let (victims, remaining_if_empty) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let victims = guard.pop_lru_victims(target_reclaim_bytes);
+            let remaining = guard.evictable_bytes;
+            (victims, remaining)
+        };
 
         if victims.is_empty() {
             return Ok(BlobEvictionReport {
                 evicted_blobs: 0,
                 reclaimed_bytes: 0,
-                remaining_evictable_bytes: self.evictable_bytes(),
+                remaining_evictable_bytes: remaining_if_empty,
             });
         }
 
@@ -522,9 +542,7 @@ impl BlobCacheEvictor for EvictableBlobCache {
 
         // Sync every scope directory we removed files from so evictions survive
         // a sudden crash or power loss.
-        for dir in touched_subdirs.values() {
-            dir.sync()?;
-        }
+        let sync_result = touched_subdirs.values().try_for_each(|dir| dir.sync());
 
         let remaining_evictable_bytes = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -533,6 +551,8 @@ impl BlobCacheEvictor for EvictableBlobCache {
                 guard.reclaimed_bytes_total.saturating_add(reclaimed_bytes);
             guard.evictable_bytes
         };
+
+        sync_result?;
 
         Ok(BlobEvictionReport {
             evicted_blobs,
@@ -819,8 +839,83 @@ const fn blob_usage_pct(used_bytes: u64, total_bytes: u64) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Condvar;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
     use super::*;
-    use zr_io::{SimClock, SimDisk};
+    use zr_io::{DirLock, File, Pending, SimClock, SimDisk};
+
+    struct HookedDir {
+        inner: Arc<dyn Dir>,
+        on_blob_remove: Arc<dyn Fn() + Send + Sync>,
+    }
+
+    impl Dir for HookedDir {
+        fn list(&self) -> io::Result<Vec<String>> {
+            self.inner.list()
+        }
+
+        fn exists(&self, name: &str) -> io::Result<bool> {
+            self.inner.exists(name)
+        }
+
+        fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+            self.inner.open(name)
+        }
+
+        fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+            self.inner.create(name)
+        }
+
+        fn remove(&self, name: &str) -> io::Result<()> {
+            if name.ends_with(".blob") {
+                (self.on_blob_remove)();
+            }
+            self.inner.remove(name)
+        }
+
+        fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+            self.inner.rename(from, to)
+        }
+
+        fn sync(&self) -> io::Result<()> {
+            self.inner.sync()
+        }
+
+        fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+            let child = self.inner.subdir(name)?;
+            Ok(Arc::new(Self {
+                inner: child,
+                on_blob_remove: Arc::clone(&self.on_blob_remove),
+            }))
+        }
+
+        fn open_subdir(&self, name: &str) -> io::Result<Option<Arc<dyn Dir>>> {
+            Ok(self.inner.open_subdir(name)?.map(|child| {
+                Arc::new(Self {
+                    inner: child,
+                    on_blob_remove: Arc::clone(&self.on_blob_remove),
+                }) as Arc<dyn Dir>
+            }))
+        }
+
+        fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+            self.inner.begin_prepare(name, len)
+        }
+
+        fn lock(&self, name: &str) -> io::Result<Option<DirLock>> {
+            self.inner.lock(name)
+        }
+
+        fn lock_anywhere(&self, name: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+            self.inner.lock_anywhere(name)
+        }
+
+        fn write_unit(&self) -> usize {
+            self.inner.write_unit()
+        }
+    }
 
     #[test]
     fn evictable_cache_evicts_lru_unpinned_and_preserves_pinned_blobs() {
@@ -901,5 +996,101 @@ mod tests {
             .put_critical(90_000, ns, ks, 1, &[0x77; 2048])
             .expect("critical write stays alive at >= 90%");
         assert_eq!(store.get_verified(&crit_ref).unwrap(), vec![0x77; 2048]);
+    }
+
+    #[test]
+    fn restore_victims_skips_reinserted_or_pinned_entries_without_corrupting_counters() {
+        let ns = NamespaceId::new(1);
+        let ks = KeyScopeId::new(2);
+        let b1 = BlobRef::new([0x11; 32], 100, ns, ks, 1);
+        let b2 = BlobRef::new([0x22; 32], 200, ns, ks, 1);
+        let b3 = BlobRef::new([0x33; 32], 300, ns, ks, 1);
+
+        let mut state = LruCacheState::default();
+        state.record_write(b1, false);
+        state.record_write(b2, false);
+        state.record_write(b3, false);
+
+        let victims = state.pop_lru_victims(u64::MAX);
+        assert_eq!(victims.len(), 3);
+        assert_eq!(state.evictable_blobs, 0);
+        assert_eq!(state.evictable_bytes, 0);
+
+        // Concurrently re-insert b1 as pinned and b2 as cached before restore.
+        state.record_write(b1, true);
+        state.record_write(b2, false);
+        let b2_new_seq = state.entries[&b2].lru_seq;
+
+        state.restore_victims(&victims);
+
+        // b1 remains pinned, b2 keeps its newer cached meta, only b3 was restored.
+        assert!(state.entries[&b1].pinned);
+        assert!(!state.entries[&b2].pinned);
+        assert_eq!(state.entries[&b2].lru_seq, b2_new_seq);
+        assert!(!state.entries[&b3].pinned);
+        assert_eq!(state.entries.len(), 3);
+        assert_eq!(state.lru_order.len(), 2);
+        assert_eq!(state.pinned_blobs, 1);
+        assert_eq!(state.pinned_bytes, on_disk_blob_bytes(100));
+        assert_eq!(state.evictable_blobs, 2);
+        assert_eq!(
+            state.evictable_bytes,
+            on_disk_blob_bytes(200) + on_disk_blob_bytes(300)
+        );
+    }
+
+    #[test]
+    fn concurrent_eviction_never_deletes_concurrently_pinned_blob() {
+        let clock = SimClock::new(0);
+        let disk = SimDisk::new(79, clock);
+        let started = Arc::new((Mutex::new(false), Condvar::new()));
+        let fired = Arc::new(AtomicBool::new(false));
+
+        let hook_started = Arc::clone(&started);
+        let hook_fired = Arc::clone(&fired);
+        let root: Arc<dyn Dir> = Arc::new(HookedDir {
+            inner: disk.dir("blobs"),
+            on_blob_remove: Arc::new(move || {
+                if !hook_fired.swap(true, Ordering::SeqCst) {
+                    let (lock, cvar) = &*hook_started;
+                    *lock.lock().unwrap() = true;
+                    cvar.notify_all();
+                    // Hold inside remove briefly so a racing put_pinned without
+                    // eviction coordination would deduplicate and lose its file.
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }),
+        });
+
+        let cache = Arc::new(EvictableBlobCache::open(root));
+        let ns = NamespaceId::new(3);
+        let ks = KeyScopeId::new(4);
+        let payload = vec![0x42; 4096];
+
+        let cached_ref = cache.put_cached(ns, ks, 1, &payload).unwrap();
+        assert!(!cache.is_pinned(&cached_ref));
+
+        let evict_cache = Arc::clone(&cache);
+        let evictor = std::thread::spawn(move || evict_cache.evict_to_reclaim(u64::MAX).unwrap());
+
+        let (lock, cvar) = &*started;
+        let mut ready = lock.lock().unwrap();
+        while !*ready {
+            ready = cvar.wait(ready).unwrap();
+        }
+        drop(ready);
+
+        let pinned_ref = cache.put_pinned(ns, ks, 1, &payload).unwrap();
+        assert_eq!(pinned_ref, cached_ref);
+
+        let report = evictor.join().unwrap();
+        assert_eq!(report.evicted_blobs, 1);
+
+        // The concurrently pinned blob must remain intact and verified on disk.
+        assert!(cache.is_pinned(&pinned_ref));
+        assert!(cache.contains(&pinned_ref).unwrap());
+        assert_eq!(cache.get_verified(&pinned_ref).unwrap(), payload);
+        assert_eq!(cache.stats().pinned_blobs, 1);
+        assert_eq!(cache.stats().evictable_blobs, 0);
     }
 }
