@@ -1740,7 +1740,7 @@ fn move_handles_open_entry_matching_foreign_and_retry() {
         "0",
         "0",
         "3",
-        "--to-admin",
+        "--at",
         fleet.addr(3),
     ]);
     assert!(out0.contains("step 6/7 committed durably"), "{out0}");
@@ -1771,7 +1771,7 @@ fn move_handles_open_entry_matching_foreign_and_retry() {
         "1",
         "0",
         "3",
-        "--to-admin",
+        "--at",
         fleet.addr(3),
         "--cancel",
     ]);
@@ -1790,7 +1790,7 @@ fn move_handles_open_entry_matching_foreign_and_retry() {
         "2",
         "0",
         "3",
-        "--to-admin",
+        "--at",
         fleet.addr(3),
     ]);
     assert_eq!(code2, 1, "{stderr2}");
@@ -1814,7 +1814,7 @@ fn move_handles_open_entry_matching_foreign_and_retry() {
         "2",
         "0",
         "3",
-        "--to-admin",
+        "--at",
         fleet.addr(3),
     ]);
     assert_eq!(code2b, 1, "{stderr2b}");
@@ -1832,7 +1832,7 @@ fn move_handles_open_entry_matching_foreign_and_retry() {
         "3",
         "0",
         "3",
-        "--to-admin",
+        "--at",
         fleet.addr(3),
     ]);
     assert!(out3.contains("step 6/7 committed durably"), "{out3}");
