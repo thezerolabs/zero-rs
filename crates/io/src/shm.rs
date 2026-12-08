@@ -1052,12 +1052,13 @@ impl ShmMapping {
     /// `fd` through a synchronizing handoff (such as `send_fds`/`recv_fds`) so
     /// header initialization happens-before the peer's `attach`.
     pub fn create(config: ShmConfig) -> Result<(ShmMapping, OwnedFd), ShmError> {
-        let total = config.validate()?;
         #[cfg(target_os = "linux")]
         {
+            let total = config.validate()?;
             let fd = create_sealed_memfd(total)?;
             init_server_mapping(fd, config, total)
         }
+        // `create_in` validates the configuration itself.
         #[cfg(not(target_os = "linux"))]
         {
             ShmMapping::create_in(&std::env::temp_dir(), config)
