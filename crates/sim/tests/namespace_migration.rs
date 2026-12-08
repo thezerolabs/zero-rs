@@ -4,7 +4,7 @@
 //!
 //! 1. **100-Namespace Live Migration:** Cluster A hosts 100 active namespaces
 //!    with multi-scope sealed keys (`MultiScopeKeyRing` Layer-1 `SealedRunImage`
-//!    + Layer-2 per-record `SaltResolver`), secondary `idx:<prefix>` indexes,
+//!    and Layer-2 per-record `SaltResolver`), secondary `idx:<prefix>` indexes,
 //!    TTL idempotency records (`TtlIdempotencyStore`), and running durable timers
 //!    (`DiskTimerWheel`). Migrates 1 active namespace from Cluster A to Cluster B
 //!    (`export` -> concurrent live writes & timers -> `freeze_namespace` returning
@@ -233,8 +233,8 @@ fn live_migration_100_namespaces_zero_loss_exact_once_timers_and_reclaim() {
     }
 
     // Ground truth across all 100 namespaces.
-    let mut expected_data: BTreeMap<(NamespaceId, KeyScopeId, Vec<u8>), (u64, Vec<u8>)> =
-        BTreeMap::new();
+    type ExpectedKey = (NamespaceId, KeyScopeId, Vec<u8>);
+    let mut expected_data: BTreeMap<ExpectedKey, (u64, Vec<u8>)> = BTreeMap::new();
     let mut expected_indexes: BTreeMap<(NamespaceId, Vec<u8>), Vec<u8>> = BTreeMap::new();
     let mut expected_idems: BTreeMap<(NamespaceId, [u8; 32]), Vec<u8>> = BTreeMap::new();
     let mut timer_fire_counts: BTreeMap<u64, u32> = BTreeMap::new();

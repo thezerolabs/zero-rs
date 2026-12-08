@@ -433,7 +433,7 @@ fn runtime_partition_priority_admission_serves_online_and_capped_background_clea
         max_namespaces: 64,
         per_namespace_cap: 128,
     };
-    let runtime = Runtime::builder(Ledger::default())
+    let runtime = Runtime::builder(Ledger)
         .partitions(1)
         .drr(drr_cfg)
         .priority_admission(pa_cfg)
