@@ -1,0 +1,687 @@
+//! Deterministic simulator tests for causal/versioned WAL envelopes + HLC
+//! monotonicity, two-phase VSR superblock rolling upgrades, and non-blocking
+//! plaintext `WalObserver` lag/catch-up recovery.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use bytes::Bytes;
+use zero_rs_sim::{CLUSTER_META_DIR, ClusterConfig, ClusterWorld, NetFaults, SimConfig, World};
+use zr_base::{HlcClock, HlcTimestamp, NamespaceId, NodeId, SimRng};
+use zr_cluster::{PeerWireCaps, RollingUpgradeState, UpgradePhase, Versions, WireVersionRefusal};
+use zr_core::{
+    App, CodecCtx, DecodeOutcome, KeyRange, Log, Lsn, Nanos, Position, Promise, Records,
+    RefusalCode, StateStore, TableId, TableSpec, Timestamp,
+};
+use zr_engine::{
+    BoundedObserverTap, Caller, CausalCommand, CommittedDelta, Engine, EngineConfig,
+    ObserverCatchUp, ObserverEvent, Outcome, PayloadDecryptor, StateCatchUpReader, WalObserver,
+};
+use zr_io::{Clock, Faults, SimClock, SimDisk};
+use zr_runtime::{ObserverCatchUpDriver, ObserverConfig};
+use zr_state::MemStore;
+use zr_testkit::Ledger;
+use zr_testkit::ledger::{Command, Fact};
+use zr_wal::{
+    CausalEnvelope, ENVELOPE_SCHEMA_VER, EnvelopeDecodeError, Superblock, SuperblockWireVersions,
+    Wal, WalConfig, decode_enveloped_record, encode_enveloped_record,
+    read_superblock_wire_versions,
+};
+
+const MS: Nanos = 1_000_000;
+const SETTLE: Nanos = 20_000 * MS;
+
+#[track_caller]
+fn until(world: &mut ClusterWorld, within: Nanos, done: impl Fn(&ClusterWorld) -> bool) {
+    let end = world.now() + within;
+    while !done(world) {
+        assert!(
+            world.now() < end,
+            "seed {}: waited {} ms in vain\n{}",
+            world.config().seed,
+            within / MS,
+            world.tail(60)
+        );
+        world.advance(MS);
+    }
+}
+
+#[track_caller]
+fn commit_batches(world: &mut ClusterWorld, count: usize) -> Lsn {
+    until(world, 5_000 * MS, |w| w.primary().is_some());
+    let p = world.primary().unwrap();
+    let mut last = Lsn(0);
+    for _ in 0..count {
+        last = world
+            .write(p)
+            .unwrap_or_else(|r| panic!("replica {p} refused write: {r:?}\n{}", world.tail(40)));
+        world.advance(MS);
+    }
+    until(world, 5_000 * MS, |w| {
+        w.replica(p).is_some_and(|r| r.commit() >= last)
+    });
+    last
+}
+
+#[test]
+fn hlc_monotonic_over_100k_burst_within_1ms_with_backward_skew_and_torn_wal_envelope_recovery() {
+    let rng = SimRng::new(0x031_147);
+    let ns = NamespaceId::generate_at(1_700_000_000_000, &rng).unwrap();
+    let origin_node = NodeId::generate_at(1_700_000_000_000, &rng).unwrap();
+    let mut clock = HlcClock::with_max_drift_us(7, 50_000);
+
+    // 120,000 events all packed inside a single 1 ms window (1,000 us) with
+    // frequent backward clock skew jumps and remote HLC observations.
+    let base_us: u64 = 1_700_000_000_000;
+    let mut prev = clock.tick(base_us);
+    for i in 0..120_000u64 {
+        let wall_us = if i % 5 == 0 {
+            // Backward jump up to 60 seconds behind the current physical clock.
+            base_us.saturating_sub(500 + (i % 60_000_000))
+        } else {
+            // Stay strictly within 1 ms [base_us, base_us + 999].
+            base_us + (i % 1_000)
+        };
+        let ts = if i % 10_000 == 5_000 {
+            let remote = HlcTimestamp::new(base_us + 250, 99, 99);
+            clock.observe(wall_us, remote).unwrap()
+        } else {
+            clock.tick(wall_us)
+        };
+        assert!(
+            ts > prev,
+            "HLC went backwards at i={i}: prev={prev} ts={ts}"
+        );
+        assert!(
+            ts.to_be_bytes() > prev.to_be_bytes(),
+            "big-endian HLC wire encoding failed sort order at i={i}"
+        );
+        assert_eq!(HlcTimestamp::from_slice(&ts.to_be_bytes()), Some(ts));
+        prev = ts;
+    }
+    // Excessive forward remote drift is rejected cleanly.
+    let far_future = HlcTimestamp::new(base_us + 500_000, 0, 99);
+    assert!(clock.observe(base_us, far_future).is_err());
+
+    // Persist 32 causal-enveloped WAL records onto SimDisk, then crash mid-write
+    // with crash_tear to simulate a torn envelope header at the WAL tail.
+    let sim_clock = SimClock::new(1_700_000_000_000_000_000);
+    let disk = SimDisk::new(147, sim_clock.clone());
+    let wal_cfg = WalConfig {
+        segment_size: 256 * 1024,
+        ..WalConfig::default()
+    };
+    let mut wal = Wal::open(disk.dir("wal"), wal_cfg.clone()).unwrap();
+    let mut expected = Vec::new();
+    let mut encode_buf = Vec::with_capacity(512);
+
+    for seq in 1..=32u64 {
+        let hlc_ts = clock.tick(base_us + 1_000 + seq);
+        let mut idem = [0u8; 32];
+        idem[..8].copy_from_slice(&seq.to_le_bytes());
+        let env = CausalEnvelope::new(
+            ns,
+            hlc_ts,
+            origin_node,
+            seq,
+            idem,
+            (seq > 1).then_some(seq - 1),
+        );
+
+        // Verify zero-allocation encode into caller buffer and every torn cut.
+        encode_buf.clear();
+        let cap_before = encode_buf.capacity();
+        env.encode(&mut encode_buf);
+        assert_eq!(encode_buf.capacity(), cap_before);
+        for cut in 0..encode_buf.len() {
+            assert!(matches!(
+                CausalEnvelope::decode_prefix(&encode_buf[..cut]),
+                Err(EnvelopeDecodeError::Truncated { .. })
+            ));
+        }
+
+        let payload = format!("causal-payload-{seq:04}");
+        encode_buf.clear();
+        encode_enveloped_record(&env, payload.as_bytes(), &mut encode_buf);
+
+        let mut batch = Records::new();
+        batch.push(&encode_buf);
+        wal.begin_append(&batch).unwrap();
+        let durable = loop {
+            if let Some(res) = wal.poll_append() {
+                break res.unwrap();
+            }
+            sim_clock.advance(25_000);
+        };
+        assert_eq!(durable, Lsn(seq));
+        expected.push((Lsn(seq), env, payload.into_bytes()));
+    }
+
+    // Inject torn-write crash on record 33 (large enough to span sectors).
+    disk.set_faults(Faults {
+        crash_keep: (0, 1),
+        crash_tear: (1, 1),
+        latency: (100_000, 300_000),
+        ..Faults::default()
+    });
+    let torn_env = CausalEnvelope::new(
+        ns,
+        clock.tick(base_us + 2_000),
+        origin_node,
+        33,
+        [0xFF; 32],
+        Some(32),
+    );
+    encode_buf.clear();
+    encode_enveloped_record(&torn_env, &[0xCC; 2048], &mut encode_buf);
+    let mut torn_batch = Records::new();
+    torn_batch.push(&encode_buf);
+    wal.begin_append(&torn_batch).unwrap();
+    drop(wal);
+    disk.crash();
+    disk.set_faults(Faults::default());
+
+    // Reopen WAL: torn tail is cut off cleanly and records 1..=32 survive intact.
+    let mut reopened = Wal::open(disk.dir("wal"), wal_cfg).unwrap();
+    assert_eq!(reopened.last(), Lsn(32));
+    let mut recovered = Vec::new();
+    let mut last_hlc = HlcTimestamp::ZERO;
+    reopened
+        .replay(Lsn(1), &mut |lsn, raw| {
+            let (env, payload) = decode_enveloped_record(raw).expect("valid enveloped record");
+            assert!(env.hlc_ts > last_hlc);
+            last_hlc = env.hlc_ts;
+            recovered.push((lsn, env, payload.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(recovered, expected);
+}
+
+#[test]
+fn vsr_three_node_rolling_upgrade_under_live_writes_leader_changes_and_crash_restart() {
+    let old = Versions::RELEASED.highest();
+    let new = Versions::rehearse();
+    let v_old_only = Versions::new(old, old).unwrap();
+    let v_mixed = Versions::new(old, new).unwrap();
+    let v_new_only = Versions::new(new, new).unwrap();
+
+    let mut cfg = ClusterConfig::new(148, 3);
+    cfg.net = NetFaults::none();
+    cfg.snapshot_every = u64::MAX;
+    cfg.versions = |_| Versions::RELEASED;
+    let mut world = ClusterWorld::new(cfg);
+    world.settle(SETTLE).unwrap();
+
+    // Persist initial superblock wire versions (N, N) on each replica and track
+    // each replica's RollingUpgradeState alongside the live VSR group.
+    let initial_sb_vers = SuperblockWireVersions::new(old, old).unwrap();
+    let mut states: Vec<RollingUpgradeState> = (0..3u16)
+        .map(|node| RollingUpgradeState::new(node, old, initial_sb_vers, [0, 1, 2]).unwrap())
+        .collect();
+
+    for i in 0..3usize {
+        world.kill(i);
+        let mut sb = Superblock::open_with_area(world.disk(i).dir(CLUSTER_META_DIR)).unwrap();
+        sb.write_wire_versions(initial_sb_vers).unwrap();
+        drop(sb);
+        world.restart(i);
+    }
+    world.settle(SETTLE).unwrap();
+    let mut committed = commit_batches(&mut world, 5);
+    assert!(committed.0 >= 5);
+
+    // Phase 1: upgrade replicas one at a time, starting with the current
+    // primary to force a live leader change, plus an injected crash/restart on
+    // the second replica.
+    let first_primary = world.primary().expect("settled group has a primary");
+    let upgrade_order = [
+        first_primary,
+        (first_primary + 1) % 3,
+        (first_primary + 2) % 3,
+    ];
+
+    for (step, &node) in upgrade_order.iter().enumerate() {
+        let was_primary = world.primary() == Some(node);
+        if step == 1 {
+            // Exercise an unclean crash + restart fault mid-rolling-upgrade.
+            world.crash(node);
+        } else {
+            world.kill(node);
+        }
+
+        // Remaining quorum elects a new primary if needed and keeps committing.
+        let new_commit = commit_batches(&mut world, 4);
+        assert!(new_commit > committed);
+        committed = new_commit;
+        if was_primary {
+            let new_primary = world.primary().expect("quorum elected new primary");
+            assert_ne!(
+                new_primary, node,
+                "killing primary must force leader change"
+            );
+        }
+
+        // Upgrade binary on `node` to support N..=N+1 while superblock stays at
+        // active_wire_ver = N.
+        let persisted = read_superblock_wire_versions(&*world.disk(node).dir(CLUSTER_META_DIR))
+            .unwrap()
+            .expect("intact superblock");
+        assert_eq!(persisted, initial_sb_vers);
+        states[node] = RollingUpgradeState::new(node as u16, new, persisted, [0, 1, 2]).unwrap();
+        assert_eq!(states[node].emit_version(), old);
+        assert!(states[node].can_decode(old));
+        assert!(states[node].can_decode(new));
+        assert_eq!(
+            states[node].phase(),
+            UpgradePhase::Phase1Mixed { target_ver: new }
+        );
+
+        world.set_versions(node, v_mixed);
+        world.restart(node);
+        committed = commit_batches(&mut world, 4);
+
+        // Exchange PeerWireCaps across all 3 replicas after this step.
+        let caps: Vec<PeerWireCaps> = states.iter().map(RollingUpgradeState::local_caps).collect();
+        let mut phase2_actions = [None; 3];
+        for i in 0..3usize {
+            for j in 0..3usize {
+                if i == j {
+                    continue;
+                }
+                if let Some(action) = states[i].record_peer_caps(j as u16, caps[j]).unwrap() {
+                    phase2_actions[i] = Some(action);
+                }
+            }
+        }
+
+        if step < 2 {
+            // Not all active replicas upgraded yet -> MUST stay in Phase 1 and
+            // emit `old`!
+            for (i, action) in phase2_actions.iter().enumerate() {
+                assert!(
+                    action.is_none(),
+                    "replica {i} must not activate Phase 2 before all active members confirm N+1"
+                );
+                assert_eq!(states[i].emit_version(), old);
+            }
+        } else {
+            // All 3 active replicas confirmed N+1 -> Phase 2 atomic superblock
+            // bump to active_wire_ver = N+1 on every replica!
+            for (i, action) in phase2_actions.into_iter().enumerate() {
+                let action = action.expect("all 3 replicas must trigger Phase 2 activation");
+                assert_eq!(action.next, SuperblockWireVersions::new(old, new).unwrap());
+                assert_eq!(
+                    states[i].phase(),
+                    UpgradePhase::Phase2Ready { target_ver: new }
+                );
+                world.kill(i);
+                let mut sb =
+                    Superblock::open_with_area(world.disk(i).dir(CLUSTER_META_DIR)).unwrap();
+                states[i].apply_to_superblock(&mut sb, action).unwrap();
+                assert_eq!(
+                    sb.wire_versions(),
+                    SuperblockWireVersions::new(old, new).unwrap()
+                );
+                drop(sb);
+                assert_eq!(states[i].emit_version(), new);
+                assert_eq!(states[i].phase(), UpgradePhase::Steady);
+                world.set_versions(i, v_new_only);
+                world.restart(i);
+                committed = commit_batches(&mut world, 4);
+            }
+        }
+    }
+
+    // Verify persisted Phase 2 wire versions survive a subsequent crash/restart
+    // and live writes continue with zero lost commits.
+    world.crash(0);
+    committed = commit_batches(&mut world, 4);
+    assert_eq!(
+        read_superblock_wire_versions(&*world.disk(0).dir(CLUSTER_META_DIR)).unwrap(),
+        Some(SuperblockWireVersions::new(old, new).unwrap())
+    );
+    world.restart(0);
+    world.settle(SETTLE).unwrap();
+    let report = world.check().unwrap_or_else(|f| panic!("{f}"));
+    assert_eq!(report.versions_refused, 0);
+    assert!(report.sent_at.get(&old).is_some_and(|&n| n > 0));
+    assert!(report.sent_at.get(&new).is_some_and(|&n| n > 0));
+    assert!(committed.0 >= 30);
+
+    // Advance min_supported_ver to N+1 and verify refusal of a stale N-only peer.
+    let stale_peer_caps = PeerWireCaps::new(old, old, old).unwrap();
+    for i in 0..3usize {
+        let min_action = states[i]
+            .advance_min_supported(new)
+            .unwrap()
+            .expect("min_supported_ver bump action");
+        world.kill(i);
+        let mut sb = Superblock::open_with_area(world.disk(i).dir(CLUSTER_META_DIR)).unwrap();
+        states[i].apply_to_superblock(&mut sb, min_action).unwrap();
+        drop(sb);
+        assert_eq!(
+            read_superblock_wire_versions(&*world.disk(i).dir(CLUSTER_META_DIR)).unwrap(),
+            Some(SuperblockWireVersions::new(new, new).unwrap())
+        );
+        let refusal = states[i]
+            .record_peer_caps(((i + 1) % 3) as u16, stale_peer_caps)
+            .unwrap_err();
+        assert_eq!(
+            refusal,
+            WireVersionRefusal::PeerTooOld {
+                peer_max: old,
+                min_supported: new,
+            }
+        );
+        assert_eq!(refusal.refusal_code(), RefusalCode::Unsupported);
+        world.restart(i);
+    }
+
+    // Also verify on ClusterWorld links that a peer speaking only `old` is
+    // refused by peers requiring `new` while the upgraded quorum keeps writing.
+    world.kill(2);
+    world.set_versions(2, v_old_only);
+    world.restart(2);
+    commit_batches(&mut world, 3);
+    world.advance(1_000 * MS);
+    commit_batches(&mut world, 3);
+    assert!(
+        world.report().versions_refused > 0,
+        "stale v{old} peer must be refused once group requires v{new}"
+    );
+}
+
+#[derive(Default)]
+struct RecordingObserver {
+    deltas: Mutex<Vec<CommittedDelta>>,
+    lags: Mutex<Vec<(u64, u64)>>,
+}
+
+impl WalObserver for RecordingObserver {
+    fn on_event(&self, event: ObserverEvent) {
+        match event {
+            ObserverEvent::Delta(delta) => {
+                self.deltas
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(delta);
+            }
+            ObserverEvent::ObserverLagged {
+                missed_from_cursor,
+                current_cursor,
+            } => {
+                self.lags
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((missed_from_cursor, current_cursor));
+            }
+        }
+    }
+}
+
+#[test]
+fn stalled_wal_observer_never_blocks_commits_reports_lag_and_catches_up_without_loss() {
+    let mut world = World::new(
+        Ledger,
+        SimConfig {
+            seed: 149,
+            ..SimConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Attach a small fixed-capacity tap (4 slots) to the hot partition engine.
+    let tap = Arc::new(BoundedObserverTap::new(4));
+    world
+        .engine_mut()
+        .set_observer(Some(Arc::clone(&tap) as Arc<dyn WalObserver>));
+
+    let collector = Arc::new(RecordingObserver::default());
+    let reader = StateCatchUpReader::new(world.engine().reader().unwrap());
+    let mut driver = ObserverCatchUpDriver::new(
+        Arc::clone(&tap),
+        Box::new(reader),
+        Arc::clone(&collector) as Arc<dyn WalObserver>,
+        ObserverConfig {
+            ring_capacity: 4,
+            catch_up_batch_size: 7,
+            ..ObserverConfig::default()
+        },
+    );
+
+    let accounts: [&[u8]; 4] = [b"alice", b"bob", b"carol", b"dave"];
+    let mut expected_balances: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+
+    // Phase A: active observer drains live commits 1..=20 cleanly.
+    let start_ns = world.clock().now();
+    for i in 1..=20u64 {
+        let acct = accounts[(i as usize) % accounts.len()];
+        let amount = i * 10;
+        let tok = world.command(acct, None, Command::Deposit(amount));
+        let outcomes = world.settle();
+        assert!(matches!(
+            outcomes.as_slice(),
+            [(t, Outcome::Accepted { .. })] if *t == tok
+        ));
+        *expected_balances.entry(acct.to_vec()).or_insert(0) += amount;
+        let drain = driver.drain_until_idle(32).unwrap();
+        assert_eq!(drain.lag_events, 0);
+    }
+    let active_elapsed_ns = world.clock().now().saturating_sub(start_ns);
+    assert_eq!(driver.delivered_through(), 20);
+
+    // Phase B: observer stalls completely (zero polls!) while 60 more commits
+    // (15x ring capacity) hammer the partition hot path.
+    let stall_start_ns = world.clock().now();
+    for i in 21..=80u64 {
+        let acct = accounts[(i as usize) % accounts.len()];
+        let amount = i * 10;
+        let tok = world.command(acct, None, Command::Deposit(amount));
+        let outcomes = world.settle();
+        assert!(matches!(
+            outcomes.as_slice(),
+            [(t, Outcome::Accepted { .. })] if *t == tok
+        ));
+        *expected_balances.entry(acct.to_vec()).or_insert(0) += amount;
+    }
+    let stalled_elapsed_ns = world.clock().now().saturating_sub(stall_start_ns);
+
+    // Hot-path commit latency/progress is unaffected by the stalled observer:
+    // average simulated time per commit stays identical to the active baseline.
+    let active_per_commit = active_elapsed_ns / 20;
+    let stalled_per_commit = stalled_elapsed_ns / 60;
+    assert!(
+        stalled_per_commit <= active_per_commit.saturating_mul(2).max(1),
+        "stalled observer slowed commits: active={active_per_commit}ns/op stalled={stalled_per_commit}ns/op"
+    );
+
+    let tap_stats = tap.stats();
+    assert!(tap_stats.lagged);
+    assert_eq!(tap_stats.queued, 4);
+    assert_eq!(tap_stats.dropped, 56);
+    assert_eq!(tap_stats.missed_from_cursor, Some(25));
+    assert_eq!(tap_stats.latest_cursor, 80);
+
+    // Phase C: observer wakes up, drains buffered prefix 21..=24, receives
+    // ObserverLagged(25..=80), and catches up cleanly in pages of 7.
+    let catch_up_stats = driver.drain_until_idle(256).unwrap();
+    assert_eq!(catch_up_stats.live_deltas, 4);
+    assert_eq!(catch_up_stats.lag_events, 1);
+    assert_eq!(catch_up_stats.catch_up_deltas, 56);
+    assert_eq!(catch_up_stats.delivered_through, 80);
+    assert!(!driver.is_catching_up());
+    assert!(!tap.is_lagged());
+
+    // Phase D: live streaming resumes cleanly for commits 81..=90 with zero
+    // additional lag.
+    for i in 81..=90u64 {
+        let acct = accounts[(i as usize) % accounts.len()];
+        let amount = i * 10;
+        let tok = world.command(acct, None, Command::Deposit(amount));
+        let outcomes = world.settle();
+        assert!(matches!(
+            outcomes.as_slice(),
+            [(t, Outcome::Accepted { .. })] if *t == tok
+        ));
+        *expected_balances.entry(acct.to_vec()).or_insert(0) += amount;
+        let post = driver.drain_until_idle(32).unwrap();
+        assert_eq!(post.lag_events, 0);
+        assert_eq!(post.delivered_through, i);
+    }
+
+    // Verify every committed cursor 1..=90 was received in strict order with
+    // zero gaps, zero duplicates, and exact plaintext state reconstruction.
+    let deltas = collector
+        .deltas
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let cursors: Vec<u64> = deltas.iter().map(|d| d.cursor).collect();
+    assert_eq!(cursors, (1..=90u64).collect::<Vec<_>>());
+
+    let lags = collector
+        .lags
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert!(
+        lags.contains(&(25, 80)),
+        "expected lag (25, 80), got {lags:?}"
+    );
+
+    let mut replayed_balances: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+    let ledger = Ledger;
+    for delta in &deltas {
+        let ctx = CodecCtx::new(
+            0,
+            &delta.key,
+            Position {
+                partition: 0,
+                lsn: delta.lsn(),
+            },
+        );
+        for fact_bytes in &delta.facts {
+            match ledger.decode_fact(fact_bytes, &ctx).unwrap() {
+                DecodeOutcome::Value(Fact::Deposited(amount)) => {
+                    *replayed_balances.entry(delta.key.to_vec()).or_insert(0) += amount;
+                }
+                other => panic!("unexpected fact decoded during observer replay: {other:?}"),
+            }
+        }
+    }
+    assert_eq!(replayed_balances, expected_balances);
+    for (acct, bal) in &expected_balances {
+        assert_eq!(world.engine().state().balance(acct), *bal);
+    }
+
+    world.check().unwrap();
+}
+
+#[test]
+fn causal_command_metadata_and_decrypted_state_catch_up_reader() {
+    let sim_clock = SimClock::new(1_700_000_000_000_000_000);
+    let disk = SimDisk::new(1490, sim_clock.clone());
+    let wal = Wal::open(disk.dir("wal"), WalConfig::default()).unwrap();
+    let mut engine: Engine<Ledger, u64, ()> = Engine::open(
+        Arc::new(Ledger),
+        (),
+        Box::new(wal),
+        None,
+        EngineConfig::default(),
+    )
+    .unwrap();
+    engine.set_time(Timestamp(1_700_000_000_000_000_000));
+
+    let tap = Arc::new(BoundedObserverTap::new(16));
+    engine.set_observer(Some(Arc::clone(&tap) as Arc<dyn WalObserver>));
+
+    let mut hlc = HlcClock::new(5);
+    let ns = NamespaceId::new(42);
+    let node = NodeId::new(5);
+    let env = CausalEnvelope::new(ns, hlc.tick(1_700_000_000_000), node, 1, [0x11; 32], None);
+    let causal = CausalCommand::new(env, Command::Deposit(250));
+    engine.command_causal(1, &Caller::key(b"acct-1"), None, causal, Promise::Durable);
+    let mut got = None;
+    for _ in 0..1_000 {
+        engine.set_time(Timestamp(sim_clock.now()));
+        engine.tick();
+        if let Some(pair) = engine.next_outcome() {
+            got = Some(pair);
+        }
+        if engine.is_idle() && got.is_some() {
+            break;
+        }
+        sim_clock.advance(25_000);
+    }
+    let (tok, outcome) = got.expect("causal command outcome");
+    assert_eq!(tok, 1);
+    let lsn = match outcome {
+        Outcome::Accepted { position, .. } => position.lsn,
+        other => panic!("expected Accepted, got {other:?}"),
+    };
+    assert_eq!(engine.last_envelope(), Some(env));
+    assert_eq!(engine.envelope_at(lsn), Some(env));
+
+    // Tap received the plaintext delta carrying the exact CausalEnvelope fields.
+    match tap.poll() {
+        Some(ObserverEvent::Delta(delta)) => {
+            assert_eq!(delta.cursor, lsn.0);
+            assert_eq!(delta.namespace_id, ns);
+            assert_eq!(delta.hlc_ts, env.hlc_ts);
+            assert_eq!(delta.schema_ver, ENVELOPE_SCHEMA_VER);
+            assert_eq!(delta.envelope, Some(env));
+            assert_eq!(delta.key.as_ref(), b"acct-1");
+        }
+        other => panic!("expected Delta with causal envelope, got {other:?}"),
+    }
+
+    // Exercise StateCatchUpReader with a custom PayloadDecryptor callback and a
+    // zr-state MemStore StateVersion range scan.
+    let table = TableId(1);
+    let mut mem = MemStore::new(&[TableSpec::records(table, "obs")]);
+    {
+        let writer = mem.record(Lsn(1)).unwrap();
+        // Store XOR-masked bytes to verify decryptor invocation on state scan.
+        let masked: Vec<u8> = b"plaintext-val".iter().map(|b| b ^ 0x5A).collect();
+        writer.put(table, b"k1", &masked);
+    }
+    let version = mem.publish().unwrap();
+
+    struct XorDecryptor(u8);
+    impl PayloadDecryptor for XorDecryptor {
+        fn decrypt(
+            &self,
+            _cursor: u64,
+            _namespace_id: NamespaceId,
+            _key: &[u8],
+            ciphertext: &[u8],
+        ) -> Result<Vec<u8>, String> {
+            Ok(ciphertext.iter().map(|b| b ^ self.0).collect())
+        }
+    }
+
+    let mut catch_up = StateCatchUpReader::new(engine.reader().unwrap())
+        .with_state_version(version)
+        .with_default_namespace(ns)
+        .with_decryptor(Arc::new(XorDecryptor(0x5A)));
+    assert_eq!(catch_up.state_position(), Some(Lsn(1)));
+    let (scanned, complete) = catch_up
+        .scan_state_range(table, KeyRange::all(), 16)
+        .unwrap();
+    assert!(complete);
+    assert_eq!(
+        scanned,
+        vec![(
+            Bytes::from_static(b"k1"),
+            Bytes::from_static(b"plaintext-val")
+        )]
+    );
+    let batch = catch_up.read_batch(1, None, 10).unwrap();
+    assert_eq!(batch.deltas.len(), 1);
+    assert_eq!(batch.deltas[0].cursor, 1);
+    assert_eq!(batch.deltas[0].namespace_id, ns);
+    assert!(batch.caught_up);
+}

@@ -291,12 +291,19 @@
 mod carrier;
 mod client;
 mod config;
+pub mod envelope;
 pub mod frame;
 pub mod sealed_frame;
 
 pub use carrier::{ABANDONED, REFUSED_STREAM, WireCarrier};
 pub use client::{ClientCodec, ClientConfig, ClientError, ClientEvent};
 pub use config::WireConfig;
+pub use envelope::{
+    CAUSAL_ENVELOPE_FRAME, CausalEnvelope, ENVELOPE_HEADER_LEN, ENVELOPE_MAGIC, ENVELOPE_MAX_LEN,
+    ENVELOPE_MIN_LEN, ENVELOPE_SCHEMA_VER, EnvelopeDecodeError, MAX_ENVELOPE_SCHEMA_VER,
+    WireVersionCheckError, WireVersionPolicy, check_peer_wire_version,
+    decode_causal_envelope_frame, put_causal_envelope_frame,
+};
 pub use frame::{
     Attached, ClientFrame, Direction, Frame, FrameDecoder, FrameError, FrameLimits, OutboundBatch,
 };

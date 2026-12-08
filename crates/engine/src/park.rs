@@ -13,6 +13,7 @@ use bytes::Bytes;
 use zr_core::{App, IdemKey, Lsn, Mark, Promise, Timestamp, hash64};
 
 use crate::engine::{Caller, Judgement};
+use crate::observer::CommandMeta;
 
 pub(crate) const NONE: u32 = u32::MAX;
 
@@ -26,6 +27,7 @@ pub(crate) enum Request<A: App, T> {
         token: T,
         idem: Option<IdemKey>,
         command: A::Command,
+        meta: Option<Box<CommandMeta>>,
         promise: Promise,
     },
     /// The point its answer waits for is the one `promise` names.
@@ -630,6 +632,7 @@ mod tests {
             token: n,
             idem: None,
             command: n,
+            meta: None,
             promise: Promise::Durable,
         }
     }

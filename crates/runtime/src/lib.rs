@@ -171,6 +171,7 @@ mod held;
 pub mod ingress;
 mod links;
 mod load;
+pub mod observer;
 mod partition;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub mod rdma;
@@ -235,6 +236,14 @@ pub use links::message_class_for_tag;
 pub use links::{
     Inbound, KeyPlacement, LinkConfig, LinkRefusal, LinkRefused, LinkSecurity, LinkStats,
     LinkStream, PeerLinks, RdmaConfig, RdmaMode, RdmaPoll, TcpLinks, Unanswered,
+};
+pub use observer::{
+    BoundedObserverTap, CatchUpBatch, CatchUpError, CommittedDelta,
+    DEFAULT_OBSERVER_CATCH_UP_BATCH, DEFAULT_OBSERVER_POLL_INTERVAL,
+    DEFAULT_OBSERVER_RING_CAPACITY, NoopDecryptor, ObserverCatchUp, ObserverCatchUpDriver,
+    ObserverConfig, ObserverDrainStats, ObserverEvent, ObserverReceiver, ObserverSender,
+    ObserverStepOutcome, ObserverTapStats, ObserverWorker, PayloadDecryptor, StateCatchUpReader,
+    WalObserver, catch_up_all, observer_channel,
 };
 pub use resident::{
     IDLE_POLL_EVERY, PartitionWake, PathCounts, PollMode, Resident, ResidentClose, ResidentExit,

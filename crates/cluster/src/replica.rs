@@ -58,11 +58,11 @@ use bytes::Bytes;
 use zr_base::{Rng, crc32c};
 use zr_core::record::{IncarnationBody, RECORD_FLAG_INCARNATION, RecordView};
 use zr_core::{Lsn, Nanos, PartitionId, Promise, Records, Refusal, RefusalCode, Timestamp};
-use zr_wal::SuperblockState;
 use zr_wal::batch::{
     BATCH_HEADER, BatchHeader, BatchMark, batch_header_hash_for, batch_len, batch_records,
     decode_batch_header, encode_batch,
 };
+use zr_wal::{SuperblockState, SuperblockWireVersions};
 
 use crate::blob::BlobWholeQuestion;
 
@@ -77,7 +77,10 @@ use crate::members::{
     encode_incarnation_entry_batch, encode_marked_batch, header_hash, parse_incarnation_batch_body,
     parse_marked_batch_body, plan_member_change,
 };
-use crate::message::{Body, MarkedHeader, Message, StorePosition};
+use crate::message::{Body, MarkedHeader, Message, StorePosition, Versions};
+use crate::rolling_upgrade::{
+    PeerWireCaps, RollingUpgradeState, SuperblockUpgradeAction, WireVersionRefusal,
+};
 
 /// What a replica is doing.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1608,6 +1611,9 @@ pub struct Replica {
     /// Incarnation and decision time (wall-clock milliseconds) of the log's
     /// base, derived from the snapshot list passed to [`Replica::note_time`].
     base_incarnation: (u32, u64),
+    /// Two-phase rolling upgrade state tracking peer wire capabilities and
+    /// superblock wire version activation.
+    rolling_upgrade: RollingUpgradeState,
     counters: Counters,
 }
 
@@ -1845,6 +1851,13 @@ impl Replica {
         };
         let durable_record = record.clone();
         let durable_notice_bytes = notice_bytes.clone();
+        let rolling_upgrade = RollingUpgradeState::new(
+            config.replica,
+            Versions::KNOWN.highest(),
+            SuperblockWireVersions::DEFAULT,
+            members.iter().map(|m| m.node),
+        )
+        .expect("default wire versions fit KNOWN");
         let mut r = Replica {
             record,
             durable_record,
@@ -1990,6 +2003,7 @@ impl Replica {
             wall_ms: 0,
             noted: None,
             base_incarnation: (0, 0),
+            rolling_upgrade,
             counters: Counters::default(),
             cfg: config,
         };
@@ -4686,6 +4700,9 @@ impl Replica {
         self.not_exposed_noted = None;
         self.leadership_transfer = None;
         self.reset_tables_for_members(now);
+        let _ = self
+            .rolling_upgrade
+            .set_active_members(self.members.iter().map(|m| m.node));
         // R8: view belongs to the epoch and may be lower than the old epoch's view.
         self.view = self.record.first_view;
         self.log_view = self.record.first_view;
@@ -6756,6 +6773,79 @@ impl Replica {
     /// once `peer` has been removed from the group and its link closed).
     pub fn clear_peer_version(&mut self, peer: u16) {
         self.v1_peers.remove(&peer);
+        self.rolling_upgrade.clear_peer_caps(peer);
+    }
+
+    /// Initializes the replica's two-phase rolling upgrade state from the
+    /// persisted superblock wire versions and this binary's highest supported
+    /// wire version.
+    pub fn init_rolling_upgrade(
+        &mut self,
+        max_supported_ver: u16,
+        persisted: SuperblockWireVersions,
+    ) -> Result<(), WireVersionRefusal> {
+        self.rolling_upgrade = RollingUpgradeState::new(
+            self.cfg.replica,
+            max_supported_ver,
+            persisted,
+            self.members.iter().map(|m| m.node),
+        )?;
+        Ok(())
+    }
+
+    /// Returns a read-only view of this replica's rolling-upgrade state.
+    pub fn rolling_upgrade(&self) -> &RollingUpgradeState {
+        &self.rolling_upgrade
+    }
+
+    /// Returns the wire capabilities advertised by this replica.
+    pub fn wire_caps(&self) -> PeerWireCaps {
+        self.rolling_upgrade.local_caps()
+    }
+
+    /// Returns the currently active outbound wire protocol version persisted in
+    /// the superblock.
+    pub fn active_wire_ver(&self) -> u16 {
+        self.rolling_upgrade.active_wire_ver()
+    }
+
+    /// Returns the minimum peer wire protocol version accepted by this replica.
+    pub fn min_supported_ver(&self) -> u16 {
+        self.rolling_upgrade.min_supported_ver()
+    }
+
+    /// Records `caps` advertised by `peer`, refusing peers below
+    /// `min_supported_ver` with [`WireVersionRefusal::PeerTooOld`].
+    ///
+    /// Also synchronizes [`Replica::set_peer_version`] with the negotiated link
+    /// version and returns `Ok(Some(SuperblockUpgradeAction))` once all active
+    /// replicas in the VSR group confirm a higher wire version for Phase 2
+    /// activation.
+    pub fn observe_peer_wire_caps(
+        &mut self,
+        peer: u16,
+        caps: PeerWireCaps,
+    ) -> Result<Option<SuperblockUpgradeAction>, WireVersionRefusal> {
+        let negotiated = self.rolling_upgrade.check_peer(caps)?;
+        let action = self.rolling_upgrade.record_peer_caps(peer, caps)?;
+        self.set_peer_version(peer, negotiated);
+        Ok(action)
+    }
+
+    /// Confirms that `persisted` wire version bounds have been durably written
+    /// to both copies of this replica's superblock.
+    pub fn confirm_wire_versions_persisted(&mut self, persisted: SuperblockWireVersions) {
+        self.rolling_upgrade.confirm_superblock_persisted(persisted);
+    }
+
+    /// Requests advancing the persisted `min_supported_ver` up to
+    /// [`Replica::active_wire_ver`], returning a [`SuperblockUpgradeAction`]
+    /// when a superblock write is needed.
+    pub fn advance_min_supported_ver(
+        &mut self,
+        new_min: u16,
+    ) -> Result<Option<SuperblockUpgradeAction>, WireVersionRefusal> {
+        self.rolling_upgrade.advance_min_supported(new_min)
     }
 
     /// Returns a live snapshot of this replica's unsynced replicated-memory

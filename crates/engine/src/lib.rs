@@ -42,6 +42,7 @@ mod idem;
 pub mod idem_ttl;
 mod load;
 mod member;
+mod observer;
 mod park;
 mod part;
 mod pins;
@@ -74,6 +75,12 @@ pub use idem_ttl::{
 #[doc(hidden)]
 pub use load::{LoadJob, Residency};
 pub use member::{Member, MemberStats};
+pub use observer::{
+    BoundedObserverTap, CatchUpBatch, CatchUpError, CausalCommand, CommandMeta, CommittedDelta,
+    NoopDecryptor, ObserverCatchUp, ObserverEvent, ObserverReceiver, ObserverSender,
+    ObserverTapStats, PayloadDecryptor, StateCatchUpReader, WalObserver, catch_up_all,
+    observer_channel,
+};
 pub use part::Core;
 pub use pins::{
     BlobPinFollower, BlobPins, MissingBlob, RECENT_MISSING, SharedBlobStore, WantOutcome, Wanted,
@@ -84,3 +91,4 @@ pub use zr_state::{
     DiskTimerWheel, DrainReport, TIMER_TABLE_ID, TimerBudgetConfig, TimerRecord, TimerWheelConfig,
     timer_table_spec,
 };
+pub use zr_wal::{CausalEnvelope, EnvelopeDecodeError};

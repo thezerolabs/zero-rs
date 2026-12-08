@@ -21,6 +21,7 @@ use zr_core::{
     StateVersion, SubscriptionEnd, TableId, TableSpec, Timer, TimerPlan, Timestamp, limits,
 };
 use zr_state::TimerBudgetConfig;
+use zr_wal::CausalEnvelope;
 
 use crate::catchup::{
     CHECK_BIT, CatchUp, CaughtUp, EndAt, Job, Jobs, MAX_PASSES, Part, SPLICE_MAX,
@@ -30,6 +31,10 @@ use crate::error::EngineError;
 use crate::gather::Gather;
 use crate::idem::Place as IdemPlace;
 use crate::load::{HINT, LoadJob, Residency, Shape};
+use crate::observer::{
+    CausalCommand, CommandMeta, CommittedDelta, EnvelopeHistory, ObserverEvent, WalObserver,
+    delta_from_record_bytes,
+};
 use crate::park::{NONE, Park, Request};
 use crate::part::{Breach, Breaches, Core, Stamps, TimerOp, Writing};
 use crate::subs::Subs;
@@ -1312,6 +1317,17 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     taken: u64,
     pushes: usize,
     commits: VecDeque<Commit<A>>,
+    /// Optional non-blocking observer notified once decided records become
+    /// durable. `None` incurs zero allocations on the hot path.
+    observer: Option<Arc<dyn WalObserver>>,
+    /// Plaintext committed deltas awaiting durability before delivery to
+    /// [`Self::observer`]. Remains empty (zero allocations) when no observer
+    /// is installed.
+    observer_pending: VecDeque<CommittedDelta>,
+    /// Most recent causal envelope attached to an accepted command, if any.
+    last_envelope: Option<CausalEnvelope>,
+    /// Lazily allocated bounded index of recent per-LSN causal envelopes.
+    envelopes: Option<Box<EnvelopeHistory>>,
     /// The system records written since [`Engine::watch_system`], until
     /// [`Engine::next_system`] hands each out once it is durable.
     system_out: VecDeque<SystemApplied>,
@@ -1555,6 +1571,10 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             taken: 0,
             pushes: 0,
             commits: VecDeque::new(),
+            observer: None,
+            observer_pending: VecDeque::new(),
+            last_envelope: None,
+            envelopes: None,
             system_out: VecDeque::new(),
             subs: Subs::with_rule(cfg.partition_rule),
             mem_subs: Subs::with_rule(cfg.partition_rule),
@@ -1603,6 +1623,32 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// The hooks.
     pub fn hooks(&mut self) -> &mut H {
         &mut self.hooks
+    }
+
+    /// Installs or clears the non-blocking [`WalObserver`] notified after
+    /// records become durable.
+    pub fn set_observer(&mut self, observer: Option<Arc<dyn WalObserver>>) {
+        if observer.is_none() {
+            self.observer_pending.clear();
+        }
+        self.observer = observer;
+    }
+
+    /// Returns the currently installed [`WalObserver`], if any.
+    pub fn observer(&self) -> Option<&Arc<dyn WalObserver>> {
+        self.observer.as_ref()
+    }
+
+    /// Returns the [`CausalEnvelope`] attached to the most recently accepted
+    /// causal command, if any.
+    pub fn last_envelope(&self) -> Option<CausalEnvelope> {
+        self.last_envelope
+    }
+
+    /// Looks up the [`CausalEnvelope`] attached to the command committed at
+    /// `lsn`, if retained in the bounded envelope history.
+    pub fn envelope_at(&self, lsn: Lsn) -> Option<CausalEnvelope> {
+        self.envelopes.as_deref().and_then(|hist| hist.get(lsn))
     }
 
     /// The `(floor, chain_hash, has_chain)` recorded when this engine opened,
@@ -2009,6 +2055,36 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         command: A::Command,
         promise: Promise,
     ) {
+        self.command_with_meta(token, caller, idem, command, None, promise);
+    }
+
+    /// Decides a [`CausalCommand`], attaching its [`CausalEnvelope`] metadata
+    /// so committed deltas and [`Engine::envelope_at`] preserve causal context
+    /// without altering legacy `0.2.0`/`0.3.0` WAL records.
+    pub fn command_causal(
+        &mut self,
+        token: T,
+        caller: &Caller<'_>,
+        idem: Option<IdemKey>,
+        causal: CausalCommand<A::Command>,
+        promise: Promise,
+    ) {
+        let meta = causal.meta();
+        self.command_with_meta(token, caller, idem, causal.command, Some(meta), promise);
+    }
+
+    /// Decides a command under `promise`, optionally attaching [`CommandMeta`].
+    ///
+    /// Passing `meta: None` incurs zero heap allocations on the warm path.
+    pub fn command_with_meta(
+        &mut self,
+        token: T,
+        caller: &Caller<'_>,
+        idem: Option<IdemKey>,
+        command: A::Command,
+        meta: Option<CommandMeta>,
+        promise: Promise,
+    ) {
         self.check();
         // A poisoned engine is stopped by now, and stays poisoned: the
         // call below refuses the command and runs nothing of the
@@ -2037,11 +2113,12 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                     token,
                     idem,
                     command,
+                    meta: meta.map(Box::new),
                     promise,
                 },
             );
         } else {
-            self.decide(token, caller, idem, command, promise);
+            self.decide(token, caller, idem, command, meta.map(Box::new), promise);
         }
         self.inside = poisoned;
     }
@@ -2147,6 +2224,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         caller: &Caller<'_>,
         idem: Option<IdemKey>,
         command: A::Command,
+        meta: Option<Box<CommandMeta>>,
         promise: Promise,
     ) -> Option<(Aside, Request<A, T>)> {
         let at = Point::of(promise);
@@ -2213,6 +2291,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                     token,
                     idem,
                     command,
+                    meta,
                     promise,
                 },
             ));
@@ -2291,6 +2370,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                         token,
                         idem,
                         command,
+                        meta,
                         promise,
                     },
                 ));
@@ -2323,6 +2403,14 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         );
         self.publish(caller.key, position);
         self.apply_subscription_ends(lsn);
+        let envelope = meta.as_deref().map(|m| m.envelope);
+        if let Some(env) = envelope {
+            self.last_envelope = Some(env);
+            self.envelopes
+                .get_or_insert_with(Box::default)
+                .insert(lsn, env);
+        }
+        self.stage_observer_delta(lsn, caller.key, envelope);
         self.keep_for_hooks(lsn, caller.key);
         None
     }
@@ -5207,6 +5295,15 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         self.sub_ends = ends;
     }
 
+    fn stage_observer_delta(&mut self, lsn: Lsn, key: &[u8], envelope: Option<CausalEnvelope>) {
+        if self.observer.is_none() || self.building.is_empty() {
+            return;
+        }
+        let record_bytes = self.building.get(self.building.len() - 1);
+        let delta = delta_from_record_bytes(lsn, self.cfg.partition, key, record_bytes, envelope);
+        self.observer_pending.push_back(delta);
+    }
+
     fn keep_for_hooks(&mut self, lsn: Lsn, key: &[u8]) {
         if H::AFTER_COMMIT {
             let facts = std::mem::take(&mut self.facts);
@@ -5222,6 +5319,17 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         while self.commits.front().is_some_and(|c| c.lsn <= self.durable) {
             if let Some(c) = self.commits.pop_front() {
                 self.hooks.after_commit(c.lsn, &c.key, &c.facts);
+            }
+        }
+        if let Some(observer) = &self.observer {
+            while self
+                .observer_pending
+                .front()
+                .is_some_and(|d| d.cursor <= self.durable.0)
+            {
+                if let Some(delta) = self.observer_pending.pop_front() {
+                    observer.on_event(ObserverEvent::Delta(delta));
+                }
             }
         }
     }
@@ -5361,6 +5469,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         };
         self.publish(key, position);
         self.apply_subscription_ends(lsn);
+        self.stage_observer_delta(lsn, key, None);
         self.keep_for_hooks(lsn, key);
         true
     }
@@ -5559,6 +5668,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         self.change = None;
         self.gather.end();
         self.commits.clear();
+        self.observer_pending.clear();
         // Every request set aside is refused, and the one whose run was cut
         // short by a panic; a timer's command is dropped. None of them was
         // decided, so the refusal reveals nothing.
@@ -6541,6 +6651,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 token,
                 idem: Some(idem),
                 command,
+                meta,
                 promise,
             } => {
                 let scope = (!self.scope.is_empty()).then_some(&self.scope[..]);
@@ -6550,6 +6661,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                         token,
                         idem: Some(idem),
                         command,
+                        meta,
                         promise,
                     },
                     None => return,
@@ -6691,10 +6803,11 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 token,
                 idem,
                 command,
+                meta,
                 promise,
             } => {
                 self.take_scope(caller, idem.is_some());
-                self.decide(token, caller, idem, command, promise)
+                self.decide(token, caller, idem, command, meta, promise)
             }
             Request::Query {
                 token,

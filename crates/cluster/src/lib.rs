@@ -71,6 +71,7 @@ mod members;
 mod message;
 mod replica;
 mod replicated;
+mod rolling_upgrade;
 
 pub use blob::{
     BlobBody, BlobConfig, BlobCopier, BlobCounters, BlobDone, BlobMembers, BlobMessage, BlobName,
@@ -106,6 +107,10 @@ pub use replica::{
     Replica, Role, TransferError, TransferStatus,
 };
 pub use replicated::{Bounded, Feed, OpenReader, ReadPoint, ReplicatedLog, replicated};
+pub use rolling_upgrade::{
+    PEER_WIRE_CAPS_LEN, PeerWireCaps, RollingUpgradeState, SuperblockUpgradeAction, UpgradePhase,
+    WireVersionRefusal,
+};
 
 /// Plans leadership transfers to spread partition primaries evenly across
 /// eligible nodes using [`zr_core::placement::preferred_leaders`].

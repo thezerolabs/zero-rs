@@ -20,8 +20,8 @@ use zr_core::{
 use zr_engine::{
     BlobPinFollower, BlobPins, CatchUpFollower, Core, Durability, Engine, EngineConfig,
     EngineError, EngineStats, LineRun, MissingBlob, Outcome, Replica, Residency, RunHistory,
-    SharedBlobStore, SharedView, SinkFollower, SinkLead, ViewFollower, view_checkpoint, view_get,
-    view_scan,
+    SharedBlobStore, SharedView, SinkFollower, SinkLead, ViewFollower, WalObserver,
+    view_checkpoint, view_get, view_scan,
 };
 use zr_io::{Clock, Dir, StdOptions, SystemClock};
 use zr_state::cache::BlockCache;
@@ -83,6 +83,7 @@ pub struct Builder<A: App, H: Hooks<A> = ()> {
     sinks: Vec<MakeSink>,
     blobs: Option<Box<dyn BlobStore>>,
     clock: Arc<dyn Clock>,
+    observer: Option<Arc<dyn WalObserver>>,
     group: Option<GroupSetup<H>>,
 }
 
@@ -183,6 +184,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             sinks: self.sinks,
             blobs: self.blobs,
             clock: self.clock,
+            observer: self.observer,
             group: self.group.map(|g| GroupSetup {
                 cfg: g.cfg,
                 links: g.links,
@@ -285,6 +287,13 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         self
     }
 
+    /// Attaches a non-blocking plaintext [`WalObserver`] notified once records
+    /// become durable on each partition engine.
+    pub fn observer(mut self, observer: Arc<dyn WalObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
     /// Opens every partition, replays what has to be replayed, and starts
     /// the threads.
     pub fn start(self) -> Result<Runtime<A>, RuntimeError> {
@@ -307,6 +316,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             mut sinks,
             blobs,
             clock,
+            observer,
             group,
         } = self;
         let bad = |why: &str| Err(RuntimeError::Config(why.to_string()));
@@ -588,6 +598,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 let app_for_part = app.clone();
                 let pins_for_part = pins.clone();
                 let disk_for_part = disk_ctx.clone();
+                let observer_for_part = observer.clone();
                 let request_queue = cfg.request_queue;
                 let profile = cfg.profile;
                 let bell = cfg.bell;
@@ -617,6 +628,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                                 pins_for_part.as_deref(),
                                 request_queue,
                                 disk_for_part.as_ref(),
+                                observer_for_part,
                             )?;
                             let touch_note = touch_local(before, huge_pages);
                             Ok((engine, rx, meta, touch_note))
@@ -707,6 +719,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                     pins.as_deref(),
                     cfg.request_queue,
                     disk_ctx.as_ref(),
+                    observer.clone(),
                 )?;
                 unspawned.push((engine, rx));
                 (meta, None)
@@ -1339,6 +1352,7 @@ fn open_partition_state<A: App, H: Hooks<A>>(
     pins: Option<&BlobPins>,
     request_queue: usize,
     disk_ctx: Option<&DiskOpenCtx>,
+    observer: Option<Arc<dyn WalObserver>>,
 ) -> Result<OpenedPart<A, H>, RuntimeError> {
     let failed = |error| RuntimeError::Partition { partition, error };
     let mut log = storage.log(partition)?;
@@ -1513,6 +1527,7 @@ fn open_partition_state<A: App, H: Hooks<A>>(
         let mut engine: Engine<A, Stamped<A>, H> =
             Engine::from_core(engine_core, partition_hooks, log, engine_cfg).map_err(failed)?;
         engine.set_time(swept);
+        engine.set_observer(observer);
         if let Some(pins) = pins {
             pins.publish(partition, engine.assigned().next(), engine.now());
         }
@@ -1567,6 +1582,7 @@ fn open_partition_state<A: App, H: Hooks<A>>(
     )
     .map_err(failed)?;
     engine.set_time(swept);
+    engine.set_observer(observer);
     if let Some(pins) = pins {
         pins.publish(partition, engine.assigned().next(), engine.now());
     }
@@ -1654,6 +1670,7 @@ impl<A: App> Runtime<A> {
             sinks: Vec::new(),
             blobs: None,
             clock: Arc::new(SystemClock::new()),
+            observer: None,
             group: None,
         }
     }

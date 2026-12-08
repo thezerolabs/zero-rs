@@ -262,6 +262,7 @@
 
 pub mod archive_hook;
 pub mod batch;
+pub mod envelope;
 mod format;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
@@ -292,12 +293,17 @@ pub use archive_hook::{
     WormArchiveSink, replay_archived_segments, replay_archived_segments_up_to,
 };
 pub use batch::{BatchError, BatchHeader, BatchMark, check_batch, encode_batch};
+pub use envelope::{
+    CausalEnvelope, ENVELOPE_HEADER_LEN, ENVELOPE_MAGIC, ENVELOPE_MAX_LEN, ENVELOPE_MIN_LEN,
+    ENVELOPE_SCHEMA_VER, EnvelopeDecodeError, MAX_ENVELOPE_SCHEMA_VER, decode_enveloped_record,
+    encode_enveloped_record, has_envelope_magic,
+};
 pub use format::LogSecret;
 pub use reader::{BatchInfo, WalReader};
 pub use superblock::{
     CopyStatus, GROUP_AREA_MAX, SUPERBLOCK_MARK_NAME, SUPERBLOCK_NAME, SUPERBLOCK_TWIN_NAME,
-    StoreKind, Superblock, SuperblockReport, SuperblockState, mark_superblock_recovering,
-    verify_superblock,
+    StoreKind, Superblock, SuperblockReport, SuperblockState, SuperblockWireVersions,
+    mark_superblock_recovering, read_superblock_wire_versions, verify_superblock,
 };
 pub use verify::{
     CopiedSegment, SegmentSummary, WalFinding, WalReport, drop_prepared_above_gap,

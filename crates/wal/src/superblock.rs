@@ -52,9 +52,92 @@ const UNDERSTOOD_AT: usize = 96;
 /// them, up to the checksum.
 const CARRIED_AT: usize = 2048;
 const CARRIED_LEN: usize = CRC_AT - CARRIED_AT;
+/// Magic prefix marking persisted [`SuperblockWireVersions`] inside the
+/// superblock's carried extension area (`bytes 2048..2060`).
+const WIRE_VERSIONS_MAGIC: [u8; 4] = *b"ZRWV";
+/// Byte length of the encoded [`SuperblockWireVersions`] record in the
+/// carried area: 4-byte magic + `u16` `min_supported_ver` + `u16`
+/// `active_wire_ver` + 4-byte CRC-32C.
+const WIRE_VERSIONS_LEN: usize = 12;
 /// The units a file of formats 1 to 3 was laid out on: its second copy
 /// starts at half its length, a power of two in this range.
 const OLD_UNITS: std::ops::RangeInclusive<u64> = 512..=65_536;
+
+/// Persisted VSR wire-protocol version bounds stored in the superblock for
+/// two-phase rolling upgrades.
+///
+/// Stored inside the superblock's forward-compatible carried area
+/// (`bytes 2048..2060`) under a magic-tagged CRC-32C record. When absent
+/// (such as in pre-existing `0.2.0`/`0.3.0` superblocks where those bytes are
+/// zero), [`Superblock::wire_versions`] returns [`Self::DEFAULT`]
+/// (`min_supported_ver = 1`, `active_wire_ver = 1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SuperblockWireVersions {
+    /// Minimum peer wire protocol version accepted by this replica.
+    pub min_supported_ver: u16,
+    /// Active wire protocol version emitted by the VSR group.
+    pub active_wire_ver: u16,
+}
+
+impl SuperblockWireVersions {
+    /// Default wire version bounds when not explicitly recorded in the
+    /// superblock (`min_supported_ver = 1`, `active_wire_ver = 1`).
+    pub const DEFAULT: SuperblockWireVersions = SuperblockWireVersions {
+        min_supported_ver: 1,
+        active_wire_ver: 1,
+    };
+
+    /// Constructs validated wire version bounds, returning `None` when
+    /// `min_supported_ver == 0` or `active_wire_ver < min_supported_ver`.
+    pub const fn new(
+        min_supported_ver: u16,
+        active_wire_ver: u16,
+    ) -> Option<SuperblockWireVersions> {
+        if min_supported_ver == 0 || active_wire_ver < min_supported_ver {
+            None
+        } else {
+            Some(SuperblockWireVersions {
+                min_supported_ver,
+                active_wire_ver,
+            })
+        }
+    }
+
+    /// Encodes these bounds into the front 12 bytes of a superblock carried
+    /// buffer (`carried.len() >= 12`).
+    pub fn encode_into_carried(self, carried: &mut [u8]) {
+        assert!(
+            carried.len() >= WIRE_VERSIONS_LEN,
+            "carried buffer too small for wire versions"
+        );
+        carried[0..4].copy_from_slice(&WIRE_VERSIONS_MAGIC);
+        carried[4..6].copy_from_slice(&self.min_supported_ver.to_le_bytes());
+        carried[6..8].copy_from_slice(&self.active_wire_ver.to_le_bytes());
+        let crc = crc32c(&carried[0..8]);
+        carried[8..12].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    /// Decodes wire version bounds from a superblock carried buffer, returning
+    /// `None` when no valid magic-tagged record is present.
+    pub fn decode_from_carried(carried: &[u8]) -> Option<SuperblockWireVersions> {
+        if carried.len() < WIRE_VERSIONS_LEN || carried[0..4] != WIRE_VERSIONS_MAGIC {
+            return None;
+        }
+        let stored = u32_at(carried, 8);
+        if crc32c(&carried[0..8]) != stored {
+            return None;
+        }
+        let min_supported_ver = u16::from_le_bytes([carried[4], carried[5]]);
+        let active_wire_ver = u16::from_le_bytes([carried[6], carried[7]]);
+        Self::new(min_supported_ver, active_wire_ver)
+    }
+}
+
+impl Default for SuperblockWireVersions {
+    fn default() -> SuperblockWireVersions {
+        Self::DEFAULT
+    }
+}
 
 /// State byte bit 0: replica is recovering.
 const STATE_RECOVERING: u8 = 1 << 0;
@@ -601,6 +684,8 @@ struct Plan {
     store: StoreKind,
     /// The group area written, or `None` for the one held.
     area: Option<Vec<u8>>,
+    /// The updated carried bytes written, or `None` for the ones held.
+    carried: Option<Vec<u8>>,
 }
 
 /// How an open treats what it finds.
@@ -691,6 +776,9 @@ pub struct Superblock {
     store: StoreKind,
     /// The store's byte for the next write.
     next_store: StoreKind,
+    /// Pending wire version bounds queued for the next write, if updated via
+    /// [`Superblock::set_wire_versions`].
+    next_wire_versions: Option<SuperblockWireVersions>,
     /// Whether both copies are known to be whole: the copy a write of one
     /// copy leaves as it is holds the relied-on fields held.
     both_whole: bool,
@@ -854,6 +942,7 @@ impl Superblock {
             state: *state,
             store,
             next_store: store,
+            next_wire_versions: None,
             both_whole: true,
             trusted: true,
             damaged_copy: false,
@@ -941,6 +1030,7 @@ impl Superblock {
             state: held.state,
             store: held.store,
             next_store: held.store,
+            next_wire_versions: None,
             both_whole: false,
             trusted: t > 0,
             damaged_copy: other.is_none(),
@@ -974,7 +1064,7 @@ impl Superblock {
         // before the other is written over.
         let mut steps = VecDeque::from([Step::SyncDir, Step::Sync(t_copy)]);
         if let Some(next) = next {
-            sb.plan_copy(&mut steps, next, sb.copy_of(next, &sb.state, None));
+            sb.plan_copy(&mut steps, next, sb.copy_of(next, &sb.state, None, None));
             steps.push_back(Step::Unmark);
         }
         sb.inner.plan = Some(Plan {
@@ -983,6 +1073,7 @@ impl Superblock {
             state: sb.state,
             store: sb.store,
             area: None,
+            carried: None,
         });
         while sb.inner.plan.is_some() {
             sb.write_step()?;
@@ -1005,7 +1096,7 @@ impl Superblock {
             .filter(|_| self.generation > 0)
         {
             let other = 1 - t_copy;
-            let bytes = self.copy_of(next, &self.state, None);
+            let bytes = self.copy_of(next, &self.state, None, None);
             self.inner.files[other] = Some(remake_file(&*dir, NAMES[other], &bytes, true)?);
             self.inner.fresh[other] = false;
             self.generation = next;
@@ -1048,6 +1139,7 @@ impl Superblock {
             state,
             store: StoreKind::BatchFiles,
             next_store: StoreKind::BatchFiles,
+            next_wire_versions: None,
             both_whole: false,
             trusted: false,
             damaged_copy: true,
@@ -1096,6 +1188,46 @@ impl Superblock {
     /// written. Only [`Superblock::open_with_area`] takes one from the disk.
     pub fn area(&self) -> &[u8] {
         &self.inner.area
+    }
+
+    /// Returns the persisted wire-protocol version bounds (`min_supported_ver`,
+    /// `active_wire_ver`), defaulting to [`SuperblockWireVersions::DEFAULT`]
+    /// (`(1, 1)`) when absent.
+    pub fn wire_versions(&self) -> SuperblockWireVersions {
+        SuperblockWireVersions::decode_from_carried(&self.inner.carried).unwrap_or_default()
+    }
+
+    /// Stages updated wire-protocol version bounds for the next superblock
+    /// write, which then writes both copies durably in turn.
+    ///
+    /// Fails with [`LogError::Io`] of kind [`io::ErrorKind::InvalidInput`] if
+    /// `versions.min_supported_ver == 0` or
+    /// `versions.active_wire_ver < versions.min_supported_ver`.
+    pub fn set_wire_versions(&mut self, versions: SuperblockWireVersions) -> Result<(), LogError> {
+        if SuperblockWireVersions::new(versions.min_supported_ver, versions.active_wire_ver)
+            .is_none()
+        {
+            return Err(refused(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "invalid superblock wire versions: min_supported_ver={}, active_wire_ver={}",
+                    versions.min_supported_ver, versions.active_wire_ver
+                ),
+            ));
+        }
+        self.next_wire_versions = Some(versions);
+        Ok(())
+    }
+
+    /// Atomically persists `versions` alongside the current [`SuperblockState`]
+    /// to both copies of the superblock, returning the new generation.
+    pub fn write_wire_versions(
+        &mut self,
+        versions: SuperblockWireVersions,
+    ) -> Result<u64, LogError> {
+        self.set_wire_versions(versions)?;
+        let state = self.state;
+        self.write(&state)
     }
 
     /// Records `state` as the next generation, and syncs it. Returns the
@@ -1176,8 +1308,17 @@ impl Superblock {
                 ),
             ));
         }
+        let next_carried = self.next_wire_versions.map(|wv| {
+            let mut c = self.inner.carried.clone();
+            wv.encode_into_carried(&mut c);
+            c
+        });
+        let carried_changed = next_carried
+            .as_deref()
+            .is_some_and(|c| c != self.inner.carried.as_slice());
         let one = self.both_whole
             && area.is_none()
+            && !carried_changed
             && !state.recovering
             && self.next_store == self.store
             && state.relied() == self.state.relied();
@@ -1188,7 +1329,7 @@ impl Superblock {
         // The two copies of a write of both share one mark.
         let mut steps = VecDeque::from([Step::Mark]);
         for generation in self.generation + 1..=last {
-            let bytes = self.copy_of(generation, state, area);
+            let bytes = self.copy_of(generation, state, area, next_carried.as_deref());
             self.plan_copy(&mut steps, generation, bytes);
         }
         steps.push_back(Step::Unmark);
@@ -1198,6 +1339,7 @@ impl Superblock {
             state: *state,
             store: self.next_store,
             area: area.map(<[u8]>::to_vec),
+            carried: next_carried,
         });
         Ok(())
     }
@@ -1233,6 +1375,10 @@ impl Superblock {
                 if let Some(area) = done.area {
                     self.inner.area = area;
                 }
+                if let Some(carried) = done.carried {
+                    self.inner.carried = carried;
+                }
+                self.next_wire_versions = None;
                 self.both_whole = true;
                 Ok(Some(done.generation))
             }
@@ -1241,14 +1387,20 @@ impl Superblock {
     }
 
     /// The bytes of the copy of `state` at `generation`, with the store's
-    /// byte of the next write, the carried area held, and `area` or the
-    /// group area held.
-    fn copy_of(&self, generation: u64, state: &SuperblockState, area: Option<&[u8]>) -> Vec<u8> {
+    /// byte of the next write, `carried` or the carried area held, and `area`
+    /// or the group area held.
+    fn copy_of(
+        &self,
+        generation: u64,
+        state: &SuperblockState,
+        area: Option<&[u8]>,
+        carried: Option<&[u8]>,
+    ) -> Vec<u8> {
         encode(
             generation,
             state,
             self.next_store,
-            &self.inner.carried,
+            carried.unwrap_or(&self.inner.carried),
             area.unwrap_or(&self.inner.area),
             self.inner.len,
         )
@@ -1666,6 +1818,26 @@ pub fn mark_superblock_recovering(
     Ok(next)
 }
 
+/// Reads the persisted [`SuperblockWireVersions`] from the highest-generation
+/// intact superblock copy in `dir` without modifying any files.
+///
+/// Returns `Ok(None)` when no intact copy is present, and
+/// `Ok(Some(SuperblockWireVersions::DEFAULT))` when an intact copy predates
+/// wire-version metadata.
+pub fn read_superblock_wire_versions(dir: &dyn Dir) -> io::Result<Option<SuperblockWireVersions>> {
+    let (_, f0) = read(dir, 0)?;
+    let (_, f1) = read(dir, 1)?;
+    let chosen = match (f0, f1) {
+        (Found::Whole(a), Found::Whole(b)) if u64_at(&b, 8) > u64_at(&a, 8) => Some(b),
+        (Found::Whole(a), _) => Some(a),
+        (_, Found::Whole(b)) => Some(b),
+        _ => None,
+    };
+    Ok(chosen.map(|b| {
+        SuperblockWireVersions::decode_from_carried(&b[CARRIED_AT..CRC_AT]).unwrap_or_default()
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1789,5 +1961,66 @@ mod tests {
         );
         with_understood[UNDERSTOOD_AT] = 1;
         assert!(not_understood(&with_understood, false).is_some());
+    }
+
+    #[test]
+    fn wire_versions_default_and_persist_atomically_across_reopen() {
+        let disk = zr_io::SimDisk::new(7, zr_io::SimClock::new(0));
+        let mut sb = Superblock::format(
+            disk.dir("sb"),
+            &SuperblockState {
+                cluster_id: 11,
+                partition: 0,
+                view: 1,
+                voted_view: 1,
+                ..SuperblockState::default()
+            },
+            StoreKind::BatchFiles,
+        )
+        .unwrap();
+        assert_eq!(sb.wire_versions(), SuperblockWireVersions::DEFAULT);
+        assert_eq!(
+            read_superblock_wire_versions(&*disk.dir("sb")).unwrap(),
+            Some(SuperblockWireVersions::DEFAULT)
+        );
+        // Invalid bounds are rejected before touching disk.
+        assert!(
+            sb.set_wire_versions(SuperblockWireVersions {
+                min_supported_ver: 0,
+                active_wire_ver: 1,
+            })
+            .is_err()
+        );
+        assert!(
+            sb.set_wire_versions(SuperblockWireVersions {
+                min_supported_ver: 3,
+                active_wire_ver: 2,
+            })
+            .is_err()
+        );
+
+        let v2 = SuperblockWireVersions::new(1, 2).unwrap();
+        let gen_after = sb.write_wire_versions(v2).unwrap();
+        assert_eq!(gen_after, 4);
+        assert_eq!(sb.wire_versions(), v2);
+        drop(sb);
+
+        let mut reopened = Superblock::open(disk.dir("sb")).unwrap();
+        assert_eq!(reopened.wire_versions(), v2);
+        // Ordinary state write keeps wire versions intact.
+        reopened
+            .write(&SuperblockState {
+                cluster_id: 11,
+                partition: 0,
+                view: 2,
+                voted_view: 2,
+                ..SuperblockState::default()
+            })
+            .unwrap();
+        assert_eq!(reopened.wire_versions(), v2);
+        assert_eq!(
+            read_superblock_wire_versions(&*disk.dir("sb")).unwrap(),
+            Some(v2)
+        );
     }
 }

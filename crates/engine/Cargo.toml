@@ -12,11 +12,11 @@ zr-core.workspace = true
 zr-base.workspace = true
 zr-cluster.workspace = true
 zr-state.workspace = true
+zr-wal.workspace = true
 bytes.workspace = true
 
 [dev-dependencies]
 zr-io.workspace = true
-zr-wal.workspace = true
 zr-testkit.workspace = true
 zr-blob.workspace = true
 zr-store.workspace = true
