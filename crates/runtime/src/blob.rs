@@ -2440,6 +2440,7 @@ struct ActivePartition {
     first_view: u64,
     role: Role,
     member_role: MemberRole,
+    /// Latest consensus/fence view observed for `NotLeader` route hints.
     view: u64,
 }
 
@@ -2659,6 +2660,8 @@ impl PartitionBlobHub {
         first_view: u64,
         pins: Option<&BlobPins>,
     ) {
+        let member_role = copier.member_role();
+        let view = copier.view().max(first_view);
         self.partitions.insert(
             partition,
             PartitionSlot::Active(Box::new(ActivePartition {
@@ -2666,8 +2669,8 @@ impl PartitionBlobHub {
                 record_bytes,
                 first_view,
                 role: Role::Backup,
-                member_role: MemberRole::Member,
-                view: first_view,
+                member_role,
+                view,
             })),
         );
         self.retired_notice_at.retain(|&(p, _), _| p != partition);

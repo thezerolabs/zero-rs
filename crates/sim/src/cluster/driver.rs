@@ -43,10 +43,13 @@ use zr_testkit::Ledger;
 use zr_testkit::inbox::{Command as InboxCommand, Inbox, Query as InboxQuery};
 use zr_testkit::ledger::{Command as LedgerCommand, Query as LedgerQuery};
 use zr_wal::SuperblockState;
+use zr_wal::batch::check_replica_batch_mark;
 
 use super::blobs::{BlobChunkDamage, BlobWorldConfig, CLUSTER_BLOB_DIR};
 use super::history::{ClusterRule, ClusterViolation};
-use super::store::{CLUSTER_SNAP_DIR, LogStore, ReplicaStore, batches_on};
+use super::store::{
+    CLUSTER_LOG_DIR, CLUSTER_META_DIR, CLUSTER_SNAP_DIR, Held, LogStore, ReplicaStore, batches_on,
+};
 use super::{ClusterConfig, MS, PARTITION, SIM_CLUSTER};
 use crate::history::Rule;
 use crate::net::{NetFaults, SimNet};
@@ -497,6 +500,7 @@ struct RunningNode<A: App> {
     blobs: Option<NodeBlobs<A>>,
     last_installed: Lsn,
     last_replay_floor_keep: Nanos,
+    last_commit_seen: u64,
 }
 
 /// State of one node in the simulated pool.
@@ -559,8 +563,20 @@ pub struct ShippedClusterWorld<A: App> {
     nodes: Vec<NodeSlot<A>>,
     node_to_slot: BTreeMap<u16, usize>,
     faulty_slots: BTreeSet<usize>,
+    /// Slots on which batch corruption has been injected during this run.
+    corrupted_slots: BTreeSet<usize>,
     /// Global committed `(lsn -> chain_hash)` agreement oracle.
     committed_hashes: BTreeMap<u64, u64>,
+    /// Highest-epoch durably written group record for [`ClusterRule::QuorumHeld`].
+    durable_active_record: GroupRecord,
+    /// Ground-truth durable batches per `(node_id, stint)` (`first -> chain_hash`).
+    durable_held: BTreeMap<(u16, u64), BTreeMap<u64, u64>>,
+    /// Highest durable snapshot/release base per `(node_id, stint)`.
+    durable_base: BTreeMap<(u16, u64), u64>,
+    /// Committed batches checked by [`ClusterRule::QuorumHeld`] (`last -> (first, hash)`).
+    committed_batches: BTreeMap<u64, (u64, u64)>,
+    /// `(epoch, last)` pairs already reported for [`ClusterRule::QuorumHeld`].
+    quorum_violated: BTreeSet<(u32, u64)>,
     /// Global `(epoch, view) -> primary_node` uniqueness oracle.
     primaries: BTreeMap<(u32, u64), u16>,
     /// Global `epoch -> GroupRecord` agreement oracle.
@@ -1180,7 +1196,7 @@ impl<A: App> ShippedClusterWorld<A> {
 
         let net = SimNet::new(rng.next_u64(), pool_len, cfg.net);
         let mut epoch_records = BTreeMap::new();
-        epoch_records.insert(0, formation_record);
+        epoch_records.insert(0, formation_record.clone());
 
         let report = ShippedClusterReport {
             seed: cfg.seed,
@@ -1197,7 +1213,13 @@ impl<A: App> ShippedClusterWorld<A> {
             nodes,
             node_to_slot,
             faulty_slots,
+            corrupted_slots: BTreeSet::new(),
             committed_hashes: BTreeMap::new(),
+            durable_active_record: formation_record,
+            durable_held: BTreeMap::new(),
+            durable_base: BTreeMap::new(),
+            committed_batches: BTreeMap::new(),
+            quorum_violated: BTreeSet::new(),
             primaries: BTreeMap::new(),
             epoch_records,
             submitted_deposits: BTreeMap::new(),
@@ -1554,6 +1576,12 @@ impl<A: App> ShippedClusterWorld<A> {
             None
         };
 
+        let boot_stint = replica.stint();
+        let boot_base = replica.base().0;
+        let boot_base_known =
+            boot_base > 0 && replica.hash_at(replica.base()).is_some_and(|h| h != 0);
+        let boot_record = replica.group_record().clone();
+        let last_commit_seen = replica.commit().0;
         let tick_every = (replica.config().heartbeat / 2).max(5 * MS);
         let mut driver = MemberDriver::new(
             replica,
@@ -1582,7 +1610,13 @@ impl<A: App> ShippedClusterWorld<A> {
             blobs,
             last_installed: Lsn::ZERO,
             last_replay_floor_keep: clock_now,
+            last_commit_seen,
         });
+        if boot_base_known {
+            self.note_base(node_id, boot_stint, boot_base);
+        }
+        self.drain_store_durability(slot);
+        self.advance_durable_active_record(boot_record);
         if is_restart {
             self.report.restarts += 1;
         }
@@ -1606,12 +1640,130 @@ impl<A: App> ShippedClusterWorld<A> {
                     .start(&node.clock, &node.links, &mut disk_sink, &mut sink);
             }
         }
+        self.drain_store_durability(slot);
         self.finish_node_events(slot, sink.events);
         if !init_blob_out.copier_outputs.is_empty()
             || !init_blob_out.epoch_notices.is_empty()
             || !init_blob_out.whole_reports.is_empty()
         {
             self.dispatch_blob_outputs(slot, &mut init_blob_out);
+        }
+    }
+
+    fn note_held(&mut self, node_id: u16, stint: u64, h: Held) {
+        let held = self.durable_held.entry((node_id, stint)).or_default();
+        match h {
+            Held::Durable { first, hash } => {
+                held.insert(first, hash);
+            }
+            Held::Writing { first, hash } => {
+                if held.get(&first) != Some(&hash) {
+                    held.remove(&first);
+                }
+            }
+            Held::Above { after } => {
+                let _ = held.split_off(&(after + 1));
+            }
+            Held::Between { first, last } => {
+                held.retain(|at, _| !(first..=last).contains(at));
+            }
+            Held::Below { .. } => {}
+        }
+    }
+
+    fn note_base(&mut self, node_id: u16, stint: u64, base: u64) {
+        if base == 0 {
+            return;
+        }
+        let slot = self.durable_base.entry((node_id, stint)).or_insert(0);
+        *slot = (*slot).max(base);
+    }
+
+    fn count_holders(&self, members: &Members, first: u64, last: u64, hash: u64) -> usize {
+        members
+            .iter()
+            .filter(|m| {
+                let key = (m.node, m.stint);
+                self.durable_held
+                    .get(&key)
+                    .is_some_and(|h| h.get(&first) == Some(&hash))
+                    || self.durable_base.get(&key).is_some_and(|&b| b >= last)
+            })
+            .count()
+    }
+
+    fn check_committed_quorum(&mut self, first: u64, last: u64, hash: u64, reporter: u16) {
+        self.committed_batches.entry(last).or_insert((first, hash));
+        let epoch = self.durable_active_record.epoch;
+        let need = self.durable_active_record.members.quorum();
+        let have = self.count_holders(&self.durable_active_record.members, first, last, hash);
+        if have < need && self.quorum_violated.insert((epoch, last)) {
+            self.broke(
+                ClusterRule::QuorumHeld,
+                format!(
+                    "node {reporter} committed batch {first}..={last} ({hash:#x}) held durably by only {have}/{need} members in epoch {epoch}"
+                ),
+            );
+        }
+    }
+
+    fn check_all_committed_quorum(&mut self, active: &GroupRecord) {
+        let need = active.members.quorum();
+        let batches: Vec<(u64, u64, u64)> = self
+            .committed_batches
+            .iter()
+            .map(|(&last, &(first, hash))| (first, last, hash))
+            .collect();
+        for (first, last, hash) in batches {
+            let have = self.count_holders(&active.members, first, last, hash);
+            if have < need && self.quorum_violated.insert((active.epoch, last)) {
+                self.broke(
+                    ClusterRule::QuorumHeld,
+                    format!(
+                        "on epoch {} adoption, committed batch {first}..={last} ({hash:#x}) is held durably by only {have}/{need} members",
+                        active.epoch
+                    ),
+                );
+            }
+        }
+    }
+
+    fn advance_durable_active_record(&mut self, record: GroupRecord) {
+        if record.epoch > self.durable_active_record.epoch {
+            self.check_all_committed_quorum(&record);
+            self.durable_active_record = record;
+        }
+    }
+
+    fn drain_store_durability(&mut self, slot: usize) {
+        let node_id = self.nodes[slot].node_id;
+        let extracted = self.nodes[slot].running.as_mut().map(|r| {
+            let stint = r.driver.replica().stint();
+            let held = r.store.take_held();
+            let sb = r.store.take_sb_answered();
+            let area = if sb.is_some() && r.store.last_sb_wrote_area() {
+                r.store
+                    .superblock_area()
+                    .and_then(|bytes| GroupArea::decode(bytes).ok())
+            } else {
+                None
+            };
+            (stint, held, sb, area)
+        });
+        let Some((stint, held, sb, area)) = extracted else {
+            return;
+        };
+        for h in held {
+            self.note_held(node_id, stint, h);
+        }
+        if let Some((state, _gen)) = sb
+            && state.base.0 > 0
+            && state.base_chain_hash != 0
+        {
+            self.note_base(node_id, stint, state.base.0);
+        }
+        if let Some(area) = area {
+            self.advance_durable_active_record(area.record);
         }
     }
 
@@ -1635,6 +1787,7 @@ impl<A: App> ShippedClusterWorld<A> {
                 .driver
                 .after(&node.clock, &node.links, &mut disk_sink, &mut sink);
         }
+        self.drain_store_durability(slot);
         self.finish_node_events(slot, sink.events);
     }
 
@@ -1678,26 +1831,52 @@ impl<A: App> ShippedClusterWorld<A> {
             }
         }
 
-        // Check `Agreement` on every commit notification.
+        // Check `Agreement` and `QuorumHeld` on every commit notification.
         for lsn in events.commits {
             self.report.commits += 1;
-            let hash = self.nodes[slot]
-                .running
-                .as_ref()
-                .and_then(|r| r.driver.replica().chain_hash_at(lsn));
-            if let Some(h) = hash {
-                match self.committed_hashes.get(&lsn.0).copied() {
-                    Some(prev) if prev != h => {
-                        self.broke(
-                            ClusterRule::Agreement,
-                            format!(
-                                "node {node_id} committed hash {h:#x} at lsn {lsn}, previous {prev:#x}"
-                            ),
-                        );
+            let commit_info = self.nodes[slot].running.as_mut().map(|r| {
+                let rep = r.driver.replica();
+                let hash = rep.chain_hash_at(lsn);
+                let prev_seen = r.last_commit_seen;
+                let base = rep.base().0;
+                let mut batches = Vec::new();
+                let mut scanned_to = lsn.0;
+                let mut cur = lsn.0;
+                while cur > prev_seen && cur > base {
+                    let Some(b) = rep.batch_holding(Lsn(cur)) else {
+                        scanned_to = cur.saturating_sub(1);
+                        break;
+                    };
+                    if b.intact
+                        && let Some(bh) = b.hash
+                    {
+                        batches.push((b.first.0, b.last.0, bh));
+                    } else {
+                        scanned_to = b.first.0.saturating_sub(1);
                     }
-                    _ => {
-                        self.committed_hashes.insert(lsn.0, h);
+                    cur = b.first.0.saturating_sub(1);
+                }
+                r.last_commit_seen = r.last_commit_seen.max(scanned_to);
+                (hash, batches)
+            });
+            if let Some((hash, batches)) = commit_info {
+                if let Some(h) = hash {
+                    match self.committed_hashes.get(&lsn.0).copied() {
+                        Some(prev) if prev != h => {
+                            self.broke(
+                                ClusterRule::Agreement,
+                                format!(
+                                    "node {node_id} committed hash {h:#x} at lsn {lsn}, previous {prev:#x}"
+                                ),
+                            );
+                        }
+                        _ => {
+                            self.committed_hashes.insert(lsn.0, h);
+                        }
                     }
+                }
+                for (first, last, bh) in batches.into_iter().rev() {
+                    self.check_committed_quorum(first, last, bh, node_id);
                 }
             }
         }
@@ -2017,7 +2196,15 @@ impl<A: App> ShippedClusterWorld<A> {
                     let _ = blobs.hub.set_pin(PARTITION, lsn);
                 }
                 for bref in new_wanted {
-                    let _ = blobs.hub.submit_want(clock_now, PARTITION, bref, &mut out);
+                    if let Err(refusal) =
+                        blobs.hub.submit_want(clock_now, PARTITION, bref, &mut out)
+                    {
+                        if refusal.code == RefusalCode::Overloaded {
+                            blobs.wanted.requeue_partition(PARTITION, &bref);
+                        } else {
+                            blobs.wanted.mark_absent_for(PARTITION, &bref);
+                        }
+                    }
                 }
             }
             if !out.copier_outputs.is_empty()
@@ -2060,6 +2247,7 @@ impl<A: App> ShippedClusterWorld<A> {
                     );
                 }
             }
+            self.drain_store_durability(slot);
             self.finish_node_events(slot, sink.events);
         }
         if need_after {
@@ -2151,14 +2339,14 @@ impl<A: App> ShippedClusterWorld<A> {
                     if let Some(running) = self.nodes[slot].running.as_ref()
                         && let Some(blobs) = running.blobs.as_ref()
                     {
-                        blobs.wanted.release(PARTITION, &blob);
+                        blobs.wanted.mark_fetched(&blob);
                     }
                 }
                 BlobOutput::Absent { blob } => {
                     if let Some(running) = self.nodes[slot].running.as_ref()
                         && let Some(blobs) = running.blobs.as_ref()
                     {
-                        blobs.wanted.release(PARTITION, &blob);
+                        blobs.wanted.mark_absent_for(PARTITION, &blob);
                     }
                 }
                 BlobOutput::LoadReady { id, blob, .. } => {
@@ -2212,7 +2400,7 @@ impl<A: App> ShippedClusterWorld<A> {
                     self.pending_loads.remove(&id);
                     self.load_results.insert(id, Err(refusal));
                 }
-                BlobOutput::Whole | BlobOutput::ScopeMismatch { .. } => {}
+                BlobOutput::Whole | BlobOutput::ScopeMismatch { .. } | BlobOutput::Stopped => {}
                 BlobOutput::EpochNotice { .. } | BlobOutput::WholeReported { .. } => {}
             }
         }
@@ -2255,17 +2443,22 @@ impl<A: App> ShippedClusterWorld<A> {
         let quorum = record.members.quorum();
         let mut held = 0usize;
         for m in record.members.iter() {
-            if let Some(&s) = self.node_to_slot.get(&m.node)
-                && let Some(running) = self.nodes[s].running.as_ref()
+            let Some(&s) = self.node_to_slot.get(&m.node) else {
+                continue;
+            };
+            let has_copy = if let Some(running) = self.nodes[s].running.as_ref()
                 && let Some(blobs) = running.blobs.as_ref()
             {
                 let store = blobs
                     .store
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if store.stat(blob).ok().flatten().is_some() {
-                    held += 1;
-                }
+                store.stat(blob).ok().flatten().is_some()
+            } else {
+                disk_holds_durable_blob(&self.nodes[s].disk, blob)
+            };
+            if has_copy {
+                held += 1;
             }
         }
         if held < quorum {
@@ -2426,15 +2619,25 @@ impl<A: App> ShippedClusterWorld<A> {
                 }
                 let clock_now = self.nodes[slot].clock.now();
                 let mut completed = Vec::new();
-                if let Some(running) = self.nodes[slot].running.as_mut() {
-                    while let Some(done) = running.store.advance(clock_now) {
+                loop {
+                    let next_done = self.nodes[slot]
+                        .running
+                        .as_mut()
+                        .and_then(|r| r.store.advance(clock_now));
+                    let Some(done) = next_done else {
+                        break;
+                    };
+                    if let Some(running) = self.nodes[slot].running.as_mut() {
                         if matches!(done, DiskDone::Failed) {
                             running.in_flight_disk.clear();
                         } else {
                             running.in_flight_disk.pop_front();
                         }
-                        completed.push(done);
                     }
+                    self.drain_store_durability(slot);
+                    completed.push(done);
+                }
+                if let Some(running) = self.nodes[slot].running.as_mut() {
                     for done in completed {
                         running.driver.push_disk_done(done);
                     }
@@ -2459,6 +2662,7 @@ impl<A: App> ShippedClusterWorld<A> {
                         .driver
                         .step(&node.clock, &node.links, &mut disk_sink, &mut sink)
                 };
+                self.drain_store_durability(slot);
                 if stepped || !sink.events.commits.is_empty() || sink.events.retired.is_some() {
                     self.finish_node_events(slot, sink.events);
                 } else {
@@ -2533,7 +2737,7 @@ impl<A: App> ShippedClusterWorld<A> {
             return false;
         }
         let disk = self.nodes[slot].disk.clone();
-        let files = disk.durable_names(super::store::CLUSTER_LOG_DIR);
+        let files = disk.durable_names(CLUSTER_LOG_DIR);
         let batch_names: Vec<String> = files
             .into_iter()
             .filter(|name| super::store::batch_of(name).is_some())
@@ -2542,14 +2746,38 @@ impl<A: App> ShippedClusterWorld<A> {
             return false;
         }
         let pick = &batch_names[self.rng.below(batch_names.len() as u64) as usize];
-        let Some(bytes) = disk.read_file(super::store::CLUSTER_LOG_DIR, pick) else {
+        let Some(bytes) = disk.read_file(CLUSTER_LOG_DIR, pick) else {
             return false;
         };
         if bytes.is_empty() {
             return false;
         }
         let off = self.rng.below(bytes.len() as u64);
-        disk.corrupt(super::store::CLUSTER_LOG_DIR, pick, off, 0x3c)
+        let damaged = disk.corrupt(CLUSTER_LOG_DIR, pick, off, 0x3c);
+        if damaged {
+            self.corrupted_slots.insert(slot);
+        }
+        damaged
+    }
+
+    fn cleanup_failed_learner(&mut self, node_id: u16) {
+        let Some(&slot) = self.node_to_slot.get(&node_id) else {
+            return;
+        };
+        self.nodes[slot].links.stop();
+        self.nodes[slot].running = None;
+        self.nodes[slot].retired = None;
+        self.nodes[slot].formatted = false;
+        self.nodes[slot].restart_at = None;
+        self.corrupted_slots.remove(&slot);
+        self.net.drop_in_flight_for(slot as u16);
+        let disk = self.nodes[slot].disk.clone();
+        disk.undisturbed(|| {
+            disk.wipe(CLUSTER_LOG_DIR);
+            disk.wipe(CLUSTER_META_DIR);
+            disk.wipe(CLUSTER_SNAP_DIR);
+            disk.wipe(CLUSTER_BLOB_DIR);
+        });
     }
 
     /// Joins unused spare `node_id` as a learner of the current group,
@@ -2711,6 +2939,9 @@ impl<A: App> ShippedClusterWorld<A> {
             if r.role() == Role::Primary {
                 has_primary = true;
             }
+            if !r.settled() || r.faulty() > 0 {
+                return false;
+            }
             if r.head() != r.commit() || r.readable() != r.commit() {
                 return false;
             }
@@ -2742,6 +2973,22 @@ impl<A: App> ShippedClusterWorld<A> {
                     }
                 }
             }
+            // Wait until scrub repair has healed every retained on-disk batch.
+            let base = r.base().0;
+            let on_disk = self.nodes[slot]
+                .disk
+                .undisturbed(|| batches_on(&self.nodes[slot].disk, self.cfg.store));
+            for (first, res) in on_disk {
+                if first <= base {
+                    continue;
+                }
+                let Ok(frame) = res else {
+                    return false;
+                };
+                if check_replica_batch_mark(&frame).is_err() {
+                    return false;
+                }
+            }
         }
         has_primary
     }
@@ -2756,7 +3003,7 @@ impl<A: App> ShippedClusterWorld<A> {
         };
         let mut settled_head = Lsn::ZERO;
         let mut settled_hash = 0u64;
-        let mut agreed_batches: Option<BTreeMap<u64, Vec<u8>>> = None;
+        let mut agreed_batches: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
 
         for m in rec.members.iter() {
             let Some(&slot) = self.node_to_slot.get(&m.node) else {
@@ -2810,13 +3057,30 @@ impl<A: App> ShippedClusterWorld<A> {
             settled_head = r.commit();
             settled_hash = r.chain_hash_at(settled_head).unwrap_or(0);
 
-            // Check on-disk log recovery and byte-for-byte agreement from max base.
-            let on_disk = batches_on(&self.nodes[slot].disk, self.cfg.store);
+            // Check on-disk log recovery and byte-for-byte agreement for all
+            // retained batches (`first > r.base()`), skipping released batches.
+            let base = r.base().0;
+            let on_disk = self.nodes[slot]
+                .disk
+                .undisturbed(|| batches_on(&self.nodes[slot].disk, self.cfg.store));
             let mut map = BTreeMap::new();
             for (first, res) in on_disk {
+                if first <= base {
+                    continue;
+                }
                 match res {
                     Ok(bytes) => {
-                        map.insert(first, bytes);
+                        if let Err(err) = check_replica_batch_mark(&bytes) {
+                            self.broke(
+                                ClusterRule::Recovery,
+                                format!(
+                                    "node {} damaged batch at {first} after settle: {err}",
+                                    m.node
+                                ),
+                            );
+                        } else {
+                            map.insert(first, bytes);
+                        }
                     }
                     Err(err) => {
                         self.broke(
@@ -2829,22 +3093,23 @@ impl<A: App> ShippedClusterWorld<A> {
                     }
                 }
             }
-            match &agreed_batches {
-                None => agreed_batches = Some(map),
-                Some(prev) => {
-                    for (&first, bytes) in &map {
-                        if let Some(other) = prev.get(&first)
-                            && other != bytes
-                        {
+            for (first, bytes) in map {
+                match agreed_batches.entry(first) {
+                    std::collections::btree_map::Entry::Occupied(entry) => {
+                        if entry.get() != &bytes {
                             self.broke(
                                 ClusterRule::Agreement,
                                 format!("node {} batch at {first} differs from peer bytes", m.node),
                             );
                         }
                     }
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(bytes);
+                    }
                 }
             }
         }
+        self.check_all_committed_quorum(&rec);
         self.report.settled_head = settled_head;
         self.report.settled_hash = settled_hash;
     }
@@ -2882,8 +3147,9 @@ impl<A: App> ShippedClusterWorld<A> {
             0 if len < 5 && spare.is_some() => {
                 if let Some(new_node) = spare
                     && let Ok(member) = self.join_learner(new_node)
+                    && self.propose_change(MemberChange::Add(member)).is_err()
                 {
-                    let _ = self.propose_change(MemberChange::Add(member));
+                    self.cleanup_failed_learner(new_node);
                 }
             }
             // Replace a non-sole member with a spare.
@@ -2891,23 +3157,47 @@ impl<A: App> ShippedClusterWorld<A> {
                 if let Some(new_node) = spare {
                     let pick = self.rng.below(len as u64) as usize;
                     let old = &rec.members.as_slice()[pick];
-                    if let Ok(member) = self.join_learner(new_node) {
-                        let _ = self.propose_change(MemberChange::Replace {
-                            old_node: old.node,
-                            old_stint: old.stint,
-                            new: member,
-                        });
+                    if let Ok(member) = self.join_learner(new_node)
+                        && self
+                            .propose_change(MemberChange::Replace {
+                                old_node: old.node,
+                                old_stint: old.stint,
+                                new: member,
+                            })
+                            .is_err()
+                    {
+                        self.cleanup_failed_learner(new_node);
                     }
                 }
             }
-            // Remove a member when group size > 3 (keeping odd/safe quorum).
+            // Remove a member when group size > 3, keeping remaining damaged
+            // members within the post-shrink `f = (len - 2) / 2` fault budget.
             2 if len > 3 => {
-                let pick = self.rng.below(len as u64) as usize;
-                let old = &rec.members.as_slice()[pick];
-                let _ = self.propose_change(MemberChange::Remove {
-                    node: old.node,
-                    stint: old.stint,
-                });
+                let new_f = (len - 2) / 2;
+                let safe_candidates: Vec<(u16, u64)> = rec
+                    .members
+                    .as_slice()
+                    .iter()
+                    .filter(|cand| {
+                        let remaining_corrupted = rec
+                            .members
+                            .iter()
+                            .filter(|m| m.node != cand.node)
+                            .filter_map(|m| self.node_to_slot.get(&m.node))
+                            .filter(|s| self.corrupted_slots.contains(s))
+                            .count();
+                        remaining_corrupted <= new_f
+                    })
+                    .map(|m| (m.node, m.stint))
+                    .collect();
+                if !safe_candidates.is_empty() {
+                    let pick = self.rng.below(safe_candidates.len() as u64) as usize;
+                    let (old_node, old_stint) = safe_candidates[pick];
+                    let _ = self.propose_change(MemberChange::Remove {
+                        node: old_node,
+                        stint: old_stint,
+                    });
+                }
             }
             _ => {}
         }
@@ -2985,11 +3275,44 @@ pub fn run_shipped_cluster(seed: u64, plan: &ShippedClusterPlan) -> ShippedClust
             }
         }
 
-        // Corrupt a batch on a single faulty slot (within f-fault budget).
-        if world.chance(plan.corrupt_chance) && !world.faulty_slots.is_empty() {
-            let slots: Vec<usize> = world.faulty_slots.iter().copied().collect();
-            let victim = slots[world.rng.below(slots.len() as u64) as usize];
-            let _ = world.corrupt_random_batch(victim);
+        // Corrupt a batch on an active member within the live `f = (n - 1) / 2` fault budget.
+        if world.chance(plan.corrupt_chance)
+            && let Some(rec) = world.active_record()
+        {
+            let live_f = rec.members.len().saturating_sub(1) / 2;
+            if live_f > 0 {
+                let active_slots: Vec<usize> = rec
+                    .members
+                    .iter()
+                    .filter_map(|m| world.slot_of(m.node))
+                    .collect();
+                let active_corrupted: Vec<usize> = active_slots
+                    .iter()
+                    .copied()
+                    .filter(|s| world.corrupted_slots.contains(s))
+                    .collect();
+                let pool: Vec<usize> = if active_corrupted.len() >= live_f {
+                    if active_corrupted.len() == live_f {
+                        active_corrupted
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    let mut eligible: Vec<usize> = active_slots
+                        .iter()
+                        .copied()
+                        .filter(|s| world.faulty_slots.contains(s))
+                        .collect();
+                    if eligible.is_empty() {
+                        eligible = active_slots;
+                    }
+                    eligible
+                };
+                if !pool.is_empty() {
+                    let victim = pool[world.rng.below(pool.len() as u64) as usize];
+                    let _ = world.corrupt_random_batch(victim);
+                }
+            }
         }
 
         // Drive membership changes (`Add` / `Replace` / `Remove`).
@@ -3274,6 +3597,22 @@ fn exec_blob_op(store: &mut dyn BlobStore, op: BlobOp) -> BlobDone {
             }
         }
     }
+}
+
+fn disk_holds_durable_blob(disk: &SimDisk, blob: &BlobRef) -> bool {
+    let suffix = format!("{}-{}.blob", blob.hex(), blob.len);
+    let shard = format!("{CLUSTER_BLOB_DIR}/{:02x}", blob.hash[0]);
+    if disk
+        .durable_names(&shard)
+        .iter()
+        .any(|name| name == &suffix)
+    {
+        return true;
+    }
+    let staged_suffix = format!("-{suffix}");
+    disk.durable_names(CLUSTER_BLOB_DIR)
+        .iter()
+        .any(|name| name.starts_with("staged-") && name.ends_with(&staged_suffix))
 }
 
 fn s_expires(st: BlobStat) -> u64 {

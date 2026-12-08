@@ -81,8 +81,8 @@ fn local_v4() -> SocketAddr {
 
 struct LiveNode {
     id: u16,
-    runtime: Runtime<Ledger>,
     server: Server,
+    runtime: Runtime<Ledger>,
     peer_addr: SocketAddr,
     client_addr: SocketAddr,
     admin_addr: SocketAddr,
@@ -120,6 +120,7 @@ fn start_tcp_node(cluster_id: u64, me: u16, dir: &Path) -> LiveNode {
         .start()
         .unwrap();
     let server = Server::builder(&runtime)
+        .configure(|c| c.max_connections = 128)
         .listen(Protocol::Native, local_v4())
         .listen_with_admin(Protocol::Http, local_v4())
         .admin_token(AdminToken::new(TOKEN).unwrap())
@@ -267,9 +268,7 @@ fn register_change_on_primary(nodes: &[Option<LiveNode>], active: &[usize], chan
             DEFAULT_CHANGE_HOLD,
         ) {
             Ok(_) => return,
-            Err(MembershipError::NotPrimary { .. })
-            | Err(MembershipError::Busy(_))
-            | Err(MembershipError::ChangeRefused(_)) => {
+            Err(MembershipError::Change { .. } | MembershipError::Busy(_)) => {
                 std::thread::sleep(Duration::from_millis(25));
             }
             Err(err) => panic!("unexpected error registering change {change:?}: {err:?}"),
@@ -515,8 +514,8 @@ fn run_walk_of_changes(nodes: &mut [Option<LiveNode>], client: &mut GroupClient)
             .runtime
             .transfer_leadership(0, target as u16)
         {
-            Ok(TransferStatus::Started | TransferStatus::AlreadyPrimary) => break,
-            Ok(_) | Err(_) => std::thread::sleep(Duration::from_millis(25)),
+            Ok(TransferStatus::Started { .. } | TransferStatus::AlreadyLeader) => break,
+            Err(_) => std::thread::sleep(Duration::from_millis(25)),
         }
     }
     wait_primary_is(nodes, &[3, 4, 5], target);
@@ -663,6 +662,7 @@ mod tls_walk {
         let server_tls =
             TlsSettings::new(vec![cert.der()], cert.key_der()).with_admin_roots(vec![ca.der()]);
         let server = Server::builder(&runtime)
+            .configure(|c| c.max_connections = 128)
             .peer_tls(peer_tls)
             .listen(Protocol::Https, local_v4())
             .listen_with_admin(Protocol::Https, local_v4())

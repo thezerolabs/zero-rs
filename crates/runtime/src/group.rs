@@ -1829,23 +1829,13 @@ impl PeerViewExchange {
         if from == me || from == NO_NODE {
             return false;
         }
-        let Some(pm) = published_node.members(partition) else {
-            return false;
-        };
-        let Some(active) = pm.active() else {
-            return false;
-        };
-        active.info.record.members.iter().any(|m| m.node == from)
-            || active
-                .info
-                .pending
-                .as_ref()
-                .is_some_and(|p| p.proposed.iter().any(|m| m.node == from))
-            || active
-                .info
-                .open_entry
-                .as_ref()
-                .is_some_and(|o| o.proposed.iter().any(|m| m.node == from))
+        // Any cluster-authenticated peer (`cluster_id` + link peer identity
+        // verified by `TcpLinks`/`TlsLinks`) may pull read-only view snapshots
+        // while this node holds an active replica of `partition`, including
+        // learners preparing views prior to membership registration.
+        published_node
+            .members(partition)
+            .is_some_and(|pm| pm.active().is_some())
     }
 
     fn encode_request(
@@ -6153,12 +6143,22 @@ impl DriverState {
         } else {
             Lsn::ZERO
         };
-        if release_allowed {
-            let wanted = clamp_wanted(member.point().release_wanted());
-            replica.set_local_replay_floor(wanted.max(base_floor));
-            replica.release(now, Lsn(wanted.0.saturating_sub(1)), out);
-        } else {
+        if !release_allowed
+            || reset_to.is_some()
+            || needs_snapshot
+            || replica.needs_snapshot()
+            || newest == Lsn::ZERO
+        {
             replica.set_local_replay_floor(base_floor);
+        } else {
+            let wanted = clamp_wanted(member.point().release_wanted());
+            let safe_cap = newest
+                .next()
+                .min(replica.commit().next())
+                .min(replica.readable().next());
+            let floor = wanted.min(safe_cap).max(base_floor);
+            replica.set_local_replay_floor(floor);
+            replica.release(now, Lsn(floor.0.saturating_sub(1)), out);
         }
         self.sync_replay_low_water(replica, sink);
     }
@@ -15440,10 +15440,16 @@ mod tests {
         assert_eq!(inbox.replay_low_water(), Lsn::ZERO);
 
         // Single-node primary MemberDriver wires ReadPoint::release_wanted ->
-        // Replica::set_local_replay_floor -> Replica::replay_low_water.
-        struct NoopDisk;
-        impl MemberDiskSink for NoopDisk {
+        // Replica::set_local_replay_floor -> Replica::replay_low_water, capped
+        // by durable snapshot, commit, and readable positions and clamped back
+        // to log base whenever release is held or a snapshot reset/repair is needed.
+        #[derive(Default)]
+        struct CountingDisk {
+            pending: usize,
+        }
+        impl MemberDiskSink for CountingDisk {
             fn give(&mut self, _op: DiskOp) -> Option<bool> {
+                self.pending += 1;
                 Some(false)
             }
         }
@@ -15506,11 +15512,36 @@ mod tests {
         let mut driver =
             MemberDriver::new(replica, member, out, 10_000_000, clock.now(), Some(0), 64);
         let links = SpyLinks::default();
-        let mut disk = NoopDisk;
+        let mut disk = CountingDisk::default();
         let mut sink = WatchSink::default();
         driver.start(&clock, &links, &mut disk, &mut sink);
+        while disk.pending > 0 {
+            disk.pending -= 1;
+            driver.push_disk_done(DiskDone::Done);
+            driver.step(&clock, &links, &mut disk, &mut sink);
+        }
         assert_eq!(driver.replay_low_water(), Lsn::ZERO);
 
+        // Commit and make readable 30 records on the single-node primary so
+        // `commit()` and `readable()` reach Lsn(30).
+        let mut records = Records::new();
+        for _ in 0..30 {
+            records.push(b"rec");
+        }
+        {
+            let (rep, rep_out) = driver.replica_and_out_mut();
+            rep.submit(&records, rep_out).unwrap();
+        }
+        driver.after(&clock, &links, &mut disk, &mut sink);
+        while disk.pending > 0 {
+            disk.pending -= 1;
+            driver.push_disk_done(DiskDone::Done);
+            driver.step(&clock, &links, &mut disk, &mut sink);
+        }
+        assert_eq!(driver.replica().commit(), Lsn(30));
+        assert_eq!(driver.replica().readable(), Lsn(30));
+
+        // Normal release floor propagates when snapshot, commit, and readable cover it.
         bounded.release_before(Lsn(25)).unwrap();
         driver.keep(
             &clock,
@@ -15526,7 +15557,98 @@ mod tests {
         assert_eq!(driver.replay_low_water(), Lsn(25));
         assert_eq!(sink.published.last().copied(), Some(Lsn(25)));
 
+        // Floor never exceeds `newest.next()` even if `release_wanted()` is higher.
+        bounded.release_before(Lsn(30)).unwrap();
+        driver.keep(
+            &clock,
+            Lsn(24),
+            None,
+            false,
+            true,
+            &links,
+            &mut disk,
+            &mut sink,
+        );
+        assert_eq!(driver.replica().local_replay_floor(), Lsn(25));
+        assert_eq!(driver.replay_low_water(), Lsn(25));
+        assert_eq!(driver.replica().base(), Lsn::ZERO);
+
+        // Snapshot reset clamps `local_replay_floor` back to log base.
+        driver.keep(
+            &clock,
+            Lsn(24),
+            Some(Lsn::ZERO),
+            false,
+            true,
+            &links,
+            &mut disk,
+            &mut sink,
+        );
+        assert_eq!(driver.replica().local_replay_floor(), Lsn::ZERO);
+        assert_eq!(driver.replay_low_water(), Lsn::ZERO);
+
+        // Restoring normal release advances again, then `needs_snapshot` clamps back.
+        driver.keep(
+            &clock,
+            Lsn(24),
+            None,
+            false,
+            true,
+            &links,
+            &mut disk,
+            &mut sink,
+        );
+        assert_eq!(driver.replica().local_replay_floor(), Lsn(25));
+        driver.keep(
+            &clock,
+            Lsn(24),
+            None,
+            true,
+            true,
+            &links,
+            &mut disk,
+            &mut sink,
+        );
+        assert_eq!(driver.replica().local_replay_floor(), Lsn::ZERO);
+        assert_eq!(driver.replay_low_water(), Lsn::ZERO);
+
+        // `newest == Lsn::ZERO` clamps back to log base.
+        driver.keep(
+            &clock,
+            Lsn(24),
+            None,
+            false,
+            true,
+            &links,
+            &mut disk,
+            &mut sink,
+        );
+        assert_eq!(driver.replica().local_replay_floor(), Lsn(25));
+        driver.keep(
+            &clock,
+            Lsn::ZERO,
+            None,
+            false,
+            true,
+            &links,
+            &mut disk,
+            &mut sink,
+        );
+        assert_eq!(driver.replica().local_replay_floor(), Lsn::ZERO);
+        assert_eq!(driver.replay_low_water(), Lsn::ZERO);
+
         // While release is held, local replay floor stays clamped to log base.
+        driver.keep(
+            &clock,
+            Lsn(24),
+            None,
+            false,
+            true,
+            &links,
+            &mut disk,
+            &mut sink,
+        );
+        assert_eq!(driver.replica().local_replay_floor(), Lsn(25));
         driver.keep(
             &clock,
             Lsn(24),
@@ -15539,5 +15661,37 @@ mod tests {
         );
         assert_eq!(driver.replica().local_replay_floor(), Lsn::ZERO);
         assert_eq!(driver.replay_low_water(), Lsn::ZERO);
+
+        // Floor never exceeds `commit.next()` / `readable.next()`, and once
+        // the batch releases (`base == Lsn(30)`), `reset_to` sets
+        // `replica.needs_snapshot()` and keeps the floor clamped at `base.next()`.
+        bounded.release_before(Lsn(40)).unwrap();
+        driver.keep(
+            &clock,
+            Lsn(40),
+            None,
+            false,
+            true,
+            &links,
+            &mut disk,
+            &mut sink,
+        );
+        assert_eq!(driver.replica().local_replay_floor(), Lsn(31));
+        assert_eq!(driver.replay_low_water(), Lsn(31));
+        assert_eq!(driver.replica().base(), Lsn(30));
+
+        driver.keep(
+            &clock,
+            Lsn::ZERO,
+            Some(Lsn::ZERO),
+            false,
+            true,
+            &links,
+            &mut disk,
+            &mut sink,
+        );
+        assert!(driver.replica().needs_snapshot());
+        assert_eq!(driver.replica().local_replay_floor(), Lsn(31));
+        assert_eq!(driver.replay_low_water(), Lsn(31));
     }
 }

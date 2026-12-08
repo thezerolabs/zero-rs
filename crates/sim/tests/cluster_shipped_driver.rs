@@ -268,7 +268,7 @@ fn shipped_driver_directed_walk_and_replay_low_water() {
         .expect("transfer leadership");
     assert!(matches!(
         st,
-        TransferStatus::Started | TransferStatus::AlreadyPrimary
+        TransferStatus::Started { .. } | TransferStatus::AlreadyLeader
     ));
     let deadline = world.now() + 4_000 * MS;
     while world.now() < deadline {
