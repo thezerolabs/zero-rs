@@ -1,7 +1,7 @@
 //! Tokens from the outside: issuing, verifying, and everything that must not
 //! verify.
 
-use ring::hmac;
+use aws_lc_rs::hmac;
 use zero_rs_auth::keys::{MAX_KEYS, MIN_SECRET_LEN};
 use zero_rs_auth::token::{
     MAX_AUDIENCE_LEN, MAX_PRINCIPAL_LEN, MAX_TENANT_LEN, MAX_TOKEN_LEN, MIN_TOKEN_LEN, TAG_LEN,

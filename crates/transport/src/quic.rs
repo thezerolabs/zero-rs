@@ -1404,6 +1404,34 @@ impl QuicEndpoint {
         QuicEndpoint::build(cfg, server, seed, None)
     }
 
+    /// Makes an endpoint with its seed, stateless-reset key, address-token
+    /// key, and connection-ID nonces all drawn from `entropy`.
+    pub fn new_with_entropy(
+        cfg: QuicConfig,
+        server: Option<Arc<rustls::ServerConfig>>,
+        entropy: &dyn zr_base::Entropy,
+    ) -> Result<QuicEndpoint, TransportError> {
+        let seed = entropy
+            .array::<32>()
+            .map_err(|err| TransportError::Config(format!("QUIC seed entropy failed: {err}")))?;
+        let lone = QuicGroup::with_entropy(1, entropy)?;
+        QuicEndpoint::in_group(cfg, server, seed, &lone, 0)
+    }
+
+    /// Makes `member` of `group`, drawing its endpoint RNG seed from `entropy`.
+    pub fn in_group_with_entropy(
+        cfg: QuicConfig,
+        server: Option<Arc<rustls::ServerConfig>>,
+        entropy: &dyn zr_base::Entropy,
+        group: &QuicGroup,
+        member: usize,
+    ) -> Result<QuicEndpoint, TransportError> {
+        let seed = entropy
+            .array::<32>()
+            .map_err(|err| TransportError::Config(format!("QUIC seed entropy failed: {err}")))?;
+        QuicEndpoint::in_group(cfg, server, seed, group, member)
+    }
+
     /// Makes `member` of `group`: an endpoint as [`new`](QuicEndpoint::new)
     /// makes one, whose connection IDs name it and whose stateless resets
     /// and address tokens are those of the group.
@@ -2120,7 +2148,7 @@ fn server_side(
     tls: &rustls::ServerConfig,
     transport: &Arc<quinn::TransportConfig>,
     clock: &Arc<AtomicU64>,
-    token_key: Option<Arc<ring::hkdf::Prk>>,
+    token_key: Option<Arc<aws_lc_rs::hkdf::Prk>>,
 ) -> Result<quinn::ServerConfig, TransportError> {
     let unusable = |why: String| TransportError::Config(why);
     if tls.alpn_protocols.is_empty() {
@@ -2155,13 +2183,15 @@ fn server_side(
 /// datagram it takes and, in a group, the group's reset key and connection
 /// IDs. A lone endpoint passes a group of one of its own.
 fn endpoint_config(seed: [u8; 32], group: Option<(&QuicGroup, usize)>) -> quinn::EndpointConfig {
-    let mut endpoint = quinn::EndpointConfig::default();
+    let mut endpoint = match group {
+        Some((group, _)) => quinn::EndpointConfig::new(group.reset_key()),
+        None => quinn::EndpointConfig::default(),
+    };
     endpoint.rng_seed(Some(seed));
     endpoint
         .max_udp_payload_size(LONGEST_DATAGRAM)
         .expect("RFC 9000 allows payloads from 1,200 to 65,527 bytes");
     if let Some((group, member)) = group {
-        endpoint.reset_key(group.reset_key());
         let group = group.clone();
         endpoint.cid_generator(move || Box::new(group.ids(member)));
     }

@@ -3012,7 +3012,7 @@ fn busy(what: &str, busy: &mut [Held], time: Duration, pid: Option<u32>, watch: 
 /// Builds TLS client settings trusting `roots` and advertising `alpn`, with no
 /// client certificate and no early data.
 fn tls_settings_alpn(roots: &RootCertStore, alpn: &[u8]) -> io::Result<Arc<rustls::ClientConfig>> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(io::Error::other)?

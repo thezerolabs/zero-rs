@@ -4,21 +4,32 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read as _, Write as _};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
+use aws_lc_rs::aead;
 use bytes::Bytes;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::client::verify_server_name;
+use rustls::client::{
+    ClientSessionMemoryCache, ClientSessionStore, ResolvesClientCert, Resumption,
+    WebPkiServerVerifier, verify_server_name,
+};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::DnsName;
 use rustls::pki_types::{
     CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName, UnixTime,
 };
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::server::{ClientHello, ParsedCertificate, ResolvesServerCert, WebPkiClientVerifier};
+use rustls::server::{
+    ClientHello, ParsedCertificate, ProducesTickets, ResolvesServerCert, WebPkiClientVerifier,
+};
 use rustls::sign::CertifiedKey;
-use rustls::{DigitallySignedStruct, DistinguishedName, HandshakeKind, SignatureScheme};
+use rustls::{
+    CipherSuite, DigitallySignedStruct, DistinguishedName, HandshakeKind, NamedGroup,
+    ProtocolVersion, SignatureScheme,
+};
+use zr_base::Entropy;
+use zr_base::wipe::Wiped;
 use zr_core::Nanos;
 use zr_gateway::{
     CloseReason, ConnEvent, ConnInfo, Connection, Read, StreamError, StreamId, StreamKind,
@@ -37,12 +48,323 @@ const EARLY_DATA_LIMIT: u32 = 16 * 1024;
 /// [`server_config_from`] remembers for resumption.
 pub const DEFAULT_SESSION_CACHE_SIZE: usize = 4096;
 
+/// Default number of client-side resumption entries held in a
+/// [`ClientSessionMemoryCache`].
+pub const DEFAULT_CLIENT_SESSION_CACHE_SIZE: usize = 256;
+
+/// Default lifetime, in seconds, for stateless 256-bit AEAD TLS 1.3 session
+/// tickets produced by [`Aes256GcmTicketer`] (12 hours).
+pub const DEFAULT_TICKET_LIFETIME_SECS: u32 = 12 * 60 * 60;
+
 /// Upper bound on server TLS session cache capacity.
 ///
 /// `rustls::server::ServerSessionMemoryCache::new` eagerly reserves backing
 /// hash-map and eviction-queue capacity up front, so rejecting larger values
 /// prevents unbounded startup allocations.
 pub const MAX_SESSION_CACHE_SIZE: usize = 1_048_576;
+
+/// Key-exchange and cipher-suite profile for TLS 1.3 configurations.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TlsProfile {
+    /// Hybrid post-quantum TLS 1.3 prioritizing `X25519MLKEM768` with classical
+    /// `X25519`, `SECP256R1`, and `SECP384R1` fallback, and 256-bit AES-GCM
+    /// prioritized first.
+    #[default]
+    HybridPq,
+    /// Strict 256-bit hybrid post-quantum TLS 1.3: `X25519MLKEM768` prioritized
+    /// first with classical fallback, restricted to 256-bit TLS 1.3 cipher
+    /// suites (`TLS13_AES_256_GCM_SHA384` and `TLS13_CHACHA20_POLY1305_SHA256`)
+    /// so every session ticket derives a 256-bit or stronger PSK.
+    HybridPq256,
+    /// Classical ECDHE (`X25519`, `SECP256R1`, `SECP384R1`) without ML-KEM,
+    /// with 256-bit cipher suites prioritized first.
+    ///
+    /// Also used by fast PSK resumption clients that share a
+    /// [`ClientSessionMemoryCache`] populated by an initial `X25519MLKEM768`
+    /// handshake so reconnect storms skip ML-KEM key exchange while remaining
+    /// post-quantum safe via the 256-bit symmetric PSK.
+    Classical,
+}
+
+impl TlsProfile {
+    /// Builds the `aws-lc-rs` [`CryptoProvider`] corresponding to this profile.
+    #[must_use]
+    pub fn crypto_provider(self) -> CryptoProvider {
+        match self {
+            TlsProfile::HybridPq => pq_crypto_provider(),
+            TlsProfile::HybridPq256 => {
+                let mut provider = pq_crypto_provider();
+                provider.cipher_suites = vec![
+                    rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
+                    rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+                ];
+                provider
+            }
+            TlsProfile::Classical => classical_crypto_provider(),
+        }
+    }
+}
+
+/// Builds an `aws-lc-rs` [`CryptoProvider`] for hybrid post-quantum TLS 1.3
+/// with `X25519MLKEM768` prioritized first, followed by classical `X25519`,
+/// `SECP256R1`, and `SECP384R1`, and 256-bit `TLS13_AES_256_GCM_SHA384` first
+/// among cipher suites.
+#[must_use]
+pub fn pq_crypto_provider() -> CryptoProvider {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![
+        rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+        rustls::crypto::aws_lc_rs::kx_group::X25519,
+        rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
+        rustls::crypto::aws_lc_rs::kx_group::SECP384R1,
+    ];
+    provider
+}
+
+/// Builds an `aws-lc-rs` [`CryptoProvider`] using classical ECDHE key exchange
+/// (`X25519`, `SECP256R1`, `SECP384R1`) without ML-KEM, keeping 256-bit
+/// `TLS13_AES_256_GCM_SHA384` first among cipher suites.
+#[must_use]
+pub fn classical_crypto_provider() -> CryptoProvider {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![
+        rustls::crypto::aws_lc_rs::kx_group::X25519,
+        rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
+        rustls::crypto::aws_lc_rs::kx_group::SECP384R1,
+    ];
+    provider
+}
+
+/// Configuration for 256-bit symmetric TLS 1.3 PSK session resumption.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TlsSessionResumptionConfig {
+    /// Maximum entries held in the server-side in-memory session cache
+    /// (`ServerSessionMemoryCache`) when stateless tickets are disabled.
+    /// Set to `0` together with `stateless_tickets = false` to disable
+    /// resumption completely.
+    pub server_cache_size: usize,
+    /// Suggested capacity for the paired client-side
+    /// [`ClientSessionMemoryCache`].
+    pub client_cache_size: usize,
+    /// Lifetime hint in seconds for stateless 256-bit AES-256-GCM session
+    /// tickets issued by [`Aes256GcmTicketer`].
+    pub ticket_lifetime_secs: u32,
+    /// Number of TLS 1.3 `NewSessionTicket` messages sent after a completed
+    /// handshake.
+    pub tickets_per_handshake: usize,
+    /// Enables stateless 256-bit AES-256-GCM session tickets via
+    /// [`Aes256GcmTicketer`], seeded from the injected [`Entropy`] source.
+    pub stateless_tickets: bool,
+    /// Enables TLS 1.3 0-RTT early data on resumed sessions.
+    ///
+    /// Note that stateless tickets can be replayed across servers; set
+    /// `stateless_tickets = false` when single-use anti-replay via the
+    /// in-memory cache is required for 0-RTT early data.
+    pub early_data: bool,
+}
+
+impl Default for TlsSessionResumptionConfig {
+    fn default() -> Self {
+        Self {
+            server_cache_size: DEFAULT_SESSION_CACHE_SIZE,
+            client_cache_size: DEFAULT_CLIENT_SESSION_CACHE_SIZE,
+            ticket_lifetime_secs: DEFAULT_TICKET_LIFETIME_SECS,
+            tickets_per_handshake: 2,
+            stateless_tickets: true,
+            early_data: false,
+        }
+    }
+}
+
+/// Wire version byte for [`Aes256GcmTicketer`] envelopes.
+const TICKET_VERSION: u8 = 1;
+
+/// Byte length of the ticket key identifier prefix.
+const TICKET_KEY_ID_LEN: usize = 8;
+
+/// Byte length of the AES-256-GCM ticket nonce.
+const TICKET_NONCE_LEN: usize = 12;
+
+/// Byte length of the AES-256-GCM authentication tag.
+const TICKET_TAG_LEN: usize = 16;
+
+/// Header bytes in front of ticket ciphertext: `version (1) || key_id (8) || nonce (12)`.
+const TICKET_HEADER_LEN: usize = 1 + TICKET_KEY_ID_LEN + TICKET_NONCE_LEN;
+
+struct TicketKey {
+    id: [u8; TICKET_KEY_ID_LEN],
+    aead: aead::LessSafeKey,
+    nonce_prefix: [u8; 4],
+    nonce_start: u64,
+    nonce_issued: AtomicU64,
+}
+
+impl TicketKey {
+    fn generate(entropy: &dyn Entropy) -> Result<Self, TransportError> {
+        let map_err = |err| TransportError::Config(format!("TLS ticket entropy failed: {err}"));
+        let id = entropy.array::<TICKET_KEY_ID_LEN>().map_err(map_err)?;
+        let raw_key = Wiped::new(entropy.array::<32>().map_err(map_err)?);
+        let unbound = aead::UnboundKey::new(&aead::AES_256_GCM, &*raw_key).map_err(|_| {
+            TransportError::Config("failed to initialize AES-256-GCM ticket key".into())
+        })?;
+        let nonce_prefix = entropy.array::<4>().map_err(map_err)?;
+        let nonce_start = entropy.next_u64().map_err(map_err)?;
+        Ok(Self {
+            id,
+            aead: aead::LessSafeKey::new(unbound),
+            nonce_prefix,
+            nonce_start,
+            nonce_issued: AtomicU64::new(0),
+        })
+    }
+
+    fn next_nonce(&self) -> Option<[u8; TICKET_NONCE_LEN]> {
+        let mut issued = self.nonce_issued.load(Ordering::Relaxed);
+        let seq = loop {
+            let next = issued.checked_add(1)?;
+            match self.nonce_issued.compare_exchange_weak(
+                issued,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break issued,
+                Err(current) => issued = current,
+            }
+        };
+        let counter = self.nonce_start.wrapping_add(seq);
+        let mut nonce = [0u8; TICKET_NONCE_LEN];
+        nonce[..4].copy_from_slice(&self.nonce_prefix);
+        nonce[4..].copy_from_slice(&counter.to_be_bytes());
+        Some(nonce)
+    }
+}
+
+struct TicketerKeys {
+    current: TicketKey,
+    previous: Option<TicketKey>,
+}
+
+/// Stateless TLS 1.3 session ticketer using 256-bit `AES-256-GCM` keys seeded
+/// from an injectable [`Entropy`] source.
+///
+/// Supports zero-downtime key rotation via [`Aes256GcmTicketer::rotate`],
+/// keeping the previous key active for decrypting in-flight tickets while
+/// encrypting new tickets under the rotated 256-bit key.
+pub struct Aes256GcmTicketer {
+    keys: RwLock<TicketerKeys>,
+    lifetime_secs: u32,
+    max_ciphertext_len: AtomicUsize,
+}
+
+impl Aes256GcmTicketer {
+    /// Creates a new 256-bit `AES-256-GCM` ticketer seeded from `entropy`.
+    pub fn new(lifetime_secs: u32, entropy: &dyn Entropy) -> Result<Self, TransportError> {
+        let current = TicketKey::generate(entropy)?;
+        Ok(Self {
+            keys: RwLock::new(TicketerKeys {
+                current,
+                previous: None,
+            }),
+            lifetime_secs,
+            max_ciphertext_len: AtomicUsize::new(0),
+        })
+    }
+
+    /// Generates a fresh 256-bit `AES-256-GCM` ticket key from `entropy` and
+    /// demotes the previous current key to decryption-only.
+    pub fn rotate(&self, entropy: &dyn Entropy) -> Result<(), TransportError> {
+        let fresh = TicketKey::generate(entropy)?;
+        let mut guard = self.keys.write().unwrap_or_else(PoisonError::into_inner);
+        let prev = std::mem::replace(&mut guard.current, fresh);
+        guard.previous = Some(prev);
+        Ok(())
+    }
+
+    /// Returns the configured ticket lifetime hint, in seconds.
+    #[must_use]
+    pub const fn lifetime_secs(&self) -> u32 {
+        self.lifetime_secs
+    }
+}
+
+impl fmt::Debug for Aes256GcmTicketer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Aes256GcmTicketer")
+            .field("lifetime_secs", &self.lifetime_secs)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProducesTickets for Aes256GcmTicketer {
+    fn enabled(&self) -> bool {
+        true
+    }
+
+    fn lifetime(&self) -> u32 {
+        self.lifetime_secs
+    }
+
+    fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>> {
+        let guard = self.keys.read().unwrap_or_else(PoisonError::into_inner);
+        let nonce_bytes = guard.current.next_nonce()?;
+        let mut out = Vec::with_capacity(TICKET_HEADER_LEN + plain.len() + TICKET_TAG_LEN);
+        out.push(TICKET_VERSION);
+        out.extend_from_slice(&guard.current.id);
+        out.extend_from_slice(&nonce_bytes);
+        let mut header = [0u8; TICKET_HEADER_LEN];
+        header.copy_from_slice(&out);
+        out.extend_from_slice(plain);
+        let nonce = aead::Nonce::assume_unique_for_key(nonce_bytes);
+        let tag = guard
+            .current
+            .aead
+            .seal_in_place_separate_tag(
+                nonce,
+                aead::Aad::from(header.as_slice()),
+                &mut out[TICKET_HEADER_LEN..],
+            )
+            .ok()?;
+        out.extend_from_slice(tag.as_ref());
+        self.max_ciphertext_len
+            .fetch_max(out.len(), Ordering::SeqCst);
+        Some(out)
+    }
+
+    fn decrypt(&self, cipher: &[u8]) -> Option<Vec<u8>> {
+        if cipher.len() < TICKET_HEADER_LEN + TICKET_TAG_LEN
+            || cipher.len() > self.max_ciphertext_len.load(Ordering::SeqCst)
+        {
+            return None;
+        }
+        if cipher[0] != TICKET_VERSION {
+            return None;
+        }
+        let header = &cipher[..TICKET_HEADER_LEN];
+        let key_id = &cipher[1..1 + TICKET_KEY_ID_LEN];
+        let nonce_bytes = &cipher[1 + TICKET_KEY_ID_LEN..TICKET_HEADER_LEN];
+        let body = &cipher[TICKET_HEADER_LEN..];
+        let (ciphertext, tag) = body.split_at(body.len().checked_sub(TICKET_TAG_LEN)?);
+        let nonce = aead::Nonce::try_assume_unique_for_key(nonce_bytes).ok()?;
+
+        let guard = self.keys.read().unwrap_or_else(PoisonError::into_inner);
+        let key = if guard.current.id.as_slice() == key_id {
+            &guard.current.aead
+        } else if let Some(prev) = &guard.previous
+            && prev.id.as_slice() == key_id
+        {
+            &prev.aead
+        } else {
+            return None;
+        };
+
+        let mut plain = ciphertext.to_vec();
+        key.open_in_place_separate_tag(nonce, aead::Aad::from(header), tag, &mut plain)
+            .ok()?;
+        Some(plain)
+    }
+}
 
 fn check_session_cache_size(size: usize) -> Result<(), TransportError> {
     if size > MAX_SESSION_CACHE_SIZE {
@@ -585,6 +907,19 @@ impl ClientCerts {
         })
     }
 
+    /// Convenience constructor for Dual-CA rotation (`[current_ca, next_ca]`).
+    ///
+    /// Both authorities are trusted concurrently during rotation so live peers
+    /// and newly-provisioned peers authenticate seamlessly until the old CA is
+    /// retired via [`ClientCerts::replace`].
+    pub fn dual_ca(
+        current_ca: CertificateDer<'static>,
+        next_ca: CertificateDer<'static>,
+        crls: impl Into<Crls>,
+    ) -> Result<ClientCerts, TransportError> {
+        ClientCerts::new(vec![current_ca, next_ca], crls)
+    }
+
     /// Checks the certificates of the handshakes that begin from now on as
     /// `other` does. `other` was built and checked before this call, which
     /// only swaps it in, and then counts one more generation, so that a
@@ -885,12 +1220,422 @@ pub fn server_config_from_with_session_cache(
     Ok(Arc::new(config))
 }
 
+/// A client's leaf certificate and private key for mutual TLS that can be
+/// atomically hot-reloaded without dropping existing connections.
+///
+/// Each handshake reads the current identity once via [`ResolvesClientCert`];
+/// [`ClientIdentity::replace`] swaps in a newly validated certificate and key
+/// for subsequent handshakes while open connections continue uninterrupted.
+pub struct ClientIdentity {
+    cert: RwLock<Arc<(Arc<CertifiedKey>, i64)>>,
+    lookups: AtomicU64,
+    generation: AtomicU64,
+    not_after: AtomicU64,
+}
+
+impl ClientIdentity {
+    /// Builds a hot-reloadable client identity from `cert_chain` (leaf first)
+    /// and `key`, validating the key against the certificate and checking
+    /// certificate validity dates.
+    pub fn new(
+        cert_chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> Result<ClientIdentity, TransportError> {
+        let (certified_key, ends) = certified(cert_chain, key)?;
+        Ok(ClientIdentity {
+            not_after: AtomicU64::new(u64::try_from(ends).unwrap_or(0)),
+            cert: RwLock::new(Arc::new((certified_key, ends))),
+            lookups: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
+        })
+    }
+
+    /// Validates `cert_chain` and `key` and atomically installs them for all
+    /// handshakes starting after this call.
+    pub fn replace(
+        &self,
+        cert_chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> Result<(), TransportError> {
+        let (certified_key, ends) = certified(cert_chain, key)?;
+        self.not_after
+            .store(u64::try_from(ends).unwrap_or(0), Ordering::Relaxed);
+        let next = Arc::new((certified_key, ends));
+        let old = std::mem::replace(
+            &mut *self.cert.write().unwrap_or_else(PoisonError::into_inner),
+            next,
+        );
+        drop(old);
+        self.generation.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
+    /// Returns the currently active [`CertifiedKey`] and increments the lookup
+    /// counter.
+    pub fn current(&self) -> Arc<CertifiedKey> {
+        self.lookups.fetch_add(1, Ordering::Relaxed);
+        let guard = self.cert.read().unwrap_or_else(PoisonError::into_inner);
+        guard.0.clone()
+    }
+
+    /// Number of handshakes or explicit calls that resolved this identity.
+    pub fn lookups(&self) -> u64 {
+        self.lookups.load(Ordering::Relaxed)
+    }
+
+    /// Number of times [`ClientIdentity::replace`] has rotated the identity.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Earliest expiration timestamp (`notAfter`) in the active chain, in
+    /// seconds since the Unix epoch.
+    pub fn not_after(&self) -> u64 {
+        self.not_after.load(Ordering::Relaxed)
+    }
+}
+
+impl fmt::Debug for ClientIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientIdentity")
+            .field("lookups", &self.lookups())
+            .field("generation", &self.generation())
+            .field("not_after", &self.not_after())
+            .finish()
+    }
+}
+
+impl ResolvesClientCert for ClientIdentity {
+    fn resolve(
+        &self,
+        _root_hint_subjects: &[&[u8]],
+        _sigschemes: &[SignatureScheme],
+    ) -> Option<Arc<CertifiedKey>> {
+        Some(self.current())
+    }
+
+    fn has_certs(&self) -> bool {
+        true
+    }
+}
+
+struct ServerChecks {
+    verifier: Arc<WebPkiServerVerifier>,
+    next_update: Option<u64>,
+}
+
+/// Trust anchors and CRLs a TLS client verifies servers against, supporting
+/// atomic Dual-CA (`[current_ca, next_ca]`) hot-reload without dropping live
+/// connections.
+pub struct ServerRoots {
+    checks: RwLock<Arc<ServerChecks>>,
+    algorithms: WebPkiSupportedAlgorithms,
+    lookups: AtomicU64,
+    generation: AtomicU64,
+}
+
+impl ServerRoots {
+    /// Builds a hot-reloadable server verifier trusting `roots` and enforcing
+    /// `crls`.
+    pub fn new(
+        roots: Vec<CertificateDer<'static>>,
+        crls: impl Into<Crls>,
+    ) -> Result<ServerRoots, TransportError> {
+        let provider = provider();
+        let crls = crls.into();
+        let mut store = rustls::RootCertStore::empty();
+        for root in roots {
+            store.add(root).map_err(config_error)?;
+        }
+        let next_update = check_lists(
+            &store.roots,
+            &crls,
+            &provider.signature_verification_algorithms,
+            unix_now(),
+        )?
+        .map(|at| u64::try_from(at).unwrap_or(0));
+        let verifier = server_verifier(Arc::new(store), crls, &provider)?;
+        Ok(ServerRoots {
+            checks: RwLock::new(Arc::new(ServerChecks {
+                verifier,
+                next_update,
+            })),
+            algorithms: provider.signature_verification_algorithms,
+            lookups: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
+        })
+    }
+
+    /// Convenience constructor for Dual-CA rotation (`[current_ca, next_ca]`).
+    pub fn dual_ca(
+        current_ca: CertificateDer<'static>,
+        next_ca: CertificateDer<'static>,
+        crls: impl Into<Crls>,
+    ) -> Result<ServerRoots, TransportError> {
+        ServerRoots::new(vec![current_ca, next_ca], crls)
+    }
+
+    /// Atomically replaces the active trust roots and CRLs with `other` for
+    /// all handshakes beginning after this call.
+    pub fn replace(&self, other: ServerRoots) {
+        let checks = other
+            .checks
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        let old = std::mem::replace(
+            &mut *self.checks.write().unwrap_or_else(PoisonError::into_inner),
+            checks,
+        );
+        drop(old);
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    fn checks(&self) -> Arc<ServerChecks> {
+        self.checks
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Number of server certificates checked through this bundle.
+    pub fn lookups(&self) -> u64 {
+        self.lookups.load(Ordering::Relaxed)
+    }
+
+    /// Number of times [`ServerRoots::replace`] has rotated the trust store.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Earliest `nextUpdate` among the active CRLs, in seconds since the Unix
+    /// epoch; `None` when no CRLs are loaded.
+    pub fn next_update(&self) -> Option<u64> {
+        self.checks().next_update
+    }
+}
+
+impl fmt::Debug for ServerRoots {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerRoots")
+            .field("lookups", &self.lookups())
+            .field("generation", &self.generation())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ServerCertVerifier for ServerRoots {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        self.lookups.fetch_add(1, Ordering::Relaxed);
+        self.checks().verifier.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        )
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
+/// Builds a mutual TLS 1.3 client configuration backed by hot-reloadable
+/// [`ServerRoots`] (for Dual-CA rotation) and a hot-reloadable
+/// [`ClientIdentity`] (for leaf certificate rotation).
+///
+/// Open connections continue undisturbed when either bundle is replaced; every
+/// subsequent handshake uses the rotated trust roots and leaf certificate.
+pub fn mutual_client_config_from(
+    roots: Arc<ServerRoots>,
+    identity: Arc<ClientIdentity>,
+    alpn: &[&[u8]],
+) -> Result<Arc<rustls::ClientConfig>, TransportError> {
+    let mut config = rustls::ClientConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(config_error)?
+        .dangerous()
+        .with_custom_certificate_verifier(roots)
+        .with_client_cert_resolver(identity);
+    config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    config.resumption = Resumption::disabled();
+    Ok(Arc::new(config))
+}
+
+fn apply_resumption_config(
+    config: &mut rustls::ServerConfig,
+    resumption: &TlsSessionResumptionConfig,
+    entropy: &dyn Entropy,
+) -> Result<(), TransportError> {
+    check_session_cache_size(resumption.server_cache_size)?;
+    if !resumption.stateless_tickets && resumption.server_cache_size == 0 {
+        config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        config.send_tls13_tickets = 0;
+        return Ok(());
+    }
+    if resumption.server_cache_size > 0 {
+        config.session_storage =
+            rustls::server::ServerSessionMemoryCache::new(resumption.server_cache_size);
+    } else {
+        config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    }
+    if resumption.stateless_tickets {
+        let ticketer = Aes256GcmTicketer::new(resumption.ticket_lifetime_secs, entropy)?;
+        config.ticketer = Arc::new(ticketer);
+    }
+    config.send_tls13_tickets = resumption.tickets_per_handshake;
+    if resumption.early_data {
+        config.max_early_data_size = EARLY_DATA_LIMIT;
+        config.send_half_rtt_data = true;
+    }
+    Ok(())
+}
+
+/// Builds a TLS 1.3 server configuration using `profile` and 256-bit symmetric
+/// PSK session resumption configured by `resumption` and seeded via `entropy`.
+pub fn server_config_with_resumption(
+    cert_chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    alpn: &[&[u8]],
+    profile: TlsProfile,
+    resumption: &TlsSessionResumptionConfig,
+    entropy: &dyn Entropy,
+) -> Result<Arc<rustls::ServerConfig>, TransportError> {
+    let mut config =
+        rustls::ServerConfig::builder_with_provider(Arc::new(profile.crypto_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(config_error)?
+            .with_no_client_auth()
+            .with_single_cert(cert_chain, key)
+            .map_err(config_error)?;
+    config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    apply_resumption_config(&mut config, resumption, entropy)?;
+    Ok(Arc::new(config))
+}
+
+/// Builds a hot-reloadable TLS 1.3 server configuration backed by [`ServerCerts`]
+/// with `profile` and 256-bit symmetric PSK session resumption configured by
+/// `resumption` and seeded via `entropy`.
+///
+/// When `clients` is `Some`, session resumption is disabled so client
+/// certificates are verified on every handshake.
+pub fn server_config_from_with_resumption(
+    certs: Arc<ServerCerts>,
+    clients: Option<Arc<dyn ClientCertVerifier>>,
+    alpn: &[&[u8]],
+    profile: TlsProfile,
+    resumption: &TlsSessionResumptionConfig,
+    entropy: &dyn Entropy,
+) -> Result<Arc<rustls::ServerConfig>, TransportError> {
+    check_session_cache_size(resumption.server_cache_size)?;
+    let builder = rustls::ServerConfig::builder_with_provider(Arc::new(profile.crypto_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(config_error)?;
+    let asks = clients.is_some();
+    let builder = match clients {
+        Some(clients) => builder.with_client_cert_verifier(clients),
+        None => builder.with_no_client_auth(),
+    };
+    let mut config = builder.with_cert_resolver(certs);
+    config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    if asks {
+        apply_session_cache(&mut config, 0, false);
+    } else {
+        apply_resumption_config(&mut config, resumption, entropy)?;
+    }
+    Ok(Arc::new(config))
+}
+
+/// Creates a shared in-memory client session cache for TLS 1.3 PSK resumption.
+#[must_use]
+pub fn client_session_cache(capacity: usize) -> Arc<ClientSessionMemoryCache> {
+    Arc::new(ClientSessionMemoryCache::new(capacity))
+}
+
+/// Builds a TLS 1.3 client configuration using `profile` and `session_store`
+/// for 256-bit symmetric PSK session resumption.
+pub fn client_config_with_resumption(
+    roots: rustls::RootCertStore,
+    alpn: &[&[u8]],
+    profile: TlsProfile,
+    session_store: Arc<dyn ClientSessionStore>,
+    early_data: bool,
+) -> Result<Arc<rustls::ClientConfig>, TransportError> {
+    let mut config =
+        rustls::ClientConfig::builder_with_provider(Arc::new(profile.crypto_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(config_error)?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    config.resumption = Resumption::store(session_store);
+    config.enable_early_data = early_data;
+    Ok(Arc::new(config))
+}
+
+/// Builds a fast PSK-resumption TLS 1.3 client configuration sharing
+/// `session_store` with an initial [`TlsProfile::HybridPq`] or
+/// [`TlsProfile::HybridPq256`] client.
+///
+/// When `session_store` holds a 256-bit symmetric PSK ticket established by an
+/// earlier `X25519MLKEM768` handshake, reconnecting with this configuration
+/// resumes over `X25519` + 256-bit PSK — skipping ML-KEM encapsulation and
+/// decapsulation during reconnect storms while remaining post-quantum safe.
+pub fn fast_resumption_client_config(
+    roots: rustls::RootCertStore,
+    alpn: &[&[u8]],
+    session_store: Arc<dyn ClientSessionStore>,
+    early_data: bool,
+) -> Result<Arc<rustls::ClientConfig>, TransportError> {
+    let mut provider = classical_crypto_provider();
+    provider.cipher_suites = vec![
+        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
+        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+    ];
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(config_error)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    config.resumption = Resumption::store(session_store);
+    config.enable_early_data = early_data;
+    Ok(Arc::new(config))
+}
+
 /// The provider the configurations are built with: rustls's process-wide
-/// default when the application has installed one, otherwise *ring*'s.
+/// default when the application has installed one, otherwise `aws-lc-rs`
+/// configured for hybrid post-quantum TLS 1.3 (`X25519MLKEM768` prioritized
+/// first with classical fallback).
 fn provider() -> Arc<CryptoProvider> {
     CryptoProvider::get_default()
         .cloned()
-        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()))
+        .unwrap_or_else(|| Arc::new(pq_crypto_provider()))
 }
 
 fn tune_client(mut config: rustls::ClientConfig, alpn: &[&[u8]]) -> rustls::ClientConfig {
@@ -1030,6 +1775,22 @@ impl TlsLink {
         self.tls.is_resumed()
     }
 
+    /// The key-exchange group negotiated during the handshake, such as
+    /// [`NamedGroup::X25519MLKEM768`], once the handshake has completed.
+    pub fn negotiated_key_exchange_group(&self) -> Option<NamedGroup> {
+        self.tls.negotiated_key_exchange_group()
+    }
+
+    /// The cipher suite negotiated during the handshake once known.
+    pub fn negotiated_cipher_suite(&self) -> Option<CipherSuite> {
+        self.tls.negotiated_cipher_suite()
+    }
+
+    /// The TLS protocol version negotiated during the handshake once known.
+    pub fn protocol_version(&self) -> Option<ProtocolVersion> {
+        self.tls.protocol_version()
+    }
+
     /// Releases idle wrapper queue capacity and shrinks `rustls`'s inbound
     /// deframer buffer back to its 4 KiB floor when the connection sits at a
     /// complete TLS record boundary with no unread data buffered.
@@ -1097,6 +1858,22 @@ impl TlsClientLink {
     /// full handshake. Known once the server's answer has been read.
     pub fn is_resumed(&self) -> bool {
         self.tls.is_resumed()
+    }
+
+    /// The key-exchange group negotiated during the handshake, such as
+    /// [`NamedGroup::X25519MLKEM768`], once the handshake has completed.
+    pub fn negotiated_key_exchange_group(&self) -> Option<NamedGroup> {
+        self.tls.negotiated_key_exchange_group()
+    }
+
+    /// The cipher suite negotiated during the handshake once known.
+    pub fn negotiated_cipher_suite(&self) -> Option<CipherSuite> {
+        self.tls.negotiated_cipher_suite()
+    }
+
+    /// The TLS protocol version negotiated during the handshake once known.
+    pub fn protocol_version(&self) -> Option<ProtocolVersion> {
+        self.tls.protocol_version()
     }
 
     /// Whether the server took the early data this link sent. Known once the
@@ -1390,6 +2167,22 @@ impl Tls {
 
     fn is_resumed(&self) -> bool {
         self.conn.handshake_kind() == Some(HandshakeKind::Resumed)
+    }
+
+    fn negotiated_key_exchange_group(&self) -> Option<NamedGroup> {
+        self.conn
+            .negotiated_key_exchange_group()
+            .map(|group| group.name())
+    }
+
+    fn negotiated_cipher_suite(&self) -> Option<CipherSuite> {
+        self.conn
+            .negotiated_cipher_suite()
+            .map(|suite| suite.suite())
+    }
+
+    fn protocol_version(&self) -> Option<ProtocolVersion> {
+        self.conn.protocol_version()
     }
 
     /// The name of the certificate the client proved, on the server side

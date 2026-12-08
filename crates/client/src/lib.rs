@@ -37,7 +37,7 @@
 //! dependencies and no `connect_tls`, and its `zr-ctl` asks plain listeners
 //! only. The TLS library is rustls, re-exported as `zero_rs_client::rustls`,
 //! with the process-wide crypto provider when the application has installed
-//! one and *ring*'s otherwise.
+//! one and `aws-lc-rs`'s otherwise.
 //!
 //! # One request at a time
 //!

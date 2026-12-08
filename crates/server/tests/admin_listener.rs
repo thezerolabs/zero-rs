@@ -181,7 +181,7 @@ fn https_raw(
 ) -> Option<(u16, String, String)> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(server_root.clone()).unwrap();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -550,7 +550,7 @@ fn admin_https_listener_authorizes_node_and_operator_certs_and_rejects_others_be
     // Loopback HTTPS admin listener rejects unauthenticated request at head BEFORE body is sent/read.
     let mut roots = rustls::RootCertStore::empty();
     roots.add(server_cert.der()).unwrap();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()

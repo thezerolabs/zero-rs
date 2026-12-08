@@ -57,7 +57,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ring::rand::{SecureRandom, SystemRandom};
+use zr_base::{Entropy, OsEntropy};
 
 /// The length of a nonce, in bytes.
 pub const NONCE_LEN: usize = 12;
@@ -110,6 +110,21 @@ impl CounterNonces {
         }
     }
 
+    /// A source that starts at twelve bytes drawn from `entropy`.
+    ///
+    /// Production callers pass [`OsEntropy`] (or call
+    /// [`CounterNonces::seeded_by_os`]). Deterministic simulations pass
+    /// [`zr_base::SimRng`] so sealed outputs repeat bit-for-bit for a given
+    /// seed without calling the operating system's random number generator.
+    ///
+    /// # Errors
+    ///
+    /// [`SeedError`] if `entropy` fails to produce twelve random bytes.
+    pub fn seeded_by(entropy: &dyn Entropy) -> Result<CounterNonces, SeedError> {
+        let seed = entropy.array::<NONCE_LEN>().map_err(|_| SeedError)?;
+        Ok(CounterNonces::new(seed))
+    }
+
     /// A source that starts at twelve bytes drawn from the operating
     /// system's random number generator. Make one each time the process
     /// starts.
@@ -118,9 +133,7 @@ impl CounterNonces {
     ///
     /// [`SeedError`] if the generator cannot be read.
     pub fn seeded_by_os() -> Result<CounterNonces, SeedError> {
-        let mut seed = [0u8; NONCE_LEN];
-        SystemRandom::new().fill(&mut seed).map_err(|_| SeedError)?;
-        Ok(CounterNonces::new(seed))
+        CounterNonces::seeded_by(&OsEntropy::new())
     }
 
     /// The number of nonces given so far.

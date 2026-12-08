@@ -1764,7 +1764,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                     continue;
                 };
                 let mut seed = [0u8; 32];
-                rustls::crypto::ring::default_provider()
+                rustls::crypto::aws_lc_rs::default_provider()
                     .secure_random
                     .fill(&mut seed)
                     .map_err(|_| ServerError::Tls("could not draw random bytes".into()))?;

@@ -19,7 +19,7 @@
 //!
 //! The settings follow those the server builds its own with: the
 //! process-wide crypto provider when the application has installed one, and
-//! *ring*'s otherwise (D208), and TLS 1.3 and 1.2. The certificate checks
+//! `aws-lc-rs`'s otherwise (D208), and TLS 1.3 and 1.2. The certificate checks
 //! are those of rustls, and nothing here turns them off (DX11404).
 
 use std::io::{self, Read as _, Write as _};
@@ -67,7 +67,7 @@ pub(crate) fn settings_as(
 ) -> io::Result<Arc<ClientConfig>> {
     let provider = CryptoProvider::get_default()
         .cloned()
-        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
     let builder = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(tls_error)?

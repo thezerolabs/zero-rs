@@ -47,14 +47,14 @@ zr-sinks = { package = "zero-rs-sinks", path = "ext/sinks", version = "0.2.0" }
 bytes = "1"
 libc = "0.2"
 mio = { version = "1", features = ["os-poll", "net"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-quinn-proto = { version = "0.11", default-features = false, features = ["rustls-ring"] }
-rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+quinn-proto = { version = "0.11", default-features = false, features = ["rustls-aws-lc-rs"] }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
 httparse = "1"
 sha1 = "0.10"
 sha2 = "0.10"
 base64 = "0.22"
-ring = "0.17"
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "unstable"] }
 socket2 = { version = "0.6", features = ["all"] }
 quinn-udp = { version = "0.6", default-features = false }
 serde = { version = "1", features = ["derive"] }

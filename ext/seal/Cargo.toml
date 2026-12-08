@@ -10,7 +10,7 @@ repository.workspace = true
 [dependencies]
 zr-base.workspace = true
 zr-core.workspace = true
-ring.workspace = true
+aws-lc-rs.workspace = true
 
 [features]
 # `Sealed::new`, which takes the nonce seed from its caller, for tests that

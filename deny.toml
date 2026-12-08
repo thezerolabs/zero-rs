@@ -28,8 +28,8 @@ version = 2
 # expression with `OR` passes if one of its choices is here; an expression with `AND` needs all of
 # them. Who brings what, in the root workspace:
 #   MIT, Apache-2.0   most of them, as "MIT OR Apache-2.0"; the workspace's own crates are MIT
-#   ISC               rustls-webpki and untrusted; ring is "Apache-2.0 AND ISC"
-#   BSD-3-Clause      subtle
+#   ISC               rustls-webpki, aws-lc-rs, and aws-lc-sys
+#   BSD-3-Clause      subtle and aws-lc-sys
 #   Unicode-3.0       unicode-ident, as "(MIT OR Apache-2.0) AND Unicode-3.0"
 # `Unlicense`, `Zlib`, `LGPL-2.1-or-later` and `Apache-2.0 WITH LLVM-exception` appear only as one
 # choice of an `OR`, next to MIT or Apache-2.0, and are not allowed here.
@@ -48,16 +48,8 @@ exceptions = [
 ]
 
 [bans]
-# The same crate in two versions: warned, not refused. The root workspace has five, each brought
-# in by its dependencies and not by zero-rs:
-#   cpufeatures   0.2 (sha1, sha2) and 0.3 (chacha20)
-#   getrandom     0.2 (ring) and 0.4 (quinn-proto, rand)
-#   syn           2 (windows-implement, windows-interface) and 3 (serde_derive, thiserror-impl,
-#                 wasm-bindgen-macro-support)
-#   windows-link  0.2 (windows-sys) and 0.100 (windows-core, windows-result, windows-strings)
-#   windows-sys   0.52 (ring) and 0.61 (generator, mio, nu-ansi-term, quinn-udp, socket2)
-# None is skipped. A run warns about cpufeatures, getrandom and windows-sys for the root workspace,
-# and about cpufeatures and getrandom, in the same two versions, for the fuzz workspace.
+# The same crate in two versions: warned, not refused. None is skipped, so each duplicate brought
+# in by third-party dependencies shows up in a run.
 multiple-versions = "warn"
 # No async runtime, in any crate of the workspace.
 deny = [

@@ -1,13 +1,13 @@
 //! QUIC endpoints that share one UDP port, one on each thread of a server.
 
 use std::fmt;
-use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 use std::time::Duration;
 
+use aws_lc_rs::{hkdf, hmac};
 use quinn_proto as quinn;
-use ring::rand::{SecureRandom, SystemRandom};
-use ring::{hkdf, hmac};
+use zr_base::wipe::Wiped;
+use zr_base::{Entropy, OsEntropy, Rng};
 
 use crate::error::TransportError;
 
@@ -56,7 +56,10 @@ pub struct QuicGroup {
 struct Shared {
     members: usize,
     /// The secret that masks the members' names.
-    mask: RandomState,
+    mask_key: hmac::Key,
+    /// Optional deterministic seed for CID nonces when constructed with
+    /// injected [`Entropy`]; `None` uses OS randomness via `quinn`.
+    cid_seed: Option<u64>,
     reset_key: Arc<hmac::Key>,
     token_key: Arc<hkdf::Prk>,
 }
@@ -70,23 +73,52 @@ impl fmt::Debug for QuicGroup {
 }
 
 impl QuicGroup {
-    /// A group of `members` endpoints, with new keys.
+    /// A group of `members` endpoints, with new keys drawn from operating-system
+    /// randomness.
     pub fn new(members: usize) -> Result<QuicGroup, TransportError> {
+        QuicGroup::build(members, &OsEntropy::new(), false)
+    }
+
+    /// A group of `members` endpoints whose keys and connection-ID nonces are
+    /// derived from the injected [`Entropy`] source.
+    ///
+    /// Deterministic simulations pass [`zr_base::SimRng`] so every stateless
+    /// reset key, address token key, CID mask, and generated CID is repeatable
+    /// without invoking operating-system randomness.
+    pub fn with_entropy(
+        members: usize,
+        entropy: &dyn Entropy,
+    ) -> Result<QuicGroup, TransportError> {
+        QuicGroup::build(members, entropy, true)
+    }
+
+    fn build(
+        members: usize,
+        entropy: &dyn Entropy,
+        deterministic_cids: bool,
+    ) -> Result<QuicGroup, TransportError> {
         if members == 0 || members > MOST_MEMBERS {
             return Err(TransportError::Config(format!(
                 "a group has 1 to {MOST_MEMBERS} members, not {members}"
             )));
         }
-        let random = SystemRandom::new();
         let no_random = |_| TransportError::Config("no random bytes to make keys with".into());
-        let reset_key = hmac::Key::generate(hmac::HMAC_SHA256, &random).map_err(no_random)?;
-        let mut master = [0u8; 64];
-        random.fill(&mut master).map_err(no_random)?;
-        let token_key = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]).extract(&master);
+        let reset_secret = Wiped::new(entropy.array::<32>().map_err(no_random)?);
+        let reset_key = hmac::Key::new(hmac::HMAC_SHA256, &*reset_secret);
+        let master = Wiped::new(entropy.array::<64>().map_err(no_random)?);
+        let token_key = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]).extract(&*master);
+        let mask_secret = Wiped::new(entropy.array::<32>().map_err(no_random)?);
+        let mask_key = hmac::Key::new(hmac::HMAC_SHA256, &*mask_secret);
+        let cid_seed = if deterministic_cids {
+            Some(entropy.next_u64().map_err(no_random)?)
+        } else {
+            None
+        };
         Ok(QuicGroup {
             inner: Arc::new(Shared {
                 members,
-                mask: RandomState::new(),
+                mask_key,
+                cid_seed,
                 reset_key: Arc::new(reset_key),
                 token_key: Arc::new(token_key),
             }),
@@ -135,15 +167,23 @@ impl QuicGroup {
     }
 
     fn mask(&self, nonce: &[u8]) -> u16 {
-        self.inner.mask.hash_one(nonce) as u16
+        let tag = hmac::sign(&self.inner.mask_key, nonce);
+        let bytes = tag.as_ref();
+        u16::from_be_bytes([bytes[0], bytes[1]])
     }
 
     /// The connection ID generator of `member`.
     pub(crate) fn ids(&self, member: usize) -> MemberIds {
+        let nonce_source = match self.inner.cid_seed {
+            Some(seed) => CidNonceSource::Seeded(Rng::new(
+                seed.wrapping_add((member as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+            )),
+            None => CidNonceSource::Os(quinn::RandomConnectionIdGenerator::new(NONCE_LEN)),
+        };
         MemberIds {
             group: self.clone(),
             member,
-            random: quinn::RandomConnectionIdGenerator::new(NONCE_LEN),
+            nonce_source,
         }
     }
 
@@ -156,21 +196,33 @@ impl QuicGroup {
     }
 }
 
+enum CidNonceSource {
+    Os(quinn::RandomConnectionIdGenerator),
+    Seeded(Rng),
+}
+
 /// Connection IDs that name their member: random bytes, then the member's
 /// number masked with a secret hash of them.
 pub(crate) struct MemberIds {
     group: QuicGroup,
     member: usize,
-    random: quinn::RandomConnectionIdGenerator,
+    nonce_source: CidNonceSource,
 }
 
 impl quinn::ConnectionIdGenerator for MemberIds {
     fn generate_cid(&mut self) -> quinn::ConnectionId {
-        let nonce = self.random.generate_cid();
         let mut id = [0u8; CID_LEN];
-        id[..NONCE_LEN].copy_from_slice(&nonce);
+        match &mut self.nonce_source {
+            CidNonceSource::Os(random) => {
+                let nonce = random.generate_cid();
+                id[..NONCE_LEN].copy_from_slice(&nonce);
+            }
+            CidNonceSource::Seeded(rng) => {
+                rng.fill(&mut id[..NONCE_LEN]);
+            }
+        }
         // The group has at most 2^16 members, so the number fits.
-        let name = self.member as u16 ^ self.group.mask(&nonce);
+        let name = self.member as u16 ^ self.group.mask(&id[..NONCE_LEN]);
         id[NONCE_LEN..].copy_from_slice(&name.to_be_bytes());
         quinn::ConnectionId::new(&id)
     }

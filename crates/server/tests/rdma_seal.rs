@@ -664,7 +664,7 @@ fn loopback_tls13_exporter_matches_both_ends_and_separates_reconnects() {
 fn tls12_connection_yields_no_exporter_secret_and_clears_stale_entry() {
     let ca = Authority::new("tls12-test-ca");
     let (c1, k1) = ca.identity_raw(1, 2);
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let server_cfg = Arc::new(
         rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
             .with_protocol_versions(&[&rustls::version::TLS12])

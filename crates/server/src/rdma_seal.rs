@@ -13,10 +13,10 @@
 //! most `2^37` bytes (`2^23` full-size `2^14`-byte TLS records), staying below
 //! RFC 8446 §5.5's `2^24.5` full-size AES-GCM record bound.
 //!
-//! All exported secrets, intermediate HKDF PRKs, raw key buffers, and expanded
-//! AES-256-GCM key schedules live inside [`Wiped`] so dropping them overwrites
-//! their bytes with volatile zeros. No secret bytes are ever formatted by
-//! `Debug` or `Display`.
+//! All exported secrets and raw key buffers live inside [`Wiped`] so dropping
+//! them overwrites their bytes with volatile zeros, while AWS-LC zeroes
+//! intermediate HKDF PRKs and expanded AES-256-GCM key schedules on drop. No
+//! secret bytes are ever formatted by `Debug` or `Display`.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -27,7 +27,7 @@ use zr_base::wipe::Wiped;
 use zr_io::rdma::buffers::FRAGMENT;
 use zr_io::rdma::frame::{self, AAD_LEN, EPOCH_FRAGMENTS, Refused, Seal, TAG_LEN};
 use zr_runtime::rdma::{Direction, KeyParams, RdmaKeys};
-use zr_transport::ring::{aead, hkdf};
+use zr_transport::aws_lc_rs::{aead, hkdf};
 use zr_transport::rustls::{self, ProtocolVersion};
 
 /// RFC 5705 §4 unregistered experimental label passed to TLS 1.3
@@ -154,10 +154,7 @@ const fn params_valid(params: &KeyParams) -> bool {
     }
 }
 
-fn derive_key(
-    secret: &[u8; EXPORT_LEN],
-    params: &KeyParams,
-) -> Option<Box<Wiped<aead::LessSafeKey>>> {
+fn derive_key(secret: &[u8; EXPORT_LEN], params: &KeyParams) -> Option<Box<aead::LessSafeKey>> {
     let mut salt = [0u8; HKDF_SALT_LEN];
     salt[0..8].copy_from_slice(&params.session_id.to_le_bytes());
     salt[8..24].copy_from_slice(&params.nonce_a);
@@ -173,13 +170,13 @@ fn derive_key(
     info[p + 13..p + 21].copy_from_slice(&params.epoch.to_le_bytes());
 
     let hkdf_salt = hkdf::Salt::new(hkdf::HKDF_SHA256, &salt);
-    let prk = Wiped::new(hkdf_salt.extract(secret.as_slice()));
+    let prk = hkdf_salt.extract(secret.as_slice());
     let info_parts = [info.as_slice()];
     let okm = prk.expand(&info_parts, Aes256GcmKeyLen).ok()?;
     let mut raw = Wiped::new([0u8; KEY_LEN]);
     okm.fill(&mut *raw).ok()?;
     let unbound = aead::UnboundKey::new(&aead::AES_256_GCM, raw.as_slice()).ok()?;
-    Some(Box::new(Wiped::new(aead::LessSafeKey::new(unbound))))
+    Some(Box::new(aead::LessSafeKey::new(unbound)))
 }
 
 /// Derives a standalone [`Aes256GcmSeal`] from `secret` and `params`.
@@ -236,12 +233,11 @@ impl Drop for SealGuard {
     }
 }
 
-/// In-place AES-256-GCM implementation of [`Seal`] backed by `ring`.
+/// In-place AES-256-GCM implementation of [`Seal`] backed by `aws-lc-rs`.
 ///
-/// The expanded key schedule lives in a heap-boxed [`Wiped`] wrapper and is
-/// overwritten with volatile zeros on drop.
+/// The expanded key schedule is zeroed by AWS-LC (`EVP_AEAD_CTX_zero`) on drop.
 pub struct Aes256GcmSeal {
-    key: Box<Wiped<aead::LessSafeKey>>,
+    key: Box<aead::LessSafeKey>,
     _guard: Option<SealGuard>,
 }
 
@@ -288,9 +284,8 @@ impl Seal for Aes256GcmSeal {
         match self.key.open_in_place_separate_tag(
             nonce,
             aead::Aad::from(aad.as_slice()),
-            aead::Tag::from(*tag),
+            tag.as_slice(),
             payload,
-            0..,
         ) {
             Ok(_) => Ok(()),
             Err(_) => {

@@ -951,7 +951,7 @@ fn a_group_client_follows_a_refusal_to_the_primary_over_tls() {
 /// `authority`, and the protocols it offers.
 fn peer_config(authority: &Authority, alpn: &[&[u8]]) -> Arc<rustls::ServerConfig> {
     let (chain, key) = authority.issue(&["localhost"]);
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()

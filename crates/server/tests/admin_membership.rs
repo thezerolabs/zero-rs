@@ -184,7 +184,7 @@ fn https_req(
 ) -> Option<(u16, String, String)> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca_der.clone()).unwrap();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()

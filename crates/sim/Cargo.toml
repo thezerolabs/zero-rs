@@ -23,6 +23,9 @@ bytes.workspace = true
 
 [dev-dependencies]
 zr-archive.workspace = true
+zr-auth.workspace = true
 zr-seal = { workspace = true, features = ["testing"] }
 zr-server.workspace = true
+zr-transport.workspace = true
 zr-web.workspace = true
+zr-wire.workspace = true

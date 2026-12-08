@@ -602,7 +602,7 @@ fn admin_tls(
 ) -> Option<u16> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(server.clone()).unwrap();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()

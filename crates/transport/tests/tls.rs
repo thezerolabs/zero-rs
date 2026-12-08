@@ -942,7 +942,7 @@ fn a_tls_1_2_client_is_served_too() {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(chain[0].clone()).unwrap();
     let server_cfg = server_config(chain, key, &[H2, HTTP1], true).unwrap();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut client_cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS12])
         .unwrap()

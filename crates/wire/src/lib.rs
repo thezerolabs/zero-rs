@@ -291,6 +291,7 @@
 mod carrier;
 mod client;
 mod config;
+pub mod crypto;
 pub mod envelope;
 pub mod frame;
 pub mod sealed_frame;
@@ -298,6 +299,11 @@ pub mod sealed_frame;
 pub use carrier::{ABANDONED, REFUSED_STREAM, WireCarrier};
 pub use client::{ClientCodec, ClientConfig, ClientError, ClientEvent};
 pub use config::WireConfig;
+pub use crypto::{
+    CryptoError, Ed25519KeyPair, Es256KeyPair, MlDsa65KeyPair, Rs256KeyPair, RsaKeySize,
+    SignatureAlg, sign_ed25519, sign_es256, sign_rs256, verify_ed25519, verify_es256,
+    verify_es256_asn1, verify_ml_dsa_65, verify_rs256, verify_signature,
+};
 pub use envelope::{
     CAUSAL_ENVELOPE_FRAME, CausalEnvelope, ENVELOPE_HEADER_LEN, ENVELOPE_MAGIC, ENVELOPE_MAX_LEN,
     ENVELOPE_MIN_LEN, ENVELOPE_SCHEMA_VER, EnvelopeDecodeError, MAX_ENVELOPE_SCHEMA_VER,

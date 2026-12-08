@@ -50,7 +50,7 @@
 
 use std::fmt;
 
-use ring::aead;
+use aws_lc_rs::aead;
 use zr_core::{CodecCtx, CodecError, DecodeOutcome, PartitionId, Position, SnapshotCtx};
 
 use crate::keys::{KeyLookup, KeyRing, KeyStore};
@@ -279,9 +279,8 @@ pub fn open(keys: &KeyRing, kind: Kind, sealed: &[u8]) -> Result<Vec<u8>, OpenEr
     let (ciphertext, tag) = rest.split_at(rest.len() - TAG_LEN);
     let nonce =
         aead::Nonce::try_assume_unique_for_key(nonce).map_err(|_| OpenError::Authentication)?;
-    let tag = aead::Tag::try_from(tag).map_err(|_| OpenError::Authentication)?;
     let mut plain = ciphertext.to_vec();
-    key.open_in_place_separate_tag(nonce, aad(kind, id), tag, &mut plain, 0..)
+    key.open_in_place_separate_tag(nonce, aad(kind, id), tag, &mut plain)
         .map_err(|_| OpenError::Authentication)?;
     Ok(plain)
 }
@@ -903,22 +902,15 @@ fn open_ctx<K: KeyStore + ?Sized>(
     let (ciphertext, tag) = rest.split_at(rest.len() - TAG_LEN);
     let nonce =
         aead::Nonce::try_assume_unique_for_key(nonce).map_err(|_| OpenV2Error::Authentication)?;
-    let tag = aead::Tag::try_from(tag).map_err(|_| OpenV2Error::Authentication)?;
     let mut plain = ciphertext.to_vec();
     if version == VERSION {
         key.0
-            .open_in_place_separate_tag(nonce, aad(ctx.kind(), id), tag, &mut plain, 0..)
+            .open_in_place_separate_tag(nonce, aad(ctx.kind(), id), tag, &mut plain)
             .map_err(|_| OpenV2Error::Authentication)?;
     } else {
         let aad_buf = AadBuf::build_validated(ctx, id, key_len)?;
         key.0
-            .open_in_place_separate_tag(
-                nonce,
-                aead::Aad::from(aad_buf.as_slice()),
-                tag,
-                &mut plain,
-                0..,
-            )
+            .open_in_place_separate_tag(nonce, aead::Aad::from(aad_buf.as_slice()), tag, &mut plain)
             .map_err(|_| OpenV2Error::Authentication)?;
     }
     Ok(DecodeOutcome::Value(plain))
@@ -994,7 +986,7 @@ mod tests {
 
     #[test]
     fn the_layout_is_exactly_as_documented() {
-        for (algorithm, ring_algorithm) in [
+        for (algorithm, aead_algorithm) in [
             (Algorithm::Aes256Gcm, &aead::AES_256_GCM),
             (Algorithm::ChaCha20Poly1305, &aead::CHACHA20_POLY1305),
         ] {
@@ -1009,7 +1001,7 @@ mod tests {
 
             // The same cipher, key, nonce and additional data, used
             // directly, give the same ciphertext and tag.
-            let key = aead::LessSafeKey::new(aead::UnboundKey::new(ring_algorithm, &KEY).unwrap());
+            let key = aead::LessSafeKey::new(aead::UnboundKey::new(aead_algorithm, &KEY).unwrap());
             let mut expected = plain.to_vec();
             let tag = key
                 .seal_in_place_separate_tag(

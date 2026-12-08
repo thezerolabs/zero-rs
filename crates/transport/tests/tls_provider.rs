@@ -28,9 +28,9 @@ fn pump(from: &mut ConnectionCommon<impl Sized>, to: &mut ConnectionCommon<impl 
 
 #[test]
 fn the_configurations_use_the_provider_the_application_installed() {
-    // ring's provider with ChaCha20-Poly1305 alone, a suite ring's own
+    // aws-lc-rs's provider with ChaCha20-Poly1305 alone, a suite the
     // defaults never pick over AES-GCM.
-    let mut chosen = rustls::crypto::ring::default_provider();
+    let mut chosen = rustls::crypto::aws_lc_rs::default_provider();
     chosen
         .cipher_suites
         .retain(|suite| suite.suite() == CipherSuite::TLS13_CHACHA20_POLY1305_SHA256);

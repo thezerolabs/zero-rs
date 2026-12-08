@@ -2,8 +2,9 @@
 
 use std::fmt;
 
-use ring::hmac;
+use aws_lc_rs::hmac;
 use zr_base::wipe::Wiped;
+use zr_base::{Entropy, EntropyError};
 
 /// The most keys a [`Keys`] holds.
 pub const MAX_KEYS: usize = 16;
@@ -63,15 +64,14 @@ impl std::error::Error for KeyError {}
 /// secret should be used for this purpose only, and by one service only: a
 /// token is good wherever its key is held.
 ///
-/// Each key is wiped when the set that holds it is dropped: its bytes are
-/// overwritten with zeros where the set keeps them. A clone holds keys of its
-/// own and wipes them when it is dropped. Copies made while a key was built,
-/// and the caller's own bytes of the secret, are not the set's to wipe
-/// ([`Wiped`] says more).
+/// Each key is wiped when the set that holds it is dropped: AWS-LC's
+/// `HMAC_CTX_cleanup` zeroes its key material on drop. A clone holds keys of
+/// its own and wipes them when it is dropped. Copies made while a key was
+/// built, and the caller's own bytes of the secret, are not the set's to wipe.
 #[derive(Clone)]
 pub struct Keys {
     /// Each key is boxed, so that the list moves a pointer and never a key.
-    keys: Vec<(u32, Box<Wiped<hmac::Key>>)>,
+    keys: Vec<(u32, Box<hmac::Key>)>,
     current: usize,
 }
 
@@ -83,6 +83,16 @@ impl Keys {
             keys: vec![(id, key)],
             current: 0,
         })
+    }
+
+    /// Generates a fresh 256-bit signing key from `entropy` and builds a
+    /// [`Keys`] holding it as the current key.
+    ///
+    /// Production callers pass [`zr_base::OsEntropy`]; deterministic
+    /// simulations pass [`zr_base::SimRng`].
+    pub fn generate(id: u32, entropy: &dyn Entropy) -> Result<Keys, EntropyError> {
+        let secret = Wiped::new(entropy.array::<MIN_SECRET_LEN>()?);
+        Ok(Keys::new(id, &*secret).expect("MIN_SECRET_LEN is always a valid secret length"))
     }
 
     /// Adds a key that verifies tokens but does not sign new ones.
@@ -152,11 +162,11 @@ impl Keys {
 
     pub(crate) fn current_key(&self) -> (u32, &hmac::Key) {
         let (id, key) = &self.keys[self.current];
-        (*id, &***key)
+        (*id, key.as_ref())
     }
 
     pub(crate) fn get(&self, id: u32) -> Option<&hmac::Key> {
-        self.index(id).map(|at| &**self.keys[at].1)
+        self.index(id).map(|at| self.keys[at].1.as_ref())
     }
 
     /// The first id held here that `other` holds with another secret. Two
@@ -188,14 +198,11 @@ impl fmt::Debug for Keys {
     }
 }
 
-fn make_key(secret: &[u8]) -> Result<Box<Wiped<hmac::Key>>, KeyError> {
+fn make_key(secret: &[u8]) -> Result<Box<hmac::Key>, KeyError> {
     if secret.len() < MIN_SECRET_LEN || secret.len() > MAX_SECRET_LEN {
         return Err(KeyError::SecretLength);
     }
-    Ok(Box::new(Wiped::new(hmac::Key::new(
-        hmac::HMAC_SHA256,
-        secret,
-    ))))
+    Ok(Box::new(hmac::Key::new(hmac::HMAC_SHA256, secret)))
 }
 
 #[cfg(test)]

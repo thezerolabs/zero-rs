@@ -38,13 +38,14 @@
 //! [`ClientCerts`] too; each handshake reads them once, and nothing after.
 //! The configurations are built with rustls's process-wide default
 //! provider when the application has installed one
-//! ([`rustls::crypto::CryptoProvider::install_default`]), and with *ring*'s
-//! otherwise. To run on aws-lc-rs, for example, an application
-//! depends on rustls with its `aws_lc_rs` feature and installs
-//! `rustls::crypto::aws_lc_rs::default_provider()` before it builds a
-//! configuration. QUIC needs a provider that has `TLS13_AES_128_GCM_SHA256`.
-//! The TLS library itself is re-exported as [`rustls`], and its certificate
-//! and key types as [`pki_types`].
+//! ([`rustls::crypto::CryptoProvider::install_default`]), and with
+//! `aws-lc-rs` configured for hybrid post-quantum TLS 1.3
+//! (`X25519MLKEM768` prioritized first with classical fallback,
+//! [`pq_crypto_provider`]) otherwise. QUIC needs a provider that has
+//! `TLS13_AES_128_GCM_SHA256`.
+//! The TLS library itself is re-exported as [`rustls`], its certificate
+//! and key types as [`pki_types`], and the post-quantum/classical signature
+//! helpers as [`crypto`].
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -59,13 +60,13 @@ pub mod shm;
 mod tcp;
 mod tls;
 
+#[doc(hidden)]
+pub use aws_lc_rs;
 pub use error::TransportError;
 pub use group::QuicGroup;
 pub use link::{ByteLink, LinkLimits};
 pub use pool::{BLOCK_SIZE, BlockId, BlockPool, MAX_BLOCKS};
 pub use quic::{LONGEST_DATAGRAM, QuicConfig, QuicConn, QuicEndpoint, QuicHandle, Transmit};
-#[doc(hidden)]
-pub use ring;
 pub use rustls;
 pub use rustls::pki_types;
 pub use shm::{
@@ -74,9 +75,15 @@ pub use shm::{
 };
 pub use tcp::TcpLink;
 pub use tls::{
-    CertTable, ClientAuth, ClientCerts, Crls, DEFAULT_SESSION_CACHE_SIZE, MAX_SESSION_CACHE_SIZE,
-    ServerCerts, TlsClientLink, TlsLink, certificate_dns_names, check_crls, client_config,
-    insecure_client_config, mutual_client_config, mutual_server_config, mutual_verifiers,
-    server_config, server_config_from, server_config_from_with_session_cache,
+    Aes256GcmTicketer, CertTable, ClientAuth, ClientCerts, ClientIdentity, Crls,
+    DEFAULT_CLIENT_SESSION_CACHE_SIZE, DEFAULT_SESSION_CACHE_SIZE, DEFAULT_TICKET_LIFETIME_SECS,
+    MAX_SESSION_CACHE_SIZE, ServerCerts, ServerRoots, TlsClientLink, TlsLink, TlsProfile,
+    TlsSessionResumptionConfig, certificate_dns_names, check_crls, classical_crypto_provider,
+    client_config, client_config_with_resumption, client_session_cache,
+    fast_resumption_client_config, insecure_client_config, mutual_client_config,
+    mutual_client_config_from, mutual_server_config, mutual_verifiers, pq_crypto_provider,
+    server_config, server_config_from, server_config_from_with_resumption,
+    server_config_from_with_session_cache, server_config_with_resumption,
     server_config_with_session_cache,
 };
+pub use zr_wire::crypto;

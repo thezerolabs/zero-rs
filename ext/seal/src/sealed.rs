@@ -134,6 +134,28 @@ impl<A: App> Sealed<A> {
     }
 
     /// Wraps `inner`, sealing with the current key of `keys` and taking
+    /// nonces from a new [`CounterNonces`] whose seed is drawn from `entropy`.
+    ///
+    /// Production callers pass [`zr_base::OsEntropy`] (or call
+    /// [`Sealed::seeded_by_os`]); deterministic simulations pass
+    /// [`zr_base::SimRng`].
+    ///
+    /// # Errors
+    ///
+    /// [`SeedError`] if `entropy` fails to produce a seed.
+    pub fn seeded_by(
+        inner: A,
+        keys: KeyRing,
+        entropy: &dyn zr_base::Entropy,
+    ) -> Result<Sealed<A>, SeedError> {
+        Ok(Sealed::with_nonces(
+            inner,
+            keys,
+            CounterNonces::seeded_by(entropy)?,
+        ))
+    }
+
+    /// Wraps `inner`, sealing with the current key of `keys` and taking
     /// nonces from a new [`CounterNonces`] whose seed is drawn from the
     /// operating system's random number generator. This is the usual way to
     /// build one, once each time the process starts.

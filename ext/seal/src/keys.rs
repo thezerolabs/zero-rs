@@ -2,10 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ring::aead;
-use zr_base::wipe::Wiped;
+use aws_lc_rs::aead;
 use zr_core::{Lsn, Position};
 
 use crate::envelope;
@@ -26,7 +26,7 @@ pub enum Algorithm {
 }
 
 impl Algorithm {
-    fn ring(self) -> &'static aead::Algorithm {
+    fn aead_algorithm(self) -> &'static aead::Algorithm {
         match self {
             Algorithm::Aes256Gcm => &aead::AES_256_GCM,
             Algorithm::ChaCha20Poly1305 => &aead::CHACHA20_POLY1305,
@@ -215,12 +215,13 @@ impl fmt::Debug for KeyRef<'_> {
     }
 }
 
-/// Owned, heap-boxed AEAD key whose bytes are wiped when dropped, for external
-/// [`KeyStore`] implementations managing keys beyond a single [`KeyRing`].
+/// Owned, reference-counted AEAD key whose key schedule is zeroed by AWS-LC
+/// when the last handle drops, for external [`KeyStore`] implementations
+/// managing keys beyond a single [`KeyRing`].
 #[derive(Clone)]
 pub struct SealKey {
     algorithm: Algorithm,
-    key: Box<Wiped<aead::LessSafeKey>>,
+    key: Arc<aead::LessSafeKey>,
 }
 
 impl SealKey {
@@ -229,11 +230,11 @@ impl SealKey {
         if bytes.len() != KEY_LEN {
             return Err(KeyError::KeyLength);
         }
-        let unbound =
-            aead::UnboundKey::new(algorithm.ring(), bytes).map_err(|_| KeyError::KeyLength)?;
+        let unbound = aead::UnboundKey::new(algorithm.aead_algorithm(), bytes)
+            .map_err(|_| KeyError::KeyLength)?;
         Ok(SealKey {
             algorithm,
-            key: Box::new(Wiped::new(aead::LessSafeKey::new(unbound))),
+            key: Arc::new(aead::LessSafeKey::new(unbound)),
         })
     }
 
@@ -302,13 +303,14 @@ pub trait KeyStore {
     }
 }
 
-/// Each key is boxed so that the ring's list moves a pointer, never the key,
-/// and wiped when it is dropped.
+/// Each key is heap-allocated behind an [`Arc`] so that the ring's list moves
+/// a pointer, never the key, and AWS-LC zeroes the expanded key schedule when
+/// the last handle drops.
 #[derive(Clone)]
 struct Entry {
     id: u32,
     algorithm: Algorithm,
-    key: Box<Wiped<aead::LessSafeKey>>,
+    key: Arc<aead::LessSafeKey>,
 }
 
 /// A small set of encryption keys, each with a numeric id and a cipher.
@@ -363,11 +365,9 @@ struct Entry {
 ///
 /// # Wiping
 ///
-/// Each key is wiped when the ring that holds it is dropped: its bytes are
-/// overwritten with zeros where the ring keeps them. A clone holds keys of
-/// its own and wipes them when it is dropped. Copies made while a key was
-/// built, and the caller's own bytes of it, are not the ring's to wipe
-/// ([`Wiped`] says more).
+/// Each key's expanded schedule is zeroed by AWS-LC (`EVP_AEAD_CTX_zero`) when
+/// the last handle referencing it drops. Copies made while a key was built,
+/// and the caller's own bytes of it, are not the ring's to wipe.
 #[derive(Clone)]
 pub struct KeyRing {
     keys: Vec<Entry>,
@@ -601,11 +601,11 @@ impl KeyRing {
 
     pub(crate) fn current_key(&self) -> (u32, &aead::LessSafeKey) {
         let entry = &self.keys[self.current];
-        (entry.id, &**entry.key)
+        (entry.id, entry.key.as_ref())
     }
 
     pub(crate) fn get(&self, id: u32) -> Option<&aead::LessSafeKey> {
-        self.index(id).map(|at| &**self.keys[at].key)
+        self.index(id).map(|at| self.keys[at].key.as_ref())
     }
 
     fn index(&self, id: u32) -> Option<usize> {
@@ -782,11 +782,12 @@ fn entry(id: u32, algorithm: Algorithm, key: &[u8]) -> Result<Entry, KeyError> {
     if key.len() != KEY_LEN {
         return Err(KeyError::KeyLength);
     }
-    let unbound = aead::UnboundKey::new(algorithm.ring(), key).map_err(|_| KeyError::KeyLength)?;
+    let unbound =
+        aead::UnboundKey::new(algorithm.aead_algorithm(), key).map_err(|_| KeyError::KeyLength)?;
     Ok(Entry {
         id,
         algorithm,
-        key: Box::new(Wiped::new(aead::LessSafeKey::new(unbound))),
+        key: Arc::new(aead::LessSafeKey::new(unbound)),
     })
 }
 

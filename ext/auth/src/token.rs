@@ -82,7 +82,8 @@
 
 use std::fmt;
 
-use ring::hmac;
+use aws_lc_rs::hmac;
+use zr_base::{Entropy, EntropyError};
 use zr_core::Timestamp;
 
 use crate::b64;
@@ -183,6 +184,14 @@ impl TokenId {
     /// The id made of these bytes.
     pub const fn new(bytes: [u8; TOKEN_ID_LEN]) -> TokenId {
         TokenId(bytes)
+    }
+
+    /// Draws a fresh 128-bit random token identifier from `entropy`.
+    ///
+    /// Production callers pass [`zr_base::OsEntropy`]; deterministic
+    /// simulations pass [`zr_base::SimRng`].
+    pub fn generate(entropy: &dyn Entropy) -> Result<TokenId, EntropyError> {
+        Ok(TokenId(entropy.array::<TOKEN_ID_LEN>()?))
     }
 
     /// The bytes of the id.

@@ -122,12 +122,13 @@ fn a_server_refuses_a_client_with_no_certificate_or_one_from_another_authority()
     let theirs = Authority::new("theirs");
     let server = ours.server(&ours);
     // A client that has no certificate to give.
-    let mut anonymous =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_root_certificates(ours.roots())
-            .with_no_client_auth();
+    let mut anonymous = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_root_certificates(ours.roots())
+    .with_no_client_auth();
     anonymous.alpn_protocols = vec![b"zr-test".to_vec()];
     match handshake(Arc::new(anonymous), server.clone()) {
         Err(Failed::Server(rustls::Error::NoCertificatesPresented)) => {}

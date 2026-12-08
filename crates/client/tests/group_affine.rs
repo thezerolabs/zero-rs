@@ -1627,7 +1627,7 @@ mod tls_tests {
             let cert = params.signed_by(&key, &self.cert, &self.key).unwrap();
             let chain: Vec<CertificateDer<'static>> = vec![cert.der().clone()];
             let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
             let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
                 .unwrap()
