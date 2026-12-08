@@ -1775,8 +1775,10 @@ fn wait_for_epoch_and_condition(
     let mut retired_addrs: Vec<String> = Vec::new();
     let mut idle_primary_polls: u32 = 0;
     loop {
+        let last_state;
         match client.get_members(&addr, partition, deadline) {
             Ok(snap) => {
+                last_state = format!("last snapshot from {addr}: {}", snap.to_json());
                 if let Some(rec) = snap.get("record")
                     && let Ok(members) = parse_members_from_record(rec)
                 {
@@ -1825,7 +1827,8 @@ fn wait_for_epoch_and_condition(
                     }
                 }
             }
-            Err(_) => {
+            Err(e) => {
+                last_state = format!("last error from {addr}: {}", e.1);
                 idle_primary_polls = 0;
                 if addr != start_addr {
                     addr = start_addr.to_string();
@@ -1836,7 +1839,7 @@ fn wait_for_epoch_and_condition(
             return Err((
                 EXIT_REFUSED,
                 format!(
-                    "timed out waiting for partition {partition} to adopt epoch >= {min_epoch}"
+                    "timed out waiting for partition {partition} to adopt epoch >= {min_epoch} ({last_state})"
                 ),
             ));
         }
