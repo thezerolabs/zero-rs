@@ -2451,7 +2451,8 @@ fn parse_member_command(route: Route, body: &[u8]) -> Result<AdminCommand, HttpR
         }
         Route::ViewRebuild => {
             let mut partition: Option<u32> = None;
-            let mut name: Option<String> = None;
+            let mut name_field: Option<String> = None;
+            let mut view_field: Option<String> = None;
             cursor
                 .parse_object(|field, c| match field {
                     "partition" => {
@@ -2462,14 +2463,31 @@ fn parse_member_command(route: Route, body: &[u8]) -> Result<AdminCommand, HttpR
                         Ok(())
                     }
                     "name" => {
-                        if name.is_some() {
+                        if name_field.is_some() {
                             return Err("duplicate field 'name'");
+                        }
+                        if view_field.is_some() {
+                            return Err("specify only one of 'view' or 'name'");
                         }
                         let text = c.parse_plain_string()?;
                         if text.is_empty() {
                             return Err("field 'name' must not be empty");
                         }
-                        name = Some(text.to_string());
+                        name_field = Some(text.to_string());
+                        Ok(())
+                    }
+                    "view" => {
+                        if view_field.is_some() {
+                            return Err("duplicate field 'view'");
+                        }
+                        if name_field.is_some() {
+                            return Err("specify only one of 'view' or 'name'");
+                        }
+                        let text = c.parse_plain_string()?;
+                        if text.is_empty() {
+                            return Err("field 'view' must not be empty");
+                        }
+                        view_field = Some(text.to_string());
                         Ok(())
                     }
                     _ => Err("unknown field in view rebuild request"),
@@ -2478,7 +2496,9 @@ fn parse_member_command(route: Route, body: &[u8]) -> Result<AdminCommand, HttpR
             Ok(AdminCommand::RebuildView {
                 partition: partition
                     .ok_or_else(|| bad_json("missing required field 'partition'"))?,
-                name: name.ok_or_else(|| bad_json("missing required field 'name'"))?,
+                name: view_field
+                    .or(name_field)
+                    .ok_or_else(|| bad_json("missing required field 'view' (or 'name')"))?,
             })
         }
         _ => Err(error_response(404, "notfound", "no such resource")),
@@ -4172,9 +4192,31 @@ mod tests {
                 name: "balances".to_string(),
             }
         );
+        let rebuild_view_body = br#"{"partition":0,"view":"balances"}"#;
+        assert_eq!(
+            parse_member_command(Route::ViewRebuild, rebuild_view_body).unwrap(),
+            AdminCommand::RebuildView {
+                partition: 0,
+                name: "balances".to_string(),
+            }
+        );
+        let both_fields = br#"{"partition":0,"view":"balances","name":"balances"}"#;
+        assert_eq!(
+            parse_member_command(Route::ViewRebuild, both_fields)
+                .unwrap_err()
+                .status,
+            400
+        );
         let empty_name = br#"{"partition":0,"name":""}"#;
         assert_eq!(
             parse_member_command(Route::ViewRebuild, empty_name)
+                .unwrap_err()
+                .status,
+            400
+        );
+        let empty_view = br#"{"partition":0,"view":""}"#;
+        assert_eq!(
+            parse_member_command(Route::ViewRebuild, empty_view)
                 .unwrap_err()
                 .status,
             400

@@ -447,6 +447,9 @@ impl<A: App> Backend for EdgeBackend<A> {
                     format!("partition {partition}'s resident is no longer running"),
                 ));
             }
+            Err(ReserveError::Unheld) => {
+                return Err(port.unheld_refusal(partition));
+            }
         };
         self.pending_attach = Some((conn, partition, guard));
         Ok(())

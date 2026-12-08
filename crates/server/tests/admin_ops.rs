@@ -681,11 +681,12 @@ fn admin_views_rebuild_endpoint_recovers_skipped_view_via_http() {
             .is_some_and(|cp| cp >= last_lsn)
     });
 
-    // Rebuild the skipped view via POST /admin/views/rebuild over HTTP.
+    // Rebuild the skipped view via POST /admin/views/rebuild over HTTP using
+    // the `"view"` key sent by `zr-ctl rebuild-view`.
     let done = admin_post_cmd(
         nodes[lagged].admin_addr.unwrap(),
         "/admin/views/rebuild",
-        &json!({ "partition": 0, "name": "balances" }),
+        &json!({ "partition": 0, "view": "balances" }),
     );
     assert_eq!(done["status"].as_str(), Some("done"), "{done}");
     assert_eq!(
@@ -698,6 +699,14 @@ fn admin_views_rebuild_endpoint_recovers_skipped_view_via_http() {
         done["outcome"]["checkpoint"].as_u64().unwrap_or(0) >= last_lsn.0,
         "{done}"
     );
+
+    // Also verify the `"name"` alias is accepted on the same endpoint.
+    let done_alias = admin_post_cmd(
+        nodes[lagged].admin_addr.unwrap(),
+        "/admin/views/rebuild",
+        &json!({ "partition": 0, "name": "balances" }),
+    );
+    assert_eq!(done_alias["status"].as_str(), Some("done"), "{done_alias}");
 
     // Health recovers and rebuilt view matches healthy peer on past and new writes.
     assert!(

@@ -1869,7 +1869,7 @@ impl PartitionTransferHandle {
     /// currently active on this partition.
     #[inline]
     pub fn is_pacing_active(&self) -> bool {
-        self.pacing_active.load(Ordering::Relaxed)
+        self.pacing_active.load(Ordering::Acquire)
     }
 
     /// Lock-free check whether an incoming checkpoint transfer is currently
@@ -1902,24 +1902,27 @@ impl PartitionTransferHandle {
     /// Publishes `pos` to be carried on outbound version-2 `PrepareOk` frames.
     ///
     /// Automatically preserves the live `FLAG_RECEIVING` bit from this handle's
-    /// active receiver state.
+    /// active receiver state under `local_store_pos` so concurrent receiver
+    /// transitions cannot drop the bit.
     pub fn set_local_store_position(&self, mut pos: StorePosition) {
         pos.flags &= StorePosition::FLAGS_MASK;
-        if self.is_receiving() {
-            pos.flags |= StorePosition::FLAG_RECEIVING;
-        }
-        *self
+        let mut guard = self
             .local_store_pos
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = pos;
+            .unwrap_or_else(|e| e.into_inner());
+        if self.is_receiving() {
+            pos.flags |= StorePosition::FLAG_RECEIVING;
+        } else {
+            pos.flags &= !StorePosition::FLAG_RECEIVING;
+        }
+        *guard = pos;
         self.has_store_pos.store(!pos.is_none(), Ordering::Release);
     }
 
     /// Synchronizes both the published outbound [`StorePosition`] and the
     /// `log_truncation_floor` from `store`.
     pub fn sync_store_position(&self, store: &DiskStore) {
-        let receiving = self.is_receiving();
-        let pos = cluster_store_position(store, receiving);
+        let pos = cluster_store_position(store, false);
         self.set_local_store_position(pos);
         self.set_log_truncation_floor(PartitionTransferDriver::log_truncation_floor(store));
     }
@@ -1953,17 +1956,33 @@ impl PartitionTransferHandle {
         self.pacing_active
             .store(drv.is_pacing_now(), Ordering::Release);
         let recv = drv.is_receiving();
-        self.receiving.store(recv, Ordering::Release);
         let mut pos = self
             .local_store_pos
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        self.receiving.store(recv, Ordering::Release);
         if recv {
             pos.flags |= StorePosition::FLAG_RECEIVING;
         } else {
             pos.flags &= !StorePosition::FLAG_RECEIVING;
         }
         self.has_store_pos.store(!pos.is_none(), Ordering::Release);
+    }
+
+    /// Resets transient pacing, outbound `StorePosition`, and log truncation
+    /// floor state when this partition's replica stops or restarts.
+    pub fn on_store_restart(&self, now_ns: Nanos) -> Option<PacingOutcome> {
+        let outcome = self.with_driver(|drv| drv.on_store_restart(now_ns));
+        {
+            let mut pos = self
+                .local_store_pos
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *pos = StorePosition::NONE;
+            self.has_store_pos.store(false, Ordering::Release);
+        }
+        self.set_log_truncation_floor(0);
+        outcome
     }
 
     /// Fast-path command admission check called by the partition thread when
@@ -2002,7 +2021,8 @@ impl PartitionTransferHandle {
         self.with_driver(|drv| drv.on_peer_store_position(peer, pos))
     }
 
-    /// Opens an outbound checkpoint transfer sender on `store` at `boundary`.
+    /// Opens an outbound checkpoint transfer sender on `store` at `boundary`
+    /// and refreshes `log_truncation_floor` from `store`.
     pub fn open_sender(
         &self,
         store: &DiskStore,
@@ -2010,7 +2030,9 @@ impl PartitionTransferHandle {
         cfg: SenderConfig,
         round_tx_ns: Option<Nanos>,
     ) -> Result<TransferStreamOffer, TransferDriverError> {
-        self.with_driver(|drv| drv.open_sender(store, boundary, cfg, round_tx_ns))
+        let offer = self.with_driver(|drv| drv.open_sender(store, boundary, cfg, round_tx_ns))?;
+        self.set_log_truncation_floor(PartitionTransferDriver::log_truncation_floor(store));
+        Ok(offer)
     }
 
     /// Serves one bounded verified chunk from outbound `stream_id`.
@@ -2035,14 +2057,20 @@ impl PartitionTransferHandle {
         self.with_driver(|drv| drv.evaluate_sweep_hold(stream_id, store, params))
     }
 
-    /// Finishes outbound `stream_id` and clears its sweep hold.
+    /// Finishes outbound `stream_id`, clears its sweep hold, and refreshes
+    /// `log_truncation_floor` from `store`.
     pub fn finish_sender(&self, stream_id: u64, store: &mut DiskStore) -> bool {
-        self.with_driver(|drv| drv.finish_sender(stream_id, store))
+        let removed = self.with_driver(|drv| drv.finish_sender(stream_id, store));
+        self.set_log_truncation_floor(PartitionTransferDriver::log_truncation_floor(store));
+        removed
     }
 
-    /// Cancels outbound `stream_id` and clears its sweep hold.
+    /// Cancels outbound `stream_id`, clears its sweep hold, and refreshes
+    /// `log_truncation_floor` from `store`.
     pub fn cancel_sender(&self, stream_id: u64, store: &mut DiskStore) -> bool {
-        self.with_driver(|drv| drv.cancel_sender(stream_id, store))
+        let removed = self.with_driver(|drv| drv.cancel_sender(stream_id, store));
+        self.set_log_truncation_floor(PartitionTransferDriver::log_truncation_floor(store));
+        removed
     }
 
     /// Begins an incoming checkpoint transfer into `store`'s directory.

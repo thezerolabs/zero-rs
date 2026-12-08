@@ -967,6 +967,22 @@ impl<A: App> EdgePort<A> {
             .load(Ordering::Relaxed)
     }
 
+    /// Builds a `NotLeader` refusal for an unheld group partition slot,
+    /// enriched with placement gossip leader hints when available.
+    pub fn unheld_refusal(&self, partition: PartitionId) -> Refusal {
+        self.shared
+            .parts
+            .first()
+            .and_then(|p| p.group_control.get())
+            .map(|ctrl| ctrl.refusal_for_unheld(partition))
+            .unwrap_or_else(|| {
+                Refusal::new(
+                    RefusalCode::NotLeader,
+                    format!("partition {partition} is not held on this node"),
+                )
+            })
+    }
+
     fn room(&self) -> Result<(), Refusal> {
         if self.outstanding >= self.limit {
             return Err(Refusal::overloaded(self.shared.cfg.engine.retry_after_ms));

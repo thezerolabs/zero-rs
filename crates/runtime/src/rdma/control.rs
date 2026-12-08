@@ -827,18 +827,20 @@ impl ProbePayload {
 ///
 /// Consensus and view-change messages map to [`Lane::Protocol`]; catch-up
 /// requests and header replies (plus archive segment requests, placement
-/// gossip frames, and blob metadata messages) map to [`Lane::Control`];
-/// `Repair` (`10`), `InstallSnap` (`13`), `ArchiveSegReply` (`19`), and blob
-/// chunk transfers (`67`) map to [`Lane::Bulk`].
+/// gossip frames, blob metadata messages, and view-rebuild requests) map to
+/// [`Lane::Control`]; `Repair` (`10`), `InstallSnap` (`13`),
+/// `ArchiveSegReply` (`19`), blob chunk transfers (`67`), and view-rebuild
+/// snapshot pages (`97`) map to [`Lane::Bulk`].
 #[inline]
 pub const fn class_of(tag: u8) -> Lane {
     match tag {
         // Control: HeadersRequest (7), Headers (8), RepairRequest (9), SnapRequest (14),
-        // ArchiveSegRequest (18), placement gossip (20, 21, 22), and blob metadata tags
-        // (64, 65, 66, 68, 69, 70).
-        7 | 8 | 9 | 14 | 18 | 20 | 21 | 22 | 64 | 65 | 66 | 68 | 69 | 70 => Lane::Control,
-        // Bulk: Repair (10), InstallSnap (13), ArchiveSegReply (19), and blob chunk data (67).
-        10 | 13 | 19 | 67 => Lane::Bulk,
+        // ArchiveSegRequest (18), placement gossip (20, 21, 22), blob metadata tags
+        // (64, 65, 66, 68, 69, 70), and view-rebuild request (96).
+        7 | 8 | 9 | 14 | 18 | 20 | 21 | 22 | 64 | 65 | 66 | 68 | 69 | 70 | 96 => Lane::Control,
+        // Bulk: Repair (10), InstallSnap (13), ArchiveSegReply (19), blob chunk data (67),
+        // and view-rebuild snapshot reply pages (97).
+        10 | 13 | 19 | 67 | 97 => Lane::Bulk,
         // Protocol: Prepare (1), PrepareOk (2), Commit (3), StartViewChange (4),
         // DoViewChange (5), StartView (6), Recovery (11), RecoveryResponse (12),
         // PreVote (15), PreVoteAnswer (16), Epoch (17), and unknown future protocol tags.
@@ -1349,5 +1351,8 @@ mod tests {
         for tag in [64, 65, 66, 68, 69, 70] {
             assert_eq!(class_of(tag), Lane::Control, "blob tag {tag}");
         }
+        // View rebuild tags: request (96) is control, paginated snapshot reply (97) is bulk.
+        assert_eq!(class_of(96), Lane::Control);
+        assert_eq!(class_of(97), Lane::Bulk);
     }
 }

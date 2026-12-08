@@ -1000,7 +1000,7 @@ fn rebuild_view_recovers_skipped_view_from_healthy_peer_and_follows_new_writes()
 }
 
 // ---------------------------------------------------------------------------
-// 7. Group-mode partition residents (Stage 2g)
+// 7. Group-mode partition residents
 // ---------------------------------------------------------------------------
 
 #[cfg(unix)]
@@ -1313,7 +1313,7 @@ mod group_resident {
                 if lock(&self.pending_cmd).is_some() {
                     return false;
                 }
-                self.port.as_mut().map_or(true, EdgePort::sleep)
+                self.port.as_mut().is_none_or(EdgePort::sleep)
             }
 
             fn wait(&mut self, timeout: Duration) {

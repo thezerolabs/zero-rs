@@ -493,6 +493,23 @@ impl ResidentSlot {
         pending
     }
 
+    /// Removes and returns any unmounted pending resident without closing the
+    /// slot permanently, used when a group replica stops or parks in its
+    /// empty-slot shell so a racing `attach_resident` cannot be left behind or
+    /// mounted onto a stopped/retired slot.
+    pub(crate) fn take_pending(&self) -> Option<PendingResident> {
+        let mut inner = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let pending = inner.pending.take()?;
+        inner.occupied = false;
+        inner.close = None;
+        inner.active_done = None;
+        self.has_command.store(false, Ordering::Release);
+        Some(pending)
+    }
+
     /// Takes any pending install and close command on the partition thread.
     pub(crate) fn take_commands(&self) -> (Option<PendingResident>, Option<ResidentClose>) {
         let mut inner = self

@@ -1879,15 +1879,27 @@ fn handle_hub_outputs<A: App>(
     for (partition, item) in out.copier_outputs.drain(..) {
         match item {
             BlobOutput::Send { to, message } => {
-                if !read_versions {
-                    links.versions(&mut versions);
-                    read_versions = true;
-                }
-                let version = versions
-                    .get(usize::from(to))
-                    .copied()
-                    .filter(|&v| v != 0)
-                    .unwrap_or_else(|| Versions::RELEASED.highest());
+                let version = if usize::from(to) < usize::from(MAX_REPLICAS) {
+                    if !read_versions {
+                        links.versions(&mut versions);
+                        read_versions = true;
+                    }
+                    let v = versions[usize::from(to)];
+                    if v != 0 {
+                        v
+                    } else {
+                        Versions::RELEASED.highest()
+                    }
+                } else {
+                    let mut wide = vec![0u16; usize::from(to) + 1];
+                    links.versions(&mut wide);
+                    let v = wide[usize::from(to)];
+                    if v != 0 {
+                        v
+                    } else {
+                        Versions::RELEASED.highest()
+                    }
+                };
                 encode_buf.clear();
                 message.encode(encode_buf);
                 let _ = links.send(to, version, Bytes::copy_from_slice(encode_buf));
@@ -1913,7 +1925,7 @@ fn handle_hub_outputs<A: App>(
             }
             BlobOutput::Absent { blob } => {
                 if let Some(wanted) = &group.wanted {
-                    wanted.mark_absent(&blob);
+                    wanted.mark_absent_for(partition, &blob);
                     woke_followers = true;
                 }
             }
@@ -2067,7 +2079,7 @@ pub(crate) fn run_copier<A: App>(
     let mut offers_buf: Vec<PendingOffer> = Vec::new();
     let mut loads_buf: Vec<PendingLoad> = Vec::new();
     let mut control_buf: Vec<BlobControlEvent> = Vec::new();
-    let mut wants_buf: Vec<BlobRef> = Vec::new();
+    let mut wants_buf: Vec<(BlobRef, Vec<PartitionId>)> = Vec::new();
     let mut encode_buf: Vec<u8> = Vec::new();
     let left = || group.left.load(Ordering::SeqCst);
 
@@ -2203,8 +2215,9 @@ pub(crate) fn run_copier<A: App>(
                 let _ = hub.set_pin(p, wanted.pin(p));
             }
             // Drain unsubmitted wants before pending sync targets so clearing
-            // `dirty` inside `drain_unsubmitted` precedes inspecting both maps.
-            wanted.drain_unsubmitted(&mut wants_buf);
+            // `dirty` inside `drain_unsubmitted_with_partitions` precedes
+            // inspecting both maps.
+            wanted.drain_unsubmitted_with_partitions(&mut wants_buf);
             let sync_pins = wanted.take_pending_sync();
             if !sync_pins.is_empty() {
                 for &(p, lsn) in &sync_pins {
@@ -2222,16 +2235,20 @@ pub(crate) fn run_copier<A: App>(
                 }
                 worked = true;
             }
-            let want_part = hub.pick_load_partition(None);
-            for blob in wants_buf.drain(..) {
-                match hub.submit_want(now, want_part, blob, &mut out) {
-                    Ok(()) => worked = true,
-                    Err(r) if r.code == RefusalCode::Overloaded => {
-                        wanted.requeue(&blob);
-                        requeued = true;
+            for (blob, partitions) in wants_buf.drain(..) {
+                for want_part in partitions {
+                    match hub.submit_want(now, want_part, blob, &mut out) {
+                        Ok(()) => worked = true,
+                        Err(r) if r.code == RefusalCode::Overloaded => {
+                            wanted.requeue_partition(want_part, &blob);
+                            requeued = true;
+                        }
+                        Err(_) => {
+                            // Partition is stopped or not currently held in `hub`;
+                            // clear its submitted wait so `in_flight` does not stick.
+                            wanted.mark_absent_for(want_part, &blob);
+                        }
                     }
-                    Err(r) if r.code == RefusalCode::Stopped => break,
-                    Err(_) => {}
                 }
             }
         }

@@ -59,7 +59,7 @@ use std::fmt;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak, mpsc as std_mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak, mpsc as std_mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -108,6 +108,7 @@ use crate::admin::{
 use crate::archive::{
     ARCHIVE_CAUSE, ArchiveFollowerConfig, ArchiveFollowerHealth, ArchiveFollowerStats,
     ArchivePeerContext, ArchiveRole, ArchiveScrubOutcome, PartitionArchive, PeerFetchOutcome,
+    archive_overloaded_refusal,
 };
 use crate::blob::{
     self, BlobControlEvent, BlobShared, GroupBlobs, GroupBlobsInit, PartitionBlobCounters,
@@ -1355,6 +1356,39 @@ fn record_to_placement_entry(
     .ok()
 }
 
+/// Queries the negotiated peer-protocol version for any valid node id
+/// (`0..65_534`), using a zero-allocation stack slice for nodes `< MAX_REPLICAS`
+/// and falling back to an exact-length slice for higher fleet node ids.
+fn peer_version(links: &dyn PeerLinks, peer: u16) -> u16 {
+    let idx = usize::from(peer);
+    if idx < usize::from(MAX_REPLICAS) {
+        let mut versions = [0u16; MAX_REPLICAS as usize];
+        links.versions(&mut versions);
+        let v = versions[idx];
+        if v != 0 {
+            return v;
+        }
+        return Versions::RELEASED.highest();
+    }
+    if peer == NO_NODE {
+        return Versions::RELEASED.highest();
+    }
+    let mut versions = vec![0u16; idx + 1];
+    links.versions(&mut versions);
+    let v = versions[idx];
+    if v != 0 {
+        v
+    } else {
+        Versions::RELEASED.highest()
+    }
+}
+
+/// Number of low-numbered peer slots tracked lock-free for gossip unheard-peer
+/// detection. Higher node ids fall back to the overflow map.
+const FAST_HEARD_SLOTS: usize = 64;
+/// Maximum unheard peers included in one gossip [`NodeEntry`].
+const MAX_GOSSIP_UNHEARD: usize = 256;
+
 /// Thread-safe runtime coordinator driving one node-wide [`PlacementGossip`]
 /// instance over [`PeerLinks`].
 struct GroupGossip {
@@ -1362,9 +1396,15 @@ struct GroupGossip {
     address_book: Arc<AddressBook>,
     published_node: Arc<PublishedNode>,
     static_replicas: u16,
+    started_at: Nanos,
     digest_interval: Nanos,
+    draining: AtomicBool,
+    node_version: AtomicU64,
     node_counter: AtomicU64,
     next_digest_at: AtomicU64,
+    last_node_marks: Mutex<(bool, bool, Vec<u16>)>,
+    last_heard_fast: [AtomicU64; FAST_HEARD_SLOTS],
+    last_heard_extra: Mutex<BTreeMap<u16, Nanos>>,
 }
 
 impl GroupGossip {
@@ -1392,10 +1432,67 @@ impl GroupGossip {
             address_book,
             published_node,
             static_replicas,
+            started_at: started,
             digest_interval,
+            draining: AtomicBool::new(false),
+            node_version: AtomicU64::new(1),
             node_counter: AtomicU64::new(0),
             next_digest_at: AtomicU64::new(started.saturating_add(digest_interval)),
+            last_node_marks: Mutex::new((false, true, Vec::new())),
+            last_heard_fast: std::array::from_fn(|_| AtomicU64::new(0)),
+            last_heard_extra: Mutex::new(BTreeMap::new()),
         }))
+    }
+
+    /// Records that a valid inbound peer frame was heard from `peer` at `now`.
+    fn note_peer_heard(&self, peer: u16, now: Nanos) {
+        if peer == NO_NODE {
+            return;
+        }
+        let stamp = now.max(1);
+        if let Some(slot) = self.last_heard_fast.get(usize::from(peer)) {
+            slot.fetch_max(stamp, Ordering::Relaxed);
+        } else {
+            let mut extra = lock(&self.last_heard_extra);
+            let entry = extra.entry(peer).or_insert(0);
+            if stamp > *entry {
+                *entry = stamp;
+            }
+        }
+    }
+
+    fn peer_last_heard(&self, peer: u16) -> Nanos {
+        if let Some(slot) = self.last_heard_fast.get(usize::from(peer)) {
+            slot.load(Ordering::Relaxed)
+        } else {
+            lock(&self.last_heard_extra)
+                .get(&peer)
+                .copied()
+                .unwrap_or(0)
+        }
+    }
+
+    fn set_draining(&self, draining: bool) {
+        self.draining.store(draining, Ordering::Release);
+    }
+
+    fn is_caught_up(&self) -> bool {
+        let parts = self.published_node.partitions();
+        for p in 0..parts {
+            if let Some(pm) = self.published_node.members(p)
+                && let Some(active) = pm.active()
+            {
+                if active.info.role == MemberRole::Learner
+                    && active.commit.saturating_sub(active.readable) > 0
+                {
+                    return false;
+                }
+                if active.commit.saturating_sub(active.readable) > 64 {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     fn known_peers_locked(&self, gossip: &PlacementGossip) -> Vec<u16> {
@@ -1433,15 +1530,9 @@ impl GroupGossip {
         if outbound.is_empty() {
             return;
         }
-        let mut versions = [0u16; MAX_REPLICAS as usize];
-        links.versions(&mut versions);
         let mut buf = Vec::new();
         for item in outbound {
-            let version = versions
-                .get(usize::from(item.to))
-                .copied()
-                .filter(|&v| v != 0)
-                .unwrap_or_else(|| Versions::RELEASED.highest());
+            let version = peer_version(links, item.to);
             buf.clear();
             if item.message.encode_at(version, &mut buf).is_ok() {
                 let _ = links.send(item.to, version, Bytes::copy_from_slice(&buf));
@@ -1550,12 +1641,41 @@ impl GroupGossip {
             return;
         }
         let counter = self.node_counter.fetch_add(1, Ordering::Relaxed) + 1;
+        let draining = self.draining.load(Ordering::Acquire);
+        let caught_up = self.is_caught_up();
+        let unheard_grace = self.digest_interval.saturating_mul(3);
+        let check_unheard = now.saturating_sub(self.started_at) >= unheard_grace;
         let outbound = {
             let mut gossip = lock(&self.inner);
+            let me = gossip.node_id();
             let peers = self.known_peers_locked(&gossip);
+            let mut unheard = Vec::new();
+            if check_unheard {
+                for &peer in &peers {
+                    if peer == me || peer == NO_NODE {
+                        continue;
+                    }
+                    let heard = self.peer_last_heard(peer);
+                    if heard == 0 || now.saturating_sub(heard) > unheard_grace {
+                        unheard.push(peer);
+                        if unheard.len() >= MAX_GOSSIP_UNHEARD {
+                            break;
+                        }
+                    }
+                }
+            }
+            let version = {
+                let mut prev = lock(&self.last_node_marks);
+                if prev.0 != draining || prev.1 != caught_up || prev.2 != unheard {
+                    *prev = (draining, caught_up, unheard.clone());
+                    self.node_version.fetch_add(1, Ordering::Relaxed) + 1
+                } else {
+                    self.node_version.load(Ordering::Relaxed)
+                }
+            };
             let mut out = Vec::new();
             if let Ok(node_entry) =
-                NodeEntry::new(gossip.node_id(), 1, counter, false, true, vec![])
+                NodeEntry::new(me, version, counter, draining, caught_up, unheard)
             {
                 let (_, push) = gossip.note_own_node(node_entry, true, &peers);
                 out.extend(push);
@@ -1566,6 +1686,28 @@ impl GroupGossip {
             out
         };
         Self::send_outbound(links, outbound);
+    }
+
+    /// Builds a `NotLeader` refusal for an unheld partition using any non-self
+    /// placement entry learned by gossip, falling back to `no_replica()` when
+    /// no remote placement is known.
+    fn refusal_for_unheld(&self, partition: PartitionId) -> Refusal {
+        let gossip = lock(&self.inner);
+        let me = gossip.node_id();
+        let Some(slot) = gossip.table().get(partition) else {
+            return no_replica();
+        };
+        let entry = slot.entry();
+        let has_remote_member = entry.members().iter().any(|m| m.node() != me);
+        if !has_remote_member {
+            return no_replica();
+        }
+        let known_client_addrs = BTreeMap::new();
+        let mut refusal = gossip.refusal_for_unheld_partition(partition, &known_client_addrs);
+        if refusal.leader == Some(me) {
+            refusal.leader = None;
+        }
+        refusal
     }
 
     fn snapshot(&self) -> PlacementSnapshot {
@@ -1585,37 +1727,117 @@ const VIEW_REQ_TAG: u8 = 96;
 const VIEW_REP_TAG: u8 = 97;
 /// Maximum payload bytes packed into a single view transfer page frame.
 const VIEW_TRANSFER_PAGE_BYTES: usize = 256 * 1024;
+/// Maximum encoded byte length `(8 + k.len() + v.len())` of a single `(k, v)`
+/// entry transferred over peer links so every page stays strictly below
+/// `LinkConfig::max_message`.
+const VIEW_TRANSFER_MAX_ENTRY_BYTES: usize = VIEW_TRANSFER_PAGE_BYTES;
+/// Hard cumulative payload byte cap across all pages of one in-flight peer view
+/// transfer (`256 MiB`) to bound responder/requester memory.
+const VIEW_TRANSFER_MAX_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum entries decoded from a single view transfer page frame.
 const VIEW_TRANSFER_MAX_PAGE_ENTRIES: usize = 1_000_000;
 /// Maximum total pages accepted for a single peer view transfer.
 const VIEW_TRANSFER_MAX_PAGES: u32 = 65_536;
+/// Maximum inbound view-rebuild request frames queued for the `zr-view-sync`
+/// responder worker.
+const VIEW_TRANSFER_MAX_REQUESTS: usize = 64;
 /// Per-peer timeout while fetching a view snapshot over peer links.
 const VIEW_TRANSFER_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct PendingViewTransfer {
     from_peer: u16,
+    partition: PartitionId,
     checkpoint: Option<Lsn>,
     total_pages: Option<u32>,
+    total_bytes: usize,
     pages: BTreeMap<u32, Vec<(Vec<u8>, Vec<u8>)>>,
     done: bool,
     failed: bool,
+}
+
+struct ViewRequestQueue {
+    stopped: bool,
+    items: VecDeque<Bytes>,
 }
 
 /// Coordinates peer-to-peer view snapshot requests and paginated replies over
 /// [`PeerLinks`] for [`Runtime::rebuild_view`].
 struct PeerViewExchange {
     next_req: AtomicU64,
+    stopped: AtomicBool,
     pending: Mutex<HashMap<u64, PendingViewTransfer>>,
     cv: Condvar,
+    requests: Mutex<ViewRequestQueue>,
+    req_cv: Condvar,
 }
 
 impl PeerViewExchange {
-    fn new() -> Arc<Self> {
+    fn new(has_views: bool) -> Arc<Self> {
         Arc::new(Self {
             next_req: AtomicU64::new(1),
+            stopped: AtomicBool::new(false),
             pending: Mutex::new(HashMap::new()),
             cv: Condvar::new(),
+            requests: Mutex::new(ViewRequestQueue {
+                stopped: !has_views,
+                items: VecDeque::new(),
+            }),
+            req_cv: Condvar::new(),
         })
+    }
+
+    fn notify_shutdown(&self) {
+        self.stopped.store(true, Ordering::Release);
+        {
+            let _pending = lock(&self.pending);
+            self.cv.notify_all();
+        }
+        {
+            let mut reqs = lock(&self.requests);
+            reqs.stopped = true;
+            reqs.items.clear();
+            self.req_cv.notify_all();
+        }
+    }
+
+    /// Enqueues an inbound `VIEW_REQ_TAG` frame from a link reader thread onto
+    /// the bounded `zr-view-sync` worker queue without touching any view store
+    /// or sending on links.
+    fn enqueue_request(&self, frame: Bytes) {
+        let mut reqs = lock(&self.requests);
+        if reqs.stopped || reqs.items.len() >= VIEW_TRANSFER_MAX_REQUESTS {
+            return;
+        }
+        reqs.items.push_back(frame);
+        self.req_cv.notify_one();
+    }
+
+    fn peer_authorized_for_view(
+        published_node: &PublishedNode,
+        partition: PartitionId,
+        me: u16,
+        from: u16,
+    ) -> bool {
+        if from == me || from == NO_NODE {
+            return false;
+        }
+        let Some(pm) = published_node.members(partition) else {
+            return false;
+        };
+        let Some(active) = pm.active() else {
+            return false;
+        };
+        active.info.record.members.iter().any(|m| m.node == from)
+            || active
+                .info
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.proposed.iter().any(|m| m.node == from))
+            || active
+                .info
+                .open_entry
+                .as_ref()
+                .is_some_and(|o| o.proposed.iter().any(|m| m.node == from))
     }
 
     fn encode_request(
@@ -1698,7 +1920,8 @@ impl PeerViewExchange {
         bytes: &[u8],
         cluster_id: u64,
         me: u16,
-        view_cells: &[(String, Vec<Arc<RebuildableViewCell>>)],
+        view_cells: &[(String, Vec<Option<Arc<RebuildableViewCell>>>)],
+        published_node: &PublishedNode,
         links: &dyn PeerLinks,
     ) {
         if bytes.len() < 33 || bytes[0] != VIEW_REQ_TAG {
@@ -1737,40 +1960,53 @@ impl PeerViewExchange {
         let Ok(name) = std::str::from_utf8(&bytes[33..33 + name_len]) else {
             return;
         };
-        let version = Versions::RELEASED.highest();
+        if !Self::peer_authorized_for_view(published_node, partition, me, from) {
+            return;
+        }
+        let version = peer_version(links, from);
+        let send_unavailable = || {
+            let _ = links.send(
+                from,
+                version,
+                Self::encode_unavailable_reply(cluster_id, partition, me, req_id),
+            );
+        };
         let Some(cell) = view_cells
             .iter()
             .find(|(n, _)| n == name)
             .and_then(|(_, parts)| parts.get(partition as usize))
+            .and_then(|slot| slot.as_ref())
         else {
-            let _ = links.send(
-                from,
-                version,
-                Self::encode_unavailable_reply(cluster_id, partition, me, req_id),
-            );
+            send_unavailable();
             return;
         };
+        if cell.is_out_of_service() {
+            send_unavailable();
+            return;
+        }
         let Ok(seed) = cell.snapshot_atomic() else {
-            let _ = links.send(
-                from,
-                version,
-                Self::encode_unavailable_reply(cluster_id, partition, me, req_id),
-            );
+            send_unavailable();
             return;
         };
         if seed.checkpoint < min_cp {
-            let _ = links.send(
-                from,
-                version,
-                Self::encode_unavailable_reply(cluster_id, partition, me, req_id),
-            );
+            send_unavailable();
             return;
         }
         let mut pages: Vec<Vec<(Vec<u8>, Vec<u8>)>> = Vec::new();
         let mut cur: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let mut cur_bytes = 0usize;
+        let mut total_bytes = 0usize;
         for (k, v) in seed.entries {
             let entry_bytes = 8usize.saturating_add(k.len()).saturating_add(v.len());
+            if entry_bytes > VIEW_TRANSFER_MAX_ENTRY_BYTES {
+                send_unavailable();
+                return;
+            }
+            total_bytes = total_bytes.saturating_add(entry_bytes);
+            if total_bytes > VIEW_TRANSFER_MAX_BYTES {
+                send_unavailable();
+                return;
+            }
             if !cur.is_empty() && cur_bytes.saturating_add(entry_bytes) > VIEW_TRANSFER_PAGE_BYTES {
                 pages.push(std::mem::take(&mut cur));
                 cur_bytes = 0;
@@ -1782,15 +2018,15 @@ impl PeerViewExchange {
             pages.push(cur);
         }
         let Ok(total_pages) = u32::try_from(pages.len()) else {
-            let _ = links.send(
-                from,
-                version,
-                Self::encode_unavailable_reply(cluster_id, partition, me, req_id),
-            );
+            send_unavailable();
             return;
         };
+        if total_pages > VIEW_TRANSFER_MAX_PAGES {
+            send_unavailable();
+            return;
+        }
         for (idx, page) in pages.iter().enumerate() {
-            if let Some(frame) = Self::encode_page_reply(
+            let Some(frame) = Self::encode_page_reply(
                 cluster_id,
                 partition,
                 me,
@@ -1799,8 +2035,12 @@ impl PeerViewExchange {
                 total_pages,
                 seed.checkpoint,
                 page,
-            ) {
-                let _ = links.send(from, version, frame);
+            ) else {
+                send_unavailable();
+                return;
+            };
+            if !links.send(from, version, frame) {
+                return;
             }
         }
     }
@@ -1816,6 +2056,10 @@ impl PeerViewExchange {
         if cid != cluster_id {
             return;
         }
+        let partition = u32::from_le_bytes(match bytes[9..13].try_into() {
+            Ok(a) => a,
+            Err(_) => return,
+        });
         let from = u16::from_le_bytes(match bytes[13..15].try_into() {
             Ok(a) => a,
             Err(_) => return,
@@ -1841,24 +2085,58 @@ impl PeerViewExchange {
             Ok(a) => a,
             Err(_) => return,
         }) as usize;
+        let payload_bytes = bytes.len() - 44;
 
-        if status != 0 {
+        // Validate pending request membership, partition, bounds, and cumulative
+        // byte budget strictly BEFORE decoding or allocating page entries.
+        {
             let mut pending = lock(&self.pending);
-            if let Some(slot) = pending.get_mut(&req_id)
-                && slot.from_peer == from
+            let Some(slot) = pending.get_mut(&req_id) else {
+                return;
+            };
+            if slot.from_peer != from || slot.partition != partition || slot.failed || slot.done {
+                return;
+            }
+            if status != 0 {
+                slot.failed = true;
+                slot.pages.clear();
+                self.cv.notify_all();
+                return;
+            }
+            if total_pages == 0
+                || total_pages > VIEW_TRANSFER_MAX_PAGES
+                || page_idx >= total_pages
+                || entry_count > VIEW_TRANSFER_MAX_PAGE_ENTRIES
+            {
+                return;
+            }
+            if slot.pages.contains_key(&page_idx) {
+                return;
+            }
+            if let Some(prev_cp) = slot.checkpoint
+                && prev_cp != checkpoint
             {
                 slot.failed = true;
+                slot.pages.clear();
                 self.cv.notify_all();
+                return;
             }
-            return;
+            if let Some(prev_total) = slot.total_pages
+                && prev_total != total_pages
+            {
+                slot.failed = true;
+                slot.pages.clear();
+                self.cv.notify_all();
+                return;
+            }
+            if slot.total_bytes.saturating_add(payload_bytes) > VIEW_TRANSFER_MAX_BYTES {
+                slot.failed = true;
+                slot.pages.clear();
+                self.cv.notify_all();
+                return;
+            }
         }
-        if total_pages == 0
-            || total_pages > VIEW_TRANSFER_MAX_PAGES
-            || page_idx >= total_pages
-            || entry_count > VIEW_TRANSFER_MAX_PAGE_ENTRIES
-        {
-            return;
-        }
+
         let mut cursor = 44usize;
         let mut entries = Vec::with_capacity(entry_count.min(1024));
         for _ in 0..entry_count {
@@ -1907,13 +2185,19 @@ impl PeerViewExchange {
         }
         let mut pending = lock(&self.pending);
         if let Some(slot) = pending.get_mut(&req_id) {
-            if slot.from_peer != from {
+            if slot.from_peer != from
+                || slot.partition != partition
+                || slot.failed
+                || slot.done
+                || slot.pages.contains_key(&page_idx)
+            {
                 return;
             }
             if let Some(prev_cp) = slot.checkpoint
                 && prev_cp != checkpoint
             {
                 slot.failed = true;
+                slot.pages.clear();
                 self.cv.notify_all();
                 return;
             }
@@ -1921,11 +2205,20 @@ impl PeerViewExchange {
                 && prev_total != total_pages
             {
                 slot.failed = true;
+                slot.pages.clear();
+                self.cv.notify_all();
+                return;
+            }
+            let next_bytes = slot.total_bytes.saturating_add(payload_bytes);
+            if next_bytes > VIEW_TRANSFER_MAX_BYTES {
+                slot.failed = true;
+                slot.pages.clear();
                 self.cv.notify_all();
                 return;
             }
             slot.checkpoint = Some(checkpoint);
             slot.total_pages = Some(total_pages);
+            slot.total_bytes = next_bytes;
             slot.pages.insert(page_idx, entries);
             if slot.pages.len() == total_pages as usize {
                 slot.done = true;
@@ -1954,8 +2247,10 @@ impl PeerViewExchange {
                 req_id,
                 PendingViewTransfer {
                     from_peer: peer,
+                    partition,
                     checkpoint: None,
                     total_pages: None,
+                    total_bytes: 0,
                     pages: BTreeMap::new(),
                     done: false,
                     failed: false,
@@ -1969,14 +2264,14 @@ impl PeerViewExchange {
             }
         }
         let _guard = RemoveOnDrop(self, req_id);
-        let version = Versions::RELEASED.highest();
+        let version = peer_version(links, peer);
         if !links.send(peer, version, frame) {
             return None;
         }
         let deadline = Instant::now() + VIEW_TRANSFER_TIMEOUT;
         let mut pending = lock(&self.pending);
         loop {
-            if shutdown.load(Ordering::SeqCst) {
+            if self.stopped.load(Ordering::Acquire) || shutdown.load(Ordering::SeqCst) {
                 return None;
             }
             let Some(slot) = pending.get(&req_id) else {
@@ -1986,13 +2281,14 @@ impl PeerViewExchange {
                 return None;
             }
             if slot.done {
+                let slot = pending.remove(&req_id)?;
                 let cp = slot.checkpoint?;
                 if cp < min_checkpoint {
                     return None;
                 }
                 let mut entries = Vec::new();
-                for page in slot.pages.values() {
-                    entries.extend(page.iter().cloned());
+                for page in slot.pages.into_values() {
+                    entries.extend(page);
                 }
                 return Some(ViewSeed {
                     checkpoint: cp,
@@ -2010,6 +2306,52 @@ impl PeerViewExchange {
                 .unwrap_or_else(PoisonError::into_inner);
             pending = guard;
         }
+    }
+}
+
+/// Background worker thread (`zr-view-sync`) serving inbound `VIEW_REQ_TAG`
+/// view-rebuild snapshot requests strictly off `TcpLinks` reader threads and
+/// off `zr-rt-admin`.
+fn run_view_exchange_worker<A: App>(
+    shared: Arc<Shared<A>>,
+    links: Arc<dyn PeerLinks>,
+    exchange: Arc<PeerViewExchange>,
+    view_cells: Arc<Vec<(String, Vec<Option<Arc<RebuildableViewCell>>>)>>,
+    published_node: Arc<PublishedNode>,
+    cluster_id: u64,
+    me: u16,
+) {
+    loop {
+        if shared.workers_stop.load(Ordering::SeqCst) || exchange.stopped.load(Ordering::Acquire) {
+            break;
+        }
+        let frame = {
+            let mut reqs = lock(&exchange.requests);
+            while reqs.items.is_empty()
+                && !reqs.stopped
+                && !shared.workers_stop.load(Ordering::SeqCst)
+            {
+                reqs = exchange
+                    .req_cv
+                    .wait(reqs)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            if reqs.stopped || shared.workers_stop.load(Ordering::SeqCst) {
+                break;
+            }
+            reqs.items.pop_front()
+        };
+        let Some(frame) = frame else {
+            continue;
+        };
+        PeerViewExchange::handle_request(
+            &frame,
+            cluster_id,
+            me,
+            &view_cells,
+            &published_node,
+            &*links,
+        );
     }
 }
 
@@ -2083,7 +2425,7 @@ const PHASE_FAILED: u8 = 4;
 struct PartGo<A: App> {
     tables: Option<Box<PartitionTables<A>>>,
     sink_lead: Option<SinkLead>,
-    archive: Option<Box<GroupArchiveState>>,
+    archive: Option<Arc<ArchivePartHandle>>,
     ack: std_mpsc::SyncSender<()>,
 }
 
@@ -2160,12 +2502,6 @@ enum PartCmd<A: App> {
         stint: u64,
         nonce: u64,
     },
-    ArchiveScrub {
-        reply: std_mpsc::SyncSender<Result<ArchiveScrubOutcome, MembershipError>>,
-    },
-    ArchiveFlush {
-        reply: std_mpsc::SyncSender<Result<Option<SegmentMeta>, MembershipError>>,
-    },
     TransferLeadership {
         target: u16,
         reply: std_mpsc::SyncSender<Result<TransferStatus, MembershipError>>,
@@ -2222,6 +2558,14 @@ impl ArchivePublished {
         (raw != 0).then_some(Lsn(raw))
     }
 
+    fn clamp_release_before(&self, candidate: Lsn) -> Lsn {
+        let limit = match self.log_floor() {
+            None => Lsn::ZERO,
+            Some(floor) => Lsn(floor.0.saturating_add(1)),
+        };
+        candidate.min(limit)
+    }
+
     fn overloaded(&self) -> bool {
         self.overloaded.load(Ordering::Acquire)
     }
@@ -2232,10 +2576,18 @@ impl ArchivePublished {
 }
 
 /// Maximum durable records polled into one partition's [`PartitionArchive`]
-/// per turn/tick so command latency stays bounded.
+/// per background worker turn.
 const ARCHIVE_POLL_BATCH: usize = 256;
+/// Maximum queued inbound peer archive messages (`ArchiveSegRequest` /
+/// `ArchiveSegReply`) held by [`ArchiveWorkerHandle`] before dropping excess
+/// messages (peers retry).
+const MAX_ARCHIVE_PEER_QUEUE: usize = 256;
+/// Periodic background archive maintenance poll interval for second-copy
+/// uploads, 7-day scrubs, and peer repair timeouts.
+const ARCHIVE_WORKER_POLL: Duration = Duration::from_millis(25);
 
-/// Per-partition runtime archive state owned by [`GroupPart`].
+/// Per-partition runtime archive state owned exclusively by the background
+/// `zr-archive` worker thread (never touched on the partition consensus thread).
 struct GroupArchiveState {
     archive: PartitionArchive,
     reader: Box<dyn LogReader>,
@@ -2243,6 +2595,606 @@ struct GroupArchiveState {
     published: Arc<ArchivePublished>,
     last_health_note: Option<String>,
     inflight_peer: Option<(u16, Nanos)>,
+}
+
+struct MountedArchive {
+    state: Box<GroupArchiveState>,
+    ctx: ArchivePeerContext,
+    peers: Vec<u16>,
+    durable_commit: Lsn,
+}
+
+struct ArchiveSlotSignal {
+    durable_commit: AtomicU64,
+    dirty: AtomicBool,
+}
+
+impl ArchiveSlotSignal {
+    fn new() -> Self {
+        Self {
+            durable_commit: AtomicU64::new(0),
+            dirty: AtomicBool::new(false),
+        }
+    }
+}
+
+enum ArchiveEvent {
+    Mount {
+        partition: PartitionId,
+        mounted: Box<MountedArchive>,
+    },
+    Unmount {
+        partition: PartitionId,
+        reply: std_mpsc::SyncSender<()>,
+    },
+    Meta {
+        partition: PartitionId,
+        role: ArchiveRole,
+        ctx: ArchivePeerContext,
+        peers: Vec<u16>,
+    },
+    InstalledGap {
+        partition: PartitionId,
+        lsn: Lsn,
+    },
+    PeerMessage {
+        partition: PartitionId,
+        message: Message,
+    },
+    ScrubNow {
+        partition: PartitionId,
+        reply: std_mpsc::SyncSender<Result<ArchiveScrubOutcome, MembershipError>>,
+    },
+    FlushSegment {
+        partition: PartitionId,
+        reply: std_mpsc::SyncSender<Result<Option<SegmentMeta>, MembershipError>>,
+    },
+}
+
+struct ArchiveWorkerQueue {
+    events: VecDeque<ArchiveEvent>,
+    peer_queued: usize,
+    stopped: bool,
+}
+
+/// Non-blocking handle to the node's background `zr-archive` worker thread.
+/// Holds no `Arc<Shared<A>>` or `Arc<dyn PeerLinks>` to prevent reference cycles.
+struct ArchiveWorkerHandle {
+    signals: Box<[ArchiveSlotSignal]>,
+    archives: Arc<[Mutex<Option<Arc<ArchivePublished>>>]>,
+    queue: Mutex<ArchiveWorkerQueue>,
+    cv: Condvar,
+}
+
+/// Per-partition lightweight handle owned by [`GroupPart`] for lock-free
+/// overload/log-floor checks and non-blocking commit/metadata notifications.
+struct ArchivePartHandle {
+    partition: PartitionId,
+    published: Arc<ArchivePublished>,
+    worker: Arc<ArchiveWorkerHandle>,
+}
+
+impl ArchivePartHandle {
+    #[inline]
+    fn overloaded(&self) -> bool {
+        self.published.overloaded()
+    }
+
+    #[inline]
+    fn clamp_release_before(&self, candidate: Lsn) -> Lsn {
+        self.published.clamp_release_before(candidate)
+    }
+
+    #[inline]
+    fn note_commit(&self, lsn: Lsn) {
+        self.worker.note_commit(self.partition, lsn);
+    }
+
+    fn note_meta(&self, role: ArchiveRole, ctx: ArchivePeerContext, peers: Vec<u16>) {
+        self.worker.push_meta(self.partition, role, ctx, peers);
+    }
+
+    fn note_installed_gap(&self, lsn: Lsn) {
+        self.worker.push_installed_gap(self.partition, lsn);
+    }
+}
+
+impl ArchiveWorkerHandle {
+    fn new(partitions: u32, archives: Arc<[Mutex<Option<Arc<ArchivePublished>>>]>) -> Arc<Self> {
+        Arc::new(Self {
+            signals: (0..partitions).map(|_| ArchiveSlotSignal::new()).collect(),
+            archives,
+            queue: Mutex::new(ArchiveWorkerQueue {
+                events: VecDeque::new(),
+                peer_queued: 0,
+                stopped: false,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn wake(&self) {
+        let _guard = lock(&self.queue);
+        self.cv.notify_one();
+    }
+
+    #[inline]
+    fn note_commit(&self, partition: PartitionId, lsn: Lsn) {
+        if let Some(sig) = self.signals.get(partition as usize) {
+            sig.durable_commit.fetch_max(lsn.0, Ordering::AcqRel);
+            if !sig.dirty.swap(true, Ordering::AcqRel) {
+                self.wake();
+            }
+        }
+    }
+
+    fn push_event(&self, event: ArchiveEvent) -> bool {
+        let mut q = lock(&self.queue);
+        if q.stopped {
+            return false;
+        }
+        q.events.push_back(event);
+        self.cv.notify_one();
+        true
+    }
+
+    fn push_peer(&self, partition: PartitionId, message: Message) {
+        let mut q = lock(&self.queue);
+        if q.stopped || q.peer_queued >= MAX_ARCHIVE_PEER_QUEUE {
+            return;
+        }
+        q.peer_queued += 1;
+        q.events
+            .push_back(ArchiveEvent::PeerMessage { partition, message });
+        self.cv.notify_one();
+    }
+
+    fn push_meta(
+        &self,
+        partition: PartitionId,
+        role: ArchiveRole,
+        ctx: ArchivePeerContext,
+        peers: Vec<u16>,
+    ) {
+        let _ = self.push_event(ArchiveEvent::Meta {
+            partition,
+            role,
+            ctx,
+            peers,
+        });
+    }
+
+    fn push_installed_gap(&self, partition: PartitionId, lsn: Lsn) {
+        let _ = self.push_event(ArchiveEvent::InstalledGap { partition, lsn });
+    }
+
+    fn part_handle(
+        self: &Arc<Self>,
+        partition: PartitionId,
+        published: Arc<ArchivePublished>,
+    ) -> Arc<ArchivePartHandle> {
+        Arc::new(ArchivePartHandle {
+            partition,
+            published,
+            worker: self.clone(),
+        })
+    }
+
+    fn mount(
+        self: &Arc<Self>,
+        partition: PartitionId,
+        state: Box<GroupArchiveState>,
+        ctx: ArchivePeerContext,
+        peers: Vec<u16>,
+        durable_commit: Lsn,
+    ) -> Option<Arc<ArchivePartHandle>> {
+        let published = state.published.clone();
+        if let Some(slot) = self.archives.get(partition as usize) {
+            *lock(slot) = Some(published.clone());
+        }
+        if let Some(sig) = self.signals.get(partition as usize) {
+            sig.durable_commit
+                .store(durable_commit.0, Ordering::Release);
+            sig.dirty
+                .store(durable_commit > Lsn::ZERO, Ordering::Release);
+        }
+        let mounted = Box::new(MountedArchive {
+            state,
+            ctx,
+            peers,
+            durable_commit,
+        });
+        if self.push_event(ArchiveEvent::Mount { partition, mounted }) {
+            Some(self.part_handle(partition, published))
+        } else {
+            if let Some(slot) = self.archives.get(partition as usize) {
+                *lock(slot) = None;
+            }
+            None
+        }
+    }
+
+    fn unmount(&self, partition: PartitionId) {
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        if self.push_event(ArchiveEvent::Unmount {
+            partition,
+            reply: reply_tx,
+        }) {
+            let _ = reply_rx.recv();
+        } else if let Some(slot) = self.archives.get(partition as usize) {
+            *lock(slot) = None;
+        }
+    }
+
+    fn scrub_now(&self, partition: PartitionId) -> Result<ArchiveScrubOutcome, MembershipError> {
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        if !self.push_event(ArchiveEvent::ScrubNow {
+            partition,
+            reply: reply_tx,
+        }) {
+            return Err(MembershipError::ShuttingDown);
+        }
+        reply_rx.recv().map_err(|_| MembershipError::ShuttingDown)?
+    }
+
+    fn flush_segment(
+        &self,
+        partition: PartitionId,
+    ) -> Result<Option<SegmentMeta>, MembershipError> {
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        if !self.push_event(ArchiveEvent::FlushSegment {
+            partition,
+            reply: reply_tx,
+        }) {
+            return Err(MembershipError::ShuttingDown);
+        }
+        reply_rx.recv().map_err(|_| MembershipError::ShuttingDown)?
+    }
+
+    fn stop(&self) {
+        let drained = {
+            let mut q = lock(&self.queue);
+            q.stopped = true;
+            q.peer_queued = 0;
+            self.cv.notify_all();
+            std::mem::take(&mut q.events)
+        };
+        for ev in drained {
+            match ev {
+                ArchiveEvent::Unmount { reply, .. } => {
+                    let _ = reply.send(());
+                }
+                ArchiveEvent::ScrubNow { reply, .. } => {
+                    let _ = reply.send(Err(MembershipError::ShuttingDown));
+                }
+                ArchiveEvent::FlushSegment { reply, .. } => {
+                    let _ = reply.send(Err(MembershipError::ShuttingDown));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn send_archive_msg(links: &dyn PeerLinks, to: u16, msg: &Message) -> Result<bool, ()> {
+    let version = peer_version(links, to);
+    let mut bytes = Vec::new();
+    if msg.encode_at(version, &mut bytes).is_err() {
+        return Err(());
+    }
+    Ok(links.send(to, version, Bytes::from(bytes)))
+}
+
+fn sync_archive_health<A: App>(
+    shared: &Shared<A>,
+    partition: PartitionId,
+    state: &mut GroupArchiveState,
+) {
+    state.published.update(&state.archive);
+    let entry = state.archive.health_follower_entry();
+    let next_note = entry.as_ref().map(|(_, _, msg)| msg.clone());
+    if state.last_health_note == next_note {
+        return;
+    }
+    state.last_health_note = next_note.clone();
+    let mut errors = lock(&shared.follower_errors);
+    errors.retain(|(p, name, _)| !(*p == partition && name == ARCHIVE_CAUSE));
+    if let Some(msg) = next_note {
+        errors.push((partition, ARCHIVE_CAUSE.to_string(), msg));
+    }
+}
+
+fn clear_archive_health<A: App>(shared: &Shared<A>, partition: PartitionId) {
+    lock(&shared.follower_errors)
+        .retain(|(p, name, _)| !(*p == partition && name == ARCHIVE_CAUSE));
+}
+
+fn drive_mounted_archive_repairs<A: App>(
+    shared: &Shared<A>,
+    links: &dyn PeerLinks,
+    partition: PartitionId,
+    mounted: &mut MountedArchive,
+    now: Nanos,
+    timeout: Nanos,
+) {
+    let state = &mut mounted.state;
+    if !state.archive.has_pending_repairs() {
+        state.inflight_peer = None;
+        sync_archive_health(shared, partition, state);
+        return;
+    }
+    if let Some((peer, sent_at)) = state.inflight_peer {
+        if now.saturating_sub(sent_at) < timeout {
+            sync_archive_health(shared, partition, state);
+            return;
+        }
+        state.archive.on_peer_timeout(peer);
+        state.inflight_peer = None;
+    }
+    if let Some((peer, msg)) = state.archive.next_peer_request(&mounted.peers, mounted.ctx) {
+        match send_archive_msg(links, peer, &msg) {
+            Ok(true) => {
+                state.inflight_peer = Some((peer, now));
+            }
+            Ok(false) => {
+                state.archive.on_peer_timeout(peer);
+            }
+            Err(()) => {
+                state.archive.on_peer_unknown_tag(peer);
+            }
+        }
+    } else if state
+        .archive
+        .peers_exhausted(&mounted.peers, mounted.ctx.local_node)
+    {
+        if let Some(ref remote) = state.second_copy {
+            let _ = state.archive.repair_pending_from_second_copy(&**remote);
+        }
+        if state.archive.has_pending_repairs() {
+            state.archive.reset_peer_retries();
+        }
+    }
+    sync_archive_health(shared, partition, state);
+}
+
+fn poll_mounted_archive_commits<A: App>(
+    shared: &Shared<A>,
+    partition: PartitionId,
+    mounted: &mut MountedArchive,
+    signal: &ArchiveSlotSignal,
+) {
+    let target = Lsn(signal.durable_commit.load(Ordering::Acquire));
+    if target > mounted.durable_commit {
+        mounted.durable_commit = target;
+        mounted.state.archive.advance_durable_commit(target);
+    }
+    for _ in 0..8 {
+        match mounted.state.archive.poll_from_log(
+            &mut *mounted.state.reader,
+            mounted.durable_commit,
+            ARCHIVE_POLL_BATCH,
+        ) {
+            Ok(n) if n == ARCHIVE_POLL_BATCH => {}
+            _ => break,
+        }
+    }
+    sync_archive_health(shared, partition, &mut mounted.state);
+}
+
+/// Background worker thread driving all per-partition [`PartitionArchive`]
+/// disk I/O, SHA-256 scrubs, remote second-copy uploads/repairs, and peer
+/// archive repair requests/replies strictly off partition consensus and link
+/// reader threads.
+fn run_archive_worker<A: App>(
+    shared: Arc<Shared<A>>,
+    links: Arc<dyn PeerLinks>,
+    handle: Arc<ArchiveWorkerHandle>,
+    initial: Vec<(PartitionId, Box<MountedArchive>)>,
+    repair_timeout: Nanos,
+) {
+    let mut mounted: BTreeMap<PartitionId, Box<MountedArchive>> = initial.into_iter().collect();
+    for (&partition, m) in &mut mounted {
+        sync_archive_health(&shared, partition, &mut m.state);
+    }
+    let mut events_buf: VecDeque<ArchiveEvent> = VecDeque::new();
+    let mut last_maint = Instant::now();
+
+    loop {
+        if shared.workers_stop.load(Ordering::SeqCst) {
+            break;
+        }
+        {
+            let mut q = lock(&handle.queue);
+            let any_dirty = handle
+                .signals
+                .iter()
+                .any(|sig| sig.dirty.load(Ordering::Acquire));
+            if q.events.is_empty() && !any_dirty && !q.stopped {
+                let wait = ARCHIVE_WORKER_POLL.saturating_sub(last_maint.elapsed());
+                if !wait.is_zero() {
+                    let (guard, _) = handle
+                        .cv
+                        .wait_timeout(q, wait)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    q = guard;
+                }
+            }
+            if q.stopped && q.events.is_empty() {
+                break;
+            }
+            events_buf.append(&mut q.events);
+            q.peer_queued = 0;
+        }
+
+        let now = shared.clock.now();
+        while let Some(ev) = events_buf.pop_front() {
+            match ev {
+                ArchiveEvent::Mount {
+                    partition,
+                    mounted: mut m,
+                } => {
+                    sync_archive_health(&shared, partition, &mut m.state);
+                    mounted.insert(partition, m);
+                }
+                ArchiveEvent::Unmount { partition, reply } => {
+                    mounted.remove(&partition);
+                    if let Some(slot) = handle.archives.get(partition as usize) {
+                        *lock(slot) = None;
+                    }
+                    clear_archive_health(&shared, partition);
+                    let _ = reply.send(());
+                }
+                ArchiveEvent::Meta {
+                    partition,
+                    role,
+                    ctx,
+                    peers,
+                } => {
+                    if let Some(m) = mounted.get_mut(&partition) {
+                        m.state.archive.set_role(role);
+                        m.ctx = ctx;
+                        m.peers = peers;
+                        sync_archive_health(&shared, partition, &mut m.state);
+                    }
+                }
+                ArchiveEvent::InstalledGap { partition, lsn } => {
+                    if let Some(m) = mounted.get_mut(&partition) {
+                        if let Some(next) = m.state.archive.archive().expected_next_lsn()
+                            && lsn >= next
+                        {
+                            let _ = m.state.archive.record_installed_gap(next, lsn, None);
+                        }
+                        drive_mounted_archive_repairs(
+                            &shared,
+                            &*links,
+                            partition,
+                            m,
+                            now,
+                            repair_timeout,
+                        );
+                    }
+                }
+                ArchiveEvent::PeerMessage { partition, message } => {
+                    let Some(m) = mounted.get_mut(&partition) else {
+                        continue;
+                    };
+                    match &message.body {
+                        Body::ArchiveSegRequest { .. } => {
+                            if let Some(reply) =
+                                m.state.archive.handle_peer_request(&message, m.ctx)
+                            {
+                                let _ = send_archive_msg(&*links, message.from, &reply);
+                            }
+                            sync_archive_health(&shared, partition, &mut m.state);
+                        }
+                        Body::ArchiveSegReply { .. } => {
+                            let from = message.from;
+                            let outcome = m.state.archive.handle_peer_reply(&message);
+                            if !matches!(outcome, Ok(PeerFetchOutcome::Ignored))
+                                && m.state.inflight_peer.is_some_and(|(p, _)| p == from)
+                            {
+                                m.state.inflight_peer = None;
+                            }
+                            if let Ok(
+                                PeerFetchOutcome::InProgress { .. }
+                                | PeerFetchOutcome::Installed { .. }
+                                | PeerFetchOutcome::PeerMissing { .. }
+                                | PeerFetchOutcome::PeerRejected { .. },
+                            ) = outcome
+                            {
+                                drive_mounted_archive_repairs(
+                                    &shared,
+                                    &*links,
+                                    partition,
+                                    m,
+                                    now,
+                                    repair_timeout,
+                                );
+                            } else {
+                                sync_archive_health(&shared, partition, &mut m.state);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                ArchiveEvent::ScrubNow { partition, reply } => {
+                    let res = match mounted.get_mut(&partition) {
+                        Some(m) => {
+                            if let Some(sig) = handle.signals.get(partition as usize) {
+                                sig.dirty.store(false, Ordering::Release);
+                                poll_mounted_archive_commits(&shared, partition, m, sig);
+                            }
+                            let outcome = m
+                                .state
+                                .archive
+                                .run_scrub_now(now, m.state.second_copy.as_deref());
+                            drive_mounted_archive_repairs(
+                                &shared,
+                                &*links,
+                                partition,
+                                m,
+                                now,
+                                repair_timeout,
+                            );
+                            Ok(outcome)
+                        }
+                        None => Err(MembershipError::Invalid(format!(
+                            "partition {partition} does not have archiving enabled"
+                        ))),
+                    };
+                    let _ = reply.send(res);
+                }
+                ArchiveEvent::FlushSegment { partition, reply } => {
+                    let res = match mounted.get_mut(&partition) {
+                        Some(m) => {
+                            if let Some(sig) = handle.signals.get(partition as usize) {
+                                sig.dirty.store(false, Ordering::Release);
+                                poll_mounted_archive_commits(&shared, partition, m, sig);
+                            }
+                            let out = m
+                                .state
+                                .archive
+                                .flush_segment()
+                                .map_err(|e| MembershipError::Failed(e.to_string()));
+                            sync_archive_health(&shared, partition, &mut m.state);
+                            out
+                        }
+                        None => Err(MembershipError::Invalid(format!(
+                            "partition {partition} does not have archiving enabled"
+                        ))),
+                    };
+                    let _ = reply.send(res);
+                }
+            }
+        }
+
+        // Poll any partitions whose durable commit advanced.
+        for (&partition, m) in &mut mounted {
+            if let Some(sig) = handle.signals.get(partition as usize)
+                && sig.dirty.swap(false, Ordering::AcqRel)
+            {
+                poll_mounted_archive_commits(&shared, partition, m, sig);
+            }
+        }
+
+        // Periodic maintenance: second-copy uploads, scheduled scrubs, and repair timeouts.
+        if last_maint.elapsed() >= ARCHIVE_WORKER_POLL {
+            last_maint = Instant::now();
+            let now = shared.clock.now();
+            for (&partition, m) in &mut mounted {
+                if let Some(ref remote) = m.state.second_copy {
+                    let _ = m.state.archive.maintain_second_copy(&**remote);
+                }
+                let _ = m
+                    .state
+                    .archive
+                    .maybe_scrub(now, m.state.second_copy.as_deref());
+                drive_mounted_archive_repairs(&shared, &*links, partition, m, now, repair_timeout);
+            }
+        }
+    }
+
+    handle.stop();
 }
 
 /// Initial replica metadata captured at startup so [`PartitionBlobHub`] mounts
@@ -2258,12 +3210,13 @@ struct BootBlobMeta {
     consensus_role: Role,
     fence_view: u64,
     loading_open_entry: bool,
+    commit: Lsn,
 }
 
 impl BootBlobMeta {
     fn from_replica(replica: &Replica) -> Self {
         let record = replica.group_record().clone();
-        let record_bytes = Bytes::from(record.encode());
+        let record_bytes = record.to_bytes();
         Self {
             record,
             record_bytes,
@@ -2274,6 +3227,7 @@ impl BootBlobMeta {
             consensus_role: replica.role(),
             fence_view: replica.fence_view(),
             loading_open_entry: replica.is_loading_open_entry(),
+            commit: replica.commit(),
         }
     }
 }
@@ -4444,11 +5398,11 @@ struct GroupInbound<A: App> {
     gossip: Arc<GroupGossip>,
     /// Peer-to-peer view rebuild exchange handling internal tags `96` and `97`.
     view_exchange: Arc<PeerViewExchange>,
-    /// Per-view rebuild cells indexed by registered view name and partition.
-    view_cells: Arc<Vec<(String, Vec<Arc<RebuildableViewCell>>)>>,
+    /// Optional background per-partition archive worker handle.
+    archive_worker: Option<Arc<ArchiveWorkerHandle>>,
     /// Weak reference back to the peer links used only on the cold path when
     /// answering lower-epoch peer messages for a slot that booted retired
-    /// (without spawning a partition thread), or replying to gossip/view frames.
+    /// (without spawning a partition thread), or replying to gossip frames.
     /// Weak avoids a reference cycle.
     links: Weak<dyn PeerLinks>,
 }
@@ -4461,15 +5415,7 @@ impl<A: App> GroupInbound<A> {
     fn push_inbound(&self, version: u16, bytes: Bytes) -> Option<u32> {
         if let Some(&first_tag) = bytes.first() {
             if first_tag == VIEW_REQ_TAG {
-                if let Some(links) = self.links.upgrade() {
-                    PeerViewExchange::handle_request(
-                        &bytes,
-                        self.cluster_id,
-                        self.me,
-                        &self.view_cells,
-                        &*links,
-                    );
-                }
+                self.view_exchange.enqueue_request(bytes);
                 return None;
             }
             if first_tag == VIEW_REP_TAG {
@@ -4484,6 +5430,8 @@ impl<A: App> GroupInbound<A> {
             match BlobMessage::decode(&bytes) {
                 Ok(message) => {
                     if message.cluster_id == self.cluster_id {
+                        self.gossip
+                            .note_peer_heard(message.from, self.shared.clock.now());
                         let _ = group_blobs.push_peer(message, bytes.len());
                     }
                 }
@@ -4508,13 +5456,23 @@ impl<A: App> GroupInbound<A> {
         if message.cluster_id != self.cluster_id {
             return None;
         }
+        let now = self.shared.clock.now();
+        self.gossip.note_peer_heard(message.from, now);
         if matches!(
             message.body,
             Body::GossipPush { .. } | Body::GossipDigest { .. } | Body::GossipDiff { .. }
         ) {
             if let Some(links) = self.links.upgrade() {
-                self.gossip
-                    .handle_inbound(&message, self.shared.clock.now(), &*links);
+                self.gossip.handle_inbound(&message, now, &*links);
+            }
+            return None;
+        }
+        if matches!(
+            message.body,
+            Body::ArchiveSegRequest { .. } | Body::ArchiveSegReply { .. }
+        ) {
+            if let Some(ref aw) = self.archive_worker {
+                aw.push_peer(message.partition, message);
             }
             return None;
         }
@@ -4971,8 +5929,8 @@ struct GroupPart<A: App, H: Hooks<A>> {
     published_memory: MemoryStats,
     /// Last committed incarnation boundary list published to `inbox`.
     last_committed_boundaries: Vec<(u32, Lsn, u64)>,
-    /// Optional per-partition immutable segment archive follower.
-    archive: Option<Box<GroupArchiveState>>,
+    /// Optional lightweight handle to this partition's background archive worker.
+    archive: Option<Arc<ArchivePartHandle>>,
     /// Optional per-partition disk checkpoint transfer handle.
     transfer: Option<Arc<PartitionTransferHandle>>,
     /// Last `(role, fence_view, loading_open_entry)` pushed to `zr-blob-copy`.
@@ -4984,6 +5942,10 @@ struct GroupPart<A: App, H: Hooks<A>> {
     gossip: Arc<GroupGossip>,
     /// Partition-resident network driver, when one is attached.
     resident: ResidentHost,
+    /// Rolling EWMA of encoded WAL record bytes per command on this partition,
+    /// used to meter [`TransferMode::Now`] admission pacing accurately even for
+    /// heap-backed application commands.
+    avg_log_record_bytes: u64,
 }
 
 /// Why [`GroupPart::serve`] left the active-replica loop.
@@ -5323,6 +6285,7 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
             last_blob_whole_q: None,
             gossip: self.gossip,
             resident: self.resident,
+            avg_log_record_bytes: 0,
         };
         part.publish_members(true);
         part
@@ -5339,10 +6302,21 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
         let shared = self.shared.clone();
         let me = &shared.parts[self.id as usize];
         self.inbox.set_retired(retired.is_some());
-        let mut just_waited_in_poller = false;
+        let mut check_gossip = true;
+        let mut last_gossip_check = Instant::now();
         while !shared.shutdown.load(Ordering::Relaxed) {
-            if me.resident.has_command() && self.resident.sync_slot(&shared, self.id, false) {
-                just_waited_in_poller = false;
+            if me.resident.has_command() {
+                if let Some(mut pending) = me.resident.take_pending() {
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        pending.resident.close(ResidentClose::Immediate);
+                    }));
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        drop(pending.resident);
+                    }));
+                    pending.done.complete(ResidentExit::EngineStopped);
+                } else {
+                    let _ = me.resident.take_commands();
+                }
             }
             if let Some(cmd) = self.inbox.take_cmd() {
                 match cmd {
@@ -5448,14 +6422,6 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
                     PartCmd::BlobWhole { .. } => {
                         continue;
                     }
-                    PartCmd::ArchiveScrub { reply } => {
-                        let _ = reply.send(Err(MembershipError::NotHeld(self.id)));
-                        continue;
-                    }
-                    PartCmd::ArchiveFlush { reply } => {
-                        let _ = reply.send(Err(MembershipError::NotHeld(self.id)));
-                        continue;
-                    }
                     PartCmd::TransferLeadership { reply, .. } => {
                         let _ = reply.send(Err(MembershipError::NotHeld(self.id)));
                         continue;
@@ -5467,20 +6433,12 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
                     PartCmd::Start(start) => return Some(*start),
                 }
             }
-            let n1_worked = if self.resident.is_mounted() {
-                let mode = if just_waited_in_poller {
-                    PollMode::SkipPoll
-                } else {
-                    PollMode::Poll
-                };
-                just_waited_in_poller = false;
-                self.resident.take_in(&shared, self.id, mode)
-            } else {
-                just_waited_in_poller = false;
-                false
-            };
-            self.gossip
-                .maybe_tick_digest(self.shared.clock.now(), &*self.links);
+            if check_gossip || last_gossip_check.elapsed() >= Duration::from_millis(50) {
+                check_gossip = false;
+                last_gossip_check = Instant::now();
+                self.gossip
+                    .maybe_tick_digest(self.shared.clock.now(), &*self.links);
+            }
             if self.inbox.take_peers(&mut self.peers).is_some() {
                 if let Some(area) = retired.as_ref() {
                     while let Some((_, message)) = self.peers.pop_front() {
@@ -5493,78 +6451,39 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
             self.inbox.clear_disk();
             let _ = self.inbox.take_answer();
             if self.id == 0 && shared.system.has_news() {
-                let refusal = no_replica();
+                let refusal = self.gossip.refusal_for_unheld(self.id);
                 for write in shared.system.take_writes() {
                     let _ = write.answer.try_send(Err(refusal.clone()));
                 }
             }
             let (mut refused, mut embedded) = (false, 0);
+            let mut cached_refusal: Option<Refusal> = None;
             while let Some(request) = self.rx.pop() {
                 embedded += usize::from(from_embedding(&request));
-                deliver_refusal(&shared, &mut self.touched, request, no_replica());
+                let refusal = cached_refusal
+                    .get_or_insert_with(|| self.gossip.refusal_for_unheld(self.id))
+                    .clone();
+                deliver_refusal(&shared, &mut self.touched, request, refusal);
                 refused = true;
             }
             if refused {
                 shared.taken_from_queue(self.id, embedded);
             }
             wake_edge_list(&shared, &mut self.touched);
-            let n2_worked = if self.resident.is_mounted() {
-                self.resident.hand_out(&shared, self.id)
-            } else {
-                false
-            };
-            let resident_pending = if self.resident.is_mounted() {
-                self.resident.has_pending_work(&shared, self.id)
-            } else {
-                false
-            };
-            if n1_worked || refused || n2_worked || resident_pending || self.inbox.has_cmd() {
+            if refused || self.inbox.has_cmd() {
                 continue;
             }
-            if self.resident.is_mounted() {
-                let Some(deadline) = self.resident.next_deadline(&shared, self.id) else {
-                    continue;
-                };
-                let wait = match deadline {
-                    Some(at) => shared
-                        .cfg
-                        .max_sleep
-                        .min(at.saturating_duration_since(Instant::now())),
-                    None => shared.cfg.max_sleep,
-                };
-                me.sleeping.store(IN_POLL, Ordering::SeqCst);
-                fence(Ordering::SeqCst);
-                let Some(res_clear) = self.resident.prepare_sleep(&shared, self.id) else {
-                    me.sleeping.store(AWAKE, Ordering::SeqCst);
-                    continue;
-                };
-                let waiting = !res_clear
-                    || !self.rx.is_empty()
-                    || self.inbox.has_any()
-                    || (self.id == 0 && shared.system.has_news())
-                    || me.resident.has_command();
-                if !waiting && !shared.shutdown.load(Ordering::SeqCst) && !wait.is_zero() {
-                    me.sleeps.in_poll.fetch_add(1, Ordering::Relaxed);
-                    if !self.resident.wait(&shared, self.id, wait) {
-                        me.sleeping.store(AWAKE, Ordering::SeqCst);
-                        continue;
-                    }
-                    just_waited_in_poller = true;
-                }
-                me.sleeping.store(AWAKE, Ordering::SeqCst);
-                let _ = self.resident.awake(&shared, self.id);
-            } else {
-                me.sleeping.store(PARKED, Ordering::SeqCst);
-                fence(Ordering::SeqCst);
-                let waiting = !self.rx.is_empty()
-                    || self.inbox.has_any()
-                    || (self.id == 0 && shared.system.has_news())
-                    || me.resident.has_command();
-                if !waiting && !shared.shutdown.load(Ordering::SeqCst) {
-                    std::thread::park_timeout(shared.cfg.max_sleep);
-                }
-                me.sleeping.store(AWAKE, Ordering::SeqCst);
+            me.sleeping.store(PARKED, Ordering::SeqCst);
+            fence(Ordering::SeqCst);
+            let waiting = !self.rx.is_empty()
+                || self.inbox.has_any()
+                || (self.id == 0 && shared.system.has_news())
+                || me.resident.has_command();
+            if !waiting && !shared.shutdown.load(Ordering::SeqCst) {
+                std::thread::park_timeout(shared.cfg.max_sleep);
+                check_gossip = true;
             }
+            me.sleeping.store(AWAKE, Ordering::SeqCst);
         }
         self.wind_down_empty();
         None
@@ -5678,6 +6597,8 @@ fn part_thread_loop<A: App, H: Hooks<A>>(
                     let disk = part.disk.clone();
                     let address_book = part.address_book.clone();
                     let links = part.links.clone();
+                    let part_archive = part.archive.clone();
+                    let part_transfer = part.transfer.clone();
                     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
                         if autonomous && let Some(follower) = part.inbox.follower() {
                             // Reverse stop order: follower gives up partition first.
@@ -5753,8 +6674,16 @@ fn part_thread_loop<A: App, H: Hooks<A>>(
                         shell.reopen_for_empty();
                         let _ = reply.send(());
                     } else {
-                        // Autonomous retirement or atomic learner drop: disk
-                        // thread drains queued ops and drops the store last.
+                        // Autonomous retirement or atomic learner drop: unmount
+                        // background archive (releasing its log reader), reset
+                        // transient transfer state, and ask disk thread to drop
+                        // the store last.
+                        if let Some(arch) = part_archive {
+                            arch.worker.unmount(id);
+                        }
+                        if let Some(xfer) = part_transfer {
+                            let _ = xfer.on_store_restart(shared.clock.now());
+                        }
                         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
                             shell.disk.give_up();
                         })) {
@@ -6319,15 +7248,6 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                         self.after();
                     }
                 }
-                PartCmd::ArchiveScrub { reply } => {
-                    let now = self.now();
-                    let result = self.scrub_archive_now(now);
-                    let _ = reply.send(result);
-                }
-                PartCmd::ArchiveFlush { reply } => {
-                    let result = self.flush_archive_segment();
-                    let _ = reply.send(result);
-                }
                 PartCmd::TransferLeadership { target, reply } => {
                     let now = self.now();
                     let result = match self.replica.transfer_leadership(target, now, &mut self.out)
@@ -6374,6 +7294,15 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     fn stop_replica(&mut self) {
         self.resident
             .detach(&self.shared, self.id, ResidentExit::EngineStopped);
+        if let Some(mut pending) = self.shared.parts[self.id as usize].resident.take_pending() {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                pending.resident.close(ResidentClose::Immediate);
+            }));
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                drop(pending.resident);
+            }));
+            pending.done.complete(ResidentExit::EngineStopped);
+        }
         if let Some(lead) = &self.sink_lead {
             lead.set_view(0);
         }
@@ -6675,23 +7604,11 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         }
         while let Some((version, message)) = self.peers.pop_front() {
             self.record_peer_version(message.from, version);
-            match &message.body {
-                Body::ArchiveSegRequest { .. } => {
-                    self.handle_archive_request(&message);
-                    worked = true;
-                    continue;
-                }
-                Body::ArchiveSegReply { .. } => {
-                    self.handle_archive_reply(&message, now);
-                    worked = true;
-                    continue;
-                }
-                Body::PrepareOk { store, .. } if !store.is_none() => {
-                    if let Some(ref xfer) = self.transfer {
-                        let _ = xfer.on_peer_store_position(message.from, store);
-                    }
-                }
-                _ => {}
+            if let Body::PrepareOk { store, .. } = &message.body
+                && !store.is_none()
+                && let Some(ref xfer) = self.transfer
+            {
+                let _ = xfer.on_peer_store_position(message.from, store);
             }
             self.replica.receive(now, message, &mut self.out);
             self.after();
@@ -6709,7 +7626,6 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             self.publish_memory(now, true);
             self.address_book
                 .sweep_farewells(Instant::now(), &*self.links);
-            self.tick_archive(now);
             self.gossip.maybe_tick_digest(now, &*self.links);
             if let Some(ref xfer) = self.transfer {
                 let _ = xfer.check_pacing_time(now);
@@ -6906,7 +7822,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         if !self.shared.release_hold.is_held() {
             let mut wanted = self.member.point().release_wanted();
             if let Some(ref arch) = self.archive {
-                wanted = arch.archive.clamp_release_before(wanted);
+                wanted = arch.clamp_release_before(wanted);
             }
             if let Some(ref xfer) = self.transfer {
                 let floor = xfer.log_truncation_floor();
@@ -6939,26 +7855,32 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         let mut versions = [0u16; MAX_REPLICAS as usize];
         let mut read = false;
         self.send_queue.clear();
-        let mut archive_commit_moved = false;
+        let mut archive_meta_dirty = false;
         let mut gossip_dirty = false;
         for output in self.out.drain(..) {
             match output {
                 Output::Send { to, mut message } => {
-                    if let Some(ref xfer) = self.transfer
+                    let version = if usize::from(to) < usize::from(MAX_REPLICAS) {
+                        if !read {
+                            self.links.versions(&mut versions);
+                            read = true;
+                        }
+                        let v = versions[usize::from(to)];
+                        if v != 0 {
+                            v
+                        } else {
+                            Versions::RELEASED.highest()
+                        }
+                    } else {
+                        peer_version(&*self.links, to)
+                    };
+                    if version >= 2
+                        && let Some(ref xfer) = self.transfer
                         && xfer.has_local_store_position()
                         && let Body::PrepareOk { ref mut store, .. } = message.body
                     {
                         *store = xfer.local_store_position();
                     }
-                    if !read {
-                        self.links.versions(&mut versions);
-                        read = true;
-                    }
-                    let version = versions
-                        .get(usize::from(to))
-                        .copied()
-                        .filter(|&v| v != 0)
-                        .unwrap_or_else(|| Versions::RELEASED.highest());
                     let mut bytes = Vec::new();
                     // A message the links drop is lost as on a network: the
                     // protocol sends again what matters. So is one with no
@@ -6973,6 +7895,26 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     }
                 }
                 Output::Disk(op) => {
+                    if let DiskOp::Append { first, ref frame } = op
+                        && self.replica.role() == Role::Primary
+                    {
+                        let count = self
+                            .replica
+                            .head()
+                            .0
+                            .saturating_sub(first)
+                            .saturating_add(1)
+                            .max(1);
+                        let per_rec = (frame.len() as u64 / count).max(1);
+                        self.avg_log_record_bytes = if self.avg_log_record_bytes == 0 {
+                            per_rec
+                        } else {
+                            self.avg_log_record_bytes
+                                .saturating_mul(7)
+                                .saturating_add(per_rec)
+                                / 8
+                        };
+                    }
                     let area_epoch = match &op {
                         DiskOp::SuperblockWithArea(_, area) => {
                             GroupArea::decode(area).ok().map(|a| a.record.epoch)
@@ -6993,13 +7935,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     if let Some(follower) = me.catch_up.follower.get() {
                         follower.unpark();
                     }
-                    if let Some(ref mut arch) = self.archive {
-                        if let Some(next) = arch.archive.archive().expected_next_lsn()
-                            && lsn >= next
-                        {
-                            let _ = arch.archive.record_installed_gap(next, lsn, None);
-                        }
-                        arch.published.update(&arch.archive);
+                    if let Some(ref arch) = self.archive {
+                        arch.note_installed_gap(lsn);
                     }
                 }
                 Output::Committed { lsn } => {
@@ -7012,9 +7949,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                         self.last_commit = lsn;
                         self.last_commit_at = self.shared.clock.now();
                     }
-                    if let Some(ref mut arch) = self.archive {
-                        arch.archive.advance_durable_commit(lsn);
-                        archive_commit_moved = true;
+                    if let Some(ref arch) = self.archive {
+                        arch.note_commit(lsn);
                     }
                 }
                 Output::Role {
@@ -7024,6 +7960,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 } => {
                     publish_force = true;
                     gossip_dirty = true;
+                    archive_meta_dirty = true;
                     if let Some(lead) = &self.sink_lead {
                         let next = if role == Role::Primary { view } else { 0 };
                         lead.set_view(next);
@@ -7033,14 +7970,6 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                         {
                             follower.unpark();
                         }
-                    }
-                    if let Some(ref mut arch) = self.archive {
-                        arch.archive.set_role(if role == Role::Primary {
-                            ArchiveRole::Primary
-                        } else {
-                            ArchiveRole::Backup
-                        });
-                        arch.published.update(&arch.archive);
                     }
                     if let Some(ref xfer) = self.transfer {
                         let _ = xfer.on_view_change(self.now(), view);
@@ -7053,6 +7982,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 } => {
                     publish_force = true;
                     gossip_dirty = true;
+                    archive_meta_dirty = true;
                     self.last_peer_versions.fill(0);
                     if let Ok(rec) = GroupRecord::decode(&record) {
                         self.address_book
@@ -7117,8 +8047,13 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 &*self.links,
             );
         }
-        if archive_commit_moved {
-            self.poll_archive_now();
+        if archive_meta_dirty && let Some(ref arch) = self.archive {
+            let role = if self.replica.role() == Role::Primary {
+                ArchiveRole::Primary
+            } else {
+                ArchiveRole::Backup
+            };
+            arch.note_meta(role, self.archive_ctx(), self.archive_peers());
         }
         if read {
             self.sync_peer_versions_from(&versions);
@@ -7275,196 +8210,6 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             .collect()
     }
 
-    fn send_archive_msg(&self, to: u16, msg: &Message) -> Result<bool, ()> {
-        let mut versions = [0u16; MAX_REPLICAS as usize];
-        self.links.versions(&mut versions);
-        let version = versions
-            .get(usize::from(to))
-            .copied()
-            .filter(|&v| v != 0)
-            .unwrap_or_else(|| Versions::RELEASED.highest());
-        let mut bytes = Vec::new();
-        if msg.encode_at(version, &mut bytes).is_err() {
-            return Err(());
-        }
-        Ok(self.links.send(to, version, Bytes::from(bytes)))
-    }
-
-    fn sync_archive_health(&mut self) {
-        let Some(ref mut arch) = self.archive else {
-            return;
-        };
-        arch.published.update(&arch.archive);
-        let entry = arch.archive.health_follower_entry();
-        let next_note = entry.as_ref().map(|(_, _, msg)| msg.clone());
-        if arch.last_health_note == next_note {
-            return;
-        }
-        arch.last_health_note = next_note.clone();
-        let mut errors = lock(&self.shared.follower_errors);
-        errors.retain(|(p, name, _)| !(*p == self.id && name == ARCHIVE_CAUSE));
-        if let Some(msg) = next_note {
-            errors.push((self.id, ARCHIVE_CAUSE.to_string(), msg));
-        }
-    }
-
-    fn poll_archive_now(&mut self) {
-        let durable = self.replica.commit();
-        let Some(ref mut arch) = self.archive else {
-            return;
-        };
-        let _ = arch
-            .archive
-            .poll_from_log(&mut *arch.reader, durable, ARCHIVE_POLL_BATCH);
-        self.sync_archive_health();
-    }
-
-    fn drive_archive_repairs(&mut self, now: Nanos) {
-        if self.archive.is_none() {
-            return;
-        }
-        let ctx = self.archive_ctx();
-        let peers = self.archive_peers();
-        let timeout = self.tick_every.saturating_mul(4).max(MIN_TICK);
-        let mut to_send: Option<(u16, Message)> = None;
-        if let Some(ref mut arch) = self.archive {
-            if !arch.archive.has_pending_repairs() {
-                arch.inflight_peer = None;
-                return;
-            }
-            if let Some((peer, sent_at)) = arch.inflight_peer {
-                if now.saturating_sub(sent_at) < timeout {
-                    return;
-                }
-                arch.archive.on_peer_timeout(peer);
-                arch.inflight_peer = None;
-            }
-            if let Some(req) = arch.archive.next_peer_request(&peers, ctx) {
-                to_send = Some(req);
-            } else if arch.archive.peers_exhausted(&peers, ctx.local_node) {
-                if let Some(ref remote) = arch.second_copy {
-                    let _ = arch.archive.repair_pending_from_second_copy(&**remote);
-                }
-                if arch.archive.has_pending_repairs() {
-                    arch.archive.reset_peer_retries();
-                }
-            }
-        }
-        if let Some((peer, msg)) = to_send {
-            match self.send_archive_msg(peer, &msg) {
-                Ok(true) => {
-                    if let Some(ref mut arch) = self.archive {
-                        arch.inflight_peer = Some((peer, now));
-                    }
-                }
-                Ok(false) => {
-                    if let Some(ref mut arch) = self.archive {
-                        arch.archive.on_peer_timeout(peer);
-                    }
-                }
-                Err(()) => {
-                    if let Some(ref mut arch) = self.archive {
-                        arch.archive.on_peer_unknown_tag(peer);
-                    }
-                }
-            }
-        }
-        self.sync_archive_health();
-    }
-
-    fn tick_archive(&mut self, now: Nanos) {
-        if self.archive.is_none() {
-            return;
-        }
-        let durable = self.replica.commit();
-        let role = if self.replica.role() == Role::Primary {
-            ArchiveRole::Primary
-        } else {
-            ArchiveRole::Backup
-        };
-        if let Some(ref mut arch) = self.archive {
-            arch.archive.set_role(role);
-            let _ = arch
-                .archive
-                .poll_from_log(&mut *arch.reader, durable, ARCHIVE_POLL_BATCH);
-            if let Some(ref remote) = arch.second_copy {
-                let _ = arch.archive.maintain_second_copy(&**remote);
-            }
-            let _ = arch.archive.maybe_scrub(now, arch.second_copy.as_deref());
-        }
-        self.drive_archive_repairs(now);
-        self.sync_archive_health();
-    }
-
-    fn handle_archive_request(&mut self, message: &Message) {
-        let ctx = self.archive_ctx();
-        let reply = {
-            let Some(ref mut arch) = self.archive else {
-                return;
-            };
-            arch.archive.handle_peer_request(message, ctx)
-        };
-        if let Some(reply) = reply {
-            let _ = self.send_archive_msg(message.from, &reply);
-        }
-        self.sync_archive_health();
-    }
-
-    fn handle_archive_reply(&mut self, message: &Message, now: Nanos) {
-        let outcome = {
-            let Some(ref mut arch) = self.archive else {
-                return;
-            };
-            arch.inflight_peer = None;
-            arch.archive.handle_peer_reply(message)
-        };
-        if let Ok(
-            PeerFetchOutcome::InProgress { .. }
-            | PeerFetchOutcome::Installed { .. }
-            | PeerFetchOutcome::PeerMissing { .. }
-            | PeerFetchOutcome::PeerRejected { .. },
-        ) = outcome
-        {
-            self.drive_archive_repairs(now);
-        }
-        self.sync_archive_health();
-    }
-
-    fn scrub_archive_now(&mut self, now: Nanos) -> Result<ArchiveScrubOutcome, MembershipError> {
-        let outcome = {
-            let Some(ref mut arch) = self.archive else {
-                return Err(MembershipError::Invalid(format!(
-                    "partition {} does not have archiving enabled",
-                    self.id
-                )));
-            };
-            arch.archive.run_scrub_now(now, arch.second_copy.as_deref())
-        };
-        self.drive_archive_repairs(now);
-        self.sync_archive_health();
-        Ok(outcome)
-    }
-
-    fn flush_archive_segment(&mut self) -> Result<Option<SegmentMeta>, MembershipError> {
-        let durable = self.replica.commit();
-        let meta = {
-            let Some(ref mut arch) = self.archive else {
-                return Err(MembershipError::Invalid(format!(
-                    "partition {} does not have archiving enabled",
-                    self.id
-                )));
-            };
-            let _ = arch
-                .archive
-                .poll_from_log(&mut *arch.reader, durable, ARCHIVE_POLL_BATCH);
-            arch.archive
-                .flush_segment()
-                .map_err(|e| MembershipError::Failed(e.to_string()))?
-        };
-        self.sync_archive_health();
-        Ok(meta)
-    }
-
     /// The replica is the primary and ready for an engine built at `at`:
     /// asks the follower thread for a copy of the standby there.
     fn want_core(&mut self, at: Lsn) {
@@ -7555,10 +8300,9 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 command,
             } => {
                 if self.member.engine().is_some() {
-                    if let Some(refusal) = self.archive.as_ref().and_then(|a| {
-                        a.archive
-                            .overloaded_refusal(self.shared.cfg.engine.retry_after_ms)
-                    }) {
+                    if self.archive.as_ref().is_some_and(|a| a.overloaded()) {
+                        let refusal =
+                            archive_overloaded_refusal(self.shared.cfg.engine.retry_after_ms);
                         self.deliver(
                             Stamped::command(to, now),
                             Outcome::Refused(refusal),
@@ -7570,10 +8314,12 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     if let Some(ref xfer) = self.transfer
                         && xfer.is_pacing_active()
                     {
-                        let cmd_bytes = (key
-                            .len()
-                            .saturating_add(std::mem::size_of_val(&command))
-                            .max(1)) as u64;
+                        let floor_bytes = 64u64
+                            .saturating_add(key.len() as u64)
+                            .saturating_add(principal.len() as u64)
+                            .saturating_add(tenant.len() as u64)
+                            .saturating_add(std::mem::size_of_val(&command) as u64);
+                        let cmd_bytes = floor_bytes.max(self.avg_log_record_bytes).max(1);
                         if let Some(refusal) = xfer.admit_command(now, cmd_bytes).into_refusal() {
                             self.deliver(
                                 Stamped::command(to, now),
@@ -8094,6 +8840,9 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             guarded(|| self.deliver(token, outcome, released, &mut release_now));
         }
         // The disk thread ends once it has run what it was given.
+        if let Some(ref arch) = self.archive {
+            guarded(|| arch.worker.unmount(self.id));
+        }
         guarded(|| self.disk.stop());
         // From here on senders are told at the door that the partition
         // stopped, and whoever is in the queue is told so here.
@@ -8277,7 +9026,7 @@ struct GroupStartMsg<A: App> {
     disk: Arc<DiskQueue>,
     tables: Option<Box<PartitionTables<A>>>,
     sink_lead: Option<SinkLead>,
-    archive: Option<Box<GroupArchiveState>>,
+    archive: Option<Arc<ArchivePartHandle>>,
     transfer: Option<Arc<PartitionTransferHandle>>,
     gossip: Arc<GroupGossip>,
 }
@@ -8342,7 +9091,7 @@ struct Opened<A: App, H: Hooks<A>> {
     /// Shared leadership handle for leader-only sinks on this partition.
     sink_lead: Option<SinkLead>,
     meta_dir: Arc<dyn Dir>,
-    archive: Option<Box<GroupArchiveState>>,
+    archive: Option<Arc<ArchivePartHandle>>,
     transfer: Option<Arc<PartitionTransferHandle>>,
     origin: PartOrigin<A, H>,
 }
@@ -8543,7 +9292,8 @@ pub(crate) struct GroupControl<A: App> {
     replicate_blobs: bool,
     blob_cfg: Option<ClusterBlobConfig>,
     staging: bool,
-    archives: Vec<Mutex<Option<Arc<ArchivePublished>>>>,
+    archives: Arc<[Mutex<Option<Arc<ArchivePublished>>>]>,
+    archive_worker: Option<Arc<ArchiveWorkerHandle>>,
     transfer_hub: Option<Arc<DiskTransferHub>>,
     transfers: Vec<Option<Arc<PartitionTransferHandle>>>,
     slots: Vec<SlotControl<A>>,
@@ -9432,7 +10182,6 @@ impl<A: App> GroupControl<A> {
                 }
             }
         };
-        let archive_published = archive_state.as_ref().map(|a| a.published.clone());
 
         // Step 3: follower thread takes the partition's followers.
         let (followers, lag, start_pin, skipped) = match self.build_live_followers(
@@ -9498,18 +10247,54 @@ impl<A: App> GroupControl<A> {
         }
         shared.parts[partition as usize].set_follower_lag(Some(lag));
 
-        // Step 4: release the partition thread to reopen `rx` (if closed) and enter `serve`.
+        // Step 4: register the partition in the blob hub and archive worker
+        // strictly before releasing the partition thread to enter `serve`, so
+        // initial `Role` / `Members` / `Proposed` / `WholeQuestion` control
+        // events and archive signals are never dropped ahead of mount.
+        let mut blob_added = false;
+        if let Some(event) = blob_add
+            && let Some(gb) = shared.blobs.as_ref().and_then(|b| b.group.as_ref())
+        {
+            gb.push_control(event);
+            blob_added = true;
+        }
+        let archive_part_handle =
+            if let (Some(worker), Some(state)) = (self.archive_worker.as_ref(), archive_state) {
+                let ctx = ArchivePeerContext {
+                    cluster_id: self.group.cluster_id,
+                    local_node: self.group.me,
+                    epoch: blob_meta.record.epoch,
+                    stint: blob_meta.stint,
+                    view: blob_meta.view,
+                };
+                let peers: Vec<u16> = blob_meta
+                    .record
+                    .members
+                    .iter()
+                    .map(|m| m.node)
+                    .filter(|&n| n != self.group.me)
+                    .collect();
+                worker.mount(partition, state, ctx, peers, blob_meta.commit)
+            } else {
+                None
+            };
         let (ack_tx, ack_rx) = std_mpsc::sync_channel(1);
         if go_tx
             .send(PartGo {
                 tables: None,
                 sink_lead: None,
-                archive: archive_state,
+                archive: archive_part_handle,
                 ack: ack_tx,
             })
             .is_err()
             || ack_rx.recv().is_err()
         {
+            if let Some(worker) = self.archive_worker.as_ref() {
+                worker.unmount(partition);
+            }
+            if blob_added && let Some(gb) = shared.blobs.as_ref().and_then(|b| b.group.as_ref()) {
+                gb.push_control(BlobControlEvent::DropPartition { partition });
+            }
             if !follower_inbox.give_up(partition) {
                 shared.parts[partition as usize].set_follower_lag(None);
             }
@@ -9518,14 +10303,6 @@ impl<A: App> GroupControl<A> {
             return Err(RuntimeError::Config(format!(
                 "partition {partition} thread stopped before serving"
             )));
-        }
-        if let Some(slot_arch) = self.archives.get(partition as usize) {
-            *lock(slot_arch) = archive_published;
-        }
-        if let Some(event) = blob_add
-            && let Some(gb) = shared.blobs.as_ref().and_then(|b| b.group.as_ref())
-        {
-            gb.push_control(event);
         }
         Ok(())
     }
@@ -9599,8 +10376,11 @@ impl<A: App> GroupControl<A> {
         if phase == PHASE_RUNNING {
             inbox.set_phase(PHASE_RETIRING);
         }
-        // Step 1: follower gives up partition first.
+        // Step 1: follower and background archive worker give up partition first.
         let _ = self.follower_for(partition).give_up(partition);
+        if let Some(ref worker) = self.archive_worker {
+            worker.unmount(partition);
+        }
         // Step 2: partition stops and drops Member and Replica second.
         let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
         if inbox
@@ -9612,6 +10392,9 @@ impl<A: App> GroupControl<A> {
         {
             shared.parts[partition as usize].wake();
             let _ = reply_rx.recv();
+        }
+        if let Some(Some(xfer)) = self.transfers.get(partition as usize) {
+            let _ = xfer.on_store_restart(shared.clock.now());
         }
         // Step 3: disk thread finishes queued operations and drops store last.
         disk.give_up();
@@ -10525,8 +11308,8 @@ impl<A: App> GroupControl<A> {
             return Err(MembershipError::ShuttingDown);
         }
         let slot = self.slot_checked(partition)?;
-        let inbox = match &*lock(&slot.state) {
-            SlotState::Started { inbox, .. } if inbox.phase() == PHASE_RUNNING => inbox.clone(),
+        match &*lock(&slot.state) {
+            SlotState::Started { inbox, .. } if inbox.phase() == PHASE_RUNNING => {}
             SlotState::Started { inbox, .. } if inbox.phase() == PHASE_FAILED => {
                 return Err(MembershipError::Failed(format!(
                     "partition {partition} replica failed"
@@ -10538,13 +11321,13 @@ impl<A: App> GroupControl<A> {
                 )));
             }
             _ => return Err(MembershipError::NotHeld(partition)),
+        }
+        let Some(ref worker) = self.archive_worker else {
+            return Err(MembershipError::Invalid(format!(
+                "partition {partition} does not have archiving enabled"
+            )));
         };
-        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
-        inbox
-            .push_cmd(PartCmd::ArchiveScrub { reply: reply_tx })
-            .map_err(|_| MembershipError::ShuttingDown)?;
-        shared.parts[partition as usize].wake();
-        reply_rx.recv().map_err(|_| MembershipError::ShuttingDown)?
+        worker.scrub_now(partition)
     }
 
     pub(crate) fn archive_flush_segment(
@@ -10556,8 +11339,8 @@ impl<A: App> GroupControl<A> {
             return Err(MembershipError::ShuttingDown);
         }
         let slot = self.slot_checked(partition)?;
-        let inbox = match &*lock(&slot.state) {
-            SlotState::Started { inbox, .. } if inbox.phase() == PHASE_RUNNING => inbox.clone(),
+        match &*lock(&slot.state) {
+            SlotState::Started { inbox, .. } if inbox.phase() == PHASE_RUNNING => {}
             SlotState::Started { inbox, .. } if inbox.phase() == PHASE_FAILED => {
                 return Err(MembershipError::Failed(format!(
                     "partition {partition} replica failed"
@@ -10569,13 +11352,35 @@ impl<A: App> GroupControl<A> {
                 )));
             }
             _ => return Err(MembershipError::NotHeld(partition)),
+        }
+        let Some(ref worker) = self.archive_worker else {
+            return Err(MembershipError::Invalid(format!(
+                "partition {partition} does not have archiving enabled"
+            )));
         };
-        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
-        inbox
-            .push_cmd(PartCmd::ArchiveFlush { reply: reply_tx })
-            .map_err(|_| MembershipError::ShuttingDown)?;
-        shared.parts[partition as usize].wake();
-        reply_rx.recv().map_err(|_| MembershipError::ShuttingDown)?
+        worker.flush_segment(partition)
+    }
+
+    pub(crate) fn notify_view_shutdown(&self) {
+        self.gossip.set_draining(true);
+        self.view_exchange.notify_shutdown();
+    }
+
+    pub(crate) fn notify_shutdown(&self) {
+        if let Some(ref worker) = self.archive_worker {
+            worker.stop();
+        }
+        self.view_exchange.notify_shutdown();
+    }
+
+    pub(crate) fn refusal_for_unheld(&self, partition: PartitionId) -> Refusal {
+        self.gossip.refusal_for_unheld(partition)
+    }
+
+    pub(crate) fn has_slot_thread(&self, partition: PartitionId) -> bool {
+        self.slots
+            .get(partition as usize)
+            .is_some_and(|slot| matches!(*lock(&slot.state), SlotState::Started { .. }))
     }
 
     pub(crate) fn transfer_hub(&self) -> Option<Arc<DiskTransferHub>> {
@@ -11438,11 +12243,18 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             group
                 .transfer_hub
                 .as_ref()
-                .map(|hub| Arc::new(PartitionTransferHandle::new(p, hub.clone())))
+                .map(|hub| PartitionTransferHandle::new(p, hub.clone()))
         })
         .collect();
-    let archives_published: Vec<Mutex<Option<Arc<ArchivePublished>>>> =
-        (0..cfg.partitions).map(|_| Mutex::new(None)).collect();
+    let archives_published: Arc<[Mutex<Option<Arc<ArchivePublished>>>]> = (0..cfg.partitions)
+        .map(|_| Mutex::new(None))
+        .collect::<Vec<_>>()
+        .into();
+    let archive_worker = group
+        .archive
+        .as_ref()
+        .map(|_| ArchiveWorkerHandle::new(cfg.partitions, archives_published.clone()));
+    let mut initial_archives: Vec<(PartitionId, Box<MountedArchive>)> = Vec::new();
     // The links say the group's cluster in their hello, unless they name
     // another, and then the node does not start.
     links
@@ -11488,8 +12300,10 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
     let mut seen_sinks = BTreeSet::new();
     let mut view_stores: Vec<(String, Vec<SharedView>)> =
         views.iter().map(|_| (String::new(), Vec::new())).collect();
-    let mut view_cells: Vec<(String, Vec<Arc<RebuildableViewCell>>)> =
-        views.iter().map(|_| (String::new(), Vec::new())).collect();
+    let mut view_cells: Vec<(String, Vec<Option<Arc<RebuildableViewCell>>>)> = views
+        .iter()
+        .map(|_| (String::new(), vec![None; cfg.partitions as usize]))
+        .collect();
     let mut views_start = OpenedViewsStart::default();
     let gossip = GroupGossip::new(
         group.me,
@@ -11502,7 +12316,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         published_node.clone(),
         clock.now(),
     )?;
-    let view_exchange = PeerViewExchange::new();
+    let view_exchange = PeerViewExchange::new(!views.is_empty());
     {
         let gossip_for_admin = gossip.clone();
         published_node.set_placement_reader(Arc::new(move || gossip_for_admin.snapshot()));
@@ -11822,6 +12636,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                             last_blob_whole_q: None,
                             gossip,
                             resident: ResidentHost::new(),
+                            avg_log_record_bytes: 0,
                         };
                         part.run();
                     })
@@ -11921,8 +12736,43 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             initial_archive_role,
             started,
         )?;
-        *lock(&archives_published[partition as usize]) =
-            archive_state.as_ref().map(|a| a.published.clone());
+        let archive_part_handle =
+            if let (Some(worker), Some(state)) = (archive_worker.as_ref(), archive_state) {
+                let published = state.published.clone();
+                *lock(&archives_published[partition as usize]) = Some(published.clone());
+                if let Some(sig) = worker.signals.get(partition as usize) {
+                    sig.durable_commit
+                        .store(blob_meta.commit.0, Ordering::Release);
+                    sig.dirty
+                        .store(blob_meta.commit > Lsn::ZERO, Ordering::Release);
+                }
+                let ctx = ArchivePeerContext {
+                    cluster_id: group.cluster_id,
+                    local_node: group.me,
+                    epoch: blob_meta.record.epoch,
+                    stint: blob_meta.stint,
+                    view: blob_meta.view,
+                };
+                let peers: Vec<u16> = blob_meta
+                    .record
+                    .members
+                    .iter()
+                    .map(|m| m.node)
+                    .filter(|&n| n != group.me)
+                    .collect();
+                initial_archives.push((
+                    partition,
+                    Box::new(MountedArchive {
+                        state,
+                        ctx,
+                        peers,
+                        durable_commit: blob_meta.commit,
+                    }),
+                ));
+                Some(worker.part_handle(partition, published))
+            } else {
+                None
+            };
         inbox.set_follower(follower_inboxes[partition as usize % follower_threads].clone());
         let reader = || committed_reader(&open, &point).map_err(|e| failed(e.into()));
         let mut part = PartFollowers::new(
@@ -11989,7 +12839,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             if view_cells[at].0.is_empty() {
                 view_cells[at].0 = view_name.clone();
             }
-            view_cells[at].1.push(cell.clone());
+            view_cells[at].1[partition as usize] = Some(cell.clone());
             let open_for_view = open.clone();
             let point_for_view = point.clone();
             let meta = ViewMeta::new(
@@ -12095,7 +12945,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             part_tables,
             sink_lead,
             meta_dir: dirs.meta.clone(),
-            archive: archive_state,
+            archive: archive_part_handle,
             transfer: transfers[partition as usize].clone(),
             origin,
         })));
@@ -12117,7 +12967,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         disk: Arc<DiskQueue>,
         part_tables: Option<PartitionTables<A>>,
         sink_lead: Option<SinkLead>,
-        archive: Option<Box<GroupArchiveState>>,
+        archive: Option<Arc<ArchivePartHandle>>,
         transfer: Option<Arc<PartitionTransferHandle>>,
         origin: PartOrigin<A, H>,
     }
@@ -12315,6 +13165,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         blob_cfg: blob_cfg_for_control,
         staging,
         archives: archives_published,
+        archive_worker: archive_worker.clone(),
         transfer_hub: group.transfer_hub.clone(),
         transfers,
         slots: slot_controls,
@@ -12505,6 +13356,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                     last_blob_whole_q: None,
                     gossip: gossip.clone(),
                     resident: ResidentHost::new(),
+                    avg_log_record_bytes: 0,
                 };
                 let core = shared.cfg.pin_from.map(|first| first + partition);
                 let handle = lock(&runtime.lease)
@@ -12580,8 +13432,48 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             .map_err(thread)?;
         runtime.admin_thread = Some(admin_handle_thread);
     }
+    if let Some(worker) = archive_worker.clone() {
+        let shared_for_arch = shared.clone();
+        let links_for_arch = links.clone();
+        let arch_rc = group.replica_config(0, 0, false, false);
+        let repair_timeout = arch_rc.heartbeat.min(arch_rc.request_timeout).max(MIN_TICK);
+        let arch_thread = lock(&runtime.lease)
+            .spawn("zr-archive", None, move || {
+                run_archive_worker(
+                    shared_for_arch,
+                    links_for_arch,
+                    worker,
+                    initial_archives,
+                    repair_timeout,
+                );
+            })
+            .map_err(thread)?;
+        runtime.workers.push(arch_thread);
+    }
     address_book.sync_links(&*links);
-    let view_cells = Arc::new(view_cells);
+    if !view_cells.is_empty() {
+        let shared_for_views = shared.clone();
+        let links_for_views = links.clone();
+        let exchange_for_views = view_exchange.clone();
+        let cells_for_views = Arc::new(view_cells);
+        let pub_for_views = published_node.clone();
+        let cluster_for_views = group.cluster_id;
+        let me_for_views = group.me;
+        let view_thread = lock(&runtime.lease)
+            .spawn("zr-view-sync", None, move || {
+                run_view_exchange_worker(
+                    shared_for_views,
+                    links_for_views,
+                    exchange_for_views,
+                    cells_for_views,
+                    pub_for_views,
+                    cluster_for_views,
+                    me_for_views,
+                );
+            })
+            .map_err(thread)?;
+        runtime.workers.push(view_thread);
+    }
     let inbound = Arc::new(GroupInbound {
         shared: shared.clone(),
         cluster_id: group.cluster_id,
@@ -12590,7 +13482,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         blobs: group_blobs,
         gossip: gossip.clone(),
         view_exchange,
-        view_cells,
+        archive_worker,
         links: Arc::downgrade(&links),
     });
     if shared.cfg.profile == Profile::Latency {

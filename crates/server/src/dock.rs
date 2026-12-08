@@ -129,6 +129,9 @@ pub(crate) enum ReserveError {
     ShuttingDown,
     /// The dock closed because the partition's resident ended or stopped.
     Closed,
+    /// The dock is closed because this node does not hold a running thread for
+    /// this partition slot.
+    Unheld,
 }
 
 /// Ownership guard for one reserved place in a partition's [`Dock`].
@@ -213,6 +216,7 @@ pub(crate) struct Dock {
     has_waiting: AtomicBool,
     open: AtomicBool,
     shutting_down: AtomicBool,
+    unheld: AtomicBool,
     wake: PartitionWake,
     inner: Mutex<DockInner>,
 }
@@ -227,9 +231,29 @@ impl Dock {
             has_waiting: AtomicBool::new(false),
             open: AtomicBool::new(true),
             shutting_down: AtomicBool::new(false),
+            unheld: AtomicBool::new(false),
             wake,
             inner: Mutex::new(DockInner {
                 open: true,
+                shutting_down: false,
+                waiting: VecDeque::new(),
+            }),
+        })
+    }
+
+    /// Creates a permanently closed dock for an unheld group partition slot so
+    /// native `ATTACH(p)` immediately receives [`ReserveError::Unheld`].
+    pub(crate) fn new_unheld(max_attached: usize, wake: PartitionWake) -> Arc<Dock> {
+        Arc::new(Dock {
+            max_attached,
+            taken: AtomicUsize::new(0),
+            has_waiting: AtomicBool::new(false),
+            open: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
+            unheld: AtomicBool::new(true),
+            wake,
+            inner: Mutex::new(DockInner {
+                open: false,
                 shutting_down: false,
                 waiting: VecDeque::new(),
             }),
@@ -263,6 +287,8 @@ impl Dock {
     fn closed_error(&self) -> ReserveError {
         if self.shutting_down.load(Ordering::Acquire) {
             ReserveError::ShuttingDown
+        } else if self.unheld.load(Ordering::Acquire) {
+            ReserveError::Unheld
         } else {
             ReserveError::Closed
         }

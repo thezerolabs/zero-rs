@@ -1209,7 +1209,7 @@ impl<A: App> Shared<A> {
         let part = &self.parts[partition as usize];
         let share = self.embedded_share.share.load(Ordering::Relaxed);
         if part.embedded.waiting.get() != 0 {
-            return self.send_slowly(part, share, request);
+            return self.send_slowly(partition, part, share, request);
         }
         match push_counted(part, share, request) {
             Ok(()) => {
@@ -1222,9 +1222,9 @@ impl<A: App> Shared<A> {
                 if matches!(request, Request::Drop { .. })
                     || part.embedded.waiting.any_after_room() =>
             {
-                self.send_slowly(part, share, request)
+                self.send_slowly(partition, part, share, request)
             }
-            Err((request, why)) => Err(self.refused(part, request, why)),
+            Err((request, why)) => Err(self.refused(partition, part, request, why)),
         }
     }
 
@@ -1235,12 +1235,13 @@ impl<A: App> Shared<A> {
     #[cold]
     fn refused(
         &self,
+        partition: PartitionId,
         part: &PartShared<A>,
         request: Request<A>,
         why: NoRoom,
     ) -> (Request<A>, Refusal) {
         if why == NoRoom::Queue || part.tx.is_closed() {
-            return self.not_queued(part, request);
+            return self.not_queued(partition, part, request);
         }
         if !matches!(request, Request::Unsubscribe { .. }) {
             part.embedded.refused.fetch_add(1, Ordering::Relaxed);
@@ -1263,6 +1264,7 @@ impl<A: App> Shared<A> {
     )]
     fn send_slowly(
         &self,
+        partition: PartitionId,
         part: &PartShared<A>,
         share: usize,
         request: Request<A>,
@@ -1290,7 +1292,7 @@ impl<A: App> Shared<A> {
                 // waits for it is let go.
                 embedded.waiting.gone(held.len());
                 held.clear();
-                Err(self.not_queued(part, request))
+                Err(self.not_queued(partition, part, request))
             }
             (Some(request @ Request::Drop { .. }), _) => {
                 held.push_back(request);
@@ -1300,7 +1302,9 @@ impl<A: App> Shared<A> {
                 sent |= send_held(part, share, &mut held).0;
                 Ok(())
             }
-            (Some(request), why) => Err(self.refused(part, request, why.unwrap_or(NoRoom::Queue))),
+            (Some(request), why) => {
+                Err(self.refused(partition, part, request, why.unwrap_or(NoRoom::Queue)))
+            }
         };
         drop(held);
         if sent {
@@ -1406,15 +1410,26 @@ impl<A: App> Shared<A> {
         let part = &self.parts[partition as usize];
         match part.tx.push(request) {
             Ok(()) => Ok(()),
-            Err(request) => Err(self.not_queued(part, request)),
+            Err(request) => Err(self.not_queued(partition, part, request)),
         }
     }
 
     /// A request the queue of `part` did not take, and why: it closed or it
     /// is full.
-    fn not_queued(&self, part: &PartShared<A>, request: Request<A>) -> (Request<A>, Refusal) {
+    fn not_queued(
+        &self,
+        partition: PartitionId,
+        part: &PartShared<A>,
+        request: Request<A>,
+    ) -> (Request<A>, Refusal) {
         let refusal = if part.tx.is_closed() {
-            part.closed(&self.shutdown)
+            let mut refusal = part.closed(&self.shutdown);
+            if refusal.code == RefusalCode::NotLeader
+                && let Some(ctrl) = self.parts.first().and_then(|p| p.group_control.get())
+            {
+                refusal = ctrl.refusal_for_unheld(partition);
+            }
+            refusal
         } else {
             // A drop or an unsubscribe is not refused for this: its sender
             // keeps it until there is room, or lets a drop go, so it is not

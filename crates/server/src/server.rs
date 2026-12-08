@@ -1081,6 +1081,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         let partitions = self.runtime.handle().partitions();
         let mut lent_ports = LentPortsGuard::new();
         let mut docks_vec = Vec::new();
+        let mut resident_active = Vec::new();
         if config.attach_to_partitions {
             let new_resident_ports = self.runtime.resident_ports_needed();
             let needed = new_resident_ports.saturating_add(config.edges);
@@ -1094,22 +1095,31 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                     new_resident_ports,
                 )));
             }
+            resident_active.resize(partitions as usize, false);
             for partition in 0..partitions {
-                let port = self.runtime.lend_resident_port(partition)?;
-                lent_ports.push(port);
+                if self.runtime.partition_accepts_resident(partition) {
+                    let port = self.runtime.lend_resident_port(partition)?;
+                    lent_ports.push(port);
+                    resident_active[partition as usize] = true;
+                }
             }
             if self.runtime.edge_ports_remaining() < config.edges {
+                let lent_count = resident_active.iter().filter(|&&active| active).count();
                 return Err(ServerError::Config(format!(
                     "runtime has only {} free edge port(s) remaining in max_edges after lending \
                      {} resident port(s), need {} for edges (raise max_edges)",
                     self.runtime.edge_ports_remaining(),
-                    partitions,
+                    lent_count,
                     config.edges,
                 )));
             }
             for partition in 0..partitions {
                 let wake = self.runtime.partition_wake(partition)?;
-                docks_vec.push(Dock::new(config.max_attached, wake));
+                if resident_active[partition as usize] {
+                    docks_vec.push(Dock::new(config.max_attached, wake));
+                } else {
+                    docks_vec.push(Dock::new_unheld(config.max_attached, wake));
+                }
             }
         }
 
@@ -1672,6 +1682,9 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         if let Some(docks) = &shared.docks {
             let intake_burst = self.runtime.config().intake_burst;
             for (p, res_poll) in resident_polls.into_iter().enumerate() {
+                if !resident_active.get(p).copied().unwrap_or(false) {
+                    continue;
+                }
                 let partition = p as PartitionId;
                 let inbox_index = edges + p;
                 let Some(port) = lent_ports.pop_front() else {

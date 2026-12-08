@@ -324,15 +324,31 @@ fn commit_seed_to_store(
 pub(crate) struct RebuildableViewCell {
     store: Mutex<Box<dyn ViewStore>>,
     reader: Mutex<Option<Arc<dyn ViewReader>>>,
+    /// Whether the underlying store is disk-backed (`ViewStore::isolates_behind()`).
+    /// Disk-backed views are never silently downgraded to a volatile [`MemViewStore`].
+    is_disk_backed: bool,
+    /// Whether this view is currently marked out of service on its follower thread.
+    out_of_service: AtomicBool,
 }
 
 impl RebuildableViewCell {
     pub(crate) fn new(store: Box<dyn ViewStore>) -> Arc<Self> {
+        let is_disk_backed = store.isolates_behind();
         let reader = store.reader();
         Arc::new(Self {
             store: Mutex::new(store),
             reader: Mutex::new(reader),
+            is_disk_backed,
+            out_of_service: AtomicBool::new(false),
         })
+    }
+
+    pub(crate) fn set_out_of_service(&self, out_of_service: bool) {
+        self.out_of_service.store(out_of_service, Ordering::Release);
+    }
+
+    pub(crate) fn is_out_of_service(&self) -> bool {
+        self.out_of_service.load(Ordering::Acquire)
     }
 
     fn lock_store(&self) -> std::sync::MutexGuard<'_, Box<dyn ViewStore>> {
@@ -350,7 +366,13 @@ impl RebuildableViewCell {
     /// Takes an atomic point-in-time snapshot of this view store, refusing if
     /// the view is currently damaged or out of service.
     pub(crate) fn snapshot_atomic(&self) -> Result<ViewSeed, StoreError> {
+        if self.is_out_of_service() {
+            return Err(StoreError::Corrupt("view is out of service".to_string()));
+        }
         let store = self.lock_store();
+        if self.is_out_of_service() {
+            return Err(StoreError::Corrupt("view is out of service".to_string()));
+        }
         if let Some(reason) = store.damage() {
             return Err(StoreError::Corrupt(reason));
         }
@@ -366,24 +388,42 @@ impl RebuildableViewCell {
         })
     }
 
-    /// Applies `seed` onto the backing store in place when undamaged and
-    /// monotonic, or atomically swaps in a freshly seeded [`MemViewStore`]
-    /// when the previous store was out of service, damaged, or ahead of `seed`.
+    /// Applies `seed` onto the backing store.
+    ///
+    /// * Memory-backed views build and populate a fresh [`MemViewStore`] off-lock
+    ///   and swap both store and reader atomically so concurrent readers never
+    ///   observe half-deleted or half-seeded state.
+    /// * Disk-backed views (`isolates_behind() == true`) are never downgraded to
+    ///   volatile memory: they are updated in place only when undamaged and
+    ///   monotonic, and return an explicit error otherwise.
     pub(crate) fn apply_seed(&self, seed: &ViewSeed) -> Result<(), StoreError> {
-        let new_reader = {
+        if self.is_disk_backed {
             let mut store = self.lock_store();
-            let in_place = store.damage().is_none() && seed.checkpoint >= store.checkpoint();
-            if in_place && commit_seed_to_store(&mut **store, seed, true).is_ok() {
-                store.reader()
-            } else {
-                let mut fresh = MemViewStore::new();
-                commit_seed_to_store(&mut fresh, seed, false)?;
-                let reader = fresh.reader();
-                *store = Box::new(fresh);
-                reader
+            if let Some(reason) = store.damage() {
+                return Err(StoreError::Corrupt(format!(
+                    "cannot rebuild damaged or out-of-service disk-backed view in memory \
+                     ({reason}); restore from an offline view backup"
+                )));
             }
-        };
-        *self.lock_reader() = new_reader;
+            let cur = store.checkpoint();
+            if seed.checkpoint < cur {
+                return Err(StoreError::Invalid(format!(
+                    "cannot rewind disk-backed view checkpoint from {cur} to {} online",
+                    seed.checkpoint
+                )));
+            }
+            commit_seed_to_store(&mut **store, seed, true)?;
+            let new_reader = store.reader();
+            *self.lock_reader() = new_reader;
+            return Ok(());
+        }
+        let mut fresh = MemViewStore::new();
+        commit_seed_to_store(&mut fresh, seed, false)?;
+        let new_reader = fresh.reader();
+        let mut store = self.lock_store();
+        let mut reader = self.lock_reader();
+        *store = Box::new(fresh);
+        *reader = new_reader;
         Ok(())
     }
 }
@@ -645,6 +685,7 @@ pub(crate) fn open_view(
             format!("out of service: {mark_text}"),
         ));
         let cell = RebuildableViewCell::new(store);
+        cell.set_out_of_service(true);
         let shared = SharedView::new(Box::new(RebuildableViewStore { cell: cell.clone() }));
         return Ok((shared, cell, true));
     }
@@ -671,6 +712,7 @@ pub(crate) fn open_view(
                 format!("out of service: {reason}"),
             ));
             let cell = RebuildableViewCell::new(wrapped);
+            cell.set_out_of_service(true);
             let shared = SharedView::new(Box::new(RebuildableViewStore { cell: cell.clone() }));
             return Ok((shared, cell, true));
         }
@@ -1732,7 +1774,19 @@ impl<A: App> PartFollowers<A> {
             match guarded(|| rebuilt.step()) {
                 Ok(Ok(true)) => {}
                 Ok(Ok(false)) => break,
-                Ok(Err(_)) | Err(_) => break,
+                Ok(Err(err)) => {
+                    return Err(MembershipError::Failed(format!(
+                        "rebuilt view {name:?} on partition {} failed during catch-up: {err}",
+                        self.partition
+                    )));
+                }
+                Err(panic_text) => {
+                    return Err(MembershipError::Failed(format!(
+                        "rebuilt view {name:?} on partition {} panicked during catch-up: \
+                         {panic_text}",
+                        self.partition
+                    )));
+                }
             }
         }
         let cp = rebuilt.settled();
@@ -1749,6 +1803,7 @@ impl<A: App> PartFollowers<A> {
                 |n| Some(n.saturating_sub(1)),
             );
         }
+        cell.set_out_of_service(false);
         if let Some(wait) = self.waits.get_mut(at) {
             *wait = Backoff::default();
         }
@@ -2064,6 +2119,9 @@ impl<A: App> PartFollowers<A> {
             return;
         }
         self.out_of_service[at] = true;
+        if let Some(meta) = self.view_meta.iter().find(|m| m.at == at) {
+            meta.cell.set_out_of_service(true);
+        }
         if let Some(wait) = self.waits.get_mut(at) {
             *wait = Backoff::default();
         }

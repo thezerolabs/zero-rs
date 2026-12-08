@@ -1739,15 +1739,46 @@ impl<A: App> Runtime<A> {
             .saturating_sub(self.shared.next_edge.load(Ordering::Acquire) as usize)
     }
 
-    /// How many fresh edge port slots lending every partition's resident port
-    /// would currently consume from `max_edges` (counting only partitions
-    /// whose resident port is still unallocated, excluding ports already
-    /// parked in the reusable resident pool).
+    /// Returns whether `partition` currently has a running partition thread
+    /// capable of mounting a [`Resident`].
+    ///
+    /// Returns `true` for live partitions of a single-node runtime, and `false`
+    /// for group runtime slots that have never been started or booted retired
+    /// without a partition thread.
+    pub fn partition_accepts_resident(&self, partition: PartitionId) -> bool {
+        if self.down || self.shared.shutdown.load(Ordering::SeqCst) {
+            return false;
+        }
+        let Some(part) = self.shared.parts.get(partition as usize) else {
+            return false;
+        };
+        if part.stopped.load(Ordering::SeqCst) {
+            return false;
+        }
+        if let Some(ctrl) = self
+            .shared
+            .parts
+            .first()
+            .and_then(|p| p.group_control.get())
+        {
+            return ctrl.has_slot_thread(partition);
+        }
+        true
+    }
+
+    /// How many fresh edge port slots lending every active partition's resident
+    /// port would currently consume from `max_edges` (counting only partitions
+    /// whose resident port is still unallocated and that accept a resident,
+    /// excluding ports already parked in the reusable resident pool).
     pub fn resident_ports_needed(&self) -> usize {
         self.shared
             .parts
             .iter()
-            .filter(|part| {
+            .enumerate()
+            .filter(|(idx, part)| {
+                if !self.partition_accepts_resident(*idx as PartitionId) {
+                    return false;
+                }
                 let slot = part
                     .resident_port
                     .lock()
@@ -1911,6 +1942,17 @@ impl<A: App> Runtime<A> {
         if part.stopped.load(Ordering::SeqCst) {
             return Err(RuntimeError::Config(format!(
                 "partition {partition} has stopped"
+            )));
+        }
+        if let Some(ctrl) = self
+            .shared
+            .parts
+            .first()
+            .and_then(|p| p.group_control.get())
+            && !ctrl.has_slot_thread(partition)
+        {
+            return Err(RuntimeError::Config(format!(
+                "partition {partition} is not held on this node"
             )));
         }
         let done = part
@@ -2162,6 +2204,14 @@ impl<A: App> Runtime<A> {
             queue.stop();
         }
         self.shared.shutdown.store(true, Ordering::SeqCst);
+        if let Some(ctrl) = self
+            .shared
+            .parts
+            .first()
+            .and_then(|part| part.group_control.get())
+        {
+            ctrl.notify_view_shutdown();
+        }
         // The readers' views are told the store closed, and their versions
         // let go, whoever still holds a handle.
         for part in &self.shared.parts {
@@ -2216,6 +2266,7 @@ impl<A: App> Runtime<A> {
             .first()
             .and_then(|part| part.group_control.get())
         {
+            ctrl.notify_shutdown();
             let (extra_parts, extra_workers) = ctrl.take_spawned();
             self.workers.extend(extra_parts);
             self.workers.extend(extra_workers);

@@ -514,6 +514,25 @@ impl Wanted {
         }
     }
 
+    /// Moves every unsubmitted blob that has no round already in flight into
+    /// `out` together with the partitions waiting on it, and moves those
+    /// partitions into the submitted set for that round.
+    pub fn drain_unsubmitted_with_partitions(&self, out: &mut Vec<(BlobRef, Vec<PartitionId>)>) {
+        self.dirty.swap(false, Ordering::AcqRel);
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for entry in entries.values_mut() {
+            if !entry.in_flight && !entry.late_waiters.is_empty() {
+                let partitions: Vec<PartitionId> = entry.late_waiters.iter().copied().collect();
+                entry.in_flight = true;
+                entry.submitted_waiters.append(&mut entry.late_waiters);
+                out.push((entry.blob, partitions));
+            }
+        }
+    }
+
     /// Marks `blob` unsubmitted again when the copier temporarily lacked room
     /// to accept it.
     pub fn requeue(&self, blob: &BlobRef) {
@@ -531,6 +550,33 @@ impl Wanted {
                 self.dirty.store(true, Ordering::Release);
             } else if !entry.has_waiters() {
                 entries.remove(&key);
+            }
+            self.recount(&entries);
+        }
+    }
+
+    /// Moves `partition` out of the in-flight submitted set for `blob` back
+    /// into `late_waiters` when `partition`'s copier temporarily lacked room,
+    /// clearing `in_flight` once no submitted partition remains.
+    pub fn requeue_partition(&self, partition: PartitionId, blob: &BlobRef) {
+        let key = blob_key(blob);
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = entries.get_mut(&key)
+            && entry.in_flight
+        {
+            if entry.submitted_waiters.remove(&partition) {
+                entry.late_waiters.insert(partition);
+            }
+            if entry.submitted_waiters.is_empty() {
+                entry.in_flight = false;
+                if !entry.late_waiters.is_empty() {
+                    self.dirty.store(true, Ordering::Release);
+                } else if !entry.has_waiters() {
+                    entries.remove(&key);
+                }
             }
             self.recount(&entries);
         }
@@ -582,6 +628,35 @@ impl Wanted {
             }
             if !entry.has_waiters() {
                 entries.remove(&key);
+            }
+            self.recount(&entries);
+        }
+    }
+
+    /// Records that `partition`'s copier confirmed `blob` absent on that
+    /// partition's quorum, leaving any other submitted partition's in-flight
+    /// check undisturbed until every submitted partition finishes.
+    pub fn mark_absent_for(&self, partition: PartitionId, blob: &BlobRef) {
+        let key = blob_key(blob);
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = entries.get_mut(&key)
+            && entry.in_flight
+        {
+            if entry.submitted_waiters.remove(&partition) {
+                entry.absent_for.insert(partition);
+                self.resolved.store(true, Ordering::Release);
+            }
+            if entry.submitted_waiters.is_empty() {
+                entry.in_flight = false;
+                if !entry.late_waiters.is_empty() {
+                    self.dirty.store(true, Ordering::Release);
+                }
+                if !entry.has_waiters() {
+                    entries.remove(&key);
+                }
             }
             self.recount(&entries);
         }
