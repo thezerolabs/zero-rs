@@ -9,13 +9,13 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Metric | Count |
 |---|---:|
 | Published crates | 32 |
-| Externally visible public items | 2527 |
-| Public `enum` types | 317 |
-| Public `struct` types with public fields | 533 |
-| Decisions — `non_exhaustive` (enums & public-field structs) | 146 |
+| Externally visible public items | 2544 |
+| Public `enum` types | 320 |
+| Public `struct` types with public fields | 541 |
+| Decisions — `non_exhaustive` (enums & public-field structs) | 148 |
 | Decisions — `private-constructor` (public-field structs) | 6 |
-| Decisions — `frozen` (enums & public-field structs) | 698 |
-| Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 360 |
+| Decisions — `frozen` (enums & public-field structs) | 707 |
+| Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 362 |
 
 ## Stability Rules
 
@@ -1221,7 +1221,7 @@ Source root: `protocols/mqtt/src/lib.rs` (24 public items).
 
 ## `zero-rs-runtime`
 
-Source root: `crates/runtime/src/lib.rs` (328 public items).
+Source root: `crates/runtime/src/lib.rs` (331 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -1314,11 +1314,13 @@ Source root: `crates/runtime/src/lib.rs` (328 public items).
 | `NowAdmission` | enum | frozen | fixed enum (2 variants) |
 | `Origin` | struct | non_exhaustive | `#[non_exhaustive]` struct (3 pub fields) |
 | `PartitionArchive` | struct | opaque | opaque struct (private fields) |
+| `PartitionBlobCounters` | struct | frozen | stats/report struct (4 pub fields); read via field access |
 | `PartitionMembers` | struct | frozen | fixed value struct (4 pub fields) |
 | `PartitionPlacementSnapshot` | struct | frozen | fixed value struct (9 pub fields) |
 | `PartitionSlotState` | enum | frozen | fixed enum (3 variants) |
 | `PartitionStats` | struct | frozen | stats/report struct (13 pub fields); read via field access |
 | `PartitionTransferDriver` | struct | opaque | opaque struct (private fields) |
+| `PartitionTransferHandle` | struct | opaque | opaque struct (private fields) |
 | `PartitionWake` | struct | opaque | opaque struct (private fields) |
 | `PathCounts` | struct | frozen | fixed value struct (4 pub fields) |
 | `PeerFetchOutcome` | enum | frozen | fixed enum (5 variants) |
@@ -1331,6 +1333,7 @@ Source root: `crates/runtime/src/lib.rs` (328 public items).
 | `RdmaConfig` | struct | frozen | config/options struct (4 pub fields); construct via `Default`/`new` |
 | `RdmaMode` | enum | frozen | fixed enum (3 variants) |
 | `RdmaPoll` | enum | frozen | fixed enum (2 variants) |
+| `RebuildViewResult` | struct | frozen | fixed value struct (3 pub fields) |
 | `ReleaseHold` | struct | opaque | opaque struct (private fields) |
 | `RemotePacingGrant` | struct | frozen | fixed value struct (6 pub fields) |
 | `ReplicaDirs` | struct | frozen | fixed value struct (4 pub fields) |
@@ -1645,7 +1648,7 @@ Source root: `crates/server/src/lib.rs` (20 public items).
 
 ## `zero-rs-sim`
 
-Source root: `crates/sim/src/lib.rs` (49 public items).
+Source root: `crates/sim/src/lib.rs` (63 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -1692,6 +1695,20 @@ Source root: `crates/sim/src/lib.rs` (49 public items).
 | `World` | struct | opaque | opaque struct (private fields) |
 | `WorldStats` | struct | frozen | stats/report struct (16 pub fields); read via field access |
 | `drive` | fn | — | function |
+| `fleet::DEFAULT_MAX_MOVES` | const | — | constant |
+| `fleet::DEFAULT_TABLE_INTERVAL` | const | — | constant |
+| `fleet::FLEET_CLUSTER` | const | — | constant |
+| `fleet::FleetConfig` | struct | frozen | config/options struct (13 pub fields); construct via `Default`/`new` |
+| `fleet::FleetDefect` | enum | non_exhaustive | `#[non_exhaustive]` enum (11 variants) |
+| `fleet::FleetFailure` | struct | frozen | fixed value struct (3 pub fields) |
+| `fleet::FleetPlan` | struct | frozen | fixed value struct (16 pub fields) |
+| `fleet::FleetReport` | struct | frozen | stats/report struct (33 pub fields); read via field access |
+| `fleet::FleetRule` | enum | non_exhaustive | `#[non_exhaustive]` enum (9 variants) |
+| `fleet::FleetViolation` | struct | frozen | fixed value struct (4 pub fields) |
+| `fleet::FleetWorld` | struct | opaque | opaque struct (private fields) |
+| `fleet::RouteProbeResult` | struct | frozen | fixed value struct (4 pub fields) |
+| `fleet::WrongEntryKind` | enum | frozen | fixed enum (5 variants) |
+| `fleet::run_fleet` | fn | — | function |
 | `linear::Op` | struct | frozen | fixed value struct (3 pub fields) |
 | `linear::OpKind` | enum | frozen | fixed enum (2 variants) |
 | `linear::check_linearizable` | fn | — | function |
