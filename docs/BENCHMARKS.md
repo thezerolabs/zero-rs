@@ -4,7 +4,8 @@ Measured on 30 November 2026 with a release build of commit `a95fd7d`, on
 two machines: natively on a Mac, not in a container, and on a Linux server.
 The section [Since 0.2.0](#since-020) gives the figures of the work since
 that release, measured on 1 December 2026; the rest of this document
-gives 0.2.0's, which were not measured again.
+gives 0.2.0's, which were not measured again. The section [0.3.0](#030)
+says which of 0.3.0's figures were measured, and where the others will be.
 
 | | Mac | Linux server |
 |---|---|---|
@@ -60,6 +61,141 @@ Latency runs from the moment a command is submitted, or for the open loop
 from the moment it was due, to the moment its answer arrives.
 "Commands/s" counts every command answered; "refused" counts those
 answered with a refusal, such as "overloaded" when a bounded queue is full.
+
+## 0.3.0
+
+0.3.0's speed figures were not measured. They were to be measured on the
+Linux server of the table at the top, but timed runs there have been
+suspended since 6 December 2026: the server gave figures far below its own
+earlier ones, even with no other work running, so its timings could not be
+believed. Every speed figure that 0.3.0 needs is listed in the project's
+timing ledger, with its command, to be run on the reference hardware before
+the release. Until then, the figures in [Since 0.2.0](#since-020) stand,
+and nothing in this section replaces them.
+
+What does not depend on the machine's speed was measured: allocations per
+command, and the server's resident memory for each held connection. These
+figures were measured on 8 December 2026 (UTC) on the Linux server, with a
+release build of commit `6c7ab3cd`.
+
+| | Linux server |
+|---|---|
+| Machine | AMD EPYC (family 23, model 1), 12 virtual CPUs of a KVM guest, one thread a core, 47 GiB, no swap |
+| System | Linux 6.8.0 |
+| Build | Rust 1.100.0, `cargo build --locked --release -p zero-rs-bench` |
+| Background | other work shared the machine throughout: the one-minute load average was 5.3 when the runs began and 13.4 when they ended, between 5.1 and 13.4 before and after each run, and 33.7 to 35.1 GB of memory was available |
+
+The runs are counts, not timings, so they were made beside other work. A
+figure here would be the same on a quiet machine. Each durable run had a
+new, empty directory on the server's disk, and the directories were removed
+at the end. The output of every run was kept. It is not reproduced here.
+
+### Allocations per command
+
+`zr-bench allocs`: one caller keeps 64 commands on their way, and the count
+starts after a warm-up over 10,000 keys. Two runs each, in the order memory,
+`--sync full`, `--sync os`, then the same again. How many commands a run
+makes depends on the machine's speed, so it is not a figure of this release.
+Only the ratio is.
+
+| machine | commit | log | run 1 | run 2 |
+|---|---|---|--:|--:|
+| Linux server | 6c7ab3cd | memory | 208 for 84,582: 0.00 | 187 for 69,946: 0.00 |
+| Linux server | 6c7ab3cd | `--sync full` | 0 for 20,595: 0.00 | 0 for 19,173: 0.00 |
+| Linux server | 6c7ab3cd | `--sync os` | 1 for 14,691: 0.00 | 0 for 10,774: 0.00 |
+
+The count is 0.00 per command in every run, as it was at `46f3cf3`. In
+memory it was one allocation in 374 to 407 commands. At `46f3cf3` the same
+server gave one in about 1,840, with 46 and 67 times as many commands in a run. These
+runs do not show whether the allocations follow the commands or the time a
+run takes, so the two ratios cannot be set against each other. On disk it
+was at most one allocation in 14,691 commands. The runs on disk wrote their log on io_uring, with the rings set
+up for one thread with deferred task running, through the page cache, which
+are the defaults.
+
+### Connections held, by protocol
+
+`scripts/connections.sh 20000 KIND`: a server with one edge thread and its
+default memory budget of 1 GiB, and a holder that opens 20,000 connections
+of KIND from 4 threads, each with one request of 4 bytes answered. The
+holder then keeps them for 10 s more with nothing said. Both are processes
+of `zr-bench connections`, on the same machine, over the loopback
+interface. The holder also keeps one more connection that sends a request
+once a second throughout ("probe"), and one connection that sends small
+requests one at a time for 5 s with none held and again with all 20,000
+held ("busy"). The script fails the run if any of these goes unanswered or
+any held connection closes.
+
+A figure is the server's resident memory (`VmRSS`) with the connections
+held, less that with none, over 20,000. One run each.
+
+| kind | carrier | server resident, none held | server resident, 20,000 held | bytes a connection, fresh | the same 10 s later | probe | busy, with 20,000 held | held at the end |
+|---|---|--:|--:|--:|--:|---|---|--:|
+| native protocol | TLS | 42,600 kB | 235,816 kB | 9,893 | 9,893 | 65 answered, 0 failed | 0 failed | 20,000 |
+| WebSocket | plain TCP | 41,192 kB | 186,152 kB | 7,422 | 7,422 | 40 answered, 0 failed | 0 failed | 20,000 |
+| MQTT 3.1.1 | plain TCP | 40,560 kB | 77,892 kB | 1,911 | 1,911 | 37 answered, 0 failed | 0 failed | 20,000 |
+| native protocol, one subscription each | plain TCP | 40,928 kB | 109,452 kB | 3,508 | 3,508 | 40 answered, 0 failed | 0 failed | 20,000 |
+
+TLS is TLS 1.3, with the server's certificate of its own making. None of
+the memory was given back or grown in the 10 s the connections were watched.
+The kernel's memory for the sockets is not in the figures. With other work
+on the machine, its `Slab` cannot be read for these connections alone.
+
+Over TLS a fresh connection kept 9,893 bytes. On 2 December 2026 it kept
+10,343 and 10,362 with 10,000 held, and 10,186 and 10,189 with 50,000 held
+(see [Resident memory over TLS](#resident-memory-over-tls)). WebSocket, MQTT
+and a held subscription had not been measured before. These rows measure
+fresh connections only. What a connection keeps after a large exchange was
+not measured again, and the figures for that under
+[Connections held](#connections-held) stand.
+
+Plain TCP was not run in this set. The project's nightly run holds 100,000
+such connections, and the figures of 2 December stand. On a shared build
+server the script refuses more than 100,000 connections. 1,000,000 and
+10,000,000 held connections need a machine of their own and were not tried.
+
+### Not measured for 0.3.0, and why
+
+Each of these is a timing, so each waits for the timing ledger on the
+reference hardware:
+
+- the closed loop in memory (4 × 64 and 1 × 1), the open loop at
+  1,000,000/s from two senders, and the closed loop with `--sync full` and
+  `--sync os`;
+- the latency profile against the default, `--profile latency --pin-from N`
+  against `--profile frugal`, in memory and with `--sync full`;
+- the native protocol with sixteen clients and four edge threads, at a depth
+  of 1 and at a depth of 64 in batches of 64, and with each of these pairs:
+  `--link tcp` and `--link shm`, `--affine off` and `--affine on`,
+  `--tls off` and `--tls on`; and `tenant`;
+- the latency of the busy and probe connections and the server's processor
+  time in the held-connection runs above, which the runs printed but which
+  are times taken on a shared machine;
+- `store-write` on files and on a device, `rdma-pingpong` in software
+  (event and busy, sealed and not) and on RDMA network cards, and
+  `blob --matrix`;
+- a group of three replicas (`cluster`) in memory, with `--sync full`, and
+  over TLS;
+- a fleet of 3, 6 and 9 nodes (`node --placement ring:3` and `drive`), on
+  one host and on separate machines;
+- a view fed from the log (`view`, both stores, the log in memory and on
+  disk), and `scoped --case all`.
+
+### Reproducing
+
+```text
+cargo build --locked --release -p zero-rs-bench
+target/release/zr-bench allocs
+target/release/zr-bench allocs --dir DIR --sync full
+target/release/zr-bench allocs --dir DIR --sync os
+CONNECTIONS_BIN=target/release/zr-bench scripts/connections.sh 20000 tls
+CONNECTIONS_BIN=target/release/zr-bench scripts/connections.sh 20000 ws
+CONNECTIONS_BIN=target/release/zr-bench scripts/connections.sh 20000 mqtt
+CONNECTIONS_BIN=target/release/zr-bench scripts/connections.sh 20000 sub
+```
+
+Give each durable run a new, empty directory. `scripts/connections.sh`
+needs an open-file limit of at least twice the count, plus 256.
 
 ## Since 0.2.0
 
