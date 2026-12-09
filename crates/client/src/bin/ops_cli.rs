@@ -2730,7 +2730,44 @@ fn execute_move(
                       cur_from_admin: &mut Option<String>,
                       rebuilt: &BTreeSet<String>|
      -> Result<ObservedMove, (i32, String)> {
-        let (p_addr, psnap) = resolve_primary(client, cur_primary, params.partition, deadline)?;
+        let (mut p_addr, mut psnap) =
+            resolve_primary(client, cur_primary, params.partition, deadline)?;
+        let mut lsnap_out = None;
+        if let Some(ta) = to_admin.as_deref() {
+            match client.get_members(ta, params.partition, deadline) {
+                Ok(lsnap) => {
+                    // Never combine a stale-epoch primary/seed snapshot with a
+                    // newer-epoch target snapshot (e.g., target already promoted
+                    // from learner to member between the two reads); advance to
+                    // the newer snapshot so `MoveStep` does not re-issue `join`.
+                    if lsnap.get("record").is_some()
+                        && lsnap.u32_field("epoch").unwrap_or(0)
+                            > psnap.u32_field("epoch").unwrap_or(0)
+                    {
+                        p_addr = lsnap
+                            .str_field("leader_admin")
+                            .map(str::to_string)
+                            .unwrap_or_else(|| ta.to_string());
+                        psnap = lsnap.clone();
+                    }
+                    lsnap_out = Some(lsnap);
+                }
+                Err(err) if is_deadline_timeout(&err, deadline) => return Err(err),
+                Err((EXIT_CREDENTIAL, msg)) => return Err((EXIT_CREDENTIAL, msg)),
+                Err((EXIT_CONNECT, msg)) => {
+                    let already_in = psnap
+                        .get("record")
+                        .and_then(|r| parse_members_from_record(r).ok())
+                        .is_some_and(|m| m.iter().any(|e| e.node == params.to));
+                    if !already_in {
+                        return Err((EXIT_CONNECT, msg));
+                    }
+                }
+                Err(_) => {
+                    // 404 (not held on target yet / already dropped) leaves `ms.learner == None`.
+                }
+            }
+        }
         *cur_primary = p_addr;
         let rec = psnap.get("record").ok_or_else(|| {
             (
@@ -2774,31 +2811,17 @@ fn execute_move(
             ms.change = Some(ch);
             ms.handed_out = true;
         }
-        let mut lsnap_out = None;
-        if let Some(ta) = to_admin.as_deref() {
-            match client.get_members(ta, params.partition, deadline) {
-                Ok(lsnap) => {
-                    if let Some(learner) = parse_learner_from_snap(&lsnap) {
-                        ms.caught_up = learner_is_caught_up(&lsnap, &psnap);
-                        let server_views_live = lsnap.bool_field("views_live");
-                        let pending_views = !params.views.iter().all(|v| rebuilt.contains(v));
-                        ms.views_live = match server_views_live {
-                            Some(false) => false,
-                            _ => !pending_views,
-                        };
-                        ms.learner = Some(learner);
-                    }
-                    lsnap_out = Some(lsnap);
-                }
-                Err(err) if is_deadline_timeout(&err, deadline) => return Err(err),
-                Err((EXIT_CREDENTIAL, msg)) => return Err((EXIT_CREDENTIAL, msg)),
-                Err((EXIT_CONNECT, msg)) if !ms.members.iter().any(|&(n, _)| n == params.to) => {
-                    return Err((EXIT_CONNECT, msg));
-                }
-                Err(_) => {
-                    // 404 (not held on target yet / already dropped) leaves `ms.learner == None`.
-                }
-            }
+        if let Some(lsnap) = lsnap_out.as_ref()
+            && let Some(learner) = parse_learner_from_snap(lsnap)
+        {
+            ms.caught_up = learner_is_caught_up(lsnap, &psnap);
+            let server_views_live = lsnap.bool_field("views_live");
+            let pending_views = !params.views.iter().all(|v| rebuilt.contains(v));
+            ms.views_live = match server_views_live {
+                Some(false) => false,
+                _ => !pending_views,
+            };
+            ms.learner = Some(learner);
         }
 
         // Before dropping a learner while `from` is still a member (on cancel
@@ -3122,6 +3145,15 @@ fn execute_move(
                         if join_res.str_field("status") != Some("done") {
                             let reason = join_res.str_field("reason").unwrap_or("refused");
                             let detail = join_res.str_field("detail").unwrap_or("join refused");
+                            if reason == "already_member"
+                                && let Ok(tsnap) =
+                                    client.get_members(ta, params.partition, deadline)
+                                && tsnap.u32_field("epoch").unwrap_or(0)
+                                    > psnap.u32_field("epoch").unwrap_or(0)
+                            {
+                                sleep_bounded(Duration::from_millis(25), deadline);
+                                continue;
+                            }
                             return Err((
                                 EXIT_REFUSED,
                                 format!("join on {ta} refused ({reason}): {detail}"),
