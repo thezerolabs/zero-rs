@@ -24,15 +24,34 @@ protocol into the same messages and puts them through the same checks.
 
 ## Status
 
-Version 0.2.0 is the first published release with the engine. The API is not yet
-stable (`0.x`, documented in [docs/API.md](docs/API.md) and tracked in
-[CHANGELOG.md](CHANGELOG.md)). It needs Rust 1.100 or later.
+Version 0.3.1 is the current release (superseding 0.3.0 directly after 0.2.0).
+The API is not yet stable (`0.x`, documented in [docs/API.md](docs/API.md) and
+tracked in [CHANGELOG.md](CHANGELOG.md)). It needs Rust 1.100 or later.
 
 - **Core engine and server mode (0.2.0):** the partitioned engine, write-ahead
   log, snapshot/view/blob stores, runtime, gateway, HTTP/1.1, HTTP/2, HTTP/3
   (QUIC), WebSocket, server-sent events, MQTT, SMTP, JMAP core envelope, and
   native protocol.
-- **Built and tested for 0.3.0 (unreleased):**
+- **0.3.1 (includes 0.3.0):**
+  - **Post-quantum cryptography and TLS 1.3 (`aws-lc-rs`):** workspace-wide
+    migration off `ring` to `aws-lc-rs` with injectable `Entropy` (`OsEntropy` /
+    deterministic `SimRng`), hybrid PQ TLS 1.3 (`X25519MLKEM768` with classical
+    fallback), 256-bit stateless PSK resumption, FIPS 204 `ML-DSA-65` and
+    classical signature helpers, and atomic Dual-CA hot-reload.
+  - **Multi-tenant scheduling, durable timers, idempotency, and live migration:**
+    128-bit sortable `NamespaceId`/`KeyScopeId`/`NodeId`, non-overflowing
+    `HlcClock` and causal WAL envelopes, zero-allocation per-namespace DRR fair
+    queuing, disk-backed budgeted `DiskTimerWheel`, TTL-bounded Bloom+disk
+    idempotency store, zero-allocation prefix index scanning, non-blocking
+    `WalObserver` taps, two-phase VSR superblock rolling upgrades, off-WAL
+    content-addressed `BlobRef` and WORM archive callbacks, bidirectional causal
+    WAL delta sync (`N-2..=N`), priority catch-up admission and 80%/90% storage
+    watermark back-pressure, and quiesced per-namespace live migration with
+    cluster-wide read-only epoch fencing.
+  - **Zero-idle networking and broadcast fan-out:** Linux `io_uring`
+    provided-buffer multishot receive, startup-probed Linux `kTLS` with
+    slab-pooled fallback, encode-once `SharedFrame` WebSocket fan-out, and
+    lock-free hard ingress overload shedding (`503`/`Retry-After`/`1013`).
   - **Replicated consensus groups:** Viewstamped Replication with protocol-aware
     recovery (`zero-rs-cluster`), segment-backed and layout-2 batch-file replica
     logs, direct-send peer links, replicated blob stores, and opt-in
@@ -47,8 +66,10 @@ stable (`0.x`, documented in [docs/API.md](docs/API.md) and tracked in
     with 15+1 parity, direct read-back, `ViewPool` readers, batched `io_uring`
     multi-range reads, and streaming catch-up transfers), plus `DiskViewStore`
     for views larger than memory and online/offline view rebuilds.
-  - **Per-scope sealing, cryptographic erasure, and continuous archive:**
-    envelope v2 per-scope sealing (`zero-rs-seal`), `CodecCtx` /
+  - **Multi-scope sealing, cryptographic erasure, and continuous archive:**
+    two-layer block sealing (`MultiScopeKeyRing`, `BlockSealer`, `SaltResolver`,
+    lazy `raise_floor` compaction re-encryption, and isolated scope
+    withholding), envelope v2 per-scope sealing (`zero-rs-seal`), `CodecCtx` /
     `DecodeOutcome::Erased`, durable erasure low-water marks, and the
     hash-chained immutable partition archive (`zero-rs-archive`) with verified
     second-copy eviction and `zr-ctl archive`.
@@ -61,8 +82,9 @@ stable (`0.x`, documented in [docs/API.md](docs/API.md) and tracked in
     allocations per command once warm.
   - **Operations and verification:** live TLS/CRL and token key rotation,
     `/healthz`, `/metrics`, `/admin/*`, `zr-ctl` live and offline tools, WAL
-    and blob scrubbing, automated API compatibility checks, fuzz targets, Miri
-    checks, and deterministic fault-injection simulators.
+    and blob scrubbing, automated API compatibility checks, 39 fuzz targets
+    (each verified past 1M inputs), Miri checks, `cargo-deny`, and deterministic
+    fault-injection simulators.
 
 ## Documentation
 

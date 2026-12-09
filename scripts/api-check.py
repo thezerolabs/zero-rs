@@ -2259,19 +2259,25 @@ def check_api_doc(ws: Dict[str, CrateApi], doc_text: str) -> List[str]:
 # ---------------------------------------------------------------------------
 
 
-def extract_changelog_symbols(changelog_text: str, base_ref: str = "v0.2.0") -> Set[str]:
-    """Extracts backticked qualified symbols documented under `## Unreleased`.
+def extract_changelog_symbols(
+    changelog_text: str, base_ref: str = "v0.2.0", current_ver: Optional[str] = None
+) -> Set[str]:
+    """Extracts backticked qualified symbols documented since `base_ref`.
 
-    Stops at the first versioned release heading (`^## v?X.Y.Z`) or heading
-    matching `base_ref`, so historical releases cannot mask new breaking changes.
+    Scans `## Unreleased` and, when `current_ver` is set (and differs from
+    `base_ref`), the matching `## v?<current_ver>` release section. Stops at
+    `base_ref` or any other versioned release heading (`^## v?X.Y.Z`) so
+    historical releases cannot mask new breaking changes.
     """
     base_ver = base_ref.lstrip("v")
+    cur_ver = current_ver.lstrip("v") if current_ver else None
     lines: List[str] = []
     for line in changelog_text.splitlines():
         stripped = line.strip()
-        if re.match(r"^##\s+v?\d+\.\d+\.\d+\b", stripped):
-            break
         if base_ver and re.match(r"^##\s+v?" + re.escape(base_ver) + r"\b", stripped):
+            break
+        m_ver = re.match(r"^##\s+v?(\d+\.\d+\.\d+)\b", stripped)
+        if m_ver and (not cur_ver or m_ver.group(1) != cur_ver):
             break
         lines.append(line)
     active = "\n".join(lines)
@@ -2283,8 +2289,13 @@ def extract_changelog_symbols(changelog_text: str, base_ref: str = "v0.2.0") -> 
     return syms
 
 
-def check_changelog(breaks: List[BreakItem], changelog_text: str, base_ref: str = "v0.2.0") -> List[str]:
-    documented = extract_changelog_symbols(changelog_text, base_ref)
+def check_changelog(
+    breaks: List[BreakItem],
+    changelog_text: str,
+    base_ref: str = "v0.2.0",
+    current_ver: Optional[str] = None,
+) -> List[str]:
+    documented = extract_changelog_symbols(changelog_text, base_ref, current_ver)
     errors: List[str] = []
     seen: Set[Tuple[str, str]] = set()
     for b in breaks:
@@ -2638,8 +2649,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not os.path.isfile(changelog_path):
         errors.append("CHANGELOG.md: file is missing")
     else:
+        ws_ver: Optional[str] = None
+        root_toml = os.path.join(root, "Cargo.toml")
+        if os.path.isfile(root_toml):
+            with open(root_toml, "r", encoding="utf-8") as rf:
+                m_ws = re.search(
+                    r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', rf.read()
+                )
+                if m_ws:
+                    ws_ver = m_ws.group(1)
         with open(changelog_path, "r", encoding="utf-8") as f:
-            errors.extend(check_changelog(breaks, f.read(), args.base_ref))
+            errors.extend(check_changelog(breaks, f.read(), args.base_ref, ws_ver))
 
     if errors:
         for err in errors[:80]:

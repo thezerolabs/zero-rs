@@ -6,44 +6,44 @@ members = ["crates/*", "protocols/*", "ext/*", "bench"]
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
 repository = "https://github.com/thezerolabs/zero-rs"
 
 [workspace.dependencies]
-zr-core = { package = "zero-rs-core", path = "crates/core", version = "0.2.0" }
-zr-base = { package = "zero-rs-base", path = "crates/base", version = "0.2.0" }
-zr-io = { package = "zero-rs-io", path = "crates/io", version = "0.2.0" }
-zr-wal = { package = "zero-rs-wal", path = "crates/wal", version = "0.2.0" }
-zr-store = { package = "zero-rs-store", path = "crates/store", version = "0.2.0" }
-zr-state = { package = "zero-rs-state", path = "crates/state", version = "0.2.0" }
-zr-blob = { package = "zero-rs-blob", path = "crates/blob", version = "0.2.0" }
-zr-archive = { package = "zero-rs-archive", path = "crates/archive", version = "0.2.0" }
-zr-cluster = { package = "zero-rs-cluster", path = "crates/cluster", version = "0.2.0" }
-zr-engine = { package = "zero-rs-engine", path = "crates/engine", version = "0.2.0" }
-zr-runtime = { package = "zero-rs-runtime", path = "crates/runtime", version = "0.2.0" }
-zr-gateway = { package = "zero-rs-gateway", path = "crates/gateway", version = "0.2.0" }
-zr-transport = { package = "zero-rs-transport", path = "crates/transport", version = "0.2.0" }
-zr-wire = { package = "zero-rs-wire", path = "crates/wire", version = "0.2.0" }
-zr-client = { package = "zero-rs-client", path = "crates/client", version = "0.2.0" }
-zr-server = { package = "zero-rs-server", path = "crates/server", version = "0.2.0" }
-zr-sim = { package = "zero-rs-sim", path = "crates/sim", version = "0.2.0" }
-zr-testkit = { package = "zero-rs-testkit", path = "crates/testkit", version = "0.2.0" }
-zr-http = { package = "zero-rs-http", path = "protocols/http", version = "0.2.0" }
-zr-h1 = { package = "zero-rs-h1", path = "protocols/h1", version = "0.2.0" }
-zr-web = { package = "zero-rs-web", path = "protocols/web", version = "0.2.0" }
-zr-hcodec = { package = "zero-rs-hcodec", path = "protocols/hcodec", version = "0.2.0" }
-zr-h2 = { package = "zero-rs-h2", path = "protocols/h2", version = "0.2.0" }
-zr-h3 = { package = "zero-rs-h3", path = "protocols/h3", version = "0.2.0" }
-zr-mqtt = { package = "zero-rs-mqtt", path = "protocols/mqtt", version = "0.2.0" }
-zr-smtp = { package = "zero-rs-smtp", path = "protocols/smtp", version = "0.2.0" }
-zr-jmap = { package = "zero-rs-jmap", path = "protocols/jmap", version = "0.2.0" }
-zr-auth = { package = "zero-rs-auth", path = "ext/auth", version = "0.2.0" }
-zr-tenancy = { package = "zero-rs-tenancy", path = "ext/tenancy", version = "0.2.0" }
-zr-seal = { package = "zero-rs-seal", path = "ext/seal", version = "0.2.0" }
-zr-sinks = { package = "zero-rs-sinks", path = "ext/sinks", version = "0.2.0" }
+zr-core = { package = "zero-rs-core", path = "crates/core", version = "0.3.1" }
+zr-base = { package = "zero-rs-base", path = "crates/base", version = "0.3.1" }
+zr-io = { package = "zero-rs-io", path = "crates/io", version = "0.3.1" }
+zr-wal = { package = "zero-rs-wal", path = "crates/wal", version = "0.3.1" }
+zr-store = { package = "zero-rs-store", path = "crates/store", version = "0.3.1" }
+zr-state = { package = "zero-rs-state", path = "crates/state", version = "0.3.1" }
+zr-blob = { package = "zero-rs-blob", path = "crates/blob", version = "0.3.1" }
+zr-archive = { package = "zero-rs-archive", path = "crates/archive", version = "0.3.1" }
+zr-cluster = { package = "zero-rs-cluster", path = "crates/cluster", version = "0.3.1" }
+zr-engine = { package = "zero-rs-engine", path = "crates/engine", version = "0.3.1" }
+zr-runtime = { package = "zero-rs-runtime", path = "crates/runtime", version = "0.3.1" }
+zr-gateway = { package = "zero-rs-gateway", path = "crates/gateway", version = "0.3.1" }
+zr-transport = { package = "zero-rs-transport", path = "crates/transport", version = "0.3.1" }
+zr-wire = { package = "zero-rs-wire", path = "crates/wire", version = "0.3.1" }
+zr-client = { package = "zero-rs-client", path = "crates/client", version = "0.3.1" }
+zr-server = { package = "zero-rs-server", path = "crates/server", version = "0.3.1" }
+zr-sim = { package = "zero-rs-sim", path = "crates/sim", version = "0.3.1" }
+zr-testkit = { package = "zero-rs-testkit", path = "crates/testkit", version = "0.3.1" }
+zr-http = { package = "zero-rs-http", path = "protocols/http", version = "0.3.1" }
+zr-h1 = { package = "zero-rs-h1", path = "protocols/h1", version = "0.3.1" }
+zr-web = { package = "zero-rs-web", path = "protocols/web", version = "0.3.1" }
+zr-hcodec = { package = "zero-rs-hcodec", path = "protocols/hcodec", version = "0.3.1" }
+zr-h2 = { package = "zero-rs-h2", path = "protocols/h2", version = "0.3.1" }
+zr-h3 = { package = "zero-rs-h3", path = "protocols/h3", version = "0.3.1" }
+zr-mqtt = { package = "zero-rs-mqtt", path = "protocols/mqtt", version = "0.3.1" }
+zr-smtp = { package = "zero-rs-smtp", path = "protocols/smtp", version = "0.3.1" }
+zr-jmap = { package = "zero-rs-jmap", path = "protocols/jmap", version = "0.3.1" }
+zr-auth = { package = "zero-rs-auth", path = "ext/auth", version = "0.3.1" }
+zr-tenancy = { package = "zero-rs-tenancy", path = "ext/tenancy", version = "0.3.1" }
+zr-seal = { package = "zero-rs-seal", path = "ext/seal", version = "0.3.1" }
+zr-sinks = { package = "zero-rs-sinks", path = "ext/sinks", version = "0.3.1" }
 bytes = "1"
 libc = "0.2"
 mio = { version = "1", features = ["os-poll", "net"] }

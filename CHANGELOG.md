@@ -2,7 +2,11 @@
 
 ## Unreleased
 
-### 0.3.1
+## 0.3.1 — 2026-12-09
+
+`0.3.1` supersedes `0.3.0` as the release following `0.2.0` and includes all `0.3.0` and `0.3.1` changes below.
+
+### 0.3.1 highlights
 
 #### Additions and behaviour changes
 
