@@ -51,7 +51,15 @@ use zr_wal::fuzzing::{self, FramePeek, SegmentHeader};
 use zr_wal::{GROUP_AREA_MAX, LogSecret, Superblock, SuperblockState, Wal, WalConfig};
 
 use crate::input::{Input, Script};
-use crate::work::{Linear, counted};
+use crate::work::{self, Linear, counted};
+
+/// Time in nanoseconds allowed for each byte of simulated WAL data constructed
+/// from a short input in [`damaged_log`] and [`built_log`], beyond the base
+/// per-input-byte budget (`D462`).
+const TIME_BUILT: Linear = Linear {
+    base: 0,
+    per_unit: 2_000,
+};
 
 /// What opening a log, reading it, appending to it and opening it again
 /// may allocate, for each byte of input and of the log's files.
@@ -1639,6 +1647,7 @@ fn damaged_log(input: &mut Input<'_>, given: usize) {
     let clock = SimClock::new(0);
     let disk = SimDisk::new(u64::from(input.byte()), clock.clone());
     let mut model: Vec<Vec<u8>> = Vec::new();
+    let mut written: u64 = 0;
     let mut wal = open(&disk).expect("a new log opens");
     for _ in 0..input.byte() % 16 {
         if input.byte() % 8 == 7 {
@@ -1648,6 +1657,7 @@ fn damaged_log(input: &mut Input<'_>, given: usize) {
             continue;
         }
         let batch = records(input, 1000);
+        written = written.saturating_add(batch.iter().map(|r| r.len() as u64 + 64).sum::<u64>());
         let last = append(&mut wal, &clock, &batch).expect("a sound log takes an append");
         model.extend(batch);
         assert_eq!(last, Lsn(model.len() as u64));
@@ -1671,7 +1681,9 @@ fn damaged_log(input: &mut Input<'_>, given: usize) {
     } else {
         Expect::Model(&model)
     };
-    let units = (given + stored(&disk)) as u64;
+    let on_disk = stored(&disk) as u64;
+    work::allow(TIME_BUILT.at(on_disk.max(written)));
+    let units = given as u64 + on_disk;
     let ((), allocations) = counted(|| check_log(&disk, &clock, input, expect));
     LOG_ALLOCATIONS.check("log allocations", allocations, units);
 }
@@ -1856,7 +1868,9 @@ fn built_log(input: &mut Input<'_>, given: usize) {
         }
         _ => put(&*dir, "closed", input.piece()),
     }
-    let units = (given + stored(&disk)) as u64;
+    let on_disk = stored(&disk) as u64;
+    work::allow(TIME_BUILT.at(on_disk));
+    let units = given as u64 + on_disk;
     let ((), allocations) = counted(|| check_log(&disk, &clock, input, Expect::Anything));
     LOG_ALLOCATIONS.check("log allocations", allocations, units);
 }
@@ -3162,5 +3176,30 @@ mod tests {
         let mut trailing = valid;
         trailing.push(0);
         assert_refused_bounded(&trailing, "v2 with trailing byte parsed");
+    }
+
+    #[test]
+    fn logs_built_from_short_inputs_are_allowed_time_for_what_was_built() {
+        let short_damaged_logs: &[&[u8]] = &[
+            &[
+                0x07, 0xf8, 0xfd, 0xff, 0xfe, 0x05, 0x66, 0x21, 0xb3, 0x2b, 0x97, 0x02, 0x00, 0x14,
+                0x01, 0x01, 0x00, 0x3c, 0x30, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x14, 0x01, 0x01,
+                0x00, 0x00, 0x05, 0x61, 0x8d, 0xfe, 0xf7, 0xa5, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00,
+            ],
+            &[
+                0x07, 0xf8, 0xfd, 0xff, 0x05, 0x2a, 0x00, 0x17, 0x04, 0x00, 0x00, 0x00, 0x02, 0x00,
+                0x05, 0x61, 0xad, 0x01, 0x73, 0x81, 0x07, 0x07, 0x00,
+            ],
+        ];
+        for data in short_damaged_logs {
+            let allowed = work::allowed(data, run);
+            assert!(
+                allowed > 0,
+                "short damaged_log input ({} bytes) must allow time for built WAL data",
+                data.len()
+            );
+            crate::RECORD_WAL.fuzz(data);
+        }
     }
 }
