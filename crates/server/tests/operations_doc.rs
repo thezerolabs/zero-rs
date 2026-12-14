@@ -965,33 +965,46 @@ fn every_required_runbook_procedure_has_a_heading() {
 }
 
 #[test]
-fn the_documented_worst_case_for_quic_memory_follows_the_defaults() {
+fn the_documented_charge_for_quic_memory_follows_the_defaults() {
     let Some(root) = workspace_root() else {
         return;
     };
     let sizing = read_workspace(root, "docs/SIZING.md");
-    let quic = zero_rs_server::ServerConfig::default().quic;
-    let each = quic.receive_window + quic.send_window;
-    let worst = quic.max_connections as u64 * each;
+    let defaults = zero_rs_server::ServerConfig::default();
+    let quic = &defaults.quic;
+    let (each, stream) = (quic.connection_memory(), quic.stream_memory());
+    // One client with its three control streams and one request.
+    let client = each + 4 * stream;
+    let input = defaults.memory_budget - defaults.reserve();
     for figure in [
         format!("`{} MiB`", each >> 20),
-        format!("`{} GiB`", worst >> 30),
-        "quic.max_connections".to_string(),
-        "M_quic".to_string(),
+        format!("`{} KiB`", stream >> 10),
+        format!("`{:.1} MiB`", client as f64 / f64::from(1 << 20)),
+        format!("about `{}`", input / client),
+        format!("`{} KiB` each", quic.receive_window >> 10),
+        format!("`{}`, `{}`", quic.max_bidi_streams, quic.max_uni_streams),
+        format!("`{}` handshakes", quic.retry_above.unwrap_or(0)),
+        "M_conn".to_string(),
+        "M_stream".to_string(),
+        "QuicConfig::connection_memory".to_string(),
+        "QuicConfig::stream_memory".to_string(),
     ] {
         assert!(
             sizing.contains(&figure),
-            "docs/SIZING.md does not give the worst case for QUIC memory: {figure} is missing"
+            "docs/SIZING.md does not give what QUIC is charged: {figure} is missing"
         );
     }
+    assert_eq!(each, 1 << 20, "the documented M_conn is 1 MiB");
     let config = read_workspace(root, "crates/server/src/config.rs");
-    assert!(
-        config.contains(&format!(
-            "up to {} GiB for one listener on one edge",
-            worst >> 30
-        )),
-        "the documentation of memory_budget does not say what QUIC may hold beside it"
-    );
+    for phrase in [
+        "[`QuicConfig::connection_memory`], 1 MiB with the defaults",
+        "[`QuicConfig::stream_memory`], 480 KiB",
+    ] {
+        assert!(
+            config.contains(phrase),
+            "the documentation of memory_budget does not say what QUIC is charged: {phrase}"
+        );
+    }
 }
 
 #[test]
@@ -1034,6 +1047,7 @@ fn the_documentation_of_memory_budget_names_everything_charged_to_it() {
         "shared-memory links",
         "buffer_pool",
         "head of an HTTP/1.1 request",
+        "QUIC holds",
     ] {
         for (name, text) in [
             ("the rustdoc of memory_budget", rustdoc),

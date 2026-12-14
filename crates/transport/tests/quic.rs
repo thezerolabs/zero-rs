@@ -15,7 +15,9 @@ use common::quic::{
 use common::{events, pattern, read_available};
 use zero_rs_transport::{QuicConfig, QuicEndpoint};
 use zr_base::Rng;
-use zr_gateway::{CloseReason, ConnEvent, Connection, Read, StreamError, StreamKind, Transport};
+use zr_gateway::{
+    Budget, CloseReason, ConnEvent, Connection, Read, StreamError, StreamKind, Transport,
+};
 
 /// Settings with windows far smaller than the transfers of these tests.
 fn small_windows() -> QuicConfig {
@@ -994,4 +996,76 @@ fn trailing_initial_fragment_after_refusal_does_not_leak_connection_slot() {
     // A genuinely fresh connection immediately takes the freed slot.
     establish(&mut net, &tls);
     assert_eq!(net.ends[SERVER].connections(), 2);
+}
+
+#[test]
+fn what_a_client_may_have_held_is_charged_to_the_budget_and_refused_past_it() {
+    const REFUSED: u64 = 0x10b;
+    let tls = Tls::new();
+    let config = QuicConfig::default();
+    let (each, stream) = (config.connection_memory(), config.stream_memory());
+    // Room for one connection with one stream, not for a second of either.
+    let budget = Budget::new(each + stream + stream / 2);
+    let mut net = Net::pair(&tls, config.clone(), config);
+    net.ends[SERVER].set_budget(budget.clone(), REFUSED);
+    let (client, server) = establish(&mut net, &tls);
+    assert_eq!(budget.used(), each);
+
+    // The client's first stream is charged; its second is refused before
+    // the server hears of it.
+    let conn = net.conn(CLIENT, client);
+    let kept = conn.open(StreamKind::Bi).unwrap();
+    let refused = conn.open(StreamKind::Bi).unwrap();
+    assert_eq!(conn.write(kept, b"kept"), Ok(4));
+    assert_eq!(conn.write(refused, b"refused"), Ok(7));
+    let (mut at_client, mut at_server) = (Sink::default(), Sink::default());
+    net.run_until("the refusal", |net| {
+        net.pump(CLIENT, |_, conn, event| at_client.on_event(conn, event));
+        net.pump(SERVER, |_, conn, event| at_server.on_event(conn, event));
+        let reset = at_client.reset.get(&refused.0) == Some(&REFUSED)
+            || at_client.events.contains(&ConnEvent::Reset {
+                stream: refused,
+                code: REFUSED,
+            });
+        at_client.events.contains(&ConnEvent::Stopped {
+            stream: refused,
+            code: REFUSED,
+        }) && reset
+            && at_server.data.contains_key(&kept.0)
+    });
+    assert_eq!(at_server.opened(StreamKind::Bi), [kept.0]);
+    assert_eq!(budget.used(), each + stream);
+    assert_eq!(budget.refused().full, 1);
+
+    // So is a second connection.
+    let to = net.addrs[SERVER];
+    let second = net.ends[CLIENT]
+        .connect(net.now, tls.client.clone(), to, "localhost")
+        .unwrap();
+    let mut closed = false;
+    net.run_until("the second connection's refusal", |net| {
+        net.take(SERVER);
+        for (handle, event) in net.take(CLIENT) {
+            closed |= handle == second && matches!(event, ConnEvent::Closed { .. });
+        }
+        closed
+    });
+    assert_eq!(net.ends[SERVER].connections(), 1);
+    assert_eq!(budget.used(), each + stream);
+    assert_eq!(budget.refused().full, 2);
+
+    // A stream's charge goes back once all its data is in, the
+    // connection's once it is gone.
+    net.conn(CLIENT, client).finish(kept).unwrap();
+    net.run_until("the end of the stream", |net| {
+        net.pump(SERVER, |_, conn, event| at_server.on_event(conn, event));
+        at_server.ended.contains(&kept.0)
+    });
+    assert_eq!(budget.used(), each);
+    net.conn(SERVER, server).close(0, b"done");
+    net.run_until("the budget back", |net| {
+        net.take(CLIENT);
+        net.take(SERVER);
+        budget.used() == 0
+    });
 }

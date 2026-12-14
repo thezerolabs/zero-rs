@@ -185,19 +185,26 @@ Counted against it are:
 - the buffers of TCP links (`ServerConfig::link`, and up to `64 KiB` on the way
   to the socket) and of shared-memory links, as far as the share has room;
 - each edge's `ServerConfig::buffer_pool`, charged whole as the server starts
-  (`E * buffer_pool <= M_budget`, or the server does not start).
+  (`E * buffer_pool <= M_budget`, or the server does not start);
+- what QUIC holds for each HTTP/3 client, from the moment the client is taken
+  in, before its handshake: `M_conn` for its connection and `M_stream` for each
+  stream it opens, while data may still arrive on it ("QUIC memory" below).
 
 What clients send ahead of the server may not take all of it. Request bodies
 still arriving with the heads kept with them, HTTP/3 header sections, native
-frames, MQTT packets and WebSocket messages still arriving, and the content of
-mail being received are input: they grow only while `M_reserve`
-(`ServerConfig::memory_reserve`, a quarter of the budget by default) stays
-free, and past that they are refused as a full budget refuses them (503, a
-reset stream, `Overloaded`, 1013, 452, a closed MQTT connection). Everything
-else may take the reserve: answers and other output, subscription keys, MQTT
-sessions, link buffers and requests that arrive whole. However many clients
+frames, MQTT packets and WebSocket messages still arriving, the content of
+mail being received, and what QUIC holds for HTTP/3 clients are input: they
+grow only while `M_reserve` (`ServerConfig::memory_reserve`, a quarter of the
+budget by default) stays free, and past that they are refused as a full
+budget refuses them (503, a reset stream, `Overloaded`, 1013, 452, a closed
+MQTT connection, a refused QUIC connection or stream). Everything else may
+take the reserve: answers and other output, subscription keys, MQTT sessions,
+link buffers and requests that arrive whole. However many clients
 hold bodies open, the server still has `M_reserve` to subscribe, take whole
-commands and answer:
+commands and answer on connections it holds. HTTP/3 is the exception: a new
+HTTP/3 client, and each stream it opens, is charged as input ("QUIC memory"
+below), so while input has taken the rest of the budget, those are refused
+too:
 
 ```text
 input held <= M_budget - M_reserve
@@ -207,7 +214,7 @@ Not counted, and bounded per connection instead: what a connection holds only
 while its edge works on it, one HTTP/2 header block arriving at a time, the
 head of an HTTP/1.1 request whose body is arriving (read from at most
 `H1Config::max_head_bytes`, `16 KiB`), and the part of a packet the TCP reader
-holds. What QUIC holds is outside the budget too ("QUIC memory" below).
+holds.
 
 ### Whole-body HTTP/2 and HTTP/3 uploads
 
@@ -276,29 +283,60 @@ your application's actual maximum request size plus framing headroom.
 
 ### QUIC memory
 
-What QUIC holds for an HTTP/3 connection is outside `memory_budget`. Its
-windows bound it for each connection: `ServerConfig::quic.receive_window` of
-data the client sent ahead of the server's reading, and `quic.send_window` of
-data sent and not yet acknowledged. Each HTTP/3 listener on each edge holds up
-to `quic.max_connections` connections, handshakes included, within
-`ServerConfig::max_connections`. The worst case is:
+What QUIC holds for HTTP/3 clients is charged to `M_budget`, as input, so it
+leaves `M_reserve` free. The QUIC library keeps data that arrives out of order
+as it came, each piece in the datagram it came in, until a stream holds 2,048
+pieces or the datagrams hold `32 KiB` more than the data, and only then copies
+the pieces together. A piece of one byte in a datagram of its own costs about
+`190 B` (measured with the library's 0.11 releases), and pieces that repeat
+data not yet read cost no flow control credit, so the windows alone do not
+bound what a stream holds. Each connection a client starts is charged from the
+moment it is taken in, before its handshake, until it is gone, and each stream
+it opens until no more data can arrive on it (all of it in, reset or stopped):
 
 ```text
-M_quic = E * L_h3 * quic.max_connections * (quic.receive_window + quic.send_window)
+M_conn   = 2.5 * quic.receive_window + quic.send_window + 128 KiB   (QuicConfig::connection_memory)
+M_stream = 2,048 * 192 B + 96 KiB = 480 KiB                         (QuicConfig::stream_memory)
+M_quic   = sum over clients of (M_conn + M_stream * streams open) <= M_budget - M_reserve
 ```
 
-| Settings | Per connection | Worst case for one listener on one edge |
-|---|---|---|
-| Defaults (`65,536` connections, `1 MiB` + `1 MiB`) | `2 MiB` | `128 GiB` |
-| `max_connections = 2,048`, `256 KiB` + `256 KiB` | `512 KiB` | `1 GiB` |
-| `max_connections = 512`, defaults otherwise | `2 MiB` | `1 GiB` |
+The `2.5` is the data a client may send ahead of the reader and what its
+datagrams may hold beside it before the pieces are copied together. A client
+the budget has no room for is refused as when the endpoint is full; a stream,
+with `H3_REQUEST_REJECTED`, before anything that arrived on it is kept, and the
+client may send the request again. Both are counted in
+`zr_memory_refused_total{reason="budget"}`.
 
-The defaults do not fit next to a `1 GiB` budget: a server that listens for
-HTTP/3 sets `quic.max_connections`, the windows, or both, so that `M_quic`
-fits the memory it has beside `M_budget`, and sets
-`max_connections_per_address`. A client must finish its handshake before it
-counts against its address; one that sends data the server cannot deliver
-holds up to its windows until it is closed (`quic.idle_timeout`, `30 s`).
+| Settings (`ServerConfig::default().quic`) | Value |
+|---|---|
+| `receive_window`, `send_window`, `stream_receive_window` | `256 KiB` each (`QuicConfig::default` has `1 MiB`, `1 MiB`, `256 KiB`) |
+| `max_bidi_streams`, `max_uni_streams` | `128`, `8` (HTTP/3 needs three one-way streams) |
+| `retry_above` | `16` handshakes in progress on each edge |
+| `M_conn` | `1 MiB` |
+| `M_stream` | `480 KiB` |
+| A client with its three control streams and one request | about `2.9 MiB` |
+| HTTP/3 clients for each GiB of `M_budget` (`768 MiB` of input) | about `267`, each with one request open |
+| The most one client may hold (`128 + 8` streams) | about `64.8 MiB` |
+| What clients that give an address not their own may hold, for each edge | `16 * M_conn = 16 MiB` |
+| Throughput of one connection, `receive_window` per round trip | about `256 MiB/s` at `1 ms`, `5 MiB/s` (`42 Mbit/s`) at `50 ms` |
+
+A server that expects many HTTP/3 clients raises `M_budget`: each client with
+one request costs about `2.9 MiB` of it. Lower `quic.max_bidi_streams` to
+lower what one client may take, and raise the windows for clients far away,
+each at the cost of `M_conn`. Beside the budget, the process keeps only what
+its edges keep for each connection apart from QUIC's buffers, a few KiB; the
+load test in `crates/server/tests/quic_memory.rs` holds data behind gaps on
+every connection and every stream the server lets a client open, and checks
+that the process grows by no more than the budget and `8 MiB`.
+
+Two limits of this charge. It is what a stream may hold, not what it holds,
+so a few clients that open every stream they may, with a byte on each, take
+the part of the budget input may use: about `12` with the defaults. While they
+hold it, new HTTP/3 clients and streams are refused, and so are bodies, frames
+and messages sent in pieces on every protocol; `max_connections_per_address`
+and a lower `quic.max_bidi_streams` raise the number of addresses this takes.
+And `M_stream` is measured for pieces that each come in a datagram of their
+own; what other shapes of datagram cost is open (D-R2-3).
 
 ---
 

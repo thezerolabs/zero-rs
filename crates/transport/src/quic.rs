@@ -19,8 +19,8 @@ use quinn_proto::crypto::rustls::{HandshakeData, QuicClientConfig, QuicServerCon
 use zr_base::Slab;
 use zr_core::Nanos;
 use zr_gateway::{
-    CloseReason, ConnEvent, ConnInfo, Connection, Read, StreamError, StreamId, StreamKind,
-    Transport,
+    Budget, Charge, CloseReason, ConnEvent, ConnInfo, Connection, Read, StreamError, StreamId,
+    StreamKind, Transport,
 };
 
 use crate::error::TransportError;
@@ -71,6 +71,22 @@ const MAX_REASON: usize = 1024;
 const TRANSMIT_TRIES: usize = 3;
 
 const SECOND: Nanos = 1_000_000_000;
+
+/// What the protocol library and the endpoint keep for one connection
+/// beside the data of its streams, at most: its state, the TLS session and
+/// the endpoint's entry.
+const CONNECTION_STATE: usize = 128 << 10;
+
+/// What the protocol library may keep for one stream the peer opened beside
+/// its part of the receive window. Data that arrives out of order is kept
+/// as it came, each piece in the datagram it came in, until the stream has
+/// 2,048 pieces or the datagrams hold 32 KiB more than the data; only then
+/// are the pieces copied together. A piece of one byte in a datagram of its
+/// own costs about 190 bytes, and pieces that repeat data not yet read cost
+/// no flow control credit, so a stream may hold 2,048 such pieces (at 192
+/// bytes each), the 32 KiB, and one datagram of up to 64 KiB, whatever the
+/// windows are.
+const STREAM_MEMORY: usize = 2048 * 192 + (96 << 10);
 
 /// Settings of a [`QuicEndpoint`]. They apply to every connection it accepts
 /// or makes.
@@ -153,6 +169,33 @@ impl Default for QuicConfig {
 }
 
 impl QuicConfig {
+    /// What a connection a client starts is charged to the budget given
+    /// with [`QuicEndpoint::set_budget`], from the moment it is taken in
+    /// until it is gone: two and a half times
+    /// [`receive_window`](QuicConfig::receive_window) (what the client may
+    /// send ahead of the reader, and what the datagrams that carried it may
+    /// hold beside it before the protocol library copies it together),
+    /// [`send_window`](QuicConfig::send_window), and 128 KiB for the
+    /// connection's own state.
+    pub fn connection_memory(&self) -> usize {
+        let receive = usize::try_from(self.receive_window)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(5)
+            / 2;
+        let send = usize::try_from(self.send_window).unwrap_or(usize::MAX);
+        receive
+            .saturating_add(send)
+            .saturating_add(CONNECTION_STATE)
+    }
+
+    /// What each stream such a client opens is charged besides, while
+    /// data may still arrive on it: 480 KiB, what the protocol library may
+    /// keep of data that arrives out of order in small pieces, whatever the
+    /// windows are.
+    pub fn stream_memory(&self) -> usize {
+        STREAM_MEMORY
+    }
+
     /// Says why the settings cannot be used, if they cannot.
     fn check(&self) -> Result<(), TransportError> {
         let why = if self.max_connections == 0 {
@@ -390,6 +433,9 @@ struct Stream {
     writable_due: bool,
     /// A write was cut short, so its writer waits for room.
     waiting: bool,
+    /// What a stream the peer opened is charged while data may still
+    /// arrive on it (see [`QuicEndpoint::set_budget`]).
+    charge: Charge,
 }
 
 impl Stream {
@@ -416,6 +462,7 @@ impl Stream {
             stopped_due: false,
             writable_due: false,
             waiting: false,
+            charge: Charge::new(),
         }
     }
 
@@ -424,6 +471,15 @@ impl Stream {
     fn over(&self) -> bool {
         self.recv.over() && self.send.over() && !self.opened && !self.reset_due && !self.stopped_due
     }
+}
+
+/// What each stream a client opens is charged, to what, and the code it is
+/// refused with when there is no room.
+#[derive(Clone, Debug)]
+struct StreamCharge {
+    budget: Budget,
+    bytes: usize,
+    refuse: u64,
 }
 
 /// Puts a stream in line to have its events taken, once.
@@ -569,6 +625,8 @@ pub struct QuicConn {
     notices: VecDeque<ConnEvent>,
     /// Something happened that the carrier has not been pointed to yet.
     wake: bool,
+    /// What each stream the peer opens is charged, if anything.
+    stream_charge: Option<StreamCharge>,
 }
 
 impl QuicConn {
@@ -601,6 +659,7 @@ impl QuicConn {
             attention: VecDeque::new(),
             notices: VecDeque::new(),
             wake: false,
+            stream_charge: None,
         }
     }
 
@@ -800,6 +859,19 @@ impl QuicConn {
                 };
                 let raw = u64::from(id);
                 let mut stream = Stream::new(false, dir == quinn::Dir::Bi);
+                if let Some(each) = &self.stream_charge
+                    && !stream.charge.hold_input(&each.budget, each.bytes)
+                {
+                    // No room for what it may hold: the stream is refused
+                    // and what arrived on it let go. The carrier never
+                    // hears of it.
+                    let code = varint(each.refuse);
+                    let _ = self.inner.recv_stream(id).stop(code);
+                    if dir == quinn::Dir::Bi {
+                        let _ = self.inner.send_stream(id).reset(code);
+                    }
+                    continue;
+                }
                 enqueue(&mut stream, &mut self.attention, raw);
                 self.streams.insert(raw, stream);
                 self.remote_streams += 1;
@@ -882,10 +954,12 @@ impl QuicConn {
                     Probe::Ended => {
                         stream.armed = false;
                         stream.recv = RecvHalf::Finishing;
+                        stream.charge.shrink(0);
                         return Some(ConnEvent::Readable { stream: id });
                     }
                     Probe::Reset(code) => {
                         stream.recv = RecvHalf::Reset(code);
+                        stream.charge.shrink(0);
                         return Some(ConnEvent::Reset { stream: id, code });
                     }
                 }
@@ -1126,6 +1200,10 @@ impl Connection for QuicConn {
             }
             ReadEnd::Gone => state.recv = RecvHalf::Stopped,
         }
+        if state.recv != RecvHalf::Open {
+            // The protocol library keeps nothing more for it.
+            state.charge.shrink(0);
+        }
         if taken > 0 {
             return Ok(Read::Data(taken));
         }
@@ -1257,6 +1335,7 @@ impl Connection for QuicConn {
         }
         state.recv = RecvHalf::Stopped;
         state.check_recv = false;
+        state.charge.shrink(0);
         self.settle(raw);
     }
 
@@ -1305,6 +1384,10 @@ struct Entry {
     handshaking: bool,
     /// When the connection next needs `handle_timeout`.
     timer: Option<Nanos>,
+    /// What a client's connection is charged, held until it is removed
+    /// (see [`QuicEndpoint::set_budget`]).
+    #[expect(dead_code, reason = "held only to be given back when the entry goes")]
+    charge: Charge,
 }
 
 /// A QUIC endpoint: every connection made through one UDP socket, as
@@ -1342,6 +1425,13 @@ struct Entry {
 /// Once [`QuicConfig::retry_above`] clients' handshakes are in progress, a
 /// new client is sent a Retry, which keeps nothing for it, and is taken in
 /// when it comes back with the token from the same address.
+///
+/// What the protocol library holds for a connection is bounded by its
+/// windows and by how many streams the peer may open: data that waits
+/// behind a gap is kept as it arrived, and a stream may keep many small
+/// pieces of it. Given a budget ([`QuicEndpoint::set_budget`]), the
+/// endpoint charges each client's connection and the streams it opens to
+/// it, and refuses what the budget has no room for.
 pub struct QuicEndpoint {
     inner: quinn::Endpoint,
     config: QuicConfig,
@@ -1385,6 +1475,10 @@ pub struct QuicEndpoint {
     due: Vec<u64>,
     /// The last client configuration used, in the protocol library's terms.
     client: Option<(Arc<rustls::ClientConfig>, quinn::ClientConfig)>,
+    /// What each client's connection and the streams it opens are
+    /// charged to, and the code a stream is refused with when there is no
+    /// room.
+    budget: Option<(Budget, u64)>,
 }
 
 impl QuicEndpoint {
@@ -1523,6 +1617,7 @@ impl QuicEndpoint {
             scratch: Vec::new(),
             due: Vec::new(),
             client: None,
+            budget: None,
         })
     }
 
@@ -1550,6 +1645,26 @@ impl QuicEndpoint {
     /// with connections of other kinds.
     pub fn set_max_connections(&mut self, max: usize) {
         self.limit = max.min(self.config.max_connections);
+    }
+
+    /// Has what the protocol library may hold for clients count against
+    /// `budget`, for the connections clients start from now on.
+    ///
+    /// Each connection is charged [`QuicConfig::connection_memory`] from
+    /// the moment it is taken in, before its handshake, until it is gone,
+    /// and each stream the client opens [`QuicConfig::stream_memory`] more
+    /// until no more data can arrive on it. Both are charged as input
+    /// ([`Charge::hold_input`]): any client may take them, so they leave
+    /// the budget's reserve free. A client the budget has no room for is
+    /// refused, as when the endpoint is full; a client asked to prove its
+    /// address is charged when it comes back. A stream there is no room for
+    /// is stopped and, if two-way, reset, with `refuse` (for HTTP/3,
+    /// `H3_REQUEST_REJECTED`), before anything that arrived on it is kept,
+    /// and the carrier never hears of it. Each refusal is counted in the
+    /// budget's [`Budget::refused`]. Connections made with
+    /// [`connect`](QuicEndpoint::connect) are not charged.
+    pub fn set_budget(&mut self, budget: Budget, refuse: u64) {
+        self.budget = Some((budget, refuse));
     }
 
     /// Takes in one datagram read from the socket.
@@ -1626,12 +1741,24 @@ impl QuicEndpoint {
                     }
                     return;
                 }
+                // What the connection may hold has to fit in the budget
+                // before anything is kept for it. A Retry keeps nothing,
+                // so a client asked for one is charged when it comes back.
+                let mut charge = Charge::new();
+                if let Some((budget, _)) = &self.budget
+                    && !charge.hold_input(budget, self.config.connection_memory())
+                {
+                    self.note_refused(now, cid, peer);
+                    let refusal = self.inner.refuse(incoming, &mut self.scratch);
+                    self.respond(&refusal);
+                    return;
+                }
                 match self
                     .inner
                     .accept(incoming, instant, &mut self.scratch, None)
                 {
                     Ok((ch, conn)) => {
-                        self.adopt(ch, conn, None);
+                        self.adopt(ch, conn, None, charge);
                     }
                     Err(error) => {
                         if let Some(response) = error.response {
@@ -1674,7 +1801,7 @@ impl QuicEndpoint {
                 other => TransportError::Connect(other.to_string()),
             })?;
         let key = self
-            .adopt(ch, conn, Some(server_name))
+            .adopt(ch, conn, Some(server_name), Charge::new())
             .ok_or(TransportError::Limit)?;
         self.ready.insert(key);
         Ok(QuicHandle(key))
@@ -1979,6 +2106,7 @@ impl QuicEndpoint {
         ch: quinn::ConnectionHandle,
         conn: quinn::Connection,
         server_name: Option<&str>,
+        charge: Charge,
     ) -> Option<u64> {
         let server = server_name.is_none();
         let peer = conn.remote_address();
@@ -1989,6 +2117,14 @@ impl QuicEndpoint {
         let local = local_addr(self.local, conn.local_ip(), wildcard);
         let name = server_name.unwrap_or_default().to_string();
         let config = &self.config;
+        let stream_charge = match &self.budget {
+            Some((budget, refuse)) if server => Some(StreamCharge {
+                budget: budget.clone(),
+                bytes: config.stream_memory(),
+                refuse: *refuse,
+            }),
+            _ => None,
+        };
         let made = self.conns.insert_with(|key| {
             let info = ConnInfo {
                 id: key,
@@ -2000,14 +2136,17 @@ impl QuicEndpoint {
                 verified_name: None,
                 client_certificate: false,
             };
+            let mut conn = QuicConn::new(conn, info, server, config);
+            conn.stream_charge = stream_charge;
             Box::new(Entry {
-                conn: QuicConn::new(conn, info, server, config),
+                conn,
                 ch,
                 in_endpoint: true,
                 announced: !server,
                 drain_told: false,
                 handshaking: server,
                 timer: None,
+                charge,
             })
         });
         let Some(key) = made else {

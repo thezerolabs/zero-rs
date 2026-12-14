@@ -961,17 +961,17 @@ pub struct ServerConfig {
     /// the other connections may hold. Nothing is refused or closed on
     /// account of these buffers themselves. Where they find no room they
     /// are held all the same, within the link's limits, and that part of
-    /// them is not counted (DX11112). What QUIC holds for an HTTP/3
-    /// connection is not counted either. The windows in
-    /// [`ServerConfig::quic`] bound it for each connection, its
-    /// `receive_window` and `send_window`, 1 MiB each by default, and each
-    /// HTTP/3 listener on each edge holds up to its `max_connections`,
-    /// 65,536 by default: up to 128 GiB for one listener on one edge, far
-    /// past this budget. A server that listens for HTTP/3 lowers
-    /// `quic.max_connections` or the windows until edges × HTTP/3 listeners
-    /// × `max_connections` × (`receive_window` + `send_window`) fits the
-    /// memory it has beside the budget (docs/SIZING.md, "QUIC memory").
-    /// The default is 1 GiB.
+    /// them is not counted (DX11112). What QUIC holds for HTTP/3 clients
+    /// is counted as input, from the moment a client is taken in, before
+    /// its handshake: for each connection,
+    /// [`QuicConfig::connection_memory`], 1 MiB with the defaults (two and
+    /// a half times `quic.receive_window`, `quic.send_window`, and 128 KiB
+    /// for its state), and for each stream the client opens, while data may
+    /// still arrive on it, [`QuicConfig::stream_memory`], 480 KiB, since
+    /// the QUIC library keeps data that arrives out of order in the pieces
+    /// it came in. A client there is no room for is refused, and a stream
+    /// is refused with `H3_REQUEST_REJECTED` (docs/SIZING.md, "QUIC
+    /// memory"; D-R2-3). The default is 1 GiB.
     pub memory_budget: usize,
     /// The part of [`ServerConfig::memory_budget`] that what clients send
     /// ahead of the server may not take, in bytes, or `None`, the default,
@@ -979,13 +979,16 @@ pub struct ServerConfig {
     ///
     /// A request body still arriving, on every HTTP version, with the head
     /// kept with it, a native frame, an MQTT packet or a WebSocket message
-    /// not yet whole, and the content of mail being received are held only
-    /// while the budget keeps this much free; past it, they are refused as
+    /// not yet whole, the content of mail being received, and what QUIC
+    /// holds for HTTP/3 clients are held only while the budget keeps this
+    /// much free; past it, they are refused as
     /// [`ServerConfig::memory_budget`] says. Everything else may use it:
     /// answers and output waiting for clients, the keys of subscriptions,
     /// requests that arrive whole, and the rest. So clients that send
     /// bodies slowly, however many, cannot keep the server from answering
-    /// (D-R2-1).
+    /// on the connections it holds (D-R2-1). New HTTP/3 clients and the
+    /// streams they open are input themselves, and are refused while
+    /// input has taken the rest of the budget (D-R2-3).
     ///
     /// A reserve larger than the budget is refused when the server starts:
     /// nothing sent in pieces could be held.
@@ -1035,11 +1038,20 @@ pub struct ServerConfig {
     pub h3: H3Config,
     /// QUIC, under HTTP/3. Its `max_connections` bounds the connections of
     /// each HTTP/3 listener on each edge on its own, within
-    /// [`ServerConfig::max_connections`]. Its `retry_above` says, for each
-    /// edge, when a new client has to prove its address first. Its
-    /// `max_segments`, 64 here, is how many datagrams to one client may go
-    /// out in one call to the system, which splits them. Where the system
-    /// cannot, they go out one at a time.
+    /// [`ServerConfig::max_connections`] and what
+    /// [`ServerConfig::memory_budget`] has room for. Its `retry_above`
+    /// says, for each edge, when a new client has to prove its address
+    /// first. Its `max_segments`, 64 here, is how many datagrams to one
+    /// client may go out in one call to the system, which splits them.
+    /// Where the system cannot, they go out one at a time.
+    ///
+    /// The server's defaults differ from [`QuicConfig::default`] where
+    /// what QUIC holds is charged to the budget (D-R2-3):
+    /// `receive_window` and `send_window` are 256 KiB, not 1 MiB, so that
+    /// a connection is charged 1 MiB; `max_uni_streams` is 8, not 100,
+    /// since HTTP/3 needs three and each open stream is charged; and
+    /// `retry_above` is 16, not 1,024, so that clients that give an
+    /// address not their own hold at most 16 MiB for each edge.
     pub quic: QuicConfig,
     /// The HTTP handler shared by every HTTP version.
     pub web: WebLimits,
@@ -1745,6 +1757,10 @@ impl Default for ServerConfig {
             h2: H2Config::default(),
             h3: H3Config::default(),
             quic: QuicConfig {
+                receive_window: 256 * 1024,
+                send_window: 256 * 1024,
+                max_uni_streams: 8,
+                retry_above: Some(16),
                 max_segments: 64,
                 ..QuicConfig::default()
             },

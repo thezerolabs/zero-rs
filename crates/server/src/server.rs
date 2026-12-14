@@ -1782,6 +1782,9 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                 }
                 .map_err(|e| ServerError::Config(format!("HTTP/3: {e}")))?;
                 endpoint.set_local_addr(addr);
+                // What QUIC may hold for each client counts against the
+                // memory budget from the moment the client is taken in.
+                endpoint.set_budget(shared.budget.clone(), zr_h3::error::H3_REQUEST_REJECTED);
                 let mut socket = mio::net::UdpSocket::from_std(socket);
                 poll.registry()
                     .register(

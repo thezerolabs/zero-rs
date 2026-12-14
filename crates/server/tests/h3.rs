@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use zero_rs_server::{Check, CheckCtx, Checks, Protocol, Server, Slot, TlsSettings, Verdict};
+use zero_rs_server::{
+    Check, CheckCtx, Checks, Protocol, Server, ServerConfig, Slot, TlsSettings, Verdict,
+};
 use zr_gateway::{CloseReason, ConnEvent, ConnInfo, Connection, Read, Reply, StreamId, StreamKind};
 use zr_h3::error::{H3_EXCESSIVE_LOAD, H3_NO_ERROR, H3_REQUEST_CANCELLED};
 use zr_h3::{frame, qpack, varint};
@@ -42,6 +44,17 @@ fn h3_server(runtime: &Runtime<Ledger>) -> Server {
 /// The most the head of a request kept while its body arrives is charged
 /// in these tests, beside the body.
 const HEAD: usize = 1024;
+
+/// What QUIC is charged, with the server's default settings, for `conns`
+/// connections whose clients have `streams` streams open between them.
+fn quic(conns: usize, streams: usize) -> usize {
+    let quic = ServerConfig::default().quic;
+    conns * quic.connection_memory() + streams * quic.stream_memory()
+}
+
+/// Room in the budgets of these tests for what QUIC is charged, beside
+/// what they are about.
+const QUIC_ROOM: usize = 16 << 20;
 
 /// Whether `held` is what `n` requests hold while their bodies arrive:
 /// `part` bytes of body each, and the head of each.
@@ -983,7 +996,7 @@ fn the_streams_of_one_http3_connection_add_up_against_its_share() {
         .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
         .listen(Protocol::Http3, local())
         .configure(|c| {
-            c.memory_budget = 1 << 20;
+            c.memory_budget = (1 << 20) + QUIC_ROOM;
             c.connection_share = Some(SHARE);
         })
         .start()
@@ -994,8 +1007,9 @@ fn the_streams_of_one_http3_connection_add_up_against_its_share() {
     // of its own.
     let mut h3 = H3::connect(addr);
     let held: Vec<u64> = (0..3).map(|_| h3.start("/blobs", &[b'x'; PART])).collect();
+    // Each client has its control stream open, and each upload its own.
     h3.until("three parts held", |_| {
-        parts_held(server.memory_held(), 3, PART)
+        parts_held(server.memory_held().saturating_sub(quic(1, 4)), 3, PART)
     });
     assert_eq!(server.memory_refused().share, 0);
 
@@ -1008,7 +1022,7 @@ fn the_streams_of_one_http3_connection_add_up_against_its_share() {
     assert!(counted.share >= 1, "{counted:?}");
     assert_eq!((counted.full, counted.replies), (0, 0), "{counted:?}");
     h3.until("the answer to be sent", |_| {
-        parts_held(server.memory_held(), 3, PART)
+        parts_held(server.memory_held().saturating_sub(quic(1, 4)), 3, PART)
     });
 
     // A second connection holds a part of its own meanwhile, so the two
@@ -1016,7 +1030,7 @@ fn the_streams_of_one_http3_connection_add_up_against_its_share() {
     let mut other = H3::connect(addr);
     let part = other.start("/blobs", &[b'y'; PART]);
     other.until("four parts held", |_| {
-        parts_held(server.memory_held(), 4, PART)
+        parts_held(server.memory_held().saturating_sub(quic(2, 6)), 4, PART)
     });
     other.end(part);
     let stored = other.response(part);
@@ -1028,7 +1042,9 @@ fn the_streams_of_one_http3_connection_add_up_against_its_share() {
         let stored = h3.response(stream);
         assert_eq!(stored.status, 201, "{stored:?}");
     }
-    h3.until("the budget to come back", |_| server.memory_held() == 0);
+    h3.until("the budget to come back", |_| {
+        server.memory_held() == quic(2, 2)
+    });
     let after = server.memory_refused();
     assert_eq!((after.share, after.full), (counted.share, 0), "{after:?}");
     h3.close();
@@ -1051,7 +1067,7 @@ fn an_http3_body_larger_than_the_connections_share_is_answered_413_with_no_retry
         .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
         .listen(Protocol::Http3, local())
         .configure(|c| {
-            c.memory_budget = 1 << 20;
+            c.memory_budget = (1 << 20) + QUIC_ROOM;
             c.connection_share = Some(SHARE);
         })
         .start()
@@ -1069,7 +1085,9 @@ fn an_http3_body_larger_than_the_connections_share_is_answered_413_with_no_retry
     let counted = server.memory_refused();
     assert!(counted.share >= 1, "{counted:?}");
     assert_eq!(counted.full, 0, "{counted:?}");
-    h3.until("the budget to come back", |_| server.memory_held() == 0);
+    h3.until("the budget to come back", |_| {
+        server.memory_held() == quic(1, 1)
+    });
     h3.close();
     server.shutdown();
     runtime.shutdown();
@@ -1093,7 +1111,9 @@ fn an_http3_body_of_a_whole_share_is_stored() {
     let upload = h3.open_with(&fields, &[b'y'; SHARE], true);
     let stored = h3.response(upload);
     assert_eq!(stored.status, 201, "{stored:?}");
-    h3.until("the budget to come back", |_| server.memory_held() == 0);
+    h3.until("the budget to come back", |_| {
+        server.memory_held() == quic(1, 1)
+    });
 
     // The same, its length not declared: every byte of it is held, and it
     // is stored.
@@ -1101,7 +1121,9 @@ fn an_http3_body_of_a_whole_share_is_stored() {
     h3.end(upload);
     let stored = h3.response(upload);
     assert_eq!(stored.status, 201, "{stored:?}");
-    h3.until("the budget to come back", |_| server.memory_held() == 0);
+    h3.until("the budget to come back", |_| {
+        server.memory_held() == quic(1, 1)
+    });
     assert_eq!(server.memory_refused().share, 0);
 
     h3.close();
@@ -1110,7 +1132,7 @@ fn an_http3_body_of_a_whole_share_is_stored() {
 }
 
 /// A server with a blob store on HTTP/3 whose connections each get a share
-/// of `share` bytes of a budget of 1 MiB.
+/// of `share` bytes of a budget of 1 MiB, beside room for QUIC.
 fn shared_upload_server(share: usize) -> (Runtime<Ledger>, Server, SocketAddr) {
     let runtime = Runtime::builder(Ledger)
         .memory()
@@ -1121,7 +1143,7 @@ fn shared_upload_server(share: usize) -> (Runtime<Ledger>, Server, SocketAddr) {
         .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
         .listen(Protocol::Http3, local())
         .configure(|c| {
-            c.memory_budget = 1 << 20;
+            c.memory_budget = (1 << 20) + QUIC_ROOM;
             c.connection_share = Some(share);
         })
         .start()
@@ -1160,7 +1182,7 @@ fn an_http3_body_that_fits_the_share_but_finds_no_room_while_it_arrives_is_answe
     let mut h3 = H3::connect(addr);
     let held = h3.start("/blobs", &[b'x'; 30_000]);
     h3.until("a part held", |_| {
-        parts_held(server.memory_held(), 1, 30_000)
+        parts_held(server.memory_held().saturating_sub(quic(1, 2)), 1, 30_000)
     });
 
     // A part of another, which fits a share but not what is left of it.
@@ -1177,7 +1199,9 @@ fn an_http3_body_that_fits_the_share_but_finds_no_room_while_it_arrives_is_answe
     h3.end(held);
     let stored = h3.response(held);
     assert_eq!(stored.status, 201, "{stored:?}");
-    h3.until("the budget to come back", |_| server.memory_held() == 0);
+    h3.until("the budget to come back", |_| {
+        server.memory_held() == quic(1, 1)
+    });
     h3.close();
     server.shutdown();
     runtime.shutdown();
@@ -1845,7 +1869,7 @@ fn over_http3_jmap_answers_limit_for_requests_over_the_share_and_accepts_adverti
             zr_jmap::JmapConfig::default(),
         )))
         .configure(|c| {
-            c.memory_budget = 1 << 20;
+            c.memory_budget = (1 << 20) + QUIC_ROOM;
             c.connection_share = Some(SHARE);
         })
         .start()
@@ -1909,7 +1933,7 @@ fn over_http3_jmap_answers_limit_for_requests_over_the_share_and_accepts_adverti
     assert_eq!(ok.status, 200, "{ok:?}");
     let ok_json: serde_json::Value = serde_json::from_slice(&ok.body).unwrap();
     assert_eq!(ok_json["sessionState"], session["state"]);
-    h3.until("budget back", |_| server.memory_held() == 0);
+    h3.until("budget back", |_| server.memory_held() == quic(1, 1));
 
     // Body + first call's held bytes == share succeeds; one byte more gets
     // the limit problem.
@@ -1926,7 +1950,7 @@ fn over_http3_jmap_answers_limit_for_requests_over_the_share_and_accepts_adverti
         true,
     );
     assert_eq!(h3.response(stream).status, 200);
-    h3.until("budget back", |_| server.memory_held() == 0);
+    h3.until("budget back", |_| server.memory_held() == quic(1, 1));
 
     let before = server.memory_refused().share;
     let over = jmap_body(SHARE - CALL_HELD + 1);
@@ -1943,7 +1967,7 @@ fn over_http3_jmap_answers_limit_for_requests_over_the_share_and_accepts_adverti
     );
     assert_limit(&h3.response(stream));
     assert!(server.memory_refused().share > before);
-    h3.until("budget back", |_| server.memory_held() == 0);
+    h3.until("budget back", |_| server.memory_held() == quic(1, 1));
 
     h3.close();
     server.shutdown();
