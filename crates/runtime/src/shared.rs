@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
 
@@ -69,8 +69,10 @@ pub(crate) struct PartShared<A: App> {
     /// follower, when it is a replica of a group.
     pub(crate) group: OnceLock<Arc<GroupInbox<A>>>,
     /// What the partition's engine, its standby, its loader and the edges
-    /// share, for an application with tables.
-    pub(crate) tables: OnceLock<Arc<TablesShared<A>>>,
+    /// share, for an application with tables. `has_tables` stays `false` when
+    /// no tables are attached so hot-path edge checks pay zero lock overhead.
+    pub(crate) has_tables: AtomicBool,
+    pub(crate) tables: RwLock<Option<Arc<TablesShared<A>>>>,
     /// The settings the system refused, each with why, for health. Written
     /// at start; read by health only.
     pub(crate) refused: Mutex<Vec<(&'static str, String)>>,
@@ -163,7 +165,8 @@ impl<A: App> PartShared<A> {
             embedded: CachePadded::default(),
             catch_up: CatchUpLink::new(),
             group: OnceLock::new(),
-            tables: OnceLock::new(),
+            has_tables: AtomicBool::new(false),
+            tables: RwLock::new(None),
             refused: Mutex::new(Vec::new()),
             scrub: ScrubCounts::default(),
             log_cut: OnceLock::new(),
@@ -288,6 +291,36 @@ impl<A: App> PartShared<A> {
     /// Returns a cloned [`LogReaderFactory`] for this partition, if registered.
     pub(crate) fn log_reader(&self) -> Option<LogReaderFactory> {
         lock(&self.log_reader).clone()
+    }
+
+    /// Returns a cloned [`TablesShared`] handle when tables are currently
+    /// attached to this partition slot, taking zero locks when unattached.
+    #[inline]
+    pub(crate) fn tables(&self) -> Option<Arc<TablesShared<A>>> {
+        if !self.has_tables.load(Ordering::Acquire) {
+            return None;
+        }
+        self.tables
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Attaches or detaches [`TablesShared`] on this partition slot, returning
+    /// any previous value so callers can close and drop it outside the lock.
+    pub(crate) fn set_tables(
+        &self,
+        next: Option<Arc<TablesShared<A>>>,
+    ) -> Option<Arc<TablesShared<A>>> {
+        let mut guard = self
+            .tables
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let has = next.is_some();
+        let prev = std::mem::replace(&mut *guard, next);
+        self.has_tables.store(has, Ordering::Release);
+        drop(guard);
+        prev
     }
 
     /// Reads the current follower lag snapshot without holding the slot lock
@@ -655,6 +688,72 @@ pub(crate) struct EmbeddedShare {
     share: AtomicUsize,
 }
 
+/// Per-view registry entry holding optional per-partition [`SharedView`] slots
+/// (`None` for empty or retired partition slots).
+pub(crate) struct ViewEntry {
+    pub(crate) name: RwLock<Option<String>>,
+    pub(crate) slots: Arc<[RwLock<Option<SharedView>>]>,
+}
+
+impl ViewEntry {
+    pub(crate) fn new(partitions: u32) -> ViewEntry {
+        let slots: Vec<RwLock<Option<SharedView>>> =
+            (0..partitions).map(|_| RwLock::new(None)).collect();
+        ViewEntry {
+            name: RwLock::new(None),
+            slots: slots.into(),
+        }
+    }
+
+    pub(crate) fn is_named(&self) -> bool {
+        self.name
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+    }
+
+    pub(crate) fn matches_name(&self, want: &str) -> bool {
+        self.name
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_deref()
+            == Some(want)
+    }
+
+    pub(crate) fn set_slot(&self, partition: PartitionId, view_name: String, store: SharedView) {
+        {
+            let mut n = self
+                .name
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if n.is_none() {
+                *n = Some(view_name);
+            }
+        }
+        let prev = if let Some(slot) = self.slots.get(partition as usize) {
+            let mut guard = slot
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.replace(store)
+        } else {
+            None
+        };
+        drop(prev);
+    }
+
+    pub(crate) fn clear_slot(&self, partition: PartitionId) {
+        let prev = if let Some(slot) = self.slots.get(partition as usize) {
+            let mut guard = slot
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.take()
+        } else {
+            None
+        };
+        drop(prev);
+    }
+}
+
 /// Why a request of the embedding program did not go into the queue.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum NoRoom {
@@ -756,7 +855,7 @@ pub(crate) struct Shared<A: App> {
     /// What was wrong with the record of runs (or open-time floor test reads)
     /// at start, if anything. Kept until restart; does not make health fail.
     pub(crate) run_book: Option<String>,
-    pub(crate) views: Vec<(String, Vec<SharedView>)>,
+    pub(crate) views: Arc<[ViewEntry]>,
     /// Partitions stop taking requests and wind down.
     pub(crate) shutdown: AtomicBool,
     /// Followers and workers finish and leave. Set after the partitions are

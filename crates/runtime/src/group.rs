@@ -60,7 +60,9 @@ use std::hash::Hash;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak, mpsc as std_mpsc};
+use std::sync::{
+    Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak, mpsc as std_mpsc,
+};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -81,13 +83,13 @@ use zr_core::placement::{
 };
 use zr_core::{
     App, BlobStore, Hooks, IdemDeriver, LogError, LogReader, Lsn, Nanos, PartitionId, Partitioner,
-    Promise, Records, Refusal, RefusalCode, RefusalRoute, RoutingSeed, SinkMode, SnapshotStore,
-    StoreError, Timestamp,
+    Projection, Promise, Records, Refusal, RefusalCode, RefusalRoute, RoutingSeed, Sink, SinkMode,
+    SnapshotStore, StoreError, Timestamp, ViewStore,
 };
 use zr_engine::{
     BlobPinFollower, BlobPins, Caller, CatchUpFollower, Core, Durability, EngineConfig,
     EngineError, EngineStats, Follower, Member, Outcome, Replica as Standby, SharedBlobStore,
-    SharedView, SinkLead, ViewFollower, Wanted,
+    SinkLead, ViewFollower, Wanted,
 };
 use zr_io::{Clock, Dir, File, IoBuf, Pending};
 use zr_store::FileSnapshotStore;
@@ -131,7 +133,9 @@ use crate::follow::{
 };
 use crate::held::{Lease, Thread};
 use crate::links::{Inbound, KeyPlacement, PeerLinks};
-use crate::load::{self, FollowerTables, PartitionTables, TablesConfig, TablesShared};
+use crate::load::{
+    self, FollowerTables, LoaderInbox, LoaderPart, PartitionTables, TablesConfig, TablesShared,
+};
 use crate::partition::{guarded, resolve_command_promise, resolve_read_point};
 use crate::request::{Request, Stamped, Token};
 use crate::resident::{
@@ -142,8 +146,8 @@ use crate::runtime::{
     touch_local,
 };
 use crate::shared::{
-    AWAKE, EmbeddedShare, IN_POLL, PARKED, PartShared, PeerDrops, Shared, from_embedding, later,
-    no_replica, shutting_down,
+    AWAKE, EmbeddedShare, IN_POLL, PARKED, PartShared, PeerDrops, Shared, ViewEntry,
+    from_embedding, later, no_replica, shutting_down,
 };
 use crate::stats::{AtomicDiskStats, AtomicGroupStats, DiskCall, FollowerKind, GroupStats, bump};
 use crate::storage::Storage;
@@ -1797,8 +1801,65 @@ struct ViewPageBytes {
     count: u32,
     bytes: Vec<u8>,
 }
+/// Per-view rebuild-cell registry entry holding optional per-partition
+/// [`RebuildableViewCell`] slots (`None` for empty or retired partition slots).
+pub(crate) struct ViewCellEntry {
+    pub(crate) name: RwLock<Option<String>>,
+    pub(crate) cells: Box<[RwLock<Option<Arc<RebuildableViewCell>>>]>,
+}
+
+impl ViewCellEntry {
+    fn new(partitions: u32) -> ViewCellEntry {
+        let cells: Vec<RwLock<Option<Arc<RebuildableViewCell>>>> =
+            (0..partitions).map(|_| RwLock::new(None)).collect();
+        ViewCellEntry {
+            name: RwLock::new(None),
+            cells: cells.into_boxed_slice(),
+        }
+    }
+
+    fn matches_name(&self, want: &str) -> bool {
+        self.name
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_deref()
+            == Some(want)
+    }
+
+    fn cell(&self, partition: PartitionId) -> Option<Arc<RebuildableViewCell>> {
+        let slot = self.cells.get(partition as usize)?;
+        slot.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn set_cell(&self, partition: PartitionId, view_name: String, cell: Arc<RebuildableViewCell>) {
+        {
+            let mut n = self.name.write().unwrap_or_else(PoisonError::into_inner);
+            if n.is_none() {
+                *n = Some(view_name);
+            }
+        }
+        let prev = if let Some(slot) = self.cells.get(partition as usize) {
+            let mut guard = slot.write().unwrap_or_else(PoisonError::into_inner);
+            guard.replace(cell)
+        } else {
+            None
+        };
+        drop(prev);
+    }
+
+    fn clear_cell(&self, partition: PartitionId) {
+        let prev = if let Some(slot) = self.cells.get(partition as usize) {
+            let mut guard = slot.write().unwrap_or_else(PoisonError::into_inner);
+            guard.take()
+        } else {
+            None
+        };
+        drop(prev);
+    }
+}
+
 /// Registered view rebuild cells keyed by view name and indexed by partition.
-type ViewCellMap = Vec<(String, Vec<Option<Arc<RebuildableViewCell>>>)>;
+type ViewCellMap = [ViewCellEntry];
 
 struct PendingViewTransfer {
     from_peer: u16,
@@ -1995,7 +2056,7 @@ impl PeerViewExchange {
         bytes: &[u8],
         cluster_id: u64,
         me: u16,
-        view_cells: &[(String, Vec<Option<Arc<RebuildableViewCell>>>)],
+        view_cells: &ViewCellMap,
         published_node: &PublishedNode,
         links: &dyn PeerLinks,
     ) {
@@ -2016,7 +2077,7 @@ impl PeerViewExchange {
         bytes: &[u8],
         cluster_id: u64,
         me: u16,
-        view_cells: &[(String, Vec<Option<Arc<RebuildableViewCell>>>)],
+        view_cells: &ViewCellMap,
         published_node: &PublishedNode,
         links: &dyn PeerLinks,
         deadline: Instant,
@@ -2070,9 +2131,8 @@ impl PeerViewExchange {
         };
         let Some(cell) = view_cells
             .iter()
-            .find(|(n, _)| n == name)
-            .and_then(|(_, parts)| parts.get(partition as usize))
-            .and_then(|slot| slot.as_ref())
+            .find(|entry| entry.matches_name(name))
+            .and_then(|entry| entry.cell(partition))
         else {
             send_unavailable();
             return;
@@ -7426,7 +7486,7 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
             go,
         } = prepared;
         let me = &self.shared.parts[self.id as usize];
-        if let Some(t) = me.tables.get() {
+        if let Some(t) = me.tables() {
             member.set_residency(t.residency());
         }
         self.inbox.set_log_batches(initial_batches);
@@ -7891,9 +7951,16 @@ fn part_thread_loop<A: App, H: Hooks<A>>(
                     let part_archive = part.archive.clone();
                     let part_transfer = part.transfer.clone();
                     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-                        if autonomous && let Some(follower) = part.inbox.follower() {
-                            // Reverse stop order: follower gives up partition first.
-                            let _ = follower.give_up(part.id);
+                        if autonomous {
+                            // Reverse stop order: follower, loader, views and
+                            // tables give up partition first.
+                            if let Some(ctrl) =
+                                shared.parts.first().and_then(|p| p.group_control.get())
+                            {
+                                ctrl.detach_partition_parts(&shared, part.id);
+                            } else if let Some(follower) = part.inbox.follower() {
+                                let _ = follower.give_up(part.id);
+                            }
                         }
                         part.stop_replica();
                     })) {
@@ -10310,11 +10377,15 @@ pub(crate) struct GroupControl<A: App> {
     group: GroupConfig,
     swept: Timestamp,
     follower_inboxes: Vec<Arc<FollowerInbox<A>>>,
+    loader_inboxes: Vec<Arc<LoaderInbox<A>>>,
+    tables_cfg: Option<TablesConfig>,
+    view_makers: Mutex<Vec<MakeView<A>>>,
+    view_cells: Arc<[ViewCellEntry]>,
+    sink_makers: Mutex<Vec<MakeSink>>,
     pins: Option<Arc<BlobPins>>,
     wanted: Option<Arc<Wanted>>,
     pin_stores: Vec<SharedBlobStore>,
     sync_io: Arc<Mutex<()>>,
-    has_sinks: bool,
     replicate_blobs: bool,
     blob_cfg: Option<ClusterBlobConfig>,
     staging: bool,
@@ -10331,6 +10402,24 @@ pub(crate) struct GroupControl<A: App> {
     lease: Arc<Mutex<Lease>>,
     spawned_partitions: Mutex<Vec<Thread>>,
     spawned_workers: Mutex<Vec<Thread>>,
+}
+
+type BuiltView<A> = (Box<dyn Projection<A>>, Box<dyn ViewStore>);
+
+struct PreparedFollowers<A: App> {
+    views: Vec<BuiltView<A>>,
+    sinks: Vec<Box<dyn Sink>>,
+}
+
+struct BuiltLiveFollowers<A: App> {
+    followers: PartFollowers<A>,
+    lag: Arc<FollowerLagTable>,
+    start_pin: Lsn,
+    skipped: bool,
+    tables_shared: Option<Arc<TablesShared<A>>>,
+    part_tables: Option<PartitionTables<A>>,
+    loader_part: Option<LoaderPart<A>>,
+    sink_lead: Option<SinkLead>,
 }
 
 struct ActiveBoot {
@@ -10840,6 +10929,119 @@ impl<A: App> GroupControl<A> {
         &self.follower_inboxes[partition as usize % self.follower_inboxes.len()]
     }
 
+    fn loader_for(&self, partition: PartitionId) -> Option<&Arc<LoaderInbox<A>>> {
+        if self.loader_inboxes.is_empty() {
+            None
+        } else {
+            Some(&self.loader_inboxes[partition as usize % self.loader_inboxes.len()])
+        }
+    }
+
+    pub(crate) fn detach_partition_parts(&self, shared: &Shared<A>, partition: PartitionId) {
+        let _ = self.follower_for(partition).give_up(partition);
+        if let Some(loader) = self.loader_for(partition) {
+            let _ = loader.give_up(partition);
+        }
+        shared.parts[partition as usize].set_follower_lag(None);
+        for entry in shared.views.iter() {
+            entry.clear_slot(partition);
+        }
+        for entry in self.view_cells.iter() {
+            entry.clear_cell(partition);
+        }
+        if let Some(old_tables) = shared.parts[partition as usize].set_tables(None) {
+            old_tables.readers.close();
+        }
+    }
+
+    fn preflight_live_start(
+        &self,
+        shared: &Shared<A>,
+        partition: PartitionId,
+        dirs: &crate::storage::ReplicaDirs,
+    ) -> Result<PreparedFollowers<A>, RuntimeError> {
+        if shared.shutdown.load(Ordering::SeqCst) {
+            return Err(RuntimeError::Config(
+                "cannot start a replica while the runtime is shutting down".to_string(),
+            ));
+        }
+        let relaxed_durability = shared.cfg.engine.durability == Durability::Relaxed;
+        let rc = self.group.replica_config(
+            partition,
+            seed(self.group.me, partition),
+            relaxed_durability,
+            self.replicate_blobs,
+        );
+        if self.group.default_promise == Promise::Replicated && !rc.memory_acks.is_on() {
+            return Err(RuntimeError::Config(format!(
+                "partition {partition}: default_promise Replicated requires memory_acks to be \
+                 enabled"
+            )));
+        }
+        if self.tables_cfg.is_some() && (shared.cfg.snapshot_every == 0 || dirs.snapshots.is_none())
+        {
+            return Err(RuntimeError::Config(
+                "an application with tables needs a snapshot store: its standby saves the \
+                 store of its tables with the snapshots"
+                    .to_string(),
+            ));
+        }
+        if let Some(ref arch_cfg) = self.group.archive {
+            let mut cfg = arch_cfg.base.clone();
+            cfg.archive.partition = partition;
+            cfg.validate().map_err(|e| {
+                RuntimeError::Config(format!("partition {partition}: archive config: {e}"))
+            })?;
+            if let Some(ref open_dir) = arch_cfg.open_dir {
+                open_dir(partition).map_err(|e| RuntimeError::Log {
+                    partition,
+                    error: LogError::Io(e),
+                })?;
+            } else if lock(&self.storage).archive_dir(partition)?.is_none() {
+                return Err(RuntimeError::Config(format!(
+                    "partition {partition}: archive requires storage that provides an archive \
+                     directory or GroupConfig::with_archive_dirs"
+                )));
+            }
+        }
+        let mut views = Vec::new();
+        {
+            let mut makers = lock(&self.view_makers);
+            views.reserve(makers.len());
+            for make in makers.iter_mut() {
+                views.push(make(partition).map_err(RuntimeError::Storage)?);
+            }
+        }
+        let mut sinks = Vec::new();
+        let mut seen_sinks = BTreeSet::new();
+        {
+            let mut makers = lock(&self.sink_makers);
+            sinks.reserve(makers.len());
+            for make in makers.iter_mut() {
+                let sink = make(partition);
+                let name = sink.name().to_string();
+                seen_sinks.insert(name.clone());
+                let cap = shared.cfg.max_follower_lag_bytes.get(&name).copied();
+                let mode = shared
+                    .cfg
+                    .sink_modes
+                    .get(&name)
+                    .copied()
+                    .unwrap_or_default();
+                if mode == SinkMode::LeaderOnly && cap.is_none() {
+                    return Err(RuntimeError::Config(format!(
+                        "leader-only sink {name:?} in a replication group requires a lag cap \
+                         (max_follower_lag_bytes)"
+                    )));
+                }
+                sinks.push(sink);
+            }
+        }
+        check_sink_caps(&shared.cfg.max_follower_lag_bytes, &seen_sinks)?;
+        check_sink_modes(&shared.cfg.sink_modes, &seen_sinks)?;
+        Ok(PreparedFollowers { views, sinks })
+    }
+
     fn wait_while_retiring(inbox: &GroupInbox<A>) {
         if inbox.phase() != PHASE_RETIRING {
             return;
@@ -10864,7 +11066,11 @@ impl<A: App> GroupControl<A> {
         chosen_boundaries: &[(u32, Lsn, u64)],
         group_pin_limit: Option<u64>,
         inbox: &GroupInbox<A>,
-    ) -> Result<(PartFollowers<A>, Arc<FollowerLagTable>, Lsn, bool), RuntimeError> {
+        prepared: PreparedFollowers<A>,
+        started: Nanos,
+    ) -> Result<BuiltLiveFollowers<A>, RuntimeError> {
+        let failed = |error| RuntimeError::Partition { partition, error };
+        let reader = || committed_reader(open, point).map_err(|e| failed(e.into()));
         let mut followers = PartFollowers::new(
             partition,
             CatchUpFollower::new(Vec::new()).with_partition_rule(shared.placement.rule()),
@@ -10882,6 +11088,27 @@ impl<A: App> GroupControl<A> {
             inbox,
             &mut followers,
         )?;
+        let (tables_shared, part_tables, loader_part) = if let Some(ref link_cfg) = self.tables_cfg
+        {
+            let Some(standby) = followers.replica.as_ref() else {
+                return Err(RuntimeError::Config(
+                    "an application with tables needs a snapshot store: its standby saves the \
+                     store of its tables with the snapshots"
+                        .to_string(),
+                ));
+            };
+            let engine_cfg = EngineConfig {
+                partition,
+                partition_rule: shared.placement.rule(),
+                ..shared.cfg.engine.clone()
+            };
+            let link = load::link_standby(standby, partition, &engine_cfg, link_cfg)
+                .map_err(|why| RuntimeError::Config(why.to_string()))?;
+            followers.tables = Some(link.follower);
+            (Some(link.shared), Some(link.partition), Some(link.loader))
+        } else {
+            (None, None, None)
+        };
         inbox.newest.fetch_max(newest.0, Ordering::AcqRel);
         followers.initial_snapshot = newest;
         if let Some(limit) = group_pin_limit {
@@ -10891,7 +11118,106 @@ impl<A: App> GroupControl<A> {
             });
         }
         let first = base.next();
-        let (start_pin, skipped) = attach_blob_pins(
+        let mut views_start = OpenedViewsStart::default();
+        let mut part_has_pin_capable = false;
+        for (at, (projection, store)) in prepared.views.into_iter().enumerate() {
+            let view_name = projection.name().to_string();
+            let shared_proj = SharedProjection::new(projection);
+            let (store, cell, out_of_service) = match open_view(
+                partition,
+                &view_name,
+                store,
+                first,
+                None,
+                &mut views_start,
+                &mut part_has_pin_capable,
+            ) {
+                Ok(opened) => opened,
+                Err(err) => {
+                    for prev in 0..at {
+                        if let Some(entry) = shared.views.get(prev) {
+                            entry.clear_slot(partition);
+                        }
+                        if let Some(entry) = self.view_cells.get(prev) {
+                            entry.clear_cell(partition);
+                        }
+                    }
+                    return Err(err);
+                }
+            };
+            if let Some(entry) = shared.views.get(at) {
+                entry.set_slot(partition, view_name.clone(), store.clone());
+            }
+            if let Some(entry) = self.view_cells.get(at) {
+                entry.set_cell(partition, view_name.clone(), cell.clone());
+            }
+            let open_for_view = open.clone();
+            let point_for_view = point.clone();
+            let meta = ViewMeta::new(
+                view_name,
+                shared_proj.clone(),
+                cell,
+                store.clone(),
+                Box::new(move || {
+                    committed_reader(&open_for_view, &point_for_view).map_err(EngineError::from)
+                }),
+            );
+            followers.push_view(
+                Box::new(ViewFollower::new(
+                    shared.app.clone(),
+                    partition,
+                    Box::new(shared_proj),
+                    store,
+                    reader()?,
+                )),
+                out_of_service,
+                Some(meta),
+            );
+        }
+        if views_start.views_out_of_service > 0 {
+            shared
+                .views_out_of_service
+                .fetch_add(views_start.views_out_of_service, Ordering::Relaxed);
+        }
+        if !views_start.follower_errors.is_empty() {
+            lock(&shared.follower_errors).extend(views_start.follower_errors);
+        }
+        let mut sink_lead: Option<SinkLead> = None;
+        for sink in prepared.sinks {
+            let name = sink.name().to_string();
+            let cap = shared.cfg.max_follower_lag_bytes.get(&name).copied();
+            let mode = shared
+                .cfg
+                .sink_modes
+                .get(&name)
+                .copied()
+                .unwrap_or_default();
+            let leader_only = (mode == SinkMode::LeaderOnly).then(|| {
+                let lead = sink_lead
+                    .get_or_insert_with(|| {
+                        let lead = SinkLead::new();
+                        lead.set_now(started);
+                        lead
+                    })
+                    .clone();
+                (lead, shared.cfg.sink_poll)
+            });
+            let follower = match open_sink(partition, sink, reader()?, first, newest, leader_only) {
+                Ok(follower) => follower,
+                Err(err) => {
+                    for entry in shared.views.iter() {
+                        entry.clear_slot(partition);
+                    }
+                    for entry in self.view_cells.iter() {
+                        entry.clear_cell(partition);
+                    }
+                    return Err(err);
+                }
+            };
+            followers.push_other(FollowerKind::Sink, Box::new(follower), cap);
+        }
+        followers.sink_lead = sink_lead.clone();
+        let (start_pin, skipped) = match attach_blob_pins(
             &shared.app,
             &shared.cfg,
             partition,
@@ -10903,10 +11229,42 @@ impl<A: App> GroupControl<A> {
             &self.pin_stores,
             &self.sync_io,
             &mut followers,
-        )?;
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                for entry in shared.views.iter() {
+                    entry.clear_slot(partition);
+                }
+                for entry in self.view_cells.iter() {
+                    entry.clear_cell(partition);
+                }
+                return Err(err);
+            }
+        };
         let lag_reader: Box<dyn LogReader> = Box::new(Bounded::new(lag_raw, point.clone()));
         let lag = followers.init_lag(lag_reader, shared.cfg.follower_slow_after, Instant::now());
-        Ok((followers, lag, start_pin, skipped))
+        if !shared.cfg.max_follower_lag_bytes.is_empty() && !lag.can_measure_bytes() {
+            for entry in shared.views.iter() {
+                entry.clear_slot(partition);
+            }
+            for entry in self.view_cells.iter() {
+                entry.clear_cell(partition);
+            }
+            return Err(RuntimeError::Config(format!(
+                "partition {partition}: max_follower_lag_bytes requires a log reader that \
+                 reports held bytes"
+            )));
+        }
+        Ok(BuiltLiveFollowers {
+            followers,
+            lag,
+            start_pin,
+            skipped,
+            tables_shared,
+            part_tables,
+            loader_part,
+            sink_lead,
+        })
     }
 
     /// Starts a replica in `partition` in strict order:
@@ -10923,7 +11281,7 @@ impl<A: App> GroupControl<A> {
     ) -> Result<(), RuntimeError> {
         let slot = self.slot(partition)?;
         let op = lock(&slot.op_lock);
-        self.start_replica_locked(shared, links, partition, format, &op)
+        self.start_replica_locked(shared, links, partition, format, None, &op)
     }
 
     fn start_replica_locked(
@@ -10932,26 +11290,12 @@ impl<A: App> GroupControl<A> {
         links: &Arc<dyn PeerLinks>,
         partition: PartitionId,
         format: bool,
+        prepared: Option<PreparedFollowers<A>>,
         _op: &MutexGuard<'_, ()>,
     ) -> Result<(), RuntimeError> {
         if shared.shutdown.load(Ordering::SeqCst) {
             return Err(RuntimeError::Config(
                 "cannot start a replica while the runtime is shutting down".to_string(),
-            ));
-        }
-        if !shared.app.tables().is_empty() {
-            return Err(RuntimeError::Config(
-                "live replica start is not supported for applications with tables".to_string(),
-            ));
-        }
-        if !shared.views.is_empty() {
-            return Err(RuntimeError::Config(
-                "live replica start is not supported while views are registered".to_string(),
-            ));
-        }
-        if self.has_sinks {
-            return Err(RuntimeError::Config(
-                "live replica start is not supported while sinks are registered".to_string(),
             ));
         }
         let slot = self.slot(partition)?;
@@ -10996,6 +11340,10 @@ impl<A: App> GroupControl<A> {
             }
         };
         let dirs = lock(&self.storage).replica(partition)?;
+        let prepared = match prepared {
+            Some(prepared) => prepared,
+            None => self.preflight_live_start(shared, partition, &dirs)?,
+        };
         let tally = match &existing {
             Some((inbox, _)) => inbox.disk_tally(),
             None => Arc::new(AtomicDiskStats::default()),
@@ -11228,8 +11576,18 @@ impl<A: App> GroupControl<A> {
             }
         };
 
-        // Step 3: follower thread takes the partition's followers.
-        let (followers, lag, start_pin, skipped) = match self.build_live_followers(
+        // Step 3: follower and loader threads take the partition's followers
+        // and loader state.
+        let BuiltLiveFollowers {
+            followers,
+            lag,
+            start_pin,
+            skipped,
+            tables_shared,
+            part_tables,
+            loader_part,
+            sink_lead,
+        } = match self.build_live_followers(
             shared,
             partition,
             &dirs,
@@ -11241,6 +11599,8 @@ impl<A: App> GroupControl<A> {
             &committed_boundaries,
             group_pin_limit,
             &inbox,
+            prepared,
+            started,
         ) {
             Ok(built) => built,
             Err(err) => {
@@ -11250,6 +11610,11 @@ impl<A: App> GroupControl<A> {
                 return Err(err);
             }
         };
+        if let Some(ts) = tables_shared
+            && let Some(prev) = shared.parts[partition as usize].set_tables(Some(ts))
+        {
+            prev.readers.close();
+        }
         let blob_add = if self.replicate_blobs
             && let Some(ref bc) = self.blob_cfg
         {
@@ -11276,6 +11641,7 @@ impl<A: App> GroupControl<A> {
                 }),
                 Err(err) => {
                     drop(go_tx);
+                    self.detach_partition_parts(shared, partition);
                     sync_rollback(shared, partition, &inbox, &disk);
                     self.address_book.clear_partition(partition, &**links);
                     return Err(err);
@@ -11284,8 +11650,19 @@ impl<A: App> GroupControl<A> {
         } else {
             None
         };
+        if let Some(loader_part) = loader_part
+            && let Some(loader_inbox) = self.loader_for(partition)
+            && let Err(why) = loader_inbox.take(loader_part)
+        {
+            drop(go_tx);
+            self.detach_partition_parts(shared, partition);
+            sync_rollback(shared, partition, &inbox, &disk);
+            self.address_book.clear_partition(partition, &**links);
+            return Err(RuntimeError::Config(why));
+        }
         if let Err(why) = follower_inbox.take(followers) {
             drop(go_tx);
+            self.detach_partition_parts(shared, partition);
             sync_rollback(shared, partition, &inbox, &disk);
             self.address_book.clear_partition(partition, &**links);
             return Err(RuntimeError::Config(why));
@@ -11326,8 +11703,8 @@ impl<A: App> GroupControl<A> {
         let (ack_tx, ack_rx) = std_mpsc::sync_channel(1);
         if go_tx
             .send(PartGo {
-                tables: None,
-                sink_lead: None,
+                tables: part_tables.map(Box::new),
+                sink_lead,
                 archive: archive_part_handle,
                 ack: ack_tx,
             })
@@ -11340,9 +11717,7 @@ impl<A: App> GroupControl<A> {
             if blob_added && let Some(gb) = shared.blobs.as_ref().and_then(|b| b.group.as_ref()) {
                 gb.push_control(BlobControlEvent::DropPartition { partition });
             }
-            if !follower_inbox.give_up(partition) {
-                shared.parts[partition as usize].set_follower_lag(None);
-            }
+            self.detach_partition_parts(shared, partition);
             sync_rollback(shared, partition, &inbox, &disk);
             self.address_book.clear_partition(partition, &**links);
             return Err(RuntimeError::Config(format!(
@@ -11421,8 +11796,9 @@ impl<A: App> GroupControl<A> {
         if phase == PHASE_RUNNING {
             inbox.set_phase(PHASE_RETIRING);
         }
-        // Step 1: follower and background archive worker give up partition first.
-        let _ = self.follower_for(partition).give_up(partition);
+        // Step 1: follower, loader, views, tables and background archive
+        // worker give up partition first.
+        self.detach_partition_parts(shared, partition);
         if let Some(ref worker) = self.archive_worker {
             worker.unmount(partition);
         }
@@ -11720,7 +12096,10 @@ impl<A: App> GroupControl<A> {
                     _ => None,
                 };
                 self.check_learner_move_match(partition, stint, existing_move, move_for)?;
-                self.start_replica_locked(shared, &links, partition, false, &op)
+                let prepared = self
+                    .preflight_live_start(shared, partition, &dirs)
+                    .map_err(|e| MembershipError::Failed(e.to_string()))?;
+                self.start_replica_locked(shared, &links, partition, false, Some(prepared), &op)
                     .map_err(|e| MembershipError::Failed(e.to_string()))?;
                 Ok(JoinResult {
                     partition,
@@ -11749,6 +12128,12 @@ impl<A: App> GroupControl<A> {
                     draw_nonzero_stint(None).map_err(|e| MembershipError::Failed(e.to_string()))?;
                 let area = GroupArea::new_learner(self.group.me, stint, incoming)
                     .map_err(|why| MembershipError::Invalid(why.to_string()))?;
+                // Pre-flight validate all views, sinks, tables, archive and
+                // replica config strictly BEFORE writing `learner.move` or
+                // formatting `superblock`.
+                let prepared = self
+                    .preflight_live_start(shared, partition, &dirs)
+                    .map_err(|e| MembershipError::Failed(e.to_string()))?;
                 let move_info = LearnerMoveInfo {
                     move_for,
                     joined_at_ms: now_wall_ms(),
@@ -11762,7 +12147,7 @@ impl<A: App> GroupControl<A> {
                     let _ = remove_learner_move(&*dirs.meta);
                     return Err(MembershipError::Failed(err.to_string()));
                 }
-                self.start_replica_locked(shared, &links, partition, false, &op)
+                self.start_replica_locked(shared, &links, partition, false, Some(prepared), &op)
                     .map_err(|e| MembershipError::Failed(e.to_string()))?;
                 Ok(JoinResult {
                     partition,
@@ -11775,6 +12160,15 @@ impl<A: App> GroupControl<A> {
             }
             JoinDecision::ReplaceRetired => {
                 let old_stint = existing_area.as_ref().map(|a| a.stint);
+                let stint = draw_nonzero_stint(old_stint)
+                    .map_err(|e| MembershipError::Failed(e.to_string()))?;
+                let area = GroupArea::new_learner(self.group.me, stint, incoming)
+                    .map_err(|why| MembershipError::Invalid(why.to_string()))?;
+                // Pre-flight validate strictly BEFORE clearing retired files or
+                // writing `learner.move` / `superblock`.
+                let prepared = self
+                    .preflight_live_start(shared, partition, &dirs)
+                    .map_err(|e| MembershipError::Failed(e.to_string()))?;
                 if let Some(inbox) = &started_inbox {
                     let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
                     inbox
@@ -11796,10 +12190,6 @@ impl<A: App> GroupControl<A> {
                     clear_dir(&**snap).map_err(|e| MembershipError::Failed(e.to_string()))?;
                 }
                 clear_dir(&*dirs.meta).map_err(|e| MembershipError::Failed(e.to_string()))?;
-                let stint = draw_nonzero_stint(old_stint)
-                    .map_err(|e| MembershipError::Failed(e.to_string()))?;
-                let area = GroupArea::new_learner(self.group.me, stint, incoming)
-                    .map_err(|why| MembershipError::Invalid(why.to_string()))?;
                 let move_info = LearnerMoveInfo {
                     move_for,
                     joined_at_ms: now_wall_ms(),
@@ -11810,7 +12200,7 @@ impl<A: App> GroupControl<A> {
                     let _ = remove_learner_move(&*dirs.meta);
                     return Err(MembershipError::Failed(err.to_string()));
                 }
-                self.start_replica_locked(shared, &links, partition, false, &op)
+                self.start_replica_locked(shared, &links, partition, false, Some(prepared), &op)
                     .map_err(|e| MembershipError::Failed(e.to_string()))?;
                 Ok(JoinResult {
                     partition,
@@ -12244,7 +12634,10 @@ impl<A: App> GroupControl<A> {
                     && area.record.epoch == 0
                     && area.record.members == members =>
             {
-                self.start_replica_locked(shared, &links, partition, false, &op)
+                let prepared = self
+                    .preflight_live_start(shared, partition, &dirs)
+                    .map_err(|e| MembershipError::Failed(e.to_string()))?;
+                self.start_replica_locked(shared, &links, partition, false, Some(prepared), &op)
                     .map_err(|e| MembershipError::Failed(e.to_string()))?;
                 Ok(NewGroupResult {
                     partition,
@@ -12276,9 +12669,14 @@ impl<A: App> GroupControl<A> {
                     stint: 0,
                     record: GroupRecord::formation(members.clone()),
                 };
+                // Pre-flight validate all views, sinks, tables, archive and
+                // replica config strictly BEFORE formatting `superblock`.
+                let prepared = self
+                    .preflight_live_start(shared, partition, &dirs)
+                    .map_err(|e| MembershipError::Failed(e.to_string()))?;
                 format_with_area(partition, &self.group, &dirs, &area)
                     .map_err(|e| MembershipError::Failed(e.to_string()))?;
-                self.start_replica_locked(shared, &links, partition, false, &op)
+                self.start_replica_locked(shared, &links, partition, false, Some(prepared), &op)
                     .map_err(|e| MembershipError::Failed(e.to_string()))?;
                 Ok(NewGroupResult {
                     partition,
@@ -12520,12 +12918,20 @@ impl<A: App> GroupControl<A> {
             return Err(MembershipError::ShuttingDown);
         }
         let _ = self.slot_checked(partition)?;
-        if !shared.views.iter().any(|(n, _)| n == name) {
+        if shared.views.is_empty()
+            || (shared.views.iter().all(ViewEntry::is_named)
+                && !shared.views.iter().any(|v| v.matches_name(name)))
+        {
             return Err(MembershipError::Invalid(format!(
                 "no view named {name:?} is registered on this runtime"
             )));
         }
         let (first, peers) = self.view_rebuild_context(shared, partition)?;
+        if !shared.views.iter().any(|v| v.matches_name(name)) {
+            return Err(MembershipError::Invalid(format!(
+                "no view named {name:?} is registered on this runtime"
+            )));
+        }
         let seed = if first <= Lsn(1) {
             ViewSeed {
                 checkpoint: Lsn::ZERO,
@@ -12583,12 +12989,20 @@ impl<A: App> GroupControl<A> {
             return Err(MembershipError::ShuttingDown);
         }
         let _ = self.slot_checked(partition)?;
-        if !shared.views.iter().any(|(n, _)| n == name) {
+        if shared.views.is_empty()
+            || (shared.views.iter().all(ViewEntry::is_named)
+                && !shared.views.iter().any(|v| v.matches_name(name)))
+        {
             return Err(MembershipError::Invalid(format!(
                 "no view named {name:?} is registered on this runtime"
             )));
         }
         let (first, _) = self.view_rebuild_context(shared, partition)?;
+        if !shared.views.iter().any(|v| v.matches_name(name)) {
+            return Err(MembershipError::Invalid(format!(
+                "no view named {name:?} is registered on this runtime"
+            )));
+        }
         let min_cp = Lsn(first.0.saturating_sub(1));
         let mut seed = None;
         for _ in 0..8 {
@@ -13363,18 +13777,29 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
     let follower_inboxes: Vec<Arc<FollowerInbox<A>>> = (0..follower_threads)
         .map(|_| Arc::new(FollowerInbox::new()))
         .collect();
-    let has_sinks = !sinks.is_empty();
     let link_cfg = (!app.tables().is_empty()).then(|| TablesConfig::new(&cfg, &*app, &clock));
+    let loader_threads = if link_cfg.is_some() {
+        cfg.loaders.clamp(1, cfg.partitions as usize)
+    } else {
+        0
+    };
+    let loader_inboxes: Vec<Arc<LoaderInbox<A>>> = (0..loader_threads)
+        .map(|_| Arc::new(LoaderInbox::new()))
+        .collect();
     let mut loader_parts = Vec::new();
     let mut slot_inits: Vec<SlotInit<A, H>> = Vec::with_capacity(cfg.partitions as usize);
-    let mut any_empty = false;
+    let mut any_active_started = false;
     let mut seen_sinks = BTreeSet::new();
-    let mut view_stores: Vec<(String, Vec<SharedView>)> =
-        views.iter().map(|_| (String::new(), Vec::new())).collect();
-    let mut view_cells: Vec<(String, Vec<Option<Arc<RebuildableViewCell>>>)> = views
+    let view_stores: Arc<[ViewEntry]> = views
         .iter()
-        .map(|_| (String::new(), vec![None; cfg.partitions as usize]))
-        .collect();
+        .map(|_| ViewEntry::new(cfg.partitions))
+        .collect::<Vec<_>>()
+        .into();
+    let view_cells: Arc<[ViewCellEntry]> = views
+        .iter()
+        .map(|_| ViewCellEntry::new(cfg.partitions))
+        .collect::<Vec<_>>()
+        .into();
     let mut views_start = OpenedViewsStart::default();
     let gossip = GroupGossip::new(
         group.me,
@@ -13399,7 +13824,6 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             }
             let (tx, rx) = make_empty_slot(cfg.request_queue);
             let spawn = make_spawn_fn(hooks(partition), clone_hooks);
-            any_empty = true;
             slot_inits.push(SlotInit::Empty {
                 tx,
                 rx,
@@ -13434,7 +13858,6 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 }
                 let (tx, rx) = make_empty_slot(cfg.request_queue);
                 let spawn = make_spawn_fn(hooks(partition), clone_hooks);
-                any_empty = true;
                 slot_inits.push(SlotInit::Empty {
                     tx,
                     rx,
@@ -13479,7 +13902,6 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 }
                 let (tx, rx) = make_empty_slot(cfg.request_queue);
                 let spawn = make_spawn_fn(hooks(partition), clone_hooks);
-                any_empty = true;
                 slot_inits.push(SlotInit::Empty {
                     tx,
                     rx,
@@ -13645,7 +14067,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                             transfer,
                             gossip,
                         } = start_msg;
-                        if let Some(t) = shared.parts[partition as usize].tables.get() {
+                        if let Some(t) = shared.parts[partition as usize].tables() {
                             member.set_residency(t.residency());
                         }
                         let last_commit = replica.commit();
@@ -13896,14 +14318,8 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 &mut views_start,
                 &mut part_has_pin_capable,
             )?;
-            if view_stores[at].0.is_empty() {
-                view_stores[at].0 = view_name.clone();
-            }
-            view_stores[at].1.push(store.clone());
-            if view_cells[at].0.is_empty() {
-                view_cells[at].0 = view_name.clone();
-            }
-            view_cells[at].1[partition as usize] = Some(cell.clone());
+            view_stores[at].set_slot(partition, view_name.clone(), store.clone());
+            view_cells[at].set_cell(partition, view_name.clone(), cell.clone());
             let open_for_view = open.clone();
             let point_for_view = point.clone();
             let meta = ViewMeta::new(
@@ -13998,6 +14414,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                  reports held bytes"
             )));
         }
+        any_active_started = true;
         slot_inits.push(SlotInit::Active(Box::new(Opened {
             tx,
             inbox,
@@ -14014,15 +14431,10 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             origin,
         })));
     }
-    if any_empty && (!views.is_empty() || link_cfg.is_some() || has_sinks) {
-        return Err(RuntimeError::Config(
-            "starting a replication group with empty or retired partition slots is not supported \
-             when views, tables, or sinks are configured"
-                .to_string(),
-        ));
+    if sinks.is_empty() || any_active_started {
+        check_sink_caps(&cfg.max_follower_lag_bytes, &seen_sinks)?;
+        check_sink_modes(&cfg.sink_modes, &seen_sinks)?;
     }
-    check_sink_caps(&cfg.max_follower_lag_bytes, &seen_sinks)?;
-    check_sink_modes(&cfg.sink_modes, &seen_sinks)?;
 
     struct ActiveLaunch<A: App, H: Hooks<A>> {
         id: PartitionId,
@@ -14053,7 +14465,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 let _ = part.group.set(o.inbox.clone());
                 part.set_follower_lag(Some(o.lag));
                 if let Some(tables) = o.tables_shared {
-                    let _ = part.tables.set(tables);
+                    let _ = part.set_tables(Some(tables));
                 }
                 let disk = Arc::new(
                     DiskQueue::with_spin(group.disk_queue, cfg.disk_spin).with_meta(o.meta_dir),
@@ -14220,11 +14632,15 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         group: group.clone(),
         swept,
         follower_inboxes: follower_inboxes.clone(),
+        loader_inboxes: loader_inboxes.clone(),
+        tables_cfg: link_cfg,
+        view_makers: Mutex::new(views),
+        view_cells: view_cells.clone(),
+        sink_makers: Mutex::new(sinks),
         pins: pins.clone(),
         wanted,
         pin_stores,
         sync_io,
-        has_sinks,
         replicate_blobs,
         blob_cfg: blob_cfg_for_control,
         staging,
@@ -14358,7 +14774,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 }
             }
             PartOrigin::Unspawned(mut u) => {
-                if let Some(t) = shared.parts[partition].tables.get() {
+                if let Some(t) = shared.parts[partition].tables() {
                     u.member.set_residency(t.residency());
                 }
                 let last_commit = u.replica.commit();
@@ -14422,13 +14838,19 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             }
         }
     }
-    load::spawn(
+    load::spawn_with_inboxes(
         &lock(&runtime.lease),
         &shared,
         loader_parts,
+        &loader_inboxes,
         &mut runtime.workers,
     )
-    .map_err(thread)?;
+    .map_err(|err| {
+        for inbox in &follower_inboxes {
+            inbox.close();
+        }
+        thread(err)
+    })?;
     for (index, store) in blob_stores.into_iter().enumerate() {
         let shared = shared.clone();
         let handle = lock(&runtime.lease)
@@ -14511,7 +14933,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         let shared_for_views = shared.clone();
         let links_for_views = links.clone();
         let exchange_for_views = view_exchange.clone();
-        let cells_for_views = Arc::new(view_cells);
+        let cells_for_views = view_cells;
         let pub_for_views = published_node.clone();
         let cluster_for_views = group.cluster_id;
         let me_for_views = group.me;
@@ -15838,10 +16260,9 @@ mod tests {
     fn ask_for_view(view: CountedView, min_checkpoint: Lsn) -> (u64, u64, Vec<Bytes>) {
         let scans = view.scans.clone();
         let read_bytes = view.read_bytes.clone();
-        let cells: ViewCellMap = vec![(
-            "v".to_string(),
-            vec![Some(RebuildableViewCell::new(Box::new(view)))],
-        )];
+        let entry = ViewCellEntry::new(1);
+        entry.set_cell(0, "v".to_string(), RebuildableViewCell::new(Box::new(view)));
+        let cells = vec![entry];
         let links = SentFrames::default();
         let request = PeerViewExchange::encode_request(7, 0, 1, 5, min_checkpoint, "v").unwrap();
         PeerViewExchange::handle_request(
@@ -15960,10 +16381,9 @@ mod tests {
     fn a_view_responder_refuses_a_request_its_requester_no_longer_waits_for() {
         let view = counted_view(10, 100, 100);
         let scans = view.scans.clone();
-        let cells: ViewCellMap = vec![(
-            "v".to_string(),
-            vec![Some(RebuildableViewCell::new(Box::new(view)))],
-        )];
+        let entry = ViewCellEntry::new(1);
+        entry.set_cell(0, "v".to_string(), RebuildableViewCell::new(Box::new(view)));
+        let cells = vec![entry];
         let links = SentFrames::default();
         let request = PeerViewExchange::encode_request(7, 0, 1, 5, Lsn(1), "v").unwrap();
         PeerViewExchange::handle_request_by(

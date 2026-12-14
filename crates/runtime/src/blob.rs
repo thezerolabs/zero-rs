@@ -1116,6 +1116,7 @@ fn refusal(error: StoreError, retry_after_ms: u32) -> Refusal {
             return refusal;
         }
         StoreError::Io(_) | StoreError::Corrupt(_) => RefusalCode::Internal,
+        StoreError::NotHeld(_) => RefusalCode::Unavailable,
     };
     Refusal::new(code, error.to_string())
 }

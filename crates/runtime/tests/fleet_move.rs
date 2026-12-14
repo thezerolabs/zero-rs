@@ -1872,42 +1872,14 @@ fn moved_partition_view_rebuilds_on_target_and_source_forgets_cleanly() {
         })
     });
 
-    // Join node 3 as learner replacing backup `source_node` while `base == 0`, then
-    // restart node 3 with `BalancesProjection` attached so it tracks live commits as a learner.
+    // Start node 3 directly with `BalancesProjection` attached while partition 0
+    // is still unheld, verify `StoreError::NotHeld(0)` before join, and join live
+    // as learner replacing `source_node` without any intermediate restart.
     let l3 = bind_ephemeral();
     let addr3 = l3.local_addr().unwrap();
-    let links3 = Arc::new(TcpLinks::listen(3, l3, LinkConfig::default()).unwrap());
-    let mut cfg3 = GroupConfig::node(cluster_id, 3, SEED).with_peer_address(addr3.to_string());
-    cfg3.tune = small_log_quick;
-    let n3_boot = Runtime::builder(Ledger)
-        .partitions(1)
-        .configure(|c| c.snapshot_every = 8)
-        .storage(DirStorage::open(&dirs[3]).unwrap())
-        .group(cfg3, links3)
-        .start()
-        .unwrap();
-    let joined3 = n3_boot
-        .join(
-            0,
-            primary_rec,
-            LearnerMove {
-                replace: Some((source_node, 0)),
-            },
-        )
-        .unwrap();
-    let stint3 = joined3.stint;
-    wait_for("learner node 3 catches up to initial commits", || {
-        n3_boot
-            .members(0)
-            .ok()
-            .and_then(|pm| pm.active().cloned())
-            .is_some_and(|a| a.readable >= init_lsn2.0)
-    });
-    n3_boot.shutdown();
-
     let cut_n3 = Arc::new(AtomicBool::new(false));
     let links3_v: Arc<dyn PeerLinks> = Arc::new(GateLinks {
-        inner: TcpLinks::listen(3, rebind(addr3), LinkConfig::default()).unwrap(),
+        inner: TcpLinks::listen(3, l3, LinkConfig::default()).unwrap(),
         cut: cut_n3.clone(),
     });
     let mut cfg3_v = GroupConfig::node(cluster_id, 3, SEED).with_peer_address(addr3.to_string());
@@ -1925,11 +1897,38 @@ fn moved_partition_view_rebuilds_on_target_and_source_forgets_cleanly() {
         .group(cfg3_v, links3_v)
         .start()
         .unwrap();
+    let v_pre_join = n3
+        .handle()
+        .view("balances")
+        .expect("view handle available on unheld node");
+    assert!(!v_pre_join.held(0));
+    assert!(matches!(
+        v_pre_join.get(0, b"acct/alice"),
+        Err(zr_core::StoreError::NotHeld(0))
+    ));
+    assert!(matches!(
+        n3.rebuild_view(0, "balances"),
+        Err(MembershipError::NotHeld(0))
+    ));
+    let joined3 = n3
+        .join(
+            0,
+            primary_rec,
+            LearnerMove {
+                replace: Some((source_node, 0)),
+            },
+        )
+        .unwrap();
+    let stint3 = joined3.stint;
+    assert!(v_pre_join.held(0));
+    wait_for("learner node 3 catches up to initial commits", || {
+        n3.members(0)
+            .ok()
+            .and_then(|pm| pm.active().cloned())
+            .is_some_and(|a| a.readable >= init_lsn2.0)
+    });
     wait_for("learner node 3 view catches up to init_lsn2", || {
-        n3.handle()
-            .view("balances")
-            .and_then(|v| v.checkpoint(0).ok())
-            .is_some_and(|cp| cp >= init_lsn2)
+        v_pre_join.checkpoint(0).is_ok_and(|cp| cp >= init_lsn2)
     });
 
     // Cut learner node 3 and advance the cluster past snapshot + log release so
@@ -2103,20 +2102,23 @@ fn moved_partition_view_rebuilds_on_target_and_source_forgets_cleanly() {
         v_target.get(0, b"acct/dave").unwrap(),
         v_healthy.get(0, b"acct/dave").unwrap()
     );
+    let v_retired_src = nodes[source_idx]
+        .as_ref()
+        .unwrap()
+        .handle()
+        .view("balances")
+        .unwrap();
+    assert!(!v_retired_src.held(0));
     assert!(
-        nodes[source_idx]
-            .as_ref()
-            .unwrap()
-            .handle()
-            .view("balances")
-            .unwrap()
-            .get(0, b"acct/dave")
-            .unwrap()
-            .is_none(),
-        "retired forgotten source view must not advance onto post-move writes"
+        matches!(
+            v_retired_src.get(0, b"acct/dave"),
+            Err(zr_core::StoreError::NotHeld(0))
+        ),
+        "retired source view slot must detach and report StoreError::NotHeld(0)"
     );
 
-    // Restart retired forgotten source from disk alone -> boots cleanly as Retired+forgotten.
+    // Restart retired forgotten source from disk alone WITH the same view builder ->
+    // boots cleanly as Retired+forgotten and reports StoreError::NotHeld(0).
     nodes[source_idx].take().unwrap().shutdown();
     let l_src = rebind(addrs[source_idx]);
     let links_src = Arc::new(TcpLinks::listen(source_node, l_src, LinkConfig::default()).unwrap());
@@ -2127,9 +2129,21 @@ fn moved_partition_view_rebuilds_on_target_and_source_forgets_cleanly() {
         .partitions(1)
         .configure(|c| c.snapshot_every = 8)
         .storage(DirStorage::open(&dirs[source_idx]).unwrap())
+        .view(|_| {
+            Ok((
+                Box::new(BalancesProjection) as Box<dyn Projection<Ledger>>,
+                Box::new(MemViewStore::new()) as Box<dyn ViewStore>,
+            ))
+        })
         .group(cfg_src, links_src)
         .start()
         .unwrap();
+    let v_restarted_src = restarted_src.handle().view("balances").unwrap();
+    assert!(!v_restarted_src.held(0));
+    assert!(matches!(
+        v_restarted_src.get(0, b"acct/dave"),
+        Err(zr_core::StoreError::NotHeld(0))
+    ));
     assert!(matches!(
         restarted_src.members(0).unwrap().state,
         PartitionSlotState::Retired {

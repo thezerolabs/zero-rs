@@ -1437,6 +1437,7 @@ fn same_error(e: &StoreError) -> StoreError {
         StoreError::NotFound => StoreError::NotFound,
         StoreError::Invalid(detail) => StoreError::Invalid(detail.clone()),
         StoreError::Full(detail) => StoreError::Full(detail.clone()),
+        StoreError::NotHeld(partition) => StoreError::NotHeld(*partition),
     }
 }
 
