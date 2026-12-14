@@ -12,10 +12,10 @@ use bytes::Bytes;
 use zr_base::{CachePadded, DrrConfig, Histogram, Latency, SmallBytes, mpsc};
 use zr_cluster::MemoryStats;
 use zr_core::{
-    App, BlobRef, BlobStore, CodecError, Hooks, IdemDeriver, IdemKey, LogError, LogHalt, LogReader,
-    Lsn, OpenCut, PartitionId, PartitionRule, Partitioner, Position, Projection, Promise, Refusal,
-    RefusalCode, RoutingHash, Run, RunKind, Scrub, ScrubDamage, Sink, SinkEvent, SinkMode,
-    SnapshotStore, StateStore, StateVersion, StoreError, Timestamp, ViewStore,
+    App, BlobRef, BlobStore, CodecError, Hooks, IdemDeriver, IdemKey, LogAnchor, LogError, LogHalt,
+    LogReader, LogReaderFactory, Lsn, OpenCut, PartitionId, PartitionRule, Partitioner, Position,
+    Projection, Promise, Refusal, RefusalCode, RoutingHash, Run, RunKind, Scrub, ScrubDamage, Sink,
+    SinkEvent, SinkMode, SnapshotStore, StateStore, StateVersion, StoreError, Timestamp, ViewStore,
 };
 use zr_engine::{
     BlobPinFollower, BlobPins, CatchUpFollower, Core, Durability, Engine, EngineConfig,
@@ -43,6 +43,9 @@ use crate::group::{GroupConfig, GroupTimeNote};
 use crate::held::{Lease, Thread};
 use crate::links::{KeyPlacement, PeerLinks};
 use crate::load::{self, PartitionTables, SharedDeviceState, TablesConfig};
+use crate::observer::{
+    BoundedObserverTap, ObserverCatchUp, ObserverCatchUpDriver, ObserverConfig, StateCatchUpReader,
+};
 use crate::partition::Partition;
 use crate::priority_admission::PriorityAdmissionConfig;
 use crate::request::{CommandMeta, QueryMeta, Request, Stamped, Token};
@@ -533,6 +536,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         let mut senders = Vec::new();
         let mut stamps = Vec::new();
         let mut halts = Vec::new();
+        let mut log_reader_factories = Vec::with_capacity(cfg.partitions as usize);
         // The damage each partition's log kept at its open, which the
         // partition's snapshot covers: reported once the partitions are made.
         let mut covered = Vec::new();
@@ -738,6 +742,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             let OpenedPartMeta {
                 tx,
                 halt,
+                reader_factory,
                 first,
                 open_floor,
                 scrub,
@@ -778,6 +783,11 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
 
             // Subscriptions that catch up share a few readers of their own,
             // so that they never wait on a snapshot or a view (D273).
+            let factory = match reader_factory {
+                Some(factory) => factory,
+                None => shared_fallback_reader_factory(reader()?),
+            };
+            log_reader_factories.push(factory);
             open_readers.push(reader()?);
             let catch_up = (0..CATCH_UP_READERS)
                 .map(|_| reader())
@@ -1022,6 +1032,9 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         }
         for (part, lag) in parts.iter().zip(lag_tables) {
             part.set_follower_lag(Some(lag));
+        }
+        for (part, factory) in parts.iter().zip(log_reader_factories) {
+            part.set_log_reader(Some(factory));
         }
         // Each blob worker has a handle of its own onto the store, as many
         // as the store gives, up to `blob_workers`.
@@ -1305,6 +1318,7 @@ fn disk_open_error(err: DiskOpenError) -> RuntimeError {
 struct OpenedPartMeta<A: App> {
     tx: mpsc::Sender<Request<A>>,
     halt: Option<LogHalt>,
+    reader_factory: Option<LogReaderFactory>,
     first: Lsn,
     open_floor: (Lsn, u64, bool, Lsn),
     scrub: Option<Box<dyn Scrub>>,
@@ -1563,6 +1577,7 @@ fn open_partition_state<A: App, H: Hooks<A>>(
         let meta = OpenedPartMeta {
             tx,
             halt,
+            reader_factory: engine.reader_factory(),
             first,
             open_floor: (floor, hash, has_chain, engine.first_lsn()),
             scrub,
@@ -1619,6 +1634,7 @@ fn open_partition_state<A: App, H: Hooks<A>>(
     let meta = OpenedPartMeta {
         tx,
         halt,
+        reader_factory: engine.reader_factory(),
         first,
         open_floor: (floor, hash, has_chain, engine.first_lsn()),
         scrub,
@@ -2312,6 +2328,7 @@ impl<A: App> Runtime<A> {
                 pending.done.complete(ResidentExit::RuntimeShutdown);
             }
             part.clear_resident_port();
+            part.set_log_reader(None);
         }
         self.shared.workers_stop.store(true, Ordering::SeqCst);
         if let Some(ctrl) = self
@@ -3930,6 +3947,125 @@ impl<A: App> Handle<A> {
         live.allow_live = true;
         crate::dir_tools::backup_dir(src.as_ref(), dst.as_ref(), &live)
     }
+
+    /// Opens an off-thread [`LogReader`] for `partition`.
+    pub fn log_reader(&self, partition: PartitionId) -> Result<Box<dyn LogReader>, LogError> {
+        if self.shared.shutdown.load(Ordering::SeqCst) {
+            return Err(LogError::Stopped);
+        }
+        let Some(part) = self.shared.parts.get(partition as usize) else {
+            return Err(LogError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("partition {partition} does not exist"),
+            )));
+        };
+        if part.stopped.load(Ordering::SeqCst) {
+            return Err(LogError::Stopped);
+        }
+        let Some(factory) = part.log_reader() else {
+            return Err(LogError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!("partition {partition} does not expose an off-thread log reader"),
+            )));
+        };
+        factory()
+    }
+
+    /// Constructs a [`StateCatchUpReader`] scoped to `partition`.
+    pub fn observer_catch_up(
+        &self,
+        partition: PartitionId,
+    ) -> Result<StateCatchUpReader, LogError> {
+        let reader = self.log_reader(partition)?;
+        Ok(StateCatchUpReader::new(reader).with_partition(partition))
+    }
+
+    /// Constructs a multi-partition [`ObserverCatchUpDriver`] wiring a
+    /// per-partition [`StateCatchUpReader`] for every partition of this
+    /// runtime.
+    pub fn observer_driver(
+        &self,
+        tap: Arc<BoundedObserverTap>,
+        downstream: Arc<dyn WalObserver>,
+        cfg: ObserverConfig,
+    ) -> Result<ObserverCatchUpDriver, LogError> {
+        let mut catch_ups = Vec::with_capacity(self.partitions() as usize);
+        for partition in 0..self.partitions() {
+            let reader = self
+                .observer_catch_up(partition)?
+                .with_default_namespace(cfg.default_namespace);
+            catch_ups.push((
+                partition,
+                Box::new(reader) as Box<dyn ObserverCatchUp + Send>,
+            ));
+        }
+        Ok(ObserverCatchUpDriver::with_partitions(
+            tap, catch_ups, downstream, cfg,
+        ))
+    }
+}
+
+struct SharedFallbackReader(Arc<Mutex<Box<dyn LogReader>>>);
+
+impl LogReader for SharedFallbackReader {
+    fn last(&self) -> Lsn {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .last()
+    }
+
+    fn read(
+        &mut self,
+        from: Lsn,
+        max: usize,
+        visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+    ) -> Result<Lsn, LogError> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .read(from, max, visit)
+    }
+
+    fn release_before(&mut self, lsn: Lsn) -> Result<(), LogError> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .release_before(lsn)
+    }
+
+    fn first(&self) -> Option<Lsn> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .first()
+    }
+
+    fn held_bytes(&self, from: Lsn) -> Option<u64> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .held_bytes(from)
+    }
+
+    fn chain_hash_at(&mut self, lsn: Lsn) -> Result<Option<u64>, LogError> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .chain_hash_at(lsn)
+    }
+
+    fn anchor(&mut self, at: Lsn) -> Result<Option<LogAnchor>, LogError> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .anchor(at)
+    }
+}
+
+fn shared_fallback_reader_factory(reader: Box<dyn LogReader>) -> LogReaderFactory {
+    let shared = Arc::new(Mutex::new(reader));
+    Arc::new(move || Ok(Box::new(SharedFallbackReader(Arc::clone(&shared)))))
 }
 
 /// A view, for reading from any thread.

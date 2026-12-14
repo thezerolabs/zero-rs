@@ -9,6 +9,19 @@
 - `verify_dir`, `backup_dir`, `Runtime::backup`, and `restore_dir` now verify, back up, and restore `p<NNNN>/state` checkpoints and run files for `disk_state` applications, holding `DiskStore` checkpoint seal, intent, and run unlinking while `ReleaseHold` is active and sweeping deferred files once `ReleaseHold` drops (`zero-rs-runtime`, `zero-rs-state`, D-041-3).
 - Partition archives on snapshot-installed backups and newly joined members now reconcile gaps against the partition log's earliest retained position (`reader.first()` and `LogError::OutOfRange`), discard incomplete open `.part` staging segments before recording or coalescing a trailing gap, probe and install peer segments covering or straddling the right edge of a trailing unknown gap so live archiving and local WAL release resume immediately while earlier segments backfill in reverse order, serve evicted verified-remote segments to peers when a `SecondCopy` is configured, and report stalled log polling or exhausted background repairs via `ArchiveFollowerHealth::Stalled` and `Health::followers` (`zero-rs-archive`, `zero-rs-runtime`, D-041-4).
 - Partition archives now store closed segment metadata in a two-tier paged manifest (`manifest.zrm` holding at most 64 active tail entries `<= 7.4 KiB` plus copy-on-write 1,024-entry sealed `mpage-<first_lsn:020>-<last_lsn:020>.zrm` page files `<= 113 KiB`), automatically spilling `0.3.1` v1 manifests past 64 segments and scaling past `1,000,000` segments with `O(1)` per-close metadata I/O, `O(1)` second-copy upload and local eviction cursors, and local-only periodic 7-day scrubs by default (`ArchiveFollowerConfig::scrub_remote = false`, configurable via `with_scrub_remote(true)`), measured by `zr-bench archive-manifest` (`zero-rs-archive`, `zero-rs-runtime`, `zero-rs-client`, `zero-rs-bench`, D-041-5).
+- `CommittedDelta` and `ObserverEvent::ObserverLagged` now carry `partition: PartitionId`, `BoundedObserverTap` tracks lag latches and buffered counts per partition so a lagged partition drops only its own live pushes until its lag notice is polled while healthy partitions continue enqueuing, `StateCatchUpReader::with_partition` tags recovered deltas with their partition, `ObserverCatchUpDriver` and `ObserverWorker::spawn_partitions` catch up lagged partitions in fair round-robin order (extending catch-up targets when live deltas arrive mid-catch-up and reporting an error if an unregistered partition lags), and `Handle` exposes `log_reader`, `observer_catch_up`, and `observer_driver` backed by `Log::reader_factory` (`zero-rs-core`, `zero-rs-wal`, `zero-rs-engine`, `zero-rs-runtime`, D-041-6).
+
+#### Breaking API changes
+
+- **`zero-rs-archive`:**
+  - `zero-rs-archive::Manifest` gained `sealed`.
+- **`zero-rs-engine`:**
+  - `zero-rs-engine::CommittedDelta` gained `partition`.
+  - `zero-rs-engine::ObserverEvent::ObserverLagged` gained `partition`.
+- **`zero-rs-runtime`:**
+  - `zero-rs-runtime::ArchiveFollowerHealth` gained `Stalled`.
+  - `zero-rs-runtime::ObserverDrainStats` gained `delivered_through_by_partition` and no longer implements `Copy`.
+  - `zero-rs-runtime::ObserverStepOutcome` gained `partition` on `Delivered`, `LagEntered` and `CaughtUpBatch`.
 
 ## 0.4.0 — 2026-12-15
 
@@ -76,8 +89,6 @@
 
 #### Breaking API changes
 
-- **`zero-rs-archive`:**
-  - `zero-rs-archive::Manifest` gained `sealed`.
 - **`zero-rs-h1`:**
   - `zero-rs-h1::H1Config` gained `drain_time`.
 - **`zero-rs-h2`:**
@@ -96,11 +107,7 @@
   - `zero-rs-cluster::DeltaSyncConfig` gained `max_origins`, `max_peers` and `max_peer_cursors_total`.
   - `zero-rs-cluster::DeltaSyncStats` gained `origin_cursors_dropped`, `peers_refused` and `own_origin_refused`.
 - **`zero-rs-runtime`:**
-<<<<<<< HEAD
   - `zero-rs-runtime::GossipConfig` gained `max_nodes`.
-=======
-  - `zero-rs-runtime::ArchiveFollowerHealth` gained `Stalled`.
->>>>>>> 8b6aeacb (Reconcile archive gaps after snapshot install and report stalled archive followers)
   - `zero-rs-runtime::PartitionMigrationError` gained `ClockDrift`.
 - **`zero-rs-server`:**
   - `zero-rs-server::ServerConfig` gained `memory_reserve` and `quic_memory`.

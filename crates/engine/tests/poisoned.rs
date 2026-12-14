@@ -247,6 +247,7 @@ const CALLS: &[(&str, &str)] = &[
     ("subscribe_after_with", "refused"),
     ("close", "error"),
     ("reader", "error"),
+    ("reader_factory", "nothing"),
     ("set_time", "nothing"),
     ("wait", "nothing"),
     ("watch_fd", "nothing"),
@@ -383,6 +384,7 @@ fn every_later_call_is_refused<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)>
     // error
     assert!(matches!(e.close(), Err(LogError::Stopped)));
     assert!(matches!(e.reader(), Err(LogError::Stopped)));
+    assert!(e.reader_factory().is_none());
     let copy = Core::new(Arc::new(Moody), 0, 1024, 1 << 20);
     assert!(e.rebuild(copy).is_err());
     // nothing

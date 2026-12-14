@@ -3266,6 +3266,13 @@ impl Log for Wal {
         Ok(Box::new(WalReader::new(self.shared.clone())))
     }
 
+    fn reader_factory(&self) -> Option<zr_core::LogReaderFactory> {
+        let shared = self.shared.clone();
+        Some(Arc::new(move || {
+            Ok(Box::new(WalReader::new(shared.clone())))
+        }))
+    }
+
     /// Records where the log ends, so that the next open can take the end of
     /// the last segment, and the segment prepared after it, as they are
     /// instead of wiping and preparing them again (D201). Everything

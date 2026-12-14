@@ -130,6 +130,10 @@ pub struct Release {
     pub durable_through: Lsn,
 }
 
+/// Thread-safe factory producing fresh [`LogReader`] handles for a partition
+/// log from any thread without touching the writer thread.
+pub type LogReaderFactory = Arc<dyn Fn() -> Result<Box<dyn LogReader>, LogError> + Send + Sync>;
+
 /// An append-only log for one partition.
 ///
 /// The contract every backend keeps:
@@ -290,6 +294,14 @@ pub trait Log: Send + 'static {
     /// A reader for another thread: outbox, sinks and projections follow the
     /// log with one of these.
     fn reader(&self) -> Result<Box<dyn LogReader>, LogError>;
+
+    /// A thread-safe factory producing independent [`LogReader`] handles from
+    /// any thread without asking the log's writer thread, if supported.
+    ///
+    /// `None` by default.
+    fn reader_factory(&self) -> Option<LogReaderFactory> {
+        None
+    }
 
     /// Closes the log in a shutdown in order, once its last append is
     /// durable: nothing more will be appended, and every later append fails

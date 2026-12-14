@@ -7,7 +7,8 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use zr_core::{
-    Log, LogError, LogHalt, LogReader, Lsn, OpenCut, OpenDamage, Promise, Records, Scrub,
+    Log, LogError, LogHalt, LogReader, LogReaderFactory, Lsn, OpenCut, OpenDamage, Promise,
+    Records, Scrub,
 };
 
 /// Every record the engine has handed to the log, in order. Record `n` is at
@@ -149,6 +150,10 @@ impl Log for Tap {
 
     fn reader(&self) -> Result<Box<dyn LogReader>, LogError> {
         self.inner.reader()
+    }
+
+    fn reader_factory(&self) -> Option<LogReaderFactory> {
+        self.inner.reader_factory()
     }
 
     fn close(&mut self) -> Result<(), LogError> {

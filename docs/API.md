@@ -465,7 +465,7 @@ Source root: `crates/cluster/src/lib.rs` (149 public items).
 
 ## `zero-rs-core`
 
-Source root: `crates/core/src/lib.rs` (173 public items).
+Source root: `crates/core/src/lib.rs` (174 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -497,6 +497,7 @@ Source root: `crates/core/src/lib.rs` (173 public items).
 | `LogError` | enum | frozen | error enum (6 variants) |
 | `LogHalt` | struct | opaque | opaque struct (private fields) |
 | `LogReader` | trait | — | trait (3 required, 4 default) |
+| `LogReaderFactory` | type | — | type alias |
 | `Lsn` | struct | frozen | newtype/tuple value (1 pub field) |
 | `Mark` | struct | frozen | fixed value struct (2 pub fields) |
 | `Nanos` | type | — | type alias |
@@ -662,7 +663,7 @@ Source root: `crates/engine/src/lib.rs` (71 public items).
 | `CaughtUp` | enum | frozen | fixed enum (5 variants) |
 | `CausalCommand` | struct | frozen | fixed value struct (2 pub fields) |
 | `CommandMeta` | struct | frozen | fixed value struct (1 pub field) |
-| `CommittedDelta` | struct | frozen | fixed value struct (8 pub fields) |
+| `CommittedDelta` | struct | frozen | fixed value struct (9 pub fields) |
 | `Core` | struct | opaque | opaque struct (private fields) |
 | `DEFAULT_SPILL_THRESHOLD_BYTES` | const | — | constant |
 | `Delivery` | enum | frozen | fixed enum (3 variants) |
@@ -1490,7 +1491,7 @@ Source root: `crates/runtime/src/lib.rs` (378 public items).
 | `NowAdmission` | enum | frozen | fixed enum (2 variants) |
 | `ObserverCatchUpDriver` | struct | opaque | opaque struct (private fields) |
 | `ObserverConfig` | struct | frozen | config/options struct (4 pub fields); construct via `Default`/`new` |
-| `ObserverDrainStats` | struct | frozen | stats/report struct (4 pub fields); read via field access |
+| `ObserverDrainStats` | struct | frozen | stats/report struct (5 pub fields); read via field access |
 | `ObserverStepOutcome` | enum | frozen | fixed enum (4 variants) |
 | `ObserverWorker` | struct | opaque | opaque struct (private fields) |
 | `Origin` | struct | non_exhaustive | `#[non_exhaustive]` struct (3 pub fields) |

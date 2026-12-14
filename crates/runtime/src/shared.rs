@@ -9,7 +9,10 @@ use std::time::{Duration, Instant};
 
 use zr_base::{AtomicHistogram, CachePadded, Histogram, mpsc};
 use zr_cluster::{DecodeError, MAX_REPLICAS};
-use zr_core::{App, IdemDeriver, LogHalt, OpenCut, PartitionId, Partitioner, Refusal, RefusalCode};
+use zr_core::{
+    App, IdemDeriver, LogHalt, LogReaderFactory, OpenCut, PartitionId, Partitioner, Refusal,
+    RefusalCode,
+};
 use zr_engine::{BlobPins, SharedView};
 use zr_io::{Clock, Doorbell};
 
@@ -96,6 +99,9 @@ pub(crate) struct PartShared<A: App> {
     /// nothing more on the disk, even within the turn that call was in.
     /// Unset for a replica of a group, whose disk thread reads `left`.
     pub(crate) halt: OnceLock<LogHalt>,
+    /// Thread-safe factory producing independent [`zr_core::LogReader`] handles
+    /// for off-thread consumers such as [`crate::ObserverCatchUpDriver`].
+    pub(crate) log_reader: Mutex<Option<LogReaderFactory>>,
     /// A shutdown gave up waiting for the thread that runs the partition's
     /// followers, and left it running: once the call it is held in
     /// returns, it does no more for the partition. It releases none of the
@@ -165,6 +171,7 @@ impl<A: App> PartShared<A> {
             stall,
             left: AtomicBool::new(false),
             halt: OnceLock::new(),
+            log_reader: Mutex::new(None),
             followers_left: AtomicBool::new(false),
             resubmits: AtomicU64::new(0),
             resubmit_pause: AtomicU64::new(0),
@@ -270,6 +277,17 @@ impl<A: App> PartShared<A> {
     /// Replaces or clears the published follower lag table for this partition.
     pub(crate) fn set_follower_lag(&self, lag: Option<Arc<FollowerLagTable>>) {
         *lock(&self.follower_lag) = lag;
+    }
+
+    /// Replaces or clears the off-thread [`LogReaderFactory`] for this
+    /// partition.
+    pub(crate) fn set_log_reader(&self, factory: Option<LogReaderFactory>) {
+        *lock(&self.log_reader) = factory;
+    }
+
+    /// Returns a cloned [`LogReaderFactory`] for this partition, if registered.
+    pub(crate) fn log_reader(&self) -> Option<LogReaderFactory> {
+        lock(&self.log_reader).clone()
     }
 
     /// Reads the current follower lag snapshot without holding the slot lock
