@@ -9,12 +9,12 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Metric | Count |
 |---|---:|
 | Published crates | 32 |
-| Externally visible public items | 3045 |
+| Externally visible public items | 3051 |
 | Public `enum` types | 373 |
-| Public `struct` types with public fields | 634 |
+| Public `struct` types with public fields | 635 |
 | Decisions — `non_exhaustive` (enums & public-field structs) | 159 |
 | Decisions — `private-constructor` (public-field structs) | 6 |
-| Decisions — `frozen` (enums & public-field structs) | 842 |
+| Decisions — `frozen` (enums & public-field structs) | 843 |
 | Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 438 |
 
 ## Stability Rules
@@ -979,7 +979,7 @@ Source root: `protocols/http/src/lib.rs` (25 public items).
 
 ## `zero-rs-io`
 
-Source root: `crates/io/src/lib.rs` (332 public items).
+Source root: `crates/io/src/lib.rs` (334 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -1284,9 +1284,11 @@ Source root: `crates/io/src/lib.rs` (332 public items).
 | `shm::recv_fds` | fn | — | function |
 | `shm::send_fds` | fn | — | function |
 | `system::Stop` | struct | opaque | opaque struct (private fields) |
+| `system::disk_space` | fn | — | function |
 | `system::free_bytes` | fn | — | function |
 | `system::on_stop` | fn | — | function |
 | `system::set_busy_poll` | fn | — | function |
+| `system::total_bytes` | fn | — | function |
 | `system::wait_readable` | fn | — | function |
 | `system::wait_writable` | fn | — | function |
 | `thread::CoreSet` | struct | opaque | opaque struct (private fields) |
@@ -1373,7 +1375,7 @@ Source root: `protocols/mqtt/src/lib.rs` (24 public items).
 
 ## `zero-rs-runtime`
 
-Source root: `crates/runtime/src/lib.rs` (378 public items).
+Source root: `crates/runtime/src/lib.rs` (381 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -1415,6 +1417,8 @@ Source root: `crates/runtime/src/lib.rs` (378 public items).
 | `DEFAULT_OBSERVER_RING_CAPACITY` | const | — | constant |
 | `DEFAULT_TICK_BUDGET` | const | — | constant |
 | `DEFAULT_VIEW_PIN_BYTES` | const | — | constant |
+| `DEFAULT_WATERMARK_EVICT_TARGET_PCT` | const | — | constant |
+| `DEFAULT_WATERMARK_POLL_INTERVAL` | const | — | constant |
 | `DeviceBudgetBusy` | enum | frozen | fixed enum (2 variants) |
 | `DeviceReadPermit` | struct | opaque | opaque struct (private fields) |
 | `DeviceTransferConfig` | struct | frozen | config/options struct (7 pub fields); construct via `Default`/`new` |
@@ -1450,7 +1454,7 @@ Source root: `crates/runtime/src/lib.rs` (378 public items).
 | `GroupTimeNote` | struct | frozen | fixed value struct (4 pub fields) |
 | `HandOffs` | struct | frozen | fixed value struct (15 pub fields) |
 | `Handle` | struct | opaque | opaque struct (private fields) |
-| `Health` | struct | non_exhaustive | `#[non_exhaustive]` struct (39 pub fields) |
+| `Health` | struct | non_exhaustive | `#[non_exhaustive]` struct (42 pub fields) |
 | `IDLE_POLL_EVERY` | const | — | constant |
 | `Inbound` | trait | — | trait (1 required, 4 default) |
 | `IngressCapConfig` | struct | frozen | config/options struct (2 pub fields); construct via `Default`/`new` |
@@ -1536,16 +1540,17 @@ Source root: `crates/runtime/src/lib.rs` (378 public items).
 | `RunBook` | struct | frozen | fixed value struct (2 pub fields) |
 | `RunEntry` | struct | frozen | fixed value struct (2 pub fields) |
 | `Runtime` | struct | opaque | opaque struct (private fields) |
-| `RuntimeConfig` | struct | frozen | config/options struct (56 pub fields); construct via `Default`/`new` |
+| `RuntimeConfig` | struct | frozen | config/options struct (57 pub fields); construct via `Default`/`new` |
 | `RuntimeError` | enum | frozen | error enum (10 variants) |
 | `RuntimeErrorCode` | enum | frozen | fixed enum (10 variants) |
 | `RuntimeErrorRow` | struct | frozen | fixed value struct (4 pub fields) |
+| `RuntimeWatermarkConfig` | struct | frozen | config/options struct (6 pub fields); construct via `Default`/`new` |
 | `STEP_COUNT` | const | — | constant; `cfg(feature = "latency-breakdown")` |
 | `STEP_NAMES` | const | — | constant; `cfg(feature = "latency-breakdown")` |
 | `ServeOutcome` | enum | frozen | fixed enum (4 variants) |
 | `Sleeps` | struct | frozen | fixed value struct (5 pub fields) |
 | `StepLatency` | struct | frozen | fixed value struct (6 pub fields); `cfg(feature = "latency-breakdown")` |
-| `Storage` | trait | — | trait (5 required, 9 default) |
+| `Storage` | trait | — | trait (5 required, 10 default) |
 | `Subscription` | struct | opaque | opaque struct (private fields) |
 | `SweepHoldEvalParams` | struct | frozen | fixed value struct (6 pub fields) |
 | `SweepHoldSink` | trait | — | trait (1 required, 0 default) |

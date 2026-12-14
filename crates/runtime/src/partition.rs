@@ -1224,9 +1224,25 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                 meta,
                 command,
             } => {
+                let at = *intake_now.get_or_insert_with(|| self.shared.clock.now());
+                if !self.engine.is_stopped() {
+                    let approx_bytes = 64u64
+                        .saturating_add(key.len() as u64)
+                        .saturating_add(principal.len() as u64)
+                        .saturating_add(tenant.len() as u64)
+                        .saturating_add(std::mem::size_of_val(&command) as u64);
+                    if let Err(refusal) = self.shared.check_client_write_watermark(approx_bytes) {
+                        self.deliver(
+                            Stamped::command(to, at),
+                            Outcome::Refused(refusal),
+                            None,
+                            &mut None,
+                        );
+                        return;
+                    }
+                }
                 let (idem, promise) = meta.unpack();
                 let promise = resolve_command_promise(promise, Promise::Durable);
-                let at = *intake_now.get_or_insert_with(|| self.shared.clock.now());
                 let stamped = Stamped::command(to, at);
                 self.mark(&stamped);
                 let caller = Caller::new(&key, &principal, &tenant);

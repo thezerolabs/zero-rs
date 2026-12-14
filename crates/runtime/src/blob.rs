@@ -1415,6 +1415,9 @@ fn work<A: App>(
         BlobJob::Store {
             to, tenant, data, ..
         } => {
+            if let Err(r) = shared.check_client_write_watermark(data.len() as u64) {
+                return (Some(Answer::Stored(to, Err(r))), None);
+            }
             let stored = guarded(|| store(&mut *blobs, &tenant, &data, || expiry(shared)));
             let (result, said) = match stored {
                 Ok(result) => (result.map(|(r, _)| r).map_err(|e| refusal(e, retry)), None),
@@ -1451,6 +1454,9 @@ fn work_group<A: App>(
             partition,
         } => {
             if let Some(r) = group.stop_refusal() {
+                return (Some(Answer::Stored(to, Err(r))), None);
+            }
+            if let Err(r) = shared.check_client_write_watermark(data.len() as u64) {
                 return (Some(Answer::Stored(to, Err(r))), None);
             }
             match guarded(|| {

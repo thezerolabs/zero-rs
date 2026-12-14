@@ -200,14 +200,32 @@ pub(crate) fn spawn<A: App>(lease: &Lease, shared: &Arc<Shared<A>>) -> std::io::
 
 fn run<A: App>(shared: &Shared<A>) {
     let stall_after = shared.cfg.stall_after;
-    let tick = tick(stall_after);
+    let stall_tick = tick(stall_after);
     let mut marked = vec![0; shared.parts.len()];
+    let wm_interval = shared
+        .storage_watermark
+        .as_ref()
+        .map(|wm| wm.poll_interval.max(MIN_TICK));
+    let mut next_wm_poll = wm_interval.map(|iv| Instant::now() + iv);
     while !shared.workers_stop.load(Ordering::SeqCst) {
         let now = Instant::now();
         for (part, marked) in shared.parts.iter().zip(&mut marked) {
             part.stall.look(now, stall_after, marked);
         }
-        std::thread::park_timeout(tick);
+        let mut sleep_for = stall_tick;
+        if let (Some(wm), Some(iv), Some(due)) =
+            (&shared.storage_watermark, wm_interval, next_wm_poll)
+        {
+            if now >= due {
+                let _ = wm.monitor.poll_source();
+                let next = Instant::now() + iv;
+                next_wm_poll = Some(next);
+                sleep_for = sleep_for.min(iv);
+            } else {
+                sleep_for = sleep_for.min(due.saturating_duration_since(now).max(MIN_TICK));
+            }
+        }
+        std::thread::park_timeout(sleep_for);
     }
 }
 

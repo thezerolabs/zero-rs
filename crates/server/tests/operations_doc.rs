@@ -382,6 +382,9 @@ fn every_health_entry_and_field_is_documented() {
         &health.command_latency,
         &health.blobs_whole,
         &health.blobs_wanted,
+        &health.storage_watermark,
+        &health.storage_watermark_evictions,
+        &health.storage_watermark_reclaimed_bytes,
     );
     let runtime_rs = read_workspace(root, "crates/runtime/src/runtime.rs");
     let health_fields = extract_pub_struct_fields(production_source(&runtime_rs), "Health");
