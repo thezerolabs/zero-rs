@@ -300,6 +300,25 @@ pub trait PeerLinks: Send + Sync + 'static {
         into.fill(Versions::RELEASED.highest());
     }
 
+    /// The version of the peer protocol the link to replica `node` speaks:
+    /// what [`versions`](Self::versions) writes for that replica.
+    ///
+    /// The default asks [`versions`](Self::versions) for a slice that
+    /// reaches `node`, so its cost grows with the node's number. Links that
+    /// keep a table of their peers, as [`TcpLinks`] does, answer with one
+    /// lookup, and links that wrap others hand the call on.
+    fn version(&self, node: u16) -> u16 {
+        let at = usize::from(node);
+        let mut few = [0u16; 16];
+        if at < few.len() {
+            self.versions(&mut few);
+            return few[at];
+        }
+        let mut all = vec![0u16; at + 1];
+        self.versions(&mut all);
+        all[at]
+    }
+
     /// Sets or changes the peer address of `node` (text `"host:port"`, at
     /// most 128 ASCII bytes), or drops `node`'s configured address when
     /// `address` is `None`.
@@ -4465,6 +4484,19 @@ impl PeerLinks for TcpLinks {
                     .map_or(fallback, |entry| entry.version.load(Ordering::Relaxed));
             }
         }
+    }
+
+    fn version(&self, node: u16) -> u16 {
+        if let Some(fast) = self.state.fast_versions.get(usize::from(node)) {
+            return fast.load(Ordering::Relaxed);
+        }
+        let table = read_lock(&self.state.peers);
+        table
+            .entries
+            .get(&node)
+            .map_or(self.cfg.versions.highest(), |entry| {
+                entry.version.load(Ordering::Relaxed)
+            })
     }
 
     fn peer(&self, node: u16, address: Option<&str>) {

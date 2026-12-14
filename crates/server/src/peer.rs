@@ -1012,6 +1012,10 @@ impl PeerLinks for TlsLinks {
         self.links.versions(into);
     }
 
+    fn version(&self, node: u16) -> u16 {
+        self.links.version(node)
+    }
+
     fn peer(&self, node: u16, address: Option<&str>) {
         self.links.peer(node, address);
     }

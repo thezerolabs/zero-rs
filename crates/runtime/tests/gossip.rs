@@ -624,6 +624,7 @@ fn malformed_oversized_cross_cluster_and_rate_limited_frames_rejected_safely() {
         table_interval_ns: 1_000_000_000,
         hint_flush_interval_ns: 10_000_000_000,
         push_max_payload_bytes: 64 * 1024,
+        ..GossipConfig::default()
     };
     let mut node = PlacementGossip::from_fleet(0, &fleet, Vec::new(), None, None, cfg).unwrap();
     let initial_version = node.table().version();
@@ -910,6 +911,118 @@ fn malformed_oversized_cross_cluster_and_rate_limited_frames_rejected_safely() {
     assert_eq!(relayed.nodes(), &[n_v2]);
 }
 
+/// A push from node 1 that carries `entries` and `nodes`.
+fn push_of(cluster_id: u64, entries: &[&Entry], nodes: &[&NodeEntry]) -> Message {
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&0u32.to_le_bytes());
+    raw.extend_from_slice(&u32::MAX.to_le_bytes());
+    put_var(&mut raw, 0);
+    put_var(&mut raw, entries.len() as u64);
+    for e in entries {
+        put_var(&mut raw, e.bytes().len() as u64);
+        raw.extend_from_slice(e.bytes());
+    }
+    put_var(&mut raw, nodes.len() as u64);
+    for n in nodes {
+        put_var(&mut raw, n.bytes().len() as u64);
+        raw.extend_from_slice(n.bytes());
+    }
+    let payload = Bytes::from(raw);
+    Message::new(cluster_id, 0, 1, 0, Body::GossipPush { payload })
+}
+
+fn marks(node: NodeId, version: u64) -> NodeEntry {
+    NodeEntry::new(node, version, 0, false, true, Vec::new()).unwrap()
+}
+
+#[test]
+fn node_entries_are_kept_for_link_peers_and_named_members_and_pruned_after() {
+    let table = Table::new(2).unwrap();
+    let mut node =
+        PlacementGossip::new(0, 5, RoutingSeed::NONE, table, GossipConfig::default()).unwrap();
+    let own_p0 = make_entry(0, 0, 1, Some(1), Some(0), &[0, 1, 2]);
+    node.note_own_partition(own_p0, &[1]).unwrap();
+
+    // Node 1 is a link peer, node 2 a member partition 0 names; nothing
+    // names node 7.
+    let (n1, n2, n7) = (marks(1, 1), marks(2, 1), marks(7, 1));
+    let out = node.handle_peer_message(&push_of(5, &[], &[&n1, &n2, &n7]), 1_000, &[1, 3]);
+    assert_eq!(out.rejected, None);
+    assert_eq!(out.adopted_nodes, vec![1, 2]);
+    assert!(node.table().node(7).is_none());
+    assert_eq!(node.stats().nodes_dropped_unknown, 1);
+    // What was dropped is not sent on.
+    assert_eq!(out.outbound.len(), 1);
+    let Body::GossipPush { ref payload } = out.outbound[0].message.body else {
+        panic!("expected a relayed push");
+    };
+    assert_eq!(Entries::decode(payload).unwrap().nodes(), &[n1, n2]);
+
+    // An entry of the same batch that names node 7 lets its entry in.
+    let p1 = make_entry(1, 0, 1, Some(1), Some(1), &[1, 2, 7]);
+    let out = node.handle_peer_message(&push_of(5, &[&p1], &[&n7]), 2_000, &[1, 3]);
+    assert_eq!(out.adopted_partitions, vec![1]);
+    assert_eq!(out.adopted_nodes, vec![7]);
+    assert_eq!(node.prune_nodes(&[1, 3]), 0);
+
+    // Partition 1 moves off node 7: nothing names it, and it is pruned. The
+    // link peer and the named member stay.
+    let version = node.table().version();
+    let p1_moved = make_entry(1, 0, 2, Some(1), Some(1), &[1, 2, 3]);
+    node.handle_peer_message(&push_of(5, &[&p1_moved], &[]), 3_000, &[1, 3]);
+    assert_eq!(node.prune_nodes(&[1, 3]), 1);
+    assert!(node.table().node(7).is_none());
+    assert!(node.table().node(1).is_some());
+    assert!(node.table().node(2).is_some());
+    assert_eq!(node.stats().nodes_pruned, 1);
+    assert!(node.table().version() > version + 1);
+    assert_eq!(node.prune_nodes(&[1, 3]), 0);
+
+    // A member that leaves the links and every partition's entry goes too.
+    let own_alone = make_entry(0, 0, 2, Some(1), Some(0), &[0, 1, 3]);
+    node.note_own_partition(own_alone, &[1]).unwrap();
+    assert_eq!(
+        node.prune_nodes(&[1, 3]),
+        0,
+        "partition 1 still names node 2"
+    );
+    let p1_again = make_entry(1, 0, 3, Some(1), Some(1), &[1, 3, 4]);
+    node.handle_peer_message(&push_of(5, &[&p1_again], &[]), 4_000, &[1, 3]);
+    assert_eq!(node.prune_nodes(&[1, 3]), 1);
+    assert!(node.table().node(2).is_none());
+}
+
+#[test]
+fn node_entries_stop_at_the_configured_limit() {
+    let cfg = GossipConfig {
+        max_nodes: 3,
+        ..GossipConfig::default()
+    };
+    let table = Table::new(1).unwrap();
+    let mut node = PlacementGossip::new(0, 5, RoutingSeed::NONE, table, cfg).unwrap();
+    node.note_own_node(marks(0, 1), false, &[]);
+    let peers = [1, 2, 3, 4];
+
+    let (n1, n2, n3, n4) = (marks(1, 1), marks(2, 1), marks(3, 1), marks(4, 1));
+    let out = node.handle_peer_message(&push_of(5, &[], &[&n1, &n2, &n3, &n4]), 1_000, &peers);
+    assert_eq!(out.adopted_nodes, vec![1, 2]);
+    assert_eq!(node.table().node_count(), 3);
+    assert_eq!(node.stats().nodes_dropped_at_limit, 2);
+    assert_eq!(node.stats().nodes_dropped_unknown, 0);
+
+    // A node that has an entry still takes a newer one at the limit.
+    let out = node.handle_peer_message(&push_of(5, &[], &[&marks(1, 2)]), 2_000, &peers);
+    assert_eq!(out.adopted_nodes, vec![1]);
+    assert_eq!(node.table().node(1).unwrap().entry().version(), 2);
+    assert_eq!(node.table().node_count(), 3);
+
+    // Once a node leaves the links, its place is free.
+    assert_eq!(node.prune_nodes(&[2, 3, 4]), 1);
+    let out = node.handle_peer_message(&push_of(5, &[], &[&n3]), 3_000, &[2, 3, 4]);
+    assert_eq!(out.adopted_nodes, vec![3]);
+    assert_eq!(node.table().node_count(), 3);
+}
+
 // ---------------------------------------------------------------------------
 // 5. Restart persistence, throttled fleet.hints flushes, and node mark pushes
 // ---------------------------------------------------------------------------
@@ -927,6 +1040,7 @@ fn restart_persistence_and_throttled_fleet_hints_round_trip() {
         table_interval_ns: 1_000_000_000,
         hint_flush_interval_ns: 10_000_000_000,
         push_max_payload_bytes: 64 * 1024,
+        ..GossipConfig::default()
     };
     let own_p0 = make_entry(0, 0, 2, Some(4), Some(0), &[0, 1, 2]);
     let mut node =

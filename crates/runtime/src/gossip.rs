@@ -11,6 +11,11 @@
 //!   primary corrections via [`PlacementGossip::correct_own_partition`], and
 //!   local node mark updates via [`PlacementGossip::note_own_node`], emitting
 //!   bounded [`Body::GossipPush`] messages to connected peers.
+//! * Keeps a node's entry only for this node, the peers it has links to and
+//!   the members its partitions' entries name, and for at most
+//!   [`GossipConfig::max_nodes`] nodes: an entry a peer sends for any other
+//!   node is dropped and counted, and [`PlacementGossip::prune_nodes`] drops
+//!   the entries of nodes that have left that set.
 //! * Repairs missed or dropped pushes via periodic and link-up
 //!   [`Body::GossipDigest`] / [`Body::GossipDiff`] exchanges using
 //!   [`Table::digest`], [`Table::answer`], and [`Table::back`], rate-limiting
@@ -31,8 +36,8 @@ use std::fmt::Write as _;
 use bytes::Bytes;
 use zr_cluster::{Body, Message};
 use zr_core::placement::{
-    Digest, Entries, Entry, MAX_ENTRY, Merged, NodeEntry, NodeId, NodeSlot, PlacementError, Slot,
-    Source, Table, USE_ADMIN, USE_CLIENT, USE_PEER, answer_limit, fnv1a64,
+    Digest, Entries, Entry, MAX_ENTRY, MAX_MEMBERS, Merged, NodeEntry, NodeId, NodeSlot,
+    PlacementError, Slot, Source, Table, USE_ADMIN, USE_CLIENT, USE_PEER, answer_limit, fnv1a64,
 };
 use zr_core::record::put_var;
 use zr_core::{Nanos, PartitionId, Refusal, RefusalCode, RefusalRoute, RoutingSeed};
@@ -53,6 +58,10 @@ pub const DEFAULT_HINT_FLUSH_INTERVAL_NS: Nanos = 10 * DEFAULT_TABLE_INTERVAL_NS
 /// Default maximum encoded byte size of a single outbound [`Body::GossipPush`]
 /// batch (64 KiB, well below [`Body::GOSSIP_MAX_PAYLOAD_BYTES`]).
 pub const DEFAULT_PUSH_MAX_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// Default of [`GossipConfig::max_nodes`]: the most nodes a placement table
+/// keeps an entry for.
+pub const DEFAULT_MAX_NODES: usize = 4_096;
 
 /// Minimum allowed byte cap for a push batch so any legal [`MAX_ENTRY`] entry
 /// always fits in a single frame.
@@ -78,6 +87,13 @@ pub struct GossipConfig {
     /// Maximum encoded payload length of one outbound [`Body::GossipPush`]
     /// frame (clamped to `MAX_ENTRY + 64..=Body::GOSSIP_MAX_PAYLOAD_BYTES`).
     pub push_max_payload_bytes: usize,
+    /// The most nodes the placement table keeps an entry for (default
+    /// [`DEFAULT_MAX_NODES`], 4,096; at least 1). At the limit an entry a
+    /// peer sends for one more node is dropped and counted in
+    /// [`GossipStats::nodes_dropped_at_limit`]. Set it above the number of
+    /// nodes in the fleet: a node whose entry is dropped is missing from
+    /// `/admin/placement`.
+    pub max_nodes: usize,
 }
 
 impl GossipConfig {
@@ -94,6 +110,7 @@ impl Default for GossipConfig {
             table_interval_ns: DEFAULT_TABLE_INTERVAL_NS,
             hint_flush_interval_ns: DEFAULT_HINT_FLUSH_INTERVAL_NS,
             push_max_payload_bytes: DEFAULT_PUSH_MAX_PAYLOAD_BYTES,
+            max_nodes: DEFAULT_MAX_NODES,
         }
     }
 }
@@ -139,6 +156,16 @@ pub struct GossipStats {
     pub hint_saves: u64,
     /// Failed `fleet.hints` flushes (reported to caller, never retried).
     pub hint_save_errors: u64,
+    /// Node entries a peer sent that were dropped because the node is not
+    /// this node, a peer it has a link to, or a member a partition's entry
+    /// names.
+    pub nodes_dropped_unknown: u64,
+    /// Node entries a peer sent that were dropped because the table already
+    /// keeps [`GossipConfig::max_nodes`] node entries.
+    pub nodes_dropped_at_limit: u64,
+    /// Node entries dropped from the table by [`PlacementGossip::prune_nodes`]
+    /// because their node had left the set of nodes the table keeps.
+    pub nodes_pruned: u64,
 }
 
 /// One outbound peer gossip [`Message`] addressed to a specific peer node.
@@ -461,6 +488,26 @@ fn dedup_target_peers(peers: &[NodeId], self_node: NodeId, exclude: Option<NodeI
     out
 }
 
+/// `peers`, rising, for a binary search.
+fn sorted_peers(peers: &[NodeId]) -> Vec<NodeId> {
+    let mut sorted = peers.to_vec();
+    sorted.sort_unstable();
+    sorted
+}
+
+/// How many of `table`'s partition entries name each node as a member.
+fn named_members(table: &Table) -> BTreeMap<NodeId, u32> {
+    let mut named = BTreeMap::new();
+    for p in 0..table.partitions() {
+        if let Some(slot) = table.get(p) {
+            for member in slot.entry().members() {
+                *named.entry(member.node()).or_insert(0) += 1;
+            }
+        }
+    }
+    named
+}
+
 // ---------------------------------------------------------------------------
 // PlacementGossip state machine
 // ---------------------------------------------------------------------------
@@ -480,6 +527,8 @@ pub struct PlacementGossip {
     cluster_id: u64,
     routing_seed: RoutingSeed,
     table: Table,
+    /// How many of the table's partition entries name each node as a member.
+    named: BTreeMap<NodeId, u32>,
     held_partitions: BTreeSet<PartitionId>,
     cfg: GossipConfig,
     stats: GossipStats,
@@ -523,6 +572,7 @@ impl PlacementGossip {
             node_id,
             cluster_id: fleet.cluster_id,
             routing_seed: fleet.routing_seed,
+            named: named_members(&table),
             table,
             held_partitions,
             cfg,
@@ -553,6 +603,7 @@ impl PlacementGossip {
             node_id,
             cluster_id,
             routing_seed,
+            named: named_members(&table),
             table,
             held_partitions: BTreeSet::new(),
             cfg,
@@ -716,7 +767,7 @@ impl PlacementGossip {
         peers: &[NodeId],
     ) -> Result<(Merged, Vec<GossipOutbound>), PlacementError> {
         let partition = entry.partition();
-        let merged = self.table.write_own(entry)?;
+        let merged = self.change_slot(partition, |table| table.write_own(entry))?;
         self.held_partitions.insert(partition);
         self.record_merged(merged);
         let outbound = if merged == Merged::Adopted {
@@ -741,7 +792,7 @@ impl PlacementGossip {
         peers: &[NodeId],
     ) -> Result<(Merged, Vec<GossipOutbound>), PlacementError> {
         let partition = entry.partition();
-        let merged = self.table.correct(entry)?;
+        let merged = self.change_slot(partition, |table| table.correct(entry))?;
         self.held_partitions.insert(partition);
         self.record_merged(merged);
         let outbound = if merged == Merged::Adopted {
@@ -826,6 +877,11 @@ impl PlacementGossip {
     ///
     /// Rejects cross-cluster, self-originated, rate-limited, oversized, or
     /// malformed payloads cleanly without panicking.
+    ///
+    /// `peers` are the peers this node has links to. Relays go to them, and
+    /// a node's entry is merged only for one of them, for this node or for
+    /// a member that a partition's entry names, up to
+    /// [`GossipConfig::max_nodes`] nodes; any other is dropped and counted.
     pub fn handle_peer_message(
         &mut self,
         msg: &Message,
@@ -882,7 +938,7 @@ impl PlacementGossip {
             }
         };
         self.stats.pushes_received = self.stats.pushes_received.saturating_add(1);
-        let (relay_entries, relay_nodes) = self.apply_remote_entries(&batch, outcome);
+        let (relay_entries, relay_nodes) = self.apply_remote_entries(&batch, peers, outcome);
         if !relay_entries.is_empty() || !relay_nodes.is_empty() {
             outcome.outbound.extend(self.make_push_messages(
                 &relay_entries,
@@ -990,7 +1046,7 @@ impl PlacementGossip {
             self.digest_resume.insert(from, diff.cut().unwrap_or(0));
         }
 
-        let (relay_entries, relay_nodes) = self.apply_remote_entries(&diff, outcome);
+        let (relay_entries, relay_nodes) = self.apply_remote_entries(&diff, peers, outcome);
 
         if let Some(back) = back
             && (!back.entries().is_empty() || !back.nodes().is_empty())
@@ -1016,9 +1072,15 @@ impl PlacementGossip {
         }
     }
 
+    /// Merges what a peer sent. A partition's entry is merged as it comes. A
+    /// node's entry is merged only if the node is one the table keeps (see
+    /// [`Self::keeps_node`]) and, for a node without an entry yet, only below
+    /// [`GossipConfig::max_nodes`]; any other is dropped and counted, and so
+    /// is not sent on.
     fn apply_remote_entries(
         &mut self,
         batch: &Entries,
+        peers: &[NodeId],
         outcome: &mut GossipHandleOutcome,
     ) -> (Vec<Entry>, Vec<NodeEntry>) {
         let mut adopted_parts = BTreeSet::new();
@@ -1034,7 +1096,7 @@ impl PlacementGossip {
                 self.stats.conflicts = self.stats.conflicts.saturating_add(1);
                 outcome.conflicts.push(p);
             }
-            match self.table.merge(entry.clone(), Source::Sent) {
+            match self.change_slot(p, |table| table.merge(entry.clone(), Source::Sent)) {
                 Ok(merged) => {
                     self.record_merged(merged);
                     if merged == Merged::Adopted {
@@ -1048,7 +1110,22 @@ impl PlacementGossip {
             }
         }
 
+        // The partitions' entries are merged first, so a node that one of
+        // this batch's entries names for the first time is kept.
+        let linked = sorted_peers(if batch.nodes().is_empty() { &[] } else { peers });
+        let max_nodes = self.cfg.max_nodes.max(1);
         for node_entry in batch.nodes() {
+            let node = node_entry.node();
+            if !self.keeps_node(node, &linked) {
+                self.stats.nodes_dropped_unknown =
+                    self.stats.nodes_dropped_unknown.saturating_add(1);
+                continue;
+            }
+            if self.table.node(node).is_none() && self.table.node_count() >= max_nodes {
+                self.stats.nodes_dropped_at_limit =
+                    self.stats.nodes_dropped_at_limit.saturating_add(1);
+                continue;
+            }
             let marks_changed = node_marks_changed(
                 self.table.node(node_entry.node()).map(NodeSlot::entry),
                 node_entry,
@@ -1082,6 +1159,68 @@ impl PlacementGossip {
         }
 
         (relay_entries, relay_nodes)
+    }
+
+    /// Whether the table keeps an entry for `node`: this node, a peer this
+    /// node has a link to (`linked`, sorted), or a member that one of the
+    /// table's partition entries names.
+    fn keeps_node(&self, node: NodeId, linked: &[NodeId]) -> bool {
+        node == self.node_id
+            || self.named.contains_key(&node)
+            || linked.binary_search(&node).is_ok()
+    }
+
+    /// Makes one change to partition `partition`'s slot, and keeps the count
+    /// of the members the partitions' entries name in step with it.
+    fn change_slot(
+        &mut self,
+        partition: PartitionId,
+        change: impl FnOnce(&mut Table) -> Result<Merged, PlacementError>,
+    ) -> Result<Merged, PlacementError> {
+        let mut before = [0; MAX_MEMBERS];
+        let mut held = 0;
+        if let Some(slot) = self.table.get(partition) {
+            for member in slot.entry().members().iter().take(MAX_MEMBERS) {
+                before[held] = member.node();
+                held += 1;
+            }
+        }
+        let merged = change(&mut self.table)?;
+        if merged != Merged::Adopted {
+            return Ok(merged);
+        }
+        if let Some(slot) = self.table.get(partition) {
+            for member in slot.entry().members().iter().take(MAX_MEMBERS) {
+                *self.named.entry(member.node()).or_insert(0) += 1;
+            }
+        }
+        for node in &before[..held] {
+            if let Some(count) = self.named.get_mut(node) {
+                *count -= 1;
+                if *count == 0 {
+                    self.named.remove(node);
+                }
+            }
+        }
+        Ok(merged)
+    }
+
+    /// Drops the entry of every node the table no longer keeps: a node that
+    /// is neither this node, nor one of `peers` (the peers this node has
+    /// links to), nor a member that a partition's entry names. Returns how
+    /// many it dropped, and counts them in [`GossipStats::nodes_pruned`].
+    ///
+    /// A node's entry is merged only while the node is in that set, and a
+    /// node leaves it when its link goes and the last partition entry that
+    /// named it is replaced. The runtime calls this once per `table_interval`.
+    pub fn prune_nodes(&mut self, peers: &[NodeId]) -> usize {
+        let linked = sorted_peers(peers);
+        let (me, named) = (self.node_id, &self.named);
+        let dropped = self.table.retain_nodes(|node| {
+            node == me || named.contains_key(&node) || linked.binary_search(&node).is_ok()
+        });
+        self.stats.nodes_pruned = self.stats.nodes_pruned.saturating_add(dropped as u64);
+        dropped
     }
 
     fn record_merged(&mut self, merged: Merged) {

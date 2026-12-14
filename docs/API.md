@@ -10,6 +10,7 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 |---|---:|
 | Published crates | 32 |
 | Externally visible public items | 3015 |
+| Externally visible public items | 3013 |
 | Public `enum` types | 373 |
 | Public `struct` types with public fields | 631 |
 | Decisions — `non_exhaustive` (enums & public-field structs) | 158 |
@@ -1343,7 +1344,7 @@ Source root: `protocols/mqtt/src/lib.rs` (24 public items).
 
 ## `zero-rs-runtime`
 
-Source root: `crates/runtime/src/lib.rs` (377 public items).
+Source root: `crates/runtime/src/lib.rs` (378 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -1410,11 +1411,11 @@ Source root: `crates/runtime/src/lib.rs` (377 public items).
 | `FollowerKind` | enum | frozen | fixed enum (4 variants) |
 | `FollowerLag` | struct | frozen | fixed value struct (8 pub fields) |
 | `ForgetResult` | struct | frozen | fixed value struct (4 pub fields) |
-| `GossipConfig` | struct | frozen | config/options struct (3 pub fields); construct via `Default`/`new` |
+| `GossipConfig` | struct | frozen | config/options struct (4 pub fields); construct via `Default`/`new` |
 | `GossipDropReason` | enum | frozen | fixed enum (7 variants) |
 | `GossipHandleOutcome` | struct | frozen | fixed value struct (5 pub fields) |
 | `GossipOutbound` | struct | frozen | fixed value struct (2 pub fields) |
-| `GossipStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (18 pub fields) |
+| `GossipStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (21 pub fields) |
 | `GroupConfig` | struct | private-constructor | constructor-built (22 pub fields, 5 private fields) |
 | `GroupStats` | struct | frozen | stats/report struct (2 pub fields); read via field access |
 | `GroupTimeNote` | struct | frozen | fixed value struct (4 pub fields) |
@@ -1480,7 +1481,7 @@ Source root: `crates/runtime/src/lib.rs` (377 public items).
 | `PathCounts` | struct | frozen | fixed value struct (4 pub fields) |
 | `PeerFetchOutcome` | enum | frozen | fixed enum (5 variants) |
 | `PeerFetchTarget` | struct | frozen | fixed value struct (4 pub fields) |
-| `PeerLinks` | trait | — | trait (4 required, 5 default) |
+| `PeerLinks` | trait | — | trait (4 required, 6 default) |
 | `PlacementGossip` | struct | opaque | opaque struct (private fields) |
 | `PlacementSnapshot` | struct | frozen | fixed value struct (7 pub fields) |
 | `PollMode` | enum | frozen | fixed enum (2 variants) |
@@ -1582,6 +1583,7 @@ Source root: `crates/runtime/src/lib.rs` (377 public items).
 | `fleet::seed_placement_table` | fn | — | function |
 | `fleet::write_fleet_block` | fn | — | function |
 | `gossip::DEFAULT_HINT_FLUSH_INTERVAL_NS` | const | — | constant |
+| `gossip::DEFAULT_MAX_NODES` | const | — | constant |
 | `gossip::DEFAULT_PUSH_MAX_PAYLOAD_BYTES` | const | — | constant |
 | `gossip::DEFAULT_TABLE_INTERVAL_NS` | const | — | constant |
 | `gossip::build_unheld_refusal` | fn | — | function |

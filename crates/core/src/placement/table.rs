@@ -156,6 +156,27 @@ impl Table {
         self.nodes.values()
     }
 
+    /// How many nodes have a slot.
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Drops the slot of every node `keep` says no to, and returns how many
+    /// it dropped. The table's version rises by one if it dropped any, so
+    /// that what was saved of the table is known to be behind it.
+    ///
+    /// A table merges whatever node entry it is handed; its user decides
+    /// which nodes belong to the fleet, and drops the others with this.
+    pub fn retain_nodes(&mut self, mut keep: impl FnMut(NodeId) -> bool) -> usize {
+        let before = self.nodes.len();
+        self.nodes.retain(|&node, _| keep(node));
+        let dropped = before - self.nodes.len();
+        if dropped > 0 {
+            self.version += 1;
+        }
+        dropped
+    }
+
     /// Takes `entry` if it outranks the slot's. At equal bytes the slot keeps
     /// the higher of the two sources, and says [`Merged::Raised`] if that is
     /// the new one. Refused if the partition is outside the table.

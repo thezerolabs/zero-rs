@@ -1402,30 +1402,16 @@ fn record_to_placement_entry(
     .ok()
 }
 
-/// Queries the negotiated peer-protocol version for any valid node id
-/// (`0..65_534`), using a zero-allocation stack slice for nodes `< MAX_REPLICAS`
-/// and falling back to an exact-length slice for higher fleet node ids.
+/// The peer-protocol version the link to `peer` speaks, for any valid node
+/// id (`0..65_534`): one [`PeerLinks::version`] call, whose cost on the
+/// runtime's links does not grow with the node's number.
 fn peer_version<L: PeerLinks + ?Sized>(links: &L, peer: u16) -> u16 {
-    let idx = usize::from(peer);
-    if idx < usize::from(MAX_REPLICAS) {
-        let mut versions = [0u16; MAX_REPLICAS as usize];
-        links.versions(&mut versions);
-        let v = versions[idx];
-        if v != 0 {
-            return v;
-        }
-        return Versions::RELEASED.highest();
-    }
     if peer == NO_NODE {
         return Versions::RELEASED.highest();
     }
-    let mut versions = vec![0u16; idx + 1];
-    links.versions(&mut versions);
-    let v = versions[idx];
-    if v != 0 {
-        v
-    } else {
-        Versions::RELEASED.highest()
+    match links.version(peer) {
+        0 => Versions::RELEASED.highest(),
+        version => version,
     }
 }
 
@@ -1542,6 +1528,12 @@ impl GroupGossip {
         true
     }
 
+    /// The peers this node has links to, rising: those the address book
+    /// has given the links, and the fixed formation's replicas. They are the
+    /// only nodes gossip is sent to and the only ones this node reports as
+    /// unheard. What the placement table names is not among them unless it
+    /// is one of these: the table holds what peers sent, and the links
+    /// would drop a message to a node they have no address for.
     fn known_peers_locked(&self, gossip: &PlacementGossip) -> Vec<u16> {
         let me = gossip.node_id();
         let mut peers = BTreeSet::new();
@@ -1553,21 +1545,6 @@ impl GroupGossip {
         for node in 0..self.static_replicas {
             if node != me && node != NO_NODE {
                 peers.insert(node);
-            }
-        }
-        for p in 0..gossip.partitions() {
-            if let Some(slot) = gossip.table().get(p) {
-                for m in slot.entry().members() {
-                    if m.node() != me && m.node() != NO_NODE {
-                        peers.insert(m.node());
-                    }
-                }
-            }
-        }
-        for slot in gossip.table().nodes() {
-            let n = slot.entry().node();
-            if n != me && n != NO_NODE {
-                peers.insert(n);
             }
         }
         peers.into_iter().collect()
@@ -1696,6 +1673,7 @@ impl GroupGossip {
             let mut gossip = lock(&self.inner);
             let me = gossip.node_id();
             let peers = self.known_peers_locked(&gossip);
+            gossip.prune_nodes(&peers);
             let mut unheard = Vec::new();
             if check_unheard {
                 for &peer in &peers {
@@ -14514,6 +14492,8 @@ pub(crate) fn answer_copy<A: App>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use zr_core::Records;
     use zr_io::{SimClock, SimDisk};
     use zr_wal::{SuperblockState, encode_batch};
@@ -15376,6 +15356,162 @@ mod tests {
 
         queue.stop();
         handle.join().unwrap();
+    }
+
+    /// Links that record what the placement gossip sends and how it asks for
+    /// a peer's version.
+    #[derive(Default)]
+    struct CountingLinks {
+        sent: Mutex<Vec<(u16, Bytes)>>,
+        longest_versions: AtomicUsize,
+        version_reads: AtomicUsize,
+    }
+
+    impl PeerLinks for CountingLinks {
+        fn start(&self, _inbound: Arc<dyn Inbound>) -> io::Result<()> {
+            Ok(())
+        }
+        fn cluster(&self, _cluster_id: u64) -> Result<(), u64> {
+            Ok(())
+        }
+        fn send(&self, to: u16, _version: u16, message: Bytes) -> bool {
+            lock(&self.sent).push((to, message));
+            true
+        }
+        fn versions(&self, into: &mut [u16]) {
+            self.longest_versions
+                .fetch_max(into.len(), Ordering::Relaxed);
+            into.fill(Versions::RELEASED.highest());
+        }
+        fn version(&self, _node: u16) -> u16 {
+            self.version_reads.fetch_add(1, Ordering::Relaxed);
+            Versions::RELEASED.highest()
+        }
+        fn stop(&self) {}
+    }
+
+    #[test]
+    fn gossip_keeps_only_named_nodes_and_pushes_to_link_peers_only() {
+        const TAG_GOSSIP_PUSH: u8 = 20;
+        // A link peer with a high node number.
+        const FAR: u16 = 65_200;
+        let mk = |node: u16, addr: &str| {
+            ClusterMember::new(
+                node,
+                0,
+                vec![MemberAddress::new(AddressUse::Peer, addr).unwrap()],
+            )
+            .unwrap()
+        };
+        let record = GroupRecord::formation(
+            Members::from_vec(vec![
+                mk(0, "127.0.0.1:7000"),
+                mk(1, "127.0.0.1:7001"),
+                mk(FAR, "127.0.0.1:7002"),
+            ])
+            .unwrap(),
+        );
+        let book = Arc::new(AddressBook::new(0, 1, Some("127.0.0.1:7000".to_string())));
+        book.seed_from_record(0, &record);
+        let published = Arc::new(PublishedNode::new(0, 9, 1, Vec::new()));
+        let started: Nanos = 1_000_000_000;
+        let gossip = GroupGossip::new(
+            0,
+            9,
+            1,
+            RoutingSeed::NONE,
+            2,
+            GossipConfig::default(),
+            book,
+            published,
+            started,
+        )
+        .unwrap();
+        gossip.seed_partition(0, &record, 1, Some(0));
+        let links = CountingLinks::default();
+
+        // Peer 1 pushes 65,000 entries for nodes that no partition and no
+        // link names.
+        let unknown: u32 = 65_000;
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&u32::MAX.to_le_bytes());
+        zr_core::record::put_var(&mut payload, 0);
+        zr_core::record::put_var(&mut payload, 0);
+        zr_core::record::put_var(&mut payload, u64::from(unknown));
+        for i in 0..unknown {
+            let entry = NodeEntry::new(16 + i as u16, 1, 0, false, true, Vec::new()).unwrap();
+            zr_core::record::put_var(&mut payload, entry.bytes().len() as u64);
+            payload.extend_from_slice(entry.bytes());
+        }
+        assert!(payload.len() <= Body::GOSSIP_MAX_PAYLOAD_BYTES);
+        let push = Message::new(
+            9,
+            0,
+            1,
+            0,
+            Body::GossipPush {
+                payload: Bytes::from(payload),
+            },
+        );
+        gossip.handle_inbound(&push, started, &links);
+
+        let mut problems = Vec::new();
+
+        // The table keeps a node's entry only for this node, its link peers
+        // and the members its partitions' entries name.
+        let kept: Vec<u16> = gossip.snapshot().nodes.iter().map(|n| n.node).collect();
+        if kept.iter().any(|node| ![0, 1, FAR].contains(node)) {
+            problems.push(format!("the table keeps {} node entries", kept.len()));
+        }
+
+        // The next push of this node's own entry goes once to each link peer.
+        lock(&links.sent).clear();
+        links.longest_versions.store(0, Ordering::Relaxed);
+        links.version_reads.store(0, Ordering::Relaxed);
+        gossip.set_draining(true);
+        gossip.maybe_tick_digest(
+            started + 2 * crate::gossip::DEFAULT_TABLE_INTERVAL_NS,
+            &links,
+        );
+        let sent = std::mem::take(&mut *lock(&links.sent));
+        let mut pushes: BTreeMap<u16, usize> = BTreeMap::new();
+        for (to, bytes) in &sent {
+            if bytes.first() == Some(&TAG_GOSSIP_PUSH) {
+                *pushes.entry(*to).or_insert(0) += 1;
+            }
+        }
+        if pushes.keys().copied().collect::<Vec<_>>() != vec![1, FAR]
+            || pushes.values().any(|&n| n != 1)
+        {
+            problems.push(format!(
+                "the own entry was pushed {} times to {} targets",
+                pushes.values().sum::<usize>(),
+                pushes.len()
+            ));
+        }
+
+        // Reading a target's version does not grow with its node number:
+        // one lookup for each message, and no slice that reaches the node.
+        let longest = links.longest_versions.load(Ordering::Relaxed);
+        if longest > usize::from(MAX_REPLICAS) + 1 {
+            problems.push(format!("a version was read from a slice of {longest}"));
+        }
+        let reads = links.version_reads.load(Ordering::Relaxed);
+        if reads != sent.len() {
+            problems.push(format!("{reads} version reads for {} messages", sent.len()));
+        }
+
+        // What was dropped is counted.
+        let stats = gossip.stats();
+        if stats.nodes_dropped_unknown != u64::from(unknown) {
+            problems.push(format!(
+                "{} entries counted as dropped",
+                stats.nodes_dropped_unknown
+            ));
+        }
+
+        assert!(problems.is_empty(), "{problems:?}");
     }
 
     #[derive(Default)]

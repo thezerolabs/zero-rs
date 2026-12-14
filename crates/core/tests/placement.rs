@@ -642,6 +642,31 @@ fn a_merge_of_equal_bytes_from_a_higher_source_says_the_source_rose_and_moves_no
 }
 
 #[test]
+fn retain_nodes_drops_the_named_slots_and_raises_the_version_once() {
+    let mut table = Table::new(1).unwrap();
+    for node in [2, 5, 9] {
+        table.merge_node(marks_of(node, 1, vec![]), Source::Sent);
+    }
+    assert_eq!(table.node_count(), 3);
+    let version = table.version();
+
+    assert_eq!(table.retain_nodes(|_| true), 0);
+    assert_eq!(table.version(), version);
+
+    assert_eq!(table.retain_nodes(|node| node == 5), 2);
+    assert_eq!(table.node_count(), 1);
+    assert!(table.node(5).is_some());
+    assert!(table.node(2).is_none());
+    assert_eq!(table.version(), version + 1);
+
+    // A dropped node's entry is taken again as any new one.
+    assert_eq!(
+        table.merge_node(marks_of(2, 1, vec![]), Source::Sent),
+        Merged::Adopted
+    );
+}
+
+#[test]
 fn node_entries_merge_by_version_then_counter() {
     let mut table = Table::new(1).unwrap();
     let first = NodeEntry::new(9, 1, 50, false, true, vec![]).unwrap();

@@ -351,6 +351,15 @@ impl PeerLinks for SimPeerLinks {
         }
     }
 
+    fn version(&self, node: u16) -> u16 {
+        let guard = self
+            .versions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let default_v = Versions::RELEASED.highest();
+        guard.get(usize::from(node)).copied().unwrap_or(default_v)
+    }
+
     fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
     }

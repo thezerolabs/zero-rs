@@ -1674,6 +1674,22 @@ partitions:
   following learned addresses, or pin an entry's correction count. Run plain
   peer links strictly on an isolated, trusted private network; use mutual TLS
   on peer and admin listeners everywhere else.
+- **Node entries are bounded:** a node keeps a node's placement entry only
+  for itself, its link peers and the members that partition entries name,
+  and for at most `GossipConfig::max_nodes` nodes (default 4,096;
+  `GroupConfig::with_gossip_config`). It sends placement gossip only to its
+  link peers. `Runtime::gossip_stats` counts what it drops:
+  `nodes_dropped_unknown` (an entry for a node outside that set),
+  `nodes_dropped_at_limit` (the table is at `max_nodes`) and `nodes_pruned`
+  (an entry dropped after its node left the set). `nodes_dropped_unknown`
+  rises for a short time while a replica joins or leaves, because its link
+  peers keep its entry and their own peers do not; a steady rise means a
+  peer keeps sending entries for nodes the fleet does not have. A rising
+  `nodes_dropped_at_limit` means the fleet has more nodes than `max_nodes`,
+  or a peer forges partition entries that name many nodes: raise `max_nodes`
+  above the fleet's node count in the first case. A node whose entry is
+  dropped is missing from `/admin/placement` on that node, with its
+  `draining`, `caught_up` and `unheard` marks.
 
 #### 8. Remedy for a placement entry pinned at the largest correction count
 

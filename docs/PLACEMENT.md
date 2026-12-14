@@ -240,6 +240,21 @@ strictly on trusted networks.
   every link peer except the sender, coalesced per peer over a 10 ms link tick.
   Receivers propagate only entries that rise, so floods terminate naturally.
   Node entries are pushed only when marks change, never on a timer.
+- **Targets.** Pushes and digests go only to link peers: the peers the
+  node's address book has given its links, and the fixed formation's
+  replicas. A node that the table names but the node has no link to is not a
+  target, and reading the protocol version of a target's link is one lookup.
+- **Node entries kept.** A node keeps a node's entry only for itself, for its
+  link peers and for the members its table's partition entries name, and for
+  at most `GossipConfig::max_nodes` nodes (default 4,096). A node entry that
+  a peer sends for any other node is dropped, counted
+  (`GossipStats::nodes_dropped_unknown`, or `nodes_dropped_at_limit` at the
+  limit) and not sent on. A partition's entries are merged before the node
+  entries of the same message, so an entry that names a new member lets that
+  member's node entry in. Every `table_interval` a node drops the entries of
+  nodes that have left that set (`nodes_pruned`). So `/admin/placement`
+  lists a node without replicas only on its link peers; `zr-ctl rebalance
+  --node` names such a node to the planner.
 - **Digest repair.** Every `table_interval` (default 1 s), a node sends a
   digest to one link peer in round-robin order, and also sends a digest
   immediately whenever a link comes up. The peer returns differing entries; the
