@@ -738,6 +738,12 @@ fn main() {
             .configure(|c| {
                 c.edges = options.edges;
                 c.pin_from = placement.edge_pin_from;
+                // Room in the part of the budget QUIC may take for every
+                // client with its streams and a request open; the defaults
+                // have room for about 111 for each GiB. That part is three
+                // eighths of the budget.
+                let each = c.quic.connection_memory() + 4 * c.quic.stream_memory();
+                c.memory_budget = c.memory_budget.max(clients.max(1) * each * 3);
             })
             .start()
             .expect("the server did not start");
