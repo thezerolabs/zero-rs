@@ -5893,7 +5893,7 @@ pub mod edge_turn {
     use mio::{Events, Interest, Poll, Waker};
     use zr_base::CachePadded;
     use zr_core::App;
-    use zr_gateway::{Budget, Charge, Checks};
+    use zr_gateway::{Charge, Checks};
     use zr_http::HttpBinding;
     use zr_io::SystemClock;
     #[cfg(feature = "latency-breakdown")]
@@ -6121,7 +6121,7 @@ pub mod edge_turn {
             }];
             let h1 = config.h1.clone();
             let h2 = config.h2.clone();
-            let budget = Budget::new(config.memory_budget);
+            let budget = config.budget();
             let pool_bytes = config.pool_bytes();
             let mut pool_charge = Charge::new();
             if pool_bytes > 0 && !pool_charge.hold(&budget, pool_bytes) {

@@ -253,8 +253,11 @@ pub struct SmtpCarrier {
     /// stored or decided.
     waiting: RequestId,
     /// What the carrier holds for the client between calls, charged to the
-    /// server's memory budget (D213, D242).
+    /// server's memory budget (D213, D242): its output.
     charge: Charge,
+    /// What it holds of what the client sent, charged as input, which
+    /// leaves the budget's reserve free.
+    input_charge: Charge,
     /// The server is shutting down while the gateway has a message. The
     /// client is told so once it has the reply to that message.
     leaving: bool,
@@ -308,6 +311,7 @@ impl SmtpCarrier {
             requests: 0,
             waiting: 0,
             charge: Charge::new(),
+            input_charge: Charge::new(),
             leaving: false,
         }
     }
@@ -1098,11 +1102,23 @@ impl SmtpCarrier {
         }
     }
 
-    /// The bytes the carrier holds for the client: the content of the
-    /// message being read, the command line so far, input kept while
-    /// reading is held back, and output the connection has not taken.
-    fn holds(&self) -> usize {
-        self.body.held() + self.lines.held() + self.carry.len() + self.out.pending()
+    /// The bytes the carrier holds of what the client sent: the content of
+    /// the message being read, the command line so far, and input kept
+    /// while reading is held back.
+    fn held_input(&self) -> usize {
+        self.body.held() + self.lines.held() + self.carry.len()
+    }
+
+    /// Makes the charges what the carrier holds: the output the
+    /// connection has not taken, and as input what the client sent.
+    /// Returns whether both fit.
+    fn charge_fits(&mut self, gateway: &dyn Dispatch) -> bool {
+        let (output, input) = (self.out.pending(), self.held_input());
+        // What either has let go of goes back first, for the other to take.
+        self.charge.shrink(output);
+        self.input_charge.shrink(input);
+        let budget = gateway.budget();
+        self.charge.hold(budget, output) && self.input_charge.hold_input(budget, input)
     }
 
     /// Charges what the carrier holds to the server's memory budget, at the
@@ -1111,11 +1127,11 @@ impl SmtpCarrier {
     /// end with a 452 reply. If that is not enough, the connection is given
     /// up.
     fn charge_held(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch) {
-        if self.phase == Phase::Done || self.charge.hold(gateway.budget(), self.holds()) {
+        if self.phase == Phase::Done || self.charge_fits(gateway) {
             return;
         }
         self.body.starve();
-        if !self.charge.hold(gateway.budget(), self.holds()) {
+        if !self.charge_fits(gateway) {
             self.abandon(conn, SHORT_OF_MEMORY);
         }
     }
@@ -1145,6 +1161,7 @@ impl SmtpCarrier {
         self.body = Body::new(0);
         self.stall = None;
         self.charge.shrink(0);
+        self.input_charge.shrink(0);
     }
 }
 

@@ -8,8 +8,8 @@ use zr_core::{
 };
 use zr_gateway::carrier::AttachedLimits;
 use zr_gateway::{
-    After, Carrier, Charge, ConnEvent, Connection, Dispatch, Kind, Message, Outbound, Pace, Read,
-    Reply, RequestId, SharedCredential, StreamError, StreamId, StreamKind, Transport, codec,
+    After, Budget, Carrier, Charge, ConnEvent, Connection, Dispatch, Kind, Message, Outbound, Pace,
+    Read, Reply, RequestId, SharedCredential, StreamError, StreamId, StreamKind, Transport, codec,
 };
 
 use crate::PREFACE;
@@ -146,7 +146,8 @@ struct Sub {
 /// does not keep up with its subscriptions.
 /// What it holds when it returns, part of a frame that is arriving and
 /// output the client has not taken, is charged to the server's budget that
-/// [`Dispatch`] gives. When that has no room, the client is told
+/// [`Dispatch`] gives, the frame as input, which leaves the budget's
+/// reserve free ([`Charge::hold_input`]). When that has no room, the client is told
 /// `Overloaded` and the connection closes. Before the blob of a
 /// `STORE_BLOB` that arrives in pieces is kept, the gateway's checks judge
 /// its caller by the request id and credential at its front
@@ -324,9 +325,12 @@ pub struct WireCarrier {
     /// held to the same rate (DX11802).
     arriving: Option<Pace>,
     closing_at: Option<Nanos>,
-    /// What is taken from the server's budget for what the connection
-    /// holds.
+    /// What is taken from the server's budget for the output the
+    /// connection holds.
     charge: Charge,
+    /// What is taken from it, as input, for the part of a frame that is
+    /// arriving.
+    input: Charge,
 }
 
 impl WireCarrier {
@@ -391,6 +395,7 @@ impl WireCarrier {
             arriving: None,
             closing_at: None,
             charge: Charge::new(),
+            input: Charge::new(),
         }
     }
 
@@ -567,14 +572,25 @@ impl WireCarrier {
     /// the connection is given up.
     fn charge_held(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
         self.judge_blob_head(conn, gateway);
-        if self.phase == Phase::Done || self.charge.hold(gateway.budget(), self.holds()) {
+        if self.phase == Phase::Done || self.charge_fits(gateway.budget()) {
             return;
         }
         self.begin_closing(RefusalCode::Overloaded, SHORT_OF_MEMORY, now);
         self.send(conn, Some(gateway), now);
-        if self.phase != Phase::Done && !self.charge.hold(gateway.budget(), self.holds()) {
+        if self.phase != Phase::Done && !self.charge_fits(gateway.budget()) {
             self.abandon(conn, SHORT_OF_MEMORY.as_bytes());
         }
+    }
+
+    /// Makes the charges what the connection holds now: its output, and
+    /// as input the part of a frame that is arriving. Returns whether both
+    /// fit.
+    fn charge_fits(&mut self, budget: &Budget) -> bool {
+        let (output, arriving) = (self.pending_output(), self.decoder.buffered());
+        // What either has let go of goes back first, for the other to take.
+        self.charge.shrink(output);
+        self.input.shrink(arriving);
+        self.charge.hold(budget, output) && self.input.hold_input(budget, arriving)
     }
 
     /// Has the gateway's checks judge the caller of a `STORE_BLOB` whose
@@ -1934,6 +1950,7 @@ impl WireCarrier {
         self.phase = Phase::Done;
         self.attach_pending = None;
         self.charge.shrink(0);
+        self.input.shrink(0);
         self.out = Vec::new();
         self.sent = 0;
         self.written = 0;

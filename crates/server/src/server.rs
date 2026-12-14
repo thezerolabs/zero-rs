@@ -1313,7 +1313,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             self.peer.take(),
         ));
 
-        let budget = Budget::new(config.memory_budget);
+        let budget = config.budget();
         let pool_bytes = config.pool_bytes();
         let mut pool_charges = Vec::with_capacity(config.edges);
         for _ in 0..config.edges {

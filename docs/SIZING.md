@@ -46,7 +46,8 @@ time for a zero-rs deployment, given a connection count and workload mix.
 | `m_kern` | Kernel slab per TCP socket end (half of ~`8.5 KiB` loopback pair growth in `/proc/meminfo` `Slab`) | `~4,352 B` (`4.25 KiB`) | `measured` (pair) / `estimated` (single end) | `BENCHMARKS.md`, commit `b3ad0f2`, Linux server |
 | `M_base` | Base server process RSS before connections or app state (4 partitions in memory) | `~85 MiB` (`Frugal`) / `~102 MiB` (`Latency` with `prefault`) | `measured` | `TUNING.md`, Linux server (`zr-bench closed`) |
 | `M_budget` | Default shared inbound/outbound buffer budget (`ServerConfig::memory_budget`) | `1 GiB` (`1 << 30` B) | `code default` | `crates/server/src/config.rs` |
-| `M_share` | Default per-connection buffer share (`ServerConfig::connection_share`) | `None` → `2 × largest_frame()` (~`128 MiB` with `64 MiB` blob frame) | `code default` | `crates/server/src/config.rs` |
+| `M_reserve` | Default part of the budget that input still arriving may not take (`ServerConfig::memory_reserve`) | `None` → `M_budget / 4` (`256 MiB`) | `code default` | `crates/server/src/config.rs` |
+| `M_share` | Default per-connection buffer share (`ServerConfig::connection_share`) | `None` → `largest_frame()` (~`64 MiB` with `64 MiB` blob frame) | `code default` | `crates/server/src/config.rs` |
 | `M_pool` | Default per-edge fixed `16 KiB` block buffer pool (`ServerConfig::buffer_pool`) | `0` (disabled; when set, charged as a whole to `memory_budget`) | `code default` | `crates/server/src/config.rs` |
 | `t_accept_plain` | Server CPU to accept a plain TCP native connection and answer one 4 B query | `98–151 µs` (19 runs; 4-thread holder rate `9,758–18,690/s`) | `measured` | `BENCHMARKS.md`, commit `b3ad0f2`, Linux server |
 | `t_accept_tls` | Server CPU to accept a TLS 1.3 connection (full ECDSA P-256) and answer one 4 B query | `314–347 µs` (7 runs; 4-thread holder rate `3,435–4,167/s`) | `measured` | `BENCHMARKS.md`, commit `b3ad0f2`, Linux server |
@@ -186,6 +187,22 @@ Counted against it are:
 - each edge's `ServerConfig::buffer_pool`, charged whole as the server starts
   (`E * buffer_pool <= M_budget`, or the server does not start).
 
+What clients send ahead of the server may not take all of it. Request bodies
+still arriving with the heads kept with them, HTTP/3 header sections, native
+frames, MQTT packets and WebSocket messages still arriving, and the content of
+mail being received are input: they grow only while `M_reserve`
+(`ServerConfig::memory_reserve`, a quarter of the budget by default) stays
+free, and past that they are refused as a full budget refuses them (503, a
+reset stream, `Overloaded`, 1013, 452, a closed MQTT connection). Everything
+else may take the reserve: answers and other output, subscription keys, MQTT
+sessions, link buffers and requests that arrive whole. However many clients
+hold bodies open, the server still has `M_reserve` to subscribe, take whole
+commands and answer:
+
+```text
+input held <= M_budget - M_reserve
+```
+
 Not counted, and bounded per connection instead: what a connection holds only
 while its edge works on it, one HTTP/2 header block arriving at a time, the
 head of an HTTP/1.1 request whose body is arriving (read from at most
@@ -211,8 +228,11 @@ the request's head: the gateway's size limits and its `Authenticate`, `Tenant`
 and `Authorize` checks run on the message the binding makes of it (the plain
 binding's `POST /c`, `/q`, `/s` and `/blobs`; the JMAP and admin bindings judge
 every head). A caller they refuse holds none of its body. A server with no such
-check lets any client hold bodies up to `connection_share`, so on a public
-listener with no credential check also set `max_connections_per_address` and
+check lets any client hold bodies up to `connection_share`. With the defaults,
+`(M_budget - M_reserve) / M_share` connections, 11, fill what input may take:
+uploads that arrive in pieces are then refused 503 until they let go, while
+whole requests, subscriptions and answers go on in the reserve. On a public
+listener with no credential check, also set `max_connections_per_address` and
 lower `connection_share`, as below.
 
 A native connection judges the caller of a `STORE_BLOB` that arrives in pieces
@@ -230,8 +250,8 @@ raised for a connection that holds more: what it holds must be able to drain
 within the carrier's `drain_time` (`H1Config`, `H2Config`, `H3Config`,
 `WireConfig`, `MqttConfig` and `SmtpConfig`, `600 s` by default), so a client
 owed `16 MiB` must
-take about `28 KB/s` of it at first, and one that holds a whole `128 MiB`
-share about `224 KB/s`. A client slower than that is given up after about one
+take about `28 KB/s` of it at first, and one that holds a whole `64 MiB`
+share about `112 KB/s`. A client slower than that is given up after about one
 stall timeout (`30 s`). So a slow reader holds `S` bytes for at most about
 `30 s` while `S > min_rate × drain_time` (about `600 KiB`), and the last
 `600 KiB` for at most `drain_time`. Raise `drain_time` for clients that must
@@ -243,9 +263,15 @@ of an HTTP/1.1 request whose body is arriving (`16 KiB`), and the part of a
 packet the TCP reader holds (`64 KiB`). HTTP/3 charges the part of a
 HEADERS frame that has arrived as it arrives.
 
-On public-facing servers where one slow client must not monopolize the budget,
-lower `ServerConfig::connection_share` explicitly from its `~128 MiB` default
-to your application's actual maximum request size plus framing headroom.
+The default share is `largest_frame()`, `~64 MiB`: room for the largest request
+to arrive or the largest answer to leave, one at a time (it was twice that
+before 0.4.0). One connection then holds up to four `16 MiB` uploads of the
+plain binding at once, or one `64 MiB` native blob; a client or a proxy that
+sends more at once over one connection sees the rest refused 503 (`Overloaded`
+on the native protocol) and tries again, or the operator raises
+`connection_share`. On public-facing servers where one slow client must not
+monopolize the budget, lower `ServerConfig::connection_share` explicitly to
+your application's actual maximum request size plus framing headroom.
 
 
 ### QUIC memory

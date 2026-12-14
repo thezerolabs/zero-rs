@@ -30,12 +30,14 @@ fn runtime() -> Runtime<Ledger> {
 }
 
 /// A server with one HTTP listener, a budget of `budget` bytes and a share
-/// of `share` for each connection.
+/// of `share` for each connection. Bodies may take the whole budget here:
+/// what they leave free of it is in `body_pool.rs`.
 fn server(runtime: &Runtime<Ledger>, budget: usize, share: usize) -> (Server, SocketAddr) {
     let server = Server::builder(runtime)
         .listen(Protocol::Http, "127.0.0.1:0".parse().unwrap())
         .configure(|c| {
             c.memory_budget = budget;
+            c.memory_reserve = Some(0);
             c.connection_share = Some(share);
         })
         .start()

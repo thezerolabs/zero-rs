@@ -486,7 +486,7 @@ mod tests {
         };
         let h1 = config.h1.clone();
         let h2 = config.h2.clone();
-        let budget = Budget::new(config.memory_budget);
+        let budget = config.budget();
         let share = config.share();
         let handle = runtime.handle();
         let shared = Arc::new(Shared {
@@ -618,7 +618,7 @@ mod tests {
         };
         let h1 = config.h1.clone();
         let h2 = config.h2.clone();
-        let budget = Budget::new(config.memory_budget);
+        let budget = config.budget();
         let share = config.share();
         let handle = runtime.handle();
         let shared = Arc::new(Shared {

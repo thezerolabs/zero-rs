@@ -2333,9 +2333,14 @@ impl HttpHandler for GatewayHandler {
             }
         }
         // What is left of a message that has not all arrived is held until
-        // the next read. If the budget has no room for it, the client is
-        // told to try again later.
-        if !closed && !socket.charge.hold(gateway.budget(), socket.socket.held()) {
+        // the next read, as input, which leaves the budget's reserve free.
+        // If the budget has no room for it, the client is told to try again
+        // later.
+        if !closed
+            && !socket
+                .charge
+                .hold_input(gateway.budget(), socket.socket.held())
+        {
             socket
                 .socket
                 .close(ws::close::TRY_AGAIN_LATER, SHORT_OF_MEMORY, &mut frames);

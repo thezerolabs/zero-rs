@@ -996,7 +996,8 @@ impl<H: HttpHandler> H3Carrier<H> {
     /// Charges the server's budget for what a request stream holds until
     /// more arrives: the part of a header section that has arrived, the
     /// head of a request whose content is still arriving, that content, and
-    /// what was read for a tunnel the handler has not accepted. A request
+    /// what was read for a tunnel the handler has not accepted. It is
+    /// charged as input, which leaves the budget's reserve free. A request
     /// that does not fit is answered 503, with a second to wait before it is
     /// sent again: its content is within the budget's limit, which caps the
     /// limit on bodies, so a wait may make room for it. A tunnel is given
@@ -1006,7 +1007,7 @@ impl<H: HttpHandler> H3Carrier<H> {
             return;
         };
         let holds = x.holds();
-        if x.charge.hold(gateway.budget(), holds) {
+        if x.charge.hold_input(gateway.budget(), holds) {
             return;
         }
         if x.is_partial() {

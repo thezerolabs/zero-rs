@@ -206,11 +206,12 @@ impl<H: HttpHandler> H2Carrier<H> {
                     judged: continues,
                 }));
                 // The head is kept until the body has arrived, and it has to
-                // fit in the server's budget as the body does. A request
-                // that finds no room is answered 503, as one whose body
-                // finds none is.
+                // fit in the server's budget as the body does, as input,
+                // which leaves the budget's reserve free. A request that
+                // finds no room is answered 503, as one whose body finds
+                // none is.
                 let holds = stream.holds();
-                if !stream.charge.hold(gateway.budget(), holds) {
+                if !stream.charge.hold_input(gateway.budget(), holds) {
                     self.open_stream(id, stream);
                     self.reject_for_now(id, gateway);
                     return;
@@ -347,11 +348,12 @@ impl<H: HttpHandler> H2Carrier<H> {
                 incoming.body.extend_from_slice(data);
                 if !end_stream {
                     // The part that has arrived is held until the rest
-                    // does, and it has to fit in the server's budget. It is
+                    // does, and it has to fit in the server's budget as
+                    // input, which leaves the budget's reserve free. It is
                     // within the budget's limit, which caps the limit on
                     // bodies, so a wait may make room for it.
                     let holds = stream.holds();
-                    if !stream.charge.hold(gateway.budget(), holds) {
+                    if !stream.charge.hold_input(gateway.budget(), holds) {
                         self.reject_for_now(id, gateway);
                         return;
                     }
@@ -381,7 +383,7 @@ impl<H: HttpHandler> H2Carrier<H> {
                     // tunnel. The bytes are kept until it does, and their
                     // room is not given back before then, so the client can
                     // send no more than one window of them. They have to fit
-                    // in the server's budget too. Where they do not fit in
+                    // in the server's budget too, as input. Where they do not fit in
                     // the connection's own share, the client has had an
                     // exchange dropped that the handler still works on, by
                     // sending ahead of the answer, and the reset counts as
@@ -389,7 +391,7 @@ impl<H: HttpHandler> H2Carrier<H> {
                     // server's budget as a whole is full, it does not.
                     stream.held.extend_from_slice(data);
                     let holds = stream.holds();
-                    if !stream.charge.hold(gateway.budget(), holds) {
+                    if !stream.charge.hold_input(gateway.budget(), holds) {
                         let more = holds.saturating_sub(stream.charge.bytes());
                         self.reset_for_want_of_room(id, more, gateway);
                         return;

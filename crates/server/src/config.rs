@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use zr_gateway::Limits;
+use zr_gateway::{Budget, Limits};
 use zr_h1::H1Config;
 use zr_h2::H2Config;
 use zr_h3::H3Config;
@@ -943,6 +943,14 @@ pub struct ServerConfig {
     /// one on each connection, read from at most
     /// [`H1Config::max_head_bytes`].
     ///
+    /// What clients send ahead of the server may not take all of it: the
+    /// bodies, headers, frames, packets, messages and mail content still
+    /// arriving grow only while
+    /// [`ServerConfig::memory_reserve`] of the budget stays free, so that
+    /// answers, subscriptions and requests that arrive whole find room
+    /// however many clients hold bodies open. Past that, what arrives is
+    /// refused as above.
+    ///
     /// A TCP connection's buffers between its socket and its carrier are
     /// counted as well: those of its link, which [`ServerConfig::link`]
     /// bounds, and up to 64 KiB on its way to the socket. They are counted
@@ -965,6 +973,23 @@ pub struct ServerConfig {
     /// memory it has beside the budget (docs/SIZING.md, "QUIC memory").
     /// The default is 1 GiB.
     pub memory_budget: usize,
+    /// The part of [`ServerConfig::memory_budget`] that what clients send
+    /// ahead of the server may not take, in bytes, or `None`, the default,
+    /// for a quarter of the budget: 256 MiB of the default 1 GiB.
+    ///
+    /// A request body still arriving, on every HTTP version, with the head
+    /// kept with it, a native frame, an MQTT packet or a WebSocket message
+    /// not yet whole, and the content of mail being received are held only
+    /// while the budget keeps this much free; past it, they are refused as
+    /// [`ServerConfig::memory_budget`] says. Everything else may use it:
+    /// answers and output waiting for clients, the keys of subscriptions,
+    /// requests that arrive whole, and the rest. So clients that send
+    /// bodies slowly, however many, cannot keep the server from answering
+    /// (D-R2-1).
+    ///
+    /// A reserve larger than the budget is refused when the server starts:
+    /// nothing sent in pieces could be held.
+    pub memory_reserve: Option<usize>,
     /// The most of [`ServerConfig::memory_budget`] one connection may hold,
     /// in bytes: its share. Everything a connection is charged counts
     /// against its share, however many requests, streams or WebSockets it
@@ -972,12 +997,13 @@ pub struct ServerConfig {
     /// its protocol's words, exactly as what would take the server past its
     /// budget is, while the other connections still get memory.
     ///
-    /// `None`, the default, gives each connection twice
+    /// `None`, the default, gives each connection
     /// [`ServerConfig::largest_frame`]: room for the largest request to
-    /// arrive while the largest answer leaves. With every other default
-    /// that is 128 MiB, an eighth of the budget (DX11103). The default
-    /// follows the limits it is made from, so raising one of them raises
-    /// it.
+    /// arrive, or the largest answer to leave. With every other default
+    /// that is 64 MiB, a sixteenth of the budget, so that a few
+    /// connections holding bodies cannot fill what bodies may take of it
+    /// (D-R2-2; it was twice that before 0.4.0). The default follows the
+    /// limits it is made from, so raising one of them raises it.
     ///
     /// A share may be set lower than the largest frame. A request or an
     /// answer larger than the share is then never held whole: it is
@@ -1311,10 +1337,23 @@ impl ServerConfig {
 
     /// The share of [`ServerConfig::memory_budget`] each connection gets,
     /// in bytes: [`ServerConfig::connection_share`] where it is set, and
-    /// otherwise twice [`ServerConfig::largest_frame`].
+    /// otherwise [`ServerConfig::largest_frame`].
     pub fn share(&self) -> usize {
         self.connection_share
-            .unwrap_or_else(|| self.largest_frame().saturating_mul(2))
+            .unwrap_or_else(|| self.largest_frame())
+    }
+
+    /// The part of [`ServerConfig::memory_budget`] kept from what clients
+    /// send ahead of the server, in bytes:
+    /// [`ServerConfig::memory_reserve`] where it is set, and otherwise a
+    /// quarter of the budget.
+    pub fn reserve(&self) -> usize {
+        self.memory_reserve.unwrap_or(self.memory_budget / 4)
+    }
+
+    /// The server's memory budget, with its reserve.
+    pub(crate) fn budget(&self) -> Budget {
+        Budget::with_reserve(self.memory_budget, self.reserve())
     }
 
     /// Checks that the native protocol's frames hold every request the
@@ -1356,6 +1395,14 @@ impl ServerConfig {
                 "tls session_cache_size ({}) exceeds the maximum of {}",
                 tls.session_cache_size,
                 TlsSettings::MAX_SESSION_CACHE_SIZE
+            )));
+        }
+        if self.reserve() > self.memory_budget {
+            return Err(ServerError::Config(format!(
+                "memory_reserve ({}) is larger than memory_budget ({}): no request body, frame \
+                 or message sent in pieces could be held",
+                self.reserve(),
+                self.memory_budget
             )));
         }
         if self.shutdown_grace < self.linger {
@@ -1688,6 +1735,7 @@ impl Default for ServerConfig {
             max_connections: 100_000,
             max_connections_per_address: None,
             memory_budget: 1 << 30,
+            memory_reserve: None,
             connection_share: None,
             handshake_timeout: Duration::from_secs(10),
             linger: Duration::from_secs(5),
@@ -1734,12 +1782,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_default_share_is_twice_the_largest_frame_the_configuration_allows() {
+    fn the_default_share_is_the_largest_frame_the_configuration_allows() {
         let config = ServerConfig::default();
         assert_eq!(config.connection_share, None);
         assert_eq!(config.largest_frame(), (64 << 20) + 65_599);
-        assert_eq!(config.share(), (128 << 20) + 2 * 65_599);
-        assert!(config.share() <= config.memory_budget);
+        assert_eq!(config.share(), (64 << 20) + 65_599);
+        // Eleven connections holding a whole share of bodies each fit in
+        // what input may take of the budget; a twelfth does not.
+        let input = config.memory_budget - config.reserve();
+        assert_eq!(input / config.share(), 11);
+    }
+
+    #[test]
+    fn the_default_reserve_is_a_quarter_of_the_budget_and_one_past_the_budget_is_refused() {
+        let mut config = ServerConfig::default();
+        assert_eq!(config.memory_reserve, None);
+        assert_eq!(config.reserve(), 256 << 20);
+        config.memory_budget = 1000;
+        assert_eq!(config.reserve(), 250);
+        config.memory_reserve = Some(1000);
+        assert_eq!(config.reserve(), 1000);
+        assert!(config.check_limits().is_ok());
+        config.memory_reserve = Some(1001);
+        let err = config.check_limits().unwrap_err().to_string();
+        assert!(err.contains("memory_reserve (1001)"), "{err}");
+        assert!(err.contains("memory_budget (1000)"), "{err}");
     }
 
     #[test]
@@ -1767,15 +1834,14 @@ mod tests {
             let large = 1 << 30;
             raise(&mut config, large);
             assert_eq!(config.largest_frame(), large, "limit {at}");
-            assert!(config.share() >= config.largest_frame(), "limit {at}");
-            assert_eq!(config.share(), 2 << 30, "limit {at}");
+            assert_eq!(config.share(), large, "limit {at}");
         }
         // Lowering every limit lowers it too.
         let mut config = ServerConfig::default();
         for raise in &raised {
             raise(&mut config, 1000);
         }
-        assert_eq!((config.largest_frame(), config.share()), (1000, 2000));
+        assert_eq!((config.largest_frame(), config.share()), (1000, 1000));
     }
 
     #[test]

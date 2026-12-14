@@ -73,6 +73,31 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 /// The command behind a reply that was not queued may have taken effect,
 /// as after any answer that is lost on its way: a protocol's documentation
 /// should say so where it describes its overload answer.
+///
+/// # What input may not take
+///
+/// What a client sends faster than it is taken in, a request body still
+/// arriving or a frame not yet whole, can be held for as long as the
+/// client takes to send the rest. Many clients doing so together would
+/// hold the whole budget, and leave nothing for the answers, subscriptions
+/// and requests that arrive whole. So a budget may keep a reserve, made
+/// with [`Budget::with_reserve`], that such input does not take: a carrier
+/// charges what it holds of it with [`Charge::hold_input`], which grows
+/// only while the budget would keep its reserve free, and everything else
+/// with [`Charge::hold`], which may take the budget whole.
+///
+/// ```
+/// use zero_rs_gateway::{Budget, Charge};
+///
+/// // A quarter of the budget is kept from input.
+/// let server = Budget::with_reserve(1000, 250);
+/// let mut body = Charge::new();
+/// assert!(body.hold_input(&server.share(1000), 750));
+/// assert!(!body.hold_input(&server.share(1000), 751));
+/// // An answer may take the reserve.
+/// let mut answer = Charge::new();
+/// assert!(answer.hold(&server.share(1000), 250));
+/// ```
 #[derive(Clone, Default)]
 pub struct Budget {
     shared: Option<Arc<Shared>>,
@@ -80,6 +105,8 @@ pub struct Budget {
 
 struct Shared {
     limit: usize,
+    /// The bytes growth for input leaves free in this budget.
+    reserve: usize,
     used: AtomicUsize,
     /// The budget this one is a share of, if it is one. What is taken from
     /// a share is taken from this too.
@@ -94,9 +121,10 @@ struct Shared {
 }
 
 impl Shared {
-    fn new(limit: usize, pool: Option<Arc<Shared>>) -> Arc<Shared> {
+    fn new(limit: usize, reserve: usize, pool: Option<Arc<Shared>>) -> Arc<Shared> {
         Arc::new(Shared {
             limit,
+            reserve,
             used: AtomicUsize::new(0),
             pool,
             full: AtomicU64::new(0),
@@ -108,12 +136,17 @@ impl Shared {
     /// Takes `more` bytes from this budget and from every budget it is a
     /// share of, or from none of them. A share is asked before its pool,
     /// so a connection at its ceiling does not touch the count every
-    /// thread shares.
-    fn take(&self, more: usize) -> bool {
+    /// thread shares. Bytes for `input` leave each budget's reserve free.
+    fn take(&self, more: usize, input: bool) -> bool {
+        let limit = if input {
+            self.limit.saturating_sub(self.reserve)
+        } else {
+            self.limit
+        };
         let taken = self
             .used
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(more).filter(|&total| total <= self.limit)
+                used.checked_add(more).filter(|&total| total <= limit)
             });
         if taken.is_err() {
             self.full.fetch_add(1, Ordering::Relaxed);
@@ -125,7 +158,7 @@ impl Shared {
             return false;
         }
         if let Some(pool) = &self.pool
-            && !pool.take(more)
+            && !pool.take(more, input)
         {
             self.used.fetch_sub(more, Ordering::Relaxed);
             return false;
@@ -156,7 +189,9 @@ impl Shared {
 /// What a [`Budget`] has refused so far.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Refused {
-    /// Times a charge could not grow because the budget itself was full.
+    /// Times a charge could not grow because the budget itself was full,
+    /// or, for input ([`Charge::hold_input`]), had no more than its
+    /// reserve left.
     pub full: u64,
     /// Times a charge could not grow because a share of the budget, one
     /// connection's, was full. Always zero for a share itself, whose own
@@ -170,8 +205,17 @@ pub struct Refused {
 impl Budget {
     /// A budget of `limit` bytes.
     pub fn new(limit: usize) -> Budget {
+        Budget::with_reserve(limit, 0)
+    }
+
+    /// A budget of `limit` bytes that keeps `reserve` of them from input:
+    /// a charge grows for input ([`Charge::hold_input`]) only while it
+    /// leaves at least `reserve` bytes of the budget free. Other charges
+    /// may take it all. A reserve as large as the limit keeps everything
+    /// from input.
+    pub fn with_reserve(limit: usize, reserve: usize) -> Budget {
         Budget {
-            shared: Some(Shared::new(limit, None)),
+            shared: Some(Shared::new(limit, reserve, None)),
         }
     }
 
@@ -189,7 +233,7 @@ impl Budget {
     /// share are one share.
     pub fn share(&self, ceiling: usize) -> Budget {
         Budget {
-            shared: Some(Shared::new(ceiling, self.shared.clone())),
+            shared: Some(Shared::new(ceiling, 0, self.shared.clone())),
         }
     }
 
@@ -300,6 +344,19 @@ impl Charge {
     /// charge is as it was, and the refusal has been counted
     /// ([`Budget::refused`]).
     pub fn hold(&mut self, budget: &Budget, bytes: usize) -> bool {
+        self.grow(budget, bytes, false)
+    }
+
+    /// Makes the charge `bytes`, as [`Charge::hold`] does, for input: what
+    /// a client has sent and is held until the rest of it arrives, such as
+    /// a request body or a frame not yet whole. More bytes than it holds
+    /// are taken only where they leave the reserve of `budget`, and of
+    /// every budget it is a share of, free ([`Budget::with_reserve`]).
+    pub fn hold_input(&mut self, budget: &Budget, bytes: usize) -> bool {
+        self.grow(budget, bytes, true)
+    }
+
+    fn grow(&mut self, budget: &Budget, bytes: usize, input: bool) -> bool {
         if bytes <= self.bytes {
             self.shrink(bytes);
             return true;
@@ -308,7 +365,7 @@ impl Charge {
             self.budget = budget.shared.clone();
         }
         if let Some(shared) = &self.budget
-            && !shared.take(bytes - self.bytes)
+            && !shared.take(bytes - self.bytes, input)
         {
             return false;
         }
@@ -629,6 +686,59 @@ mod tests {
         assert!(b.hold(&second, 50));
         b.shrink(0);
         assert_eq!(server.refused().full, 1);
+    }
+
+    #[test]
+    fn input_leaves_the_reserve_free_and_everything_else_may_take_it() {
+        let server = Budget::with_reserve(1000, 250);
+        let (first, second) = (server.share(800), server.share(800));
+        let (mut body, mut other_body) = (Charge::new(), Charge::new());
+        assert!(body.hold_input(&first, 500));
+        assert!(other_body.hold_input(&second, 250));
+        // A byte more of input would take the reserve, though the share
+        // has room for it.
+        assert!(!other_body.hold_input(&second, 251));
+        assert_eq!((other_body.bytes(), server.used()), (250, 750));
+        assert_eq!(
+            server.refused(),
+            Refused {
+                full: 1,
+                share: 0,
+                replies: 0
+            }
+        );
+        assert_eq!(second.refused(), Refused::default());
+        // An answer, a key, anything not input, takes the reserve.
+        let mut answer = Charge::new();
+        assert!(answer.hold(&second, 250));
+        assert_eq!(server.used(), 1000);
+        assert!(!answer.hold(&second, 251));
+        // Less input always fits, and what it gives back input may take
+        // again, as far as what everything holds leaves the reserve free:
+        // with the answer held, 500 bytes of input are as far as it goes.
+        assert!(body.hold_input(&first, 100));
+        assert!(other_body.hold_input(&second, 400));
+        assert!(!other_body.hold_input(&second, 401));
+        assert_eq!(server.used(), 750);
+        answer.shrink(0);
+        assert!(other_body.hold_input(&second, 650));
+        assert!(!other_body.hold_input(&second, 651));
+        assert_eq!(server.used(), 750);
+    }
+
+    #[test]
+    fn a_budget_with_no_reserve_takes_input_to_its_limit() {
+        let server = Budget::new(100);
+        let mut charge = Charge::new();
+        assert!(charge.hold_input(&server.share(100), 100));
+        assert!(!charge.hold_input(&server.share(100), 101));
+        // A reserve past the limit keeps everything from input, and
+        // nothing else.
+        let kept = Budget::with_reserve(100, 200);
+        assert!(!Charge::new().hold_input(&kept, 1));
+        assert!(Charge::new().hold(&kept, 100));
+        // Without a limit, input is not counted either.
+        assert!(Charge::new().hold_input(&Budget::unlimited(), usize::MAX));
     }
 
     #[test]

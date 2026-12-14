@@ -1843,6 +1843,8 @@ fn uploads_past_the_memory_budget_are_refused_until_others_end() {
         .configure(|c| {
             c.edges = 2;
             c.memory_budget = BUDGET;
+            // Uploads may take the whole budget here.
+            c.memory_reserve = Some(0);
         })
         .start()
         .unwrap();

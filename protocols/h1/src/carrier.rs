@@ -154,10 +154,12 @@ pub struct H1Carrier<H: HttpHandler> {
     scratch: Vec<HttpOut>,
     /// The last `Date` value formatted, and the second it is for.
     date: Option<(u64, [u8; DATE_LEN])>,
-    /// What is taken from the server's budget for the body that is arriving
-    /// and the output that waits, as they stood when the carrier last
-    /// returned.
+    /// What is taken from the server's budget for the output that waits,
+    /// as it stood when the carrier last returned.
     charge: Charge,
+    /// What is taken from it, as input, for the part of a request body
+    /// that has arrived, as it stood then.
+    input: Charge,
 }
 
 impl<H: HttpHandler> H1Carrier<H> {
@@ -189,6 +191,7 @@ impl<H: HttpHandler> H1Carrier<H> {
             scratch: Vec::new(),
             date: None,
             charge: Charge::new(),
+            input: Charge::new(),
         }
     }
 
@@ -263,8 +266,8 @@ impl<H: HttpHandler> H1Carrier<H> {
 
     /// Charges the server's budget for what the connection holds until the
     /// client or the handler acts again: the part of a request body that has
-    /// arrived, and output the client has not taken. Returns whether that
-    /// fits. If it does not, a request whose body is arriving is answered 503,
+    /// arrived, as input, which leaves the budget's reserve free, and output
+    /// the client has not taken. Returns whether that fits. If it does not, a request whose body is arriving is answered 503,
     /// with a second to wait before trying again, and the connection closed
     /// after it, and otherwise the connection is given up; the caller goes
     /// round again. The body fits the budget's limit, which caps the limit
@@ -287,7 +290,12 @@ impl<H: HttpHandler> H1Carrier<H> {
             .incoming
             .as_ref()
             .map_or(0, |incoming| incoming.body.len());
-        if self.charge.hold(gateway.budget(), self.pending + body) {
+        // What either has let go of goes back first, for the other to take.
+        self.input.shrink(body);
+        self.charge.shrink(self.pending);
+        if self.charge.hold(gateway.budget(), self.pending)
+            && self.input.hold_input(gateway.budget(), body)
+        {
             return true;
         }
         if self.phase == Phase::Body {
@@ -782,14 +790,8 @@ impl<H: HttpHandler> H1Carrier<H> {
         request.early = conn.in_early_data();
         // The body goes to the handler now, which charges it for as long as
         // the request is in hand, so the connection holds it no more: it
-        // hands over its charge with the body, unless it keeps charging
-        // output that waits.
-        let charge = if self.pending == 0 {
-            std::mem::take(&mut self.charge)
-        } else {
-            self.charge.shrink(self.pending);
-            Charge::new()
-        };
+        // hands over the body's charge with the body.
+        let charge = std::mem::take(&mut self.input);
         self.deadline = None;
         self.phase = Phase::Handling;
         let mut outs = std::mem::take(&mut self.scratch);
@@ -1204,6 +1206,7 @@ impl<H: HttpHandler> H1Carrier<H> {
         self.stall = None;
         self.bounded = false;
         self.charge.shrink(0);
+        self.input.shrink(0);
     }
 }
 

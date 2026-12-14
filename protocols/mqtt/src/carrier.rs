@@ -386,8 +386,11 @@ pub struct MqttCarrier {
     subacks: BTreeMap<u64, PendingSuback>,
     next_suback: u64,
     /// What the carrier holds for the client between calls, charged to the
-    /// server's memory budget (D213, D242).
+    /// server's memory budget (D213, D242): all but what the client sent.
     charge: Charge,
+    /// What it holds of what the client sent, charged as input, which
+    /// leaves the budget's reserve free.
+    input: Charge,
     /// The connection's hold on its client's session, for a client that
     /// gave an identifier.
     claim: Option<Claim>,
@@ -441,6 +444,7 @@ impl MqttCarrier {
             subacks: BTreeMap::new(),
             next_suback: 0,
             charge: Charge::new(),
+            input: Charge::new(),
             claim: None,
             drain_by: 0,
             pushes: BTreeMap::new(),
@@ -1611,12 +1615,17 @@ impl MqttCarrier {
         message
     }
 
-    /// The bytes the carrier holds for the client: the part of a packet
-    /// that has arrived, input kept while reading is held back, output
-    /// the connection has not taken, the password it connected with, the
-    /// QoS 1 pushes held, and, for a session that is not kept, its name
-    /// and the filters of its subscriptions. A kept session charges its
-    /// name and filters itself.
+    /// The bytes the carrier holds of what the client sent: the part of a
+    /// packet that has arrived, and input kept while reading is held back.
+    fn input(&self) -> usize {
+        self.decoder.held() + self.carry.len()
+    }
+
+    /// The other bytes the carrier holds for the client: output the
+    /// connection has not taken, the password it connected with, the QoS 1
+    /// pushes held, and, for a session that is not kept, its name and the
+    /// filters of its subscriptions. A kept session charges its name and
+    /// filters itself.
     fn holds(&self) -> usize {
         let pushes = self.held_pushes * PUSH_BYTES;
         let session = match &self.claim {
@@ -1630,19 +1639,23 @@ impl MqttCarrier {
                 claim.as_ref().map_or(0, Claim::held) + filters
             }
         };
-        self.decoder.held()
-            + self.carry.len()
-            + self.out.pending()
-            + self.credential.len()
-            + pushes
-            + session
+        self.out.pending() + self.credential.len() + pushes + session
     }
 
     /// Charges what the carrier holds to the server's memory budget, at the
-    /// end of each call. If the budget has no room, the connection is given
-    /// up: MQTT 3.1.1 has no way to tell a client to slow down.
+    /// end of each call, what the client sent as input. If the budget has
+    /// no room, the connection is given up: MQTT 3.1.1 has no way to tell a
+    /// client to slow down.
     fn charge_held(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch) {
-        if self.phase != Phase::Done && !self.charge.hold(gateway.budget(), self.holds()) {
+        if self.phase == Phase::Done {
+            return;
+        }
+        let (held, input) = (self.holds(), self.input());
+        // What either has let go of goes back first, for the other to take.
+        self.charge.shrink(held);
+        self.input.shrink(input);
+        let budget = gateway.budget();
+        if !(self.charge.hold(budget, held) && self.input.hold_input(budget, input)) {
             self.abandon(conn, SHORT_OF_MEMORY);
         }
     }
@@ -1676,6 +1689,7 @@ impl MqttCarrier {
         self.pushes.clear();
         self.held_pushes = 0;
         self.charge.shrink(0);
+        self.input.shrink(0);
         // A kept session waits for its client to come back; any other ends.
         self.claim = None;
     }
