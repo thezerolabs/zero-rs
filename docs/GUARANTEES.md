@@ -406,7 +406,7 @@ Five cases cannot be told apart from a torn write:
    cuts off beyond the first batch it says: `Log::cut_at_open` gives the
    position it cut from, the number of sealed batches after it and the
    positions they held, and the runtime lists it in `Health::log_cut` and
-   `/healthz` in `log_cut` (D-R1-2). It cannot say whether they had been
+   `/healthz` in `log_cut` (D638). It cannot say whether they had been
    acknowledged; if clients were told of a commit at a position cut off,
    restore from a backup or an archive. With one write in flight, the
    default, nothing past the last batch is cut off: only the first four

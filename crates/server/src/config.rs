@@ -971,8 +971,8 @@ pub struct ServerConfig {
     /// the QUIC library keeps data that arrives out of order in the pieces
     /// it came in, and within [`ServerConfig::quic_memory`] of the budget.
     /// A client there is no room for is refused, and a stream is refused
-    /// with `H3_REQUEST_REJECTED` (docs/SIZING.md, "QUIC memory"; D-R2-3,
-    /// D-R2-4). The default is 1 GiB.
+    /// with `H3_REQUEST_REJECTED` (docs/SIZING.md, "QUIC memory"; D641,
+    /// D642). The default is 1 GiB.
     pub memory_budget: usize,
     /// The part of [`ServerConfig::memory_budget`] that what clients send
     /// ahead of the server may not take, in bytes, or `None`, the default,
@@ -987,9 +987,9 @@ pub struct ServerConfig {
     /// answers and output waiting for clients, the keys of subscriptions,
     /// requests that arrive whole, and the rest. So clients that send
     /// bodies slowly, however many, cannot keep the server from answering
-    /// on the connections it holds (D-R2-1). New HTTP/3 clients and the
+    /// on the connections it holds (D639). New HTTP/3 clients and the
     /// streams they open are input themselves, and are refused while
-    /// input has taken the rest of the budget (D-R2-3).
+    /// input has taken the rest of the budget (D641).
     ///
     /// A reserve larger than the budget is refused when the server starts:
     /// nothing sent in pieces could be held.
@@ -1004,7 +1004,7 @@ pub struct ServerConfig {
     /// stream they may could take all that input may, and refuse bodies,
     /// frames and messages sent in pieces on the other protocols. A client
     /// or a stream this part has no room for is refused as one the budget
-    /// has no room for, and counted in `Refused::share` (D-R2-4). A part
+    /// has no room for, and counted in `Refused::share` (D642). A part
     /// larger than the budget is refused when the server starts.
     pub quic_memory: Option<usize>,
     /// The most of [`ServerConfig::memory_budget`] one connection may hold,
@@ -1019,7 +1019,7 @@ pub struct ServerConfig {
     /// arrive, or the largest answer to leave. With every other default
     /// that is 64 MiB, a sixteenth of the budget, so that a few
     /// connections holding bodies cannot fill what bodies may take of it
-    /// (D-R2-2; it was twice that before 0.4.0). The default follows the
+    /// (D640; it was twice that before 0.4.0). The default follows the
     /// limits it is made from, so raising one of them raises it.
     ///
     /// A share may be set lower than the largest frame. A request or an
@@ -1060,7 +1060,7 @@ pub struct ServerConfig {
     /// Where the system cannot, they go out one at a time.
     ///
     /// The server's defaults differ from [`QuicConfig::default`] where
-    /// what QUIC holds is charged to the budget (D-R2-3):
+    /// what QUIC holds is charged to the budget (D641):
     /// `receive_window` and `send_window` are 256 KiB, not 1 MiB, so that
     /// a connection is charged 1,600 KiB; `max_bidi_streams` is 32, not
     /// 128, and `max_uni_streams` 8, not 100 (HTTP/3 needs three), since

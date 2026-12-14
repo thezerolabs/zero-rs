@@ -829,7 +829,7 @@ at 1 GB/s (or ~`2.0 V` per partition for 8 partitions sharing a 6 GB/s pool).
   - *Data half:* holds data blocks; its clock **never** evicts a filter part or
     index block. When configured above default, data blocks may optionally
     borrow unused room in the pinned half and yield first when filters arrive.
-  - *One identity per store (D-R1-1):* the partitions of a node share the
+  - *One identity per store (D637):* the partitions of a node share the
     cache, and their run files' ids repeat, since each partition counts its
     boundaries from 1. Each store takes a handle of its own at open
     (`BlockCache::for_store`), whose identity the cache never gives again, and

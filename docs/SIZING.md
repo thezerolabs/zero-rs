@@ -349,7 +349,7 @@ sent in pieces on the other protocols still have the rest of what input may
 take. `max_connections_per_address` and a lower `quic.max_bidi_streams` raise
 the number of addresses this takes. `M_stream` and the handshake part of
 `M_conn` are what pieces of one byte cost, each in a packet of its own, as the
-load test sends them on streams and in Initial packets (D-R2-5).
+load test sends them on streams and in Initial packets (D643).
 
 ---
 
