@@ -302,7 +302,9 @@ fn long_packet(data: &[u8]) -> Option<LongPacket> {
         return None;
     }
     let version = u32::from_be_bytes(data.get(1..5)?.try_into().ok()?);
-    if version != 1 && !(0xff00_001d..=0xff00_0020).contains(&version) {
+    // The endpoint speaks the versions the library does by default, which
+    // all lay out their long headers as version 1 does.
+    if !quinn::DEFAULT_SUPPORTED_VERSIONS.contains(&version) {
         return None;
     }
     let mut at = 5;
@@ -2578,6 +2580,12 @@ mod tests {
         assert_eq!(long_packet(&long(0, 2, &[], 30)), None);
         assert_eq!(long_packet(&long(3, 1, &[], 30)), None);
         assert_eq!(long_packet(&[0xc0, 0, 0, 0, 1, 21]), None);
+
+        // Every version the library speaks is read.
+        for &version in quinn::DEFAULT_SUPPORTED_VERSIONS {
+            let packet = long(1, version, &[], 20);
+            assert_eq!(long_packet(&packet).map(|p| p.len), Some(packet.len()));
+        }
     }
 
     #[test]

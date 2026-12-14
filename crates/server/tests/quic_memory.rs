@@ -240,6 +240,7 @@ struct Crafted {
     socket: UdpSocket,
     server: SocketAddr,
     keys: rustls::quic::DirectionalKeys,
+    version: u32,
     dcid: [u8; 8],
     scid: [u8; 8],
     number: u64,
@@ -248,7 +249,9 @@ struct Crafted {
 }
 
 impl Crafted {
-    fn new(server: SocketAddr, n: u64) -> Crafted {
+    /// A client of QUIC `version`, one whose Initial packets are protected
+    /// as those of version 1 are.
+    fn new(server: SocketAddr, n: u64, version: u32) -> Crafted {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         socket
             .set_read_timeout(Some(Duration::from_millis(1)))
@@ -267,6 +270,7 @@ impl Crafted {
             socket,
             server,
             keys,
+            version,
             dcid,
             scid,
             number: 0,
@@ -281,7 +285,7 @@ impl Crafted {
     fn header(&self, kind: u8, len: usize, out: &mut Vec<u8>) {
         // A long header, the fixed bit, and a packet number of four bytes.
         out.push(0xc3 | (kind << 4));
-        out.extend_from_slice(&1u32.to_be_bytes());
+        out.extend_from_slice(&self.version.to_be_bytes());
         out.push(8);
         out.extend_from_slice(&self.dcid);
         out.push(8);
@@ -387,8 +391,10 @@ fn client(spec: &str) {
     let (mut refused, mut behind) = (0, 0);
     if shape == "handshake" {
         let mut crafted = Vec::new();
+        // The version is the second number, 1 if it is not given.
+        let version = rest.get(1).map_or(1, |&version| version as u32);
         for n in 0..count {
-            let mut client = Crafted::new(server, n as u64);
+            let mut client = Crafted::new(server, n as u64, version);
             behind += client.pieces(rest[0]);
             crafted.push(client);
         }
@@ -557,4 +563,11 @@ fn streams_that_hold_data_in_small_pieces_behind_a_gap_stay_within_the_budget() 
 #[test]
 fn handshake_data_in_small_packets_that_share_datagrams_stays_within_the_budget() {
     held_within_the_budget(16, "handshake 2000");
+}
+
+#[test]
+fn handshake_data_of_the_last_draft_version_in_small_packets_that_share_datagrams_stays_within_the_budget()
+ {
+    // QUIC draft 34, which the protocol library still speaks.
+    held_within_the_budget(16, &format!("handshake 2000 {}", 0xff00_0022_u32));
 }
