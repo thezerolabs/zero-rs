@@ -20,7 +20,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -138,14 +138,42 @@ impl App for Kv {
     }
 }
 
-/// The process's resident memory, in bytes, where the system says it.
-fn resident() -> Option<u64> {
+/// A figure of the process's memory from `/proc/self/status`, in bytes:
+/// `VmRSS` (resident now) or `VmHWM` (the most it has been resident).
+fn status(field: &str) -> Option<u64> {
     let status = fs::read_to_string("/proc/self/status").ok()?;
     let kb = status.lines().find_map(|line| {
-        let rest = line.strip_prefix("VmRSS:")?;
+        let rest = line.strip_prefix(field)?.strip_prefix(':')?;
         rest.split_whitespace().next()?.parse::<u64>().ok()
     })?;
     Some(kb * 1024)
+}
+
+fn resident() -> Option<u64> {
+    status("VmRSS")
+}
+
+/// The files under folders named `snap` below `dir`, and their bytes: the
+/// snapshots the run wrote.
+fn snapshot_files(dir: &Path) -> (u64, u64) {
+    fn walk(dir: &Path, in_snap: bool, out: &mut (u64, u64)) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                walk(&path, in_snap || entry.file_name() == "snap", out);
+            } else if in_snap {
+                out.0 += 1;
+                out.1 += meta.len();
+            }
+        }
+    }
+    let mut out = (0, 0);
+    walk(dir, false, &mut out);
+    out
 }
 
 /// Resident memory once it stops growing: sampled every second until two
@@ -237,6 +265,8 @@ pub fn run(args: &Args) {
         _ => panic!("the count query was not answered"),
     };
     let after = settled();
+    let peak = status("VmHWM");
+    let (snap_files, snap_bytes) = snapshot_files(&dir);
     drop(handle);
     drop(runtime);
     if let Err(e) = fs::remove_dir_all(&dir) {
@@ -246,20 +276,23 @@ pub fn run(args: &Args) {
     let payload = held * (8 + value_bytes as u64);
     println!(
         "snapshot-memory: snapshots {} (snapshot_every {every}); {held} entries of {value_bytes} B \
-         held ({refused} refused); filled in {fill_secs:.1} s",
+         held ({refused} refused); filled in {fill_secs:.1} s; {snap_files} snapshot files, \
+         {:.1} MiB",
         if snapshots { "on" } else { "off" },
+        mib(snap_bytes),
     );
     match (before, after) {
         (Some(before), Some(after)) => {
             let grew = after.saturating_sub(before);
             println!(
                 "resident before {:.1} MiB, after {:.1} MiB, grew {:.1} MiB; payload {:.1} MiB; \
-                 grew/payload {:.2}",
+                 grew/payload {:.2}; peak resident {}",
                 mib(before),
                 mib(after),
                 mib(grew),
                 mib(payload),
                 grew as f64 / payload.max(1) as f64,
+                peak.map_or("unknown".to_string(), |p| format!("{:.1} MiB", mib(p))),
             );
         }
         _ => println!("resident memory: unknown on this system (Linux only)"),
