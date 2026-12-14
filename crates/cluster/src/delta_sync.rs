@@ -11,6 +11,14 @@
 //!   Combined with per-connection session epochs and contiguous batch sequence
 //!   reordering, arbitrary disconnections, packet drops, duplicate deliveries,
 //!   and out-of-order arrivals yield zero data loss and zero duplicate commits.
+//! * **Cursors a peer sends:** A batch's high-water cursor moves the
+//!   session's own cursor for an origin only as far as the records the peer
+//!   sent of that origin in the same wave, or all the way for the peer's own
+//!   origin. The rest of it is kept for that peer's link alone and told back
+//!   to that peer only, so one peer cannot stop the session taking an
+//!   origin's records from another. What a peer says of its own cursors
+//!   decides only what is sent to that peer, and each peer's maps hold at
+//!   most [`DeltaSyncConfig::max_peer_cursors`] origins.
 //! * **`N-2`..`N` wire version compatibility:** Handshakes negotiate wire
 //!   versions from [`PeerWireCaps`] (compatible with [`RollingUpgradeState`]),
 //!   downgrading emitted delta frames to `min(local_max, peer_max)` while
@@ -59,6 +67,10 @@ pub const DEFAULT_DELTA_DEDUP_CAPACITY: usize = 16_384;
 
 /// Default retransmission / handshake retry interval in microseconds (250 ms).
 pub const DEFAULT_DELTA_RETRY_INTERVAL_US: u64 = 250_000;
+
+/// Default of [`DeltaSyncConfig::max_peer_cursors`]: the most origins the
+/// session keeps cursors for on one peer's behalf.
+pub const DEFAULT_DELTA_MAX_PEER_CURSORS: usize = 65_536;
 
 /// Maximum UTF-8 byte length of a [`DeltaSyncMsg::Refusal`] detail string.
 const MAX_REFUSAL_DETAIL_LEN: usize = 4_096;
@@ -745,6 +757,14 @@ pub struct DeltaSyncConfig {
     pub dedup_capacity: usize,
     /// Retransmission and handshake retry interval in microseconds.
     pub retry_interval_us: u64,
+    /// The most origins the session keeps cursors for on one peer's behalf
+    /// (default [`DEFAULT_DELTA_MAX_PEER_CURSORS`], 65,536; at least 1): what
+    /// the peer says it holds, and what its waves said they covered. A
+    /// cursor for one origin more is dropped and counted in
+    /// [`DeltaSyncStats::peer_cursors_dropped`]; the session then goes on
+    /// sending that peer the origin's records. Set it above the number of
+    /// origins the peers hold.
+    pub max_peer_cursors: usize,
     /// Optional pre-upload delta compaction hook invoked before transmitting
     /// accumulated offline WAL deltas.
     pub compactor: Option<Arc<dyn DeltaCompactor>>,
@@ -761,6 +781,7 @@ impl fmt::Debug for DeltaSyncConfig {
             .field("max_reorder_buffer", &self.max_reorder_buffer)
             .field("dedup_capacity", &self.dedup_capacity)
             .field("retry_interval_us", &self.retry_interval_us)
+            .field("max_peer_cursors", &self.max_peer_cursors)
             .field("has_compactor", &self.compactor.is_some())
             .finish()
     }
@@ -783,6 +804,7 @@ impl DeltaSyncConfig {
             max_reorder_buffer: DEFAULT_DELTA_MAX_REORDER,
             dedup_capacity: DEFAULT_DELTA_DEDUP_CAPACITY,
             retry_interval_us: DEFAULT_DELTA_RETRY_INTERVAL_US,
+            max_peer_cursors: DEFAULT_DELTA_MAX_PEER_CURSORS,
             compactor: None,
         }
     }
@@ -819,6 +841,13 @@ impl DeltaSyncConfig {
     /// Overrides the bounded idempotency deduplication set capacity.
     pub fn with_dedup_capacity(mut self, dedup_capacity: usize) -> DeltaSyncConfig {
         self.dedup_capacity = dedup_capacity.max(1);
+        self
+    }
+
+    /// Overrides the most origins kept for one peer
+    /// ([`DeltaSyncConfig::max_peer_cursors`], at least 1).
+    pub fn with_max_peer_cursors(mut self, max_peer_cursors: usize) -> DeltaSyncConfig {
+        self.max_peer_cursors = max_peer_cursors.max(1);
         self
     }
 
@@ -896,6 +925,15 @@ pub struct DeltaSyncStats {
     pub refusals_sent: u64,
     /// Total refusals received from remote peers.
     pub refusals_received: u64,
+    /// Total batch cursors that named an origin, or a sequence of one, that
+    /// no record of the sender's wave covered, other than the sender's own
+    /// origin. Each was kept for the sender's link only and did not move the
+    /// session's own cursor. A sender whose compactor removes every record
+    /// of an origin raises it too.
+    pub cursors_unproven: u64,
+    /// Total cursors dropped because a peer's map already held
+    /// [`DeltaSyncConfig::max_peer_cursors`] origins.
+    pub peer_cursors_dropped: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -927,6 +965,13 @@ pub struct DeltaSyncPeer {
     effective_filter: Option<DeltaScopeFilter>,
     peer_max_records: usize,
     peer_durable_cursors: BTreeMap<NodeId, DeltaCursor>,
+    /// For each origin, the highest record this peer has sent in the wave
+    /// now being received, within the link's scope.
+    wave_seen: BTreeMap<NodeId, DeltaCursor>,
+    /// Batch cursors of this peer that went past the records it sent: what
+    /// its waves said they covered, beyond what the session took. Told back
+    /// to this peer only.
+    covered: BTreeMap<NodeId, DeltaCursor>,
     next_send_batch_seq: u64,
     next_expected_batch_seq: u64,
     pending_queue: VecDeque<QueuedBatch>,
@@ -957,6 +1002,8 @@ impl DeltaSyncPeer {
             effective_filter: None,
             peer_max_records: default_batch_records.max(1),
             peer_durable_cursors: BTreeMap::new(),
+            wave_seen: BTreeMap::new(),
+            covered: BTreeMap::new(),
             next_send_batch_seq: 1,
             next_expected_batch_seq: 1,
             pending_queue: VecDeque::new(),
@@ -984,6 +1031,7 @@ impl DeltaSyncPeer {
         self.pending_queue.clear();
         self.in_flight.clear();
         self.reorder_buffer.clear();
+        self.wave_seen.clear();
         self.sent_caught_up_marker = false;
         self.local_caught_up = false;
         self.remote_caught_up = false;
@@ -1258,6 +1306,27 @@ impl DeltaSyncSession {
         before.saturating_sub(self.local_records.len())
     }
 
+    /// Forgets what `peer_id` has said of its cursors and what its waves said
+    /// they covered, so that the next wave to it starts from what it says
+    /// after this call. Returns `false` if the session knows no such peer.
+    ///
+    /// For a peer that was restored from an older copy, so that its cursors
+    /// moved back, or whose cursors were wrong: these maps only move
+    /// forward, and what they hold decides which records the peer is sent.
+    /// Records the peer already holds are then sent to it once more, and it
+    /// drops them as duplicates.
+    pub fn reset_peer_cursors(&mut self, peer_id: NodeId) -> bool {
+        let Some(peer) = self.peers.get_mut(&peer_id) else {
+            return false;
+        };
+        peer.peer_durable_cursors.clear();
+        peer.covered.clear();
+        peer.wave_seen.clear();
+        peer.local_caught_up = false;
+        peer.sent_caught_up_marker = false;
+        true
+    }
+
     /// Initiates a bidirectional sync handshake with `peer_id` at `now_us`.
     pub fn connect_peer(&mut self, peer_id: NodeId, now_us: u64) -> Vec<DeltaSyncOutput> {
         let new_epoch = self.alloc_epoch();
@@ -1271,7 +1340,7 @@ impl DeltaSyncSession {
         peer.last_hello_sent_us = now_us;
 
         let hlc_ts = self.hlc.tick(now_us);
-        let msg = self.build_hello_msg(new_epoch, hlc_ts);
+        let msg = self.build_hello_msg(peer_id, new_epoch, hlc_ts);
         vec![DeltaSyncOutput::Send { to: peer_id, msg }]
     }
 
@@ -1409,7 +1478,7 @@ impl DeltaSyncSession {
                     if let Some(peer) = self.peers.get_mut(&peer_id) {
                         peer.last_hello_sent_us = now_us;
                     }
-                    let msg = self.build_hello_msg(local_epoch, hlc_ts);
+                    let msg = self.build_hello_msg(peer_id, local_epoch, hlc_ts);
                     out.push(DeltaSyncOutput::Send { to: peer_id, msg });
                 }
                 continue;
@@ -1508,15 +1577,35 @@ impl DeltaSyncSession {
         true
     }
 
-    fn build_hello_msg(&self, session_epoch: u64, hlc_ts: HlcTimestamp) -> DeltaSyncMsg {
+    fn build_hello_msg(
+        &self,
+        peer_id: NodeId,
+        session_epoch: u64,
+        hlc_ts: HlcTimestamp,
+    ) -> DeltaSyncMsg {
         DeltaSyncMsg::Hello {
             node_id: self.config.local_node,
             session_epoch,
             wire_caps: self.config.wire_caps,
             scope_filter: self.config.scope_filter,
             hlc_ts,
-            cursors: self.durable_cursors.clone(),
+            cursors: self.cursors_for_peer(peer_id),
         }
+    }
+
+    /// The cursors this session tells `peer_id` in a hello, a pull request
+    /// or an acknowledgement: for each origin, the higher of what the
+    /// session holds and what the peer's own waves said they covered. The
+    /// second is told to that peer only: it says the peer need not send the
+    /// wave again, and no other peer learns of it.
+    fn cursors_for_peer(&self, peer_id: NodeId) -> BTreeMap<NodeId, DeltaCursor> {
+        let mut cursors = self.durable_cursors.clone();
+        if let Some(peer) = self.peers.get(&peer_id) {
+            for cursor in peer.covered.values() {
+                merge_delta_cursor(&mut cursors, *cursor);
+            }
+        }
+        cursors
     }
 
     fn emit_pull_request(&mut self, peer_id: NodeId, now_us: u64, out: &mut Vec<DeltaSyncOutput>) {
@@ -1538,7 +1627,7 @@ impl DeltaSyncSession {
                 session_epoch,
                 wire_ver,
                 scope_filter,
-                since_cursors: self.durable_cursors.clone(),
+                since_cursors: self.cursors_for_peer(peer_id),
                 max_records: self.config.max_batch_records.min(u32::MAX as usize) as u32,
             },
         });
@@ -1596,9 +1685,12 @@ impl DeltaSyncSession {
             }
             if session_epoch == prev {
                 // Duplicate or retransmitted Hello for the current epoch.
+                let limit = self.config.max_peer_cursors.max(1);
                 if let Some(peer) = self.peers.get_mut(&peer_id) {
                     for cursor in peer_cursors.into_values() {
-                        merge_delta_cursor(&mut peer.peer_durable_cursors, cursor);
+                        if !merge_peer_cursor(&mut peer.peer_durable_cursors, cursor, limit) {
+                            bump(&mut self.stats.peer_cursors_dropped);
+                        }
                     }
                     if let Some((code, detail)) = peer.refusal.clone() {
                         out.push(DeltaSyncOutput::Send {
@@ -1614,7 +1706,7 @@ impl DeltaSyncSession {
                 }
                 if was_complete && !peer_acked_hello {
                     let hlc_ts = self.hlc.last();
-                    let msg = self.build_hello_msg(cur_local_epoch, hlc_ts);
+                    let msg = self.build_hello_msg(peer_id, cur_local_epoch, hlc_ts);
                     out.push(DeltaSyncOutput::Send { to: peer_id, msg });
                     self.emit_pull_request(peer_id, now_us, out);
                 }
@@ -1665,6 +1757,7 @@ impl DeltaSyncSession {
         };
 
         {
+            let limit = self.config.max_peer_cursors.max(1);
             let peer = self.peers.get_mut(&peer_id).expect("peer inserted above");
             if reset_session {
                 peer.reset_volatile_for_reconnect(local_epoch);
@@ -1681,7 +1774,9 @@ impl DeltaSyncSession {
             peer.remote_caught_up = false;
             peer.sent_caught_up_marker = false;
             for cursor in peer_cursors.into_values() {
-                merge_delta_cursor(&mut peer.peer_durable_cursors, cursor);
+                if !merge_peer_cursor(&mut peer.peer_durable_cursors, cursor, limit) {
+                    bump(&mut self.stats.peer_cursors_dropped);
+                }
             }
             if need_reply_hello {
                 peer.last_hello_sent_us = now_us;
@@ -1696,7 +1791,7 @@ impl DeltaSyncSession {
 
         if need_reply_hello {
             let hlc_ts = self.hlc.tick(now_us);
-            let hello = self.build_hello_msg(local_epoch, hlc_ts);
+            let hello = self.build_hello_msg(peer_id, local_epoch, hlc_ts);
             out.push(DeltaSyncOutput::Send {
                 to: peer_id,
                 msg: hello,
@@ -1809,13 +1904,16 @@ impl DeltaSyncSession {
         let mut retransmits = Vec::new();
         let should_build_wave;
         {
+            let limit = self.config.max_peer_cursors.max(1);
             let peer = self.peers.get_mut(&peer_id).expect("peer checked above");
             peer.peer_acknowledged_hello = true;
             if max_records > 0 {
                 peer.peer_max_records = (max_records as usize).min(self.config.max_batch_records);
             }
             for cursor in since_cursors.into_values() {
-                merge_delta_cursor(&mut peer.peer_durable_cursors, cursor);
+                if !merge_peer_cursor(&mut peer.peer_durable_cursors, cursor, limit) {
+                    bump(&mut self.stats.peer_cursors_dropped);
+                }
             }
 
             // Retire unacknowledged in-flight batches solely via cumulative
@@ -1973,7 +2071,7 @@ impl DeltaSyncSession {
                     acked_epoch: remote_epoch,
                     wire_ver: negotiated_ver,
                     acked_batch_seq: acked_seq,
-                    durable_cursors: self.durable_cursors.clone(),
+                    durable_cursors: self.cursors_for_peer(peer_id),
                     hlc_ts: self.hlc.last(),
                 },
             });
@@ -2002,7 +2100,7 @@ impl DeltaSyncSession {
                     acked_epoch: remote_epoch,
                     wire_ver: negotiated_ver,
                     acked_batch_seq: acked_seq,
-                    durable_cursors: self.durable_cursors.clone(),
+                    durable_cursors: self.cursors_for_peer(peer_id),
                     hlc_ts: self.hlc.last(),
                 },
             });
@@ -2034,7 +2132,7 @@ impl DeltaSyncSession {
                 acked_epoch: remote_epoch,
                 wire_ver: negotiated_ver,
                 acked_batch_seq: acked_seq,
-                durable_cursors: self.durable_cursors.clone(),
+                durable_cursors: self.cursors_for_peer(peer_id),
                 hlc_ts: self.hlc.last(),
             },
         });
@@ -2053,6 +2151,19 @@ impl DeltaSyncSession {
         // preserving `suffix_min_seq` guarantees across multi-chunk waves while
         // still deduplicating records covered by earlier contiguous batches
         // even after bounded dedup set eviction.
+        //
+        // A cursor moves the session's own cursor only as far as the records
+        // this peer has sent of that origin in this wave (`wave_seen`), or
+        // all the way for the peer's own origin. Past that, nothing the
+        // session holds says the cursor is right, so the rest is kept for
+        // this link alone (`covered`).
+        let limit = self.config.max_peer_cursors.max(1);
+        let mut wave_seen = self
+            .peers
+            .get_mut(&peer_id)
+            .map(|peer| std::mem::take(&mut peer.wave_seen))
+            .unwrap_or_default();
+        let mut unproven: Vec<DeltaCursor> = Vec::new();
         let mut peer_seen_cursors: Vec<DeltaCursor> = Vec::with_capacity(
             batch
                 .records
@@ -2068,6 +2179,8 @@ impl DeltaSyncSession {
                 continue;
             }
             peer_seen_cursors.push(record.cursor());
+            // One origin too many is not noted: its cursor stays unproven.
+            let _ = merge_peer_cursor(&mut wave_seen, record.cursor(), limit);
 
             // Advance local HLC strictly past the remote record's causal timestamp.
             if record.envelope.hlc_ts != HlcTimestamp::ZERO {
@@ -2099,25 +2212,60 @@ impl DeltaSyncSession {
         }
 
         // Advance per-origin high-water cursors and HLC across pre-compaction
-        // batch cursors so compacted-away intermediate records never cause
-        // redundant re-pulls after reconnect, and record them on the peer so
-        // received deltas are never echoed back to the sender.
+        // batch cursors, as far as this wave's records cover them, and
+        // record them on the peer so received deltas are never echoed back
+        // to the sender. The part of a cursor that no record covers (the
+        // sender's compactor may have removed the records) is told back to
+        // the sender alone, so that it does not send the wave again.
         for cursor in batch.high_water_cursors {
             if cursor.hlc_ts != HlcTimestamp::ZERO {
                 let _ = self.hlc.observe_unbounded(now_us, cursor.hlc_ts);
             }
-            merge_delta_cursor(&mut self.durable_cursors, cursor);
             peer_seen_cursors.push(cursor);
+            let proven = if cursor.origin_node == peer_id {
+                Some(cursor)
+            } else {
+                wave_seen.get(&cursor.origin_node).map(|seen| {
+                    if seen.origin_seq <= cursor.origin_seq {
+                        *seen
+                    } else {
+                        cursor
+                    }
+                })
+            };
+            if let Some(proven) = proven {
+                merge_delta_cursor(&mut self.durable_cursors, proven);
+            }
+            if proven.is_none_or(|proven| proven.origin_seq < cursor.origin_seq) {
+                bump(&mut self.stats.cursors_unproven);
+                unproven.push(cursor);
+            }
         }
 
         if let Some(peer) = self.peers.get_mut(&peer_id) {
             for cursor in peer_seen_cursors {
-                merge_delta_cursor(&mut peer.peer_durable_cursors, cursor);
+                if !merge_peer_cursor(&mut peer.peer_durable_cursors, cursor, limit) {
+                    bump(&mut self.stats.peer_cursors_dropped);
+                }
             }
+            for cursor in unproven {
+                if !merge_peer_cursor(&mut peer.covered, cursor, limit) {
+                    bump(&mut self.stats.peer_cursors_dropped);
+                }
+            }
+            // What the session has since taken itself needs no telling back.
+            let held = &self.durable_cursors;
+            peer.covered.retain(|origin, cursor| {
+                held.get(origin)
+                    .is_none_or(|held| held.origin_seq < cursor.origin_seq)
+            });
             peer.next_expected_batch_seq = peer.next_expected_batch_seq.saturating_add(1);
             if !batch.has_more {
                 peer.remote_caught_up = true;
+                // The wave has ended: the next one proves its own cursors.
+                wave_seen.clear();
             }
+            peer.wave_seen = wave_seen;
         }
     }
 
@@ -2138,6 +2286,7 @@ impl DeltaSyncSession {
         }
         let check_follow_up;
         {
+            let limit = self.config.max_peer_cursors.max(1);
             let Some(peer) = self.peers.get_mut(&peer_id) else {
                 return;
             };
@@ -2153,7 +2302,9 @@ impl DeltaSyncSession {
             }
             peer.peer_acknowledged_hello = true;
             for cursor in durable_cursors.into_values() {
-                merge_delta_cursor(&mut peer.peer_durable_cursors, cursor);
+                if !merge_peer_cursor(&mut peer.peer_durable_cursors, cursor, limit) {
+                    bump(&mut self.stats.peer_cursors_dropped);
+                }
             }
             peer.in_flight.retain(|&seq, _| seq > acked_batch_seq);
             check_follow_up = peer.in_flight.is_empty() && peer.pending_queue.is_empty();
@@ -2461,6 +2612,26 @@ impl DeltaSyncSession {
             });
         }
     }
+}
+
+/// Merges `cursor` into a map kept for one peer, which holds at most `limit`
+/// origins. Returns `false` if the cursor names one origin too many and was
+/// dropped.
+fn merge_peer_cursor(
+    cursors: &mut BTreeMap<NodeId, DeltaCursor>,
+    cursor: DeltaCursor,
+    limit: usize,
+) -> bool {
+    if cursors.len() >= limit && !cursors.contains_key(&cursor.origin_node) {
+        return false;
+    }
+    merge_delta_cursor(cursors, cursor);
+    true
+}
+
+/// Adds one to a counter, up to its highest value.
+fn bump(counter: &mut u64) {
+    *counter = counter.saturating_add(1);
 }
 
 const fn derive_hlc_node_id(node_id: NodeId) -> u64 {
@@ -3185,5 +3356,404 @@ mod tests {
         assert!(edge2.peer(hub_id).unwrap().is_synced());
         assert_eq!(edge2.peer(hub_id).unwrap().negotiated_wire_ver(), Some(3));
         assert!(edge2_committed.iter().any(|r| r.key == b"after-upgrade-2"));
+    }
+
+    const T0: u64 = 1_700_000_000_000_000;
+
+    fn session_of(node: NodeId, filter: DeltaScopeFilter) -> DeltaSyncSession {
+        DeltaSyncSession::new(DeltaSyncConfig::new(node, make_caps(1, 3, 3), filter))
+    }
+
+    /// Record `seq` of `origin` under (`ns`, `ks`), stamped `at_us`.
+    fn record_of(
+        origin: NodeId,
+        seq: u64,
+        ns: NamespaceId,
+        ks: KeyScopeId,
+        at_us: u64,
+    ) -> DeltaRecord {
+        let mut idem = [0u8; 32];
+        idem[..16].copy_from_slice(&origin.get().to_be_bytes());
+        idem[16..24].copy_from_slice(&seq.to_be_bytes());
+        DeltaRecord {
+            envelope: CausalEnvelope::new(
+                ns,
+                HlcTimestamp::new(at_us, 0, 1),
+                origin,
+                seq,
+                idem,
+                (seq > 1).then_some(seq - 1),
+            ),
+            key_scope: ks,
+            key: format!("k-{}-{seq}", origin.get()).into_bytes(),
+            payload: vec![1],
+            tombstone: false,
+            wire_ver: DELTA_WIRE_VER_CURRENT,
+        }
+    }
+
+    /// The hello of a peer the test plays by hand, at session epoch 1.
+    fn hello_of(peer: NodeId, filter: DeltaScopeFilter, hlc_ts: HlcTimestamp) -> DeltaSyncMsg {
+        DeltaSyncMsg::Hello {
+            node_id: peer,
+            session_epoch: 1,
+            wire_caps: make_caps(1, 3, 3),
+            scope_filter: filter,
+            hlc_ts,
+            cursors: BTreeMap::new(),
+        }
+    }
+
+    /// Opens a link from `peer`, which the test plays by hand, and returns
+    /// the version and the filter the two agreed.
+    fn open_link(
+        session: &mut DeltaSyncSession,
+        peer: NodeId,
+        filter: DeltaScopeFilter,
+        now_us: u64,
+    ) -> (u16, DeltaScopeFilter) {
+        let hello = hello_of(peer, filter, HlcTimestamp::new(now_us, 0, 9));
+        let out = session.on_message(hello, now_us);
+        out.iter()
+            .find_map(|o| match o {
+                DeltaSyncOutput::PeerNegotiated {
+                    wire_ver,
+                    effective_filter,
+                    ..
+                } => Some((*wire_ver, *effective_filter)),
+                _ => None,
+            })
+            .expect("the hello is accepted")
+    }
+
+    /// Batch `batch_seq` of a peer the test plays by hand.
+    fn batch_of(
+        peer: NodeId,
+        link: (u16, DeltaScopeFilter),
+        batch_seq: u64,
+        records: Vec<DeltaRecord>,
+        high_water_cursors: Vec<DeltaCursor>,
+        has_more: bool,
+    ) -> DeltaSyncMsg {
+        let batch = DeltaBatch {
+            wire_ver: link.0,
+            batch_seq,
+            filter: link.1,
+            high_water_cursors,
+            records,
+            has_more,
+        };
+        DeltaSyncMsg::DeltaBatch {
+            from_node: peer,
+            session_epoch: 1,
+            wire_ver: link.0,
+            batch_seq,
+            framed_batch: batch.to_bytes(link.0).unwrap(),
+        }
+    }
+
+    /// Connects each `(from, to)` of `links` and carries messages between
+    /// `nodes`, each through its bytes, until every link is synced both ways
+    /// or `budget` messages have been carried. A message to a node that is
+    /// not among `nodes` is dropped. Returns what each node committed.
+    fn carry(
+        nodes: &mut [&mut DeltaSyncSession],
+        links: &[(usize, usize)],
+        mut now_us: u64,
+        budget: usize,
+    ) -> Vec<Vec<DeltaRecord>> {
+        let ids: Vec<NodeId> = nodes.iter().map(|n| n.local_node()).collect();
+        let mut committed = vec![Vec::new(); nodes.len()];
+        let mut queue: VecDeque<(NodeId, DeltaSyncMsg)> = VecDeque::new();
+        let mut take =
+            |at: usize, out: Vec<DeltaSyncOutput>, queue: &mut VecDeque<(NodeId, DeltaSyncMsg)>| {
+                for o in out {
+                    match o {
+                        DeltaSyncOutput::Send { to, msg } => queue.push_back((to, msg)),
+                        DeltaSyncOutput::CommitDelta(record) => committed[at].push(record),
+                        DeltaSyncOutput::PeerNegotiated { .. } => {}
+                        DeltaSyncOutput::PeerRefused { peer, code, detail } => {
+                            panic!("node {at} refused {peer}: {code:?} {detail}")
+                        }
+                    }
+                }
+            };
+        for &(from, to) in links {
+            let out = nodes[from].connect_peer(ids[to], now_us);
+            take(from, out, &mut queue);
+        }
+        let mut carried = 0;
+        while carried < budget {
+            if let Some((to, msg)) = queue.pop_front() {
+                let Some(at) = ids.iter().position(|id| *id == to) else {
+                    continue;
+                };
+                carried += 1;
+                now_us += 1_000;
+                let bytes = msg.to_bytes().expect("a message a session sends encodes");
+                let msg = DeltaSyncMsg::decode(&bytes).expect("and decodes");
+                let out = nodes[at].on_message(msg, now_us);
+                take(at, out, &mut queue);
+                continue;
+            }
+            let synced = links.iter().all(|&(a, b)| {
+                nodes[a].peer(ids[b]).is_some_and(DeltaSyncPeer::is_synced)
+                    && nodes[b].peer(ids[a]).is_some_and(DeltaSyncPeer::is_synced)
+            });
+            if synced {
+                break;
+            }
+            carried += 1;
+            now_us += DEFAULT_DELTA_RETRY_INTERVAL_US;
+            for (at, node) in nodes.iter_mut().enumerate() {
+                let out = node.tick(now_us);
+                take(at, out, &mut queue);
+            }
+        }
+        committed
+    }
+
+    #[test]
+    fn a_batch_cursor_without_records_of_its_origin_stays_on_the_link_it_came_on() {
+        let ns = NamespaceId::new(1);
+        let ks = KeyScopeId::new(10);
+        let (local, scoped, origin, honest) = (
+            NodeId::new(1),
+            NodeId::new(2),
+            NodeId::new(3),
+            NodeId::new(4),
+        );
+        let mut session = session_of(local, DeltaScopeFilter::namespace(ns));
+
+        // A peer of one key scope sends a record of its own and a cursor for
+        // an origin that has no record in the wave.
+        let link = open_link(&mut session, scoped, DeltaScopeFilter::scoped(ns, ks), T0);
+        let named = DeltaCursor::new(origin, u64::MAX, HlcTimestamp::new(T0, 0, 3));
+        let own = record_of(scoped, 1, ns, ks, T0);
+        let batch = batch_of(
+            scoped,
+            link,
+            1,
+            vec![own.clone()],
+            vec![named, own.cursor()],
+            false,
+        );
+        let out = session.on_message(batch, T0 + 1);
+        assert!(out.contains(&DeltaSyncOutput::CommitDelta(own)));
+        assert_eq!(
+            session.durable_cursors().get(&origin),
+            None,
+            "a cursor no record of the wave covers must not move the session's cursor"
+        );
+        assert_eq!(session.durable_cursors()[&scoped].origin_seq, 1);
+        assert_eq!(session.stats().cursors_unproven, 1);
+
+        // The acknowledgement repeats to the sender what its own wave said,
+        // so a sender whose compactor left no record of an origin does not
+        // send the wave again.
+        let acked = out
+            .iter()
+            .find_map(|o| match o {
+                DeltaSyncOutput::Send {
+                    to,
+                    msg:
+                        DeltaSyncMsg::Ack {
+                            durable_cursors, ..
+                        },
+                } if *to == scoped => Some(durable_cursors.clone()),
+                _ => None,
+            })
+            .expect("the batch is acknowledged");
+        assert_eq!(acked.get(&origin), Some(&named));
+
+        // A peer that holds the origin's records is told nothing of that
+        // cursor, sends them, and they are committed.
+        let mut hub = session_of(honest, DeltaScopeFilter::namespace(ns));
+        for seq in 1..=3 {
+            assert!(hub.append_local_record(record_of(origin, seq, ns, ks, T0)));
+        }
+        let committed = carry(&mut [&mut session, &mut hub], &[(0, 1)], T0 + 10, 200);
+        let taken: Vec<u64> = committed[0]
+            .iter()
+            .filter(|r| r.envelope.origin_node == origin)
+            .map(|r| r.envelope.origin_seq)
+            .collect();
+        assert_eq!(taken, vec![1, 2, 3]);
+        assert_eq!(session.durable_cursors()[&origin].origin_seq, 3);
+        assert!(session.peer(honest).unwrap().is_synced());
+    }
+
+    #[test]
+    fn a_cursor_stops_at_the_highest_record_of_its_origin_in_the_wave() {
+        let ns = NamespaceId::new(1);
+        let ks = KeyScopeId::new(10);
+        let (local, sender, origin) = (NodeId::new(1), NodeId::new(2), NodeId::new(3));
+        let filter = DeltaScopeFilter::namespace(ns);
+        let mut session = session_of(local, filter);
+        let link = open_link(&mut session, sender, filter, T0);
+
+        // Two batches of one wave. The first holds record 4 of the origin,
+        // the second none of it and a cursor at 9.
+        let fourth = record_of(origin, 4, ns, ks, T0);
+        let first = batch_of(sender, link, 1, vec![fourth.clone()], Vec::new(), true);
+        session.on_message(first, T0 + 1);
+        assert_eq!(session.durable_cursors().get(&origin), None);
+        let ninth = DeltaCursor::new(origin, 9, HlcTimestamp::new(T0, 0, 3));
+        let out = session.on_message(
+            batch_of(sender, link, 2, Vec::new(), vec![ninth], false),
+            T0 + 2,
+        );
+        assert_eq!(session.durable_cursors()[&origin], fourth.cursor());
+        assert_eq!(session.stats().cursors_unproven, 1);
+        let acked = out
+            .iter()
+            .find_map(|o| match o {
+                DeltaSyncOutput::Send {
+                    msg:
+                        DeltaSyncMsg::Ack {
+                            durable_cursors, ..
+                        },
+                    ..
+                } => Some(durable_cursors.clone()),
+                _ => None,
+            })
+            .expect("the batch is acknowledged");
+        assert_eq!(acked[&origin], ninth);
+
+        // The next wave proves nothing with the last one's records.
+        let tenth = DeltaCursor::new(origin, 10, HlcTimestamp::new(T0, 0, 3));
+        session.on_message(
+            batch_of(sender, link, 3, Vec::new(), vec![tenth], false),
+            T0 + 3,
+        );
+        assert_eq!(session.durable_cursors()[&origin], fourth.cursor());
+
+        // A cursor for the sender's own origin is taken as it is.
+        let own = DeltaCursor::new(sender, 7, HlcTimestamp::new(T0, 0, 2));
+        session.on_message(
+            batch_of(sender, link, 4, Vec::new(), vec![own], false),
+            T0 + 4,
+        );
+        assert_eq!(session.durable_cursors()[&sender], own);
+        assert_eq!(session.stats().cursors_unproven, 2);
+    }
+
+    #[test]
+    fn a_peers_cursor_maps_stop_at_the_limit_and_can_be_reset() {
+        let ns = NamespaceId::new(1);
+        let ks = KeyScopeId::new(10);
+        let (local, peer) = (NodeId::new(1), NodeId::new(2));
+        let filter = DeltaScopeFilter::namespace(ns);
+        let config =
+            DeltaSyncConfig::new(local, make_caps(1, 3, 3), filter).with_max_peer_cursors(2);
+        let mut session = DeltaSyncSession::new(config);
+        for seq in 1..=2 {
+            assert!(session.append_local_record(record_of(NodeId::new(30), seq, ns, ks, T0)));
+        }
+
+        // The peer says it holds three origins, one of them the origin whose
+        // records the session has, at the highest sequence.
+        let cursors: BTreeMap<NodeId, DeltaCursor> = [30u128, 31, 32]
+            .into_iter()
+            .map(|n| {
+                let origin = NodeId::new(n);
+                let cursor = DeltaCursor::new(origin, u64::MAX, HlcTimestamp::new(T0, 0, 2));
+                (origin, cursor)
+            })
+            .collect();
+        let hello = DeltaSyncMsg::Hello {
+            node_id: peer,
+            session_epoch: 1,
+            wire_caps: make_caps(1, 3, 3),
+            scope_filter: filter,
+            hlc_ts: HlcTimestamp::new(T0, 0, 9),
+            cursors,
+        };
+        session.on_message(hello, T0);
+        assert_eq!(session.peer(peer).unwrap().remote_cursors().len(), 2);
+        assert_eq!(session.stats().peer_cursors_dropped, 1);
+        // Nothing of what it said moved the session's own cursors.
+        assert_eq!(session.durable_cursors().len(), 1);
+        assert_eq!(session.durable_cursors()[&NodeId::new(30)].origin_seq, 2);
+
+        // It is sent nothing of that origin until its cursors are reset.
+        let sends_records = |out: &[DeltaSyncOutput]| {
+            out.iter().any(|o| match o {
+                DeltaSyncOutput::Send {
+                    msg: DeltaSyncMsg::DeltaBatch { framed_batch, .. },
+                    ..
+                } => !decode_delta_batch_with_bounds(framed_batch, 1, 3)
+                    .unwrap()
+                    .records
+                    .is_empty(),
+                _ => false,
+            })
+        };
+        let pull = DeltaSyncMsg::PullRequest {
+            from_node: peer,
+            session_epoch: 1,
+            wire_ver: 3,
+            scope_filter: filter,
+            since_cursors: BTreeMap::new(),
+            max_records: 64,
+        };
+        assert!(!sends_records(&session.on_message(pull, T0 + 1)));
+        assert!(!session.reset_peer_cursors(NodeId::new(77)));
+        assert!(session.reset_peer_cursors(peer));
+        assert!(session.peer(peer).unwrap().remote_cursors().is_empty());
+        let ack = DeltaSyncMsg::Ack {
+            from_node: peer,
+            acked_epoch: session.peer(peer).unwrap().local_epoch,
+            wire_ver: 3,
+            acked_batch_seq: 1,
+            durable_cursors: BTreeMap::new(),
+            hlc_ts: HlcTimestamp::new(T0, 0, 9),
+        };
+        assert!(sends_records(&session.on_message(ack, T0 + 2)));
+    }
+
+    /// A compactor that keeps no record.
+    struct KeepNothing;
+
+    impl DeltaCompactor for KeepNothing {
+        fn compact(&self, _records: Vec<DeltaRecord>) -> Vec<DeltaRecord> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn a_wave_compacted_to_no_records_settles_and_is_not_sent_again() {
+        let ns = NamespaceId::new(1);
+        let ks = KeyScopeId::new(10);
+        let (edge_id, hub_id, origin) = (NodeId::new(1), NodeId::new(2), NodeId::new(3));
+        let filter = DeltaScopeFilter::namespace(ns);
+        let mut edge = session_of(edge_id, filter);
+        let config = DeltaSyncConfig::new(hub_id, make_caps(1, 3, 3), filter)
+            .with_compactor(Arc::new(KeepNothing));
+        let mut hub = DeltaSyncSession::new(config);
+        for seq in 1..=5 {
+            assert!(hub.append_local_record(record_of(origin, seq, ns, ks, T0)));
+        }
+
+        let committed = carry(&mut [&mut edge, &mut hub], &[(0, 1)], T0 + 10, 200);
+        assert!(committed.iter().all(Vec::is_empty));
+        assert!(edge.peer(hub_id).unwrap().is_synced());
+        assert!(hub.peer(edge_id).unwrap().is_synced());
+        let sent = hub.stats().batches_sent;
+        assert!(sent <= 2, "the hub sent {sent} batches for one wave");
+
+        // More rounds send no further batch.
+        for round in 1..=5 {
+            let now = T0 + 1_000_000 * round;
+            let out = hub.tick(now);
+            assert!(!out.iter().any(|o| matches!(
+                o,
+                DeltaSyncOutput::Send {
+                    msg: DeltaSyncMsg::DeltaBatch { .. },
+                    ..
+                }
+            )));
+        }
+        assert_eq!(hub.stats().batches_sent, sent);
     }
 }

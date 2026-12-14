@@ -388,6 +388,25 @@ Embedded callers access additional counters not emitted on `GET /metrics`:
   `FileBlobStore::tenant_use(tenant)` -> `TenantUse`): `staged`, `staged_bytes`,
   `added_bytes`. Tenants are keyed by 32-byte HMAC so they are not enumerated
   into `/metrics`.
+- **`DeltaSyncStats`** (`DeltaSyncSession::stats`, for an application that
+  drives delta sync itself; no program of the project does yet): besides the
+  record, batch and refusal counts,
+  - `cursors_unproven`: batch cursors that named an origin, or a sequence of
+    one, that no record of the sender's wave covered. Such a cursor does not
+    move the session's own cursor: it is kept for the sender's link and told
+    back to that sender only, so another peer is still asked for the
+    origin's records. It rises in normal use when a sender's compactor
+    removes every record of an origin from a wave; a steady rise from one
+    peer for origins it has no records of means that peer sends cursors it
+    cannot back.
+  - `peer_cursors_dropped`: cursors dropped because the maps the session
+    keeps for one peer already held `DeltaSyncConfig::max_peer_cursors`
+    origins (default 65,536). While it rises, the session goes on sending
+    that peer records of the origins it could not note, which the peer drops
+    as duplicates: set the limit above the number of origins the peers hold.
+  `DeltaSyncSession::reset_peer_cursors` forgets what one peer has said of
+  its cursors, for a peer restored from an older copy or one whose cursors
+  were wrong; the maps only move forward otherwise.
 
 ---
 

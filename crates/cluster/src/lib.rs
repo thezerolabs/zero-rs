@@ -87,9 +87,9 @@ pub use config::{
 };
 pub use delta_sync::{
     DEFAULT_DELTA_BATCH_RECORDS, DEFAULT_DELTA_DEDUP_CAPACITY, DEFAULT_DELTA_MAX_IN_FLIGHT,
-    DEFAULT_DELTA_MAX_REORDER, DEFAULT_DELTA_RETRY_INTERVAL_US, DELTA_SYNC_MSG_MAGIC,
-    DeltaSyncCodecError, DeltaSyncConfig, DeltaSyncMsg, DeltaSyncOutput, DeltaSyncPeer,
-    DeltaSyncSession, DeltaSyncStats, negotiate_delta_wire_version,
+    DEFAULT_DELTA_MAX_PEER_CURSORS, DEFAULT_DELTA_MAX_REORDER, DEFAULT_DELTA_RETRY_INTERVAL_US,
+    DELTA_SYNC_MSG_MAGIC, DeltaSyncCodecError, DeltaSyncConfig, DeltaSyncMsg, DeltaSyncOutput,
+    DeltaSyncPeer, DeltaSyncSession, DeltaSyncStats, negotiate_delta_wire_version,
 };
 pub use disk::{Boot, BootError, DiskDone, DiskOp, Found, FoundIncarnation};
 pub use erasure::{
