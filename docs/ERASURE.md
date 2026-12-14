@@ -238,11 +238,22 @@ Every cryptographic erasure executes in strict order:
    `erase_deadline` (default **24 hours**, **T**) has elapsed since `q` became
    durable, whichever comes first. An offline replica therefore cannot block a
    legally mandated erasure past `erase_deadline`. The tombstone `(key_id, q)`
-   remains permanently.
+   remains permanently. In `Runtime` (`Builder::erase_key_store`), each
+   partition drives a durable `ErasureGate` persisted in `erasure_gate.bin`
+   (`ZREG0001`, CRC-32C-checked) across two `EraseKeyStore` stages
+   (`KeyRingEraseStore` over `KeyRing::{mark_tombstoned, tombstone}`): Stage 1
+   (`tombstone_scope` at `q <= durable_commit`) blocks new sealing immediately
+   while keeping decryption material alive so live standbys apply `q` and save
+   an immediate post-erasure checkpoint (`Replica::settle_newest`); Stage 2
+   (`destroy_scope` on `LowWaterPassed` — propagated to backups via optional
+   v2+ control tag `23` `Body::LowWater` — or `DeadlineElapsed`) wipes the key
+   material while retaining the permanent tombstone.
 6. **Never replay a live member across a destroyed key.** A live group member
-   whose replay would cross a tombstoned key, or that rejoins after
-   `erase_deadline` below `q`, installs a checkpoint from a peer at or past `q`
-   (see [Section 8](#8-state-store-replica-convergence)). Rule 2's fact skip
+   whose replay would cross a destroyed key (`EraseKeyStore::is_scope_destroyed`
+   or `Core::set_stop_on_erased_fact`), or that rejoins after
+   `erase_deadline` below `q`, pauses local replay and installs a checkpoint
+   from a peer at or past `q` via `Replica::need_snapshot_at` (see
+   [Section 8](#8-state-store-replica-convergence)). Rule 2's fact skip
    therefore executes only during offline archive restores (independent until
    joined to a peer) and lagging followers (views, catch-ups, blob pins).
 

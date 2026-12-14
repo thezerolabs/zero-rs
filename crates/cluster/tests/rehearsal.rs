@@ -154,6 +154,7 @@ fn every_tag() -> Vec<Body> {
         Body::GossipDiff {
             payload: Bytes::from_static(b"gossip-diff"),
         },
+        Body::LowWater { low_water: 42 },
     ]
 }
 

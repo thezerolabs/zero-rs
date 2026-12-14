@@ -835,9 +835,9 @@ impl ProbePayload {
 pub const fn class_of(tag: u8) -> Lane {
     match tag {
         // Control: HeadersRequest (7), Headers (8), RepairRequest (9), SnapRequest (14),
-        // ArchiveSegRequest (18), placement gossip (20, 21, 22), blob metadata tags
-        // (64, 65, 66, 68, 69, 70), and view-rebuild request (96).
-        7 | 8 | 9 | 14 | 18 | 20 | 21 | 22 | 64 | 65 | 66 | 68 | 69 | 70 | 96 => Lane::Control,
+        // ArchiveSegRequest (18), placement gossip (20, 21, 22), LowWater (23), blob metadata
+        // tags (64, 65, 66, 68, 69, 70), and view-rebuild request (96).
+        7 | 8 | 9 | 14 | 18 | 20 | 21 | 22 | 23 | 64 | 65 | 66 | 68 | 69 | 70 | 96 => Lane::Control,
         // Bulk: Repair (10), InstallSnap (13), ArchiveSegReply (19), blob chunk data (67),
         // and view-rebuild snapshot reply pages (97).
         10 | 13 | 19 | 67 | 97 => Lane::Bulk,
@@ -1326,9 +1326,10 @@ mod tests {
                 },
                 Lane::Control,
             ),
+            (Body::LowWater { low_water: 42 }, Lane::Control),
         ];
 
-        let mut seen = [false; 23];
+        let mut seen = [false; 24];
         for (body, expected) in cases {
             let mut raw = Vec::new();
             Message::new(7, 42, 3, 1, body)
@@ -1341,8 +1342,8 @@ mod tests {
             assert_eq!(message_partition(&raw), 42, "tag {tag}");
         }
         assert!(
-            seen[1..=16].iter().all(|&ok| ok) && seen[18..=22].iter().all(|&ok| ok),
-            "every cluster tag 1..=16, archive tags 18..=19, and gossip tags 20..=22 covered"
+            seen[1..=16].iter().all(|&ok| ok) && seen[18..=23].iter().all(|&ok| ok),
+            "every cluster tag 1..=16, archive tags 18..=19, gossip tags 20..=22, and LowWater 23 covered"
         );
         assert_eq!(class_of(17), Lane::Protocol);
 

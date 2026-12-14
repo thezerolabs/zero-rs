@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use zr_base::{AtomicHistogram, CachePadded, Histogram, mpsc};
 use zr_cluster::{DecodeError, MAX_REPLICAS};
 use zr_core::{
-    App, IdemDeriver, LogHalt, LogReaderFactory, OpenCut, PartitionId, Partitioner, Refusal,
+    App, EraseKeyStore, IdemDeriver, LogHalt, LogReaderFactory, OpenCut, PartitionId, Partitioner,
+    Refusal,
     RefusalCode,
 };
 use zr_engine::{BlobPins, SharedView};
@@ -933,6 +934,8 @@ pub(crate) struct Shared<A: App> {
     /// Optional storage capacity watermark monitor and cached-blob eviction
     /// listeners polled periodically on `zr-watch`.
     pub(crate) storage_watermark: Option<Arc<RuntimeWatermarkState>>,
+    /// Optional cryptographic erasure key store driven per partition.
+    pub(crate) erase_key_store: Option<Arc<dyn EraseKeyStore>>,
 }
 
 /// Gate that pauses log release across all follower threads while one or more

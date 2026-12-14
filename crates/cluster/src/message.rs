@@ -260,6 +260,7 @@ impl StorePosition {
 ///         Body::GossipPush { .. } => 20,
 ///         Body::GossipDigest { .. } => 21,
 ///         Body::GossipDiff { .. } => 22,
+///         Body::LowWater { .. } => 23,
 ///     }
 /// }
 /// ```
@@ -556,6 +557,14 @@ pub enum Body {
         /// [`Body::GOSSIP_MAX_PAYLOAD_BYTES`], zero-copy slice on decode).
         payload: Bytes,
     },
+    /// Broadcasts the current primary's aggregated replay low-water mark to
+    /// group members in the active view so backup nodes can also advance local
+    /// cryptographic erasure gates at `LowWaterPassed` (tag 23, version 2 and
+    /// later; carried in the links' control class).
+    LowWater {
+        /// Aggregated group replay low-water mark reported by the primary.
+        low_water: u64,
+    },
 }
 
 impl Body {
@@ -569,6 +578,8 @@ impl Body {
     pub const GOSSIP_DIGEST_TAG: u8 = GOSSIP_DIGEST;
     /// Wire tag byte of [`Body::GossipDiff`] (control traffic class).
     pub const GOSSIP_DIFF_TAG: u8 = GOSSIP_DIFF;
+    /// Wire tag byte of [`Body::LowWater`] (control traffic class).
+    pub const LOW_WATER_TAG: u8 = LOW_WATER;
     /// Hard upper bound in bytes on a single gossip push, digest, or diff
     /// payload carried over a peer link (1 MiB).
     pub const GOSSIP_MAX_PAYLOAD_BYTES: usize = 1 << 20;
@@ -841,6 +852,7 @@ const ARCHIVE_SEG_REPLY: u8 = 19;
 const GOSSIP_PUSH: u8 = 20;
 const GOSSIP_DIGEST: u8 = 21;
 const GOSSIP_DIFF: u8 = 22;
+const LOW_WATER: u8 = 23;
 
 fn check_gossip_payload_wire(
     payload: &[u8],
@@ -1082,6 +1094,9 @@ impl Message {
                 Body::GossipDiff { .. } => {
                     return no_form("a GossipDiff");
                 }
+                Body::LowWater { .. } => {
+                    return no_form("a LowWater notice");
+                }
                 _ => {}
             }
         } else {
@@ -1202,6 +1217,7 @@ impl Message {
             Body::GossipPush { .. } => GOSSIP_PUSH,
             Body::GossipDigest { .. } => GOSSIP_DIGEST,
             Body::GossipDiff { .. } => GOSSIP_DIFF,
+            Body::LowWater { .. } => LOW_WATER,
         };
         out.push(tag);
         put_u64(out, self.cluster_id);
@@ -1448,6 +1464,7 @@ impl Message {
                 put_frame(out, digest);
             }
             Body::GossipDiff { payload } => put_frame(out, payload),
+            Body::LowWater { low_water } => put_u64(out, *low_water),
         }
     }
 
@@ -1475,7 +1492,7 @@ impl Message {
         let partition = r.u32()?;
         let from = r.u16()?;
         let max_tag = if version >= 2 {
-            GOSSIP_DIFF
+            LOW_WATER
         } else {
             PRE_VOTE_ANSWER
         };
@@ -1886,6 +1903,9 @@ impl Message {
                 .map_err(DecodeError::Malformed)?;
                 Body::GossipDiff { payload }
             }
+            LOW_WATER => Body::LowWater {
+                low_water: r.u64()?,
+            },
             _ => return Err(DecodeError::UnknownTag(tag)),
         };
         if r.left() != 0 {
@@ -2021,6 +2041,7 @@ mod tests {
             Body::GossipPush { .. } => Some("a GossipPush"),
             Body::GossipDigest { .. } => Some("a GossipDigest"),
             Body::GossipDiff { .. } => Some("a GossipDiff"),
+            Body::LowWater { .. } => Some("a LowWater notice"),
             _ => None,
         }
     }
@@ -2216,6 +2237,7 @@ mod tests {
             Body::GossipDiff {
                 payload: Bytes::from_static(b"gossip-diff-entries"),
             },
+            Body::LowWater { low_water: 42 },
         ]
     }
 

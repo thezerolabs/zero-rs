@@ -332,6 +332,29 @@ impl ErasureGate {
     pub fn entries(&self) -> impl Iterator<Item = &ErasureEntry> {
         self.entries.values()
     }
+
+    /// Restores a previously persisted [`ErasureEntry`] on boot without
+    /// re-emitting already-completed stage transitions.
+    #[doc(hidden)]
+    pub fn restore_entry(&mut self, entry: ErasureEntry) -> Result<(), ErasureGateError> {
+        if entry.at.lsn == Lsn::ZERO {
+            return Err(ErasureGateError::InvalidPosition {
+                key_id: entry.key_id,
+                at: entry.at,
+            });
+        }
+        if let Some(existing) = self.entries.get(&entry.key_id)
+            && existing.at != entry.at
+        {
+            return Err(ErasureGateError::ConflictingPosition {
+                key_id: entry.key_id,
+                existing: existing.at,
+                requested: entry.at,
+            });
+        }
+        self.entries.insert(entry.key_id.clone(), entry);
+        Ok(())
+    }
 }
 
 #[cfg(test)]

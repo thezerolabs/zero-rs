@@ -2,11 +2,15 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use aws_lc_rs::aead;
-use zr_core::{Lsn, Position};
+use zr_base::crc::crc32c;
+use zr_core::{EraseKeyStore, KeyDestroyReason, Lsn, Position};
 
 use crate::envelope;
 
@@ -411,8 +415,11 @@ impl KeyRing {
         Ok(())
     }
 
-    /// Makes an existing key the one that seals.
+    /// Makes an existing non-tombstoned key the one that seals.
     pub fn set_current(&mut self, id: u32) -> Result<(), KeyError> {
+        if self.tombstones.contains_key(&id) {
+            return Err(KeyError::Unknown(id));
+        }
         self.current = self.index(id).ok_or(KeyError::Unknown(id))?;
         self.generation = next_generation();
         Ok(())
@@ -529,11 +536,11 @@ impl KeyRing {
         Ok(())
     }
 
-    /// Records a permanent erasure tombstone `(id, erased_by)` and wipes and
-    /// removes `id` if it is currently active.
+    /// Stage 1 of two-stage erasure: records a permanent erasure tombstone
+    /// `(id, erased_by)` and blocks new sealing under `id`, while retaining
+    /// `id`'s decryption key in the ring until [`KeyRing::tombstone`] wipes it.
     ///
     /// Calling this again with the exact same `(id, erased_by)` is idempotent.
-    /// Once tombstoned, `id` cannot be added back to this ring.
     ///
     /// # Errors
     ///
@@ -541,7 +548,7 @@ impl KeyRing {
     /// * [`TombstoneError::Conflict`] if `id` already carries a tombstone at a
     ///   different position.
     /// * [`TombstoneError::Current`] if `id` is the ring's current sealing key.
-    pub fn tombstone(&mut self, id: u32, erased_by: Position) -> Result<(), TombstoneError> {
+    pub fn mark_tombstoned(&mut self, id: u32, erased_by: Position) -> Result<(), TombstoneError> {
         if erased_by.lsn == Lsn::ZERO {
             return Err(TombstoneError::InvalidPosition(erased_by));
         }
@@ -554,6 +561,60 @@ impl KeyRing {
                 existing,
                 requested: erased_by,
             });
+        }
+        if let Some(at) = self.index(id)
+            && at == self.current
+        {
+            return Err(TombstoneError::Current(id));
+        }
+        self.tombstones.insert(id, erased_by);
+        self.generation = next_generation();
+        Ok(())
+    }
+
+    /// Whether `id` carries a permanent erasure tombstone (either Stage 1
+    /// marked or Stage 2 wiped).
+    pub fn is_tombstoned(&self, id: u32) -> bool {
+        self.tombstones.contains_key(&id)
+    }
+
+    /// Records a permanent erasure tombstone `(id, erased_by)` and wipes and
+    /// removes `id` if it is currently active.
+    ///
+    /// Calling this again with the exact same `(id, erased_by)` (including
+    /// after [`KeyRing::mark_tombstoned`]) is idempotent and wipes `id` if its
+    /// key material is still present. Once tombstoned, `id` cannot be added
+    /// back to this ring.
+    ///
+    /// # Errors
+    ///
+    /// * [`TombstoneError::InvalidPosition`] if `erased_by.lsn == Lsn::ZERO`.
+    /// * [`TombstoneError::Conflict`] if `id` already carries a tombstone at a
+    ///   different position.
+    /// * [`TombstoneError::Current`] if `id` is the ring's current sealing key.
+    pub fn tombstone(&mut self, id: u32, erased_by: Position) -> Result<(), TombstoneError> {
+        if erased_by.lsn == Lsn::ZERO {
+            return Err(TombstoneError::InvalidPosition(erased_by));
+        }
+        if let Some(&existing) = self.tombstones.get(&id) {
+            if existing != erased_by {
+                return Err(TombstoneError::Conflict {
+                    id,
+                    existing,
+                    requested: erased_by,
+                });
+            }
+            if let Some(at) = self.index(id) {
+                if at == self.current {
+                    return Err(TombstoneError::Current(id));
+                }
+                self.keys.remove(at);
+                if at < self.current {
+                    self.current -= 1;
+                }
+                self.generation = next_generation();
+            }
+            return Ok(());
         }
         if let Some(at) = self.index(id) {
             if at == self.current {
@@ -789,6 +850,404 @@ fn entry(id: u32, algorithm: Algorithm, key: &[u8]) -> Result<Entry, KeyError> {
         algorithm,
         key: Arc::new(aead::LessSafeKey::new(unbound)),
     })
+}
+
+const TOMBSTONE_FILE_MAGIC: [u8; 8] = *b"ZRTB0001";
+const TOMBSTONE_FILE_VERSION: u32 = 1;
+const TOMBSTONE_STAGE_MARKED: u8 = 1;
+const TOMBSTONE_STAGE_DESTROYED: u8 = 2;
+
+type ScopeKeyResolver = Arc<dyn Fn(&[u8]) -> Option<u32> + Send + Sync>;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct PersistedTombstone {
+    at: Position,
+    destroyed: bool,
+}
+
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let dir = File::open(parent)?;
+    match dir.sync_all() {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Thread-safe [`EraseKeyStore`] adapter over a shared [`KeyRing`], resolving
+/// erased placement keys to numeric key identifiers and optionally persisting
+/// tombstoned and destroyed `(key_id, Position)` records to disk across node
+/// restarts.
+pub struct KeyRingEraseStore {
+    ring: Arc<RwLock<KeyRing>>,
+    scopes: RwLock<BTreeMap<Vec<u8>, u32>>,
+    resolver: Option<ScopeKeyResolver>,
+    allow_unsealed: bool,
+    tombstone_file: Option<PathBuf>,
+    persisted: Mutex<BTreeMap<u32, PersistedTombstone>>,
+}
+
+impl fmt::Debug for KeyRingEraseStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let scope_count = self.scopes.read().unwrap_or_else(|e| e.into_inner()).len();
+        let persisted_count = self
+            .persisted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        f.debug_struct("KeyRingEraseStore")
+            .field("registered_scopes", &scope_count)
+            .field("has_resolver", &self.resolver.is_some())
+            .field("allow_unsealed", &self.allow_unsealed)
+            .field("tombstone_file", &self.tombstone_file)
+            .field("persisted_tombstones", &persisted_count)
+            .finish()
+    }
+}
+
+impl KeyRingEraseStore {
+    /// Wraps `ring` in an [`EraseKeyStore`] with an initially empty scope-to-key
+    /// table.
+    pub fn new(ring: Arc<RwLock<KeyRing>>) -> KeyRingEraseStore {
+        KeyRingEraseStore {
+            ring,
+            scopes: RwLock::new(BTreeMap::new()),
+            resolver: None,
+            allow_unsealed: false,
+            tombstone_file: None,
+            persisted: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Attaches a fallback closure resolving `scope_key` bytes to a numeric key
+    /// identifier when no explicit [`KeyRingEraseStore::register_scope`] entry
+    /// matches.
+    pub fn with_resolver(
+        mut self,
+        resolver: impl Fn(&[u8]) -> Option<u32> + Send + Sync + 'static,
+    ) -> Self {
+        self.resolver = Some(Arc::new(resolver));
+        self
+    }
+
+    /// Configures whether erasing a scope with no registered or resolved key id
+    /// succeeds as a no-op (for [`crate::SealMode::PartialScope`] deployments
+    /// with unsealed scopes). Defaults to `false` so missing scope mappings
+    /// fail closed.
+    pub fn allow_unsealed_scopes(mut self, allow: bool) -> Self {
+        self.allow_unsealed = allow;
+        self
+    }
+
+    /// Attaches a durable tombstone persistence file at `path` and immediately
+    /// reloads any existing tombstoned or destroyed key entries into the
+    /// underlying [`KeyRing`].
+    pub fn with_tombstone_file(mut self, path: impl Into<PathBuf>) -> Result<Self, String> {
+        self.tombstone_file = Some(path.into());
+        self.load_tombstones()?;
+        Ok(self)
+    }
+
+    /// Registers `scope_key` as sealed under `key_id`.
+    pub fn register_scope(&self, scope_key: impl Into<Vec<u8>>, key_id: u32) {
+        self.scopes
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(scope_key.into(), key_id);
+    }
+
+    /// Resolves `scope_key` to its numeric key identifier, if mapped.
+    pub fn key_id_for_scope(&self, scope_key: &[u8]) -> Option<u32> {
+        if let Some(&id) = self
+            .scopes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(scope_key)
+        {
+            return Some(id);
+        }
+        self.resolver.as_ref().and_then(|f| f(scope_key))
+    }
+
+    /// Shared handle to the underlying [`KeyRing`].
+    pub fn ring(&self) -> &Arc<RwLock<KeyRing>> {
+        &self.ring
+    }
+
+    /// Reloads all persisted tombstoned and destroyed `(key_id, Position)`
+    /// entries from the configured tombstone file into the [`KeyRing`],
+    /// returning the number of entries applied (`0` if no file is configured or
+    /// the file does not exist yet).
+    pub fn load_tombstones(&self) -> Result<usize, String> {
+        let Some(path) = &self.tombstone_file else {
+            return Ok(0);
+        };
+        let tmp_path = path.with_extension("bin.tmp");
+        let _ = fs::remove_file(&tmp_path);
+        if !path.exists() {
+            return Ok(0);
+        }
+        let raw = fs::read(path)
+            .map_err(|e| format!("failed to read tombstone file {}: {e}", path.display()))?;
+        // Header: 8 magic + 4 version + 4 count = 16; Trailer: 4 crc = 20 min.
+        if raw.len() < 20 {
+            return Err(format!(
+                "tombstone file {} truncated ({} bytes)",
+                path.display(),
+                raw.len()
+            ));
+        }
+        if raw[..8] != TOMBSTONE_FILE_MAGIC {
+            return Err(format!("tombstone file {}: invalid magic", path.display()));
+        }
+        let version = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        if version != TOMBSTONE_FILE_VERSION {
+            return Err(format!(
+                "tombstone file {}: unsupported version {version}",
+                path.display()
+            ));
+        }
+        let crc_off = raw.len() - 4;
+        let expected_crc = u32::from_le_bytes([
+            raw[crc_off],
+            raw[crc_off + 1],
+            raw[crc_off + 2],
+            raw[crc_off + 3],
+        ]);
+        if crc32c(&raw[..crc_off]) != expected_crc {
+            return Err(format!(
+                "tombstone file {}: checksum mismatch",
+                path.display()
+            ));
+        }
+        let count = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]) as usize;
+        // Each entry: 4 key_id + 4 partition + 8 lsn + 1 stage = 17 bytes.
+        if 16usize.checked_add(count.saturating_mul(17)) != Some(crc_off) {
+            return Err(format!(
+                "tombstone file {}: entry count {count} does not match length {}",
+                path.display(),
+                raw.len()
+            ));
+        }
+        let mut loaded = BTreeMap::new();
+        let mut off = 16;
+        for _ in 0..count {
+            let id = u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+            let partition =
+                u32::from_le_bytes([raw[off + 4], raw[off + 5], raw[off + 6], raw[off + 7]]);
+            let lsn = u64::from_le_bytes([
+                raw[off + 8],
+                raw[off + 9],
+                raw[off + 10],
+                raw[off + 11],
+                raw[off + 12],
+                raw[off + 13],
+                raw[off + 14],
+                raw[off + 15],
+            ]);
+            let stage = raw[off + 16];
+            let destroyed = match stage {
+                TOMBSTONE_STAGE_MARKED => false,
+                TOMBSTONE_STAGE_DESTROYED => true,
+                other => {
+                    return Err(format!(
+                        "tombstone file {}: invalid stage tag {other}",
+                        path.display()
+                    ));
+                }
+            };
+            if lsn == 0 {
+                return Err(format!(
+                    "tombstone file {}: zero LSN for key {id}",
+                    path.display()
+                ));
+            }
+            if loaded
+                .insert(
+                    id,
+                    PersistedTombstone {
+                        at: Position {
+                            partition,
+                            lsn: Lsn(lsn),
+                        },
+                        destroyed,
+                    },
+                )
+                .is_some()
+            {
+                return Err(format!(
+                    "tombstone file {}: duplicate entry for key {id}",
+                    path.display()
+                ));
+            }
+            off += 17;
+        }
+        let mut persisted = self.persisted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ring = self.ring.write().unwrap_or_else(|e| e.into_inner());
+        for (&id, &entry) in &loaded {
+            if entry.destroyed {
+                ring.tombstone(id, entry.at).map_err(|e| e.to_string())?;
+            } else {
+                ring.mark_tombstoned(id, entry.at)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        *persisted = loaded;
+        Ok(persisted.len())
+    }
+
+    fn persist_locked(&self, entries: &BTreeMap<u32, PersistedTombstone>) -> Result<(), String> {
+        let Some(path) = &self.tombstone_file else {
+            return Ok(());
+        };
+        let count = u32::try_from(entries.len())
+            .map_err(|_| "tombstone count exceeds u32::MAX".to_string())?;
+        let mut buf = Vec::with_capacity(20 + entries.len() * 17);
+        buf.extend_from_slice(&TOMBSTONE_FILE_MAGIC);
+        buf.extend_from_slice(&TOMBSTONE_FILE_VERSION.to_le_bytes());
+        buf.extend_from_slice(&count.to_le_bytes());
+        for (&id, entry) in entries {
+            buf.extend_from_slice(&id.to_le_bytes());
+            buf.extend_from_slice(&entry.at.partition.to_le_bytes());
+            buf.extend_from_slice(&entry.at.lsn.0.to_le_bytes());
+            buf.push(if entry.destroyed {
+                TOMBSTONE_STAGE_DESTROYED
+            } else {
+                TOMBSTONE_STAGE_MARKED
+            });
+        }
+        let crc = crc32c(&buf);
+        buf.extend_from_slice(&crc.to_le_bytes());
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed to create tombstone directory {}: {e}",
+                    parent.display()
+                )
+            })?;
+        }
+        let tmp_path = path.with_extension("bin.tmp");
+        let _ = fs::remove_file(&tmp_path);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("failed to create {}: {e}", tmp_path.display()))?;
+        file.write_all(&buf)
+            .map_err(|e| format!("failed to write {}: {e}", tmp_path.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("failed to sync {}: {e}", tmp_path.display()))?;
+        drop(file);
+        fs::rename(&tmp_path, path).map_err(|e| {
+            format!(
+                "failed to rename {} -> {}: {e}",
+                tmp_path.display(),
+                path.display()
+            )
+        })?;
+        sync_parent_dir(path)
+            .map_err(|e| format!("failed to sync parent of {}: {e}", path.display()))
+    }
+}
+
+impl EraseKeyStore for KeyRingEraseStore {
+    fn tombstone_scope(&self, scope_key: &[u8], at: Position) -> Result<(), String> {
+        let Some(id) = self.key_id_for_scope(scope_key) else {
+            if self.allow_unsealed {
+                return Ok(());
+            }
+            return Err(format!(
+                "no encryption key registered for erased scope {:?}",
+                scope_key
+            ));
+        };
+        let mut persisted = self.persisted.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut ring = self.ring.write().unwrap_or_else(|e| e.into_inner());
+            ring.mark_tombstoned(id, at).map_err(|e| e.to_string())?;
+        }
+        let already_destroyed = persisted
+            .get(&id)
+            .is_some_and(|cur| cur.at == at && cur.destroyed);
+        let next = PersistedTombstone {
+            at,
+            destroyed: already_destroyed,
+        };
+        if persisted.get(&id) != Some(&next) {
+            let prev = persisted.insert(id, next);
+            if let Err(err) = self.persist_locked(&persisted) {
+                match prev {
+                    Some(old) => {
+                        persisted.insert(id, old);
+                    }
+                    None => {
+                        persisted.remove(&id);
+                    }
+                }
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    fn destroy_scope(
+        &self,
+        scope_key: &[u8],
+        at: Position,
+        _reason: KeyDestroyReason,
+    ) -> Result<(), String> {
+        let Some(id) = self.key_id_for_scope(scope_key) else {
+            if self.allow_unsealed {
+                return Ok(());
+            }
+            return Err(format!(
+                "no encryption key registered for erased scope {:?}",
+                scope_key
+            ));
+        };
+        let mut persisted = self.persisted.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut ring = self.ring.write().unwrap_or_else(|e| e.into_inner());
+            ring.tombstone(id, at).map_err(|e| e.to_string())?;
+        }
+        let next = PersistedTombstone {
+            at,
+            destroyed: true,
+        };
+        if persisted.get(&id) != Some(&next) {
+            let prev = persisted.insert(id, next);
+            if let Err(err) = self.persist_locked(&persisted) {
+                match prev {
+                    Some(old) => {
+                        persisted.insert(id, old);
+                    }
+                    None => {
+                        persisted.remove(&id);
+                    }
+                }
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    fn is_scope_destroyed(&self, scope_key: &[u8], _at: Position) -> bool {
+        let Some(id) = self.key_id_for_scope(scope_key) else {
+            return false;
+        };
+        let ring = self.ring.read().unwrap_or_else(|e| e.into_inner());
+        ring.is_tombstoned(id) && !ring.contains(id)
+    }
 }
 
 #[cfg(test)]

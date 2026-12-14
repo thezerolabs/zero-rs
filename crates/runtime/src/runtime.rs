@@ -12,15 +12,16 @@ use bytes::Bytes;
 use zr_base::{CachePadded, DrrConfig, Histogram, Latency, SmallBytes, mpsc};
 use zr_cluster::MemoryStats;
 use zr_core::{
-    App, BlobRef, BlobStore, CodecError, Hooks, IdemDeriver, IdemKey, LogAnchor, LogError, LogHalt,
-    LogReader, LogReaderFactory, Lsn, OpenCut, PartitionId, PartitionRule, Partitioner, Position,
-    Projection, Promise, Refusal, RefusalCode, RoutingHash, Run, RunKind, Scrub, ScrubDamage, Sink,
-    SinkEvent, SinkMode, SnapshotStore, StateStore, StateVersion, StoreError, Timestamp, ViewStore,
+    App, BlobRef, BlobStore, CodecError, EraseKeyStore, Hooks, IdemDeriver, IdemKey, LogAnchor,
+    LogError, LogHalt, LogReader, LogReaderFactory, Lsn, OpenCut, PartitionId, PartitionRule,
+    Partitioner, Position, Projection, Promise, Refusal, RefusalCode, RoutingHash, Run, RunKind,
+    Scrub, ScrubDamage, Sink, SinkEvent, SinkMode, SnapshotStore, StateStore, StateVersion,
+    StoreError, Timestamp, ViewStore,
 };
 use zr_engine::{
     BlobPinFollower, BlobPins, CatchUpFollower, Core, Durability, Engine, EngineConfig,
-    EngineError, EngineStats, LineRun, MissingBlob, Outcome, Replica, Residency, RunHistory,
-    SharedBlobStore, SharedView, SinkFollower, SinkLead, ViewFollower, WalObserver,
+    EngineError, EngineStats, Follower, LineRun, MissingBlob, Outcome, Replica, Residency,
+    RunHistory, SharedBlobStore, SharedView, SinkFollower, SinkLead, ViewFollower, WalObserver,
     view_checkpoint, view_get, view_scan,
 };
 use zr_io::{Clock, Dir, StdOptions, SystemClock};
@@ -93,6 +94,7 @@ pub struct Builder<A: App, H: Hooks<A> = ()> {
     observer: Option<Arc<dyn WalObserver>>,
     disk_usage_source: Option<Arc<dyn zr_wal::DiskUsageSource>>,
     blob_cache_evictors: Vec<Arc<dyn zr_blob::BlobCacheEvictor>>,
+    erase_key_store: Option<Arc<dyn EraseKeyStore>>,
     group: Option<GroupSetup<H>>,
 }
 
@@ -204,6 +206,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             observer: self.observer,
             disk_usage_source: self.disk_usage_source,
             blob_cache_evictors: self.blob_cache_evictors,
+            erase_key_store: self.erase_key_store,
             group: self.group.map(|g| GroupSetup {
                 cfg: g.cfg,
                 links: g.links,
@@ -338,6 +341,23 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         self
     }
 
+    /// Sets [`RuntimeConfig::erase_deadline`]: the maximum duration between a
+    /// cryptographic erasure record becoming durably committed and its scope
+    /// encryption key being destroyed.
+    pub fn erase_deadline(mut self, deadline: Duration) -> Self {
+        self.cfg.erase_deadline = deadline;
+        self
+    }
+
+    /// Attaches an [`EraseKeyStore`] (such as `zero_rs_seal::KeyRingEraseStore`)
+    /// driven automatically by each partition's erasure gate to tombstone
+    /// erased scope keys once durable and wipe them once the replay low-water
+    /// mark passes `q` or `erase_deadline` elapses.
+    pub fn erase_key_store(mut self, store: Arc<dyn EraseKeyStore>) -> Self {
+        self.erase_key_store = Some(store);
+        self
+    }
+
     /// Opens every partition, replays what has to be replayed, and starts
     /// the threads.
     pub fn start(self) -> Result<Runtime<A>, RuntimeError> {
@@ -363,6 +383,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             observer,
             disk_usage_source,
             blob_cache_evictors,
+            erase_key_store,
             group,
         } = self;
         let bad = |why: &str| Err(RuntimeError::Config(why.to_string()));
@@ -386,6 +407,13 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         }
         cfg.check_profile(zr_io::thread::can_pin())?;
         cfg.check_stall()?;
+        cfg.check_erase_deadline()?;
+        if erase_key_store.is_some() && cfg.snapshot_every == 0 && cfg.disk_state.is_none() {
+            return bad(
+                "erase_key_store requires snapshotting (snapshot_every > 0 or disk_state) so \
+                 partitions can checkpoint past erased scopes",
+            );
+        }
         cfg.check_log_writes_in_flight()?;
         cfg.check_drr()?;
         cfg.check_priority_admission()?;
@@ -436,6 +464,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             group.as_ref().map(|g| g.cfg.routing_seed),
             cfg.partition_rule,
         )?;
+        cfg.partition_rule = rule;
         let placement = Partitioner::new(cfg.partitions, seed)
             .with_rule(rule)
             .map_err(|e| RuntimeError::Config(e.to_string()))?;
@@ -479,9 +508,10 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         if group.is_some() && cfg.disk_state.is_some() {
             return bad("disk_state is not yet supported in a replication group");
         }
+        let storage_root_path = storage.filesystem_path().map(Path::to_path_buf);
         let storage_watermark = build_runtime_watermark(
             &cfg,
-            storage.filesystem_path(),
+            storage_root_path.as_deref(),
             disk_usage_source,
             blob_cache_evictors,
         )?;
@@ -498,6 +528,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                     setup.cfg.replicas,
                     0,
                 );
+                rc.erase_deadline = cfg.erase_deadline_ns();
                 (setup.cfg.tune)(&mut rc);
                 min_election_ns = min_election_ns.min(rc.election_timeout);
             }
@@ -523,6 +554,8 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 lease,
                 notes: &mut notes,
                 storage_watermark,
+                erase_key_store,
+                storage_root_path,
             })?;
             let watch = crate::watch::spawn(
                 &runtime
@@ -934,10 +967,33 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                             cfg.engine.idem_bytes,
                         ),
                     };
+                    core.set_partition_rule(rule);
                     core.set_idem_legacy_max_records(
                         cfg.engine.effective_idem_legacy_max_records(),
                     );
-                    part.replica = Some(Replica::new(core, reader()?, store, cfg.snapshot_every));
+                    if snapshot.is_some()
+                        && let Some(ref root) = storage_root_path
+                    {
+                        let snap_path = root.join(format!("p{partition:04}")).join("snap");
+                        if snap_path.join(zr_engine::PENDING_ERASURES_FILE).exists() {
+                            core.load_pending_erasures(
+                                &snap_path,
+                                zr_engine::DEFAULT_SPILL_THRESHOLD_BYTES,
+                            )
+                            .map_err(failed)?;
+                        }
+                    }
+                    let mut standby = Replica::new(core, reader()?, store, cfg.snapshot_every);
+                    if let Some(ref root) = storage_root_path {
+                        let snap_path = root.join(format!("p{partition:04}")).join("snap");
+                        if snap_path.exists() {
+                            standby = standby.with_lazy_pending_dir(
+                                snap_path,
+                                zr_engine::DEFAULT_SPILL_THRESHOLD_BYTES,
+                            );
+                        }
+                    }
+                    part.replica = Some(standby);
                 }
                 let newest = snapshot.as_ref().map_or(Lsn::ZERO, |(lsn, _)| *lsn);
                 part.initial_snapshot = newest;
@@ -1018,8 +1074,36 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                     pins.clone(),
                     first,
                 )
-                .map_err(failed)?;
+                .map_err(failed)?
+                .with_partition_rule(rule);
                 part.push_other(FollowerKind::BlobPins, Box::new(follower), None);
+            }
+            if erase_key_store.is_some() {
+                let meta_dir = match &storage_root_path {
+                    Some(root) => {
+                        let pdir = root.join(format!("p{partition:04}"));
+                        zr_io::StdDir::open(pdir, StdOptions::default())
+                            .ok()
+                            .map(|d| d as Arc<dyn Dir>)
+                    }
+                    None => None,
+                };
+                let gate = crate::erasure::RuntimeErasureGate::open(
+                    partition,
+                    cfg.erase_deadline_ns(),
+                    meta_dir,
+                    erase_key_store.clone(),
+                    &*clock,
+                    Arc::new(AtomicU64::new(0)),
+                )?;
+                let max_erased = Lsn(gate.max_erasure_lsn_shared().load(Ordering::Acquire));
+                if let Some(standby) = part.replica.as_mut()
+                    && max_erased > standby.settled()
+                    && standby.newest() >= max_erased
+                {
+                    let _ = standby.settle_newest().map_err(failed)?;
+                }
+                part.erasure_gate = Some((gate, reader()?));
             }
             let lag = part.init_lag(reader()?, cfg.follower_slow_after, Instant::now());
             if !cfg.max_follower_lag_bytes.is_empty() && !lag.can_measure_bytes() {
@@ -1132,6 +1216,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             peer_drops: PeerDrops::default(),
             release_hold: Arc::default(),
             storage_watermark,
+            erase_key_store,
             cfg,
             system: Arc::new(SystemShared::new(0)),
         });
@@ -1590,6 +1675,7 @@ fn open_partition_state<A: App, H: Hooks<A>>(
             )
         };
         let legacy_max = engine_cfg.effective_idem_legacy_max_records();
+        standby_core.set_partition_rule(engine_cfg.partition_rule);
         standby_core.set_idem_legacy_max_records(legacy_max);
         let mut replay_err: Option<EngineError> = None;
         let mut small_buf = Vec::new();
@@ -1820,6 +1906,7 @@ impl<A: App> Runtime<A> {
             observer: None,
             disk_usage_source: None,
             blob_cache_evictors: Vec::new(),
+            erase_key_store: None,
             group: None,
         }
     }
