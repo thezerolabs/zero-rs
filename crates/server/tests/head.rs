@@ -14,6 +14,7 @@
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use zero_rs_server::{Protocol, Server};
@@ -761,6 +762,97 @@ fn over_http2_an_anonymous_upload_to_the_plain_binding_is_answered_401_before_it
     frame(&mut h2.io, DATA, END_STREAM, 3, &[b'x'; 16_000]);
     let (answered, _) = h2.response(3, false);
     assert_ne!(answered.status, 401, "{answered:?}");
+    drop(h2);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+/// A check that knows a caller by its bearer token alone, refuses one with
+/// none, and counts the messages it is given.
+#[derive(Clone, Default)]
+struct Counted(Arc<AtomicUsize>);
+
+impl Counted {
+    fn count(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+impl Check for Counted {
+    fn name(&self) -> &'static str {
+        "counted"
+    }
+
+    fn check(&mut self, message: &mut Message, _: &CheckCtx<'_>) -> Verdict {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        if message.credential.is_empty() {
+            return Verdict::Refuse(Refusal::new(RefusalCode::Unauthorized, "who are you?"));
+        }
+        message.principal = message.credential.clone();
+        Verdict::Pass
+    }
+
+    fn credential_only(&self) -> bool {
+        true
+    }
+}
+
+/// A server with only the plain binding, whose authentication check counts
+/// what it is given.
+fn start_counted() -> (Runtime<Ledger>, Server, SocketAddr, Counted) {
+    let runtime = Runtime::builder(Ledger).memory().start().unwrap();
+    let check = Counted::default();
+    let made = check.clone();
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Http, "127.0.0.1:0".parse().unwrap())
+        .checks(move |_| Checks::new().with(Slot::Authenticate, Box::new(made.clone())))
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Http).unwrap();
+    (runtime, server, addr, check)
+}
+
+/// A command of the plain binding, whose body it reads.
+const COMMAND_PATH: &str = "/c/pay?key=k1";
+
+#[test]
+fn over_http1_a_caller_whose_body_arrives_in_pieces_is_judged_once_by_a_check_of_its_credential() {
+    let (runtime, server, addr, check) = start_counted();
+    let mut stream = connect(addr);
+    let head = h1_head_of(
+        "POST",
+        COMMAND_PATH,
+        128 << 10,
+        "authorization: Bearer alice\r\n",
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(&[b'x'; 64 << 10]).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    stream.write_all(&[b'x'; 64 << 10]).unwrap();
+    let answered = h1_response(&mut BufReader::new(&stream));
+    assert_ne!(answered.status, 401, "{answered:?}");
+    assert_eq!(check.count(), 1);
+    drop(stream);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn over_http2_a_caller_whose_body_arrives_in_pieces_is_judged_once_by_a_check_of_its_credential() {
+    let (runtime, server, addr, check) = start_counted();
+    let mut h2 = H2::new(addr);
+    h2.head_at(
+        1,
+        COMMAND_PATH,
+        32_000,
+        &[(b"authorization", b"Bearer alice")],
+    );
+    h2.data(1, &[b'x'; 16_000]);
+    std::thread::sleep(Duration::from_millis(100));
+    frame(&mut h2.io, DATA, END_STREAM, 1, &[b'x'; 16_000]);
+    let (answered, _) = h2.response(1, false);
+    assert_ne!(answered.status, 401, "{answered:?}");
+    assert_eq!(check.count(), 1);
     drop(h2);
     server.shutdown();
     runtime.shutdown();

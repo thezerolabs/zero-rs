@@ -1185,6 +1185,7 @@ impl<B: Backend> Gateway<B> {
         mut ask: Message,
         kind: Kind,
         name: &'static str,
+        shared: Option<&mut SharedCredential>,
     ) -> Result<(RequestId, Bytes), Refusal> {
         if state.closed {
             return Err(Refusal::new(
@@ -1216,7 +1217,11 @@ impl<B: Backend> Gateway<B> {
             now: self.now,
             wall: self.wall,
         };
-        if let Verdict::Refuse(refusal) = self.checks.run(&mut ask, &ctx) {
+        let verdict = match shared {
+            Some(shared) => self.checks.run_shared(&mut ask, &ctx, shared),
+            None => self.checks.run(&mut ask, &ctx),
+        };
+        if let Verdict::Refuse(refusal) = verdict {
             self.stats.checks += 1;
             return Err(refusal);
         }
@@ -1231,18 +1236,19 @@ impl<B: Backend> Gateway<B> {
         state: &ConnState,
         message: Message,
     ) -> Result<crate::carrier::Judged, Refusal> {
-        self.judged_by(state, message, true)
+        self.judged_by(state, message, None)
     }
 
     /// Runs the size limits and the checks for a message that is judged
-    /// and not sent on, as [`Gateway::judged`] does: every check where
-    /// `every` is set, and only those that say who sent it and whether it
-    /// may otherwise (see [`Dispatch::judge_head`]).
+    /// and not sent on, as [`Gateway::judged`] does: every check, or, for
+    /// the head of a request, only those that say who sent it and whether
+    /// it may, keeping in `head` what those that look at nothing but the
+    /// credential decided (see [`Dispatch::judge_head`]).
     fn judged_by(
         &mut self,
         state: &ConnState,
         mut message: Message,
-        every: bool,
+        head: Option<&mut SharedCredential>,
     ) -> Result<crate::carrier::Judged, Refusal> {
         if state.closed {
             return Err(Refusal::new(
@@ -1270,10 +1276,9 @@ impl<B: Backend> Gateway<B> {
             now: self.now,
             wall: self.wall,
         };
-        let verdict = if every {
-            self.checks.run(&mut message, &ctx)
-        } else {
-            self.checks.run_admission(&mut message, &ctx)
+        let verdict = match head {
+            None => self.checks.run(&mut message, &ctx),
+            Some(head) => self.checks.run_head(&mut message, &ctx, head),
         };
         if let Verdict::Refuse(refusal) = verdict {
             self.stats.checks += 1;
@@ -1328,26 +1333,15 @@ impl<B: Backend> ConnGate<'_, B> {
     pub fn state(&self) -> &ConnState {
         self.state
     }
-}
 
-impl<B: Backend> Dispatch for ConnGate<'_, B> {
-    fn submit(&mut self, message: Message) -> Result<(), Refusal> {
-        self.gateway.submit(self.state, message, None)
-    }
-
-    fn submit_shared(
+    /// Stores a blob, with what the checks decided at the head of its
+    /// request where there is that.
+    fn store_blob_with(
         &mut self,
-        mut message: Message,
-        shared: &mut SharedCredential,
+        ask: Message,
+        data: Bytes,
+        shared: Option<&mut SharedCredential>,
     ) -> Result<(), Refusal> {
-        if !message.credential.is_empty() {
-            return self.gateway.submit(self.state, message, None);
-        }
-        message.credential = shared.credential().clone();
-        self.gateway.submit(self.state, message, Some(shared))
-    }
-
-    fn store_blob(&mut self, ask: Message, data: Bytes) -> Result<(), Refusal> {
         self.state.sent(ask.request);
         let max = self.gateway.limits.max_blob;
         self.gateway.refuse_size("blob", data.len(), max)?;
@@ -1360,7 +1354,7 @@ impl<B: Backend> Dispatch for ConnGate<'_, B> {
         }
         let (request, tenant) =
             self.gateway
-                .blob_admitted(self.state, ask, Kind::Command, BLOB_STORE)?;
+                .blob_admitted(self.state, ask, Kind::Command, BLOB_STORE, shared)?;
         if let Err(refusal) =
             self.gateway
                 .backend
@@ -1373,6 +1367,39 @@ impl<B: Backend> Dispatch for ConnGate<'_, B> {
         self.state.in_flight += 1;
         Ok(())
     }
+}
+
+impl<B: Backend> Dispatch for ConnGate<'_, B> {
+    fn submit(&mut self, message: Message) -> Result<(), Refusal> {
+        self.gateway.submit(self.state, message, None)
+    }
+
+    fn submit_shared(
+        &mut self,
+        mut message: Message,
+        shared: &mut SharedCredential,
+    ) -> Result<(), Refusal> {
+        if message.credential.is_empty() {
+            message.credential = shared.credential().clone();
+        } else if message.credential != *shared.credential() {
+            return self.gateway.submit(self.state, message, None);
+        }
+        self.gateway.submit(self.state, message, Some(shared))
+    }
+
+    fn store_blob(&mut self, ask: Message, data: Bytes) -> Result<(), Refusal> {
+        self.store_blob_with(ask, data, None)
+    }
+
+    fn store_blob_shared(
+        &mut self,
+        ask: Message,
+        data: Bytes,
+        shared: &mut SharedCredential,
+    ) -> Result<(), Refusal> {
+        let shared = (ask.credential == *shared.credential()).then_some(shared);
+        self.store_blob_with(ask, data, shared)
+    }
 
     fn load_blob(&mut self, ask: Message, blob: BlobRef) -> Result<(), Refusal> {
         self.state.sent(ask.request);
@@ -1381,7 +1408,7 @@ impl<B: Backend> Dispatch for ConnGate<'_, B> {
             .refuse_size("blob", usize::try_from(blob.len).unwrap_or(usize::MAX), max)?;
         let (request, tenant) =
             self.gateway
-                .blob_admitted(self.state, ask, Kind::Query, BLOB_LOAD)?;
+                .blob_admitted(self.state, ask, Kind::Query, BLOB_LOAD, None)?;
         if let Err(refusal) =
             self.gateway
                 .backend
@@ -1414,10 +1441,11 @@ impl<B: Backend> Dispatch for ConnGate<'_, B> {
         self.gateway.judged(self.state, message).map(|_| ())
     }
 
-    fn judge_head(&mut self, message: Message) -> Result<(), Refusal> {
+    fn judge_head(&mut self, message: Message) -> Result<SharedCredential, Refusal> {
+        let mut head = SharedCredential::new(message.credential.clone());
         self.gateway
-            .judged_by(self.state, message, false)
-            .map(|_| ())
+            .judged_by(self.state, message, Some(&mut head))
+            .map(|_| head)
     }
 
     fn judge_caller(

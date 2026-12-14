@@ -475,8 +475,13 @@ pub trait Check: Send + 'static {
     /// When the checks at the front of the line all say so, the gateway
     /// runs them once for the messages of a batch that share a credential
     /// (see [`Dispatch::submit_shared`](crate::Dispatch::submit_shared)), and
-    /// gives each of those messages what they decided. Every check after
-    /// them still runs for each message.
+    /// gives each of those messages what they decided. It does the same for
+    /// a request judged at its head and the message the whole request
+    /// sends, while what they granted holds (see
+    /// [`Dispatch::judge_head`](crate::Dispatch::judge_head)). Every check
+    /// after them still runs for each message, and those of the
+    /// `Authenticate`, `Tenant` and `Authorize` slots run for the head as
+    /// well, so such a check counts nothing it is shown.
     ///
     /// The default is false: the check runs for every message (D262).
     fn credential_only(&self) -> bool {
@@ -755,12 +760,10 @@ impl Checks {
     /// the credential granted when they decided it, with the grants of the
     /// checks after them, which ran for this message.
     pub(crate) fn grant_shared(&self, shared: &SharedCredential) -> Option<Grant> {
-        let lead = self.lead;
-        if lead == 0 {
+        let Some(decided) = shared.decided.as_ref().filter(|decided| decided.covers > 0) else {
             return self.grant();
-        }
-        let decided = shared.decided.as_ref().and_then(|decided| decided.grant);
-        match (decided, grant_of(&self.checks[lead..])) {
+        };
+        match (decided.grant, grant_of(&self.checks[decided.covers..])) {
             (Some(first), Some(rest)) => Some(first.and(rest)),
             (first, rest) => first.or(rest),
         }
@@ -773,13 +776,61 @@ impl Checks {
 
     /// Runs the checks of the slots that say who sent the message and
     /// whether it may send it, [`Slot::Authenticate`], [`Slot::Tenant`] and
-    /// [`Slot::Authorize`], in order, and stops at the first that refuses.
-    /// The rate limits and custom checks after them do not run.
-    pub(crate) fn run_admission(&mut self, message: &mut Message, ctx: &CheckCtx<'_>) -> Verdict {
-        let end = self
-            .checks
-            .partition_point(|(slot, _)| *slot <= Slot::Authorize);
-        run_all(&mut self.checks[..end], message, ctx)
+    /// [`Slot::Authorize`], in order, for the head of a request, and stops
+    /// at the first that refuses. The rate limits and custom checks after
+    /// them do not run. What those at the front that look at nothing but
+    /// the credential decided is kept in `shared`, for the message the
+    /// whole request sends: see [`Checks::run_shared`].
+    pub(crate) fn run_head(
+        &mut self,
+        message: &mut Message,
+        ctx: &CheckCtx<'_>,
+        shared: &mut SharedCredential,
+    ) -> Verdict {
+        let end = self.admission_end();
+        let covers = self.lead.min(end);
+        shared.decided = None;
+        if covers == 0 {
+            return run_all(&mut self.checks[..end], message, ctx);
+        }
+        if let Verdict::Refuse(refusal) = run_all(&mut self.checks[..covers], message, ctx) {
+            return Verdict::Refuse(refusal);
+        }
+        shared.decided = Some(Decided {
+            conn: ctx.conn.id,
+            now: ctx.now,
+            wall: ctx.wall,
+            outcome: Ok((message.principal.clone(), message.tenant.clone())),
+            grant: grant_of(&self.checks[..covers]),
+            covers,
+            head: true,
+        });
+        run_all(&mut self.checks[covers..end], message, ctx)
+    }
+
+    /// Where the checks of the slots that say who sent a message and
+    /// whether it may send it end.
+    fn admission_end(&self) -> usize {
+        self.checks
+            .partition_point(|(slot, _)| *slot <= Slot::Authorize)
+    }
+
+    /// What `decided` decided, if it may be taken for a message judged
+    /// with `ctx`: one decided at the same time on the same connection, or
+    /// one decided at the head of a request on that connection that passed,
+    /// whose grant has not run out and is still held by every check.
+    fn decided_for(&self, decided: &Decided, ctx: &CheckCtx<'_>) -> bool {
+        if decided.conn != ctx.conn.id {
+            return false;
+        }
+        if (decided.now, decided.wall) == (ctx.now, ctx.wall) {
+            return true;
+        }
+        decided.head
+            && decided.outcome.is_ok()
+            && decided
+                .grant
+                .is_none_or(|grant| ctx.wall < grant.expires && self.holds(&grant))
     }
 
     /// Runs every check for a message sent with `shared`'s credential, and
@@ -789,7 +840,8 @@ impl Checks {
     /// for the first such message on the connection at this time, and what
     /// they decided is kept in `shared` for the others: the verdict, and the
     /// principal and tenant they set. The checks after them run for each
-    /// message.
+    /// message. What [`Checks::run_head`] kept at the head of a request is
+    /// taken at a later time too, while its grant holds.
     pub(crate) fn run_shared(
         &mut self,
         message: &mut Message,
@@ -800,12 +852,14 @@ impl Checks {
         if lead == 0 {
             return self.run(message, ctx);
         }
-        let key = (ctx.conn.id, ctx.now, ctx.wall);
-        let outcome = match &shared.decided {
-            Some(decided) if (decided.conn, decided.now, decided.wall) == key => {
-                decided.outcome.clone()
-            }
-            _ => {
+        let kept = shared
+            .decided
+            .as_ref()
+            .filter(|decided| self.decided_for(decided, ctx))
+            .map(|decided| (decided.outcome.clone(), decided.covers));
+        let (outcome, covers) = match kept {
+            Some(kept) => kept,
+            None => {
                 let (outcome, grant) = match run_all(&mut self.checks[..lead], message, ctx) {
                     Verdict::Pass => (
                         Ok((message.principal.clone(), message.tenant.clone())),
@@ -819,15 +873,17 @@ impl Checks {
                     wall: ctx.wall,
                     outcome: outcome.clone(),
                     grant,
+                    covers: lead,
+                    head: false,
                 });
-                outcome
+                (outcome, lead)
             }
         };
         match outcome {
             Ok((principal, tenant)) => {
                 message.principal = principal;
                 message.tenant = tenant;
-                run_all(&mut self.checks[lead..], message, ctx)
+                run_all(&mut self.checks[covers..], message, ctx)
             }
             Err(refusal) => Verdict::Refuse(refusal),
         }

@@ -146,7 +146,9 @@ pub trait Dispatch {
     fn submit(&mut self, message: Message) -> Result<(), Refusal>;
 
     /// Hands the gateway a message sent with a credential that other
-    /// messages share, as the messages of one batch do.
+    /// messages share, as the messages of one batch do, or as the message a
+    /// request sends shares the credential of the head
+    /// [`Dispatch::judge_head`] judged.
     ///
     /// A message with no credential of its own is given `shared`'s, and is
     /// then taken as [`Dispatch::submit`] would take it, with one
@@ -154,8 +156,9 @@ pub trait Dispatch {
     /// the credential (see [`Check::credential_only`](crate::Check::credential_only))
     /// once for all the messages that share it, and give the others what
     /// they decided. Every other limit and check applies to each message on
-    /// its own, and a refusal refuses that message alone. A message with a
-    /// credential of its own is taken as [`Dispatch::submit`] takes it.
+    /// its own, and a refusal refuses that message alone. A message whose
+    /// own credential is the shared one is taken the same way; one with
+    /// another credential is taken as [`Dispatch::submit`] takes it.
     ///
     /// The default gives the message the shared credential and calls
     /// [`Dispatch::submit`] (D261).
@@ -194,6 +197,25 @@ pub trait Dispatch {
     /// [`TooEarly`](zr_core::RefusalCode::TooEarly). The outcome arrives as
     /// [`Reply::BlobStored`](crate::Reply::BlobStored) or a refusal.
     fn store_blob(&mut self, ask: Message, data: Bytes) -> Result<(), Refusal>;
+
+    /// Stores a blob as [`Dispatch::store_blob`] does, for a request whose
+    /// head [`Dispatch::judge_head`] judged: `shared` is what it returned.
+    /// Where `ask`'s credential is the one judged at the head, the checks
+    /// that look at nothing but the credential are not run again while what
+    /// they decided still holds, as for the messages of a batch (see
+    /// [`Dispatch::submit_shared`]); every other limit and check applies.
+    ///
+    /// The default calls [`Dispatch::store_blob`], which runs every check.
+    /// A `Dispatch` that hands its calls to another passes this one on too.
+    fn store_blob_shared(
+        &mut self,
+        ask: Message,
+        data: Bytes,
+        shared: &mut SharedCredential,
+    ) -> Result<(), Refusal> {
+        let _ = shared;
+        self.store_blob(ask, data)
+    }
 
     /// Loads a stored blob. `ask` is a message made with
     /// [`Message::load_blob`], checked as a query. The outcome arrives as
@@ -246,17 +268,33 @@ pub trait Dispatch {
     /// [`Slot::Tenant`](crate::Slot::Tenant) and
     /// [`Slot::Authorize`](crate::Slot::Authorize). Rate limits and custom
     /// checks do not run: they run once, for what the request sends when
-    /// it has arrived, so a message judged here is not counted twice.
+    /// it has arrived.
     ///
     /// For a carrier that would otherwise hold the body of a request from
     /// a caller nobody has judged until the body is whole. As with
     /// [`Dispatch::judge`], nothing is queued and no reply comes, and the
-    /// messages the request sends later are judged in full all the same.
+    /// messages the request sends later are judged all the same.
     ///
-    /// The default calls [`Dispatch::judge`], which runs every check. A
-    /// `Dispatch` that hands its calls to another passes this one on too.
-    fn judge_head(&mut self, message: Message) -> Result<(), Refusal> {
+    /// What the checks that look at nothing but the credential decided
+    /// (see [`Check::credential_only`](crate::Check::credential_only)) is
+    /// returned, for the carrier to hand to [`Dispatch::submit_shared`] or
+    /// [`Dispatch::store_blob_shared`] with what the whole request sends:
+    /// those checks are then not run for it again, so one that counts a
+    /// credential, as an authentication check counts those that fail, counts
+    /// the request once. What they decided is taken again only on the same
+    /// connection, for the same credential, and while what they granted
+    /// still holds, as a subscription's grant does: once it has run out or
+    /// a check no longer holds it, they run again. The other checks of the
+    /// three slots decide on the message itself and may rewrite it, so they
+    /// run for the head and again for the whole message.
+    ///
+    /// The default calls [`Dispatch::judge`], which runs every check, and
+    /// returns a [`SharedCredential`] with nothing decided. A `Dispatch` that
+    /// hands its calls to another passes this one on too.
+    fn judge_head(&mut self, message: Message) -> Result<SharedCredential, Refusal> {
+        let credential = message.credential.clone();
         self.judge(message)
+            .map(|()| SharedCredential::new(credential))
     }
 
     /// Records that a request whose first byte arrived at `started` (in the
@@ -343,6 +381,10 @@ impl Judged {
 /// [`Dispatch::submit_shared`] with each of the batch's messages, in the
 /// same call to the carrier. It starts out knowing nothing, and the gateway
 /// keeps in it what its checks decided, for the next message.
+///
+/// [`Dispatch::judge_head`] returns one for the head of a request, which
+/// the carrier keeps until the request has arrived and hands back with
+/// what it sends.
 #[derive(Clone, Debug, Default)]
 pub struct SharedCredential {
     credential: Bytes,
@@ -376,4 +418,9 @@ pub(crate) struct Decided {
     /// What those checks know of the credential, kept for the batch's
     /// subscribes: see [`Check::grant`](crate::Check::grant).
     pub(crate) grant: Option<Grant>,
+    /// How many checks at the front of the line decided it.
+    pub(crate) covers: usize,
+    /// Decided at the head of a request: taken again at a later time on the
+    /// same connection while `grant` holds, not only at the same time.
+    pub(crate) head: bool,
 }

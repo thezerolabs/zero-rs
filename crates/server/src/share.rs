@@ -111,12 +111,21 @@ impl<D: Dispatch> Dispatch for Sharing<'_, D> {
         self.gate.judge(message)
     }
 
-    fn judge_head(&mut self, message: Message) -> Result<(), Refusal> {
+    fn judge_head(&mut self, message: Message) -> Result<SharedCredential, Refusal> {
         self.gate.judge_head(message)
     }
 
     fn store_blob(&mut self, ask: Message, data: Bytes) -> Result<(), Refusal> {
         self.gate.store_blob(ask, data)
+    }
+
+    fn store_blob_shared(
+        &mut self,
+        ask: Message,
+        data: Bytes,
+        shared: &mut SharedCredential,
+    ) -> Result<(), Refusal> {
+        self.gate.store_blob_shared(ask, data, shared)
     }
 
     fn load_blob(&mut self, ask: Message, blob: BlobRef) -> Result<(), Refusal> {
@@ -209,8 +218,26 @@ mod tests {
             Err(Refusal::new(RefusalCode::Unauthorized, "judged"))
         }
 
+        fn judge_head(&mut self, _message: Message) -> Result<SharedCredential, Refusal> {
+            self.calls.push("judge_head");
+            Err(Refusal::new(
+                RefusalCode::Unauthorized,
+                "judged at the head",
+            ))
+        }
+
         fn store_blob(&mut self, _ask: Message, _data: Bytes) -> Result<(), Refusal> {
             self.calls.push("store_blob");
+            Ok(())
+        }
+
+        fn store_blob_shared(
+            &mut self,
+            _ask: Message,
+            _data: Bytes,
+            _shared: &mut SharedCredential,
+        ) -> Result<(), Refusal> {
+            self.calls.push("store_blob_shared");
             Ok(())
         }
 
@@ -299,7 +326,16 @@ mod tests {
         let refused = gate.submit_shared(message(), &mut SharedCredential::new(Bytes::new()));
         assert_eq!(refused.unwrap_err().detail, "from the gateway");
         assert_eq!(gate.judge(message()).unwrap_err().detail, "judged");
+        assert_eq!(
+            gate.judge_head(message()).unwrap_err().detail,
+            "judged at the head"
+        );
         assert!(gate.store_blob(message(), Bytes::new()).is_ok());
+        let mut shared = SharedCredential::new(Bytes::new());
+        assert!(
+            gate.store_blob_shared(message(), Bytes::new(), &mut shared)
+                .is_ok()
+        );
         let blob = BlobRef {
             hash: [0; 32],
             len: 0,
@@ -325,7 +361,9 @@ mod tests {
                 "submit",
                 "submit_shared",
                 "judge",
+                "judge_head",
                 "store_blob",
+                "store_blob_shared",
                 "load_blob",
                 "drop_subscription",
                 "request_finished",

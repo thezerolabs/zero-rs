@@ -719,7 +719,7 @@ Source root: `crates/gateway/src/lib.rs` (87 public items).
 | `ConnInfo` | struct | frozen | fixed value struct (8 pub fields) |
 | `ConnState` | struct | opaque | opaque struct (private fields) |
 | `Connection` | trait | — | trait (11 required, 3 default) |
-| `Dispatch` | trait | — | trait (7 required, 9 default) |
+| `Dispatch` | trait | — | trait (7 required, 10 default) |
 | `Ends` | enum | non_exhaustive | `#[non_exhaustive]` enum (3 variants) |
 | `Freshness` | struct | non_exhaustive | `#[non_exhaustive]` struct (3 pub fields) |
 | `Gateway` | struct | opaque | opaque struct (private fields) |

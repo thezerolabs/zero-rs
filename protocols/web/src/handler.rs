@@ -66,7 +66,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytes::Bytes;
 use zr_core::{Lsn, Nanos, Place, Position, Promise, Refusal, RefusalCode};
 use zr_gateway::message::Promised;
-use zr_gateway::{Budget, Charge, ConnInfo, Dispatch, Kind, Message, Outbound, Reply, RequestId};
+use zr_gateway::{
+    Budget, Charge, ConnInfo, Dispatch, Kind, Message, Outbound, Reply, RequestId, SharedCredential,
+};
 use zr_http::{
     EventStream, Filtered, HttpBinding, HttpHandler, HttpOut, HttpRequest, HttpResponse, Lagging,
     MAX_EVENT_ID, State, Step, Version, WsAction, WsSession, count_too_large, event_id,
@@ -199,6 +201,10 @@ struct Origin {
     /// `zr-promise`, `zr-durable-through`, and `~<incarnation>` suffixes in the
     /// response.
     wants_promise: bool,
+    /// What the gateway's checks decided of the caller at the head, if they
+    /// judged it there, for what the request sends (see
+    /// [`Dispatch::judge_head`]).
+    head: Option<SharedCredential>,
 }
 
 /// The fields of a WebSocket opening handshake.
@@ -252,6 +258,7 @@ impl Origin {
             charge: Charge::new(),
             waited: false,
             wants_promise,
+            head: None,
         }
     }
 }
@@ -738,6 +745,9 @@ struct Admitted {
     binding: Arc<dyn HttpBinding>,
     /// The fingerprint of its head.
     print: u64,
+    /// What the gateway's checks decided of its caller, if they judged it
+    /// before its body was kept.
+    head: Option<SharedCredential>,
 }
 
 /// A fingerprint of all of `request` but its body, under `key`: two
@@ -988,7 +998,11 @@ impl GatewayHandler {
                         message.early |= origin.early;
                         let subscription =
                             (message.kind == Kind::Subscribe).then(|| Subscription::of(&message));
-                        match gateway.submit(message) {
+                        let submitted = match origin.head.as_mut() {
+                            Some(head) => gateway.submit_shared(message, head),
+                            None => gateway.submit(message),
+                        };
+                        match submitted {
                             Ok(()) => Ok((request, subscription)),
                             Err(refusal) => {
                                 self.requests.remove(&request);
@@ -1032,7 +1046,11 @@ impl GatewayHandler {
                     let asked = self.reserve(stream).and_then(|request| {
                         let mut ask = Message::store_blob(request).with_credential(credential);
                         ask.early = origin.early;
-                        match gateway.store_blob(ask, data) {
+                        let stored = match origin.head.as_mut() {
+                            Some(head) => gateway.store_blob_shared(ask, data, head),
+                            None => gateway.store_blob(ask, data),
+                        };
+                        match stored {
                             Ok(()) => Ok((request, None)),
                             Err(refusal) => {
                                 self.requests.remove(&request);
@@ -2044,8 +2062,12 @@ impl GatewayHandler {
         out: &mut Vec<HttpOut>,
     ) {
         // The binding found for the request's head, if this is the request
-        // whose head was let in on the stream.
-        let admitted = self.admitted(stream, &request);
+        // whose head was let in on the stream, and what the checks decided
+        // of its caller there.
+        let (admitted, head) = match self.admitted(stream, &request) {
+            Some(Admitted { binding, head, .. }) => (Some(binding), head),
+            None => (None, None),
+        };
         // A stream names one exchange. If a framing layer uses a name again,
         // the exchange that had it is over.
         if self.exchanges.contains_key(&stream) {
@@ -2067,6 +2089,7 @@ impl GatewayHandler {
         // as a whole, before the binding starts on it.
         let mut origin = Origin::of(&request);
         origin.charge = charge;
+        origin.head = head;
         let body = origin.body;
         if body > 0
             && let Err(refusal) = hold(&mut origin, body, gateway)
@@ -2105,12 +2128,12 @@ impl GatewayHandler {
             .ok_or_else(|| error_response(404, "notfound", "no such resource"))
     }
 
-    /// Takes the binding found for the head let in on `stream`, if
-    /// `request` is that head's request: one whose fingerprint differs is
-    /// checked and routed anew.
-    fn admitted(&mut self, stream: u64, request: &HttpRequest) -> Option<Arc<dyn HttpBinding>> {
+    /// Takes what was kept of the head let in on `stream`, if `request` is
+    /// that head's request: one whose fingerprint differs is checked and
+    /// routed anew.
+    fn admitted(&mut self, stream: u64, request: &HttpRequest) -> Option<Admitted> {
         let admitted = self.admitted.remove(&stream)?;
-        (admitted.print == fingerprint(self.key, request)).then_some(admitted.binding)
+        (admitted.print == fingerprint(self.key, request)).then_some(admitted)
     }
 
     /// The binding found for the head let in on `stream`, if `head` is that
@@ -2164,7 +2187,14 @@ impl HttpHandler for GatewayHandler {
         };
         if judged.is_none() && self.admitted.len() < self.limits.max_exchanges {
             let print = fingerprint(self.key, head);
-            self.admitted.insert(stream, Admitted { binding, print });
+            self.admitted.insert(
+                stream,
+                Admitted {
+                    binding,
+                    print,
+                    head: None,
+                },
+            );
         }
         judged
     }
@@ -2177,7 +2207,7 @@ impl HttpHandler for GatewayHandler {
         gateway: &mut dyn Dispatch,
     ) -> Option<HttpResponse> {
         let binding = match self.admitted(stream, head) {
-            Some(binding) => binding,
+            Some(admitted) => admitted.binding,
             None => self.router.route(head)?.clone(),
         };
         if let Some(mut message) = binding.too_large(head) {
@@ -2203,7 +2233,10 @@ impl HttpHandler for GatewayHandler {
     /// Has the gateway's checks judge the caller of a request by its head,
     /// with the message the binding gives for it, before its body is kept:
     /// see [`HttpBinding::head_caller`]. A caller they refuse gets the
-    /// binding's answer for the refusal.
+    /// binding's answer for the refusal. What they decided of a caller they
+    /// let through is kept with the head, and handed back with what the
+    /// request sends, so that the checks that look at its credential alone
+    /// judge it once.
     fn holding_body(
         &mut self,
         stream: u64,
@@ -2216,12 +2249,24 @@ impl HttpHandler for GatewayHandler {
             .clone();
         let mut message = binding.head_caller(head, &self.conn)?;
         message.early |= head.early;
-        let refusal = gateway.judge_head(message).err()?;
-        Some(
-            binding
-                .refused(head, &refusal)
-                .unwrap_or_else(|| refusal_response(&refusal)),
-        )
+        match gateway.judge_head(message) {
+            Ok(decided) => {
+                let print = fingerprint(self.key, head);
+                if let Some(admitted) = self
+                    .admitted
+                    .get_mut(&stream)
+                    .filter(|admitted| admitted.print == print)
+                {
+                    admitted.head = Some(decided);
+                }
+                None
+            }
+            Err(refusal) => Some(
+                binding
+                    .refused(head, &refusal)
+                    .unwrap_or_else(|| refusal_response(&refusal)),
+            ),
+        }
     }
 
     fn body_limit(&self, stream: u64, head: &HttpRequest) -> usize {
