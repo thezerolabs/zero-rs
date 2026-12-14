@@ -12,6 +12,10 @@
 - **Key destruction bound marked not yet provided (D592):** docs/GUARANTEES.md now says the standard runtime does not destroy an erased placement key's key on a schedule until issue #165 is fixed. D592 records the acceptance of the other guarantees RM-29 narrowed, and docs/WIRE.md and GUARANTEES.md now name refusals by `App::admit` and the archive's `Overloaded`; D593 and D594 record the deferred thread-model and snapshot-mode decisions.
 - **Snapshot memory measured (D594):** `zr-bench snapshot-memory` and docs/BENCHMARKS.md, "Snapshot memory": snapshots on cost 2.01 times the state's memory with them off, about 2.65 at the peak while a snapshot is written; docs/SIZING.md now leaves room for the peak.
 
+### Security fixes
+
+- **`App::admit` judges every network subscribe (`zero-rs-gateway`, `zero-rs-server`, D-L1-1):** a subscribe or resume that no check named a principal for, as from a client the checks let in without a credential, is now put to `App::admit` with the empty caller instead of being put in place unjudged; only the embedding program's own `Handle::subscribe` and `Handle::subscribe_after` skip it. `ApplyCtx::end_subscriptions_for` with an empty caller now ends such subscriptions.
+
 ## 0.3.1 — 2026-12-09
 
 `0.3.1` supersedes `0.3.0` as the release following `0.2.0` and includes all `0.3.0` and `0.3.1` changes below.

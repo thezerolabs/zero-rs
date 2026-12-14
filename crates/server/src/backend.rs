@@ -234,11 +234,14 @@ impl<A: App> Backend for EdgeBackend<A> {
                     .map(|()| target)
             }
             Kind::Subscribe => {
+                // A subscribe from the network is always judged by
+                // `App::admit`, as the empty caller if no check named one:
+                // only the embedding program's own subscribe is not.
                 let target = is_resident.then(|| port.partition_of(&key));
                 let after = after.map(|at| at.mark());
                 #[cfg(feature = "latency-breakdown")]
                 arm_stamps(port, conn, request, current_read_at);
-                port.subscribe_with(
+                port.subscribe_as_with(
                     conn,
                     request,
                     tenant,
@@ -246,6 +249,7 @@ impl<A: App> Backend for EdgeBackend<A> {
                     after,
                     after_incarnation,
                     promise,
+                    principal,
                 )
                 .map(|()| target)
             }

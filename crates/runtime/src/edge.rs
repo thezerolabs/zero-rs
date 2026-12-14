@@ -1293,6 +1293,13 @@ impl<A: App> EdgePort<A> {
 
     /// Subscribes the request to `key`. Items and notices for it come back
     /// under the same connection and request.
+    ///
+    /// This and the other subscribes without a caller ([`EdgePort::subscribe_after`],
+    /// [`EdgePort::subscribe_for`], [`EdgePort::subscribe_with`]) are not put
+    /// to [`App::admit`](zr_core::App::admit): they are for the embedding
+    /// program's own use. A subscribe from the network goes through
+    /// [`EdgePort::subscribe_as_with`], with an empty caller if no check named
+    /// one, as the server's backend sends every one.
     pub fn subscribe(
         &mut self,
         conn: u64,

@@ -73,9 +73,13 @@ pub trait Backend {
     /// message's request id.
     fn route(&mut self, conn: u64, message: Message) -> Result<(), Refusal>;
 
-    /// Queues an authenticated subscribe whose [`Message::principal`] was set
-    /// by the check slots, checked against [`App::admit`](zr_core::App::admit)
-    /// on the partition thread.
+    /// Queues a subscribe that passed every step, to be judged by
+    /// [`App::admit`](zr_core::App::admit) on the partition thread as the
+    /// caller [`Message::principal`] names: the principal the check slots
+    /// set, or the empty caller if none did. The gateway hands every
+    /// subscribe here, never to [`Backend::route`]; a backend that puts a
+    /// network subscribe in place without judging it lets a client that
+    /// sent no credential past `App::admit`.
     ///
     /// The default forwards `message` to [`Backend::route`] so existing
     /// backends continue to compile unchanged.
@@ -1136,7 +1140,9 @@ impl<B: Backend> Gateway<B> {
             refusal.detail = "the server has no room to keep another subscription".into();
             return Err(refusal);
         }
-        let routed = if kind == Kind::Subscribe && !message.principal.is_empty() {
+        // Every subscribe is put to `App::admit`, the one a check named no
+        // principal for as the empty caller.
+        let routed = if kind == Kind::Subscribe {
             self.backend.subscribe_as(state.info.id, message)
         } else {
             self.backend.route(state.info.id, message)
@@ -1525,7 +1531,7 @@ mod tests {
     }
 
     #[test]
-    fn authenticated_subscribe_dispatches_to_backend_subscribe_as() {
+    fn every_subscribe_dispatches_to_backend_subscribe_as() {
         let mut checks = Checks::new();
         checks.add(Slot::Authenticate, Box::new(CredAsPrincipal));
         let mut gate = Gateway::new(SpyBackend::default(), checks, Limits::default());
@@ -1539,11 +1545,16 @@ mod tests {
                 .expect("anonymous subscribe accepted");
         }
 
-        assert_eq!(gate.backend().subscribed_as.len(), 1);
-        assert_eq!(gate.backend().subscribed_as[0].0, 7);
-        assert_eq!(&gate.backend().subscribed_as[0].1.principal[..], b"alice");
-        assert_eq!(gate.backend().routed.len(), 1);
-        assert!(gate.backend().routed[0].1.principal.is_empty());
+        // The one no check named a principal for is judged too, as the
+        // empty caller.
+        let subscribed = &gate.backend().subscribed_as;
+        assert_eq!(subscribed.len(), 2);
+        assert_eq!(subscribed[0].0, 7);
+        assert_eq!(&subscribed[0].1.principal[..], b"alice");
+        assert_eq!(subscribed[1].0, 7);
+        assert_eq!(subscribed[1].1.request, 2);
+        assert!(subscribed[1].1.principal.is_empty());
+        assert!(gate.backend().routed.is_empty());
     }
 
     #[test]

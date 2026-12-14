@@ -595,6 +595,12 @@ impl TokenAuth {
     /// Sets whether a message with an empty credential passes, with an empty
     /// principal. A credential that is present but not valid is refused
     /// either way.
+    ///
+    /// What an anonymous message may do is then up to the checks after this
+    /// one, such as an [`Acl`](crate::Acl), and to the application: a
+    /// subscribe that passes them is put to `App::admit` with the empty
+    /// caller, which an application that guards keys there must refuse
+    /// where anonymous clients are not to follow.
     pub fn allow_anonymous(mut self, allow: bool) -> TokenAuth {
         self.anonymous = allow;
         self

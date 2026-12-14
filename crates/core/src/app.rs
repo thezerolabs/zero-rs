@@ -136,6 +136,17 @@ pub trait App: Send + Sync + Sized + 'static {
     /// Decides whether `caller` may subscribe to `key` starting after `after`,
     /// running on the partition thread in order with commands.
     ///
+    /// Every subscribe and resume that comes over the network is put to it.
+    /// `caller` is the principal the gateway's checks gave the request, and
+    /// is empty when none did: with no authentication check, or with one that
+    /// lets a message without a credential in, as
+    /// `TokenAuth::allow_anonymous(true)` does. An application that guards
+    /// keys here must therefore refuse the empty caller where anonymous
+    /// clients are not to follow. Only the embedding program's own
+    /// subscriptions made without a caller (`Handle::subscribe` and
+    /// `Handle::subscribe_after` in `zero-rs-runtime`) are not put to it;
+    /// `Handle::subscribe_as` is.
+    ///
     /// `state` and `store` reflect every record decided so far on this
     /// partition. An application that declares kernel tables
     /// ([`App::tables`]) reads them through `store`; a read that returns
@@ -418,9 +429,11 @@ pub struct SubscriptionEnd {
     /// Placement key whose subscriptions should end (exact routing key under
     /// [`PartitionRule::WholeKey`], or prefix under [`PartitionRule::Prefix`]).
     pub placement_key: Vec<u8>,
-    /// When `Some`, end only subscriptions opened with an exact-matching caller
-    /// via an authenticated subscribe call; anonymous subscriptions are never
-    /// matched. When `None`, end every subscription under `placement_key`.
+    /// When `Some`, end only subscriptions [`App::admit`] judged with an
+    /// exact-matching caller: an empty caller matches the network
+    /// subscriptions no check named a principal for. The embedding program's
+    /// own subscriptions made without a caller are never matched. When
+    /// `None`, end every subscription under `placement_key`.
     pub caller: Option<Vec<u8>>,
     /// Refusal delivered after every item up to and including the current
     /// record has been sent.
@@ -528,14 +541,16 @@ impl<'a> ApplyCtx<'a> {
     }
 
     /// Requests that the primary end every active subscription and in-flight
-    /// catch-up under `placement_key` opened with an exact-matching `caller`
-    /// via an authenticated subscribe call, delivering `refusal` after every
-    /// item up to and including the current record.
+    /// catch-up under `placement_key` that [`App::admit`] judged with an
+    /// exact-matching `caller`, delivering `refusal` after every item up to
+    /// and including the current record.
     ///
-    /// Subscriptions opened through anonymous subscribe calls are never
-    /// matched, even when `caller` is empty. Acts on the primary only and is
-    /// not replicated state: calls during replay or on followers without a sink
-    /// are ignored without allocating.
+    /// A network subscribe that no check named a principal for was judged as
+    /// the empty caller, so an empty `caller` ends those. The embedding
+    /// program's own subscriptions made without a caller (`Handle::subscribe`
+    /// and `Handle::subscribe_after`) were not judged and are never matched.
+    /// Acts on the primary only and is not replicated state: calls during
+    /// replay or on followers without a sink are ignored without allocating.
     pub fn end_subscriptions_for(&mut self, placement_key: &[u8], caller: &[u8], refusal: Refusal) {
         if self.replay {
             return;

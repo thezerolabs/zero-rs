@@ -170,12 +170,15 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   thread, and only once it is durable, under either durability.
 - **The application may refuse a subscription or move its start.**
   `App::admit` runs on the partition thread, in order with commands, for
-  every subscribe and resume that names its caller (the principal its
-  connection authenticated as); one made without a caller is not put to it.
-  With `Admit::Refuse` the client gets the
+  every subscribe and resume that comes over the network, with the
+  principal the checks gave it as its caller. A client the checks let in
+  without a credential is judged as the empty caller. Only the embedding
+  program's own `Handle::subscribe` and `Handle::subscribe_after` are not
+  put to it (D-L1-1). With `Admit::Refuse` the client gets the
   application's own refusal in place of `Subscribed`; with `Admit::From` the
   subscription resumes after the position the application names instead of
-  the one asked for (D592).
+  the one asked for (D592). `ApplyCtx::end_subscriptions_for` with an empty
+  caller ends the network subscriptions judged as the empty caller.
 - **A position the key cannot resume after is refused.** One from another
   partition than the key's, or one the partition has not reached, is refused
   `BadMessage`. Past 4,096 catch-ups at once on a partition, a resume is

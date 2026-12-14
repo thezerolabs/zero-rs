@@ -340,8 +340,10 @@ pub(crate) enum Request<A: App> {
     Subscribe {
         to: Token<A>,
         key: SmallBytes,
-        /// Authenticated caller checked by [`App::admit`](zr_core::App::admit)
-        /// on the partition thread, or `None` for an anonymous subscription.
+        /// The caller [`App::admit`](zr_core::App::admit) judges on the
+        /// partition thread: the principal of a network subscribe, empty if
+        /// no check named one. `None` only for the embedding program's own
+        /// subscribe, which is not judged.
         caller: Option<SmallBytes>,
         /// Catch up from the log on everything after this mark first.
         after: Option<Box<Mark>>,

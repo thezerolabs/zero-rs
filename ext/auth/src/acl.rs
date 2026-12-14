@@ -280,7 +280,11 @@ impl Rule {
 /// [`RefusalCode::Forbidden`]. The refusal says nothing about the table.
 ///
 /// The principal compared is the one an authentication check put on the
-/// message; an empty principal means nobody was authenticated. A name is the
+/// message; an empty principal means nobody was authenticated. A subscribe
+/// the table lets through is judged once more on its partition by
+/// `App::admit`, with that principal as its caller, the empty one included,
+/// so a rule that lets [`Who::Anyone`] subscribe leaves the last word on
+/// each key to the application. A name is the
 /// message's `name`, compared as bytes. Subscriptions usually have an empty
 /// name, which [`Names::Any`] and an empty prefix cover. A request to store a
 /// blob comes as a command named `zr.blob.store`, and a request to load one

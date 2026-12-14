@@ -3476,6 +3476,12 @@ impl<A: App> Handle<A> {
     }
 
     /// Subscribes to what is published for `key`.
+    ///
+    /// The subscription is the embedding program's own: it is not put to
+    /// [`App::admit`](zr_core::App::admit), and
+    /// [`ApplyCtx::end_subscriptions_for`](zr_core::ApplyCtx::end_subscriptions_for)
+    /// never matches it. A subscribe made for someone else goes through
+    /// [`Handle::subscribe_as`], as every subscribe from the network does.
     pub fn subscribe(&self, key: impl Into<SmallBytes>) -> Subscription<A> {
         Subscription::open(&self.shared, key.into(), None)
     }
@@ -3498,6 +3504,9 @@ impl<A: App> Handle<A> {
     /// resumes after a whole-record mark gets none of that record's items
     /// again, and one that resumes after a fact gets the remaining facts of
     /// that record first. Signals are not in the log and are not caught up on.
+    ///
+    /// Like [`Handle::subscribe`], it is not put to
+    /// [`App::admit`](zr_core::App::admit).
     pub fn subscribe_after(
         &self,
         key: impl Into<SmallBytes>,
