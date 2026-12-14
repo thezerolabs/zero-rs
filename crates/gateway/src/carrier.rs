@@ -239,6 +239,26 @@ pub trait Dispatch {
         self.judge(message).map(|()| None)
     }
 
+    /// Judges the caller of a request by a message made from its head,
+    /// before anything of the request is held for it: the size limits, and
+    /// the checks that say who sent it and whether it may send it, those of
+    /// [`Slot::Authenticate`](crate::Slot::Authenticate),
+    /// [`Slot::Tenant`](crate::Slot::Tenant) and
+    /// [`Slot::Authorize`](crate::Slot::Authorize). Rate limits and custom
+    /// checks do not run: they run once, for what the request sends when
+    /// it has arrived, so a message judged here is not counted twice.
+    ///
+    /// For a carrier that would otherwise hold the body of a request from
+    /// a caller nobody has judged until the body is whole. As with
+    /// [`Dispatch::judge`], nothing is queued and no reply comes, and the
+    /// messages the request sends later are judged in full all the same.
+    ///
+    /// The default calls [`Dispatch::judge`], which runs every check. A
+    /// `Dispatch` that hands its calls to another passes this one on too.
+    fn judge_head(&mut self, message: Message) -> Result<(), Refusal> {
+        self.judge(message)
+    }
+
     /// Records that a request whose first byte arrived at `started` (in the
     /// connection's monotonic nanoseconds) has had the last byte of its answer
     /// handed to the connection. The default ignores it.

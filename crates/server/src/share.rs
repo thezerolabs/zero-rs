@@ -111,6 +111,10 @@ impl<D: Dispatch> Dispatch for Sharing<'_, D> {
         self.gate.judge(message)
     }
 
+    fn judge_head(&mut self, message: Message) -> Result<(), Refusal> {
+        self.gate.judge_head(message)
+    }
+
     fn store_blob(&mut self, ask: Message, data: Bytes) -> Result<(), Refusal> {
         self.gate.store_blob(ask, data)
     }

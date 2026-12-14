@@ -19,6 +19,13 @@
 //! and `/ws`. Over HTTP/2 and HTTP/3 the WebSocket is opened with an
 //! extended `CONNECT` to `/ws`.
 //!
+//! Only a `POST` of a command, a query or a signal, and `POST /blobs`, read a
+//! body. Any other request of the binding's that comes with one is answered
+//! 413. Before a body that arrives in pieces is kept, the gateway's checks
+//! that say who the caller is and whether it may send it judge the caller
+//! by the message the head makes (see [`HttpBinding::head_caller`]): one
+//! they refuse is answered at once, and none of its body is kept.
+//!
 //! A command may be required to name one media type in its `content-type`,
 //! with [`PlainConfig::command_content_type`]; one that names another, or
 //! none, is answered 415. By default any is taken.
@@ -403,11 +410,43 @@ impl HttpBinding for PlainBinding {
         Route::of(&head.path).is_some()
     }
 
+    /// [`PlainConfig::max_blob`] for `POST /blobs`, [`PlainConfig::max_body`]
+    /// for a `POST` of a command, a query or a signal, and nothing for any
+    /// other request of the binding's: none of them reads a body, so none is
+    /// kept for them, and one that comes is answered 413.
     fn body_limit(&self, head: &HttpRequest) -> Option<usize> {
+        let post = head.method.as_ref() == b"POST";
         Some(match Route::of(&head.path) {
-            Some(Route::Blobs) => self.max_blob,
-            _ => self.max_body,
+            Some(Route::Blobs) if post => self.max_blob,
+            Some(Route::Command(_) | Route::Query(_) | Route::Signal(_)) if post => self.max_body,
+            Some(_) => 0,
+            None => self.max_body,
         })
+    }
+
+    /// The caller of a `POST` whose body the binding reads, as the head
+    /// shows it: the message the request sends, with no payload yet, or for
+    /// `POST /blobs` the request to store a blob. A name the request cannot
+    /// have is answered once the body is whole; its caller is judged all the
+    /// same, by a message with no name.
+    fn head_caller(&self, head: &HttpRequest, _conn: &ConnInfo) -> Option<Message> {
+        if head.method.as_ref() != b"POST" {
+            return None;
+        }
+        let (kind, name) = match Route::of(&head.path)? {
+            Route::Command(name) => (Kind::Command, name),
+            Route::Query(name) => (Kind::Query, name),
+            Route::Signal(name) => (Kind::Signal, name),
+            Route::Blobs => {
+                return Some(Message::store_blob(0).with_credential(bearer_token(&head.headers)));
+            }
+            _ => return None,
+        };
+        Some(
+            message(kind, name, head).unwrap_or_else(|_| {
+                Message::new(kind, 0).with_credential(bearer_token(&head.headers))
+            }),
+        )
     }
 
     fn start(&self, request: HttpRequest, conn: &ConnInfo) -> Step {
@@ -1685,6 +1724,47 @@ mod tests {
     }
 
     #[test]
+    fn the_caller_of_a_post_that_reads_a_body_is_judged_by_its_head() {
+        let binding = PlainBinding::default();
+        let conn = ConnInfo::memory(1);
+        let bearer = [("authorization", "Bearer alice")];
+        let blob = binding
+            .head_caller(&with(request("POST", "/blobs"), &bearer), &conn)
+            .unwrap();
+        assert_eq!(blob.kind, Kind::Command);
+        assert_eq!(&blob.name[..], zr_gateway::BLOB_STORE.as_bytes());
+        assert_eq!(&blob.credential[..], b"alice");
+        let command = binding
+            .head_caller(&with(request("POST", "/c/pay?key=k1"), &bearer), &conn)
+            .unwrap();
+        assert_eq!(command.kind, Kind::Command);
+        assert_eq!(
+            (&command.name[..], &command.key[..]),
+            (&b"pay"[..], &b"k1"[..])
+        );
+        assert_eq!(&command.credential[..], b"alice");
+        assert!(command.payload.is_empty());
+        for (path, kind) in [("/q/x", Kind::Query), ("/s/x", Kind::Signal)] {
+            let message = binding.head_caller(&request("POST", path), &conn).unwrap();
+            assert_eq!(message.kind, kind, "{path}");
+            assert!(message.credential.is_empty(), "{path}");
+        }
+        // A name the request cannot have still leaves a caller to judge.
+        let nameless = binding
+            .head_caller(&with(request("POST", "/c/"), &bearer), &conn)
+            .unwrap();
+        assert!(nameless.name.is_empty());
+        assert_eq!(&nameless.credential[..], b"alice");
+        // A request that reads no body has nothing to judge before it.
+        for (method, path) in [("GET", "/q/x"), ("GET", "/healthz"), ("POST", "/blobs/abc")] {
+            assert!(
+                binding.head_caller(&request(method, path), &conn).is_none(),
+                "{method} {path}"
+            );
+        }
+    }
+
+    #[test]
     fn body_limits() {
         let binding = PlainBinding::default();
         assert_eq!(
@@ -1692,10 +1772,24 @@ mod tests {
             Some(16 << 20)
         );
         assert_eq!(binding.body_limit(&request("POST", "/c/x")), Some(1 << 20));
-        assert_eq!(
-            binding.body_limit(&request("POST", "/blobs/abc")),
-            Some(1 << 20)
-        );
+        assert_eq!(binding.body_limit(&request("POST", "/q/x")), Some(1 << 20));
+        assert_eq!(binding.body_limit(&request("POST", "/s/x")), Some(1 << 20));
+        // A request that reads no body is kept none.
+        for (method, path) in [
+            ("POST", "/blobs/abc"),
+            ("GET", "/q/x"),
+            ("GET", "/c/x"),
+            ("PUT", "/blobs"),
+            ("GET", "/healthz"),
+            ("POST", "/healthz"),
+            ("GET", "/sub"),
+        ] {
+            assert_eq!(
+                binding.body_limit(&request(method, path)),
+                Some(0),
+                "{method} {path}"
+            );
+        }
         assert_eq!(
             binding.body_limit(&request("POST", "/elsewhere")),
             Some(1 << 20)

@@ -2200,6 +2200,30 @@ impl HttpHandler for GatewayHandler {
         None
     }
 
+    /// Has the gateway's checks judge the caller of a request by its head,
+    /// with the message the binding gives for it, before its body is kept:
+    /// see [`HttpBinding::head_caller`]. A caller they refuse gets the
+    /// binding's answer for the refusal.
+    fn holding_body(
+        &mut self,
+        stream: u64,
+        head: &HttpRequest,
+        gateway: &mut dyn Dispatch,
+    ) -> Option<HttpResponse> {
+        let binding = self
+            .admitted_for(stream, head)
+            .or_else(|| self.router.route(head))?
+            .clone();
+        let mut message = binding.head_caller(head, &self.conn)?;
+        message.early |= head.early;
+        let refusal = gateway.judge_head(message).err()?;
+        Some(
+            binding
+                .refused(head, &refusal)
+                .unwrap_or_else(|| refusal_response(&refusal)),
+        )
+    }
+
     fn body_limit(&self, stream: u64, head: &HttpRequest) -> usize {
         self.admitted_for(stream, head)
             .or_else(|| self.router.route(head))

@@ -185,12 +185,25 @@ impl<H: HttpHandler> H2Carrier<H> {
                     self.dispatch(id, request, Charge::new(), gateway);
                     return;
                 }
+                // A client that waits to be told the body is wanted is told
+                // so only once the handler has said that the body may be
+                // kept.
+                let continues = expect_continue && limit > 0;
+                if continues
+                    && let Some(response) =
+                        self.handler.holding_body(u64::from(id), &request, gateway)
+                {
+                    self.open_stream(id, stream);
+                    self.answer_at_once(id, response, gateway);
+                    return;
+                }
                 stream.incoming = Some(Box::new(Incoming {
                     request,
                     body: BytesMut::new(),
                     limit,
                     expected: content_length,
                     received: 0,
+                    judged: continues,
                 }));
                 // The head is kept until the body has arrived, and it has to
                 // fit in the server's budget as the body does. A request
@@ -202,7 +215,7 @@ impl<H: HttpHandler> H2Carrier<H> {
                     self.reject_for_now(id, gateway);
                     return;
                 }
-                if expect_continue && limit > 0 {
+                if continues {
                     // The client waits to be told that the body is wanted,
                     // and it is told only where a body is taken: where none
                     // is, any it sends is answered without being asked for.
@@ -311,6 +324,25 @@ impl<H: HttpHandler> H2Carrier<H> {
                     }
                     return;
                 }
+                if !end_stream && !incoming.judged {
+                    // The body is to be kept while the rest of it arrives:
+                    // the handler is asked first whether it may be. One it
+                    // turns down is answered, and none of it is kept.
+                    incoming.judged = true;
+                    if let Some(response) =
+                        self.handler
+                            .holding_body(u64::from(id), &incoming.request, gateway)
+                    {
+                        self.answer_at_once(id, response, gateway);
+                        return;
+                    }
+                }
+                let Some(stream) = self.streams.get_mut(&id) else {
+                    return;
+                };
+                let Some(incoming) = stream.incoming.as_mut() else {
+                    return;
+                };
                 incoming.received = received;
                 incoming.body.extend_from_slice(data);
                 if !end_stream {

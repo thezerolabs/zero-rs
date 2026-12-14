@@ -719,7 +719,7 @@ Source root: `crates/gateway/src/lib.rs` (87 public items).
 | `ConnInfo` | struct | frozen | fixed value struct (8 pub fields) |
 | `ConnState` | struct | opaque | opaque struct (private fields) |
 | `Connection` | trait | — | trait (11 required, 3 default) |
-| `Dispatch` | trait | — | trait (7 required, 8 default) |
+| `Dispatch` | trait | — | trait (7 required, 9 default) |
 | `Ends` | enum | non_exhaustive | `#[non_exhaustive]` enum (3 variants) |
 | `Freshness` | struct | non_exhaustive | `#[non_exhaustive]` struct (3 pub fields) |
 | `Gateway` | struct | opaque | opaque struct (private fields) |
@@ -928,8 +928,8 @@ Source root: `protocols/http/src/lib.rs` (25 public items).
 | `EventStream` | struct | non_exhaustive | `#[non_exhaustive]` struct (7 pub fields) |
 | `Filtered` | enum | frozen | fixed enum (3 variants) |
 | `Headers` | struct | opaque | opaque struct (private fields) |
-| `HttpBinding` | trait | — | trait (3 required, 9 default) |
-| `HttpHandler` | trait | — | trait (7 required, 3 default) |
+| `HttpBinding` | trait | — | trait (3 required, 10 default) |
+| `HttpHandler` | trait | — | trait (7 required, 4 default) |
 | `HttpOut` | enum | frozen | fixed enum (6 variants) |
 | `HttpRequest` | struct | frozen | fixed value struct (10 pub fields) |
 | `HttpResponse` | struct | frozen | fixed value struct (3 pub fields) |

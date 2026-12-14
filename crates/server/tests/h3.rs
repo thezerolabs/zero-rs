@@ -1204,6 +1204,49 @@ impl Check for Tokens {
     }
 }
 
+#[test]
+fn an_anonymous_upload_to_the_plain_binding_is_answered_401_before_its_body_is_kept() {
+    let runtime = runtime(1);
+    let server = Server::builder(&runtime)
+        .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
+        .listen(Protocol::Http3, local())
+        .checks(|_| Checks::new().with(Slot::Authenticate, Box::new(Tokens)))
+        .start()
+        .unwrap();
+    let mut h3 = H3::connect(server.addr(Protocol::Http3).unwrap());
+    let upload = h3.start("/blobs", &[b'x'; 16_000]);
+    let refused = h3.response(upload);
+    assert_eq!(refused.status, 401, "{refused:?}");
+    assert_eq!(
+        refused.header("www-authenticate"),
+        Some("Bearer"),
+        "{refused:?}"
+    );
+
+    // A caller with a credential sends its body in pieces as before.
+    let fields: [(&[u8], &[u8]); 5] = [
+        (b":method", b"POST"),
+        (b":scheme", b"https"),
+        (b":authority", b"localhost"),
+        (b":path", b"/blobs"),
+        (b"authorization", b"Bearer alice"),
+    ];
+    let upload = h3.open_with(&fields, &[b'x'; 16_000], false);
+    for _ in 0..20 {
+        h3.step();
+    }
+    assert!(!h3.ended.contains(&upload));
+    let mut rest = Vec::new();
+    frame::encode_frame(frame::DATA, &[b'x'; 16_000], &mut rest);
+    h3.write_all(StreamId(upload), &rest);
+    h3.end(upload);
+    let answered = h3.response(upload);
+    assert_ne!(answered.status, 401, "{answered:?}");
+    h3.close();
+    server.shutdown();
+    runtime.shutdown();
+}
+
 /// Sends an anonymous client's head of a `POST` to `path` of the JMAP
 /// binding, declaring `length` bytes of body and waiting to be told the body
 /// is wanted, through a running server whose checks know a caller only by a

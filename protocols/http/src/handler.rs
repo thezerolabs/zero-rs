@@ -131,6 +131,28 @@ pub trait HttpHandler: Send {
         None
     }
 
+    /// The body of a request let through at its head is to be kept while
+    /// the rest of it arrives: none of it has been charged to the memory
+    /// budget yet, and a client that waits for `100 Continue` has not been
+    /// sent one. An answer turns the request down as one from
+    /// [`HttpHandler::head`] does, with none of the body kept and no more
+    /// of it read. `None` lets the body be kept. It is asked at most once
+    /// for a request, and not for one whose body arrives with its head or
+    /// whose head the handler judged already; so a caller the gateway's
+    /// checks refuse holds no body, while a request that comes whole is
+    /// judged once, when it is sent on. `head` has an empty body.
+    ///
+    /// The default lets every body be kept.
+    fn holding_body(
+        &mut self,
+        stream: u64,
+        head: &HttpRequest,
+        gateway: &mut dyn Dispatch,
+    ) -> Option<HttpResponse> {
+        let _ = (stream, head, gateway);
+        None
+    }
+
     /// A complete request arrived.
     fn request(
         &mut self,

@@ -283,6 +283,14 @@ default `connection_share` is twice `largest_frame`, `128 MiB` with defaults).
 | `zr_memory_budget_bytes` | gauge | none | bytes | Configured total memory budget (`ServerConfig::memory_budget`). Omitted when unlimited. | Adjust alongside host RAM and `buffer_pool` sizing. |
 | `zr_memory_refused_total` | counter | `reason` | refusals | Refusals for lack of memory: `budget` (global budget full), `share` (single connection hit `connection_share`), `replies` (answer dropped/connection closed because connection had no reply room). | For `budget`, raise `memory_budget` or reduce slow-client limits; for `share`, raise `connection_share` for bindings with large bodies; for `replies`, inspect slow consumers. |
 
+A request body that arrives in pieces is kept only for a caller the
+gateway's `Authenticate`, `Tenant` and `Authorize` checks let through by the
+request's head. A caller they refuse there is answered at once (401 for a
+missing credential), holds none of the body, and is counted in
+`zr_gateway_refused_total{reason="checks"}`. With no such check installed,
+any client may hold bodies up to `connection_share`: on a public listener,
+also set `max_connections_per_address`.
+
 ### TLS and peer link Prometheus families
 
 Conditionally emitted by `render_tls` when the corresponding TLS configuration

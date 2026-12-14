@@ -1229,7 +1229,20 @@ impl<B: Backend> Gateway<B> {
     fn judged(
         &mut self,
         state: &ConnState,
+        message: Message,
+    ) -> Result<crate::carrier::Judged, Refusal> {
+        self.judged_by(state, message, true)
+    }
+
+    /// Runs the size limits and the checks for a message that is judged
+    /// and not sent on, as [`Gateway::judged`] does: every check where
+    /// `every` is set, and only those that say who sent it and whether it
+    /// may otherwise (see [`Dispatch::judge_head`]).
+    fn judged_by(
+        &mut self,
+        state: &ConnState,
         mut message: Message,
+        every: bool,
     ) -> Result<crate::carrier::Judged, Refusal> {
         if state.closed {
             return Err(Refusal::new(
@@ -1257,7 +1270,12 @@ impl<B: Backend> Gateway<B> {
             now: self.now,
             wall: self.wall,
         };
-        if let Verdict::Refuse(refusal) = self.checks.run(&mut message, &ctx) {
+        let verdict = if every {
+            self.checks.run(&mut message, &ctx)
+        } else {
+            self.checks.run_admission(&mut message, &ctx)
+        };
+        if let Verdict::Refuse(refusal) = verdict {
             self.stats.checks += 1;
             return Err(refusal);
         }
@@ -1394,6 +1412,12 @@ impl<B: Backend> Dispatch for ConnGate<'_, B> {
 
     fn judge(&mut self, message: Message) -> Result<(), Refusal> {
         self.gateway.judged(self.state, message).map(|_| ())
+    }
+
+    fn judge_head(&mut self, message: Message) -> Result<(), Refusal> {
+        self.gateway
+            .judged_by(self.state, message, false)
+            .map(|_| ())
     }
 
     fn judge_caller(

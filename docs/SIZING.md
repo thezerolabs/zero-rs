@@ -170,6 +170,15 @@ M_budget >= C_up * (B_up + H_up) + M_reply_slack
 M_share  >= max_allowed_upload_bytes + H_up
 ```
 
+Before a body is kept while the rest of it arrives, the caller is judged by
+the request's head: the gateway's size limits and its `Authenticate`, `Tenant`
+and `Authorize` checks run on the message the binding makes of it (the plain
+binding's `POST /c`, `/q`, `/s` and `/blobs`; the JMAP and admin bindings judge
+every head). A caller they refuse holds none of its body. A server with no such
+check lets any client hold bodies up to `connection_share`, so on a public
+listener with no credential check also set `max_connections_per_address` and
+lower `connection_share`, as below.
+
 What is not charged is bounded per connection: one header block arriving at a
 time, at most `H2Config::max_header_block_size` (`64 KiB`) on HTTP/2, and the
 part of a packet the TCP reader holds (`64 KiB`). HTTP/3 charges the part of a

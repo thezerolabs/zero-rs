@@ -65,6 +65,9 @@ struct Incoming {
     chunked: Option<Chunked>,
     /// The most the body may hold.
     limit: usize,
+    /// Whether the handler has been asked if the body may be kept
+    /// ([`HttpHandler::holding_body`]).
+    judged: bool,
 }
 
 /// What must be remembered about the request being answered.
@@ -252,7 +255,7 @@ impl<H: HttpHandler> H1Carrier<H> {
                 }
                 Phase::Handling | Phase::Done => false,
             };
-            if !again && self.charge_held(conn, gateway) {
+            if !again && self.charge_held(conn, gateway, now) {
                 return;
             }
         }
@@ -266,7 +269,20 @@ impl<H: HttpHandler> H1Carrier<H> {
     /// after it, and otherwise the connection is given up; the caller goes
     /// round again. The body fits the budget's limit, which caps the limit
     /// on bodies, so a wait may make room for it.
-    fn charge_held(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch) -> bool {
+    ///
+    /// Before the part of a body that has arrived is first kept, the
+    /// handler is asked whether it may be: a request it turns down then is
+    /// answered, and the connection closed after it, with none of the body
+    /// kept.
+    fn charge_held(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) -> bool {
+        if self.phase == Phase::Body && !self.judge_body(conn, gateway, now) {
+            return false;
+        }
         let body = self
             .incoming
             .as_ref()
@@ -280,6 +296,32 @@ impl<H: HttpHandler> H1Carrier<H> {
         } else {
             self.abandon(conn, gateway, SHORT_OF_MEMORY.as_bytes());
         }
+        false
+    }
+
+    /// Asks the handler, once for a request, whether the body that is
+    /// arriving may be kept. Returns false where it turned the request
+    /// down: its answer is on its way, the connection is closed after it,
+    /// and the body is let go.
+    fn judge_body(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) -> bool {
+        let Some(incoming) = self.incoming.as_mut().filter(|incoming| !incoming.judged) else {
+            return true;
+        };
+        incoming.judged = true;
+        let stream = self.exchange.stream;
+        let Some(response) = self
+            .handler
+            .holding_body(stream, &incoming.request, gateway)
+        else {
+            return true;
+        };
+        self.incoming = None;
+        self.turn_down(response, true, conn, gateway, now);
         false
     }
 
@@ -497,9 +539,19 @@ impl<H: HttpHandler> H1Carrier<H> {
             return;
         }
         // A client that waits to be told the body is wanted is told so only
-        // where a body is taken: where none is, any it sends is answered
-        // without being asked for.
-        if expect_continue && limit > 0 {
+        // where a body is taken, and only once the handler has said that it
+        // may be kept: where none is, any it sends is answered without being
+        // asked for.
+        let continues = expect_continue && limit > 0;
+        if continues
+            && let Some(response) =
+                self.handler
+                    .holding_body(self.exchange.stream, &request, gateway)
+        {
+            self.turn_down(response, true, conn, gateway, now);
+            return;
+        }
+        if continues {
             self.queue(Bytes::from_static(b"HTTP/1.1 100 Continue\r\n\r\n"));
         }
         self.deadline = Some(Pace::start(now, self.config.body_timeout));
@@ -509,6 +561,7 @@ impl<H: HttpHandler> H1Carrier<H> {
             remaining: length,
             chunked,
             limit,
+            judged: continues,
         });
         self.phase = Phase::Body;
     }

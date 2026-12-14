@@ -771,6 +771,17 @@ impl Checks {
         run_all(&mut self.checks, message, ctx)
     }
 
+    /// Runs the checks of the slots that say who sent the message and
+    /// whether it may send it, [`Slot::Authenticate`], [`Slot::Tenant`] and
+    /// [`Slot::Authorize`], in order, and stops at the first that refuses.
+    /// The rate limits and custom checks after them do not run.
+    pub(crate) fn run_admission(&mut self, message: &mut Message, ctx: &CheckCtx<'_>) -> Verdict {
+        let end = self
+            .checks
+            .partition_point(|(slot, _)| *slot <= Slot::Authorize);
+        run_all(&mut self.checks[..end], message, ctx)
+    }
+
     /// Runs every check for a message sent with `shared`'s credential, and
     /// decides as [`Checks::run`] would.
     ///

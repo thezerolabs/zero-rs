@@ -699,3 +699,69 @@ fn over_http2_a_request_that_expects_100_continue_where_no_body_is_taken_is_neve
     server.shutdown();
     runtime.shutdown();
 }
+
+/// The plain binding's upload, whose body it reads.
+const BLOBS_PATH: &str = "/blobs";
+
+#[test]
+fn over_http1_an_anonymous_upload_to_the_plain_binding_is_answered_401_before_its_body_is_kept() {
+    let (runtime, server, addr) = start();
+    let mut stream = connect(addr);
+    stream
+        .write_all(h1_head_of("POST", BLOBS_PATH, 1 << 20, "").as_bytes())
+        .unwrap();
+    stream.write_all(&[b'x'; 64 << 10]).unwrap();
+    let mut reader = BufReader::new(&stream);
+    let refused = h1_response(&mut reader);
+    refused.assert_unauthorized();
+    // The rest of the body is never read: the connection ends.
+    assert_eq!(refused.header("connection"), Some("close"), "{refused:?}");
+    drop(reader);
+    drop(stream);
+
+    // A caller with a credential sends its body in pieces as before.
+    let mut stream = connect(addr);
+    let head = h1_head_of(
+        "POST",
+        BLOBS_PATH,
+        128 << 10,
+        "authorization: Bearer alice\r\n",
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(&[b'x'; 64 << 10]).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    stream.write_all(&[b'x'; 64 << 10]).unwrap();
+    let answered = h1_response(&mut BufReader::new(&stream));
+    assert_ne!(answered.status, 401, "{answered:?}");
+    drop(stream);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn over_http2_an_anonymous_upload_to_the_plain_binding_is_answered_401_before_its_body_is_kept() {
+    let (runtime, server, addr) = start();
+    let mut h2 = H2::new(addr);
+    h2.head_at(1, BLOBS_PATH, 1 << 20, &[]);
+    h2.data(1, &[b'x'; 16_000]);
+    let (refused, reset) = h2.response(1, true);
+    refused.assert_unauthorized();
+    // The rest of the body is not wanted.
+    assert_eq!(reset, Some(NO_ERROR));
+
+    // A caller with a credential sends its body in pieces as before.
+    h2.head_at(
+        3,
+        BLOBS_PATH,
+        32_000,
+        &[(b"authorization", b"Bearer alice")],
+    );
+    h2.data(3, &[b'x'; 16_000]);
+    std::thread::sleep(Duration::from_millis(100));
+    frame(&mut h2.io, DATA, END_STREAM, 3, &[b'x'; 16_000]);
+    let (answered, _) = h2.response(3, false);
+    assert_ne!(answered.status, 401, "{answered:?}");
+    drop(h2);
+    server.shutdown();
+    runtime.shutdown();
+}

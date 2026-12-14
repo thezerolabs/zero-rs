@@ -364,6 +364,23 @@ pub trait HttpBinding: Send + Sync + 'static {
     }
 
     /// The message by which the gateway's checks judge the caller of a
+    /// request, by its head alone, before its body is kept while the rest
+    /// of it arrives, where [`HttpBinding::head`] gave none. It is judged
+    /// by [`Dispatch::judge_head`](zr_gateway::Dispatch::judge_head): the
+    /// size limits and the checks that say who the caller is and whether it
+    /// may send it, but no rate limit or custom check, which judge the
+    /// messages the request sends once it is whole. A caller they refuse
+    /// gets [`HttpBinding::refused`]'s answer, and none of the body is
+    /// kept. A request whose body arrives with its head is not judged
+    /// here. `None` keeps the body unjudged, within the binding's limit.
+    /// `head` has an empty body.
+    ///
+    /// The default is `None`.
+    fn head_caller(&self, _head: &HttpRequest, _conn: &ConnInfo) -> Option<Message> {
+        None
+    }
+
+    /// The message by which the gateway's checks judge the caller of a
     /// request whose body is larger than the limit on it, before it is told
     /// so, where [`HttpBinding::head`] gave none: so that a caller they
     /// refuse learns nothing of the limit, and is answered as

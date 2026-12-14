@@ -145,6 +145,9 @@ struct Incoming {
     expected: Option<u64>,
     /// How much has arrived.
     received: u64,
+    /// Whether the handler has been asked if the body may be kept
+    /// ([`HttpHandler::holding_body`](zr_http::HttpHandler::holding_body)).
+    judged: bool,
 }
 
 /// A response head that waits to be sent. It is compressed only when it is

@@ -170,6 +170,10 @@ struct Exchange {
     bodiless: bool,
     /// A 100 (Continue) has been sent for the request.
     continued: bool,
+    /// The handler has been asked whether the request's content may be
+    /// kept while the rest of it arrives
+    /// ([`HttpHandler::holding_body`](zr_http::HttpHandler::holding_body)).
+    judged: bool,
     send: Send,
     /// Output the connection has not taken yet.
     out: VecDeque<Bytes>,
@@ -201,6 +205,7 @@ impl Exchange {
             head_method: false,
             bodiless: false,
             continued: false,
+            judged: false,
             send: Send::Idle,
             out: VecDeque::new(),
             pending: 0,
@@ -899,9 +904,34 @@ impl<H: HttpHandler> H3Carrier<H> {
                 }
             }
         }
+        self.judge_if_kept(conn, gateway, id);
         self.continue_if_waiting(conn, gateway, id);
         self.charge_input(conn, gateway, id);
         Ok(())
+    }
+
+    /// Asks the handler, once for a request, whether its content may be
+    /// kept, when the stream has nothing more to read and the content is
+    /// still arriving: before any of it is charged to the budget, and
+    /// before a client that waits is sent 100 (Continue). A request it
+    /// turns down is answered, the client asked to stop sending, and what
+    /// was read of it let go. A request that arrived whole is not asked
+    /// about.
+    fn judge_if_kept(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, id: u64) {
+        let Some(x) = self.requests.get_mut(&id) else {
+            return;
+        };
+        if x.judged || !matches!(x.recv, Recv::Content | Recv::Trailers) {
+            return;
+        }
+        let Some(head) = x.head.as_ref() else {
+            return;
+        };
+        x.judged = true;
+        let head_only = x.head_method;
+        if let Some(response) = self.handler.holding_body(id, &head.request, gateway) {
+            self.answer_and_stop(conn, gateway, id, response, head_only);
+        }
     }
 
     /// Sends 100 (Continue) on a request stream whose client asked for it
