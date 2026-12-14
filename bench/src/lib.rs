@@ -59,6 +59,7 @@ pub mod node;
 mod options;
 pub mod rdma_pingpong;
 pub mod scoped;
+pub mod snapshot_memory;
 pub mod store_write;
 pub mod view;
 

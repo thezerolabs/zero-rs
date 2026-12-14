@@ -392,6 +392,14 @@ fn main() {
         connections::run(&args);
         return;
     }
+    if args
+        .words
+        .first()
+        .is_some_and(|what| what == "snapshot-memory")
+    {
+        zero_rs_bench::snapshot_memory::run(&args);
+        return;
+    }
     zero_rs_bench::view::run_if_asked(&args);
     if args.words.first().is_some_and(|what| what == "tenant") {
         run_tenant(&args);
