@@ -413,10 +413,19 @@ Embedded callers access additional counters not emitted on `GET /metrics`:
     far it holds every record of that origin, whichever peer sent them: a
     record moves it only when it is the next one, and a batch cursor only
     over records the session holds, or all the way for the sender's own
-    origin on a link that carries every scope the session syncs. The part
-    of a cursor past that is kept for the sender's link and told back to
-    that sender only, so another peer is still asked for the origin's
-    records, and so is a peer of another scope. It rises in normal use when
+    origin. The sender's own cursor holds for every scope on a link that
+    carries every scope the session syncs; on a narrower link it holds for
+    that link's scope only: the session still takes the origin's records
+    of other scopes from other peers, and tells peers of other scopes only
+    how far it held every record of the origin before, so a hub's cursor
+    for an edge that syncs one key scope reaches the edge's last record of
+    that scope, and the edge is not sent its wave again when it connects
+    again. The part of any other cursor past that is kept for the sender's
+    link and told back to that sender only, so another peer is still asked
+    for the origin's records, and so is a peer of another scope. After a
+    restart, what a narrower link said is gone, and the session's cursor
+    for its origin stops at the first record of another scope until that
+    origin says it again. It rises in normal use when
     a sender's compactor removes records of an origin from a wave, and for
     an origin whose records come through a peer that is not that origin and
     that writes records outside the session's scope; a

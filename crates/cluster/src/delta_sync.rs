@@ -1065,11 +1065,10 @@ pub struct DeltaSyncStats {
     /// Total refusals received from remote peers.
     pub refusals_received: u64,
     /// Total batch cursors that went past the records the session holds of
-    /// their origin, other than the sender's own origin on a link that
-    /// carries every scope the session syncs. The part past them was kept
-    /// for the sender's link only and did not move the session's own
-    /// cursor. A sender whose compactor removes records of an origin raises
-    /// it too.
+    /// their origin, other than the sender's own origin, which is taken for
+    /// the scope of its link. The part past them was kept for the sender's
+    /// link only and did not move the session's own cursor. A sender whose
+    /// compactor removes records of an origin raises it too.
     pub cursors_unproven: u64,
     /// Total cursors dropped because a peer's map already held
     /// [`DeltaSyncConfig::max_peer_cursors`] origins, or the maps of all
@@ -1296,6 +1295,10 @@ pub struct DeltaSyncSession {
     /// The cursors the peers' two maps hold together, within
     /// [`DeltaSyncConfig::max_peer_cursors_total`].
     peer_cursors_kept: usize,
+    /// The origins whose cursor in `durable_cursors` the origin itself said
+    /// on a link narrower than the session's scope, so that it holds for
+    /// that link's scope only. A subset of `durable_cursors`' origins.
+    scoped_cursors: BTreeMap<NodeId, ScopedCursor>,
     stats: DeltaSyncStats,
 }
 
@@ -1335,6 +1338,7 @@ impl DeltaSyncSession {
             local_records: Vec::new(),
             peers: BTreeMap::new(),
             peer_cursors_kept: 0,
+            scoped_cursors: BTreeMap::new(),
             stats: DeltaSyncStats::default(),
         }
     }
@@ -1378,9 +1382,13 @@ impl DeltaSyncSession {
     /// Returns the session's own per-origin cursors: for each origin, how far
     /// the session holds every record of it. A record the application
     /// appended moves its origin's cursor to it, and a peer's cursor for its
-    /// own origin is taken as it is on a link that carries every scope the
-    /// session syncs. What else a peer's batches said they covered is kept
-    /// for that peer's link and is not here.
+    /// own origin is taken as it is: on a link that carries every scope the
+    /// session syncs, for every scope, and on a narrower link for the
+    /// records of that link's scope only. Records of such an origin in other
+    /// scopes, at or below its cursor, are still taken from other peers,
+    /// and those peers are told only how far the session held every record
+    /// of the origin before. What else a peer's batches said they covered
+    /// is kept for that peer's link and is not here.
     pub fn durable_cursors(&self) -> &BTreeMap<NodeId, DeltaCursor> {
         &self.durable_cursors
     }
@@ -1900,6 +1908,46 @@ impl DeltaSyncSession {
         }
     }
 
+    /// Takes `cursor`, the sender's own, said on a link of `scope`, narrower
+    /// than the session's: the session's own cursor moves to it and holds
+    /// for the records of that scope only, and what it held for every scope
+    /// before is kept for the others.
+    fn hold_scoped(&mut self, cursor: DeltaCursor, scope: DeltaScopeFilter) {
+        let origin = cursor.origin_node;
+        let before = self.durable_cursors.get(&origin).copied();
+        if before.is_some_and(|before| before.origin_seq >= cursor.origin_seq) {
+            return;
+        }
+        self.hold(cursor);
+        if self.durable_cursors.get(&origin) != before.as_ref() {
+            self.scoped_cursors.entry(origin).or_insert(ScopedCursor {
+                scope,
+                below: before,
+            });
+        }
+    }
+
+    /// Takes `cursor`, the sender's own, said on a link that carries every
+    /// scope the session syncs. It holds for every scope, so a cursor the
+    /// origin said for a narrower one holds for every scope up to it.
+    fn hold_whole(&mut self, cursor: DeltaCursor) {
+        let origin = cursor.origin_node;
+        self.hold(cursor);
+        let frontier = self
+            .durable_cursors
+            .get(&origin)
+            .map_or(0, |c| c.origin_seq);
+        if cursor.origin_seq >= frontier {
+            self.scoped_cursors.remove(&origin);
+        } else if let Some(scoped) = self.scoped_cursors.get_mut(&origin)
+            && scoped
+                .below
+                .is_none_or(|below| below.origin_seq < cursor.origin_seq)
+        {
+            scoped.below = Some(cursor);
+        }
+    }
+
     fn build_hello_msg(
         &mut self,
         peer_id: NodeId,
@@ -1935,6 +1983,20 @@ impl DeltaSyncSession {
     ) -> BTreeMap<NodeId, DeltaCursor> {
         let mut all = self.durable_cursors.clone();
         let mut peer = self.peers.get_mut(&peer_id);
+        // A cursor an origin said for one scope is told only to a link of
+        // that scope; another is told how far the session held every record
+        // of the origin before.
+        let link = peer
+            .as_ref()
+            .and_then(|peer| peer.effective_filter.or(peer.cursors_filter));
+        for (origin, scoped) in &self.scoped_cursors {
+            if Some(scoped.scope) != link {
+                match scoped.below {
+                    Some(below) => all.insert(*origin, below),
+                    None => all.remove(origin),
+                };
+            }
+        }
         if let Some(peer) = &peer {
             for cursor in peer.covered.values() {
                 merge_delta_cursor(&mut all, *cursor);
@@ -2633,13 +2695,17 @@ impl DeltaSyncSession {
         // cursors, taken whole for its own origin, never pass such a record
         // (`suffix_min_seq`).
         //
-        // A cursor for the sender's own origin is taken as it is when the
-        // link carries every scope the session syncs: the sender knows what
-        // it wrote. On a narrower link it covers that scope only. The part of
-        // a cursor past what the session holds is kept for this link alone
-        // (`covered`): it is told back to this peer, drops this peer's
-        // records at or below it, and is never told to another peer or used
-        // for another peer's records.
+        // A cursor for the sender's own origin is taken as it is: the sender
+        // knows what it wrote. On a link that carries every scope the session
+        // syncs it holds for every scope. On a narrower link it holds for that
+        // scope only (`scoped_cursors`): it drops records of that scope at or
+        // below it from any link and is told to links of that scope, while
+        // records of other scopes are still taken, and links of other scopes
+        // are told how far the session held every record before. The part
+        // of any other cursor past what the session holds is kept for this
+        // link alone (`covered`): it is told back to this peer, drops this
+        // peer's records at or below it, and is never told to another peer
+        // or used for another peer's records.
         let limits = self.peer_cursor_limits();
         let own_cursor_holds = effective_filter == self.config.scope_filter;
         let mut claims: Vec<DeltaCursor> = Vec::new();
@@ -2668,10 +2734,11 @@ impl DeltaSyncSession {
             let seq = record.envelope.origin_seq;
             let idem = record.envelope.idempotency_key;
 
-            let held = self
-                .durable_cursors
-                .get(&origin)
-                .map_or(0, |c| c.origin_seq);
+            let held = match self.scoped_cursors.get(&origin) {
+                Some(scoped) if !scoped.scope.matches_record(&record) => scoped.below,
+                _ => self.durable_cursors.get(&origin).copied(),
+            }
+            .map_or(0, |c| c.origin_seq);
             let claimed = self
                 .peers
                 .get(&peer_id)
@@ -2721,15 +2788,26 @@ impl DeltaSyncSession {
                 let _ = self.hlc.observe(now_us, cursor.hlc_ts);
             }
             peer_seen_cursors.push(cursor);
-            if own_cursor_holds && cursor.origin_node == peer_id {
-                self.hold(cursor);
+            let own = cursor.origin_node == peer_id;
+            if own && own_cursor_holds {
+                self.hold_whole(cursor);
+            } else if own
+                && self
+                    .scoped_cursors
+                    .get(&peer_id)
+                    .is_none_or(|scoped| scoped.scope == effective_filter)
+            {
+                self.hold_scoped(cursor, effective_filter);
             } else {
                 self.hold_through(cursor);
             }
-            let held = self
-                .durable_cursors
-                .get(&cursor.origin_node)
-                .map_or(0, |c| c.origin_seq);
+            let held = cursor_for_scope(
+                &self.durable_cursors,
+                &self.scoped_cursors,
+                cursor.origin_node,
+                Some(effective_filter),
+            )
+            .map_or(0, |c| c.origin_seq);
             if held < cursor.origin_seq {
                 bump(&mut self.stats.cursors_unproven);
                 claims.push(cursor);
@@ -2748,11 +2826,12 @@ impl DeltaSyncSession {
                     bump(&mut self.stats.peer_cursors_dropped);
                 }
             }
-            // What the session has since taken itself needs no telling back.
-            let held = &self.durable_cursors;
+            // What the session has since taken itself, as this link is told
+            // it, needs no telling back.
+            let (held, scoped) = (&self.durable_cursors, &self.scoped_cursors);
             let before = peer.covered.len();
             peer.covered.retain(|origin, cursor| {
-                held.get(origin)
+                cursor_for_scope(held, scoped, *origin, Some(effective_filter))
                     .is_none_or(|held| held.origin_seq < cursor.origin_seq)
             });
             *kept -= before - peer.covered.len();
@@ -3159,6 +3238,33 @@ enum Taken {
     Restored,
     /// Sent by this peer.
     From(NodeId),
+}
+
+/// A session's own cursor for an origin that the origin said on a link
+/// narrower than the session's scope: it holds for the records of that
+/// link's scope only.
+#[derive(Clone, Copy, Debug)]
+struct ScopedCursor {
+    /// The scope the origin's link had agreed.
+    scope: DeltaScopeFilter,
+    /// How far the session held every record of the origin, of any scope,
+    /// when the origin's own cursor first went past it.
+    below: Option<DeltaCursor>,
+}
+
+/// The session's own cursor for `origin` as a link of `scope` is told it:
+/// where the origin said it for another scope, how far the session held
+/// every record of the origin before.
+fn cursor_for_scope(
+    durable: &BTreeMap<NodeId, DeltaCursor>,
+    scoped: &BTreeMap<NodeId, ScopedCursor>,
+    origin: NodeId,
+    scope: Option<DeltaScopeFilter>,
+) -> Option<DeltaCursor> {
+    match scoped.get(&origin) {
+        Some(cursor) if Some(cursor.scope) != scope => cursor.below,
+        _ => durable.get(&origin).copied(),
+    }
 }
 
 /// The limits of the cursors a session keeps for its peers.
@@ -4881,8 +4987,12 @@ mod tests {
             false,
         );
         let out = session.on_message(batch, T0 + 1);
-        assert!(out.contains(&DeltaSyncOutput::CommitDelta(second)));
-        assert_eq!(session.durable_cursors().get(&scoped), None);
+        assert!(out.contains(&DeltaSyncOutput::CommitDelta(second.clone())));
+        // It holds for the link's scope only.
+        assert_eq!(
+            session.durable_cursors().get(&scoped),
+            Some(&second.cursor())
+        );
 
         // Record 1 comes through another peer that syncs every scope.
         let first = record_of(scoped, 1, ns, ks8, T0);
@@ -4904,6 +5014,68 @@ mod tests {
             T0 + 21,
         );
         assert_eq!(session.durable_cursors()[&whole], cursor);
+    }
+
+    #[test]
+    fn a_peers_own_cursor_on_a_narrower_link_holds_for_that_scope_only() {
+        let ns = NamespaceId::new(1);
+        let (ks7, ks8) = (KeyScopeId::new(7), KeyScopeId::new(8));
+        let (local, edge, hub_id, other) = (
+            NodeId::new(1),
+            NodeId::new(2),
+            NodeId::new(3),
+            NodeId::new(5),
+        );
+        let filter = DeltaScopeFilter::namespace(ns);
+        let mut session = session_of(local, filter);
+
+        // A peer that syncs one key scope wrote records 1 and 5 in another
+        // scope, and 2, 3 and 4 in its own; its compactor left out 3. It
+        // sends 2 and 4 with its own cursor at 4, and claims a record of
+        // another origin with that origin's cursor.
+        let link = open_link(&mut session, edge, DeltaScopeFilter::scoped(ns, ks7), T0);
+        let (second, fourth) = (
+            record_of(edge, 2, ns, ks7, T0),
+            record_of(edge, 4, ns, ks7, T0),
+        );
+        let claimed = record_of(other, 3, ns, ks7, T0);
+        let other_cursor = DeltaCursor::new(other, 9, HlcTimestamp::new(T0, 0, 5));
+        let batch = batch_of(
+            edge,
+            link,
+            1,
+            vec![second.clone(), fourth.clone(), claimed],
+            vec![fourth.cursor(), other_cursor],
+            false,
+        );
+        let out = session.on_message(batch, T0 + 1);
+        assert!(out.contains(&DeltaSyncOutput::CommitDelta(fourth.clone())));
+        // The peer's own cursor holds for the scope of its link: the
+        // session's cursor reaches it across the records of other scopes.
+        assert_eq!(session.durable_cursors().get(&edge), Some(&fourth.cursor()));
+        // A cursor the link sends for another origin still does not move
+        // that origin's.
+        assert_eq!(session.durable_cursors().get(&other), None);
+
+        // A peer that syncs every scope holds all five records. Those of the
+        // other scope are taken from it; the one of the link's scope the
+        // edge's cursor covered is not.
+        let mut hub = session_of(hub_id, filter);
+        let held: Vec<DeltaRecord> = [(1, ks8), (2, ks7), (3, ks7), (4, ks7), (5, ks8)]
+            .into_iter()
+            .map(|(seq, ks)| record_of(edge, seq, ns, ks, T0))
+            .collect();
+        for record in &held {
+            assert!(hub.append_local_record(record.clone(), T0));
+        }
+        let committed = carry(&mut [&mut session, &mut hub], &[(0, 1)], T0 + 10, 200);
+        let taken: Vec<u64> = committed[0]
+            .iter()
+            .filter(|r| r.envelope.origin_node == edge)
+            .map(|r| r.envelope.origin_seq)
+            .collect();
+        assert_eq!(taken, vec![1, 5]);
+        assert_eq!(session.durable_cursors()[&edge], held[4].cursor());
     }
 
     #[test]
