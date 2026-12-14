@@ -9,7 +9,7 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Metric | Count |
 |---|---:|
 | Published crates | 32 |
-| Externally visible public items | 3011 |
+| Externally visible public items | 3012 |
 | Public `enum` types | 373 |
 | Public `struct` types with public fields | 631 |
 | Decisions — `non_exhaustive` (enums & public-field structs) | 158 |
@@ -1151,6 +1151,7 @@ Source root: `crates/io/src/lib.rs` (332 public items).
 | `rdma::stand_in::Cq` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu")); cfg(feature = "rdma-stand-in")` |
 | `rdma::stand_in::DeviceSpec` | struct | frozen | fixed value struct (8 pub fields); `cfg(all(target_os = "linux", target_env = "gnu")); cfg(feature = "rdma-stand-in")` |
 | `rdma::stand_in::Event` | enum | frozen | fixed enum (9 variants); `cfg(all(target_os = "linux", target_env = "gnu")); cfg(feature = "rdma-stand-in")` |
+| `rdma::stand_in::EVENT_CQ_ERR` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu")); cfg(feature = "rdma-stand-in")` |
 | `rdma::stand_in::Fabric` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu")); cfg(feature = "rdma-stand-in")` |
 | `rdma::stand_in::Faults` | struct | frozen | fixed value struct (19 pub fields); `cfg(all(target_os = "linux", target_env = "gnu")); cfg(feature = "rdma-stand-in")` |
 | `rdma::stand_in::HARDWARE_VENDOR_ID` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu")); cfg(feature = "rdma-stand-in")` |

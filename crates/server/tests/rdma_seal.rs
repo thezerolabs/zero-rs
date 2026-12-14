@@ -188,6 +188,15 @@ impl Authority {
     }
 }
 
+/// RDMA left to choose, as every test here was written for: the default
+/// became Off in D591.
+fn auto_rdma() -> RdmaConfig {
+    RdmaConfig {
+        mode: RdmaMode::Auto,
+        ..RdmaConfig::default()
+    }
+}
+
 fn hw_provider(fabric: &Fabric, sysfs: &TempSysfs, skip_self_test: bool) -> RdmaProvider {
     let mut cfg = RdmaTestConfig::new(fabric.stand_in(), sysfs.sysfs());
     cfg.skip_self_test = skip_self_test;
@@ -957,11 +966,11 @@ fn tls_without_trusted_fabric_and_without_keys_stays_on_tls() {
         server: srv1,
     });
 
-    let a = TcpLinks::new(0, l0, addrs.clone(), link_cfg(RdmaConfig::default()))
+    let a = TcpLinks::new(0, l0, addrs.clone(), link_cfg(auto_rdma()))
         .unwrap()
         .secured(sec0)
         .with_rdma_provider(hw_provider(&fabric, &sysfs, false));
-    let b = TcpLinks::new(1, l1, addrs, link_cfg(RdmaConfig::default()))
+    let b = TcpLinks::new(1, l1, addrs, link_cfg(auto_rdma()))
         .unwrap()
         .secured(sec1)
         .with_rdma_provider(hw_provider(&fabric, &sysfs, false));
@@ -1006,10 +1015,10 @@ fn tls_without_trusted_fabric_seals_every_fragment() {
     fabric.set_record_sends(true);
     let (l0, l1, addrs) = bind_pair(IpAddr::V4(Ipv4Addr::LOCALHOST));
 
-    let a = TlsLinks::new(l0, addrs.clone(), tls0, link_cfg(RdmaConfig::default()))
+    let a = TlsLinks::new(l0, addrs.clone(), tls0, link_cfg(auto_rdma()))
         .unwrap()
         .with_rdma_provider(hw_provider(&fabric, &sysfs, true));
-    let b = TlsLinks::new(l1, addrs, tls1, link_cfg(RdmaConfig::default()))
+    let b = TlsLinks::new(l1, addrs, tls1, link_cfg(auto_rdma()))
         .unwrap()
         .with_rdma_provider(hw_provider(&fabric, &sysfs, true));
 
@@ -1089,11 +1098,11 @@ fn one_trusted_fabric_and_one_default_stays_sealed() {
     // Node 0 sets trusted_fabric=true (Able), node 1 keeps default false (Required).
     let cfg_able = link_cfg(RdmaConfig {
         trusted_fabric: true,
-        ..RdmaConfig::default()
+        ..auto_rdma()
     });
     let cfg_req = link_cfg(RdmaConfig {
         trusted_fabric: false,
-        ..RdmaConfig::default()
+        ..auto_rdma()
     });
 
     let a = TlsLinks::new(l0, addrs.clone(), tls0, cfg_able)
@@ -1148,7 +1157,7 @@ fn tls_with_trusted_fabric_is_unsealed() {
 
     let cfg = link_cfg(RdmaConfig {
         trusted_fabric: true,
-        ..RdmaConfig::default()
+        ..auto_rdma()
     });
     let a = TlsLinks::new(l0, addrs.clone(), tls0, cfg)
         .unwrap()
@@ -1201,10 +1210,10 @@ fn a_fragment_that_fails_to_open_ends_the_session() {
     fabric.set_record_sends(true);
     let (l0, l1, addrs) = bind_pair(IpAddr::V4(Ipv4Addr::LOCALHOST));
 
-    let a = TlsLinks::new(l0, addrs.clone(), tls0, link_cfg(RdmaConfig::default()))
+    let a = TlsLinks::new(l0, addrs.clone(), tls0, link_cfg(auto_rdma()))
         .unwrap()
         .with_rdma_provider(hw_provider(&fabric, &sysfs, true));
-    let b = TlsLinks::new(l1, addrs, tls1, link_cfg(RdmaConfig::default()))
+    let b = TlsLinks::new(l1, addrs, tls1, link_cfg(auto_rdma()))
         .unwrap()
         .with_rdma_provider(hw_provider(&fabric, &sysfs, true));
 
@@ -1272,10 +1281,10 @@ fn keys_changed_end_the_session() {
     let fabric = Fabric::with_devices(605, vec![DeviceSpec::hardware("mlx_hw0")]);
     let (l0, l1, addrs) = bind_pair(IpAddr::V4(Ipv4Addr::LOCALHOST));
 
-    let a = TlsLinks::new(l0, addrs.clone(), tls0, link_cfg(RdmaConfig::default()))
+    let a = TlsLinks::new(l0, addrs.clone(), tls0, link_cfg(auto_rdma()))
         .unwrap()
         .with_rdma_provider(hw_provider(&fabric, &sysfs, false));
-    let b = TlsLinks::new(l1, addrs, tls1, link_cfg(RdmaConfig::default()))
+    let b = TlsLinks::new(l1, addrs, tls1, link_cfg(auto_rdma()))
         .unwrap()
         .with_rdma_provider(hw_provider(&fabric, &sysfs, false));
 
@@ -1320,15 +1329,10 @@ fn keys_changed_on_revocation_ends_the_session() {
 
     // Keep keep_alive = Duration::ZERO to prove revocation closes the RDMA
     // session even while TCP links are otherwise idle.
-    let a = TlsLinks::new(
-        l0,
-        addrs.clone(),
-        tls0.clone(),
-        link_cfg(RdmaConfig::default()),
-    )
-    .unwrap()
-    .with_rdma_provider(hw_provider(&fabric, &sysfs, false));
-    let b = TlsLinks::new(l1, addrs, tls1, link_cfg(RdmaConfig::default()))
+    let a = TlsLinks::new(l0, addrs.clone(), tls0.clone(), link_cfg(auto_rdma()))
+        .unwrap()
+        .with_rdma_provider(hw_provider(&fabric, &sysfs, false));
+    let b = TlsLinks::new(l1, addrs, tls1, link_cfg(auto_rdma()))
         .unwrap()
         .with_rdma_provider(hw_provider(&fabric, &sysfs, false));
 
@@ -1407,7 +1411,7 @@ fn tls_links_forwards_bound_failure_detection() {
             tls0,
             link_cfg(RdmaConfig {
                 mode: RdmaMode::On,
-                ..RdmaConfig::default()
+                ..auto_rdma()
             }),
         )
         .unwrap()
@@ -1545,7 +1549,7 @@ fn sealed_over_the_device() {
         mode: RdmaMode::Auto,
         software: dev.software,
         trusted_fabric: false,
-        ..RdmaConfig::default()
+        ..auto_rdma()
     });
     let a = TlsLinks::new(l0, addrs.clone(), tls0.clone(), cfg).unwrap();
     let b = TlsLinks::new(l1, addrs, tls1, cfg).unwrap();

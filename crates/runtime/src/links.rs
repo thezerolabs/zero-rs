@@ -398,17 +398,22 @@ pub trait LinkSecurity: Send + Sync + 'static {
 }
 
 /// How a node chooses whether to use RDMA for peer links.
+///
+/// The default is [`RdmaMode::Off`] (D591): the links have not yet run on an
+/// InfiniBand or RoCE card, so a node takes the RDMA path only when its
+/// operator opts in with [`RdmaMode::Auto`] or [`RdmaMode::On`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum RdmaMode {
     /// Use a proven hardware device when it is not slower than TCP; stay on
-    /// TCP with no error otherwise.
-    #[default]
+    /// TCP with no error otherwise. Opt-in until the links have run on a
+    /// hardware device (D591).
     Auto,
     /// Require a local device at start (refusing startup if unavailable), and
     /// report an error while carrying traffic over TCP for any peer without a
     /// live session.
     On,
-    /// Never load or use RDMA.
+    /// Never load or use RDMA. The default.
+    #[default]
     Off,
 }
 
@@ -426,7 +431,7 @@ pub enum RdmaPoll {
 /// Configuration for RDMA peer links.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct RdmaConfig {
-    /// Whether RDMA is automatic, required, or disabled.
+    /// Whether RDMA is automatic, required, or disabled; disabled by default.
     pub mode: RdmaMode,
     /// Operator assertion that the fabric is trusted; both sides must enable
     /// this to leave a TLS-backed RDMA session unsealed.
@@ -6765,6 +6770,14 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn rdma_is_off_unless_an_operator_opts_in() {
+        // D591: the links have not run on an InfiniBand or RoCE card yet.
+        assert_eq!(RdmaMode::default(), RdmaMode::Off);
+        assert_eq!(RdmaConfig::default().mode, RdmaMode::Off);
+        assert_eq!(LinkConfig::default().rdma.mode, RdmaMode::Off);
     }
 
     #[test]

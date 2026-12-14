@@ -85,6 +85,15 @@ impl Drop for TempSysfs {
     }
 }
 
+/// RDMA left to choose, as every test here was written for: the default
+/// became Off in D591.
+fn auto_rdma() -> RdmaConfig {
+    RdmaConfig {
+        mode: RdmaMode::Auto,
+        ..RdmaConfig::default()
+    }
+}
+
 fn software_roce_spec(name: &str) -> DeviceSpec {
     let mut spec = DeviceSpec::software(name);
     spec.ports[0].gids.push(Gid {
@@ -225,10 +234,10 @@ fn no_device_links_stay_on_tcp_and_say_so() {
     let sysfs = TempSysfs::new(&[], &[]);
     let fabric = Fabric::with_devices(1, Vec::new());
     let (l0, l1, addrs) = bind_pair();
-    let a = TcpLinks::new(0, l0, addrs.clone(), cfg_with(RdmaConfig::default()))
+    let a = TcpLinks::new(0, l0, addrs.clone(), cfg_with(auto_rdma()))
         .unwrap()
         .with_rdma_provider(RdmaProvider::from_verbs(fabric.stand_in(), sysfs.sysfs()));
-    let b = TcpLinks::new(1, l1, addrs, cfg_with(RdmaConfig::default()))
+    let b = TcpLinks::new(1, l1, addrs, cfg_with(auto_rdma()))
         .unwrap()
         .with_rdma_provider(RdmaProvider::from_verbs(fabric.stand_in(), sysfs.sysfs()));
     let ga = Collector::new();
@@ -256,10 +265,10 @@ fn no_device_links_stay_on_tcp_and_say_so() {
 fn no_library_links_stay_on_tcp_and_say_so() {
     let (l0, l1, addrs) = bind_pair();
     let missing = RdmaProvider::missing_library("libibverbs.so.1 not found");
-    let a = TcpLinks::new(0, l0, addrs.clone(), cfg_with(RdmaConfig::default()))
+    let a = TcpLinks::new(0, l0, addrs.clone(), cfg_with(auto_rdma()))
         .unwrap()
         .with_rdma_provider(missing.clone());
-    let b = TcpLinks::new(1, l1, addrs, cfg_with(RdmaConfig::default()))
+    let b = TcpLinks::new(1, l1, addrs, cfg_with(auto_rdma()))
         .unwrap()
         .with_rdma_provider(missing);
     let ga = Collector::new();
@@ -288,10 +297,10 @@ fn software_device_only_under_auto_stays_on_tcp_and_says_why() {
     let sysfs = TempSysfs::new(&[], &["rxe0"]);
     let fabric = Fabric::with_devices(2, vec![software_roce_spec("rxe0")]);
     let (l0, l1, addrs) = bind_pair();
-    let a = TcpLinks::new(0, l0, addrs.clone(), cfg_with(RdmaConfig::default()))
+    let a = TcpLinks::new(0, l0, addrs.clone(), cfg_with(auto_rdma()))
         .unwrap()
         .with_rdma_provider(RdmaProvider::from_verbs(fabric.stand_in(), sysfs.sysfs()));
-    let b = TcpLinks::new(1, l1, addrs, cfg_with(RdmaConfig::default()))
+    let b = TcpLinks::new(1, l1, addrs, cfg_with(auto_rdma()))
         .unwrap()
         .with_rdma_provider(RdmaProvider::from_verbs(fabric.stand_in(), sysfs.sysfs()));
     let ga = Collector::new();
@@ -323,7 +332,7 @@ fn software_device_under_auto_with_software_set_is_used() {
     let rdma = RdmaConfig {
         mode: RdmaMode::Auto,
         software: true,
-        ..RdmaConfig::default()
+        ..auto_rdma()
     };
     let a = TcpLinks::new(0, l0, addrs.clone(), cfg_with(rdma))
         .unwrap()
@@ -365,7 +374,7 @@ fn on_without_a_device_refuses_to_start() {
     let (l0, _l1, addrs) = bind_pair();
     let rdma = RdmaConfig {
         mode: RdmaMode::On,
-        ..RdmaConfig::default()
+        ..auto_rdma()
     };
     let a = TcpLinks::new(0, l0, addrs, cfg_with(rdma))
         .unwrap()
@@ -385,7 +394,7 @@ fn on_with_too_low_a_memlock_refuses_to_start() {
     test_cfg.memlock_limit_kib = Some(Some(64));
     let rdma = RdmaConfig {
         mode: RdmaMode::On,
-        ..RdmaConfig::default()
+        ..auto_rdma()
     };
     let a = TcpLinks::new(0, l0, addrs, cfg_with(rdma))
         .unwrap()
@@ -405,11 +414,11 @@ fn on_with_a_peer_that_says_no_reports_an_error_and_uses_tcp() {
     let (l0, l1, addrs) = bind_pair();
     let on_cfg = cfg_with(RdmaConfig {
         mode: RdmaMode::On,
-        ..RdmaConfig::default()
+        ..auto_rdma()
     });
     let off_cfg = cfg_with(RdmaConfig {
         mode: RdmaMode::Off,
-        ..RdmaConfig::default()
+        ..auto_rdma()
     });
     let a = TcpLinks::new(0, l0, addrs.clone(), on_cfg)
         .unwrap()
@@ -455,10 +464,10 @@ fn docs_example_links_move_to_rdma_when_a_device_is_proven() {
     let (l0, l1, addrs) = bind_pair();
     let mut cfg0 = RdmaTestConfig::new(fabric.stand_in(), sysfs.sysfs());
     cfg0.guard_tcp_bias_ns = 2_000_000;
-    let a = TcpLinks::new(0, l0, addrs.clone(), cfg_with(RdmaConfig::default()))
+    let a = TcpLinks::new(0, l0, addrs.clone(), cfg_with(auto_rdma()))
         .unwrap()
         .with_rdma_provider(RdmaProvider::custom(cfg0));
-    let b = TcpLinks::new(1, l1, addrs, cfg_with(RdmaConfig::default()))
+    let b = TcpLinks::new(1, l1, addrs, cfg_with(auto_rdma()))
         .unwrap()
         .with_rdma_provider(hw_provider(&fabric, &sysfs));
     let ga = Collector::new();
@@ -506,10 +515,10 @@ fn with_no_device_send_takes_todays_path_and_no_thread_starts() {
     let sysfs = TempSysfs::new(&[], &[]);
     let fabric = Fabric::with_devices(8, Vec::new());
     let (l0, l1, addrs) = bind_pair();
-    let a = TcpLinks::new(0, l0, addrs.clone(), cfg_with(RdmaConfig::default()))
+    let a = TcpLinks::new(0, l0, addrs.clone(), cfg_with(auto_rdma()))
         .unwrap()
         .with_rdma_provider(RdmaProvider::from_verbs(fabric.stand_in(), sysfs.sysfs()));
-    let b = TcpLinks::new(1, l1, addrs, cfg_with(RdmaConfig::default()))
+    let b = TcpLinks::new(1, l1, addrs, cfg_with(auto_rdma()))
         .unwrap()
         .with_rdma_provider(RdmaProvider::from_verbs(fabric.stand_in(), sysfs.sysfs()));
     let ga = Collector::new();
@@ -661,7 +670,7 @@ fn the_completion_queue_holds_two_generations_of_max_peers() {
         max_peers: 12,
         rdma: RdmaConfig {
             mode: RdmaMode::On,
-            ..RdmaConfig::default()
+            ..auto_rdma()
         },
         ..LinkConfig::default()
     };
@@ -688,7 +697,7 @@ fn the_timer_follows_the_smallest_election_timeout() {
             addrs,
             cfg_with(RdmaConfig {
                 mode: RdmaMode::On,
-                ..RdmaConfig::default()
+                ..auto_rdma()
             }),
         )
         .unwrap()
@@ -701,7 +710,7 @@ fn the_timer_follows_the_smallest_election_timeout() {
 
     // Below ~242 ms (e.g. 200 ms -> bound 100 ms), auto stays on TCP and names why.
     let (l0, _l1, addrs) = bind_pair();
-    let short = TcpLinks::new(0, l0, addrs, cfg_with(RdmaConfig::default()))
+    let short = TcpLinks::new(0, l0, addrs, cfg_with(auto_rdma()))
         .unwrap()
         .with_rdma_provider(hw_provider(&fabric, &sysfs));
     short.bound_failure_detection(Duration::from_millis(100));
@@ -740,7 +749,7 @@ fn the_timer_follows_the_smallest_election_timeout() {
             peers,
             cfg_with(RdmaConfig {
                 mode: RdmaMode::On,
-                ..RdmaConfig::default()
+                ..auto_rdma()
             }),
         )
         .unwrap()
@@ -771,7 +780,7 @@ fn a_device_without_a_pci_parent_is_software() {
     let fabric = Fabric::with_devices(12, vec![spec]);
     let (l0, _l1, addrs) = bind_pair();
 
-    let a = TcpLinks::new(0, l0, addrs, cfg_with(RdmaConfig::default()))
+    let a = TcpLinks::new(0, l0, addrs, cfg_with(auto_rdma()))
         .unwrap()
         .with_rdma_provider(RdmaProvider::from_verbs(fabric.stand_in(), sysfs.sysfs()));
     a.start(Collector::new()).unwrap();
@@ -788,7 +797,7 @@ fn a_device_without_a_pci_parent_is_software() {
         cfg_with(RdmaConfig {
             mode: RdmaMode::Auto,
             software: true,
-            ..RdmaConfig::default()
+            ..auto_rdma()
         }),
     )
     .unwrap()
@@ -806,10 +815,10 @@ fn auto_stays_on_tcp_with_a_peer_where_rdma_is_slower() {
     let (l0, l1, addrs) = bind_pair();
     let mut slow_cfg = RdmaTestConfig::new(fabric.stand_in(), sysfs.sysfs());
     slow_cfg.guard_rdma_bias_ns = 50_000_000;
-    let a = TcpLinks::new(0, l0, addrs.clone(), cfg_with(RdmaConfig::default()))
+    let a = TcpLinks::new(0, l0, addrs.clone(), cfg_with(auto_rdma()))
         .unwrap()
         .with_rdma_provider(RdmaProvider::custom(slow_cfg));
-    let b = TcpLinks::new(1, l1, addrs, cfg_with(RdmaConfig::default()))
+    let b = TcpLinks::new(1, l1, addrs, cfg_with(auto_rdma()))
         .unwrap()
         .with_rdma_provider(hw_provider(&fabric, &sysfs));
     let ga = Collector::new();
@@ -855,10 +864,10 @@ fn the_guard_decides_once_and_the_offerer_sends_it() {
         let (l0, l1, addrs) = bind_pair();
         let mut fast = RdmaTestConfig::new(fabric.stand_in(), sysfs.sysfs());
         fast.guard_tcp_bias_ns = 2_000_000;
-        let a = TcpLinks::new(0, l0, addrs.clone(), cfg_with(RdmaConfig::default()))
+        let a = TcpLinks::new(0, l0, addrs.clone(), cfg_with(auto_rdma()))
             .unwrap()
             .with_rdma_provider(RdmaProvider::custom(fast));
-        let b = TcpLinks::new(1, l1, addrs, cfg_with(RdmaConfig::default()))
+        let b = TcpLinks::new(1, l1, addrs, cfg_with(auto_rdma()))
             .unwrap()
             .with_rdma_provider(hw_provider(&fabric, &sysfs));
         let ga = Collector::new();
@@ -882,10 +891,10 @@ fn the_guard_decides_once_and_the_offerer_sends_it() {
         let (l0, l1, addrs) = bind_pair();
         let mut slow = RdmaTestConfig::new(fabric.stand_in(), sysfs.sysfs());
         slow.guard_rdma_bias_ns = 50_000_000;
-        let a = TcpLinks::new(0, l0, addrs.clone(), cfg_with(RdmaConfig::default()))
+        let a = TcpLinks::new(0, l0, addrs.clone(), cfg_with(auto_rdma()))
             .unwrap()
             .with_rdma_provider(RdmaProvider::custom(slow));
-        let b = TcpLinks::new(1, l1, addrs, cfg_with(RdmaConfig::default()))
+        let b = TcpLinks::new(1, l1, addrs, cfg_with(auto_rdma()))
             .unwrap()
             .with_rdma_provider(hw_provider(&fabric, &sysfs));
         let ga = Collector::new();
@@ -908,7 +917,7 @@ fn the_guard_decides_once_and_the_offerer_sends_it() {
 fn with_no_library_the_reader_is_unwrapped() {
     // 1. Missing library under auto -> unwrapped, no thread.
     let (l0, _l1, addrs) = bind_pair();
-    let missing = TcpLinks::new(0, l0, addrs, cfg_with(RdmaConfig::default()))
+    let missing = TcpLinks::new(0, l0, addrs, cfg_with(auto_rdma()))
         .unwrap()
         .with_rdma_provider(RdmaProvider::missing_library("no library"));
     missing.start(Collector::new()).unwrap();
@@ -926,7 +935,7 @@ fn with_no_library_the_reader_is_unwrapped() {
         addrs,
         cfg_with(RdmaConfig {
             mode: RdmaMode::Off,
-            ..RdmaConfig::default()
+            ..auto_rdma()
         }),
     )
     .unwrap()
@@ -940,7 +949,7 @@ fn with_no_library_the_reader_is_unwrapped() {
     // 3. Library loaded with zero devices under auto -> wrapped, no thread.
     let empty_fabric = Fabric::with_devices(17, Vec::new());
     let (l0, _l1, addrs) = bind_pair();
-    let loaded_empty = TcpLinks::new(0, l0, addrs, cfg_with(RdmaConfig::default()))
+    let loaded_empty = TcpLinks::new(0, l0, addrs, cfg_with(auto_rdma()))
         .unwrap()
         .with_rdma_provider(RdmaProvider::from_verbs(
             empty_fabric.stand_in(),
@@ -1207,10 +1216,10 @@ fn tcp_links_work_unchanged_under_auto_with_no_device() {
     let sysfs = TempSysfs::new(&[], &[]);
     let fabric = Fabric::with_devices(20, Vec::new());
     let (l0, l1, addrs) = bind_pair();
-    let a = TcpLinks::new(0, l0, addrs.clone(), cfg_with(RdmaConfig::default()))
+    let a = TcpLinks::new(0, l0, addrs.clone(), cfg_with(auto_rdma()))
         .unwrap()
         .with_rdma_provider(RdmaProvider::from_verbs(fabric.stand_in(), sysfs.sysfs()));
-    let b = TcpLinks::new(1, l1, addrs, cfg_with(RdmaConfig::default()))
+    let b = TcpLinks::new(1, l1, addrs, cfg_with(auto_rdma()))
         .unwrap()
         .with_rdma_provider(RdmaProvider::from_verbs(fabric.stand_in(), sysfs.sysfs()));
     let ga = Collector::new();
@@ -1250,7 +1259,7 @@ fn stop_joins_senders_before_stopping_rdma_owner() {
     let (l0, l1, addrs) = bind_pair();
     let on = RdmaConfig {
         mode: RdmaMode::On,
-        ..RdmaConfig::default()
+        ..auto_rdma()
     };
     let a = Arc::new(
         TcpLinks::new(0, l0, addrs.clone(), cfg_with(on))

@@ -381,7 +381,9 @@ Embedded callers access additional counters not emitted on `GET /metrics`:
   (unconfirmed RDMA messages re-queued on TCP after a session fallback),
   `rdma_lost` (of `dropped`, unconfirmed RDMA messages dropped when a fallback
   hand-over timed out or the peer restarted), `rdma_required_unmet` (times a
-  peer failed or stayed off RDMA while `RdmaMode::On` was configured).
+  peer failed or stayed off RDMA while `RdmaMode::On` was configured). RDMA
+  is off by default (D591): these stay 0 unless `LinkConfig::rdma.mode` is set
+  to `RdmaMode::Auto` or `RdmaMode::On`.
 - **`TenantUse`** (`BlobStore::tenant_use(tenant)` -> `Option<TenantUse>`,
   `FileBlobStore::tenant_use(tenant)` -> `TenantUse`): `staged`, `staged_bytes`,
   `added_bytes`. Tenants are keyed by 32-byte HMAC so they are not enumerated

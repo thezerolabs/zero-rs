@@ -976,11 +976,15 @@ commits an erasure record at position `q` naming a placement key through
   topic whose placement key matches the command's placement key byte for byte,
   except facts erased by a later committed erasure record, which are skipped
   during catch-up and view projection.
-- **Key destruction bound.** The key of a placement key is destroyed at most
-  `erase_deadline` (default 24 hours) after its erasure commits and becomes
-  durable, or sooner once every group member's reported replay low-water mark
-  passes `q`. Under replicated-memory acknowledgements, tombstoning and key
-  destruction wait until `q` reaches the durable commit point.
+- **Key destruction bound: not yet provided (D592).** The bound this release
+  aims for: the key of a placement key is destroyed at most `erase_deadline`
+  (default 24 hours) after its erasure commits and becomes durable, or sooner
+  once every group member's reported replay low-water mark passes `q`, and
+  under replicated-memory acknowledgements not before `q` reaches the durable
+  commit point. The standard runtime does not drive it yet (issue #165):
+  nothing in it tombstones or destroys the key, so values sealed under it stay
+  readable to whoever holds the key ring until the application destroys the
+  key itself.
 - **Lagging reads before `q`.** Before an erasure position `q`, a replica that
   skipped erased facts may differ in that placement key only; a read on a
   replica behind an erasure may show the erased data without its last changes.
@@ -1038,6 +1042,8 @@ commits an erasure record at position `q` naming a placement key through
   (D357).
 - **A group's membership is fixed.** Replicas cannot be added, removed, or
   moved to other addresses while it runs.
+- **An erased key is not destroyed on a schedule.** The key destruction bound
+  of cryptographic erasure is not provided until issue #165 is fixed (D592).
 - **A group without snapshots keeps its whole log.** With `snapshot_every`
   0, or an application that takes no snapshots, a replica keeps every batch
   its group committed, up to `max_batches` (2^20 batches by default); once

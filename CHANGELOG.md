@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Behaviour changes
+
+- **RDMA peer links are off by default (`zero-rs-runtime`, D591):** `RdmaMode::Off` is now the default of `RdmaMode`, `RdmaConfig` and `LinkConfig`; set `RdmaMode::Auto` or `RdmaMode::On` to use RDMA. The links have not yet run on an InfiniBand or RoCE card.
+- **The RDMA stand-in enforces completion-queue sizes (`zero-rs-io`):** a completion that finds its queue full leaves the queue in error and raises `IBV_EVENT_CQ_ERR`, as a device does.
+
+### Documentation
+
+- **Key destruction bound marked not yet provided (D592):** docs/GUARANTEES.md now says the standard runtime does not destroy an erased placement key's key on a schedule until issue #165 is fixed. D592 records the acceptance of the other guarantees RM-29 narrowed; D593 and D594 record the deferred thread-model and snapshot-mode decisions.
+
 ## 0.3.1 — 2026-12-09
 
 `0.3.1` supersedes `0.3.0` as the release following `0.2.0` and includes all `0.3.0` and `0.3.1` changes below.

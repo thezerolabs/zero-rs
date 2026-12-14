@@ -16,6 +16,10 @@
 //!   queue's drain marker, any post after a pair is destroyed, any double-post
 //!   of an already-posted receive buffer, or any write to a buffer that is not
 //!   posted in a live writable region;
+//! - completion queues of the size asked for: a completion that finds its queue
+//!   full is lost, the queue stays in error (every later poll fails with
+//!   `EOVERFLOW`) and one `IBV_EVENT_CQ_ERR` is raised on the context, as on a
+//!   device, so an error in the room accounting fails a test (D591);
 //! - receiver-not-ready waiting (a SEND posted while the peer has no posted
 //!   receive waits until the peer posts one);
 //! - fault injection for errors at the n-th request, error completions, flushed
@@ -59,9 +63,9 @@ use super::sys::{
     IbvRecvWr, IbvSendWr, IbvWc,
 };
 use super::verbs::{
-    Access, AsyncEvent, Change, Completion, Depths, DeviceFacts, Failed, Gid, Kept, LinkLayer,
-    Memory, PortFacts, PostFailed, QpFacts, RecvRequest, Refused, Registered, SendRequest, Span,
-    Verbs, check_context, sealed,
+    About, Access, AsyncEvent, Change, Completion, Depths, DeviceFacts, Failed, Gid, Kept,
+    LinkLayer, Memory, PortFacts, PostFailed, QpFacts, RecvRequest, Refused, Registered,
+    SendRequest, Span, Verbs, check_context, sealed,
 };
 
 /// `IBV_PORT_DOWN`, a port whose link is down.
@@ -72,6 +76,10 @@ pub const MTU_1024: u32 = 3;
 
 /// `IBV_QPS_RESET`, the initial state of a newly created queue pair.
 pub const QPS_RESET: u32 = 0;
+
+/// `IBV_EVENT_CQ_ERR`, the asynchronous event of a completion queue in error
+/// (an overrun).
+pub const EVENT_CQ_ERR: u32 = 0;
 
 /// `IBV_WC_LOC_LEN_ERR`, reported when a SEND arrives at a zero-byte marker receive.
 pub const WC_LOC_LEN_ERR: u32 = 1;
@@ -576,6 +584,12 @@ struct CqEntry {
     injected: VecDeque<Completion>,
     /// Stale completions held back from destroyed QPs until released.
     delayed_stale: VecDeque<Completion>,
+    /// Set once a completion arrived while the queue already held `entries`:
+    /// as on a device, the queue is then in error, polls fail, and one
+    /// `IBV_EVENT_CQ_ERR` is raised on the context.
+    overrun: bool,
+    /// Whether the `IBV_EVENT_CQ_ERR` of an overrun has been raised yet.
+    overrun_reported: bool,
 }
 
 impl CqEntry {
@@ -593,16 +607,39 @@ impl CqEntry {
             priority_qp: None,
             injected: VecDeque::new(),
             delayed_stale: VecDeque::new(),
+            overrun: false,
+            overrun_reported: false,
         }
     }
 
+    /// Completions the queue holds now (held-back stale ones are not in it yet).
+    fn held(&self) -> usize {
+        self.per_qp.values().map(VecDeque::len).sum::<usize>() + self.injected.len()
+    }
+
+    /// Whether `completion` finds no room: the queue is full or already in
+    /// error. The completion is then lost, as a device loses it.
+    fn overruns(&mut self) -> bool {
+        if self.overrun || self.held() >= self.entries as usize {
+            self.overrun = true;
+            return true;
+        }
+        false
+    }
+
     fn push_qp(&mut self, qp_num: u32, completion: Completion) {
+        if self.overruns() {
+            return;
+        }
         self.per_qp.entry(qp_num).or_default().push_back(completion);
         self.fifo_order.push_back(qp_num);
         self.notify_if_armed();
     }
 
     fn push_qp_front(&mut self, qp_num: u32, completion: Completion) {
+        if self.overruns() {
+            return;
+        }
         self.per_qp
             .entry(qp_num)
             .or_default()
@@ -612,6 +649,9 @@ impl CqEntry {
     }
 
     fn push_injected(&mut self, completion: Completion) {
+        if self.overruns() {
+            return;
+        }
         self.injected.push_back(completion);
         self.notify_if_armed();
     }
@@ -1449,6 +1489,11 @@ impl Fabric {
     pub fn cq_capacity(&self, cq: &Cq) -> u32 {
         self.lock().cqs[cq.id as usize - 1].entries
     }
+
+    /// Whether a completion found `cq` full, leaving it in error.
+    pub fn cq_overrun(&self, cq: &Cq) -> bool {
+        self.lock().cqs[cq.id as usize - 1].overrun
+    }
 }
 
 /// [`Verbs`] implementation connected to a [`Fabric`].
@@ -1976,8 +2021,22 @@ impl Verbs for StandIn {
         }
         inner.flush_error_qps();
         let interleave = inner.faults.interleave_pairs;
-        let FabricInner { cqs, rng, .. } = &mut *inner;
+        let FabricInner {
+            cqs, rng, contexts, ..
+        } = &mut *inner;
         let queue = &mut cqs[cq.id as usize - 1];
+        if queue.overrun {
+            if !queue.overrun_reported {
+                queue.overrun_reported = true;
+                contexts[queue.ctx_id as usize - 1]
+                    .async_events
+                    .push_back(AsyncEvent {
+                        kind: EVENT_CQ_ERR,
+                        about: About::CompletionQueue,
+                    });
+            }
+            return Err(Failed::new("ibv_poll_cq", libc::EOVERFLOW));
+        }
         let mut taken = 0;
         for slot in out.iter_mut() {
             let Some(comp) = queue.pop_next(interleave, rng) else {
@@ -2181,7 +2240,8 @@ mod tests {
         RecordingSeal, SENDER_AT, VERSION, Writer,
     };
     use super::super::sys::{
-        IBV_EVENT_QP_FATAL, IBV_MTU_1024, IBV_QPS_RESET, IBV_WC_LOC_LEN_ERR, IBV_WC_RETRY_EXC_ERR,
+        IBV_EVENT_CQ_ERR, IBV_EVENT_QP_FATAL, IBV_MTU_1024, IBV_QPS_RESET, IBV_WC_LOC_LEN_ERR,
+        IBV_WC_RETRY_EXC_ERR,
     };
     use super::super::verbs::{About, GidKind, Route};
     use super::*;
@@ -2253,8 +2313,45 @@ mod tests {
     fn local_constants_match_header_values() {
         assert_eq!(MTU_1024, IBV_MTU_1024);
         assert_eq!(QPS_RESET, IBV_QPS_RESET);
+        assert_eq!(EVENT_CQ_ERR, IBV_EVENT_CQ_ERR);
         assert_eq!(WC_LOC_LEN_ERR, IBV_WC_LOC_LEN_ERR);
         assert_eq!(WC_RETRY_EXC_ERR, IBV_WC_RETRY_EXC_ERR);
+    }
+
+    #[test]
+    fn a_completion_queue_one_entry_short_overflows_into_an_error() {
+        let fabric = Fabric::new(1);
+        let v = fabric.stand_in();
+        let ctx = v.open("sim0").unwrap();
+        let ch = v.create_channel(&ctx).unwrap();
+        // Room for three: the fourth completion finds the queue full.
+        let cq = v.create_cq(&ctx, &ch, 3).unwrap();
+        let spec = |wr_id| CompletionSpec {
+            wr_id,
+            status: 0,
+            qp_num: 1,
+            receive: true,
+            byte_len: 8,
+            immediate: None,
+        };
+        for wr_id in 0..3 {
+            fabric.inject_completion(&cq, spec(wr_id));
+        }
+        assert!(!fabric.cq_overrun(&cq));
+        fabric.inject_completion(&cq, spec(3));
+        assert!(fabric.cq_overrun(&cq));
+        let mut out = [Completion::EMPTY; 8];
+        assert!(v.poll(&cq, &mut out).is_err());
+        assert_eq!(
+            v.take_async_event(&ctx).unwrap(),
+            Some(AsyncEvent {
+                kind: EVENT_CQ_ERR,
+                about: About::CompletionQueue,
+            })
+        );
+        // The queue stays in error, and the event is raised once.
+        assert!(v.poll(&cq, &mut out).is_err());
+        assert_eq!(v.take_async_event(&ctx).unwrap(), None);
     }
 
     #[test]

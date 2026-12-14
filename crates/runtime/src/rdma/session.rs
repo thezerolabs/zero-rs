@@ -4401,7 +4401,13 @@ impl NodeConfig {
             local,
             cluster_id,
             num_replicas,
-            rdma: RdmaConfig::default(),
+            // Auto, not the links' default (Off, D591): the layer replaces this
+            // with the link's own RdmaConfig, and a session built by hand is
+            // one that is meant to take offers.
+            rdma: RdmaConfig {
+                mode: RdmaMode::Auto,
+                ..RdmaConfig::default()
+            },
             device: device.into(),
             port: 1,
             link_layer: LinkLayer::InfiniBand,
