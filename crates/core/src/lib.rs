@@ -36,7 +36,7 @@ pub use ids::{
 pub use log::{Log, LogAnchor, LogHalt, LogReader, Promise, Records, Release};
 pub use mark::{Fact, Follow, Mark, Next, Place, Run, RunKind};
 pub use placement::NodeId;
-pub use scrub::{OpenDamage, Scrub, ScrubDamage, ScrubStep};
+pub use scrub::{OpenCut, OpenDamage, Scrub, ScrubDamage, ScrubStep};
 pub use state::{
     FILTER_BITS_DEFAULT, FILTER_BITS_MAX, KERNEL_TABLES, KeyRange, NotLoaded, ReadSet, StateRead,
     StateWrite, TableId, TableKind, TableSpec, TablesRefused, check_tables, decode_tables,

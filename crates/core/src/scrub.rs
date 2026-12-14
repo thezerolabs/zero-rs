@@ -123,3 +123,70 @@ impl OpenDamage {
         }
     }
 }
+
+/// Sealed batches the open of a log cut off after a batch it took for a torn
+/// write ([`Log::cut_at_open`](crate::Log::cut_at_open)).
+///
+/// With more than one write of the log in flight, a crash leaves batches
+/// begun after a torn one written whole, and they were never acknowledged:
+/// a batch is acknowledged only once every batch before it is durable. The
+/// open cuts them off with the torn one. Damage at rest to a batch that had
+/// been acknowledged, with each later batch begun while it was still in
+/// flight, leaves the same bytes, and is cut off the same way, the
+/// acknowledged batches after it with it. The open cannot tell the two
+/// apart, and says what it cut, so that a cut of several whole batches is
+/// seen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenCut {
+    at: Lsn,
+    batches: u64,
+    first: Lsn,
+    last: Lsn,
+}
+
+impl OpenCut {
+    /// A cut from `at`, the first position of the batch taken for a torn
+    /// write, of `batches` sealed batches after it, which held the positions
+    /// from `first` to `last`.
+    pub fn new(at: Lsn, batches: u64, first: Lsn, last: Lsn) -> OpenCut {
+        OpenCut {
+            at,
+            batches,
+            first,
+            last,
+        }
+    }
+
+    /// The first position cut off: that of the batch taken for a torn
+    /// write. The log now ends just before it.
+    pub fn at(&self) -> Lsn {
+        self.at
+    }
+
+    /// How many sealed batches after that one were cut off with it.
+    pub fn batches(&self) -> u64 {
+        self.batches
+    }
+
+    /// The first position those sealed batches held.
+    pub fn first(&self) -> Lsn {
+        self.first
+    }
+
+    /// The last position those sealed batches held: every position from
+    /// [`OpenCut::at`] to it was cut off.
+    pub fn last(&self) -> Lsn {
+        self.last
+    }
+}
+
+impl std::fmt::Display for OpenCut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the open cut off positions {} to {}: a batch it took for a torn write, \
+             and {} sealed batches after it, from position {} to {}",
+            self.at.0, self.last.0, self.batches, self.first.0, self.last.0
+        )
+    }
+}

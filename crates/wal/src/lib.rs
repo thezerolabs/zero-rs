@@ -9,7 +9,10 @@
 //! * After a write or a sync fails, the log stops for good. The sync is never
 //!   retried.
 //! * Opening a log cuts off a torn last batch and wipes whatever follows it.
-//!   Damage anywhere else is reported and never skipped.
+//!   Damage anywhere else is reported and never skipped, except where it
+//!   cannot be told from a torn write (below). With more than one write in
+//!   flight that reaches past the last batch, and the open says what it cut
+//!   ([`Log::cut_at_open`](zr_core::Log::cut_at_open)).
 //!
 //! # Telling a torn write from damage
 //!
@@ -25,6 +28,20 @@
 //! data, held acknowledged records, and opening or reading the log reports
 //! it. The one case that cannot be told apart is damage confined to the
 //! body of the very last batch, which looks exactly like a torn write.
+//!
+//! With more than one write in flight ([`WalConfig::writes_in_flight`]), a
+//! crash can tear a batch while batches begun after it, with it still in
+//! flight, are written whole. None of them was acknowledged, and the open
+//! cuts them all off. Each batch header records how many writes were in
+//! flight when it began, so a batch begun after the torn one was durable
+//! shows that the log went on, and the open refuses. But damage at rest to
+//! one of the last batches, when each batch after it began while it was in
+//! flight, leaves the bytes of such a crash: that batch is cut off as torn,
+//! and the batches after it with it, acknowledged though they were. Under a
+//! steady load with `K` writes in flight that is any of the last `K`
+//! batches. The open says what it cut beyond the first batch, with the
+//! positions ([`Log::cut_at_open`](zr_core::Log::cut_at_open)), and cannot
+//! say whether they had been acknowledged.
 //!
 //! When the header of the torn batch is lost, what is left of the batch is
 //! searched for a batch that the log goes on with: if there is one, a batch

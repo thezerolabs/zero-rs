@@ -7,17 +7,17 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use zr_base::{batch_chain_hash, crc32c};
-use zr_core::{Log, LogError, LogHalt, LogReader, Lsn, OpenDamage, Records, ScrubDamage};
+use zr_core::{Log, LogError, LogHalt, LogReader, Lsn, OpenCut, OpenDamage, Records, ScrubDamage};
 use zr_io::{Dir, File, IoBuf, MAX_WRITES_IN_FLIGHT, Pending};
 
 use crate::archive_hook::{SealedWalSegment, WalArchiveCallback};
 use crate::format::{
-    Batch, CLOSED_LEN, CLOSED_NAME, COPY_NAME, Closed, FRAME_HEADER, Format, LogSecret, MAX_PAD,
-    Peek, Rewrite, SECTOR, SEG_HEADER, Scan, Seal, SegHeader, SegKind, SegReader, Torn,
+    Batch, CLOSED_LEN, CLOSED_NAME, COPY_NAME, Closed, Discarded, FRAME_HEADER, Format, LogSecret,
+    MAX_PAD, Peek, Rewrite, SECTOR, SEG_HEADER, Scan, Seal, SegHeader, SegKind, SegReader, Torn,
     batch_after, check_body, encode_frame_with_flight, formats_read, frame_len, hole_is_damage,
     noise, parse_pool_name, parse_segment_name, peek_frame, pool_name, seal_frame_header,
-    sector_split_zero, segment_magic_stem, segment_name, segment_noise, segment_noise_for,
-    unknown_format,
+    sealed_after, sector_split_zero, segment_magic_stem, segment_name, segment_noise,
+    segment_noise_for, unknown_format,
 };
 use crate::reader::WalReader;
 
@@ -65,6 +65,18 @@ pub struct WalConfig {
     /// Recovery reads the recorded in-flight counts from each format-5 batch
     /// header rather than from this setting, so any valid setting opens any
     /// log.
+    ///
+    /// Trade-off above `1`, after a crash until the next open: a batch torn
+    /// by the crash may be followed by batches begun while it was in flight
+    /// and written whole, which were never acknowledged, and the open cuts
+    /// them off with it. Damage at rest to one of the last batches, when the
+    /// j-th batch after it in the segment began with at least j batches in
+    /// flight, cannot be told from that, so it is cut off too, with the
+    /// acknowledged batches after it; at `1` only damage to the very last
+    /// batch's body is (the crate documentation). Under a steady load that is
+    /// any of the last `K` batches. The open reports what it cut beyond the
+    /// first batch, with the positions ([`Log::cut_at_open`]). After a close
+    /// in order all such damage stays refused.
     pub writes_in_flight: usize,
 }
 
@@ -480,6 +492,9 @@ pub struct Wal {
     /// The damage the open kept rather than refuse to open, with the
     /// number of the segment it is in ([`Wal::open_deferring`]).
     open_damage: Option<(u64, OpenDamage)>,
+    /// The sealed batches the open cut off after a batch it took for a torn
+    /// write ([`Log::cut_at_open`]).
+    open_cut: Option<OpenCut>,
     /// External descriptor watched by the active segment file's waits
     /// ([`Log::watch_fd`]), carried forward across segment rolls.
     watch_fd: Option<i32>,
@@ -1266,6 +1281,9 @@ struct End {
     /// Where zeros had to start, after what a torn batch left at `offset`,
     /// for it to be the end of the log (D132), when that was the test.
     zeros_from: Option<u64>,
+    /// The sealed batches after the hole at `offset` that the open cuts off
+    /// with it, when there are any: only with more than one write in flight.
+    cut: Option<Discarded>,
 }
 
 /// Reads the last segment through to its last whole batch, checking that
@@ -1378,6 +1396,7 @@ fn find_end_reused(
     let mut batch_index = 0u64;
     let mut trusted = false;
     let mut paddings: Vec<(u64, u64, u64, Lsn)> = Vec::new();
+    let mut cut = None;
     loop {
         if offset + FRAME_HEADER as u64 > info.size {
             trusted = closed_matches(closed, info.seq, offset, next);
@@ -1521,6 +1540,7 @@ fn find_end_reused(
                 "a batch is missing, and the log goes on after it",
             ));
         }
+        cut = sealed_after(reader.file(), offset + 1, info.size, next, &[seal])?;
         break;
     }
     if !paddings.is_empty() {
@@ -1535,6 +1555,7 @@ fn find_end_reused(
         trusted,
         paddings: paddings.into_iter().map(|(_, s, e, _)| (s, e)).collect(),
         zeros_from: None,
+        cut,
     })
 }
 
@@ -1569,6 +1590,8 @@ fn find_end(
     let mut paddings: Vec<(u64, u64, u64, Lsn)> = Vec::new();
     // Where zeros had to start after a torn batch, for it to be the end.
     let mut torn_zeros = None;
+    // The sealed batches after the hole that the open cuts off with it.
+    let mut cut = None;
     loop {
         let (batch, padded) = match reader.scan(offset, info.size)? {
             Scan::Frame(batch) => (batch, None),
@@ -1595,6 +1618,7 @@ fn find_end(
                             "a batch is missing, and the log goes on after it",
                         ));
                     }
+                    cut = sealed_after(file, offset, info.size, next, &[seal])?;
                 }
                 break;
             }
@@ -1669,6 +1693,9 @@ fn find_end(
                 if !is_tail {
                     return Err(corrupt(next, why));
                 }
+                // Past the batch taken for a torn write: its own header, if it
+                // has one, starts at `next`.
+                cut = sealed_after(reader.file(), offset + 1, info.size, next, &[seal])?;
                 break;
             }
         };
@@ -1726,6 +1753,7 @@ fn find_end(
         trusted,
         paddings: paddings.into_iter().map(|(_, s, e, _)| (s, e)).collect(),
         zeros_from: torn_zeros,
+        cut,
     })
 }
 
@@ -2392,6 +2420,12 @@ impl Wal {
         // batch. A last segment of an earlier format takes no more batches:
         // the next append starts a segment of the format that is written
         // (D294, DX11316).
+        // What the open cuts off after a batch it takes for a torn write,
+        // beyond that batch: said to whoever opened the log.
+        let open_cut = end.as_ref().and_then(|end| {
+            end.cut
+                .map(|d| OpenCut::new(end.next, d.batches, d.first, d.last))
+        });
         let (active, last, chain, found) = match (valid.last().copied(), end) {
             (Some(info), Some(end)) => {
                 let mut file = end.file;
@@ -2558,6 +2592,7 @@ impl Wal {
             keyed: on_disk.is_some() || !found,
             marked: kept_mark,
             open_damage,
+            open_cut,
             watch_fd: None,
             wake: None,
             archive_callback: None,
@@ -3323,6 +3358,10 @@ impl Log for Wal {
     /// [`Wal::open`] or [`Wal::open_with_secret`].
     fn damage_at_open(&self) -> Option<OpenDamage> {
         self.open_damage.as_ref().map(|(_, damage)| damage.clone())
+    }
+
+    fn cut_at_open(&self) -> Option<OpenCut> {
+        self.open_cut
     }
 }
 

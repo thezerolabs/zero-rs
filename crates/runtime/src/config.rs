@@ -507,6 +507,17 @@ pub struct RuntimeConfig {
     /// replica of a group, the runtime starts with `1` write in flight and
     /// records `log_writes_in_flight` in
     /// [`Health::refused`](crate::Health::refused).
+    ///
+    /// Trade-off above `1`, after a crash or any stop without a close in
+    /// order: damage at rest to one of the last batches of the log, when each
+    /// batch after it began while it was still in flight, cannot be told from
+    /// a write the crash tore. The open cuts that batch off with the batches
+    /// after it, which had been acknowledged; under a steady load that is any
+    /// of the last `log_writes_in_flight` batches (docs/GUARANTEES.md, the
+    /// fifth case that cannot be told apart from a torn write). The runtime
+    /// lists each such cut, with the positions cut off, in
+    /// [`Health::log_cut`](crate::Health::log_cut). At `1` nothing past the
+    /// last batch is cut.
     pub log_writes_in_flight: usize,
     /// Optional per-[`NamespaceId`](zr_base::NamespaceId) Deficit Round-Robin
     /// (DRR) fair queuing settings for each partition's MPSC intake ring.

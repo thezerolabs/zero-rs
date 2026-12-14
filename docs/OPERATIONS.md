@@ -34,7 +34,7 @@ The top-level `status` value and HTTP status code follow two rules:
   slow, no blob sweep failed, no blob worker lost its store, the stall watch is
   running, scrub found no damage, no timer is stuck, no thread left at shutdown
   still runs, every edge thread is alive, and no UDP socket has persistent read
-  errors. Standing warnings (`storage_not_local`, `peers_refused`,
+  errors. Standing warnings (`storage_not_local`, `log_cut`, `peers_refused`,
   `missing_blobs`, `run_book`, `refused`, `windows`, `unknown_messages`,
   `unreadable_messages`) leave `status` at `ok`.
 - **`degraded` (HTTP `200`)**: no partition has stopped and no edge thread has
@@ -83,6 +83,7 @@ exits `1` for `degraded` or `stopped`.
 | `expected` | `scrub.log[]` | string | — | Expected checksum, hash, or position in hex (empty when not applicable, such as non-zero padding). | Record for hardware/filesystem forensics. |
 | `found` | `scrub.log[]` | string | — | Actual checksum, hash, or position found in hex (empty when not applicable). | Record for hardware/filesystem forensics. |
 | `blobs` | `scrub` | `u64` | `degraded` when `> 0` | Count of permanent blobs whose content no longer matches their name. Names are withheld on HTTP because shared names grant read access. | Inspect in-process `Health::last_blob_damage` or run `zr-ctl verify --blobs <DIR>` offline; restore damaged blobs from backup. |
+| `log_cut` | root | array of objects | No (warning) | One entry per partition whose log's open at this start cut off sealed batches beyond a batch it took for a torn write (`Health::log_cut`): `partition`; `at`, the first position cut; `batches`, how many sealed batches after it; `first` and `last`, the positions they held. Only with `log_writes_in_flight` above 1; it stands until the next start. A crash leaves such batches unacknowledged, but damage at rest to one of the last acknowledged batches looks the same (docs/GUARANTEES.md, case 5). | Compare `at`..`last` with commits clients were told of; if any was cut, restore from a backup or an archive. Check SMART/dmesg. |
 | `storage_not_local` | root | string or `null` | No (warning) | Filesystem kind when `DirStorage::allow_not_local()` explicitly allowed storage whose locks may not exclude another host. | Confirm externally that only one process ever mounts and opens this data directory. |
 | `peers_refused` | root | `usize` | No | Count of peers refused since start for differing partition count or routing seed. Addresses are withheld on HTTP. | Inspect in-process `Health::peers_refused`; fix misconfigured peer before rejoining it. |
 | `edges` | root | `usize` | No | Number of edge threads the server started with. | Compare against `dead_edges` length and `ServerConfig::edges`. |
@@ -109,6 +110,7 @@ Every `pub` field on `zr_runtime::Health` (`#[non_exhaustive]`):
 | `blob_workers` | `Vec<(usize, String)>` | Yes | Indices only (`blob_workers`) | `(worker_index, reason)` for blob workers whose store panicked or was left at shutdown. Handle logs carefully if text may contain blob names. |
 | `refused` | `Vec<(&'static str, String)>` | No | No | Optional tuning settings from `RuntimeConfig` the OS refused or noted at start (e.g., `pin_from`, `keep_off`, `huge_pages`, `prefault`, `lock_memory`, `local_memory`, `direct_io`, `disk_spin`). See [TUNING.md](TUNING.md). |
 | `log_damage` | `Vec<(PartitionId, ScrubDamage)>` | Yes | Yes (`scrub.log`) | Latest 16 damaged log units per partition (`ScrubDamage`: `unit`, `offset`, `why`, `expected`, `found`), including snapshot-covered damage found at open. |
+| `log_cut` | `Vec<(PartitionId, OpenCut)>` | No | Yes (`log_cut`) | Warning per partition whose log's open at this start cut off sealed batches beyond a batch it took for a torn write (`OpenCut`: `at`, the first position cut; `batches`; `first` and `last`, the positions those batches held). Only with `log_writes_in_flight` above 1: a crash leaves such batches unacknowledged, but damage at rest to one of the last acknowledged batches looks the same, and the open cannot tell the two apart (docs/GUARANTEES.md, case 5). Compare the positions with commits clients were told of; if any was cut, restore from a backup or an archive, and check the device. |
 | `blob_damage` | `u64` | Yes | Yes (`scrub.blobs`) | Total permanent blobs found damaged by the scrub since start. |
 | `last_blob_damage` | `Vec<ScrubDamage>` | No (counted in `blob_damage`) | No (privacy) | Oldest-first ring of latest 16 damaged blobs (`unit`, `offset`, `why`, `expected`, `found`). Do not publish raw names to untrusted users. |
 | `stalled` | `Vec<(PartitionId, Duration)>` | Yes | Yes (`stalled`) | Partitions with a log write-and-sync (or replica release) waiting past `stall_after`. |

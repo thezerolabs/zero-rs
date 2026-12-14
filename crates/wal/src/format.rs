@@ -1230,6 +1230,85 @@ pub(crate) fn hole_is_damage(
     next: Lsn,
     seals: &[Seal],
 ) -> io::Result<bool> {
+    let mut seen: usize = 0;
+    visit_sealed(file, from, size, next, seals, |seal, h| {
+        if h.first == next || seal.format != Format::V5 {
+            return true;
+        }
+        if usize::from(h.in_flight) <= seen {
+            return true;
+        }
+        seen = seen.saturating_add(1);
+        false
+    })
+}
+
+/// The sealed batches an open cuts off after a hole at position `next` that
+/// [`hole_is_damage`] took for a torn write: the batch headers in `from..size`
+/// that one of `seals` seals and that start past `next`, with the first
+/// position the earliest of them holds and the last position the latest holds.
+/// `None` when there is none, as there never is with one write in flight.
+///
+/// Each was begun while the batch at the hole was still in flight, as the
+/// count of writes in flight in its header shows, so the log cannot tell
+/// whether that batch had been acknowledged and damaged since, or was torn by
+/// a crash with these batches written after it; only the batch headers are
+/// checked here, not the bodies.
+pub(crate) fn sealed_after(
+    file: &dyn File,
+    from: u64,
+    size: u64,
+    next: Lsn,
+    seals: &[Seal],
+) -> io::Result<Option<Discarded>> {
+    let mut found: Option<Discarded> = None;
+    visit_sealed(file, from, size, next, seals, |_, h| {
+        if h.first > next {
+            let last = Lsn(h
+                .first
+                .0
+                .saturating_add(u64::from(h.count))
+                .saturating_sub(1));
+            found = Some(match found {
+                None => Discarded {
+                    batches: 1,
+                    first: h.first,
+                    last,
+                },
+                Some(d) => Discarded {
+                    batches: d.batches + 1,
+                    first: d.first.min(h.first),
+                    last: d.last.max(last),
+                },
+            });
+        }
+        false
+    })?;
+    Ok(found)
+}
+
+/// What an open cut off after a hole: see [`sealed_after`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Discarded {
+    /// The sealed batches after the hole.
+    pub batches: u64,
+    /// The first position the earliest of them holds.
+    pub first: Lsn,
+    /// The last position the latest of them holds.
+    pub last: Lsn,
+}
+
+/// Visits, in offset order and once each, the batch headers in `from..size`
+/// that one of `seals` seals and that start at `next` or past it, until
+/// `visit` returns true. Returns whether it did.
+fn visit_sealed(
+    file: &dyn File,
+    from: u64,
+    size: u64,
+    next: Lsn,
+    seals: &[Seal],
+    mut visit: impl FnMut(Seal, &FrameHeader) -> bool,
+) -> io::Result<bool> {
     const CHUNK: usize = 1 << 20;
     let lens = || seals.iter().map(|s| s.format.frame_header());
     let span = lens().max().unwrap_or(0);
@@ -1239,7 +1318,6 @@ pub(crate) fn hole_is_damage(
     }
     let mut buf = vec![0u8; CHUNK + span];
     let mut scanned_to = vec![from; seals.len()];
-    let mut seen: usize = 0;
     let mut at = from;
     while at + shortest as u64 <= size {
         let want = (size - at).min(buf.len() as u64) as usize;
@@ -1268,14 +1346,9 @@ pub(crate) fn hole_is_damage(
                     if window[magic_at..magic_at + 4] == seal.magic()
                         && let Peek::Header(h) = peek_frame(&window[i..i + len], *seal)
                         && h.first >= next
+                        && visit(*seal, &h)
                     {
-                        if h.first == next || seal.format != Format::V5 {
-                            return Ok(true);
-                        }
-                        if usize::from(h.in_flight) <= seen {
-                            return Ok(true);
-                        }
-                        seen = seen.saturating_add(1);
+                        return Ok(true);
                     }
                 }
             }

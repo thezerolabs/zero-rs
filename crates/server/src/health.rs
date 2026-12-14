@@ -97,8 +97,9 @@ impl ServerHealth {
 /// once a partition has stopped or an edge has died, since neither starts
 /// again. The body lists what has stopped, which followers are failing, the
 /// numbers of the blob workers whose store panicked, the damage the scrub
-/// found (in the logs in full, in the blob store as a count), how many
-/// peers it refused for placing keys otherwise, the UDP sockets whose reads
+/// found (in the logs in full, in the blob store as a count), what the open
+/// of each log cut off at this start, how many peers it refused for placing
+/// keys otherwise, the UDP sockets whose reads
 /// keep failing, and the edges that have died (DX11111).
 ///
 /// The answer comes from an edge that is alive, so a server whose every
@@ -258,9 +259,30 @@ pub(crate) fn health_json(health: &Health, server: &ServerHealth) -> String {
     }
     out.push_str("],\"blobs\":");
     out.push_str(&health.blob_damage.to_string());
+    // What the open of each log cut off at this start beyond a batch it took
+    // for a torn write, with the positions: with writes in flight, damage at
+    // rest to an acknowledged batch looks the same. A warning that stands
+    // until the next start, and leaves the runtime ok.
+    out.push_str("},\"log_cut\":[");
+    for (i, (partition, cut)) in health.log_cut.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"partition\":");
+        out.push_str(&partition.to_string());
+        out.push_str(",\"at\":");
+        out.push_str(&cut.at().0.to_string());
+        out.push_str(",\"batches\":");
+        out.push_str(&cut.batches().to_string());
+        out.push_str(",\"first\":");
+        out.push_str(&cut.first().0.to_string());
+        out.push_str(",\"last\":");
+        out.push_str(&cut.last().0.to_string());
+        out.push('}');
+    }
     // A storage allowed where its locks may not keep out another machine:
     // a warning that stands while the runtime runs, and leaves it ok.
-    out.push_str("},\"storage_not_local\":");
+    out.push_str("],\"storage_not_local\":");
     match &health.storage_not_local {
         Some(kind) => json_string(&mut out, kind),
         None => out.push_str("null"),
@@ -383,7 +405,7 @@ mod tests {
         assert!(body.starts_with("{\"status\":\"ok\","), "{body}");
         assert!(
             body.contains(
-                ",\"blobs\":0},\"storage_not_local\":null,\"peers_refused\":2,\"edges\":1,"
+                ",\"blobs\":0},\"log_cut\":[],\"storage_not_local\":null,\"peers_refused\":2,\"edges\":1,"
             ),
             "{body}"
         );
@@ -451,6 +473,31 @@ mod tests {
         );
     }
 
+    /// What the open of a log cut off beyond a batch it took for a torn
+    /// write is given in the body with its positions, a warning that leaves
+    /// the server ok.
+    #[test]
+    fn a_cut_the_open_of_a_log_made_is_given_with_its_positions_in_the_body() {
+        let server = ServerHealth {
+            edges: 1,
+            ..ServerHealth::default()
+        };
+        let mut health = serving();
+        health.log_cut.push((
+            1,
+            zr_core::OpenCut::new(zr_core::Lsn(7), 2, zr_core::Lsn(8), zr_core::Lsn(9)),
+        ));
+        assert!(health.is_ok());
+        let body = health_json(&health, &server);
+        assert!(body.starts_with("{\"status\":\"ok\","), "{body}");
+        assert!(
+            body.contains(
+                ",\"scrub\":{\"log\":[],\"blobs\":0},\"log_cut\":[{\"partition\":1,\"at\":7,\"batches\":2,\"first\":8,\"last\":9}],\"storage_not_local\":null,"
+            ),
+            "{body}"
+        );
+    }
+
     /// A storage allowed where its locks may not keep out another machine
     /// is named in the body, a standing warning that leaves the server ok.
     #[test]
@@ -466,7 +513,7 @@ mod tests {
         assert!(body.starts_with("{\"status\":\"ok\","), "{body}");
         assert!(
             body.contains(
-                ",\"scrub\":{\"log\":[],\"blobs\":0},\"storage_not_local\":\"fuse\",\"peers_refused\":0,\"edges\":1,"
+                ",\"scrub\":{\"log\":[],\"blobs\":0},\"log_cut\":[],\"storage_not_local\":\"fuse\",\"peers_refused\":0,\"edges\":1,"
             ),
             "{body}"
         );
@@ -483,7 +530,7 @@ mod tests {
             "{\"status\":\"ok\",\"partitions\":2,\"stopped\":[],\"stalled\":[],\"left_running\":0,\
              \"followers\":[],\"follower_lag\":[],\
              \"missing_blobs\":0,\"sweep_error\":null,\"watch_error\":null,\"blob_workers\":[],\
-             \"scrub\":{\"log\":[],\"blobs\":0},\"storage_not_local\":null,\"peers_refused\":0,\"edges\":3,\"udp\":[],\"dead_edges\":[]}"
+             \"scrub\":{\"log\":[],\"blobs\":0},\"log_cut\":[],\"storage_not_local\":null,\"peers_refused\":0,\"edges\":3,\"udp\":[],\"dead_edges\":[]}"
         );
     }
 
@@ -503,7 +550,7 @@ mod tests {
             "{\"status\":\"stopped\",\"partitions\":2,\"stopped\":[],\"stalled\":[],\"left_running\":0,\
              \"followers\":[],\"follower_lag\":[],\
              \"missing_blobs\":0,\"sweep_error\":null,\"watch_error\":null,\"blob_workers\":[],\
-             \"scrub\":{\"log\":[],\"blobs\":0},\"storage_not_local\":null,\"peers_refused\":0,\"edges\":2,\"udp\":[],\
+             \"scrub\":{\"log\":[],\"blobs\":0},\"log_cut\":[],\"storage_not_local\":null,\"peers_refused\":0,\"edges\":2,\"udp\":[],\
              \"dead_edges\":[{\"edge\":1,\"reason\":\"the edge panicked: \\\"oops\\\"\"}]}"
         );
         // A UDP socket whose reads fail does not stop a server, and neither

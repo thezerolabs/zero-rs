@@ -13,7 +13,7 @@ use zr_base::{CachePadded, DrrConfig, Histogram, Latency, SmallBytes, mpsc};
 use zr_cluster::MemoryStats;
 use zr_core::{
     App, BlobRef, BlobStore, CodecError, Hooks, IdemDeriver, IdemKey, LogError, LogHalt, LogReader,
-    Lsn, PartitionId, PartitionRule, Partitioner, Position, Projection, Promise, Refusal,
+    Lsn, OpenCut, PartitionId, PartitionRule, Partitioner, Position, Projection, Promise, Refusal,
     RefusalCode, RoutingHash, Run, RunKind, Scrub, ScrubDamage, Sink, SinkEvent, SinkMode,
     SnapshotStore, StateStore, StateVersion, StoreError, Timestamp, ViewStore,
 };
@@ -536,6 +536,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         // The damage each partition's log kept at its open, which the
         // partition's snapshot covers: reported once the partitions are made.
         let mut covered = Vec::new();
+        let mut cuts = Vec::new();
         // For an application with tables, what each partition's threads
         // share and the ends each is given.
         let link_cfg = TablesConfig::new(&cfg, &*app, &clock);
@@ -741,6 +742,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 open_floor,
                 scrub,
                 damage,
+                cut,
                 snapshots,
                 snapshot,
                 stamp,
@@ -750,6 +752,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             } = meta;
             halts.push(halt);
             covered.push(damage);
+            cuts.push(cut);
             opened_floors.push(open_floor);
             // What the followers use is made on the starting thread: they run
             // on the follower threads, off the partition's processor.
@@ -1004,6 +1007,11 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         for (part, damage) in parts.iter().zip(covered) {
             if let Some(damage) = damage {
                 part.scrub.count_damage(damage);
+            }
+        }
+        for (part, cut) in parts.iter().zip(cuts) {
+            if let Some(cut) = cut {
+                let _ = part.log_cut.set(cut);
             }
         }
         for (part, halt) in parts.iter().zip(halts) {
@@ -1300,6 +1308,9 @@ struct OpenedPartMeta<A: App> {
     open_floor: (Lsn, u64, bool, Lsn),
     scrub: Option<Box<dyn Scrub>>,
     damage: Option<ScrubDamage>,
+    /// What the open of the log cut off beyond a batch it took for a torn
+    /// write, for health.
+    cut: Option<OpenCut>,
     snapshots: Option<Box<dyn SnapshotStore>>,
     snapshot: Option<(Lsn, Vec<u8>)>,
     stamp: Arc<CachePadded<AtomicU64>>,
@@ -1378,6 +1389,11 @@ fn open_partition_state<A: App, H: Hooks<A>>(
     // refused with the error of an open that keeps nothing, also where the
     // snapshots cannot be read.
     let kept = log.damage_at_open();
+    // Sealed batches the open cut off beyond a batch it took for a torn
+    // write: a crash with several writes in flight, or damage at rest to an
+    // acknowledged batch, which the open cannot tell apart. Reported in
+    // health; the start goes on.
+    let cut = log.cut_at_open();
     let refused = |error: RuntimeError| match &kept {
         Some(damage) => RuntimeError::Log {
             partition,
@@ -1550,6 +1566,7 @@ fn open_partition_state<A: App, H: Hooks<A>>(
             open_floor: (floor, hash, has_chain, engine.first_lsn()),
             scrub,
             damage,
+            cut,
             snapshots: None,
             snapshot: None,
             stamp: engine.append_stamp(),
@@ -1605,6 +1622,7 @@ fn open_partition_state<A: App, H: Hooks<A>>(
         open_floor: (floor, hash, has_chain, engine.first_lsn()),
         scrub,
         damage,
+        cut,
         snapshots,
         snapshot,
         stamp: engine.append_stamp(),
@@ -2757,6 +2775,16 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
             part.scrub.recent().into_iter().map(move |d| (partition, d))
         })
         .collect();
+    let log_cut = shared
+        .parts
+        .iter()
+        .enumerate()
+        .filter_map(|(partition, part)| {
+            part.log_cut
+                .get()
+                .map(|cut| (partition as PartitionId, *cut))
+        })
+        .collect();
     let (blob_damage, last_blob_damage, blobs_whole, blobs_wanted) = match &shared.blobs {
         Some(blobs) => (
             blobs.scrub.damage.load(Ordering::Relaxed),
@@ -2891,6 +2919,7 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
         blob_workers,
         refused,
         log_damage,
+        log_cut,
         blob_damage,
         last_blob_damage,
         blobs_whole,
@@ -3027,6 +3056,21 @@ pub struct Health {
     /// again by the scrub. Readers that reach into that segment, such as a view or
     /// sink that has got less far, meet the damage there as an error.
     pub log_damage: Vec<(PartitionId, ScrubDamage)>,
+    /// For each partition whose log's open at this start cut off sealed
+    /// batches beyond a batch it took for a torn write, what it cut off:
+    /// the position it cut from, how many sealed batches after it, and the
+    /// positions they held ([`Log::cut_at_open`](zr_core::Log::cut_at_open)).
+    ///
+    /// Only a log written with more than one write in flight
+    /// ([`RuntimeConfig::log_writes_in_flight`](crate::RuntimeConfig::log_writes_in_flight))
+    /// has such a cut. A crash leaves it with batches that were never
+    /// acknowledged; damage at rest to a batch that had been acknowledged,
+    /// when each batch after it began while it was in flight, leaves the same
+    /// bytes, and then acknowledged batches were cut off too. The open
+    /// cannot tell the two apart. A warning, kept until the next start: it
+    /// does not make the runtime unhealthy. If clients were told of a commit
+    /// at a position that was cut off, restore from a backup or an archive.
+    pub log_cut: Vec<(PartitionId, OpenCut)>,
     /// How many blobs the scrub has found damaged since the start: blobs
     /// whose bytes no longer match their name.
     pub blob_damage: u64,

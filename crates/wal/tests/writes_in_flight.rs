@@ -13,7 +13,7 @@ use std::io;
 use std::sync::Arc;
 
 use zr_base::Rng;
-use zr_core::{Log, LogError, Lsn, Records};
+use zr_core::{Log, LogError, Lsn, OpenCut, Records};
 use zr_io::{Dir, DirLock, Faults, File, Pending, SimClock, SimDisk};
 
 use zero_rs_wal::{LogSecret, Wal, WalConfig, scan_copied_segment};
@@ -421,6 +421,18 @@ fn rule4_recovery_after_hole_fresh_and_reused_and_no_resurrection() {
         let mut reopened = open_k(&disk, seg_size, reuse, 1).unwrap();
         assert_eq!(reopened.last(), base_last);
         assert_eq!(replay_all(&mut reopened), model);
+        // The open says what it cut off past the hole: later_a and later_b,
+        // never acknowledged here.
+        assert_eq!(
+            reopened.cut_at_open(),
+            Some(OpenCut::new(
+                Lsn(base_last.0 + 1),
+                2,
+                Lsn(base_last.0 + 2),
+                Lsn(base_last.0 + 3)
+            )),
+            "reuse={reuse}"
+        );
 
         // Tail past base_last was wiped so orphaned batches cannot resurrect.
         let wiped = disk.read_file(DIR, &seg_name).unwrap();
@@ -441,13 +453,90 @@ fn rule4_recovery_after_hole_fresh_and_reused_and_no_resurrection() {
         let mut after = open_k(&disk, seg_size, reuse, 4).unwrap();
         assert_eq!(after.last(), Lsn(base_last.0 + 1));
         assert_eq!(replay_all(&mut after), model);
+        assert_eq!(after.cut_at_open(), None, "reuse={reuse}");
+    }
+}
+
+/// Damage at rest to any of the last `K` acknowledged batches, each begun
+/// while the ones before it were in flight, after a stop without a close in
+/// order: the open cannot tell it from a crash with those writes in flight,
+/// so it cuts the damaged batch off with every acknowledged batch after it.
+/// It reports the cut with the positions it discarded, except for the very
+/// last batch, after which there is nothing to discard: the cases of
+/// docs/GUARANTEES.md, the fifth among them.
+#[test]
+fn damage_to_one_of_the_last_acknowledged_batches_is_cut_and_the_cut_is_reported() {
+    const K: u64 = 4;
+    // Each kind of damage at rest, at the batch's offset: a flipped byte in its
+    // body, zeros over its unit, and noise over its header.
+    #[derive(Clone, Copy, Debug)]
+    enum Damage {
+        Body,
+        Zeros,
+        Noise,
+    }
+    for damage in [Damage::Body, Damage::Zeros, Damage::Noise] {
+        for d in 0..K {
+            let clock = SimClock::new(0);
+            let disk = SimDisk::new(400 + d, clock.clone());
+            disk.set_faults(clean_faults());
+            disk.set_write_unit(4096);
+
+            let mut wal = open_k(&disk, 64 * 1024, 0, K as usize).unwrap();
+            append_sync(&mut wal, &clock, b"b0").unwrap();
+            // K appends overlap: each begins while those before it are in
+            // flight. All of them are acknowledged, in order.
+            for j in 0..K {
+                let body = format!("b{}-body", j + 1);
+                wal.begin_append(&recs(&[body.as_bytes()])).unwrap();
+            }
+            clock.advance(500_000);
+            for j in 0..K {
+                assert_eq!(wal.poll_append().unwrap().unwrap(), Lsn(2 + j));
+            }
+            drop(wal);
+
+            // The acknowledged batch at position 2 + d starts at 4096 * (d + 1).
+            let at = 4096 * (d + 1);
+            match damage {
+                Damage::Body => {
+                    assert!(disk.corrupt(DIR, "0000000001.seg", at + FRAME_HEADER as u64, 0xff));
+                }
+                Damage::Zeros | Damage::Noise => {
+                    let bytes = match damage {
+                        Damage::Zeros => vec![0u8; 4096],
+                        _ => vec![0x5a; 512],
+                    };
+                    let mut f = disk.dir(DIR).open("0000000001.seg").unwrap();
+                    f.write_at(at, &bytes).unwrap();
+                    f.sync().unwrap();
+                }
+            }
+
+            let cut = Lsn(2 + d);
+            let mut reopened = open_k(&disk, 64 * 1024, 0, K as usize).unwrap();
+            assert_eq!(reopened.last(), Lsn(cut.0 - 1), "{damage:?} at {cut}");
+            let mut kept = vec![b"b0".to_vec()];
+            kept.extend((1..=d).map(|j| format!("b{j}-body").into_bytes()));
+            assert_eq!(replay_all(&mut reopened), kept, "{damage:?} at {cut}");
+            let after = K - 1 - d;
+            let expected =
+                (after > 0).then(|| OpenCut::new(cut, after, Lsn(cut.0 + 1), Lsn(K + 1)));
+            assert_eq!(reopened.cut_at_open(), expected, "{damage:?} at {cut}");
+        }
     }
 }
 
 #[test]
 fn rule4_torn_body_and_noise_hole_recover_while_durable_hole_refuses() {
-    // Sub-case 1: Torn body (sealed header with k=3, corrupt body CRC) followed
-    // by non-zero torn bytes of batch 2 recovers cleanly at batch 0.
+    // Sub-case 1: a bad body (sealed header with k=3, corrupt body CRC) at
+    // position 2, followed by the whole batch at position 3, which began while
+    // position 2 was in flight (c=1). Positions 2 and 3 had both been
+    // acknowledged: each was polled durable before the log was dropped. The
+    // byte flipped afterwards is damage at rest, but the bytes are those of a
+    // crash that tore position 2 while position 3 landed, so the open cuts
+    // both acknowledged batches off, ends the log at position 1, and reports
+    // the cut: the fifth case of docs/GUARANTEES.md.
     {
         let clock = SimClock::new(0);
         let disk = SimDisk::new(201, clock.clone());
@@ -463,16 +552,23 @@ fn rule4_torn_body_and_noise_hole_recover_while_durable_hole_refuses() {
         assert_eq!(wal.poll_append().unwrap().unwrap(), Lsn(3));
         drop(wal);
 
-        // Flip a byte inside batch 1's body (at offset 4096 + FRAME_HEADER) to
-        // emulate a torn body write while batch 2 already landed at 8192.
+        // Flip a byte inside the body of position 2 (at offset 4096 +
+        // FRAME_HEADER), with position 3 whole at 8192.
         assert!(disk.corrupt(DIR, "0000000001.seg", 4096 + FRAME_HEADER as u64, 0xff));
         let mut reopened = open_k(&disk, 64 * 1024, 0, 1).unwrap();
         assert_eq!(reopened.last(), Lsn(1));
         assert_eq!(replay_all(&mut reopened), vec![b"b0".to_vec()]);
+        assert_eq!(
+            reopened.cut_at_open(),
+            Some(OpenCut::new(Lsn(2), 1, Lsn(3), Lsn(3))),
+            "the cut of acknowledged positions 2 and 3 is reported"
+        );
     }
 
-    // Sub-case 2: Scrambled noise over batch 1 while overlapping batch 2 (c=1)
-    // landed whole recovers cleanly at batch 0.
+    // Sub-case 2: noise over the header of position 2, with position 3 (c=1)
+    // whole after it. Both had been acknowledged; the noise looks like what a
+    // disk that writes in blocks leaves of a torn write, so both are cut off
+    // and the cut is reported.
     {
         let clock = SimClock::new(0);
         let disk = SimDisk::new(202, clock.clone());
@@ -484,8 +580,8 @@ fn rule4_torn_body_and_noise_hole_recover_while_durable_hole_refuses() {
         wal.begin_append(&recs(&[b"b1"])).unwrap();
         wal.begin_append(&recs(&[b"b2"])).unwrap();
         clock.advance(500_000);
-        wal.poll_append().unwrap().unwrap();
-        wal.poll_append().unwrap().unwrap();
+        assert_eq!(wal.poll_append().unwrap().unwrap(), Lsn(2));
+        assert_eq!(wal.poll_append().unwrap().unwrap(), Lsn(3));
         drop(wal);
 
         let mut f = disk.dir(DIR).open("0000000001.seg").unwrap();
@@ -496,6 +592,11 @@ fn rule4_torn_body_and_noise_hole_recover_while_durable_hole_refuses() {
         let mut reopened = open_k(&disk, 64 * 1024, 0, 1).unwrap();
         assert_eq!(reopened.last(), Lsn(1));
         assert_eq!(replay_all(&mut reopened), vec![b"b0".to_vec()]);
+        assert_eq!(
+            reopened.cut_at_open(),
+            Some(OpenCut::new(Lsn(2), 1, Lsn(3), Lsn(3))),
+            "the cut of acknowledged positions 2 and 3 is reported"
+        );
     }
 
     // Sub-case 3: Sequential durable batches (c=0, k=3): zeroing batch 1 is a

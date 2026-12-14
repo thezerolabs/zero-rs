@@ -275,7 +275,10 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   last batch quietly: it was never acknowledged. Any other damage in the
   last segment, or in the header of any segment, makes the open fail with
   the position at which it was found. Damage to a batch of an older segment
-  makes the read that reaches it fail the same way.
+  makes the read that reaches it fail the same way. The cases below cannot
+  be told apart from a torn write. The fifth, with more than one write of
+  the log in flight, reaches past the last batch, and the open reports what
+  it cut.
 - **Each segment starts where the one before it ends** (D481). Opening the
   log reports a segment before the last that runs past where the last starts
   or ends short of it, whatever their format, and a reader reports a segment
@@ -345,7 +348,7 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   starts a segment of the new format, and from then on zero-rs 0.2 cannot
   open the log. Until then every segment stays in format 1 (D293, D294).
 
-Four cases cannot be told apart from a torn write:
+Five cases cannot be told apart from a torn write:
 
 1. Damage confined to the body of the very last batch looks exactly like a
    torn write, so that batch is cut off. It was the last one written, but
@@ -385,6 +388,29 @@ Four cases cannot be told apart from a torn write:
    after it show that the log went on; after a close in order it is
    reported too (D510). Damage to the padding of any batch but the last is
    reported as well (D401, D512).
+5. With more than one write of the log in flight
+   (`RuntimeConfig::log_writes_in_flight` or `WalConfig::writes_in_flight`
+   above 1, D519), a crash can tear a batch while batches begun after it,
+   with it still in flight, reach the disk whole. None of them was
+   acknowledged, since a batch is acknowledged only once every batch before
+   it is durable, and the open cuts them all off. Damage at rest to one of
+   the last batches, of any of the kinds above (its body, its header, zeros
+   or noise over it), leaves the same bytes when each batch after it in the
+   segment began while it was still in flight, the j-th after it with at
+   least j batches in flight; then that batch and the batches after it had
+   been acknowledged, and the open cuts them off too. Under a steady load
+   with `K` writes in flight that is any of the last `K` batches in the last
+   segment; under a light load, where each batch is durable before the next
+   begins, only the last. The batch headers cannot narrow it: a batch begun
+   while another was in flight cannot know that one's fate. What the open
+   cuts off beyond the first batch it says: `Log::cut_at_open` gives the
+   position it cut from, the number of sealed batches after it and the
+   positions they held, and the runtime lists it in `Health::log_cut` and
+   `/healthz` in `log_cut` (D-R1-2). It cannot say whether they had been
+   acknowledged; if clients were told of a commit at a position cut off,
+   restore from a backup or an archive. With one write in flight, the
+   default, nothing past the last batch is cut off: only the first four
+   cases stand.
 
 After a close in order, none of these cases is cut off. The close records
 how far the log reached, and an open that finds the log ending short of

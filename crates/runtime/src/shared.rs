@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use zr_base::{AtomicHistogram, CachePadded, Histogram, mpsc};
 use zr_cluster::{DecodeError, MAX_REPLICAS};
-use zr_core::{App, IdemDeriver, LogHalt, PartitionId, Partitioner, Refusal, RefusalCode};
+use zr_core::{App, IdemDeriver, LogHalt, OpenCut, PartitionId, Partitioner, Refusal, RefusalCode};
 use zr_engine::{BlobPins, SharedView};
 use zr_io::{Clock, Doorbell};
 
@@ -74,6 +74,9 @@ pub(crate) struct PartShared<A: App> {
     /// What the scrub of the partition's log has done and found. Its
     /// follower thread writes it.
     pub(crate) scrub: ScrubCounts,
+    /// What the open of the partition's log cut off beyond a batch it took
+    /// for a torn write. Set at start; read by health only.
+    pub(crate) log_cut: OnceLock<OpenCut>,
     /// Published lag state for each active follower of this partition.
     /// Updated when a follower thread takes or gives up the partition; read
     /// only on cold health and stats snapshot paths.
@@ -157,6 +160,7 @@ impl<A: App> PartShared<A> {
             tables: OnceLock::new(),
             refused: Mutex::new(Vec::new()),
             scrub: ScrubCounts::default(),
+            log_cut: OnceLock::new(),
             follower_lag: Mutex::new(None),
             stall,
             left: AtomicBool::new(false),

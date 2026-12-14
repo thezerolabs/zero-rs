@@ -9,13 +9,13 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Metric | Count |
 |---|---:|
 | Published crates | 32 |
-| Externally visible public items | 3021 |
+| Externally visible public items | 3022 |
 | Public `enum` types | 373 |
 | Public `struct` types with public fields | 631 |
 | Decisions — `non_exhaustive` (enums & public-field structs) | 158 |
 | Decisions — `private-constructor` (public-field structs) | 6 |
 | Decisions — `frozen` (enums & public-field structs) | 840 |
-| Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 437 |
+| Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 438 |
 
 ## Stability Rules
 
@@ -469,7 +469,7 @@ Source root: `crates/core/src/lib.rs` (173 public items).
 | `IdemKey` | struct | frozen | newtype/tuple value (1 pub field) |
 | `KERNEL_TABLES` | const | — | constant |
 | `KeyRange` | struct | opaque | opaque struct (private fields) |
-| `Log` | trait | — | trait (7 required, 15 default) |
+| `Log` | trait | — | trait (7 required, 16 default) |
 | `LogAnchor` | struct | frozen | fixed value struct (3 pub fields) |
 | `LogError` | enum | frozen | error enum (6 variants) |
 | `LogHalt` | struct | opaque | opaque struct (private fields) |
@@ -480,6 +480,7 @@ Source root: `crates/core/src/lib.rs` (173 public items).
 | `Next` | enum | frozen | fixed enum (2 variants) |
 | `NodeId` | type | — | type alias |
 | `NotLoaded` | struct | unit | unit struct |
+| `OpenCut` | struct | opaque | opaque struct (private fields) |
 | `OpenDamage` | struct | opaque | opaque struct (private fields) |
 | `PartitionId` | type | — | type alias |
 | `PartitionRule` | enum | non_exhaustive | `#[non_exhaustive]` enum (2 variants) |
@@ -1425,7 +1426,7 @@ Source root: `crates/runtime/src/lib.rs` (378 public items).
 | `GroupTimeNote` | struct | frozen | fixed value struct (4 pub fields) |
 | `HandOffs` | struct | frozen | fixed value struct (15 pub fields) |
 | `Handle` | struct | opaque | opaque struct (private fields) |
-| `Health` | struct | non_exhaustive | `#[non_exhaustive]` struct (38 pub fields) |
+| `Health` | struct | non_exhaustive | `#[non_exhaustive]` struct (39 pub fields) |
 | `IDLE_POLL_EVERY` | const | — | constant |
 | `Inbound` | trait | — | trait (1 required, 4 default) |
 | `IngressCapConfig` | struct | frozen | config/options struct (2 pub fields); construct via `Default`/`new` |

@@ -6,7 +6,9 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use zr_core::{Log, LogError, LogHalt, LogReader, Lsn, OpenDamage, Promise, Records, Scrub};
+use zr_core::{
+    Log, LogError, LogHalt, LogReader, Lsn, OpenCut, OpenDamage, Promise, Records, Scrub,
+};
 
 /// Every record the engine has handed to the log, in order. Record `n` is at
 /// index `n - 1`. Shared between the tap and the history.
@@ -164,6 +166,10 @@ impl Log for Tap {
     fn damage_at_open(&self) -> Option<OpenDamage> {
         self.inner.damage_at_open()
     }
+
+    fn cut_at_open(&self) -> Option<OpenCut> {
+        self.inner.cut_at_open()
+    }
 }
 
 #[cfg(test)]
@@ -202,7 +208,8 @@ mod tests {
     }
 
     /// A log with everything the trait's defaults would hide: two points,
-    /// changes of a group's members, a scrubber, and damage its open kept.
+    /// changes of a group's members, a scrubber, damage its open kept and
+    /// what its open cut off.
     struct Everything {
         last: u64,
     }
@@ -260,6 +267,10 @@ mod tests {
         fn damage_at_open(&self) -> Option<OpenDamage> {
             Some(kept())
         }
+
+        fn cut_at_open(&self) -> Option<OpenCut> {
+            Some(OpenCut::new(Lsn(3), 2, Lsn(4), Lsn(6)))
+        }
     }
 
     #[test]
@@ -269,6 +280,10 @@ mod tests {
         assert_eq!(tap.durable(), Lsn(3));
         assert_eq!(tap.appends_in_flight(), 4);
         assert_eq!(tap.damage_at_open(), Some(kept()));
+        assert_eq!(
+            tap.cut_at_open(),
+            Some(OpenCut::new(Lsn(3), 2, Lsn(4), Lsn(6)))
+        );
         let Some(mut scrub) = tap.scrubber() else {
             panic!("the tap hid the log's scrubber");
         };

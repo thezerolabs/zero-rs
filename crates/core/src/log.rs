@@ -2,7 +2,7 @@
 
 use crate::error::LogError;
 use crate::ids::Lsn;
-use crate::scrub::{OpenDamage, Scrub};
+use crate::scrub::{OpenCut, OpenDamage, Scrub};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -325,6 +325,17 @@ pub trait Log: Send + 'static {
     /// `None`, the default, for a log whose open kept none. A log that
     /// wraps another gives what the other gives.
     fn damage_at_open(&self) -> Option<OpenDamage> {
+        None
+    }
+
+    /// The sealed batches the open cut off after a batch it took for a torn
+    /// write, with their positions. Whoever opened the log reports it: the
+    /// open cannot tell a crash with several writes in flight from damage
+    /// at rest to an acknowledged batch, after which acknowledged batches
+    /// were cut off too. `None`, the default, for a log whose open cut off
+    /// no sealed batch, as a log with one write in flight never does. A log
+    /// that wraps another gives what the other gives.
+    fn cut_at_open(&self) -> Option<OpenCut> {
         None
     }
 
