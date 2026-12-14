@@ -657,6 +657,8 @@ impl<A: App> ViewMeta<A> {
 ///
 /// * Reads `marks_cleared()` and `pin()` for health and startup free-space checks.
 /// * A store with `damage()` goes directly out of service without checking `Behind`.
+/// * When `last` is `Some(last)` (single-node partitions), refuses a checkpoint `at > last`
+///   with [`EngineError::Snapshot`].
 /// * An unmarked disk view (`isolates_behind()`) whose checkpoint is behind `first`
 ///   goes out of service wrapped in [`OutOfServiceView`] instead of failing startup.
 /// * Any other view behind `first` fails startup with [`RuntimeError::Behind`].
@@ -665,6 +667,7 @@ pub(crate) fn open_view(
     name: &str,
     store: Box<dyn ViewStore>,
     first: Lsn,
+    last: Option<Lsn>,
     start: &mut OpenedViewsStart,
     part_has_pin_capable: &mut bool,
 ) -> Result<(SharedView, Arc<RebuildableViewCell>, bool), RuntimeError> {
@@ -692,6 +695,16 @@ pub(crate) fn open_view(
         return Ok((shared, cell, true));
     }
     let at = store.checkpoint();
+    if let Some(last) = last
+        && at > last
+    {
+        return Err(RuntimeError::Partition {
+            partition,
+            error: EngineError::Snapshot(format!(
+                "view {name:?} checkpoint was taken at {at}, but the log ends at {last}"
+            )),
+        });
+    }
     if at.next() < first {
         if isolates {
             let reason = format!(

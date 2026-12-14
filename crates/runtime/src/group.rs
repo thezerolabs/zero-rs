@@ -13860,6 +13860,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 &view_name,
                 store,
                 first,
+                None,
                 &mut views_start,
                 &mut part_has_pin_capable,
             )?;
