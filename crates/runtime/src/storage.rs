@@ -397,7 +397,7 @@ const RUNS_MAX_BYTES: usize = 32 * 1024 * 1024;
 /// hash maps: what a keyed hash makes of the time under keys nobody else
 /// holds. A log that exists keeps the secret it has, so drawing one at every
 /// open costs nothing (DX11318).
-fn fresh_secret() -> LogSecret {
+pub(crate) fn fresh_secret() -> LogSecret {
     LogSecret::new(RandomState::new().hash_one(SystemTime::now()))
 }
 

@@ -9,6 +9,8 @@ use zr_base::crc::{crc32c, crc32c_append};
 use zr_core::{LogError, Lsn};
 use zr_io::{Dir, File, check_write_unit};
 
+use crate::format::LogSecret;
+
 /// The name of the file that holds the copies of even generations.
 pub const SUPERBLOCK_NAME: &str = "superblock";
 /// The name of the file that holds the copies of odd generations.
@@ -59,6 +61,15 @@ const WIRE_VERSIONS_MAGIC: [u8; 4] = *b"ZRWV";
 /// carried area: 4-byte magic + `u16` `min_supported_ver` + `u16`
 /// `active_wire_ver` + 4-byte CRC-32C.
 const WIRE_VERSIONS_LEN: usize = 12;
+/// Where the record of the secret of a replica's log in segments lies in
+/// the carried area (bytes 2192..2208 of a copy), after the give-up record
+/// placed at 2048..2192 (D-L5A-2).
+const SEGMENT_SECRET_AT: usize = 2192 - CARRIED_AT;
+/// Magic prefix of the record of the secret of a replica's log in segments.
+const SEGMENT_SECRET_MAGIC: [u8; 4] = *b"ZRSS";
+/// Byte length of that record: 4-byte magic, the `u64` secret and a 4-byte
+/// CRC-32C of the twelve bytes before it.
+const SEGMENT_SECRET_LEN: usize = 16;
 /// The units a file of formats 1 to 3 was laid out on: its second copy
 /// starts at half its length, a power of two in this range.
 const OLD_UNITS: std::ops::RangeInclusive<u64> = 512..=65_536;
@@ -137,6 +148,28 @@ impl Default for SuperblockWireVersions {
     fn default() -> SuperblockWireVersions {
         Self::DEFAULT
     }
+}
+
+/// Writes the record of `secret`, the secret of a replica's log in
+/// segments, into a carried area.
+fn encode_segment_secret(secret: LogSecret, carried: &mut [u8]) {
+    let rec = &mut carried[SEGMENT_SECRET_AT..SEGMENT_SECRET_AT + SEGMENT_SECRET_LEN];
+    rec[0..4].copy_from_slice(&SEGMENT_SECRET_MAGIC);
+    rec[4..12].copy_from_slice(&secret.to_le_bytes());
+    let crc = crc32c(&rec[0..12]);
+    rec[12..16].copy_from_slice(&crc.to_le_bytes());
+}
+
+/// The secret of a replica's log in segments that a carried area records,
+/// or `None` where it holds no whole record.
+fn decode_segment_secret(carried: &[u8]) -> Option<LogSecret> {
+    let rec = carried.get(SEGMENT_SECRET_AT..SEGMENT_SECRET_AT + SEGMENT_SECRET_LEN)?;
+    if rec[0..4] != SEGMENT_SECRET_MAGIC || crc32c(&rec[0..12]) != u32_at(rec, 12) {
+        return None;
+    }
+    let mut bits = [0u8; 8];
+    bits.copy_from_slice(&rec[4..12]);
+    Some(LogSecret::new(u64::from_le_bytes(bits)))
 }
 
 /// State byte bit 0: replica is recovering.
@@ -779,6 +812,9 @@ pub struct Superblock {
     /// Pending wire version bounds queued for the next write, if updated via
     /// [`Superblock::set_wire_versions`].
     next_wire_versions: Option<SuperblockWireVersions>,
+    /// The secret of a replica's log in segments to record at the next
+    /// write, if set via [`Superblock::set_segment_secret`].
+    next_segment_secret: Option<LogSecret>,
     /// Whether both copies are known to be whole: the copy a write of one
     /// copy leaves as it is holds the relied-on fields held.
     both_whole: bool,
@@ -943,6 +979,7 @@ impl Superblock {
             store,
             next_store: store,
             next_wire_versions: None,
+            next_segment_secret: None,
             both_whole: true,
             trusted: true,
             damaged_copy: false,
@@ -1031,6 +1068,7 @@ impl Superblock {
             store: held.store,
             next_store: held.store,
             next_wire_versions: None,
+            next_segment_secret: None,
             both_whole: false,
             trusted: t > 0,
             damaged_copy: other.is_none(),
@@ -1140,6 +1178,7 @@ impl Superblock {
             store: StoreKind::BatchFiles,
             next_store: StoreKind::BatchFiles,
             next_wire_versions: None,
+            next_segment_secret: None,
             both_whole: false,
             trusted: false,
             damaged_copy: true,
@@ -1230,6 +1269,20 @@ impl Superblock {
         self.write(&state)
     }
 
+    /// The secret of the replica's log in segments that the copy taken
+    /// records, or `None` where it records none: a superblock written by a
+    /// build without the record, or made again (D-L5A-2).
+    pub fn segment_secret(&self) -> Option<LogSecret> {
+        decode_segment_secret(&self.inner.carried)
+    }
+
+    /// Stages `secret` as the secret of the replica's log in segments for
+    /// the next write, which then writes both copies durably in turn. The
+    /// record is carried by every write after it, by builds without it too.
+    pub fn set_segment_secret(&mut self, secret: LogSecret) {
+        self.next_segment_secret = Some(secret);
+    }
+
     /// Records `state` as the next generation, and syncs it. Returns the
     /// generation of the last copy written: one more than the one held for a
     /// write of the commit point alone, two more for one of both copies. The
@@ -1308,11 +1361,17 @@ impl Superblock {
                 ),
             ));
         }
-        let next_carried = self.next_wire_versions.map(|wv| {
-            let mut c = self.inner.carried.clone();
-            wv.encode_into_carried(&mut c);
-            c
-        });
+        let next_carried =
+            (self.next_wire_versions.is_some() || self.next_segment_secret.is_some()).then(|| {
+                let mut c = self.inner.carried.clone();
+                if let Some(wv) = self.next_wire_versions {
+                    wv.encode_into_carried(&mut c);
+                }
+                if let Some(secret) = self.next_segment_secret {
+                    encode_segment_secret(secret, &mut c);
+                }
+                c
+            });
         let carried_changed = next_carried
             .as_deref()
             .is_some_and(|c| c != self.inner.carried.as_slice());
@@ -1379,6 +1438,7 @@ impl Superblock {
                     self.inner.carried = carried;
                 }
                 self.next_wire_versions = None;
+                self.next_segment_secret = None;
                 self.both_whole = true;
                 Ok(Some(done.generation))
             }
@@ -1838,6 +1898,22 @@ pub fn read_superblock_wire_versions(dir: &dyn Dir) -> io::Result<Option<Superbl
     }))
 }
 
+/// Reads the secret of the replica's log in segments from the
+/// highest-generation whole copy of the superblock in `dir`, without
+/// changing any file. `Ok(None)` when no copy is whole or the copy taken
+/// records no secret (D-L5A-2).
+pub fn read_superblock_segment_secret(dir: &dyn Dir) -> io::Result<Option<LogSecret>> {
+    let (_, f0) = read(dir, 0)?;
+    let (_, f1) = read(dir, 1)?;
+    let chosen = match (f0, f1) {
+        (Found::Whole(a), Found::Whole(b)) if u64_at(&b, 8) > u64_at(&a, 8) => Some(b),
+        (Found::Whole(a), _) => Some(a),
+        (_, Found::Whole(b)) => Some(b),
+        _ => None,
+    };
+    Ok(chosen.and_then(|b| decode_segment_secret(&b[CARRIED_AT..CRC_AT])))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2021,6 +2097,61 @@ mod tests {
         assert_eq!(
             read_superblock_wire_versions(&*disk.dir("sb")).unwrap(),
             Some(v2)
+        );
+    }
+
+    #[test]
+    fn the_secret_of_a_log_in_segments_is_recorded_once_and_carried_by_every_write_after() {
+        let disk = zr_io::SimDisk::new(8, zr_io::SimClock::new(0));
+        let state = SuperblockState {
+            cluster_id: 11,
+            partition: 3,
+            view: 1,
+            voted_view: 1,
+            ..SuperblockState::default()
+        };
+        let mut sb = Superblock::format(disk.dir("sb"), &state, StoreKind::Segments).unwrap();
+        // A superblock formatted as before records none.
+        assert!(sb.segment_secret().is_none());
+        assert!(
+            read_superblock_segment_secret(&*disk.dir("sb"))
+                .unwrap()
+                .is_none()
+        );
+
+        let secret = LogSecret::new(0x5ec2_e7a1_1d0f_9b43);
+        sb.set_segment_secret(secret);
+        // Staged, not yet written.
+        assert!(sb.segment_secret().is_none());
+        assert_eq!(sb.write(&state).unwrap(), 4);
+        assert!(sb.segment_secret() == Some(secret));
+        // With wire versions written after it, and a write of the commit
+        // point alone, the record stays.
+        let v2 = SuperblockWireVersions::new(1, 2).unwrap();
+        sb.write_wire_versions(v2).unwrap();
+        let committed = SuperblockState {
+            commit_lsn: Lsn(7),
+            commit_chain_hash: 9,
+            ..state
+        };
+        sb.write(&committed).unwrap();
+        drop(sb);
+
+        let reopened = Superblock::open(disk.dir("sb")).unwrap();
+        assert!(reopened.segment_secret() == Some(secret));
+        assert_eq!(reopened.wire_versions(), v2);
+        assert!(read_superblock_segment_secret(&*disk.dir("sb")).unwrap() == Some(secret));
+        // Neither copy whole: nothing is read.
+        drop(reopened);
+        for name in NAMES {
+            let mut file = disk.dir("sb").open(name).unwrap();
+            file.write_at(100, &[0xff; 8]).unwrap();
+            file.sync().unwrap();
+        }
+        assert!(
+            read_superblock_segment_secret(&*disk.dir("sb"))
+                .unwrap()
+                .is_none()
         );
     }
 }

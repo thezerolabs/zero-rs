@@ -10,6 +10,7 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 |---|---:|
 | Published crates | 32 |
 | Externally visible public items | 3014 |
+| Externally visible public items | 3013 |
 | Public `enum` types | 373 |
 | Public `struct` types with public fields | 631 |
 | Decisions — `non_exhaustive` (enums & public-field structs) | 158 |
@@ -2900,7 +2901,7 @@ Source root: `crates/transport/src/lib.rs` (58 public items).
 
 ## `zero-rs-wal`
 
-Source root: `crates/wal/src/lib.rs` (149 public items).
+Source root: `crates/wal/src/lib.rs` (150 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -3020,6 +3021,7 @@ Source root: `crates/wal/src/lib.rs` (149 public items).
 | `mark_superblock_recovering` | fn | — | function |
 | `merge_delta_cursor` | fn | — | function |
 | `read_segment_header` | fn | — | function |
+| `read_superblock_segment_secret` | fn | — | function |
 | `read_superblock_wire_versions` | fn | — | function |
 | `replay_archived_segments` | fn | — | function |
 | `replay_archived_segments_up_to` | fn | — | function |

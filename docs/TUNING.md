@@ -317,6 +317,16 @@ A replicated partition can keep its log in one file per batch (the default in
 (`GroupConfig::with_segments`). Existing directories always auto-detect their
 store kind from the superblock when reopened.
 
+A new log in segments is sealed under a secret drawn at random at its first
+start, unless `GroupConfig::with_segment_secret` gives one. The secret is
+recorded in the superblock before the first segment is written, and in
+every segment header. A log written by 0.3.1 keeps the secret it was
+written with, which 0.3.1 derived from the cluster id, the partition and
+the routing key. To give such a log a random secret, rebuild the replica
+from its peers on an empty directory, one replica at a time
+([OPERATIONS.md](OPERATIONS.md), "Lost or damaged replica", option A)
+(D-L5A-2).
+
 With the segment store enabled:
 
 - Each new segment file is written through with zeros and synced ahead of the

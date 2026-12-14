@@ -199,6 +199,13 @@ impl LogSecret {
         LogSecret(bits)
     }
 
+    /// Its bytes, little-endian, as a segment header holds them: for the
+    /// record of a replica's secret in the superblock (D-L5A-2), which is
+    /// read by whoever can read the superblock, as the headers are.
+    pub(crate) fn to_le_bytes(self) -> [u8; 8] {
+        self.0.to_le_bytes()
+    }
+
     /// The bits it is made of, for the fuzz targets, which check what the
     /// log reads against what they wrote. Nothing else can ask.
     #[cfg(feature = "fuzzing")]
