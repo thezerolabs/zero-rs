@@ -166,6 +166,15 @@ pub struct GossipStats {
     /// Node entries dropped from the table by [`PlacementGossip::prune_nodes`]
     /// because their node had left the set of nodes the table keeps.
     pub nodes_pruned: u64,
+    /// Node entries a peer sent that were dropped because only the node they
+    /// describe writes them: this node's own entry ranked above the one it
+    /// holds, or the entry of a link peer, sent by another peer, at a version
+    /// above the one held. One that differs only in its heartbeat count is
+    /// counted in `entries_kept`. It rises for a moment when links come up,
+    /// when a link peer's marks change and a relay passes them on before the
+    /// peer's own push arrives, and after this node restarts; see
+    /// [`PlacementGossip::own_version_offered`].
+    pub nodes_dropped_not_owner: u64,
 }
 
 /// One outbound peer gossip [`Message`] addressed to a specific peer node.
@@ -538,6 +547,9 @@ pub struct PlacementGossip {
     digest_rr_cursor: usize,
     last_saved_version: u64,
     last_hint_flush_ns: Option<Nanos>,
+    /// The highest version of an entry for this node a peer sent that ranked
+    /// above the entry this node held for itself.
+    own_version_offered: u64,
 }
 
 impl PlacementGossip {
@@ -577,6 +589,7 @@ impl PlacementGossip {
             held_partitions,
             cfg,
             stats: GossipStats::default(),
+            own_version_offered: 0,
             digest_resume: BTreeMap::new(),
             awaiting_diff: BTreeSet::new(),
             last_digest_answered_ns: BTreeMap::new(),
@@ -608,6 +621,7 @@ impl PlacementGossip {
             held_partitions: BTreeSet::new(),
             cfg,
             stats: GossipStats::default(),
+            own_version_offered: 0,
             digest_resume: BTreeMap::new(),
             awaiting_diff: BTreeSet::new(),
             last_digest_answered_ns: BTreeMap::new(),
@@ -832,6 +846,18 @@ impl PlacementGossip {
         (merged, outbound)
     }
 
+    /// The highest version of an entry for this node that a peer has sent
+    /// ranked above the one this node holds for itself, or `0`.
+    ///
+    /// A node's entry is taken only from that node (see
+    /// [`GossipStats::nodes_dropped_not_owner`]), so after a restart its
+    /// peers may hold an entry for it at a version above the one it starts
+    /// at. The node publishes its next entry at a version above this one, so
+    /// that its peers take it.
+    pub const fn own_version_offered(&self) -> u64 {
+        self.own_version_offered
+    }
+
     // -----------------------------------------------------------------------
     // Periodic & link-up digest repair and inbound peer gossip dispatch
     // -----------------------------------------------------------------------
@@ -938,7 +964,7 @@ impl PlacementGossip {
             }
         };
         self.stats.pushes_received = self.stats.pushes_received.saturating_add(1);
-        let (relay_entries, relay_nodes) = self.apply_remote_entries(&batch, peers, outcome);
+        let (relay_entries, relay_nodes) = self.apply_remote_entries(from, &batch, peers, outcome);
         if !relay_entries.is_empty() || !relay_nodes.is_empty() {
             outcome.outbound.extend(self.make_push_messages(
                 &relay_entries,
@@ -1046,7 +1072,7 @@ impl PlacementGossip {
             self.digest_resume.insert(from, diff.cut().unwrap_or(0));
         }
 
-        let (relay_entries, relay_nodes) = self.apply_remote_entries(&diff, peers, outcome);
+        let (relay_entries, relay_nodes) = self.apply_remote_entries(from, &diff, peers, outcome);
 
         if let Some(back) = back
             && (!back.entries().is_empty() || !back.nodes().is_empty())
@@ -1072,13 +1098,15 @@ impl PlacementGossip {
         }
     }
 
-    /// Merges what a peer sent. A partition's entry is merged as it comes. A
-    /// node's entry is merged only if the node is one the table keeps (see
-    /// [`Self::keeps_node`]) and, for a node without an entry yet, only below
-    /// [`GossipConfig::max_nodes`]; any other is dropped and counted, and so
-    /// is not sent on.
+    /// Merges what peer `from` sent. A partition's entry is merged as it
+    /// comes. A node's entry is merged only if the node is one the table
+    /// keeps (see [`Self::keeps_node`]), only if it is not this node's own
+    /// entry and, for a link peer, only if that peer sent it, and, for a node
+    /// without an entry yet, only below [`GossipConfig::max_nodes`]; any
+    /// other is dropped and counted, and so is not sent on.
     fn apply_remote_entries(
         &mut self,
+        from: NodeId,
         batch: &Entries,
         peers: &[NodeId],
         outcome: &mut GossipHandleOutcome,
@@ -1119,6 +1147,36 @@ impl PlacementGossip {
             if !self.keeps_node(node, &linked) {
                 self.stats.nodes_dropped_unknown =
                     self.stats.nodes_dropped_unknown.saturating_add(1);
+                continue;
+            }
+            // A node writes its own entry. This node's own entry is never
+            // taken from a peer, and a link peer's only from that peer, which
+            // sends it on its own link; a relay may still carry the entry of
+            // a member this node has no link to, ranked as before.
+            let owned_elsewhere =
+                node == self.node_id || (node != from && linked.binary_search(&node).is_ok());
+            if owned_elsewhere {
+                // Counted only where it would have changed the marks: a
+                // higher version, or, for this node's own entry, any higher
+                // rank, which the node must publish past. A later heartbeat
+                // count of a link peer, which peers that share it pass on,
+                // counts as kept.
+                let held = self.table.node(node).map(NodeSlot::entry);
+                let counted = if node == self.node_id {
+                    held.is_none_or(|held| node_entry > held)
+                } else {
+                    held.is_none_or(|held| node_entry.version() > held.version())
+                };
+                if counted {
+                    self.stats.nodes_dropped_not_owner =
+                        self.stats.nodes_dropped_not_owner.saturating_add(1);
+                    if node == self.node_id {
+                        self.own_version_offered =
+                            self.own_version_offered.max(node_entry.version());
+                    }
+                } else {
+                    self.record_merged(Merged::Kept);
+                }
                 continue;
             }
             if self.table.node(node).is_none() && self.table.node_count() >= max_nodes {

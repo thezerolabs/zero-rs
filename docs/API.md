@@ -1418,7 +1418,7 @@ Source root: `crates/runtime/src/lib.rs` (378 public items).
 | `GossipDropReason` | enum | frozen | fixed enum (7 variants) |
 | `GossipHandleOutcome` | struct | frozen | fixed value struct (5 pub fields) |
 | `GossipOutbound` | struct | frozen | fixed value struct (2 pub fields) |
-| `GossipStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (21 pub fields) |
+| `GossipStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (22 pub fields) |
 | `GroupConfig` | struct | private-constructor | constructor-built (22 pub fields, 5 private fields) |
 | `GroupStats` | struct | frozen | stats/report struct (2 pub fields); read via field access |
 | `GroupTimeNote` | struct | frozen | fixed value struct (4 pub fields) |

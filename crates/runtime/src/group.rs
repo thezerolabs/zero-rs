@@ -1691,11 +1691,20 @@ impl GroupGossip {
             }
             let version = {
                 let mut prev = lock(&self.last_node_marks);
-                if prev.0 != draining || prev.1 != caught_up || prev.2 != unheard {
+                // A peer that holds an entry for this node above the version
+                // it publishes at, as after a restart, does not take a lower
+                // one, and this node does not take its own entry from a
+                // peer: publish past it.
+                let offered = gossip.own_version_offered();
+                let held = self.node_version.load(Ordering::Relaxed);
+                if prev.0 != draining || prev.1 != caught_up || prev.2 != unheard || offered >= held
+                {
                     *prev = (draining, caught_up, unheard.clone());
-                    self.node_version.fetch_add(1, Ordering::Relaxed) + 1
+                    let next = held.max(offered).saturating_add(1);
+                    self.node_version.store(next, Ordering::Relaxed);
+                    next
                 } else {
-                    self.node_version.load(Ordering::Relaxed)
+                    held
                 }
             };
             let mut out = Vec::new();
@@ -15512,6 +15521,77 @@ mod tests {
         }
 
         assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    #[test]
+    fn a_restarted_node_publishes_its_entry_past_the_version_a_peer_holds() {
+        let mk = |node: u16, addr: &str| {
+            ClusterMember::new(
+                node,
+                0,
+                vec![MemberAddress::new(AddressUse::Peer, addr).unwrap()],
+            )
+            .unwrap()
+        };
+        let record = GroupRecord::formation(
+            Members::from_vec(vec![mk(0, "127.0.0.1:7000"), mk(1, "127.0.0.1:7001")]).unwrap(),
+        );
+        let book = Arc::new(AddressBook::new(0, 1, Some("127.0.0.1:7000".to_string())));
+        book.seed_from_record(0, &record);
+        let published = Arc::new(PublishedNode::new(0, 9, 1, Vec::new()));
+        let started: Nanos = 1_000_000_000;
+        let gossip = GroupGossip::new(
+            0,
+            9,
+            1,
+            RoutingSeed::NONE,
+            2,
+            GossipConfig::default(),
+            book,
+            published,
+            started,
+        )
+        .unwrap();
+        gossip.seed_partition(0, &record, 1, Some(0));
+        let links = CountingLinks::default();
+
+        // Peer 1 still holds this node's entry from before a restart, at
+        // version 50 and marked draining; this node starts at version 1.
+        let old = NodeEntry::new(0, 50, 0, true, false, Vec::new()).unwrap();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&u32::MAX.to_le_bytes());
+        zr_core::record::put_var(&mut payload, 0);
+        zr_core::record::put_var(&mut payload, 0);
+        zr_core::record::put_var(&mut payload, 1);
+        zr_core::record::put_var(&mut payload, old.bytes().len() as u64);
+        payload.extend_from_slice(old.bytes());
+        let diff = Message::new(
+            9,
+            0,
+            1,
+            0,
+            Body::GossipDiff {
+                payload: Bytes::from(payload),
+            },
+        );
+        gossip.handle_inbound(&diff, started, &links);
+
+        // The next entry this node publishes is above it, with this node's
+        // own marks.
+        gossip.maybe_tick_digest(
+            started + 2 * crate::gossip::DEFAULT_TABLE_INTERVAL_NS,
+            &links,
+        );
+        let snapshot = gossip.snapshot();
+        let own = snapshot
+            .nodes
+            .iter()
+            .find(|n| n.node == 0)
+            .expect("this node's entry");
+        assert!(own.version > 50, "published at version {}", own.version);
+        assert!(!own.draining);
+        assert_eq!(own.source, zr_core::placement::Source::Own);
     }
 
     #[derive(Default)]

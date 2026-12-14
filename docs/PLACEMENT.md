@@ -255,6 +255,19 @@ strictly on trusted networks.
   nodes that have left that set (`nodes_pruned`). So `/admin/placement`
   lists a node without replicas only on its link peers; `zr-ctl rebalance
   --node` names such a node to the planner.
+- **Node entries are their node's own.** A node never takes its own entry
+  from a peer, and takes a link peer's entry only from a message whose
+  `from` is that peer; a member it has no link to is still learned through
+  relays, ranked as before. Such an entry from another peer is dropped and
+  not sent on; it is counted (`GossipStats::nodes_dropped_not_owner`) if it
+  would have changed the marks held (the node's own entry ranked above the
+  one held, or a link peer's at a higher version), else it counts as kept. A node
+  that restarts publishes at version 1 while its peers may hold a higher
+  one: it notes the highest version of its own entry that a peer offers
+  (`PlacementGossip::own_version_offered`) and publishes its next entry
+  above it. While the direct link to a link peer is down, a node keeps that
+  peer's last entry, so after `spread_stale` it counts that peer as stale
+  while others do not.
 - **Digest repair.** Every `table_interval` (default 1 s), a node sends a
   digest to one link peer in round-robin order, and also sends a digest
   immediately whenever a link comes up. The peer returns differing entries; the
@@ -463,7 +476,10 @@ membership record — never from an unverified single-node hint or a link
 opening's advertised address. Over TLS, every relay is authenticated by the
 fleet authority. Over plain peer links, because `cluster_id` is public, a
 network attacker reaching a peer port can inject entries or pin a slot at
-`u64::MAX`; plain peer links must run only on trusted networks. Two client-side
+`u64::MAX`; plain peer links must run only on trusted networks. A node entry
+carries no proof of who wrote it, so a peer can still relay a made-up entry
+for a member the receiver has no link to; only the receiver's own entry and
+its link peers' are tied to the sender. Two client-side
 defenses harden routing further: a holder's `own` answer overrides a relayed
 entry after one failure, and clients verify `cluster_id` on every connection.
 

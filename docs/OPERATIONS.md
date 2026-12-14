@@ -1781,6 +1781,22 @@ partitions:
   above the fleet's node count in the first case. A node whose entry is
   dropped is missing from `/admin/placement` on that node, with its
   `draining`, `caught_up` and `unheard` marks.
+- **A node writes its own entry:** a node never takes its own entry from a
+  peer, and takes a link peer's entry only from that peer; a relay still
+  carries the entries of members it has no link to. `nodes_dropped_not_owner`
+  counts the entries dropped by this rule that would have changed the marks
+  held: its own entry ranked above the one it holds, or a link peer's at a
+  higher version; one that differs only in its heartbeat `counter`, as peers
+  that share a link peer pass on, counts in `entries_kept`. It rises for a
+  moment when links come up, when a link peer's marks change and a relay
+  passes them on before the peer's own push arrives, and once after a node
+  restarts, while it publishes its own entry past the version its peers held
+  for it; a steady rise means a peer sends entries for nodes other than
+  itself. While the
+  direct link to a link peer is down, a node keeps that peer's last entry
+  from that peer, so the peer's marks and `counter` stop there: after
+  `spread_stale` the node counts the peer as stale, though other nodes still
+  hear it.
 
 #### 8. Remedy for a placement entry pinned at the largest correction count
 

@@ -913,6 +913,11 @@ fn malformed_oversized_cross_cluster_and_rate_limited_frames_rejected_safely() {
 
 /// A push from node 1 that carries `entries` and `nodes`.
 fn push_of(cluster_id: u64, entries: &[&Entry], nodes: &[&NodeEntry]) -> Message {
+    push_from(cluster_id, 1, entries, nodes)
+}
+
+/// A push from node `from` that carries `entries` and `nodes`.
+fn push_from(cluster_id: u64, from: NodeId, entries: &[&Entry], nodes: &[&NodeEntry]) -> Message {
     let mut raw = Vec::new();
     raw.extend_from_slice(&0u32.to_le_bytes());
     raw.extend_from_slice(&u32::MAX.to_le_bytes());
@@ -928,7 +933,7 @@ fn push_of(cluster_id: u64, entries: &[&Entry], nodes: &[&NodeEntry]) -> Message
         raw.extend_from_slice(n.bytes());
     }
     let payload = Bytes::from(raw);
-    Message::new(cluster_id, 0, 1, 0, Body::GossipPush { payload })
+    Message::new(cluster_id, 0, from, 0, Body::GossipPush { payload })
 }
 
 fn marks(node: NodeId, version: u64) -> NodeEntry {
@@ -1003,9 +1008,14 @@ fn node_entries_stop_at_the_configured_limit() {
     node.note_own_node(marks(0, 1), false, &[]);
     let peers = [1, 2, 3, 4];
 
+    // Each link peer sends its own entry.
     let (n1, n2, n3, n4) = (marks(1, 1), marks(2, 1), marks(3, 1), marks(4, 1));
-    let out = node.handle_peer_message(&push_of(5, &[], &[&n1, &n2, &n3, &n4]), 1_000, &peers);
-    assert_eq!(out.adopted_nodes, vec![1, 2]);
+    let mut adopted = Vec::new();
+    for (from, entry) in [(1, &n1), (2, &n2), (3, &n3), (4, &n4)] {
+        let out = node.handle_peer_message(&push_from(5, from, &[], &[entry]), 1_000, &peers);
+        adopted.extend(out.adopted_nodes);
+    }
+    assert_eq!(adopted, vec![1, 2]);
     assert_eq!(node.table().node_count(), 3);
     assert_eq!(node.stats().nodes_dropped_at_limit, 2);
     assert_eq!(node.stats().nodes_dropped_unknown, 0);
@@ -1018,9 +1028,104 @@ fn node_entries_stop_at_the_configured_limit() {
 
     // Once a node leaves the links, its place is free.
     assert_eq!(node.prune_nodes(&[2, 3, 4]), 1);
-    let out = node.handle_peer_message(&push_of(5, &[], &[&n3]), 3_000, &[2, 3, 4]);
+    let out = node.handle_peer_message(&push_from(5, 3, &[], &[&n3]), 3_000, &[2, 3, 4]);
     assert_eq!(out.adopted_nodes, vec![3]);
     assert_eq!(node.table().node_count(), 3);
+}
+
+#[test]
+fn a_peer_cannot_overwrite_this_nodes_entry_or_a_link_peers() {
+    let table = Table::new(1).unwrap();
+    let mut node =
+        PlacementGossip::new(0, 5, RoutingSeed::NONE, table, GossipConfig::default()).unwrap();
+    let own = marks(0, 1);
+    node.note_own_node(own.clone(), false, &[]);
+    let own_p0 = make_entry(0, 0, 1, Some(1), Some(0), &[0, 1, 3]);
+    node.note_own_partition(own_p0, &[1, 2]).unwrap();
+    let peers = [1, 2];
+
+    // Node 2, a link peer, sends its own entry.
+    let from_2 = marks(2, 1);
+    let out = node.handle_peer_message(&push_from(5, 2, &[], &[&from_2]), 1_000, &peers);
+    assert_eq!(out.adopted_nodes, vec![2]);
+
+    // Node 1 sends entries for this node and for node 2 at the highest
+    // version there is, marked draining and behind.
+    let forged_self = NodeEntry::new(0, u64::MAX, 0, true, false, vec![1]).unwrap();
+    let forged_2 = NodeEntry::new(2, u64::MAX, 0, true, false, Vec::new()).unwrap();
+    let out = node.handle_peer_message(&push_of(5, &[], &[&forged_self, &forged_2]), 2_000, &peers);
+    assert_eq!(out.rejected, None);
+    assert!(out.adopted_nodes.is_empty(), "{:?}", out.adopted_nodes);
+    assert!(out.outbound.is_empty(), "nothing is sent on");
+    assert_eq!(node.table().node(0).unwrap().entry(), &own);
+    assert_eq!(node.table().node(2).unwrap().entry(), &from_2);
+    assert_eq!(node.stats().nodes_dropped_not_owner, 2);
+    assert_eq!(node.own_version_offered(), u64::MAX);
+
+    // A relay of an entry the table already holds, or of the same version
+    // with a later heartbeat count, as peers that share a link peer pass on,
+    // is counted as kept.
+    let kept = node.stats().entries_kept;
+    let later_count_2 = NodeEntry::new(2, 1, 5, false, true, Vec::new()).unwrap();
+    node.handle_peer_message(&push_of(5, &[], &[&from_2]), 2_500, &peers);
+    node.handle_peer_message(&push_of(5, &[], &[&later_count_2]), 2_600, &peers);
+    assert_eq!(node.stats().entries_kept, kept + 2);
+    assert_eq!(node.stats().nodes_dropped_not_owner, 2);
+    assert_eq!(node.table().node(2).unwrap().entry(), &from_2);
+
+    // What node 2 says of itself next is still taken.
+    let newer_2 = marks(2, 2);
+    let out = node.handle_peer_message(&push_from(5, 2, &[], &[&newer_2]), 3_000, &peers);
+    assert_eq!(out.adopted_nodes, vec![2]);
+    assert_eq!(node.table().node(2).unwrap().entry(), &newer_2);
+
+    // A member this node has no link to is still learned through a relay.
+    let n3 = marks(3, 1);
+    let out = node.handle_peer_message(&push_of(5, &[], &[&n3]), 4_000, &peers);
+    assert_eq!(out.adopted_nodes, vec![3]);
+}
+
+#[test]
+fn a_restarted_node_learns_the_version_its_peers_hold_and_they_take_its_next_entry() {
+    // Node 1 holds node 0's entry from before node 0 restarted.
+    let fleet_table = || Table::new(1).unwrap();
+    let mut peer = PlacementGossip::new(
+        1,
+        5,
+        RoutingSeed::NONE,
+        fleet_table(),
+        GossipConfig::default(),
+    )
+    .unwrap();
+    let before = NodeEntry::new(0, 50, 7, true, false, Vec::new()).unwrap();
+    peer.handle_peer_message(&push_from(5, 0, &[], &[&before]), 1_000, &[0]);
+    assert_eq!(peer.table().node(0).unwrap().entry(), &before);
+
+    // Node 0 starts again at version 1 and asks node 1 what differs.
+    let mut node = PlacementGossip::new(
+        0,
+        5,
+        RoutingSeed::NONE,
+        fleet_table(),
+        GossipConfig::default(),
+    )
+    .unwrap();
+    node.note_own_node(marks(0, 1), false, &[1]);
+    let digest = node.on_link_up(1);
+    let answer = peer.handle_peer_message(&digest.message, 2_000, &[0]);
+    assert_eq!(answer.outbound.len(), 1);
+    node.handle_peer_message(&answer.outbound[0].message, 3_000, &[1]);
+    assert_eq!(node.table().node(0).unwrap().entry().version(), 1);
+    assert_eq!(node.own_version_offered(), 50);
+
+    // Its next entry, published past that version, is taken by node 1.
+    let next =
+        NodeEntry::new(0, node.own_version_offered() + 1, 8, true, true, Vec::new()).unwrap();
+    let (_, push) = node.note_own_node(next.clone(), true, &[1]);
+    assert_eq!(push.len(), 1);
+    let out = peer.handle_peer_message(&push[0].message, 4_000, &[0]);
+    assert_eq!(out.adopted_nodes, vec![0]);
+    assert_eq!(peer.table().node(0).unwrap().entry(), &next);
 }
 
 // ---------------------------------------------------------------------------
