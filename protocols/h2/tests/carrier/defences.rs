@@ -1154,8 +1154,9 @@ const POST_50K: [(&str, &str); 5] = [
 #[test]
 fn bodies_past_the_memory_budget_are_refused_until_others_end() {
     // Eight connections, each with a request whose body is still arriving.
-    // The budget they share has room for four of the parts.
-    let budget = Budget::new(4 * 40_000 + 1000);
+    // The budget they share has room for four of the parts: each the head
+    // of a request and 40,000 bytes of its body.
+    let budget = Budget::new(4 * 41_000);
     let mut sessions: Vec<Session> = (0..8).map(|_| Session::open_held()).collect();
     for (i, s) in sessions.iter_mut().enumerate() {
         s.gateway.budget = budget.clone();
@@ -1169,19 +1170,21 @@ fn bodies_past_the_memory_budget_are_refused_until_others_end() {
         }
         s.expect_alive();
     }
-    assert_eq!(budget.used(), 4 * 40_000);
+    let part = budget.used() / 4;
+    assert!((40_000..41_000).contains(&part), "{part} bytes for each");
+    assert_eq!(budget.used(), 4 * part);
     assert!(sessions.iter().all(|s| s.script().requests.is_empty()));
 
     // A request that arrives whole is handed on at once, and holds nothing
     // between calls, however little room is left.
     sessions[4].post(3, "/", &[b'y'; 2000]);
     assert_eq!(sessions[4].script().requests.len(), 1);
-    assert_eq!(budget.used(), 4 * 40_000);
+    assert_eq!(budget.used(), 4 * part);
 
     // A body that is complete goes to the handler, and its part is free.
     sessions[0].upload(1, &[b'x'; 10_000], true);
     assert_eq!(sessions[0].script().requests.len(), 1);
-    assert_eq!(budget.used(), 3 * 40_000);
+    assert_eq!(budget.used(), 3 * part);
     // Connections that end give back what they held, and then the parts
     // that were refused fit.
     sessions.drain(..4).for_each(drop);
@@ -1191,10 +1194,10 @@ fn bodies_past_the_memory_budget_are_refused_until_others_end() {
         s.upload(5, &[b'x'; 40_000], false);
         assert!(s.exchange(5).is_empty());
     }
-    assert_eq!(budget.used(), 4 * 40_000);
+    assert_eq!(budget.used(), 4 * part);
     // So does a stream the client resets.
     sessions[0].send(&wire::rst_stream(5, code::CANCEL));
-    assert_eq!(budget.used(), 3 * 40_000);
+    assert_eq!(budget.used(), 3 * part);
 }
 
 #[test]
@@ -1242,4 +1245,60 @@ fn output_past_the_memory_budget_is_given_up_until_clients_take_it() {
         assert_eq!((got.status(), got.reset), (200, None), "{got:?}");
     }
     assert_eq!(budget.used(), 4 * 40_000);
+}
+
+/// Sends the head of a POST to `/` on `stream` with 50 fields of a
+/// thousand bytes each, about 50 KB in all, in a HEADERS frame and
+/// CONTINUATION frames, with no body yet.
+fn large_head(s: &mut Session, stream: u32) {
+    let names: Vec<String> = (0..50).map(|n| format!("x-pad-{n:02}")).collect();
+    let pad = "p".repeat(1000);
+    let mut fields: Vec<(&str, &str)> = POST.to_vec();
+    fields.extend(names.iter().map(|name| (name.as_str(), &pad[..])));
+    let block = s.block(&fields);
+    let mut pieces = block.chunks(wire::MAX_FRAME);
+    let mut bytes = wire::headers_start(stream, pieces.next().unwrap(), false);
+    let mut rest = pieces.peekable();
+    while let Some(piece) = rest.next() {
+        bytes.extend(wire::continuation(stream, piece, rest.peek().is_none()));
+    }
+    s.send(&bytes);
+}
+
+#[test]
+fn request_heads_kept_while_their_bodies_arrive_are_charged_to_the_memory_budget() {
+    let budget = Budget::new(64 << 20);
+    let mut s = Session::open_held();
+    s.gateway.budget = budget.clone();
+    for n in 0..128 {
+        large_head(&mut s, 1 + 2 * n);
+    }
+    s.expect_alive();
+    assert!(s.script().requests.is_empty());
+    let used = budget.used();
+    assert!(used >= 128 * 50_000, "{used} bytes charged for 128 heads");
+    // What they held goes back when they end.
+    for n in 0..128 {
+        s.send(&wire::rst_stream(1 + 2 * n, code::CANCEL));
+    }
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn request_heads_past_the_memory_budget_are_refused() {
+    // Room for about four of the heads.
+    let budget = Budget::new(4 * 54_000);
+    let mut s = Session::open_held();
+    s.gateway.budget = budget.clone();
+    let mut refused = 0;
+    for n in 0..8 {
+        large_head(&mut s, 1 + 2 * n);
+        let got = s.exchange(1 + 2 * n);
+        if !got.heads.is_empty() && got.status() == 503 {
+            refused += 1;
+        }
+    }
+    assert!(refused >= 4, "{refused} of 8 heads refused");
+    assert!(budget.used() <= 4 * 54_000);
+    s.expect_alive();
 }

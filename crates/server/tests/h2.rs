@@ -424,6 +424,16 @@ fn http2_clients_are_told_with_goaway_that_the_server_is_shutting_down() {
     runtime.shutdown();
 }
 
+/// The most the head of a request kept while its body arrives is charged
+/// in these tests, beside the body.
+const HEAD: usize = 1024;
+
+/// Whether `held` is what `n` requests hold while their bodies arrive:
+/// `part` bytes of body each, and the head of each.
+fn parts_held(held: usize, n: usize, part: usize) -> bool {
+    held >= n * part && held < n * (part + HEAD)
+}
+
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !done() {
@@ -457,7 +467,9 @@ fn the_streams_of_one_http2_connection_add_up_against_its_share() {
     // of its own.
     let mut h2 = H2::new(connect(addr));
     let held: Vec<u32> = (0..3).map(|_| h2.start("/blobs", &[b'x'; PART])).collect();
-    wait_for("three parts held", || server.memory_held() == 3 * PART);
+    wait_for("three parts held", || {
+        parts_held(server.memory_held(), 3, PART)
+    });
     assert_eq!(server.memory_refused().share, 0);
 
     // The part of a fourth would take the connection past its share: that
@@ -469,13 +481,17 @@ fn the_streams_of_one_http2_connection_add_up_against_its_share() {
     let counted = server.memory_refused();
     assert!(counted.share >= 1, "{counted:?}");
     assert_eq!((counted.full, counted.replies), (0, 0), "{counted:?}");
-    wait_for("the answer to be sent", || server.memory_held() == 3 * PART);
+    wait_for("the answer to be sent", || {
+        parts_held(server.memory_held(), 3, PART)
+    });
 
     // A second connection holds a part of its own meanwhile, so the two
     // hold more than one share between them, and its upload is stored.
     let mut other = H2::new(connect(addr));
     let part = other.start("/blobs", &[b'y'; PART]);
-    wait_for("four parts held", || server.memory_held() == 4 * PART);
+    wait_for("four parts held", || {
+        parts_held(server.memory_held(), 4, PART)
+    });
     other.end(part);
     let stored = other.response(part);
     assert_eq!(stored.status, 201, "{stored:?}");

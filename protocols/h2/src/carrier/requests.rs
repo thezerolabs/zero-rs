@@ -192,6 +192,16 @@ impl<H: HttpHandler> H2Carrier<H> {
                     expected: content_length,
                     received: 0,
                 }));
+                // The head is kept until the body has arrived, and it has to
+                // fit in the server's budget as the body does. A request
+                // that finds no room is answered 503, as one whose body
+                // finds none is.
+                let holds = stream.holds();
+                if !stream.charge.hold(gateway.budget(), holds) {
+                    self.open_stream(id, stream);
+                    self.reject_for_now(id, gateway);
+                    return;
+                }
                 if expect_continue && limit > 0 {
                     // The client waits to be told that the body is wanted,
                     // and it is told only where a body is taken: where none
@@ -403,6 +413,10 @@ impl<H: HttpHandler> H2Carrier<H> {
         let Incoming {
             mut request, body, ..
         } = *incoming;
+        // The head was charged while the body arrived; what goes with the
+        // body is the charge for the body alone.
+        let mut charge = charge;
+        charge.shrink(body.len());
         request.body = body.freeze();
         request.early = self.early;
         self.progress(id);

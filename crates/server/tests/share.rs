@@ -53,6 +53,16 @@ fn connect(addr: SocketAddr) -> TcpStream {
     stream
 }
 
+/// The most the head of a request kept while its body arrives is charged
+/// in these tests, beside the body.
+const HEAD: usize = 1024;
+
+/// Whether `held` is what `n` requests hold while their bodies arrive:
+/// `part` bytes of body each, and the head of each.
+fn parts_held(held: usize, n: usize, part: usize) -> bool {
+    held >= n * part && held < n * (part + HEAD)
+}
+
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !done() {
@@ -620,12 +630,13 @@ fn over_http2_a_whole_body_one_byte_larger_than_the_share_is_answered_413_with_n
     let (server, addr) = server(&runtime, 1 << 20, H2_SHARE);
     let mut h2 = H2::new(addr);
 
-    // A whole share, then a byte with the end of the stream: the carrier
+    // Most of a share, which is held with the request's head, then the
+    // rest of it and a byte more with the end of the stream: the carrier
     // hands the body on whole, and it could never be held while its blob
     // is stored.
     h2.upload(1);
-    h2.body(1, H2_SHARE, false);
-    h2.data(1, b"x", true);
+    h2.body(1, H2_SHARE - HEAD, false);
+    h2.data(1, &[b'x'; HEAD + 1], true);
     let refused = h2.response(1);
     assert_eq!(refused.status, 413, "{refused:?}");
     no_retry(&refused);
@@ -701,7 +712,9 @@ fn over_http2_a_body_that_fits_the_share_but_finds_no_room_while_it_arrives_is_a
     // Most of the share is held by a part of one upload.
     h2.upload(1);
     h2.body(1, 30_000, false);
-    wait_for("a part held", || server.memory_held() == 30_000);
+    wait_for("a part held", || {
+        parts_held(server.memory_held(), 1, 30_000)
+    });
 
     // A part of another, which fits a share but not what is left of it:
     // the carrier refuses it while it arrives, for now.

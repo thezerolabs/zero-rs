@@ -567,8 +567,11 @@ fn a_body_is_handed_to_the_handler_with_the_charge_that_holds_it() {
 #[test]
 fn bodies_past_the_memory_budget_are_refused_until_others_end() {
     // Eight connections with bodies arriving, and room for four of them.
-    let budget = Budget::new(4 * 40_000 + 1000);
+    // Each holds the head of its request and 40,000 bytes of its content.
+    let budget = Budget::new(4 * 41_000);
     let mut started: Vec<(Harness, StreamId)> = (0..8).map(|_| part_upload(&budget)).collect();
+    let part = budget.used() / 4;
+    assert!((40_000..41_000).contains(&part), "{part} bytes for each");
     for (i, (h, stream)) in started.iter_mut().enumerate() {
         let inbox = h.read(*stream);
         if i < 4 {
@@ -584,7 +587,7 @@ fn bodies_past_the_memory_budget_are_refused_until_others_end() {
         }
         h.expect_open();
     }
-    assert_eq!(budget.used(), 4 * 40_000);
+    assert_eq!(budget.used(), 4 * part);
     assert!(started.iter().all(|(h, _)| h.script().requests.is_empty()));
 
     // A request that arrives whole is handed on at once, and holds nothing
@@ -595,13 +598,13 @@ fn bodies_past_the_memory_budget_are_refused_until_others_end() {
     bytes.extend(data(&[b'y'; 2000]));
     end_with(h, whole, &bytes);
     assert_eq!(h.reply(whole).text(), "hello");
-    assert_eq!(budget.used(), 4 * 40_000);
+    assert_eq!(budget.used(), 4 * part);
 
     // A body that is complete goes to the handler, and its part is free.
     let (h, stream) = &mut started[0];
     end_with(h, *stream, &[b'x'; 10_000]);
     assert_eq!(h.reply(*stream).text(), "hello");
-    assert_eq!(budget.used(), 3 * 40_000);
+    assert_eq!(budget.used(), 3 * part);
     // Connections that end give back what they held, and then the parts
     // that were refused fit.
     started.drain(..4).for_each(drop);
@@ -616,12 +619,12 @@ fn bodies_past_the_memory_budget_are_refused_until_others_end() {
         assert_eq!(h.read(stream).bytes, b"");
         streams.push(stream);
     }
-    assert_eq!(budget.used(), 4 * 40_000);
+    assert_eq!(budget.used(), 4 * part);
     // So does a stream the client resets.
     let (h, _) = &mut started[0];
     h.client.reset(streams[0], H3_REQUEST_CANCELLED);
     h.drive();
-    assert_eq!(budget.used(), 3 * 40_000);
+    assert_eq!(budget.used(), 3 * part);
 }
 
 #[test]
@@ -663,4 +666,63 @@ fn output_past_the_memory_budget_is_given_up_until_clients_take_it() {
         assert_eq!(h.resets(stream), []);
     }
     assert_eq!(budget.used(), held);
+}
+
+/// The header section of a POST with 60 fields of a thousand bytes each,
+/// about 60 KB in all, with no body yet.
+fn large_head() -> Vec<u8> {
+    let names: Vec<String> = (0..60).map(|n| format!("x-pad-{n:02}")).collect();
+    let pad = "p".repeat(1000);
+    let extra: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), &pad[..])).collect();
+    request("POST", "/hello", &extra)
+}
+
+#[test]
+fn request_heads_kept_while_their_requests_arrive_are_charged_to_the_memory_budget() {
+    let budget = Budget::new(64 << 20);
+    // Room for one more partial request than the heads take.
+    let mut h = Harness::with(H3Config {
+        max_request_streams: 129,
+        max_partial_requests: 129,
+        ..H3Config::default()
+    });
+    h.gateway.budget = budget.clone();
+    let head = large_head();
+    let streams: Vec<StreamId> = (0..128).map(|_| h.begin(&head)).collect();
+    h.expect_open();
+    let used = budget.used();
+    assert!(used >= 128 * 60_000, "{used} bytes charged for 128 heads");
+    // A header section that is still arriving is counted as it comes.
+    let mut part = int(frame::HEADERS);
+    part.extend(int(60_000));
+    part.extend([b'h'; 30_000]);
+    let arriving = h.begin(&part);
+    assert!(budget.used() >= used + 30_000, "{}", budget.used());
+    // What they held goes back when they end.
+    h.client.reset(arriving, H3_REQUEST_CANCELLED);
+    for stream in streams {
+        h.client.reset(stream, H3_REQUEST_CANCELLED);
+    }
+    h.drive();
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn request_heads_past_the_memory_budget_are_refused() {
+    // Room for about four of the heads.
+    let budget = Budget::new(4 * 64_000);
+    let mut h = Harness::new();
+    h.gateway.budget = budget.clone();
+    let head = large_head();
+    let streams: Vec<StreamId> = (0..8).map(|_| h.begin(&head)).collect();
+    let refused = streams
+        .iter()
+        .filter(|&&stream| {
+            let inbox = h.read(stream);
+            inbox.tail == Tail::Finished && message(&inbox.bytes).status == 503
+        })
+        .count();
+    assert!(refused >= 4, "{refused} of 8 heads refused");
+    assert!(budget.used() <= 4 * 64_000);
+    h.expect_open();
 }

@@ -901,7 +901,8 @@ pub struct ServerConfig {
     pub max_connections_per_address: Option<usize>,
     /// The most bytes the connections may hold together for their clients,
     /// across every edge: the bodies of requests still arriving, uploads
-    /// among them, WebSocket messages and MQTT packets still arriving, the
+    /// among them, and the heads kept with them, HTTP/3 header sections
+    /// still arriving, WebSocket messages and MQTT packets still arriving, the
     /// content of mail being received, and output waiting for clients that
     /// read slowly. What would take the total past it is refused in its
     /// protocol's words: a request whose body is arriving is answered 503,

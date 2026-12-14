@@ -226,15 +226,15 @@ impl Stream {
         }
     }
 
-    /// The bytes the stream holds for the client: the part of a request
-    /// body that has arrived, tunnel data the handler has not taken yet,
-    /// and output that waits to be sent.
+    /// The bytes the stream holds for the client: the head of a request
+    /// kept while its body arrives and the part of the body that has, tunnel
+    /// data the handler has not taken yet, and output that waits to be
+    /// sent.
     fn holds(&self) -> usize {
-        let body = self
-            .incoming
-            .as_ref()
-            .map_or(0, |incoming| incoming.body.len());
-        body + self.held.len() + self.queued
+        let request = self.incoming.as_ref().map_or(0, |incoming| {
+            incoming.request.head_bytes() + incoming.body.len()
+        });
+        request + self.held.len() + self.queued
     }
 
     /// Whether anything waits to be sent.

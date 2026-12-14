@@ -39,6 +39,16 @@ fn h3_server(runtime: &Runtime<Ledger>) -> Server {
         .unwrap()
 }
 
+/// The most the head of a request kept while its body arrives is charged
+/// in these tests, beside the body.
+const HEAD: usize = 1024;
+
+/// Whether `held` is what `n` requests hold while their bodies arrive:
+/// `part` bytes of body each, and the head of each.
+fn parts_held(held: usize, n: usize, part: usize) -> bool {
+    held >= n * part && held < n * (part + HEAD)
+}
+
 /// One response.
 #[derive(Debug, Default)]
 struct Response {
@@ -984,7 +994,9 @@ fn the_streams_of_one_http3_connection_add_up_against_its_share() {
     // of its own.
     let mut h3 = H3::connect(addr);
     let held: Vec<u64> = (0..3).map(|_| h3.start("/blobs", &[b'x'; PART])).collect();
-    h3.until("three parts held", |_| server.memory_held() == 3 * PART);
+    h3.until("three parts held", |_| {
+        parts_held(server.memory_held(), 3, PART)
+    });
     assert_eq!(server.memory_refused().share, 0);
 
     // The part of a fourth would take the connection past its share: that
@@ -996,14 +1008,16 @@ fn the_streams_of_one_http3_connection_add_up_against_its_share() {
     assert!(counted.share >= 1, "{counted:?}");
     assert_eq!((counted.full, counted.replies), (0, 0), "{counted:?}");
     h3.until("the answer to be sent", |_| {
-        server.memory_held() == 3 * PART
+        parts_held(server.memory_held(), 3, PART)
     });
 
     // A second connection holds a part of its own meanwhile, so the two
     // hold more than one share between them, and its upload is stored.
     let mut other = H3::connect(addr);
     let part = other.start("/blobs", &[b'y'; PART]);
-    other.until("four parts held", |_| server.memory_held() == 4 * PART);
+    other.until("four parts held", |_| {
+        parts_held(server.memory_held(), 4, PART)
+    });
     other.end(part);
     let stored = other.response(part);
     assert_eq!(stored.status, 201, "{stored:?}");
@@ -1145,7 +1159,9 @@ fn an_http3_body_that_fits_the_share_but_finds_no_room_while_it_arrives_is_answe
     let (runtime, server, addr) = shared_upload_server(SHARE);
     let mut h3 = H3::connect(addr);
     let held = h3.start("/blobs", &[b'x'; 30_000]);
-    h3.until("a part held", |_| server.memory_held() == 30_000);
+    h3.until("a part held", |_| {
+        parts_held(server.memory_held(), 1, 30_000)
+    });
 
     // A part of another, which fits a share but not what is left of it.
     let refused = h3.start("/blobs", &[b'x'; 15_000]);

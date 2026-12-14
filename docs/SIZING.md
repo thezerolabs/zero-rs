@@ -160,13 +160,20 @@ exchange inflated idle RSS by more than 20×–160× (`261,874 B` plain after
 
 HTTP/2 and HTTP/3 carriers buffer a full request body before dispatching it to
 the application handler (bounded per connection by `connection_share` and
-across the server by `memory_budget`). For `C_up` concurrent uploads of average
-size `B_up`:
+across the server by `memory_budget`). The head of each such request is kept
+too, and charged with its body: its method, path, authority and header fields,
+plus `64 B` for each field the list has room for (`HttpRequest::head_bytes`).
+For `C_up` concurrent uploads of average size `B_up` with heads of `H_up`:
 
 ```text
-M_budget >= C_up * B_up + M_reply_slack
-M_share  >= max_allowed_upload_bytes
+M_budget >= C_up * (B_up + H_up) + M_reply_slack
+M_share  >= max_allowed_upload_bytes + H_up
 ```
+
+What is not charged is bounded per connection: one header block arriving at a
+time, at most `H2Config::max_header_block_size` (`64 KiB`) on HTTP/2, and the
+part of a packet the TCP reader holds (`64 KiB`). HTTP/3 charges the part of a
+HEADERS frame that has arrived as it arrives.
 
 On public-facing servers where one slow client must not monopolize the budget,
 lower `ServerConfig::connection_share` explicitly from its `~128 MiB` default

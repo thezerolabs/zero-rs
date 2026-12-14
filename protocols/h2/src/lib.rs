@@ -65,9 +65,13 @@
 //!   deadline on only by the time they are worth at that rate, and a frame
 //!   that carries none of a response or a body pushes on none.
 //! * What a stream holds for the client is charged to the server's budget
-//!   that [`Dispatch`](zr_gateway::Dispatch) gives: the part of a request
-//!   body that has arrived and tunnel data the handler has not taken, as
-//!   each DATA frame comes, and output, after each attempt to send it. When
+//!   that [`Dispatch`](zr_gateway::Dispatch) gives: the head of a request
+//!   whose body is still to come, from its header block on, counted by
+//!   [`HttpRequest::head_bytes`](zr_http::HttpRequest::head_bytes), the part
+//!   of the body that has arrived and tunnel data the handler has not
+//!   taken, as each DATA frame comes, and output, after each attempt to send
+//!   it. The one header block a connection may have arriving at a time, of
+//!   at most [`H2Config::max_header_block_size`], is not charged. When
 //!   there is no room, a request whose body is arriving is answered 503,
 //!   with `retry-after: 1` and `zr-retry-after-ms: 1000`, and a stream whose
 //!   output or tunnel data does not fit is reset with CANCEL. The limit on a

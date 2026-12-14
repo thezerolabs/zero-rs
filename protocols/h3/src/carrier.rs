@@ -209,11 +209,17 @@ impl Exchange {
         }
     }
 
-    /// The bytes the stream holds for the client: the content of a request
-    /// that is still arriving, what was read for a tunnel the handler has not
-    /// accepted yet, and output the connection has not taken.
+    /// The bytes the stream holds for the client: the part of a HEADERS
+    /// frame that has arrived, the head of a request kept while its body
+    /// arrives, the content of a request that is still arriving, what was
+    /// read for a tunnel the handler has not accepted yet, and output the
+    /// connection has not taken.
     fn holds(&self) -> usize {
-        self.body.len() + self.held.len() + self.pending
+        let head = self
+            .head
+            .as_ref()
+            .map_or(0, |head| head.request.head_bytes());
+        self.block.len() + head + self.body.len() + self.held.len() + self.pending
     }
 
     /// Whether the request is still arriving.
@@ -958,7 +964,8 @@ impl<H: HttpHandler> H3Carrier<H> {
     }
 
     /// Charges the server's budget for what a request stream holds until
-    /// more arrives: the content of a request that is still arriving, and
+    /// more arrives: the part of a header section that has arrived, the
+    /// head of a request whose content is still arriving, that content, and
     /// what was read for a tunnel the handler has not accepted. A request
     /// that does not fit is answered 503, with a second to wait before it is
     /// sent again: its content is within the budget's limit, which caps the
@@ -1189,12 +1196,15 @@ impl<H: HttpHandler> H3Carrier<H> {
                 // The content goes to the handler now, so the stream holds
                 // it no more: its charge goes with the content, unless the
                 // stream keeps charging output of its own.
-                let charge = if x.holds() == 0 {
+                let mut charge = if x.holds() == 0 {
                     std::mem::take(&mut x.charge)
                 } else {
                     x.charge.shrink(x.holds());
                     Charge::new()
                 };
+                // The head was charged while the content arrived; what goes
+                // with the content is the charge for the content alone.
+                charge.shrink(body.len());
                 if head.content_length.is_some_and(|n| n != body.len() as u64) {
                     self.abandon_for_client(conn, gateway, id, H3_MESSAGE_ERROR);
                     return Ok(());

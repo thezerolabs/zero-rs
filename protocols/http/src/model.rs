@@ -147,6 +147,33 @@ impl HttpRequest {
         }
     }
 
+    /// The bytes the request's head holds while it is kept, as a carrier
+    /// charges them to the memory budget: those of its method, scheme,
+    /// authority, path, query and protocol, the name and value of each
+    /// header field, and the room the list keeps for each field it could
+    /// hold. The body is not counted. A field costs its room in the list
+    /// even where its name and value cost nothing of their own, as one
+    /// taken from a static table does, so a list of many small fields is
+    /// counted for what it holds.
+    pub fn head_bytes(&self) -> usize {
+        let parts = [
+            &self.method,
+            &self.scheme,
+            &self.authority,
+            &self.path,
+            &self.query,
+            &self.protocol,
+        ];
+        let fields: usize = self
+            .headers
+            .fields
+            .iter()
+            .map(|(name, value)| name.len() + value.len())
+            .sum();
+        let room = self.headers.fields.capacity() * size_of::<(Bytes, Bytes)>();
+        parts.iter().map(|part| part.len()).sum::<usize>() + fields + room
+    }
+
     /// The method as text.
     pub fn method_str(&self) -> &str {
         std::str::from_utf8(&self.method).unwrap_or("")

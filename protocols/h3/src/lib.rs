@@ -87,10 +87,12 @@
 //!   its stream reset with `H3_REQUEST_CANCELLED`, and the handler is told
 //!   through `stream_closed`.
 //! * What a stream holds when the carrier stops reading or writing it, the
-//!   content of a request that is still arriving, what was read for a
-//!   tunnel the handler has not accepted and output the connection has not
-//!   taken, is charged to the server's budget that
-//!   [`Dispatch`](zr_gateway::Dispatch) gives. When there is no room, a
+//!   part of a header section that has arrived, the head of a request whose
+//!   content is still arriving, counted by
+//!   [`HttpRequest::head_bytes`](zr_http::HttpRequest::head_bytes), that
+//!   content, what was read for a tunnel the handler has not accepted and
+//!   output the connection has not taken, is charged to the server's budget
+//!   that [`Dispatch`](zr_gateway::Dispatch) gives. When there is no room, a
 //!   request that is still arriving is answered 503, with `retry-after: 1`
 //!   and `zr-retry-after-ms: 1000`, and any other exchange has its stream
 //!   reset with `H3_REQUEST_CANCELLED`. A request that arrives whole and a
