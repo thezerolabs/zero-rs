@@ -408,14 +408,24 @@ Embedded callers access additional counters not emitted on `GET /metrics`:
 - **`DeltaSyncStats`** (`DeltaSyncSession::stats`, for an application that
   drives delta sync itself; no program of the project does yet): besides the
   record, batch and refusal counts,
-  - `cursors_unproven`: batch cursors that named an origin, or a sequence of
-    one, that no record of the sender's wave covered. Such a cursor does not
-    move the session's own cursor: it is kept for the sender's link and told
-    back to that sender only, so another peer is still asked for the
-    origin's records. It rises in normal use when a sender's compactor
-    removes every record of an origin from a wave; a steady rise from one
-    peer for origins it has no records of means that peer sends cursors it
-    cannot back.
+  - `cursors_unproven`: batch cursors that went past the records the session
+    holds of their origin. The session's own cursor for an origin says how
+    far it holds every record of that origin, whichever peer sent them: a
+    record moves it only when it is the next one, and a batch cursor only
+    over records the session holds, or all the way for the sender's own
+    origin on a link that carries every scope the session syncs. The part
+    of a cursor past that is kept for the sender's link and told back to
+    that sender only, so another peer is still asked for the origin's
+    records, and so is a peer of another scope. It rises in normal use when
+    a sender's compactor removes records of an origin from a wave, and for
+    an origin whose records come through a peer that is not that origin and
+    that writes records outside the session's scope; a
+    steady rise from one peer for origins it has no records of means that
+    peer sends cursors it cannot back. A record that comes again through
+    another peer after the duplicate set (`DeltaSyncConfig::dedup_capacity`)
+    has let it go is committed again if the session's own cursor stopped
+    below it, which last-write-wins settles. A hello that agrees another
+    scope with a peer clears what that peer said of its cursors.
   - `peer_cursors_dropped`: cursors dropped because the maps the session
     keeps for one peer already held `DeltaSyncConfig::max_peer_cursors`
     origins (default 65,536). While it rises, the session goes on sending
