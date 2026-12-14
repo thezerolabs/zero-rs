@@ -963,3 +963,33 @@ fn every_required_runbook_procedure_has_a_heading() {
         );
     }
 }
+
+#[test]
+fn the_documented_worst_case_for_quic_memory_follows_the_defaults() {
+    let Some(root) = workspace_root() else {
+        return;
+    };
+    let sizing = read_workspace(root, "docs/SIZING.md");
+    let quic = zero_rs_server::ServerConfig::default().quic;
+    let each = quic.receive_window + quic.send_window;
+    let worst = quic.max_connections as u64 * each;
+    for figure in [
+        format!("`{} MiB`", each >> 20),
+        format!("`{} GiB`", worst >> 30),
+        "quic.max_connections".to_string(),
+        "M_quic".to_string(),
+    ] {
+        assert!(
+            sizing.contains(&figure),
+            "docs/SIZING.md does not give the worst case for QUIC memory: {figure} is missing"
+        );
+    }
+    let config = read_workspace(root, "crates/server/src/config.rs");
+    assert!(
+        config.contains(&format!(
+            "up to {} GiB for one listener on one edge",
+            worst >> 30
+        )),
+        "the documentation of memory_budget does not say what QUIC may hold beside it"
+    );
+}

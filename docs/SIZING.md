@@ -200,6 +200,33 @@ On public-facing servers where one slow client must not monopolize the budget,
 lower `ServerConfig::connection_share` explicitly from its `~128 MiB` default
 to your application's actual maximum request size plus framing headroom.
 
+
+### QUIC memory
+
+What QUIC holds for an HTTP/3 connection is outside `memory_budget`. Its
+windows bound it for each connection: `ServerConfig::quic.receive_window` of
+data the client sent ahead of the server's reading, and `quic.send_window` of
+data sent and not yet acknowledged. Each HTTP/3 listener on each edge holds up
+to `quic.max_connections` connections, handshakes included, within
+`ServerConfig::max_connections`. The worst case is:
+
+```text
+M_quic = E * L_h3 * quic.max_connections * (quic.receive_window + quic.send_window)
+```
+
+| Settings | Per connection | Worst case for one listener on one edge |
+|---|---|---|
+| Defaults (`65,536` connections, `1 MiB` + `1 MiB`) | `2 MiB` | `128 GiB` |
+| `max_connections = 2,048`, `256 KiB` + `256 KiB` | `512 KiB` | `1 GiB` |
+| `max_connections = 512`, defaults otherwise | `2 MiB` | `1 GiB` |
+
+The defaults do not fit next to a `1 GiB` budget: a server that listens for
+HTTP/3 sets `quic.max_connections`, the windows, or both, so that `M_quic`
+fits the memory it has beside `M_budget`, and sets
+`max_connections_per_address`. A client must finish its handshake before it
+counts against its address; one that sends data the server cannot deliver
+holds up to its windows until it is closed (`quic.idle_timeout`, `30 s`).
+
 ---
 
 ## Processors

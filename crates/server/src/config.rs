@@ -927,8 +927,16 @@ pub struct ServerConfig {
     /// account of these buffers themselves. Where they find no room they
     /// are held all the same, within the link's limits, and that part of
     /// them is not counted (DX11112). What QUIC holds for an HTTP/3
-    /// connection is not counted either; the windows in
-    /// [`ServerConfig::quic`] bound it (DX11114). The default is 1 GiB.
+    /// connection is not counted either. The windows in
+    /// [`ServerConfig::quic`] bound it for each connection, its
+    /// `receive_window` and `send_window`, 1 MiB each by default, and each
+    /// HTTP/3 listener on each edge holds up to its `max_connections`,
+    /// 65,536 by default: up to 128 GiB for one listener on one edge, far
+    /// past this budget. A server that listens for HTTP/3 lowers
+    /// `quic.max_connections` or the windows until edges × HTTP/3 listeners
+    /// × `max_connections` × (`receive_window` + `send_window`) fits the
+    /// memory it has beside the budget (docs/SIZING.md, "QUIC memory").
+    /// The default is 1 GiB.
     pub memory_budget: usize,
     /// The most of [`ServerConfig::memory_budget`] one connection may hold,
     /// in bytes: its share. Everything a connection is charged counts
