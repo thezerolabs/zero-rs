@@ -116,7 +116,11 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   when the directory is made, in one write, and never change: a runtime
   opened with another number is refused, one opened with another partition
   rule is refused naming both rules, and so is a replica given another seed,
-  by name, with the fingerprints of both seeds. Directories created before
+  by name, with the fingerprints of both seeds. If `partitions` is missing
+  or is not a regular file in a directory that already holds runtime data
+  (`p<NNNN>`, `runs`, or `runs.tmp`), startup refuses with
+  `StoreError::Corrupt` without writing a new `partitions` file or drawing a
+  new seed (D-041-1). Directories created before
   partition rules existed default to `WholeKey` and keep their `partitions`
   file unchanged. Under `Prefix { separator, fields }` (`fields` in `1..=4`),
   the bytes before the `fields`-th separator (or the whole key when fewer

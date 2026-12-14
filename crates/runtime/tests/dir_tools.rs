@@ -16,10 +16,10 @@ use zero_rs_runtime::dir_tools::{
     BackupManifest, BackupOptions, DropPreparedOptions, PartitionKind, VerifyOptions, backup_dir,
     drop_prepared_above_gap, restore_dir, verify_dir,
 };
-use zero_rs_runtime::{DirStorage, Outcome, Runtime};
+use zero_rs_runtime::{DirStorage, Outcome, Runtime, RuntimeError};
 use zr_base::crc32c;
 use zr_blob::{BlobConfig, FileBlobStore};
-use zr_core::{BlobStore, Log, Lsn, Records, ViewBatch, ViewStore};
+use zr_core::{BlobStore, Log, Lsn, Records, StoreError, ViewBatch, ViewStore};
 use zr_io::{Dir, ReadOnlyDir, StdDir, StdOptions};
 use zr_store::batches::{BATCH_AT, BatchStore, DOUBT_MARK, batch_file};
 use zr_store::segments::{PARK_DIR, SegmentStore, Shape};
@@ -1380,4 +1380,116 @@ fn prefix_partition_rule_survives_verify_backup_and_restore() {
         other => panic!("unexpected answer: {other:?}"),
     }
     reopened.shutdown();
+}
+
+#[test]
+fn start_refuses_missing_partitions_file_beside_existing_data() {
+    let tmp = TempDir::new("missing-partitions");
+
+    for initial_partitions in [1u32, 4] {
+        let data = tmp.path().join(format!("data-{initial_partitions}"));
+        let rt = Runtime::builder(Ledger)
+            .partitions(initial_partitions)
+            .dir(&data)
+            .start()
+            .unwrap();
+        let h = rt.handle();
+        for acct in ["alice", "bob", "carol", "dave", "erin", "frank"] {
+            match h.command(acct, Command::Deposit(10)).wait() {
+                Outcome::Accepted { .. } => {}
+                other => panic!("unexpected deposit outcome for {acct}: {other:?}"),
+            }
+        }
+        rt.shutdown();
+
+        fs::remove_file(data.join("partitions")).unwrap();
+
+        let alt_partitions = if initial_partitions == 1 { 4 } else { 1 };
+        for requested in [initial_partitions, alt_partitions] {
+            match Runtime::builder(Ledger)
+                .partitions(requested)
+                .dir(&data)
+                .start()
+            {
+                Err(RuntimeError::Storage(StoreError::Corrupt(msg))) => {
+                    assert!(msg.contains("partitions"), "{msg}");
+                }
+                Ok(rt) => {
+                    rt.shutdown();
+                    panic!(
+                        "unexpectedly started on data-{initial_partitions} without partitions \
+                         (requested {requested})"
+                    );
+                }
+                Err(other) => panic!("expected Corrupt storage error, got {other:?}"),
+            }
+            assert!(
+                fs::symlink_metadata(data.join("partitions")).is_err(),
+                "refused start must not write a new partitions file"
+            );
+        }
+
+        // A dangling symlink at `partitions` must also be refused without overwriting it.
+        symlink("nonexistent-partitions-target", data.join("partitions")).unwrap();
+        match Runtime::builder(Ledger)
+            .partitions(initial_partitions)
+            .dir(&data)
+            .start()
+        {
+            Err(RuntimeError::Storage(StoreError::Corrupt(msg))) => {
+                assert!(msg.contains("partitions"), "{msg}");
+            }
+            Ok(rt) => {
+                rt.shutdown();
+                panic!("unexpectedly started with dangling symlink at partitions");
+            }
+            Err(other) => panic!("expected Corrupt storage error, got {other:?}"),
+        }
+        assert!(
+            fs::symlink_metadata(data.join("partitions"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "dangling symlink at partitions must not be replaced"
+        );
+    }
+
+    // A non-regular directory entry at `partitions` in an otherwise empty directory is refused.
+    let dir_entry = tmp.path().join("partitions-is-dir");
+    fs::create_dir_all(dir_entry.join("partitions")).unwrap();
+    match Runtime::builder(Ledger)
+        .partitions(2)
+        .dir(&dir_entry)
+        .start()
+    {
+        Err(RuntimeError::Storage(StoreError::Corrupt(msg))) => {
+            assert!(msg.contains("partitions"), "{msg}");
+        }
+        Ok(rt) => {
+            rt.shutdown();
+            panic!("unexpectedly started when partitions is a directory");
+        }
+        Err(other) => panic!("expected Corrupt storage error, got {other:?}"),
+    }
+
+    // Legitimate pre-created companion entries on a brand-new directory still start cleanly.
+    let fresh = tmp.path().join("fresh-precreated");
+    for subdir in ["blobs", "views", "sink"] {
+        fs::create_dir_all(fresh.join(subdir)).unwrap();
+    }
+    for file in [
+        "fleet.block",
+        "fleet.block.1",
+        "fleet.hints",
+        "partitions.tmp",
+    ] {
+        fs::write(fresh.join(file), b"pre-existing").unwrap();
+    }
+    let rt = Runtime::builder(Ledger)
+        .partitions(2)
+        .dir(&fresh)
+        .start()
+        .unwrap();
+    assert!(fresh.join("partitions").is_file());
+    rt.shutdown();
 }
