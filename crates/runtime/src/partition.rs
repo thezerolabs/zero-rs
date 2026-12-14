@@ -6,6 +6,7 @@
 //! for a while and then sleeps until a sender wakes it.
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{Ordering, fence};
@@ -42,6 +43,14 @@ struct MountedResident {
     ring_watches_fd: bool,
 }
 
+/// The subscribes of one token that the fair queue or priority admission
+/// holds, and the unsubscribes and drops of that token that came after the
+/// first of them, in the order they came.
+struct StagedSubscribe<A: App> {
+    subscribes: u32,
+    ends: Vec<Request<A>>,
+}
+
 /// How long the thread sleeps at a time while a write is on its way to the
 /// disk, in a log whose wait the thread's bell cannot end, and nothing else
 /// is happening.
@@ -61,6 +70,11 @@ pub(crate) struct Partition<A: App, H: Hooks<A>> {
     /// Optional priority admission controller separating live online traffic
     /// from capped background catch-up work (`<= background_ceiling_pct`).
     priority_admission: Option<PriorityAdmissionController<Request<A>>>,
+    /// Under the fair queue or priority admission: the subscribes they hold
+    /// and have not handed to the engine, by token, each with the
+    /// unsubscribes and drops of its token that are to follow it in. See
+    /// [`Partition::take_end`].
+    staged_subscribes: HashMap<Token<A>, StagedSubscribe<A>>,
     /// Edges that were given something this turn and must be woken.
     touched: Vec<u32>,
     /// The edge request being decided (edge, generation, conn, request, arrival
@@ -196,6 +210,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             rx,
             drr,
             priority_admission,
+            staged_subscribes: HashMap::new(),
             touched: Vec::new(),
             current: None,
             taken: 0,
@@ -810,6 +825,9 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                     let Some(request) = self.rx.pop() else { break };
                     pulled += 1;
                     embedded += usize::from(from_embedding(&request));
+                    let Some((request, subscribe)) = self.take_end(request, &mut intake_now) else {
+                        continue;
+                    };
                     let ns = request_namespace(&request);
                     let class = request_admission_class(&request);
                     let admit_res = self
@@ -817,10 +835,13 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                         .as_mut()
                         .expect("priority_admission checked Some")
                         .admit_tagged(class, ns, request);
-                    if let Err(err) = admit_res {
-                        let refusal = err.to_refusal(self.shared.cfg.engine.retry_after_ms);
-                        self.refuse(err.into_item(), refusal);
-                        worked = true;
+                    match admit_res {
+                        Ok(()) => self.staged(subscribe),
+                        Err(err) => {
+                            let refusal = err.to_refusal(self.shared.cfg.engine.retry_after_ms);
+                            self.refuse(err.into_item(), refusal);
+                            worked = true;
+                        }
                     }
                 }
                 if pulled > 0 {
@@ -843,6 +864,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                         else {
                             break;
                         };
+                        let ends = self.unstage(&request);
                         #[cfg(feature = "latency-breakdown")]
                         self.stamp_dequeue_partition(&request);
                         if self.shared.parts[self.id as usize].taken() > self.sent_by_time {
@@ -851,6 +873,9 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                         }
                         self.offer(request, &mut intake_now);
                         taken += 1;
+                        for end in ends {
+                            self.offer_end(end, &mut intake_now);
+                        }
                     }
                     let _report = self
                         .priority_admission
@@ -867,16 +892,23 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                     let Some(request) = self.rx.pop() else { break };
                     pulled += 1;
                     embedded += usize::from(from_embedding(&request));
+                    let Some((request, subscribe)) = self.take_end(request, &mut intake_now) else {
+                        continue;
+                    };
                     let ns = request_namespace(&request);
                     let push_res = self
                         .drr
                         .as_mut()
                         .expect("drr checked Some")
                         .push(TaggedCommand::new(ns, request));
-                    if let Err(err) = push_res {
-                        let refusal = Refusal::overloaded(self.shared.cfg.engine.retry_after_ms);
-                        self.refuse(err.into_item(), refusal);
-                        worked = true;
+                    match push_res {
+                        Ok(()) => self.staged(subscribe),
+                        Err(err) => {
+                            let refusal =
+                                Refusal::overloaded(self.shared.cfg.engine.retry_after_ms);
+                            self.refuse(err.into_item(), refusal);
+                            worked = true;
+                        }
                     }
                 }
                 if pulled > 0 {
@@ -887,6 +919,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                         break;
                     };
                     let request = tagged.item;
+                    let ends = self.unstage(&request);
                     #[cfg(feature = "latency-breakdown")]
                     self.stamp_dequeue_partition(&request);
                     if self.shared.parts[self.id as usize].taken() > self.sent_by_time {
@@ -895,6 +928,9 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                     }
                     self.offer(request, &mut intake_now);
                     taken += 1;
+                    for end in ends {
+                        self.offer_end(end, &mut intake_now);
+                    }
                 }
                 self.arriving |= appending && (pulled > 0 || taken > 0);
                 worked |= pulled > 0 || taken > 0;
@@ -1102,6 +1138,80 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             }
         }
         any
+    }
+
+    /// Under the fair queue or priority admission, takes an unsubscribe or a
+    /// drop just pulled from the queue instead of staging it, and gives back
+    /// any other request, to be staged, with its token if it is a subscribe.
+    ///
+    /// An unsubscribe or a drop can only reduce work, so it is never refused
+    /// or let go for want of room in the staging queues (D148, D150). It goes
+    /// to the engine at once, unless a subscribe of its token is staged
+    /// still: then it waits to follow the last such subscribe in, so that the
+    /// engine never gets it before the subscribe it ends, however the
+    /// staging queues order their requests. A subscribe sent after it under
+    /// the same token, which a port does not send, could only be ended by it
+    /// too early, never kept.
+    fn take_end(
+        &mut self,
+        request: Request<A>,
+        intake_now: &mut Option<Nanos>,
+    ) -> Option<(Request<A>, Option<Token<A>>)> {
+        match &request {
+            Request::Unsubscribe { to, .. } | Request::Drop { to, .. } => {
+                match self.staged_subscribes.get_mut(to) {
+                    Some(staged) => staged.ends.push(request),
+                    None => self.offer_end(request, intake_now),
+                }
+                None
+            }
+            Request::Subscribe { to, .. } => {
+                let to = to.clone();
+                Some((request, Some(to)))
+            }
+            _ => Some((request, None)),
+        }
+    }
+
+    /// Notes that the subscribe of `token`, if it is one, has been staged.
+    fn staged(&mut self, token: Option<Token<A>>) {
+        if let Some(token) = token {
+            self.staged_subscribes
+                .entry(token)
+                .or_insert_with(|| StagedSubscribe {
+                    subscribes: 0,
+                    ends: Vec::new(),
+                })
+                .subscribes += 1;
+        }
+    }
+
+    /// Called as a staged request is handed to the engine: for the last
+    /// staged subscribe of its token, gives back the unsubscribes and drops
+    /// that are to follow it in.
+    fn unstage(&mut self, request: &Request<A>) -> Vec<Request<A>> {
+        let Request::Subscribe { to, .. } = request else {
+            return Vec::new();
+        };
+        let Some(staged) = self.staged_subscribes.get_mut(to) else {
+            return Vec::new();
+        };
+        staged.subscribes -= 1;
+        if staged.subscribes > 0 {
+            return Vec::new();
+        }
+        self.staged_subscribes
+            .remove(to)
+            .map(|staged| staged.ends)
+            .unwrap_or_default()
+    }
+
+    /// Hands the engine an unsubscribe or a drop that passed the staging
+    /// queues by.
+    fn offer_end(&mut self, request: Request<A>, intake_now: &mut Option<Nanos>) {
+        #[cfg(feature = "latency-breakdown")]
+        self.stamp_dequeue_partition(&request);
+        self.offer(request, intake_now);
     }
 
     fn offer(&mut self, request: Request<A>, intake_now: &mut Option<Nanos>) {
@@ -1534,6 +1644,9 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         if let Some(pa) = &mut self.priority_admission {
             pa.drain_all(|request| left.push(request));
         }
+        for (_, staged) in self.staged_subscribes.drain() {
+            left.extend(staged.ends);
+        }
         self.rx.close(|request| left.push(request));
         for request in left {
             let refusal = Refusal::new(RefusalCode::Stopped, reason.clone());
@@ -1577,6 +1690,9 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         }
         if let Some(pa) = &mut self.priority_admission {
             pa.drain_all(|request| left.push(request));
+        }
+        for (_, staged) in self.staged_subscribes.drain() {
+            left.extend(staged.ends);
         }
         self.rx.close(|request| left.push(request));
         // Each under a guard of its own: a request that cannot be answered

@@ -45,7 +45,10 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
     is at its limit, so a client can always end a subscription (D148).
 - **A subscription whose client has gone is let go of.** If its partition's
   queue is full, the drop is kept and sent again until the queue takes it
-  (D150).
+  (D150). With the fair queue or priority admission on, a drop or an
+  unsubscribe is not staged behind their bounds: it reaches the engine
+  after the subscribe it ends and is never refused for want of room there
+  (D-L1-2).
 - **Nothing waits without a bound.** Every queue has a limit. A request that
   does not fit is refused `Overloaded`, with a hint of when to try again
   (fixed rule 7). A primary whose local archive reaches 95% of

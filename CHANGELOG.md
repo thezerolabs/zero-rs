@@ -15,6 +15,8 @@
 ### Security fixes
 
 - **`App::admit` judges every network subscribe (`zero-rs-gateway`, `zero-rs-server`, D-L1-1):** a subscribe or resume that no check named a principal for, as from a client the checks let in without a credential, is now put to `App::admit` with the empty caller instead of being put in place unjudged; only the embedding program's own `Handle::subscribe` and `Handle::subscribe_after` skip it. `ApplyCtx::end_subscriptions_for` with an empty caller now ends such subscriptions.
+- **Unsubscribes and drops keep their order under the fair queue and priority admission (`zero-rs-runtime`, D-L1-2):** with `RuntimeConfig::drr` or `RuntimeConfig::priority_admission` set, an unsubscribe or a drop now reaches the engine after the subscribe it ends, whatever namespace or class the subscribe was staged in, so the subscription ends.
+- **Unsubscribes and drops are not staged behind full queues (`zero-rs-runtime`, D-L1-2):** with `RuntimeConfig::drr` or `RuntimeConfig::priority_admission` set, an unsubscribe is no longer refused `Overloaded` while its subscription stays, and a drop is no longer let go, when the staging queues are full.
 
 ## 0.3.1 — 2026-12-09
 

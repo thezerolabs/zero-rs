@@ -514,6 +514,12 @@ pub struct RuntimeConfig {
     /// pre-allocated [`zr_base::DrrScheduler`] with zero hot-path allocations so
     /// a flooding namespace cannot starve quiet namespaces sharing the same
     /// partition.
+    ///
+    /// An unsubscribe or a drop is never staged, here or under
+    /// [`priority_admission`](Self::priority_admission): it goes to the engine
+    /// at once, or right after the subscribe it ends if that is staged still.
+    /// So it is never refused or let go for want of room, and never overtakes
+    /// its subscribe.
     pub drr: Option<DrrConfig>,
     /// Optional priority admission controller configuration capping background
     /// catch-up traffic at `<= background_ceiling_pct` (default `30%`) of each
@@ -521,7 +527,9 @@ pub struct RuntimeConfig {
     ///
     /// When `None` (the default), partitions serve requests without priority
     /// admission separation. When `Some` together with [`drr`](Self::drr), both
-    /// online and background classes use per-namespace DRR fair queuing.
+    /// online and background classes use per-namespace DRR fair queuing. An
+    /// unsubscribe or a drop is not staged in either class: see
+    /// [`drr`](Self::drr).
     pub priority_admission: Option<PriorityAdmissionConfig>,
 }
 
