@@ -2,6 +2,7 @@
 //! (`verify_archive`, `head`, `compare_heads`, `restore_each`, `restore_records`).
 
 use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::Arc;
 
@@ -11,12 +12,15 @@ use zr_io::{Dir, File};
 
 use crate::error::ArchiveError;
 use crate::format::{
-    ArchivedRecord, CutPolicy, Digest, GENESIS_DIGEST, GapSpan, MANIFEST_FILE, MANIFEST_TMP,
-    MAX_MANIFEST_BYTES, MAX_MANIFEST_GAPS, MAX_MANIFEST_SEGMENTS, MAX_RECORD_BYTES, Manifest,
-    PART_EXT, RECORD_HEADER_LEN, SEGMENT_EXT, SEGMENT_HEADER_LEN, SEGMENT_OVERHEAD_LEN,
-    SEGMENT_PREFIX, SEGMENT_TRAILER_LEN, STREAM_READ_BUF_LEN, SegmentHeader, SegmentMeta,
-    VerifiedSegment, decode_manifest, encode_manifest, encode_record_header, encode_segment_header,
-    encode_trailer_prefix, part_file_name, read_exact_len_file, read_whole_bounded,
+    ACTIVE_MANIFEST_MAX_SEGMENTS, ArchivedRecord, CutPolicy, Digest, GENESIS_DIGEST, GapSpan,
+    MANIFEST_FILE, MANIFEST_PAGE_MAX_SEGMENTS, MANIFEST_PAGE_TMP, MANIFEST_TMP, MAX_MANIFEST_BYTES,
+    MAX_MANIFEST_GAPS, MAX_MANIFEST_PAGE_BYTES, MAX_MANIFEST_SEGMENTS, MAX_RECORD_BYTES, Manifest,
+    ManifestPage, PART_EXT, RECORD_HEADER_LEN, SEGMENT_EXT, SEGMENT_HEADER_LEN,
+    SEGMENT_OVERHEAD_LEN, SEGMENT_PREFIX, SEGMENT_TRAILER_LEN, STREAM_READ_BUF_LEN, SealedPrefix,
+    SegmentHeader, SegmentMeta, VerifiedSegment, compute_manifest_page_chain_digest,
+    decode_manifest, decode_manifest_page, encode_manifest, encode_manifest_page,
+    encode_record_header, encode_segment_header, encode_trailer_prefix, manifest_page_file_name,
+    parse_manifest_page_file_name, part_file_name, read_exact_len_file, read_whole_bounded,
     segment_file_name, stream_verified_file_records, stream_verified_slice_records,
     verify_segment_bytes, verify_segment_file_with_buf,
 };
@@ -215,11 +219,107 @@ impl OpenSegment {
     }
 }
 
+/// Verified index entry for one sealed `mpage-<first_lsn:020>-<last_lsn:020>.zrm`
+/// page file discovered in an archive directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct VerifiedPageRef {
+    /// Canonical `mpage-<first_lsn:020>-<last_lsn:020>.zrm` file name.
+    pub file_name: String,
+    /// First record [`Lsn`] covered by this page.
+    pub first_lsn: Lsn,
+    /// Last record [`Lsn`] covered by this page.
+    pub last_lsn: Lsn,
+    /// Number of segment entries in this page (`1..=MANIFEST_PAGE_MAX_SEGMENTS`).
+    pub segment_count: u32,
+    /// Sum of `byte_len` across segments in this page marked `local == true`.
+    pub local_bytes: u64,
+    /// `first_lsn` of the preceding page, or [`Lsn::ZERO`] for the first page.
+    pub prev_page_first_lsn: Lsn,
+    /// Immutable `chain_digest` of the preceding page, or [`GENESIS_DIGEST`] for the first page.
+    pub prev_page_chain_digest: Digest,
+    /// SHA-256 digest of the segment preceding `segments[0]`, or [`GENESIS_DIGEST`] at genesis.
+    pub prev_segment_digest: Digest,
+    /// Verified immutable `chain_digest` of this page.
+    pub chain_digest: Digest,
+    /// SHA-256 digest of the last segment in this page.
+    pub last_segment_digest: Digest,
+}
+
+impl VerifiedPageRef {
+    fn from_page(file_name: String, page: &ManifestPage) -> Self {
+        let last_segment_digest = page
+            .segments
+            .last()
+            .map_or(GENESIS_DIGEST, |seg| seg.digest);
+        VerifiedPageRef {
+            file_name,
+            first_lsn: page.first_lsn,
+            last_lsn: page.last_lsn,
+            segment_count: page.segments.len() as u32,
+            local_bytes: page.local_bytes(),
+            prev_page_first_lsn: page.prev_page_first_lsn,
+            prev_page_chain_digest: page.prev_page_chain_digest,
+            prev_segment_digest: page.prev_segment_digest,
+            chain_digest: page.chain_digest,
+            last_segment_digest,
+        }
+    }
+}
+
+/// Verifies the complete sealed `mpage-*.zrm` page chain referenced by
+/// `manifest.sealed` strictly read-only, returning the verified page index in
+/// ascending [`Lsn`] order.
+pub fn verify_dir_manifest_pages(
+    dir: &dyn Dir,
+    entries: &[String],
+    manifest: &Manifest,
+) -> Result<Vec<VerifiedPageRef>, ArchiveError> {
+    let (pages, _, _) = load_verified_page_chain(dir, entries, manifest, true)?;
+    Ok(pages)
+}
+
+/// Reads and verifies one sealed [`ManifestPage`] referenced by `page_ref`
+/// against `manifest` and `page_ref.chain_digest`.
+pub fn read_dir_manifest_page(
+    dir: &dyn Dir,
+    page_ref: &VerifiedPageRef,
+    manifest: &Manifest,
+) -> Result<ManifestPage, ArchiveError> {
+    let file = dir
+        .open(&page_ref.file_name)
+        .map_err(ArchiveError::from_io)?;
+    let bytes = read_whole_bounded(file.as_ref(), MAX_MANIFEST_PAGE_BYTES, &page_ref.file_name)?;
+    drop(file);
+    let page = decode_manifest_page(&bytes)?;
+    if page.partition != manifest.partition || page.incarnation != manifest.incarnation {
+        return Err(ArchiveError::Corrupt(format!(
+            "{} identity ({}, {}) != manifest ({}, {})",
+            page_ref.file_name,
+            page.partition,
+            page.incarnation,
+            manifest.partition,
+            manifest.incarnation
+        )));
+    }
+    if page.first_lsn != page_ref.first_lsn
+        || page.last_lsn != page_ref.last_lsn
+        || page.segments.len() as u32 != page_ref.segment_count
+        || page.chain_digest != page_ref.chain_digest
+    {
+        return Err(ArchiveError::Corrupt(format!(
+            "{} metadata or chain_digest does not match verified page index",
+            page_ref.file_name
+        )));
+    }
+    Ok(page)
+}
+
 struct PreparedClose {
     trailer: [u8; SEGMENT_TRAILER_LEN],
     meta: SegmentMeta,
     next_manifest: Manifest,
-    encoded_manifest: Vec<u8>,
+    preencoded_manifest: Option<Vec<u8>>,
 }
 
 /// Fail-stop, hash-chained immutable archive for one partition stored in a
@@ -227,13 +327,16 @@ struct PreparedClose {
 ///
 /// Segments are staged in `seg-<first_lsn:020>.part`, synced, atomically
 /// renamed to `seg-<first_lsn:020>.zra`, directory-synced, and then recorded
-/// via an atomic `manifest.tmp` -> `manifest.zrm` commit. Any write, sync,
-/// rename, remove, or directory-sync error latches the archive stopped without
-/// retrying.
+/// via an atomic `manifest.tmp` -> `manifest.zrm` commit. Contiguous gap-free
+/// prefix batches automatically spill into sealed `mpage-*.zrm` page files so
+/// `manifest.zrm` stays bounded (`<= 8 KiB`) and per-close cost stays O(1) at
+/// millions of segments. Any write, sync, rename, remove, or directory-sync
+/// error latches the archive stopped without retrying.
 pub struct Archive {
     dir: Arc<dyn Dir>,
     local_max_bytes: u64,
     manifest: Manifest,
+    pages: Vec<VerifiedPageRef>,
     local_bytes: u64,
     open: Option<OpenSegment>,
     stopped: Option<String>,
@@ -242,23 +345,26 @@ pub struct Archive {
 impl Archive {
     /// Opens an existing archive directory or initializes a new empty manifest.
     ///
-    /// Validation runs strictly before any file deletion: if `manifest.zrm` is
-    /// corrupt or mismatches `config`, or if `manifest.zrm` is absent while any
-    /// `seg-*.zra` file exists, opening returns an error without removing
-    /// `manifest.tmp` or `*.part`. Once validated, leftover `*.part`,
-    /// `manifest.tmp`, and (when `manifest.zrm` exists) any unreferenced
-    /// `seg-*.zra` left by an interrupted close or local eviction are removed
-    /// and the directory is synced.
+    /// Validation runs strictly before any file deletion: if `manifest.zrm` or
+    /// any referenced `mpage-*.zrm` page is corrupt or mismatches `config`, or
+    /// if `manifest.zrm` is absent while any `seg-*.zra` or `mpage-*.zrm` file
+    /// exists, opening returns an error without removing `manifest.tmp`,
+    /// `mpage.tmp`, or `*.part`. Once validated, leftover staging files and
+    /// unreferenced `mpage-*.zrm` or `seg-*.zra` files left by an interrupted
+    /// close, page coalesce, or local eviction are removed and the directory is
+    /// synced. Legacy `0.3.1` v1 manifests with more than
+    /// [`ACTIVE_MANIFEST_MAX_SEGMENTS`] contiguous prefix segments are
+    /// automatically compacted into sealed `mpage-*.zrm` pages.
     pub fn open(dir: Arc<dyn Dir>, config: ArchiveConfig) -> Result<Self, ArchiveError> {
         config.validate()?;
         let mut entries = dir.list().map_err(ArchiveError::from_io)?;
         entries.sort();
 
-        let manifest = if dir.exists(MANIFEST_FILE).map_err(ArchiveError::from_io)? {
+        let (mut manifest, pages) = if dir.exists(MANIFEST_FILE).map_err(ArchiveError::from_io)? {
             let file = dir.open(MANIFEST_FILE).map_err(ArchiveError::from_io)?;
             let bytes = read_whole_bounded(file.as_ref(), MAX_MANIFEST_BYTES, MANIFEST_FILE)?;
             drop(file);
-            let manifest = decode_manifest(&bytes)?;
+            let mut manifest = decode_manifest(&bytes)?;
             if manifest.partition != config.partition {
                 return Err(ArchiveError::Config(format!(
                     "manifest partition {} != configured {}",
@@ -278,15 +384,38 @@ impl Archive {
                 )));
             }
 
+            let (pages, local_sealed_lsns, computed_sealed_local_bytes) =
+                load_verified_page_chain(dir.as_ref(), &entries, &manifest, false)?;
+
+            if manifest.sealed.local_bytes != computed_sealed_local_bytes {
+                manifest.sealed.local_bytes = computed_sealed_local_bytes;
+                if let Some(next_gen) = manifest.generation.checked_add(1) {
+                    manifest.generation = next_gen;
+                }
+                let encoded = encode_manifest(&manifest)?;
+                persist_manifest_raw(dir.as_ref(), &encoded).map_err(ArchiveError::from_io)?;
+            }
+
+            let referenced_pages: BTreeSet<&str> =
+                pages.iter().map(|p| p.file_name.as_str()).collect();
             let mut removed_any =
                 remove_temp_entries(dir.as_ref(), &entries).map_err(ArchiveError::from_io)?;
             for name in &entries {
-                if let Some(first_lsn) = parse_segment_file_name(name) {
-                    let keep = manifest
-                        .segments
-                        .binary_search_by_key(&first_lsn, |s| s.first_lsn)
-                        .ok()
-                        .is_some_and(|idx| manifest.segments[idx].local);
+                if parse_manifest_page_file_name(name).is_some() {
+                    if !referenced_pages.contains(name.as_str()) {
+                        dir.remove(name).map_err(ArchiveError::from_io)?;
+                        removed_any = true;
+                    }
+                } else if let Some(first_lsn) = parse_segment_file_name(name) {
+                    let keep = if first_lsn <= manifest.sealed.last_lsn {
+                        local_sealed_lsns.binary_search(&first_lsn).is_ok()
+                    } else {
+                        manifest
+                            .segments
+                            .binary_search_by_key(&first_lsn, |s| s.first_lsn)
+                            .ok()
+                            .is_some_and(|idx| manifest.segments[idx].local)
+                    };
                     if !keep {
                         dir.remove(name).map_err(ArchiveError::from_io)?;
                         removed_any = true;
@@ -296,32 +425,44 @@ impl Archive {
             if removed_any {
                 dir.sync().map_err(ArchiveError::from_io)?;
             }
-            manifest
+            (manifest, pages)
         } else {
-            if entries
-                .iter()
-                .any(|name| parse_segment_file_name(name).is_some())
-            {
+            if entries.iter().any(|name| {
+                parse_segment_file_name(name).is_some()
+                    || parse_manifest_page_file_name(name).is_some()
+            }) {
                 return Err(ArchiveError::Corrupt(
-                    "manifest.zrm is missing while closed segment files exist".into(),
+                    "manifest.zrm is missing while closed segment or manifest page files exist"
+                        .into(),
                 ));
             }
             let manifest = Manifest::empty(config.partition, config.incarnation, config.cut_policy);
             let encoded = encode_manifest(&manifest)?;
             remove_temp_entries(dir.as_ref(), &entries).map_err(ArchiveError::from_io)?;
             persist_manifest_raw(dir.as_ref(), &encoded).map_err(ArchiveError::from_io)?;
-            manifest
+            (manifest, Vec::new())
         };
 
         let local_bytes = manifest.local_bytes();
-        Ok(Archive {
+        let mut archive = Archive {
             dir,
             local_max_bytes: config.local_max_bytes,
-            manifest,
+            manifest: Manifest::empty(config.partition, config.incarnation, config.cut_policy),
+            pages,
             local_bytes,
             open: None,
             stopped: None,
-        })
+        };
+        if eligible_prefix_len(&manifest) > ACTIVE_MANIFEST_MAX_SEGMENTS
+            && let Some(next_gen) = manifest.generation.checked_add(1)
+        {
+            manifest.generation = next_gen;
+            archive.commit_manifest_with_spill(manifest, None)?;
+        } else {
+            archive.manifest = manifest;
+        }
+        archive.local_bytes = archive.manifest.local_bytes();
+        Ok(archive)
     }
 
     /// Appends one committed record payload (`RecordView` bytes) at `lsn`.
@@ -384,15 +525,12 @@ impl Archive {
             .ok_or_else(|| ArchiveError::Config("segment byte length overflow".into()))?;
 
         let close_after = next_encoded_len >= policy.max_segment_bytes;
-        let needed_segments = self
-            .manifest
-            .segments
-            .len()
-            .saturating_add(usize::from(close_before))
-            .saturating_add(1);
-        if needed_segments > MAX_MANIFEST_SEGMENTS {
+        let added_segments = usize::from(close_before).saturating_add(1);
+        if projected_inline_segments_after_spill(&self.manifest, added_segments)
+            > MAX_MANIFEST_SEGMENTS
+        {
             return Err(ArchiveError::Config(format!(
-                "manifest segment limit {MAX_MANIFEST_SEGMENTS} reached"
+                "manifest inline segment limit {MAX_MANIFEST_SEGMENTS} reached behind unfilled gap"
             )));
         }
         let closes_planned = u64::from(close_before) + u64::from(close_after);
@@ -575,8 +713,7 @@ impl Archive {
         remote: &S,
     ) -> Result<SecondCopyKey, ArchiveError> {
         self.check_stopped()?;
-        let idx = self.find_segment_index(first_lsn)?;
-        let meta = self.manifest.segments[idx];
+        let meta = self.find_segment_meta(first_lsn)?;
         if !meta.local {
             return Err(ArchiveError::Config(format!(
                 "segment starting at LSN {first_lsn} is not present locally"
@@ -618,15 +755,36 @@ impl Archive {
         }
 
         if !meta.verified_remote {
-            let mut next = self.manifest.clone();
-            next.generation = next
+            let next_gen = self
+                .manifest
                 .generation
                 .checked_add(1)
                 .ok_or_else(|| ArchiveError::Config("manifest generation overflow".into()))?;
-            next.segments[idx].verified_remote = true;
-            let encoded = encode_manifest(&next)?;
-            self.write_manifest_bytes(&encoded)?;
-            self.manifest = next;
+            if first_lsn > self.manifest.sealed.last_lsn {
+                let idx = self.find_inline_segment_index(first_lsn)?;
+                let mut next = self.manifest.clone();
+                next.generation = next_gen;
+                next.segments[idx].verified_remote = true;
+                let encoded = encode_manifest(&next)?;
+                self.write_manifest_bytes(&encoded)?;
+                self.manifest = next;
+            } else {
+                let page_idx = self.find_page_index_containing(first_lsn)?;
+                let mut page = self.load_page(page_idx)?;
+                let seg_idx = page
+                    .segments
+                    .binary_search_by_key(&first_lsn, |s| s.first_lsn)
+                    .map_err(|_| ArchiveError::NotFound(first_lsn))?;
+                page.segments[seg_idx].verified_remote = true;
+                let encoded_page = encode_manifest_page(&page)?;
+                let mut next = self.manifest.clone();
+                next.generation = next_gen;
+                let encoded_manifest = encode_manifest(&next)?;
+                let page_name = self.pages[page_idx].file_name.clone();
+                self.write_page_bytes(&page_name, &encoded_page)?;
+                self.write_manifest_bytes(&encoded_manifest)?;
+                self.manifest = next;
+            }
         }
 
         Ok(key)
@@ -637,12 +795,12 @@ impl Archive {
     ///
     /// Eviction is strictly forbidden unless `verified_remote == true` is
     /// already durably recorded via [`copy_and_verify`](Self::copy_and_verify).
-    /// To stay crash-safe, `manifest.zrm` is durably updated with `local = false`
-    /// **before** the local file is deleted and the directory is synced.
+    /// To stay crash-safe, the manifest (and any containing sealed `mpage-*.zrm`
+    /// page) is durably updated with `local = false` **before** the local file
+    /// is deleted and the directory is synced.
     pub fn evict_local(&mut self, first_lsn: Lsn) -> Result<u64, ArchiveError> {
         self.check_stopped()?;
-        let idx = self.find_segment_index(first_lsn)?;
-        let meta = self.manifest.segments[idx];
+        let meta = self.find_segment_meta(first_lsn)?;
         if !meta.verified_remote {
             return Err(ArchiveError::EvictionForbidden {
                 first_lsn,
@@ -656,15 +814,41 @@ impl Archive {
             });
         }
 
-        let mut next = self.manifest.clone();
-        next.generation = next
+        let next_gen = self
+            .manifest
             .generation
             .checked_add(1)
             .ok_or_else(|| ArchiveError::Config("manifest generation overflow".into()))?;
-        next.segments[idx].local = false;
-        let encoded = encode_manifest(&next)?;
-        self.write_manifest_bytes(&encoded)?;
-        self.manifest = next;
+
+        if first_lsn > self.manifest.sealed.last_lsn {
+            let idx = self.find_inline_segment_index(first_lsn)?;
+            let mut next = self.manifest.clone();
+            next.generation = next_gen;
+            next.segments[idx].local = false;
+            let encoded = encode_manifest(&next)?;
+            self.write_manifest_bytes(&encoded)?;
+            self.manifest = next;
+        } else {
+            let page_idx = self.find_page_index_containing(first_lsn)?;
+            let mut page = self.load_page(page_idx)?;
+            let seg_idx = page
+                .segments
+                .binary_search_by_key(&first_lsn, |s| s.first_lsn)
+                .map_err(|_| ArchiveError::NotFound(first_lsn))?;
+            page.segments[seg_idx].local = false;
+            let new_page_local_bytes = page.local_bytes();
+            let encoded_page = encode_manifest_page(&page)?;
+
+            let mut next = self.manifest.clone();
+            next.generation = next_gen;
+            next.sealed.local_bytes = next.sealed.local_bytes.saturating_sub(meta.byte_len);
+            let encoded_manifest = encode_manifest(&next)?;
+            let page_name = self.pages[page_idx].file_name.clone();
+            self.write_page_bytes(&page_name, &encoded_page)?;
+            self.pages[page_idx].local_bytes = new_page_local_bytes;
+            self.write_manifest_bytes(&encoded_manifest)?;
+            self.manifest = next;
+        }
         self.local_bytes = self.local_bytes.saturating_sub(meta.byte_len);
 
         let name = segment_file_name(first_lsn);
@@ -806,6 +990,58 @@ impl Archive {
 
         let first_lsn = verified.header.first_lsn;
         let last_lsn = verified.trailer.last_lsn;
+        if first_lsn <= self.manifest.sealed.last_lsn {
+            let page_idx = self.find_page_index_containing(first_lsn).map_err(|_| {
+                ArchiveError::RepairRejected(format!(
+                    "candidate segment at LSN {first_lsn} does not match any sealed page"
+                ))
+            })?;
+            let mut page = self.load_page(page_idx)?;
+            let seg_idx = page
+                .segments
+                .binary_search_by_key(&first_lsn, |s| s.first_lsn)
+                .map_err(|_| {
+                    ArchiveError::RepairRejected(format!(
+                        "candidate segment at LSN {first_lsn} does not match sealed manifest entry"
+                    ))
+                })?;
+            let existing = page.segments[seg_idx];
+            if !existing.matches_verified(&verified) {
+                return Err(ArchiveError::RepairRejected(format!(
+                    "candidate segment at LSN {first_lsn} does not match manifest metadata"
+                )));
+            }
+            let next_gen = self
+                .manifest
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| ArchiveError::Config("manifest generation overflow".into()))?;
+            let added = if existing.local { 0 } else { existing.byte_len };
+            page.segments[seg_idx].local = true;
+            let updated = page.segments[seg_idx];
+            let new_page_local_bytes = page.local_bytes();
+            let encoded_page = if existing.local {
+                None
+            } else {
+                Some(encode_manifest_page(&page)?)
+            };
+            let mut next = self.manifest.clone();
+            next.generation = next_gen;
+            next.sealed.local_bytes = next.sealed.local_bytes.saturating_add(added);
+            let encoded_manifest = encode_manifest(&next)?;
+
+            self.stage_and_rename_segment_bytes(first_lsn, bytes)?;
+            if let Some(ref page_bytes) = encoded_page {
+                let page_name = self.pages[page_idx].file_name.clone();
+                self.write_page_bytes(&page_name, page_bytes)?;
+                self.pages[page_idx].local_bytes = new_page_local_bytes;
+            }
+            self.write_manifest_bytes(&encoded_manifest)?;
+            self.manifest = next;
+            self.local_bytes = self.local_bytes.saturating_add(added);
+            return Ok(updated);
+        }
+
         let (next_manifest, new_meta, added_local_bytes) = match self
             .manifest
             .segments
@@ -914,6 +1150,16 @@ impl Archive {
                                 pred.last_lsn
                             )));
                         }
+                    } else if insert_idx == 0
+                        && self.manifest.sealed.segment_count > 0
+                        && self.manifest.sealed.last_lsn.0.checked_add(1) == Some(first_lsn.0)
+                    {
+                        if verified.header.prev_digest != self.manifest.sealed.last_digest {
+                            return Err(ArchiveError::RepairRejected(format!(
+                                "candidate prev_digest does not chain to sealed prefix ending at {}",
+                                self.manifest.sealed.last_lsn
+                            )));
+                        }
                     } else if gi > 0
                         && self.manifest.gaps[gi - 1].last_lsn.0.checked_add(1) == Some(first_lsn.0)
                         && self.manifest.gaps[gi - 1].end_digest != GENESIS_DIGEST
@@ -973,19 +1219,6 @@ impl Archive {
                     });
                 }
 
-                let reserved_open = usize::from(self.open.is_some());
-                if self
-                    .manifest
-                    .segments
-                    .len()
-                    .saturating_add(1)
-                    .saturating_add(reserved_open)
-                    > MAX_MANIFEST_SEGMENTS
-                {
-                    return Err(ArchiveError::Config(format!(
-                        "manifest segment limit {MAX_MANIFEST_SEGMENTS} reached"
-                    )));
-                }
                 if self.manifest.gaps.len() - 1 + replacement_gaps.len() > MAX_MANIFEST_GAPS {
                     return Err(ArchiveError::Config(format!(
                         "manifest gap limit {MAX_MANIFEST_GAPS} reached"
@@ -1000,56 +1233,128 @@ impl Archive {
                 let meta = verified.to_meta(true, false);
                 next.segments.insert(insert_idx, meta);
                 next.gaps.splice(gi..=gi, replacement_gaps);
+
+                let reserved_open = usize::from(self.open.is_some());
+                if projected_inline_segments_after_spill(&next, reserved_open)
+                    > MAX_MANIFEST_SEGMENTS
+                {
+                    return Err(ArchiveError::Config(format!(
+                        "manifest inline segment limit {MAX_MANIFEST_SEGMENTS} reached behind unfilled gap"
+                    )));
+                }
                 (next, meta, meta.byte_len)
             }
         };
 
-        let encoded_manifest = encode_manifest(&next_manifest)?;
+        let preencoded = if eligible_prefix_len(&next_manifest) <= ACTIVE_MANIFEST_MAX_SEGMENTS {
+            Some(encode_manifest(&next_manifest)?)
+        } else {
+            None
+        };
 
-        let part_name = part_file_name(new_meta.first_lsn);
-        let seg_name = segment_file_name(new_meta.first_lsn);
-        self.remove_if_exists(&part_name, "remove stale repair staging file")?;
-        let mut part = self
-            .dir
-            .create(&part_name)
-            .map_err(|e| self.latch_io("create repair staging file", e))?;
-        if let Err(err) = part.write_at(0, bytes) {
-            return Err(self.latch_io("write repair staging file", err));
-        }
-        if let Err(err) = part.sync() {
-            return Err(self.latch_io("sync repair staging file", err));
-        }
-        drop(part);
-        if let Err(err) = self.dir.rename(&part_name, &seg_name) {
-            return Err(self.latch_io("rename repaired segment file", err));
-        }
-        if let Err(err) = self.dir.sync() {
-            return Err(self.latch_io("sync directory after repair rename", err));
-        }
-        self.write_manifest_bytes(&encoded_manifest)?;
-
-        self.manifest = next_manifest;
+        self.stage_and_rename_segment_bytes(new_meta.first_lsn, bytes)?;
+        self.commit_manifest_with_spill(next_manifest, preencoded)?;
         self.local_bytes = self.local_bytes.saturating_add(added_local_bytes);
         Ok(new_meta)
+    }
+
+    /// Looks up the durable [`SegmentMeta`] for the closed segment starting at
+    /// `first_lsn` across both active tail segments and sealed `mpage-*.zrm`
+    /// pages.
+    pub fn find_segment_meta(&self, first_lsn: Lsn) -> Result<SegmentMeta, ArchiveError> {
+        if first_lsn == Lsn::ZERO {
+            return Err(ArchiveError::NotFound(first_lsn));
+        }
+        if first_lsn > self.manifest.sealed.last_lsn {
+            let idx = self.find_inline_segment_index(first_lsn)?;
+            return Ok(self.manifest.segments[idx]);
+        }
+        let page_idx = self.find_page_index_containing(first_lsn)?;
+        let page = self.load_page(page_idx)?;
+        let seg_idx = page
+            .segments
+            .binary_search_by_key(&first_lsn, |s| s.first_lsn)
+            .map_err(|_| ArchiveError::NotFound(first_lsn))?;
+        Ok(page.segments[seg_idx])
+    }
+
+    /// Finds the closed segment whose `[first_lsn, last_lsn]` range contains
+    /// `target_lsn` across both active tail segments and sealed `mpage-*.zrm`
+    /// pages, or `Ok(None)` when `target_lsn` is unclosed or lies in a gap.
+    pub fn find_segment_containing(
+        &self,
+        target_lsn: Lsn,
+    ) -> Result<Option<SegmentMeta>, ArchiveError> {
+        if target_lsn == Lsn::ZERO {
+            return Ok(None);
+        }
+        if target_lsn > self.manifest.sealed.last_lsn {
+            return Ok(find_containing_in_slice(
+                &self.manifest.segments,
+                target_lsn,
+            ));
+        }
+        let page_idx = self.pages.partition_point(|p| p.last_lsn < target_lsn);
+        let Some(page_ref) = self.pages.get(page_idx) else {
+            return Ok(None);
+        };
+        if target_lsn < page_ref.first_lsn {
+            return Ok(None);
+        }
+        let page = self.load_page(page_idx)?;
+        Ok(find_containing_in_slice(&page.segments, target_lsn))
+    }
+
+    /// Visits closed segments with `last_lsn >= from_lsn` in ascending [`Lsn`]
+    /// order, jumping directly in `O(log P)` to the first sealed page with
+    /// `last_lsn >= from_lsn` and stopping early when `visit` returns `Ok(false)`.
+    pub fn visit_segments_from(
+        &self,
+        from_lsn: Lsn,
+        mut visit: impl FnMut(SegmentMeta) -> Result<bool, ArchiveError>,
+    ) -> Result<(), ArchiveError> {
+        if from_lsn <= self.manifest.sealed.last_lsn {
+            let start_page = self.pages.partition_point(|p| p.last_lsn < from_lsn);
+            for page_idx in start_page..self.pages.len() {
+                let page = self.load_page(page_idx)?;
+                let start_seg = page.segments.partition_point(|s| s.last_lsn < from_lsn);
+                for &meta in &page.segments[start_seg..] {
+                    if !visit(meta)? {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let start_inline = self
+            .manifest
+            .segments
+            .partition_point(|s| s.last_lsn < from_lsn);
+        for &meta in &self.manifest.segments[start_inline..] {
+            if !visit(meta)? {
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 
     /// Reads and verifies the complete local bytes of the closed segment
     /// starting at `first_lsn` (for example, to answer a peer repair request).
     pub fn read_segment_bytes(&self, first_lsn: Lsn) -> Result<Vec<u8>, ArchiveError> {
-        let idx = self.find_segment_index(first_lsn)?;
-        let meta = self.manifest.segments[idx];
+        let meta = self.find_segment_meta(first_lsn)?;
         if !meta.local {
             return Err(ArchiveError::NotFound(first_lsn));
         }
         self.read_verified_local_bytes(&meta)
     }
 
-    /// Streams every closed segment in the manifest, checking its full SHA-256
-    /// digest and `prev_digest` chain link with a single 64 KiB read buffer.
+    /// Streams every closed segment in the manifest (across sealed `mpage-*.zrm`
+    /// pages and active inline tail segments), checking its full SHA-256 digest
+    /// and `prev_digest` chain link with a single 64 KiB read buffer.
     ///
-    /// Recorded gaps and damaged, missing, or unchained segments are reported
-    /// with their exact `[first_lsn, last_lsn]` bounds. Evicted remote-only
-    /// segments are fetched and verified when `remote` is `Some`, or counted in
+    /// Recorded gaps and damaged, missing, or unchained segments (or corrupted
+    /// sealed manifest pages) are reported with their exact `[first_lsn,
+    /// last_lsn]` bounds. Evicted remote-only segments are fetched and verified
+    /// when `remote` is `Some`, or counted in
     /// [`VerifyReport::remote_only_unchecked`] when `remote` is `None`.
     pub fn verify_archive<S: SecondCopy + ?Sized>(&self, remote: Option<&S>) -> VerifyReport {
         let mut damage = Vec::new();
@@ -1068,143 +1373,50 @@ impl Archive {
         let mut remote_only_unchecked = 0usize;
         let mut prev_seg: Option<SegmentMeta> = None;
 
-        for &meta in &self.manifest.segments {
-            if meta.first_lsn == Lsn(1) && meta.prev_digest != GENESIS_DIGEST {
-                damage.push(DamageSpan {
-                    first_lsn: meta.first_lsn,
-                    last_lsn: meta.last_lsn,
-                    kind: DamageKind::BrokenChain,
-                    detail: "genesis segment manifest prev_digest is non-zero".into(),
-                });
-            } else if let Some(prev) = prev_seg
-                && prev.last_lsn.0.checked_add(1) == Some(meta.first_lsn.0)
-                && meta.prev_digest != prev.digest
-            {
-                damage.push(DamageSpan {
-                    first_lsn: meta.first_lsn,
-                    last_lsn: meta.last_lsn,
-                    kind: DamageKind::BrokenChain,
-                    detail: format!(
-                        "manifest prev_digest at LSN {} does not equal predecessor digest ending at {}",
-                        meta.first_lsn, prev.last_lsn
-                    ),
-                });
-            }
-
-            if meta.local {
-                let name = segment_file_name(meta.first_lsn);
-                match self.dir.open(&name) {
-                    Ok(file) => {
-                        match verify_segment_file_with_buf(
-                            file.as_ref(),
-                            Some(self.manifest.partition),
-                            Some(self.manifest.incarnation),
+        for page_idx in 0..self.pages.len() {
+            let page_ref = &self.pages[page_idx];
+            match self.load_page(page_idx) {
+                Ok(page) => {
+                    for &meta in &page.segments {
+                        self.verify_one_segment_meta(
+                            meta,
+                            remote,
                             &mut buf,
-                        ) {
-                            Ok(verified) => {
-                                if let Some(span) = compare_verified_against_manifest(
-                                    &meta,
-                                    prev_seg.as_ref(),
-                                    &verified,
-                                ) {
-                                    damage.push(span);
-                                } else {
-                                    segments_checked += 1;
-                                    bytes_checked = bytes_checked.saturating_add(meta.byte_len);
-                                }
-                            }
-                            Err(err) => {
-                                damage.push(classify_local_verify_error(&meta, err));
-                            }
-                        }
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                        damage.push(DamageSpan {
-                            first_lsn: meta.first_lsn,
-                            last_lsn: meta.last_lsn,
-                            kind: DamageKind::MissingLocal,
-                            detail: format!("local segment file {name} is missing"),
-                        });
-                    }
-                    Err(err) => {
-                        damage.push(DamageSpan {
-                            first_lsn: meta.first_lsn,
-                            last_lsn: meta.last_lsn,
-                            kind: DamageKind::IoError,
-                            detail: format!("failed opening {name}: {err}"),
-                        });
+                            &mut prev_seg,
+                            &mut segments_checked,
+                            &mut bytes_checked,
+                            &mut remote_only_unchecked,
+                            &mut damage,
+                        );
                     }
                 }
-            } else if meta.verified_remote {
-                if let Some(store) = remote {
-                    let key = SecondCopyKey {
-                        partition: self.manifest.partition,
-                        first_lsn: meta.first_lsn,
-                        digest: meta.digest,
+                Err(err) => {
+                    let kind = match &err {
+                        ArchiveError::Io(_) | ArchiveError::StorageFull(_) => DamageKind::IoError,
+                        _ => DamageKind::Corrupt,
                     };
-                    match store.get(&key) {
-                        Ok(bytes) => {
-                            match verify_segment_bytes(
-                                &bytes,
-                                Some(self.manifest.partition),
-                                Some(self.manifest.incarnation),
-                            ) {
-                                Ok(verified) if meta.matches_verified(&verified) => {
-                                    segments_checked += 1;
-                                    bytes_checked = bytes_checked.saturating_add(meta.byte_len);
-                                }
-                                Ok(_) => {
-                                    damage.push(DamageSpan {
-                                        first_lsn: meta.first_lsn,
-                                        last_lsn: meta.last_lsn,
-                                        kind: DamageKind::RemoteMismatch,
-                                        detail: format!(
-                                            "remote segment {} metadata/digest mismatch",
-                                            key.object_name()
-                                        ),
-                                    });
-                                }
-                                Err(err) => {
-                                    damage.push(DamageSpan {
-                                        first_lsn: meta.first_lsn,
-                                        last_lsn: meta.last_lsn,
-                                        kind: DamageKind::RemoteMismatch,
-                                        detail: format!(
-                                            "remote segment {} failed verification: {err}",
-                                            key.object_name()
-                                        ),
-                                    });
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            damage.push(DamageSpan {
-                                first_lsn: meta.first_lsn,
-                                last_lsn: meta.last_lsn,
-                                kind: DamageKind::MissingRemote,
-                                detail: format!(
-                                    "failed reading remote segment {}: {err}",
-                                    key.object_name()
-                                ),
-                            });
-                        }
-                    }
-                } else {
-                    remote_only_unchecked += 1;
+                    damage.push(DamageSpan {
+                        first_lsn: page_ref.first_lsn,
+                        last_lsn: page_ref.last_lsn,
+                        kind,
+                        detail: format!("sealed manifest page {}: {err}", page_ref.file_name),
+                    });
+                    prev_seg = None;
                 }
-            } else {
-                damage.push(DamageSpan {
-                    first_lsn: meta.first_lsn,
-                    last_lsn: meta.last_lsn,
-                    kind: DamageKind::Lost,
-                    detail: format!(
-                        "segment {}..={} has neither a local copy nor a verified second copy",
-                        meta.first_lsn, meta.last_lsn
-                    ),
-                });
             }
+        }
 
-            prev_seg = Some(meta);
+        for &meta in &self.manifest.segments {
+            self.verify_one_segment_meta(
+                meta,
+                remote,
+                &mut buf,
+                &mut prev_seg,
+                &mut segments_checked,
+                &mut bytes_checked,
+                &mut remote_only_unchecked,
+                &mut damage,
+            );
         }
 
         damage.sort_by_key(|span| (span.first_lsn, span.last_lsn));
@@ -1220,9 +1432,11 @@ impl Archive {
     /// Streams verified records starting at `from_lsn` (`Lsn::ZERO` starts from
     /// `Lsn(1)`) across closed local and (when evicted) verified remote segments.
     ///
-    /// Every segment is verified end to end before any of its records is passed
-    /// to `visit`. Restoring across any unfilled [`GapSpan`] or corrupt/missing
-    /// segment fails closed. Returns the total count of records delivered.
+    /// Jumps directly in `O(log P)` to the first sealed manifest page covering
+    /// `from_lsn`, verifying every touched page and segment end to end before
+    /// delivering any of its records to `visit`. Restoring across any unfilled
+    /// [`GapSpan`] or corrupt/missing segment fails closed. Returns the total
+    /// count of records delivered.
     pub fn restore_each<S: SecondCopy + ?Sized>(
         &self,
         from_lsn: Lsn,
@@ -1245,83 +1459,39 @@ impl Archive {
         let mut total = 0u64;
         let mut prev_last: Option<(Lsn, Digest)> = None;
 
-        for &meta in &self.manifest.segments {
-            if meta.last_lsn < start {
-                continue;
+        if start <= self.manifest.sealed.last_lsn {
+            let start_page = self.pages.partition_point(|p| p.last_lsn < start);
+            for page_idx in start_page..self.pages.len() {
+                let page = self.load_page(page_idx)?;
+                let start_seg = page.segments.partition_point(|s| s.last_lsn < start);
+                for &meta in &page.segments[start_seg..] {
+                    let delivered = self.restore_one_segment(
+                        meta,
+                        start,
+                        remote,
+                        &mut buf,
+                        &mut prev_last,
+                        &mut visit,
+                    )?;
+                    total = total.saturating_add(delivered);
+                }
             }
-            if let Some((last, digest)) = prev_last
-                && (last.0.checked_add(1) != Some(meta.first_lsn.0) || meta.prev_digest != digest)
-            {
-                return Err(ArchiveError::Corrupt(format!(
-                    "broken archive chain before segment at LSN {}",
-                    meta.first_lsn
-                )));
-            }
+        }
 
-            let delivered = if meta.local {
-                let name = segment_file_name(meta.first_lsn);
-                let file = self.dir.open(&name).map_err(ArchiveError::from_io)?;
-                let verified = verify_segment_file_with_buf(
-                    file.as_ref(),
-                    Some(self.manifest.partition),
-                    Some(self.manifest.incarnation),
-                    &mut buf,
-                )?;
-                if verified.trailer.digest != meta.digest {
-                    return Err(ArchiveError::DigestMismatch {
-                        first_lsn: meta.first_lsn,
-                        expected: meta.digest,
-                        actual: verified.trailer.digest,
-                    });
-                }
-                if !meta.matches_verified(&verified) {
-                    return Err(ArchiveError::Corrupt(format!(
-                        "local segment at LSN {} does not match manifest metadata",
-                        meta.first_lsn
-                    )));
-                }
-                stream_verified_file_records(file.as_ref(), &verified, start, &mut buf, &mut visit)?
-            } else if meta.verified_remote {
-                let store = remote.ok_or_else(|| {
-                    ArchiveError::SecondCopy(format!(
-                        "segment at LSN {} is evicted locally and no second copy was provided",
-                        meta.first_lsn
-                    ))
-                })?;
-                let key = SecondCopyKey {
-                    partition: self.manifest.partition,
-                    first_lsn: meta.first_lsn,
-                    digest: meta.digest,
-                };
-                let bytes = store.get(&key)?;
-                let verified = verify_segment_bytes(
-                    &bytes,
-                    Some(self.manifest.partition),
-                    Some(self.manifest.incarnation),
-                )?;
-                if verified.trailer.digest != meta.digest {
-                    return Err(ArchiveError::DigestMismatch {
-                        first_lsn: meta.first_lsn,
-                        expected: meta.digest,
-                        actual: verified.trailer.digest,
-                    });
-                }
-                if !meta.matches_verified(&verified) {
-                    return Err(ArchiveError::Corrupt(format!(
-                        "remote segment at LSN {} does not match manifest metadata",
-                        meta.first_lsn
-                    )));
-                }
-                stream_verified_slice_records(&bytes, &verified, start, &mut visit)?
-            } else {
-                return Err(ArchiveError::Corrupt(format!(
-                    "segment {}..={} is neither local nor verified remote",
-                    meta.first_lsn, meta.last_lsn
-                )));
-            };
-
+        let start_inline = self
+            .manifest
+            .segments
+            .partition_point(|s| s.last_lsn < start);
+        for &meta in &self.manifest.segments[start_inline..] {
+            let delivered = self.restore_one_segment(
+                meta,
+                start,
+                remote,
+                &mut buf,
+                &mut prev_last,
+                &mut visit,
+            )?;
             total = total.saturating_add(delivered);
-            prev_last = Some((meta.last_lsn, meta.digest));
         }
 
         Ok(total)
@@ -1371,7 +1541,7 @@ impl Archive {
         self.manifest
             .segments
             .last()
-            .map_or(Lsn::ZERO, |s| s.last_lsn)
+            .map_or(self.manifest.sealed.last_lsn, |s| s.last_lsn)
     }
 
     /// Returns the number of unclosed records currently buffered in the staging
@@ -1414,20 +1584,29 @@ impl Archive {
 
     /// Returns the current [`ArchiveHead`] summarizing the newest closed segment.
     pub fn head(&self) -> ArchiveHead {
-        let (last_lsn, digest) = self
-            .manifest
-            .segments
-            .last()
-            .map_or((Lsn::ZERO, GENESIS_DIGEST), |s| (s.last_lsn, s.digest));
+        let (last_lsn, digest) = self.manifest.segments.last().map_or(
+            (
+                self.manifest.sealed.last_lsn,
+                self.manifest.sealed.last_digest,
+            ),
+            |s| (s.last_lsn, s.digest),
+        );
+        let segment_count =
+            usize::try_from(self.manifest.total_segment_count()).unwrap_or(usize::MAX);
         ArchiveHead {
             partition: self.manifest.partition,
             incarnation: self.manifest.incarnation,
             last_lsn,
             digest,
             is_whole: self.manifest.is_whole(),
-            segment_count: self.manifest.segments.len(),
+            segment_count,
             gap_count: self.manifest.gaps.len(),
         }
+    }
+
+    /// Returns the verified sealed manifest page index in ascending [`Lsn`] order.
+    pub fn sealed_pages(&self) -> &[VerifiedPageRef] {
+        &self.pages
     }
 
     fn check_stopped(&self) -> Result<(), ArchiveError> {
@@ -1445,11 +1624,288 @@ impl Archive {
         ArchiveError::from_io(err)
     }
 
-    fn find_segment_index(&self, first_lsn: Lsn) -> Result<usize, ArchiveError> {
+    fn find_inline_segment_index(&self, first_lsn: Lsn) -> Result<usize, ArchiveError> {
         self.manifest
             .segments
             .binary_search_by_key(&first_lsn, |s| s.first_lsn)
             .map_err(|_| ArchiveError::NotFound(first_lsn))
+    }
+
+    fn find_page_index_containing(&self, target_lsn: Lsn) -> Result<usize, ArchiveError> {
+        let page_idx = self.pages.partition_point(|p| p.last_lsn < target_lsn);
+        let Some(page_ref) = self.pages.get(page_idx) else {
+            return Err(ArchiveError::NotFound(target_lsn));
+        };
+        if target_lsn < page_ref.first_lsn {
+            return Err(ArchiveError::NotFound(target_lsn));
+        }
+        Ok(page_idx)
+    }
+
+    fn load_page(&self, page_idx: usize) -> Result<ManifestPage, ArchiveError> {
+        read_dir_manifest_page(self.dir.as_ref(), &self.pages[page_idx], &self.manifest)
+    }
+
+    fn stage_and_rename_segment_bytes(
+        &mut self,
+        first_lsn: Lsn,
+        bytes: &[u8],
+    ) -> Result<(), ArchiveError> {
+        let part_name = part_file_name(first_lsn);
+        let seg_name = segment_file_name(first_lsn);
+        self.remove_if_exists(&part_name, "remove stale repair staging file")?;
+        let mut part = self
+            .dir
+            .create(&part_name)
+            .map_err(|e| self.latch_io("create repair staging file", e))?;
+        if let Err(err) = part.write_at(0, bytes) {
+            return Err(self.latch_io("write repair staging file", err));
+        }
+        if let Err(err) = part.sync() {
+            return Err(self.latch_io("sync repair staging file", err));
+        }
+        drop(part);
+        if let Err(err) = self.dir.rename(&part_name, &seg_name) {
+            return Err(self.latch_io("rename repaired segment file", err));
+        }
+        if let Err(err) = self.dir.sync() {
+            return Err(self.latch_io("sync directory after repair rename", err));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_one_segment_meta<S: SecondCopy + ?Sized>(
+        &self,
+        meta: SegmentMeta,
+        remote: Option<&S>,
+        buf: &mut [u8],
+        prev_seg: &mut Option<SegmentMeta>,
+        segments_checked: &mut usize,
+        bytes_checked: &mut u64,
+        remote_only_unchecked: &mut usize,
+        damage: &mut Vec<DamageSpan>,
+    ) {
+        if meta.first_lsn == Lsn(1) && meta.prev_digest != GENESIS_DIGEST {
+            damage.push(DamageSpan {
+                first_lsn: meta.first_lsn,
+                last_lsn: meta.last_lsn,
+                kind: DamageKind::BrokenChain,
+                detail: "genesis segment manifest prev_digest is non-zero".into(),
+            });
+        } else if let Some(prev) = *prev_seg
+            && prev.last_lsn.0.checked_add(1) == Some(meta.first_lsn.0)
+            && meta.prev_digest != prev.digest
+        {
+            damage.push(DamageSpan {
+                first_lsn: meta.first_lsn,
+                last_lsn: meta.last_lsn,
+                kind: DamageKind::BrokenChain,
+                detail: format!(
+                    "manifest prev_digest at LSN {} does not equal predecessor digest ending at {}",
+                    meta.first_lsn, prev.last_lsn
+                ),
+            });
+        }
+
+        if meta.local {
+            let name = segment_file_name(meta.first_lsn);
+            match self.dir.open(&name) {
+                Ok(file) => {
+                    match verify_segment_file_with_buf(
+                        file.as_ref(),
+                        Some(self.manifest.partition),
+                        Some(self.manifest.incarnation),
+                        buf,
+                    ) {
+                        Ok(verified) => {
+                            if let Some(span) = compare_verified_against_manifest(
+                                &meta,
+                                prev_seg.as_ref(),
+                                &verified,
+                            ) {
+                                damage.push(span);
+                            } else {
+                                *segments_checked += 1;
+                                *bytes_checked = bytes_checked.saturating_add(meta.byte_len);
+                            }
+                        }
+                        Err(err) => {
+                            damage.push(classify_local_verify_error(&meta, err));
+                        }
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    damage.push(DamageSpan {
+                        first_lsn: meta.first_lsn,
+                        last_lsn: meta.last_lsn,
+                        kind: DamageKind::MissingLocal,
+                        detail: format!("local segment file {name} is missing"),
+                    });
+                }
+                Err(err) => {
+                    damage.push(DamageSpan {
+                        first_lsn: meta.first_lsn,
+                        last_lsn: meta.last_lsn,
+                        kind: DamageKind::IoError,
+                        detail: format!("failed opening {name}: {err}"),
+                    });
+                }
+            }
+        } else if meta.verified_remote {
+            if let Some(store) = remote {
+                let key = SecondCopyKey {
+                    partition: self.manifest.partition,
+                    first_lsn: meta.first_lsn,
+                    digest: meta.digest,
+                };
+                match store.get(&key) {
+                    Ok(bytes) => {
+                        match verify_segment_bytes(
+                            &bytes,
+                            Some(self.manifest.partition),
+                            Some(self.manifest.incarnation),
+                        ) {
+                            Ok(verified) if meta.matches_verified(&verified) => {
+                                *segments_checked += 1;
+                                *bytes_checked = bytes_checked.saturating_add(meta.byte_len);
+                            }
+                            Ok(_) => {
+                                damage.push(DamageSpan {
+                                    first_lsn: meta.first_lsn,
+                                    last_lsn: meta.last_lsn,
+                                    kind: DamageKind::RemoteMismatch,
+                                    detail: format!(
+                                        "remote segment {} metadata/digest mismatch",
+                                        key.object_name()
+                                    ),
+                                });
+                            }
+                            Err(err) => {
+                                damage.push(DamageSpan {
+                                    first_lsn: meta.first_lsn,
+                                    last_lsn: meta.last_lsn,
+                                    kind: DamageKind::RemoteMismatch,
+                                    detail: format!(
+                                        "remote segment {} failed verification: {err}",
+                                        key.object_name()
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        damage.push(DamageSpan {
+                            first_lsn: meta.first_lsn,
+                            last_lsn: meta.last_lsn,
+                            kind: DamageKind::MissingRemote,
+                            detail: format!(
+                                "failed reading remote segment {}: {err}",
+                                key.object_name()
+                            ),
+                        });
+                    }
+                }
+            } else {
+                *remote_only_unchecked += 1;
+            }
+        } else {
+            damage.push(DamageSpan {
+                first_lsn: meta.first_lsn,
+                last_lsn: meta.last_lsn,
+                kind: DamageKind::Lost,
+                detail: format!(
+                    "segment {}..={} has neither a local copy nor a verified second copy",
+                    meta.first_lsn, meta.last_lsn
+                ),
+            });
+        }
+
+        *prev_seg = Some(meta);
+    }
+
+    fn restore_one_segment<S: SecondCopy + ?Sized>(
+        &self,
+        meta: SegmentMeta,
+        start: Lsn,
+        remote: Option<&S>,
+        buf: &mut [u8],
+        prev_last: &mut Option<(Lsn, Digest)>,
+        visit: &mut impl FnMut(ArchivedRecord) -> Result<(), ArchiveError>,
+    ) -> Result<u64, ArchiveError> {
+        if let Some((last, digest)) = *prev_last
+            && (last.0.checked_add(1) != Some(meta.first_lsn.0) || meta.prev_digest != digest)
+        {
+            return Err(ArchiveError::Corrupt(format!(
+                "broken archive chain before segment at LSN {}",
+                meta.first_lsn
+            )));
+        }
+
+        let delivered = if meta.local {
+            let name = segment_file_name(meta.first_lsn);
+            let file = self.dir.open(&name).map_err(ArchiveError::from_io)?;
+            let verified = verify_segment_file_with_buf(
+                file.as_ref(),
+                Some(self.manifest.partition),
+                Some(self.manifest.incarnation),
+                buf,
+            )?;
+            if verified.trailer.digest != meta.digest {
+                return Err(ArchiveError::DigestMismatch {
+                    first_lsn: meta.first_lsn,
+                    expected: meta.digest,
+                    actual: verified.trailer.digest,
+                });
+            }
+            if !meta.matches_verified(&verified) {
+                return Err(ArchiveError::Corrupt(format!(
+                    "local segment at LSN {} does not match manifest metadata",
+                    meta.first_lsn
+                )));
+            }
+            stream_verified_file_records(file.as_ref(), &verified, start, buf, visit)?
+        } else if meta.verified_remote {
+            let store = remote.ok_or_else(|| {
+                ArchiveError::SecondCopy(format!(
+                    "segment at LSN {} is evicted locally and no second copy was provided",
+                    meta.first_lsn
+                ))
+            })?;
+            let key = SecondCopyKey {
+                partition: self.manifest.partition,
+                first_lsn: meta.first_lsn,
+                digest: meta.digest,
+            };
+            let bytes = store.get(&key)?;
+            let verified = verify_segment_bytes(
+                &bytes,
+                Some(self.manifest.partition),
+                Some(self.manifest.incarnation),
+            )?;
+            if verified.trailer.digest != meta.digest {
+                return Err(ArchiveError::DigestMismatch {
+                    first_lsn: meta.first_lsn,
+                    expected: meta.digest,
+                    actual: verified.trailer.digest,
+                });
+            }
+            if !meta.matches_verified(&verified) {
+                return Err(ArchiveError::Corrupt(format!(
+                    "remote segment at LSN {} does not match manifest metadata",
+                    meta.first_lsn
+                )));
+            }
+            stream_verified_slice_records(&bytes, &verified, start, visit)?
+        } else {
+            return Err(ArchiveError::Corrupt(format!(
+                "segment {}..={} is neither local nor verified remote",
+                meta.first_lsn, meta.last_lsn
+            )));
+        };
+
+        *prev_last = Some((meta.last_lsn, meta.digest));
+        Ok(delivered)
     }
 
     fn remove_if_exists(&mut self, name: &str, op: &str) -> Result<(), ArchiveError> {
@@ -1505,9 +1961,9 @@ impl Archive {
     }
 
     fn prepare_close_segment(&self, open: &OpenSegment) -> Result<PreparedClose, ArchiveError> {
-        if self.manifest.segments.len().saturating_add(1) > MAX_MANIFEST_SEGMENTS {
+        if projected_inline_segments_after_spill(&self.manifest, 1) > MAX_MANIFEST_SEGMENTS {
             return Err(ArchiveError::Config(format!(
-                "manifest segment limit {MAX_MANIFEST_SEGMENTS} reached"
+                "manifest inline segment limit {MAX_MANIFEST_SEGMENTS} reached behind unfilled gap"
             )));
         }
         let next_gen = self
@@ -1547,13 +2003,18 @@ impl Archive {
         let mut next_manifest = self.manifest.clone();
         next_manifest.generation = next_gen;
         next_manifest.segments.push(meta);
-        let encoded_manifest = encode_manifest(&next_manifest)?;
+        let preencoded_manifest =
+            if eligible_prefix_len(&next_manifest) <= ACTIVE_MANIFEST_MAX_SEGMENTS {
+                Some(encode_manifest(&next_manifest)?)
+            } else {
+                None
+            };
 
         Ok(PreparedClose {
             trailer,
             meta,
             next_manifest,
-            encoded_manifest,
+            preencoded_manifest,
         })
     }
 
@@ -1579,10 +2040,194 @@ impl Archive {
             return Err(self.latch_io("sync directory after segment rename", err));
         }
 
-        self.write_manifest_bytes(&prepared.encoded_manifest)?;
-        self.manifest = prepared.next_manifest;
+        self.commit_manifest_with_spill(prepared.next_manifest, prepared.preencoded_manifest)?;
         self.local_bytes = self.local_bytes.saturating_add(prepared.meta.byte_len);
         Ok(prepared.meta)
+    }
+
+    fn commit_manifest_with_spill(
+        &mut self,
+        mut next_manifest: Manifest,
+        preencoded: Option<Vec<u8>>,
+    ) -> Result<(), ArchiveError> {
+        if let Some(encoded) = preencoded {
+            self.write_manifest_bytes(&encoded)?;
+            self.manifest = next_manifest;
+            return Ok(());
+        }
+
+        let prefix_len = eligible_prefix_len(&next_manifest);
+        if prefix_len <= ACTIVE_MANIFEST_MAX_SEGMENTS {
+            let encoded = encode_manifest(&next_manifest)?;
+            self.write_manifest_bytes(&encoded)?;
+            self.manifest = next_manifest;
+            return Ok(());
+        }
+
+        let to_spill = prefix_len - 1;
+        let mut next_pages = self.pages.clone();
+        let mut superseded_tail: Option<String> = None;
+        let mut pages_to_write: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut cursor = 0usize;
+
+        if let Some(tail_ref) = next_pages
+            .pop_if(|last_ref| (last_ref.segment_count as usize) < MANIFEST_PAGE_MAX_SEGMENTS)
+        {
+            let mut tail_page =
+                match read_dir_manifest_page(self.dir.as_ref(), &tail_ref, &next_manifest) {
+                    Ok(p) => p,
+                    Err(ArchiveError::Io(io_err)) => {
+                        return Err(self.latch_io("read tail manifest page for coalesce", io_err));
+                    }
+                    Err(ArchiveError::StorageFull(msg)) => {
+                        return Err(self.latch_io(
+                            "read tail manifest page for coalesce",
+                            io::Error::new(io::ErrorKind::StorageFull, msg),
+                        ));
+                    }
+                    Err(other) => return Err(other),
+                };
+            let room = MANIFEST_PAGE_MAX_SEGMENTS - tail_page.segments.len();
+            let take = room.min(to_spill);
+            tail_page
+                .segments
+                .extend_from_slice(&next_manifest.segments[..take]);
+            cursor = take;
+            tail_page.last_lsn = tail_page
+                .segments
+                .last()
+                .expect("non-empty coalesced page")
+                .last_lsn;
+            tail_page.chain_digest = compute_manifest_page_chain_digest(
+                tail_page.partition,
+                tail_page.incarnation,
+                tail_page.first_lsn,
+                tail_page.last_lsn,
+                tail_page.prev_page_first_lsn,
+                &tail_page.prev_page_chain_digest,
+                &tail_page.prev_segment_digest,
+                &tail_page.segments,
+            );
+            let new_name = manifest_page_file_name(tail_page.first_lsn, tail_page.last_lsn);
+            let encoded_page = encode_manifest_page(&tail_page)?;
+            superseded_tail = Some(tail_ref.file_name);
+            next_pages.push(VerifiedPageRef::from_page(new_name.clone(), &tail_page));
+            pages_to_write.push((new_name, encoded_page));
+        }
+
+        while cursor < to_spill {
+            let take = (to_spill - cursor).min(MANIFEST_PAGE_MAX_SEGMENTS);
+            let chunk = &next_manifest.segments[cursor..cursor + take];
+            cursor += take;
+
+            let (prev_page_first_lsn, prev_page_chain_digest, prev_segment_digest) =
+                match next_pages.last() {
+                    None => (Lsn::ZERO, GENESIS_DIGEST, GENESIS_DIGEST),
+                    Some(prev) => (prev.first_lsn, prev.chain_digest, prev.last_segment_digest),
+                };
+            let first_lsn = chunk[0].first_lsn;
+            let last_lsn = chunk[chunk.len() - 1].last_lsn;
+            let chain_digest = compute_manifest_page_chain_digest(
+                next_manifest.partition,
+                next_manifest.incarnation,
+                first_lsn,
+                last_lsn,
+                prev_page_first_lsn,
+                &prev_page_chain_digest,
+                &prev_segment_digest,
+                chunk,
+            );
+            let page = ManifestPage {
+                partition: next_manifest.partition,
+                incarnation: next_manifest.incarnation,
+                first_lsn,
+                last_lsn,
+                prev_page_first_lsn,
+                prev_page_chain_digest,
+                prev_segment_digest,
+                chain_digest,
+                segments: chunk.to_vec(),
+            };
+            let new_name = manifest_page_file_name(first_lsn, last_lsn);
+            let encoded_page = encode_manifest_page(&page)?;
+            next_pages.push(VerifiedPageRef::from_page(new_name.clone(), &page));
+            pages_to_write.push((new_name, encoded_page));
+        }
+
+        let spilled_local_bytes = next_manifest.segments[..to_spill]
+            .iter()
+            .filter(|s| s.local)
+            .fold(0u64, |acc, s| acc.saturating_add(s.byte_len));
+        next_manifest.segments.drain(..to_spill);
+        let head_page = next_pages.last().expect("at least one sealed page");
+        next_manifest.sealed = SealedPrefix {
+            segment_count: next_manifest
+                .sealed
+                .segment_count
+                .saturating_add(to_spill as u64),
+            page_count: next_pages.len() as u64,
+            last_lsn: head_page.last_lsn,
+            last_digest: head_page.last_segment_digest,
+            local_bytes: next_manifest
+                .sealed
+                .local_bytes
+                .saturating_add(spilled_local_bytes),
+            head_page_first_lsn: head_page.first_lsn,
+            head_page_chain_digest: head_page.chain_digest,
+        };
+        let encoded_manifest = encode_manifest(&next_manifest)?;
+
+        for (page_name, page_bytes) in &pages_to_write {
+            self.stage_page_without_dir_sync(page_name, page_bytes)?;
+        }
+        if !pages_to_write.is_empty()
+            && let Err(err) = self.dir.sync()
+        {
+            return Err(self.latch_io("sync directory after staging manifest page(s)", err));
+        }
+
+        self.write_manifest_bytes(&encoded_manifest)?;
+        self.pages = next_pages;
+        self.manifest = next_manifest;
+
+        if let Some(old_name) = superseded_tail {
+            self.remove_if_exists(&old_name, "remove superseded tail manifest page")?;
+            if let Err(err) = self.dir.sync() {
+                return Err(self.latch_io("sync directory after removing superseded page", err));
+            }
+        }
+        Ok(())
+    }
+
+    fn stage_page_without_dir_sync(
+        &mut self,
+        page_name: &str,
+        bytes: &[u8],
+    ) -> Result<(), ArchiveError> {
+        self.remove_if_exists(MANIFEST_PAGE_TMP, "remove stale manifest page temp file")?;
+        let mut tmp = self
+            .dir
+            .create(MANIFEST_PAGE_TMP)
+            .map_err(|err| self.latch_io("create manifest page temp file", err))?;
+        if let Err(err) = tmp.write_at(0, bytes) {
+            return Err(self.latch_io("write manifest page temp file", err));
+        }
+        if let Err(err) = tmp.sync() {
+            return Err(self.latch_io("sync manifest page temp file", err));
+        }
+        drop(tmp);
+        if let Err(err) = self.dir.rename(MANIFEST_PAGE_TMP, page_name) {
+            return Err(self.latch_io("rename manifest page file", err));
+        }
+        Ok(())
+    }
+
+    fn write_page_bytes(&mut self, page_name: &str, bytes: &[u8]) -> Result<(), ArchiveError> {
+        self.stage_page_without_dir_sync(page_name, bytes)?;
+        if let Err(err) = self.dir.sync() {
+            return Err(self.latch_io("sync directory after manifest page update", err));
+        }
+        Ok(())
     }
 
     fn write_manifest_bytes(&mut self, bytes: &[u8]) -> Result<(), ArchiveError> {
@@ -1615,10 +2260,208 @@ impl Archive {
     }
 }
 
+fn eligible_prefix_len(manifest: &Manifest) -> usize {
+    match manifest.gaps.first() {
+        None => manifest.segments.len(),
+        Some(first_gap) => manifest
+            .segments
+            .partition_point(|seg| seg.last_lsn < first_gap.first_lsn),
+    }
+}
+
+fn projected_inline_segments_after_spill(manifest: &Manifest, added_at_tail: usize) -> usize {
+    let total_inline = manifest.segments.len().saturating_add(added_at_tail);
+    let prefix = match manifest.gaps.first() {
+        None => total_inline,
+        Some(first_gap) => manifest
+            .segments
+            .partition_point(|seg| seg.last_lsn < first_gap.first_lsn),
+    };
+    if prefix > ACTIVE_MANIFEST_MAX_SEGMENTS {
+        total_inline - (prefix - 1)
+    } else {
+        total_inline
+    }
+}
+
+fn find_containing_in_slice(segs: &[SegmentMeta], target_lsn: Lsn) -> Option<SegmentMeta> {
+    match segs.binary_search_by_key(&target_lsn, |s| s.first_lsn) {
+        Ok(i) => Some(segs[i]),
+        Err(0) => None,
+        Err(i) => {
+            let cand = segs[i - 1];
+            (target_lsn <= cand.last_lsn).then_some(cand)
+        }
+    }
+}
+
+fn load_verified_page_chain(
+    dir: &dyn Dir,
+    entries: &[String],
+    manifest: &Manifest,
+    require_exact_local_bytes: bool,
+) -> Result<(Vec<VerifiedPageRef>, Vec<Lsn>, u64), ArchiveError> {
+    let sealed = &manifest.sealed;
+    if sealed.segment_count == 0 {
+        return Ok((Vec::new(), Vec::new(), 0));
+    }
+
+    let mut by_first: BTreeMap<Lsn, Vec<(Lsn, String)>> = BTreeMap::new();
+    let mut total_page_files = 0u64;
+    for name in entries {
+        if let Some((first_lsn, last_lsn)) = parse_manifest_page_file_name(name) {
+            by_first
+                .entry(first_lsn)
+                .or_default()
+                .push((last_lsn, name.clone()));
+            total_page_files = total_page_files.saturating_add(1);
+        }
+    }
+    if sealed.page_count > total_page_files {
+        return Err(ArchiveError::Corrupt(format!(
+            "manifest expects {} sealed page(s) while directory holds {total_page_files}",
+            sealed.page_count
+        )));
+    }
+    let expected_pages = usize::try_from(sealed.page_count)
+        .map_err(|_| ArchiveError::Corrupt("manifest sealed page_count exceeds usize".into()))?;
+
+    let mut rev_pages = Vec::with_capacity(expected_pages);
+    let mut rev_local_lsns: Vec<Vec<Lsn>> = Vec::with_capacity(expected_pages);
+    let mut expected_first = sealed.head_page_first_lsn;
+    let mut expected_chain = sealed.head_page_chain_digest;
+
+    for step in 0..expected_pages {
+        let candidates = by_first.get(&expected_first).ok_or_else(|| {
+            ArchiveError::Corrupt(format!(
+                "missing sealed manifest page starting at LSN {expected_first}"
+            ))
+        })?;
+        let mut matched: Option<(String, ManifestPage)> = None;
+        for (cand_last, cand_name) in candidates {
+            let file = match dir.open(cand_name) {
+                Ok(f) => f,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(ArchiveError::from_io(err)),
+            };
+            let Ok(bytes) = read_whole_bounded(file.as_ref(), MAX_MANIFEST_PAGE_BYTES, cand_name)
+            else {
+                continue;
+            };
+            drop(file);
+            let Ok(page) = decode_manifest_page(&bytes) else {
+                continue;
+            };
+            if page.partition == manifest.partition
+                && page.incarnation == manifest.incarnation
+                && page.first_lsn == expected_first
+                && page.last_lsn == *cand_last
+                && page.chain_digest == expected_chain
+            {
+                matched = Some((cand_name.clone(), page));
+                break;
+            }
+        }
+        let Some((matched_name, page)) = matched else {
+            return Err(ArchiveError::Corrupt(format!(
+                "no valid sealed manifest page at LSN {expected_first} matches expected chain digest"
+            )));
+        };
+
+        if step + 1 == expected_pages {
+            if page.first_lsn != Lsn(1) || page.prev_page_first_lsn != Lsn::ZERO {
+                return Err(ArchiveError::Corrupt(format!(
+                    "oldest sealed manifest page {matched_name} starts at {}, expected LSN 1",
+                    page.first_lsn
+                )));
+            }
+        } else if page.first_lsn == Lsn(1) {
+            return Err(ArchiveError::Corrupt(
+                "sealed manifest page chain reached LSN 1 before page_count completed".into(),
+            ));
+        }
+
+        expected_first = page.prev_page_first_lsn;
+        expected_chain = page.prev_page_chain_digest;
+
+        let local_in_page: Vec<Lsn> = page
+            .segments
+            .iter()
+            .filter(|s| s.local)
+            .map(|s| s.first_lsn)
+            .collect();
+        rev_pages.push(VerifiedPageRef::from_page(matched_name, &page));
+        rev_local_lsns.push(local_in_page);
+    }
+
+    rev_pages.reverse();
+    rev_local_lsns.reverse();
+    let pages = rev_pages;
+
+    let mut total_segs = 0u64;
+    let mut total_local_bytes = 0u64;
+    for (idx, p) in pages.iter().enumerate() {
+        if idx == 0 {
+            if p.first_lsn != Lsn(1) || p.prev_segment_digest != GENESIS_DIGEST {
+                return Err(ArchiveError::Corrupt(
+                    "first sealed manifest page does not start at genesis".into(),
+                ));
+            }
+        } else {
+            let prev = &pages[idx - 1];
+            if prev.last_lsn.0.checked_add(1) != Some(p.first_lsn.0) {
+                return Err(ArchiveError::Corrupt(format!(
+                    "sealed manifest pages non-contiguous between {} and {}",
+                    prev.last_lsn, p.first_lsn
+                )));
+            }
+            if p.prev_segment_digest != prev.last_segment_digest {
+                return Err(ArchiveError::Corrupt(format!(
+                    "sealed manifest page segment digest link broken at LSN {}",
+                    p.first_lsn
+                )));
+            }
+            if p.prev_page_first_lsn != prev.first_lsn
+                || p.prev_page_chain_digest != prev.chain_digest
+            {
+                return Err(ArchiveError::Corrupt(format!(
+                    "sealed manifest page chain link broken at LSN {}",
+                    p.first_lsn
+                )));
+            }
+        }
+        total_segs = total_segs.saturating_add(u64::from(p.segment_count));
+        total_local_bytes = total_local_bytes.saturating_add(p.local_bytes);
+    }
+
+    if total_segs != sealed.segment_count {
+        return Err(ArchiveError::Corrupt(format!(
+            "sealed manifest pages hold {total_segs} segment(s), header says {}",
+            sealed.segment_count
+        )));
+    }
+    let head_page = pages.last().expect("non-empty sealed pages");
+    if head_page.last_lsn != sealed.last_lsn || head_page.last_segment_digest != sealed.last_digest
+    {
+        return Err(ArchiveError::Corrupt(
+            "tail sealed manifest page last_lsn or last_digest mismatches manifest header".into(),
+        ));
+    }
+    if require_exact_local_bytes && total_local_bytes != sealed.local_bytes {
+        return Err(ArchiveError::Corrupt(format!(
+            "sealed manifest pages local_bytes {total_local_bytes} != header {}",
+            sealed.local_bytes
+        )));
+    }
+
+    let local_lsns: Vec<Lsn> = rev_local_lsns.into_iter().flatten().collect();
+    Ok((pages, local_lsns, total_local_bytes))
+}
+
 fn remove_temp_entries(dir: &dyn Dir, entries: &[String]) -> io::Result<bool> {
     let mut removed_any = false;
     for name in entries {
-        if name == MANIFEST_TMP || name.ends_with(PART_EXT) {
+        if name == MANIFEST_TMP || name == MANIFEST_PAGE_TMP || name.ends_with(PART_EXT) {
             dir.remove(name)?;
             removed_any = true;
         }

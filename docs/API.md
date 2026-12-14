@@ -9,12 +9,12 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Metric | Count |
 |---|---:|
 | Published crates | 32 |
-| Externally visible public items | 3022 |
+| Externally visible public items | 3045 |
 | Public `enum` types | 373 |
-| Public `struct` types with public fields | 631 |
-| Decisions — `non_exhaustive` (enums & public-field structs) | 158 |
+| Public `struct` types with public fields | 634 |
+| Decisions — `non_exhaustive` (enums & public-field structs) | 159 |
 | Decisions — `private-constructor` (public-field structs) | 6 |
-| Decisions — `frozen` (enums & public-field structs) | 840 |
+| Decisions — `frozen` (enums & public-field structs) | 842 |
 | Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 438 |
 
 ## Stability Rules
@@ -49,10 +49,11 @@ Re-exports: `zr_auth::*`, `zr_base::*`, `zr_blob::*`, `zr_client::*`, `zr_client
 
 ## `zero-rs-archive`
 
-Source root: `crates/archive/src/lib.rs` (68 public items).
+Source root: `crates/archive/src/lib.rs` (91 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
+| `ACTIVE_MANIFEST_MAX_SEGMENTS` | const | — | constant |
 | `Archive` | struct | opaque | opaque struct (private fields) |
 | `ArchiveConfig` | struct | frozen | config/options struct (4 pub fields); construct via `Default`/`new` |
 | `ArchiveError` | enum | non_exhaustive | `#[non_exhaustive]` enum (11 variants) |
@@ -77,16 +78,29 @@ Source root: `crates/archive/src/lib.rs` (68 public items).
 | `MANIFEST_GAP_LEN` | const | — | constant |
 | `MANIFEST_HEADER_LEN` | const | — | constant |
 | `MANIFEST_MAGIC` | const | — | constant |
+| `MANIFEST_PAGE_EXT` | const | — | constant |
+| `MANIFEST_PAGE_HEADER_LEN` | const | — | constant |
+| `MANIFEST_PAGE_MAGIC` | const | — | constant |
+| `MANIFEST_PAGE_MAX_SEGMENTS` | const | — | constant |
+| `MANIFEST_PAGE_PREFIX` | const | — | constant |
+| `MANIFEST_PAGE_TMP` | const | — | constant |
+| `MANIFEST_PAGE_TRAILER_LEN` | const | — | constant |
+| `MANIFEST_PAGE_VERSION` | const | — | constant |
+| `MANIFEST_SEALED_PREFIX_LEN` | const | — | constant |
 | `MANIFEST_SEGMENT_LEN` | const | — | constant |
 | `MANIFEST_TMP` | const | — | constant |
 | `MANIFEST_TRAILER_LEN` | const | — | constant |
+| `MANIFEST_V2_HEADER_LEN` | const | — | constant |
 | `MANIFEST_VERSION` | const | — | constant |
+| `MANIFEST_VERSION_V2` | const | — | constant |
 | `MAX_MANIFEST_BYTES` | const | — | constant |
 | `MAX_MANIFEST_GAPS` | const | — | constant |
+| `MAX_MANIFEST_PAGE_BYTES` | const | — | constant |
 | `MAX_MANIFEST_SEGMENTS` | const | — | constant |
 | `MAX_RECORD_BYTES` | const | — | constant |
 | `MIN_SEGMENT_LEN` | const | — | constant |
-| `Manifest` | struct | frozen | fixed value struct (6 pub fields) |
+| `Manifest` | struct | frozen | fixed value struct (7 pub fields) |
+| `ManifestPage` | struct | frozen | fixed value struct (9 pub fields) |
 | `MemSecondCopy` | struct | opaque | opaque struct (private fields) |
 | `PART_EXT` | const | — | constant |
 | `RECORD_HEADER_LEN` | const | — | constant |
@@ -99,26 +113,35 @@ Source root: `crates/archive/src/lib.rs` (68 public items).
 | `SEGMENT_TRAILER_MAGIC` | const | — | constant |
 | `SEGMENT_VERSION` | const | — | constant |
 | `STREAM_READ_BUF_LEN` | const | — | constant |
+| `SealedPrefix` | struct | frozen | fixed value struct (7 pub fields) |
 | `SecondCopy` | trait | — | trait (3 required, 0 default) |
 | `SecondCopyKey` | struct | frozen | fixed value struct (3 pub fields) |
 | `SegmentHeader` | struct | frozen | fixed value struct (4 pub fields) |
 | `SegmentMeta` | struct | frozen | fixed value struct (10 pub fields) |
 | `SegmentTrailer` | struct | frozen | fixed value struct (5 pub fields) |
+| `VerifiedPageRef` | struct | non_exhaustive | `#[non_exhaustive]` struct (10 pub fields) |
 | `VerifiedSegment` | struct | frozen | fixed value struct (3 pub fields) |
 | `VerifyReport` | struct | non_exhaustive | `#[non_exhaustive]` struct (5 pub fields) |
 | `compare_heads` | fn | — | function |
+| `compute_manifest_page_chain_digest` | fn | — | function |
 | `decode_manifest` | fn | — | function |
+| `decode_manifest_page` | fn | — | function |
 | `decode_segment_header` | fn | — | function |
 | `decode_segment_trailer` | fn | — | function |
 | `encode_manifest` | fn | — | function |
+| `encode_manifest_page` | fn | — | function |
 | `encode_record_header` | fn | — | function |
 | `encode_segment_header` | fn | — | function |
 | `encode_segment_trailer` | fn | — | function |
 | `hex_digest` | fn | — | function |
+| `manifest_page_file_name` | fn | — | function |
+| `parse_manifest_page_file_name` | fn | — | function |
 | `part_file_name` | fn | — | function |
+| `read_dir_manifest_page` | fn | — | function |
 | `read_segment_records_from_bytes` | fn | — | function |
 | `read_segment_records_from_file` | fn | — | function |
 | `segment_file_name` | fn | — | function |
+| `verify_dir_manifest_pages` | fn | — | function |
 | `verify_segment_bytes` | fn | — | function |
 | `verify_segment_file` | fn | — | function |
 
@@ -1364,7 +1387,7 @@ Source root: `crates/runtime/src/lib.rs` (378 public items).
 | `AdmissionClass` | enum | frozen | fixed enum (2 variants) |
 | `AdmissionShedError` | struct | frozen | fixed value struct (3 pub fields) |
 | `AdmissionShedReason` | enum | frozen | fixed enum (3 variants) |
-| `ArchiveFollowerConfig` | struct | non_exhaustive | `#[non_exhaustive]` struct (6 pub fields) |
+| `ArchiveFollowerConfig` | struct | non_exhaustive | `#[non_exhaustive]` struct (7 pub fields) |
 | `ArchiveFollowerHealth` | enum | frozen | fixed enum (5 variants) |
 | `ArchiveFollowerStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (11 pub fields) |
 | `ArchivePeerContext` | struct | frozen | fixed value struct (5 pub fields) |

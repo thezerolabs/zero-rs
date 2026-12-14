@@ -3346,10 +3346,12 @@ fn run_archive_worker<A: App>(
                 if let Some(ref remote) = m.state.second_copy {
                     let _ = m.state.archive.maintain_second_copy(&**remote);
                 }
-                let _ = m
+                let scrub_remote = m
                     .state
-                    .archive
-                    .maybe_scrub(now, m.state.second_copy.as_deref());
+                    .second_copy
+                    .as_deref()
+                    .filter(|_| m.state.archive.config().scrub_remote);
+                let _ = m.state.archive.maybe_scrub(now, scrub_remote);
                 drive_mounted_archive_repairs(&shared, &*links, partition, m, now, repair_timeout);
             }
         }

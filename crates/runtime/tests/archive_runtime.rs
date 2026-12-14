@@ -1941,3 +1941,196 @@ fn out_of_range_reconciliation_open_tail_fallback_remote_peer_serving_and_stalle
         HeadComparison::Equal
     );
 }
+
+#[test]
+fn paged_archive_cursors_and_local_only_periodic_scrub_default() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingRemote {
+        inner: MemSecondCopy,
+        puts: AtomicUsize,
+        gets: AtomicUsize,
+        exists_calls: AtomicUsize,
+    }
+
+    impl CountingRemote {
+        fn new() -> Self {
+            Self {
+                inner: MemSecondCopy::new(),
+                puts: AtomicUsize::new(0),
+                gets: AtomicUsize::new(0),
+                exists_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl SecondCopy for CountingRemote {
+        fn put(&self, key: &SecondCopyKey, bytes: &[u8]) -> Result<(), ArchiveError> {
+            self.puts.fetch_add(1, Ordering::Relaxed);
+            self.inner.put(key, bytes)
+        }
+
+        fn get(&self, key: &SecondCopyKey) -> Result<Vec<u8>, ArchiveError> {
+            self.gets.fetch_add(1, Ordering::Relaxed);
+            self.inner.get(key)
+        }
+
+        fn exists(&self, key: &SecondCopyKey) -> Result<bool, ArchiveError> {
+            self.exists_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.exists(key)
+        }
+    }
+
+    let disk = sim_disk(902);
+    let cut = CutPolicy {
+        max_segment_bytes: 170,
+        max_segment_age_ns: 0,
+    };
+    let arch_cfg = ArchiveConfig::new(PARTITION, INCARNATION, cut, 10 << 20);
+    let fcfg = ArchiveFollowerConfig::new(arch_cfg, ArchiveRole::Primary);
+    assert!(
+        !fcfg.scrub_remote,
+        "periodic remote scrub must default to false"
+    );
+    assert!(fcfg.clone().with_scrub_remote(true).scrub_remote);
+
+    let mut source =
+        PartitionArchive::open(disk.dir("paged-src"), fcfg.clone()).expect("open source archive");
+    let mut follower =
+        PartitionArchive::open(disk.dir("paged-flw"), fcfg.clone()).expect("open follower archive");
+
+    // Append 160 1-record segments so two 64-segment batches spill into `mpage-*.zrm`
+    // (128 sealed segments + 32 active inline segments).
+    let total = 160u64;
+    source.advance_durable_commit(Lsn(total));
+    follower.advance_durable_commit(Lsn(total));
+    for lsn in 1..=total {
+        let payload = encode_record(Timestamp(2_000 + lsn), lsn, 8);
+        assert!(
+            source
+                .append_if_durable(Lsn(lsn), Timestamp(2_000 + lsn), &payload)
+                .unwrap()
+        );
+        assert!(
+            follower
+                .append_if_durable(Lsn(lsn), Timestamp(2_000 + lsn), &payload)
+                .unwrap()
+        );
+    }
+    assert_eq!(follower.archive().sealed_pages().len(), 1);
+    assert_eq!(follower.archive().manifest().sealed.segment_count, 128);
+
+    let remote = CountingRemote::new();
+    assert_eq!(follower.sync_second_copy(&remote).unwrap(), total as usize);
+    assert_eq!(remote.puts.load(Ordering::Relaxed), total as usize);
+
+    // Steady-state `sync_second_copy` must short-circuit via `unverified_cursor` with zero remote calls.
+    let puts_before = remote.puts.load(Ordering::Relaxed);
+    let gets_before = remote.gets.load(Ordering::Relaxed);
+    let exists_before = remote.exists_calls.load(Ordering::Relaxed);
+    assert_eq!(follower.sync_second_copy(&remote).unwrap(), 0);
+    assert_eq!(remote.puts.load(Ordering::Relaxed), puts_before);
+    assert_eq!(remote.gets.load(Ordering::Relaxed), gets_before);
+    assert_eq!(remote.exists_calls.load(Ordering::Relaxed), exists_before);
+
+    // Evict the oldest 100 segments from the sealed page via `evict_oldest_verified`.
+    for expected_lsn in 1..=100u64 {
+        let expected_bytes = follower
+            .archive()
+            .find_segment_meta(Lsn(expected_lsn))
+            .unwrap()
+            .byte_len;
+        assert_eq!(
+            follower.evict_oldest_verified().unwrap(),
+            Some((Lsn(expected_lsn), expected_bytes))
+        );
+    }
+
+    // Corrupt still-local segment 110 (inside the sealed page `1..=128`) and run the periodic
+    // scrub with `scrub_remote == false` (passing `None` for remote, matching `run_archive_worker`).
+    flip_file_bit(
+        disk.dir("paged-flw").as_ref(),
+        &segment_file_name(Lsn(110)),
+        SEGMENT_HEADER_LEN + 24,
+        0x40,
+    );
+    let gets_pre_periodic = remote.gets.load(Ordering::Relaxed);
+    let interval_ns = u64::try_from(DEFAULT_ARCHIVE_SCRUB_INTERVAL.as_nanos()).unwrap();
+    let periodic_remote: Option<&CountingRemote> = if follower.config().scrub_remote {
+        Some(&remote)
+    } else {
+        None
+    };
+    assert!(follower.maybe_scrub(0, periodic_remote).is_none());
+    let outcome = follower
+        .maybe_scrub(interval_ns, periodic_remote)
+        .expect("periodic scrub due");
+    assert_eq!(
+        remote.gets.load(Ordering::Relaxed),
+        gets_pre_periodic,
+        "local-only periodic scrub must not download evicted remote objects"
+    );
+    assert_eq!(outcome.report.remote_only_unchecked, 100);
+    assert!(
+        outcome
+            .report
+            .damage
+            .iter()
+            .any(|d| d.first_lsn == Lsn(110) && d.kind == DamageKind::DigestMismatch)
+    );
+    assert!(follower.has_pending_repairs());
+
+    // Repair segment 110 from `source`: `install_repaired_segment` restores the verified local
+    // `.zra` file while preserving `verified_remote = true` on the sealed-page entry.
+    let peers = [1u16];
+    while follower.has_pending_repairs() {
+        let (_, req) = follower.next_peer_request(&peers, peer_ctx(0)).unwrap();
+        let rep = source.handle_peer_request(&req, peer_ctx(1)).unwrap();
+        let _ = follower.handle_peer_reply(&rep).unwrap();
+    }
+    let meta110 = follower.archive().find_segment_meta(Lsn(110)).unwrap();
+    assert!(meta110.local && meta110.verified_remote);
+    assert_eq!(follower.sync_second_copy(&remote).unwrap(), 0);
+
+    // Explicit `run_scrub_now(..., Some(&remote))` still downloads and verifies remote-only objects.
+    let gets_pre_manual = remote.gets.load(Ordering::Relaxed);
+    let full_outcome = follower.run_scrub_now(2 * interval_ns, Some(&remote));
+    assert!(
+        full_outcome.report.is_ok(),
+        "{:?}",
+        full_outcome.report.damage
+    );
+    assert_eq!(full_outcome.report.remote_only_unchecked, 0);
+    assert_eq!(
+        remote.gets.load(Ordering::Relaxed) - gets_pre_manual,
+        100,
+        "explicit remote scrub must verify all 100 evicted remote segments"
+    );
+
+    // Also verify `unverified_cursor` rewinds when a lower-LSN gap repairs after higher segments
+    // have already been uploaded (`unverified_cursor == 11` -> repaired `1..=2` -> rewinds to `1`).
+    let mut gapped =
+        PartitionArchive::open(disk.dir("gapped-flw"), fcfg).expect("open gapped archive");
+    let seg2_digest = source.archive().find_segment_meta(Lsn(2)).unwrap().digest;
+    gapped
+        .record_installed_gap(Lsn(1), Lsn(2), Some(seg2_digest))
+        .unwrap();
+    gapped.advance_durable_commit(Lsn(10));
+    for lsn in 3..=10u64 {
+        let payload = encode_record(Timestamp(2_000 + lsn), lsn, 8);
+        assert!(
+            gapped
+                .append_if_durable(Lsn(lsn), Timestamp(2_000 + lsn), &payload)
+                .unwrap()
+        );
+    }
+    let gapped_remote = CountingRemote::new();
+    assert_eq!(gapped.sync_second_copy(&gapped_remote).unwrap(), 8);
+    assert_eq!(gapped.sync_second_copy(&gapped_remote).unwrap(), 0);
+    while gapped.has_pending_repairs() {
+        let (_, req) = gapped.next_peer_request(&peers, peer_ctx(0)).unwrap();
+        let rep = source.handle_peer_request(&req, peer_ctx(1)).unwrap();
+        let _ = gapped.handle_peer_reply(&rep).unwrap();
+    }
+    assert_eq!(gapped.sync_second_copy(&gapped_remote).unwrap(), 2);
+}
