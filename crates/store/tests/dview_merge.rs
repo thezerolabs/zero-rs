@@ -51,6 +51,9 @@ fn small_merge_config() -> DiskViewConfig {
         pace: DEFAULT_PACE,
         step_bytes: 4096,
         step_cap_bytes: 24 << 10,
+        // Set, so that two runs from one seed write the same bytes: a view
+        // made under none draws its secret at random.
+        journal_secret: 0x6d65_7267_6573_3131,
         ..DiskViewConfig::default()
     }
 }

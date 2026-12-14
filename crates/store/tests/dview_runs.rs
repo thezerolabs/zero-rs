@@ -45,6 +45,9 @@ fn small_runs_config(l0_stop: usize) -> DiskViewConfig {
         filter_key: *b"0123456789abcdef",
         l0_stop,
         step_bytes: 4096,
+        // Set, so that two runs from one seed write the same bytes: a view
+        // made under none draws its secret at random.
+        journal_secret: 0x6a6f_7572_6e61_6c31,
         ..DiskViewConfig::default()
     }
 }

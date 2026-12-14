@@ -59,7 +59,7 @@ use super::run::{
     unit_for_dir,
 };
 use super::runs::is_zero_run_name;
-use crate::util::{read_full, remove_if_present, zeroed};
+use crate::util::{le_u64, read_full, remove_if_present, zeroed};
 
 /// Declaration bit indicating the projection reads its view only through the
 /// step-scoped read argument (`DiskViewConfig::reads_only_through_step`).
@@ -283,6 +283,18 @@ fn next_lsn_after(pos: Lsn) -> Result<Lsn, StoreError> {
         .ok_or_else(|| StoreError::Invalid("backup position overflows Lsn".into()))
 }
 
+/// The journal secret of the view in `view_dir`, for a restore whose
+/// configuration sets none (D-L5A-3): the one its newest manifest records,
+/// or, where none can be read, the one `backup`, a backup of the view's
+/// own, records.
+fn own_secret(view_dir: &dyn Dir, backup: &Manifest) -> Result<u64, StoreError> {
+    match read_highest_manifest(view_dir) {
+        Ok(Some((_, manifest))) => Ok(le_u64(&manifest.header.journal_secret, 0)),
+        Err(StoreError::Io(e)) => Err(StoreError::Io(e)),
+        Ok(None) | Err(_) => Ok(le_u64(&backup.header.journal_secret, 0)),
+    }
+}
+
 fn read_highest_manifest(dir: &dyn Dir) -> Result<Option<(u64, Manifest)>, StoreError> {
     let names = dir.list()?;
     let mut manifests = Vec::new();
@@ -367,6 +379,21 @@ fn restore_local(
                 )));
             }
         };
+
+    // A configuration that sets no journal secret restores under the
+    // view's own (D-L5A-3).
+    let resolved;
+    let params = if params.config.journal_secret == 0 {
+        let mut config = params.config.clone();
+        config.journal_secret = own_secret(view_dir, &backup_manifest)?;
+        resolved = config;
+        LocalRestoreParams {
+            config: &resolved,
+            ..params
+        }
+    } else {
+        params
+    };
 
     // Pre-check 2: unit size, block size, and journal sizing fit the local device.
     validate_device_and_journal(dir_unit, &backup_manifest, params.config)?;
@@ -1041,6 +1068,17 @@ pub fn restore_from_peer_with_clock(
                  manifest cannot be read ({e})"
             )));
         }
+    };
+    // A configuration that sets no journal secret restores under the one
+    // the view's manifest records (D-L5A-3).
+    let resolved;
+    let config = if config.journal_secret == 0 {
+        let mut own = config.clone();
+        own.journal_secret = le_u64(&local_manifest.header.journal_secret, 0);
+        resolved = own;
+        &resolved
+    } else {
+        config
     };
     if local_manifest.header.journal_secret != journal_secret_bytes(config.journal_secret) {
         return Err(StoreError::Invalid(

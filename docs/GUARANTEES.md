@@ -396,7 +396,11 @@ journal starts each record on the write unit of its directory, so a commit
 torn by a crash costs only its own batch (D503), and an open never writes
 over its records: after a stop that was not clean, it writes a copy of the
 last record after the journal's end, which stands for that record if the
-device did not keep it (D514). A view store of 0.2 is
+device did not keep it (D514). The journal of a disk view is sealed under
+a secret drawn at random when the view is made, unless
+`DiskViewConfig::journal_secret` sets one, so that no value an application
+writes can pass for a record of it (D-L5A-3). A view made by 0.3.1 under
+the default keeps the secret 0 until it is rebuilt. A view store of 0.2 is
 moved to a new journal by its first commit in this version, and 0.2 cannot
 open it after that. A JSON Lines sink ends every batch on the unit, with
 spaces before the last line feed, so a crash in a batch leaves every

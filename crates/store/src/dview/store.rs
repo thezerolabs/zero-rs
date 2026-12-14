@@ -1,10 +1,11 @@
 //! The store itself: a commit, step by step, and the bounds that hold
 //! whatever the store behind the table does.
 
+use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::mem;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use zr_core::{Lsn, StoreError, ViewBatch, ViewReader, ViewStore};
 use zr_io::{Clock, Dir, SystemClock};
@@ -17,7 +18,9 @@ use super::backup::{
 use super::check::{self, CheckReport, LogPositionConfirmation};
 use super::config::DiskViewConfig;
 use super::journal::{self, AppendError, Journal, JournalSettings};
-use super::manifest::{MANIFEST_TMP, MAX_LEVELS, is_zero_manifest_name, parse_manifest_name};
+use super::manifest::{
+    MANIFEST_TMP, MAX_LEVELS, is_zero_manifest_name, parse_manifest_name, read_manifest_header,
+};
 use super::mark::{self, Health};
 use super::mem_back::{MemBack, MemBackDisk, MemBackSettings};
 use super::pace::Pacer;
@@ -317,6 +320,51 @@ struct Front {
     pacer: Pacer,
 }
 
+/// The journal secret a store opened with `config` seals under (D-L5A-3).
+/// A secret `config` sets, any but 0, is taken as it is, and a view made
+/// under another is refused at open as before. With none set, a view that
+/// exists keeps the one its back recorded when it was made (`recorded`):
+/// 0 for a view made under the default by a build before this one. A new
+/// view draws one at random, never 0.
+fn journal_secret_for(config: &DiskViewConfig, recorded: Option<u64>) -> u64 {
+    if config.journal_secret != 0 {
+        return config.journal_secret;
+    }
+    recorded.unwrap_or_else(fresh_journal_secret)
+}
+
+/// A journal secret drawn at random, never 0: what a keyed hash makes of
+/// the time under keys the standard library draws from the operating
+/// system's source of randomness for its hash maps, as a log draws its own.
+fn fresh_journal_secret() -> u64 {
+    loop {
+        let secret = RandomState::new().hash_one(SystemTime::now());
+        if secret != 0 {
+            return secret;
+        }
+    }
+}
+
+/// The journal secret the view of sorted runs in `dir` recorded in its
+/// newest manifest, or `None` where `dir` holds no manifest: where a view
+/// is still to be made. A manifest whose header cannot be read gives 0, and
+/// the open that follows records the damage it finds.
+fn recorded_run_secret(dir: &dyn Dir) -> Result<Option<u64>, StoreError> {
+    let Some(highest) = dir
+        .list()?
+        .iter()
+        .filter_map(|n| parse_manifest_name(n))
+        .max()
+    else {
+        return Ok(None);
+    };
+    match read_manifest_header(dir, highest) {
+        Ok(header) => Ok(Some(le_u64(&header.journal_secret, 0))),
+        Err(StoreError::Io(e)) if e.kind() != io::ErrorKind::NotFound => Err(StoreError::Io(e)),
+        Err(_) => Ok(Some(0)),
+    }
+}
+
 impl DiskViewStore {
     /// Opens the view kept in `dir`, making it if the directory holds
     /// none, over a store behind it that is kept in memory.
@@ -349,9 +397,10 @@ impl DiskViewStore {
     /// which store was returned.
     pub fn open(
         dir: Arc<dyn Dir>,
-        config: DiskViewConfig,
+        mut config: DiskViewConfig,
         back: &MemBackDisk,
     ) -> Result<DiskViewStore, StoreError> {
+        config.journal_secret = journal_secret_for(&config, back.made_secret());
         let settings = MemBackSettings {
             secret: config.journal_secret,
             disk: back.clone(),
@@ -369,8 +418,9 @@ impl DiskViewStore {
     /// and opened in the same refusing state.
     pub fn open_runs(
         dir: Arc<dyn Dir>,
-        config: DiskViewConfig,
+        mut config: DiskViewConfig,
     ) -> Result<DiskViewStore, StoreError> {
+        config.journal_secret = journal_secret_for(&config, recorded_run_secret(&*dir)?);
         let settings = RunBackSettings::from_config(&config);
         DiskViewStore::over::<RunBack>(dir, config, &settings, Arc::new(SystemClock::new()))
     }
@@ -379,9 +429,10 @@ impl DiskViewStore {
     /// to timestamp damage marks.
     pub fn open_runs_with_clock(
         dir: Arc<dyn Dir>,
-        config: DiskViewConfig,
+        mut config: DiskViewConfig,
         clock: Arc<dyn Clock>,
     ) -> Result<DiskViewStore, StoreError> {
+        config.journal_secret = journal_secret_for(&config, recorded_run_secret(&*dir)?);
         let settings = RunBackSettings::from_config(&config);
         DiskViewStore::over::<RunBack>(dir, config, &settings, clock)
     }
@@ -390,9 +441,10 @@ impl DiskViewStore {
     /// the generic front test suites.
     pub(crate) fn open_runs_under_test(
         dir: Arc<dyn Dir>,
-        config: DiskViewConfig,
+        mut config: DiskViewConfig,
         hooks: &RunsUnderTest,
     ) -> Result<DiskViewStore, StoreError> {
+        config.journal_secret = journal_secret_for(&config, recorded_run_secret(&*dir)?);
         let settings = TestRunSettings {
             inner: RunBackSettings::from_config(&config),
             hooks: hooks.clone(),
@@ -1684,5 +1736,98 @@ impl ViewStore for DiskViewStore {
             // healthy view follower.
             Err(_) => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zr_io::{SimClock, SimDisk};
+
+    fn config() -> DiskViewConfig {
+        DiskViewConfig {
+            partition: 3,
+            projection: "orders".into(),
+            app_version: "1.0.0".into(),
+            cluster: 7,
+            max_batch_bytes: 64 << 10,
+            journal_segment_bytes: 64 * 4096,
+            ..DiskViewConfig::default()
+        }
+    }
+
+    fn put(key: &[u8], value: &[u8]) -> ViewBatch {
+        let mut batch = ViewBatch::new();
+        batch.put(key.to_vec(), value.to_vec());
+        batch
+    }
+
+    #[test]
+    fn a_view_made_under_secret_0_by_0_3_1_opens_under_the_default_and_keeps_it() {
+        let disk = SimDisk::new(3, SimClock::new(0));
+        let clock: Arc<dyn Clock> = Arc::new(disk.clock());
+        // Made as 0.3.1 made a view under the default: its journal sealed
+        // under 0, which its manifest records.
+        let old = config();
+        assert_eq!(old.journal_secret, 0);
+        let settings = RunBackSettings::from_config(&old);
+        let mut store =
+            DiskViewStore::over::<RunBack>(disk.dir("v"), old.clone(), &settings, clock.clone())
+                .unwrap();
+        store.commit(&put(b"k", b"v"), Lsn(1)).unwrap();
+        drop(store);
+        assert_eq!(recorded_run_secret(&*disk.dir("v")).unwrap(), Some(0));
+
+        // This build opens it under the default, with what it holds, and
+        // the view keeps its secret.
+        for (key, at) in [(&b"k2"[..], 2), (b"k3", 3)] {
+            let mut store =
+                DiskViewStore::open_runs_with_clock(disk.dir("v"), config(), clock.clone())
+                    .unwrap();
+            assert_eq!(store.damage(), None);
+            assert_eq!(store.get(b"k").unwrap(), Some(b"v".to_vec()));
+            store.commit(&put(key, b"w"), Lsn(at)).unwrap();
+        }
+        assert_eq!(recorded_run_secret(&*disk.dir("v")).unwrap(), Some(0));
+        let store =
+            DiskViewStore::open_runs_with_clock(disk.dir("v"), config(), clock.clone()).unwrap();
+        assert_eq!(store.get(b"k3").unwrap(), Some(b"w".to_vec()));
+        assert_eq!(store.checkpoint(), Lsn(3));
+        drop(store);
+
+        // A view over a back in memory, made the same way.
+        let back = MemBackDisk::new();
+        let settings = MemBackSettings {
+            secret: 0,
+            disk: back.clone(),
+        };
+        let mut store =
+            DiskViewStore::over::<MemBack>(disk.dir("m"), old, &settings, clock.clone()).unwrap();
+        store.commit(&put(b"k", b"v"), Lsn(1)).unwrap();
+        drop(store);
+        let store = DiskViewStore::open(disk.dir("m"), config(), &back).unwrap();
+        assert_eq!(store.damage(), None);
+        assert_eq!(store.get(b"k").unwrap(), Some(b"v".to_vec()));
+        assert_eq!(back.made_secret(), Some(0));
+    }
+
+    #[test]
+    fn a_view_over_a_back_in_memory_made_under_the_default_draws_a_secret() {
+        let disk = SimDisk::new(4, SimClock::new(0));
+        let mut secrets = Vec::new();
+        for dir in ["a", "b"] {
+            let back = MemBackDisk::new();
+            let mut store = DiskViewStore::open(disk.dir(dir), config(), &back).unwrap();
+            store.commit(&put(b"k", b"v"), Lsn(1)).unwrap();
+            drop(store);
+            let secret = back.made_secret().expect("the back was made");
+            let store = DiskViewStore::open(disk.dir(dir), config(), &back).unwrap();
+            assert_eq!(store.damage(), None);
+            assert_eq!(store.get(b"k").unwrap(), Some(b"v".to_vec()));
+            assert_eq!(back.made_secret(), Some(secret));
+            secrets.push(secret);
+        }
+        assert!(secrets.iter().all(|s| *s != 0), "secret 0: {secrets:x?}");
+        assert_ne!(secrets[0], secrets[1]);
     }
 }

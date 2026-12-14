@@ -178,6 +178,11 @@ impl MemBackDisk {
         }
     }
 
+    /// The journal secret the back recorded when it was made, if it was.
+    pub(crate) fn made_secret(&self) -> Option<u64> {
+        self.lock().made.as_ref().map(|made| made.secret)
+    }
+
     fn lock(&self) -> MutexGuard<'_, Durable> {
         self.inner
             .0
