@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 — 2026-12-14
+
+`0.4.0` fixes security and data-integrity defects found in the review of `0.3.1`. Some defaults and public API change: see "Behaviour changes", the lines marked "Behaviour change" and "Breaking API changes" below.
 
 ### Behaviour changes
 
@@ -49,7 +51,6 @@
 - **Output a client takes slowly must drain within a bounded time on HTTP/1.1, native, MQTT and SMTP connections too (`zero-rs-h1`, `zero-rs-wire`, `zero-rs-mqtt`, `zero-rs-smtp`, D620):** output that waits for a client is now owed at `Pace::rate_to_drain` of what the connection holds and the new `drain_time` of `H1Config`, `WireConfig`, `MqttConfig` and `SmtpConfig` (600 s by default), as on HTTP/2 and HTTP/3, when that is more than the minimum rate; a client that holds a large response or backlog at the minimum rate is given up after about one stall timeout instead of after `held / min_rate` seconds. `0` asks only for the minimum rate.
 - **The caller of a native blob is judged before the blob is kept (`zero-rs-wire`, D619):** the native carrier now has the gateway's size limits and `Authenticate`, `Tenant` and `Authorize` checks judge the caller of a `STORE_BLOB` that arrives in pieces by the request id and credential at its front, before any of its blob is kept; a caller they refuse holds none of it, the rest of the frame is read and thrown away, and the request is refused when the frame ends. Before, up to a whole blob frame, 64 MiB by default, was kept and charged for a caller with no credential.
 - **What the memory budget counts documented (`zero-rs-server`, D621):** `ServerConfig::memory_budget` and docs/SIZING.md, "What `memory_budget` counts", now name everything charged to the budget, among them the request heads kept with arriving bodies, HTTP/3 header sections still arriving, the client identifier and filters of an MQTT session that is not kept, kept MQTT sessions, subscription keys, link buffers and the buffer pool, and what is left out, such as the head of an HTTP/1.1 request whose body is arriving.
-- **QUIC memory beside the budget documented (`zero-rs-server`, D617):** `ServerConfig::memory_budget` and docs/SIZING.md, "QUIC memory", now give the worst case of what QUIC holds for HTTP/3 connections outside the budget, `quic.max_connections` × (`receive_window` + `send_window`) per listener per edge, 128 GiB at the defaults, and the settings that bound it.
 - **Delta sync and namespace imports bound timestamps from another node's clock (`zero-rs-cluster`, `zero-rs-runtime`, D622):** `DeltaSyncSession::append_local_record` now takes the local wall time and refuses a record stamped more than `DeltaSyncConfig::max_clock_drift_us` ahead of it, counted in `DeltaSyncStats::clock_drift_refused`; and `NamespacePartition::import_namespace` refuses a snapshot stamped more than five minutes ahead of its `now_ms` with the new `PartitionMigrationError::ClockDrift`, before anything is imported (`NamespacePartition::with_max_clock_drift_us` sets the bound; `u64::MAX` sets none). Before, both merged the timestamp into the clock however far ahead it was.
 - **Delta sync keeps a peer's claims of other origins for that peer's link (`zero-rs-cluster`, D623):** a `DeltaSyncSession` now moves its own cursor for an origin only over the records of it that it holds without a gap, whichever peer sent them, or all the way for a peer's own origin, for the scope of the link it is said on (D636: on a narrower link, records of the origin's other scopes are still taken from other peers, which are not told that cursor); what a batch cursor claims past that is kept for the sender's link, told back to that sender only, and drops only that sender's records. A hello that agrees another scope clears what the session kept of that peer's cursors. Before, a batch cursor of another origin, or of the sender's own origin on a link of one key scope, moved the session's own cursor and so applied to the records of every link and scope.
 - **Delta sync bounds the origins and peers a session keeps (`zero-rs-cluster`, D624):** a `DeltaSyncSession` keeps its own cursors for at most `DeltaSyncConfig::max_origins` origins besides its own (default 65,536) and state for at most `DeltaSyncConfig::max_peers` peers (default 1,024). Past the first, an origin's records are still taken and its cursor is kept for the sender's link; past the second, a hello from a new peer is refused with `Overloaded`. New counters `DeltaSyncStats::origin_cursors_dropped` and `peers_refused`, and `DeltaSyncSession::forget_peer`. Before, records of new origins and hellos from new node ids grew the session's maps without a bound.
@@ -83,6 +84,7 @@
   - `zero-rs-cluster::DeltaSyncConfig` gained `max_origins`, `max_peers` and `max_peer_cursors_total`.
   - `zero-rs-cluster::DeltaSyncStats` gained `origin_cursors_dropped`, `peers_refused` and `own_origin_refused`.
 - **`zero-rs-runtime`:**
+  - `zero-rs-runtime::GossipConfig` gained `max_nodes`.
   - `zero-rs-runtime::PartitionMigrationError` gained `ClockDrift`.
 - **`zero-rs-server`:**
   - `zero-rs-server::ServerConfig` gained `memory_reserve` and `quic_memory`.

@@ -12,17 +12,17 @@ Pure Python 3 standard-library tool (no external packages, no cargo build step):
      public `enum` and every public `struct` with public fields, and confirms
      source attributes and field visibility match each recorded decision.
   3. Compares the public API against the checked-in baseline JSON
-     (`docs/api-baseline-v0.2.0.json`), and whenever `.git` and `--base-ref`
+     (`docs/api-baseline-v0.3.1.json`), and whenever `.git` and `--base-ref`
      are available locally also verifies the checked-in baseline matches the
      git tag without drift. Fails on any breaking change not listed in
      `CHANGELOG.md`.
 
 Usage:
-  scripts/api-check.py --check [--base-ref v0.2.0] [--baseline docs/api-baseline-v0.2.0.json]
+  scripts/api-check.py --check [--base-ref v0.3.1] [--baseline docs/api-baseline-v0.3.1.json]
   scripts/api-check.py --check --baseline-only
-  scripts/api-check.py --write-baseline docs/api-baseline-v0.2.0.json [--base-ref v0.2.0]
+  scripts/api-check.py --write-baseline docs/api-baseline-v0.3.1.json [--base-ref v0.3.1]
   scripts/api-check.py --self-test
-  scripts/api-check.py --dump-breaks [--base-ref v0.2.0]
+  scripts/api-check.py --dump-breaks [--base-ref v0.3.1]
 """
 
 from __future__ import annotations
@@ -46,7 +46,7 @@ except ImportError:
 
 VALID_DECISIONS = {"non_exhaustive", "private-constructor", "frozen"}
 NON_FIELD_STRUCT_DECISIONS = {"opaque", "unit", "non_exhaustive"}
-DEFAULT_BASELINE_REL = "docs/api-baseline-v0.2.0.json"
+DEFAULT_BASELINE_REL = "docs/api-baseline-v0.3.1.json"
 
 
 # ---------------------------------------------------------------------------
@@ -2260,7 +2260,7 @@ def check_api_doc(ws: Dict[str, CrateApi], doc_text: str) -> List[str]:
 
 
 def extract_changelog_symbols(
-    changelog_text: str, base_ref: str = "v0.2.0", current_ver: Optional[str] = None
+    changelog_text: str, base_ref: str = "v0.3.1", current_ver: Optional[str] = None
 ) -> Set[str]:
     """Extracts backticked qualified symbols documented since `base_ref`.
 
@@ -2292,7 +2292,7 @@ def extract_changelog_symbols(
 def check_changelog(
     breaks: List[BreakItem],
     changelog_text: str,
-    base_ref: str = "v0.2.0",
+    base_ref: str = "v0.3.1",
     current_ver: Optional[str] = None,
 ) -> List[str]:
     documented = extract_changelog_symbols(changelog_text, base_ref, current_ver)
@@ -2552,7 +2552,7 @@ def git_ref_available(root: str, ref: str) -> bool:
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Check zero-rs public API inventory and compatibility.")
     ap.add_argument("--root", default=None, help="Workspace root (defaults to repo root)")
-    ap.add_argument("--base-ref", default="v0.2.0", help="Baseline git ref for compatibility check")
+    ap.add_argument("--base-ref", default="v0.3.1", help="Baseline git ref for compatibility check")
     ap.add_argument(
         "--baseline",
         default=None,

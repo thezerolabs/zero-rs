@@ -24,7 +24,7 @@ protocol into the same messages and puts them through the same checks.
 
 ## Status
 
-Version 0.3.1 is the current release (superseding 0.3.0 directly after 0.2.0).
+Version 0.4.0 is the current release.
 The API is not yet stable (`0.x`, documented in [docs/API.md](docs/API.md) and
 tracked in [CHANGELOG.md](CHANGELOG.md)). It needs Rust 1.100 or later.
 
@@ -86,6 +86,10 @@ tracked in [CHANGELOG.md](CHANGELOG.md)). It needs Rust 1.100 or later.
     and blob scrubbing, automated API compatibility checks, 39 fuzz targets
     (each verified past 1M inputs), Miri checks, `cargo-deny`, and deterministic
     fault-injection simulators.
+- **0.4.0:** fixes for security and data-integrity defects found in the review of
+  0.3.1: bounds on the memory a client can hold, a block cache that keeps each
+  store's blocks apart, and a reported log cut. Some defaults and public API
+  change; see [CHANGELOG.md](CHANGELOG.md).
 
 ## Documentation
 

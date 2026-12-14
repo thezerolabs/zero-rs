@@ -1071,7 +1071,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "zero-rs-auth",
  "zero-rs-base",
@@ -1104,7 +1104,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-archive"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "sha2",
  "zero-rs-core",
@@ -1113,7 +1113,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-auth"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "aws-lc-rs",
  "zero-rs-base",
@@ -1123,7 +1123,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-base"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "getrandom 0.4.3",
@@ -1132,7 +1132,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-bench"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "rcgen",
@@ -1156,7 +1156,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-blob"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "sha2",
  "zero-rs-base",
@@ -1167,7 +1167,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-client"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "rcgen",
@@ -1185,7 +1185,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-cluster"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "zero-rs-base",
@@ -1195,11 +1195,11 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-core"
-version = "0.3.1"
+version = "0.4.0"
 
 [[package]]
 name = "zero-rs-engine"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "zero-rs-base",
@@ -1216,7 +1216,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-gateway"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "zero-rs-core",
@@ -1224,7 +1224,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-h1"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "httparse",
@@ -1236,7 +1236,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-h2"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "zero-rs-base",
@@ -1248,7 +1248,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-h3"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "zero-rs-base",
@@ -1260,7 +1260,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-hcodec"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "zero-rs-http",
@@ -1268,7 +1268,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-http"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "zero-rs-core",
@@ -1277,7 +1277,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-io"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "io-uring",
  "libc",
@@ -1287,7 +1287,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-jmap"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "serde",
@@ -1300,7 +1300,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-mqtt"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "zero-rs-base",
@@ -1310,7 +1310,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-runtime"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "getrandom 0.4.3",
@@ -1330,7 +1330,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-seal"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "aws-lc-rs",
  "zero-rs-base",
@@ -1341,7 +1341,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-server"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "mio",
@@ -1377,7 +1377,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-sim"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "zero-rs-archive",
@@ -1402,7 +1402,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-sinks"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "serde_json",
  "zero-rs-base",
@@ -1414,7 +1414,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-smtp"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "base64",
  "bytes",
@@ -1425,7 +1425,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-state"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "loom",
  "sha2",
@@ -1436,7 +1436,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-store"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "zero-rs-base",
@@ -1449,7 +1449,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-tenancy"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "zero-rs-base",
@@ -1459,7 +1459,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-testkit"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "zero-rs-base",
  "zero-rs-core",
@@ -1468,7 +1468,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-transport"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -1484,7 +1484,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-wal"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "sha2",
  "zero-rs-base",
@@ -1495,7 +1495,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-web"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "base64",
  "bytes",
@@ -1508,7 +1508,7 @@ dependencies = [
 
 [[package]]
 name = "zero-rs-wire"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "aws-lc-rs",
  "bytes",
