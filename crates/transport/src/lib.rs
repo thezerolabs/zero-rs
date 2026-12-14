@@ -83,7 +83,8 @@ pub use tls::{
     fast_resumption_client_config, insecure_client_config, mutual_client_config,
     mutual_client_config_from, mutual_server_config, mutual_verifiers, pq_crypto_provider,
     server_config, server_config_from, server_config_from_with_resumption,
-    server_config_from_with_session_cache, server_config_with_resumption,
+    server_config_from_with_resumption_clock, server_config_from_with_session_cache,
+    server_config_with_resumption, server_config_with_resumption_clock,
     server_config_with_session_cache,
 };
 pub use zr_wire::crypto;

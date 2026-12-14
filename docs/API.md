@@ -9,7 +9,7 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Metric | Count |
 |---|---:|
 | Published crates | 32 |
-| Externally visible public items | 3012 |
+| Externally visible public items | 3014 |
 | Public `enum` types | 373 |
 | Public `struct` types with public fields | 631 |
 | Decisions — `non_exhaustive` (enums & public-field structs) | 158 |
@@ -2835,7 +2835,7 @@ Source root: `crates/testkit/src/lib.rs` (47 public items).
 
 ## `zero-rs-transport`
 
-Source root: `crates/transport/src/lib.rs` (56 public items).
+Source root: `crates/transport/src/lib.rs` (58 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -2892,8 +2892,10 @@ Source root: `crates/transport/src/lib.rs` (56 public items).
 | `server_config` | fn | — | function |
 | `server_config_from` | fn | — | function |
 | `server_config_from_with_resumption` | fn | — | function |
+| `server_config_from_with_resumption_clock` | fn | — | function |
 | `server_config_from_with_session_cache` | fn | — | function |
 | `server_config_with_resumption` | fn | — | function |
+| `server_config_with_resumption_clock` | fn | — | function |
 | `server_config_with_session_cache` | fn | — | function |
 
 ## `zero-rs-wal`

@@ -19,9 +19,11 @@ use zero_rs_transport::{
     client_config_with_resumption, client_session_cache, fast_resumption_client_config,
     mutual_client_config_from, server_config, server_config_from,
     server_config_from_with_resumption, server_config_with_resumption,
+    server_config_with_resumption_clock,
 };
 use zr_base::{OsEntropy, SimRng};
 use zr_gateway::{CloseReason, ConnEvent, ConnInfo, Connection, Read, StreamId, VerifiedName};
+use zr_io::SimClock;
 
 const S: StreamId = StreamId::SINGLE;
 const ALPN: &[&[u8]] = &[b"zr"];
@@ -398,6 +400,125 @@ fn aes256_gcm_ticketer_supports_deterministic_seeding_rotation_and_tamper_reject
     assert!(c2.is_resumed() && s2.is_resumed());
     assert_eq!(c2.negotiated_key_exchange_group(), Some(NamedGroup::X25519));
     exchange_pair(&mut c2, &mut s2, &mut wire2, "post-ticketer-rotate");
+}
+
+/// The server's ticket keys roll on its clock: a ticket resumes for half its
+/// lifetime at least and never past twice its lifetime, without anyone
+/// touching the ticketer. Only the server's clock moves; the client's real
+/// clock stays well inside the lifetime, so the client keeps offering its
+/// tickets and the server alone decides.
+#[test]
+fn stateless_tickets_stop_resuming_once_their_key_has_rolled_away() {
+    let (chain, key) = identity();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(chain[0].clone()).unwrap();
+
+    const LIFETIME: u32 = 3600;
+    const SECOND: u64 = 1_000_000_000;
+    let clock = SimClock::new(0);
+    let resumption = TlsSessionResumptionConfig {
+        ticket_lifetime_secs: LIFETIME,
+        ..TlsSessionResumptionConfig::default()
+    };
+    let server = server_config_with_resumption_clock(
+        chain,
+        key,
+        ALPN,
+        TlsProfile::HybridPq256,
+        &resumption,
+        Arc::new(SimRng::new(0x71c4_0300)),
+        Arc::new(clock.clone()),
+    )
+    .unwrap();
+
+    // Two clients, each with its own store, take their tickets at t0. The
+    // second store is not used again until the last step, so the ticket it
+    // offers there is one issued at t0.
+    let client = |store| {
+        client_config_with_resumption(roots.clone(), ALPN, TlsProfile::HybridPq256, store, false)
+            .unwrap()
+    };
+    let early = client(client_session_cache(16));
+    let late = client(client_session_cache(16));
+    for config in [&early, &late] {
+        let (c, s, from_c, _, _) = connect(&server, config);
+        assert_eq!(from_c, vec![ConnEvent::Connected]);
+        assert!(!c.is_resumed() && !s.is_resumed());
+    }
+
+    // Half a lifetime on, the ticket from t0 still resumes.
+    clock.advance(u64::from(LIFETIME) / 2 * SECOND);
+    let (mut c, mut s, from_c, from_s, mut wire) = connect(&server, &early);
+    assert_eq!(from_c, vec![ConnEvent::Connected]);
+    assert_eq!(from_s, vec![ConnEvent::Connected]);
+    assert!(
+        c.is_resumed() && s.is_resumed(),
+        "a ticket half a lifetime old must resume"
+    );
+    exchange_pair(&mut c, &mut s, &mut wire, "half-lifetime");
+
+    // Past twice the lifetime, the key that sealed it is gone: the server
+    // answers the same kind of ticket with a full handshake.
+    clock.advance(u64::from(LIFETIME) * 3 / 2 * SECOND + SECOND);
+    let (mut c, mut s, from_c, from_s, mut wire) = connect(&server, &late);
+    assert_eq!(from_c, vec![ConnEvent::Connected]);
+    assert_eq!(from_s, vec![ConnEvent::Connected]);
+    assert!(
+        !c.is_resumed() && !s.is_resumed(),
+        "a ticket older than twice its lifetime must not resume"
+    );
+    assert_eq!(
+        c.negotiated_key_exchange_group(),
+        Some(NamedGroup::X25519MLKEM768)
+    );
+    exchange_pair(&mut c, &mut s, &mut wire, "full-after-roll");
+}
+
+/// A ticketer on a clock: keys roll every half lifetime, a ticket is
+/// accepted for as long as the key that sealed it is less than a lifetime
+/// old, and a jump of two periods or more retires both keys at once.
+#[test]
+fn aes256_gcm_ticketer_rolls_its_keys_on_its_clock() {
+    const LIFETIME: u32 = 100;
+    const SECOND: u64 = 1_000_000_000;
+    let clock = SimClock::new(0);
+    let ticketer = Aes256GcmTicketer::with_clock(
+        LIFETIME,
+        Arc::new(SimRng::new(0x71c4_0400)),
+        Arc::new(clock.clone()),
+    )
+    .unwrap();
+    assert_eq!(ticketer.lifetime(), LIFETIME);
+    let plain = b"tls13-session-ticket-payload";
+
+    let at_0 = ticketer.encrypt(plain).unwrap();
+    clock.advance_to(49 * SECOND);
+    let at_49 = ticketer.encrypt(plain).unwrap();
+    assert_eq!(&at_0[1..9], &at_49[1..9], "no roll inside the first half");
+
+    // The roll at half the lifetime: new tickets get a new key, the old key
+    // still opens its tickets.
+    clock.advance_to(50 * SECOND);
+    let at_50 = ticketer.encrypt(plain).unwrap();
+    assert_ne!(&at_0[1..9], &at_50[1..9]);
+    assert_eq!(ticketer.decrypt(&at_0).as_deref(), Some(plain.as_slice()));
+    clock.advance_to(99 * SECOND);
+    assert_eq!(ticketer.decrypt(&at_0).as_deref(), Some(plain.as_slice()));
+    assert_eq!(ticketer.decrypt(&at_49).as_deref(), Some(plain.as_slice()));
+
+    // A lifetime after its key was made, a ticket no longer opens, even
+    // before the next roll is triggered.
+    clock.advance_to(100 * SECOND);
+    assert_eq!(ticketer.decrypt(&at_0), None);
+    assert_eq!(ticketer.decrypt(&at_49), None);
+    assert_eq!(ticketer.decrypt(&at_50).as_deref(), Some(plain.as_slice()));
+
+    // Two periods with no traffic: both keys go at once.
+    clock.advance_to(260 * SECOND);
+    assert_eq!(ticketer.decrypt(&at_50), None);
+    let at_260 = ticketer.encrypt(plain).unwrap();
+    assert_eq!(ticketer.decrypt(&at_260).as_deref(), Some(plain.as_slice()));
+    assert_eq!(ticketer.decrypt(&at_50), None);
 }
 
 #[test]

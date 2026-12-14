@@ -28,13 +28,14 @@ use rustls::{
     CipherSuite, DigitallySignedStruct, DistinguishedName, HandshakeKind, NamedGroup,
     ProtocolVersion, SignatureScheme,
 };
-use zr_base::Entropy;
 use zr_base::wipe::Wiped;
+use zr_base::{Entropy, OsEntropy};
 use zr_core::Nanos;
 use zr_gateway::{
     CloseReason, ConnEvent, ConnInfo, Connection, Read, StreamError, StreamId, StreamKind,
     Transport, VerifiedName,
 };
+use zr_io::{Clock, SystemClock};
 
 use crate::buffer::ByteQueue;
 use crate::error::TransportError;
@@ -53,7 +54,9 @@ pub const DEFAULT_SESSION_CACHE_SIZE: usize = 4096;
 pub const DEFAULT_CLIENT_SESSION_CACHE_SIZE: usize = 256;
 
 /// Default lifetime, in seconds, for stateless 256-bit AEAD TLS 1.3 session
-/// tickets produced by [`Aes256GcmTicketer`] (12 hours).
+/// tickets produced by [`Aes256GcmTicketer`] (12 hours). The ticket key rolls
+/// every half lifetime, so a ticket resumes for at least 6 and at most 12
+/// hours.
 pub const DEFAULT_TICKET_LIFETIME_SECS: u32 = 12 * 60 * 60;
 
 /// Upper bound on server TLS session cache capacity.
@@ -147,8 +150,11 @@ pub struct TlsSessionResumptionConfig {
     /// Suggested capacity for the paired client-side
     /// [`ClientSessionMemoryCache`].
     pub client_cache_size: usize,
-    /// Lifetime hint in seconds for stateless 256-bit AES-256-GCM session
-    /// tickets issued by [`Aes256GcmTicketer`].
+    /// Lifetime in seconds of stateless 256-bit AES-256-GCM session tickets
+    /// issued by [`Aes256GcmTicketer`], sent to clients as the ticket's
+    /// lifetime. The server enforces it by rolling the ticket key every half
+    /// lifetime and dropping a key once it is a lifetime old: a ticket
+    /// resumes for at least half and at most all of this time.
     pub ticket_lifetime_secs: u32,
     /// Number of TLS 1.3 `NewSessionTicket` messages sent after a completed
     /// handshake.
@@ -198,10 +204,12 @@ struct TicketKey {
     nonce_prefix: [u8; 4],
     nonce_start: u64,
     nonce_issued: AtomicU64,
+    /// When the key was made, on its ticketer's clock.
+    born: Nanos,
 }
 
 impl TicketKey {
-    fn generate(entropy: &dyn Entropy) -> Result<Self, TransportError> {
+    fn generate(entropy: &dyn Entropy, born: Nanos) -> Result<Self, TransportError> {
         let map_err = |err| TransportError::Config(format!("TLS ticket entropy failed: {err}"));
         let mut id = [0u8; TICKET_KEY_ID_LEN];
         entropy.fill_bytes(&mut id).map_err(map_err)?;
@@ -220,7 +228,13 @@ impl TicketKey {
             nonce_prefix,
             nonce_start,
             nonce_issued: AtomicU64::new(0),
+            born,
         })
+    }
+
+    /// How long ago, at `now`, the key was made.
+    fn age(&self, now: Nanos) -> Nanos {
+        now.saturating_sub(self.born)
     }
 
     fn next_nonce(&self) -> Option<[u8; TICKET_NONCE_LEN]> {
@@ -250,22 +264,67 @@ struct TicketerKeys {
     previous: Option<TicketKey>,
 }
 
-/// Stateless TLS 1.3 session ticketer using 256-bit `AES-256-GCM` keys seeded
-/// from an injectable [`Entropy`] source.
+/// Stateless TLS 1.3 session ticketer using 256-bit `AES-256-GCM` keys from
+/// an injectable [`Entropy`] source.
 ///
-/// Supports zero-downtime key rotation via [`Aes256GcmTicketer::rotate`],
-/// keeping the previous key active for decrypting in-flight tickets while
-/// encrypting new tickets under the rotated 256-bit key.
+/// The ticketer rolls its key on its clock, as `rustls` asks of a ticketer
+/// (its `ProducesTickets::lifetime` contract): a key seals new tickets for
+/// half the lifetime, then only opens the tickets it sealed until it is a
+/// lifetime old, and then it is dropped. So a ticket resumes for at least
+/// half and at most all of its lifetime, and a key read out of the process
+/// opens at most one lifetime of tickets. Keys roll lazily, when the
+/// ticketer is next used; after a pause of a lifetime or more, both keys go
+/// at once.
+///
+/// [`Aes256GcmTicketer::rotate`] rolls the key early, keeping the previous
+/// key for the tickets it sealed.
 pub struct Aes256GcmTicketer {
     keys: RwLock<TicketerKeys>,
     lifetime_secs: u32,
     max_ciphertext_len: AtomicUsize,
+    /// Where the keys after the first come from.
+    entropy: Arc<dyn Entropy>,
+    /// The clock the keys roll on.
+    clock: Arc<dyn Clock>,
+    /// How long a key seals new tickets: half the lifetime, at least one
+    /// nanosecond. A key opens tickets for twice this.
+    period: Nanos,
 }
 
 impl Aes256GcmTicketer {
-    /// Creates a new 256-bit `AES-256-GCM` ticketer seeded from `entropy`.
+    /// Creates a new 256-bit `AES-256-GCM` ticketer whose first key comes
+    /// from `entropy`.
+    ///
+    /// Its keys roll on the system's monotonic clock, and the keys after the
+    /// first come from the operating system ([`OsEntropy`]): `entropy` is
+    /// borrowed only for the first. To choose both, as a deterministic
+    /// simulation does, use [`Aes256GcmTicketer::with_clock`].
     pub fn new(lifetime_secs: u32, entropy: &dyn Entropy) -> Result<Self, TransportError> {
-        let current = TicketKey::generate(entropy)?;
+        Self::build(
+            lifetime_secs,
+            entropy,
+            Arc::new(OsEntropy::new()),
+            Arc::new(SystemClock::new()),
+        )
+    }
+
+    /// Creates a ticketer whose keys all come from `entropy` and roll on
+    /// `clock`.
+    pub fn with_clock(
+        lifetime_secs: u32,
+        entropy: Arc<dyn Entropy>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, TransportError> {
+        Self::build(lifetime_secs, &*entropy, Arc::clone(&entropy), clock)
+    }
+
+    fn build(
+        lifetime_secs: u32,
+        first: &dyn Entropy,
+        entropy: Arc<dyn Entropy>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, TransportError> {
+        let current = TicketKey::generate(first, clock.now())?;
         Ok(Self {
             keys: RwLock::new(TicketerKeys {
                 current,
@@ -273,17 +332,48 @@ impl Aes256GcmTicketer {
             }),
             lifetime_secs,
             max_ciphertext_len: AtomicUsize::new(0),
+            entropy,
+            clock,
+            period: (u64::from(lifetime_secs) * 1_000_000_000 / 2).max(1),
         })
     }
 
     /// Generates a fresh 256-bit `AES-256-GCM` ticket key from `entropy` and
     /// demotes the previous current key to decryption-only.
     pub fn rotate(&self, entropy: &dyn Entropy) -> Result<(), TransportError> {
-        let fresh = TicketKey::generate(entropy)?;
+        let fresh = TicketKey::generate(entropy, self.clock.now())?;
         let mut guard = self.keys.write().unwrap_or_else(PoisonError::into_inner);
         let prev = std::mem::replace(&mut guard.current, fresh);
         guard.previous = Some(prev);
         Ok(())
+    }
+
+    /// Whether a key `age` old still opens the tickets it sealed.
+    fn opens(&self, age: Nanos) -> bool {
+        age < self.period.saturating_mul(2)
+    }
+
+    /// Rolls the key at `now` if the current one has sealed tickets for a
+    /// whole period, dropping a previous key that is a lifetime old. Returns
+    /// whether the current key may seal tickets: `false` when a new key was
+    /// due and could not be made.
+    fn roll(&self, now: Nanos) -> bool {
+        {
+            let guard = self.keys.read().unwrap_or_else(PoisonError::into_inner);
+            if guard.current.age(now) < self.period {
+                return true;
+            }
+        }
+        let mut guard = self.keys.write().unwrap_or_else(PoisonError::into_inner);
+        if guard.current.age(now) < self.period {
+            return true;
+        }
+        let Ok(fresh) = TicketKey::generate(&*self.entropy, now) else {
+            return false;
+        };
+        let old = std::mem::replace(&mut guard.current, fresh);
+        guard.previous = self.opens(old.age(now)).then_some(old);
+        true
     }
 
     /// Returns the configured ticket lifetime hint, in seconds.
@@ -311,6 +401,10 @@ impl ProducesTickets for Aes256GcmTicketer {
     }
 
     fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>> {
+        let now = self.clock.now();
+        if !self.roll(now) {
+            return None;
+        }
         let guard = self.keys.read().unwrap_or_else(PoisonError::into_inner);
         let nonce_bytes = guard.current.next_nonce()?;
         let mut out = Vec::with_capacity(TICKET_HEADER_LEN + plain.len() + TICKET_TAG_LEN);
@@ -352,11 +446,17 @@ impl ProducesTickets for Aes256GcmTicketer {
         let (ciphertext, tag) = body.split_at(body.len().checked_sub(TICKET_TAG_LEN)?);
         let nonce = aead::Nonce::try_assume_unique_for_key(nonce_bytes).ok()?;
 
+        // Rolling here too drops a key past its time even while no tickets
+        // are issued. Whether a key still opens is judged by its age alone,
+        // so a roll that could not make a new key changes nothing here.
+        let now = self.clock.now();
+        let _ = self.roll(now);
         let guard = self.keys.read().unwrap_or_else(PoisonError::into_inner);
-        let key = if guard.current.id.as_slice() == key_id {
+        let key = if guard.current.id.as_slice() == key_id && self.opens(guard.current.age(now)) {
             &guard.current.aead
         } else if let Some(prev) = &guard.previous
             && prev.id.as_slice() == key_id
+            && self.opens(prev.age(now))
         {
             &prev.aead
         } else {
@@ -1491,10 +1591,20 @@ pub fn mutual_client_config_from(
     Ok(Arc::new(config))
 }
 
+/// Where the stateless ticket keys of a resumption builder come from.
+enum TicketKeys<'a> {
+    /// The first key from this source, the later ones from the operating
+    /// system, rolled on the system clock ([`Aes256GcmTicketer::new`]).
+    Seeded(&'a dyn Entropy),
+    /// Every key from the source, rolled on the clock
+    /// ([`Aes256GcmTicketer::with_clock`]).
+    Clocked(Arc<dyn Entropy>, Arc<dyn Clock>),
+}
+
 fn apply_resumption_config(
     config: &mut rustls::ServerConfig,
     resumption: &TlsSessionResumptionConfig,
-    entropy: &dyn Entropy,
+    keys: TicketKeys<'_>,
 ) -> Result<(), TransportError> {
     check_session_cache_size(resumption.server_cache_size)?;
     if !resumption.stateless_tickets && resumption.server_cache_size == 0 {
@@ -1509,7 +1619,13 @@ fn apply_resumption_config(
         config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     }
     if resumption.stateless_tickets {
-        let ticketer = Aes256GcmTicketer::new(resumption.ticket_lifetime_secs, entropy)?;
+        let lifetime = resumption.ticket_lifetime_secs;
+        let ticketer = match keys {
+            TicketKeys::Seeded(entropy) => Aes256GcmTicketer::new(lifetime, entropy)?,
+            TicketKeys::Clocked(entropy, clock) => {
+                Aes256GcmTicketer::with_clock(lifetime, entropy, clock)?
+            }
+        };
         config.ticketer = Arc::new(ticketer);
     }
     config.send_tls13_tickets = resumption.tickets_per_handshake;
@@ -1522,6 +1638,12 @@ fn apply_resumption_config(
 
 /// Builds a TLS 1.3 server configuration using `profile` and 256-bit symmetric
 /// PSK session resumption configured by `resumption` and seeded via `entropy`.
+///
+/// The stateless ticket key rolls every half
+/// [`TlsSessionResumptionConfig::ticket_lifetime_secs`] on the system's
+/// monotonic clock; the first key comes from `entropy` and the later ones
+/// from the operating system (see [`Aes256GcmTicketer::new`]). Use
+/// [`server_config_with_resumption_clock`] to choose both.
 pub fn server_config_with_resumption(
     cert_chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
@@ -1529,6 +1651,24 @@ pub fn server_config_with_resumption(
     profile: TlsProfile,
     resumption: &TlsSessionResumptionConfig,
     entropy: &dyn Entropy,
+) -> Result<Arc<rustls::ServerConfig>, TransportError> {
+    single_cert_with_resumption(
+        cert_chain,
+        key,
+        alpn,
+        profile,
+        resumption,
+        TicketKeys::Seeded(entropy),
+    )
+}
+
+fn single_cert_with_resumption(
+    cert_chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    alpn: &[&[u8]],
+    profile: TlsProfile,
+    resumption: &TlsSessionResumptionConfig,
+    keys: TicketKeys<'_>,
 ) -> Result<Arc<rustls::ServerConfig>, TransportError> {
     let mut config =
         rustls::ServerConfig::builder_with_provider(Arc::new(profile.crypto_provider()))
@@ -1538,8 +1678,30 @@ pub fn server_config_with_resumption(
             .with_single_cert(cert_chain, key)
             .map_err(config_error)?;
     config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
-    apply_resumption_config(&mut config, resumption, entropy)?;
+    apply_resumption_config(&mut config, resumption, keys)?;
     Ok(Arc::new(config))
+}
+
+/// Builds a TLS 1.3 server configuration as [`server_config_with_resumption`]
+/// does, with every stateless ticket key drawn from `entropy` and rolled on
+/// `clock` (see [`Aes256GcmTicketer::with_clock`]).
+pub fn server_config_with_resumption_clock(
+    cert_chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    alpn: &[&[u8]],
+    profile: TlsProfile,
+    resumption: &TlsSessionResumptionConfig,
+    entropy: Arc<dyn Entropy>,
+    clock: Arc<dyn Clock>,
+) -> Result<Arc<rustls::ServerConfig>, TransportError> {
+    single_cert_with_resumption(
+        cert_chain,
+        key,
+        alpn,
+        profile,
+        resumption,
+        TicketKeys::Clocked(entropy, clock),
+    )
 }
 
 /// Builds a hot-reloadable TLS 1.3 server configuration backed by [`ServerCerts`]
@@ -1548,6 +1710,10 @@ pub fn server_config_with_resumption(
 ///
 /// When `clients` is `Some`, session resumption is disabled so client
 /// certificates are verified on every handshake.
+///
+/// The stateless ticket key rolls as with [`server_config_with_resumption`];
+/// use [`server_config_from_with_resumption_clock`] to choose the clock and
+/// the source of every key.
 pub fn server_config_from_with_resumption(
     certs: Arc<ServerCerts>,
     clients: Option<Arc<dyn ClientCertVerifier>>,
@@ -1555,6 +1721,47 @@ pub fn server_config_from_with_resumption(
     profile: TlsProfile,
     resumption: &TlsSessionResumptionConfig,
     entropy: &dyn Entropy,
+) -> Result<Arc<rustls::ServerConfig>, TransportError> {
+    reloadable_with_resumption(
+        certs,
+        clients,
+        alpn,
+        profile,
+        resumption,
+        TicketKeys::Seeded(entropy),
+    )
+}
+
+/// Builds a hot-reloadable TLS 1.3 server configuration as
+/// [`server_config_from_with_resumption`] does, with every stateless ticket
+/// key drawn from `entropy` and rolled on `clock` (see
+/// [`Aes256GcmTicketer::with_clock`]).
+pub fn server_config_from_with_resumption_clock(
+    certs: Arc<ServerCerts>,
+    clients: Option<Arc<dyn ClientCertVerifier>>,
+    alpn: &[&[u8]],
+    profile: TlsProfile,
+    resumption: &TlsSessionResumptionConfig,
+    entropy: Arc<dyn Entropy>,
+    clock: Arc<dyn Clock>,
+) -> Result<Arc<rustls::ServerConfig>, TransportError> {
+    reloadable_with_resumption(
+        certs,
+        clients,
+        alpn,
+        profile,
+        resumption,
+        TicketKeys::Clocked(entropy, clock),
+    )
+}
+
+fn reloadable_with_resumption(
+    certs: Arc<ServerCerts>,
+    clients: Option<Arc<dyn ClientCertVerifier>>,
+    alpn: &[&[u8]],
+    profile: TlsProfile,
+    resumption: &TlsSessionResumptionConfig,
+    keys: TicketKeys<'_>,
 ) -> Result<Arc<rustls::ServerConfig>, TransportError> {
     check_session_cache_size(resumption.server_cache_size)?;
     let builder = rustls::ServerConfig::builder_with_provider(Arc::new(profile.crypto_provider()))
@@ -1570,7 +1777,7 @@ pub fn server_config_from_with_resumption(
     if asks {
         apply_session_cache(&mut config, 0, false);
     } else {
-        apply_resumption_config(&mut config, resumption, entropy)?;
+        apply_resumption_config(&mut config, resumption, keys)?;
     }
     Ok(Arc::new(config))
 }
