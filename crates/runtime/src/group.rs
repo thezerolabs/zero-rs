@@ -59,6 +59,7 @@ use std::fmt;
 use std::hash::Hash;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{
     Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak, mpsc as std_mpsc,
@@ -82,9 +83,9 @@ use zr_core::placement::{
     Table as PlacementTable, USE_ADMIN, USE_CLIENT, USE_PEER,
 };
 use zr_core::{
-    App, BlobStore, Hooks, IdemDeriver, LogError, LogReader, Lsn, Nanos, PartitionId, Partitioner,
-    Projection, Promise, Records, Refusal, RefusalCode, RefusalRoute, RoutingSeed, Sink, SinkMode,
-    SnapshotStore, StoreError, Timestamp, ViewStore,
+    App, BlobStore, Hooks, IdemDeriver, LogError, LogReader, Lsn, Nanos, PartitionId,
+    PartitionRule, Partitioner, Projection, Promise, Records, Refusal, RefusalCode, RefusalRoute,
+    RoutingSeed, Sink, SinkMode, SnapshotStore, StoreError, Timestamp, ViewStore,
 };
 use zr_engine::{
     BlobPinFollower, BlobPins, Caller, CatchUpFollower, Core, Durability, EngineConfig,
@@ -717,7 +718,7 @@ impl GroupConfig {
         match self.fresh_within {
             Some(within) => u64::try_from(within.as_nanos()).unwrap_or(u64::MAX),
             None => self
-                .replica_config(0, 0, false, false)
+                .replica_config(0, 0, false, false, zr_cluster::DEFAULT_ERASE_DEADLINE)
                 .heartbeat
                 .saturating_mul(4),
         }
@@ -730,6 +731,7 @@ impl GroupConfig {
         seed: u64,
         relaxed_durability: bool,
         replicates_blobs: bool,
+        erase_deadline: Nanos,
     ) -> ReplicaConfig {
         let mut c = ReplicaConfig::new(self.cluster_id, partition, self.me, self.replicas, seed);
         if let Some(ref members) = self.formation_members {
@@ -741,6 +743,7 @@ impl GroupConfig {
         c.incarnation_auto_window_ms = self.incarnation_auto_window_ms;
         c.restart_quorum = self.restart_quorum;
         c.relaxed_durability = relaxed_durability;
+        c.erase_deadline = erase_deadline;
         (self.tune)(&mut c);
         c
     }
@@ -899,6 +902,8 @@ fn clear_superblock_files(meta: &dyn Dir) -> io::Result<()> {
         SUPERBLOCK_TWIN_NAME,
         "superblock.new",
         SUPERBLOCK_MARK_NAME,
+        crate::erasure::ERASURE_GATE_FILE,
+        crate::erasure::ERASURE_GATE_TMP,
     ] {
         match meta.remove(name) {
             Ok(()) => removed = true,
@@ -2597,6 +2602,7 @@ struct PartGo<A: App> {
     tables: Option<Box<PartitionTables<A>>>,
     sink_lead: Option<SinkLead>,
     archive: Option<Arc<ArchivePartHandle>>,
+    erasure_gate: Option<crate::erasure::RuntimeErasureGate>,
     ack: std_mpsc::SyncSender<()>,
 }
 
@@ -3676,6 +3682,11 @@ pub(crate) struct GroupInbox<A: App> {
     log_batches: AtomicU64,
     /// Aggregated replay low-water mark last published by the replica thread.
     replay_low_water: AtomicU64,
+    /// Last applied LSN published by the standby follower thread.
+    standby_applied: AtomicU64,
+    /// Minimum peer snapshot LSN required to jump past a destroyed erasure key
+    /// (Rule 6), pausing `Standby::step` while `standby_applied < erasure_snapshot_at`.
+    erasure_snapshot_at: AtomicU64,
 }
 
 /// Snapshot metadata forwarded from open, durable save, or peer install to
@@ -3764,6 +3775,8 @@ impl<A: App> GroupInbox<A> {
             counts: AtomicGroupStats::new(disk),
             log_batches: AtomicU64::new(0),
             replay_low_water: AtomicU64::new(0),
+            standby_applied: AtomicU64::new(0),
+            erasure_snapshot_at: AtomicU64::new(0),
         }
     }
 
@@ -3850,6 +3863,8 @@ impl<A: App> GroupInbox<A> {
         }
         self.newest.store(0, Ordering::Release);
         self.replay_low_water.store(0, Ordering::Release);
+        self.standby_applied.store(0, Ordering::Release);
+        self.erasure_snapshot_at.store(0, Ordering::Release);
         {
             *lock(&self.pending_note) = None;
             self.has_note.store(false, Ordering::Release);
@@ -3884,6 +3899,30 @@ impl<A: App> GroupInbox<A> {
 
     fn replay_low_water(&self) -> Lsn {
         Lsn(self.replay_low_water.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn set_standby_applied(&self, lsn: Lsn) {
+        self.standby_applied.store(lsn.0, Ordering::Release);
+    }
+
+    pub(crate) fn standby_applied(&self) -> Lsn {
+        Lsn(self.standby_applied.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn request_erasure_snapshot_at(&self, lsn: Lsn) {
+        self.erasure_snapshot_at.fetch_max(lsn.0, Ordering::AcqRel);
+    }
+
+    pub(crate) fn erasure_snapshot_at(&self) -> Lsn {
+        Lsn(self.erasure_snapshot_at.load(Ordering::Acquire))
+    }
+
+    fn clear_erasure_snapshot_up_to(&self, installed_lsn: Lsn) {
+        let _ = self
+            .erasure_snapshot_at
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur > 0 && installed_lsn.0 >= cur).then_some(0)
+            });
     }
 
     /// What the replica has counted of its work so far. `sleeps` is how
@@ -4156,11 +4195,15 @@ impl<A: App> GroupInbox<A> {
 pub(crate) struct StandbyStart<A: App> {
     app: Arc<A>,
     partition: PartitionId,
+    partition_rule: PartitionRule,
     idem_entries: usize,
     idem_bytes: usize,
     idem_legacy_max_records: Option<u64>,
     every: u64,
     snapshots: Arc<dyn Dir>,
+    snapshots_path: Option<PathBuf>,
+    stop_on_erased_fact: bool,
+    erasure_floor: Arc<AtomicU64>,
     keep: usize,
     open: OpenReader,
     point: ReadPoint,
@@ -4225,13 +4268,27 @@ impl<A: App> StandbyStart<A> {
                 self.idem_bytes,
             ),
         };
+        core.set_partition_rule(self.partition_rule);
         core.set_idem_legacy_max_records(self.idem_legacy_max_records);
+        core.set_stop_on_erased_fact(self.stop_on_erased_fact);
+        if core.applied() > Lsn::ZERO
+            && let Some(ref snap_path) = self.snapshots_path
+            && snap_path.join(zr_engine::PENDING_ERASURES_FILE).exists()
+        {
+            core.load_pending_erasures(snap_path, zr_engine::DEFAULT_SPILL_THRESHOLD_BYTES)?;
+        }
         if !self.app.tables().is_empty() && core.tables_version().is_none() {
             return Err(EngineError::Snapshot(
                 "the snapshot does not hold the partition's tables".to_string(),
             ));
         }
         let mut standby = Standby::new(core, reader, Box::new(store), self.every);
+        if let Some(ref snap_path) = self.snapshots_path
+            && snap_path.exists()
+        {
+            standby = standby
+                .with_lazy_pending_dir(snap_path.clone(), zr_engine::DEFAULT_SPILL_THRESHOLD_BYTES);
+        }
         // The snapshot kept before the one restored lets the log go up to it
         // at once. Without it, a log that was full when the replica stopped
         // would have no room for the records its next snapshot needs. The
@@ -4242,6 +4299,10 @@ impl<A: App> StandbyStart<A> {
             if standby.set_older(older)? {
                 break;
             }
+        }
+        let erasure_floor = Lsn(self.erasure_floor.load(Ordering::Acquire));
+        if erasure_floor > standby.settled() && standby.newest() >= erasure_floor {
+            let _ = standby.settle_newest()?;
         }
         Ok(standby)
     }
@@ -6401,6 +6462,8 @@ impl DriverState {
         newest: Lsn,
         reset_to: Option<Lsn>,
         needs_snapshot: bool,
+        min_snapshot_lsn: Lsn,
+        local_pos: Lsn,
         release_allowed: bool,
         clamp_wanted: impl FnOnce(Lsn) -> Lsn,
         sink: &mut S,
@@ -6408,8 +6471,14 @@ impl DriverState {
         if let Some(reset_to) = reset_to {
             replica.reset_snapshot(reset_to);
         }
-        replica.snapshot_saved(newest);
-        if needs_snapshot {
+        if newest >= min_snapshot_lsn {
+            replica.snapshot_saved(newest);
+        }
+        if min_snapshot_lsn > local_pos
+            && (!replica.needs_snapshot() || replica.snapshot_needed_at() < min_snapshot_lsn)
+        {
+            let _ = replica.need_snapshot_at(min_snapshot_lsn, now, out);
+        } else if needs_snapshot {
             let _ = replica.need_snapshot(now, out);
         }
         let base_floor = if replica.base() > Lsn::ZERO {
@@ -6858,6 +6927,8 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> MemberDriver<A, T, H> {
             newest,
             reset_to,
             needs_snapshot,
+            Lsn::ZERO,
+            newest,
             release_allowed,
             |w| w,
             sink,
@@ -7031,6 +7102,7 @@ impl<A: App> MemberStepSink for PartStepSink<'_, A> {
     #[inline]
     fn on_installed(&mut self, lsn: Lsn) {
         self.inbox.installed.fetch_max(lsn.0, Ordering::AcqRel);
+        self.inbox.clear_erasure_snapshot_up_to(lsn);
         let me = &self.shared.parts[self.id as usize];
         if let Some(follower) = me.catch_up.follower.get() {
             follower.unpark();
@@ -7233,6 +7305,9 @@ struct GroupPart<A: App, H: Hooks<A>> {
     gossip: Arc<GroupGossip>,
     /// Partition-resident network driver, when one is attached.
     resident: ResidentHost,
+    /// Optional per-partition cryptographic erasure gate driven on commit,
+    /// `keep`, and periodic ticks.
+    erasure_gate: Option<crate::erasure::RuntimeErasureGate>,
 }
 
 /// Why [`GroupPart::serve`] left the active-replica loop.
@@ -7565,6 +7640,7 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
             transfer: self.transfer,
             gossip: self.gossip,
             resident: self.resident,
+            erasure_gate: go.erasure_gate,
         };
         part.publish_members(true);
         part
@@ -9144,6 +9220,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     /// what the one before it, the views and the sinks no longer need, as
     /// they asked through their readers (D366).
     fn keep(&mut self, now: Nanos) {
+        self.step_erasure_gate();
         // Apply any snapshot discard reset before advertising `newest` so a
         // discarded stale snapshot is never re-advertised to peers.
         let reset_to = self.inbox.take_snapshot_reset();
@@ -9153,6 +9230,16 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         let newest = self.inbox.newest();
         self.apply_notes();
         let needs_snapshot = self.inbox.take_needs_snapshot();
+        let local_pos = self
+            .inbox
+            .standby_applied()
+            .max(self.inbox.installed())
+            .max(newest);
+        let destroyed_floor = self
+            .erasure_gate
+            .as_ref()
+            .map_or(Lsn::ZERO, |g| g.destroyed_snapshot_floor(local_pos));
+        let min_snapshot_lsn = self.inbox.erasure_snapshot_at().max(destroyed_floor);
         let release_allowed = !self.shared.release_hold.is_held();
         let archive = &self.archive;
         let transfer = &self.transfer;
@@ -9177,6 +9264,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             newest,
             reset_to,
             needs_snapshot,
+            min_snapshot_lsn,
+            local_pos,
             release_allowed,
             |mut wanted| {
                 if let Some(arch) = archive {
@@ -9199,9 +9288,46 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         }
     }
 
+    /// Scans newly committed WAL records into [`RuntimeErasureGate`], steps key
+    /// tombstoning/destruction, and updates any Rule-6 peer snapshot floor
+    /// ahead of raising `ReadPoint`.
+    fn step_erasure_gate(&mut self) {
+        let Some(gate) = self.erasure_gate.as_mut() else {
+            return;
+        };
+        let up_to = self.replica.commit().min(self.replica.readable());
+        if up_to > gate.max_scanned_lsn()
+            && let Ok(mut reader) = (self.open)()
+        {
+            gate.scan_with_reader(
+                reader.as_mut(),
+                up_to,
+                &*self.shared.app,
+                self.shared.placement.rule(),
+            );
+        }
+        gate.step(
+            self.replica.commit(),
+            self.replica.replay_low_water(),
+            &*self.shared.clock,
+        );
+        self.replica
+            .set_want_low_water(gate.has_entries(), &mut self.out);
+        let local_pos = self
+            .inbox
+            .standby_applied()
+            .max(self.inbox.installed())
+            .max(self.inbox.newest());
+        let floor = gate.destroyed_snapshot_floor(local_pos);
+        if floor > local_pos {
+            self.inbox.request_erasure_snapshot_at(floor);
+        }
+    }
+
     /// Brings the member in line with the replica after a call into it,
     /// then carries out what the replica asked for, in order.
     fn after(&mut self) {
+        self.step_erasure_gate();
         let now = self.now();
         let mut disk = DiskQueueSink(&self.disk);
         let mut sink = PartStepSink {
@@ -9228,6 +9354,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         );
         self.inbox
             .set_log_batches(self.replica.batches().count() as u64);
+        self.step_erasure_gate();
         if summary.gossip_dirty {
             self.gossip.note_partition(
                 self.id,
@@ -9354,6 +9481,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     cfg.idem_entries,
                     cfg.idem_bytes,
                 )
+                .with_partition_rule(self.shared.placement.rule())
                 .with_idem_legacy_max_records(cfg.effective_idem_legacy_max_records())
             }
             CopyOutcome::Failed(why) => {
@@ -10112,6 +10240,10 @@ pub(crate) struct Start<'a, A: App, H: Hooks<A>> {
     pub(crate) notes: &'a mut Notes,
     /// Optional storage capacity watermark monitor and cached-blob evictors.
     pub(crate) storage_watermark: Option<Arc<RuntimeWatermarkState>>,
+    /// Optional cryptographic erasure key store driven per partition.
+    pub(crate) erase_key_store: Option<Arc<dyn zr_core::EraseKeyStore>>,
+    /// Filesystem root path backing `storage`, when known.
+    pub(crate) storage_root_path: Option<PathBuf>,
 }
 
 /// Partition-owned state opened on the starting thread when `local_memory` is
@@ -10155,6 +10287,7 @@ struct GroupStartMsg<A: App> {
     archive: Option<Arc<ArchivePartHandle>>,
     transfer: Option<Arc<PartitionTransferHandle>>,
     gossip: Arc<GroupGossip>,
+    erasure_gate: Option<crate::erasure::RuntimeErasureGate>,
 }
 
 /// Channel sender handing `Shared`, the disk queue, and table handles to a
@@ -10219,6 +10352,7 @@ struct Opened<A: App, H: Hooks<A>> {
     meta_dir: Arc<dyn Dir>,
     archive: Option<Arc<ArchivePartHandle>>,
     transfer: Option<Arc<PartitionTransferHandle>>,
+    erasure_gate: Option<crate::erasure::RuntimeErasureGate>,
     origin: PartOrigin<A, H>,
 }
 
@@ -10453,6 +10587,7 @@ struct BuiltLiveFollowers<A: App> {
     part_tables: Option<PartitionTables<A>>,
     loader_part: Option<LoaderPart<A>>,
     sink_lead: Option<SinkLead>,
+    erasure_gate: Option<crate::erasure::RuntimeErasureGate>,
 }
 
 struct ActiveBoot {
@@ -10747,6 +10882,9 @@ fn attach_standby<A: App>(
     partition: PartitionId,
     dirs: &crate::storage::ReplicaDirs,
     snapshots: Option<Arc<dyn Dir>>,
+    snapshots_path: Option<PathBuf>,
+    stop_on_erased_fact: bool,
+    erasure_floor: Arc<AtomicU64>,
     open: &OpenReader,
     point: &ReadPoint,
     base: Lsn,
@@ -10778,11 +10916,15 @@ fn attach_standby<A: App>(
         let begin = StandbyStart {
             app: app.clone(),
             partition,
+            partition_rule: cfg.partition_rule,
             idem_entries: cfg.engine.idem_entries,
             idem_bytes: cfg.engine.idem_bytes,
             idem_legacy_max_records: cfg.engine.effective_idem_legacy_max_records(),
             every: cfg.snapshot_every,
             snapshots: dir,
+            snapshots_path,
+            stop_on_erased_fact,
+            erasure_floor,
             keep: dirs.keep_snapshots,
             open: open.clone(),
             point: point.clone(),
@@ -10802,6 +10944,7 @@ fn attach_standby<A: App>(
         } else if base > Lsn::ZERO && !chosen_boundaries.is_empty() {
             inbox.reset_newest(Lsn::ZERO, true);
         }
+        inbox.set_standby_applied(standby.lag_from());
         part.replica = Some(standby);
         part.restart = Some(begin);
     } else if base > Lsn::ZERO
@@ -10866,7 +11009,9 @@ fn attach_blob_pins<A: App>(
             first,
         )
         .map_err(failed)?;
-        follower = follower.with_sync_io(sync_io.clone());
+        follower = follower
+            .with_sync_io(sync_io.clone())
+            .with_partition_rule(cfg.partition_rule);
         follower.set_limits(1024, 4096, pin_slack);
         let pin_at = follower.pinned_to();
         part.push_other(FollowerKind::BlobPins, Box::new(follower), None);
@@ -10881,7 +11026,8 @@ fn attach_blob_pins<A: App>(
             first,
         )
         .map_err(failed)?
-        .with_commit_horizon();
+        .with_commit_horizon()
+        .with_partition_rule(cfg.partition_rule);
         follower.set_limits(1024, 4096, pin_slack);
         let pin_at = follower.pinned_to();
         part.push_other(FollowerKind::BlobPins, Box::new(follower), None);
@@ -11004,6 +11150,7 @@ impl<A: App> GroupControl<A> {
             seed(self.group.me, partition),
             relaxed_durability,
             self.replicate_blobs,
+            shared.cfg.erase_deadline_ns(),
         );
         if self.group.default_promise == Promise::Replicated && !rc.memory_acks.is_on() {
             return Err(RuntimeError::Config(format!(
@@ -11108,12 +11255,34 @@ impl<A: App> GroupControl<A> {
             partition,
             CatchUpFollower::new(Vec::new()).with_partition_rule(shared.placement.rule()),
         );
+        let snapshots_path = lock(&self.storage).filesystem_path().map(|root| {
+            root.join(format!("p{partition:04}"))
+                .join("replica")
+                .join("snap")
+        });
+        let stop_on_erased_fact = self.group.discover_only || self.group.replicas != 1;
+        let erasure_floor = Arc::new(AtomicU64::new(0));
+        let mut erasure_gate = if shared.erase_key_store.is_some() {
+            Some(crate::erasure::RuntimeErasureGate::open(
+                partition,
+                shared.cfg.erase_deadline_ns(),
+                Some(dirs.meta.clone()),
+                shared.erase_key_store.clone(),
+                &*shared.clock,
+                erasure_floor.clone(),
+            )?)
+        } else {
+            None
+        };
         let newest = attach_standby(
             &shared.app,
             &shared.cfg,
             partition,
             dirs,
             snapshots,
+            snapshots_path,
+            stop_on_erased_fact,
+            erasure_floor,
             open,
             point,
             base,
@@ -11121,6 +11290,23 @@ impl<A: App> GroupControl<A> {
             inbox,
             &mut followers,
         )?;
+        if let Some(ref mut gate) = erasure_gate {
+            let boot_up_to = point.get();
+            if boot_up_to > gate.max_scanned_lsn()
+                && let Ok(mut raw) = (open)()
+            {
+                gate.scan_with_reader(
+                    raw.as_mut(),
+                    boot_up_to,
+                    &*shared.app,
+                    shared.placement.rule(),
+                );
+            }
+            let floor = gate.destroyed_snapshot_floor(newest);
+            if floor > newest {
+                inbox.request_erasure_snapshot_at(floor);
+            }
+        }
         let (tables_shared, part_tables, loader_part) = if let Some(ref link_cfg) = self.tables_cfg
         {
             let Some(standby) = followers.replica.as_ref() else {
@@ -11297,6 +11483,7 @@ impl<A: App> GroupControl<A> {
             part_tables,
             loader_part,
             sink_lead,
+            erasure_gate,
         })
     }
 
@@ -11430,6 +11617,7 @@ impl<A: App> GroupControl<A> {
             seed(self.group.me, partition),
             relaxed_durability,
             self.replicate_blobs,
+            shared.cfg.erase_deadline_ns(),
         );
         if self.group.default_promise == Promise::Replicated && !rc.memory_acks.is_on() {
             return Err(RuntimeError::Config(format!(
@@ -11620,6 +11808,7 @@ impl<A: App> GroupControl<A> {
             part_tables,
             loader_part,
             sink_lead,
+            erasure_gate,
         } = match self.build_live_followers(
             shared,
             partition,
@@ -11739,6 +11928,7 @@ impl<A: App> GroupControl<A> {
                 tables: part_tables.map(Box::new),
                 sink_lead,
                 archive: archive_part_handle,
+                erasure_gate,
                 ack: ack_tx,
             })
             .is_err()
@@ -13095,6 +13285,20 @@ impl<A: App> GroupControl<A> {
         }
     }
 
+    /// Reads the last peer-installed snapshot position for `partition` when
+    /// running (`Lsn::ZERO` if none has been installed in this run), or `None`
+    /// when out of range or unheld.
+    pub(crate) fn installed_snapshot_lsn(&self, partition: PartitionId) -> Option<Lsn> {
+        let slot = self.slots.get(partition as usize)?;
+        let state = lock(&slot.state);
+        match &*state {
+            SlotState::Started { inbox, .. } if inbox.phase() == PHASE_RUNNING => {
+                Some(inbox.installed())
+            }
+            _ => None,
+        }
+    }
+
     fn execute(
         &self,
         shared: &Arc<Shared<A>>,
@@ -13184,6 +13388,15 @@ impl<A: App> Runtime<A> {
     pub fn replay_low_water(&self, partition: PartitionId) -> Option<Lsn> {
         let control = self.group_control().ok()?;
         control.replay_low_water(partition)
+    }
+
+    /// Returns the position of the latest snapshot installed from a peer on
+    /// `partition` during this run (`Some(Lsn::ZERO)` if none has been
+    /// installed), or `None` on a single-node runtime, out-of-range partition,
+    /// or unheld partition slot.
+    pub fn installed_snapshot_lsn(&self, partition: PartitionId) -> Option<Lsn> {
+        let control = self.group_control().ok()?;
+        control.installed_snapshot_lsn(partition)
     }
 
     /// Joins this node as a learner of `partition` using `record` and durable
@@ -13602,6 +13815,8 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         lease,
         notes,
         storage_watermark,
+        erase_key_store,
+        storage_root_path,
     } = s;
     for addr in &group.addresses {
         if !valid_address(&addr.address) {
@@ -13640,13 +13855,20 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         probe.incarnation_auto_window_ms = group.incarnation_auto_window_ms;
         probe.restart_quorum = group.restart_quorum;
         probe.relaxed_durability = relaxed_durability;
+        probe.erase_deadline = cfg.erase_deadline_ns();
         (group.tune)(&mut probe);
         if let Err(why) = probe.check_common() {
             return Err(RuntimeError::Config(format!("the group: {why}")));
         }
         probe
     } else {
-        let rc = group.replica_config(0, 0, relaxed_durability, replicate_blobs);
+        let rc = group.replica_config(
+            0,
+            0,
+            relaxed_durability,
+            replicate_blobs,
+            cfg.erase_deadline_ns(),
+        );
         if let Err(why) = rc.check() {
             return Err(RuntimeError::Config(format!("the group: {why}")));
         }
@@ -13976,6 +14198,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             seed(group.me, partition),
             relaxed_durability,
             replicate_blobs,
+            cfg.erase_deadline_ns(),
         );
         if group.default_promise == Promise::Replicated && !rc.memory_acks.is_on() {
             return Err(RuntimeError::Config(format!(
@@ -14100,6 +14323,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                             archive,
                             transfer,
                             gossip,
+                            erasure_gate,
                         } = start_msg;
                         if let Some(t) = shared.parts[partition as usize].tables() {
                             member.set_residency(t.residency());
@@ -14156,6 +14380,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                             transfer,
                             gossip,
                             resident: ResidentHost::new(),
+                            erasure_gate,
                         };
                         part.run();
                     })
@@ -14298,12 +14523,34 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             partition,
             CatchUpFollower::new(Vec::new()).with_partition_rule(placement.rule()),
         );
+        let snapshots_path = storage_root_path.as_ref().map(|root| {
+            root.join(format!("p{partition:04}"))
+                .join("replica")
+                .join("snap")
+        });
+        let stop_on_erased_fact = group.discover_only || group.replicas != 1;
+        let erasure_floor = Arc::new(AtomicU64::new(0));
+        let mut erasure_gate = if erase_key_store.is_some() {
+            Some(crate::erasure::RuntimeErasureGate::open(
+                partition,
+                cfg.erase_deadline_ns(),
+                Some(dirs.meta.clone()),
+                erase_key_store.clone(),
+                &*clock,
+                erasure_floor.clone(),
+            )?)
+        } else {
+            None
+        };
         let newest = attach_standby(
             &app,
             &cfg,
             partition,
             &dirs,
             snapshots,
+            snapshots_path,
+            stop_on_erased_fact,
+            erasure_floor,
             &open,
             &point,
             base,
@@ -14311,6 +14558,19 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             &inbox,
             &mut part,
         )?;
+        if let Some(ref mut gate) = erasure_gate {
+            let boot_up_to = blob_meta.commit.min(point.get());
+            if boot_up_to > gate.max_scanned_lsn()
+                && let Ok(mut raw) = (open)()
+            {
+                gate.scan_with_reader(raw.as_mut(), boot_up_to, &*app, placement.rule());
+            }
+            gate.step(blob_meta.commit, Lsn::ZERO, &*clock);
+            let floor = gate.destroyed_snapshot_floor(newest);
+            if floor > newest {
+                inbox.request_erasure_snapshot_at(floor);
+            }
+        }
         let (tables_shared, part_tables) = if let Some(link_cfg) = &link_cfg {
             let Some(standby) = part.replica.as_ref() else {
                 return Err(RuntimeError::Config(
@@ -14462,6 +14722,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             meta_dir: dirs.meta.clone(),
             archive: archive_part_handle,
             transfer: transfers[partition as usize].clone(),
+            erasure_gate,
             origin,
         })));
     }
@@ -14479,6 +14740,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         sink_lead: Option<SinkLead>,
         archive: Option<Arc<ArchivePartHandle>>,
         transfer: Option<Arc<PartitionTransferHandle>>,
+        erasure_gate: Option<crate::erasure::RuntimeErasureGate>,
         origin: PartOrigin<A, H>,
     }
 
@@ -14514,6 +14776,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                     sink_lead: o.sink_lead,
                     archive: o.archive,
                     transfer: o.transfer,
+                    erasure_gate: o.erasure_gate,
                     origin: o.origin,
                 });
                 followers.push(o.followers);
@@ -14727,6 +14990,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         peer_drops: PeerDrops::default(),
         release_hold: Arc::default(),
         storage_watermark,
+        erase_key_store,
         cfg,
         system: Arc::new(SystemShared::new(group.fresh_within())),
     });
@@ -14782,6 +15046,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             sink_lead,
             archive,
             transfer,
+            erasure_gate,
             origin,
         } = launch;
         let partition = id as usize;
@@ -14804,6 +15069,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                     archive,
                     transfer,
                     gossip: gossip.clone(),
+                    erasure_gate,
                 }) {
                     runtime.partitions.push(handle);
                 }
@@ -14864,6 +15130,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                     transfer,
                     gossip: gossip.clone(),
                     resident: ResidentHost::new(),
+                    erasure_gate,
                 };
                 let core = shared.cfg.pin_from.map(|first| first + partition);
                 let handle = lock(&runtime.lease)
@@ -14948,7 +15215,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
     if let Some(worker) = archive_worker.clone() {
         let shared_for_arch = shared.clone();
         let links_for_arch = links.clone();
-        let arch_rc = group.replica_config(0, 0, false, false);
+        let arch_rc = group.replica_config(0, 0, false, false, shared.cfg.erase_deadline_ns());
         let repair_timeout = arch_rc.heartbeat.min(arch_rc.request_timeout).max(MIN_TICK);
         let arch_thread = lock(&runtime.lease)
             .spawn("zr-archive", None, move || {

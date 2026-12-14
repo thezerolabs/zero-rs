@@ -210,7 +210,7 @@ pub fn seeds() -> Vec<Vec<u8>> {
     zero_count[first_header + 8..first_header + 12].fill(0);
     seeds.push(zero_count);
     let mut unknown = seeds[3].clone();
-    unknown[0] = 23;
+    unknown[0] = 24;
     seeds.push(unknown);
     let mut flag = seeds[16].clone();
     *flag
@@ -333,6 +333,7 @@ pub fn seeds() -> Vec<Vec<u8>> {
         Body::GossipDiff {
             payload: Bytes::from_static(b"gossip-diff-seed"),
         },
+        Body::LowWater { low_water: 42 },
     ];
     for body in v2_populated {
         let message = Message::new(0x5eed, 3, 1, 2, body);
@@ -387,7 +388,7 @@ mod tests {
             refused(17),
             zr_cluster::DecodeError::Malformed("a header names no positions")
         );
-        assert_eq!(refused(18), zr_cluster::DecodeError::UnknownTag(23));
+        assert_eq!(refused(18), zr_cluster::DecodeError::UnknownTag(24));
         assert_eq!(
             refused(19),
             zr_cluster::DecodeError::Malformed("a flag is neither 0 nor 1")
@@ -401,29 +402,29 @@ mod tests {
             zr_cluster::DecodeError::Malformed("message cut short")
         );
         assert_eq!(
-            refused(41),
-            zr_cluster::DecodeError::Malformed("reserved flag bits are set")
-        );
-        assert_eq!(
             refused(42),
             zr_cluster::DecodeError::Malformed("reserved flag bits are set")
         );
         assert_eq!(
             refused(43),
+            zr_cluster::DecodeError::Malformed("reserved flag bits are set")
+        );
+        assert_eq!(
+            refused(44),
             zr_cluster::DecodeError::Malformed(
                 "an ArchiveSegReply chunk past the end of its segment"
             )
         );
         assert_eq!(
-            refused(44),
+            refused(45),
             zr_cluster::DecodeError::Malformed("a GossipPush with empty payload")
         );
         assert_eq!(
-            refused(45),
+            refused(46),
             zr_cluster::DecodeError::Malformed("a GossipDigest with invalid partition count")
         );
         assert_eq!(
-            refused(46),
+            refused(47),
             zr_cluster::DecodeError::Malformed("a GossipDiff with empty payload")
         );
     }

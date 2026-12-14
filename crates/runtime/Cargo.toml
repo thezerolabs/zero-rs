@@ -26,6 +26,7 @@ getrandom.workspace = true
 
 [dev-dependencies]
 zr-io = { workspace = true, features = ["rdma-stand-in"] }
+zr-seal.workspace = true
 zr-testkit.workspace = true
 
 # The models of the embedding program's count of places (src/shared.rs) are

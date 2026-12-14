@@ -654,6 +654,12 @@ pub struct RuntimeConfig {
     /// Optional storage capacity watermark monitor configuration enforcing
     /// `80%` cached-blob eviction and `90%` non-critical client write shedding.
     pub storage_watermark: Option<RuntimeWatermarkConfig>,
+    /// Maximum duration between a cryptographic erasure record becoming durably
+    /// committed and its scope encryption key being destroyed even if an
+    /// offline group member has not yet advanced its replay low-water mark.
+    /// Defaults to 24 hours; zero is refused at start with
+    /// [`RuntimeError::Config`].
+    pub erase_deadline: Duration,
 }
 
 impl Default for RuntimeConfig {
@@ -716,6 +722,7 @@ impl Default for RuntimeConfig {
             drr: None,
             priority_admission: None,
             storage_watermark: None,
+            erase_deadline: Duration::from_nanos(zr_cluster::DEFAULT_ERASE_DEADLINE),
         }
     }
 }
@@ -801,6 +808,24 @@ impl RuntimeConfig {
             return Err(RuntimeError::Config(why.to_string()));
         }
         Ok(())
+    }
+
+    /// Checks that [`erase_deadline`](Self::erase_deadline) is non-zero.
+    pub(crate) fn check_erase_deadline(&self) -> Result<(), RuntimeError> {
+        if self.erase_deadline.is_zero() {
+            return Err(RuntimeError::Config(
+                "erase_deadline must be greater than zero".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns [`erase_deadline`](Self::erase_deadline) clamped to non-zero
+    /// `u64` nanoseconds.
+    pub(crate) fn erase_deadline_ns(&self) -> u64 {
+        u64::try_from(self.erase_deadline.as_nanos())
+            .unwrap_or(u64::MAX)
+            .max(1)
     }
 
     /// Checks that a stall can be told from a write in flight.

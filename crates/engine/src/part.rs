@@ -99,6 +99,18 @@ pub struct Core<A: App> {
     /// Active erased-reply watermarks (`placement_key -> latest erasure LSN q`),
     /// kept only while `q` is newer than the oldest remembered idempotency entry.
     pub(crate) erased_replies: BTreeMap<Box<[u8]>, Lsn>,
+    /// Highest committed record LSN on this copy that applied at least one
+    /// cryptographic erasure (`App::erases`), or `Lsn::ZERO` if none since
+    /// open/restore.
+    pub(crate) last_erasure_lsn: Lsn,
+    /// When `true` (multi-node group standbys), encountering an erased fact
+    /// during replay halts cleanly before mutating `applied` or `store` and
+    /// sets `erased_barrier` so the member installs a peer snapshot `>= q`
+    /// (Rule 6) rather than replaying across a destroyed key.
+    stop_on_erased_fact: bool,
+    /// Minimum snapshot LSN `q` required when `stop_on_erased_fact` halted
+    /// replay on an erased pre-`q` fact.
+    erased_barrier: Option<Lsn>,
     /// The system records applied since they were last taken, kept only
     /// once someone watches ([`Core::watch_system`]).
     pub(crate) watched: Option<Vec<SystemApplied>>,
@@ -130,6 +142,13 @@ pub struct Core<A: App> {
     /// On a copy made for an engine: the tables at the copy's position,
     /// which the engine starts from.
     pub(crate) version: Option<Arc<dyn StateVersion>>,
+}
+
+/// Destination store/writer passed into [`Core::apply_record_in`].
+enum ApplyTarget<'a> {
+    None,
+    Store(&'a mut dyn StateStore),
+    Writer(&'a mut dyn StateWrite),
 }
 
 /// The store a new partition of an application with tables writes into:
@@ -167,6 +186,9 @@ impl<A: App> Core<A> {
             incarnations: Vec::new(),
             pending_erasures: PendingErasures::new(),
             erased_replies: BTreeMap::new(),
+            last_erasure_lsn: Lsn::ZERO,
+            stop_on_erased_fact: false,
+            erased_barrier: None,
             watched: None,
             idem_entries,
             idem_bytes,
@@ -279,6 +301,7 @@ impl<A: App> Core<A> {
         )
         .with_partition_rule(self.partition_rule)
         .with_idem_legacy_max_records(self.idem.legacy_max_records())
+        .with_stop_on_erased_fact(self.stop_on_erased_fact)
     }
 
     /// A partition like this one, rebuilt from a snapshot taken at `lsn`.
@@ -293,6 +316,7 @@ impl<A: App> Core<A> {
         )?;
         core.set_partition_rule(self.partition_rule);
         core.set_idem_legacy_max_records(self.idem.legacy_max_records());
+        core.set_stop_on_erased_fact(self.stop_on_erased_fact);
         Ok(core)
     }
 
@@ -312,6 +336,41 @@ impl<A: App> Core<A> {
     /// The [`PartitionRule`] configured on this partition core.
     pub fn partition_rule(&self) -> PartitionRule {
         self.partition_rule
+    }
+
+    /// Highest record LSN applied by this copy since open/restore that carried
+    /// at least one cryptographic erasure fact (`App::erases`), or `Lsn::ZERO`
+    /// if none.
+    pub fn last_erasure_lsn(&self) -> Lsn {
+        self.last_erasure_lsn
+    }
+
+    /// Configures whether encountering a [`DecodeOutcome::Erased`] fact during
+    /// replay halts before advancing `applied` and records an
+    /// [`Core::erased_barrier`] so a live group member installs a peer snapshot
+    /// `>= q` (Rule 6) instead of replaying across a destroyed key.
+    pub fn set_stop_on_erased_fact(&mut self, stop: bool) {
+        self.stop_on_erased_fact = stop;
+        if !stop {
+            self.erased_barrier = None;
+        }
+    }
+
+    /// Builder form of [`Core::set_stop_on_erased_fact`].
+    pub fn with_stop_on_erased_fact(mut self, stop: bool) -> Core<A> {
+        self.set_stop_on_erased_fact(stop);
+        self
+    }
+
+    /// Minimum peer snapshot LSN `q` required when replay halted on an erased
+    /// pre-`q` fact under [`Core::set_stop_on_erased_fact`].
+    pub fn erased_barrier(&self) -> Option<Lsn> {
+        self.erased_barrier
+    }
+
+    /// Clears any recorded [`Core::erased_barrier`].
+    pub fn clear_erased_barrier(&mut self) {
+        self.erased_barrier = None;
     }
 
     /// Pending erasure expectations recorded during replay of erased facts.
@@ -922,6 +981,9 @@ impl<A: App> Core<A> {
         if let Some((place, scope)) = idem {
             self.idem.insert_at(place, key, scope, lsn, reply);
         }
+        if !erased_keys.is_empty() {
+            self.last_erasure_lsn = self.last_erasure_lsn.max(lsn);
+        }
         for pk in erased_keys {
             self.erased_replies
                 .entry(pk)
@@ -984,11 +1046,11 @@ impl<A: App> Core<A> {
     /// that holds none applies no record.
     pub fn apply_record(&mut self, lsn: Lsn, payload: &[u8]) -> Result<(), EngineError> {
         let Some(mut store) = self.store.take() else {
-            return self.apply_record_in(lsn, payload, None);
+            return self.apply_record_in(lsn, payload, ApplyTarget::None);
         };
         let result = {
             let inner = store.get_mut().unwrap_or_else(PoisonError::into_inner);
-            self.apply_through(lsn, payload, inner.as_mut())
+            self.apply_record_in(lsn, payload, ApplyTarget::Store(inner.as_mut()))
         };
         self.store = Some(store);
         result
@@ -1009,31 +1071,7 @@ impl<A: App> Core<A> {
         store: &mut dyn StateWrite,
     ) -> Result<(), EngineError> {
         self.store = None;
-        self.apply_record_in(lsn, payload, Some(store))
-    }
-
-    /// Applies a record through the store this copy holds: the store takes
-    /// the record only once the copy has checked its position, and a record
-    /// the store took and the copy then refused leaves the copy poisoned,
-    /// since the two no longer agree.
-    fn apply_through(
-        &mut self,
-        lsn: Lsn,
-        payload: &[u8],
-        store: &mut dyn StateStore,
-    ) -> Result<(), EngineError> {
-        self.admit(lsn)?;
-        let Some(writer) = store.record(lsn) else {
-            return Err(EngineError::Record {
-                lsn,
-                error: CodecError::new("the store of the tables holds this record already"),
-            });
-        };
-        let result = self.apply_record_in(lsn, payload, Some(writer));
-        if result.is_err() {
-            self.poisoned = true;
-        }
-        result
+        self.apply_record_in(lsn, payload, ApplyTarget::Writer(store))
     }
 
     /// Whether the record at `lsn` is the one this copy applies next.
@@ -1060,7 +1098,7 @@ impl<A: App> Core<A> {
         &mut self,
         lsn: Lsn,
         payload: &[u8],
-        store: Option<&mut dyn StateWrite>,
+        target: ApplyTarget<'_>,
     ) -> Result<(), EngineError> {
         self.admit(lsn)?;
         let view =
@@ -1068,13 +1106,39 @@ impl<A: App> Core<A> {
         if let Some(body) = &view.system {
             self.pending_erasures
                 .verify_and_consume(self.partition, lsn, &[])?;
+            if let ApplyTarget::Store(s) = target
+                && s.record(lsn).is_none()
+            {
+                return Err(EngineError::Record {
+                    lsn,
+                    error: CodecError::new("the store of the tables holds this record already"),
+                });
+            }
             self.commit_system(lsn, view.at, body, true);
             return Ok(());
         }
         if let Some(inc) = view.incarnation {
             self.pending_erasures
                 .verify_and_consume(self.partition, lsn, &[])?;
-            return self.commit_incarnation(lsn, view.at, inc);
+            let took_store = match target {
+                ApplyTarget::Store(s) => {
+                    if s.record(lsn).is_none() {
+                        return Err(EngineError::Record {
+                            lsn,
+                            error: CodecError::new(
+                                "the store of the tables holds this record already",
+                            ),
+                        });
+                    }
+                    true
+                }
+                ApplyTarget::None | ApplyTarget::Writer(_) => false,
+            };
+            let res = self.commit_incarnation(lsn, view.at, inc);
+            if took_store && res.is_err() {
+                self.poisoned = true;
+            }
+            return res;
         }
         let mut facts = std::mem::take(&mut self.scratch);
         facts.clear();
@@ -1121,29 +1185,67 @@ impl<A: App> Core<A> {
                 }
             }
         }
+        // Rule 6: on a multi-node live standby, never replay across a destroyed
+        // key; halt before mutating `store` or `applied` so the member requests
+        // a peer snapshot `>= q`.
+        if self.stop_on_erased_fact
+            && let Some(&max_q) = skipped_by.iter().max()
+        {
+            self.erased_barrier = Some(self.erased_barrier.map_or(max_q, |prev| prev.max(max_q)));
+            facts.clear();
+            self.scratch = facts;
+            return Ok(());
+        }
+        let (took_store, store) = match target {
+            ApplyTarget::None => (false, None),
+            ApplyTarget::Writer(w) => (false, Some(w)),
+            ApplyTarget::Store(s) => {
+                let Some(w) = s.record(lsn) else {
+                    facts.clear();
+                    self.scratch = facts;
+                    return Err(EngineError::Record {
+                        lsn,
+                        error: CodecError::new("the store of the tables holds this record already"),
+                    });
+                };
+                (true, Some(w))
+            }
+        };
+        let finish = |core: &mut Self, res: Result<(), EngineError>| {
+            if took_store && res.is_err() {
+                core.poisoned = true;
+            }
+            res
+        };
         let skipped_pk = if !skipped_by.is_empty() {
             match self.partition_rule.placement_key(view.key) {
                 Ok(pk) => {
                     if u16::try_from(pk.len()).is_err() {
                         facts.clear();
                         self.scratch = facts;
-                        return Err(EngineError::Record {
-                            lsn,
-                            error: CodecError::new(format!(
-                                "placement key length {} exceeds u16::MAX",
-                                pk.len()
-                            )),
-                        });
+                        return finish(
+                            self,
+                            Err(EngineError::Record {
+                                lsn,
+                                error: CodecError::new(format!(
+                                    "placement key length {} exceeds u16::MAX",
+                                    pk.len()
+                                )),
+                            }),
+                        );
                     }
                     Some(pk)
                 }
                 Err(error) => {
                     facts.clear();
                     self.scratch = facts;
-                    return Err(EngineError::Record {
-                        lsn,
-                        error: CodecError::new(error.to_string()),
-                    });
+                    return finish(
+                        self,
+                        Err(EngineError::Record {
+                            lsn,
+                            error: CodecError::new(error.to_string()),
+                        }),
+                    );
                 }
             }
         } else {
@@ -1164,7 +1266,7 @@ impl<A: App> Core<A> {
             {
                 facts.clear();
                 self.scratch = facts;
-                return Err(err);
+                return finish(self, Err(err));
             }
         }
         // A record of version 1 holds no scope, and what it remembers
@@ -1214,7 +1316,7 @@ impl<A: App> Core<A> {
         };
         facts.clear();
         self.scratch = facts;
-        match breach {
+        let res = match breach {
             Some(breach) => Err(fault(breach)),
             None => {
                 if let Some(pk) = skipped_pk {
@@ -1227,7 +1329,8 @@ impl<A: App> Core<A> {
                 }
                 Ok(())
             }
-        }
+        };
+        finish(self, res)
     }
 
     /// Writes a snapshot of the partition as of [`Core::applied`] into
@@ -1410,6 +1513,7 @@ impl<A: App> Core<A> {
         )?;
         core.set_partition_rule(self.partition_rule);
         core.set_idem_legacy_max_records(max_records);
+        core.set_stop_on_erased_fact(self.stop_on_erased_fact);
         Ok(core)
     }
 
@@ -1654,6 +1758,9 @@ impl<A: App> Core<A> {
             incarnations,
             pending_erasures: PendingErasures::new(),
             erased_replies,
+            last_erasure_lsn: Lsn::ZERO,
+            stop_on_erased_fact: false,
+            erased_barrier: None,
             watched: None,
             idem_entries,
             idem_bytes,

@@ -1661,6 +1661,10 @@ pub(crate) struct PartFollowers<A: App> {
     /// Per-view metadata kept so an out-of-service or skipped view can be
     /// reseeded and restarted online.
     view_meta: Vec<ViewMeta<A>>,
+    /// Single-node per-partition cryptographic erasure gate and dedicated log
+    /// reader, present when `Builder::erase_key_store` is configured on a
+    /// single-node runtime.
+    pub(crate) erasure_gate: Option<(crate::erasure::RuntimeErasureGate, Box<dyn LogReader>)>,
 }
 
 impl<A: App> PartFollowers<A> {
@@ -1702,6 +1706,7 @@ impl<A: App> PartFollowers<A> {
             sink_lead: None,
             initial_snapshot: Lsn::ZERO,
             view_meta: Vec::new(),
+            erasure_gate: None,
         }
     }
 
@@ -2002,7 +2007,10 @@ impl<A: App> PartFollowers<A> {
     /// Whether it has followers that look at the log on their own, as
     /// opposed to only catching subscriptions up when asked to.
     fn has_followers(&self) -> bool {
-        self.replica.is_some() || self.disk_standby.is_some() || !self.others.is_empty()
+        self.replica.is_some()
+            || self.disk_standby.is_some()
+            || !self.others.is_empty()
+            || self.erasure_gate.is_some()
     }
 
     /// One bounded round of catching subscriptions up: takes the parts the
@@ -2182,6 +2190,7 @@ impl<A: App> PartFollowers<A> {
             inbox.installed_with_note(standby.newest(), core.at(), core.incarnations().to_vec());
             part.wake();
         }
+        inbox.set_standby_applied(standby.lag_from());
         self.replica = Some(standby);
         self.restarted = installed;
         // The new standby watches nothing yet: the feed is handed the
@@ -2235,6 +2244,7 @@ impl<A: App> PartFollowers<A> {
             let core = standby.core();
             inbox.installed_with_note(new_newest, core.at(), core.incarnations().to_vec());
         }
+        inbox.set_standby_applied(standby.lag_from());
         self.initial_snapshot = new_newest;
         self.restarted = self.restarted.min(new_newest);
         self.restart_failed = self.restart_failed.min(new_newest);
@@ -2291,7 +2301,22 @@ impl<A: App> PartFollowers<A> {
         let Some(replica) = &mut self.replica else {
             return false;
         };
+        let group_inbox = shared.parts[self.partition as usize].group.get();
         let before = replica.lag_from();
+        if let Some(inbox) = group_inbox {
+            inbox.set_standby_applied(before);
+            let min_snap = inbox.erasure_snapshot_at();
+            if min_snap > before {
+                return false;
+            }
+            if let Some(q) = replica.erased_barrier()
+                && q > before
+            {
+                inbox.request_erasure_snapshot_at(q);
+                shared.parts[self.partition as usize].wake();
+                return false;
+            }
+        }
         let stepped = guarded(|| {
             if replica.is_poisoned() {
                 replica.rebuild()?;
@@ -2307,6 +2332,15 @@ impl<A: App> PartFollowers<A> {
         };
         let unsupported = replica.is_unsupported();
         let at = replica.lag_from();
+        if let Some(inbox) = group_inbox {
+            inbox.set_standby_applied(at);
+            if let Some(q) = replica.erased_barrier()
+                && q > at
+            {
+                inbox.request_erasure_snapshot_at(q);
+                shared.parts[self.partition as usize].wake();
+            }
+        }
         let log_last = replica.last();
         let done_at = Instant::now();
         self.note(shared, SNAPSHOTS, &result);
@@ -2746,6 +2780,33 @@ impl<A: App> PartFollowers<A> {
             } else if let Some(tables) = &mut self.tables {
                 progress |= tables.housekeep();
             }
+        }
+        if let Some((gate, reader)) = self.erasure_gate.as_mut() {
+            let durable_commit = reader.last();
+            gate.scan_with_reader(
+                reader.as_mut(),
+                durable_commit,
+                &*shared.app,
+                shared.placement.rule(),
+            );
+            let low_water = if let Some(ds) = &self.disk_standby {
+                let floor = ds.store.floor();
+                if floor > 0 {
+                    Lsn(floor).next()
+                } else {
+                    Lsn::ZERO
+                }
+            } else if let Some(replica) = &self.replica {
+                let settled = replica.settled();
+                if settled > Lsn::ZERO {
+                    settled.next()
+                } else {
+                    Lsn::ZERO
+                }
+            } else {
+                Lsn::ZERO
+            };
+            gate.step(durable_commit, low_water, &*shared.clock);
         }
         if self.waits.len() != self.others.len() {
             self.waits.resize(self.others.len(), Backoff::default());

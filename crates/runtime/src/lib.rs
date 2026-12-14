@@ -162,6 +162,7 @@ mod config;
 pub mod dir_tools;
 pub mod drr;
 mod edge;
+mod erasure;
 mod error;
 pub mod fleet;
 mod follow;
@@ -304,7 +305,7 @@ pub use zr_cluster::{
     TransferError, TransferStatus, WriteFenceRefusal, WritePath, plan_drain_transfers,
     plan_leader_transfers, quorum,
 };
-pub use zr_core::{Promise, SinkEvent, SinkMode};
+pub use zr_core::{EraseKeyStore, KeyDestroyReason, Promise, SinkEvent, SinkMode};
 pub use zr_engine::{
     DiskTimerWheel, DrainReport, Durability, EngineConfig, EngineStats, MissingBlob, Outcome,
     TimerBudgetConfig, TimerRecord, TimerWheelConfig,

@@ -9,13 +9,13 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Metric | Count |
 |---|---:|
 | Published crates | 32 |
-| Externally visible public items | 3051 |
-| Public `enum` types | 373 |
+| Externally visible public items | 3054 |
+| Public `enum` types | 374 |
 | Public `struct` types with public fields | 635 |
 | Decisions — `non_exhaustive` (enums & public-field structs) | 159 |
 | Decisions — `private-constructor` (public-field structs) | 6 |
-| Decisions — `frozen` (enums & public-field structs) | 843 |
-| Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 438 |
+| Decisions — `frozen` (enums & public-field structs) | 844 |
+| Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 439 |
 
 ## Stability Rules
 
@@ -333,7 +333,7 @@ Source root: `crates/cluster/src/lib.rs` (149 public items).
 | `BlobStart` | enum | frozen | fixed enum (2 variants) |
 | `BlobStat` | struct | frozen | fixed value struct (2 pub fields) |
 | `BlobWholeQuestion` | struct | frozen | fixed value struct (5 pub fields) |
-| `Body` | enum | non_exhaustive | `#[non_exhaustive]` enum (22 variants) |
+| `Body` | enum | non_exhaustive | `#[non_exhaustive]` enum (23 variants) |
 | `Boot` | struct | frozen | fixed value struct (4 pub fields) |
 | `BootError` | struct | frozen | newtype/tuple value (1 pub field) |
 | `Bounded` | struct | opaque | opaque struct (private fields) |
@@ -465,7 +465,7 @@ Source root: `crates/cluster/src/lib.rs` (149 public items).
 
 ## `zero-rs-core`
 
-Source root: `crates/core/src/lib.rs` (174 public items).
+Source root: `crates/core/src/lib.rs` (176 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -482,6 +482,7 @@ Source root: `crates/core/src/lib.rs` (174 public items).
 | `Committed` | struct | non_exhaustive | `#[non_exhaustive]` struct (5 pub fields) |
 | `DecideCtx` | struct | non_exhaustive | `#[non_exhaustive]` struct (7 pub fields) |
 | `DecodeOutcome` | enum | non_exhaustive | `#[non_exhaustive]` enum (2 variants) |
+| `EraseKeyStore` | trait | — | trait (2 required, 1 default) |
 | `FILTER_BITS_DEFAULT` | const | — | constant |
 | `FILTER_BITS_MAX` | const | — | constant |
 | `Fact` | struct | opaque | opaque struct (private fields) |
@@ -491,6 +492,7 @@ Source root: `crates/core/src/lib.rs` (174 public items).
 | `IdemDomain` | enum | non_exhaustive | `#[non_exhaustive]` enum (4 variants) |
 | `IdemKey` | struct | frozen | newtype/tuple value (1 pub field) |
 | `KERNEL_TABLES` | const | — | constant |
+| `KeyDestroyReason` | enum | frozen | fixed enum (2 variants) |
 | `KeyRange` | struct | opaque | opaque struct (private fields) |
 | `Log` | trait | — | trait (7 required, 16 default) |
 | `LogAnchor` | struct | frozen | fixed value struct (3 pub fields) |
@@ -1540,7 +1542,7 @@ Source root: `crates/runtime/src/lib.rs` (381 public items).
 | `RunBook` | struct | frozen | fixed value struct (2 pub fields) |
 | `RunEntry` | struct | frozen | fixed value struct (2 pub fields) |
 | `Runtime` | struct | opaque | opaque struct (private fields) |
-| `RuntimeConfig` | struct | frozen | config/options struct (57 pub fields); construct via `Default`/`new` |
+| `RuntimeConfig` | struct | frozen | config/options struct (58 pub fields); construct via `Default`/`new` |
 | `RuntimeError` | enum | frozen | error enum (10 variants) |
 | `RuntimeErrorCode` | enum | frozen | fixed enum (10 variants) |
 | `RuntimeErrorRow` | struct | frozen | fixed value struct (4 pub fields) |
@@ -1763,7 +1765,7 @@ Source root: `crates/runtime/src/lib.rs` (381 public items).
 
 ## `zero-rs-seal`
 
-Source root: `ext/seal/src/lib.rs` (78 public items).
+Source root: `ext/seal/src/lib.rs` (79 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -1783,6 +1785,7 @@ Source root: `ext/seal/src/lib.rs` (78 public items).
 | `KeyLookup` | enum | non_exhaustive | `#[non_exhaustive]` enum (3 variants) |
 | `KeyRef` | struct | opaque | opaque struct (private fields) |
 | `KeyRing` | struct | opaque | opaque struct (private fields) |
+| `KeyRingEraseStore` | struct | opaque | opaque struct (private fields) |
 | `KeyState` | enum | non_exhaustive | `#[non_exhaustive]` enum (3 variants) |
 | `KeyStore` | trait | — | trait (2 required, 1 default) |
 | `Kind` | enum | frozen | fixed enum (3 variants) |

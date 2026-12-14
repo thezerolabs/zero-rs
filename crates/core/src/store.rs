@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::app::App;
 use crate::error::{SinkError, StoreError};
-use crate::ids::{Lsn, PartitionId, Timestamp};
+use crate::ids::{Lsn, PartitionId, Position, Timestamp};
 use crate::log::LogAnchor;
 use crate::scrub::Scrub;
 use crate::state::{KeyRange, NotLoaded, StateWrite, TableId, TableSpec};
@@ -1214,6 +1214,45 @@ pub fn counter_add(bytes: &mut Vec<u8>, lanes: usize, add: &[i128]) {
     bytes.resize(lanes * 16, 0);
     for (chunk, a) in bytes.as_chunks_mut::<16>().0.iter_mut().zip(add) {
         *chunk = i128::from_le_bytes(*chunk).wrapping_add(*a).to_le_bytes();
+    }
+}
+
+/// Why a scope's encryption key passed the erasure gate and became eligible for
+/// destruction.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum KeyDestroyReason {
+    /// Every group member (or the single node) reported a replay low-water mark
+    /// strictly past the erasure record `q`.
+    LowWaterPassed,
+    /// `erase_deadline` elapsed since the erasure record `q` became durable.
+    DeadlineElapsed,
+}
+
+/// Key-store interface driven by the runtime across two-stage cryptographic
+/// erasure (`tombstone_scope` once `q` is durable, `destroy_scope` once the
+/// replay low-water mark passes `q` or `erase_deadline` elapses).
+pub trait EraseKeyStore: Send + Sync {
+    /// Stage 1 (`q <= durable_commit`): record permanent tombstone
+    /// `(scope_key, at)` and refuse new sealing under `scope_key`. Must be
+    /// idempotent for `(scope_key, at)`.
+    fn tombstone_scope(&self, scope_key: &[u8], at: Position) -> Result<(), String>;
+
+    /// Stage 2 (`replay_low_water > q` or `erase_deadline` elapsed): wipe and
+    /// remove raw/AEAD key material for `scope_key` while retaining its
+    /// permanent tombstone.
+    fn destroy_scope(
+        &self,
+        scope_key: &[u8],
+        at: Position,
+        reason: KeyDestroyReason,
+    ) -> Result<(), String>;
+
+    /// Returns `true` if `scope_key`'s decryption material has already been
+    /// wiped (so a live group member behind `at` must install a peer snapshot
+    /// `>= at.lsn` rather than replaying across `at`).
+    fn is_scope_destroyed(&self, scope_key: &[u8], _at: Position) -> bool {
+        let _ = scope_key;
+        false
     }
 }
 

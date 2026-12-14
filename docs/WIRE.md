@@ -1061,12 +1061,19 @@ sends again what matters.
    holds at every version before it, since a node reads its peers at every
    version of its range. A value that a version cannot say is not sent at
    that version.
-5. An addition a node can do without comes as a new tag, which a node that
+5. **An addition a node can do without comes as a new tag**, which a node that
    does not know it drops and counts while the link stays up; or, if it is
    not a partition's, as a new kind of frame of the node, which a node that
    does not know it skips and counts. Either is one a node can do without,
    and a node that sends it never waits on an answer to it from a node at
-   an older version.
+   an older version. Tag `23` (`Body::LowWater { low_water: u64 }`, control
+   traffic class, 8-byte little-endian `low_water` payload after the 27-byte
+   version-2 message header = 35 bytes total) uses this rule: a primary
+   broadcasts its aggregated group `replay_low_water` when it advances so
+   version-2+ backups can advance node-local cryptographic erasure gates at
+   `LowWaterPassed`, while version-1 peers refuse encoding/decoding tag `23`
+   and earlier version-2 builds drop and count `UnknownTag(23)` cleanly and
+   fall back to `erase_deadline`.
 6. The protocol identifier `zr-peer` names the framing below the hello. It
    does not change with the version.
 7. Version 1 is the messages as release 0.2 sends them, with no hello, so a
