@@ -656,6 +656,31 @@ pub enum StoreError {
     /// The store has no room for this now, by a limit it was given. Trying
     /// again later may succeed.
     Full(String),
+    /// The partition named is not held on this node.
+    NotHeld(PartitionId),
+}
+
+impl StoreError {
+    /// Converts this store error into a [`std::io::Error`] with a matching
+    /// [`std::io::ErrorKind`].
+    pub fn to_io(&self) -> std::io::Error {
+        match self {
+            StoreError::Io(e) => std::io::Error::new(e.kind(), e.to_string()),
+            StoreError::Corrupt(_) => {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, self.to_string())
+            }
+            StoreError::NotFound => {
+                std::io::Error::new(std::io::ErrorKind::NotFound, self.to_string())
+            }
+            StoreError::Invalid(_) => {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, self.to_string())
+            }
+            StoreError::Full(_) => std::io::Error::other(self.to_string()),
+            StoreError::NotHeld(_) => {
+                std::io::Error::new(std::io::ErrorKind::NotConnected, self.to_string())
+            }
+        }
+    }
 }
 
 impl fmt::Display for StoreError {
@@ -666,6 +691,7 @@ impl fmt::Display for StoreError {
             StoreError::NotFound => f.write_str("not found"),
             StoreError::Invalid(d) => write!(f, "invalid store call: {d}"),
             StoreError::Full(d) => write!(f, "store full: {d}"),
+            StoreError::NotHeld(p) => write!(f, "partition {p} is not held on this node"),
         }
     }
 }

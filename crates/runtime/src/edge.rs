@@ -1175,7 +1175,7 @@ impl<A: App> EdgePort<A> {
         } = from;
         let partition = self.shared.route_local(&key)?;
         let slot = self.admit(partition, &tenant)?;
-        if let Some(tables) = self.shared.parts[partition as usize].tables.get() {
+        if let Some(tables) = self.shared.parts[partition as usize].tables() {
             tables.hint(&*self.shared.app, &command, &key, &mut self.hints);
         }
         let waiting = self.waiting(&tenant);

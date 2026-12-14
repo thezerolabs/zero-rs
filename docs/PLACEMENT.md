@@ -33,7 +33,7 @@ number of nodes in the fleet.
 | Non-holder responses ([Section 4](#4-non-holder-responses-table-ranking-and-correction)) | Only `NotLeader` (code 13), extended with a length-prefixed TLV field block carrying leader address, partition, epoch, view, members, own-record marker, and correction count. Built once per entry change; zero lookup and zero lock on the held-partition request path. |
 | Wire protocol compatibility ([Section 5](#5-wire-protocol-notleader-and-server-hello)) | Three per-connection forms of code 13: code 2 `Stopped` without opt-in, hint-only code 13 for `PING zr1 reads 13` / WebSocket `zr.v2`, and TLV field block for `CAP_NOT_LEADER`. Server hello adds `cluster_id` once formatted. |
 | First placement ([Section 6](#6-first-placement-at-format)) | `zr-ctl format --placement ring` (default) or `--placement FILE`. The ring spreads replicas and first-view primaries within one of even and keeps the sharing graph connected. |
-| Views, sinks, and subscriptions ([Section 7](#7-views-sinks-and-subscriptions)) | Per-partition, living only where the partition is held. One atomic optional pointer slot (`ArcSwapOption<SharedView>`) per `(view, partition)`, emptied in place when a partition leaves (`StoreError::NotHeld`). Moves build target views and seed sinks while the target is still a learner. Subscriptions end with `NotLeader` and resume with `after`. |
+| Views, sinks, and subscriptions ([Section 7](#7-views-sinks-and-subscriptions)) | Per-partition, living only where the partition is held. One optional slot (`RwLock<Option<SharedView>>`) per `(view, partition)` with deferred name resolution, filled on live `join`/`new_group` and emptied on retirement (`View::held`, `StoreError::NotHeld`). Sinks and table standby loaders likewise attach and detach per slot, and refused `join`/`new_group` calls validate before writing `superblock` or `learner.move`. Moves build target views and seed sinks while the target is still a learner. Subscriptions end with `NotLeader` and resume with `after`. |
 | Moving, spreading, rebalancing ([Section 8](#8-moving-partitions-leader-spread-and-rebalancing)) | Eight idempotent steps driven by `MoveStep`, using one `replace` reconfiguration (never a four-member group). Data deleted only by `forget`, leaving a retired superblock tombstone. One deterministic `preferred_leaders` function drives leader spread and rebalance. |
 | Changes in `crates/cluster` ([Section 9](#9-scope-of-changes-in-cratescluster)) | One small addition beyond per-partition reconfiguration: exponential timeout back-off for learners under `move_rate` metering (member timing unchanged). |
 | Client routing ([Section 10](#10-client-routing-and-hop-bounds)) | Per-partition `Routes` cache pinned to `cluster_id`, `MAX_HOPS = 3`. At most 1 hop on first call and 2 hops after a move once the queried node's table has settled. |
@@ -555,41 +555,45 @@ rule option passed to `format` and `rebalance`.
 Each view lives only on nodes that hold its partition.
 
 - **One persistent slot per `(view, partition)`.** At startup, the runtime
-  allocates one `Part` for every partition `0..P` of each view, held or not,
-  stored in a single `Arc<[Part]>` shared across every `View` handle regardless
-  of when the handle was obtained. `View::partitions()` remains `P`, indexed
-  directly.
-- **Lock-free atomic optional pointer.** Each `Part` wraps
-  `ArcSwapOption<SharedView>` (exact pinned `arc-swap` version `>= 1.1.0` with
-  `default-features = false`, avoiding RUSTSEC-2020-0091). When a slot starts a
-  partition's views, the follower fills the `Part` in place; when the partition
-  leaves, it swaps in `None`. `SharedView`, `ViewStore`, and `ViewReader` traits
-  are unchanged.
-- **Single-load read path.** A read borrows through `load()` (never `load_full()`
-  or cloning the `Arc`, enforced by workspace clippy `disallowed-methods` and a
-  strong-count unit test). `None` returns `StoreError::NotHeld(p)`; `Some`
-  dispatches directly to the existing reader/store call. `View::held(p)` checks
-  whether a part is filled with one load. Note that `View::scan` callbacks that
-  read many other parts concurrently may hit the per-thread borrow limit and
-  fall back to an owned reference count (correct, slower).
-- **Resource reclamation.** An emptied part's `SharedView` drops as soon as the
+  allocates one optional slot (`RwLock<Option<SharedView>>`) for every
+  partition `0..P` of each configured view (`ViewEntry`), held or not, stored
+  in a single `Arc<[RwLock<Option<SharedView>>]>` shared across every `View`
+  handle regardless of when the handle was obtained. When a node starts with
+  zero held partitions, `Handle::view(name)` defers name matching until the
+  first partition opens and records each view's projection name.
+  `View::partitions()` remains `P`, indexed directly.
+- **Short-hold slot clone and read dispatch.** When a slot starts a partition's
+  views (at node boot or on live `join` / `new_group`), it populates the slot in
+  place; when the partition retires, drops a learner, or stops, it swaps in
+  `None`. `View::get`, `View::scan`, and `View::checkpoint` clone the inner
+  `SharedView` (`Arc`) and drop the slot read guard before acquiring the view
+  store lock; `None` returns `StoreError::NotHeld(p)`, and `View::held(p)`
+  checks whether slot `p` is currently populated. `SharedView`, `ViewStore`,
+  and `ViewReader` traits are unchanged.
+- **Resource reclamation.** An emptied slot's `SharedView` drops as soon as the
   last in-flight read completes, closing files and freeing memory without
   waiting for callers to drop their `View` handles. A read racing with emptying
   returns a value valid just before the partition left.
-- **Why not a closed flag?** An alternative design placed a closed flag on each
-  cloned part behind a fallback lookup into the runtime's current parts; any
-  `View` handle created before a partition moved in would then have taken a
-  runtime lock on every subsequent read. Replacing the slot in place eliminates
-  both the flag and the lock while keeping `zero-rs-runtime` and
-  `zero-rs-engine` at `#![forbid(unsafe_code)]`.
+- **Why replace the slot in place?** Replacing the shared per-partition slot in
+  place avoids taking a runtime-wide lookup lock on `View` handles obtained
+  before a partition moved in while keeping `zero-rs-runtime` and
+  `zero-rs-engine` at `#![forbid(unsafe_code)]` with zero external crate
+  dependencies.
 
 A partition slot's two runtime threads remain alive until process exit once a
 replica has started in that slot (at most `2P` threads total), matching the
 existing slot design and counted in health when idle.
 
-### Sinks
+### Sinks and tables
 
-Sinks run only where their partition is held and start and stop with the slot.
+Sinks and application tables run only where their partition is held and attach
+and detach dynamically with the slot (`LoaderInbox` spawns table loader threads
+at startup even when zero partitions are initially held, linking a partition's
+standby and closing its table readers when the partition retires). Maker
+closures (`Builder::view`, `Builder::sink`) are invoked only when a partition
+actually opens, never for empty or retired slots at startup, and `join` /
+`new_group` validate replica configuration, snapshots, archives, views, and
+sinks before writing any `superblock` or `learner.move` file to disk.
 Because a replica seeded from a snapshot has log entries before the snapshot
 skipped past (D380), a move builds the target's views and seeds its sinks from
 an existing member while the target is still a **learner** (step 3 of

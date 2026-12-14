@@ -541,7 +541,7 @@ Source root: `crates/core/src/lib.rs` (174 public items).
 | `SnapshotStore` | trait | — | trait (2 required, 2 default) |
 | `StateRead` | trait | — | trait (4 required, 0 default) |
 | `StateWrite` | trait | — | trait (6 required, 0 default) |
-| `StoreError` | enum | frozen | error enum (5 variants) |
+| `StoreError` | enum | frozen | error enum (6 variants) |
 | `Submitted` | enum | frozen | fixed enum (2 variants) |
 | `SubscriptionEnd` | struct | non_exhaustive | `#[non_exhaustive]` struct (3 pub fields) |
 | `TableId` | struct | frozen | newtype/tuple value (1 pub field) |

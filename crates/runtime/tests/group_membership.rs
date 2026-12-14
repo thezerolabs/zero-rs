@@ -21,7 +21,7 @@ use zero_rs_runtime::{
     ActiveMembers, AddressUse, Call, ChangeAccepted, ChangeError, DEFAULT_CHANGE_HOLD, DirStorage,
     ExpectedChange, GroupConfig, Inbound, LearnerMove, LinkConfig, Member, MemberAddress,
     MemberChange, MemberRole, Members, MembershipError, Outcome, PartitionSlotState, PeerLinks,
-    ReplicaConfig, Runtime, RuntimeError, TcpLinks,
+    ReplicaConfig, Runtime, TcpLinks,
 };
 use zr_cluster::{Body, Message};
 use zr_core::{
@@ -901,25 +901,53 @@ fn unregistered_learner_pulls_commit_and_its_view_follows() {
     assert_eq!(active3.info.role, MemberRole::Learner);
     assert!(active3.commit >= 3 && active3.readable >= 3);
 
-    // Starting an empty discover-only node with a registered view is refused.
+    // Starting an empty discover-only node with a registered view succeeds
+    // without invoking `make_view` for the unheld slot, and reports
+    // `StoreError::NotHeld(0)` / `MembershipError::NotHeld(0)` until joined.
     let empty_dir = root.sub("n_empty_view");
     let empty_links =
         Arc::new(TcpLinks::listen(4, bind_ephemeral(), LinkConfig::default()).unwrap());
     let mut empty_cfg = GroupConfig::node(cluster_id, 4, SEED)
         .with_peer_address(empty_links.local_addr().to_string());
     empty_cfg.tune = quick;
-    let err = Runtime::builder(Ledger)
+    let view_maker_calls = Arc::new(AtomicU64::new(0));
+    let calls_for_maker = Arc::clone(&view_maker_calls);
+    let empty_rt = Runtime::builder(Ledger)
         .partitions(1)
         .storage(DirStorage::open(&empty_dir).unwrap())
         .group(empty_cfg, empty_links)
-        .view(|_| {
+        .view(move |_| {
+            calls_for_maker.fetch_add(1, Ordering::Relaxed);
             Ok((
                 Box::new(AccountBalances) as Box<dyn Projection<Ledger>>,
                 Box::new(MemViewStore::new()) as Box<dyn ViewStore>,
             ))
         })
-        .start();
-    assert!(matches!(err, Err(RuntimeError::Config(_))));
+        .start()
+        .expect("empty discover-only node with registered view starts cleanly");
+    assert_eq!(
+        view_maker_calls.load(Ordering::Relaxed),
+        0,
+        "make_view must not be invoked for an unheld partition slot at startup"
+    );
+    let empty_view = empty_rt
+        .handle()
+        .view("balances")
+        .expect("view handle available on empty node");
+    assert!(!empty_view.held(0));
+    assert!(matches!(
+        empty_view.get(0, b"alice"),
+        Err(zr_core::StoreError::NotHeld(0))
+    ));
+    assert!(matches!(
+        empty_view.checkpoint(0),
+        Err(zr_core::StoreError::NotHeld(0))
+    ));
+    assert!(matches!(
+        empty_rt.rebuild_view(0, "balances"),
+        Err(MembershipError::NotHeld(0))
+    ));
+    empty_rt.shutdown();
 
     n3_with_view.shutdown();
     for slot in nodes.into_iter().flatten() {
@@ -957,6 +985,683 @@ fn live_new_group_forms_empty_nodes_and_is_idempotent() {
     wait_epoch_durable(&nodes, &[0, 1, 2], 0);
     assert_eq!(deposit(&nodes, "alice", 1, 100), 100);
     assert_eq!(balance(&nodes, "alice"), 100);
+
+    for slot in nodes.into_iter().flatten() {
+        slot.shutdown();
+    }
+}
+
+#[test]
+fn refused_join_and_new_group_write_no_superblock_or_learner_move_to_disk() {
+    use zr_core::{PartitionId, Sink, SinkError, SinkMode, StoreError};
+    use zr_testkit::shelf::Shelf;
+
+    #[derive(Clone)]
+    struct DummySink(&'static str);
+    impl Sink for DummySink {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn position(&mut self, _partition: PartitionId) -> Result<Lsn, SinkError> {
+            Ok(Lsn::ZERO)
+        }
+        fn deliver(&mut self, _batch: &[zr_core::Committed<'_>]) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    fn assert_no_replica_metadata(dir: &Path, label: &str) {
+        let rep = dir.join("p0000").join("replica");
+        assert!(
+            !rep.join("superblock").exists()
+                && !rep.join("superblock.1").exists()
+                && !rep.join("superblock.new").exists(),
+            "{label}: refused operation must not write superblock files to disk"
+        );
+        assert!(
+            !rep.join("learner.move").exists() && !rep.join("learner.move.tmp").exists(),
+            "{label}: refused operation must not write learner.move to disk"
+        );
+    }
+
+    let cluster_id = 17001;
+    let root = TempDir::new("refused-preflight-170");
+
+    // Case 1: `make_view` fails during pre-flight -> neither `new_group` nor `join`
+    // writes `superblock` or `learner.move`.
+    let dir_bad_view = root.sub("bad_view");
+    let l0 = bind_ephemeral();
+    let addr0 = l0.local_addr().unwrap();
+    let links0 = Arc::new(TcpLinks::listen(0, l0, LinkConfig::default()).unwrap());
+    let mut cfg0 = GroupConfig::node(cluster_id, 0, SEED).with_peer_address(addr0.to_string());
+    cfg0.tune = quick;
+    let rt0 = Runtime::builder(Ledger)
+        .partitions(1)
+        .storage(DirStorage::open(&dir_bad_view).unwrap())
+        .view(|_| Err(StoreError::Invalid("injected view open refusal".into())))
+        .group(cfg0, links0)
+        .start()
+        .unwrap();
+    let members0 = Members::from_vec(vec![peer_member(0, 0, addr0)]).unwrap();
+    let other_addr: SocketAddr = "127.0.0.1:19999".parse().unwrap();
+    let incoming_other = zr_cluster::GroupRecord::formation(
+        Members::from_vec(vec![peer_member(1, 0, other_addr)]).unwrap(),
+    );
+    assert!(rt0.new_group(0, members0.clone()).is_err());
+    assert_no_replica_metadata(&dir_bad_view, "bad_view new_group");
+    assert!(
+        rt0.join(0, incoming_other.clone(), LearnerMove { replace: None })
+            .is_err()
+    );
+    assert_no_replica_metadata(&dir_bad_view, "bad_view join");
+    rt0.shutdown();
+
+    // Case 2: `SinkMode::LeaderOnly` without `sink_cap` on an initially empty node ->
+    // startup succeeds without calling `make_sink`, and both `new_group` and `join`
+    // fail pre-flight without writing `superblock` or `learner.move`.
+    let dir_bad_sink = root.sub("bad_sink");
+    let l1 = bind_ephemeral();
+    let addr1 = l1.local_addr().unwrap();
+    let links1 = Arc::new(TcpLinks::listen(0, l1, LinkConfig::default()).unwrap());
+    let mut cfg1 = GroupConfig::node(cluster_id, 0, SEED).with_peer_address(addr1.to_string());
+    cfg1.tune = quick;
+    let rt1 = Runtime::builder(Ledger)
+        .partitions(1)
+        .storage(DirStorage::open(&dir_bad_sink).unwrap())
+        .sink(|_| Box::new(DummySink("leader_sink")))
+        .sink_mode("leader_sink", SinkMode::LeaderOnly)
+        .group(cfg1, links1)
+        .start()
+        .unwrap();
+    let members1 = Members::from_vec(vec![peer_member(0, 0, addr1)]).unwrap();
+    assert!(rt1.new_group(0, members1).is_err());
+    assert_no_replica_metadata(&dir_bad_sink, "bad_sink new_group");
+    assert!(
+        rt1.join(0, incoming_other.clone(), LearnerMove { replace: None })
+            .is_err()
+    );
+    assert_no_replica_metadata(&dir_bad_sink, "bad_sink join");
+    rt1.shutdown();
+
+    // Case 3: Application with tables (`Shelf`) whose replica storage provides
+    // `snapshots: None` on an initially empty node -> `start()` succeeds cleanly
+    // while both `new_group` and `join` fail pre-flight without writing
+    // `superblock` or `learner.move`.
+    struct NoReplicaSnapshots(DirStorage);
+    impl zero_rs_runtime::Storage for NoReplicaSnapshots {
+        fn lock(
+            &mut self,
+        ) -> Result<Option<zero_rs_runtime::DirLock>, zero_rs_runtime::RuntimeError> {
+            self.0.lock()
+        }
+        fn check_partitions(&mut self, partitions: u32) -> Result<(), zr_core::StoreError> {
+            self.0.check_partitions(partitions)
+        }
+        fn check_routing(
+            &mut self,
+            partitions: u32,
+            given: Option<RoutingSeed>,
+        ) -> Result<RoutingSeed, zr_core::StoreError> {
+            self.0.check_routing(partitions, given)
+        }
+        fn check_partition_routing(
+            &mut self,
+            partitions: u32,
+            given: Option<RoutingSeed>,
+            rule: zr_core::PartitionRule,
+        ) -> Result<(RoutingSeed, zr_core::PartitionRule), zr_core::StoreError> {
+            self.0.check_partition_routing(partitions, given, rule)
+        }
+        fn log(
+            &mut self,
+            partition: zr_core::PartitionId,
+        ) -> Result<Box<dyn zr_core::Log>, zero_rs_runtime::RuntimeError> {
+            self.0.log(partition)
+        }
+        fn snapshots(
+            &mut self,
+            partition: zr_core::PartitionId,
+        ) -> Result<Option<Box<dyn zr_core::SnapshotStore>>, zero_rs_runtime::RuntimeError>
+        {
+            self.0.snapshots(partition)
+        }
+        fn runs(
+            &mut self,
+            build: &mut dyn FnMut(&zero_rs_runtime::RunBook) -> zero_rs_runtime::RunEntry,
+        ) -> Result<Option<zero_rs_runtime::RunBook>, zr_core::StoreError> {
+            self.0.runs(build)
+        }
+        fn replica(
+            &mut self,
+            partition: zr_core::PartitionId,
+        ) -> Result<zero_rs_runtime::ReplicaDirs, zero_rs_runtime::RuntimeError> {
+            let mut dirs = self.0.replica(partition)?;
+            dirs.snapshots = None;
+            Ok(dirs)
+        }
+    }
+
+    let dir_bad_tables = root.sub("bad_tables");
+    let l2 = bind_ephemeral();
+    let addr2 = l2.local_addr().unwrap();
+    let links2 = Arc::new(TcpLinks::listen(0, l2, LinkConfig::default()).unwrap());
+    let mut cfg2 = GroupConfig::node(cluster_id, 0, SEED).with_peer_address(addr2.to_string());
+    cfg2.tune = quick;
+    let rt2 = Runtime::builder(Shelf::new())
+        .partitions(1)
+        .configure(|c| {
+            c.snapshot_every = 8;
+            c.engine.state_table_bytes = 8 << 20;
+            c.engine.pin_bytes = 16 << 20;
+            c.loaders = 1;
+        })
+        .storage(NoReplicaSnapshots(
+            DirStorage::open(&dir_bad_tables).unwrap(),
+        ))
+        .group(cfg2, links2)
+        .start()
+        .unwrap();
+    let members2 = Members::from_vec(vec![peer_member(0, 0, addr2)]).unwrap();
+    // Also exercise invalid even-sized formation list and local-member-already-in-incoming join!
+    let even_members = Members::from_vec(vec![
+        peer_member(0, 0, addr2),
+        peer_member(1, 0, other_addr),
+    ])
+    .unwrap();
+    assert!(rt2.new_group(0, even_members).is_err());
+    assert_no_replica_metadata(&dir_bad_tables, "even_members new_group");
+    assert!(rt2.new_group(0, members2.clone()).is_err());
+    assert_no_replica_metadata(&dir_bad_tables, "bad_tables new_group");
+    let incoming_self = zr_cluster::GroupRecord::formation(members2);
+    assert!(
+        rt2.join(0, incoming_self, LearnerMove { replace: None })
+            .is_err()
+    );
+    assert_no_replica_metadata(&dir_bad_tables, "self_in_incoming join");
+    assert!(
+        rt2.join(0, incoming_other, LearnerMove { replace: None })
+            .is_err()
+    );
+    assert_no_replica_metadata(&dir_bad_tables, "bad_tables join");
+    rt2.shutdown();
+}
+
+#[test]
+fn live_join_replace_and_restart_with_views_sinks_and_tables_supports_empty_and_retired_slots() {
+    use zr_cluster::Role;
+    use zr_core::{PartitionId, Sink, SinkError, SinkEvent, StoreError};
+    use zr_store::{DiskViewConfig, DiskViewStore};
+    use zr_testkit::shelf::{
+        Answer as ShelfAnswer, Command as ShelfCommand, Fact as ShelfFact, Query as ShelfQuery,
+        Shelf,
+    };
+
+    struct ShelfView;
+    impl Projection<Shelf> for ShelfView {
+        fn name(&self) -> &str {
+            "items"
+        }
+        fn project(
+            &mut self,
+            _lsn: Lsn,
+            _at: Timestamp,
+            _key: &[u8],
+            fact: &ShelfFact,
+            out: &mut ViewBatch,
+        ) {
+            match fact {
+                ShelfFact::Item(item, value) => out.put(item.clone(), value.clone()),
+                ShelfFact::Gone(item) => out.delete(item.clone()),
+                _ => {}
+            }
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct DurableMemSink {
+        pos: Arc<Mutex<Lsn>>,
+        delivered: Arc<AtomicU64>,
+        reseeds: Arc<AtomicU64>,
+    }
+    impl Sink for DurableMemSink {
+        fn name(&self) -> &str {
+            "audit"
+        }
+        fn position(&mut self, _partition: PartitionId) -> Result<Lsn, SinkError> {
+            Ok(*self.pos.lock().unwrap())
+        }
+        fn event(&mut self, event: &SinkEvent) -> Result<(), SinkError> {
+            if let SinkEvent::ReseedRequired { snapshot, .. } = event {
+                *self.pos.lock().unwrap() = *snapshot;
+                self.reseeds.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        }
+        fn deliver(&mut self, batch: &[zr_core::Committed<'_>]) -> Result<(), SinkError> {
+            if let Some(last) = batch.last() {
+                *self.pos.lock().unwrap() = last.lsn;
+                self.delivered
+                    .fetch_add(batch.len() as u64, Ordering::Relaxed);
+            }
+            Ok(())
+        }
+    }
+
+    fn small_log_quick(c: &mut ReplicaConfig) {
+        quick(c);
+        c.pipeline = 8;
+        c.max_batches = 24;
+        c.release_step = 2;
+        c.catch_up_room = Some(0);
+    }
+
+    let cluster_id = 17002;
+    let root = TempDir::new("empty-views-sinks-tables-170");
+    let dirs: Vec<PathBuf> = (0..4).map(|i| root.sub(&format!("n{i}"))).collect();
+    let sinks: Vec<DurableMemSink> = (0..4).map(|_| DurableMemSink::default()).collect();
+    let view_calls: Vec<Arc<AtomicU64>> = (0..4).map(|_| Arc::new(AtomicU64::new(0))).collect();
+    let sink_calls: Vec<Arc<AtomicU64>> = (0..4).map(|_| Arc::new(AtomicU64::new(0))).collect();
+
+    // Single shared builder used identically for initial active nodes, empty
+    // target node 3, and post-move restarts of both target and retired source!
+    let build_node = |me: u16, listener: TcpListener| -> (Runtime<Shelf>, SocketAddr) {
+        let idx = usize::from(me);
+        let addr = listener.local_addr().unwrap();
+        let links = Arc::new(TcpLinks::listen(me, listener, LinkConfig::default()).unwrap());
+        let mut gcfg = GroupConfig::node(cluster_id, me, SEED).with_peer_address(addr.to_string());
+        gcfg.tune = small_log_quick;
+        let dir = dirs[idx].clone();
+        let v_dir = dir.join("views");
+        let sink = sinks[idx].clone();
+        let v_cnt = Arc::clone(&view_calls[idx]);
+        let s_cnt = Arc::clone(&sink_calls[idx]);
+        let rt = Runtime::builder(Shelf::new())
+            .partitions(1)
+            .configure(|c| {
+                c.snapshot_every = 6;
+                c.engine.state_table_bytes = 8 << 20;
+                c.engine.pin_bytes = 16 << 20;
+                c.loaders = 1;
+            })
+            .storage(DirStorage::open(&dir).unwrap())
+            .view(move |p| {
+                v_cnt.fetch_add(1, Ordering::Relaxed);
+                let p_view_dir = v_dir.join(format!("items-p{p:04}"));
+                std::fs::create_dir_all(&p_view_dir).unwrap();
+                let store_dir =
+                    zr_io::StdDir::open(&p_view_dir, zr_io::StdOptions::default()).unwrap();
+                Ok((
+                    Box::new(ShelfView) as Box<dyn Projection<Shelf>>,
+                    Box::new(DiskViewStore::open_runs(
+                        store_dir,
+                        DiskViewConfig::default(),
+                    )?) as Box<dyn ViewStore>,
+                ))
+            })
+            .sink(move |_| {
+                s_cnt.fetch_add(1, Ordering::Relaxed);
+                Box::new(sink.clone())
+            })
+            .group(gcfg, links)
+            .start()
+            .expect("node with view, sink, and tables starts cleanly");
+        (rt, addr)
+    };
+
+    // Start nodes 0, 1, 2 unheld, then form partition 0 live via `new_group`.
+    let mut nodes: Vec<Option<Runtime<Shelf>>> = Vec::new();
+    let mut addrs: Vec<SocketAddr> = Vec::new();
+    for me in 0..3u16 {
+        let (rt, addr) = build_node(me, bind_ephemeral());
+        assert_eq!(view_calls[usize::from(me)].load(Ordering::Relaxed), 0);
+        assert_eq!(sink_calls[usize::from(me)].load(Ordering::Relaxed), 0);
+        nodes.push(Some(rt));
+        addrs.push(addr);
+    }
+    let initial_members = Members::from_vec(
+        (0..3u16)
+            .map(|i| peer_member(i, 0, addrs[usize::from(i)]))
+            .collect(),
+    )
+    .unwrap();
+    for me in 0..3usize {
+        nodes[me]
+            .as_ref()
+            .unwrap()
+            .new_group(0, initial_members.clone())
+            .unwrap();
+        assert_eq!(view_calls[me].load(Ordering::Relaxed), 1);
+        assert_eq!(sink_calls[me].load(Ordering::Relaxed), 1);
+    }
+
+    let put_shelf =
+        |nodes: &[Option<Runtime<Shelf>>], indices: &[usize], k: &[u8], v: &[u8]| -> Lsn {
+            let deadline = Instant::now() + PATIENCE;
+            loop {
+                assert!(Instant::now() < deadline, "shelf put timed out");
+                for &idx in indices {
+                    let out = nodes[idx]
+                        .as_ref()
+                        .unwrap()
+                        .handle()
+                        .command(
+                            k.to_vec(),
+                            ShelfCommand::Put {
+                                item: k.to_vec(),
+                                value: v.to_vec(),
+                            },
+                        )
+                        .wait();
+                    if let Outcome::Accepted { position, .. } = out {
+                        return position.lsn;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+    // Commit 32 items so snapshots advance and batch 1 is released on [0, 1, 2]
+    // (forcing target node 3 to catch up via snapshot install and reseed/rebuild).
+    let mut pre_move_lsn = Lsn::ZERO;
+    for i in 0..32u32 {
+        let k = format!("item-{i:02}").into_bytes();
+        let v = format!("val-{i:02}").into_bytes();
+        pre_move_lsn = put_shelf(&nodes, &[0, 1, 2], &k, &v);
+    }
+    wait_for("views and sinks on [0, 1, 2] reach pre_move_lsn", || {
+        (0..3).all(|idx| {
+            let rt = nodes[idx].as_ref().unwrap();
+            rt.handle()
+                .view("items")
+                .and_then(|v| v.checkpoint(0).ok())
+                .is_some_and(|cp| cp >= pre_move_lsn)
+                && *sinks[idx].pos.lock().unwrap() >= pre_move_lsn
+                && rt.handle().reader(0).is_some()
+        })
+    });
+
+    // Pick a backup node as `source_node` so we don't even need a manual transfer,
+    // or transfer leadership if source leads; find current primary & a backup source.
+    let mut primary_idx = 0usize;
+    wait_for("elect primary on [0, 1, 2]", || {
+        for (idx, slot) in nodes.iter().enumerate().take(3) {
+            if slot
+                .as_ref()
+                .unwrap()
+                .members(0)
+                .ok()
+                .and_then(|pm| pm.active().cloned())
+                .is_some_and(|a| a.consensus_role == Role::Primary)
+            {
+                primary_idx = idx;
+                return true;
+            }
+        }
+        false
+    });
+    let source_idx = (0..3).find(|&i| i != primary_idx).unwrap();
+    let healthy_idx = (0..3)
+        .find(|&i| i != primary_idx && i != source_idx)
+        .unwrap();
+    let source_node = source_idx as u16;
+    let primary_rec = nodes[primary_idx]
+        .as_ref()
+        .unwrap()
+        .members(0)
+        .unwrap()
+        .active()
+        .unwrap()
+        .info
+        .record
+        .clone();
+
+    // Start target node 3 with partition 0 unheld using the exact same `build_node`.
+    let (rt3, addr3) = build_node(3, bind_ephemeral());
+    addrs.push(addr3);
+    assert_eq!(view_calls[3].load(Ordering::Relaxed), 0);
+    assert_eq!(sink_calls[3].load(Ordering::Relaxed), 0);
+    let v3 = rt3
+        .handle()
+        .view("items")
+        .expect("deferred view handle available before join");
+    assert!(!v3.held(0));
+    assert!(matches!(v3.get(0, b"item-00"), Err(StoreError::NotHeld(0))));
+    assert!(rt3.handle().reader(0).is_none());
+
+    // Join node 3 live as learner replacing `source_node`.
+    let joined3 = rt3
+        .join(
+            0,
+            primary_rec,
+            LearnerMove {
+                replace: Some((source_node, 0)),
+            },
+        )
+        .expect("live learner join succeeds with view, sink, and tables");
+    assert_eq!(view_calls[3].load(Ordering::Relaxed), 1);
+    assert_eq!(sink_calls[3].load(Ordering::Relaxed), 1);
+    assert!(v3.held(0));
+    assert!(rt3.handle().reader(0).is_some());
+
+    wait_for("learner node 3 catches up through pre_move_lsn", || {
+        rt3.members(0)
+            .ok()
+            .and_then(|pm| pm.active().cloned())
+            .is_some_and(|a| a.readable >= pre_move_lsn.0)
+    });
+
+    // Rebuild node 3's view over live peer links from an existing member!
+    let rebuilt = rt3
+        .rebuild_view(0, "items")
+        .expect("learner rebuilds view from peer over live TCP links");
+    assert!(rebuilt.checkpoint >= pre_move_lsn);
+    assert_eq!(
+        v3.get(0, b"item-00").unwrap().as_deref(),
+        Some(b"val-00".as_slice())
+    );
+    assert_eq!(
+        v3.get(0, b"item-31").unwrap().as_deref(),
+        Some(b"val-31".as_slice())
+    );
+    wait_for(
+        "learner health ok after view rebuild and sink reseed",
+        || rt3.health().is_ok(),
+    );
+
+    // Replace `source_node` with node 3.
+    nodes.push(Some(rt3));
+    let m3 = peer_member(3, joined3.stint, addr3);
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        assert!(Instant::now() < deadline, "replace timed out");
+        let Some(p_rt) = nodes.iter().flatten().find(|rt| {
+            rt.members(0)
+                .ok()
+                .and_then(|pm| pm.active().cloned())
+                .is_some_and(|a| a.consensus_role == Role::Primary)
+        }) else {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        };
+        match p_rt.change(
+            0,
+            MemberChange::Replace {
+                old_node: source_node,
+                old_stint: 0,
+                new: m3.clone(),
+            },
+            DEFAULT_CHANGE_HOLD,
+        ) {
+            Ok(ChangeAccepted::UnderWay | ChangeAccepted::Done) => break,
+            Err(_) => std::thread::sleep(Duration::from_millis(15)),
+        }
+    }
+
+    wait_for(
+        "epoch 1 durable on [primary, healthy, 3] and source retired",
+        || {
+            let active_ok = [primary_idx, healthy_idx, 3].iter().all(|&idx| {
+                nodes[idx]
+                    .as_ref()
+                    .unwrap()
+                    .members(0)
+                    .ok()
+                    .and_then(|pm| pm.active().cloned())
+                    .is_some_and(|a| {
+                        a.info.role == MemberRole::Member
+                            && a.info.record.epoch >= 1
+                            && a.durable_epoch.is_some_and(|d| d >= 1)
+                    })
+            });
+            let retired_ok = matches!(
+                nodes[source_idx].as_ref().unwrap().members(0),
+                Ok(pm) if matches!(pm.state, PartitionSlotState::Retired { durable_epoch, .. } if durable_epoch >= 1)
+            );
+            active_ok && retired_ok
+        },
+    );
+
+    // Autonomous retirement on `source_idx` detached its view, tables, and sink!
+    let src_rt = nodes[source_idx].as_ref().unwrap();
+    let v_src = src_rt.handle().view("items").unwrap();
+    assert!(!v_src.held(0));
+    assert!(matches!(
+        v_src.get(0, b"item-00"),
+        Err(StoreError::NotHeld(0))
+    ));
+    assert!(src_rt.handle().reader(0).is_none());
+
+    // Commit a post-move write and verify view, tables, and sink on node 3.
+    let post_lsn = put_shelf(
+        &nodes,
+        &[primary_idx, healthy_idx, 3],
+        b"item-post",
+        b"val-post",
+    );
+    wait_for(
+        "target node 3 view, tables reader, and sink reach post_lsn",
+        || {
+            let rt3 = nodes[3].as_ref().unwrap();
+            rt3.handle()
+                .view("items")
+                .and_then(|v| v.checkpoint(0).ok())
+                .is_some_and(|cp| cp >= post_lsn)
+                && *sinks[3].pos.lock().unwrap() >= post_lsn
+                && rt3
+                    .handle()
+                    .reader(0)
+                    .is_some_and(|r| r.newest() >= post_lsn)
+        },
+    );
+
+    // Restart BOTH target node 3 and retired source node with the EXACT SAME `build_node`!
+    nodes[3].take().unwrap().shutdown();
+    nodes[source_idx].take().unwrap().shutdown();
+
+    let (restarted_src, _) = build_node(source_node, rebind(addrs[source_idx]));
+    let (restarted_target, _) = build_node(3, rebind(addrs[3]));
+    nodes[source_idx] = Some(restarted_src);
+    nodes[3] = Some(restarted_target);
+
+    // Retired source started cleanly without calling `make_view(0)` or `make_sink(0)` again,
+    // and reports its retired slot (`StoreError::NotHeld(0)`).
+    assert_eq!(view_calls[source_idx].load(Ordering::Relaxed), 1);
+    assert_eq!(sink_calls[source_idx].load(Ordering::Relaxed), 1);
+    let src_after = nodes[source_idx].as_ref().unwrap();
+    assert!(matches!(
+        src_after.members(0).unwrap().state,
+        PartitionSlotState::Retired {
+            durable_epoch: 1,
+            ..
+        }
+    ));
+    let v_src_after = src_after.handle().view("items").unwrap();
+    assert!(!v_src_after.held(0));
+    assert!(matches!(
+        v_src_after.get(0, b"item-post"),
+        Err(StoreError::NotHeld(0))
+    ));
+    assert!(src_after.handle().reader(0).is_none());
+
+    // Restarted target node 3 serves view, tables, queries, commands, and sink!
+    let after_restart_lsn = put_shelf(
+        &nodes,
+        &[primary_idx, healthy_idx, 3],
+        b"item-after-restart",
+        b"val-after-restart",
+    );
+    wait_for(
+        "restarted target node 3 view, tables, and sink reach after_restart_lsn",
+        || {
+            let rt3 = nodes[3].as_ref().unwrap();
+            rt3.handle()
+                .view("items")
+                .and_then(|v| v.checkpoint(0).ok())
+                .is_some_and(|cp| cp >= after_restart_lsn)
+                && *sinks[3].pos.lock().unwrap() >= after_restart_lsn
+                && rt3
+                    .handle()
+                    .reader(0)
+                    .is_some_and(|r| r.newest() >= after_restart_lsn)
+        },
+    );
+    let rt3_after = nodes[3].as_ref().unwrap();
+    let v3_after = rt3_after.handle().view("items").unwrap();
+    assert!(v3_after.held(0));
+    assert_eq!(
+        v3_after.get(0, b"item-00").unwrap().as_deref(),
+        Some(b"val-00".as_slice())
+    );
+    assert_eq!(
+        v3_after.get(0, b"item-post").unwrap().as_deref(),
+        Some(b"val-post".as_slice())
+    );
+    assert_eq!(
+        v3_after.get(0, b"item-after-restart").unwrap().as_deref(),
+        Some(b"val-after-restart".as_slice())
+    );
+    // Verify direct table reader on target node 3 AND a table query (`ShelfQuery::Item`)!
+    let table_view3 = rt3_after.handle().reader(0).unwrap().view().unwrap();
+    let mut row_buf = Vec::new();
+    assert!(
+        table_view3
+            .get(
+                zr_testkit::shelf::ITEMS,
+                b"item-after-restart",
+                &mut row_buf
+            )
+            .unwrap()
+    );
+    assert_eq!(row_buf.as_slice(), b"val-after-restart");
+    let deadline = Instant::now() + PATIENCE;
+    let queried = loop {
+        assert!(Instant::now() < deadline, "shelf query timed out");
+        let mut got = None;
+        for &idx in &[primary_idx, healthy_idx, 3] {
+            let out = nodes[idx]
+                .as_ref()
+                .unwrap()
+                .handle()
+                .query(
+                    b"item-after-restart".to_vec(),
+                    ShelfQuery::Item(b"item-after-restart".to_vec()),
+                )
+                .wait();
+            if let Outcome::Answer { answer, .. } = out {
+                got = Some(answer);
+                break;
+            }
+        }
+        if let Some(ans) = got {
+            break ans;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(
+        queried,
+        ShelfAnswer::Value(Some(b"val-after-restart".to_vec()))
+    );
+    assert!(sinks[3].delivered.load(Ordering::Relaxed) >= 2);
 
     for slot in nodes.into_iter().flatten() {
         slot.shutdown();

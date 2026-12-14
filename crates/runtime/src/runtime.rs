@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc as std_mpsc};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak, mpsc as std_mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -54,7 +54,8 @@ use crate::resident::{
     ResidentPortSlot,
 };
 use crate::shared::{
-    DroppedMessage, EmbeddedShare, PartShared, PeerDrops, Shared, Sleeps, later, shutting_down,
+    DroppedMessage, EmbeddedShare, PartShared, PeerDrops, Shared, Sleeps, ViewEntry, later,
+    shutting_down,
 };
 use crate::slot::{self, Call};
 use crate::stats::{FollowerKind, FollowerLag, PartitionStats};
@@ -65,9 +66,11 @@ use crate::stream::Subscription;
 use crate::system::{System, SystemShared};
 use crate::watch::Stall;
 
-pub(crate) type MakeView<A> =
-    Box<dyn FnMut(PartitionId) -> Result<(Box<dyn Projection<A>>, Box<dyn ViewStore>), StoreError>>;
-pub(crate) type MakeSink = Box<dyn FnMut(PartitionId) -> Box<dyn Sink>>;
+pub(crate) type MakeView<A> = Box<
+    dyn FnMut(PartitionId) -> Result<(Box<dyn Projection<A>>, Box<dyn ViewStore>), StoreError>
+        + Send,
+>;
+pub(crate) type MakeSink = Box<dyn FnMut(PartitionId) -> Box<dyn Sink> + Send>;
 
 /// Readers of each partition's log kept for subscriptions that catch up.
 const CATCH_UP_READERS: usize = 2;
@@ -245,6 +248,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         make: impl FnMut(
             PartitionId,
         ) -> Result<(Box<dyn Projection<A>>, Box<dyn ViewStore>), StoreError>
+        + Send
         + 'static,
     ) -> Self {
         self.views.push(Box::new(make));
@@ -255,7 +259,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
     /// `make` is called once per partition. A sink that says it has got less
     /// far than the first record the log still holds makes
     /// [`Builder::start`] fail with [`RuntimeError::Behind`].
-    pub fn sink(mut self, make: impl FnMut(PartitionId) -> Box<dyn Sink> + 'static) -> Self {
+    pub fn sink(mut self, make: impl FnMut(PartitionId) -> Box<dyn Sink> + Send + 'static) -> Self {
         self.sinks.push(Box::new(make));
         self
     }
@@ -591,8 +595,11 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         let mut part_tables = Vec::new();
         let mut loader_parts = Vec::new();
         let mut initial_versions: Vec<Option<Arc<dyn StateVersion>>> = Vec::new();
-        let mut view_stores: Vec<(String, Vec<SharedView>)> =
-            views.iter().map(|_| (String::new(), Vec::new())).collect();
+        let view_stores: Arc<[ViewEntry]> = views
+            .iter()
+            .map(|_| ViewEntry::new(cfg.partitions))
+            .collect::<Vec<_>>()
+            .into();
         let mut views_start = OpenedViewsStart::default();
         for partition in 0..cfg.partitions {
             let failed = |error| RuntimeError::Partition { partition, error };
@@ -934,10 +941,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                     &mut views_start,
                     &mut part_has_pin_capable,
                 )?;
-                if partition == 0 {
-                    view_stores[at].0 = view_name;
-                }
-                view_stores[at].1.push(store.clone());
+                view_stores[at].set_slot(partition, view_name, store.clone());
                 part.push_view(
                     Box::new(ViewFollower::new(
                         app.clone(),
@@ -1094,7 +1098,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         });
         for (part, tables) in shared.parts.iter().zip(tables_shared) {
             if let Some(tables) = tables {
-                let _ = part.tables.set(tables);
+                let _ = part.set_tables(Some(tables));
             }
         }
 
@@ -2285,7 +2289,7 @@ impl<A: App> Runtime<A> {
         // The readers' views are told the store closed, and their versions
         // let go, whoever still holds a handle.
         for part in &self.shared.parts {
-            if let Some(tables) = part.tables.get() {
+            if let Some(tables) = part.tables() {
                 tables.readers.close();
             }
         }
@@ -2457,7 +2461,7 @@ fn followed<A: App>(shared: &Shared<A>, thread: usize) -> impl Iterator<Item = u
 /// divided by the number of loaders, as the start gives them out.
 fn loaded<A: App>(shared: &Shared<A>, loader: usize) -> Vec<usize> {
     let with_tables: Vec<usize> = (0..shared.parts.len())
-        .filter(|&partition| shared.parts[partition].tables.get().is_some())
+        .filter(|&partition| shared.parts[partition].tables().is_some())
         .collect();
     let count = shared.cfg.loaders.clamp(1, with_tables.len().max(1));
     with_tables
@@ -2700,32 +2704,29 @@ fn disk_store_health_of<A: App>(
     shared: &Shared<A>,
     partition: PartitionId,
 ) -> Option<DiskStoreHealth> {
-    shared
-        .parts
-        .get(partition as usize)
-        .and_then(|part| part.tables.get())
-        .and_then(|tables| tables.disk.as_ref())
-        .and_then(|disk| disk.health())
+    let tables = shared.parts.get(partition as usize)?.tables()?;
+    tables.disk.as_ref()?.health()
 }
 
 fn view_pool_of<A: App>(shared: &Shared<A>) -> Option<Arc<ViewPool>> {
     shared
         .parts
         .iter()
-        .filter_map(|part| part.tables.get())
-        .filter_map(|tables| tables.disk.as_ref())
-        .next()
-        .map(|disk| Arc::clone(&disk.view_pool))
+        .filter_map(|part| part.tables())
+        .find_map(|tables| tables.disk.as_ref().map(|disk| Arc::clone(&disk.view_pool)))
 }
 
 fn disk_cache_declared_bytes_of<A: App>(shared: &Shared<A>) -> Option<u64> {
     shared
         .parts
         .iter()
-        .filter_map(|part| part.tables.get())
-        .filter_map(|tables| tables.disk.as_ref())
-        .next()
-        .map(|disk| disk.cache_tracker.total_declared())
+        .filter_map(|part| part.tables())
+        .find_map(|tables| {
+            tables
+                .disk
+                .as_ref()
+                .map(|disk| disk.cache_tracker.total_declared())
+        })
 }
 
 fn merged_latency<A: App>(shared: &Shared<A>) -> Histogram {
@@ -2830,7 +2831,7 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
     let mut device_record_missing = Vec::new();
     let mut filters_not_pinned = Vec::new();
     for (partition, part) in shared.parts.iter().enumerate() {
-        let Some(tables) = part.tables.get() else {
+        let Some(tables) = part.tables() else {
             continue;
         };
         let partition = partition as PartitionId;
@@ -3908,15 +3909,34 @@ impl<A: App> Handle<A> {
     /// exist, or an application with no tables. Its views are told they
     /// expired once the runtime stops.
     pub fn reader(&self, partition: PartitionId) -> Option<zr_state::Reader> {
-        let tables = self.shared.parts.get(partition as usize)?.tables.get()?;
+        let tables = self.shared.parts.get(partition as usize)?.tables()?;
         Some(tables.readers.reader())
     }
 
     /// A view by the name of its projection.
+    ///
+    /// When a replication group starts with zero active partitions, view names
+    /// are resolved lazily once the first partition opens so callers can hold a
+    /// [`View`] handle before any partition joins.
     pub fn view(&self, name: &str) -> Option<View> {
-        let (_, stores) = self.shared.views.iter().find(|(view, _)| view == name)?;
+        if self.shared.views.is_empty() {
+            return None;
+        }
+        if let Some(entry) = self.shared.views.iter().find(|e| e.matches_name(name)) {
+            return Some(View {
+                backing: ViewBacking::Resolved(Arc::clone(&entry.slots)),
+            });
+        }
+        if self.shared.views.iter().all(ViewEntry::is_named) {
+            return None;
+        }
         Some(View {
-            stores: stores.clone(),
+            backing: ViewBacking::Deferred {
+                want_name: Arc::from(name),
+                entries: Arc::clone(&self.shared.views),
+                partitions: self.shared.parts.len() as u32,
+                resolved: Arc::new(OnceLock::new()),
+            },
         })
     }
 
@@ -4068,6 +4088,19 @@ fn shared_fallback_reader_factory(reader: Box<dyn LogReader>) -> LogReaderFactor
     Arc::new(move || Ok(Box::new(SharedFallbackReader(Arc::clone(&shared)))))
 }
 
+type ViewSlots = Arc<[RwLock<Option<SharedView>>]>;
+
+#[derive(Clone)]
+enum ViewBacking {
+    Resolved(ViewSlots),
+    Deferred {
+        want_name: Arc<str>,
+        entries: Arc<[ViewEntry]>,
+        partitions: u32,
+        resolved: Arc<OnceLock<Option<ViewSlots>>>,
+    },
+}
+
 /// A view, for reading from any thread.
 ///
 /// A view has one part per partition, fed from that partition's log, and
@@ -4076,18 +4109,35 @@ fn shared_fallback_reader_factory(reader: Box<dyn LogReader>) -> LogReaderFactor
 /// accepted at.
 #[derive(Clone)]
 pub struct View {
-    stores: Vec<SharedView>,
+    backing: ViewBacking,
 }
 
 impl View {
     /// The number of partitions.
     pub fn partitions(&self) -> u32 {
-        self.stores.len() as u32
+        match &self.backing {
+            ViewBacking::Resolved(slots) => slots.len() as u32,
+            ViewBacking::Deferred { partitions, .. } => *partitions,
+        }
+    }
+
+    /// Returns `true` when `partition` is currently held and its view slot is
+    /// populated on this node.
+    pub fn held(&self, partition: PartitionId) -> bool {
+        let Ok(Some(slots)) = self.try_slots() else {
+            return false;
+        };
+        slots.get(partition as usize).is_some_and(|slot| {
+            slot.read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_some()
+        })
     }
 
     /// The value for `key` in one partition's part of the view.
     pub fn get(&self, partition: PartitionId, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
-        view_get(self.store(partition)?, key)
+        let store = self.store(partition)?;
+        view_get(&store, key)
     }
 
     /// Visits the entries of one partition's part of the view whose keys
@@ -4100,18 +4150,64 @@ impl View {
         prefix: &[u8],
         mut visit: impl FnMut(&[u8], &[u8]) -> bool,
     ) -> Result<(), StoreError> {
-        view_scan(self.store(partition)?, prefix, &mut visit)
+        let store = self.store(partition)?;
+        view_scan(&store, prefix, &mut visit)
     }
 
     /// The position up to which one partition's facts are in the view.
     pub fn checkpoint(&self, partition: PartitionId) -> Result<Lsn, StoreError> {
-        Ok(view_checkpoint(self.store(partition)?))
+        let store = self.store(partition)?;
+        Ok(view_checkpoint(&store))
     }
 
-    fn store(&self, partition: PartitionId) -> Result<&SharedView, StoreError> {
-        self.stores
-            .get(partition as usize)
-            .ok_or_else(|| StoreError::Invalid(format!("there is no partition {partition}")))
+    fn try_slots(&self) -> Result<Option<ViewSlots>, StoreError> {
+        match &self.backing {
+            ViewBacking::Resolved(slots) => Ok(Some(Arc::clone(slots))),
+            ViewBacking::Deferred {
+                want_name,
+                entries,
+                resolved,
+                ..
+            } => {
+                if let Some(cached) = resolved.get() {
+                    return match cached {
+                        Some(slots) => Ok(Some(Arc::clone(slots))),
+                        None => Err(StoreError::Invalid(format!(
+                            "no view named {want_name:?} is registered on this runtime"
+                        ))),
+                    };
+                }
+                if let Some(entry) = entries.iter().find(|e| e.matches_name(want_name)) {
+                    let slots = Arc::clone(&entry.slots);
+                    let _ = resolved.set(Some(Arc::clone(&slots)));
+                    return Ok(Some(slots));
+                }
+                if entries.iter().all(ViewEntry::is_named) {
+                    let _ = resolved.set(None);
+                    return Err(StoreError::Invalid(format!(
+                        "no view named {want_name:?} is registered on this runtime"
+                    )));
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn store(&self, partition: PartitionId) -> Result<SharedView, StoreError> {
+        if partition >= self.partitions() {
+            return Err(StoreError::Invalid(format!(
+                "there is no partition {partition}"
+            )));
+        }
+        let Some(slots) = self.try_slots()? else {
+            return Err(StoreError::NotHeld(partition));
+        };
+        let slot = &slots[partition as usize];
+        let cloned = slot
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        cloned.ok_or(StoreError::NotHeld(partition))
     }
 }
 

@@ -1948,6 +1948,10 @@ fn store_refusal(error: StoreError) -> Refusal {
         }
         StoreError::Corrupt(why) => Refusal::new(RefusalCode::Damaged, why),
         StoreError::Io(e) => Refusal::new(RefusalCode::Unavailable, e.to_string()),
+        StoreError::NotHeld(p) => Refusal::new(
+            RefusalCode::Unavailable,
+            format!("partition {p} is not held on this node"),
+        ),
     }
 }
 
