@@ -23,7 +23,7 @@
 //!   peer says of its own cursors decides only what is sent to that peer,
 //!   both are cleared when a hello agrees another scope, and each peer's maps
 //!   hold at most [`DeltaSyncConfig::max_peer_cursors`] origins.
-//! * **Any number of origins:** A message carries at most
+//! * **Many origins:** A message carries at most
 //!   [`MAX_DELTA_BATCH_CURSORS`] cursors. A session that holds more tells a
 //!   peer the cursors of the origins the peer has just sent first, then the
 //!   others in turn over the messages that follow, and a wave whose closing
@@ -32,6 +32,12 @@
 //!   the list is as good as the whole: until a peer has been told an
 //!   origin's cursor it may send that origin's records once more, and they
 //!   are dropped as duplicates.
+//! * **Bounded state:** A session keeps its own cursors for at most
+//!   [`DeltaSyncConfig::max_origins`] origins besides its own, and state for
+//!   at most [`DeltaSyncConfig::max_peers`] peers. Past the first, an
+//!   origin's records are still taken and its cursor is kept for the link
+//!   that sent it; past the second, a hello from a new peer is refused with
+//!   [`RefusalCode::Overloaded`].
 //! * **`N-2`..`N` wire version compatibility:** Handshakes negotiate wire
 //!   versions from [`PeerWireCaps`] (compatible with [`RollingUpgradeState`]),
 //!   downgrading emitted delta frames to `min(local_max, peer_max)` while
@@ -95,6 +101,14 @@ pub const DEFAULT_DELTA_MAX_PEER_CURSORS: usize = 65_536;
 /// Default of [`DeltaSyncConfig::max_clock_drift_us`]: five minutes, in
 /// microseconds.
 pub const DEFAULT_DELTA_MAX_CLOCK_DRIFT_US: u64 = 300_000_000;
+
+/// Default of [`DeltaSyncConfig::max_origins`]: the most origins, besides
+/// its own, the session keeps its own cursor for.
+pub const DEFAULT_DELTA_MAX_ORIGINS: usize = 65_536;
+
+/// Default of [`DeltaSyncConfig::max_peers`]: the most peers the session
+/// keeps state for.
+pub const DEFAULT_DELTA_MAX_PEERS: usize = 1_024;
 
 /// Maximum UTF-8 byte length of a [`DeltaSyncMsg::Refusal`] detail string.
 const MAX_REFUSAL_DETAIL_LEN: usize = 4_096;
@@ -815,6 +829,28 @@ pub struct DeltaSyncConfig {
     /// A bound set on the session's own [`HlcClock`] holds as well, and the
     /// lower of the two decides.
     pub max_clock_drift_us: u64,
+    /// The most origins, besides this node's own, the session keeps its own
+    /// cursor for (default [`DEFAULT_DELTA_MAX_ORIGINS`], 65,536; at least
+    /// 1). An origin's cursor holds an entry for good once the origin has
+    /// written, so this bounds what peers can make the session keep by
+    /// sending records of new origins. Past it, a new origin's records are
+    /// still taken, and its cursor is kept only for the link that sent it,
+    /// within [`DeltaSyncConfig::max_peer_cursors`]; each cursor not kept is
+    /// counted in [`DeltaSyncStats::origin_cursors_dropped`]. Another peer
+    /// is then not told the session holds that origin's records, sends them,
+    /// and they are dropped as duplicates while the duplicate set holds
+    /// them. Set it above the number of origins that write.
+    pub max_origins: usize,
+    /// The most peers the session keeps state for (default
+    /// [`DEFAULT_DELTA_MAX_PEERS`], 1,024; at least 1). A hello from a peer
+    /// the session does not know, once it keeps this many, is refused with
+    /// [`RefusalCode::Overloaded`]; a refusal from one is reported and not
+    /// kept. Each is counted in [`DeltaSyncStats::peers_refused`].
+    /// [`DeltaSyncSession::connect_peer`] adds a peer whatever the limit,
+    /// and [`DeltaSyncSession::forget_peer`] frees a place. Each peer's
+    /// cursor maps hold up to [`DeltaSyncConfig::max_peer_cursors`] origins,
+    /// so the two limits bound what peers can make the session keep.
+    pub max_peers: usize,
     /// Optional pre-upload delta compaction hook invoked before transmitting
     /// accumulated offline WAL deltas.
     pub compactor: Option<Arc<dyn DeltaCompactor>>,
@@ -833,6 +869,8 @@ impl fmt::Debug for DeltaSyncConfig {
             .field("retry_interval_us", &self.retry_interval_us)
             .field("max_peer_cursors", &self.max_peer_cursors)
             .field("max_clock_drift_us", &self.max_clock_drift_us)
+            .field("max_origins", &self.max_origins)
+            .field("max_peers", &self.max_peers)
             .field("has_compactor", &self.compactor.is_some())
             .finish()
     }
@@ -857,6 +895,8 @@ impl DeltaSyncConfig {
             retry_interval_us: DEFAULT_DELTA_RETRY_INTERVAL_US,
             max_peer_cursors: DEFAULT_DELTA_MAX_PEER_CURSORS,
             max_clock_drift_us: DEFAULT_DELTA_MAX_CLOCK_DRIFT_US,
+            max_origins: DEFAULT_DELTA_MAX_ORIGINS,
+            max_peers: DEFAULT_DELTA_MAX_PEERS,
             compactor: None,
         }
     }
@@ -908,6 +948,20 @@ impl DeltaSyncConfig {
     /// bound.
     pub fn with_max_clock_drift_us(mut self, max_clock_drift_us: u64) -> DeltaSyncConfig {
         self.max_clock_drift_us = max_clock_drift_us;
+        self
+    }
+
+    /// Overrides the most origins the session keeps its own cursor for
+    /// ([`DeltaSyncConfig::max_origins`], at least 1).
+    pub fn with_max_origins(mut self, max_origins: usize) -> DeltaSyncConfig {
+        self.max_origins = max_origins.max(1);
+        self
+    }
+
+    /// Overrides the most peers the session keeps state for
+    /// ([`DeltaSyncConfig::max_peers`], at least 1).
+    pub fn with_max_peers(mut self, max_peers: usize) -> DeltaSyncConfig {
+        self.max_peers = max_peers.max(1);
         self
     }
 
@@ -1001,6 +1055,16 @@ pub struct DeltaSyncStats {
     /// batch was refused; an acknowledgement was taken without its
     /// timestamp. None moved the session's clock.
     pub clock_drift_refused: u64,
+    /// Total times the session did not keep a cursor as its own because it
+    /// already kept cursors for [`DeltaSyncConfig::max_origins`] origins,
+    /// once for a record and once for a batch cursor of such an origin. The
+    /// origin's records were taken; a batch cursor of it was kept for the
+    /// link it came on.
+    pub origin_cursors_dropped: u64,
+    /// Total hellos and refusals from a peer the session did not know that
+    /// were not kept because it already kept [`DeltaSyncConfig::max_peers`]
+    /// peers. Such a hello was refused with [`RefusalCode::Overloaded`].
+    pub peers_refused: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -1426,7 +1490,19 @@ impl DeltaSyncSession {
         true
     }
 
+    /// Forgets `peer_id`: its link, what it said of its cursors and what its
+    /// waves said they covered. Returns `false` if the session knows no such
+    /// peer. A message from it later is taken as from a peer the session
+    /// does not know, and the records it sent stay. For a peer gone for
+    /// good, so that its place under [`DeltaSyncConfig::max_peers`] is free.
+    pub fn forget_peer(&mut self, peer_id: NodeId) -> bool {
+        self.peers.remove(&peer_id).is_some()
+    }
+
     /// Initiates a bidirectional sync handshake with `peer_id` at `now_us`.
+    ///
+    /// A peer the session does not know is added whatever
+    /// [`DeltaSyncConfig::max_peers`] says: the application chose it.
     pub fn connect_peer(&mut self, peer_id: NodeId, now_us: u64) -> Vec<DeltaSyncOutput> {
         let new_epoch = self.alloc_epoch();
         let default_batch = self.config.max_batch_records;
@@ -1686,7 +1762,20 @@ impl DeltaSyncSession {
     }
 
     /// Moves the session's own cursor for `cursor`'s origin up to `cursor`.
+    /// A cursor of an origin other than this node's that would be one past
+    /// [`DeltaSyncConfig::max_origins`] is not kept, and is counted.
     fn hold(&mut self, cursor: DeltaCursor) {
+        let origin = cursor.origin_node;
+        let local = self.config.local_node;
+        let others =
+            self.durable_cursors.len() - usize::from(self.durable_cursors.contains_key(&local));
+        if origin != local
+            && !self.durable_cursors.contains_key(&origin)
+            && others >= self.config.max_origins.max(1)
+        {
+            bump(&mut self.stats.origin_cursors_dropped);
+            return;
+        }
         merge_delta_cursor(&mut self.durable_cursors, cursor);
     }
 
@@ -1921,6 +2010,17 @@ impl DeltaSyncSession {
 
         let default_batch = self.config.max_batch_records;
         if !self.peers.contains_key(&peer_id) {
+            if self.peers.len() >= self.config.max_peers.max(1) {
+                // A peer not known yet is not added past the limit.
+                bump(&mut self.stats.peers_refused);
+                let detail = format!(
+                    "the session keeps {} peers already (DeltaSyncConfig::max_peers)",
+                    self.peers.len()
+                );
+                let code = RefusalCode::Overloaded;
+                self.reject_peer(peer_id, session_epoch, peer_caps, code, detail, out);
+                return;
+            }
             let initial_epoch = self.alloc_epoch();
             self.peers.insert(
                 peer_id,
@@ -2645,6 +2745,16 @@ impl DeltaSyncSession {
         out: &mut Vec<DeltaSyncOutput>,
     ) {
         self.stats.refusals_received = self.stats.refusals_received.saturating_add(1);
+        if !self.peers.contains_key(&peer_id) && self.peers.len() >= self.config.max_peers.max(1) {
+            // Reported, and not kept past the limit.
+            bump(&mut self.stats.peers_refused);
+            out.push(DeltaSyncOutput::PeerRefused {
+                peer: peer_id,
+                code,
+                detail,
+            });
+            return;
+        }
         let default_batch = self.config.max_batch_records;
         let fallback_epoch = self.alloc_epoch();
         let peer = self
@@ -4775,5 +4885,145 @@ mod tests {
             .flatten()
             .collect();
         assert!(sent.contains(&first), "sent {sent:?}");
+    }
+
+    #[test]
+    fn hellos_and_refusals_from_more_peers_than_the_limit_are_not_kept() {
+        let ns = NamespaceId::new(1);
+        let filter = DeltaScopeFilter::namespace(ns);
+        let mut session = session_of(NodeId::new(1), filter);
+        for i in 0..1_100u128 {
+            let peer = NodeId::new(1_000 + i);
+            session.on_message(hello_of(peer, filter, HlcTimestamp::new(T0, 0, 9)), T0);
+        }
+        assert!(
+            session.peers().len() <= 1_024,
+            "{} peers",
+            session.peers().len()
+        );
+        assert_eq!(session.peers().len(), DEFAULT_DELTA_MAX_PEERS);
+        assert_eq!(session.stats().peers_refused, 1_100 - 1_024);
+
+        // A hello from one peer more is refused as overloaded; a peer that
+        // is forgotten frees its place, and a known peer still talks.
+        let late = NodeId::new(5_000);
+        let out = session.on_message(hello_of(late, filter, HlcTimestamp::new(T0, 0, 9)), T0);
+        assert!(out.iter().any(|o| matches!(
+            o,
+            DeltaSyncOutput::Send {
+                msg: DeltaSyncMsg::Refusal {
+                    code: RefusalCode::Overloaded,
+                    ..
+                },
+                ..
+            }
+        )));
+        assert!(session.peer(late).is_none());
+        assert!(session.forget_peer(NodeId::new(1_000)));
+        assert!(!session.forget_peer(NodeId::new(1_000)));
+        let out = session.on_message(hello_of(late, filter, HlcTimestamp::new(T0, 0, 9)), T0 + 1);
+        assert!(
+            out.iter()
+                .any(|o| matches!(o, DeltaSyncOutput::PeerNegotiated { .. }))
+        );
+        assert!(session.peer(NodeId::new(1_001)).unwrap().is_handshaked());
+
+        // Refusals from peers the session does not know are reported and,
+        // past the limit, not kept.
+        let config =
+            DeltaSyncConfig::new(NodeId::new(1), make_caps(1, 3, 3), filter).with_max_peers(2);
+        let mut session = DeltaSyncSession::new(config);
+        for i in 0..1_100u128 {
+            let refusal = DeltaSyncMsg::Refusal {
+                from_node: NodeId::new(1_000 + i),
+                code: RefusalCode::Forbidden,
+                detail: String::new(),
+            };
+            let out = session.on_message(refusal, T0);
+            assert!(
+                out.iter()
+                    .any(|o| matches!(o, DeltaSyncOutput::PeerRefused { .. }))
+            );
+        }
+        assert!(
+            session.peers().len() <= 1_024,
+            "{} peers",
+            session.peers().len()
+        );
+        assert_eq!(session.peers().len(), 2);
+        assert_eq!(session.stats().peers_refused, 1_098);
+        // The application may still connect to a peer of its own choosing.
+        assert!(!session.connect_peer(NodeId::new(9), T0).is_empty());
+        assert_eq!(session.peers().len(), 3);
+    }
+
+    #[test]
+    fn records_of_more_origins_than_the_limit_keep_the_session_map_bounded() {
+        let ns = NamespaceId::new(1);
+        let ks = KeyScopeId::new(10);
+        let (local, sender) = (NodeId::new(1), NodeId::new(2));
+        let filter = DeltaScopeFilter::namespace(ns);
+        let mut session = session_of(local, filter);
+        session.emit_local_mutation(ns, ks, b"own".to_vec(), vec![1], false, [7; 32], T0);
+        let link = open_link(&mut session, sender, filter, T0);
+
+        // Two waves of nine batches of 4,096 records, each record of an
+        // origin of its own.
+        let batches = 18u64;
+        let mut acked = BTreeMap::new();
+        for batch_seq in 1..=batches {
+            let records: Vec<DeltaRecord> = (0..MAX_DELTA_BATCH_CURSORS as u128)
+                .map(|i| {
+                    let n = 10_000 + u128::from(batch_seq) * 10_000 + i;
+                    record_of(NodeId::new(n), 1, ns, ks, T0)
+                })
+                .collect();
+            let cursors: Vec<DeltaCursor> = records.iter().map(DeltaRecord::cursor).collect();
+            let more = batch_seq != batches / 2 && batch_seq != batches;
+            let batch = batch_of(sender, link, batch_seq, records, cursors, more);
+            let out = session.on_message(batch, T0 + batch_seq);
+            assert!(all_encode(&out));
+            for o in out {
+                if let DeltaSyncOutput::Send {
+                    msg:
+                        DeltaSyncMsg::Ack {
+                            durable_cursors, ..
+                        },
+                    ..
+                } = o
+                {
+                    acked.extend(durable_cursors);
+                }
+            }
+        }
+        assert!(
+            session.durable_cursors().len() <= 65_536 + 1,
+            "{} origins",
+            session.durable_cursors().len()
+        );
+        // The limit leaves out this node's own origin.
+        assert_eq!(
+            session.durable_cursors().len(),
+            DEFAULT_DELTA_MAX_ORIGINS + 1
+        );
+        assert!(session.durable_cursors().contains_key(&local));
+        let total = batches * MAX_DELTA_BATCH_CURSORS as u64;
+        let over = total - DEFAULT_DELTA_MAX_ORIGINS as u64;
+        assert_eq!(session.stats().records_committed, total);
+        // Once for each such record and once for its batch cursor.
+        assert_eq!(session.stats().origin_cursors_dropped, 2 * over);
+        // The cursors of the origins past the limit are kept for the
+        // sender's link and told back to it, so it does not send them again.
+        assert_eq!(session.stats().cursors_unproven, over);
+        let last = NodeId::new(10_000 + u128::from(batches) * 10_000);
+        assert_eq!(acked.get(&last).map(|c| c.origin_seq), Some(1));
+
+        // A local write of a new origin past the limit is kept, without a
+        // cursor of the session's own.
+        let other = record_of(NodeId::new(7), 1, ns, ks, T0);
+        assert!(session.append_local_record(other, T0));
+        assert!(!session.durable_cursors().contains_key(&NodeId::new(7)));
+        let config = DeltaSyncConfig::new(local, make_caps(1, 3, 3), filter).with_max_origins(2);
+        assert_eq!(config.max_origins, 2);
     }
 }

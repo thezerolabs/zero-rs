@@ -9,7 +9,7 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Metric | Count |
 |---|---:|
 | Published crates | 32 |
-| Externally visible public items | 3018 |
+| Externally visible public items | 3020 |
 | Public `enum` types | 373 |
 | Public `struct` types with public fields | 631 |
 | Decisions — `non_exhaustive` (enums & public-field structs) | 158 |
@@ -286,7 +286,7 @@ Source root: `crates/client/src/lib.rs` (27 public items).
 
 ## `zero-rs-cluster`
 
-Source root: `crates/cluster/src/lib.rs` (146 public items).
+Source root: `crates/cluster/src/lib.rs` (148 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -325,6 +325,8 @@ Source root: `crates/cluster/src/lib.rs` (146 public items).
 | `DEFAULT_DELTA_DEDUP_CAPACITY` | const | — | constant |
 | `DEFAULT_DELTA_MAX_CLOCK_DRIFT_US` | const | — | constant |
 | `DEFAULT_DELTA_MAX_IN_FLIGHT` | const | — | constant |
+| `DEFAULT_DELTA_MAX_ORIGINS` | const | — | constant |
+| `DEFAULT_DELTA_MAX_PEERS` | const | — | constant |
 | `DEFAULT_DELTA_MAX_PEER_CURSORS` | const | — | constant |
 | `DEFAULT_DELTA_MAX_REORDER` | const | — | constant |
 | `DEFAULT_DELTA_RETRY_INTERVAL_US` | const | — | constant |
@@ -337,12 +339,12 @@ Source root: `crates/cluster/src/lib.rs` (146 public items).
 | `DELTA_SYNC_MSG_MAGIC` | const | — | constant |
 | `DecodeError` | enum | non_exhaustive | `#[non_exhaustive]` enum (3 variants) |
 | `DeltaSyncCodecError` | enum | frozen | error enum (7 variants) |
-| `DeltaSyncConfig` | struct | frozen | config/options struct (11 pub fields); construct via `Default`/`new` |
+| `DeltaSyncConfig` | struct | frozen | config/options struct (13 pub fields); construct via `Default`/`new` |
 | `DeltaSyncMsg` | enum | frozen | fixed enum (5 variants) |
 | `DeltaSyncOutput` | enum | frozen | fixed enum (4 variants) |
 | `DeltaSyncPeer` | struct | opaque | opaque struct (private fields) |
 | `DeltaSyncSession` | struct | opaque | opaque struct (private fields) |
-| `DeltaSyncStats` | struct | frozen | stats/report struct (16 pub fields); read via field access |
+| `DeltaSyncStats` | struct | frozen | stats/report struct (18 pub fields); read via field access |
 | `DestroyReason` | enum | frozen | fixed enum (2 variants) |
 | `DiskDone` | enum | frozen | fixed enum (5 variants) |
 | `DiskOp` | enum | frozen | fixed enum (12 variants) |

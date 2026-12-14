@@ -46,6 +46,7 @@
 - **QUIC memory beside the budget documented (`zero-rs-server`, D-L4-5):** `ServerConfig::memory_budget` and docs/SIZING.md, "QUIC memory", now give the worst case of what QUIC holds for HTTP/3 connections outside the budget, `quic.max_connections` × (`receive_window` + `send_window`) per listener per edge, 128 GiB at the defaults, and the settings that bound it.
 - **Delta sync and namespace imports bound timestamps from another node's clock (`zero-rs-cluster`, `zero-rs-runtime`, D-L3B-1):** `DeltaSyncSession::append_local_record` now takes the local wall time and refuses a record stamped more than `DeltaSyncConfig::max_clock_drift_us` ahead of it, counted in `DeltaSyncStats::clock_drift_refused`; and `NamespacePartition::import_namespace` refuses a snapshot stamped more than five minutes ahead of its `now_ms` with the new `PartitionMigrationError::ClockDrift`, before anything is imported (`NamespacePartition::with_max_clock_drift_us` sets the bound; `u64::MAX` sets none). Before, both merged the timestamp into the clock however far ahead it was.
 - **Delta sync keeps a peer's claims of other origins for that peer's link (`zero-rs-cluster`, D-L3B-2):** a `DeltaSyncSession` now moves its own cursor for an origin only over the records of it that it holds without a gap, whichever peer sent them, or all the way for a peer's own origin on a link that carries every scope the session syncs; what a batch cursor claims past that is kept for the sender's link, told back to that sender only, and drops only that sender's records. A hello that agrees another scope clears what the session kept of that peer's cursors. Before, a batch cursor of another origin, or of the sender's own origin on a link of one key scope, moved the session's own cursor and so applied to the records of every link and scope.
+- **Delta sync bounds the origins and peers a session keeps (`zero-rs-cluster`, D-L3B-3):** a `DeltaSyncSession` keeps its own cursors for at most `DeltaSyncConfig::max_origins` origins besides its own (default 65,536) and state for at most `DeltaSyncConfig::max_peers` peers (default 1,024). Past the first, an origin's records are still taken and its cursor is kept for the sender's link; past the second, a hello from a new peer is refused with `Overloaded`. New counters `DeltaSyncStats::origin_cursors_dropped` and `peers_refused`, and `DeltaSyncSession::forget_peer`. Before, records of new origins and hellos from new node ids grew the session's maps without a bound.
 
 #### Breaking API changes
 
@@ -63,6 +64,8 @@
   - `zero-rs-wire::WireConfig` gained `drain_time`.
 - **`zero-rs-cluster`:**
   - `zero-rs-cluster::DeltaSyncSession::append_local_record` takes the local wall time as a second argument.
+  - `zero-rs-cluster::DeltaSyncConfig` gained `max_origins` and `max_peers`.
+  - `zero-rs-cluster::DeltaSyncStats` gained `origin_cursors_dropped` and `peers_refused`.
 - **`zero-rs-runtime`:**
   - `zero-rs-runtime::PartitionMigrationError` gained `ClockDrift`.
 

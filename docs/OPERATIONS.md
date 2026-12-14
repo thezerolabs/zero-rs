@@ -459,8 +459,26 @@ Embedded callers access additional counters not emitted on `GET /metrics`:
   cursors only. After a restart of a session with more than 8,192 origins,
   a peer may be sent records of the origins it has not yet been told of
   once more; it drops them as duplicates. Nothing removes an origin's
-  cursor from a session: its map grows by one entry (about 100 bytes) for
-  each origin that ever wrote.
+  cursor from a session, so the session keeps its own cursors for at most
+  `DeltaSyncConfig::max_origins` origins besides its own (default 65,536,
+  about 100 bytes each, so about 6.5 MB), and state for at most
+  `DeltaSyncConfig::max_peers` peers (default 1,024). Each peer's two cursor
+  maps hold at most `max_peer_cursors` origins, so at the defaults what
+  peers can make one session keep is bounded at about 1,024 × 2 × 65,536
+  entries, some 13 GB; lower `max_peers` and `max_peer_cursors` together
+  where peers are not trusted.
+  - `origin_cursors_dropped`: times a cursor of an origin past
+    `max_origins` was not kept as the session's own, once for each record
+    and once for each batch cursor of it. The records are still taken, and
+    the batch cursor is kept for the link it came on and told back to that
+    sender, so that sender does not send them again; another peer is not
+    told the session holds them and may send them once more. A steady rise
+    means more origins write than the limit allows: raise it.
+  - `peers_refused`: hellos and refusals from peers the session did not
+    know once it kept `max_peers` peers. Such a hello is refused with
+    `Overloaded`. `DeltaSyncSession::forget_peer` frees the place of a peer
+    gone for good; `DeltaSyncSession::connect_peer` adds a peer whatever the
+    limit.
 
 ---
 
