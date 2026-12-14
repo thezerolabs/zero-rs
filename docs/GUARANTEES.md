@@ -824,6 +824,16 @@ says so.
   default read setting. Under `BlobScope::Shared` the header hash is also
   checked against the file name; under `BlobScope::TenantKeyed`, tenant-name
   binding is checked on read when the tenant name is supplied.
+- **In a replication group, a corrupt local blob is quarantined and repaired
+  from peers without stopping the node's blob service.** When a peer read,
+  copier stat, or client load encounters `StoreError::Corrupt`, the store
+  renames the damaged file aside (`.corrupt` / `corrupt-staged-*.corrupt`),
+  clears `joined.mark` until active partition copiers finish repairing, and
+  counts the damage in `Health::blob_damage` (`BlobCounters::damaged_local`).
+  The node continues serving healthy blobs, withholds absence votes and
+  wholeness coverage while a repair is open, answers client loads via peer
+  fetch, and removes the quarantined file once a verified replacement is
+  synced (D-041-9). Directory rename or sync I/O errors remain fail-stop.
 
 ### Blobs kept apart by tenant
 

@@ -49,7 +49,7 @@ use zr_cluster::{
 };
 use zr_core::{
     App, BlobRef, BlobStore, Lsn, Nanos, PartitionId, Refusal, RefusalCode, RefusalRoute,
-    StoreError, Timestamp,
+    ScrubDamage, StoreError, Timestamp,
 };
 use zr_engine::{BlobPins, Wanted};
 
@@ -219,6 +219,12 @@ pub(crate) enum BlobControlEvent {
     DropPartition {
         partition: PartitionId,
     },
+    Corrupt {
+        partition: Option<PartitionId>,
+        blob: BlobRef,
+        expires: u64,
+        quarantine_gen: u64,
+    },
 }
 
 /// Maximum incoming peer blob frames drained per copier turn so local store
@@ -308,6 +314,7 @@ pub(crate) struct GroupBlobs {
     stopped: AtomicBool,
     reported_stop: AtomicBool,
     whole: AtomicBool,
+    quarantine_gen: AtomicU64,
     swept: AtomicU64,
     wanted: Option<Arc<Wanted>>,
     sync_io: Arc<Mutex<()>>,
@@ -346,6 +353,7 @@ impl GroupBlobs {
             stopped: AtomicBool::new(false),
             reported_stop: AtomicBool::new(false),
             whole: AtomicBool::new(init.initially_whole),
+            quarantine_gen: AtomicU64::new(0),
             swept: AtomicU64::new(init.swept.0),
             wanted: init.wanted,
             sync_io: init.sync_io,
@@ -399,6 +407,14 @@ impl GroupBlobs {
     /// Whether this replica's blob store is currently whole.
     pub(crate) fn is_whole(&self) -> bool {
         self.whole.load(Ordering::Acquire)
+    }
+
+    fn quarantine_gen(&self) -> u64 {
+        self.quarantine_gen.load(Ordering::Acquire)
+    }
+
+    fn bump_quarantine_gen(&self) -> u64 {
+        self.quarantine_gen.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     /// Distinct missing blobs currently awaited by pin followers.
@@ -1141,8 +1157,9 @@ fn store(
     }
 }
 
-/// Refusal reported to group callers when the local blob store hits a storage
-/// or corruption failure (which stops both the store and the copier).
+/// Refusal reported to group callers when the local blob store hits a fatal
+/// storage failure (which stops both the store and the copier) or corruption
+/// failure.
 fn group_store_refusal(error: &StoreError) -> Refusal {
     match error {
         StoreError::Corrupt(msg) => Refusal::new(RefusalCode::Damaged, msg.clone()),
@@ -1151,7 +1168,44 @@ fn group_store_refusal(error: &StoreError) -> Refusal {
 }
 
 fn is_fatal_store_error(error: &StoreError) -> bool {
-    matches!(error, StoreError::Io(_) | StoreError::Corrupt(_))
+    matches!(error, StoreError::Io(_))
+}
+
+/// Quarantines a corrupt blob found in `blobs` during a group client read or
+/// peer copier store op, counts it once in `Health::blob_damage`, and clears
+/// the node's joined/whole mark until active partition copiers repair it.
+fn quarantine_local_blob(
+    pool: &BlobShared,
+    group: &GroupBlobs,
+    blobs: &mut dyn BlobStore,
+    blob: &BlobRef,
+    why: String,
+) -> Result<(u64, u64), StoreError> {
+    let (quarantined, qgen) = {
+        let _io = group.sync_io.lock().unwrap_or_else(|e| e.into_inner());
+        let quarantined = blobs.quarantine(blob)?;
+        let qgen = if quarantined.is_some() {
+            group.whole.store(false, Ordering::Release);
+            group.bump_quarantine_gen()
+        } else {
+            group.quarantine_gen()
+        };
+        (quarantined, qgen)
+    };
+    let expires = match quarantined {
+        Some(Some(exp)) => exp.0.max(1),
+        Some(None) | None => 0,
+    };
+    if quarantined.is_some() {
+        pool.scrub.count_damage(ScrubDamage {
+            unit: blob.to_string(),
+            offset: 0,
+            why,
+            expected: String::new(),
+            found: String::new(),
+        });
+    }
+    Ok((expires, qgen))
 }
 
 enum LocalLoad {
@@ -1515,6 +1569,44 @@ fn work_group<A: App>(
                         Err((to, r)) => (Some(Answer::Loaded(to, blob, Err(r))), None),
                     }
                 }
+                Ok(Err(StoreError::Corrupt(why))) => {
+                    match guarded(|| quarantine_local_blob(pool, group, &mut *blobs, &blob, why)) {
+                        Ok(Ok((expires, quarantine_gen))) => {
+                            group.push_control(BlobControlEvent::Corrupt {
+                                partition,
+                                blob,
+                                expires,
+                                quarantine_gen,
+                            });
+                            match group.submit_load(to, partition, tenant, blob) {
+                                Ok(()) => (None, None),
+                                Err((to, r)) => (Some(Answer::Loaded(to, blob, Err(r))), None),
+                            }
+                        }
+                        Ok(Err(e)) if is_fatal_store_error(&e) => {
+                            let r = group_store_refusal(&e);
+                            group.trip_stop(r.clone(), e.to_string(), pool);
+                            (Some(Answer::Loaded(to, blob, Err(r))), None)
+                        }
+                        Ok(Err(e)) => {
+                            (Some(Answer::Loaded(to, blob, Err(refusal(e, retry)))), None)
+                        }
+                        Err(text) => {
+                            group.trip_stop(
+                                Refusal::new(
+                                    RefusalCode::Unavailable,
+                                    format!("the blob store panicked: {text}"),
+                                ),
+                                text.clone(),
+                                pool,
+                            );
+                            (
+                                Some(Answer::Loaded(to, blob, Err(panicked(&text)))),
+                                Some(text),
+                            )
+                        }
+                    }
+                }
                 Ok(Err(e)) if is_fatal_store_error(&e) => {
                     let r = group_store_refusal(&e);
                     group.trip_stop(r.clone(), e.to_string(), pool);
@@ -1722,9 +1814,15 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, index: usize, mut blobs: Box<d
 }
 
 /// Executes one [`BlobOp`] requested by [`BlobCopier`] against the local
-/// [`BlobStore`]. Returns the matching [`BlobDone`] plus the fatal
-/// [`StoreError`] when returning [`BlobDone::Failed`].
-fn exec_op(store: &mut dyn BlobStore, op: BlobOp) -> (BlobDone, Option<StoreError>) {
+/// [`BlobStore`]. Returns the matching [`BlobDone`], any fatal [`StoreError`]
+/// when returning [`BlobDone::Failed`], and any updated quarantine generation
+/// when a corrupt local copy was moved aside.
+fn exec_op(
+    pool: &BlobShared,
+    group: &GroupBlobs,
+    store: &mut dyn BlobStore,
+    op: BlobOp,
+) -> (BlobDone, Option<StoreError>, Option<u64>) {
     match op {
         BlobOp::Stat { blob } => match store.stat(&blob) {
             Ok(st) => (
@@ -1733,52 +1831,84 @@ fn exec_op(store: &mut dyn BlobStore, op: BlobOp) -> (BlobDone, Option<StoreErro
                     expires: s.staged.map_or(0, |t| t.0.max(1)),
                 })),
                 None,
+                None,
             ),
-            Err(e) => (BlobDone::Failed, Some(e)),
+            Err(StoreError::Corrupt(why)) => {
+                match quarantine_local_blob(pool, group, store, &blob, why) {
+                    Ok((expires, qgen)) => (BlobDone::Corrupt { expires }, None, Some(qgen)),
+                    Err(e) => (BlobDone::Failed, Some(e), None),
+                }
+            }
+            Err(e) => (BlobDone::Failed, Some(e), None),
         },
         BlobOp::ReadRaw { blob, offset, len } => match store.stat(&blob) {
-            Ok(None) => (BlobDone::ReadRaw(None), None),
+            Ok(None) => (BlobDone::ReadRaw(None), None, None),
             Ok(Some(st)) => {
+                let fallback_exp = st.staged.map_or(0, |t| t.0.max(1));
                 let want = blob.len.saturating_sub(offset).min(len as u64) as usize;
                 let mut buf = vec![0u8; want];
                 let mut at = 0usize;
                 while at < want {
                     match store.read_raw(&blob, offset + at as u64, &mut buf[at..]) {
                         Ok(0) => {
-                            return (
-                                BlobDone::Failed,
-                                Some(StoreError::Corrupt(format!(
-                                    "blob {blob} ended before offset {}",
-                                    offset + at as u64
-                                ))),
-                            );
+                            let why =
+                                format!("blob {blob} ended before offset {}", offset + at as u64);
+                            return match quarantine_local_blob(pool, group, store, &blob, why) {
+                                Ok((expires, qgen)) => (
+                                    BlobDone::Corrupt {
+                                        expires: if expires != 0 { expires } else { fallback_exp },
+                                    },
+                                    None,
+                                    Some(qgen),
+                                ),
+                                Err(e) => (BlobDone::Failed, Some(e), None),
+                            };
                         }
                         Ok(n) => at += n,
-                        Err(StoreError::NotFound) => return (BlobDone::ReadRaw(None), None),
-                        Err(e) => return (BlobDone::Failed, Some(e)),
+                        Err(StoreError::NotFound) => return (BlobDone::ReadRaw(None), None, None),
+                        Err(StoreError::Corrupt(why)) => {
+                            return match quarantine_local_blob(pool, group, store, &blob, why) {
+                                Ok((expires, qgen)) => (
+                                    BlobDone::Corrupt {
+                                        expires: if expires != 0 { expires } else { fallback_exp },
+                                    },
+                                    None,
+                                    Some(qgen),
+                                ),
+                                Err(e) => (BlobDone::Failed, Some(e), None),
+                            };
+                        }
+                        Err(e) => return (BlobDone::Failed, Some(e), None),
                     }
                 }
                 (
                     BlobDone::ReadRaw(Some(BlobRead {
                         stat: ClusterBlobStat {
                             sha256: st.sha256,
-                            expires: st.staged.map_or(0, |t| t.0.max(1)),
+                            expires: fallback_exp,
                         },
                         data: Bytes::from(buf),
                     })),
                     None,
+                    None,
                 )
             }
-            Err(e) => (BlobDone::Failed, Some(e)),
+            Err(StoreError::Corrupt(why)) => {
+                match quarantine_local_blob(pool, group, store, &blob, why) {
+                    Ok((expires, qgen)) => (BlobDone::Corrupt { expires }, None, Some(qgen)),
+                    Err(e) => (BlobDone::Failed, Some(e), None),
+                }
+            }
+            Err(e) => (BlobDone::Failed, Some(e), None),
         },
         BlobOp::Begin => match store.begin() {
-            Ok(id) => (BlobDone::Begun(id), None),
-            Err(StoreError::Full(_) | StoreError::Invalid(_)) => (BlobDone::Full, None),
-            Err(e) => (BlobDone::Failed, Some(e)),
+            Ok(id) => (BlobDone::Begun(id), None, None),
+            Err(StoreError::Full(_) | StoreError::Invalid(_)) => (BlobDone::Full, None, None),
+            Err(e) => (BlobDone::Failed, Some(e), None),
         },
         BlobOp::Write { id, data } => match store.write(id, &data) {
-            Ok(()) => (BlobDone::Done, None),
-            Err(e) => (BlobDone::Failed, Some(e)),
+            Ok(()) => (BlobDone::Done, None, None),
+            Err(e) => (BlobDone::Failed, Some(e), None),
         },
         BlobOp::FinishCopy {
             id,
@@ -1793,15 +1923,16 @@ fn exec_op(store: &mut dyn BlobStore, op: BlobOp) -> (BlobDone, Option<StoreErro
                         expires: effective.map_or(0, |t| t.0.max(1)),
                     },
                     None,
+                    None,
                 ),
-                Err(StoreError::Invalid(_)) => (BlobDone::Mismatch, None),
-                Err(StoreError::Full(_)) => (BlobDone::Full, None),
-                Err(e) => (BlobDone::Failed, Some(e)),
+                Err(StoreError::Invalid(_)) => (BlobDone::Mismatch, None, None),
+                Err(StoreError::Full(_)) => (BlobDone::Full, None, None),
+                Err(e) => (BlobDone::Failed, Some(e), None),
             }
         }
         BlobOp::Abort { id } => {
             store.abort(id);
-            (BlobDone::Done, None)
+            (BlobDone::Done, None, None)
         }
         BlobOp::Names { after, max } => {
             let mut listed = Vec::with_capacity(max.min(256));
@@ -1814,9 +1945,9 @@ fn exec_op(store: &mut dyn BlobStore, op: BlobOp) -> (BlobDone, Option<StoreErro
                             expires: staged.map_or(0, |t| t.0.max(1)),
                         })
                         .collect();
-                    (BlobDone::Names { entries, end }, None)
+                    (BlobDone::Names { entries, end }, None, None)
                 }
-                Err(e) => (BlobDone::Failed, Some(e)),
+                Err(e) => (BlobDone::Failed, Some(e), None),
             }
         }
     }
@@ -1848,6 +1979,80 @@ fn note_scope_mismatch<A: App>(shared: &Shared<A>, peer: u16, scope: u64) {
 
 #[allow(
     clippy::too_many_arguments,
+    reason = "restores joined/whole marks under sync_io once sync and repairs clear"
+)]
+fn maybe_restore_joined(
+    pool: &BlobShared,
+    group: &GroupBlobs,
+    blobs: &mut dyn BlobStore,
+    hub: &PartitionBlobHub,
+    synced_targets: &mut BTreeMap<PartitionId, Lsn>,
+    clear_partition: Option<PartitionId>,
+    seen_quarantine_gen: u64,
+    marked_quarantine_gen: &mut u64,
+) {
+    if group.is_stopped() || hub.any_active_stopped() {
+        return;
+    }
+    let all_copiers_clean = hub.all_active_whole() && !hub.any_active_repairing();
+    if clear_partition.is_none()
+        && (!all_copiers_clean || *marked_quarantine_gen >= seen_quarantine_gen)
+    {
+        return;
+    }
+    let mark_result = guarded(|| {
+        let _io = group.sync_io.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(partition) = clear_partition {
+            let clearable: Vec<PartitionId> = match &group.wanted {
+                Some(wanted) => wanted.take_clearable_sync(synced_targets),
+                None => {
+                    if synced_targets.contains_key(&partition) {
+                        vec![partition]
+                    } else {
+                        Vec::new()
+                    }
+                }
+            };
+            for p in clearable {
+                blobs.clear_sync_mark(p)?;
+                synced_targets.remove(&p);
+            }
+        }
+        let no_unseen_quarantine = group.quarantine_gen() == seen_quarantine_gen;
+        let all_clear = all_copiers_clean
+            && no_unseen_quarantine
+            && synced_targets.is_empty()
+            && group.wanted.as_ref().is_none_or(|w| !w.has_pending_sync());
+        if all_clear {
+            blobs.mark_joined()?;
+        }
+        Ok::<bool, StoreError>(all_clear)
+    });
+    match mark_result {
+        Ok(Ok(true)) => {
+            *marked_quarantine_gen = seen_quarantine_gen;
+            group.whole.store(true, Ordering::Release);
+        }
+        Ok(Ok(false)) => {}
+        Ok(Err(e)) => {
+            let r = group_store_refusal(&e);
+            group.trip_stop(r, e.to_string(), pool);
+        }
+        Err(text) => {
+            group.trip_stop(
+                Refusal::new(
+                    RefusalCode::Unavailable,
+                    format!("the blob store panicked: {text}"),
+                ),
+                text,
+                pool,
+            );
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
     reason = "carries out all copier hub outputs using caller-owned reusable buffers"
 )]
 fn handle_hub_outputs<A: App>(
@@ -1861,6 +2066,8 @@ fn handle_hub_outputs<A: App>(
     pending_ops: &mut VecDeque<(PartitionId, BlobOpId, BlobOp)>,
     synced_targets: &mut BTreeMap<PartitionId, Lsn>,
     encode_buf: &mut Vec<u8>,
+    seen_quarantine_gen: u64,
+    marked_quarantine_gen: &mut u64,
     on_whole: &dyn Fn(PartitionWholeReport),
 ) {
     let mut versions = [0u16; MAX_REPLICAS as usize];
@@ -1950,6 +2157,38 @@ fn handle_hub_outputs<A: App>(
                                 // not return NotFound on local word alone.
                                 Err(Refusal::overloaded(group.retry_after_ms))
                             }
+                            Ok(Err(StoreError::Corrupt(why))) => {
+                                match guarded(|| {
+                                    quarantine_local_blob(pool, group, blobs, &expected, why)
+                                }) {
+                                    Ok(Ok((expires, quarantine_gen))) => {
+                                        group.push_control(BlobControlEvent::Corrupt {
+                                            partition: Some(partition),
+                                            blob: expected,
+                                            expires,
+                                            quarantine_gen,
+                                        });
+                                        Err(Refusal::overloaded(group.retry_after_ms))
+                                    }
+                                    Ok(Err(e)) if is_fatal_store_error(&e) => {
+                                        let r = group_store_refusal(&e);
+                                        group.trip_stop(r.clone(), e.to_string(), pool);
+                                        Err(r)
+                                    }
+                                    Ok(Err(e)) => Err(refusal(e, group.retry_after_ms)),
+                                    Err(text) => {
+                                        group.trip_stop(
+                                            Refusal::new(
+                                                RefusalCode::Unavailable,
+                                                format!("the blob store panicked: {text}"),
+                                            ),
+                                            text.clone(),
+                                            pool,
+                                        );
+                                        Err(panicked(&text))
+                                    }
+                                }
+                            }
                             Ok(Err(e)) if is_fatal_store_error(&e) => {
                                 let r = group_store_refusal(&e);
                                 group.trip_stop(r.clone(), e.to_string(), pool);
@@ -1984,51 +2223,16 @@ fn handle_hub_outputs<A: App>(
                 }
             }
             BlobOutput::Whole => {
-                let all_copiers_whole = hub.all_active_whole();
-                let mark_result = guarded(|| {
-                    let _io = group.sync_io.lock().unwrap_or_else(|e| e.into_inner());
-                    let clearable: Vec<PartitionId> = match &group.wanted {
-                        Some(wanted) => wanted.take_clearable_sync(synced_targets),
-                        None => {
-                            if synced_targets.contains_key(&partition) {
-                                vec![partition]
-                            } else {
-                                Vec::new()
-                            }
-                        }
-                    };
-                    for p in clearable {
-                        blobs.clear_sync_mark(p)?;
-                        synced_targets.remove(&p);
-                    }
-                    let all_clear = all_copiers_whole
-                        && synced_targets.is_empty()
-                        && group.wanted.as_ref().is_none_or(|w| !w.has_pending_sync());
-                    if all_clear {
-                        blobs.mark_joined()?;
-                    }
-                    Ok::<bool, StoreError>(all_clear)
-                });
-                match mark_result {
-                    Ok(Ok(true)) => {
-                        group.whole.store(true, Ordering::Release);
-                    }
-                    Ok(Ok(false)) => {}
-                    Ok(Err(e)) => {
-                        let r = group_store_refusal(&e);
-                        group.trip_stop(r, e.to_string(), pool);
-                    }
-                    Err(text) => {
-                        group.trip_stop(
-                            Refusal::new(
-                                RefusalCode::Unavailable,
-                                format!("the blob store panicked: {text}"),
-                            ),
-                            text,
-                            pool,
-                        );
-                    }
-                }
+                maybe_restore_joined(
+                    pool,
+                    group,
+                    blobs,
+                    hub,
+                    synced_targets,
+                    Some(partition),
+                    seen_quarantine_gen,
+                    marked_quarantine_gen,
+                );
             }
             BlobOutput::ScopeMismatch { peer, scope } => {
                 note_scope_mismatch(shared, peer, scope);
@@ -2045,6 +2249,18 @@ fn handle_hub_outputs<A: App>(
                 pending_ops.clear();
             }
         }
+    }
+    if *marked_quarantine_gen < seen_quarantine_gen {
+        maybe_restore_joined(
+            pool,
+            group,
+            blobs,
+            hub,
+            synced_targets,
+            None,
+            seen_quarantine_gen,
+            marked_quarantine_gen,
+        );
     }
     group.publish_counters(hub.counters());
     if woke_followers {
@@ -2089,6 +2305,8 @@ pub(crate) fn run_copier<A: App>(
     let mut control_buf: Vec<BlobControlEvent> = Vec::new();
     let mut wants_buf: Vec<(BlobRef, Vec<PartitionId>)> = Vec::new();
     let mut encode_buf: Vec<u8> = Vec::new();
+    let mut seen_quarantine_gen = 0u64;
+    let mut marked_quarantine_gen = 0u64;
     let left = || group.left.load(Ordering::SeqCst);
 
     if !hub.all_active_whole() {
@@ -2104,6 +2322,8 @@ pub(crate) fn run_copier<A: App>(
             &mut pending_ops,
             &mut synced_targets,
             &mut encode_buf,
+            seen_quarantine_gen,
+            &mut marked_quarantine_gen,
             &on_whole,
         );
     }
@@ -2215,6 +2435,15 @@ pub(crate) fn run_copier<A: App>(
                     synced_targets.remove(&partition);
                     hub.drop_partition(partition, shared.pins.as_deref(), &mut out);
                 }
+                BlobControlEvent::Corrupt {
+                    partition,
+                    blob,
+                    expires,
+                    quarantine_gen,
+                } => {
+                    seen_quarantine_gen = seen_quarantine_gen.max(quarantine_gen);
+                    hub.note_corrupt(now, partition, blob, expires, &mut out);
+                }
             }
         }
 
@@ -2311,9 +2540,23 @@ pub(crate) fn run_copier<A: App>(
                 &mut pending_ops,
                 &mut synced_targets,
                 &mut encode_buf,
+                seen_quarantine_gen,
+                &mut marked_quarantine_gen,
                 &on_whole,
             );
         } else {
+            if marked_quarantine_gen < seen_quarantine_gen {
+                maybe_restore_joined(
+                    pool,
+                    group,
+                    blobs.as_mut(),
+                    &hub,
+                    &mut synced_targets,
+                    None,
+                    seen_quarantine_gen,
+                    &mut marked_quarantine_gen,
+                );
+            }
             group.publish_counters(hub.counters());
         }
 
@@ -2329,8 +2572,12 @@ pub(crate) fn run_copier<A: App>(
             };
             worked = true;
             ops_done += 1;
-            let (done, fatal) = match guarded(|| exec_op(blobs.as_mut(), op)) {
-                Ok((done, err)) => (done, err.map(|e| (group_store_refusal(&e), e.to_string()))),
+            let (done, fatal, qgen) = match guarded(|| exec_op(pool, group, blobs.as_mut(), op)) {
+                Ok((done, err, qgen)) => (
+                    done,
+                    err.map(|e| (group_store_refusal(&e), e.to_string())),
+                    qgen,
+                ),
                 Err(text) => (
                     BlobDone::Failed,
                     Some((
@@ -2340,8 +2587,12 @@ pub(crate) fn run_copier<A: App>(
                         ),
                         format!("the blob store panicked: {text}"),
                     )),
+                    None,
                 ),
             };
+            if let Some(qgen) = qgen {
+                seen_quarantine_gen = seen_quarantine_gen.max(qgen);
+            }
             if let Some((refusal, reason)) = fatal {
                 group.trip_stop(refusal, reason, pool);
             }
@@ -2358,9 +2609,25 @@ pub(crate) fn run_copier<A: App>(
                     &mut pending_ops,
                     &mut synced_targets,
                     &mut encode_buf,
+                    seen_quarantine_gen,
+                    &mut marked_quarantine_gen,
                     &on_whole,
                 );
+            } else if marked_quarantine_gen < seen_quarantine_gen {
+                maybe_restore_joined(
+                    pool,
+                    group,
+                    blobs.as_mut(),
+                    &hub,
+                    &mut synced_targets,
+                    None,
+                    seen_quarantine_gen,
+                    &mut marked_quarantine_gen,
+                );
             }
+        }
+        if ops_done > 0 {
+            group.publish_counters(hub.counters());
         }
 
         if worked || more_peers || !pending_ops.is_empty() {
@@ -2589,6 +2856,47 @@ impl PartitionBlobHub {
             PartitionSlot::Active(slot) => slot.copier.is_stopped(),
             PartitionSlot::Retired(_) => false,
         })
+    }
+
+    /// Returns whether any active partition copier has quarantined local blobs
+    /// awaiting background repair.
+    pub fn any_active_repairing(&self) -> bool {
+        self.partitions.values().any(|slot| match slot {
+            PartitionSlot::Active(slot) => slot.copier.repairing() > 0,
+            PartitionSlot::Retired(_) => false,
+        })
+    }
+
+    /// Notifies active partition copiers that `blob` was found corrupt and
+    /// quarantined locally (with prior expiry `expires`, `0` if permanent).
+    pub fn note_corrupt(
+        &mut self,
+        now: Nanos,
+        partition: Option<PartitionId>,
+        blob: BlobRef,
+        expires: u64,
+        out: &mut PartitionBlobOutputs,
+    ) {
+        if let Some(p) = partition
+            && let Some(PartitionSlot::Active(slot)) = self.partitions.get_mut(&p)
+        {
+            let mut raw = Vec::new();
+            slot.copier.note_corrupt(now, blob, expires, &mut raw);
+            self.collect_outputs(p, raw, out);
+            return;
+        }
+        let active_parts: Vec<PartitionId> = self
+            .partitions
+            .iter()
+            .filter_map(|(&p, slot)| matches!(slot, PartitionSlot::Active(_)).then_some(p))
+            .collect();
+        for p in active_parts {
+            let mut raw = Vec::new();
+            if let Some(PartitionSlot::Active(slot)) = self.partitions.get_mut(&p) {
+                slot.copier.note_corrupt(now, blob, expires, &mut raw);
+            }
+            self.collect_outputs(p, raw, out);
+        }
     }
 
     fn pick_offer_partition<A: App>(

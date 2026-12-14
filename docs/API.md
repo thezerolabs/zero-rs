@@ -321,8 +321,8 @@ Source root: `crates/cluster/src/lib.rs` (149 public items).
 | `BlobBody` | enum | frozen | fixed enum (9 variants) |
 | `BlobConfig` | struct | frozen | config/options struct (19 pub fields); construct via `Default`/`new` |
 | `BlobCopier` | struct | opaque | opaque struct (private fields) |
-| `BlobCounters` | struct | frozen | stats/report struct (17 pub fields); read via field access |
-| `BlobDone` | enum | frozen | fixed enum (9 variants) |
+| `BlobCounters` | struct | frozen | stats/report struct (18 pub fields); read via field access |
+| `BlobDone` | enum | frozen | fixed enum (10 variants) |
 | `BlobMembers` | struct | opaque | opaque struct (private fields) |
 | `BlobMessage` | struct | frozen | fixed value struct (8 pub fields) |
 | `BlobName` | struct | frozen | fixed value struct (2 pub fields) |
@@ -475,7 +475,7 @@ Source root: `crates/core/src/lib.rs` (174 public items).
 | `BlobPin` | enum | frozen | fixed enum (3 variants) |
 | `BlobRef` | struct | frozen | fixed value struct (2 pub fields) |
 | `BlobStat` | struct | frozen | fixed value struct (2 pub fields) |
-| `BlobStore` | trait | — | trait (6 required, 29 default) |
+| `BlobStore` | trait | — | trait (6 required, 30 default) |
 | `BlobWriteId` | struct | frozen | newtype/tuple value (1 pub field) |
 | `CodecCtx` | struct | non_exhaustive | `#[non_exhaustive]` struct (3 pub fields) |
 | `CodecError` | struct | frozen | newtype/tuple value (1 pub field) |

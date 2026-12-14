@@ -560,6 +560,15 @@ pub enum BlobDone {
         /// Whether no further blobs follow the last entry.
         end: bool,
     },
+    /// Result of [`BlobOp::Stat`] or [`BlobOp::ReadRaw`] when the local copy
+    /// failed integrity checks and was quarantined locally. `expires` is `0`
+    /// when a permanent copy was quarantined, or the quarantined staged copy's
+    /// expiry timestamp (`> 0`). Schedules background repair from peers without
+    /// stopping the copier.
+    Corrupt {
+        /// Minimum retention required for the repaired copy (`0` = permanent).
+        expires: u64,
+    },
     /// A storage write, sync, read, or corruption error. Stops the copier
     /// permanently without retry.
     Failed,
@@ -714,6 +723,9 @@ pub struct BlobCounters {
     pub dropped_overloaded: u64,
     /// Incoming copies backed off after [`BlobDone::Full`].
     pub store_full: u64,
+    /// Local store reads or stats that reported [`BlobDone::Corrupt`] (or
+    /// [`BlobCopier::note_corrupt`]) and triggered background peer repair.
+    pub damaged_local: u64,
     /// Unexpected or mismatched [`BlobCopier::store_done`] completions.
     pub anomalies: u64,
 }
@@ -1077,6 +1089,8 @@ struct FetchTask {
     sync_min_expires: Option<u64>,
     question_started_seq: Option<u64>,
     question_min_expires: Option<u64>,
+    repair_started_seq: Option<u64>,
+    repair_min_expires: Option<u64>,
     min_expires: Option<u64>,
     have_sha256: Option<[u8; 32]>,
     known_holders: BTreeSet<PeerId>,
@@ -1103,6 +1117,8 @@ impl FetchTask {
             sync_min_expires: None,
             question_started_seq: None,
             question_min_expires: None,
+            repair_started_seq: None,
+            repair_min_expires: None,
             min_expires: None,
             have_sha256: None,
             known_holders: BTreeSet::new(),
@@ -1126,12 +1142,17 @@ impl FetchTask {
         self.question_started_seq.is_some()
     }
 
+    fn is_repair(&self) -> bool {
+        self.repair_started_seq.is_some()
+    }
+
     fn has_waiters(&self) -> bool {
         self.is_wanted()
             || !self.load_ids.is_empty()
             || !self.offer_reply.is_empty()
             || self.is_sync()
             || self.is_question()
+            || self.is_repair()
     }
 
     fn is_foreground(&self) -> bool {
@@ -1139,6 +1160,7 @@ impl FetchTask {
             || !self.load_ids.is_empty()
             || !self.offer_reply.is_empty()
             || self.is_question()
+            || self.is_repair()
     }
 
     fn recompute_offer_meta(&mut self) {
@@ -1155,6 +1177,11 @@ impl FetchTask {
             && let Some(qe) = self.question_min_expires
         {
             req = merge_opt_expiry(req, qe);
+        }
+        if self.is_repair()
+            && let Some(re) = self.repair_min_expires
+        {
+            req = merge_opt_expiry(req, re);
         }
         self.min_expires = req;
         let still_offered = self
@@ -1196,6 +1223,9 @@ impl FetchTask {
             push(s);
         }
         if let Some(s) = self.question_started_seq {
+            push(s);
+        }
+        if let Some(s) = self.repair_started_seq {
             push(s);
         }
         for lid in &self.load_ids {
@@ -1367,6 +1397,7 @@ pub struct BlobCopier {
     taking_count: usize,
     sync_count: usize,
     question_count: usize,
+    repair_count: usize,
     needed_stat_count: usize,
     active_count: usize,
     closing_writes: usize,
@@ -1465,6 +1496,7 @@ impl BlobCopier {
             taking_count: 0,
             sync_count: 0,
             question_count: 0,
+            repair_count: 0,
             needed_stat_count: 0,
             active_count: 0,
             closing_writes: 0,
@@ -1583,6 +1615,12 @@ impl BlobCopier {
     /// whole quorum.
     pub fn question_pending(&self) -> usize {
         self.question_count
+    }
+
+    /// Returns the number of locally quarantined blobs currently awaiting
+    /// background repair from peers.
+    pub fn repairing(&self) -> usize {
+        self.repair_count
     }
 
     /// Returns the number of tracked pending store operations (including
@@ -2029,6 +2067,7 @@ impl BlobCopier {
         self.taking_count = 0;
         self.sync_count = 0;
         self.question_count = 0;
+        self.repair_count = 0;
         self.needed_stat_count = 0;
     }
 
@@ -2123,6 +2162,7 @@ impl BlobCopier {
         if new_missing.contains(&self_peer) {
             let local_pin = self.pins.get(&self.partition).copied().unwrap_or(0);
             let already_answered = self.whole
+                && self.repair_count == 0
                 && self.wanted_count == 0
                 && local_pin >= q.pin_lsn
                 && self.last_whole_answer
@@ -2571,6 +2611,24 @@ impl BlobCopier {
             self.schedule_transfers(now, out);
         }
         Ok(())
+    }
+
+    /// Records that a local read outside the copier discovered corruption in
+    /// `blob` and quarantined the local copy (whose prior expiry was `expires`,
+    /// where `0` means kept permanently), scheduling background repair from
+    /// peers without stopping the copier.
+    pub fn note_corrupt(
+        &mut self,
+        now: Nanos,
+        blob: BlobRef,
+        expires: u64,
+        out: &mut Vec<BlobOutput>,
+    ) {
+        if self.stopped {
+            return;
+        }
+        let seq = self.take_seq();
+        self.start_repair(now, BlobKey::from(blob), expires, seq, out);
     }
 
     /// Processes one decoded incoming peer message.
@@ -3266,6 +3324,7 @@ impl BlobCopier {
         // may answer `covers: true`. Learners and stale-view replicas answer
         // `covers: false`.
         let covers = self.whole
+            && self.repair_count == 0
             && self.member_role == MemberRole::Member
             && self.view >= msg_view
             && pins
@@ -3384,7 +3443,11 @@ impl BlobCopier {
                 task.ready_at = task.ready_at.min(now);
                 // Always verify against the local store via a fresh `Stat`
                 // rather than trusting a cached staged `PresentNeedsUpgrade`.
-                if !task.has_fresh_stat_for(self.whole, self.whole_gen, started_seq) {
+                if !task.has_fresh_stat_for(
+                    self.whole && self.repair_count == 0 && !task.is_repair(),
+                    self.whole_gen,
+                    started_seq,
+                ) {
                     if task.pending_stat.is_some() {
                         task.needs_restat = true;
                     } else if !task.needs_paced_stat {
@@ -3474,7 +3537,11 @@ impl BlobCopier {
                 pt.cooldown_until = pt.cooldown_until.min(now);
             }
             task.ready_at = task.ready_at.min(now);
-            if !task.has_fresh_stat_for(self.whole, self.whole_gen, started_seq) {
+            if !task.has_fresh_stat_for(
+                self.whole && self.repair_count == 0 && !task.is_repair(),
+                self.whole_gen,
+                started_seq,
+            ) {
                 if task.pending_stat.is_some() {
                     task.needs_restat = true;
                 } else if !task.needs_paced_stat {
@@ -3517,6 +3584,7 @@ impl BlobCopier {
         if key == self.highest_question {
             let local_pin = self.pins.get(&self.partition).copied().unwrap_or(0);
             if self.whole
+                && self.repair_count == 0
                 && self.wanted_count == 0
                 && local_pin >= pin_lsn
                 && self.last_whole_answer
@@ -3603,9 +3671,34 @@ impl BlobCopier {
         done: BlobDone,
         out: &mut Vec<BlobOutput>,
     ) {
-        let BlobDone::Stat(stat) = done else {
-            self.counters.anomalies += 1;
-            return;
+        let stat = match done {
+            BlobDone::Stat(stat) => stat,
+            BlobDone::Corrupt { expires } => {
+                let matches = self
+                    .offers
+                    .get(&offer_id)
+                    .is_some_and(|o| o.stat_op == op_id);
+                if matches {
+                    if let Some(blob) = self.offers.get(&offer_id).map(|o| o.blob) {
+                        self.start_repair(now, BlobKey::from(blob), expires, stat_seq, out);
+                    }
+                    let is_primary = self.is_primary && self.member_role == MemberRole::Member;
+                    let refusal =
+                        if self.offers.get(&offer_id).is_some_and(|o| {
+                            is_primary && o.epoch == self.epoch && o.view == self.view
+                        }) {
+                            self.overloaded()
+                        } else {
+                            self.not_leader()
+                        };
+                    self.fail_offer(offer_id, refusal, out);
+                }
+                return;
+            }
+            _ => {
+                self.counters.anomalies += 1;
+                return;
+            }
         };
         let matches = self
             .offers
@@ -3705,30 +3798,48 @@ impl BlobCopier {
         if let Some(task) = self.tasks.get_mut(&info.key) {
             task.pending_stat = None;
         }
-        let BlobDone::Stat(stat) = done else {
-            self.counters.anomalies += 1;
-            if let Some(task) = self.tasks.get_mut(&info.key)
-                && !task.needs_paced_stat
-            {
-                task.needs_paced_stat = true;
-                self.needed_stat_count += 1;
+        let stat = match done {
+            BlobDone::Stat(stat) => stat,
+            BlobDone::Corrupt { expires } => {
+                self.start_repair(now, info.key, expires, info.stat_seq, out);
+                self.drive_sync(now, out);
+                self.maybe_finish_sync(out);
+                self.drive_question(now, out);
+                self.maybe_finish_question(out);
+                self.schedule_transfers(now, out);
+                return;
             }
-            self.drive_sync(now, out);
-            self.drive_question(now, out);
-            return;
+            _ => {
+                self.counters.anomalies += 1;
+                if let Some(task) = self.tasks.get_mut(&info.key)
+                    && !task.needs_paced_stat
+                {
+                    task.needs_paced_stat = true;
+                    self.needed_stat_count += 1;
+                }
+                self.drive_sync(now, out);
+                self.drive_question(now, out);
+                return;
+            }
         };
         match stat {
             Some(s) => {
                 self.complete_local_blob(info.key, Some(s.sha256), s.expires, info.stat_seq, out);
             }
             None => {
-                let whole_gen = self
-                    .is_whole_since(info.issued_whole_gen)
-                    .then_some(self.whole_gen);
+                let repairing_this = self.tasks.get(&info.key).is_some_and(FetchTask::is_repair);
+                let whole_gen = (self.repair_count == 0
+                    && !repairing_this
+                    && self.is_whole_since(info.issued_whole_gen))
+                .then_some(self.whole_gen);
                 if let Some(task) = self.tasks.get_mut(&info.key) {
+                    let prev_seq = match task.stat_state {
+                        StatState::Absent { stat_seq, .. } if task.is_repair() => stat_seq,
+                        _ => 0,
+                    };
                     task.stat_state = StatState::Absent {
                         whole_gen,
-                        stat_seq: info.stat_seq,
+                        stat_seq: info.stat_seq.max(prev_seq),
                     };
                 }
                 self.resolve_absent_if_quorum(info.key, out);
@@ -3737,6 +3848,8 @@ impl BlobCopier {
         }
         let need_restat = self.tasks.get_mut(&info.key).is_some_and(|task| {
             let stale_whole = self.whole
+                && self.repair_count == 0
+                && !task.is_repair()
                 && (task.is_wanted() || !task.load_ids.is_empty() || task.is_question())
                 && matches!(
                     task.stat_state,
@@ -3783,9 +3896,13 @@ impl BlobCopier {
         let Some(entry) = self.have_stats.remove(&(info.from, info.key)) else {
             return;
         };
-        let BlobDone::Stat(stat) = done else {
-            self.counters.anomalies += 1;
-            return;
+        let (stat, corrupt_expires) = match done {
+            BlobDone::Stat(stat) => (stat, None),
+            BlobDone::Corrupt { expires } => (None, Some(expires)),
+            _ => {
+                self.counters.anomalies += 1;
+                return;
+            }
         };
         let blob = BlobRef::from(info.key);
         if let Some(s) = stat {
@@ -3832,25 +3949,35 @@ impl BlobCopier {
             || !self.members.contains_current(info.from.0, info.from.1)
             || info.from == self.self_peer()
         {
+            if let Some(exp) = corrupt_expires {
+                self.start_repair(now, info.key, exp, info.stat_seq, out);
+            }
             return;
         }
         let reply_deadline = now.saturating_add(self.config.offer_timeout);
         if let Some(task) = self.tasks.get(&info.key) {
             if task.offer_reply.is_empty() && self.taking_count >= self.config.taking {
                 self.counters.dropped_overloaded += 1;
+                if let Some(exp) = corrupt_expires {
+                    self.start_repair(now, info.key, exp, info.stat_seq, out);
+                }
                 return;
             }
         } else if self.taking_count >= self.config.taking {
             self.counters.dropped_overloaded += 1;
+            if let Some(exp) = corrupt_expires {
+                self.start_repair(now, info.key, exp, info.stat_seq, out);
+            }
             return;
         }
 
         let initial_stat = match stat {
             Some(_) => StatState::PresentNeedsUpgrade,
             None => StatState::Absent {
-                whole_gen: self
-                    .is_whole_since(info.issued_whole_gen)
-                    .then_some(self.whole_gen),
+                whole_gen: (corrupt_expires.is_none()
+                    && self.repair_count == 0
+                    && self.is_whole_since(info.issued_whole_gen))
+                .then_some(self.whole_gen),
                 stat_seq: info.stat_seq,
             },
         };
@@ -3907,7 +4034,11 @@ impl BlobCopier {
         }
         task.recompute_offer_meta();
         task.ready_at = task.ready_at.min(now);
-        self.schedule_transfers(now, out);
+        if let Some(exp) = corrupt_expires {
+            self.start_repair(now, info.key, exp, info.stat_seq, out);
+        } else {
+            self.schedule_transfers(now, out);
+        }
     }
 
     fn on_serve_end(
@@ -3918,9 +4049,17 @@ impl BlobCopier {
         out: &mut Vec<BlobOutput>,
     ) {
         self.serving_count = self.serving_count.saturating_sub(1);
-        let BlobDone::Stat(stat) = done else {
-            self.counters.anomalies += 1;
-            return;
+        let stat = match done {
+            BlobDone::Stat(stat) => stat,
+            BlobDone::Corrupt { expires } => {
+                let seq = self.take_seq();
+                self.start_repair(now, BlobKey::from(info.blob), expires, seq, out);
+                return;
+            }
+            _ => {
+                self.counters.anomalies += 1;
+                return;
+            }
         };
         if self.epoch != info.epoch
             || self.member_role == MemberRole::Retired
@@ -3951,6 +4090,7 @@ impl BlobCopier {
                 );
             }
             None if self.is_whole_since(info.issued_whole_gen)
+                && self.repair_count == 0
                 && self.member_role == MemberRole::Member =>
             {
                 self.send(info.to.0, info.ask, BlobBody::None { blob: info.blob }, out);
@@ -3967,9 +4107,17 @@ impl BlobCopier {
         out: &mut Vec<BlobOutput>,
     ) {
         self.serving_count = self.serving_count.saturating_sub(1);
-        let BlobDone::ReadRaw(res) = done else {
-            self.counters.anomalies += 1;
-            return;
+        let res = match done {
+            BlobDone::ReadRaw(res) => res,
+            BlobDone::Corrupt { expires } => {
+                let seq = self.take_seq();
+                self.start_repair(now, BlobKey::from(info.blob), expires, seq, out);
+                return;
+            }
+            _ => {
+                self.counters.anomalies += 1;
+                return;
+            }
         };
         match res {
             Some(read) => {
@@ -4017,6 +4165,7 @@ impl BlobCopier {
                 );
             }
             None if self.is_whole_since(info.issued_whole_gen)
+                && self.repair_count == 0
                 && self.member_role == MemberRole::Member
                 && self.epoch == info.epoch
                 && info.to.0 != self.config.replica
@@ -4055,6 +4204,7 @@ impl BlobCopier {
             return;
         }
         if !self.is_whole_since(info.issued_whole_gen)
+            || self.repair_count != 0
             || self.member_role != MemberRole::Member
             || self.view < info.min_view
         {
@@ -4440,6 +4590,16 @@ impl BlobCopier {
                 task.question_min_expires = None;
                 self.question_count -= 1;
             }
+            if let Some(rs) = task.repair_started_seq
+                && (permanent || observed_seq >= rs)
+                && task
+                    .repair_min_expires
+                    .is_none_or(|need| expiry_covers(effective_expires, need))
+            {
+                task.repair_started_seq = None;
+                task.repair_min_expires = None;
+                self.repair_count -= 1;
+            }
             task.recompute_offer_meta();
             if task.has_waiters() {
                 let dominated = !permanent
@@ -4457,6 +4617,9 @@ impl BlobCopier {
 
         if need_remove {
             self.remove_task(key, out);
+        }
+        if self.whole && self.repair_count == 0 {
+            self.recheck_whole_stats(out);
         }
         for (peer, reply_epoch, reply_view, ask) in held_replies {
             // Race A: emit `Held` only if epoch and view still match the `Have`.
@@ -4497,40 +4660,47 @@ impl BlobCopier {
 
     fn resolve_absent_if_quorum(&mut self, key: BlobKey, out: &mut Vec<BlobOutput>) {
         let self_peer = self.self_peer();
-        let whole = self.whole && self.member_role == MemberRole::Member;
+        let whole = self.whole && self.repair_count == 0 && self.member_role == MemberRole::Member;
         let whole_gen = self.whole_gen;
         let members = &self.members;
         let blob = BlobRef::from(key);
         let mut emit_absent = false;
         let mut fail_loads = Vec::new();
+        let mut finished_repair = false;
 
         // R2: absence requires `w(n)` whole members of `current` only (never
-        // `next` or learners).
-        let is_absent_for =
-            |stat_state: StatState, none_from: &BTreeMap<PeerId, u64>, started_seq: u64| -> bool {
-                let local_vote = whole
-                    && matches!(
-                        stat_state,
-                        StatState::Absent {
-                            whole_gen: Some(g),
-                            stat_seq,
-                        } if g == whole_gen && stat_seq >= started_seq
-                    );
-                members.has_whole_quorum(|r| {
-                    if r == self_peer {
-                        local_vote
-                    } else {
-                        none_from
-                            .get(&r)
-                            .is_some_and(|&vote_seq| vote_seq >= started_seq)
-                    }
-                })
-            };
+        // `next` or learners). A local absence vote is suppressed whenever a
+        // repair is active on the task or its `whole_gen` is `None`.
+        let is_absent_for = |has_repair: bool,
+                             stat_state: StatState,
+                             none_from: &BTreeMap<PeerId, u64>,
+                             started_seq: u64|
+         -> bool {
+            let local_vote = whole
+                && !has_repair
+                && matches!(
+                    stat_state,
+                    StatState::Absent {
+                        whole_gen: Some(g),
+                        stat_seq,
+                    } if g == whole_gen && stat_seq >= started_seq
+                );
+            members.has_whole_quorum(|r| {
+                if r == self_peer {
+                    local_vote
+                } else {
+                    none_from
+                        .get(&r)
+                        .is_some_and(|&vote_seq| vote_seq >= started_seq)
+                }
+            })
+        };
 
         if let Some(task) = self.tasks.get_mut(&key) {
             let stat_state = task.stat_state;
+            let has_repair = task.is_repair();
             if let Some(ws) = task.want_started_seq
-                && is_absent_for(stat_state, &task.none_from, ws)
+                && is_absent_for(has_repair, stat_state, &task.none_from, ws)
             {
                 task.want_started_seq = None;
                 self.wanted_count -= 1;
@@ -4539,9 +4709,9 @@ impl BlobCopier {
             let none_from = &task.none_from;
             let loads = &mut self.loads;
             task.load_ids.retain(|&lid| {
-                let absent = loads
-                    .get(&lid)
-                    .is_some_and(|w| is_absent_for(stat_state, none_from, w.started_seq));
+                let absent = loads.get(&lid).is_some_and(|w| {
+                    is_absent_for(has_repair, stat_state, none_from, w.started_seq)
+                });
                 if absent {
                     loads.remove(&lid);
                     fail_loads.push(lid);
@@ -4551,20 +4721,31 @@ impl BlobCopier {
                 }
             });
             if let Some(ss) = task.sync_started_seq
-                && is_absent_for(stat_state, &task.none_from, ss)
+                && is_absent_for(has_repair, stat_state, &task.none_from, ss)
             {
                 task.sync_started_seq = None;
                 task.sync_min_expires = None;
                 self.sync_count -= 1;
             }
             if let Some(qs) = task.question_started_seq
-                && is_absent_for(stat_state, &task.none_from, qs)
+                && is_absent_for(has_repair, stat_state, &task.none_from, qs)
             {
                 task.question_started_seq = None;
                 task.question_min_expires = None;
                 self.question_count -= 1;
             }
+            if let Some(rs) = task.repair_started_seq
+                && is_absent_for(true, stat_state, &task.none_from, rs)
+            {
+                task.repair_started_seq = None;
+                task.repair_min_expires = None;
+                self.repair_count -= 1;
+                finished_repair = true;
+            }
             task.recompute_offer_meta();
+        }
+        if finished_repair && self.whole && self.repair_count == 0 {
+            self.recheck_whole_stats(out);
         }
         if emit_absent {
             self.counters.wants_absent += 1;
@@ -4664,7 +4845,11 @@ impl BlobCopier {
             let Some(task) = self.tasks.get_mut(&key) else {
                 return;
             };
-            if task.has_fresh_stat_for(self.whole, self.whole_gen, started_seq) {
+            if task.has_fresh_stat_for(
+                self.whole && self.repair_count == 0 && !task.is_repair(),
+                self.whole_gen,
+                started_seq,
+            ) {
                 return;
             }
             if let Some((_, in_flight_seq)) = task.pending_stat {
@@ -4730,7 +4915,8 @@ impl BlobCopier {
                 let offer_only = !task.is_wanted()
                     && task.load_ids.is_empty()
                     && !task.is_sync()
-                    && !task.is_question();
+                    && !task.is_question()
+                    && !task.is_repair();
                 if task.blob.len == 0
                     && let Some(sha) = task.have_sha256
                 {
@@ -5484,6 +5670,7 @@ impl BlobCopier {
             || self.stopped
             || self.member_role == MemberRole::Retired
             || self.sync_count != 0
+            || self.repair_count != 0
         {
             return;
         }
@@ -5500,14 +5687,22 @@ impl BlobCopier {
         self.sync = None;
         out.push(BlobOutput::Whole);
 
-        // Re-stat every open `want`, `load`, or `question` whose prior local
-        // absence was not observed in this whole epoch, without disrupting any
-        // active transfer.
+        self.recheck_whole_stats(out);
+    }
+
+    /// Re-stats every open `want`, `load`, or `question` whose prior local
+    /// absence was not observed in the current clean whole epoch, without
+    /// disrupting any active transfer.
+    fn recheck_whole_stats(&mut self, out: &mut Vec<BlobOutput>) {
+        if !self.whole || self.repair_count != 0 {
+            return;
+        }
         let to_recheck: Vec<BlobKey> = self
             .tasks
             .iter()
             .filter(|(_, t)| {
-                (t.is_wanted() || !t.load_ids.is_empty() || t.is_question())
+                !t.is_repair()
+                    && (t.is_wanted() || !t.load_ids.is_empty() || t.is_question())
                     && matches!(
                         t.stat_state,
                         StatState::Absent { whole_gen, .. } if whole_gen != Some(self.whole_gen)
@@ -5534,6 +5729,79 @@ impl BlobCopier {
         }
     }
 
+    fn start_repair(
+        &mut self,
+        now: Nanos,
+        key: BlobKey,
+        expires: u64,
+        seq: u64,
+        out: &mut Vec<BlobOutput>,
+    ) {
+        self.counters.damaged_local += 1;
+        if self.stopped || self.member_role == MemberRole::Retired {
+            return;
+        }
+        self.last_whole_answer = None;
+        if let Some(round) = &mut self.question_round {
+            round.self_whole_gen = None;
+        }
+        if self
+            .members
+            .current_peers(self.self_peer())
+            .next()
+            .is_none()
+        {
+            return;
+        }
+        let already_repairing = self.tasks.get(&key).is_some_and(FetchTask::is_repair);
+        if !already_repairing && self.repair_count >= self.config.taking {
+            if let Some(task) = self.tasks.get_mut(&key) {
+                task.stat_state = StatState::Absent {
+                    whole_gen: None,
+                    stat_seq: seq,
+                };
+                if task.needs_paced_stat {
+                    task.needs_paced_stat = false;
+                    self.needed_stat_count = self.needed_stat_count.saturating_sub(1);
+                }
+                task.ready_at = task.ready_at.min(now);
+            }
+            let pins: Vec<(u32, u64)> = self.pins.iter().map(|(&p, &lsn)| (p, lsn)).collect();
+            let _ = self.enter_not_whole(now, pins, out);
+            self.schedule_transfers(now, out);
+            return;
+        }
+        let blob = BlobRef::from(key);
+        let rr = self.next_task_rr();
+        let task = self.tasks.entry(key).or_insert_with(|| {
+            FetchTask::new(
+                blob,
+                StatState::Absent {
+                    whole_gen: None,
+                    stat_seq: seq,
+                },
+                now,
+                rr,
+            )
+        });
+        if !already_repairing {
+            self.repair_count += 1;
+        }
+        task.repair_started_seq = Some(seq);
+        task.repair_min_expires = merge_opt_expiry(task.repair_min_expires, expires);
+        task.stat_state = StatState::Absent {
+            whole_gen: None,
+            stat_seq: seq,
+        };
+        if task.needs_paced_stat {
+            task.needs_paced_stat = false;
+            self.needed_stat_count = self.needed_stat_count.saturating_sub(1);
+        }
+        task.recompute_offer_meta();
+        task.ready_at = task.ready_at.min(now);
+        self.schedule_transfers(now, out);
+    }
+
     fn start_question_round(
         &mut self,
         origin: QuestionOrigin,
@@ -5546,6 +5814,7 @@ impl BlobCopier {
         self.clear_question_round(out);
         let self_peer = self.self_peer();
         let self_whole_gen = (self.whole
+            && self.repair_count == 0
             && self.member_role == MemberRole::Member
             && self.members.contains_current(self_peer.0, self_peer.1))
         .then_some(self.whole_gen);
@@ -5748,6 +6017,7 @@ impl BlobCopier {
     fn maybe_finish_question(&mut self, out: &mut Vec<BlobOutput>) {
         if self.stopped
             || !self.whole
+            || self.repair_count != 0
             || self.member_role == MemberRole::Retired
             || self.question_count != 0
             || self.wanted_count != 0
@@ -5995,6 +6265,7 @@ impl BlobCopier {
         self.taking_count = 0;
         self.sync_count = 0;
         self.question_count = 0;
+        self.repair_count = 0;
         self.needed_stat_count = 0;
         self.active_count = 0;
         self.closing_writes = 0;

@@ -1423,7 +1423,13 @@ resuming from before the snapshot) encounters the error (`RefusalCode::Damaged`
    - Identify the damaged file names via in-process `Health::last_blob_damage`
      (keep confidential under shared naming) or offline
      `zr-ctl verify --blobs <DIR>`.
-   - Restore the affected `<name>-<length>.blob` file(s) from a known-good
+   - In a replication group with peer blob replication, corrupt blobs read by
+     peer serving, copier stats, or client loads are automatically quarantined
+     in place (`<name>-<length>.corrupt` / `corrupt-staged-<expires>-<name>-<length>.corrupt`),
+     counted in `Health::blob_damage`, and repaired in the background from
+     healthy peers (`D-041-9`), cleaning up the `.corrupt` file once the
+     replacement syncs. On a single node (or if every group holder is damaged),
+     restore the affected `<name>-<length>.blob` file(s) from a known-good
      backup and verify SHA-256 / `zr-ctl verify` exits `0`.
 
 ### Backup and restore
@@ -1711,9 +1717,13 @@ enumerated safely.
   finalizing a blob name; `BlobConfig::verify_on_read` (default `false`) runs
   full SHA-256 on file open in addition to per-64 KiB-chunk CRC-32C checks.
 - `RuntimeConfig::blob_workers` defaults to `4` threads (`blob_queue` default
-  `1,024`). If a worker's store panics, it stops serving and its index appears
-  in `/healthz` `blob_workers` (panic text in `Health::blob_workers`). Restart
-  the node after diagnosing; if every worker stops, all blob requests fail.
+  `1,024`). Single-blob content corruption in a replication group quarantines
+  only the affected blob (`BlobStore::quarantine`), increments
+  `Health::blob_damage`, and repairs it from healthy peers without stopping blob
+  workers (`D-041-9`), whereas directory I/O failures (`StoreError::Io`) or a
+  store panic stop the affected store/worker and appear in `/healthz`
+  `blob_workers` (detail in `Health::blob_workers`). Restart the node after
+  diagnosing; if every worker stops, all blob requests fail.
 
 ### Fleet placement, membership, and move operations
 

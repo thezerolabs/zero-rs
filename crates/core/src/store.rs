@@ -938,6 +938,21 @@ pub trait BlobStore: Send + 'static {
         let _ = partition;
         Ok(())
     }
+
+    /// Quarantines a stored or staged copy of `blob` after a read or inspection
+    /// found it damaged, moving it aside so it is no longer served or listed as
+    /// held and clearing any durable whole-replica join mark (`joined.mark`)
+    /// until repair completes.
+    ///
+    /// Returns `Ok(Some(None))` when a permanent copy was quarantined,
+    /// `Ok(Some(Some(expires)))` when a staged copy was quarantined, `Ok(None)`
+    /// when neither copy was present, or `Err(StoreError::Io(_))` on a
+    /// directory rename or sync failure. The default does nothing and returns
+    /// `Ok(None)`.
+    fn quarantine(&mut self, blob: &BlobRef) -> Result<Option<Option<Timestamp>>, StoreError> {
+        let _ = blob;
+        Ok(None)
+    }
 }
 
 /// One committed record, as a sink sees it. Facts are in their encoded form.

@@ -494,6 +494,7 @@ struct NodeBlobs<A: App> {
     pin_follower: Option<BlobPinFollower<A>>,
     synced_targets: BTreeMap<u32, Lsn>,
     pending_ops: VecDeque<(BlobOpId, BlobOp)>,
+    joined_dirty: bool,
     next_tick: Nanos,
     next_sweep: Nanos,
     swept: Timestamp,
@@ -955,19 +956,52 @@ impl ShippedClusterWorld<Inbox> {
                 ));
             };
             let maybe_local = {
-                let store = blobs
+                let mut store = blobs
                     .store
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                read_whole_blob(&**store, &blob)
+                match try_read_whole_blob(&**store, &blob) {
+                    Ok(Some(bytes)) => Ok(Some(bytes)),
+                    Ok(None) => Ok(None),
+                    Err(StoreError::Corrupt(_)) => {
+                        let expires = match store.quarantine(&blob) {
+                            Ok(Some(Some(exp))) => exp.0.max(1),
+                            Ok(Some(None)) | Ok(None) => 0,
+                            Err(e) => {
+                                return Err(Refusal::new(
+                                    RefusalCode::Unavailable,
+                                    format!("blob quarantine: {e}"),
+                                ));
+                            }
+                        };
+                        Err(expires)
+                    }
+                    Err(e) => {
+                        return Err(Refusal::new(
+                            RefusalCode::Unavailable,
+                            format!("blob read: {e}"),
+                        ));
+                    }
+                }
             };
-            if let Some(bytes) = maybe_local {
-                Some(bytes)
-            } else {
-                blobs
-                    .hub
-                    .submit_load(clock_now, PARTITION, load_id, blob, &mut out)?;
-                None
+            match maybe_local {
+                Ok(Some(bytes)) => Some(bytes),
+                Ok(None) => {
+                    blobs
+                        .hub
+                        .submit_load(clock_now, PARTITION, load_id, blob, &mut out)?;
+                    None
+                }
+                Err(expires) => {
+                    blobs.joined_dirty = true;
+                    blobs
+                        .hub
+                        .note_corrupt(clock_now, Some(PARTITION), blob, expires, &mut out);
+                    blobs
+                        .hub
+                        .submit_load(clock_now, PARTITION, load_id, blob, &mut out)?;
+                    None
+                }
             }
         };
         if let Some(bytes) = local_bytes {
@@ -1578,6 +1612,7 @@ impl<A: App> ShippedClusterWorld<A> {
                         }
                         BlobStart::Whole
                     };
+                    let joined_dirty = matches!(start, BlobStart::NotWhole { .. });
                     let copier_cfg = self.copier_config(node_id, copier_seed);
                     if let Ok(copier) = BlobCopier::new(copier_cfg, PARTITION, members, start) {
                         hub.add_partition(
@@ -1617,6 +1652,7 @@ impl<A: App> ShippedClusterWorld<A> {
                         next_tick: clock_now.saturating_add(bc.retry),
                         next_sweep: clock_now.saturating_add(bc.sweep_every),
                         swept,
+                        joined_dirty,
                     })
                 }
                 Err(err) => {
@@ -2633,13 +2669,34 @@ impl<A: App> ShippedClusterWorld<A> {
                             let _ = store.clear_sync_mark(p);
                             blobs.synced_targets.remove(&p);
                         }
-                        if blobs.synced_targets.is_empty() && !blobs.wanted.has_pending_sync() {
+                        if !blobs.hub.any_active_repairing()
+                            && blobs.synced_targets.is_empty()
+                            && !blobs.wanted.has_pending_sync()
+                        {
                             let _ = store.mark_joined();
+                            blobs.joined_dirty = false;
                         }
                     }
                 }
                 BlobOutput::ScopeMismatch { .. } | BlobOutput::Stopped => {}
                 BlobOutput::EpochNotice { .. } | BlobOutput::WholeReported { .. } => {}
+            }
+        }
+
+        if let Some(running) = self.nodes[slot].running.as_mut()
+            && let Some(blobs) = running.blobs.as_mut()
+            && blobs.joined_dirty
+            && blobs.hub.all_active_whole()
+            && !blobs.hub.any_active_repairing()
+            && blobs.synced_targets.is_empty()
+            && !blobs.wanted.has_pending_sync()
+        {
+            let mut store = blobs
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if store.mark_joined().is_ok() {
+                blobs.joined_dirty = false;
             }
         }
 
@@ -2732,6 +2789,9 @@ impl<A: App> ShippedClusterWorld<A> {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     exec_blob_op(&mut **store, op)
                 };
+                if matches!(done, BlobDone::Corrupt { .. }) {
+                    blobs.joined_dirty = true;
+                }
                 blobs
                     .hub
                     .store_done(clock_now, PARTITION, op_id, done, &mut out);
@@ -2760,7 +2820,12 @@ impl<A: App> ShippedClusterWorld<A> {
         if did_work
             && (!out.copier_outputs.is_empty()
                 || !out.epoch_notices.is_empty()
-                || !out.whole_reports.is_empty())
+                || !out.whole_reports.is_empty()
+                || self.nodes[slot]
+                    .running
+                    .as_ref()
+                    .and_then(|r| r.blobs.as_ref())
+                    .is_some_and(|b| b.joined_dirty))
         {
             self.dispatch_blob_outputs(slot, &mut out);
         }
@@ -3236,6 +3301,7 @@ impl<A: App> ShippedClusterWorld<A> {
                 }
                 if let Some(copier) = blobs.hub.copier(PARTITION)
                     && (copier.open_wants() > 0
+                        || copier.repairing() > 0
                         || copier.active_transfers() > 0
                         || copier.open_offers() > 0
                         || copier.open_loads() > 0
@@ -3824,18 +3890,39 @@ fn scale_clock(dt: Nanos, drift_ppm: i64) -> Nanos {
     u64::try_from(scaled.max(1)).unwrap_or(u64::MAX)
 }
 
-fn read_whole_blob(store: &dyn BlobStore, blob: &BlobRef) -> Option<Bytes> {
-    let len = usize::try_from(blob.len).ok()?;
+fn try_read_whole_blob(store: &dyn BlobStore, blob: &BlobRef) -> Result<Option<Bytes>, StoreError> {
+    let Ok(len) = usize::try_from(blob.len) else {
+        return Err(StoreError::Invalid("blob length exceeds usize".to_string()));
+    };
     let mut buf = vec![0u8; len];
     let mut at = 0usize;
     while at < len {
         match store.read(blob, at as u64, &mut buf[at..]) {
-            Ok(0) => return None,
+            Ok(0) => {
+                return Err(StoreError::Corrupt(
+                    "blob ended before declared length".to_string(),
+                ));
+            }
             Ok(n) => at += n,
-            Err(_) => return None,
+            Err(StoreError::NotFound) => return Ok(None),
+            Err(e) => return Err(e),
         }
     }
-    Some(Bytes::from(buf))
+    Ok(Some(Bytes::from(buf)))
+}
+
+fn read_whole_blob(store: &dyn BlobStore, blob: &BlobRef) -> Option<Bytes> {
+    try_read_whole_blob(store, blob).ok().flatten()
+}
+
+fn quarantine_driver_blob_op(store: &mut dyn BlobStore, blob: &BlobRef) -> BlobDone {
+    match store.quarantine(blob) {
+        Ok(Some(Some(exp))) => BlobDone::Corrupt {
+            expires: exp.0.max(1),
+        },
+        Ok(Some(None)) | Ok(None) => BlobDone::Corrupt { expires: 0 },
+        Err(_) => BlobDone::Failed,
+    }
 }
 
 fn exec_blob_op(store: &mut dyn BlobStore, op: BlobOp) -> BlobDone {
@@ -3845,6 +3932,7 @@ fn exec_blob_op(store: &mut dyn BlobStore, op: BlobOp) -> BlobDone {
                 sha256: s.sha256,
                 expires: s.staged.map_or(0, |t| t.0.max(1)),
             })),
+            Err(StoreError::Corrupt(_)) => quarantine_driver_blob_op(store, &blob),
             Err(_) => BlobDone::Failed,
         },
         BlobOp::ReadRaw { blob, offset, len } => match store.stat(&blob) {
@@ -3855,9 +3943,12 @@ fn exec_blob_op(store: &mut dyn BlobStore, op: BlobOp) -> BlobDone {
                 let mut at = 0usize;
                 while at < want {
                     match store.read_raw(&blob, offset + at as u64, &mut buf[at..]) {
-                        Ok(0) => return BlobDone::Failed,
+                        Ok(0) => return quarantine_driver_blob_op(store, &blob),
                         Ok(n) => at += n,
                         Err(StoreError::NotFound) => return BlobDone::ReadRaw(None),
+                        Err(StoreError::Corrupt(_)) => {
+                            return quarantine_driver_blob_op(store, &blob);
+                        }
                         Err(_) => return BlobDone::Failed,
                     }
                 }
@@ -3869,6 +3960,7 @@ fn exec_blob_op(store: &mut dyn BlobStore, op: BlobOp) -> BlobDone {
                     data: Bytes::from(buf),
                 }))
             }
+            Err(StoreError::Corrupt(_)) => quarantine_driver_blob_op(store, &blob),
             Err(_) => BlobDone::Failed,
         },
         BlobOp::Begin => match store.begin() {
