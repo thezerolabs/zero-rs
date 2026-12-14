@@ -3,9 +3,11 @@
 //! A client in another process opens many connections and on each sends
 //! stream data the server cannot deliver: everything on a stream but its
 //! first byte, which never comes. The protocol library keeps what arrived
-//! behind the gap until the connection or the stream ends. The server's
-//! memory, measured while the connections hold it, stays under the bound
-//! docs/SIZING.md gives for the default QUIC settings.
+//! behind the gap until the connection or the stream ends. Or it sends
+//! handshake data the same way, a byte at a time in small packets that
+//! share their datagrams with others. The server's memory, measured while
+//! the connections hold it, stays under the bound docs/SIZING.md gives for
+//! the default QUIC settings.
 #![cfg(target_os = "linux")]
 
 use std::io::{BufRead, BufReader};
@@ -228,6 +230,151 @@ impl Raw {
     }
 }
 
+/// A client whose packets are written by hand, since the protocol
+/// library's own cannot be made to send its handshake data in pieces. It
+/// starts a connection with an Initial packet that has no handshake data,
+/// then sends handshake data from the second byte on, a byte to a packet,
+/// so that all of it waits behind the first. Each of those packets shares
+/// its datagram with packets the server cannot read.
+struct Crafted {
+    socket: UdpSocket,
+    server: SocketAddr,
+    keys: rustls::quic::DirectionalKeys,
+    dcid: [u8; 8],
+    scid: [u8; 8],
+    number: u64,
+    ahead: usize,
+    buf: Vec<u8>,
+}
+
+impl Crafted {
+    fn new(server: SocketAddr, n: u64) -> Crafted {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(1)))
+            .unwrap();
+        let unique = (u64::from(std::process::id()) << 32) | n;
+        let dcid = unique.to_be_bytes();
+        let scid = (!unique).to_be_bytes();
+        let suite = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
+            .tls13()
+            .and_then(|suite| suite.quic_suite())
+            .unwrap();
+        let keys = suite
+            .keys(&dcid, rustls::Side::Client, rustls::quic::Version::V1)
+            .local;
+        Crafted {
+            socket,
+            server,
+            keys,
+            dcid,
+            scid,
+            number: 0,
+            ahead: 0,
+            buf: vec![0; 65_536],
+        }
+    }
+
+    /// Appends the header of a long header packet of `kind` (0 Initial,
+    /// 1 0-RTT, 2 Handshake) whose packet number and payload take `len`
+    /// bytes.
+    fn header(&self, kind: u8, len: usize, out: &mut Vec<u8>) {
+        // A long header, the fixed bit, and a packet number of four bytes.
+        out.push(0xc3 | (kind << 4));
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.push(8);
+        out.extend_from_slice(&self.dcid);
+        out.push(8);
+        out.extend_from_slice(&self.scid);
+        if kind == 0 {
+            // No token.
+            out.push(0);
+        }
+        out.extend_from_slice(&(0x4000 | len as u16).to_be_bytes());
+    }
+
+    /// Appends an Initial packet with `frames`, protected as the client's.
+    fn initial(&mut self, frames: &[u8], out: &mut Vec<u8>) {
+        let start = out.len();
+        self.header(0, 4 + frames.len() + 16, out);
+        let at = out.len();
+        out.extend_from_slice(&(self.number as u32).to_be_bytes());
+        let payload = out.len();
+        out.extend_from_slice(frames);
+        let (head, body) = out.split_at_mut(payload);
+        let tag = self
+            .keys
+            .packet
+            .encrypt_in_place(self.number, &head[start..], body)
+            .unwrap();
+        out.extend_from_slice(tag.as_ref());
+        let sample = out[at + 4..at + 20].to_vec();
+        let (head, number) = out.split_at_mut(at);
+        self.keys
+            .header
+            .encrypt_in_place(&sample, &mut head[start], &mut number[..4])
+            .unwrap();
+        self.number += 1;
+    }
+
+    /// Fills `out` up to `len` bytes with 0-RTT and Handshake packets the
+    /// server has no keys for, of about 100 bytes each.
+    fn fill(&self, len: usize, out: &mut Vec<u8>) {
+        let mut kind = 1;
+        while out.len() < len {
+            let left = len - out.len();
+            let size = if left >= 200 { 100 } else { left };
+            let start = out.len();
+            self.header(kind, 0, out);
+            let header = out.len() - start;
+            let body = size - header;
+            out.truncate(out.len() - 2);
+            out.extend_from_slice(&(0x4000 | body as u16).to_be_bytes());
+            out.resize(start + size, 0x5a);
+            kind = 3 - kind;
+        }
+    }
+
+    fn send(&mut self, datagram: &[u8]) {
+        let _ = self.socket.send_to(datagram, self.server);
+        // As `Raw::pace` does: what the server sends back is not read.
+        self.ahead += 1;
+        if self.ahead < 64 {
+            return;
+        }
+        let until = Instant::now() + Duration::from_millis(2);
+        while Instant::now() < until {
+            if self.socket.recv_from(&mut self.buf).is_ok() {
+                while self.socket.recv_from(&mut self.buf).is_ok() {}
+                break;
+            }
+        }
+        self.ahead = 0;
+    }
+
+    /// Starts the connection, then sends `pieces` bytes of handshake data
+    /// behind a gap, each in a datagram of `LONGEST` bytes.
+    fn pieces(&mut self, pieces: usize) -> usize {
+        const LONGEST: usize = zr_transport::LONGEST_DATAGRAM as usize;
+        let mut datagram = Vec::with_capacity(LONGEST);
+        // A PING: the connection starts with no handshake data.
+        self.initial(&[0x01], &mut datagram);
+        self.fill(1200, &mut datagram);
+        self.send(&datagram);
+        std::thread::sleep(Duration::from_millis(5));
+        for offset in 1..=pieces {
+            datagram.clear();
+            // A CRYPTO frame of one byte at `offset`.
+            let at = 0x4000 | offset as u16;
+            let [high, low] = at.to_be_bytes();
+            self.initial(&[0x06, high, low, 0x01, 0x16], &mut datagram);
+            self.fill(LONGEST, &mut datagram);
+            self.send(&datagram);
+        }
+        pieces
+    }
+}
+
 /// The client's side: opens the connections, prints how many it got and
 /// how much it sent behind gaps, and keeps them until it is killed.
 fn client(spec: &str) {
@@ -238,6 +385,17 @@ fn client(spec: &str) {
     let rest: Vec<usize> = parts.map(|p| p.parse().unwrap()).collect();
     let mut conns = Vec::new();
     let (mut refused, mut behind) = (0, 0);
+    if shape == "handshake" {
+        let mut crafted = Vec::new();
+        for n in 0..count {
+            let mut client = Crafted::new(server, n as u64);
+            behind += client.pieces(rest[0]);
+            crafted.push(client);
+        }
+        println!("ready {} 0 {behind}", crafted.len());
+        std::thread::sleep(Duration::from_secs(60));
+        return;
+    }
     for _ in 0..count {
         let Some(mut raw) = Raw::connect(server) else {
             refused += 1;
@@ -339,7 +497,11 @@ fn held_within_the_budget(count: usize, shape: &str) {
     let server = Server::builder(&runtime)
         .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
         .listen(Protocol::Http3, "127.0.0.1:0".parse().unwrap())
-        .configure(|c| c.memory_budget = BUDGET)
+        .configure(|c| {
+            c.memory_budget = BUDGET;
+            // All that input may take, so that more clients are taken in.
+            c.quic_memory = Some(BUDGET);
+        })
         .start()
         .unwrap();
     let addr = server.addr(Protocol::Http3).unwrap();
@@ -390,4 +552,9 @@ fn connections_that_fill_their_windows_behind_a_gap_stay_within_the_budget() {
 #[test]
 fn streams_that_hold_data_in_small_pieces_behind_a_gap_stay_within_the_budget() {
     held_within_the_budget(1, "pieces 128 1500");
+}
+
+#[test]
+fn handshake_data_in_small_packets_that_share_datagrams_stays_within_the_budget() {
+    held_within_the_budget(16, "handshake 2000");
 }

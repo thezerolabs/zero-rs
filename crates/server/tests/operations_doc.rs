@@ -985,7 +985,7 @@ fn the_documented_charge_for_quic_memory_follows_the_defaults() {
         "the figures are for each GiB"
     );
     for figure in [
-        format!("`{} MiB`", each >> 20),
+        format!("`{},{:03} KiB`", (each >> 10) / 1000, (each >> 10) % 1000),
         format!("`{} KiB`", stream >> 10),
         format!("`{} MiB`", part >> 20),
         format!("`{:.1} MiB`", client as f64 / f64::from(1 << 20)),
@@ -1005,10 +1005,10 @@ fn the_documented_charge_for_quic_memory_follows_the_defaults() {
             "docs/SIZING.md does not give what QUIC is charged: {figure} is missing"
         );
     }
-    assert_eq!(each, 1 << 20, "the documented M_conn is 1 MiB");
+    assert_eq!(each, 1600 << 10, "the documented M_conn is 1,600 KiB");
     let config = read_workspace(root, "crates/server/src/config.rs");
     for phrase in [
-        "[`QuicConfig::connection_memory`], 1 MiB with the defaults",
+        "[`QuicConfig::connection_memory`], 1,600 KiB with the defaults",
         "[`QuicConfig::stream_memory`], 480 KiB",
     ] {
         assert!(

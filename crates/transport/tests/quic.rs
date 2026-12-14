@@ -13,7 +13,7 @@ use common::quic::{
     CLIENT, MS, Net, SEC, SERVER, Sink, Tls, connected, establish, exchange, settle,
 };
 use common::{events, pattern, read_available};
-use zero_rs_transport::{QuicConfig, QuicEndpoint};
+use zero_rs_transport::{LONGEST_DATAGRAM, QuicConfig, QuicEndpoint};
 use zr_base::Rng;
 use zr_gateway::{
     Budget, CloseReason, ConnEvent, Connection, Read, StreamError, StreamKind, Transport,
@@ -626,10 +626,12 @@ fn datagrams_that_are_not_quic_do_no_harm() {
                 data = real[rng.below(real.len() as u64) as usize].clone();
                 data.truncate(rng.below(data.len() as u64) as usize);
             }
-            // A real first datagram with something after it.
+            // A real first datagram with something after it, within the
+            // longest datagram the endpoint takes.
             _ => {
                 let mut whole = real[rng.below(real.len() as u64) as usize].clone();
-                whole.extend_from_slice(&data[..data.len().min(300)]);
+                let room = usize::from(LONGEST_DATAGRAM).saturating_sub(whole.len());
+                whole.extend_from_slice(&data[..data.len().min(300).min(room)]);
                 data = whole;
             }
         }

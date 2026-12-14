@@ -26,9 +26,6 @@ use zr_gateway::{
 use crate::error::TransportError;
 use crate::group::QuicGroup;
 
-/// The largest payload a UDP datagram can have.
-const MAX_DATAGRAM: usize = 65_535;
-
 /// The longest UDP payload an endpoint tells its peers it takes: the
 /// `max_udp_payload_size` transport parameter (RFC 9000 section 18.2), an
 /// Ethernet frame less the IPv4 and UDP headers. A peer sends nothing
@@ -77,15 +74,21 @@ const SECOND: Nanos = 1_000_000_000;
 /// the endpoint's entry.
 const CONNECTION_STATE: usize = 128 << 10;
 
+/// What the protocol library may keep of a connection's handshake data
+/// that arrives out of order, in the one packet space that takes it at a
+/// time: 2,048 pieces, as for a stream, at 288 bytes each, room for a
+/// packet whose header carries an address token.
+const HANDSHAKE_DATA: usize = 2048 * 288;
+
 /// What the protocol library may keep for one stream the peer opened beside
 /// its part of the receive window. Data that arrives out of order is kept
-/// as it came, each piece in the datagram it came in, until the stream has
-/// 2,048 pieces or the datagrams hold 32 KiB more than the data; only then
-/// are the pieces copied together. A piece of one byte in a datagram of its
+/// as it came, each piece in the packet it came in, until the stream has
+/// 2,048 pieces or the packets hold 32 KiB more than the data; only then
+/// are the pieces copied together. A piece of one byte in a packet of its
 /// own costs about 190 bytes, and pieces that repeat data not yet read cost
 /// no flow control credit, so a stream may hold 2,048 such pieces (at 192
-/// bytes each), the 32 KiB, and one datagram of up to 64 KiB, whatever the
-/// windows are.
+/// bytes each), the 32 KiB, and room beside them for packets with longer
+/// headers, whatever the windows are.
 const STREAM_MEMORY: usize = 2048 * 192 + (96 << 10);
 
 /// Settings of a [`QuicEndpoint`]. They apply to every connection it accepts
@@ -175,8 +178,9 @@ impl QuicConfig {
     /// [`receive_window`](QuicConfig::receive_window) (what the client may
     /// send ahead of the reader, and what the datagrams that carried it may
     /// hold beside it before the protocol library copies it together),
-    /// [`send_window`](QuicConfig::send_window), and 128 KiB for the
-    /// connection's own state.
+    /// [`send_window`](QuicConfig::send_window), 128 KiB for the
+    /// connection's own state, and 576 KiB for handshake data that arrives
+    /// out of order in small pieces.
     pub fn connection_memory(&self) -> usize {
         let receive = usize::try_from(self.receive_window)
             .unwrap_or(usize::MAX)
@@ -185,7 +189,7 @@ impl QuicConfig {
         let send = usize::try_from(self.send_window).unwrap_or(usize::MAX);
         receive
             .saturating_add(send)
-            .saturating_add(CONNECTION_STATE)
+            .saturating_add(CONNECTION_STATE + HANDSHAKE_DATA)
     }
 
     /// What each stream such a client opens is charged besides, while
@@ -252,6 +256,75 @@ impl QuicConfig {
 /// mean no timeout at all, so the shortest is one.
 fn idle_millis(nanos: Nanos) -> u64 {
     nanos.div_ceil(1_000_000).max(1)
+}
+
+/// The bit of a packet's first byte that marks a long header.
+const LONG_FORM: u8 = 0x80;
+
+/// Where a packet with a long header ends, and what it is.
+#[derive(Debug, PartialEq)]
+struct LongPacket {
+    /// Its length, header included.
+    len: usize,
+    /// Where its destination connection ID is.
+    dcid: std::ops::Range<usize>,
+    /// Whether it is an Initial.
+    initial: bool,
+}
+
+/// Reads the long header at the start of `data`, if there is one that
+/// says where its packet ends: an Initial, 0-RTT or Handshake packet of
+/// QUIC version 1 or of the drafts the protocol library still speaks,
+/// whose length fits in `data`. Others are left to the library whole.
+fn long_packet(data: &[u8]) -> Option<LongPacket> {
+    fn number(data: &[u8], at: &mut usize) -> Option<usize> {
+        let first = *data.get(*at)?;
+        let len = 1usize << (first >> 6);
+        let bytes = data.get(*at..*at + len)?;
+        let mut value = u64::from(first & 0x3f);
+        for &byte in &bytes[1..] {
+            value = (value << 8) | u64::from(byte);
+        }
+        *at += len;
+        usize::try_from(value).ok()
+    }
+    fn cid(data: &[u8], at: &mut usize) -> Option<std::ops::Range<usize>> {
+        let len = usize::from(*data.get(*at)?);
+        let start = *at + 1;
+        if len > 20 || data.len() < start + len {
+            return None;
+        }
+        *at = start + len;
+        Some(start..start + len)
+    }
+    let first = *data.first()?;
+    if first & LONG_FORM == 0 {
+        return None;
+    }
+    let version = u32::from_be_bytes(data.get(1..5)?.try_into().ok()?);
+    if version != 1 && !(0xff00_001d..=0xff00_0020).contains(&version) {
+        return None;
+    }
+    let mut at = 5;
+    let dcid = cid(data, &mut at)?;
+    cid(data, &mut at)?;
+    let kind = (first >> 4) & 0x3;
+    match kind {
+        0 => {
+            let token = number(data, &mut at)?;
+            at = at.checked_add(token)?;
+        }
+        1 | 2 => {}
+        // A Retry runs to the end of the datagram.
+        _ => return None,
+    }
+    let rest = number(data, &mut at)?;
+    let len = at.checked_add(rest).filter(|&len| len <= data.len())?;
+    Some(LongPacket {
+        len,
+        dcid,
+        initial: kind == 0,
+    })
 }
 
 /// A number as QUIC carries it. Larger ones become the largest there is.
@@ -1675,7 +1748,12 @@ impl QuicEndpoint {
     /// dropped, or answered with a stateless reset or a refusal that
     /// `poll_transmit` hands out. So is one that would start a connection
     /// while the endpoint is full, and one that is answered with a Retry
-    /// instead.
+    /// instead, and one longer than [`LONGEST_DATAGRAM`].
+    ///
+    /// QUIC packets that share a datagram are kept in buffers of their
+    /// own. A packet after the first with another destination connection
+    /// ID is dropped (RFC 9000 section 12.2). The first Initial of a client
+    /// is judged on the datagram as it came, which must have 1,200 bytes.
     pub fn handle_datagram(
         &mut self,
         now: Nanos,
@@ -1685,10 +1763,51 @@ impl QuicEndpoint {
         data: &[u8],
     ) {
         let instant = self.advance(now);
-        if data.is_empty() || data.len() > MAX_DATAGRAM {
+        if data.is_empty() || data.len() > usize::from(LONGEST_DATAGRAM) {
             return;
         }
         let ecn = ecn.and_then(quinn::EcnCodepoint::from_bits);
+        let Some(first) = long_packet(data).filter(|first| first.len < data.len()) else {
+            self.take_packets(instant, peer, local_ip, ecn, data);
+            return;
+        };
+        let (head, mut rest) = data.split_at(first.len);
+        let taken = self.take_packets(instant, peer, local_ip, ecn, head);
+        if !taken && first.initial {
+            // Not a packet of a connection the endpoint has: it may start
+            // one, if the datagram it came in is long enough.
+            self.take_packets(instant, peer, local_ip, ecn, data);
+            return;
+        }
+        let dcid = &head[first.dcid.clone()];
+        while !rest.is_empty() {
+            let (len, same) = match long_packet(rest) {
+                Some(packet) => (packet.len, rest[packet.dcid] == *dcid),
+                // A short header runs to the end of the datagram.
+                None if rest[0] & LONG_FORM == 0 => {
+                    (rest.len(), rest.get(1..=dcid.len()) == Some(dcid))
+                }
+                None => return,
+            };
+            let (packet, more) = rest.split_at(len);
+            if !same {
+                return;
+            }
+            self.take_packets(instant, peer, local_ip, ecn, packet);
+            rest = more;
+        }
+    }
+
+    /// Hands `data` to the protocol library as one datagram, and acts on
+    /// what it makes of it. Returns whether it made anything of it.
+    fn take_packets(
+        &mut self,
+        instant: Instant,
+        peer: SocketAddr,
+        local_ip: Option<IpAddr>,
+        ecn: Option<quinn::EcnCodepoint>,
+        data: &[u8],
+    ) -> bool {
         self.scratch.clear();
         let event = self.inner.handle(
             instant,
@@ -1699,13 +1818,13 @@ impl QuicEndpoint {
             &mut self.scratch,
         );
         match event {
-            None => {}
+            None => return false,
             Some(quinn::DatagramEvent::ConnectionEvent(ch, event)) => {
                 let Some(key) = self.by_quinn.get(ch.0).copied().flatten() else {
-                    return;
+                    return true;
                 };
                 let Some(entry) = self.conns.get_mut(key) else {
-                    return;
+                    return true;
                 };
                 entry.conn.inner.handle_event(event);
                 self.dirty.insert(key);
@@ -1719,13 +1838,13 @@ impl QuicEndpoint {
                 if self.was_recently_refused(now, cid, peer) {
                     let refusal = self.inner.refuse(incoming, &mut self.scratch);
                     self.respond(&refusal);
-                    return;
+                    return true;
                 }
                 if self.is_full() {
                     self.note_refused(now, cid, peer);
                     let refusal = self.inner.refuse(incoming, &mut self.scratch);
                     self.respond(&refusal);
-                    return;
+                    return true;
                 }
                 // The Retry is answered from the same address with a token
                 // only this endpoint can make, so the client that comes
@@ -1739,7 +1858,7 @@ impl QuicEndpoint {
                         Ok(retry) => self.respond(&retry),
                         Err(error) => self.inner.ignore(error.into_incoming()),
                     }
-                    return;
+                    return true;
                 }
                 // What the connection may hold has to fit in the budget
                 // before anything is kept for it. A Retry keeps nothing,
@@ -1751,7 +1870,7 @@ impl QuicEndpoint {
                     self.note_refused(now, cid, peer);
                     let refusal = self.inner.refuse(incoming, &mut self.scratch);
                     self.respond(&refusal);
-                    return;
+                    return true;
                 }
                 match self
                     .inner
@@ -1769,6 +1888,7 @@ impl QuicEndpoint {
             }
             Some(quinn::DatagramEvent::Response(response)) => self.respond(&response),
         }
+        true
     }
 
     /// Starts a connection to a server. The handle is usable at once: the
@@ -2410,6 +2530,55 @@ fn endpoint_config(seed: [u8; 32], group: Option<(&QuicGroup, usize)>) -> quinn:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A long header packet of `kind` with `body` bytes after its length.
+    fn long(kind: u8, version: u32, token: &[u8], body: usize) -> Vec<u8> {
+        let mut out = vec![0xc0 | (kind << 4)];
+        out.extend_from_slice(&version.to_be_bytes());
+        out.extend_from_slice(&[4, 1, 2, 3, 4, 2, 9, 9]);
+        if kind == 0 {
+            out.push(token.len() as u8);
+            out.extend_from_slice(token);
+        }
+        out.extend_from_slice(&(0x4000 | body as u16).to_be_bytes());
+        out.resize(out.len() + body, 7);
+        out
+    }
+
+    #[test]
+    fn packets_that_share_a_datagram_are_found_where_their_headers_say() {
+        // An Initial with a token, then a 0-RTT packet, then a Handshake
+        // packet, then a short header packet.
+        let initial = long(0, 1, &[5; 3], 30);
+        let early = long(1, 1, &[], 20);
+        let handshake = long(2, 0xff00_001d, &[], 1);
+        let mut datagram = [&initial[..], &early, &handshake, &[0x40, 1, 2, 3, 4, 0]].concat();
+        let first = long_packet(&datagram).unwrap();
+        assert_eq!(
+            first,
+            LongPacket {
+                len: initial.len(),
+                dcid: 6..10,
+                initial: true
+            }
+        );
+        let rest = &datagram[first.len..];
+        let second = long_packet(rest).unwrap();
+        assert_eq!((second.len, second.initial), (early.len(), false));
+        assert_eq!(rest[second.dcid], [1, 2, 3, 4]);
+        let rest = &rest[second.len..];
+        assert_eq!(long_packet(rest).unwrap().len, handshake.len());
+        // A short header runs to the end of the datagram.
+        assert_eq!(long_packet(&rest[handshake.len()..]), None);
+
+        // A length past the end of the datagram, a version the library
+        // does not speak and a Retry are left whole.
+        datagram.truncate(initial.len() - 1);
+        assert_eq!(long_packet(&datagram), None);
+        assert_eq!(long_packet(&long(0, 2, &[], 30)), None);
+        assert_eq!(long_packet(&long(3, 1, &[], 30)), None);
+        assert_eq!(long_packet(&[0xc0, 0, 0, 0, 1, 21]), None);
+    }
 
     #[test]
     fn peers_are_told_to_send_no_datagram_longer_than_a_group_passes_on() {

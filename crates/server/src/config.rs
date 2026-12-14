@@ -964,9 +964,9 @@ pub struct ServerConfig {
     /// them is not counted (DX11112). What QUIC holds for HTTP/3 clients
     /// is counted as input, from the moment a client is taken in, before
     /// its handshake: for each connection,
-    /// [`QuicConfig::connection_memory`], 1 MiB with the defaults (two and
-    /// a half times `quic.receive_window`, `quic.send_window`, and 128 KiB
-    /// for its state), and for each stream the client opens, while data may
+    /// [`QuicConfig::connection_memory`], 1,600 KiB with the defaults (two
+    /// and a half times `quic.receive_window`, `quic.send_window`, and
+    /// 704 KiB for its state and its handshake data), and for each stream the client opens, while data may
     /// still arrive on it, [`QuicConfig::stream_memory`], 480 KiB, since
     /// the QUIC library keeps data that arrives out of order in the pieces
     /// it came in, and within [`ServerConfig::quic_memory`] of the budget.
@@ -1062,11 +1062,11 @@ pub struct ServerConfig {
     /// The server's defaults differ from [`QuicConfig::default`] where
     /// what QUIC holds is charged to the budget (D-R2-3):
     /// `receive_window` and `send_window` are 256 KiB, not 1 MiB, so that
-    /// a connection is charged 1 MiB; `max_bidi_streams` is 32, not 128,
-    /// and `max_uni_streams` 8, not 100 (HTTP/3 needs three), since each
-    /// open stream is charged, so that one client may take about 20 MiB;
-    /// and `retry_above` is 16, not 1,024, so that clients that give an
-    /// address not their own hold at most 16 MiB for each edge.
+    /// a connection is charged 1,600 KiB; `max_bidi_streams` is 32, not
+    /// 128, and `max_uni_streams` 8, not 100 (HTTP/3 needs three), since
+    /// each open stream is charged, so that one client may take about
+    /// 20 MiB; and `retry_above` is 16, not 1,024, so that clients that
+    /// give an address not their own hold at most 25 MiB for each edge.
     pub quic: QuicConfig,
     /// The HTTP handler shared by every HTTP version.
     pub web: WebLimits,

@@ -1348,6 +1348,7 @@ dependencies = [
  "quinn-proto",
  "quinn-udp",
  "rcgen",
+ "rustls",
  "serde_json",
  "socket2",
  "zero-rs-auth",

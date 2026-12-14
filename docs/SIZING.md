@@ -292,19 +292,26 @@ pieces or the datagrams hold `32 KiB` more than the data, and only then copies
 the pieces together. A piece of one byte in a datagram of its own costs about
 `190 B` (measured with the library's 0.11 releases), and pieces that repeat
 data not yet read cost no flow control credit, so the windows alone do not
-bound what a stream holds. Each connection a client starts is charged from the
-moment it is taken in, before its handshake, until it is gone, and each stream
-it opens until no more data can arrive on it (all of it in, reset or stopped):
+bound what a stream holds. The same goes for a connection's handshake data, in
+the one packet space that takes it at a time. QUIC packets that share a
+datagram are kept in buffers of their own, and a datagram longer than the
+`1,472` bytes the server tells clients to send at most is dropped. Each
+connection a client starts is charged from the moment it is taken in, before
+its handshake, until it is gone, and each stream it opens until no more data
+can arrive on it (all of it in, reset or stopped):
 
 ```text
-M_conn   = 2.5 * quic.receive_window + quic.send_window + 128 KiB   (QuicConfig::connection_memory)
+M_conn   = 2.5 * quic.receive_window + quic.send_window + 128 KiB
+           + 2,048 * 288 B (576 KiB)                                  (QuicConfig::connection_memory)
 M_stream = 2,048 * 192 B + 96 KiB = 480 KiB                         (QuicConfig::stream_memory)
 M_quic   = sum over clients of (M_conn + M_stream * streams open) <= M_quicpart
 M_quicpart = quic_memory, or (M_budget - M_reserve) / 2                (ServerConfig::quic_part)
 ```
 
 The `2.5` is the data a client may send ahead of the reader and what its
-datagrams may hold beside it before the pieces are copied together. A client
+packets may hold beside it before the pieces are copied together; the
+`576 KiB`, handshake data in pieces, at `288 B` each, room for a header that
+carries an address token. A client
 there is no room for is refused as when the endpoint is full; a stream, with
 `H3_REQUEST_REJECTED`, before anything that arrived on it is kept, and the
 client may send the request again. Both are counted in
@@ -316,18 +323,18 @@ client may send the request again. Both are counted in
 | `receive_window`, `send_window`, `stream_receive_window` | `256 KiB` each (`QuicConfig::default` has `1 MiB`, `1 MiB`, `256 KiB`) |
 | `max_bidi_streams`, `max_uni_streams` | `32`, `8` (HTTP/3 needs three one-way streams; `QuicConfig::default` has `128`, `100`) |
 | `retry_above` | `16` handshakes in progress on each edge |
-| `M_conn` | `1 MiB` |
+| `M_conn` | `1,600 KiB` |
 | `M_stream` | `480 KiB` |
 | `M_quicpart` for each GiB of `M_budget` | `384 MiB` |
-| A client with its three control streams and one request | about `2.9 MiB` |
-| HTTP/3 clients for each GiB of `M_budget` | about `133`, each with one request open |
-| The most one client may hold (`32 + 8` streams) | about `19.8 MiB` |
-| Clients that open every stream they may, to fill `M_quicpart` | `20` for each GiB of `M_budget` |
-| What clients that give an address not their own may hold, for each edge | `16 * M_conn = 16 MiB` |
+| A client with its three control streams and one request | about `3.4 MiB` |
+| HTTP/3 clients for each GiB of `M_budget` | about `111`, each with one request open |
+| The most one client may hold (`32 + 8` streams) | about `20.3 MiB` |
+| Clients that open every stream they may, to fill `M_quicpart` | `19` for each GiB of `M_budget` |
+| What clients that give an address not their own may hold, for each edge | `16 * M_conn = 25 MiB` |
 | Throughput of one connection, `receive_window` per round trip | about `256 MiB/s` at `1 ms`, `5 MiB/s` (`42 Mbit/s`) at `50 ms` |
 
 A server that expects many HTTP/3 clients raises `M_budget`, or `quic_memory`
-within it: each client with one request costs about `2.9 MiB` of it. Lower `quic.max_bidi_streams` to
+within it: each client with one request costs about `3.4 MiB` of it. Lower `quic.max_bidi_streams` to
 lower what one client may take, and raise the windows for clients far away,
 each at the cost of `M_conn`. Beside the budget, the process keeps only what
 its edges keep for each connection apart from QUIC's buffers, a few KiB; the
@@ -335,14 +342,14 @@ load test in `crates/server/tests/quic_memory.rs` holds data behind gaps on
 every connection and every stream the server lets a client open, and checks
 that the process grows by no more than the budget and `8 MiB`.
 
-Two limits of this charge. It is what a stream may hold, not what it holds,
-so a few clients that open every stream they may, with a byte on each, take
-`M_quicpart`: `20` for each GiB of `M_budget` with the defaults. While they hold
+The charge is what a stream may hold, not what it holds, so a few clients that open every stream they may, with a byte on each, take
+`M_quicpart`: `19` for each GiB of `M_budget` with the defaults. While they hold
 it, new HTTP/3 clients and streams are refused; bodies, frames and messages
 sent in pieces on the other protocols still have the rest of what input may
 take. `max_connections_per_address` and a lower `quic.max_bidi_streams` raise
-the number of addresses this takes. And `M_stream` is measured for pieces that each come in a datagram of their
-own; what other shapes of datagram cost is open (D-R2-3).
+the number of addresses this takes. `M_stream` and the handshake part of
+`M_conn` are what pieces of one byte cost, each in a packet of its own, as the
+load test sends them on streams and in Initial packets (D-R2-5).
 
 ---
 
