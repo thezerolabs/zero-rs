@@ -1806,6 +1806,96 @@ fn affine_pipeline_handles_mixed_overflow_and_reconnect_without_leaking_in_fligh
     live2.stop();
 }
 
+#[test]
+fn an_affine_pipeline_that_only_sends_is_told_to_receive_first_once_its_queue_is_full() {
+    let logs = [MemLog::new()];
+    let live = LiveMulti::start(&logs, |c| c.edges = 1);
+    let key = key_for(&live.handle(), 0);
+    let mut affine = AffineClient::connect(live.addr()).unwrap();
+    affine.set_keepalive(None).unwrap();
+    affine.set_max_queued(4);
+    let (affine, refused, most, sent) = within(move || {
+        let mut affine = affine;
+        let mut pipe = affine.pipeline(2);
+        let mut refused = None;
+        let mut most = 0;
+        let mut sent = 0;
+        for _ in 0..100 {
+            match pipe.send(Message::command(0, "deposit", key.clone(), "1")) {
+                Ok(_) => sent += 1,
+                Err(error) => {
+                    refused = Some(error);
+                    break;
+                }
+            }
+            most = most.max(pipe.waiting());
+        }
+        most = most.max(pipe.waiting());
+        // Once what waits has been received, the pipeline sends again.
+        while pipe.waiting() > 0 {
+            pipe.recv().unwrap();
+        }
+        pipe.send(Message::command(0, "deposit", key.clone(), "1"))
+            .unwrap();
+        while pipe.in_flight() > 0 {
+            pipe.recv().unwrap();
+        }
+        drop(pipe);
+        (affine, refused, most, sent)
+    });
+    let refused = refused.expect("sending was refused once four replies waited");
+    assert_eq!(refused.kind(), io::ErrorKind::WouldBlock, "{refused}");
+    assert!(most <= 4, "{most} replies waited, the most allowed is 4");
+    assert!(
+        sent < 100,
+        "all {sent} commands were sent without a receive"
+    );
+    drop(affine);
+    live.stop();
+}
+
+#[test]
+fn pushes_read_while_an_affine_pipeline_waits_for_an_answer_stay_within_its_queue() {
+    let logs = [MemLog::new()];
+    let live = LiveMulti::start(&logs, |c| c.edges = 1);
+    let handle = live.handle();
+    let key = key_for(&handle, 0);
+    let proxy = RecordingProxy::start(live.addr());
+    let mut affine = AffineClient::connect(proxy.addr()).unwrap();
+    affine.set_keepalive(None).unwrap();
+    affine.set_max_queued(4);
+    let (_sub, subscribed) = affine.subscribe(key.clone()).unwrap();
+    assert!(
+        matches!(subscribed, Reply::Subscribed { .. }),
+        "{subscribed:?}"
+    );
+    // The answer the pipeline waits for never comes: what the client sends
+    // from here on is held, while the pushes come through.
+    proxy.set(Pass::Hold, Pass::Forward);
+    for _ in 0..32 {
+        let _ = handle.command(key.clone(), Command::Deposit(1)).wait();
+    }
+    let (affine, refused, waiting) = within(move || {
+        let mut affine = affine;
+        let mut pipe = affine.pipeline(1);
+        pipe.send(Message::query(0, "balance", key.clone(), ""))
+            .unwrap();
+        let refused = pipe.send(Message::query(0, "balance", key, ""));
+        let waiting = pipe.waiting();
+        drop(pipe);
+        (affine, refused, waiting)
+    });
+    let refused = refused.expect_err("the second send waited for room for ever");
+    assert_eq!(refused.kind(), io::ErrorKind::WouldBlock, "{refused}");
+    assert!(
+        waiting <= 4,
+        "{waiting} pushes waited, the most allowed is 4"
+    );
+    drop(affine);
+    drop(proxy);
+    live.stop();
+}
+
 #[cfg(feature = "tls")]
 #[test]
 fn tls_affine_client_attaches_and_routes_by_partition() {

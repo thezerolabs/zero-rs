@@ -30,12 +30,13 @@ use zr_core::{
 use zr_gateway::{After, Kind, Message, Outbound, Reply, RequestId};
 use zr_wire::{ClientConfig, FrameLimits};
 
+use crate::inbox::Inbox;
 #[cfg(feature = "tls")]
 use crate::tls;
 use crate::{
     BatchCmd, Client, ClientError, ClientEvent, DEFAULT_KEEPALIVE, DEFAULT_MAX_QUEUED,
     DEFAULT_MAX_QUEUED_BYTES, DEFAULT_MAX_READ_AHEAD, DEFAULT_PONG_WAIT, HELLO_WAIT, PromisedReply,
-    answers, left_until, nonzero, timed_out,
+    answers, left_until, nonzero, receive_first, timed_out,
 };
 
 /// Initial cooldown after a partition refuses `ATTACH`, before asking again.
@@ -172,7 +173,10 @@ pub struct AffineClient {
     in_flight: HashMap<ConnKey, usize>,
     send_order: VecDeque<ConnKey>,
     recv_cursor: usize,
-    stashed: VecDeque<Outbound>,
+    /// Replies and pushes an [`AffinePipeline`] read while it waited for
+    /// room, kept for `recv`. Its limits are the client's
+    /// `set_max_queued` and `set_max_queued_bytes`.
+    stashed: Inbox,
 }
 
 impl fmt::Debug for AffineClient {
@@ -345,6 +349,8 @@ impl AffineClient {
         let partitioner = derive_partitioner(&ordinary);
         let affine = ordinary.supports_affine() && partitioner.is_some();
         let next_request = ordinary.next_request().max(1);
+        let mut stashed = Inbox::new(settings.max_queued);
+        stashed.set_max_bytes(settings.max_queued_bytes);
         AffineClient {
             target,
             settings,
@@ -362,7 +368,7 @@ impl AffineClient {
             in_flight: HashMap::new(),
             send_order: VecDeque::new(),
             recv_cursor: 0,
-            stashed: VecDeque::new(),
+            stashed,
         }
     }
 
@@ -639,8 +645,13 @@ impl AffineClient {
     }
 
     /// Sets the maximum number of replies and pushes queued per connection.
+    /// It also bounds what an [`AffinePipeline`] keeps while it waits for
+    /// room: counted with what the connections hold, once that many wait to
+    /// be received, the pipeline's `send` fails with
+    /// [`io::ErrorKind::WouldBlock`] until the caller receives.
     pub fn set_max_queued(&mut self, max: usize) {
         self.settings.max_queued = max;
+        self.stashed.set_max(max);
         self.ordinary.set_max_queued(max);
         for slot in self.slots.values_mut() {
             if let Slot::Attached(conn) = slot {
@@ -650,8 +661,11 @@ impl AffineClient {
     }
 
     /// Sets the maximum bytes of replies and pushes queued per connection.
+    /// Like [`set_max_queued`](AffineClient::set_max_queued), it also bounds
+    /// what an [`AffinePipeline`] keeps while it waits for room.
     pub fn set_max_queued_bytes(&mut self, max: usize) {
         self.settings.max_queued_bytes = max;
+        self.stashed.set_max_bytes(max);
         self.ordinary.set_max_queued_bytes(max);
         for slot in self.slots.values_mut() {
             if let Slot::Attached(conn) = slot {
@@ -1305,10 +1319,40 @@ impl AffineClient {
     /// Returns the next reply or push from any open connection, waiting if
     /// none has arrived yet.
     pub fn recv(&mut self) -> io::Result<Outbound> {
-        if let Some(outbound) = self.stashed.pop_front() {
+        if let Some(outbound) = self.stashed.pop() {
             return Ok(outbound);
         }
         self.recv_wire()
+    }
+
+    /// Fails with [`io::ErrorKind::WouldBlock`] when as many replies and
+    /// pushes wait to be received, across the connections and what a
+    /// pipeline kept, as `set_max_queued` allows, or as many bytes of them
+    /// as `set_max_queued_bytes` allows: the caller is to receive first.
+    fn room_to_wait(&self) -> io::Result<()> {
+        let mut items = self.stashed.len();
+        let mut bytes = self.stashed.bytes();
+        let mut count = |conn: &Client| {
+            items += conn.inbox.len() + conn.replay.items();
+            bytes += conn.inbox.bytes() + conn.replay.bytes();
+        };
+        count(&self.ordinary);
+        for slot in self.slots.values() {
+            if let Slot::Attached(conn) = slot {
+                count(conn);
+            }
+        }
+        let (max, max_bytes) = (
+            self.settings.max_queued.max(1),
+            self.settings.max_queued_bytes,
+        );
+        if items >= max || (items > 0 && bytes >= max_bytes) {
+            return Err(receive_first(format!(
+                "{items} replies and pushes of {bytes} bytes are waiting to be received and the \
+                 most allowed is {max} of {max_bytes} bytes"
+            )));
+        }
+        Ok(())
     }
 
     /// Creates a bounded pipeline keeping at most `max_in_flight` requests
@@ -2485,6 +2529,15 @@ impl AffineClient {
 /// Created by [`AffineClient::pipeline`]. Mirrors [`Pipeline`](crate::Pipeline)
 /// while distributing each request and batch over the owning partition's
 /// attached connection (or the ordinary connection when over attached limits).
+///
+/// What arrives while `send` or `send_batch` waits for room is kept, in
+/// order, for `recv`. As with [`Pipeline`](crate::Pipeline), what is kept has
+/// a limit: once the replies and pushes waiting to be received, across the
+/// connections and what the pipeline kept, reach
+/// [`AffineClient::set_max_queued`] or
+/// [`AffineClient::set_max_queued_bytes`], the send fails with
+/// [`io::ErrorKind::WouldBlock`], sends nothing, and the caller is to
+/// receive first.
 #[derive(Debug)]
 pub struct AffinePipeline<'a> {
     client: &'a mut AffineClient,
@@ -2546,7 +2599,7 @@ impl AffinePipeline<'_> {
     /// Returns the next reply or push from any connection, waiting if none has
     /// arrived yet.
     pub fn recv(&mut self) -> io::Result<Outbound> {
-        if let Some(outbound) = self.client.stashed.pop_front() {
+        if let Some(outbound) = self.client.stashed.pop() {
             if self.before > 0 {
                 self.before -= 1;
             } else if answers(&outbound.reply) && !self.uncount(outbound.request) {
@@ -2571,9 +2624,16 @@ impl AffinePipeline<'_> {
         }
     }
 
+    /// Waits until `n` more requests fit under the limit, keeping what
+    /// arrives meanwhile for `recv`. What is kept stays within the limits
+    /// on replies and pushes waiting to be received, as
+    /// [`Pipeline`](crate::Pipeline)'s does: once they are reached, it
+    /// fails with [`io::ErrorKind::WouldBlock`], and nothing already read
+    /// is lost.
     fn make_room(&mut self, n: usize) -> io::Result<()> {
         let most = self.max.saturating_sub(n);
         while self.in_flight > most {
+            self.client.room_to_wait()?;
             let outbound = match self.client.recv_wire() {
                 Ok(outbound) => outbound,
                 Err(error) => {
@@ -2588,7 +2648,7 @@ impl AffinePipeline<'_> {
                 self.answered(outbound.request);
                 *self.counted.entry(outbound.request).or_insert(0) += 1;
             }
-            self.client.stashed.push_back(outbound);
+            self.client.stashed.push(outbound);
         }
         Ok(())
     }
