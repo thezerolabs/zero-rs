@@ -1823,7 +1823,9 @@ partitions:
   passes them on before the peer's own push arrives, and once after a node
   restarts, while it publishes its own entry past the version its peers held
   for it; a steady rise means a peer sends entries for nodes other than
-  itself. While the
+  itself. An entry for this node offered at a version far above its own
+  raises the version it publishes at by at most 2^32 each time it
+  publishes, and never above `u64::MAX - 2^32`. While the
   direct link to a link peer is down, a node keeps that peer's last entry
   from that peer, so the peer's marks and `counter` stop there: after
   `spread_stale` the node counts the peer as stale, though other nodes still

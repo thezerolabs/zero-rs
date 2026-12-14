@@ -1060,7 +1060,8 @@ fn a_peer_cannot_overwrite_this_nodes_entry_or_a_link_peers() {
     assert_eq!(node.table().node(0).unwrap().entry(), &own);
     assert_eq!(node.table().node(2).unwrap().entry(), &from_2);
     assert_eq!(node.stats().nodes_dropped_not_owner, 2);
-    assert_eq!(node.own_version_offered(), u64::MAX);
+    // Within a window above the version this node holds.
+    assert_eq!(node.own_version_offered(), 1 + (1u64 << 32));
 
     // A relay of an entry the table already holds, or of the same version
     // with a later heartbeat count, as peers that share a link peer pass on,
@@ -1126,6 +1127,41 @@ fn a_restarted_node_learns_the_version_its_peers_hold_and_they_take_its_next_ent
     let out = peer.handle_peer_message(&push[0].message, 4_000, &[0]);
     assert_eq!(out.adopted_nodes, vec![0]);
     assert_eq!(peer.table().node(0).unwrap().entry(), &next);
+}
+
+#[test]
+fn an_own_entry_offered_far_ahead_raises_this_nodes_version_only_within_a_window() {
+    let table = Table::new(1).unwrap();
+    let mut node =
+        PlacementGossip::new(0, 5, RoutingSeed::NONE, table, GossipConfig::default()).unwrap();
+    node.note_own_node(marks(0, 1), false, &[]);
+    let peers = [1];
+    let window = 1u64 << 32;
+
+    // A peer offers this node's entry at the highest version there is: it
+    // raises the version this node publishes past by the window at most.
+    let at_end = NodeEntry::new(0, u64::MAX, u64::MAX, true, false, vec![1]).unwrap();
+    node.handle_peer_message(&push_from(5, 1, &[], &[&at_end]), 1_000, &peers);
+    assert_eq!(node.own_version_offered(), 1 + window);
+
+    // Once this node publishes past it, the next offer raises it by the
+    // window again, and no more.
+    node.note_own_node(marks(0, 2 + window), false, &[]);
+    node.handle_peer_message(&push_from(5, 1, &[], &[&at_end]), 2_000, &peers);
+    assert_eq!(node.own_version_offered(), 2 + 2 * window);
+
+    // It never comes within the window of the highest version, so this node
+    // always has versions left to publish its own changes at.
+    node.note_own_node(marks(0, u64::MAX - window - 10), false, &[]);
+    node.handle_peer_message(&push_from(5, 1, &[], &[&at_end]), 3_000, &peers);
+    assert_eq!(node.own_version_offered(), u64::MAX - window);
+    node.note_own_node(marks(0, u64::MAX - window + 1), false, &[]);
+    node.handle_peer_message(&push_from(5, 1, &[], &[&at_end]), 4_000, &peers);
+    assert_eq!(node.own_version_offered(), u64::MAX - window);
+    assert_eq!(
+        node.table().node(0).unwrap().entry().version(),
+        u64::MAX - window + 1
+    );
 }
 
 // ---------------------------------------------------------------------------

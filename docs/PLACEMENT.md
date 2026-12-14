@@ -265,7 +265,10 @@ strictly on trusted networks.
   that restarts publishes at version 1 while its peers may hold a higher
   one: it notes the highest version of its own entry that a peer offers
   (`PlacementGossip::own_version_offered`) and publishes its next entry
-  above it. While the direct link to a link peer is down, a node keeps that
+  above it. An offer raises that version to at most 2^32 above the
+  version the node holds for itself, and never above `u64::MAX - 2^32`, so
+  an entry a peer forges at the highest version cannot leave the node
+  without versions to publish at. While the direct link to a link peer is down, a node keeps that
   peer's last entry, so after `spread_stale` it counts that peer as stale
   while others do not.
 - **Digest repair.** Every `table_interval` (default 1 s), a node sends a

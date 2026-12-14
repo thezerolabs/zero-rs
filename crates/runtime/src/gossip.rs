@@ -55,6 +55,11 @@ pub const DEFAULT_TABLE_INTERVAL_NS: Nanos = 1_000_000_000;
 /// (`10 * table_interval`, 10 seconds).
 pub const DEFAULT_HINT_FLUSH_INTERVAL_NS: Nanos = 10 * DEFAULT_TABLE_INTERVAL_NS;
 
+/// How far an entry for this node that a peer offers can raise
+/// [`PlacementGossip::own_version_offered`] above the version of the entry
+/// this node holds for itself, and how far below `u64::MAX` it stops: `2^32`.
+const OWN_VERSION_WINDOW: u64 = 1 << 32;
+
 /// Default maximum encoded byte size of a single outbound [`Body::GossipPush`]
 /// batch (64 KiB, well below [`Body::GOSSIP_MAX_PAYLOAD_BYTES`]).
 pub const DEFAULT_PUSH_MAX_PAYLOAD_BYTES: usize = 64 * 1024;
@@ -847,13 +852,23 @@ impl PlacementGossip {
     }
 
     /// The highest version of an entry for this node that a peer has sent
-    /// ranked above the one this node holds for itself, or `0`.
+    /// ranked above the one this node holds for itself, or `0`, within a
+    /// bound.
     ///
     /// A node's entry is taken only from that node (see
     /// [`GossipStats::nodes_dropped_not_owner`]), so after a restart its
     /// peers may hold an entry for it at a version above the one it starts
     /// at. The node publishes its next entry at a version above this one, so
     /// that its peers take it.
+    ///
+    /// Nothing ties an offered entry to this node, so an offer raises it to
+    /// at most `2^32` above the version of the entry this node holds for
+    /// itself, and never above `u64::MAX - 2^32`: the version this node
+    /// publishes at rises by at most about `2^32` for each entry it
+    /// publishes, and it always keeps `2^32` versions to publish its own
+    /// changes at. A peer that held a version further above, after a
+    /// restart, takes this node's entry once the versions it publishes have
+    /// passed it.
     pub const fn own_version_offered(&self) -> u64 {
         self.own_version_offered
     }
@@ -1171,8 +1186,14 @@ impl PlacementGossip {
                     self.stats.nodes_dropped_not_owner =
                         self.stats.nodes_dropped_not_owner.saturating_add(1);
                     if node == self.node_id {
-                        self.own_version_offered =
-                            self.own_version_offered.max(node_entry.version());
+                        // Within a window above the version held, and never
+                        // in the last window below the highest.
+                        let held_version = held.map_or(0, NodeEntry::version);
+                        let ceiling = held_version
+                            .saturating_add(OWN_VERSION_WINDOW)
+                            .min(u64::MAX - OWN_VERSION_WINDOW);
+                        let offered = node_entry.version().min(ceiling);
+                        self.own_version_offered = self.own_version_offered.max(offered);
                     }
                 } else {
                     self.record_merged(Merged::Kept);

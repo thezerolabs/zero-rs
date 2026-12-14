@@ -15951,6 +15951,78 @@ mod tests {
         assert_eq!(scans.load(Ordering::Relaxed), 0);
     }
 
+    #[test]
+    fn an_own_entry_offered_at_the_highest_version_leaves_this_node_versions_to_publish() {
+        let mk = |node: u16, addr: &str| {
+            ClusterMember::new(
+                node,
+                0,
+                vec![MemberAddress::new(AddressUse::Peer, addr).unwrap()],
+            )
+            .unwrap()
+        };
+        let record = GroupRecord::formation(
+            Members::from_vec(vec![mk(0, "127.0.0.1:7000"), mk(1, "127.0.0.1:7001")]).unwrap(),
+        );
+        let book = Arc::new(AddressBook::new(0, 1, Some("127.0.0.1:7000".to_string())));
+        book.seed_from_record(0, &record);
+        let published = Arc::new(PublishedNode::new(0, 9, 1, Vec::new()));
+        let started: Nanos = 1_000_000_000;
+        let gossip = GroupGossip::new(
+            0,
+            9,
+            1,
+            RoutingSeed::NONE,
+            2,
+            GossipConfig::default(),
+            book,
+            published,
+            started,
+        )
+        .unwrap();
+        gossip.seed_partition(0, &record, 1, Some(0));
+        let links = CountingLinks::default();
+
+        // Peer 1 offers this node's entry at the highest version there is.
+        let forged = NodeEntry::new(0, u64::MAX, u64::MAX, true, false, Vec::new()).unwrap();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&u32::MAX.to_le_bytes());
+        zr_core::record::put_var(&mut payload, 0);
+        zr_core::record::put_var(&mut payload, 0);
+        zr_core::record::put_var(&mut payload, 1);
+        zr_core::record::put_var(&mut payload, forged.bytes().len() as u64);
+        payload.extend_from_slice(forged.bytes());
+        let diff = Message::new(
+            9,
+            0,
+            1,
+            0,
+            Body::GossipDiff {
+                payload: Bytes::from(payload),
+            },
+        );
+        gossip.handle_inbound(&diff, started, &links);
+
+        // This node publishes past the version it held by a bounded step,
+        // far below the highest, and stays there while its marks stay.
+        let interval = crate::gossip::DEFAULT_TABLE_INTERVAL_NS;
+        let own_version = |gossip: &GroupGossip| {
+            let snapshot = gossip.snapshot();
+            let own = snapshot
+                .nodes
+                .iter()
+                .find(|n| n.node == 0)
+                .expect("own entry");
+            own.version
+        };
+        gossip.maybe_tick_digest(started + interval, &links);
+        let first = own_version(&gossip);
+        assert_eq!(first, 2 + (1u64 << 32), "published at version {first}");
+        gossip.maybe_tick_digest(started + 2 * interval, &links);
+        assert_eq!(own_version(&gossip), first);
+    }
+
     #[derive(Default)]
     struct SpyLinks {
         calls: Mutex<Vec<(u16, Option<String>)>>,
