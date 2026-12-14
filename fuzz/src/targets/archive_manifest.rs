@@ -1,26 +1,31 @@
 //! `fuzz_archive_manifest`: untrusted archive manifest decoder, chain-continuity
 //! validator, and second-copy/gap state invariants ([`zr_archive`]).
 //!
-//! Arbitrary bytes drive three modes selected by the first byte:
-//! - Mode 0: raw untrusted bytes passed directly to [`decode_manifest`]; every
-//!   accepted manifest must satisfy segment/gap bounds, `is_whole()` and
-//!   `local_bytes()` invariants, canonical byte-for-byte re-encode round-trip,
-//!   and single-bit tamper rejection.
-//! - Mode 1: SHA-256-repaired bytes (optionally patching header magic/version
-//!   and recomputing the trailing 32-byte digest) so coverage penetrates past
-//!   the hash barrier into entry count caps, exact length math, reserved flag
-//!   bits, non-overlap, contiguous LSN coverage, and digest chain links.
-//! - Mode 2: scripted manifest construction (segments with local/remote flags
-//!   and anchored/unknown gap spans) followed by adversarial mutations (OOM
-//!   entry counts, reserved flag bits, holes, overlaps, broken `prev_digest`,
-//!   inverted gaps, and `u64::MAX` LSN overflow).
+//! Arbitrary bytes drive four modes selected by the first byte:
+//! - Mode 0: raw untrusted bytes passed directly to [`decode_manifest`] and
+//!   [`decode_manifest_page`]; every accepted manifest or page must satisfy
+//!   bounds, invariants, canonical byte-for-byte re-encode round-trip, and
+//!   single-bit tamper rejection.
+//! - Mode 1: SHA-256-repaired manifest bytes (optionally patching v1/v2 header
+//!   magic/version and recomputing the trailing 32-byte digest) so coverage
+//!   penetrates past the hash barrier into entry count caps, canonical v2
+//!   `SealedPrefix` invariants, reserved flag bits, non-overlap, contiguous LSN
+//!   coverage, and digest chain links.
+//! - Mode 2: scripted v1/v2 manifest construction (optional sealed prefix,
+//!   segments with local/remote flags, and anchored/unknown gap spans) followed
+//!   by adversarial mutations.
+//! - Mode 3: scripted [`ManifestPage`] construction and SHA-256-repaired page
+//!   mutations verifying immutable `chain_digest` flag-invariance and strict
+//!   rejection of corrupted page headers, reserved bytes, or broken links.
 
 use sha2::{Digest as _, Sha256};
 use zr_archive::{
     CutPolicy, Digest, FLAG_LOCAL, FLAG_VERIFIED_REMOTE, GENESIS_DIGEST, GapSpan, MANIFEST_GAP_LEN,
-    MANIFEST_HEADER_LEN, MANIFEST_MAGIC, MANIFEST_SEGMENT_LEN, MANIFEST_TRAILER_LEN,
-    MANIFEST_VERSION, MAX_MANIFEST_GAPS, MAX_MANIFEST_SEGMENTS, MIN_SEGMENT_LEN, Manifest,
-    SegmentMeta, decode_manifest, encode_manifest,
+    MANIFEST_HEADER_LEN, MANIFEST_MAGIC, MANIFEST_PAGE_HEADER_LEN, MANIFEST_PAGE_MAX_SEGMENTS,
+    MANIFEST_SEGMENT_LEN, MANIFEST_TRAILER_LEN, MANIFEST_V2_HEADER_LEN, MANIFEST_VERSION,
+    MANIFEST_VERSION_V2, MAX_MANIFEST_GAPS, MAX_MANIFEST_SEGMENTS, MIN_SEGMENT_LEN, Manifest,
+    ManifestPage, SealedPrefix, SegmentMeta, compute_manifest_page_chain_digest, decode_manifest,
+    decode_manifest_page, encode_manifest, encode_manifest_page,
 };
 use zr_core::{Lsn, Timestamp};
 
@@ -47,10 +52,15 @@ pub fn run(data: &[u8]) {
     let units = data.len() as u64;
     let (_, allocations) = counted(|| {
         let mut input = Input::new(data);
-        match input.byte() % 3 {
-            0 => fuzz_manifest_bytes(input.rest()),
+        match input.byte() % 4 {
+            0 => {
+                let rest = input.rest();
+                fuzz_manifest_bytes(rest);
+                fuzz_manifest_page_bytes(rest);
+            }
             1 => fuzz_repaired_manifest(&mut input),
-            _ => fuzz_scripted_manifest(&mut input),
+            2 => fuzz_scripted_manifest(&mut input),
+            _ => fuzz_scripted_manifest_page(&mut input),
         }
     });
     ALLOCATIONS.check("archive manifest allocations", allocations, units);
@@ -77,7 +87,9 @@ fn fuzz_manifest_bytes(raw: &[u8]) {
         .segments
         .iter()
         .filter(|seg| seg.local)
-        .fold(0u64, |acc, seg| acc.saturating_add(seg.byte_len));
+        .fold(manifest.sealed.local_bytes, |acc, seg| {
+            acc.saturating_add(seg.byte_len)
+        });
     assert_eq!(manifest.local_bytes(), expected_local_bytes);
 
     // Every valid decoded manifest must re-encode to the exact same bytes.
@@ -95,23 +107,61 @@ fn fuzz_manifest_bytes(raw: &[u8]) {
     assert!(decode_manifest(&flipped_digest).is_err());
 }
 
+fn fuzz_manifest_page_bytes(raw: &[u8]) {
+    let Ok(page) = decode_manifest_page(raw) else {
+        return;
+    };
+
+    assert!(!page.segments.is_empty());
+    assert!(page.segments.len() <= MANIFEST_PAGE_MAX_SEGMENTS);
+    let expected_local_bytes = page
+        .segments
+        .iter()
+        .filter(|seg| seg.local)
+        .fold(0u64, |acc, seg| acc.saturating_add(seg.byte_len));
+    assert_eq!(page.local_bytes(), expected_local_bytes);
+
+    let reencoded = encode_manifest_page(&page).expect("decoded page must re-encode cleanly");
+    assert_eq!(reencoded, raw, "manifest page must round-trip byte-exact");
+
+    let mut flipped_hdr = reencoded.clone();
+    flipped_hdr[0] ^= 0x01;
+    assert!(decode_manifest_page(&flipped_hdr).is_err());
+
+    let mut flipped_digest = reencoded;
+    let last = flipped_digest.len() - 1;
+    flipped_digest[last] ^= 0x80;
+    assert!(decode_manifest_page(&flipped_digest).is_err());
+}
+
 fn fuzz_repaired_manifest(input: &mut Input<'_>) {
     let flags = input.byte();
     let raw = input.rest();
-    if raw.len() < MANIFEST_HEADER_LEN + MANIFEST_TRAILER_LEN {
+    let use_v2 = flags & 0x08 != 0;
+    let header_len = if use_v2 {
+        MANIFEST_V2_HEADER_LEN
+    } else {
+        MANIFEST_HEADER_LEN
+    };
+    if raw.len() < header_len + MANIFEST_TRAILER_LEN {
         fuzz_manifest_bytes(raw);
         return;
     }
     let mut buf = raw.to_vec();
     if flags & 0x01 != 0 {
         buf[0..8].copy_from_slice(&MANIFEST_MAGIC);
-        buf[8..12].copy_from_slice(&MANIFEST_VERSION.to_le_bytes());
+        let ver = if use_v2 {
+            MANIFEST_VERSION_V2
+        } else {
+            MANIFEST_VERSION
+        };
+        buf[8..12].copy_from_slice(&ver.to_le_bytes());
     }
     if flags & 0x02 != 0 && buf[24..32] == [0u8; 8] {
         buf[24..32].copy_from_slice(&4096u64.to_le_bytes());
     }
     if flags & 0x04 != 0 {
-        let body_avail = buf.len() - MANIFEST_HEADER_LEN - MANIFEST_TRAILER_LEN;
+        let body_avail = buf.len() - header_len - MANIFEST_TRAILER_LEN;
         let max_segs = body_avail / MANIFEST_SEGMENT_LEN;
         let raw_segs = u32::from_le_bytes([buf[40], buf[41], buf[42], buf[43]]) as usize;
         let seg_count = if max_segs == 0 {
@@ -127,7 +177,7 @@ fn fuzz_repaired_manifest(input: &mut Input<'_>) {
         } else {
             raw_gaps % (max_gaps + 1)
         };
-        let target_len = MANIFEST_HEADER_LEN
+        let target_len = header_len
             + seg_count * MANIFEST_SEGMENT_LEN
             + gap_count * MANIFEST_GAP_LEN
             + MANIFEST_TRAILER_LEN;
@@ -313,6 +363,138 @@ fn fuzz_scripted_manifest(input: &mut Input<'_>) {
     }
 }
 
+fn fuzz_scripted_manifest_page(input: &mut Input<'_>) {
+    let partition = u32::from(input.byte() % 16);
+    let incarnation = u64::from(input.u16());
+    let is_genesis_page = input.bool();
+    let count = 1 + usize::from(input.byte() % (MAX_SCRIPT_ITEMS as u8));
+    let mut_kind = input.byte() % 6;
+
+    let (mut next_lsn, prev_page_first_lsn, prev_page_chain_digest, mut prev_seg_digest) =
+        if is_genesis_page {
+            (1u64, Lsn::ZERO, GENESIS_DIGEST, GENESIS_DIGEST)
+        } else {
+            let start = 2 + u64::from(input.u16());
+            let prev_first = Lsn(1 + u64::from(input.byte()) % (start - 1));
+            (
+                start,
+                prev_first,
+                synth_digest(900, prev_first.0, 0x77),
+                synth_digest(901, start - 1, 0x88),
+            )
+        };
+    let page_prev_seg = prev_seg_digest;
+    let mut segments = Vec::with_capacity(count);
+    for step in 0..count {
+        let span = 1 + u64::from(input.byte() % 6);
+        let Some(last_lsn) = next_lsn.checked_add(span - 1) else {
+            break;
+        };
+        let digest = synth_digest(step as u64, last_lsn, 0x4E);
+        let min_len = (MIN_SEGMENT_LEN as u64).saturating_add((span - 1) * 20);
+        let local = input.bool();
+        let verified_remote = if local { input.bool() } else { true };
+        segments.push(SegmentMeta {
+            first_lsn: Lsn(next_lsn),
+            last_lsn: Lsn(last_lsn),
+            record_count: span,
+            byte_len: min_len + u64::from(input.byte()),
+            first_timestamp: Timestamp(2_000 + next_lsn),
+            last_timestamp: Timestamp(2_000 + last_lsn),
+            prev_digest: prev_seg_digest,
+            digest,
+            local,
+            verified_remote,
+        });
+        prev_seg_digest = digest;
+        let Some(after) = last_lsn.checked_add(1) else {
+            break;
+        };
+        next_lsn = after;
+    }
+    if segments.is_empty() {
+        return;
+    }
+    let first_lsn = segments[0].first_lsn;
+    let last_lsn = segments[segments.len() - 1].last_lsn;
+    let chain_digest = compute_manifest_page_chain_digest(
+        partition,
+        incarnation,
+        first_lsn,
+        last_lsn,
+        prev_page_first_lsn,
+        &prev_page_chain_digest,
+        &page_prev_seg,
+        &segments,
+    );
+    let page = ManifestPage {
+        partition,
+        incarnation,
+        first_lsn,
+        last_lsn,
+        prev_page_first_lsn,
+        prev_page_chain_digest,
+        prev_segment_digest: page_prev_seg,
+        chain_digest,
+        segments,
+    };
+    let encoded = encode_manifest_page(&page).expect("scripted page encodes");
+    fuzz_manifest_page_bytes(&encoded);
+
+    // Mutating `local` / `verified_remote` flags on an entry must preserve `chain_digest`!
+    let mut toggled = page.clone();
+    toggled.segments[0].local = !toggled.segments[0].local;
+    toggled.segments[0].verified_remote = true;
+    let toggled_bytes = encode_manifest_page(&toggled).expect("flag-toggled page encodes");
+    let decoded_toggled = decode_manifest_page(&toggled_bytes).expect("flag-toggled page decodes");
+    assert_eq!(decoded_toggled.chain_digest, page.chain_digest);
+
+    match mut_kind {
+        0 => {
+            // Non-zero reserved header field with valid file SHA-256.
+            let mut bad = encoded;
+            bad[44..48].copy_from_slice(&1u32.to_le_bytes());
+            seal_manifest_digest(&mut bad);
+            assert!(decode_manifest_page(&bad).is_err());
+        }
+        1 => {
+            // Tampered `chain_digest` with valid file SHA-256.
+            let mut bad = encoded;
+            bad[120] ^= 0x40;
+            seal_manifest_digest(&mut bad);
+            assert!(decode_manifest_page(&bad).is_err());
+        }
+        2 => {
+            // Reserved flag bit set on segment 0 with valid file SHA-256.
+            let mut bad = encoded;
+            bad[MANIFEST_PAGE_HEADER_LEN + 112] |= 0x20;
+            seal_manifest_digest(&mut bad);
+            assert!(decode_manifest_page(&bad).is_err());
+        }
+        3 => {
+            // Segment count exceeding `MANIFEST_PAGE_MAX_SEGMENTS`.
+            let mut bad = encoded;
+            bad[40..44].copy_from_slice(&((MANIFEST_PAGE_MAX_SEGMENTS as u32) + 1).to_le_bytes());
+            seal_manifest_digest(&mut bad);
+            assert!(decode_manifest_page(&bad).is_err());
+        }
+        4 => {
+            // Genesis page (`first_lsn == 1`) with non-zero `prev_page_first_lsn`.
+            let mut bad = encoded;
+            if page.first_lsn == Lsn(1) {
+                bad[48..56].copy_from_slice(&1u64.to_le_bytes());
+                seal_manifest_digest(&mut bad);
+                assert!(decode_manifest_page(&bad).is_err());
+            }
+        }
+        _ => {
+            let mut bad = encoded;
+            bad.push(0);
+            assert!(decode_manifest_page(&bad).is_err());
+        }
+    }
+}
+
 fn synth_digest(step: u64, lsn: u64, tag: u8) -> Digest {
     let mut h = Sha256::new();
     h.update(step.to_le_bytes());
@@ -355,6 +537,7 @@ pub fn seeds() -> Vec<Vec<u8>> {
         incarnation: 42,
         cut_policy: policy,
         generation: 5,
+        sealed: SealedPrefix::default(),
         segments: vec![
             SegmentMeta {
                 first_lsn: Lsn(1),
@@ -404,6 +587,7 @@ pub fn seeds() -> Vec<Vec<u8>> {
         incarnation: 1,
         cut_policy: policy,
         generation: 2,
+        sealed: SealedPrefix::default(),
         segments: vec![SegmentMeta {
             first_lsn: Lsn(7),
             last_lsn: Lsn(9),
@@ -431,6 +615,7 @@ pub fn seeds() -> Vec<Vec<u8>> {
         incarnation: 8,
         cut_policy: policy,
         generation: 4,
+        sealed: SealedPrefix::default(),
         segments: vec![
             SegmentMeta {
                 first_lsn: Lsn(1),
@@ -533,6 +718,118 @@ pub fn seeds() -> Vec<Vec<u8>> {
     // 11. Short / truncated edge input.
     seeds.push(Script::new().byte(0).raw(b"ZRAMAN01").build());
 
+    // 12. Valid v2 paged manifest (`sealed.segment_count > 0`) + active tail segment.
+    let page_segs = vec![
+        SegmentMeta {
+            first_lsn: Lsn(1),
+            last_lsn: Lsn(3),
+            record_count: 3,
+            byte_len: 222,
+            first_timestamp: Timestamp(100),
+            last_timestamp: Timestamp(102),
+            prev_digest: GENESIS_DIGEST,
+            digest: d1,
+            local: false,
+            verified_remote: true,
+        },
+        SegmentMeta {
+            first_lsn: Lsn(4),
+            last_lsn: Lsn(6),
+            record_count: 3,
+            byte_len: 222,
+            first_timestamp: Timestamp(103),
+            last_timestamp: Timestamp(105),
+            prev_digest: d1,
+            digest: d2,
+            local: true,
+            verified_remote: true,
+        },
+    ];
+    let page_chain = compute_manifest_page_chain_digest(
+        7,
+        42,
+        Lsn(1),
+        Lsn(6),
+        Lsn::ZERO,
+        &GENESIS_DIGEST,
+        &GENESIS_DIGEST,
+        &page_segs,
+    );
+    let v2_manifest = Manifest {
+        partition: 7,
+        incarnation: 42,
+        cut_policy: policy,
+        generation: 12,
+        sealed: SealedPrefix {
+            segment_count: 2,
+            page_count: 1,
+            last_lsn: Lsn(6),
+            last_digest: d2,
+            local_bytes: 222,
+            head_page_first_lsn: Lsn(1),
+            head_page_chain_digest: page_chain,
+        },
+        segments: vec![SegmentMeta {
+            first_lsn: Lsn(7),
+            last_lsn: Lsn(9),
+            record_count: 3,
+            byte_len: 222,
+            first_timestamp: Timestamp(106),
+            last_timestamp: Timestamp(108),
+            prev_digest: d2,
+            digest: d3,
+            local: true,
+            verified_remote: false,
+        }],
+        gaps: Vec::new(),
+    };
+    let v2_bytes = encode_manifest(&v2_manifest).expect("v2 manifest encodes");
+    seeds.push(Script::new().byte(0).raw(&v2_bytes).build());
+
+    // 13. Non-canonical v2 manifest (`sealed.segment_count == 0`) with valid SHA-256.
+    let mut non_canonical_v2 = vec![0u8; MANIFEST_V2_HEADER_LEN + MANIFEST_TRAILER_LEN];
+    non_canonical_v2[0..8].copy_from_slice(&MANIFEST_MAGIC);
+    non_canonical_v2[8..12].copy_from_slice(&MANIFEST_VERSION_V2.to_le_bytes());
+    non_canonical_v2[24..32].copy_from_slice(&4096u64.to_le_bytes());
+    seal_manifest_digest(&mut non_canonical_v2);
+    seeds.push(Script::new().byte(0).raw(&non_canonical_v2).build());
+
+    // 14. Valid sealed `ManifestPage` (`mpage-*.zrm`) raw bytes.
+    let page = ManifestPage {
+        partition: 7,
+        incarnation: 42,
+        first_lsn: Lsn(1),
+        last_lsn: Lsn(6),
+        prev_page_first_lsn: Lsn::ZERO,
+        prev_page_chain_digest: GENESIS_DIGEST,
+        prev_segment_digest: GENESIS_DIGEST,
+        chain_digest: page_chain,
+        segments: page_segs,
+    };
+    let page_bytes = encode_manifest_page(&page).expect("manifest page encodes");
+    seeds.push(Script::new().byte(0).raw(&page_bytes).build());
+
+    // 15. Mode 3: scripted `ManifestPage` + tampered `chain_digest` mutation.
+    let mut ps = Script::new();
+    ps.byte(3)
+        .byte(5) // partition
+        .u16(12) // incarnation
+        .byte(1) // genesis page
+        .byte(2) // 3 segments
+        .byte(1) // mut_kind = tampered chain_digest
+        .byte(2)
+        .byte(1)
+        .byte(0)
+        .byte(16)
+        .byte(1)
+        .byte(0)
+        .byte(8)
+        .byte(3)
+        .byte(1)
+        .byte(1)
+        .byte(24);
+    seeds.push(ps.build());
+
     seeds
 }
 
@@ -543,7 +840,7 @@ mod tests {
     #[test]
     fn every_seed_runs_clean() {
         let corpus = seeds();
-        assert_eq!(corpus.len(), 11);
+        assert_eq!(corpus.len(), 15);
         for seed in &corpus {
             run(seed);
         }

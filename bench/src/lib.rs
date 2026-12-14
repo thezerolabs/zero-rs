@@ -47,6 +47,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod archive_manifest;
 pub mod blob;
 mod cluster;
 pub mod compare;

@@ -34,10 +34,10 @@ it.
 | Short burst (1,800,000 records/s for `<= 0.3 s`) | ~310 MiB/s peak; falls `<= 3 MiB` behind and catches up within `1 s` | **E** | Derived from burst duration and 300 MiB/s target drain rate. |
 | Archive commit lag (p99 at 100 MiB/s log rate) | `<= 1 s` behind durable commit | **T** | Measured off the partition thread. |
 | Verification / scrub throughput per core | `>= 1 GiB/s` (~1.1 hours per 4 TB archive on one core) | **T** / **E** | Single streaming read pass with a fixed 64 KiB read buffer. |
-| Default periodic scrub cadence | Every 7 days | **T** | Bounds how long silent closed-segment corruption can go undetected. |
+| Default periodic scrub cadence | Every 7 days (local segments + manifest page chain by default) | **T** | Bounds how long silent local corruption goes undetected without re-downloading evicted `SecondCopy` history (`ArchiveFollowerConfig::scrub_remote = false` by default; opt in via `with_scrub_remote(true)` or explicit `ScrubNow`). |
 | Restore apply rate per thread | `0.5–0.8 M` records/s (3 writes) or `0.43–0.65 M` records/s (5 writes) | **E** | Bounded by replica apply speed (see [STATE_STORE.md](STATE_STORE.md)). |
 | Segment framing overhead | 132 bytes per segment (`64` B header + `68` B trailer) + 20 bytes per record | **D** | Zero per-log batch header or secret framing stored in the archive. |
-| Manifest overhead | 88 bytes fixed (`56` B header + `32` B SHA-256 trailer) + `113` B/segment + `48` B/gap | **D** | Single streaming SHA-256 check covers the entire manifest. |
+| Manifest overhead | Active `manifest.zrm` `<= 7,424` B (`88` B v1 / `192` B v2 fixed + `<= 64 × 113` B active segments + `48` B/gap) + sealed `mpage-*.zrm` pages (`184` B fixed + `<= 1,024 × 113` B = `<= 115,896` B/page) | **D** | `O(1)` per-close metadata I/O (`~5.6 KiB`/close amortized across 64-segment batch spills) past `1,000,000` segments (`D-041-5`; `zr-bench archive-manifest`). |
 
 ### 1.2 Storage and transfer sizing
 
@@ -94,6 +94,8 @@ components safe for `zr_io::Dir`.
 - Staged segment temp file: `seg-{first_lsn:020}.part`
 - Active manifest file: `manifest.zrm`
 - Staged manifest temp file: `manifest.tmp`
+- Sealed manifest page file: `mpage-{first_lsn:020}-{last_lsn:020}.zrm`
+- Staged manifest page temp file: `mpage.tmp`
 
 ### 3.1 Immutable segment layout (`seg-<first_lsn:020>.zra`)
 
@@ -126,19 +128,38 @@ streaming SHA-256 pass, binding the header, `prev_digest`, every framed record,
 and the trailer metadata. Once closed and renamed to `.zra`, a segment is never
 modified in place.
 
-### 3.2 Manifest layout (`manifest.zrm`)
+### 3.2 Active manifest layout (`manifest.zrm`)
+
+`manifest.zrm` encodes canonical `version = 1` (56-byte header) whenever
+`sealed.segment_count == 0`, and canonical `version = 2` (160-byte header =
+56-byte base header + 104-byte `SealedPrefix`) whenever
+`sealed.segment_count > 0` (`decode_manifest` rejects `version = 2` with
+`sealed.segment_count == 0` so every `Manifest` has a unique byte encoding).
+Once the contiguous gap-free prefix of closed segments exceeds
+`ACTIVE_MANIFEST_MAX_SEGMENTS` (`64`), batches of `64` segments spill into
+sealed `mpage-*.zrm` pages while keeping at least the newest closed segment in
+`manifest.zrm`.
 
 ```text
-Header (56 bytes):
+Base header (56 bytes, v1 and v2):
   0..8    magic:              b"ZRAMAN01"
-  8..12   version:            u32 = 1
+  8..12   version:            u32 = 1 (sealed.segment_count == 0) or 2 (sealed.segment_count > 0)
   12..16  partition:          u32
   16..24  incarnation:        u64
   24..32  max_segment_bytes:  u64
   32..40  max_segment_age_ns: u64
-  40..44  segment_count:      u32 (bounded by MAX_MANIFEST_SEGMENTS)
+  40..44  segment_count:      u32 (inline tail segments; <= 64 after page spill, bounded by MAX_MANIFEST_SEGMENTS for v1 upgrade)
   44..48  gap_count:          u32 (bounded by MAX_MANIFEST_GAPS)
   48..56  generation:         u64 (strictly increasing per durable update)
+
+SealedPrefix extension (104 bytes, present iff version == 2, offsets 56..160):
+  56..64   sealed_segment_count:   u64 (> 0)
+  64..72   sealed_page_count:      u64 (> 0)
+  72..80   sealed_last_lsn:        u64
+  80..112  sealed_last_digest:     [u8; 32]
+  112..120 sealed_local_bytes:     u64
+  120..128 head_page_first_lsn:    u64
+  128..160 head_page_chain_digest: [u8; 32]
 
 Segment entries (segment_count × 113 bytes, strictly ascending by first_lsn):
   0..8    first_lsn:          u64
@@ -151,7 +172,7 @@ Segment entries (segment_count × 113 bytes, strictly ascending by first_lsn):
   80..112 digest:             [u8; 32]
   112     flags:              u8 (bit 0 = local, bit 1 = verified_remote; bits 2..8 must be 0)
 
-Gap span entries (gap_count × 48 bytes, strictly ascending by first_lsn, disjoint from segments):
+Gap span entries (gap_count × 48 bytes, strictly ascending by first_lsn, disjoint from sealed prefix and segments):
   0..8    first_lsn:          u64 (>= 1, inclusive)
   8..16   last_lsn:           u64 (>= first_lsn, inclusive)
   16..48  end_digest:         [u8; 32] (expected digest of segment ending at last_lsn, or [0; 32] if unknown)
@@ -159,6 +180,39 @@ Gap span entries (gap_count × 48 bytes, strictly ascending by first_lsn, disjoi
 Trailer (32 bytes):
   0..32   manifest_digest:    [u8; 32] (SHA-256 over all preceding manifest bytes)
 ```
+
+### 3.3 Sealed manifest page layout (`mpage-<first_lsn:020>-<last_lsn:020>.zrm`)
+
+Each sealed manifest page stores `1..=1,024` (`MANIFEST_PAGE_MAX_SEGMENTS`)
+contiguous closed segments (`<= 115,896` bytes). Spilled 64-segment batches
+coalesce copy-on-write into the tail sealed page until it reaches `1,024`
+entries, then start a new page.
+
+```text
+Header (152 bytes):
+  0..8     magic:                  b"ZRAMPG01"
+  8..12    version:                u32 = 1
+  12..16   partition:              u32
+  16..24   incarnation:            u64
+  24..32   first_lsn:              u64
+  32..40   last_lsn:               u64
+  40..44   segment_count:          u32 (1..=1024)
+  44..48   reserved:               u32 = 0
+  48..56   prev_page_first_lsn:    u64 (0 for genesis page starting at LSN 1)
+  56..88   prev_page_chain_digest: [u8; 32] ([0; 32] for genesis page)
+  88..120  prev_segment_digest:    [u8; 32] ([0; 32] at genesis)
+  120..152 chain_digest:           [u8; 32] (immutable SHA-256 over identity, predecessor links, and bytes 0..112 of each segment entry)
+
+Segment entries (segment_count × 113 bytes): same 113-byte layout as manifest.zrm
+
+Trailer (32 bytes):
+  0..32    file_digest:            [u8; 32] (SHA-256 over all preceding page bytes, including mutable flags)
+```
+
+Because `chain_digest` hashes only the 112 immutable bytes (`0..112`) of each
+segment entry (excluding the mutable `flags` byte), updating `verified_remote`
+or `local` on an older sealed page updates only that page's `file_digest` and
+`manifest.sealed.local_bytes` without cascading across newer sealed pages.
 
 Decoders treat every byte read from disk or from a peer as untrusted: magic,
 version, reserved flag bits, strict ordering, non-overlap, exact file length,
@@ -256,9 +310,9 @@ point leaves the segment in at least one verified location (either both remote
 and local, or remote with an unreferenced local file).
 
 **Definition of whole (`is_whole`):** an archive is whole if and only if
-`manifest.gaps` is empty and every segment in `manifest.segments` is present
-locally (`local == true`) or verified in the second copy
-(`verified_remote == true`).
+`manifest.gaps` is empty and every closed segment across both sealed
+`mpage-*.zrm` pages and active `manifest.segments` is present locally
+(`local == true`) or verified in the second copy (`verified_remote == true`).
 
 ## 7. Damage detection, gap spans, and peer repair
 
@@ -302,22 +356,32 @@ locally (`local == true`) or verified in the second copy
 
 ## 8. Crash recovery, fail-stop, and commit point
 
-- **Write sequence for closing a segment:** write trailer -> `file.sync()` ->
-  `dir.rename(part, zra)` -> `dir.sync()` -> write `manifest.tmp` ->
-  `tmp.sync()` -> `dir.rename("manifest.tmp", "manifest.zrm")` -> `dir.sync()`.
+- **Write sequence for closing a segment (and copy-on-write page spill):**
+  write trailer -> `file.sync()` -> `dir.rename(part, zra)` -> `dir.sync()` ->
+  (when active prefix exceeds 64 segments: write `mpage.tmp` -> `mpage.sync()`
+  -> `dir.rename("mpage.tmp", "mpage-<first>-<new_last>.zrm")` -> `dir.sync()`)
+  -> write `manifest.tmp` -> `tmp.sync()` ->
+  `dir.rename("manifest.tmp", "manifest.zrm")` -> `dir.sync()` -> (if a
+  coalesced page superseded `mpage-<first>-<old_last>.zrm`, remove the old page
+  file and `dir.sync()`).
 - **Fail-stop without retry:** if any write, `file.sync()`, `rename()`,
   `remove()`, or `dir.sync()` fails, the `Archive` latches `stopped` with the
   error message and refuses all subsequent mutations (`ArchiveError::Stopped`).
   A failed sync is never retried in the hope of a different answer.
   `io::ErrorKind::StorageFull` is surfaced distinctly as
   `ArchiveError::StorageFull` while still latching stopped.
-- **Reopen cleanup:** on open, leftover `*.part` and `manifest.tmp` files are
-  removed (along with any unreferenced `seg-*.zra` left behind by an interrupted
-  segment close or local eviction) and the directory is synced. If
-  `manifest.zrm` is absent while any `seg-*.zra` file exists, opening fails as
-  corrupt rather than discarding segments. Closed segments referenced by the
-  last durable `manifest.zrm` remain intact; the log replays any records after
-  `log_floor()`.
+- **Reopen validation and cleanup:** on open, `manifest.zrm` and the entire
+  linked `mpage-*.zrm` chain are decoded and verified **before** removing any
+  crash artifacts; if validation fails, `Archive::open` fails closed as
+  `ArchiveError::Corrupt` without deleting `.part` or `.tmp` files. Once
+  validation succeeds, leftover `*.part`, `manifest.tmp`, and `mpage.tmp` files
+  are removed along with any superseded `mpage-*.zrm` or unreferenced
+  `seg-*.zra` files (and any `0.3.1` v1 manifest with `> 64` inline segments
+  automatically spills into `mpage-*.zrm` pages) and the directory is synced. If
+  `manifest.zrm` is absent while any `seg-*.zra` or `mpage-*.zrm` file exists,
+  opening fails as corrupt rather than discarding segments. Closed segments
+  referenced by the last durable `manifest.zrm` remain intact; the log replays
+  any records after `log_floor()`.
 - **Commit point under memory acknowledgement:** when a group acknowledges
   commands from memory before disk sync, the archive follows only the durable
   majority commit point (`durable_commit`). It therefore never archives a

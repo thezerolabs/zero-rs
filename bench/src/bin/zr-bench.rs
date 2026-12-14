@@ -55,6 +55,8 @@
 //!          [--max-open-reads 4] [--matrix] [--path DIR]
 //! zr-bench scoped [--case all|partition|publish|catchup|archive|erasure|admit|subscribers]
 //!          [--seconds 1.0] [--partitions 4]
+//! zr-bench archive-manifest [--checkpoints 1000,100000,500000,1000000]
+//!          [--sample-closes 128] [--dir PATH]
 //! ```
 //!
 //! `--duration` is another name for `--seconds`. A run or an option that
@@ -367,6 +369,11 @@ fn main() {
             std::process::exit(zero_rs_bench::scoped::run_cli_with_allocator(
                 std::env::args().skip(2),
                 Some(&ALLOCATOR),
+            ));
+        }
+        Some("archive-manifest") => {
+            std::process::exit(zero_rs_bench::archive_manifest::run_cli(
+                std::env::args().skip(2),
             ));
         }
         _ => {}

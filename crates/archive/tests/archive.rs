@@ -10,13 +10,15 @@ use sha2::{Digest as _, Sha256};
 use zero_rs_archive::{
     Archive, ArchiveConfig, ArchiveError, ArchiveHealth, ArchiveQuota, CutPolicy, DamageKind,
     Digest, FLAG_LOCAL, FLAG_VERIFIED_REMOTE, GENESIS_DIGEST, GapSpan, HeadComparison,
-    MANIFEST_FILE, MANIFEST_GAP_LEN, MANIFEST_HEADER_LEN, MANIFEST_MAGIC, MANIFEST_SEGMENT_LEN,
-    MANIFEST_TMP, MANIFEST_TRAILER_LEN, MAX_MANIFEST_GAPS, MAX_MANIFEST_SEGMENTS, Manifest,
-    MemSecondCopy, RECORD_HEADER_LEN, SEGMENT_HEADER_LEN, SEGMENT_MAGIC, SEGMENT_OVERHEAD_LEN,
-    SEGMENT_TRAILER_LEN, SEGMENT_TRAILER_MAGIC, STREAM_READ_BUF_LEN, SecondCopy, SecondCopyKey,
-    SegmentHeader, SegmentMeta, compare_heads, decode_manifest, encode_manifest,
-    encode_record_header, encode_segment_header, encode_segment_trailer, hex_digest,
-    part_file_name, segment_file_name, verify_segment_bytes,
+    MANIFEST_FILE, MANIFEST_GAP_LEN, MANIFEST_HEADER_LEN, MANIFEST_MAGIC, MANIFEST_PAGE_TMP,
+    MANIFEST_SEGMENT_LEN, MANIFEST_TMP, MANIFEST_TRAILER_LEN, MANIFEST_V2_HEADER_LEN,
+    MANIFEST_VERSION_V2, MAX_MANIFEST_GAPS, MAX_MANIFEST_SEGMENTS, Manifest, MemSecondCopy,
+    RECORD_HEADER_LEN, SEGMENT_HEADER_LEN, SEGMENT_MAGIC, SEGMENT_OVERHEAD_LEN,
+    SEGMENT_TRAILER_LEN, SEGMENT_TRAILER_MAGIC, STREAM_READ_BUF_LEN, SealedPrefix, SecondCopy,
+    SecondCopyKey, SegmentHeader, SegmentMeta, compare_heads, decode_manifest,
+    decode_manifest_page, encode_manifest, encode_record_header, encode_segment_header,
+    encode_segment_trailer, hex_digest, manifest_page_file_name, part_file_name, segment_file_name,
+    verify_segment_bytes,
 };
 use zr_core::record::{RecordView, RecordWriter};
 use zr_core::{IdemKey, Lsn, Position, Timestamp};
@@ -925,6 +927,7 @@ fn untrusted_manifest_and_segment_decoders_reject_malformed_and_oom_inputs() {
         incarnation: 0,
         cut_policy: CutPolicy::default(),
         generation: 1,
+        sealed: SealedPrefix::default(),
         segments: vec![verified.to_meta(true, false)],
         gaps: Vec::new(),
     };
@@ -989,6 +992,7 @@ fn untrusted_manifest_and_segment_decoders_reject_malformed_and_oom_inputs() {
         incarnation: 0,
         cut_policy: CutPolicy::default(),
         generation: 1,
+        sealed: SealedPrefix::default(),
         segments: Vec::new(),
         gaps: vec![GapSpan {
             first_lsn: Lsn(1),
@@ -1820,6 +1824,7 @@ fn flush_segment_pre_io_generation_overflow_keeps_open_segment() {
         incarnation: 0,
         cut_policy: cfg.cut_policy,
         generation: u64::MAX,
+        sealed: SealedPrefix::default(),
         segments: Vec::new(),
         gaps: Vec::new(),
     };
@@ -2131,4 +2136,238 @@ fn reconcile_log_first_discards_open_part_coalesces_trailing_gap_and_installs_st
         .expect("backfill seg2");
     assert!(backup.is_whole());
     assert!(backup.verify_archive(None::<&MemSecondCopy>).is_ok());
+}
+
+#[test]
+fn paged_manifest_upgrades_one_million_v1_archive_and_exceeds_one_million_segments_with_bounded_manifest()
+ {
+    let disk = SimDisk::new(77, SimClock::new(0));
+    disk.set_faults(Faults {
+        latency: (0, 0),
+        ..Faults::default()
+    });
+    let dir = disk.dir("million");
+    // 132 overhead + (20 + 8) = 160 B exact 1-record segment.
+    let cut = CutPolicy {
+        max_segment_bytes: 160,
+        max_segment_age_ns: 0,
+    };
+    let cfg = ArchiveConfig::new(3, 11, cut, 64 << 20);
+
+    // Build a valid 0.3.1 v1 manifest at the old 1,000,000-segment hard ceiling
+    // (evicted verified-remote history) so opening and appending past 1,000,000
+    // exercises both v1 -> v2 paged upgrade and > 1,000,000 segment operation.
+    let base_count = MAX_MANIFEST_SEGMENTS;
+    let mut segments = Vec::with_capacity(base_count);
+    let mut prev_digest = GENESIS_DIGEST;
+    for i in 1..=(base_count as u64) {
+        let mut digest = [0u8; 32];
+        digest[0..8].copy_from_slice(&i.to_le_bytes());
+        digest[8..16].copy_from_slice(&i.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes());
+        digest[31] = 0xA5;
+        segments.push(SegmentMeta {
+            first_lsn: Lsn(i),
+            last_lsn: Lsn(i),
+            record_count: 1,
+            byte_len: 160,
+            first_timestamp: Timestamp(10_000 + i),
+            last_timestamp: Timestamp(10_000 + i),
+            prev_digest,
+            digest,
+            local: false,
+            verified_remote: true,
+        });
+        prev_digest = digest;
+    }
+    let v1_manifest = Manifest {
+        partition: 3,
+        incarnation: 11,
+        cut_policy: cut,
+        generation: base_count as u64,
+        sealed: SealedPrefix::default(),
+        segments,
+        gaps: Vec::new(),
+    };
+    let v1_bytes = encode_manifest(&v1_manifest).expect("encode 1M v1 manifest");
+    let mut mf = dir.create(MANIFEST_FILE).expect("create v1 manifest");
+    mf.write_at(0, &v1_bytes).expect("write v1 manifest");
+    mf.sync().expect("sync v1 manifest");
+    drop(mf);
+    dir.sync().expect("sync dir");
+
+    let mut archive = Archive::open(Arc::clone(&dir), cfg).expect("open 1M v1 archive");
+    assert_eq!(archive.head().segment_count, base_count);
+
+    // Append 150 more 1-record segments past 1,000,000 -> total 1,000,150 segments!
+    let extra = 150u64;
+    let remote = MemSecondCopy::new();
+    for offset in 1..=extra {
+        let lsn = (base_count as u64) + offset;
+        let closed = archive
+            .append(Lsn(lsn), Timestamp(10_000 + lsn), &lsn.to_le_bytes())
+            .expect("append past 1,000,000 segments");
+        assert_eq!(closed, 1);
+    }
+
+    let expected_total = base_count + (extra as usize);
+    assert!(expected_total > 1_000_000);
+    assert_eq!(archive.head().segment_count, expected_total);
+    assert_eq!(archive.head().last_lsn, Lsn(expected_total as u64));
+    assert!(archive.is_whole());
+
+    // Active `manifest.zrm` must stay bounded <= 8 KiB instead of rewriting 113+ MiB!
+    let active_len = dir
+        .open(MANIFEST_FILE)
+        .expect("open active manifest")
+        .len()
+        .expect("active manifest len");
+    assert!(
+        active_len <= 8 * 1024,
+        "active manifest.zrm must stay <= 8 KiB, got {active_len} bytes"
+    );
+
+    // Upload and evict a segment that has already spilled into a sealed manifest page
+    // (`base_count + 1`, since 150 > 64 active tail entries) and verify local_bytes accounting.
+    let spilled_lsn = Lsn((base_count as u64) + 1);
+    archive
+        .copy_and_verify(spilled_lsn, &remote)
+        .expect("copy_and_verify spilled segment");
+    let freed = archive
+        .evict_local(spilled_lsn)
+        .expect("evict_local spilled segment");
+    assert_eq!(freed, 160);
+    assert_eq!(archive.local_bytes(), (extra - 1) * 160);
+
+    // Reopen from disk, verify full 1,000,150-segment chain, and restore tail records
+    // (including re-reading the evicted spilled segment from `remote`).
+    drop(archive);
+    let reopened = Archive::open(Arc::clone(&dir), cfg).expect("reopen >1M paged archive");
+    assert_eq!(reopened.head().segment_count, expected_total);
+    assert_eq!(reopened.local_bytes(), (extra - 1) * 160);
+    assert!(reopened.is_whole());
+
+    let report = reopened.verify_archive(None::<&MemSecondCopy>);
+    assert!(report.is_ok(), "verify report failed: {:?}", report.damage);
+    assert_eq!(report.segments_checked, (extra - 1) as usize);
+    assert_eq!(report.remote_only_unchecked, base_count + 1);
+
+    let restored = reopened
+        .restore_records(spilled_lsn, Some(&remote))
+        .expect("restore tail across sealed page and active manifest");
+    assert_eq!(restored.len(), extra as usize);
+    assert_eq!(restored[0].position.lsn, spilled_lsn);
+    assert_eq!(
+        restored.last().unwrap().position.lsn,
+        Lsn(expected_total as u64)
+    );
+}
+
+#[test]
+fn two_tier_paged_manifest_rolls_over_pages_survives_mid_coalesce_leftovers_and_flags_page_damage()
+{
+    let clock = SimClock::new(0);
+    let disk = SimDisk::new(81, clock);
+    let dir = disk.dir("paged-rollover");
+    let cut = CutPolicy {
+        max_segment_bytes: 160,
+        max_segment_age_ns: 0,
+    };
+    let cfg = ArchiveConfig::new(5, 21, cut, 64 << 20);
+
+    // Canonical encoding invariant: v2 header with `sealed.segment_count == 0` must be rejected.
+    let mut non_canonical_v2 = vec![0u8; MANIFEST_V2_HEADER_LEN + MANIFEST_TRAILER_LEN];
+    non_canonical_v2[0..8].copy_from_slice(&MANIFEST_MAGIC);
+    non_canonical_v2[8..12].copy_from_slice(&MANIFEST_VERSION_V2.to_le_bytes());
+    non_canonical_v2[24..32].copy_from_slice(&160u64.to_le_bytes());
+    let body_end = non_canonical_v2.len() - MANIFEST_TRAILER_LEN;
+    let digest: Digest = Sha256::digest(&non_canonical_v2[..body_end]).into();
+    non_canonical_v2[body_end..].copy_from_slice(&digest);
+    assert!(matches!(
+        decode_manifest(&non_canonical_v2),
+        Err(ArchiveError::Corrupt(_))
+    ));
+
+    // Append 2,180 1-record segments from scratch -> rolls over two 1,024-entry sealed pages
+    // (`1..=1024`, `1025..=2048`), coalesces a third sealed page (`2049..=2176`), and keeps a
+    // small active tail (`2177..=2180`) in `manifest.zrm`.
+    let mut archive = Archive::open(Arc::clone(&dir), cfg).expect("open empty archive");
+    let total = 2_180u64;
+    for lsn in 1..=total {
+        let closed = archive
+            .append(Lsn(lsn), Timestamp(5_000 + lsn), &lsn.to_le_bytes())
+            .expect("append segment");
+        assert_eq!(closed, 1);
+    }
+    assert_eq!(archive.head().segment_count, total as usize);
+    assert_eq!(archive.sealed_pages().len(), 3);
+    assert_eq!(archive.sealed_pages()[0].first_lsn, Lsn(1));
+    assert_eq!(archive.sealed_pages()[0].last_lsn, Lsn(1_024));
+    assert_eq!(archive.sealed_pages()[1].first_lsn, Lsn(1_025));
+    assert_eq!(archive.sealed_pages()[1].last_lsn, Lsn(2_048));
+    assert_eq!(archive.sealed_pages()[2].first_lsn, Lsn(2_049));
+
+    let page0_name = archive.sealed_pages()[0].file_name.clone();
+    let page0_bytes = read_raw_file(dir.as_ref(), &page0_name);
+    let decoded_page0 = decode_manifest_page(&page0_bytes).expect("decode sealed page 0");
+    assert_eq!(decoded_page0.segments.len(), 1_024);
+
+    // An already-open archive's `verify_archive` must catch bit-rot inside a sealed page.
+    flip_file_bit(dir.as_ref(), &page0_name, 32, 0x01);
+    let bad_report = archive.verify_archive(None::<&MemSecondCopy>);
+    assert!(!bad_report.is_ok());
+    assert!(
+        bad_report
+            .damage
+            .iter()
+            .any(|d| d.kind == DamageKind::Corrupt),
+        "expected Corrupt damage on corrupt mpage, got {:?}",
+        bad_report.damage
+    );
+    drop(archive);
+
+    // `Archive::open` on a directory with a corrupt `mpage-*.zrm` must fail closed BEFORE
+    // deleting `.part`, `manifest.tmp`, or `mpage.tmp` crash artifacts.
+    let staged_part = part_file_name(Lsn(total + 1));
+    for temp_name in [staged_part.as_str(), MANIFEST_TMP, MANIFEST_PAGE_TMP] {
+        let mut tf = dir.create(temp_name).expect("create staging file");
+        tf.write_at(0, b"preserve-on-failed-open").expect("write");
+        tf.sync().expect("sync");
+    }
+    assert!(matches!(
+        Archive::open(Arc::clone(&dir), cfg),
+        Err(ArchiveError::Corrupt(_))
+    ));
+    for temp_name in [staged_part.as_str(), MANIFEST_TMP, MANIFEST_PAGE_TMP] {
+        assert!(
+            dir.exists(temp_name).expect("exists"),
+            "{temp_name} must be preserved when Archive::open fails"
+        );
+    }
+
+    // Restore valid `page0_bytes` and also plant a superseded pre-coalesce page file
+    // (`mpage-00000000000000002049-00000000000000002112.zrm`); `Archive::open` must succeed,
+    // sweep both `mpage.tmp` and the superseded page file, and restore cleanly from page 2.
+    overwrite_raw_file(dir.as_ref(), &page0_name, &page0_bytes);
+    let superseded_page = manifest_page_file_name(Lsn(2_049), Lsn(2_112));
+    {
+        let mut sf = dir
+            .create(&superseded_page)
+            .expect("create superseded page");
+        sf.write_at(0, b"stale-coalesced-page").expect("write");
+        sf.sync().expect("sync");
+    }
+    dir.sync().expect("sync dir");
+
+    let reopened = Archive::open(Arc::clone(&dir), cfg).expect("reopen clean paged archive");
+    assert!(!dir.exists(MANIFEST_PAGE_TMP).expect("exists"));
+    assert!(!dir.exists(&superseded_page).expect("exists"));
+    let clean_report = reopened.verify_archive(None::<&MemSecondCopy>);
+    assert!(clean_report.is_ok(), "{:?}", clean_report.damage);
+
+    let restored = reopened
+        .restore_records(Lsn(1_500), None::<&MemSecondCopy>)
+        .expect("restore from middle of sealed page 2");
+    assert_eq!(restored.len(), (total - 1_500 + 1) as usize);
+    assert_eq!(restored[0].position.lsn, Lsn(1_500));
+    assert_eq!(restored.last().unwrap().position.lsn, Lsn(total));
 }

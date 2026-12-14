@@ -15,6 +15,7 @@
 //! - `2`: invalid command line.
 //! - `3`: filesystem I/O error opening directories or writing/syncing output.
 
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
@@ -24,10 +25,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use zr_archive::{
     ArchiveError, ArchiveHead, DamageKind, DamageSpan, GENESIS_DIGEST, HeadComparison,
-    MANIFEST_FILE, MANIFEST_TMP, MAX_MANIFEST_BYTES, Manifest, PART_EXT, RECORD_HEADER_LEN,
-    SEGMENT_EXT, SEGMENT_PREFIX, STREAM_READ_BUF_LEN, SegmentMeta, VerifiedSegment, compare_heads,
-    decode_manifest, encode_record_header, hex_digest, read_segment_records_from_file,
-    segment_file_name, verify_segment_file,
+    MANIFEST_FILE, MANIFEST_PAGE_TMP, MANIFEST_TMP, MAX_MANIFEST_BYTES, Manifest, PART_EXT,
+    RECORD_HEADER_LEN, SEGMENT_EXT, SEGMENT_PREFIX, STREAM_READ_BUF_LEN, SegmentMeta,
+    VerifiedSegment, compare_heads, decode_manifest, encode_record_header, hex_digest,
+    parse_manifest_page_file_name, read_dir_manifest_page, read_segment_records_from_file,
+    segment_file_name, verify_dir_manifest_pages, verify_segment_file,
 };
 use zr_core::{Lsn, PartitionId};
 use zr_io::{Dir, File, ReadOnlyDir};
@@ -595,23 +597,36 @@ fn parse_segment_file_name(name: &str) -> Option<Lsn> {
 }
 
 fn manifest_head(manifest: &Manifest) -> ArchiveHead {
-    let (last_lsn, digest) = manifest
-        .segments
-        .last()
-        .map_or((Lsn::ZERO, GENESIS_DIGEST), |s| (s.last_lsn, s.digest));
+    let (last_lsn, digest) = manifest.segments.last().map_or(
+        (manifest.sealed.last_lsn, manifest.sealed.last_digest),
+        |s| (s.last_lsn, s.digest),
+    );
+    let segment_count = usize::try_from(manifest.total_segment_count()).unwrap_or(usize::MAX);
     ArchiveHead {
         partition: manifest.partition,
         incarnation: manifest.incarnation,
         last_lsn,
         digest,
         is_whole: manifest.is_whole(),
-        segment_count: manifest.segments.len(),
+        segment_count,
         gap_count: manifest.gaps.len(),
     }
 }
 
 fn manifest_log_floor(manifest: &Manifest) -> Lsn {
-    manifest.segments.last().map_or(Lsn::ZERO, |s| s.last_lsn)
+    manifest
+        .segments
+        .last()
+        .map_or(manifest.sealed.last_lsn, |s| s.last_lsn)
+}
+
+fn classify_load_archive_err(err: ArchiveError) -> LoadError {
+    match err {
+        ArchiveError::Io(io_err) | ArchiveError::StorageFull(io_err) => {
+            LoadError::Io(io_err.to_string())
+        }
+        other => LoadError::Corrupt(other.to_string()),
+    }
 }
 
 fn run_verify(cfg: &VerifyArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
@@ -664,22 +679,15 @@ fn run_verify(cfg: &VerifyArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32
         return EXIT_UNWELL;
     }
 
-    let mut orphans = Vec::new();
-    let mut staging_files = Vec::new();
-    for name in &handle.entries {
-        if name == MANIFEST_TMP || name.ends_with(PART_EXT) {
-            staging_files.push(name.clone());
-        } else if let Some(first_lsn) = parse_segment_file_name(name) {
-            let referenced_local = manifest
-                .segments
-                .binary_search_by_key(&first_lsn, |s| s.first_lsn)
-                .ok()
-                .is_some_and(|idx| manifest.segments[idx].local);
-            if !referenced_local {
-                orphans.push(name.clone());
-            }
+    let page_refs = match verify_dir_manifest_pages(handle.dir.as_ref(), &handle.entries, &manifest)
+    {
+        Ok(refs) => refs,
+        Err(page_err) => {
+            let load_err = classify_load_archive_err(page_err);
+            let _ = writeln!(err, "error: {}", load_err.message());
+            return load_err.exit_code();
         }
-    }
+    };
 
     let mut damage = Vec::new();
     for gap in &manifest.gaps {
@@ -695,86 +703,71 @@ fn run_verify(cfg: &VerifyArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32
     let mut bytes_checked = 0u64;
     let mut remote_only_unchecked = 0usize;
     let mut prev_seg: Option<SegmentMeta> = None;
+    let mut local_sealed_lsns: Vec<Lsn> = Vec::new();
+
+    for page_ref in &page_refs {
+        let page = match read_dir_manifest_page(handle.dir.as_ref(), page_ref, &manifest) {
+            Ok(p) => p,
+            Err(page_err) => {
+                let load_err = classify_load_archive_err(page_err);
+                let _ = writeln!(err, "error: {}", load_err.message());
+                return load_err.exit_code();
+            }
+        };
+        for &meta in &page.segments {
+            if meta.local {
+                local_sealed_lsns.push(meta.first_lsn);
+            }
+            verify_cli_segment_meta(
+                handle.dir.as_ref(),
+                &manifest,
+                meta,
+                &mut prev_seg,
+                &mut segments_checked,
+                &mut bytes_checked,
+                &mut remote_only_unchecked,
+                &mut damage,
+            );
+        }
+    }
 
     for &meta in &manifest.segments {
-        if meta.first_lsn == Lsn(1) && meta.prev_digest != GENESIS_DIGEST {
-            damage.push(DamageSpan {
-                first_lsn: meta.first_lsn,
-                last_lsn: meta.last_lsn,
-                kind: DamageKind::BrokenChain,
-                detail: "genesis segment manifest prev_digest is non-zero".into(),
-            });
-        } else if let Some(prev) = prev_seg
-            && prev.last_lsn.0.checked_add(1) == Some(meta.first_lsn.0)
-            && meta.prev_digest != prev.digest
-        {
-            damage.push(DamageSpan {
-                first_lsn: meta.first_lsn,
-                last_lsn: meta.last_lsn,
-                kind: DamageKind::BrokenChain,
-                detail: format!(
-                    "manifest prev_digest at LSN {} does not equal predecessor digest ending at {}",
-                    meta.first_lsn, prev.last_lsn
-                ),
-            });
-        }
+        verify_cli_segment_meta(
+            handle.dir.as_ref(),
+            &manifest,
+            meta,
+            &mut prev_seg,
+            &mut segments_checked,
+            &mut bytes_checked,
+            &mut remote_only_unchecked,
+            &mut damage,
+        );
+    }
 
-        if meta.local {
-            let name = segment_file_name(meta.first_lsn);
-            match handle.dir.open(&name) {
-                Ok(file) => {
-                    match verify_segment_file(
-                        file.as_ref(),
-                        Some(manifest.partition),
-                        Some(manifest.incarnation),
-                    ) {
-                        Ok(verified) => {
-                            if let Some(span) =
-                                check_verified_against_meta(&meta, prev_seg.as_ref(), &verified)
-                            {
-                                damage.push(span);
-                            } else {
-                                segments_checked += 1;
-                                bytes_checked = bytes_checked.saturating_add(meta.byte_len);
-                            }
-                        }
-                        Err(verify_err) => {
-                            damage.push(classify_verify_error(&meta, verify_err));
-                        }
-                    }
-                }
-                Err(open_err) if open_err.kind() == io::ErrorKind::NotFound => {
-                    damage.push(DamageSpan {
-                        first_lsn: meta.first_lsn,
-                        last_lsn: meta.last_lsn,
-                        kind: DamageKind::MissingLocal,
-                        detail: format!("local segment file {name} is missing"),
-                    });
-                }
-                Err(open_err) => {
-                    damage.push(DamageSpan {
-                        first_lsn: meta.first_lsn,
-                        last_lsn: meta.last_lsn,
-                        kind: DamageKind::IoError,
-                        detail: format!("failed opening {name}: {open_err}"),
-                    });
-                }
+    let referenced_pages: BTreeSet<&str> = page_refs.iter().map(|p| p.file_name.as_str()).collect();
+    let mut orphans = Vec::new();
+    let mut staging_files = Vec::new();
+    for name in &handle.entries {
+        if name == MANIFEST_TMP || name == MANIFEST_PAGE_TMP || name.ends_with(PART_EXT) {
+            staging_files.push(name.clone());
+        } else if parse_manifest_page_file_name(name).is_some() {
+            if !referenced_pages.contains(name.as_str()) {
+                orphans.push(name.clone());
             }
-        } else if meta.verified_remote {
-            remote_only_unchecked += 1;
-        } else {
-            damage.push(DamageSpan {
-                first_lsn: meta.first_lsn,
-                last_lsn: meta.last_lsn,
-                kind: DamageKind::Lost,
-                detail: format!(
-                    "segment {}..={} has neither a local copy nor a verified second copy",
-                    meta.first_lsn, meta.last_lsn
-                ),
-            });
+        } else if let Some(first_lsn) = parse_segment_file_name(name) {
+            let referenced_local = if first_lsn <= manifest.sealed.last_lsn {
+                local_sealed_lsns.binary_search(&first_lsn).is_ok()
+            } else {
+                manifest
+                    .segments
+                    .binary_search_by_key(&first_lsn, |s| s.first_lsn)
+                    .ok()
+                    .is_some_and(|idx| manifest.segments[idx].local)
+            };
+            if !referenced_local {
+                orphans.push(name.clone());
+            }
         }
-
-        prev_seg = Some(meta);
     }
 
     damage.sort_by_key(|span| (span.first_lsn, span.last_lsn));
@@ -805,6 +798,97 @@ fn run_verify(cfg: &VerifyArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32
     }
 
     if summary.ok { EXIT_OK } else { EXIT_UNWELL }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_cli_segment_meta(
+    dir: &dyn Dir,
+    manifest: &Manifest,
+    meta: SegmentMeta,
+    prev_seg: &mut Option<SegmentMeta>,
+    segments_checked: &mut usize,
+    bytes_checked: &mut u64,
+    remote_only_unchecked: &mut usize,
+    damage: &mut Vec<DamageSpan>,
+) {
+    if meta.first_lsn == Lsn(1) && meta.prev_digest != GENESIS_DIGEST {
+        damage.push(DamageSpan {
+            first_lsn: meta.first_lsn,
+            last_lsn: meta.last_lsn,
+            kind: DamageKind::BrokenChain,
+            detail: "genesis segment manifest prev_digest is non-zero".into(),
+        });
+    } else if let Some(prev) = *prev_seg
+        && prev.last_lsn.0.checked_add(1) == Some(meta.first_lsn.0)
+        && meta.prev_digest != prev.digest
+    {
+        damage.push(DamageSpan {
+            first_lsn: meta.first_lsn,
+            last_lsn: meta.last_lsn,
+            kind: DamageKind::BrokenChain,
+            detail: format!(
+                "manifest prev_digest at LSN {} does not equal predecessor digest ending at {}",
+                meta.first_lsn, prev.last_lsn
+            ),
+        });
+    }
+
+    if meta.local {
+        let name = segment_file_name(meta.first_lsn);
+        match dir.open(&name) {
+            Ok(file) => {
+                match verify_segment_file(
+                    file.as_ref(),
+                    Some(manifest.partition),
+                    Some(manifest.incarnation),
+                ) {
+                    Ok(verified) => {
+                        if let Some(span) =
+                            check_verified_against_meta(&meta, prev_seg.as_ref(), &verified)
+                        {
+                            damage.push(span);
+                        } else {
+                            *segments_checked += 1;
+                            *bytes_checked = bytes_checked.saturating_add(meta.byte_len);
+                        }
+                    }
+                    Err(verify_err) => {
+                        damage.push(classify_verify_error(&meta, verify_err));
+                    }
+                }
+            }
+            Err(open_err) if open_err.kind() == io::ErrorKind::NotFound => {
+                damage.push(DamageSpan {
+                    first_lsn: meta.first_lsn,
+                    last_lsn: meta.last_lsn,
+                    kind: DamageKind::MissingLocal,
+                    detail: format!("local segment file {name} is missing"),
+                });
+            }
+            Err(open_err) => {
+                damage.push(DamageSpan {
+                    first_lsn: meta.first_lsn,
+                    last_lsn: meta.last_lsn,
+                    kind: DamageKind::IoError,
+                    detail: format!("failed opening {name}: {open_err}"),
+                });
+            }
+        }
+    } else if meta.verified_remote {
+        *remote_only_unchecked += 1;
+    } else {
+        damage.push(DamageSpan {
+            first_lsn: meta.first_lsn,
+            last_lsn: meta.last_lsn,
+            kind: DamageKind::Lost,
+            detail: format!(
+                "segment {}..={} has neither a local copy nor a verified second copy",
+                meta.first_lsn, meta.last_lsn
+            ),
+        });
+    }
+
+    *prev_seg = Some(meta);
 }
 
 fn check_verified_against_meta(
@@ -1151,6 +1235,16 @@ fn run_restore(cfg: &RestoreArgs, out: &mut dyn Write, err: &mut dyn Write) -> i
         }
     };
 
+    let page_refs = match verify_dir_manifest_pages(handle.dir.as_ref(), &handle.entries, &manifest)
+    {
+        Ok(refs) => refs,
+        Err(page_err) => {
+            let load_err = classify_load_archive_err(page_err);
+            let _ = writeln!(err, "error: {}", load_err.message());
+            return load_err.exit_code();
+        }
+    };
+
     if let Some(gap) = manifest
         .gaps
         .iter()
@@ -1166,25 +1260,27 @@ fn run_restore(cfg: &RestoreArgs, out: &mut dyn Write, err: &mut dyn Write) -> i
 
     let mut selected = Vec::new();
     let mut prev_chain: Option<(Lsn, [u8; 32])> = None;
-    for &meta in &manifest.segments {
+
+    let mut collect_meta = |meta: SegmentMeta| -> Result<bool, (i32, String)> {
         if meta.last_lsn < cfg.from {
-            continue;
+            return Ok(true);
         }
         if let Some(end) = cfg.to
             && meta.first_lsn > end
         {
-            break;
+            return Ok(false);
         }
         if let Some((prev_last, prev_digest)) = prev_chain
             && (prev_last.0.checked_add(1) != Some(meta.first_lsn.0)
                 || meta.prev_digest != prev_digest)
         {
-            let _ = writeln!(
-                err,
-                "error: broken archive chain before segment at LSN {}",
-                meta.first_lsn
-            );
-            return EXIT_UNWELL;
+            return Err((
+                EXIT_UNWELL,
+                format!(
+                    "broken archive chain before segment at LSN {}",
+                    meta.first_lsn
+                ),
+            ));
         }
         if !meta.local {
             let reason = if meta.verified_remote {
@@ -1192,15 +1288,56 @@ fn run_restore(cfg: &RestoreArgs, out: &mut dyn Write, err: &mut dyn Write) -> i
             } else {
                 "neither local nor verified in second copy"
             };
-            let _ = writeln!(
-                err,
-                "error: segment {}..={} is {reason}",
-                meta.first_lsn, meta.last_lsn
-            );
-            return EXIT_UNWELL;
+            return Err((
+                EXIT_UNWELL,
+                format!("segment {}..={} is {reason}", meta.first_lsn, meta.last_lsn),
+            ));
         }
         prev_chain = Some((meta.last_lsn, meta.digest));
         selected.push(meta);
+        Ok(true)
+    };
+
+    if cfg.from <= manifest.sealed.last_lsn {
+        let start_page = page_refs.partition_point(|p| p.last_lsn < cfg.from);
+        for page_ref in &page_refs[start_page..] {
+            if let Some(end) = cfg.to
+                && page_ref.first_lsn > end
+            {
+                break;
+            }
+            let page = match read_dir_manifest_page(handle.dir.as_ref(), page_ref, &manifest) {
+                Ok(p) => p,
+                Err(page_err) => {
+                    let load_err = classify_load_archive_err(page_err);
+                    let _ = writeln!(err, "error: {}", load_err.message());
+                    return load_err.exit_code();
+                }
+            };
+            let start_seg = page.segments.partition_point(|s| s.last_lsn < cfg.from);
+            for &meta in &page.segments[start_seg..] {
+                match collect_meta(meta) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err((code, msg)) => {
+                        let _ = writeln!(err, "error: {msg}");
+                        return code;
+                    }
+                }
+            }
+        }
+    }
+
+    let start_inline = manifest.segments.partition_point(|s| s.last_lsn < cfg.from);
+    for &meta in &manifest.segments[start_inline..] {
+        match collect_meta(meta) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err((code, msg)) => {
+                let _ = writeln!(err, "error: {msg}");
+                return code;
+            }
+        }
     }
 
     let (parent_dir, tmp_file, mut guard) = match create_temp_output(&cfg.out) {

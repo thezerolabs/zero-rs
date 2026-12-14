@@ -42,22 +42,28 @@ mod quota;
 mod remote;
 
 pub use archive::{
-    Archive, ArchiveConfig, ArchiveHead, DamageKind, DamageSpan, HeadComparison, VerifyReport,
-    compare_heads,
+    Archive, ArchiveConfig, ArchiveHead, DamageKind, DamageSpan, HeadComparison, VerifiedPageRef,
+    VerifyReport, compare_heads, read_dir_manifest_page, verify_dir_manifest_pages,
 };
 pub use error::ArchiveError;
 pub use format::{
-    ArchivedRecord, CutPolicy, DEFAULT_MAX_SEGMENT_AGE_NS, DEFAULT_MAX_SEGMENT_BYTES, Digest,
-    FLAG_LOCAL, FLAG_VERIFIED_REMOTE, GENESIS_DIGEST, GapSpan, MANIFEST_FILE, MANIFEST_GAP_LEN,
-    MANIFEST_HEADER_LEN, MANIFEST_MAGIC, MANIFEST_SEGMENT_LEN, MANIFEST_TMP, MANIFEST_TRAILER_LEN,
-    MANIFEST_VERSION, MAX_MANIFEST_BYTES, MAX_MANIFEST_GAPS, MAX_MANIFEST_SEGMENTS,
-    MAX_RECORD_BYTES, MIN_SEGMENT_LEN, Manifest, PART_EXT, RECORD_HEADER_LEN, SEGMENT_EXT,
+    ACTIVE_MANIFEST_MAX_SEGMENTS, ArchivedRecord, CutPolicy, DEFAULT_MAX_SEGMENT_AGE_NS,
+    DEFAULT_MAX_SEGMENT_BYTES, Digest, FLAG_LOCAL, FLAG_VERIFIED_REMOTE, GENESIS_DIGEST, GapSpan,
+    MANIFEST_FILE, MANIFEST_GAP_LEN, MANIFEST_HEADER_LEN, MANIFEST_MAGIC, MANIFEST_PAGE_EXT,
+    MANIFEST_PAGE_HEADER_LEN, MANIFEST_PAGE_MAGIC, MANIFEST_PAGE_MAX_SEGMENTS,
+    MANIFEST_PAGE_PREFIX, MANIFEST_PAGE_TMP, MANIFEST_PAGE_TRAILER_LEN, MANIFEST_PAGE_VERSION,
+    MANIFEST_SEALED_PREFIX_LEN, MANIFEST_SEGMENT_LEN, MANIFEST_TMP, MANIFEST_TRAILER_LEN,
+    MANIFEST_V2_HEADER_LEN, MANIFEST_VERSION, MANIFEST_VERSION_V2, MAX_MANIFEST_BYTES,
+    MAX_MANIFEST_GAPS, MAX_MANIFEST_PAGE_BYTES, MAX_MANIFEST_SEGMENTS, MAX_RECORD_BYTES,
+    MIN_SEGMENT_LEN, Manifest, ManifestPage, PART_EXT, RECORD_HEADER_LEN, SEGMENT_EXT,
     SEGMENT_HEADER_LEN, SEGMENT_MAGIC, SEGMENT_OVERHEAD_LEN, SEGMENT_PREFIX, SEGMENT_TRAILER_LEN,
-    SEGMENT_TRAILER_MAGIC, SEGMENT_VERSION, STREAM_READ_BUF_LEN, SegmentHeader, SegmentMeta,
-    SegmentTrailer, VerifiedSegment, decode_manifest, decode_segment_header,
-    decode_segment_trailer, encode_manifest, encode_record_header, encode_segment_header,
-    encode_segment_trailer, hex_digest, part_file_name, read_segment_records_from_bytes,
-    read_segment_records_from_file, segment_file_name, verify_segment_bytes, verify_segment_file,
+    SEGMENT_TRAILER_MAGIC, SEGMENT_VERSION, STREAM_READ_BUF_LEN, SealedPrefix, SegmentHeader,
+    SegmentMeta, SegmentTrailer, VerifiedSegment, compute_manifest_page_chain_digest,
+    decode_manifest, decode_manifest_page, decode_segment_header, decode_segment_trailer,
+    encode_manifest, encode_manifest_page, encode_record_header, encode_segment_header,
+    encode_segment_trailer, hex_digest, manifest_page_file_name, parse_manifest_page_file_name,
+    part_file_name, read_segment_records_from_bytes, read_segment_records_from_file,
+    segment_file_name, verify_segment_bytes, verify_segment_file,
 };
 pub use quota::{ArchiveHealth, ArchiveQuota, DEGRADED_PERCENT, FULL_PERCENT};
 pub use remote::{MemSecondCopy, SecondCopy, SecondCopyKey};

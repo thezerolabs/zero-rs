@@ -692,7 +692,7 @@ commands require default feature `dir` and reject HTTP/TLS options (exit `2`).
 | `restore` | `<BACKUP> <DST>` | Verifies manifest/SHA-256, restores fresh directory, reseals replica superblocks with `recovering = true`. |
 | `drop-prepared-above-gap` | `<DIR>`, `--partition <N>` (when `<DIR>` is a node root with `partitions`) | Removes all-zero prepared WAL segments left strictly above a gap by an earlier 0.2.0 build. |
 | `view` | `status \| check \| backup \| restore \| put-run \| rebuild <DIR> ...` | Offline inspection, checksum/chain-hash verification (`--clear-mark`), hard-linked backup, repair paths `(a)`/`(b)`/`(b')`/`(c)`/`(d)`, and rebuild of stopped `DiskViewStore` directories. |
-| `archive` | `verify \| head \| compare \| restore ...` | Strictly read-only inspection, SHA-256 chain verification, head comparison, and verified record-stream restore of partition archive directories. |
+| `archive` | `verify \| head \| compare \| restore ...` | Strictly read-only inspection, `manifest.zrm` + `mpage-*.zrm` SHA-256 chain verification, head comparison, and verified record-stream restore of partition archive directories. |
 | `members` | `--addr <admin> [<partition>]` | Calls `GET /admin/members/<partition>` (or lists all partitions from `GET /admin/node`) to show epochs, members, pending changes, and learners. |
 | `add` | `<partition> <node> --at <new-admin> [--peer <addr>] [--client <addr>] [--admin-addr <addr>] [--hold <dur>] [--no-wait] [--yes]` | Joins a learner on `<node>` and commits an `add` membership change via `/admin/members/join` and `/admin/members/change`. |
 | `remove` | `<partition> <node> [--stint <u64>] [--at <learner-admin>] [--hold <dur>] [--no-wait] [--yes]` | Removes a voting member (or drops a learner) from `<partition>`; requires `--yes` when fault tolerance drops. |
@@ -966,8 +966,12 @@ on the same partition. A panicking follower enters exponential back-off
    - `stalled:`: either `poll_from_log` hit a non-transient log reader error or
      pending gap/segment repairs remained unhealed after trying all reachable
      peers and any configured `SecondCopy`. Verify peer connectivity and
-     `SecondCopy` availability, or run `zr-ctl archive verify <DIR>`; the entry
-     clears automatically once polling or peer/second-copy repair advances.
+     `SecondCopy` availability, or run `zr-ctl archive verify --dir <DIR>` (which
+     verifies `manifest.zrm`, all sealed `mpage-*.zrm` pages, and local `.zra`
+     segments read-only; periodic 7-day scrubs likewise verify local segments and
+     `mpage-*.zrm` pages by default unless `ArchiveFollowerConfig::with_scrub_remote(true)`
+     is enabled); the entry clears automatically once polling or peer/second-copy
+     repair advances.
    - `stopped:`: a local archive disk write, sync, rename, or remove failed and
      latched the partition archive fail-stop; inspect storage health and free
      space before restarting the node.

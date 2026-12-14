@@ -101,3 +101,6 @@ opt-level = 1
 
 [profile.test.package.zero-rs-engine]
 opt-level = 1
+
+[profile.test.package.zero-rs-archive]
+opt-level = 1
