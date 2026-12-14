@@ -62,9 +62,9 @@ const WIRE_VERSIONS_MAGIC: [u8; 4] = *b"ZRWV";
 /// `active_wire_ver` + 4-byte CRC-32C.
 const WIRE_VERSIONS_LEN: usize = 12;
 /// Where the record of the secret of a replica's log in segments lies in
-/// the carried area (bytes 2192..2208 of a copy, D-L5A-2), after the wire
+/// the carried area (bytes 2192..2208 of a copy, D602), after the wire
 /// versions at 2048..2060. The give-up record, which no code writes yet, is
-/// placed after it, at 2208..2352 (D-L5B-6).
+/// placed after it, at 2208..2352 (D631).
 const SEGMENT_SECRET_AT: usize = 2192 - CARRIED_AT;
 /// Magic prefix of the record of the secret of a replica's log in segments.
 const SEGMENT_SECRET_MAGIC: [u8; 4] = *b"ZRSS";
@@ -1272,7 +1272,7 @@ impl Superblock {
 
     /// The secret of the replica's log in segments that the copy taken
     /// records, or `None` where it records none: a superblock written by a
-    /// build without the record, or made again (D-L5A-2).
+    /// build without the record, or made again (D602).
     pub fn segment_secret(&self) -> Option<LogSecret> {
         decode_segment_secret(&self.inner.carried)
     }
@@ -1944,7 +1944,7 @@ pub fn read_superblock_wire_versions(dir: &dyn Dir) -> io::Result<Option<Superbl
 /// Reads the secret of the replica's log in segments from the
 /// highest-generation whole copy of the superblock in `dir`, without
 /// changing any file. `Ok(None)` when no copy is whole or the copy taken
-/// records no secret (D-L5A-2).
+/// records no secret (D602).
 pub fn read_superblock_segment_secret(dir: &dyn Dir) -> io::Result<Option<LogSecret>> {
     let (_, f0) = read(dir, 0)?;
     let (_, f1) = read(dir, 1)?;

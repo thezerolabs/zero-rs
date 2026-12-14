@@ -330,7 +330,7 @@ the key, or replayed without the key):
    answered so far, unless a fact pins it again first. A store that may hold
    blobs named with no recorded pin (one that kept a blob for good outside
    `pin_for_key`, ran `keep_staged`, or was written by an earlier version)
-   removes none (D-L5B-1). What a store holds besides the pin entries is not
+   removes none (D626). What a store holds besides the pin entries is not
    part of the pin store compared across replicas.
 4. **Application obligation:** the erasure fact at `q` must delete every effect
    of prior facts for that placement key and recompute from scratch any state

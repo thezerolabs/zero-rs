@@ -241,7 +241,7 @@ or the group code (`crates/cluster`, through the area given to
 | 8..16 | u64 | generation: even in `superblock`, odd in `superblock.1` | at every write: one more than the last; none follows `u64::MAX` (D473) | wal | |
 | 16..24 | u64 | cluster | at the format, or at the first write after the superblock is made again | replica | |
 | 24..28 | u32 | partition | as the cluster | replica | |
-| 28 | u8 | the store: 0 batch files, 1 segments | by a pair: at the format, and at the next write after the store moves; 0 when made again, 1 when made again holding the secret of a log in segments (D-L5B-4). A start takes the store from a copy above generation 0 only; at generation 0, from the log's file names | store | refuses the start above 1 |
+| 28 | u8 | the store: 0 batch files, 1 segments | by a pair: at the format, and at the next write after the store moves; 0 when made again, 1 when made again holding the secret of a log in segments (D629). A start takes the store from a copy above generation 0 only; at generation 0, from the log's file names | store | refuses the start above 1 |
 | 29, bit 0 | bit | recovering: the replica lost what it knew of its views and has not caught up | by a pair: set at a start that does not trust the superblock, written by a pair with every write while set, cleared by the write that takes a view as the log view | replica | |
 | 29, bit 1 | bit | `exposed`: the replica acknowledged from memory | placed; no code writes it yet. By a pair: set before the first acknowledgement from memory; cleared when clean, by the last write of a clean shutdown, by an adopting write, or with a new incarnation | replica | refuses the start when set |
 | 29, bits 2..8 | 6 bits | zero | never | | refuses the start when set |
@@ -259,7 +259,7 @@ or the group code (`crates/cluster`, through the area given to
 | 96..2048 | 1,952 | the rest of the area that must be understood: zero, no field yet | never yet | | refuses the start when a byte is set |
 | 2048..2060 | 12 | the wire versions of the replica's group: magic `ZRWV`, the lowest version it takes (`u16`), the version it sends (`u16`), and a CRC-32C of those 8 bytes; zero when none is recorded, which means 1 and 1 | by a pair, at a step of a rolling upgrade (`Superblock::write_wire_versions`, from `crates/cluster`) | replica | carries it unchanged |
 | 2060..2192 | 132 | zero, no field yet | never yet | | carries it unchanged |
-| 2192..2208 | 16 | the secret of a replica's log in segments: magic `ZRSS`, the secret (`u64`), and a CRC-32C of those 12 bytes; zero when none is recorded | once, at the first start of a replica whose log in segments holds nothing yet, before its first segment is written: by a pair into a superblock that is trusted (D-L5A-2); into one that is not, or none, as on a replica started without a format, by making it again at generation 0 with the record, so that a start still does not trust it (D-L5B-4); and the same ways at a start that reads the secret from a segment header and finds none recorded, as after the superblock was made again under a written log or on a log 0.3.1 wrote (D-L5B-4) | group code | carries it unchanged; a build without it reads the secret from the segment headers alone |
+| 2192..2208 | 16 | the secret of a replica's log in segments: magic `ZRSS`, the secret (`u64`), and a CRC-32C of those 12 bytes; zero when none is recorded | once, at the first start of a replica whose log in segments holds nothing yet, before its first segment is written: by a pair into a superblock that is trusted (D602); into one that is not, or none, as on a replica started without a format, by making it again at generation 0 with the record, so that a start still does not trust it (D629); and the same ways at a start that reads the secret from a segment header and finds none recorded, as after the superblock was made again under a written log or on a log 0.3.1 wrote (D629) | group code | carries it unchanged; a build without it reads the secret from the segment headers alone |
 | 2208..2352 | 144 | the give-up record (below) | placed; no code writes it yet. By the pair of a view change in which the replica gives up its view for a reason the store gives | replica, for the store | carries it unchanged |
 | 2352..4092 | 1,740 | the rest of the carried area: zero, no field yet | never yet | | carries it unchanged |
 | 4092..4096 | u32 | CRC-32C of 0..4092 and then 4096 to the end of the file | at every write | wal | |
@@ -274,7 +274,7 @@ damaged files were given up for than the list holds, the other bits 0;
 2226..2232 zero; 2232..2352 the list, 15 u64 ids of the damaged files
 given up for. It was placed at 2048..2192 before, over the place the wire
 versions took first in the code; since no code writes it, no superblock
-holds it there, and it takes the next free place (D-L5B-6). No two records
+holds it there, and it takes the next free place (D631). No two records
 the code writes overlap: the wire versions at 2048..2060 and the secret at
 2192..2208.
 

@@ -322,12 +322,12 @@ start, unless `GroupConfig::with_segment_secret` gives one. The secret is
 recorded in the superblock before the first segment is written, on a
 replica started without a format or whose superblock was made again too,
 and in every segment header; a start that finds it in a header and not in
-the superblock records it there (D-L5B-4). A log written by 0.3.1 keeps the secret it was
+the superblock records it there (D629). A log written by 0.3.1 keeps the secret it was
 written with, which 0.3.1 derived from the cluster id, the partition and
 the routing key. To give such a log a random secret, rebuild the replica
 from its peers on an empty directory, one replica at a time
 ([OPERATIONS.md](OPERATIONS.md), "Lost or damaged replica", option A)
-(D-L5A-2).
+(D602).
 
 With the segment store enabled:
 

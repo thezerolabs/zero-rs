@@ -56,7 +56,7 @@ pub struct DiskViewConfig {
     /// It is fixed when the view is made: an open with another secret is
     /// refused. Default 0, which sets none: a new view then draws one at
     /// random and records it, and a view that exists is opened under the
-    /// one it records (D-L5A-3). A view made by 0.3.1 under the default
+    /// one it records (D603). A view made by 0.3.1 under the default
     /// records 0, and keeps it until it is rebuilt.
     pub journal_secret: u64,
     /// The partition the view belongs to. Fixed when the view is made.

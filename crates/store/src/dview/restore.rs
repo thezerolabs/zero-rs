@@ -284,7 +284,7 @@ fn next_lsn_after(pos: Lsn) -> Result<Lsn, StoreError> {
 }
 
 /// The journal secret of the view in `view_dir`, for a restore whose
-/// configuration sets none (D-L5A-3): the one its newest manifest records,
+/// configuration sets none (D603): the one its newest manifest records,
 /// or, where none can be read, the one `backup`, a backup of the view's
 /// own, records.
 fn own_secret(view_dir: &dyn Dir, backup: &Manifest) -> Result<u64, StoreError> {
@@ -381,7 +381,7 @@ fn restore_local(
         };
 
     // A configuration that sets no journal secret restores under the
-    // view's own (D-L5A-3).
+    // view's own (D603).
     let resolved;
     let params = if params.config.journal_secret == 0 {
         let mut config = params.config.clone();
@@ -1070,7 +1070,7 @@ pub fn restore_from_peer_with_clock(
         }
     };
     // A configuration that sets no journal secret restores under the one
-    // the view's manifest records (D-L5A-3).
+    // the view's manifest records (D603).
     let resolved;
     let config = if config.journal_secret == 0 {
         let mut own = config.clone();

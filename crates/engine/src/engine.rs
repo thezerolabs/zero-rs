@@ -1372,7 +1372,7 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     /// For an application without tables: why the engine stops, set when a
     /// record's `apply` broke a timer limit with timers it did not declare
     /// and left part of the record in the state. The engine stops with it
-    /// once every record written before is durable (D-L2-1).
+    /// once every record written before is durable (D610).
     breach_stop: Option<String>,
     /// Set while a call that runs the application or the hooks is under
     /// way. A call that panics never clears it, and the engine is poisoned
@@ -1798,7 +1798,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// decided before it, and, if the record was a timer's, the timer's record
     /// with nothing else, so that it does not fire again after a restart. It
     /// stops once they are durable, with a reason that names the limit, and
-    /// is then a stopped engine as above (D-L2-1).
+    /// is then a stopped engine as above (D610).
     pub fn is_poisoned(&self) -> bool {
         self.inside || (self.core.is_poisoned() && !self.waits_state())
     }
@@ -1816,7 +1816,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
 
     /// Stops an engine without tables that a breach of a timer limit left
     /// with part of a record in its state, once every record it wrote
-    /// before is durable and nothing is left to write (D-L2-1).
+    /// before is durable and nothing is left to write (D610).
     fn stop_after_breach(&mut self) -> bool {
         if self.breach_stop.is_none()
             || self.stopped.is_some()
@@ -4782,7 +4782,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 self.stats.timer_refusals += 1;
                 // `apply` changed the state before the limit was met, and
                 // there is no copy to take it again from: the engine stops
-                // once what it wrote before is durable (D-L2-1).
+                // once what it wrote before is durable (D610).
                 if self.breach_stop.is_none() {
                     self.breach_stop = Some(format!(
                         "a record's apply set timers that App::apply_timers did not declare, \
@@ -5526,7 +5526,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 // of the state is taken at a position past the timer's record,
                 // so it is not fired again; without them, the engine stops
                 // once the timer's record is durable, and a restart finds it
-                // fired (D-L2-1).
+                // fired (D610).
                 self.facts.clear();
                 let bare = match self.write_record(key, None, Some(id), b"") {
                     Err((Cause::Record, _)) => {
@@ -7191,7 +7191,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// Ends every subscribe of `token` to `key` that is set aside, waiting
     /// for the rows its `admit` reads or behind another request of its key:
     /// each is refused `NotFound` at once and never put to `admit`, and the
-    /// rest of its chain keeps its order (D-L2-3). Returns whether there was
+    /// rest of its chain keeps its order (D612). Returns whether there was
     /// one.
     fn end_parked_subscribes(&mut self, token: &T, key: &[u8]) -> bool {
         let mut ended = false;

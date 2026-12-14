@@ -1048,7 +1048,7 @@ impl SealedRunImage {
 ///
 /// A block that opens but was sealed under another scope than the image's
 /// [`SealedRunImage::scope`] is refused with [`BlockSealError::ScopeMismatch`]
-/// (D-L5A-4), so every block it hands on is of that scope. The image's scope
+/// (D604), so every block it hands on is of that scope. The image's scope
 /// is read from the file and not authenticated on its own: a reader that
 /// expects a run of a given scope compares it with the image's.
 pub struct SealedBlocks<'a, S: BlockSealer + ?Sized> {

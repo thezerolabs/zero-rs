@@ -200,7 +200,7 @@ impl LogSecret {
     }
 
     /// Its bytes, little-endian, as a segment header holds them: for the
-    /// record of a replica's secret in the superblock (D-L5A-2), which is
+    /// record of a replica's secret in the superblock (D602), which is
     /// read by whoever can read the superblock, as the headers are.
     pub(crate) fn to_le_bytes(self) -> [u8; 8] {
         self.0.to_le_bytes()

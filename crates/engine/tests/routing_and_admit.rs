@@ -1195,7 +1195,7 @@ fn timer_triggered_end_and_timer_limit_breach_rollback() {
     // Part A: a record whose apply records end_subscriptions and then breaches
     // max_timers with a timer it did not declare is refused without emitting
     // its Ended(Moved). The state holds part of it, so the partition stops,
-    // and the subscriber is told that instead (D-L2-1).
+    // and the subscriber is told that instead (D610).
     {
         let app = Arc::new(RoomApp::whole());
         let cfg = EngineConfig {

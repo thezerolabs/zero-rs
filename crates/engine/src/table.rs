@@ -1473,7 +1473,7 @@ impl Table {
 /// index's, the ordered index's priority and the residency tags'. It is
 /// keyed with a secret of the process ([`table_seed`]), so that nobody who
 /// chooses keys can make them share slots of the index or line them up as
-/// one path down the ordered index (D-L2-2). Nothing outside the process
+/// one path down the ordered index (D611). Nothing outside the process
 /// depends on its values.
 pub(crate) fn entry_hash(kind: usize, key: &[u8]) -> u32 {
     let h = siphash13(table_seed(), key) ^ (kind as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);

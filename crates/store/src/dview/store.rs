@@ -320,7 +320,7 @@ struct Front {
     pacer: Pacer,
 }
 
-/// The journal secret a store opened with `config` seals under (D-L5A-3).
+/// The journal secret a store opened with `config` seals under (D603).
 /// A secret `config` sets, any but 0, is taken as it is, and a view made
 /// under another is refused at open as before. With none set, a view that
 /// exists keeps the one its back recorded when it was made (`recorded`):

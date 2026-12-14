@@ -1,5 +1,5 @@
 //! The secret a view's journal is sealed under when the configuration sets
-//! none (D-L5A-3): a new view draws one at random and records it, so that
+//! none (D603): a new view draws one at random and records it, so that
 //! bytes an application writes in a value cannot pass for a record of its
 //! journal.
 

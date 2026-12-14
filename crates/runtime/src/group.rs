@@ -542,7 +542,7 @@ impl GroupConfig {
 
     /// Sets the secret that seals a new segment-backed replica log, in place
     /// of one drawn at random at its first start. Either is recorded in the
-    /// superblock before the first segment is written (D-L5A-2). A log that
+    /// superblock before the first segment is written (D602). A log that
     /// exists keeps the secret in its segment headers and its superblock. A
     /// log written by 0.3.1, which recorded none, is opened with this secret,
     /// or the one 0.3.1 derived, only where none of its headers can be read.
@@ -603,12 +603,12 @@ impl GroupConfig {
     }
 
     /// The secret of the log in segments in `dirs` when none of its segment
-    /// headers can be read (D-L5A-2). It is the one the superblock records,
+    /// headers can be read (D602). It is the one the superblock records,
     /// where it records one. Otherwise, where no segment holds a byte, the
     /// log is new: its secret is the one [`Self::with_segment_secret`] gives,
     /// or one drawn at random, and it is recorded in the superblock, both
     /// copies synced, before any segment is sealed under it, in a superblock
-    /// a start does not trust too (D-L5B-4). Otherwise the
+    /// a start does not trust too (D629). Otherwise the
     /// log was written by 0.3.1, which recorded no secret, and its secret is
     /// the one it was written with: the one `with_segment_secret` gives, or
     /// the one 0.3.1 derived from the cluster, the partition and the routing
@@ -977,7 +977,7 @@ fn format_with_area(
             dirs.log.clone()
         };
         // The size alone is checked here: the secret is chosen at the
-        // first start (D-L5A-2).
+        // first start (D602).
         let shape = group.segment_shape(partition, &*log_dir, LogSecret::PUBLIC)?;
         group
             .segment_config()
@@ -4223,7 +4223,7 @@ fn prune_stale_snapshots_in_dir<A: App>(
 /// The secret 0.3.1 sealed a new log in segments under when
 /// [`GroupConfig::with_segment_secret`] was not used: a public mix of the
 /// cluster, the partition and the routing key. Used only to open such a log
-/// none of whose segment headers can be read (D-L5A-2); a new log draws its
+/// none of whose segment headers can be read (D602); a new log draws its
 /// secret at random.
 fn legacy_segment_secret(
     cluster_id: u64,
@@ -4321,12 +4321,12 @@ fn segments_hold_bytes(log: &dyn Dir) -> io::Result<bool> {
 }
 
 /// Records `secret`, the secret of a new log in segments, in the superblock
-/// in `meta`, both copies synced (D-L5A-2). A superblock that a start does not
+/// in `meta`, both copies synced (D602). A superblock that a start does not
 /// trust, or none at all, as on a replica started without a format, is made
 /// again at generation 0 holding the record and naming the store as
 /// segments, as the store would make it: a start still does not trust it,
 /// and the replica still recovers from its peers, but every start opens the
-/// log in segments under `secret` (D-L5B-4).
+/// log in segments under `secret` (D629).
 fn record_segment_secret(
     partition: PartitionId,
     meta: &Arc<dyn Dir>,
@@ -4364,7 +4364,7 @@ fn detect_store_kind(
     }
     let report = verify_superblock(&*dirs.meta)?;
     // A copy at generation 0 was made again, naming batch files until its
-    // first write whatever the log holds: the log's files say (D-L5B-4).
+    // first write whatever the log holds: the log's files say (D629).
     if let Some((_, generation, _, store)) = report.active
         && generation > 0
     {
@@ -10430,7 +10430,7 @@ fn boot_partition_store(
                 dirs.log.clone()
             };
             // The size alone is checked here: the secret is chosen at the
-            // first start (D-L5A-2).
+            // first start (D602).
             let shape = group.segment_shape(partition, &*log_dir, LogSecret::PUBLIC)?;
             group
                 .segment_config()
@@ -10455,7 +10455,7 @@ fn boot_partition_store(
                 // A superblock that records no secret, as one made again or
                 // one 0.3.1 wrote, records the one the headers say before
                 // the store opens it, so that a start that later loses every
-                // header opens the log under it (D-L5B-4).
+                // header opens the log under it (D629).
                 if read_superblock_segment_secret(&*dirs.meta)
                     .map_err(io)?
                     .is_none()
@@ -16785,7 +16785,7 @@ mod tests {
 
         // A start of this build finds its batches and appends after them
         // under the same secret, which it records from the headers
-        // (D-L5B-4).
+        // (D629).
         let (dirs, parent) = written_by_0_3_1("a");
         let mut active = boot_active(&group, &dirs, false, &tally);
         assert_eq!(whole(&active.boot), [1, 2]);

@@ -220,7 +220,7 @@ and stops at the first row past its limit, reading each file a piece at a
 time from where it last stopped (32 entries first, doubling to 4,096 entries
 or 256 KiB; in reverse, from 1 block back doubling to 16, found through the
 file's index), so what one call reads and holds follows the rows it returns,
-not what is left of the table (D-L5B-2); one-read cold lookups require filters and index in RAM;
+not what is left of the table (D627); one-read cold lookups require filters and index in RAM;
 background merges, read-backs, and parity consume continuous sequential I/O;
 and blind counter additions (`add`) must be summed across runs until merged.
 
@@ -339,7 +339,7 @@ partition thread:
 - **Engine table (private to partition thread).** Fixed-size arena and indexes
   reserved and touched at startup. Its hash index and the treap that orders
   each table read by range hash keys under a secret drawn once per process, so
-  chosen keys cannot crowd one slot or line up as one path (D-L2-2). Holds:
+  chosen keys cannot crowd one slot or line up as one path (D611). Holds:
   - *Pinned writes:* every write made above `R` (the newest published version
     received by the engine).
   - *Clean entries:* loaded records and writes at or below `R` (evictable).

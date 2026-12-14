@@ -28,7 +28,7 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
     key, sending it again then says what happened (D41).
 - **A record that breaks a timer limit with timers `apply` did not declare
   stops the partition** of an application without tables, since the state
-  then holds part of the record (D-L2-1). The record is refused, and so is
+  then holds part of the record (D610). The record is refused, and so is
   everything after it, `Stopped`, with a reason that names the limit. What
   was decided before it is written and answered first, and a timer whose
   command it was is recorded as fired, so a restart comes back without it.
@@ -55,13 +55,13 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   - An unsubscribe or a drop that reaches a subscribe before it is admitted,
     as while an application with tables loads the rows `App::admit` reads,
     ends it: the subscribe is refused `NotFound` and the unsubscribe is
-    answered `Unsubscribed` after it (D-L2-3).
+    answered `Unsubscribed` after it (D612).
 - **A subscription whose client has gone is let go of.** If its partition's
   queue is full, the drop is kept and sent again until the queue takes it
   (D150). With the fair queue or priority admission on, a drop or an
   unsubscribe is not staged behind their bounds: it reaches the engine
   after the subscribe it ends and is never refused for want of room there
-  (D-L1-2).
+  (D596).
 - **Nothing waits without a bound.** Every queue has a limit. A request that
   does not fit is refused `Overloaded`, with a hint of when to try again
   (fixed rule 7). A primary whose local archive reaches 95% of
@@ -190,7 +190,7 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   principal the checks gave it as its caller. A client the checks let in
   without a credential is judged as the empty caller. Only the embedding
   program's own `Handle::subscribe` and `Handle::subscribe_after` are not
-  put to it (D-L1-1). With `Admit::Refuse` the client gets the
+  put to it (D595). With `Admit::Refuse` the client gets the
   application's own refusal in place of `Subscribed`; with `Admit::From` the
   subscription resumes after the position the application names instead of
   the one asked for (D592). `ApplyCtx::end_subscriptions_for` with an empty
@@ -412,7 +412,7 @@ last record after the journal's end, which stands for that record if the
 device did not keep it (D514). The journal of a disk view is sealed under
 a secret drawn at random when the view is made, unless
 `DiskViewConfig::journal_secret` sets one, so that no value an application
-writes can pass for a record of it (D-L5A-3). A view made by 0.3.1 under
+writes can pass for a record of it (D603). A view made by 0.3.1 under
 the default keeps the secret 0 until it is rebuilt. A view store of 0.2 is
 moved to a new journal by its first commit in this version, and 0.2 cannot
 open it after that. A JSON Lines sink ends every batch on the unit, with
@@ -579,7 +579,7 @@ it runs one node, as before, and nothing in this section applies to it.
   it starts again on the same machine, what that write left may be in the
   page cache and not on the disk. A replica's log in segments writes the
   frames after its last mark again and syncs them before it reports any of
-  them durable (D-L5A-1), as the single-node log does for its last batch
+  them durable (D601), as the single-node log does for its last batch
   (D34).
 
 ### Releasing the log, and snapshots between replicas
@@ -1040,7 +1040,7 @@ commits an erasure record at position `q` naming a placement key through
   the blob pins recorded under the erased placement key. A blob no other
   recorded pin holds is removed only by a sweep, once the horizon has passed
   the later of the time of `q` and the expiry of every upload of the blob
-  answered so far (D-L5B-1). A fact decided before that, whether before or
+  answered so far (D626). A fact decided before that, whether before or
   after `q`, that names the blob keeps it for good again, and so does an
   upload answered after the release and named in time. A command decided
   after a release that names a blob without uploading it within `blob_ttl`

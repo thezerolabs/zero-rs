@@ -506,7 +506,7 @@ fn file_is_zero(file: &dyn File, len: u64) -> io::Result<bool> {
 }
 
 /// The units a start writes again and syncs before it acts on what it read
-/// (D-L5A-1): the frames of the write that the last whole mark heads, where
+/// (D601): the frames of the write that the last whole mark heads, where
 /// no later write was issued. That mark M is the last whole mark of the
 /// last file that holds anything, and does not end its segment; the unit U
 /// that M names as the end of its write is zero, or past the end of the
@@ -2022,7 +2022,7 @@ impl SegmentStore {
     /// write was issued and the log does not end open, are written again
     /// with the bytes read and synced: after a sync that failed they may be
     /// in the cache and not on the disk, and a sync alone would not write
-    /// them (D-L5A-1). Then the segments that hold nothing above the base of
+    /// them (D601). Then the segments that hold nothing above the base of
     /// a superblock that can be trusted are removed. Everything reported is
     /// durable when this returns, and the batches reported are those above
     /// that base. The park, where batches are kept outside the segments
@@ -2350,7 +2350,7 @@ impl SegmentStore {
         // The frames of the write the last mark heads, which no mark vouches
         // for, are written again with the bytes just read, and synced,
         // before the rule's steps act on them and before any of them is
-        // reported durable (D-L5A-1). An open end is left as it is: the
+        // reported durable (D601). An open end is left as it is: the
         // start writes nothing there but a lost header, and the repair that
         // closes it looks at the units again.
         if !classed.open

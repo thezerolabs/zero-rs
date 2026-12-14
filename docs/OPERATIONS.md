@@ -795,7 +795,7 @@ superblock open refused while `superblock.unsynced` exists (cannot write
    - **Blob store (`00..ff/*.blob`, `staged-*.blob`)**: permanent blobs are
      never deleted (D200), except those whose last pin an erasure released,
      which a sweep removes once the time in their `released-*.mark` has passed
-     (D-L5B-1). If `staged-*.blob` is large, check whether a stopped partition
+     (D626). If `staged-*.blob` is large, check whether a stopped partition
      or `sweep_error` is blocking sweeps.
    - **JSON Lines exports (`<name>-*.jsonl`)**: rotate/archive old completed
      export files off the data volume once ingested downstream.
@@ -1010,7 +1010,7 @@ while running, `RuntimeError::Behind` on restart), or projection code changed.
   2 s the asker waits are up, and it refuses a view behind the position the
   asker needs without reading it. A peer holds one request per asking node,
   the newest, and drops one that waited 2 s. A view larger than 256 MiB is
-  rebuilt from its own backup (`zr-ctl view restore`) instead (D-L5B-3).
+  rebuilt from its own backup (`zr-ctl view restore`) instead (D628).
 - For stopped `DiskViewStore` directories, use `zr-ctl view status <DIR>`
   (strictly read-only), `zr-ctl view check <DIR>` (add `--clear-mark` with
   `--data <DIR>` or `--log <DIR>` only after verifying the view is clean),
