@@ -279,7 +279,7 @@ default `connection_share` is twice `largest_frame`, `128 MiB` with defaults).
 
 | Metric | Type | Extra labels | Unit | Meaning | Action when elevated |
 |---|---|---|---|---|---|
-| `zr_memory_held_bytes` | gauge | none | bytes | Bytes currently held by connections against the memory budget (arriving bodies, queued output, TCP link buffers, plus full `buffer_pool` reservation when enabled). | Watch proximity to `zr_memory_budget_bytes`; check for slow readers or large uploads. |
+| `zr_memory_held_bytes` | gauge | none | bytes | Bytes currently held against the memory budget: arriving bodies and the request heads kept with them, frames, packets and messages still arriving, MQTT session names and filters, subscription keys, queued output and link buffers, plus the full `buffer_pool` reservation when enabled (docs/SIZING.md, "What `memory_budget` counts"). | Watch proximity to `zr_memory_budget_bytes`; check for slow readers or large uploads. |
 | `zr_memory_budget_bytes` | gauge | none | bytes | Configured total memory budget (`ServerConfig::memory_budget`). Omitted when unlimited. | Adjust alongside host RAM and `buffer_pool` sizing. |
 | `zr_memory_refused_total` | counter | `reason` | refusals | Refusals for lack of memory: `budget` (global budget full), `share` (single connection hit `connection_share`), `replies` (answer dropped/connection closed because connection had no reply room). | For `budget`, raise `memory_budget` or reduce slow-client limits; for `share`, raise `connection_share` for bindings with large bodies; for `replies`, inspect slow consumers. |
 
@@ -289,9 +289,10 @@ request's head. A caller they refuse there is answered at once (401 for a
 missing credential), holds none of the body, and is counted in
 `zr_gateway_refused_total{reason="checks"}`. The same holds for the blob of a
 native `STORE_BLOB`, judged by its request id and credential: the rest of the
-frame is read and thrown away, and the request refused when the frame ends. With no such check installed,
-any client may hold bodies up to `connection_share`: on a public listener,
-also set `max_connections_per_address`.
+frame is read and thrown away, and the request refused when the frame ends.
+With no such check installed, any client may hold bodies up to
+`connection_share`: on a public listener, also set
+`max_connections_per_address`.
 
 Output that waits for a slow client is given up once the client takes it
 more slowly than its connection's holdings could drain within the

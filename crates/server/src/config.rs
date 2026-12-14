@@ -900,21 +900,48 @@ pub struct ServerConfig {
     /// are a few proxies (DX11106).
     pub max_connections_per_address: Option<usize>,
     /// The most bytes the connections may hold together for their clients,
-    /// across every edge: the bodies of requests still arriving, uploads
-    /// among them, and the heads kept with them, HTTP/3 header sections
-    /// still arriving, WebSocket messages and MQTT packets still arriving, the
-    /// content of mail being received, and output waiting for clients that
-    /// read slowly. What would take the total past it is refused in its
-    /// protocol's words: a request whose body is arriving is answered 503,
-    /// an HTTP/2 or HTTP/3 stream that would hold more is reset, an
-    /// HTTP/1.1 connection whose output does not fit is closed, a native
-    /// connection is told `Overloaded` and closed, a WebSocket is closed
-    /// with 1013 (try again later), a mail message is answered 452 at its
-    /// end, and an MQTT connection is closed. Connections give the
-    /// bytes back as they send them and when they end. What a connection
-    /// holds only while its edge works on it is not counted, so each edge
-    /// may go past the budget by what one connection takes in or is given
-    /// at a time.
+    /// across every edge. Counted against it are:
+    ///
+    /// * the bodies of requests still arriving, uploads among them, on
+    ///   every HTTP version, and on HTTP/2 and HTTP/3 the head kept with
+    ///   each: its method, path, authority and header fields, and 64 bytes
+    ///   for each field its list has room for;
+    /// * on HTTP/3, the part of a header section that has arrived;
+    /// * what a web binding keeps for a request while one of its steps
+    ///   waits on the gateway, and the events an event stream is sent
+    ///   before its response begins;
+    /// * WebSocket messages, native frames and MQTT packets still arriving,
+    ///   and the content of mail being received, with the input an SMTP
+    ///   connection holds back;
+    /// * on an MQTT connection, the password it connected with, 64 bytes for
+    ///   each push that waits for its PUBACK and, for a session that is not
+    ///   kept, its client identifier and the filters of its subscriptions,
+    ///   64 bytes each beside the filter;
+    /// * each MQTT session that is kept: 128 bytes, 16 for the caller, its
+    ///   client identifier, and 64 bytes for each subscription beside its
+    ///   key, from when it is kept until it ends, after its connection has
+    ///   gone too;
+    /// * the key of each subscription, for as long as it lasts;
+    /// * output waiting for clients that read slowly, on every protocol;
+    /// * the buffers of TCP and shared-memory links, as below;
+    /// * each edge's [`ServerConfig::buffer_pool`], charged whole as the
+    ///   server starts.
+    ///
+    /// What would take the total past it is refused in its protocol's
+    /// words: a request whose body is arriving is answered 503, an HTTP/2
+    /// or HTTP/3 stream that would hold more is reset, an HTTP/1.1
+    /// connection whose output does not fit is closed, a native connection
+    /// is told `Overloaded` and closed, a subscription is refused as
+    /// overloaded, a WebSocket is closed with 1013 (try again later), a mail
+    /// message is answered 452 at its end, an MQTT CONNECT is answered with
+    /// return code 3 and another MQTT connection is closed, and a server
+    /// whose pools do not fit does not start. Connections give the bytes
+    /// back as they send them and when they end. What a connection holds
+    /// only while its edge works on it is not counted, so each edge may go
+    /// past the budget by what one connection takes in or is given at a
+    /// time. Nor is the head of an HTTP/1.1 request whose body is arriving:
+    /// one on each connection, read from at most
+    /// [`H1Config::max_head_bytes`].
     ///
     /// A TCP connection's buffers between its socket and its carrier are
     /// counted as well: those of its link, which [`ServerConfig::link`]

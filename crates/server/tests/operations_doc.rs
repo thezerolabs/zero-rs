@@ -993,3 +993,61 @@ fn the_documented_worst_case_for_quic_memory_follows_the_defaults() {
         "the documentation of memory_budget does not say what QUIC may hold beside it"
     );
 }
+
+#[test]
+fn the_documentation_of_memory_budget_names_everything_charged_to_it() {
+    let Some(root) = workspace_root() else {
+        return;
+    };
+    let config = read_workspace(root, "crates/server/src/config.rs");
+    let rustdoc = config
+        .split("pub memory_budget: usize,")
+        .next()
+        .and_then(|before| before.rsplit("pub max_connections_per_address").next())
+        .expect("the memory_budget field is documented");
+    let sizing = read_workspace(root, "docs/SIZING.md");
+    let section = sizing
+        .split("### What `memory_budget` counts")
+        .nth(1)
+        .and_then(|after| after.split("\n### ").next())
+        .expect("docs/SIZING.md has a section on what memory_budget counts");
+    // Each of these is charged to the budget by a carrier, a binding, a
+    // session table, a link or an edge.
+    for charged in [
+        "bodies of requests still arriving",
+        "the head kept with",
+        "part of a header section",
+        "web binding keeps",
+        "event stream",
+        "WebSocket messages",
+        "native frames",
+        "MQTT packets",
+        "content of mail",
+        "password it connected with",
+        "PUBACK",
+        "client identifier",
+        "filters of its subscriptions",
+        "MQTT session that is kept",
+        "key of each subscription",
+        "output waiting",
+        "TCP",
+        "shared-memory links",
+        "buffer_pool",
+        "head of an HTTP/1.1 request",
+    ] {
+        for (name, text) in [
+            ("the rustdoc of memory_budget", rustdoc),
+            ("docs/SIZING.md", section),
+        ] {
+            let text = text
+                .replace("///", "")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                text.contains(charged),
+                "{name} does not name what is charged to the budget: {charged:?} is missing"
+            );
+        }
+    }
+}

@@ -156,6 +156,42 @@ exchange inflated idle RSS by more than 20×–160× (`261,874 B` plain after
   workloads with 64 KiB exchanges, and measure larger payload sizes on your
   target hardware.
 
+### What `memory_budget` counts
+
+`ServerConfig::memory_budget` (`M_budget`) is shared by every edge, and each
+connection may hold at most its share of it (`ServerConfig::connection_share`).
+Counted against it are:
+
+- the bodies of requests still arriving, uploads among them, on every HTTP
+  version, and on HTTP/2 and HTTP/3 the head kept with each
+  (`HttpRequest::head_bytes`: its method, path, authority and header fields,
+  plus `64 B` for each field its list has room for);
+- on HTTP/3, the part of a header section that has arrived;
+- what a web binding keeps for a request while one of its steps waits on the
+  gateway, and the events an event stream is sent before its response begins
+  (`GatewayHandler::with_max_pending_events`);
+- WebSocket messages, native frames and MQTT packets still arriving, and the
+  content of mail being received, with the input an SMTP connection holds back;
+- on an MQTT connection, the password it connected with, `64 B` for each push
+  that waits for its PUBACK and, for a session that is not kept (clean session),
+  its client identifier (up to `65,535 B`) and the filters of its subscriptions,
+  `64 B` each beside the filter;
+- each MQTT session that is kept: `128 B`, `16 B` for the caller, its client
+  identifier, and `64 B` for each subscription beside its key, from when it is
+  kept until it ends, after its connection has gone too;
+- the key of each subscription, for as long as it lasts;
+- output waiting for clients that read slowly, on every protocol;
+- the buffers of TCP links (`ServerConfig::link`, and up to `64 KiB` on the way
+  to the socket) and of shared-memory links, as far as the share has room;
+- each edge's `ServerConfig::buffer_pool`, charged whole as the server starts
+  (`E * buffer_pool <= M_budget`, or the server does not start).
+
+Not counted, and bounded per connection instead: what a connection holds only
+while its edge works on it, one HTTP/2 header block arriving at a time, the
+head of an HTTP/1.1 request whose body is arriving (read from at most
+`H1Config::max_head_bytes`, `16 KiB`), and the part of a packet the TCP reader
+holds. What QUIC holds is outside the budget too ("QUIC memory" below).
+
 ### Whole-body HTTP/2 and HTTP/3 uploads
 
 HTTP/2 and HTTP/3 carriers buffer a full request body before dispatching it to
@@ -202,8 +238,9 @@ stall timeout (`30 s`). So a slow reader holds `S` bytes for at most about
 fetch large responses over slow links; `0` turns the raise off.
 
 What is not charged is bounded per connection: one header block arriving at a
-time, at most `H2Config::max_header_block_size` (`64 KiB`) on HTTP/2, and the
-part of a packet the TCP reader holds (`64 KiB`). HTTP/3 charges the part of a
+time, at most `H2Config::max_header_block_size` (`64 KiB`) on HTTP/2, the head
+of an HTTP/1.1 request whose body is arriving (`16 KiB`), and the part of a
+packet the TCP reader holds (`64 KiB`). HTTP/3 charges the part of a
 HEADERS frame that has arrived as it arrives.
 
 On public-facing servers where one slow client must not monopolize the budget,
