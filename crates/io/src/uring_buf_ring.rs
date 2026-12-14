@@ -28,6 +28,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::collections::VecDeque;
 #[cfg(target_os = "linux")]
 use std::os::unix::io::FromRawFd;
+#[cfg(target_os = "linux")]
+use std::thread::{self, ThreadId};
+#[cfg(target_os = "linux")]
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 use io_uring::{IoUring, Probe, cqueue, opcode, types};
@@ -53,6 +57,21 @@ const PROVIDE_TAG: u64 = INTERNAL_TAG_BIT | 1;
 
 #[cfg(target_os = "linux")]
 const CANCEL_TAG: u64 = INTERNAL_TAG_BIT | 2;
+
+/// The cancel of every armed receive that dropping a [`UringRecvRing`]
+/// submits.
+#[cfg(target_os = "linux")]
+const DRAIN_TAG: u64 = INTERNAL_TAG_BIT | 3;
+
+/// The longest a dropped [`UringRecvRing`] waits for the kernel to end its
+/// armed receives. Past it, the drop leaks the buffer memory instead.
+#[cfg(target_os = "linux")]
+const DRAIN_BOUND: Duration = Duration::from_secs(1);
+
+/// How long one wait of the drain lasts before it asks the kernel to cancel
+/// again.
+#[cfg(target_os = "linux")]
+const DRAIN_TICK: Duration = Duration::from_millis(10);
 
 /// Configuration for a provided-buffer group shared across sockets on one ring.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -246,8 +265,10 @@ fn probe_multishot_recv_os() -> MultishotRecvSupport {
     let provide = opcode::ProvideBuffers::new(buf.as_mut_ptr(), buf.len() as i32, 1, 0, 0)
         .build()
         .user_data(PROVIDE_TAG);
-    // SAFETY: `buf` outlives `ring` (declared earlier in this function), and
-    // `provide` registers its single 64-byte slice with the ring.
+    // SAFETY: `provide` hands the kernel the address of `buf`'s 64 bytes,
+    // which stay valid while `ring` lives. The kernel writes there only for
+    // a receive that selects the buffer, and only the receive below can;
+    // see its note for why that ends before `buf` goes away.
     let pushed = unsafe { ring.submission().push(&provide).is_ok() };
     if !pushed || ring.submit_and_wait(1).is_err() {
         return MultishotRecvSupport::Unsupported {
@@ -268,8 +289,13 @@ fn probe_multishot_recv_os() -> MultishotRecvSupport {
     let recv = opcode::RecvMulti::new(types::Fd(std::os::unix::io::AsRawFd::as_raw_fd(&rx_fd)), 0)
         .build()
         .user_data(1);
-    // SAFETY: Both `rx_fd` and `buf` are declared before `ring`, so `ring` is
-    // dropped and closed by the kernel before either leaves scope.
+    // SAFETY: closing the ring does not by itself end the kernel's use of
+    // `buf`, so this rests on the group holding one buffer only. The byte and
+    // the end of the stream are queued before the receive is submitted, so
+    // the kernel serves it at submission: it consumes the one buffer, after
+    // which no buffer is left to select and nothing is written to `buf`
+    // again, or it fails without selecting one. `rx_fd` outlives the
+    // submission.
     let pushed = unsafe { ring.submission().push(&recv).is_ok() };
     if !pushed || ring.submit_and_wait(1).is_err() {
         return MultishotRecvSupport::Unsupported {
@@ -750,15 +776,35 @@ pub enum RecvCompletion {
 ///
 /// On non-Linux targets, [`UringRecvRing::new`] returns
 /// [`io::ErrorKind::Unsupported`].
+///
+/// # Dropping
+///
+/// The kernel may write into a provided buffer for as long as a receive is
+/// armed, and closing the ring does not end an armed receive before the
+/// close returns. So dropping the ring first cancels every armed receive and
+/// waits, up to one second, until the kernel has posted the last completion
+/// of each; only then is the buffer memory freed. That wait needs the thread
+/// that armed the receives: the kernel finishes them there. Dropped on
+/// another thread, with a receive still armed, or when the wait fails or
+/// runs out, the ring leaks its buffer memory for the rest of the process
+/// rather than free memory the kernel may still write. Drop the ring on the
+/// thread that armed it, or after every receive has ended (a completion with
+/// `more == false`), to get the memory back.
 pub struct UringRecvRing {
-    /// The ring MUST be declared before `pool` so it is dropped (and closed by
-    /// the kernel, releasing all kernel references to provided buffers) before
-    /// `pool`'s backing memory can be freed.
     #[cfg(target_os = "linux")]
     ring: IoUring,
     pool: ProvidedBufPool,
     #[cfg(target_os = "linux")]
     pending_events: VecDeque<RecvCompletion>,
+    /// Receives pushed to the submission queue whose last completion (the
+    /// one without `IORING_CQE_F_MORE`) has not been reaped yet. The kernel
+    /// may select a provided buffer for any of them.
+    #[cfg(target_os = "linux")]
+    armed: usize,
+    /// The thread that armed every receive counted in `armed`, or `None`
+    /// when more than one thread did. Meaningless while `armed` is zero.
+    #[cfg(target_os = "linux")]
+    armer: Option<ThreadId>,
 }
 
 impl UringRecvRing {
@@ -777,8 +823,8 @@ impl UringRecvRing {
             ));
         }
         let entries = sq_entries.max(16).next_power_of_two();
-        // Declare `pool` before `ring` so on any early error return `ring` is
-        // dropped (closed) strictly before `pool` frees its backing allocation.
+        // No receive is armed on an early error return, so no request can
+        // select a buffer and the order the two drop in does not matter.
         let pool = ProvidedBufPool::new(config)?;
         let mut ring = IoUring::new(entries)?;
 
@@ -793,11 +839,12 @@ impl UringRecvRing {
         .build()
         .user_data(PROVIDE_TAG);
 
-        // SAFETY: `ring` is declared before `pool` in `UringRecvRing` (and
-        // dropped before `pool` on error below), so the backing memory stays
-        // allocated and immovable for the entire lifetime of the ring. All
-        // slots start in `Free` and transition to `Provided` before any user
-        // code can observe them.
+        // SAFETY: this hands the kernel only the slots' addresses; it writes
+        // there only for an armed receive. The backing memory never moves,
+        // and it is freed only once no receive is armed: on an error below
+        // none is, and `UringRecvRing`'s `Drop` waits for every armed
+        // receive to end or leaks the memory. All slots start in `Free` and
+        // transition to `Provided` before any user code can observe them.
         unsafe {
             ring.submission()
                 .push(&provide)
@@ -823,6 +870,8 @@ impl UringRecvRing {
             ring,
             pool,
             pending_events: VecDeque::new(),
+            armed: 0,
+            armer: None,
         })
     }
 
@@ -851,6 +900,9 @@ impl UringRecvRing {
     /// `conn_tag` must have [`INTERNAL_TAG_BIT`] clear. The caller must keep
     /// `fd` open until a completion arrives with `more == false` or
     /// [`Self::cancel_recv`] finishes.
+    ///
+    /// Drop the ring on the thread that armed its receives; see
+    /// [`UringRecvRing`]'s section on dropping.
     #[cfg(target_os = "linux")]
     pub fn arm_recv_multishot(&mut self, fd: RawFd, conn_tag: u64) -> io::Result<()> {
         if conn_tag & INTERNAL_TAG_BIT != 0 {
@@ -863,8 +915,11 @@ impl UringRecvRing {
             .build()
             .user_data(conn_tag);
         // SAFETY: `RecvMulti` writes only into buffers owned by the kernel in
-        // `group_id` (all in `SlotState::Provided`, backed by `self.pool` which
-        // outlives `self.ring`). `fd` is kept valid by the caller while armed.
+        // `group_id` (all in `SlotState::Provided`, inside `self.pool`'s
+        // backing memory). The receive is counted in `armed` as soon as it is
+        // queued, and that memory is freed only once every counted receive
+        // has posted its last completion: `Drop` waits for that or leaks the
+        // memory. `fd` is kept valid by the caller while armed.
         unsafe {
             if self.ring.submission().push(&sqe).is_err() {
                 self.ring.submit()?;
@@ -874,8 +929,33 @@ impl UringRecvRing {
                     .map_err(|_| io::Error::other("io_uring submission queue full"))?;
             }
         }
+        // Counted from the moment it is queued: if the submit below fails,
+        // the entry stays queued and goes to the kernel with the next one.
+        self.note_armed();
         self.ring.submit()?;
         Ok(())
+    }
+
+    /// Counts one more armed receive, armed by this thread.
+    #[cfg(target_os = "linux")]
+    fn note_armed(&mut self) {
+        let me = thread::current().id();
+        if self.armed == 0 {
+            self.armer = Some(me);
+        } else if self.armer != Some(me) {
+            self.armer = None;
+        }
+        self.armed += 1;
+    }
+
+    /// Counts, in `armed`, the end of an armed receive whose completion was
+    /// just reaped with `flags`, if it is that receive's last.
+    #[cfg(target_os = "linux")]
+    fn note_completion(armed: &mut usize, flags: u32) {
+        if !cqueue::more(flags) {
+            debug_assert!(*armed > 0, "a receive ended that was never armed");
+            *armed = armed.saturating_sub(1);
+        }
     }
 
     /// Arms a multishot receive (unsupported on non-Linux).
@@ -974,9 +1054,9 @@ impl UringRecvRing {
             }
 
             // SAFETY: Every slot in `start_id..start_id + run_len` was returned
-            // by a dropped `BufLease` (no user reference exists), is backed by
-            // `self.pool` which outlives `self.ring`, and is contiguous in the
-            // backing allocation.
+            // by a dropped `BufLease` (no user reference exists) and is
+            // contiguous in `self.pool`'s backing memory, which is freed only
+            // once no receive is armed (see `Drop`).
             let push_err: Option<io::Error> = unsafe {
                 if self.ring.submission().push(&sqe).is_err() {
                     match self.ring.submit() {
@@ -1059,9 +1139,10 @@ impl UringRecvRing {
             let res = cqe.result();
             let flags = cqe.flags();
 
-            if tag == PROVIDE_TAG || tag == CANCEL_TAG {
+            if tag & INTERNAL_TAG_BIT != 0 {
                 continue;
             }
+            Self::note_completion(&mut self.armed, flags);
 
             let more = cqueue::more(flags);
             let bid = cqueue::buffer_select(flags);
@@ -1113,6 +1194,121 @@ impl UringRecvRing {
                     more,
                 });
             }
+        }
+    }
+
+    /// Reaps what has completed, counting the receives that ended and
+    /// throwing their bytes away, and returns whether a drain's cancel
+    /// completed and whether the kernel turned it down as unknown.
+    #[cfg(target_os = "linux")]
+    fn reap_for_drop(&mut self) -> (bool, bool) {
+        let mut cancel_done = false;
+        let mut cancel_unknown = false;
+        for cqe in self.ring.completion() {
+            let tag = cqe.user_data();
+            if tag == DRAIN_TAG {
+                cancel_done = true;
+                cancel_unknown |= cqe.result() == -libc::EINVAL;
+            } else if tag & INTERNAL_TAG_BIT == 0 {
+                Self::note_completion(&mut self.armed, cqe.flags());
+            }
+        }
+        (cancel_done, cancel_unknown)
+    }
+
+    /// Ends every armed receive and returns whether the kernel has posted
+    /// the last completion of each, which means it selects no provided
+    /// buffer again. Returns `false` when that could not be seen.
+    #[cfg(target_os = "linux")]
+    fn drain(&mut self) -> bool {
+        // Completions already posted count, wherever this runs: a thread
+        // that exits has its receives ended for it.
+        let _ = self.reap_for_drop();
+        if self.armed == 0 {
+            return true;
+        }
+        // The kernel finishes an armed receive, and posts its last
+        // completion, on the thread that armed it. Another thread cannot
+        // make that happen, so it does not wait for it.
+        if self.armer != Some(thread::current().id()) {
+            return false;
+        }
+        let deadline = Instant::now() + DRAIN_BOUND;
+        let mut cancel_in_flight = false;
+        let mut ask = true;
+        loop {
+            let (cancel_done, cancel_unknown) = self.reap_for_drop();
+            if cancel_unknown {
+                // A kernel that cannot cancel every request at once.
+                return false;
+            }
+            cancel_in_flight &= !cancel_done;
+            if self.armed == 0 {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            if ask && !cancel_in_flight {
+                let cancel = opcode::AsyncCancel2::new(types::CancelBuilder::any())
+                    .build()
+                    .user_data(DRAIN_TAG);
+                // SAFETY: a cancel references no user memory.
+                if unsafe { self.ring.submission().push(&cancel) }.is_ok() {
+                    cancel_in_flight = true;
+                    ask = false;
+                }
+                // With the queue full, the wait below submits what is queued
+                // and the cancel is pushed on the next turn.
+            }
+            // Submits what is queued, runs the task work the kernel has for
+            // this thread, which is where armed receives end, and waits a
+            // tick for a completion.
+            let tick = types::Timespec::from((deadline - now).min(DRAIN_TICK));
+            let args = types::SubmitArgs::new().timespec(&tick);
+            match self.ring.submitter().submit_with_args(1, &args) {
+                Ok(_) => {}
+                // Nothing completed within the tick: ask again.
+                Err(e) if e.raw_os_error() == Some(libc::ETIME) => ask = true,
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::EINTR | libc::EAGAIN | libc::EBUSY)
+                    ) => {}
+                Err(_) => return false,
+            }
+        }
+    }
+}
+
+// Soundness. The kernel writes into a provided slot only for a receive that
+// selects one, and every such receive comes from `arm_recv_multishot`, which
+// counts it in `armed` from the moment it is queued (internal entries carry
+// `INTERNAL_TAG_BIT` and select no buffer). A receive may select buffers
+// until it posts its last completion, the one without `IORING_CQE_F_MORE`,
+// and never after; a receive the kernel refuses posts just that one. The
+// kernel copies into a slot before it posts the completion for it, and the
+// completion queue's tail is read with acquire ordering, so once that last
+// completion is reaped and uncounted, every write the receive made happens
+// before anything this thread does next. Closing the ring is not such an
+// end: the kernel cancels what is still armed later, from its own exit work,
+// and not at all while another descriptor (a child between `fork` and
+// `exec`) holds the ring open.
+//
+// So the backing memory may be freed only when `armed` is zero. `drain` gets
+// there by cancelling every request and reaping until the count is zero.
+// When it cannot (dropped on a thread other than the one that armed every
+// receive, a kernel without cancel-any, an error from the ring, or the bound
+// running out), the drop leaks one reference to the pool, so its memory stays
+// allocated for the rest of the process. Either way the pool's memory is
+// freed, if at all, only after this, when the last `BufLease` or pool clone
+// is dropped too; the field order no longer matters.
+#[cfg(target_os = "linux")]
+impl Drop for UringRecvRing {
+    fn drop(&mut self) {
+        if !self.drain() {
+            std::mem::forget(self.pool.clone());
         }
     }
 }
@@ -1301,5 +1497,128 @@ mod tests {
                 .any(|ev| matches!(ev, RecvCompletion::Eof { conn_tag: 42, .. })),
             "expected EOF completion, got {events:?}"
         );
+    }
+
+    /// A connected loopback pair: the client end and the accepted end, which
+    /// does not block.
+    #[cfg(target_os = "linux")]
+    fn loopback_pair() -> (std::net::TcpStream, std::net::TcpStream) {
+        use std::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let client = TcpStream::connect(listener.local_addr().expect("local addr"))
+            .expect("connect loopback");
+        let (server, _) = listener.accept().expect("accept loopback");
+        server.set_nonblocking(true).expect("nonblocking server");
+        (client, server)
+    }
+
+    /// Dropping a ring with a receive armed ends that receive before the
+    /// drop returns, even when the ring itself lives on: here a second
+    /// descriptor holds it open, as a child process between `fork` and
+    /// `exec` would. Bytes the peer sends afterwards stay in the socket.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dropping_an_armed_ring_ends_its_receives_first() {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::io::{AsRawFd as _, OwnedFd};
+
+        if !probe_multishot_recv_support().is_supported() {
+            return;
+        }
+        let (mut client, mut server) = loopback_pair();
+        let mut ring =
+            UringRecvRing::new(BufRingConfig::new(9, 4, 4096), 32).expect("create UringRecvRing");
+        // Holding the pool keeps its slots allocated whatever the drop does,
+        // so a receive that outlives the drop lands in live memory.
+        let pool = ring.pool().clone();
+        // SAFETY: `dup` takes a descriptor this ring owns and returns a new
+        // one, owned from here on by `holder`.
+        let holder = unsafe {
+            let fd = libc::dup(ring.ring.as_raw_fd());
+            assert!(fd >= 0, "dup: {}", io::Error::last_os_error());
+            OwnedFd::from_raw_fd(fd)
+        };
+        ring.arm_recv_multishot(server.as_raw_fd(), 5)
+            .expect("arm multishot recv");
+        drop(ring);
+
+        client.write_all(b"after-drop").expect("write after drop");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let mut buf = [0u8; 64];
+        let got = server.read(&mut buf);
+        assert_eq!(
+            got.as_ref().map_err(io::Error::kind),
+            Ok(&10),
+            "a receive outlived the drop of its ring and took the bytes"
+        );
+        assert_eq!(&buf[..10], b"after-drop");
+        drop(holder);
+        drop(pool);
+    }
+
+    /// The kernel finishes an armed receive on the thread that armed it, so
+    /// a ring dropped on another thread cannot see the receive end. It keeps
+    /// the buffer memory for the rest of the process rather than free memory
+    /// the kernel may still write.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dropping_an_armed_ring_on_another_thread_keeps_its_buffers() {
+        use std::os::unix::io::AsRawFd as _;
+
+        if !probe_multishot_recv_support().is_supported() {
+            return;
+        }
+        let (_client, server) = loopback_pair();
+        let mut ring =
+            UringRecvRing::new(BufRingConfig::new(10, 4, 4096), 32).expect("create UringRecvRing");
+        ring.arm_recv_multishot(server.as_raw_fd(), 6)
+            .expect("arm multishot recv");
+        let slots = Arc::downgrade(&ring.pool.inner);
+        std::thread::spawn(move || drop(ring))
+            .join()
+            .expect("drop on another thread");
+        assert!(
+            slots.upgrade().is_some(),
+            "the buffers of a receive that may still be armed were freed"
+        );
+    }
+
+    /// A ring with nothing armed frees its buffers when dropped, on any
+    /// thread.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dropping_an_idle_ring_frees_its_buffers() {
+        use std::io::Write as _;
+        use std::os::unix::io::AsRawFd as _;
+
+        if !probe_multishot_recv_support().is_supported() {
+            return;
+        }
+        let (mut client, server) = loopback_pair();
+        let mut ring =
+            UringRecvRing::new(BufRingConfig::new(11, 4, 4096), 32).expect("create UringRecvRing");
+        ring.arm_recv_multishot(server.as_raw_fd(), 7)
+            .expect("arm multishot recv");
+        // The peer's close ends the receive: its last completion carries no
+        // `more`.
+        client.write_all(b"last").expect("write");
+        drop(client);
+        let mut ended = false;
+        while !ended {
+            for ev in ring.poll_completions(true).expect("poll completions") {
+                match ev {
+                    RecvCompletion::Data { more, .. }
+                    | RecvCompletion::Eof { more, .. }
+                    | RecvCompletion::NoBuffers { more, .. }
+                    | RecvCompletion::Error { more, .. } => ended |= !more,
+                }
+            }
+        }
+        let slots = Arc::downgrade(&ring.pool.inner);
+        std::thread::spawn(move || drop(ring))
+            .join()
+            .expect("drop on another thread");
+        assert!(slots.upgrade().is_none(), "an idle ring leaked its buffers");
     }
 }
