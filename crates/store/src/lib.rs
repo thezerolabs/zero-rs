@@ -55,4 +55,6 @@ pub use snapshot::{
     latest_intact_snapshot, verify_snapshots,
 };
 pub use util::{ReplicaLogReport, StoreFinding};
+#[doc(hidden)]
+pub use view::scan_copied_view;
 pub use view::{FileViewStore, MAX_BATCH_BYTES, ViewConfig, ViewReport, verify_view};

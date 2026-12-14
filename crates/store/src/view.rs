@@ -3391,6 +3391,279 @@ pub fn verify_view(dir: &dyn Dir) -> io::Result<ViewReport> {
     Ok(report)
 }
 
+/// Scans a copied single-generation [`FileViewStore`] directory in bounded memory.
+///
+/// In `!live` mode, runs [`verify_view`] strictly read-only and fails if any
+/// finding is present. In `live` mode, verifies `view-<g>.base` (when `g > 0`
+/// or present) and walks `view-<g>.journal`; if the tail is a torn record or
+/// incomplete/non-zero trailing unit padding after the last valid record (with
+/// no valid later record header), zero-pads and resizes the journal to the unit
+/// boundary, syncs it, and returns `Ok((checkpoint, Some(journal_name)))`.
+#[doc(hidden)]
+pub fn scan_copied_view(dir: &dyn Dir, live: bool) -> io::Result<(Lsn, Option<String>)> {
+    if !live {
+        let vr = verify_view(dir)?;
+        if !vr.is_clean() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: {}", vr.findings[0].file, vr.findings[0].detail),
+            ));
+        }
+        return Ok((vr.checkpoint.unwrap_or(Lsn::ZERO), None));
+    }
+
+    let mut bases = BTreeSet::new();
+    let mut journals = BTreeSet::new();
+    for name in dir.list()? {
+        if name == MARK_NAME {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "copied view directory unexpectedly contains view.open mark",
+            ));
+        }
+        let Some((generation, kind)) = parse_name(&name) else {
+            continue;
+        };
+        match kind {
+            Kind::Temp => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("copied view directory contains temporary file {name}"),
+                ));
+            }
+            Kind::Base => {
+                bases.insert(generation);
+            }
+            Kind::Journal => {
+                journals.insert(generation);
+            }
+        }
+    }
+
+    let mut gens = BTreeSet::new();
+    gens.extend(&bases);
+    gens.extend(&journals);
+    let Some(&generation) = gens.iter().next() else {
+        return Ok((Lsn::ZERO, None));
+    };
+    if gens.len() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "copied view directory holds multiple generations",
+        ));
+    }
+    if generation > 0 && !bases.contains(&generation) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("base file for generation {generation} is missing"),
+        ));
+    }
+
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut bytes_checked = 0u64;
+    let mut checkpoint = 0u64;
+
+    if bases.contains(&generation) {
+        let bname = base_name(generation);
+        match verify_base_streaming(dir, &bname, generation, &mut buf, &mut bytes_checked)? {
+            Ok(cp) => checkpoint = cp,
+            Err((offset, detail)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{bname} at {offset}: {detail}"),
+                ));
+            }
+        }
+    }
+
+    if !journals.contains(&generation) {
+        return Ok((Lsn(checkpoint), None));
+    }
+
+    let jname = journal_name(generation);
+    let mut file = dir.open(&jname)?;
+    let len = file.len()?;
+    let corrupt = |what: String| StoreError::Corrupt(what);
+    let layout = match read_journal_header(&*file, len, generation, &corrupt) {
+        Ok(layout) => layout,
+        Err(StoreError::Io(e)) => return Err(e),
+        Err(other) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{jname}: {other}"),
+            ));
+        }
+    };
+
+    let mut at = layout.start;
+    let mut last_original: Option<(u64, u32)> = None;
+
+    while at < len {
+        let mut hdr = [0u8; RECORD_HEADER];
+        let bad_record: Option<String> = if len - at < RECORD_HEADER as u64
+            || !read_full(&*file, at, &mut hdr)?
+        {
+            Some(format!("journal record header at offset {at} is truncated"))
+        } else if let Some(kind) = record_kind(&hdr, generation, at) {
+            let most = match kind {
+                RecordKind::Batch => MAX_BATCH_BYTES as u64,
+                RecordKind::Copy => (MAX_BATCH_BYTES + COPY_PREFIX) as u64,
+            };
+            let payload_len = u64::from(le_u32(&hdr, 4));
+            let stored_crc = le_u32(&hdr, 8);
+            let payload_at = at + RECORD_HEADER as u64;
+            if payload_len > most || payload_len > len - payload_at {
+                Some(format!(
+                    "journal record at offset {at} declares {payload_len} bytes past file end or limit"
+                ))
+            } else {
+                match kind {
+                    RecordKind::Batch => {
+                        let mut crc = 0u32;
+                        let res = stream_check_record_payload(
+                            &*file,
+                            payload_at,
+                            payload_len,
+                            checkpoint,
+                            &mut buf,
+                            &mut crc,
+                            &mut bytes_checked,
+                        )?;
+                        if crc != stored_crc {
+                            Some(format!(
+                                "journal record at offset {at} fails its checksum (expected {stored_crc:08x}, found {crc:08x})"
+                            ))
+                        } else {
+                            match res {
+                                Ok(next_cp) => {
+                                    checkpoint = next_cp;
+                                    last_original = Some((at, crc));
+                                    None
+                                }
+                                Err(why) => Some(format!("journal record at offset {at} {why}")),
+                            }
+                        }
+                    }
+                    RecordKind::Copy => {
+                        if payload_len < COPY_PREFIX as u64 {
+                            Some(format!(
+                                "copy record at offset {at} is too short to name a record"
+                            ))
+                        } else {
+                            let mut prefix = [0u8; COPY_PREFIX];
+                            if !read_full(&*file, payload_at, &mut prefix)? {
+                                Some(format!(
+                                    "copy record at offset {at} ended inside its prefix"
+                                ))
+                            } else {
+                                let named = le_u64(&prefix, 0);
+                                let inner_at = payload_at + COPY_PREFIX as u64;
+                                let inner_len = payload_len - COPY_PREFIX as u64;
+                                let mut full_crc = crc32c(&prefix);
+                                let mut inner_crc = 0u32;
+                                let res = stream_check_record_payload(
+                                    &*file,
+                                    inner_at,
+                                    inner_len,
+                                    0,
+                                    &mut buf,
+                                    &mut inner_crc,
+                                    &mut bytes_checked,
+                                )?;
+                                if !stream_crc_range(
+                                    &*file,
+                                    inner_at,
+                                    inner_len,
+                                    &mut buf,
+                                    &mut full_crc,
+                                    &mut 0,
+                                )? {
+                                    Some(format!("copy record at offset {at} ended unexpectedly"))
+                                } else if full_crc != stored_crc {
+                                    Some(format!(
+                                        "copy record at offset {at} fails its checksum (expected {stored_crc:08x}, found {full_crc:08x})"
+                                    ))
+                                } else if let Err(why) = res {
+                                    Some(format!("copy record at offset {at} {why}"))
+                                } else {
+                                    match last_original {
+                                        Some((orig_off, orig_crc))
+                                            if orig_off == named && orig_crc == inner_crc =>
+                                        {
+                                            None
+                                        }
+                                        Some((orig_off, _)) if orig_off == named => Some(format!(
+                                            "copy record at offset {at} holds different payload than record at {named}"
+                                        )),
+                                        _ => Some(format!(
+                                            "copy record at offset {at} does not match the preceding record (names {named})"
+                                        )),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            Some(format!("journal record at offset {at} is damaged or torn"))
+        };
+
+        if let Some(why) = bad_record {
+            let search_from = layout.next(at + 1);
+            if search_from < len
+                && find_record_header(&*file, generation, search_from, len, layout.unit)?.is_some()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{jname}: {why} before a later valid record"),
+                ));
+            }
+            file.set_len(at)?;
+            file.sync()?;
+            return Ok((Lsn(checkpoint), Some(jname)));
+        }
+
+        let payload_len = u64::from(le_u32(&hdr, 4));
+        let rec_end = at + RECORD_HEADER as u64 + payload_len;
+        let next = layout.next(rec_end);
+        let pad_truncated = next > len;
+        let pad_nonzero = if pad_truncated {
+            None
+        } else {
+            first_nonzero_range(
+                &*file,
+                rec_end,
+                next - rec_end,
+                &mut buf,
+                &mut bytes_checked,
+            )?
+        };
+        if pad_truncated || pad_nonzero.is_some() {
+            if next < len
+                && find_record_header(&*file, generation, next, len, layout.unit)?.is_some()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{jname}: non-zero padding after record at offset {at} before a later valid record"
+                    ),
+                ));
+            }
+            if next > rec_end {
+                let zeros = vec![0u8; (next - rec_end) as usize];
+                file.write_at(rec_end, &zeros)?;
+            }
+            file.set_len(next)?;
+            file.sync()?;
+            return Ok((Lsn(checkpoint), Some(jname)));
+        }
+        at = next;
+    }
+
+    Ok((Lsn(checkpoint), None))
+}
+
 fn verify_base_streaming(
     dir: &dyn Dir,
     name: &str,
@@ -5417,5 +5690,72 @@ mod tests {
             assert_eq!(store.checkpoint(), Lsn(at), "compacting: {compacting}");
             assert_eq!(entries(&store), want, "compacting: {compacting}");
         }
+    }
+
+    #[test]
+    fn scan_copied_view_trims_live_torn_tail_and_rejects_interior_corruption() {
+        let disk = disk();
+        let dir = disk.dir("view");
+        let mut store = FileViewStore::open(dir.clone(), ViewConfig::default()).unwrap();
+        store.commit(&batch(&[("a", "1")], &[]), Lsn(2)).unwrap();
+        store.compact().unwrap();
+        store.commit(&batch(&[("b", "2")], &[]), Lsn(5)).unwrap();
+        store.commit(&batch(&[("c", "3")], &[]), Lsn(8)).unwrap();
+        store.close().unwrap();
+
+        assert_eq!(scan_copied_view(&*dir, false).unwrap(), (Lsn(8), None));
+        assert_eq!(scan_copied_view(&*dir, true).unwrap(), (Lsn(8), None));
+
+        let jname = journal_name(1);
+        let unit = dir.write_unit() as u64;
+        // Record 1 (Lsn 5) is in unit 1 (`unit..2*unit`), Record 2 (Lsn 8) in unit 2 (`2*unit..3*unit`).
+        // 1. Torn trailing bytes appended past `3*unit` are trimmed in live mode, rejected in !live.
+        {
+            let mut f = dir.open(&jname).unwrap();
+            f.write_at(3 * unit, &[0xAA; 11]).unwrap();
+            f.sync().unwrap();
+        }
+        assert!(scan_copied_view(&*dir, false).is_err());
+        assert_eq!(
+            scan_copied_view(&*dir, true).unwrap(),
+            (Lsn(8), Some(jname.clone()))
+        );
+        assert!(verify_view(&*dir).unwrap().is_clean());
+
+        // 2. Non-zero trailing unit padding inside Record 2's unit is zero-padded in live mode.
+        {
+            let mut f = dir.open(&jname).unwrap();
+            f.write_at(3 * unit - 4, &[0x7F; 4]).unwrap();
+            f.sync().unwrap();
+        }
+        assert!(scan_copied_view(&*dir, false).is_err());
+        assert_eq!(
+            scan_copied_view(&*dir, true).unwrap(),
+            (Lsn(8), Some(jname.clone()))
+        );
+        assert!(verify_view(&*dir).unwrap().is_clean());
+
+        // 3. Corruption in Record 1 BEFORE valid Record 2 is rejected even in live mode.
+        {
+            let mut f = dir.open(&jname).unwrap();
+            f.write_at(unit + 20, &[0xFF; 4]).unwrap();
+            f.sync().unwrap();
+        }
+        assert!(scan_copied_view(&*dir, true).is_err());
+
+        // 4. Truncated Record 2 payload (no later record) rolls back cleanly to Record 1 once Record 1 is restored.
+        let dir2 = disk.dir("view2");
+        let mut store2 = FileViewStore::open(dir2.clone(), ViewConfig::default()).unwrap();
+        store2.commit(&batch(&[("a", "1")], &[]), Lsn(2)).unwrap();
+        store2.commit(&batch(&[("b", "2")], &[]), Lsn(5)).unwrap();
+        store2.close().unwrap();
+        let j0 = journal_name(0);
+        {
+            let mut f = dir2.open(&j0).unwrap();
+            f.set_len(2 * unit + 10).unwrap();
+            f.sync().unwrap();
+        }
+        assert_eq!(scan_copied_view(&*dir2, true).unwrap(), (Lsn(2), Some(j0)));
+        assert!(verify_view(&*dir2).unwrap().is_clean());
     }
 }
