@@ -10,16 +10,21 @@
 - Partition archives on snapshot-installed backups and newly joined members now reconcile gaps against the partition log's earliest retained position (`reader.first()` and `LogError::OutOfRange`), discard incomplete open `.part` staging segments before recording or coalescing a trailing gap, probe and install peer segments covering or straddling the right edge of a trailing unknown gap so live archiving and local WAL release resume immediately while earlier segments backfill in reverse order, serve evicted verified-remote segments to peers when a `SecondCopy` is configured, and report stalled log polling or exhausted background repairs via `ArchiveFollowerHealth::Stalled` and `Health::followers` (`zero-rs-archive`, `zero-rs-runtime`, D-041-4).
 - Partition archives now store closed segment metadata in a two-tier paged manifest (`manifest.zrm` holding at most 64 active tail entries `<= 7.4 KiB` plus copy-on-write 1,024-entry sealed `mpage-<first_lsn:020>-<last_lsn:020>.zrm` page files `<= 113 KiB`), automatically spilling `0.3.1` v1 manifests past 64 segments and scaling past `1,000,000` segments with `O(1)` per-close metadata I/O, `O(1)` second-copy upload and local eviction cursors, and local-only periodic 7-day scrubs by default (`ArchiveFollowerConfig::scrub_remote = false`, configurable via `with_scrub_remote(true)`), measured by `zr-bench archive-manifest` (`zero-rs-archive`, `zero-rs-runtime`, `zero-rs-client`, `zero-rs-bench`, D-041-5).
 - `CommittedDelta` and `ObserverEvent::ObserverLagged` now carry `partition: PartitionId`, `BoundedObserverTap` tracks lag latches and buffered counts per partition so a lagged partition drops only its own live pushes until its lag notice is polled while healthy partitions continue enqueuing, `StateCatchUpReader::with_partition` tags recovered deltas with their partition, `ObserverCatchUpDriver` and `ObserverWorker::spawn_partitions` catch up lagged partitions in fair round-robin order (extending catch-up targets when live deltas arrive mid-catch-up and reporting an error if an unregistered partition lags), and `Handle` exposes `log_reader`, `observer_catch_up`, and `observer_driver` backed by `Log::reader_factory` (`zero-rs-core`, `zero-rs-wal`, `zero-rs-engine`, `zero-rs-runtime`, D-041-6).
+- Replication-group nodes configured with `Builder::view`, `Builder::sink`, or application tables now start cleanly with empty or retired partition slots, attach and detach per-partition view slots (`View::held`, returning `StoreError::NotHeld(partition)` when unheld), sinks (including `SinkMode::LeaderOnly`), and table standby loaders (`LoaderInbox`) dynamically across live `Runtime::join`, `Runtime::new_group`, and autonomous or explicit retirement, and validate replica, table, archive, view, and sink preconditions before writing any `superblock` or `learner.move` file to disk (`zero-rs-core`, `zero-rs-runtime`, D-041-7).
 
 #### Breaking API changes
 
 - **`zero-rs-archive`:**
   - `zero-rs-archive::Manifest` gained `sealed`.
+- **`zero-rs-core`:**
+  - `zero-rs-core::StoreError` gained `NotHeld`.
 - **`zero-rs-engine`:**
   - `zero-rs-engine::CommittedDelta` gained `partition`.
   - `zero-rs-engine::ObserverEvent::ObserverLagged` gained `partition`.
 - **`zero-rs-runtime`:**
   - `zero-rs-runtime::ArchiveFollowerHealth` gained `Stalled`.
+  - `zero-rs-runtime::Builder::sink` now requires `Send` on its maker closure.
+  - `zero-rs-runtime::Builder::view` now requires `Send` on its maker closure.
   - `zero-rs-runtime::ObserverDrainStats` gained `delivered_through_by_partition` and no longer implements `Copy`.
   - `zero-rs-runtime::ObserverStepOutcome` gained `partition` on `Delivered`, `LagEntered` and `CaughtUpBatch`.
 

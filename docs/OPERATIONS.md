@@ -1727,7 +1727,13 @@ zr-ctl format \
    `n<node_id>.<fleet_suffix>`.
 2. Start the node with the fleet's exact `cluster_id`, `P`, routing seed, and
    `GroupConfig::node(...)` (empty partition set; no local partition superblocks
-   yet).
+   yet), using the same `Builder` configuration (including `.view(...)`,
+   `.sink(...)`, and application tables) as the rest of the fleet. Unheld slots
+   do not invoke view or sink makers until a partition opens on `join` or
+   `new_group` (which validate configuration and makers before writing
+   `superblock` or `learner.move`), and in-process `View` calls on unheld or
+   retired partitions return `StoreError::NotHeld(partition)` (`View::held`
+   reports `false`).
 3. Point the new node at at least one existing fleet member (feeder link) and
    verify `zr-ctl --addr <NEW_ADMIN> node --expect-node <NODE_ID>` and
    `zr-ctl --addr <NEW_ADMIN> placement` report the fleet's `cluster_id`,
@@ -1812,7 +1818,10 @@ zr-ctl --addr <ADMIN> forget --all-safe
 `epoch` alone) before calling `POST /admin/members/forget`. `forget` deletes the
 retired partition's WAL, snapshots, and `learner.move`, while keeping a retired
 superblock tombstone so a late-arriving peer message or restart can never
-resurrect the old replica. Pass `--force` only when the group itself has been
+resurrect the old replica. Nodes with retired superblock tombstones detach the
+retired partition's views, sinks, and tables immediately upon retirement and
+restart cleanly with their full `.view(...)`, `.sink(...)`, and table `Builder`
+configuration intact. Pass `--force` only when the group itself has been
 decommissioned and peers are permanently gone.
 
 #### 6. Recovering a node lost whole

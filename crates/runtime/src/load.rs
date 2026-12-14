@@ -24,10 +24,12 @@
 //! after the slot, and runs their housekeeping at each of its steps; while
 //! a view is held it wakes for that at least every `view_check`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::{
+    Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, mpsc as std_mpsc,
+};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
 
@@ -1651,15 +1653,188 @@ impl<A: App> LoaderPart<A> {
     }
 }
 
+enum LoaderCmd<A: App> {
+    Take {
+        part: Box<LoaderPart<A>>,
+        reply: std_mpsc::SyncSender<Result<(), Box<LoaderPart<A>>>>,
+    },
+    GiveUp {
+        partition: PartitionId,
+        reply: std_mpsc::SyncSender<bool>,
+    },
+}
+
+struct LoaderPending<A: App> {
+    queue: VecDeque<LoaderCmd<A>>,
+    closed: bool,
+}
+
+/// Control inbox letting a live replication group hand a partition's
+/// [`LoaderPart`] to its fixed loader worker thread and take it back without
+/// restarting the thread.
+pub(crate) struct LoaderInbox<A: App> {
+    thread: OnceLock<Thread>,
+    has_cmd: AtomicBool,
+    pending: Mutex<LoaderPending<A>>,
+}
+
+impl<A: App> LoaderInbox<A> {
+    pub(crate) fn new() -> LoaderInbox<A> {
+        LoaderInbox {
+            thread: OnceLock::new(),
+            has_cmd: AtomicBool::new(false),
+            pending: Mutex::new(LoaderPending {
+                queue: VecDeque::new(),
+                closed: false,
+            }),
+        }
+    }
+
+    pub(crate) fn set_thread(&self, thread: Thread) {
+        let _ = self.thread.set(thread);
+    }
+
+    fn wake(&self) {
+        fence(Ordering::SeqCst);
+        if let Some(thread) = self.thread.get() {
+            thread.unpark();
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        self.has_cmd.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn take(&self, part: LoaderPart<A>) -> Result<(), String> {
+        let (tx, rx) = std_mpsc::sync_channel(1);
+        {
+            let mut pending = lock(&self.pending);
+            if pending.closed {
+                return Err("the loader thread has stopped".to_string());
+            }
+            pending.queue.push_back(LoaderCmd::Take {
+                part: Box::new(part),
+                reply: tx,
+            });
+            self.has_cmd.store(true, Ordering::Release);
+        }
+        self.wake();
+        match rx.recv() {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(returned)) => Err(format!(
+                "the loader thread could not take partition {}",
+                returned.partition
+            )),
+            Err(_) => Err("the loader thread stopped before taking the partition".to_string()),
+        }
+    }
+
+    pub(crate) fn give_up(&self, partition: PartitionId) -> bool {
+        let (tx, rx) = std_mpsc::sync_channel(1);
+        {
+            let mut pending = lock(&self.pending);
+            if pending.closed {
+                return false;
+            }
+            pending.queue.push_back(LoaderCmd::GiveUp {
+                partition,
+                reply: tx,
+            });
+            self.has_cmd.store(true, Ordering::Release);
+        }
+        self.wake();
+        rx.recv().unwrap_or(false)
+    }
+
+    fn drain(&self, parts: &mut Vec<LoaderPart<A>>, stopping: bool) -> bool {
+        if !self.has_cmd.load(Ordering::Acquire) {
+            return false;
+        }
+        let cmds = {
+            let mut pending = lock(&self.pending);
+            self.has_cmd.store(false, Ordering::Release);
+            std::mem::take(&mut pending.queue)
+        };
+        if cmds.is_empty() {
+            return false;
+        }
+        for cmd in cmds {
+            match cmd {
+                LoaderCmd::Take { part, reply } => {
+                    let pid = part.partition;
+                    if stopping || parts.iter().any(|existing| existing.partition == pid) {
+                        let _ = reply.send(Err(part));
+                    } else {
+                        let _ = part.shared.loader.set(std::thread::current());
+                        parts.push(*part);
+                        let _ = reply.send(Ok(()));
+                    }
+                }
+                LoaderCmd::GiveUp { partition, reply } => {
+                    if let Some(at) = parts.iter().position(|p| p.partition == partition) {
+                        let removed = parts.remove(at);
+                        drop(removed);
+                        let _ = reply.send(true);
+                    } else {
+                        let _ = reply.send(false);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    pub(crate) fn close(&self) {
+        let dropped = {
+            let mut pending = lock(&self.pending);
+            pending.closed = true;
+            self.has_cmd.store(false, Ordering::Release);
+            std::mem::take(&mut pending.queue)
+        };
+        drop(dropped);
+    }
+}
+
+struct CloseLoaderInboxOnDrop<'a, A: App>(&'a LoaderInbox<A>);
+
+impl<A: App> Drop for CloseLoaderInboxOnDrop<'_, A> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 /// The body of a loader thread: runs the loads of its partitions until the
 /// runtime's workers stop.
-fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<LoaderPart<A>>) {
+fn run<A: App>(shared: Arc<Shared<A>>, parts: Vec<LoaderPart<A>>) {
+    run_inner(shared, parts, None);
+}
+
+fn run_with_inbox<A: App>(
+    shared: Arc<Shared<A>>,
+    parts: Vec<LoaderPart<A>>,
+    inbox: Arc<LoaderInbox<A>>,
+) {
+    inbox.set_thread(std::thread::current());
+    run_inner(shared, parts, Some(inbox));
+}
+
+fn run_inner<A: App>(
+    shared: Arc<Shared<A>>,
+    mut parts: Vec<LoaderPart<A>>,
+    inbox: Option<Arc<LoaderInbox<A>>>,
+) {
+    let _close_guard = inbox.as_deref().map(CloseLoaderInboxOnDrop);
     for part in &parts {
         let _ = part.shared.loader.set(std::thread::current());
     }
     let mut loader_pool: Option<(usize, usize, LoaderPool)> = None;
     while !shared.workers_stop.load(Ordering::SeqCst) {
         let mut worked = false;
+        if let Some(inbox) = inbox.as_deref()
+            && inbox.drain(&mut parts, shared.workers_stop.load(Ordering::SeqCst))
+        {
+            worked = true;
+        }
         let mut waiting = false;
         for part in &mut parts {
             if part.broken {
@@ -1686,8 +1861,21 @@ fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<LoaderPart<A>>) {
             }
         }
         if !worked {
-            std::thread::park_timeout(if waiting { RETRY } else { LOADER_IDLE });
+            fence(Ordering::SeqCst);
+            if inbox.as_deref().is_some_and(LoaderInbox::has_pending)
+                || shared.workers_stop.load(Ordering::SeqCst)
+            {
+                continue;
+            }
+            if parts.is_empty() && inbox.is_some() {
+                std::thread::park();
+            } else {
+                std::thread::park_timeout(if waiting { RETRY } else { LOADER_IDLE });
+            }
         }
+    }
+    if let Some(inbox) = inbox.as_deref() {
+        inbox.close();
     }
 }
 
@@ -1710,6 +1898,45 @@ pub(crate) fn spawn<A: App>(
     for (at, group) in groups.into_iter().enumerate() {
         let shared = shared.clone();
         let handle = lease.spawn(&format!("zr-load-{at}"), None, move || run(shared, group))?;
+        workers.push(handle);
+    }
+    Ok(())
+}
+
+/// Spawns a fixed pool of loader threads (`inboxes.len()`) listening on
+/// `inboxes`, indexed by `partition % inboxes.len()`, so empty partition slots
+/// in a replication group can attach and detach tables dynamically.
+pub(crate) fn spawn_with_inboxes<A: App>(
+    lease: &Lease,
+    shared: &Arc<Shared<A>>,
+    loader_parts: Vec<LoaderPart<A>>,
+    inboxes: &[Arc<LoaderInbox<A>>],
+    workers: &mut Vec<HeldThread>,
+) -> io::Result<()> {
+    if inboxes.is_empty() {
+        return Ok(());
+    }
+    let count = inboxes.len();
+    let mut groups: Vec<Vec<_>> = (0..count).map(|_| Vec::new()).collect();
+    for part in loader_parts {
+        let bucket = part.partition as usize % count;
+        groups[bucket].push(part);
+    }
+    for (at, (group, inbox)) in groups.into_iter().zip(inboxes).enumerate() {
+        let shared = shared.clone();
+        let inbox_for_thread = inbox.clone();
+        let handle = match lease.spawn(&format!("zr-load-{at}"), None, move || {
+            run_with_inbox(shared, group, inbox_for_thread)
+        }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                for inbox in inboxes {
+                    inbox.close();
+                }
+                return Err(err);
+            }
+        };
+        inbox.set_thread(handle.thread().clone());
         workers.push(handle);
     }
     Ok(())
@@ -2041,12 +2268,9 @@ mod tests {
     fn loads_are_not_dropped_under_many_waits_across_threads() {
         let runtime = start(1, |_| {});
         let handle = runtime.handle();
-        let tables = Arc::clone(
-            runtime.shared.parts[0]
-                .tables
-                .get()
-                .expect("the shelf has tables"),
-        );
+        let tables = runtime.shared.parts[0]
+            .tables()
+            .expect("the shelf has tables");
         let stop = Arc::new(AtomicBool::new(false));
         let readers: Vec<_> = (0..64)
             .map(|_| {
@@ -2312,12 +2536,9 @@ mod tests {
             cfg.publish_floor = LONG;
         });
         let handle = runtime.handle();
-        let tables = Arc::clone(
-            runtime.shared.parts[0]
-                .tables
-                .get()
-                .expect("the shelf has tables"),
-        );
+        let tables = runtime.shared.parts[0]
+            .tables()
+            .expect("the shelf has tables");
         let start = tables.newest().position();
         let deadline = Instant::now() + LONG;
         let mut first = start;
@@ -2416,12 +2637,9 @@ mod tests {
     #[test]
     fn hints_are_sent_for_cold_keys_and_their_jobs_come_back() {
         let runtime = start(1, |_| {});
-        let tables = Arc::clone(
-            runtime.shared.parts[0]
-                .tables
-                .get()
-                .expect("the shelf has tables"),
-        );
+        let tables = runtime.shared.parts[0]
+            .tables()
+            .expect("the shelf has tables");
         let mut port = runtime.edge(|| {}).expect("an edge");
         for n in 0..500 {
             bump(&mut port, n, n);
@@ -2544,8 +2762,7 @@ mod tests {
 
         let disk_link = Arc::clone(
             rt.shared.parts[0]
-                .tables
-                .get()
+                .tables()
                 .expect("tables")
                 .disk
                 .as_ref()
