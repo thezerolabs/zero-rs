@@ -12,7 +12,7 @@ use std::sync::Arc;
 use zr_base::{CachePadded, Histogram, Latency};
 use zr_gateway::{Budget, ConnInfo, GatewayStats, Refused, Reply};
 use zr_http::{HttpBinding, HttpRequest, HttpResponse, State, Step};
-use zr_runtime::{FollowerLag, PartitionStats};
+use zr_runtime::{FollowerLag, PartitionStats, StorageWatermarkLevel, StorageWatermarkStats};
 
 use crate::admin::Certificates;
 use crate::stats::{EdgeBlock, EdgeCounts, Label};
@@ -21,10 +21,12 @@ use crate::stats::{EdgeBlock, EdgeCounts, Label};
 pub(crate) const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
 type PartitionsFn = Box<dyn Fn() -> (Vec<PartitionStats>, Latency) + Send + Sync>;
+type WatermarkFn = Box<dyn Fn() -> Option<(StorageWatermarkStats, u64, u64)> + Send + Sync>;
 
 /// Answers `GET /metrics`.
 pub(crate) struct MetricsBinding {
     partitions: PartitionsFn,
+    watermark: WatermarkFn,
     edges: Arc<[CachePadded<EdgeBlock>]>,
     budget: Budget,
     /// The certificates in use, for when they and their lists end.
@@ -34,12 +36,14 @@ pub(crate) struct MetricsBinding {
 impl MetricsBinding {
     pub(crate) fn new(
         partitions: impl Fn() -> (Vec<PartitionStats>, Latency) + Send + Sync + 'static,
+        watermark: impl Fn() -> Option<(StorageWatermarkStats, u64, u64)> + Send + Sync + 'static,
         edges: Arc<[CachePadded<EdgeBlock>]>,
         budget: Budget,
         certificates: Arc<Certificates>,
     ) -> MetricsBinding {
         MetricsBinding {
             partitions: Box::new(partitions),
+            watermark: Box::new(watermark),
             edges,
             budget,
             certificates,
@@ -141,6 +145,111 @@ pub(crate) fn render_tls(out: &mut String, tls: &TlsTimes) {
     }
 }
 
+/// Writes the storage capacity watermark families when
+/// `RuntimeConfig::storage_watermark` is enabled.
+pub(crate) fn render_storage_watermark(
+    out: &mut String,
+    watermark: Option<(StorageWatermarkStats, u64, u64)>,
+) {
+    let Some((wm, evictions, reclaimed_bytes)) = watermark else {
+        return;
+    };
+    let level_num = match wm.level {
+        StorageWatermarkLevel::Normal => 0u64,
+        StorageWatermarkLevel::Warn => 1,
+        StorageWatermarkLevel::Shed => 2,
+    };
+    header(
+        out,
+        "zr_storage_watermark_level",
+        GAUGE,
+        "Current storage watermark operating level (0 normal, 1 warn, 2 shed).",
+    );
+    let _ = writeln!(out, "zr_storage_watermark_level {level_num}");
+    header(
+        out,
+        "zr_storage_watermark_used_bytes",
+        GAUGE,
+        "Most recently observed storage consumption in bytes.",
+    );
+    let _ = writeln!(out, "zr_storage_watermark_used_bytes {}", wm.used_bytes);
+    header(
+        out,
+        "zr_storage_watermark_total_bytes",
+        GAUGE,
+        "Configured total monitored storage capacity in bytes.",
+    );
+    let _ = writeln!(out, "zr_storage_watermark_total_bytes {}", wm.total_bytes);
+    header(
+        out,
+        "zr_storage_watermark_usage_percent",
+        GAUGE,
+        "Most recently observed storage utilization percentage (0..=100).",
+    );
+    let _ = writeln!(out, "zr_storage_watermark_usage_percent {}", wm.usage_pct);
+    header(
+        out,
+        "zr_storage_watermark_warn_transitions_total",
+        COUNTER,
+        "Transitions into the storage warning watermark level.",
+    );
+    let _ = writeln!(
+        out,
+        "zr_storage_watermark_warn_transitions_total {}",
+        wm.warn_transitions
+    );
+    header(
+        out,
+        "zr_storage_watermark_shed_transitions_total",
+        COUNTER,
+        "Transitions into the storage shedding watermark level.",
+    );
+    let _ = writeln!(
+        out,
+        "zr_storage_watermark_shed_transitions_total {}",
+        wm.shed_transitions
+    );
+    header(
+        out,
+        "zr_storage_watermark_recovery_transitions_total",
+        COUNTER,
+        "Downward recoveries from higher storage watermark levels.",
+    );
+    let _ = writeln!(
+        out,
+        "zr_storage_watermark_recovery_transitions_total {}",
+        wm.recovery_transitions
+    );
+    header(
+        out,
+        "zr_storage_watermark_shed_total",
+        COUNTER,
+        "External client writes shed at or above the storage shedding watermark.",
+    );
+    let _ = writeln!(
+        out,
+        "zr_storage_watermark_shed_total {}",
+        wm.non_critical_shed
+    );
+    header(
+        out,
+        "zr_storage_watermark_evictions_total",
+        COUNTER,
+        "Cached-blob eviction passes triggered by storage watermark transitions.",
+    );
+    let _ = writeln!(out, "zr_storage_watermark_evictions_total {evictions}");
+    header(
+        out,
+        "zr_storage_watermark_reclaimed_bytes_total",
+        COUNTER,
+        "Cumulative bytes reclaimed by storage watermark cached-blob evictions.",
+    );
+    let _ = writeln!(
+        out,
+        "zr_storage_watermark_reclaimed_bytes_total {reclaimed_bytes}"
+    );
+}
+
 impl HttpBinding for MetricsBinding {
     fn matches(&self, head: &HttpRequest) -> bool {
         head.path_str() == "/metrics"
@@ -178,6 +287,7 @@ impl HttpBinding for MetricsBinding {
             memory,
         );
         render_tls(&mut text, &self.tls_times());
+        render_storage_watermark(&mut text, (self.watermark)());
         Step::Respond(
             HttpResponse::new(200)
                 .header("content-type", CONTENT_TYPE)

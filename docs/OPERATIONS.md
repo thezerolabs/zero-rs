@@ -86,6 +86,17 @@ exits `1` for `degraded` or `stopped`.
 | `log_cut` | root | array of objects | No (warning) | One entry per partition whose log's open at this start cut off sealed batches beyond a batch it took for a torn write (`Health::log_cut`): `partition`; `at`, the first position cut; `batches`, how many sealed batches after it; `first` and `last`, the positions they held. Only with `log_writes_in_flight` above 1; it stands until the next start. A crash leaves such batches unacknowledged, but damage at rest to one of the last acknowledged batches looks the same (docs/GUARANTEES.md, case 5). | Compare `at`..`last` with commits clients were told of; if any was cut, restore from a backup or an archive. Check SMART/dmesg. |
 | `storage_not_local` | root | string or `null` | No (warning) | Filesystem kind when `DirStorage::allow_not_local()` explicitly allowed storage whose locks may not exclude another host. | Confirm externally that only one process ever mounts and opens this data directory. |
 | `peers_refused` | root | `usize` | No | Count of peers refused since start for differing partition count or routing seed. Addresses are withheld on HTTP. | Inspect in-process `Health::peers_refused`; fix misconfigured peer before rejoining it. |
+| `storage_watermark` | root | object | `degraded` when `level` is `"shed"` | Present when `RuntimeConfig::storage_watermark` is enabled (`Builder::storage_watermark`). Summarizes disk occupancy, watermark level, and eviction/shedding counters. | At `"warn"`, verify cached-blob eviction reclaimed headroom; at `"shed"`, reclaim disk space or expand storage below `shed_pct - hysteresis_pct` (`88%` by default). |
+| `level` | `storage_watermark` | `"normal"`, `"warn"`, `"shed"` | `degraded` when `"shed"` | Current storage watermark operating regime (`< 80%`, `80%..90%`, `>= 90%` by default, with `2%` downward hysteresis). | Page on `"shed"` (`HTTP 200` `"degraded"`); external client writes are shed while consensus, snapshots, log release, and sweeps continue. |
+| `used_bytes` | `storage_watermark` | `u64` | — | Most recently sampled storage consumption in bytes. | Compare against `total_bytes` and growth rate. |
+| `total_bytes` | `storage_watermark` | `u64` | — | Configured storage quota or filesystem total capacity in bytes. | Expand volume or adjust quota if sustained usage exceeds `warn_pct`. |
+| `usage_pct` | `storage_watermark` | `u8` (`0..=100`) | — | Most recently observed integer storage utilization percentage. | Alert at `>= 80` (`warn_pct`) and page at `>= 90` (`shed_pct`). |
+| `warn_transitions` | `storage_watermark` | `u64` | — | Transitions into `"warn"` since start. | Frequent climbs indicate tight disk headroom or undersized blob cache target. |
+| `shed_transitions` | `storage_watermark` | `u64` | — | Transitions into `"shed"` since start. | Non-zero means external client writes experienced capacity backpressure. |
+| `recovery_transitions` | `storage_watermark` | `u64` | — | Downward transitions out of `"shed"` or `"warn"` after hysteresis cleared. | Confirms eviction, log release, or operator cleanup restored headroom. |
+| `non_critical_shed` | `storage_watermark` | `u64` | — | External client commands and blob uploads shed with `RefusalCode::Overloaded` at or above `shed_pct`. | Correlate with `zr_storage_watermark_shed_total` and free disk space. |
+| `evictions` | `storage_watermark` | `u64` | — | Cached-blob eviction passes triggered on entering `"warn"` or `"shed"` that reclaimed at least one blob. | Verify registered `BlobCacheEvictor` instances have evictable cache entries. |
+| `reclaimed_bytes` | `storage_watermark` | `u64` | — | Cumulative on-disk bytes reclaimed across triggered cached-blob eviction passes. | Compare against `used_bytes` drop after `"warn"` transitions. |
 | `edges` | root | `usize` | No | Number of edge threads the server started with. | Compare against `dead_edges` length and `ServerConfig::edges`. |
 | `udp` | root | array of objects | `degraded` when non-empty | UDP sockets whose reads failed continuously for at least one second with no successful read between. Clears automatically when a read succeeds. | Check socket buffers, interface link state, firewall/ICMP errors, and `zr_edge_udp_read_errors_total`. |
 | `edge` | `udp[]`, `dead_edges[]` | `usize` | — | Zero-based edge thread index. | Correlate with `edge="<id>"` in `/metrics`. |
@@ -137,6 +148,9 @@ Every `pub` field on `zr_runtime::Health` (`#[non_exhaustive]`):
 | `device_rate_low` | `Vec<(PartitionId, String)>` | No | No | Active warning per disk-backed partition whose lowest 24-hour counted device-rate window fell below 80% of `min(B, L)`. |
 | `device_record_missing` | `Vec<(PartitionId, String)>` | No | No | Non-fatal warning per disk-backed partition opened without a valid persisted `device` rate record (started at the capped provisional rate). |
 | `filters_not_pinned` | `Vec<(PartitionId, String)>` | No | No | Active warning per disk-backed partition whose shared block cache pinned half cannot hold all filter and index bytes declared by live run footers. |
+| `storage_watermark` | `Option<StorageWatermarkStats>` | **Yes** (`degraded` when `level == Shed`) | Yes (`storage_watermark`) | Latest storage capacity watermark level (`Normal`, `Warn`, `Shed`), byte occupancy, and transition/shedding counters when `RuntimeConfig::storage_watermark` is enabled (`None` when disabled). `Shed` marks `is_ok()` `false` while keeping `/healthz` at HTTP `200` `"degraded"`. |
+| `storage_watermark_evictions` | `u64` | No | Yes (`storage_watermark.evictions`) | Cumulative cached-blob eviction passes triggered by `BlobEvictingWatermarkListener` on entering `Warn` or `Shed` that reclaimed at least one cached blob. |
+| `storage_watermark_reclaimed_bytes` | `u64` | No | Yes (`storage_watermark.reclaimed_bytes`) | Cumulative on-disk bytes reclaimed by storage watermark cached-blob eviction passes. |
 
 ### Server `ServerHealth` fields (`Server::health`)
 
@@ -152,7 +166,7 @@ Every `pub` field on `zr_runtime::Health` (`#[non_exhaustive]`):
 ## Metrics and counters
 
 `GET /metrics` (content type `text/plain; version=0.0.4; charset=utf-8`,
-`cache-control: no-store`; D454, D455) emits up to **64** Prometheus families.
+`cache-control: no-store`; D454, D455) emits up to **74** Prometheus families.
 Counter names end in `_total`; gauges do not. Caller-supplied follower labels
 escape `\`, `"`, and `\n`.
 
@@ -321,6 +335,24 @@ is active.
 | `zr_tls_certificate_days_left` | gauge | `scope` (`"public"` or `"peer"`) | days (float, `.3`) | Days until the active leaf certificate expires (negative once expired). | Alert well before zero (e.g., `< 14` days warning, `< 3` days critical) and run `zr-ctl reload-tls`. |
 | `zr_tls_crl_next_update_seconds` | gauge | `scope` (`"clients"` or `"peer"`) | seconds (signed integer) | Seconds until the earliest `nextUpdate` of active CRLs (negative once stale). | Alert before zero — stale CRLs fail closed by default unless `allow_stale_crls(true)`. Refresh CRL file and reload. |
 | `zr_peer_links_closed_untrusted_total` | counter | none | links | Open replication peer links closed by a reload because their peer certificate failed new authority or CRL checks. | Expected after revoking a compromised replica; verify quorum stays intact. |
+
+### Storage watermark Prometheus families
+
+Conditionally emitted by `render_storage_watermark` when
+`RuntimeConfig::storage_watermark` (`Builder::storage_watermark`) is enabled.
+
+| Metric | Type | Labels | Unit | Meaning | Action when elevated |
+|---|---|---|---|---|---|
+| `zr_storage_watermark_level` | gauge | none | enum (`0`/`1`/`2`) | Current storage watermark level: `0` (`Normal`, `< warn_pct`), `1` (`Warn`, `warn_pct..shed_pct`), `2` (`Shed`, `>= shed_pct`). | Alert at `1` (`Warn`); page immediately at `2` (`Shed`). |
+| `zr_storage_watermark_used_bytes` | gauge | none | bytes | Most recently observed storage occupancy in bytes. | Compare against `zr_storage_watermark_total_bytes` and follower lag retention. |
+| `zr_storage_watermark_total_bytes` | gauge | none | bytes | Configured storage quota or filesystem capacity in bytes. | Reference denominator for capacity planning. |
+| `zr_storage_watermark_usage_percent` | gauge | none | percent (`0..=100`) | Most recently observed storage utilization percentage. | Provision capacity or prune retained data before reaching `shed_pct` (`90%`). |
+| `zr_storage_watermark_warn_transitions_total` | counter | none | transitions | Transitions into `StorageWatermarkLevel::Warn`. | Check cached-blob churn and `evict_target_pct` (`70%` default). |
+| `zr_storage_watermark_shed_transitions_total` | counter | none | transitions | Transitions into `StorageWatermarkLevel::Shed`. | Investigate disk pressure; external client writes were shed to protect consensus/WAL headroom. |
+| `zr_storage_watermark_recovery_transitions_total` | counter | none | transitions | Downward transitions out of `Shed` or `Warn` once usage dropped by `hysteresis_pct` (`2%` default). | Confirms automatic eviction, log release, or operator cleanup recovered disk headroom. |
+| `zr_storage_watermark_shed_total` | counter | none | writes | External client commands and client blob uploads refused with `RefusalCode::Overloaded` at or above `shed_pct`. | Reclaim disk space (check cut/lagging followers, archives, or volume size) so usage drops below `88%`. |
+| `zr_storage_watermark_evictions_total` | counter | none | passes | Cached-blob eviction passes triggered on `Warn`/`Shed` transitions that evicted at least one blob. | Normal under cache pressure; zero while `level >= 1` means no evictable cached blobs remain. |
+| `zr_storage_watermark_reclaimed_bytes_total` | counter | none | bytes | Cumulative bytes reclaimed on disk by watermark cached-blob eviction passes. | Compare against `zr_storage_watermark_used_bytes` to verify cache eviction effectiveness. |
 
 ### In-process stats structs
 

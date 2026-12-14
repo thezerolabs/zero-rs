@@ -146,8 +146,8 @@ use crate::runtime::{
     touch_local,
 };
 use crate::shared::{
-    AWAKE, EmbeddedShare, IN_POLL, PARKED, PartShared, PeerDrops, Shared, ViewEntry,
-    from_embedding, later, no_replica, shutting_down,
+    AWAKE, EmbeddedShare, IN_POLL, PARKED, PartShared, PeerDrops, RuntimeWatermarkState, Shared,
+    ViewEntry, from_embedding, later, no_replica, shutting_down,
 };
 use crate::stats::{AtomicDiskStats, AtomicGroupStats, DiskCall, FollowerKind, GroupStats, bump};
 use crate::storage::Storage;
@@ -9404,6 +9404,24 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                         );
                         return;
                     }
+                    if !self.member.engine().is_some_and(|e| e.is_stopped()) {
+                        let floor_bytes = 64u64
+                            .saturating_add(key.len() as u64)
+                            .saturating_add(principal.len() as u64)
+                            .saturating_add(tenant.len() as u64)
+                            .saturating_add(std::mem::size_of_val(&command) as u64);
+                        let approx_bytes = floor_bytes.max(self.driver.avg_log_record_bytes).max(1);
+                        if let Err(refusal) = self.shared.check_client_write_watermark(approx_bytes)
+                        {
+                            self.deliver(
+                                Stamped::command(to, now),
+                                Outcome::Refused(refusal),
+                                None,
+                                &mut None,
+                            );
+                            return;
+                        }
+                    }
                     if let Some(ref xfer) = self.transfer
                         && xfer.is_pacing_active()
                     {
@@ -10079,6 +10097,8 @@ pub(crate) struct Start<'a, A: App, H: Hooks<A>> {
     pub(crate) lease: Arc<Mutex<Lease>>,
     /// Settings refused during startup, reported in `Health::refused`.
     pub(crate) notes: &'a mut Notes,
+    /// Optional storage capacity watermark monitor and cached-blob evictors.
+    pub(crate) storage_watermark: Option<Arc<RuntimeWatermarkState>>,
 }
 
 /// Partition-owned state opened on the starting thread when `local_memory` is
@@ -13568,6 +13588,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         threads,
         lease,
         notes,
+        storage_watermark,
     } = s;
     for addr in &group.addresses {
         if !valid_address(&addr.address) {
@@ -14692,6 +14713,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         peers_refused: Mutex::new(Vec::new()),
         peer_drops: PeerDrops::default(),
         release_hold: Arc::default(),
+        storage_watermark,
         cfg,
         system: Arc::new(SystemShared::new(group.fresh_within())),
     });

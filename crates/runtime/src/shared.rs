@@ -23,6 +23,7 @@ use crate::edge::{EdgeShared, no_blobs, share_for};
 use crate::follow::FollowerLagTable;
 use crate::group::{GroupControl, GroupInbox};
 use crate::load::TablesShared;
+use crate::priority_admission::BlobEvictingWatermarkListener;
 use crate::request::{Request, Token};
 use crate::resident::{AtomicPathCounts, ResidentPortSlot, ResidentSlot, ResidentWaker};
 use crate::scrub::ScrubCounts;
@@ -826,6 +827,38 @@ impl SleepCounts {
     }
 }
 
+/// Shared runtime storage capacity watermark monitor and registered cached-blob
+/// eviction listeners.
+pub(crate) struct RuntimeWatermarkState {
+    pub(crate) monitor: Arc<zr_wal::StorageWatermarkMonitor>,
+    pub(crate) evict_listeners: Box<[Arc<BlobEvictingWatermarkListener>]>,
+    pub(crate) poll_interval: Duration,
+}
+
+impl RuntimeWatermarkState {
+    pub(crate) fn evictions_total(&self) -> u64 {
+        self.evict_listeners
+            .iter()
+            .map(|l| l.evictions_triggered())
+            .fold(0u64, u64::saturating_add)
+    }
+
+    pub(crate) fn reclaimed_bytes_total(&self) -> u64 {
+        self.evict_listeners
+            .iter()
+            .map(|l| l.reclaimed_bytes_total())
+            .fold(0u64, u64::saturating_add)
+    }
+
+    pub(crate) fn snapshot(&self) -> (zr_wal::StorageWatermarkStats, u64, u64) {
+        (
+            self.monitor.stats(),
+            self.evictions_total(),
+            self.reclaimed_bytes_total(),
+        )
+    }
+}
+
 pub(crate) struct Shared<A: App> {
     pub(crate) app: Arc<A>,
     pub(crate) cfg: RuntimeConfig,
@@ -897,6 +930,9 @@ pub(crate) struct Shared<A: App> {
     pub(crate) peer_drops: PeerDrops,
     /// Coordinates log-release holds for consistent live filesystem backups.
     pub(crate) release_hold: Arc<ReleaseGate>,
+    /// Optional storage capacity watermark monitor and cached-blob eviction
+    /// listeners polled periodically on `zr-watch`.
+    pub(crate) storage_watermark: Option<Arc<RuntimeWatermarkState>>,
 }
 
 /// Gate that pauses log release across all follower threads while one or more
@@ -1241,6 +1277,24 @@ fn pack(from: Option<u16>, version: u16, kind: u64, what: u64) -> u64 {
 }
 
 impl<A: App> Shared<A> {
+    /// Checks external client write admission against the optional storage
+    /// capacity watermark monitor, shedding [`zr_wal::WritePriority::NonCritical`]
+    /// writes at or above `shed_pct` (`>= 90%` by default) with a typed
+    /// [`RefusalCode::Overloaded`] refusal naming current usage and threshold.
+    #[inline]
+    pub(crate) fn check_client_write_watermark(&self, approx_bytes: u64) -> Result<(), Refusal> {
+        let Some(wm) = &self.storage_watermark else {
+            return Ok(());
+        };
+        match wm
+            .monitor
+            .check_write(zr_wal::WritePriority::NonCritical, approx_bytes)
+        {
+            Ok(_) => Ok(()),
+            Err(shed) => Err(shed.to_refusal(self.cfg.engine.retry_after_ms)),
+        }
+    }
+
     /// Resolves the partition that owns `key`, consulting [`App::route_key`]
     /// on the placement key before falling back to the partitioner hash.
     ///

@@ -214,8 +214,9 @@ pub use breakdown::{
     STEP_NAMES, StepLatency, stamp_now,
 };
 pub use config::{
-    DEFAULT_VIEW_PIN_BYTES, LATENCY_CALL_SPIN, LATENCY_DISK_SPIN, LATENCY_LINK_SPIN, Profile,
-    RuntimeConfig,
+    DEFAULT_VIEW_PIN_BYTES, DEFAULT_WATERMARK_EVICT_TARGET_PCT, DEFAULT_WATERMARK_POLL_INTERVAL,
+    LATENCY_CALL_SPIN, LATENCY_DISK_SPIN, LATENCY_LINK_SPIN, Profile, RuntimeConfig,
+    RuntimeWatermarkConfig,
 };
 pub use drr::{DrrStats, PartitionDrr, namespace_for_tenant};
 pub use edge::{EdgeEvent, EdgePort, EdgeRelease, Notify, Origin};

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use zr_base::Latency;
 use zr_gateway::{ConnInfo, Reply};
 use zr_http::{HttpBinding, HttpRequest, HttpResponse, State, Step};
-use zr_runtime::Health;
+use zr_runtime::{Health, StorageWatermarkLevel};
 use zr_web::error::json_string;
 
 /// What one edge thread says of itself. The edge writes it when it changes,
@@ -292,6 +292,34 @@ pub(crate) fn health_json(health: &Health, server: &ServerHealth) -> String {
     // The names are in the runtime's own health.
     out.push_str(",\"peers_refused\":");
     out.push_str(&health.peers_refused.len().to_string());
+    if let Some(wm) = &health.storage_watermark {
+        let level = match wm.level {
+            StorageWatermarkLevel::Normal => "normal",
+            StorageWatermarkLevel::Warn => "warn",
+            StorageWatermarkLevel::Shed => "shed",
+        };
+        out.push_str(",\"storage_watermark\":{\"level\":\"");
+        out.push_str(level);
+        out.push_str("\",\"used_bytes\":");
+        out.push_str(&wm.used_bytes.to_string());
+        out.push_str(",\"total_bytes\":");
+        out.push_str(&wm.total_bytes.to_string());
+        out.push_str(",\"usage_pct\":");
+        out.push_str(&wm.usage_pct.to_string());
+        out.push_str(",\"warn_transitions\":");
+        out.push_str(&wm.warn_transitions.to_string());
+        out.push_str(",\"shed_transitions\":");
+        out.push_str(&wm.shed_transitions.to_string());
+        out.push_str(",\"recovery_transitions\":");
+        out.push_str(&wm.recovery_transitions.to_string());
+        out.push_str(",\"non_critical_shed\":");
+        out.push_str(&wm.non_critical_shed.to_string());
+        out.push_str(",\"evictions\":");
+        out.push_str(&health.storage_watermark_evictions.to_string());
+        out.push_str(",\"reclaimed_bytes\":");
+        out.push_str(&health.storage_watermark_reclaimed_bytes.to_string());
+        out.push('}');
+    }
     out.push_str(",\"edges\":");
     out.push_str(&server.edges.to_string());
     out.push_str(",\"udp\":[");

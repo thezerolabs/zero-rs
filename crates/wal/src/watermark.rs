@@ -501,6 +501,20 @@ impl PathDiskUsage {
         }
     }
 
+    /// Creates an OS filesystem usage source for `path` using the total
+    /// capacity reported by the underlying filesystem (`statfs` / `statvfs`).
+    pub fn from_filesystem(path: impl Into<PathBuf>) -> io::Result<Self> {
+        let path = path.into();
+        let (_, total_bytes) = zr_io::system::disk_space(&path)?;
+        if total_bytes == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "filesystem reported zero total capacity",
+            ));
+        }
+        Ok(Self { path, total_bytes })
+    }
+
     /// Returns the monitored filesystem path.
     pub fn path(&self) -> &Path {
         &self.path

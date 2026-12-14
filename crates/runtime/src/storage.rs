@@ -100,6 +100,16 @@ pub trait Storage: Send + 'static {
         None
     }
 
+    /// Filesystem root path backing this storage, when known. Used to derive an
+    /// automatic [`crate::PathDiskUsage`] source when
+    /// [`RuntimeConfig::storage_watermark`](crate::RuntimeConfig::storage_watermark)
+    /// is enabled without an explicit [`Builder::disk_usage_source`](crate::Builder::disk_usage_source).
+    ///
+    /// The default returns `None`.
+    fn filesystem_path(&self) -> Option<&Path> {
+        None
+    }
+
     /// Checks that this storage was made for `partitions` partitions, and
     /// records the number if the storage is new.
     ///
@@ -1240,6 +1250,10 @@ impl Storage for DirStorage {
         self.path
             .as_deref()
             .and_then(|path| zr_io::system::free_bytes(path).ok())
+    }
+
+    fn filesystem_path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     /// Refuses a directory that keeps a routing seed: its keys are placed

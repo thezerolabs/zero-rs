@@ -4,11 +4,13 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use zr_base::DrrConfig;
+use zr_blob::DEFAULT_BLOB_EVICT_TARGET_PCT;
 use zr_core::{PartitionRule, SinkMode};
 use zr_engine::EngineConfig;
 use zr_io::MAX_WRITES_IN_FLIGHT;
 use zr_io::thread::{CoreSet, MAX_CORES};
 use zr_state::{DiskStoreConfig, ReaderSettings, Settings};
+use zr_wal::{DEFAULT_HYSTERESIS_PCT, DEFAULT_SHED_WATERMARK_PCT, DEFAULT_WARN_WATERMARK_PCT};
 
 use crate::error::RuntimeError;
 use crate::priority_admission::PriorityAdmissionConfig;
@@ -28,6 +30,111 @@ pub const LATENCY_LINK_SPIN: Duration = Duration::from_micros(50);
 /// Default per-partition byte bound for disk-backed view backup log pins
 /// (16 GiB). Zero disables backup pinning.
 pub const DEFAULT_VIEW_PIN_BYTES: u64 = 16 << 30;
+
+/// Default target storage utilization percentage (`70%`) to reclaim down to
+/// when `80%` watermark eviction fires.
+pub const DEFAULT_WATERMARK_EVICT_TARGET_PCT: u8 = DEFAULT_BLOB_EVICT_TARGET_PCT;
+
+/// Default interval (`250 ms`) between background storage watermark samples on
+/// `zr-watch`.
+pub const DEFAULT_WATERMARK_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Runtime storage capacity watermark configuration (`80%` cached-blob eviction
+/// / `90%` non-critical client write shedding).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuntimeWatermarkConfig {
+    /// Utilization percentage (`1..=99`, default `80`) at which warning events
+    /// fire and registered [`zr_blob::BlobCacheEvictor`]s reclaim cached blobs.
+    pub warn_pct: u8,
+    /// Utilization percentage (`warn_pct + 1..=100`, default `90`) at which
+    /// non-critical external client commands and blob uploads are shed with
+    /// [`zr_core::RefusalCode::Overloaded`] while critical consensus, snapshot,
+    /// log-release, sweep, and recovery operations remain unblocked.
+    pub shed_pct: u8,
+    /// Downward hysteresis margin in percentage points (default `2`) required
+    /// before transitioning back down from `Shed` or `Warn`.
+    pub hysteresis_pct: u8,
+    /// Target utilization percentage (`0..warn_pct`, default `70`) toward which
+    /// registered [`zr_blob::BlobCacheEvictor`]s reclaim space upon entering
+    /// `Warn` or `Shed`.
+    pub evict_target_pct: u8,
+    /// Explicit monitored storage capacity quota in bytes, or `None` to use the
+    /// capacity reported by the attached [`zr_wal::DiskUsageSource`] or the
+    /// storage directory's underlying filesystem (`statfs` / `statvfs`).
+    pub total_bytes: Option<u64>,
+    /// Background polling cadence on `zr-watch` (default `250 ms`).
+    pub poll_interval: Duration,
+}
+
+impl Default for RuntimeWatermarkConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RuntimeWatermarkConfig {
+    /// Creates a runtime storage watermark configuration with the standard
+    /// `80%` warn, `90%` shed, `2%` hysteresis, `70%` eviction target, and
+    /// `250 ms` polling defaults.
+    pub const fn new() -> Self {
+        Self {
+            warn_pct: DEFAULT_WARN_WATERMARK_PCT,
+            shed_pct: DEFAULT_SHED_WATERMARK_PCT,
+            hysteresis_pct: DEFAULT_HYSTERESIS_PCT,
+            evict_target_pct: DEFAULT_WATERMARK_EVICT_TARGET_PCT,
+            total_bytes: None,
+            poll_interval: DEFAULT_WATERMARK_POLL_INTERVAL,
+        }
+    }
+
+    /// Overrides the warning and shedding utilization thresholds.
+    pub const fn with_thresholds(mut self, warn_pct: u8, shed_pct: u8) -> Self {
+        self.warn_pct = warn_pct;
+        self.shed_pct = shed_pct;
+        self
+    }
+
+    /// Overrides the downward hysteresis margin in percentage points.
+    pub const fn with_hysteresis_pct(mut self, hysteresis_pct: u8) -> Self {
+        self.hysteresis_pct = hysteresis_pct;
+        self
+    }
+
+    /// Overrides the cached-blob eviction target utilization percentage.
+    pub const fn with_evict_target_pct(mut self, evict_target_pct: u8) -> Self {
+        self.evict_target_pct = evict_target_pct;
+        self
+    }
+
+    /// Sets an explicit monitored storage capacity quota in bytes.
+    pub const fn with_total_bytes(mut self, total_bytes: u64) -> Self {
+        self.total_bytes = Some(total_bytes);
+        self
+    }
+
+    /// Overrides the background disk-usage polling interval.
+    pub const fn with_poll_interval(mut self, poll_interval: Duration) -> Self {
+        self.poll_interval = poll_interval;
+        self
+    }
+
+    /// Validates threshold ordering, quota, and polling interval bounds.
+    pub const fn validate(&self) -> Result<(), &'static str> {
+        if matches!(self.total_bytes, Some(0)) {
+            return Err("storage_watermark total_bytes must be greater than zero");
+        }
+        if self.warn_pct == 0 || self.shed_pct > 100 || self.warn_pct >= self.shed_pct {
+            return Err("storage_watermark thresholds must satisfy 0 < warn_pct < shed_pct <= 100");
+        }
+        if self.evict_target_pct >= self.warn_pct {
+            return Err("storage_watermark evict_target_pct must be strictly below warn_pct");
+        }
+        if self.poll_interval.is_zero() {
+            return Err("storage_watermark poll_interval must be greater than zero");
+        }
+        Ok(())
+    }
+}
 
 /// The least [`RuntimeConfig::stall_after`] taken: a healthy write-and-sync
 /// can take a few milliseconds, and a stall must be told from it.
@@ -544,6 +651,9 @@ pub struct RuntimeConfig {
     /// unsubscribe or a drop is not staged in either class: see
     /// [`drr`](Self::drr).
     pub priority_admission: Option<PriorityAdmissionConfig>,
+    /// Optional storage capacity watermark monitor configuration enforcing
+    /// `80%` cached-blob eviction and `90%` non-critical client write shedding.
+    pub storage_watermark: Option<RuntimeWatermarkConfig>,
 }
 
 impl Default for RuntimeConfig {
@@ -605,6 +715,7 @@ impl Default for RuntimeConfig {
             log_writes_in_flight: 1,
             drr: None,
             priority_admission: None,
+            storage_watermark: None,
         }
     }
 }
@@ -675,6 +786,17 @@ impl RuntimeConfig {
     pub(crate) fn check_priority_admission(&self) -> Result<(), RuntimeError> {
         if let Some(pa) = self.priority_admission
             && let Err(why) = pa.validate()
+        {
+            return Err(RuntimeError::Config(why.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Checks optional [`storage_watermark`](Self::storage_watermark)
+    /// configuration when enabled.
+    pub(crate) fn check_storage_watermark(&self) -> Result<(), RuntimeError> {
+        if let Some(wm) = self.storage_watermark
+            && let Err(why) = wm.validate()
         {
             return Err(RuntimeError::Config(why.to_string()));
         }
