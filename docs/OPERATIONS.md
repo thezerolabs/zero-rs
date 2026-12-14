@@ -866,12 +866,20 @@ The runtime runs a dedicated watchdog thread that checks every
 single-node log write-and-sync — or any replica log write-and-sync or batch
 release on the disk thread — has been waiting past `RuntimeConfig::stall_after`
 (default `2 s`, minimum `10 ms`). Snapshots and reads are not watched, and a
-single node's log release runs off the write path. While stalled, nothing is
-retried and no command waiting on that write is acknowledged.
+single node's log release runs off the write path. On a single node or a
+sole-member group, nothing is retried and no command waiting on that write is
+acknowledged until the device answers. In a multi-replica group, a primary
+whose log device stalls past `stall_after` immediately steps down to
+`(view + 1, ViewChange)` (`Counters::step_downs`) without issuing another disk
+write (deferring its superblock update and refusing pre-votes and writes with
+`RefusalCode::NotLeader` while stalled) so the remaining healthy quorum elects a
+new primary and fails over; once the stalled device answers, the deferred
+superblock write flushes and the replica rejoins as a backup.
 
 **Signals:** `/healthz` `status: "degraded"` (HTTP `200`), non-empty `stalled`
 with `partition` and `waited_ms`, rising `zr_partition_stalls_total`, rising
-`zr_partition_waiting` and `zr_partition_queued`, eventual
+`zr_partition_waiting` and `zr_partition_queued` (or `NotLeader` refusals and
+`Counters::step_downs` on a multi-replica primary that stepped down), eventual
 `zr_partition_queue_refused_total`, and on Linux possibly rising
 `zr_partition_resubmits_total` and
 `zr_partition_resubmit_pause_microseconds_total`.
@@ -896,11 +904,13 @@ with `partition` and `waited_ms`, rising `zr_partition_stalls_total`, rising
    `watch_error` is `null` (if non-null, the watchdog itself is not running).
 2. Check host storage telemetry (`iostat -x`, `dmesg`, NVMe/SCSI reset messages,
    multipath/cloud-volume throttling, kernel `D`-state threads).
-3. If in a replication group, clients fail over to the primary elected by the
-   remaining healthy quorum (`NotLeader` / reconnect). Remove the stalled node
-   from client load balancers.
+3. If in a multi-replica group, the stalled primary automatically steps down so
+   clients fail over to the primary elected by the remaining healthy quorum
+   (`NotLeader` / reconnect). Remove the stalled node from client load balancers
+   while investigating the device.
 4. If the device recovers on its own, the partition automatically leaves
-   `stalled` as soon as the outstanding write finishes (if it failed, the
+   `stalled` as soon as the outstanding write finishes, flushes any deferred
+   superblock write, and catches up as a backup (if the write failed, the
    partition moves to `stopped` instead).
 5. If the device does not recover, shut down the server (`server.shutdown()`)
    and runtime (`runtime.shutdown()`). Both return within their
