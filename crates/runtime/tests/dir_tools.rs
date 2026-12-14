@@ -9,7 +9,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use zero_rs_runtime::dir_tools::{
@@ -19,12 +20,16 @@ use zero_rs_runtime::dir_tools::{
 use zero_rs_runtime::{DirStorage, Outcome, Runtime, RuntimeError};
 use zr_base::crc32c;
 use zr_blob::{BlobConfig, FileBlobStore};
-use zr_core::{BlobStore, Log, Lsn, Records, StoreError, ViewBatch, ViewStore};
+use zr_core::{
+    BlobStore, Log, Lsn, Projection, Records, StoreError, Submitted, Timestamp, ViewBatch,
+    ViewRead, ViewReader, ViewStore,
+};
+use zr_engine::EngineError;
 use zr_io::{Dir, ReadOnlyDir, StdDir, StdOptions};
 use zr_store::batches::{BATCH_AT, BatchStore, DOUBT_MARK, batch_file};
 use zr_store::segments::{PARK_DIR, SegmentStore, Shape};
-use zr_store::{FileViewStore, ViewConfig};
-use zr_testkit::ledger::{Command, Ledger, Query};
+use zr_store::{FileViewStore, ViewConfig, latest_intact_snapshot, verify_view};
+use zr_testkit::ledger::{Command, Fact, Ledger, Query};
 use zr_wal::batch::encode_batch;
 use zr_wal::{
     LogSecret, SUPERBLOCK_NAME, SUPERBLOCK_TWIN_NAME, Superblock, SuperblockState, Wal, WalConfig,
@@ -172,15 +177,27 @@ fn populate_node(dir: &Path, accounts: &[(&str, u64)], snapshot_every: u64) {
     let _ = blobs.finish(wid).unwrap();
     drop(blobs);
 
+    let p0_log = ReadOnlyDir::open(dir.join("p0000").join("log")).unwrap();
+    let p0_wal = zr_wal::verify_wal(&*p0_log).unwrap();
+    let p0_first = p0_wal.first_lsn.unwrap_or(Lsn(1));
+    let p0_last = p0_wal.last_lsn.unwrap_or(Lsn::ZERO);
     let view_dir = StdDir::open(dir.join("views").join("p0000"), StdOptions::default()).unwrap();
     let mut view = FileViewStore::open(view_dir, ViewConfig::default()).unwrap();
-    let mut b1 = ViewBatch::new();
-    b1.put(b"k1".to_vec(), b"v1".to_vec());
-    view.commit(&b1, Lsn(1)).unwrap();
-    view.compact().unwrap();
-    let mut b2 = ViewBatch::new();
-    b2.put(b"k2".to_vec(), b"v2".to_vec());
-    view.commit(&b2, Lsn(2)).unwrap();
+    if p0_last >= Lsn(2) {
+        let cp1 = Lsn(p0_first.0.saturating_sub(1).max(1).min(p0_last.0 - 1));
+        let mut b1 = ViewBatch::new();
+        b1.put(b"k1".to_vec(), b"v1".to_vec());
+        view.commit(&b1, cp1).unwrap();
+        view.compact().unwrap();
+        let mut b2 = ViewBatch::new();
+        b2.put(b"k2".to_vec(), b"v2".to_vec());
+        view.commit(&b2, p0_last).unwrap();
+    } else if p0_last == Lsn(1) {
+        let mut b1 = ViewBatch::new();
+        b1.put(b"k1".to_vec(), b"v1".to_vec());
+        view.commit(&b1, Lsn(1)).unwrap();
+        view.compact().unwrap();
+    }
     view.close().unwrap();
 }
 
@@ -1492,4 +1509,513 @@ fn start_refuses_missing_partitions_file_beside_existing_data() {
         .unwrap();
     assert!(fresh.join("partitions").is_file());
     rt.shutdown();
+}
+
+struct BalancesProjection;
+
+impl Projection<Ledger> for BalancesProjection {
+    fn name(&self) -> &str {
+        "balances"
+    }
+
+    fn project(
+        &mut self,
+        _lsn: Lsn,
+        _at: Timestamp,
+        _key: &[u8],
+        _fact: &Fact,
+        _out: &mut ViewBatch,
+    ) {
+        unreachable!("project_read handles every fact");
+    }
+
+    fn project_read(
+        &mut self,
+        view: &dyn ViewRead,
+        _lsn: Lsn,
+        _at: Timestamp,
+        key: &[u8],
+        fact: &Fact,
+        out: &mut ViewBatch,
+    ) -> Result<(), StoreError> {
+        let current = match view.get(key)? {
+            Some(bytes) if bytes.len() == 8 => u64::from_le_bytes(bytes.try_into().unwrap()),
+            _ => 0,
+        };
+        match fact {
+            Fact::Deposited(n) => {
+                out.put(
+                    key.to_vec(),
+                    current.saturating_add(*n).to_le_bytes().to_vec(),
+                );
+            }
+            Fact::Withdrawn(n) => {
+                out.put(
+                    key.to_vec(),
+                    current.saturating_sub(*n).to_le_bytes().to_vec(),
+                );
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+struct PausableFileView {
+    inner: FileViewStore,
+    paused: Arc<AtomicBool>,
+}
+
+impl ViewStore for PausableFileView {
+    fn checkpoint(&self) -> Lsn {
+        self.inner.checkpoint()
+    }
+
+    fn commit(&mut self, batch: &ViewBatch, checkpoint: Lsn) -> Result<(), StoreError> {
+        self.inner.commit(batch, checkpoint)
+    }
+
+    fn commit_count(&self) -> Option<u64> {
+        self.inner.commit_count()
+    }
+
+    fn submit(&mut self, batch: ViewBatch, checkpoint: Lsn) -> Result<Submitted, StoreError> {
+        if self.paused.load(Ordering::Acquire) {
+            return Ok(Submitted::Full(batch));
+        }
+        self.inner.submit(batch, checkpoint)
+    }
+
+    fn submit_if_count(
+        &mut self,
+        batch: ViewBatch,
+        checkpoint: Lsn,
+        count: u64,
+    ) -> Result<Option<Submitted>, StoreError> {
+        if self.paused.load(Ordering::Acquire) {
+            return Ok(Some(Submitted::Full(batch)));
+        }
+        self.inner.submit_if_count(batch, checkpoint, count)
+    }
+
+    fn poll_durable(&mut self) -> Result<Lsn, StoreError> {
+        self.inner.poll_durable()
+    }
+
+    fn set_catching_up(&mut self, catching_up: bool) -> Result<(), StoreError> {
+        self.inner.set_catching_up(catching_up)
+    }
+
+    fn wait_durable(&mut self, timeout: Duration) {
+        self.inner.wait_durable(timeout);
+    }
+
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.get(key)
+    }
+
+    fn scan(
+        &self,
+        prefix: &[u8],
+        visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<(), StoreError> {
+        self.inner.scan(prefix, visit)
+    }
+
+    fn reader(&self) -> Option<Arc<dyn ViewReader>> {
+        self.inner.reader()
+    }
+}
+
+#[test]
+fn verify_backup_and_start_refuse_view_checkpoint_ahead_of_log_end() {
+    let tmp = TempDir::new("view-ahead");
+    let data = tmp.path().join("data");
+
+    let rt = Runtime::builder(Ledger)
+        .partitions(1)
+        .dir(&data)
+        .view({
+            let views = data.join("views");
+            move |p| {
+                let dir = StdDir::open(views.join(format!("p{p:04}")), StdOptions::default())
+                    .map_err(StoreError::Io)?;
+                let store: Box<dyn ViewStore> =
+                    Box::new(FileViewStore::open(dir, ViewConfig::default())?);
+                let proj: Box<dyn Projection<Ledger>> = Box::new(BalancesProjection);
+                Ok((proj, store))
+            }
+        })
+        .start()
+        .unwrap();
+    let h = rt.handle();
+    for acct in ["alice", "bob"] {
+        match h.command(acct, Command::Deposit(10)).wait() {
+            Outcome::Accepted { .. } => {}
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.view("balances").unwrap().checkpoint(0).unwrap() < Lsn(2) {
+        assert!(Instant::now() < deadline, "view did not reach Lsn(2)");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    rt.shutdown();
+
+    // Advance the offline view to Lsn(9), well ahead of p0000/log's last Lsn(2).
+    let vdir = StdDir::open(data.join("views/p0000"), StdOptions::default()).unwrap();
+    let mut view = FileViewStore::open(vdir, ViewConfig::default()).unwrap();
+    let mut ahead = ViewBatch::new();
+    ahead.put(b"phantom".to_vec(), 999u64.to_le_bytes().to_vec());
+    view.commit(&ahead, Lsn(9)).unwrap();
+    view.close().unwrap();
+
+    // 1. verify_dir must flag the view checkpoint ahead of the partition log end.
+    let report = verify_dir(&data, &VerifyOptions::default()).unwrap();
+    assert!(
+        !report.is_clean(),
+        "verify_dir should flag view checkpoint ahead of log end"
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.path == "views/p0000" && f.detail.contains("ahead")),
+        "expected ahead finding in views/p0000, got: {:?}",
+        report.findings
+    );
+
+    // 2. backup_dir must refuse to produce an inconsistent backup where view > log.last().
+    let bak = tmp.path().join("bak");
+    assert!(
+        backup_dir(&data, &bak, &BackupOptions::default()).is_err(),
+        "backup_dir should refuse view checkpoint ahead of log end"
+    );
+
+    // 3. Runtime::start must refuse to open a view ahead of log.last().
+    let err = match Runtime::builder(Ledger)
+        .partitions(1)
+        .dir(&data)
+        .view({
+            let views = data.join("views");
+            move |p| {
+                let dir = StdDir::open(views.join(format!("p{p:04}")), StdOptions::default())
+                    .map_err(StoreError::Io)?;
+                let store: Box<dyn ViewStore> =
+                    Box::new(FileViewStore::open(dir, ViewConfig::default())?);
+                let proj: Box<dyn Projection<Ledger>> = Box::new(BalancesProjection);
+                Ok((proj, store))
+            }
+        })
+        .start()
+    {
+        Err(err) => err,
+        Ok(rt) => {
+            rt.shutdown();
+            panic!("Runtime::start unexpectedly accepted a view checkpoint ahead of log.last()");
+        }
+    };
+    match err {
+        RuntimeError::Partition {
+            partition: 0,
+            error: EngineError::Snapshot(msg),
+        } => {
+            assert!(msg.contains("9") && msg.contains("2"), "{msg}");
+        }
+        other => panic!("expected EngineError::Snapshot for view ahead of log, got {other:?}"),
+    }
+}
+
+#[test]
+fn live_backup_with_compacting_file_views_restores_clean_and_matches_state() {
+    let tmp = TempDir::new("live-view-backup");
+    let src = tmp.path().join("src");
+
+    let view_cfg = ViewConfig {
+        compact_min_bytes: 256,
+        compact_step_bytes: 128,
+        ..ViewConfig::default()
+    };
+    let storage = DirStorage::open(&src).unwrap().segment_size(16 * 1024);
+    let rt = Runtime::builder(Ledger)
+        .partitions(2)
+        .configure(|c| c.snapshot_every = 8)
+        .storage(storage)
+        .view({
+            let views = src.join("views");
+            let cfg = view_cfg.clone();
+            move |p| {
+                let dir = StdDir::open(views.join(format!("p{p:04}")), StdOptions::default())
+                    .map_err(StoreError::Io)?;
+                let store: Box<dyn ViewStore> = Box::new(FileViewStore::open(dir, cfg.clone())?);
+                let proj: Box<dyn Projection<Ledger>> = Box::new(BalancesProjection);
+                Ok((proj, store))
+            }
+        })
+        .start()
+        .unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer_handle = rt.handle();
+    let writer_stop = stop.clone();
+    let writer = std::thread::spawn(move || {
+        let mut seq = 0u64;
+        while !writer_stop.load(Ordering::Relaxed) {
+            let acct = format!("acct-{:02}", seq % 32);
+            let _ = writer_handle
+                .command(acct.as_str(), Command::Deposit(1))
+                .wait();
+            seq += 1;
+        }
+        seq
+    });
+
+    // Wait until both views have processed batches and started compacting.
+    let warmup = Instant::now() + Duration::from_secs(5);
+    while rt.handle().view("balances").unwrap().checkpoint(0).unwrap() < Lsn(12)
+        || rt.handle().view("balances").unwrap().checkpoint(1).unwrap() < Lsn(12)
+    {
+        assert!(Instant::now() < warmup, "views did not warm up");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    for round in 0..5 {
+        let bak = tmp.path().join(format!("bak-{round}"));
+        let dst = tmp.path().join(format!("dst-{round}"));
+        rt.backup(&src, &bak, &BackupOptions::default()).unwrap();
+        restore_dir(&bak, &dst).unwrap();
+
+        let vr = verify_dir(&dst, &VerifyOptions::default()).unwrap();
+        assert!(vr.is_clean(), "round {round}: {}", vr.render_text());
+
+        for p in 0..2u32 {
+            let v_ro = ReadOnlyDir::open(dst.join("views").join(format!("p{p:04}"))).unwrap();
+            let v_rep = verify_view(&*v_ro).unwrap();
+            assert!(
+                v_rep.is_clean(),
+                "round {round} p{p:04}: {:?}",
+                v_rep.findings
+            );
+            let w_ro = ReadOnlyDir::open(dst.join(format!("p{p:04}/log"))).unwrap();
+            let w_rep = zr_wal::verify_wal(&*w_ro).unwrap();
+            let snap_ro = dst.join(format!("p{p:04}/snap"));
+            let snap_last = if snap_ro.is_dir() {
+                let s_ro = ReadOnlyDir::open(&snap_ro).unwrap();
+                latest_intact_snapshot(&*s_ro)
+                    .unwrap()
+                    .map_or(Lsn::ZERO, |(l, _)| l)
+            } else {
+                Lsn::ZERO
+            };
+            let log_end = w_rep.last_lsn.unwrap_or(snap_last);
+            let v_cp = v_rep.checkpoint.unwrap_or(Lsn::ZERO);
+            assert!(
+                v_cp <= log_end,
+                "round {round} p{p:04}: copied view checkpoint {v_cp} exceeded copied log end {log_end}"
+            );
+        }
+
+        let restored_rt = Runtime::builder(Ledger)
+            .partitions(2)
+            .configure(|c| c.snapshot_every = 8)
+            .storage(DirStorage::open(&dst).unwrap().segment_size(16 * 1024))
+            .view({
+                let views = dst.join("views");
+                let cfg = view_cfg.clone();
+                move |p| {
+                    let dir = StdDir::open(views.join(format!("p{p:04}")), StdOptions::default())
+                        .map_err(StoreError::Io)?;
+                    let store: Box<dyn ViewStore> =
+                        Box::new(FileViewStore::open(dir, cfg.clone())?);
+                    let proj: Box<dyn Projection<Ledger>> = Box::new(BalancesProjection);
+                    Ok((proj, store))
+                }
+            })
+            .start()
+            .unwrap();
+        let rh = restored_rt.handle();
+        let mut last_pos = [Lsn::ZERO; 2];
+        for i in 0..32u64 {
+            let acct = format!("acct-{i:02}");
+            match rh.command(acct.as_str(), Command::Deposit(3)).wait() {
+                Outcome::Accepted { position, .. } => {
+                    let p = position.partition as usize;
+                    if position.lsn > last_pos[p] {
+                        last_pos[p] = position.lsn;
+                    }
+                }
+                other => panic!("unexpected restored deposit outcome: {other:?}"),
+            }
+        }
+        let catch_deadline = Instant::now() + Duration::from_secs(5);
+        while rh.view("balances").unwrap().checkpoint(0).unwrap() < last_pos[0]
+            || rh.view("balances").unwrap().checkpoint(1).unwrap() < last_pos[1]
+        {
+            assert!(
+                Instant::now() < catch_deadline,
+                "restored views did not catch up"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let view_handle = rh.view("balances").unwrap();
+        for i in 0..32u64 {
+            let acct = format!("acct-{i:02}");
+            let expected = match rh.query(acct.as_str(), Query::Balance).wait() {
+                Outcome::Answer { answer, .. } => answer.0,
+                other => panic!("unexpected query outcome: {other:?}"),
+            };
+            let p = rh.partition_of(acct.as_bytes());
+            let got = view_handle
+                .get(p, acct.as_bytes())
+                .unwrap()
+                .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+                .unwrap_or(0);
+            assert_eq!(
+                got, expected,
+                "round {round} account {acct}: view balance {got} != state balance {expected}"
+            );
+        }
+        restored_rt.shutdown();
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = writer.join().unwrap();
+    rt.shutdown();
+}
+
+#[test]
+fn backup_and_restore_retain_log_segments_needed_by_lagging_view() {
+    let tmp = TempDir::new("lagging-view-segments");
+    let src = tmp.path().join("src");
+    let paused = Arc::new(AtomicBool::new(false));
+
+    let rt = Runtime::builder(Ledger)
+        .partitions(1)
+        .configure(|c| {
+            c.snapshot_every = 4;
+            c.snapshot_on_shutdown = false;
+            c.shutdown_grace = Duration::from_millis(50);
+        })
+        .storage(DirStorage::open(&src).unwrap().segment_size(4096))
+        .view({
+            let views = src.join("views");
+            let paused = paused.clone();
+            move |p| {
+                let dir = StdDir::open(views.join(format!("p{p:04}")), StdOptions::default())
+                    .map_err(StoreError::Io)?;
+                let inner = FileViewStore::open(dir, ViewConfig::default())?;
+                let proj: Box<dyn Projection<Ledger>> = Box::new(BalancesProjection);
+                let store: Box<dyn ViewStore> = Box::new(PausableFileView {
+                    inner,
+                    paused: paused.clone(),
+                });
+                Ok((proj, store))
+            }
+        })
+        .start()
+        .unwrap();
+    let h = rt.handle();
+    for i in 0..2u64 {
+        let acct = format!("acct-{i:02}");
+        assert!(matches!(
+            h.command(acct.as_str(), Command::Deposit(10)).wait(),
+            Outcome::Accepted { .. }
+        ));
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.view("balances").unwrap().checkpoint(0).unwrap() < Lsn(2) {
+        assert!(Instant::now() < deadline, "view did not reach Lsn(2)");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Hold the view back at Lsn(2) while writing across multiple 4 KiB segments and snapshots.
+    paused.store(true, Ordering::Release);
+    for i in 0..48u64 {
+        let acct = format!("acct-{:02}", i % 8);
+        assert!(matches!(
+            h.command(acct.as_str(), Command::Memo(vec![b'm'; 200]))
+                .wait(),
+            Outcome::Accepted { .. }
+        ));
+    }
+
+    // Wait until a snapshot far ahead of the lagging view is durable on disk.
+    let snap_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if src.join("p0000/snap").is_dir() {
+            let s_ro = ReadOnlyDir::open(src.join("p0000/snap")).unwrap();
+            if let Some((lsn, _)) = latest_intact_snapshot(&*s_ro).unwrap()
+                && lsn >= Lsn(44)
+            {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < snap_deadline,
+            "snapshot did not advance past Lsn(44)"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(h.view("balances").unwrap().checkpoint(0).unwrap() <= Lsn(4));
+
+    let bak_live = tmp.path().join("bak-live");
+    rt.backup(&src, &bak_live, &BackupOptions::default())
+        .unwrap();
+    drop(h);
+    rt.shutdown();
+
+    let bak_stopped = tmp.path().join("bak-stopped");
+    backup_dir(&src, &bak_stopped, &BackupOptions::default()).unwrap();
+
+    for (tag, bak) in [("live", &bak_live), ("stopped", &bak_stopped)] {
+        let dst = tmp.path().join(format!("dst-{tag}"));
+        restore_dir(bak, &dst).unwrap();
+        let vr = verify_dir(&dst, &VerifyOptions::default()).unwrap();
+        assert!(vr.is_clean(), "{tag}: {}", vr.render_text());
+
+        let restored = Runtime::builder(Ledger)
+            .partitions(1)
+            .configure(|c| c.snapshot_every = 4)
+            .storage(DirStorage::open(&dst).unwrap().segment_size(4096))
+            .view({
+                let views = dst.join("views");
+                move |p| {
+                    let dir = StdDir::open(views.join(format!("p{p:04}")), StdOptions::default())
+                        .map_err(StoreError::Io)?;
+                    let store: Box<dyn ViewStore> =
+                        Box::new(FileViewStore::open(dir, ViewConfig::default())?);
+                    let proj: Box<dyn Projection<Ledger>> = Box::new(BalancesProjection);
+                    Ok((proj, store))
+                }
+            })
+            .start()
+            .unwrap_or_else(|e| panic!("{tag}: restored runtime failed to start: {e:?}"));
+        let rh = restored.handle();
+        let catch_deadline = Instant::now() + Duration::from_secs(5);
+        while rh.view("balances").unwrap().checkpoint(0).unwrap() < Lsn(50) {
+            assert!(
+                Instant::now() < catch_deadline,
+                "{tag}: lagging view did not catch up after restore"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let vh = rh.view("balances").unwrap();
+        for i in 0..8u64 {
+            let acct = format!("acct-{i:02}");
+            let expected = match rh.query(acct.as_str(), Query::Balance).wait() {
+                Outcome::Answer { answer, .. } => answer.0,
+                other => panic!("unexpected query outcome: {other:?}"),
+            };
+            let got = vh
+                .get(0, acct.as_bytes())
+                .unwrap()
+                .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+                .unwrap_or(0);
+            assert_eq!(
+                got, expected,
+                "{tag} {acct}: view {got} != state {expected}"
+            );
+        }
+        restored.shutdown();
+    }
 }

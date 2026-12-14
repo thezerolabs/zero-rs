@@ -576,7 +576,7 @@ wire):
 | `1` | `Config` | Invalid `RuntimeConfig` (e.g., `stall_after < 10 ms`, `sink_poll == 0`, zero/unknown/view/unmeasurable `max_follower_lag_bytes`, `LeaderOnly` sink without lag cap in a group, `Latency` profile without `pin_from` or spare core, `max_batches < 2 * snapshot_every`). Fix configuration and restart. |
 | `2` | `Storage` | Storage directory could not be opened, `partitions` metadata was missing or not a regular file beside existing runtime data (`p<NNNN>`, `runs`, `runs.tmp`), or `partitions` mismatched partition count, routing scheme, routing seed, or partition rule. Restore a missing `partitions` file from backup rather than recreating it; never change partition count, seed, or rule on existing data. |
 | `3` | `Log` | A partition's log could not be opened (corruption, unsupported format version, `closed`/`settle` mismatch, legacy `.batch` file, or prepared segment above gap). Run `zr-ctl verify`. |
-| `4` | `Partition` | Snapshot or log replay failed when rebuilding partition state. Run `zr-ctl verify`; restore from backup or rebuild replica from peers. |
+| `4` | `Partition` | Snapshot or log replay failed when rebuilding partition state, or a single-node view checkpoint is ahead of the end of its partition's log. Run `zr-ctl verify`; restore from backup or rebuild the view/replica. |
 | `5` | `Behind` | A view or sink checkpoint is below the first record still retained by its partition's log. Rebuild, reseed, or drop the view/sink (D380). |
 | `6` | `Thread` | OS refused to spawn a runtime thread. Check `RLIMIT_NPROC`, cgroup pids limit, and memory. |
 | `7` | `Pin` | Requested `pin_from` core is invalid (`>= 1024`), outside process affinity (`taskset`), in `keep_off`, or unsupported under `Profile::Latency`. See [TUNING.md](TUNING.md). |
@@ -1405,7 +1405,9 @@ chain links, `closed`, `settle`, blank prepared above gap), snapshots (`.snap`,
 `superblock.unsynced`, `superblock.new`, legacy `1`–`3` and unsupported `> 4`),
 replica logs (`.frame`, refusing legacy `.batch`, flagging `.part`, validating
 two-copy `doubt.mark`, and inspecting `.rseg` + `park/`), views (base v1/v2,
-journal v1/v2, `view.open`), and blobs (SHA-256 filename match unless
+journal v1/v2, `view.open`, and for single-node partitions checking that each
+mapped view's checkpoint lies within the partition's retained WAL range), and
+blobs (SHA-256 filename match unless
 `--keyed-blobs`). Exits `0` when clean, `1` if any finding exists.
 
 #### 2. Take an offline backup
@@ -1418,10 +1420,14 @@ zr-ctl backup /var/lib/zero-rs/data /var/backups/zero-rs/2026-12-07
   holds an exclusive lock (exit `1`).
 - Refuses a non-empty `<DST>` or any `<DST>` overlapping `<SRC>`, `--blobs`, or
   `--view`.
-- Copies the **newest intact snapshot** first (skipping `.unsynced` or damaged
-  snapshots), then copies WAL segments or replica `.frame` batches covering that
-  snapshot onward, plus embedded or explicitly passed `--blobs` and `--view`
-  directories.
+- Copies embedded or explicitly passed `--view` directories (single newest
+  generation per view) **before** partition logs, then copies each partition's
+  **newest intact snapshot** (skipping `.unsynced` or damaged snapshots) and all
+  WAL segments currently retained on the node (preserving segments below the
+  newest snapshot still needed by lagging views, sinks, or older snapshots) or
+  replica `.frame` batches covering that snapshot onward, and finally copies
+  embedded or `--blobs` directories. Refuses if any mapped view's checkpoint is
+  ahead of its partition's copied log end or behind its copied log start.
 - Syncs every copied file and subdirectory, writes streamed SHA-256 digests into
   `manifest.tmp` (`ZRBK 1` plain-text format ending with a self-checksum line),
   atomically renames to `manifest`, and syncs `<DST>` and newly created parent
@@ -1441,8 +1447,12 @@ zr-ctl backup /var/lib/zero-rs/data /var/backups/zero-rs/2026-12-07
   `--live` bypasses the source `lock` check; **your application must hold a
   `ReleaseHold` for the entire duration of the external copy** so log retention
   does not delete segments mid-copy.
-- Source files are never modified. In the **destination** copy only, incomplete
-  torn tails of active WAL segments are zeroed. For replicated `BatchFiles`
+- Source files are never modified. Views are copied (retrying cleanly across
+  concurrent view compactions) **before** partition logs so live writes cannot
+  advance a copied view past a copied log. In the **destination** copy only,
+  incomplete torn tails of active WAL segments and active view `.journal` files
+  are zero-padded or truncated to the last valid unit-aligned record. For
+  replicated `BatchFiles`
   partitions, `.frame` files strictly at or below `snap_lsn` are omitted (the
   manifest records the effective base and chain hash), `doubt.mark` is copied
   when present, copied `.frame` files are re-verified in `<DST>`, and legacy

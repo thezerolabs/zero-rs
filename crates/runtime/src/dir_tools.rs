@@ -783,11 +783,17 @@ pub fn verify_dir(root: &Path, opts: &VerifyOptions) -> io::Result<VerifyReport>
     }
 
     // Views: embedded `<root>/views` plus any explicit `--view` paths.
-    let mut view_dirs = Vec::new();
+    let mut view_dirs: Vec<(String, PathBuf, Option<u32>)> = Vec::new();
     let embedded_views = root.join("views");
     match fs::symlink_metadata(&embedded_views) {
         Ok(m) if m.file_type().is_dir() => {
-            collect_view_dirs(&embedded_views, "views", 0, &mut view_dirs)?;
+            let mut raw = Vec::new();
+            collect_view_dirs(&embedded_views, "views", 0, &mut raw)?;
+            for (label, path) in raw {
+                let mapped =
+                    resolve_view_partition(&embedded_views, &path, false, report.partitions);
+                view_dirs.push((label, path, mapped));
+            }
         }
         Ok(_) => {
             report.findings.push(DirFinding::new(
@@ -801,16 +807,22 @@ pub fn verify_dir(root: &Path, opts: &VerifyOptions) -> io::Result<VerifyReport>
     }
     for vpath in &opts.views {
         let label = vpath.display().to_string();
-        let before = view_dirs.len();
-        collect_view_dirs(vpath, &label, 0, &mut view_dirs)?;
-        if view_dirs.len() == before {
+        let mut raw = Vec::new();
+        collect_view_dirs(vpath, &label, 0, &mut raw)?;
+        if raw.is_empty() {
             // Verify explicitly named empty view dir as well.
             let _ = ReadOnlyDir::open(vpath)?;
-            view_dirs.push((label, vpath.clone()));
+            let mapped = resolve_view_partition(vpath, vpath, true, report.partitions);
+            view_dirs.push((label, vpath.clone(), mapped));
+        } else {
+            for (vlabel, path) in raw {
+                let mapped = resolve_view_partition(vpath, &path, true, report.partitions);
+                view_dirs.push((vlabel, path, mapped));
+            }
         }
     }
     view_dirs.sort_by(|a, b| a.0.cmp(&b.0));
-    for (label, path) in view_dirs {
+    for (label, path, mapped_part) in view_dirs {
         let vdir = ReadOnlyDir::open(&path)?;
         let vr = verify_view(&*vdir)?;
         for f in &vr.findings {
@@ -819,6 +831,47 @@ pub fn verify_dir(root: &Path, opts: &VerifyOptions) -> io::Result<VerifyReport>
                 f.offset,
                 f.detail.clone(),
             ));
+        }
+        if let Some(cp) = vr.checkpoint
+            && cp > Lsn::ZERO
+            && let Some(pid) = mapped_part
+            && let Some(p_rep) = report.partition_reports.iter().find(|p| p.partition == pid)
+            && p_rep.replica.is_none()
+            && let Some(wal) = &p_rep.wal
+        {
+            let snap_latest = p_rep
+                .snapshots
+                .as_ref()
+                .and_then(|s| s.latest)
+                .unwrap_or(Lsn::ZERO);
+            let effective_last = wal.last_lsn.map_or(snap_latest, |l| l.max(snap_latest));
+            if cp > effective_last {
+                report.findings.push(DirFinding::new(
+                    &label,
+                    0,
+                    format!(
+                        "view checkpoint {} is ahead of partition p{pid:04} log end {}",
+                        cp.0, effective_last.0
+                    ),
+                ));
+            }
+            let effective_first = wal.first_lsn.unwrap_or_else(|| {
+                if snap_latest > Lsn::ZERO {
+                    snap_latest.next()
+                } else {
+                    Lsn(1)
+                }
+            });
+            if cp.next() < effective_first {
+                report.findings.push(DirFinding::new(
+                    &label,
+                    0,
+                    format!(
+                        "view checkpoint {} is behind partition p{pid:04} log start {}",
+                        cp.0, effective_first.0
+                    ),
+                ));
+            }
         }
         report.views.push(NamedViewReport { label, report: vr });
     }
@@ -1459,6 +1512,50 @@ fn backup_into(
         files.push(copy_file_hashed(src, RUNS_FILE, dst, RUNS_FILE, &mut buf)?);
     }
 
+    // Views: copy embedded `<src>/views` and any explicit `--view` directories
+    // BEFORE partition logs so under live writes every copied partition log
+    // covers at least the checkpoint of every copied view.
+    let mut views_by_partition: BTreeMap<u32, Vec<(String, Lsn)>> = BTreeMap::new();
+    let embedded_views = src.join("views");
+    match fs::symlink_metadata(&embedded_views) {
+        Ok(m) if m.file_type().is_dir() => {
+            let mut vdirs = Vec::new();
+            collect_view_dirs(&embedded_views, "views", 0, &mut vdirs)?;
+            for (rel, vpath) in vdirs {
+                let cp = backup_view_dir(&vpath, &rel, dst, opts.allow_live, &mut buf, &mut files)?;
+                if cp > Lsn::ZERO
+                    && let Some(pid) =
+                        resolve_view_partition(&embedded_views, &vpath, false, Some(count))
+                    && pid < count
+                {
+                    views_by_partition.entry(pid).or_default().push((rel, cp));
+                }
+            }
+        }
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "source views entry is not a directory",
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    for (idx, vpath) in opts.views.iter().enumerate() {
+        let prefix = format!("views/ext-{idx:02}");
+        let mut vdirs = Vec::new();
+        collect_view_dirs(vpath, &prefix, 0, &mut vdirs)?;
+        for (rel, dir_path) in vdirs {
+            let cp = backup_view_dir(&dir_path, &rel, dst, opts.allow_live, &mut buf, &mut files)?;
+            if cp > Lsn::ZERO
+                && let Some(pid) = resolve_view_partition(vpath, &dir_path, true, Some(count))
+                && pid < count
+            {
+                views_by_partition.entry(pid).or_default().push((rel, cp));
+            }
+        }
+    }
+
     for id in 0..count {
         let pname = format!("p{id:04}");
         let pdir = ro_src.open_subdir(&pname)?.ok_or_else(|| {
@@ -1477,6 +1574,12 @@ fn backup_into(
         }
 
         if has_log {
+            let part_views = views_by_partition.get(&id).map_or(&[][..], Vec::as_slice);
+            let required_last = part_views
+                .iter()
+                .map(|&(_, cp)| cp)
+                .max()
+                .unwrap_or(Lsn::ZERO);
             let entry = backup_single_partition(
                 src,
                 id,
@@ -1484,6 +1587,8 @@ fn backup_into(
                 &*pdir,
                 dst,
                 opts.allow_live,
+                part_views,
+                required_last,
                 &mut buf,
                 &mut files,
             )?;
@@ -1534,34 +1639,6 @@ fn backup_into(
         )?;
     }
 
-    // Views: embedded `<src>/views` and any explicit `--view` directories.
-    let embedded_views = src.join("views");
-    match fs::symlink_metadata(&embedded_views) {
-        Ok(m) if m.file_type().is_dir() => {
-            let mut vdirs = Vec::new();
-            collect_view_dirs(&embedded_views, "views", 0, &mut vdirs)?;
-            for (rel, vpath) in vdirs {
-                backup_view_dir(&vpath, &rel, dst, opts.allow_live, &mut buf, &mut files)?;
-            }
-        }
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "source views entry is not a directory",
-            ));
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    for (idx, vpath) in opts.views.iter().enumerate() {
-        let prefix = format!("views/ext-{idx:02}");
-        let mut vdirs = Vec::new();
-        collect_view_dirs(vpath, &prefix, 0, &mut vdirs)?;
-        for (rel, dir_path) in vdirs {
-            backup_view_dir(&dir_path, &rel, dst, opts.allow_live, &mut buf, &mut files)?;
-        }
-    }
-
     files.sort_by(|a, b| a.path.cmp(&b.path));
     let manifest = BackupManifest {
         partitions: count,
@@ -1599,6 +1676,8 @@ fn backup_single_partition(
     pdir: &dyn Dir,
     dst: &mut TargetDir,
     live: bool,
+    part_views: &[(String, Lsn)],
+    required_last: Lsn,
     buf: &mut [u8],
     files: &mut Vec<ManifestFile>,
 ) -> io::Result<PartitionBackup> {
@@ -1666,90 +1745,48 @@ fn backup_single_partition(
     }
 
     let headed = list_headed_segments(&*ldir, live)?;
-    if headed.is_empty() {
-        return Ok(PartitionBackup {
-            partition,
-            kind: PartitionKind::Single,
-            snapshot: snap_lsn,
-            log_first: Lsn::ZERO,
-            log_last: snap_lsn,
-            base: Lsn::ZERO,
-            base_chain_hash: 0,
-            store: StoreKind::BatchFiles,
-            cluster_id: 0,
-        });
-    }
+    // Keep every WAL segment retained on the node so older snapshots and any
+    // lagging views, sinks, or blob-pin followers remain covered after restore.
+    let keep = &headed[..];
 
-    // Keep only segments starting from the snapshot position (same boundary as release_before).
-    let mut start_idx = 0;
-    if snap_lsn.0 > 0 {
-        while start_idx + 1 < headed.len()
-            && snap_lsn
-                .0
-                .checked_add(1)
-                .is_none_or(|next| headed[start_idx + 1].0.first.0 <= next)
-        {
-            start_idx += 1;
-        }
-    }
-    let keep = &headed[start_idx..];
-
-    let log_dst_path = dst.ensure_subdir(&format!("{pname}/log"))?;
-    let dst_std_log = StdDir::open(&log_dst_path, StdOptions::default())?;
-
-    let mut prev: Option<(Lsn, u8, u64)> = None;
-    let mut secret: Option<LogSecret> = None;
     let mut log_first: Option<Lsn> = None;
     let mut log_last: Option<Lsn> = None;
 
-    for (idx, (summary, name)) in keep.iter().enumerate() {
-        let is_last = idx + 1 == keep.len();
-        let rel = format!("{pname}/log/{name}");
-        let mut entry = copy_file_hashed(src, &rel, dst, &rel, buf)?;
+    if !keep.is_empty() {
+        let log_dst_path = dst.ensure_subdir(&format!("{pname}/log"))?;
+        let dst_std_log = StdDir::open(&log_dst_path, StdOptions::default())?;
 
-        let mut dst_file = dst_std_log.open(name)?;
-        let scanned = match scan_copied_segment(&mut *dst_file, summary.seq, prev, secret, live) {
-            Ok(s) => s,
-            Err(e) if live && !is_last => {
-                // Segment may have finished rolling right while we copied; re-copy once sealed.
-                drop(dst_file);
-                entry = overwrite_file_hashed(src, &rel, &dst.root.join(&rel), &rel, buf)?;
-                dst_file = dst_std_log.open(name)?;
-                scan_copied_segment(&mut *dst_file, summary.seq, prev, secret, false)
-                    .map_err(|_| e)?
-            }
-            Err(e) => return Err(e),
-        };
+        let mut prev: Option<(Lsn, u8, u64)> = None;
+        let mut secret: Option<LogSecret> = None;
+        let min_needed_last = snap_lsn.max(required_last);
 
-        // If a non-last segment was copied before its final live batches rolled into keep[idx + 1],
-        // re-copy it once (now sealed), or stop cleanly here if it already covers snap_lsn.
-        let mut final_scanned = scanned;
-        if live && !is_last {
-            let next_first = keep[idx + 1].0.first;
-            let got_next = match final_scanned.last_lsn {
-                Some(l) => Lsn(l.0.checked_add(1).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("{rel}: batch position overflows"),
-                    )
-                })?),
-                None => final_scanned.header_first,
-            };
-            if got_next < next_first {
-                drop(dst_file);
-                entry = overwrite_file_hashed(src, &rel, &dst.root.join(&rel), &rel, buf)?;
-                let mut retry_file = dst_std_log.open(name)?;
-                final_scanned =
-                    scan_copied_segment(&mut *retry_file, summary.seq, prev, secret, true)?;
-                if final_scanned.trimmed {
-                    retry_file.sync()?;
-                    drop(retry_file);
-                    entry = hash_file(&dst.root, &rel, buf)?;
-                } else {
-                    retry_file.sync()?;
-                    drop(retry_file);
+        for (idx, (summary, name)) in keep.iter().enumerate() {
+            let is_last = idx + 1 == keep.len();
+            let rel = format!("{pname}/log/{name}");
+            let mut entry = copy_file_hashed(src, &rel, dst, &rel, buf)?;
+
+            let mut dst_file = dst_std_log.open(name)?;
+            let scanned = match scan_copied_segment(&mut *dst_file, summary.seq, prev, secret, live)
+            {
+                Ok(s) => s,
+                Err(e) if live && !is_last => {
+                    // Segment may have finished rolling right while we copied; re-copy once sealed.
+                    drop(dst_file);
+                    entry = overwrite_file_hashed(src, &rel, &dst.root.join(&rel), &rel, buf)?;
+                    dst_file = dst_std_log.open(name)?;
+                    scan_copied_segment(&mut *dst_file, summary.seq, prev, secret, false)
+                        .map_err(|_| e)?
                 }
-                let got_after = match final_scanned.last_lsn {
+                Err(e) => return Err(e),
+            };
+
+            // If a non-last segment was copied before its final live batches rolled into
+            // keep[idx + 1], re-copy it (retrying if still below min_needed_last), or stop
+            // cleanly at this prefix once min_needed_last is already covered.
+            let mut final_scanned = scanned;
+            if live && !is_last {
+                let next_first = keep[idx + 1].0.first;
+                let got_next = match final_scanned.last_lsn {
                     Some(l) => Lsn(l.0.checked_add(1).ok_or_else(|| {
                         io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -1758,57 +1795,93 @@ fn backup_single_partition(
                     })?),
                     None => final_scanned.header_first,
                 };
-                if let Some(l) = final_scanned.last_lsn {
-                    if log_first.is_none() {
-                        log_first = Some(final_scanned.header_first);
+                if got_next < next_first {
+                    drop(dst_file);
+                    let mut got_after = got_next;
+                    for attempt in 0..3 {
+                        entry = overwrite_file_hashed(src, &rel, &dst.root.join(&rel), &rel, buf)?;
+                        let mut retry_file = dst_std_log.open(name)?;
+                        final_scanned =
+                            scan_copied_segment(&mut *retry_file, summary.seq, prev, secret, true)?;
+                        if final_scanned.trimmed {
+                            retry_file.sync()?;
+                            drop(retry_file);
+                            entry = hash_file(&dst.root, &rel, buf)?;
+                        } else {
+                            retry_file.sync()?;
+                            drop(retry_file);
+                        }
+                        got_after = match final_scanned.last_lsn {
+                            Some(l) => Lsn(l.0.checked_add(1).ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!("{rel}: batch position overflows"),
+                                )
+                            })?),
+                            None => final_scanned.header_first,
+                        };
+                        if got_after >= next_first
+                            || final_scanned.last_lsn.unwrap_or(snap_lsn) >= min_needed_last
+                        {
+                            break;
+                        }
+                        if attempt < 2 {
+                            std::thread::yield_now();
+                        }
                     }
-                    log_last = Some(l);
+                    if let Some(l) = final_scanned.last_lsn {
+                        if log_first.is_none() {
+                            log_first = Some(final_scanned.header_first);
+                        }
+                        log_last = Some(l);
+                    }
+                    files.push(entry);
+                    if got_after < next_first {
+                        // Stop at this consistent segment prefix (checked against snap_lsn and
+                        // part_views below).
+                        break;
+                    }
+                    prev = Some((
+                        got_after,
+                        final_scanned.format,
+                        final_scanned.end_chain_hash,
+                    ));
+                    if secret.is_none() {
+                        secret = final_scanned.secret;
+                    }
+                    continue;
                 }
-                files.push(entry);
-                if got_after < next_first {
-                    // Stop at this consistent segment prefix.
-                    break;
-                }
-                prev = Some((
-                    got_after,
-                    final_scanned.format,
-                    final_scanned.end_chain_hash,
-                ));
-                if secret.is_none() {
-                    secret = final_scanned.secret;
-                }
-                continue;
             }
-        }
 
-        if final_scanned.trimmed {
-            dst_file.sync()?;
-            drop(dst_file);
-            entry = hash_file(&dst.root, &rel, buf)?;
-        } else {
-            drop(dst_file);
-        }
-
-        if let Some(l) = final_scanned.last_lsn {
-            if log_first.is_none() {
-                log_first = Some(final_scanned.header_first);
+            if final_scanned.trimmed {
+                dst_file.sync()?;
+                drop(dst_file);
+                entry = hash_file(&dst.root, &rel, buf)?;
+            } else {
+                drop(dst_file);
             }
-            log_last = Some(l);
+
+            if let Some(l) = final_scanned.last_lsn {
+                if log_first.is_none() {
+                    log_first = Some(final_scanned.header_first);
+                }
+                log_last = Some(l);
+            }
+            let next_lsn = match final_scanned.last_lsn {
+                Some(l) => Lsn(l.0.checked_add(1).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{rel}: batch position overflows"),
+                    )
+                })?),
+                None => final_scanned.header_first,
+            };
+            prev = Some((next_lsn, final_scanned.format, final_scanned.end_chain_hash));
+            if secret.is_none() {
+                secret = final_scanned.secret;
+            }
+            files.push(entry);
         }
-        let next_lsn = match final_scanned.last_lsn {
-            Some(l) => Lsn(l.0.checked_add(1).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{rel}: batch position overflows"),
-                )
-            })?),
-            None => final_scanned.header_first,
-        };
-        prev = Some((next_lsn, final_scanned.format, final_scanned.end_chain_hash));
-        if secret.is_none() {
-            secret = final_scanned.secret;
-        }
-        files.push(entry);
     }
 
     if snap_lsn.0 > 0 {
@@ -1832,6 +1905,36 @@ fn backup_single_partition(
                     effective_last.0, snap_lsn.0
                 ),
             ));
+        }
+    }
+
+    if !part_views.is_empty() {
+        let effective_last = log_last.unwrap_or(snap_lsn);
+        let effective_first = log_first
+            .or_else(|| keep.first().map(|(s, _)| s.first))
+            .unwrap_or_else(|| snap_lsn.next());
+        for (vlabel, view_cp) in part_views {
+            if view_cp.0 == 0 {
+                continue;
+            }
+            if view_cp.next() < effective_first {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{pname}: log starts at {}, past view {vlabel:?} checkpoint {}",
+                        effective_first.0, view_cp.0
+                    ),
+                ));
+            }
+            if effective_last < *view_cp {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{pname}: copied log ends at {}, before view {vlabel:?} checkpoint {}",
+                        effective_last.0, view_cp.0
+                    ),
+                ));
+            }
         }
     }
 
@@ -2266,6 +2369,19 @@ fn backup_blobs(
     Ok(())
 }
 
+fn parse_view_data_file(name: &str) -> Option<(u64, bool)> {
+    let rest = name.strip_prefix("view-")?;
+    let (digits, is_base) = if let Some(d) = rest.strip_suffix(".base") {
+        (d, true)
+    } else {
+        (rest.strip_suffix(".journal")?, false)
+    };
+    if digits.len() != 20 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((digits.parse().ok()?, is_base))
+}
+
 fn backup_view_dir(
     vsrc: &Path,
     rel_prefix: &str,
@@ -2273,7 +2389,7 @@ fn backup_view_dir(
     live: bool,
     buf: &mut [u8],
     files: &mut Vec<ManifestFile>,
-) -> io::Result<()> {
+) -> io::Result<Lsn> {
     ensure_real_dir(vsrc)?;
     let ro = ReadOnlyDir::open(vsrc)?;
     if !live {
@@ -2288,19 +2404,93 @@ fn backup_view_dir(
             ));
         }
     }
-    let mut names = ro.list()?;
-    names.sort_unstable();
-    for name in names {
-        if name.starts_with("view-") && (name.ends_with(".base") || name.ends_with(".journal")) {
+    let max_attempts = if live { 5 } else { 1 };
+    for attempt in 0..max_attempts {
+        let names = ro.list()?;
+        let mut bases = BTreeSet::new();
+        let mut journals = BTreeSet::new();
+        for name in &names {
+            if let Some((g, is_base)) = parse_view_data_file(name) {
+                if is_base {
+                    bases.insert(g);
+                } else {
+                    journals.insert(g);
+                }
+            }
+        }
+        let max_gen = bases
+            .last()
+            .copied()
+            .into_iter()
+            .chain(journals.last().copied())
+            .max();
+        let Some(g) = max_gen else {
+            return Ok(Lsn::ZERO);
+        };
+        if g > 0 && !bases.contains(&g) {
+            if live && attempt + 1 < max_attempts {
+                std::thread::yield_now();
+                continue;
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{rel_prefix}: base file for generation {g} is missing"),
+            ));
+        }
+        let mut to_copy = Vec::with_capacity(2);
+        if bases.contains(&g) {
+            to_copy.push(format!("view-{g:020}.base"));
+        }
+        if journals.contains(&g) {
+            to_copy.push(format!("view-{g:020}.journal"));
+        }
+        let mut copied_entries = Vec::with_capacity(to_copy.len());
+        let mut vanished = false;
+        for name in &to_copy {
             let rel = format!("{rel_prefix}/{name}");
-            match copy_file_hashed(vsrc, &name, dst, &rel, buf) {
-                Ok(entry) => files.push(entry),
-                Err(e) if live && e.kind() == io::ErrorKind::NotFound => continue,
+            match copy_file_hashed(vsrc, name, dst, &rel, buf) {
+                Ok(entry) => copied_entries.push(entry),
+                Err(e) if live && e.kind() == io::ErrorKind::NotFound => {
+                    vanished = true;
+                    break;
+                }
                 Err(e) => return Err(e),
             }
         }
+        if vanished {
+            for entry in &copied_entries {
+                let _ = fs::remove_file(join_rel(&dst.root, &entry.path));
+            }
+            if attempt + 1 < max_attempts {
+                std::thread::yield_now();
+            }
+            continue;
+        }
+
+        let dst_view_path = join_rel(&dst.root, rel_prefix);
+        let cp = if live {
+            let dst_std = StdDir::open(&dst_view_path, StdOptions::default())?;
+            let (cp, trimmed) = zr_store::scan_copied_view(&*dst_std, true)?;
+            drop(dst_std);
+            if let Some(jname) = trimmed {
+                let jrel = format!("{rel_prefix}/{jname}");
+                let rehashed = hash_file(&dst.root, &jrel, buf)?;
+                if let Some(slot) = copied_entries.iter_mut().find(|e| e.path == jrel) {
+                    *slot = rehashed;
+                }
+            }
+            cp
+        } else {
+            let dst_ro = ReadOnlyDir::open(&dst_view_path)?;
+            let (cp, _) = zr_store::scan_copied_view(&*dst_ro, false)?;
+            cp
+        };
+        files.extend(copied_entries);
+        return Ok(cp);
     }
-    Ok(())
+    Err(io::Error::other(format!(
+        "{rel_prefix}: view generation compacted repeatedly during backup; retry"
+    )))
 }
 
 /// Restores a fresh node directory at `dst` from a verified `backup` created by
@@ -3091,6 +3281,35 @@ fn collect_view_dirs(
         collect_view_dirs(&path, &format!("{label}/{name}"), depth + 1, out)?;
     }
     Ok(())
+}
+
+/// Maps a discovered view directory to its owning partition id by inspecting
+/// only path components inside `base` (and `base`'s own final directory name
+/// when `allow_base_name` is set, never parent directories above `base`),
+/// defaulting to partition `0` on a single-partition directory (`partitions == Some(1)`).
+fn resolve_view_partition(
+    base: &Path,
+    view_dir: &Path,
+    allow_base_name: bool,
+    partitions: Option<u32>,
+) -> Option<u32> {
+    if let Ok(rel) = view_dir.strip_prefix(base) {
+        for comp in rel.components().rev() {
+            if let Component::Normal(os) = comp
+                && let Some(s) = os.to_str()
+                && let Some(id) = parse_partition_dir_name(s)
+            {
+                return Some(id);
+            }
+        }
+    }
+    if allow_base_name
+        && let Some(s) = base.file_name().and_then(|n| n.to_str())
+        && let Some(id) = parse_partition_dir_name(s)
+    {
+        return Some(id);
+    }
+    (partitions == Some(1)).then_some(0)
 }
 
 fn parse_partition_line(rest: &str) -> io::Result<PartitionBackup> {

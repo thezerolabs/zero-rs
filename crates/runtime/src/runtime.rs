@@ -920,6 +920,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                     &view_name,
                     store,
                     first,
+                    Some(open_floor.0),
                     &mut views_start,
                     &mut part_has_pin_capable,
                 )?;
