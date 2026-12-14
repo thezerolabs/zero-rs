@@ -969,9 +969,10 @@ pub struct ServerConfig {
     /// for its state), and for each stream the client opens, while data may
     /// still arrive on it, [`QuicConfig::stream_memory`], 480 KiB, since
     /// the QUIC library keeps data that arrives out of order in the pieces
-    /// it came in. A client there is no room for is refused, and a stream
-    /// is refused with `H3_REQUEST_REJECTED` (docs/SIZING.md, "QUIC
-    /// memory"; D-R2-3). The default is 1 GiB.
+    /// it came in, and within [`ServerConfig::quic_memory`] of the budget.
+    /// A client there is no room for is refused, and a stream is refused
+    /// with `H3_REQUEST_REJECTED` (docs/SIZING.md, "QUIC memory"; D-R2-3,
+    /// D-R2-4). The default is 1 GiB.
     pub memory_budget: usize,
     /// The part of [`ServerConfig::memory_budget`] that what clients send
     /// ahead of the server may not take, in bytes, or `None`, the default,
@@ -993,6 +994,19 @@ pub struct ServerConfig {
     /// A reserve larger than the budget is refused when the server starts:
     /// nothing sent in pieces could be held.
     pub memory_reserve: Option<usize>,
+    /// The most of [`ServerConfig::memory_budget`] that what QUIC holds for
+    /// HTTP/3 clients may take, in bytes, or `None`, the default, for half
+    /// of what input may take: 384 MiB of the default 1 GiB.
+    ///
+    /// Each connection a client starts and each stream it opens are
+    /// charged what they may hold, not what they hold (docs/SIZING.md,
+    /// "QUIC memory"), so without this part a few clients that open every
+    /// stream they may could take all that input may, and refuse bodies,
+    /// frames and messages sent in pieces on the other protocols. A client
+    /// or a stream this part has no room for is refused as one the budget
+    /// has no room for, and counted in `Refused::share` (D-R2-4). A part
+    /// larger than the budget is refused when the server starts.
+    pub quic_memory: Option<usize>,
     /// The most of [`ServerConfig::memory_budget`] one connection may hold,
     /// in bytes: its share. Everything a connection is charged counts
     /// against its share, however many requests, streams or WebSockets it
@@ -1048,9 +1062,10 @@ pub struct ServerConfig {
     /// The server's defaults differ from [`QuicConfig::default`] where
     /// what QUIC holds is charged to the budget (D-R2-3):
     /// `receive_window` and `send_window` are 256 KiB, not 1 MiB, so that
-    /// a connection is charged 1 MiB; `max_uni_streams` is 8, not 100,
-    /// since HTTP/3 needs three and each open stream is charged; and
-    /// `retry_above` is 16, not 1,024, so that clients that give an
+    /// a connection is charged 1 MiB; `max_bidi_streams` is 32, not 128,
+    /// and `max_uni_streams` 8, not 100 (HTTP/3 needs three), since each
+    /// open stream is charged, so that one client may take about 20 MiB;
+    /// and `retry_above` is 16, not 1,024, so that clients that give an
     /// address not their own hold at most 16 MiB for each edge.
     pub quic: QuicConfig,
     /// The HTTP handler shared by every HTTP version.
@@ -1363,6 +1378,14 @@ impl ServerConfig {
         self.memory_reserve.unwrap_or(self.memory_budget / 4)
     }
 
+    /// The part of [`ServerConfig::memory_budget`] what QUIC holds for
+    /// HTTP/3 clients may take, in bytes: [`ServerConfig::quic_memory`]
+    /// where it is set, and otherwise half of what input may take.
+    pub fn quic_part(&self) -> usize {
+        self.quic_memory
+            .unwrap_or_else(|| self.memory_budget.saturating_sub(self.reserve()) / 2)
+    }
+
     /// The server's memory budget, with its reserve.
     pub(crate) fn budget(&self) -> Budget {
         Budget::with_reserve(self.memory_budget, self.reserve())
@@ -1414,6 +1437,13 @@ impl ServerConfig {
                 "memory_reserve ({}) is larger than memory_budget ({}): no request body, frame \
                  or message sent in pieces could be held",
                 self.reserve(),
+                self.memory_budget
+            )));
+        }
+        if self.quic_part() > self.memory_budget {
+            return Err(ServerError::Config(format!(
+                "quic_memory ({}) is larger than memory_budget ({})",
+                self.quic_part(),
                 self.memory_budget
             )));
         }
@@ -1748,6 +1778,7 @@ impl Default for ServerConfig {
             max_connections_per_address: None,
             memory_budget: 1 << 30,
             memory_reserve: None,
+            quic_memory: None,
             connection_share: None,
             handshake_timeout: Duration::from_secs(10),
             linger: Duration::from_secs(5),
@@ -1759,6 +1790,7 @@ impl Default for ServerConfig {
             quic: QuicConfig {
                 receive_window: 256 * 1024,
                 send_window: 256 * 1024,
+                max_bidi_streams: 32,
                 max_uni_streams: 8,
                 retry_above: Some(16),
                 max_segments: 64,
@@ -1823,6 +1855,20 @@ mod tests {
         let err = config.check_limits().unwrap_err().to_string();
         assert!(err.contains("memory_reserve (1001)"), "{err}");
         assert!(err.contains("memory_budget (1000)"), "{err}");
+    }
+
+    #[test]
+    fn the_default_quic_part_is_half_of_what_input_may_take_and_one_past_the_budget_is_refused() {
+        let mut config = ServerConfig::default();
+        assert_eq!(config.quic_memory, None);
+        assert_eq!(config.quic_part(), 384 << 20);
+        config.memory_budget = 1000;
+        assert_eq!(config.quic_part(), 375);
+        config.quic_memory = Some(1000);
+        assert!(config.check_limits().is_ok());
+        config.quic_memory = Some(1001);
+        let err = config.check_limits().unwrap_err().to_string();
+        assert!(err.contains("quic_memory (1001)"), "{err}");
     }
 
     #[test]

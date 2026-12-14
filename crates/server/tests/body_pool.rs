@@ -7,17 +7,24 @@
 //! subscribe, send a command whose 64 KiB body arrives in two writes, and
 //! read its answer: what clients send in pieces may not take the part of
 //! `ServerConfig::memory_budget` kept for the rest, and one connection's
-//! share of it is small enough that nine of them leave room.
+//! share of it is small enough that nine of them leave room. Nor can
+//! HTTP/3 clients that open every stream they may: what QUIC holds has a
+//! part of its own.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpStream, UdpSocket};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use zero_rs_server::{Protocol, Server, ServerConfig};
+use bytes::BytesMut;
+use quinn_proto::crypto::rustls::QuicClientConfig;
+use quinn_proto::{ClientConfig, Connection, DatagramEvent, Dir, Endpoint, EndpointConfig, Event};
+use zero_rs_server::{Protocol, Server, ServerConfig, TlsSettings};
 use zr_h2::hpack::{Decoder, Encoder};
 use zr_runtime::Runtime;
 use zr_testkit::Ledger;
+use zr_transport::insecure_client_config;
 
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const DATA: u8 = 0x0;
@@ -395,6 +402,168 @@ fn the_largest_uploads_still_go_through_with_the_defaults_from_one_address() {
 
     drop((clients, h2, native));
     wait_for("the budget to come back", || server.memory_held() == 0);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+/// An HTTP/3 client that has opened every stream the server lets it, with
+/// the first byte of a frame on each, and reads nothing more: each stream
+/// stays open, and is charged what QUIC may hold for it.
+struct Streams {
+    _socket: UdpSocket,
+    _conn: Connection,
+}
+
+/// Sends every datagram `conn` has ready.
+fn flush(socket: &UdpSocket, conn: &mut Connection) {
+    let mut out = Vec::with_capacity(1500);
+    loop {
+        out.clear();
+        let Some(transmit) = conn.poll_transmit(Instant::now(), 1, &mut out) else {
+            return;
+        };
+        let _ = socket.send_to(&out[..transmit.size], transmit.destination);
+    }
+}
+
+/// Connects to `server` and opens every stream it may, or returns `None`
+/// if the server refuses the connection.
+fn open_every_stream(server: SocketAddr) -> Option<Streams> {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_millis(1)))
+        .unwrap();
+    let mut endpoint = Endpoint::new(Arc::new(EndpointConfig::default()), None, false, None);
+    let crypto = QuicClientConfig::try_from(insecure_client_config(&[b"h3"])).unwrap();
+    let config = ClientConfig::new(Arc::new(crypto));
+    let (handle, mut conn) = endpoint
+        .connect(Instant::now(), config, server, "localhost")
+        .unwrap();
+    let mut buf = vec![0; 65_536];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut connected = None;
+    while connected.is_none_or(|at: Instant| at.elapsed() < Duration::from_millis(50)) {
+        if Instant::now() > deadline {
+            return None;
+        }
+        flush(&socket, &mut conn);
+        while let Ok((n, from)) = socket.recv_from(&mut buf) {
+            let mut response = Vec::new();
+            let event = endpoint.handle(
+                Instant::now(),
+                from,
+                None,
+                None,
+                BytesMut::from(&buf[..n]),
+                &mut response,
+            );
+            if let Some(DatagramEvent::ConnectionEvent(_, event)) = event {
+                conn.handle_event(event);
+            }
+            while let Some(event) = conn.poll_endpoint_events() {
+                if let Some(event) = endpoint.handle_event(handle, event) {
+                    conn.handle_event(event);
+                }
+            }
+        }
+        while let Some(event) = conn.poll() {
+            match event {
+                Event::Connected => connected = Some(Instant::now()),
+                Event::ConnectionLost { .. } => return None,
+                _ => {}
+            }
+        }
+        let now = Instant::now();
+        if conn.poll_timeout().is_some_and(|due| due <= now) {
+            conn.handle_timeout(now);
+        }
+    }
+    // The first byte of a two-byte number: a frame type, or on a one-way
+    // stream its type, that never ends.
+    for dir in [Dir::Bi, Dir::Uni] {
+        while let Some(id) = conn.streams().open(dir) {
+            conn.send_stream(id).write(&[0x40]).unwrap();
+        }
+    }
+    flush(&socket, &mut conn);
+    Some(Streams {
+        _socket: socket,
+        _conn: conn,
+    })
+}
+
+#[test]
+fn http3_clients_that_open_every_stream_they_may_leave_room_for_input_on_the_other_protocols() {
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .blobs(zr_blob::MemBlobStore::new())
+        .start()
+        .unwrap();
+    // The settings are the defaults: the listeners are all that is added.
+    let server = Server::builder(&runtime)
+        .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
+        .listen(Protocol::Http, "127.0.0.1:0".parse().unwrap())
+        .listen(Protocol::Http3, "127.0.0.1:0".parse().unwrap())
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Http).unwrap();
+    let quic = server.addr(Protocol::Http3).unwrap();
+    let defaults = ServerConfig::default();
+    // Half of what input may take.
+    let part = (defaults.memory_budget - defaults.reserve()) / 2;
+
+    // HTTP/3 clients open every stream they may until one is refused for
+    // want of room.
+    let mut clients = Vec::new();
+    while clients.len() < 64 {
+        match open_every_stream(quic) {
+            Some(streams) => clients.push(streams),
+            None => break,
+        }
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let held = server.memory_held();
+    let refused = server.memory_refused();
+    let report = format!("{} clients, {held} held, {refused:?}", clients.len());
+    assert!(clients.len() < 64, "{report}");
+    assert!(held <= part, "{report}");
+    assert!(held + defaults.quic.connection_memory() > part, "{report}");
+    // The part of the budget QUIC may take was full; the budget was not.
+    assert!(refused.share > 0, "{report}");
+    assert_eq!(refused.full, 0, "{report}");
+
+    // An upload in pieces still goes through on HTTP/2...
+    let mut uploader = H2::new(addr);
+    let upload = uploader.open("POST", "/blobs", &[], false);
+    assert!(uploader.body(upload, 1 << 20, false), "{report}");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(uploader.body(upload, 1024, true), "{report}");
+    let answer = uploader.answer(upload);
+    assert_eq!(answer.status, Some(201), "{report}: {answer:?}");
+
+    // ...and another client subscribes, sends a command in two writes and
+    // reads its answer.
+    let mut client = H2::new(addr);
+    let subscription = client.open("GET", "/sub?key=probe", &[], true);
+    assert_eq!(client.head(subscription).status, Some(200), "{report}");
+    let command = client.open(
+        "POST",
+        "/c/memo?key=probe",
+        &[("content-length", "65536")],
+        false,
+    );
+    assert!(client.body(command, 32 << 10, false), "{report}");
+    std::thread::sleep(Duration::from_millis(200));
+    client.body(command, 32 << 10, true);
+    let answer = client.answer(command);
+    assert_eq!(answer.status, Some(200), "{report}: {answer:?}");
+
+    // A new HTTP/3 client is refused, and counted.
+    let before = server.memory_refused().share;
+    assert!(open_every_stream(quic).is_none(), "{report}");
+    assert!(server.memory_refused().share > before, "{report}");
+
+    drop((clients, uploader, client));
     server.shutdown();
     runtime.shutdown();
 }

@@ -973,14 +973,25 @@ fn the_documented_charge_for_quic_memory_follows_the_defaults() {
     let defaults = zero_rs_server::ServerConfig::default();
     let quic = &defaults.quic;
     let (each, stream) = (quic.connection_memory(), quic.stream_memory());
-    // One client with its three control streams and one request.
+    // One client with its three control streams and one request, and one
+    // that opens every stream it may.
     let client = each + 4 * stream;
-    let input = defaults.memory_budget - defaults.reserve();
+    let streams = (quic.max_bidi_streams + quic.max_uni_streams) as usize;
+    let most = each + streams * stream;
+    let part = defaults.quic_part();
+    assert_eq!(
+        defaults.memory_budget,
+        1 << 30,
+        "the figures are for each GiB"
+    );
     for figure in [
         format!("`{} MiB`", each >> 20),
         format!("`{} KiB`", stream >> 10),
+        format!("`{} MiB`", part >> 20),
         format!("`{:.1} MiB`", client as f64 / f64::from(1 << 20)),
-        format!("about `{}`", input / client),
+        format!("about `{}`", part / client),
+        format!("about `{:.1} MiB`", most as f64 / f64::from(1 << 20)),
+        format!("`{}` for each GiB", part.div_ceil(most)),
         format!("`{} KiB` each", quic.receive_window >> 10),
         format!("`{}`, `{}`", quic.max_bidi_streams, quic.max_uni_streams),
         format!("`{}` handshakes", quic.retry_above.unwrap_or(0)),

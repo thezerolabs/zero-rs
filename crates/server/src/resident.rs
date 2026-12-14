@@ -492,6 +492,7 @@ mod tests {
         let shared = Arc::new(Shared {
             h1,
             h2,
+            quic_budget: budget.share(config.quic_part()),
             budget,
             share,
             health: Arc::from([Mutex::new(EdgeHealth::default())]),
@@ -624,6 +625,7 @@ mod tests {
         let shared = Arc::new(Shared {
             h1,
             h2,
+            quic_budget: budget.share(config.quic_part()),
             budget,
             share,
             health: Arc::from([Mutex::new(EdgeHealth::default())]),

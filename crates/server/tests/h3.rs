@@ -471,9 +471,10 @@ fn many_requests_share_one_http3_connection_at_once() {
     let server = h3_server(&runtime);
     let mut h3 = H3::connect(server.addr(Protocol::Http3).unwrap());
 
-    // Fifty requests are sent before any response is read.
-    const N: u64 = 50;
-    let streams: Vec<u64> = (0..N)
+    // As many requests as the server lets a client have at once are sent
+    // before any response is read.
+    let n = ServerConfig::default().quic.max_bidi_streams;
+    let streams: Vec<u64> = (0..n)
         .map(|_| h3.send("POST", "/c/deposit?key=jack", b"1"))
         .collect();
     let mut balances: Vec<u64> = streams
@@ -485,7 +486,7 @@ fn many_requests_share_one_http3_connection_at_once() {
         })
         .collect();
     balances.sort_unstable();
-    assert_eq!(balances, (1..=N).collect::<Vec<_>>());
+    assert_eq!(balances, (1..=n).collect::<Vec<_>>());
 
     h3.close();
     server.shutdown();

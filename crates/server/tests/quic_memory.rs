@@ -374,7 +374,8 @@ fn held_within_the_budget(count: usize, shape: &str) {
     assert!(grew <= BUDGET + SLACK, "{report}");
     assert!(server.memory_held() <= BUDGET, "{report}");
     // What the budget had no room for was refused, not taken in.
-    assert!(server.memory_refused().full > 0, "{report}");
+    let refused = server.memory_refused();
+    assert!(refused.full + refused.share > 0, "{report}");
 
     drop(attacker);
     server.shutdown();

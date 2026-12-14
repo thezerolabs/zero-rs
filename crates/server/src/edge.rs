@@ -6137,6 +6137,7 @@ pub mod edge_turn {
             let shared = Arc::new(Shared {
                 h1,
                 h2,
+                quic_budget: budget.share(config.quic_part()),
                 budget,
                 share,
                 health: vec![Mutex::new(EdgeHealth::default())].into(),

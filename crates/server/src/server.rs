@@ -81,6 +81,9 @@ pub(crate) struct Shared {
     /// What the connections of every edge hold for their clients, against
     /// [`ServerConfig::memory_budget`].
     pub(crate) budget: Budget,
+    /// The part of the budget what QUIC holds for HTTP/3 clients may take,
+    /// on every edge together: [`ServerConfig::quic_part`].
+    pub(crate) quic_budget: Budget,
     /// The most of the budget one connection may hold:
     /// [`ServerConfig::share`], worked out once.
     pub(crate) share: usize,
@@ -1521,6 +1524,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         let shared = Arc::new(Shared {
             h1,
             h2,
+            quic_budget: budget.share(config.quic_part()),
             budget,
             share: config.share(),
             health: edge_health,
@@ -1782,9 +1786,13 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                 }
                 .map_err(|e| ServerError::Config(format!("HTTP/3: {e}")))?;
                 endpoint.set_local_addr(addr);
-                // What QUIC may hold for each client counts against the
-                // memory budget from the moment the client is taken in.
-                endpoint.set_budget(shared.budget.clone(), zr_h3::error::H3_REQUEST_REJECTED);
+                // What QUIC may hold for each client counts against its
+                // part of the memory budget from the moment the client is
+                // taken in.
+                endpoint.set_budget(
+                    shared.quic_budget.clone(),
+                    zr_h3::error::H3_REQUEST_REJECTED,
+                );
                 let mut socket = mio::net::UdpSocket::from_std(socket);
                 poll.registry()
                     .register(

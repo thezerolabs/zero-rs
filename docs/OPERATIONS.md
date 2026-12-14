@@ -285,7 +285,7 @@ defaults).
 |---|---|---|---|---|---|
 | `zr_memory_held_bytes` | gauge | none | bytes | Bytes currently held against the memory budget: arriving bodies and the request heads kept with them, frames, packets and messages still arriving, MQTT session names and filters, subscription keys, queued output and link buffers, what QUIC may hold for each HTTP/3 client and each stream it has open, plus the full `buffer_pool` reservation when enabled (docs/SIZING.md, "What `memory_budget` counts"). | Watch proximity to `zr_memory_budget_bytes`; check for slow readers or large uploads. |
 | `zr_memory_budget_bytes` | gauge | none | bytes | Configured total memory budget (`ServerConfig::memory_budget`). Omitted when unlimited. | Adjust alongside host RAM and `buffer_pool` sizing. |
-| `zr_memory_refused_total` | counter | `reason` | refusals | Refusals for lack of memory: `budget` (global budget full, or for input still arriving, no more than `memory_reserve` left; HTTP/3 clients and streams refused for want of room count here too), `share` (single connection hit `connection_share`), `replies` (answer dropped/connection closed because connection had no reply room). | For `budget`, raise `memory_budget` or reduce slow-client limits; while `zr_memory_held_bytes` stays near `zr_memory_budget_bytes` less `memory_reserve`, many clients hold bodies open: see below; for `share`, raise `connection_share` for bindings with large bodies; for `replies`, inspect slow consumers. |
+| `zr_memory_refused_total` | counter | `reason` | refusals | Refusals for lack of memory: `budget` (global budget full, or for input still arriving, no more than `memory_reserve` left; HTTP/3 clients and streams refused for want of room count here too), `share` (single connection hit `connection_share`, or HTTP/3 clients and streams past `quic_memory`), `replies` (answer dropped/connection closed because connection had no reply room). | For `budget`, raise `memory_budget` or reduce slow-client limits; while `zr_memory_held_bytes` stays near `zr_memory_budget_bytes` less `memory_reserve`, many clients hold bodies open: see below; for `share`, raise `connection_share` for bindings with large bodies, or `quic_memory` for many HTTP/3 clients; for `replies`, inspect slow consumers. |
 
 A request body that arrives in pieces is kept only for a caller the
 gateway's `Authenticate`, `Tenant` and `Authorize` checks let through by the
@@ -300,8 +300,10 @@ With no such check installed, any client may hold bodies up to
 still find room however many clients hold bodies open; uploads in pieces
 are what is refused, 503, once input has taken the rest of the budget. On
 HTTP/3, new clients and new streams are charged as input as well, so they
-are refused then too (docs/SIZING.md, "QUIC memory"). On a public listener,
-also set `max_connections_per_address`.
+are refused then too, and also once they have taken `quic_memory`, half of
+what input may take by default, which keeps the rest for the other
+protocols (docs/SIZING.md, "QUIC memory"). On a public listener, also set
+`max_connections_per_address`.
 
 Output that waits for a slow client is given up once the client takes it
 more slowly than its connection's holdings could drain within the
