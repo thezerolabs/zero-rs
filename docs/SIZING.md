@@ -106,7 +106,10 @@ Where:
   - **`f_snap = 2`** when `RuntimeConfig::snapshot_every > 0` (the default is
     `100,000`). A background follower maintains a second copy of `App::State`
     and applies every fact a second time so partitions never pause to serialize
-    a snapshot.
+    a snapshot. Measured at 2.01 at steady state (docs/BENCHMARKS.md,
+    "Snapshot memory"). While the follower writes a snapshot it also holds
+    the encoded state, which took the peak to about 2.65 there, so leave
+    room for one encoded copy of the largest partition's state on top.
   - **`f_snap = 1`** when `RuntimeConfig::snapshot_every = 0` (snapshots
     disabled). Applications declaring kernel tables require
     `snapshot_every > 0`, so they always pay `f_snap = 2`.

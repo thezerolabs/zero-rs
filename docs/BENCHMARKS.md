@@ -1406,6 +1406,45 @@ ports. The native protocol closes a connection that has sent nothing for a
 minute, and a connection that is only held sends nothing, so the server of
 the measurement is told to wait an hour.
 
+## Snapshot memory
+
+What a partition's state costs in resident memory with snapshots on
+(`snapshot_every` 100,000, the default) and with them off (0), the factor
+docs/SIZING.md calls `f_snap` (D594, issue #467). Measured on 14 December
+2026 on the Linux server of the table at the top (Linux 6.8, 12 cores,
+48 GiB), which other work shared, with `zr-bench snapshot-memory` at
+`35608552`, a release build, one partition on a data folder. Each line is
+one run in a process of its own. The application keeps a map from an 8-byte
+number to a 256-byte value, filled by one command per entry; "payload" is
+264 bytes an entry. "Grew" is `VmRSS` once it stopped growing after the
+fill, less `VmRSS` before the runtime started; "peak" is `VmHWM`. Every
+run with snapshots on had written snapshots: two kept in each, 486 MiB in
+all at 1,000,000 entries and 997 MiB at 2,000,000.
+
+| Entries | Snapshots | Grew | Grew / payload | Peak resident |
+|---|---|---|---|---|
+| 1,000,000 | off | 341.5 MiB | 1.36 | 356.5 MiB |
+| 1,000,000 | on | 685.4 MiB | 2.72 | 944.1 MiB |
+| 2,000,000 | off | 665.9 MiB | 1.32 | 693.2 MiB |
+| 2,000,000 | on | 1,336.3 MiB | 2.65 | 1,850.4 MiB |
+
+- **With snapshots on, the state costs 2.01 times what it costs with them
+  off,** at both sizes. Per million entries the cost grows by 324 MiB off
+  and 651 MiB on. That is the second copy the snapshot follower keeps.
+- **The peak is higher, about 2.65 times off's peak,** because the follower
+  holds the encoded state while it writes a snapshot. docs/SIZING.md now
+  says to leave room for that.
+- **A map costs more than its payload, about 1.3 to 1.4 times:** that is the
+  map and its allocations, not the engine, and an application's own layout
+  sets it.
+
+To run it:
+
+```text
+zr-bench snapshot-memory --snapshots off --entries 1000000 --value-bytes 256 --dir /path/a
+zr-bench snapshot-memory --snapshots on --entries 1000000 --value-bytes 256 --dir /path/b
+```
+
 ## Output
 
 ### The Mac
