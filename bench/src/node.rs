@@ -268,7 +268,7 @@ pub struct NodeOptions {
     /// the group has formed. Off unless the line says on.
     pub callers: bool,
     /// `--rdma`, `--rdma-software`, `--rdma-trusted-fabric`, and `--rdma-poll`:
-    /// RDMA peer-link settings (`auto` by default).
+    /// RDMA peer-link settings (`off` by default, as in the library: D591).
     pub rdma: RdmaConfig,
 }
 
@@ -356,7 +356,7 @@ impl NodeOptions {
             );
             Duration::from_secs_f64(seconds)
         });
-        let rdma_mode = match args.get("rdma").unwrap_or("auto") {
+        let rdma_mode = match args.get("rdma").unwrap_or("off") {
             "auto" => RdmaMode::Auto,
             "on" => RdmaMode::On,
             "off" => RdmaMode::Off,
