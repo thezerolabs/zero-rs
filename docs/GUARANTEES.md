@@ -558,7 +558,12 @@ it runs one node, as before, and nothing in this section applies to it.
   (D322). Such a batch was never committed, and the group goes on without
   it.
 - **A write or a sync that fails is not tried again.** The replica stops, as
-  a single node does (D41), and the group goes on without it (D350).
+  a single node does (D41), and the group goes on without it (D350). When
+  it starts again on the same machine, what that write left may be in the
+  page cache and not on the disk. A replica's log in segments writes the
+  frames after its last mark again and syncs them before it reports any of
+  them durable (D-L5A-1), as the single-node log does for its last batch
+  (D34).
 
 ### Releasing the log, and snapshots between replicas
 

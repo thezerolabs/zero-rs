@@ -2665,3 +2665,189 @@ fn case_b_withholds_superblock_on_disconnected_torn_unit_after_zero_gap() {
         "disconnected torn unit after zero gap must stay withheld (recovering)"
     );
 }
+
+/// Starts the store again with the machine still up, after a data sync of
+/// the log failed, then crashes the machine and starts it a third time:
+/// every batch the second start reported durable, intact with its header,
+/// is found so by the third, and so is every batch appended after the
+/// second start. Returns whether the second start reported a batch past the
+/// `acked` ones answered before the failure.
+fn durable_after_failed_sync_survives_a_crash(
+    disk: &SimDisk,
+    shape: Shape,
+    cfg: SegmentConfig,
+    all: &[(u64, Bytes)],
+    acked: usize,
+    ctx: &str,
+) -> bool {
+    let (second, boot, _) =
+        SegmentStore::boot_with_config(disk.dir(LOG), disk.dir(META), shape, cfg)
+            .unwrap_or_else(|e| panic!("{ctx}: second start failed: {e}"));
+    let durable: Vec<(u64, BatchHeader)> = boot
+        .batches
+        .iter()
+        .filter(|b| b.intact)
+        .filter_map(|b| b.header.map(|h| (b.first, h)))
+        .collect();
+    assert!(
+        durable.len() >= acked,
+        "{ctx}: the second start lost an answered batch: {durable:?}"
+    );
+    let reported = durable.len();
+    // The log goes on after what the second start reported, one batch at a
+    // time: each is answered, and must be found too.
+    let mut second = second;
+    let mut durable = durable;
+    let next = durable.last().map_or(1, |(first, _)| first + 1);
+    for (first, frame) in all.iter().skip((next - 1) as usize).take(3) {
+        let op = DiskOp::Append {
+            first: *first,
+            frame: frame.clone(),
+        };
+        assert_eq!(second.run(op), DiskDone::Done, "{ctx}: append {first}");
+        durable.push((*first, header_of(frame)));
+    }
+    drop(second);
+    disk.crash();
+    let (mut third, boot, _) =
+        SegmentStore::boot_with_config(disk.dir(LOG), disk.dir(META), shape, cfg)
+            .unwrap_or_else(|e| panic!("{ctx}: third start failed: {e}"));
+    for (first, header) in &durable {
+        let found = boot.batches.iter().find(|b| b.first == *first);
+        assert!(
+            found.is_some_and(|b| b.intact && b.header == Some(*header)),
+            "{ctx}: batch {first}, reported durable by the start after the failed sync, is {found:?} after a crash"
+        );
+        let frame = &all[(*first - 1) as usize].1;
+        assert_eq!(
+            third.run(DiskOp::Read { first: *first }),
+            DiskDone::Read(Some(frame.clone())),
+            "{ctx}: batch {first}"
+        );
+    }
+    reported > acked
+}
+
+#[test]
+fn what_a_start_after_a_failed_data_sync_reports_durable_survives_a_later_crash() {
+    let all = make_frames(1, 0, 14, 160);
+    let mut past_acked = 0;
+    // Appends one at a time: the data sync of the write of the frame, or
+    // of the mark that covers it, fails.
+    for seed in 0..seeds() {
+        for appended in 0..9usize {
+            for skip in 0..2usize {
+                let (disk, _) =
+                    formatted_disk(9_000 + seed * 100 + appended as u64 * 2 + skip as u64);
+                let log = disk.dir(LOG);
+                let shape = shape_for(&*log, 12);
+                let cfg = SegmentConfig::default();
+                let (mut store, _, _) =
+                    SegmentStore::boot_with_config(log.clone(), disk.dir(META), shape, cfg)
+                        .unwrap();
+                for (first, frame) in &all[..2 + appended] {
+                    let op = DiskOp::Append {
+                        first: *first,
+                        frame: frame.clone(),
+                    };
+                    assert_eq!(store.run(op), DiskDone::Done);
+                }
+                let acked = 2 + appended;
+                let (first, frame) = &all[acked];
+                let mut pending = store.begin(DiskOp::Append {
+                    first: *first,
+                    frame: frame.clone(),
+                });
+                let mut done = None;
+                for _ in 0..skip {
+                    done = store.step(&mut pending);
+                    if done.is_some() {
+                        break;
+                    }
+                }
+                if done.is_none() {
+                    disk.fail_next_syncs_in(LOG, 1);
+                    for _ in 0..1_000 {
+                        done = store.step(&mut pending);
+                        if done.is_some() {
+                            break;
+                        }
+                        store.wait_append();
+                    }
+                }
+                assert_eq!(
+                    done,
+                    Some(DiskDone::Failed),
+                    "seed {seed} appended {appended} skip {skip}"
+                );
+                assert!(store.stopped());
+                drop(store);
+                let ctx = format!("one at a time: seed {seed} appended {appended} skip {skip}");
+                if durable_after_failed_sync_survives_a_crash(&disk, shape, cfg, &all, acked, &ctx)
+                {
+                    past_acked += 1;
+                }
+            }
+        }
+    }
+    // Appends in groups: the data sync of a later write fails.
+    for seed in 0..seeds() {
+        for stop in 0..20usize {
+            let (disk, _) = formatted_disk(19_000 + seed * 100 + stop as u64);
+            let log = disk.dir(LOG);
+            let shape = shape_for(&*log, 12);
+            let cfg = SegmentConfig {
+                reuse_segments: 2,
+                data_sync_writes: true,
+                max_in_flight: 16,
+                max_group_batches: 3,
+                max_in_flight_bytes: 1 << 20,
+            };
+            let (mut store, _, _) =
+                SegmentStore::boot_with_config(log.clone(), disk.dir(META), shape, cfg).unwrap();
+            let init = store.run_append_group(all[..2].to_vec()).unwrap();
+            assert_eq!(init, vec![(1, DiskDone::Done), (2, DiskDone::Done)]);
+            for (first, frame) in &all[2..] {
+                store.enqueue_append(*first, frame.clone()).unwrap();
+            }
+            let mut acked = 2usize;
+            let mut finished = false;
+            let mut failing = false;
+            for step_no in 0..1_000usize {
+                if step_no == stop {
+                    disk.fail_next_syncs_in(LOG, 1);
+                    failing = true;
+                }
+                let step = store.step_appends();
+                for (first, done) in step.done {
+                    if done == DiskDone::Done {
+                        assert_eq!(first, (acked + 1) as u64, "out-of-order answer");
+                        acked += 1;
+                    }
+                }
+                if !step.active {
+                    finished = !store.stopped();
+                    break;
+                }
+                if step.waiting {
+                    store.wait_append();
+                }
+            }
+            if finished || !failing {
+                // Every append was answered before the failure came.
+                break;
+            }
+            assert!(store.stopped(), "seed {seed} stop {stop}");
+            drop(store);
+            let ctx = format!("grouped: seed {seed} stop {stop} acked {acked}");
+            if durable_after_failed_sync_survives_a_crash(&disk, shape, cfg, &all, acked, &ctx) {
+                past_acked += 1;
+            }
+        }
+    }
+    // The failed write was read back, and reported, at least once.
+    assert!(
+        past_acked > 0,
+        "no start reported the write whose sync failed"
+    );
+}

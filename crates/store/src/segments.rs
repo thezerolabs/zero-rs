@@ -505,6 +505,64 @@ fn file_is_zero(file: &dyn File, len: u64) -> io::Result<bool> {
     Ok(true)
 }
 
+/// The units a start writes again and syncs before it acts on what it read
+/// (D-L5A-1): the frames of the write that the last whole mark heads, where
+/// no later write was issued. That mark M is the last whole mark of the
+/// last file that holds anything, and does not end its segment; the unit U
+/// that M names as the end of its write is zero, or past the end of the
+/// file; and a whole frame lies between them. The units are those from the
+/// first unit after M that is not zero to the end of the last such unit
+/// before U, as far as whole units of the file go. Returns the file, as an
+/// index into `scans`, and the units `from..to`; `None` where there are no
+/// such frames.
+///
+/// These are the frames point 2 of the rule keeps, U being zero, although
+/// no mark vouches for them. When the sync of their write failed, the cache
+/// can hold them while the disk does not, and a later sync with nothing new
+/// written writes nothing (D34, D133): the start reads them from the cache
+/// and would report them durable. Neither M nor the segment's header is
+/// written again. M may be in doubt as well, but a crash that takes it
+/// before the start's own mark after the frames is durable leaves U zero
+/// after the mark before it, and the frames are not kept; one after that
+/// leaves a unit that does not seal between frames, which the rule reads as
+/// a lost mark. Written again, M could be torn with the frames by a crash
+/// during the write. Where U is not zero, a later write was issued, which
+/// happens only once M's write is durable.
+fn tail_in_doubt(scans: &[Scanned], unit: u64, segment_units: u32) -> Option<(usize, u32, u32)> {
+    let (si, scan) = scans.iter().enumerate().rev().find(|(_, s)| {
+        s.header.is_some() || !s.blank || s.items.iter().any(|i| i.kind != ItemKind::Zero)
+    })?;
+    let (at, end) = scan.items.iter().rev().find_map(|i| match &i.kind {
+        ItemKind::Mark(m) => Some((i.at, m.end / unit)),
+        _ => None,
+    })?;
+    let u = u32::try_from(end).ok().filter(|u| *u < segment_units)?;
+    let u_zero = scan
+        .items
+        .iter()
+        .find(|i| i.at <= u && u < i.at.saturating_add(i.units))
+        .is_none_or(|i| i.kind == ItemKind::Zero);
+    if !u_zero {
+        return None;
+    }
+    let between: Vec<&Item> = scan
+        .items
+        .iter()
+        .filter(|i| i.at > at && i.at < u && i.kind != ItemKind::Zero)
+        .collect();
+    if !between
+        .iter()
+        .any(|i| matches!(i.kind, ItemKind::Frame { whole: true, .. }))
+    {
+        return None;
+    }
+    let from = between.first()?.at;
+    let last = between.last()?;
+    let whole = u32::try_from(scan.len / unit).unwrap_or(u32::MAX);
+    let to = last.at.saturating_add(last.units).min(u).min(whole);
+    (from < to).then_some((si, from, to))
+}
+
 /// Prepares `buf` so that `buf[from..]` begins on `mem_align` with room for
 /// `len` additional bytes without reallocating, avoiding a staging copy when
 /// writing past the page cache.
@@ -1959,12 +2017,17 @@ impl SegmentStore {
     /// with the machine still up, may find writes that were never synced,
     /// and acts on them. The rule for the end of the log is applied
     /// ([`zr_wal::segments::class_log_with`]) and what it asks for is done,
-    /// each step durable before the next. Then the segments that hold
-    /// nothing above the base of a superblock that can be trusted are
-    /// removed. Everything reported is durable when this returns, and the
-    /// batches reported are those above that base. The park, where batches
-    /// are kept outside the segments above what they hold, is read the same
-    /// way after them, and its batches are reported after theirs.
+    /// each step durable before the next. Before the first step, the
+    /// frames of the write that the last whole mark heads, where no later
+    /// write was issued and the log does not end open, are written again
+    /// with the bytes read and synced: after a sync that failed they may be
+    /// in the cache and not on the disk, and a sync alone would not write
+    /// them (D-L5A-1). Then the segments that hold nothing above the base of
+    /// a superblock that can be trusted are removed. Everything reported is
+    /// durable when this returns, and the batches reported are those above
+    /// that base. The park, where batches are kept outside the segments
+    /// above what they hold, is read the same way after them, and its
+    /// batches are reported after theirs.
     ///
     /// The body of a batch is read and checked only above the commit
     /// point of a superblock that can be trusted: one damaged below it is
@@ -2283,6 +2346,31 @@ impl SegmentStore {
                 drop_seqs.push(pseq);
             }
             ios.push(Io::PoolUnlink { seqs: drop_seqs });
+        }
+        // The frames of the write the last mark heads, which no mark vouches
+        // for, are written again with the bytes just read, and synced,
+        // before the rule's steps act on them and before any of them is
+        // reported durable (D-L5A-1). An open end is left as it is: the
+        // start writes nothing there but a lost header, and the repair that
+        // closes it looks at the units again.
+        if !classed.open
+            && let Some((si, from, to)) = tail_in_doubt(&scans, unit as u64, n)
+        {
+            let seq = scans[si].seq;
+            let mut bytes = vec![0u8; (to - from) as usize * unit];
+            let file = log.open(&segment_file(seq))?;
+            if !read_full(&*file, shape.at(from), &mut bytes)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "a segment ended while it was read",
+                ));
+            }
+            drop(file);
+            ios.push(Io::Write {
+                seq,
+                at: from,
+                bytes,
+            });
         }
         let mut gone = vec![false; scans.len()];
         let mut heads: BTreeMap<usize, u64> = BTreeMap::new();
