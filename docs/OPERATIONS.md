@@ -407,6 +407,20 @@ Embedded callers access additional counters not emitted on `GET /metrics`:
   `DeltaSyncSession::reset_peer_cursors` forgets what one peer has said of
   its cursors, for a peer restored from an older copy or one whose cursors
   were wrong; the maps only move forward otherwise.
+  - `clock_drift_refused`: hellos, batches and acknowledgements that held a
+    timestamp further ahead of the local wall time than
+    `DeltaSyncConfig::max_clock_drift_us` (default 300,000,000, five
+    minutes). The hello or the batch was refused with `BadMessage`, with
+    the timestamp, the bound and the local time in the detail, and the
+    session's clock did not move. It rises when a peer's wall clock runs
+    ahead, or the local one runs behind: correct the clock, and connect the
+    peer again. A record a peer wrote while its clock was ahead is refused
+    until the local time comes within the bound of the record's timestamp;
+    to take it sooner, raise the bound for that time. Timestamps in the
+    past are never refused, so a peer that was offline for any length of
+    time syncs as before. `u64::MAX` sets no bound: one peer with a clock
+    far ahead then moves the clock of every session it reaches, and its
+    writes win over later ones.
   A session may hold cursors for any number of origins. One message carries
   at most 4,096 cursors (`MAX_DELTA_BATCH_CURSORS`), so a session that holds
   more tells a peer the cursors of the origins that peer has just sent

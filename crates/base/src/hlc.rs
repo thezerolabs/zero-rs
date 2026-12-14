@@ -5,7 +5,11 @@
 //! the logical counter handles bursts far beyond 65,535 operations per
 //! millisecond without overflow; if the counter ever reaches `u32::MAX`, the
 //! clock advances `physical_us` by 1 and resets `logical` to `0` so ticks stay
-//! strictly monotonic and never panic.
+//! strictly monotonic and never panic. At the highest timestamp there is
+//! (`physical_us` at `u64::MAX` and `logical` at `u32::MAX`) the clock stays:
+//! it never returns a timestamp below one it has returned or merged. Only a
+//! merged remote timestamp can bring a clock near there, and a clock with a
+//! drift bound refuses such a timestamp.
 
 use std::fmt;
 
@@ -159,9 +163,16 @@ impl HlcClock {
         }
     }
 
+    /// The bound this clock was made with, if any: how far ahead of the
+    /// wall time a remote timestamp may be for [`Self::observe`] to take it.
+    pub const fn max_drift_us(&self) -> Option<u64> {
+        self.max_drift_us
+    }
+
     /// Advances the clock for a local event at wall time `now_us`.
     ///
-    /// Always returns a timestamp strictly greater than [`Self::last`].
+    /// Returns a timestamp strictly greater than [`Self::last`], except at
+    /// the highest timestamp there is, where it returns that one again.
     pub fn tick(&mut self, now_us: u64) -> HlcTimestamp {
         if now_us > self.last_physical_us {
             self.last_physical_us = now_us;
@@ -177,7 +188,9 @@ impl HlcClock {
     /// Rejects `remote` with [`HlcDriftError`] if a `max_drift_us` bound is
     /// configured and `remote.physical_us > now_us.saturating_add(max_drift_us)`.
     /// Otherwise returns a timestamp strictly greater than both [`Self::last`]
-    /// and `remote` (in `(physical_us, logical)` order).
+    /// and `remote` (in `(physical_us, logical)` order), except at the
+    /// highest timestamp there is, where it returns that one: never one
+    /// below `remote` or [`Self::last`].
     pub fn observe(
         &mut self,
         now_us: u64,
@@ -196,6 +209,11 @@ impl HlcClock {
     }
 
     /// Merges a `remote` timestamp without checking a forward-drift bound.
+    ///
+    /// Whatever sends `remote` then decides how far this clock moves ahead,
+    /// and every timestamp the clock gives afterwards is at least that far
+    /// ahead. Use [`Self::observe`] on a clock made with
+    /// [`Self::with_max_drift_us`] for timestamps from a peer.
     pub fn observe_unbounded(&mut self, now_us: u64, remote: HlcTimestamp) -> HlcTimestamp {
         let prev_p = self.last_physical_us;
         let max_p = prev_p.max(remote.physical_us).max(now_us);
@@ -218,16 +236,63 @@ impl HlcClock {
     fn bump_logical(&mut self) {
         if let Some(next) = self.last_logical.checked_add(1) {
             self.last_logical = next;
-        } else {
-            self.last_physical_us = self.last_physical_us.saturating_add(1);
+        } else if let Some(next) = self.last_physical_us.checked_add(1) {
+            self.last_physical_us = next;
             self.last_logical = 0;
         }
+        // Otherwise the clock is at the highest timestamp there is and
+        // stays: a counter set back to 0 there would order what comes next
+        // before what came last.
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observe_never_returns_a_timestamp_below_the_remote_or_the_last() {
+        let edges = [0, 1, 1_000_000, u64::MAX - 1, u64::MAX];
+        let logicals = [0, 1, u32::MAX - 1, u32::MAX];
+        for &start in &edges {
+            for &start_logical in &logicals {
+                for &remote_us in &edges {
+                    for &remote_logical in &logicals {
+                        for &now in &edges {
+                            let persisted = HlcTimestamp::new(start, start_logical, 7);
+                            let mut clock = HlcClock::from_persisted(7, persisted);
+                            let remote = HlcTimestamp::new(remote_us, remote_logical, 9);
+                            let seen = clock.observe_unbounded(now, remote);
+                            let order = |t: HlcTimestamp| (t.physical_us, t.logical);
+                            assert!(
+                                order(seen) >= order(remote),
+                                "{seen:?} is below the remote {remote:?}"
+                            );
+                            assert!(
+                                order(seen) >= order(persisted),
+                                "{seen:?} is below the clock's last {persisted:?}"
+                            );
+                            let next = clock.tick(now);
+                            assert!(order(next) >= order(seen), "{next:?} is below {seen:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_clock_stays_at_the_highest_timestamp_once_it_is_there() {
+        let top = HlcTimestamp::new(u64::MAX, u32::MAX, 7);
+        let mut clock = HlcClock::from_persisted(7, HlcTimestamp::new(u64::MAX, u32::MAX - 1, 7));
+        assert_eq!(clock.tick(5), top);
+        assert_eq!(clock.tick(5), top);
+        assert_eq!(
+            clock.observe_unbounded(5, HlcTimestamp::new(u64::MAX, 3, 9)),
+            top
+        );
+        assert_eq!(clock.last(), top);
+    }
 
     #[test]
     fn strictly_monotonic_under_100k_burst_and_backward_skew() {

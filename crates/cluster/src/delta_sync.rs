@@ -38,8 +38,13 @@
 //!   batch framing while preserving pre-compaction high-water cursors and
 //!   tombstones.
 //! * **Causal HLC convergence:** Merges remote [`HlcTimestamp`]s via
-//!   [`HlcClock::observe_unbounded`] so causality advances monotonically across
-//!   hubs and edge nodes even after multi-day disconnections or clock skew.
+//!   [`HlcClock::observe`] so causality advances monotonically across hubs
+//!   and edge nodes even after multi-day disconnections. A timestamp further
+//!   ahead of the local wall time than
+//!   [`DeltaSyncConfig::max_clock_drift_us`] is not merged: its hello or its
+//!   batch is refused and the clock stays where it was, so one fast or wrong
+//!   clock does not move the others. A timestamp in the past is always
+//!   taken, however old.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -81,6 +86,10 @@ pub const DEFAULT_DELTA_RETRY_INTERVAL_US: u64 = 250_000;
 /// Default of [`DeltaSyncConfig::max_peer_cursors`]: the most origins the
 /// session keeps cursors for on one peer's behalf.
 pub const DEFAULT_DELTA_MAX_PEER_CURSORS: usize = 65_536;
+
+/// Default of [`DeltaSyncConfig::max_clock_drift_us`]: five minutes, in
+/// microseconds.
+pub const DEFAULT_DELTA_MAX_CLOCK_DRIFT_US: u64 = 300_000_000;
 
 /// Maximum UTF-8 byte length of a [`DeltaSyncMsg::Refusal`] detail string.
 const MAX_REFUSAL_DETAIL_LEN: usize = 4_096;
@@ -775,6 +784,18 @@ pub struct DeltaSyncConfig {
     /// sending that peer the origin's records. Set it above the number of
     /// origins the peers hold.
     pub max_peer_cursors: usize,
+    /// How far ahead of the local wall time a peer's timestamp may be, in
+    /// microseconds (default [`DEFAULT_DELTA_MAX_CLOCK_DRIFT_US`], five
+    /// minutes). A hello stamped further ahead is refused, a batch that
+    /// holds a record or a cursor stamped further ahead is refused whole,
+    /// and neither moves the session's clock; each is counted in
+    /// [`DeltaSyncStats::clock_drift_refused`]. A timestamp in the past is
+    /// never refused, however old. `u64::MAX` sets no bound: then a peer
+    /// whose clock runs ahead moves the clock of every session it syncs
+    /// with, and its writes win over later ones for as long as it is ahead.
+    /// A bound set on the session's own [`HlcClock`] holds as well, and the
+    /// lower of the two decides.
+    pub max_clock_drift_us: u64,
     /// Optional pre-upload delta compaction hook invoked before transmitting
     /// accumulated offline WAL deltas.
     pub compactor: Option<Arc<dyn DeltaCompactor>>,
@@ -792,6 +813,7 @@ impl fmt::Debug for DeltaSyncConfig {
             .field("dedup_capacity", &self.dedup_capacity)
             .field("retry_interval_us", &self.retry_interval_us)
             .field("max_peer_cursors", &self.max_peer_cursors)
+            .field("max_clock_drift_us", &self.max_clock_drift_us)
             .field("has_compactor", &self.compactor.is_some())
             .finish()
     }
@@ -815,6 +837,7 @@ impl DeltaSyncConfig {
             dedup_capacity: DEFAULT_DELTA_DEDUP_CAPACITY,
             retry_interval_us: DEFAULT_DELTA_RETRY_INTERVAL_US,
             max_peer_cursors: DEFAULT_DELTA_MAX_PEER_CURSORS,
+            max_clock_drift_us: DEFAULT_DELTA_MAX_CLOCK_DRIFT_US,
             compactor: None,
         }
     }
@@ -858,6 +881,14 @@ impl DeltaSyncConfig {
     /// ([`DeltaSyncConfig::max_peer_cursors`], at least 1).
     pub fn with_max_peer_cursors(mut self, max_peer_cursors: usize) -> DeltaSyncConfig {
         self.max_peer_cursors = max_peer_cursors.max(1);
+        self
+    }
+
+    /// Overrides how far ahead of the local wall time a peer's timestamp
+    /// may be ([`DeltaSyncConfig::max_clock_drift_us`]); `u64::MAX` sets no
+    /// bound.
+    pub fn with_max_clock_drift_us(mut self, max_clock_drift_us: u64) -> DeltaSyncConfig {
+        self.max_clock_drift_us = max_clock_drift_us;
         self
     }
 
@@ -944,6 +975,12 @@ pub struct DeltaSyncStats {
     /// Total cursors dropped because a peer's map already held
     /// [`DeltaSyncConfig::max_peer_cursors`] origins.
     pub peer_cursors_dropped: u64,
+    /// Total hellos, batches and acknowledgements that held a timestamp
+    /// further ahead of the local wall time than
+    /// [`DeltaSyncConfig::max_clock_drift_us`] allows. The hello or the
+    /// batch was refused; an acknowledgement was taken without its
+    /// timestamp. None moved the session's clock.
+    pub clock_drift_refused: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -1560,6 +1597,9 @@ impl DeltaSyncSession {
         if origin == self.config.local_node && seq > self.local_origin_seq {
             self.local_origin_seq = seq;
         }
+        // A record of the application's own is taken as stamped. A record
+        // from a peer comes here only after its batch passed the bound of
+        // `max_clock_drift_us`.
         if record.envelope.hlc_ts > self.hlc.last() {
             let _ = self
                 .hlc
@@ -1692,6 +1732,53 @@ impl DeltaSyncSession {
         });
     }
 
+    /// The text of a refusal if `ts`, which a peer sent, is further ahead of
+    /// `now_us` than [`DeltaSyncConfig::max_clock_drift_us`] and the clock's
+    /// own bound allow. A timestamp in the past is never refused.
+    fn clock_refusal(&self, now_us: u64, ts: HlcTimestamp) -> Option<String> {
+        let bound = self
+            .config
+            .max_clock_drift_us
+            .min(self.hlc.max_drift_us().unwrap_or(u64::MAX));
+        (ts.physical_us > now_us.saturating_add(bound)).then(|| {
+            format!(
+                "a timestamp of {}us is more than {}us ahead of the local time {}us \
+                 (DeltaSyncConfig::max_clock_drift_us)",
+                ts.physical_us, bound, now_us
+            )
+        })
+    }
+
+    /// The text of a refusal if a record or a cursor of `batch` is stamped
+    /// too far ahead of `now_us`.
+    fn batch_clock_refusal(&self, batch: &DeltaBatch, now_us: u64) -> Option<String> {
+        let records = batch.records.iter().map(|r| r.envelope.hlc_ts);
+        let cursors = batch.high_water_cursors.iter().map(|c| c.hlc_ts);
+        records
+            .chain(cursors)
+            .find_map(|ts| self.clock_refusal(now_us, ts))
+    }
+
+    /// Refuses a batch for a timestamp too far ahead. The link is left as it
+    /// is, as for any other batch that is refused.
+    fn refuse_batch_clock(
+        &mut self,
+        peer_id: NodeId,
+        detail: String,
+        out: &mut Vec<DeltaSyncOutput>,
+    ) {
+        bump(&mut self.stats.clock_drift_refused);
+        self.stats.refusals_sent = self.stats.refusals_sent.saturating_add(1);
+        out.push(DeltaSyncOutput::Send {
+            to: peer_id,
+            msg: DeltaSyncMsg::Refusal {
+                from_node: self.config.local_node,
+                code: RefusalCode::BadMessage,
+                detail,
+            },
+        });
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle_hello(
         &mut self,
@@ -1704,8 +1791,24 @@ impl DeltaSyncSession {
         now_us: u64,
         out: &mut Vec<DeltaSyncOutput>,
     ) {
+        // Checked before anything is kept of the peer: a hello stamped too
+        // far ahead is refused and leaves the clock as it was.
+        if let Some(detail) = self.clock_refusal(now_us, peer_hlc) {
+            let known_epoch = self.peers.get(&peer_id).and_then(|p| p.remote_epoch);
+            if known_epoch.is_some_and(|known| session_epoch < known) {
+                // An old hello, dropped as any other.
+                bump(&mut self.stats.stale_epoch_dropped);
+                return;
+            }
+            bump(&mut self.stats.clock_drift_refused);
+            // A peer not known yet is not added; a link that was open is
+            // marked refused, as for a hello with the wrong version or scope.
+            let code = RefusalCode::BadMessage;
+            self.reject_peer(peer_id, session_epoch, peer_caps, code, detail, out);
+            return;
+        }
         if peer_hlc != HlcTimestamp::ZERO {
-            let _ = self.hlc.observe_unbounded(now_us, peer_hlc);
+            let _ = self.hlc.observe(now_us, peer_hlc);
         }
 
         let default_batch = self.config.max_batch_records;
@@ -2108,6 +2211,15 @@ impl DeltaSyncSession {
             return;
         }
 
+        // Every timestamp of the batch is checked before any of it is taken:
+        // a batch with one too far ahead is refused whole, and the clock,
+        // the cursors and the expected batch number stay as they were, so
+        // the same batch is taken once its timestamps are in bound.
+        if let Some(detail) = self.batch_clock_refusal(&batch, now_us) {
+            self.refuse_batch_clock(peer_id, detail, out);
+            return;
+        }
+
         // The origins this batch names: its sender waits for their cursors,
         // so the acknowledgement tells them first.
         let mut first = Vec::new();
@@ -2185,6 +2297,12 @@ impl DeltaSyncSession {
             let Some(next_batch) = next_batch else {
                 break;
             };
+            // It was checked when it came; the wall time may have been
+            // set back since.
+            if let Some(detail) = self.batch_clock_refusal(&next_batch, now_us) {
+                self.refuse_batch_clock(peer_id, detail, out);
+                break;
+            }
             batch_origins(&next_batch, &mut first);
             self.apply_contiguous_batch(peer_id, effective_filter, next_batch, now_us, out);
         }
@@ -2252,7 +2370,7 @@ impl DeltaSyncSession {
 
             // Advance local HLC strictly past the remote record's causal timestamp.
             if record.envelope.hlc_ts != HlcTimestamp::ZERO {
-                let _ = self.hlc.observe_unbounded(now_us, record.envelope.hlc_ts);
+                let _ = self.hlc.observe(now_us, record.envelope.hlc_ts);
             }
 
             let origin = record.envelope.origin_node;
@@ -2287,7 +2405,7 @@ impl DeltaSyncSession {
         // the sender alone, so that it does not send the wave again.
         for cursor in batch.high_water_cursors {
             if cursor.hlc_ts != HlcTimestamp::ZERO {
-                let _ = self.hlc.observe_unbounded(now_us, cursor.hlc_ts);
+                let _ = self.hlc.observe(now_us, cursor.hlc_ts);
             }
             peer_seen_cursors.push(cursor);
             let proven = if cursor.origin_node == peer_id {
@@ -2349,8 +2467,12 @@ impl DeltaSyncSession {
         now_us: u64,
         out: &mut Vec<DeltaSyncOutput>,
     ) {
-        if peer_hlc != HlcTimestamp::ZERO {
-            let _ = self.hlc.observe_unbounded(now_us, peer_hlc);
+        // An acknowledgement stamped too far ahead is taken for what it
+        // acknowledges, without its timestamp.
+        if self.clock_refusal(now_us, peer_hlc).is_some() {
+            bump(&mut self.stats.clock_drift_refused);
+        } else if peer_hlc != HlcTimestamp::ZERO {
+            let _ = self.hlc.observe(now_us, peer_hlc);
         }
         let check_follow_up;
         {
@@ -3479,6 +3601,7 @@ mod tests {
     }
 
     const T0: u64 = 1_700_000_000_000_000;
+    const DAY_US: u64 = 24 * 3_600 * 1_000_000;
 
     fn session_of(node: NodeId, filter: DeltaScopeFilter) -> DeltaSyncSession {
         DeltaSyncSession::new(DeltaSyncConfig::new(node, make_caps(1, 3, 3), filter))
@@ -4030,5 +4153,195 @@ mod tests {
                 edge.stats().duplicates_suppressed
             )
         );
+    }
+
+    #[test]
+    fn a_hello_stamped_far_ahead_is_refused_and_leaves_the_clock_as_it_was() {
+        let ns = NamespaceId::new(1);
+        let filter = DeltaScopeFilter::namespace(ns);
+        for (peer, ahead) in [(NodeId::new(2), T0 + DAY_US), (NodeId::new(3), u64::MAX)] {
+            let mut session = session_of(NodeId::new(1), filter);
+            session.hlc_clock_mut().tick(T0);
+            let before = session.hlc_clock().last();
+
+            let hello = hello_of(peer, filter, HlcTimestamp::new(ahead, 0, 9));
+            let out = session.on_message(hello, T0 + 1);
+            assert!(
+                out.iter().any(|o| matches!(
+                    o,
+                    DeltaSyncOutput::Send {
+                        msg: DeltaSyncMsg::Refusal { .. },
+                        ..
+                    }
+                )),
+                "the hello must be refused"
+            );
+            assert!(
+                !out.iter()
+                    .any(|o| matches!(o, DeltaSyncOutput::PeerNegotiated { .. }))
+            );
+            assert_eq!(session.hlc_clock().last(), before);
+            assert!(session.peer(peer).is_none_or(|p| !p.is_handshaked()));
+        }
+    }
+
+    #[test]
+    fn a_batch_with_a_timestamp_far_ahead_is_refused_whole_and_can_be_sent_again() {
+        let ns = NamespaceId::new(1);
+        let ks = KeyScopeId::new(10);
+        let (local, sender) = (NodeId::new(1), NodeId::new(2));
+        let filter = DeltaScopeFilter::namespace(ns);
+
+        for in_cursor in [false, true] {
+            let mut session = session_of(local, filter);
+            let link = open_link(&mut session, sender, filter, T0);
+            let before = session.hlc_clock().last();
+
+            // One good record, and one timestamp a day ahead: in a record,
+            // or in a cursor.
+            let good = record_of(sender, 1, ns, ks, T0);
+            let late = record_of(sender, 2, ns, ks, T0 + DAY_US);
+            let (records, cursors) = if in_cursor {
+                let ahead = DeltaCursor::new(sender, 1, HlcTimestamp::new(u64::MAX, 0, 2));
+                (vec![good.clone()], vec![ahead])
+            } else {
+                (vec![good.clone(), late.clone()], vec![late.cursor()])
+            };
+            let out =
+                session.on_message(batch_of(sender, link, 1, records, cursors, false), T0 + 1);
+            assert!(
+                !out.iter()
+                    .any(|o| matches!(o, DeltaSyncOutput::CommitDelta(_))),
+                "nothing of a refused batch is committed"
+            );
+            assert!(out.iter().any(|o| matches!(
+                o,
+                DeltaSyncOutput::Send {
+                    msg: DeltaSyncMsg::Refusal { .. },
+                    ..
+                }
+            )));
+            assert_eq!(session.hlc_clock().last(), before);
+            assert!(session.durable_cursors().is_empty());
+
+            // The same batch number with timestamps in bound is taken.
+            let cursors = vec![good.cursor()];
+            let again = batch_of(sender, link, 1, vec![good.clone()], cursors, false);
+            let out = session.on_message(again, T0 + 2);
+            assert!(out.contains(&DeltaSyncOutput::CommitDelta(good)));
+        }
+    }
+
+    #[test]
+    fn an_open_link_is_refused_by_a_later_hello_stamped_far_ahead() {
+        let ns = NamespaceId::new(1);
+        let (local, peer) = (NodeId::new(1), NodeId::new(2));
+        let filter = DeltaScopeFilter::namespace(ns);
+        let mut session = session_of(local, filter);
+        open_link(&mut session, peer, filter, T0);
+        let before = session.hlc_clock().last();
+        let hello = |session_epoch, hlc_ts| DeltaSyncMsg::Hello {
+            node_id: peer,
+            session_epoch,
+            wire_caps: make_caps(1, 3, 3),
+            scope_filter: filter,
+            hlc_ts,
+            cursors: BTreeMap::new(),
+        };
+
+        // The peer starts again (a higher epoch) with a clock a day ahead.
+        let ahead = HlcTimestamp::new(T0 + DAY_US, 0, 9);
+        let out = session.on_message(hello(2, ahead), T0 + 1);
+        assert!(out.iter().any(|o| matches!(
+            o,
+            DeltaSyncOutput::PeerRefused {
+                code: RefusalCode::BadMessage,
+                ..
+            }
+        )));
+        assert_eq!(session.hlc_clock().last(), before);
+        assert!(!session.peer(peer).unwrap().is_handshaked());
+        assert!(session.peer(peer).unwrap().refusal().is_some());
+        assert_eq!(session.stats().clock_drift_refused, 1);
+
+        // With its clock set right, the peer is taken again.
+        let right = HlcTimestamp::new(T0 + 2, 0, 9);
+        let out = session.on_message(hello(3, right), T0 + 2);
+        assert!(
+            out.iter()
+                .any(|o| matches!(o, DeltaSyncOutput::PeerNegotiated { .. }))
+        );
+        assert!(session.peer(peer).unwrap().is_handshaked());
+    }
+
+    #[test]
+    fn an_acknowledgement_stamped_far_ahead_is_taken_without_its_timestamp() {
+        let ns = NamespaceId::new(1);
+        let ks = KeyScopeId::new(10);
+        let (local, peer) = (NodeId::new(1), NodeId::new(2));
+        let filter = DeltaScopeFilter::namespace(ns);
+        let mut session = session_of(local, filter);
+        let record = record_of(local, 1, ns, ks, T0);
+        assert!(session.append_local_record(record.clone()));
+        let (wire_ver, _) = open_link(&mut session, peer, filter, T0);
+        let pull = DeltaSyncMsg::PullRequest {
+            from_node: peer,
+            session_epoch: 1,
+            wire_ver,
+            scope_filter: filter,
+            since_cursors: BTreeMap::new(),
+            max_records: 16,
+        };
+        session.on_message(pull, T0 + 1);
+        assert_eq!(session.peer(peer).unwrap().in_flight_count(), 1);
+        let before = session.hlc_clock().last();
+
+        let ack = DeltaSyncMsg::Ack {
+            from_node: peer,
+            acked_epoch: session.peer(peer).unwrap().local_epoch,
+            wire_ver,
+            acked_batch_seq: 1,
+            durable_cursors: BTreeMap::from([(local, record.cursor())]),
+            hlc_ts: HlcTimestamp::new(u64::MAX, u32::MAX, 9),
+        };
+        session.on_message(ack, T0 + 2);
+        assert_eq!(session.peer(peer).unwrap().in_flight_count(), 0);
+        assert_eq!(session.hlc_clock().last(), before);
+        assert_eq!(session.stats().clock_drift_refused, 1);
+    }
+
+    #[test]
+    fn timestamps_long_past_are_taken() {
+        let ns = NamespaceId::new(1);
+        let ks = KeyScopeId::new(10);
+        let (local, sender) = (NodeId::new(1), NodeId::new(2));
+        let filter = DeltaScopeFilter::namespace(ns);
+        let mut session = session_of(local, filter);
+
+        // An edge that was offline for a year, with a clock a year behind.
+        let hello = hello_of(sender, filter, HlcTimestamp::new(T0 - 365 * DAY_US, 0, 9));
+        let out = session.on_message(hello, T0);
+        let link = out
+            .iter()
+            .find_map(|o| match o {
+                DeltaSyncOutput::PeerNegotiated {
+                    wire_ver,
+                    effective_filter,
+                    ..
+                } => Some((*wire_ver, *effective_filter)),
+                _ => None,
+            })
+            .expect("a hello from the past is accepted");
+        let old = record_of(sender, 1, ns, ks, T0 - 365 * DAY_US);
+        let batch = batch_of(
+            sender,
+            link,
+            1,
+            vec![old.clone()],
+            vec![old.cursor()],
+            false,
+        );
+        let out = session.on_message(batch, T0 + 1);
+        assert!(out.contains(&DeltaSyncOutput::CommitDelta(old)));
     }
 }
