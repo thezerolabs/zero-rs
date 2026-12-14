@@ -140,6 +140,16 @@ impl Harness {
         h
     }
 
+    /// A carrier whose client has connected and has read its CONNACK, with
+    /// what it holds charged to `budget` from the start.
+    pub fn connected_within(config: MqttConfig, budget: Budget) -> Harness {
+        let mut h = Harness::new(config);
+        h.gateway.budget = budget;
+        h.send(&Packet::Connect(connect()));
+        assert_eq!(h.read(), CONNACK_ACCEPTED);
+        h
+    }
+
     /// Drives the carrier at the current time.
     pub fn drive(&mut self) {
         self.carrier

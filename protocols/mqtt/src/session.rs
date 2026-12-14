@@ -23,8 +23,9 @@ use zr_gateway::{Budget, Charge};
 const SESSION_BYTES: usize = 128;
 
 /// What each subscription of a kept session is counted as holding beside
-/// the bytes of its key.
-const SUBSCRIPTION_BYTES: usize = 64;
+/// the bytes of its key. A connection whose session is not kept counts its
+/// subscriptions the same way.
+pub(crate) const SUBSCRIPTION_BYTES: usize = 64;
 
 /// The bytes of the digest that stands for the caller at the front of a
 /// session's name.
@@ -85,7 +86,9 @@ pub struct SessionLimits {
     /// The longest client identifier a kept session may have, in bytes.
     /// MQTT 3.1.1 has a server take 1 to 23; a longer one is answered with
     /// return code 2. A session that lasts as long as its connection may
-    /// have any.
+    /// have any, up to the 65,535 bytes the protocol allows; its name is
+    /// charged to the server's memory budget, with the connection's other
+    /// holdings, for as long as the connection lives.
     pub max_client_id: usize,
     /// How long a kept session that no connection holds lasts before it is
     /// ended. It is ended at the next drive of any MQTT connection whose
@@ -611,6 +614,7 @@ impl Sessions {
                 taken,
                 state,
                 seen: now,
+                kept: keep,
             },
             present,
             resume,
@@ -721,9 +725,29 @@ pub(crate) struct Claim {
     /// The last time the connection was seen to: when it lets go, how long
     /// the session has been idle is counted from then.
     seen: Nanos,
+    /// Whether the session outlives the connection, as it did when it was
+    /// claimed.
+    kept: bool,
 }
 
 impl Claim {
+    /// What the connection is to count of the session as its own: for a
+    /// session that lasts only as long as the connection, which nothing
+    /// else charges, its name and the table's entry for it; for a kept
+    /// session nothing, since the session charges what it holds itself.
+    pub(crate) fn held(&self) -> usize {
+        if self.kept {
+            0
+        } else {
+            SESSION_BYTES + self.name.len()
+        }
+    }
+
+    /// Whether the session outlives the connection.
+    pub(crate) fn kept(&self) -> bool {
+        self.kept
+    }
+
     /// Whether a newer connection has taken the session over.
     pub(crate) fn taken(&self) -> bool {
         self.taken.load(Ordering::Acquire)

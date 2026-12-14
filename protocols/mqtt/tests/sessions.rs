@@ -1072,14 +1072,17 @@ fn a_kept_session_is_counted_against_the_memory_budget_from_the_moment_it_is_kep
     assert_eq!(budget.used(), 0);
 
     // With no room for it, the client is told the server is unavailable,
-    // and nothing is kept; a connection that keeps nothing still fits.
+    // and nothing is kept. A session that is not kept is charged its name
+    // while its connection lives, so it finds no room either.
     let budget = Budget::new(100);
     let (h, answer) = join_at(&config, keeping("k"), 0, &budget);
     assert_eq!(answer, turned_away(ReturnCode::ServerUnavailable));
     assert!(h.carrier.is_done());
     assert_eq!(config.sessions.kept(), 0);
-    let (_h, answer) = join_at(&config, clean("k"), 0, &budget);
-    assert_eq!(answer, connack(false));
+    let (h, answer) = join_at(&config, clean("k"), 0, &budget);
+    assert_eq!(answer, turned_away(ReturnCode::ServerUnavailable));
+    assert!(h.carrier.is_done());
+    assert_eq!(budget.used(), 0);
 }
 
 #[test]

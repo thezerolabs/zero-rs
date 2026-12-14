@@ -1202,8 +1202,7 @@ fn a_client_that_does_not_read_is_disconnected() {
 
 #[test]
 fn a_packet_that_arrives_in_parts_is_charged_and_the_client_dropped_past_the_budget() {
-    let mut h = Harness::connected(MqttConfig::default());
-    h.gateway.budget = Budget::new(1000);
+    let mut h = Harness::connected_within(MqttConfig::default(), Budget::new(1000));
     let packet = encoded(&publish("t/room", &"x".repeat(1500)));
     // The first part of the publish is held until the rest comes, and
     // charged.
@@ -1220,8 +1219,11 @@ fn a_packet_that_arrives_in_parts_is_charged_and_the_client_dropped_past_the_bud
 
 #[test]
 fn output_waiting_for_a_slow_reader_is_charged() {
-    let (mut h, request) = subscribed_to_room(MqttConfig::default());
-    h.gateway.budget = Budget::new(1000);
+    let mut h = Harness::connected_within(MqttConfig::default(), Budget::new(1000));
+    h.send(&subscribe(1, &[("t/room", 0)]));
+    let request = h.gateway.take()[0].request;
+    h.deliver(request, subscribed());
+    assert_eq!(h.packets(), [suback(1, &[0])]);
     h.server.set_window(100);
     let body = "y".repeat(600);
     h.deliver(request, push("room", &body));

@@ -6,7 +6,9 @@
 mod support;
 
 use bytes::Bytes;
-use support::{CONNACK_ACCEPTED, Harness, Tail, connect, encoded, publish, refusal, text};
+use support::{
+    CONNACK_ACCEPTED, Harness, Tail, connect, encoded, publish, refusal, subscribe, text,
+};
 use zero_rs_mqtt::codec::{Connack, Connect, Packet, ReturnCode};
 use zero_rs_mqtt::{CONNECT_NAME, MqttConfig};
 use zr_core::RefusalCode;
@@ -270,4 +272,77 @@ fn a_password_the_gateway_finds_too_long_is_refused_at_connect() {
     h.gateway.judging.push_back(refusal(RefusalCode::TooLarge));
     h.send(&connect_with_password(60_000));
     assert_refused(&mut h, ReturnCode::BadUserNameOrPassword);
+}
+
+/// A CONNECT for a session that lasts as long as its connection, with a
+/// client identifier of `len` bytes.
+fn clean_with_identifier(len: usize) -> Packet {
+    Packet::Connect(Connect {
+        client_id: Bytes::from(vec![b'i'; len]),
+        ..connect()
+    })
+}
+
+/// The 256 longest filters a client may hold: `t/` and a 1,024-byte key.
+fn longest_filters() -> Vec<String> {
+    (0..256).map(|n| format!("t/{n:0>1024}")).collect()
+}
+
+/// Subscribes to `filters`, sixteen to a packet, and answers each
+/// subscribe as an application that agrees would, while the connection
+/// lasts. Returns how many SUBSCRIBE packets were sent.
+fn subscribe_all(h: &mut Harness, filters: &[String]) -> usize {
+    let mut sent = 0;
+    for (n, chunk) in filters.chunks(16).enumerate() {
+        if h.carrier.is_done() {
+            break;
+        }
+        let wanted: Vec<(&str, u8)> = chunk.iter().map(|filter| (filter.as_str(), 0)).collect();
+        h.send(&subscribe(n as u16 + 1, &wanted));
+        h.answer_all();
+        sent += 1;
+    }
+    sent
+}
+
+#[test]
+fn a_clean_sessions_identifier_and_filters_are_charged_while_the_connection_lives() {
+    let mut h = Harness::new(MqttConfig::default());
+    h.client.set_window(1 << 20);
+    h.gateway.budget = Budget::new(64 << 20);
+    h.send(&clean_with_identifier(65_535));
+    assert_eq!(h.read(), CONNACK_ACCEPTED);
+    // The session's name is kept for as long as the connection lives.
+    let named = h.gateway.budget.used();
+    assert!(named >= 65_535, "{named} bytes charged");
+    let filters = longest_filters();
+    assert_eq!(subscribe_all(&mut h, &filters), 16);
+    h.read();
+    assert!(!h.carrier.is_done());
+    // And so is each filter it subscribed with.
+    let used = h.gateway.budget.used();
+    assert!(used >= named + 256 * 1026, "{used} bytes charged");
+    h.send(&Packet::Disconnect);
+    assert!(h.carrier.is_done());
+    assert_eq!(h.gateway.budget.used(), 0);
+}
+
+#[test]
+fn a_clean_session_the_budget_has_no_room_for_is_refused() {
+    // No room for the name of the session.
+    let mut h = Harness::new(MqttConfig::default());
+    h.client.set_window(1 << 20);
+    h.gateway.budget = Budget::new(32 << 10);
+    h.send(&clean_with_identifier(65_535));
+    assert_refused(&mut h, ReturnCode::ServerUnavailable);
+    // Room for the name, and not for every filter: the connection goes.
+    let mut h = Harness::new(MqttConfig::default());
+    h.client.set_window(1 << 20);
+    h.gateway.budget = Budget::new(128 << 10);
+    h.send(&clean_with_identifier(65_535));
+    assert_eq!(h.read(), CONNACK_ACCEPTED);
+    subscribe_all(&mut h, &longest_filters());
+    assert!(h.carrier.is_done());
+    assert!(h.closed().is_some());
+    assert_eq!(h.gateway.budget.used(), 0);
 }

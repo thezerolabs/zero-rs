@@ -16,7 +16,7 @@ use crate::codec::{
     Suback, Subscribe, Unsubscribe,
 };
 use crate::config::MqttConfig;
-use crate::session::{Claim, Claimed, Judgement, Kept, Unclaimed};
+use crate::session::{Claim, Claimed, Judgement, Kept, SUBSCRIPTION_BYTES, Unclaimed};
 
 const SECOND: Nanos = 1_000_000_000;
 
@@ -772,6 +772,12 @@ impl MqttCarrier {
             // Copied, so that it does not keep the whole CONNECT packet
             // alive.
             self.credential = Bytes::copy_from_slice(&password);
+            // The name of a session that is not kept lives as long as the
+            // connection, and is counted with what the carrier holds.
+            if !self.charge.hold(gateway.budget(), self.holds()) {
+                self.claim = None;
+                return self.refuse(ReturnCode::ServerUnavailable, conn, gateway, now);
+            }
             if let Err(code) = self.resume(resume, conn, gateway) {
                 // A subscription that would be refused again at every try
                 // ends the session, so that the client is told none is
@@ -1600,11 +1606,29 @@ impl MqttCarrier {
 
     /// The bytes the carrier holds for the client: the part of a packet
     /// that has arrived, input kept while reading is held back, output
-    /// the connection has not taken, the password it connected with, and
-    /// the QoS 1 pushes held.
+    /// the connection has not taken, the password it connected with, the
+    /// QoS 1 pushes held, and, for a session that is not kept, its name
+    /// and the filters of its subscriptions. A kept session charges its
+    /// name and filters itself.
     fn holds(&self) -> usize {
         let pushes = self.held_pushes * PUSH_BYTES;
-        self.decoder.held() + self.carry.len() + self.out.pending() + self.credential.len() + pushes
+        let session = match &self.claim {
+            Some(claim) if claim.kept() => 0,
+            claim => {
+                let filters: usize = self
+                    .subscriptions
+                    .values()
+                    .map(|subscription| subscription.topic.len() + SUBSCRIPTION_BYTES)
+                    .sum();
+                claim.as_ref().map_or(0, Claim::held) + filters
+            }
+        };
+        self.decoder.held()
+            + self.carry.len()
+            + self.out.pending()
+            + self.credential.len()
+            + pushes
+            + session
     }
 
     /// Charges what the carrier holds to the server's memory budget, at the

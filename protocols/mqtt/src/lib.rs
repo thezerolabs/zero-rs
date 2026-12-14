@@ -37,6 +37,14 @@
 //!   with what the carrier holds for the client; a CONNECT whose password
 //!   the server's memory budget has no room for is answered with return
 //!   code 3. The user name is not used.
+//! * A session that is not kept, one with the clean-session flag, lasts as
+//!   long as its connection, and so do its name (the client identifier,
+//!   of any length the protocol allows) and the filters of its
+//!   subscriptions: they are counted with what the carrier holds for the
+//!   client. A CONNECT whose session name the budget has no room for is
+//!   answered with return code 3, and a connection whose subscriptions
+//!   take it past the budget is closed. A kept session charges its name and
+//!   filters itself: see [Sessions](#sessions).
 //! * With [`MqttConfig::require_credential`] set, the password is judged
 //!   at CONNECT as well: the gateway is asked to judge a query named
 //!   [`CONNECT_NAME`] that carries it, and sends it nowhere. A CONNECT with

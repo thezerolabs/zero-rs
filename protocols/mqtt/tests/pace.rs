@@ -41,12 +41,12 @@ fn a_client_that_takes_a_byte_of_its_output_just_inside_the_timeout_is_closed_al
     // The client asks for no keep-alive, so that only the time its output
     // may wait can close it: it sends nothing while it reads.
     let mut h = Harness::new(config);
+    h.gateway.budget = Budget::new(1 << 20);
     h.send(&Packet::Connect(Connect {
         keep_alive: 0,
         ..connect()
     }));
     assert_eq!(h.read(), CONNACK_ACCEPTED);
-    h.gateway.budget = Budget::new(1 << 20);
     h.send(&subscribe(1, &[("t/room", 0)]));
     let request = h.gateway.take()[0].request;
     h.deliver(request, subscribed());
@@ -71,7 +71,8 @@ fn a_client_that_takes_a_byte_of_its_output_just_inside_the_timeout_is_closed_al
         (h.now - start) / SECOND
     );
     h.assert_closed("client is not reading");
-    assert_eq!(h.gateway.budget.used(), before);
+    // Everything the connection held is given back, its session among it.
+    assert_eq!(h.gateway.budget.used(), 0);
 }
 
 #[test]
@@ -81,8 +82,7 @@ fn a_client_that_sends_a_byte_of_a_packet_just_inside_the_timeout_is_closed_all_
     // for: what a silent client was given before. And the time a packet may
     // stall.
     for every in [45 * SECOND - 1, grace - 1] {
-        let mut h = Harness::connected(MqttConfig::default());
-        h.gateway.budget = Budget::new(1 << 20);
+        let mut h = Harness::connected_within(MqttConfig::default(), Budget::new(1 << 20));
         let before = h.gateway.budget.used();
         let packet = encoded(&publish("c/pay/acct", &"x".repeat(100_000)));
         h.now = 100 * SECOND;
@@ -101,7 +101,7 @@ fn a_client_that_sends_a_byte_of_a_packet_just_inside_the_timeout_is_closed_all_
             (h.now - start) / SECOND
         );
         h.assert_closed("packet is arriving too slowly");
-        assert_eq!(h.gateway.budget.used(), before);
+        assert_eq!(h.gateway.budget.used(), 0);
         assert!(h.gateway.messages.is_empty());
     }
 }
@@ -133,7 +133,7 @@ fn with_no_keep_alive_a_packet_one_byte_short_is_closed_all_the_same() {
     h.now = start + grace;
     h.drive();
     h.assert_closed("packet is arriving too slowly");
-    assert_eq!(h.gateway.budget.used(), before);
+    assert_eq!(h.gateway.budget.used(), 0);
     assert!(h.gateway.messages.is_empty());
 }
 
