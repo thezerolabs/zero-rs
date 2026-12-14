@@ -195,6 +195,7 @@ struct BlobHost {
     next_sweep: Nanos,
     open_offers: BTreeMap<u64, OpenOffer>,
     open_loads: BTreeMap<u64, BlobRef>,
+    joined_dirty: bool,
     stopped_err: Option<String>,
 }
 
@@ -693,6 +694,7 @@ impl ServedBlobs {
             next_sweep: now.saturating_add(self.cfg.sweep_every),
             open_offers: BTreeMap::new(),
             open_loads: BTreeMap::new(),
+            joined_dirty: false,
             stopped_err: None,
         });
         // Kick off R3 sync List requests immediately if starting NotWhole.
@@ -1259,6 +1261,41 @@ impl ServedBlobs {
         }
     }
 
+    fn forget_durable(&mut self, i: usize, blob: &BlobRef) {
+        let Some(peer) = self.hosts[i].as_ref().map(|h| (h.node_id, h.stint)) else {
+            return;
+        };
+        let key = blob_key(blob);
+        let empty = if let Some(map) = self.currently_durable.get_mut(&key) {
+            map.remove(&peer);
+            map.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            self.currently_durable.remove(&key);
+        }
+    }
+
+    fn maybe_restore_host_joined(&mut self, i: usize) {
+        let Some(host) = self.hosts[i].as_mut() else {
+            return;
+        };
+        if host.joined_dirty
+            && host.stopped_err.is_none()
+            && host.copier.is_whole()
+            && host.copier.repairing() == 0
+            && host.synced_targets.is_empty()
+            && !host.wanted.has_pending_sync()
+        {
+            if let Err(e) = host.store.mark_joined() {
+                host.stopped_err = Some(e.to_string());
+            } else {
+                host.joined_dirty = false;
+            }
+        }
+    }
+
     fn record_durable(&mut self, i: usize, blob: BlobRef, expires: u64) {
         let Some(peer) = self.hosts[i].as_ref().map(|h| (h.node_id, h.stint)) else {
             return;
@@ -1436,11 +1473,15 @@ impl ServedBlobs {
                                 host.synced_targets.remove(&p);
                             }
                             if host.stopped_err.is_none()
+                                && host.copier.repairing() == 0
                                 && host.synced_targets.is_empty()
                                 && !host.wanted.has_pending_sync()
-                                && let Err(e) = host.store.mark_joined()
                             {
-                                host.stopped_err = Some(e.to_string());
+                                if let Err(e) = host.store.mark_joined() {
+                                    host.stopped_err = Some(e.to_string());
+                                } else {
+                                    host.joined_dirty = false;
+                                }
                             }
                             self.notes.push(format!("replica {i}: blob store is whole"));
                         }
@@ -1493,7 +1534,9 @@ impl ServedBlobs {
                 break;
             };
             let op_blob = match &op {
-                BlobOp::FinishCopy { blob, .. } | BlobOp::Stat { blob } => Some(*blob),
+                BlobOp::FinishCopy { blob, .. }
+                | BlobOp::Stat { blob }
+                | BlobOp::ReadRaw { blob, .. } => Some(*blob),
                 _ => None,
             };
             let (done, next_out) = {
@@ -1502,8 +1545,11 @@ impl ServedBlobs {
                 };
                 if host.stopped_err.is_some() || host.copier.is_stopped() {
                     break;
-                }
+                };
                 let done = exec_sim_op(&mut host.store, op);
+                if matches!(done, BlobDone::Corrupt { .. }) {
+                    host.joined_dirty = true;
+                }
                 let mut next_out = Vec::new();
                 host.copier
                     .store_done(now, op_id, done.clone(), &mut next_out);
@@ -1516,10 +1562,14 @@ impl ServedBlobs {
                 (Some(blob), BlobDone::Stat(Some(st))) => {
                     self.record_durable(i, blob, st.expires);
                 }
+                (Some(blob), BlobDone::Corrupt { .. }) => {
+                    self.forget_durable(i, &blob);
+                }
                 _ => {}
             }
             queue.extend(next_out);
         }
+        self.maybe_restore_host_joined(i);
         if step_pin {
             if let Some(host) = self.hosts[i].as_mut()
                 && let Some(pin) = host.pin_follower.as_mut()
@@ -1682,18 +1732,46 @@ impl ServedBlobs {
         }
         let id = self.next_load;
         self.next_load += 1;
+        let mut out = Vec::new();
+        let mut corrupt_expires = None;
         match host.store.contains(&blob) {
-            Ok(true) => {
-                let res = read_all_raw(&host.store, &blob);
-                self.load_outcomes.insert(id, res);
-                return Ok(id);
-            }
+            Ok(true) => match read_all_raw(&host.store, &blob) {
+                Ok(bytes) => {
+                    self.load_outcomes.insert(id, Ok(bytes));
+                    return Ok(id);
+                }
+                Err(r) if r.code == RefusalCode::Damaged => {
+                    match host.store.quarantine(&blob) {
+                        Ok(Some(Some(exp))) => corrupt_expires = Some(exp.0.max(1)),
+                        Ok(Some(None)) | Ok(None) => corrupt_expires = Some(0),
+                        Err(e) => return Err(store_refusal(e)),
+                    }
+                    host.joined_dirty = true;
+                }
+                Err(r) => {
+                    self.load_outcomes.insert(id, Err(r));
+                    return Ok(id);
+                }
+            },
             Ok(false) => {}
+            Err(StoreError::Corrupt(_)) => {
+                match host.store.quarantine(&blob) {
+                    Ok(Some(Some(exp))) => corrupt_expires = Some(exp.0.max(1)),
+                    Ok(Some(None)) | Ok(None) => corrupt_expires = Some(0),
+                    Err(e) => return Err(store_refusal(e)),
+                }
+                host.joined_dirty = true;
+            }
             Err(e) => return Err(store_refusal(e)),
         }
-        let mut out = Vec::new();
+        if let Some(expires) = corrupt_expires {
+            host.copier.note_corrupt(now, blob, expires, &mut out);
+        }
         host.copier.load(now, id, blob, &mut out)?;
         host.open_loads.insert(id, blob);
+        if corrupt_expires.is_some() {
+            self.forget_durable(i, &blob);
+        }
         self.process_copier_outputs(i, now, out, protocol);
         Ok(id)
     }
@@ -1800,6 +1878,7 @@ impl ServedBlobs {
                 || !host.copier.is_whole()
                 || !host.wanted.is_empty()
                 || host.copier.open_wants() > 0
+                || host.copier.repairing() > 0
                 || host.copier.active_transfers() > 0
                 || host.copier.open_offers() > 0
                 || host.copier.open_loads() > 0
@@ -1974,6 +2053,16 @@ fn read_all_raw(store: &dyn BlobStore, blob: &BlobRef) -> Result<Bytes, Refusal>
     Ok(Bytes::from(data))
 }
 
+fn quarantine_sim_op(store: &mut dyn BlobStore, blob: &BlobRef) -> BlobDone {
+    match store.quarantine(blob) {
+        Ok(Some(Some(exp))) => BlobDone::Corrupt {
+            expires: exp.0.max(1),
+        },
+        Ok(Some(None)) | Ok(None) => BlobDone::Corrupt { expires: 0 },
+        Err(_) => BlobDone::Failed,
+    }
+}
+
 fn exec_sim_op(store: &mut dyn BlobStore, op: BlobOp) -> BlobDone {
     match op {
         BlobOp::Stat { blob } => match store.stat(&blob) {
@@ -1981,6 +2070,7 @@ fn exec_sim_op(store: &mut dyn BlobStore, op: BlobOp) -> BlobDone {
                 sha256: s.sha256,
                 expires: s.staged.map_or(0, |t| t.0.max(1)),
             })),
+            Err(StoreError::Corrupt(_)) => quarantine_sim_op(store, &blob),
             Err(_) => BlobDone::Failed,
         },
         BlobOp::ReadRaw { blob, offset, len } => match store.stat(&blob) {
@@ -1991,9 +2081,10 @@ fn exec_sim_op(store: &mut dyn BlobStore, op: BlobOp) -> BlobDone {
                 let mut at = 0usize;
                 while at < want {
                     match store.read_raw(&blob, offset + at as u64, &mut buf[at..]) {
-                        Ok(0) => return BlobDone::Failed,
+                        Ok(0) => return quarantine_sim_op(store, &blob),
                         Ok(n) => at += n,
                         Err(StoreError::NotFound) => return BlobDone::ReadRaw(None),
+                        Err(StoreError::Corrupt(_)) => return quarantine_sim_op(store, &blob),
                         Err(_) => return BlobDone::Failed,
                     }
                 }
@@ -2005,6 +2096,7 @@ fn exec_sim_op(store: &mut dyn BlobStore, op: BlobOp) -> BlobDone {
                     data: Bytes::from(buf),
                 }))
             }
+            Err(StoreError::Corrupt(_)) => quarantine_sim_op(store, &blob),
             Err(_) => BlobDone::Failed,
         },
         BlobOp::Begin => match store.begin() {

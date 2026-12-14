@@ -716,6 +716,25 @@ impl BlobStore for MemBlobStore {
         self.lock().sync_marks.remove(&partition);
         Ok(())
     }
+
+    fn quarantine(&mut self, blob: &BlobRef) -> Result<Option<Option<Timestamp>>, StoreError> {
+        let mut state = self.lock();
+        let perm = state.stored.remove(blob).is_some();
+        let staged = state.staged.get(blob).map(|(_, expires)| *expires);
+        if staged.is_some() {
+            state.unstage(blob);
+        }
+        if perm || staged.is_some() {
+            state.joined = false;
+        }
+        if perm {
+            Ok(Some(None))
+        } else if let Some(expires) = staged {
+            Ok(Some(Some(expires)))
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1155,3 +1155,130 @@ fn seeded_cluster_blob_chaos_keeps_every_answered_in_time_blob_intact() {
          (ZR_SIM_SEED=<seed> ZR_SIM_STEPS={steps} runs a seed alone)"
     );
 }
+
+#[test]
+fn corrupt_stored_blob_on_one_replica_is_quarantined_and_repaired_on_peer_want_and_client_load() {
+    let cfg = calm_config(9164, 3, (200_000, 500_000));
+    let bcfg = BlobWorldConfig {
+        chunk: 4096,
+        blob_ttl: 30_000 * MS,
+        sweep_every: 5_000 * MS,
+        retry: 20 * MS,
+        pause: 80 * MS,
+        offer_timeout: 1_000 * MS,
+        load_timeout: 1_000 * MS,
+        ..BlobWorldConfig::default()
+    };
+    let mut world = ClusterWorld::served_blobs(cfg, bcfg);
+    world.set_blob_auto_stamp(false);
+
+    let p = wait_primary(&mut world, 2_000 * MS);
+    let holder = (p + 1) % 3;
+    let missing = (p + 2) % 3;
+
+    // Keep `missing` isolated so `p` and `holder` are the two holders of all
+    // three blobs and promote them to permanent files via committed deliveries.
+    world.isolate(missing, true);
+    let body_serve = make_body(0x41, 70_000);
+    let body_healthy = make_body(0x42, 16_000);
+    let body_client = make_body(0x43, 70_000);
+
+    let blob_serve = upload_ok(&mut world, p, body_serve.clone(), 2_000 * MS);
+    let blob_healthy = upload_ok(&mut world, p, body_healthy.clone(), 2_000 * MS);
+    let blob_client = upload_ok(&mut world, p, body_client.clone(), 2_000 * MS);
+
+    let (_, _) = commit_deliver(&mut world, b"alice", 1, blob_serve, 2_000 * MS);
+    let (_, _) = commit_deliver(&mut world, b"alice", 2, blob_healthy, 2_000 * MS);
+    let (_, last_lsn) = commit_deliver(&mut world, b"alice", 3, blob_client, 2_000 * MS);
+
+    let deadline = world.now() + 2_000 * MS;
+    while (world.blob_pinned_to(p) < last_lsn || world.blob_pinned_to(holder) < last_lsn)
+        && world.now() < deadline
+    {
+        world.advance(5 * MS);
+    }
+    assert!(world.blob_pinned_to(p) >= last_lsn);
+    assert!(world.blob_pinned_to(holder) >= last_lsn);
+    assert!(world.blob_stat_local(missing, &blob_serve).is_none());
+
+    // Damage chunk 1 of `blob_serve` and chunk 0 of `blob_client` on `holder`'s
+    // disk while leaving `blob_healthy` intact on `holder`.
+    let shard_serve = format!("{CLUSTER_BLOB_DIR}/{}", &blob_serve.hex()[..2]);
+    let name_serve = format!("{}-{}.blob", blob_serve.hex(), blob_serve.len);
+    assert!(
+        world
+            .disk(holder)
+            .corrupt(&shard_serve, &name_serve, 52 + 65_536 + 4 + 32, 0x20)
+    );
+    let shard_client = format!("{CLUSTER_BLOB_DIR}/{}", &blob_client.hex()[..2]);
+    let name_client = format!("{}-{}.blob", blob_client.hex(), blob_client.len);
+    assert!(
+        world
+            .disk(holder)
+            .corrupt(&shard_client, &name_client, 52 + 32, 0x40)
+    );
+    let bad_report = verify_blobs(world.disk(holder).dir(CLUSTER_BLOB_DIR).as_ref(), false)
+        .expect("verify_blobs runs");
+    assert_eq!(bad_report.findings.len(), 2, "{:?}", bad_report.findings);
+
+    // Connect `missing` to `holder` first (keeping `p <-> missing` cut) so
+    // `missing` sends `Want` for `blob_serve` and `blob_healthy` to `holder`.
+    world.heal_links();
+    world.cut(p, missing, true);
+    world.cut(missing, p, true);
+
+    let id_serve = world
+        .load_blob(missing, blob_serve)
+        .expect("load blob_serve accepted");
+    let got_healthy = load_bytes(&mut world, missing, blob_healthy, 1_000 * MS);
+    assert_eq!(
+        got_healthy, body_healthy,
+        "holder must keep serving healthy blobs after encountering a corrupt peer-wanted blob"
+    );
+    // Advance so `holder` definitely processes `missing`'s `Want` on the second
+    // chunk of `blob_serve`; `holder` must neither stop nor vote `BlobBody::None`.
+    world.advance(80 * MS);
+    if let Some(res) = world.take_blob_loaded(id_serve) {
+        panic!("missing resolved blob_serve without p reachable: {res:?}");
+    }
+
+    // Reconnect `p <-> missing`: `missing` completes `blob_serve` from `p`, and
+    // `holder` repairs `blob_serve` in the background from `p`.
+    world.heal_links();
+    let deadline = world.now() + 2_000 * MS;
+    let got_serve = loop {
+        if let Some(res) = world.take_blob_loaded(id_serve) {
+            break res.expect("missing must fetch blob_serve from healthy peer p");
+        }
+        assert!(world.now() < deadline, "load of blob_serve timed out");
+        world.advance(5 * MS);
+    };
+    assert_eq!(got_serve, body_serve);
+
+    // Client load directly on `holder` for corrupt `blob_client` must quarantine
+    // the local copy, fetch from a healthy peer, and repair the local file.
+    let got_client = load_bytes(&mut world, holder, blob_client, 2_000 * MS);
+    assert_eq!(got_client, body_client);
+
+    world
+        .settle_blobs(10_000 * MS)
+        .expect("group settles and finishes background blob repair");
+    assert!(
+        world.blob_copier_counters(holder).unwrap().damaged_local >= 2,
+        "damaged_local should count both quarantined blobs on holder"
+    );
+    assert!(
+        world
+            .disk(holder)
+            .dir(CLUSTER_BLOB_DIR)
+            .exists("joined.mark")
+            .unwrap(),
+        "joined.mark must be restored once background repairs finish"
+    );
+    assert_all_blob_dirs_clean(&world, 3);
+    assert_eq!(
+        load_bytes(&mut world, holder, blob_serve, 1_000 * MS),
+        body_serve
+    );
+    world.check().expect("all cluster and blob rules hold");
+}

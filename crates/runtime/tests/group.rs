@@ -3891,3 +3891,220 @@ fn partition_zero_system_writes_refused_while_empty_and_resume_after_rejoin() {
         n.unwrap().shutdown();
     }
 }
+
+#[test]
+fn corrupt_blob_on_group_replica_is_quarantined_and_repaired_without_stopping_blob_workers() {
+    let net = Net::new(3);
+    let disks: Vec<SimDisk> = (0..3).map(|_| disk()).collect();
+    let nodes: Vec<Option<Runtime<zr_testkit::inbox::Inbox>>> = (0..3u16)
+        .map(|me| {
+            let store = zr_blob::FileBlobStore::open(
+                disks[usize::from(me)].dir("blobs"),
+                zr_blob::BlobConfig::default(),
+            )
+            .unwrap();
+            let mut gcfg = GroupConfig::new(164, me, 3, GROUP_SEED);
+            gcfg.new_group = true;
+            gcfg.tune = quick_blobs;
+            gcfg.blob_copy_timeout = Duration::from_secs(2);
+            let rt = Runtime::builder(zr_testkit::inbox::Inbox)
+                .partitions(1)
+                .configure(|c| {
+                    c.blob_ttl = Duration::from_secs(30);
+                    c.sweep_every = Duration::from_secs(5);
+                    // Disable background scrubbing so serving and client reads
+                    // themselves detect, count, quarantine, and repair damage.
+                    c.scrub_rate = 0;
+                })
+                .storage(DirStorage::new(disks[usize::from(me)].dir("node")))
+                .blobs(store)
+                .group(gcfg, net.links(me))
+                .start()
+                .unwrap();
+            Some(rt)
+        })
+        .collect();
+
+    let deadline = Instant::now() + SETTLE;
+    let body_serve = Bytes::from(
+        (0..70_000usize)
+            .map(|i| ((i * 19 + 3) & 0xff) as u8)
+            .collect::<Vec<_>>(),
+    );
+    let body_healthy = Bytes::from(
+        (0..12_000usize)
+            .map(|i| ((i * 23 + 7) & 0xff) as u8)
+            .collect::<Vec<_>>(),
+    );
+    let body_client = Bytes::from(
+        (0..70_000usize)
+            .map(|i| ((i * 29 + 11) & 0xff) as u8)
+            .collect::<Vec<_>>(),
+    );
+
+    let mut primary = None;
+    let mut blob_serve = None;
+    while primary.is_none() {
+        assert!(Instant::now() < deadline, "no primary accepted blob_serve");
+        for (i, slot) in nodes.iter().enumerate() {
+            let Some(rt) = slot.as_ref() else {
+                continue;
+            };
+            if rt
+                .members(0)
+                .ok()
+                .and_then(|m| m.active().map(|a| a.consensus_role))
+                != Some(zr_cluster::Role::Primary)
+            {
+                continue;
+            }
+            let isolated = (i + 2) % 3;
+            net.cut(isolated, true);
+            match rt
+                .handle()
+                .store_blob(body_serve.clone())
+                .wait_timeout(PATIENCE)
+                .unwrap_or_else(|_| panic!("store_blob timed out"))
+            {
+                Ok(b) => {
+                    primary = Some(i);
+                    blob_serve = Some(b);
+                    break;
+                }
+                Err(r) if r.code == RefusalCode::NotLeader => {
+                    net.cut(isolated, false);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(r) => panic!("unexpected store_blob refusal on primary {i}: {r:?}"),
+            }
+        }
+        if primary.is_none() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let primary = primary.unwrap();
+    let damaged_peer = (primary + 1) % 3;
+    let requester = (primary + 2) % 3;
+    let blob_serve = blob_serve.unwrap();
+
+    let blob_healthy = nodes[primary]
+        .as_ref()
+        .unwrap()
+        .handle()
+        .store_blob(body_healthy.clone())
+        .wait_timeout(PATIENCE)
+        .unwrap_or_else(|_| panic!("store blob_healthy timed out"))
+        .expect("store blob_healthy");
+    let blob_client = nodes[primary]
+        .as_ref()
+        .unwrap()
+        .handle()
+        .store_blob(body_client.clone())
+        .wait_timeout(PATIENCE)
+        .unwrap_or_else(|_| panic!("store blob_client timed out"))
+        .expect("store blob_client");
+
+    let _ = deliver_inbox_group(&nodes, "alice", 1, blob_serve, deadline);
+    let _ = deliver_inbox_group(&nodes, "alice", 2, blob_healthy, deadline);
+    let _ = deliver_inbox_group(&nodes, "alice", 3, blob_client, deadline);
+
+    // Wait until `damaged_peer` has pinned all three blobs permanently while
+    // `requester` (still cut) holds none.
+    wait_for(|| {
+        zr_blob::verify_blobs(disks[damaged_peer].dir("blobs").as_ref(), false)
+            .is_ok_and(|r| r.is_clean() && r.blobs_checked == 3)
+    });
+    assert_eq!(
+        zr_blob::verify_blobs(disks[requester].dir("blobs").as_ref(), false)
+            .unwrap()
+            .blobs_checked,
+        0
+    );
+
+    // Corrupt chunk 1 of `blob_serve` and chunk 0 of `blob_client` on `damaged_peer`.
+    let shard_serve = format!("blobs/{}", &blob_serve.hex()[..2]);
+    let name_serve = format!("{}-{}.blob", blob_serve.hex(), blob_serve.len);
+    assert!(disks[damaged_peer].corrupt(&shard_serve, &name_serve, 52 + 65_536 + 4 + 24, 0x10));
+    let shard_client = format!("blobs/{}", &blob_client.hex()[..2]);
+    let name_client = format!("{}-{}.blob", blob_client.hex(), blob_client.len);
+    assert!(disks[damaged_peer].corrupt(&shard_client, &name_client, 52 + 24, 0x20));
+
+    // Cut `primary` briefly and reconnect `requester` so `requester` pulls from
+    // `damaged_peer`: `blob_healthy` must still be served by `damaged_peer`, and
+    // `blob_serve` corruption must increment `blob_damage` without stopping
+    // `damaged_peer`'s blob service.
+    net.cut(primary, true);
+    net.cut(requester, false);
+
+    let pending_serve = nodes[requester]
+        .as_ref()
+        .unwrap()
+        .handle()
+        .load_blob(blob_serve);
+    let got_healthy = nodes[requester]
+        .as_ref()
+        .unwrap()
+        .handle()
+        .load_blob(blob_healthy)
+        .wait_timeout(PATIENCE)
+        .unwrap_or_else(|_| panic!("load_blob healthy timed out"))
+        .expect("damaged_peer must still serve healthy blobs");
+    assert_eq!(got_healthy, body_healthy);
+
+    wait_for(|| nodes[damaged_peer].as_ref().unwrap().health().blob_damage >= 1);
+    assert!(
+        nodes[damaged_peer]
+            .as_ref()
+            .unwrap()
+            .health()
+            .blob_workers
+            .is_empty(),
+        "corrupt serving read must not trip_stop blob copier: {:?}",
+        nodes[damaged_peer].as_ref().unwrap().health().blob_workers
+    );
+
+    // Reconnect `primary`: `requester`'s in-flight load of `blob_serve` completes
+    // from `primary`, and client load of corrupt `blob_client` directly on
+    // `damaged_peer` succeeds via peer fetch while repairing both local files.
+    net.cut(primary, false);
+    let got_serve_on_req = pending_serve
+        .wait_timeout(PATIENCE)
+        .unwrap_or_else(|_| panic!("requester load_blob timed out"))
+        .expect("requester must fetch blob_serve once primary reconnects");
+    assert_eq!(got_serve_on_req, body_serve);
+
+    let got_client = nodes[damaged_peer]
+        .as_ref()
+        .unwrap()
+        .handle()
+        .load_blob(blob_client)
+        .wait_timeout(PATIENCE)
+        .unwrap_or_else(|_| panic!("client load_blob on damaged_peer timed out"))
+        .expect("client load on damaged_peer must fetch from healthy peer");
+    assert_eq!(got_client, body_client);
+
+    wait_for(|| {
+        nodes
+            .iter()
+            .flatten()
+            .all(|n| n.health().blobs_whole && n.health().blobs_wanted == 0)
+            && disks.iter().all(|d| {
+                zr_blob::verify_blobs(d.dir("blobs").as_ref(), false)
+                    .is_ok_and(|r| r.is_clean() && r.blobs_checked == 3)
+            })
+    });
+    let health = nodes[damaged_peer].as_ref().unwrap().health();
+    assert_eq!(health.blob_damage, 2, "{health:?}");
+    assert!(health.blob_workers.is_empty(), "{health:?}");
+    assert!(
+        disks[damaged_peer]
+            .dir("blobs")
+            .exists("joined.mark")
+            .unwrap(),
+        "joined.mark must be restored once background repair completes"
+    );
+
+    for node in nodes.into_iter().flatten() {
+        node.shutdown();
+    }
+}
