@@ -332,7 +332,9 @@ partition thread:
   bounded queues in `zero-rs-base` so the partition thread neither locks nor
   frees them.
 - **Engine table (private to partition thread).** Fixed-size arena and indexes
-  reserved and touched at startup. Holds:
+  reserved and touched at startup. Its hash index and the treap that orders
+  each table read by range hash keys under a secret drawn once per process, so
+  chosen keys cannot crowd one slot or line up as one path (D-L2-2). Holds:
   - *Pinned writes:* every write made above `R` (the newest published version
     received by the engine).
   - *Clean entries:* loaded records and writes at or below `R` (evictable).

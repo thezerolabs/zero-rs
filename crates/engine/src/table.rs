@@ -23,13 +23,16 @@
 //!   R. Every write above R is this engine's own, still pinned and resident.
 
 use std::cell::{Cell, RefCell};
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
 use std::ops::Bound;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
 
+use zr_base::{Entropy, OsEntropy};
 use zr_core::{
     App, KeyRange, Lsn, NotLoaded, ReadSet, StateRead, StateWrite, TableId, TableKind, TableSpec,
-    counter_lanes, hash64, limits,
+    counter_lanes, limits, siphash13,
 };
 
 use crate::load::Residency;
@@ -1467,10 +1470,31 @@ impl Table {
 }
 
 /// The hash of a key of the table at `kind` in the sorted tables: the hash
-/// index's and the residency tags'.
+/// index's, the ordered index's priority and the residency tags'. It is
+/// keyed with a secret of the process ([`table_seed`]), so that nobody who
+/// chooses keys can make them share slots of the index or line them up as
+/// one path down the ordered index (D-L2-2). Nothing outside the process
+/// depends on its values.
 pub(crate) fn entry_hash(kind: usize, key: &[u8]) -> u32 {
-    let h = hash64(key) ^ (kind as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let h = siphash13(table_seed(), key) ^ (kind as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     (h ^ (h >> 32)) as u32
+}
+
+/// The key of [`entry_hash`]: 128 bits drawn from the operating system the
+/// first time a table hashes a key, the same for every table of the process.
+fn table_seed() -> &'static [u8; 16] {
+    static SEED: OnceLock<[u8; 16]> = OnceLock::new();
+    SEED.get_or_init(|| {
+        let mut seed = [0u8; 16];
+        if OsEntropy.fill_bytes(&mut seed).is_err() {
+            // The keys of the standard library's hashers come from the same
+            // source, with fallbacks of their own.
+            let state = RandomState::new();
+            seed[..8].copy_from_slice(&state.hash_one(0u8).to_le_bytes());
+            seed[8..].copy_from_slice(&state.hash_one(1u8).to_le_bytes());
+        }
+        seed
+    })
 }
 
 /// The most misses one run records; later misses are found by the next run.
@@ -2562,5 +2586,195 @@ mod tests {
             added[0],
             added[7]
         );
+    }
+
+    // ---- keys chosen against the hash
+
+    /// The hash of a key of 0.3.1, which takes no secret: anyone can choose
+    /// keys against it.
+    fn public_hash(kind: usize, key: &[u8]) -> u32 {
+        let h = zr_core::hash64(key) ^ (kind as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (h ^ (h >> 32)) as u32
+    }
+
+    /// The longest path down the ordered index of `table`, counted in
+    /// entries, walked without recursion.
+    fn height(t: &Table, table: TableId) -> usize {
+        let mut most = 0;
+        let mut stack = vec![(t.kinds[t.kind(table)].root, 1)];
+        while let Some((node, depth)) = stack.pop() {
+            if node == NONE {
+                continue;
+            }
+            most = most.max(depth);
+            let e = &t.entries[node as usize];
+            stack.push((e.left, depth + 1));
+            stack.push((e.right, depth + 1));
+        }
+        most
+    }
+
+    /// The longest run of taken slots in the hash index.
+    fn longest_run(t: &Table) -> usize {
+        let (mut most, mut run) = (0, 0);
+        // Twice round, for a run that wraps past the end.
+        for i in 0..2 * t.index.len() {
+            if t.index[i % t.index.len()] == NONE {
+                run = 0;
+            } else {
+                run += 1;
+                most = most.max(run);
+            }
+        }
+        most.min(t.index.len())
+    }
+
+    /// Writes `keys` into `table` of `t`, each a record of its own.
+    fn put_all(t: &mut Table, table: TableId, keys: &[Vec<u8>]) {
+        for (i, key) in keys.iter().enumerate() {
+            let lsn = Lsn(i as u64 + 1);
+            t.put(table, key, b"v", lsn);
+            t.advance(lsn);
+        }
+    }
+
+    /// On the stack of a partition's thread.
+    fn on_partition_stack<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(f)
+            .expect("a thread")
+            .join()
+            .expect("no overflow")
+    }
+
+    fn log2(n: usize) -> usize {
+        n.ilog2() as usize + 1
+    }
+
+    /// Keys in ascending order whose priorities under the public hash
+    /// descend: in 0.3.1 they made the ordered index one path as long as
+    /// their number, walked by recursion at every insert past its end. Now
+    /// the ordered index stays as shallow as for any keys.
+    #[test]
+    fn keys_chosen_against_the_public_hash_keep_the_ordered_index_shallow() {
+        const N: usize = 4_096;
+        let band = (1u64 << 32) / N as u64;
+        let mut keys = Vec::with_capacity(N);
+        let mut nonce = 0u32;
+        for i in 0..N as u64 {
+            // Key `i` falls in the `i`-th band from the top.
+            let top = (1u64 << 32) - i * band;
+            loop {
+                nonce = nonce.wrapping_add(1);
+                let mut key = vec![b'a'];
+                key.extend_from_slice(&(i as u32).to_be_bytes());
+                key.extend_from_slice(&nonce.to_le_bytes());
+                let h = u64::from(public_hash(0, &key));
+                if h < top && h >= top - band {
+                    keys.push(key);
+                    break;
+                }
+            }
+        }
+        assert!(keys.windows(2).all(|w| w[0] < w[1]));
+        assert!(
+            keys.windows(2)
+                .all(|w| public_hash(0, &w[0]) > public_hash(0, &w[1])),
+            "the keys line up under the public hash"
+        );
+        let height = on_partition_stack(move || {
+            let mut t = Table::new(&specs(), small());
+            put_all(&mut t, T1, &keys);
+            assert_eq!(t.len(), N);
+            height(&t, T1)
+        });
+        assert!(height <= 4 * log2(N), "{height} levels for {N} keys");
+    }
+
+    /// 100,000 keys of one table read by range, in ascending order, whose
+    /// priorities under the public hash descend with their order in 1,024
+    /// steps, written on the stack of a partition's thread: in 0.3.1 the
+    /// ordered index was at least as deep as the steps. Now there is no
+    /// overflow, and it stays within a small multiple of log2(n).
+    #[test]
+    fn a_hundred_thousand_keys_chosen_against_the_public_hash_keep_the_ordered_index_shallow() {
+        const N: usize = 100_000;
+        const STEPS: u64 = 1_024;
+        let band = (1u64 << 32) / STEPS;
+        let per = N.div_ceil(STEPS as usize);
+        let mut keys = Vec::with_capacity(N);
+        let mut key = [b'a', 0, 0, 0, 0, 0, 0, 0, 0];
+        for step in 0..STEPS {
+            // The keys of step `s` fall in the `s`-th band from the top.
+            key[1..5].copy_from_slice(&(step as u32).to_be_bytes());
+            let top = (1u64 << 32) - step * band;
+            let mut found = 0;
+            let mut nonce = 0u32;
+            while found < per && keys.len() < N {
+                key[5..].copy_from_slice(&nonce.to_be_bytes());
+                let h = u64::from(public_hash(0, &key));
+                if h < top && h >= top - band {
+                    keys.push(key.to_vec());
+                    found += 1;
+                }
+                nonce += 1;
+            }
+        }
+        assert_eq!(keys.len(), N);
+        assert!(keys.windows(2).all(|w| w[0] < w[1]));
+        let steps: Vec<(u32, u32)> = keys
+            .chunks(per)
+            .map(|c| {
+                let hashes = c.iter().map(|k| public_hash(0, k));
+                (hashes.clone().min().unwrap(), hashes.max().unwrap())
+            })
+            .collect();
+        assert!(
+            steps.windows(2).all(|w| w[1].1 < w[0].0),
+            "the keys line up under the public hash"
+        );
+        let height = on_partition_stack(move || {
+            let sizes = Sizes {
+                bytes: 64 << 20,
+                pin_bytes: 0,
+                range_slots: 0,
+            };
+            let mut t = Table::new(&specs(), sizes);
+            put_all(&mut t, T1, &keys);
+            assert_eq!(t.len(), N);
+            for key in keys.iter().step_by(997) {
+                assert_eq!(t.get(T1, key), Look::Known(Some(&b"v"[..])));
+            }
+            height(&t, T1)
+        });
+        assert!(height <= 4 * log2(N), "{height} levels for {N} keys");
+    }
+
+    /// Keys whose slots in the hash index were all at its start under the
+    /// public hash: in 0.3.1 they made one run as long as their number, which
+    /// every miss and insert homed in it walked. Now they spread.
+    #[test]
+    fn keys_chosen_against_the_public_hash_spread_over_the_hash_index() {
+        const N: usize = 2_000;
+        let mut t = Table::new(&specs(), small());
+        let mask = t.mask;
+        let kind = t.kind(T2);
+        let keys: Vec<Vec<u8>> = (0u64..)
+            .map(|i| i.to_le_bytes().to_vec())
+            .filter(|key| public_hash(kind, key) as usize & mask < 64)
+            .take(N)
+            .collect();
+        put_all(&mut t, T2, &keys);
+        assert_eq!(t.len(), N);
+        let run = longest_run(&t);
+        assert!(
+            run < 64,
+            "a run of {run} slots for {N} keys in {}",
+            mask + 1
+        );
+        for key in &keys {
+            assert_eq!(t.get(T2, key), Look::Known(Some(&b"v"[..])));
+        }
     }
 }
