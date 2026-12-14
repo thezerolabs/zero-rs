@@ -1310,6 +1310,15 @@ pub struct Replica {
     /// Highest replay low-water mark reported by active incoming learners to
     /// this primary in the current view, keyed by learner node number.
     learner_low_water: BTreeMap<u16, u64>,
+    /// Last aggregated group replay low-water mark received from the current
+    /// view's primary via [`Body::LowWater`] (`0` until reported in this view).
+    leader_low_water: u64,
+    /// Last aggregated group replay low-water mark broadcast by this primary in
+    /// the current view via [`Body::LowWater`].
+    sent_low_water: u64,
+    /// Whether an erasure driver on this partition currently tracks scheduled
+    /// cryptographic erasures and wants [`Body::LowWater`] broadcasts.
+    want_low_water: bool,
     /// Total ordinary batches appended as primary (for learner catch-up rate).
     batches_appended: u64,
     /// In-memory registered membership change prior to entry append.
@@ -1888,6 +1897,9 @@ impl Replica {
             local_replay_floor: Lsn::ZERO,
             peer_low_water: vec![0; n],
             learner_low_water: BTreeMap::new(),
+            leader_low_water: 0,
+            sent_low_water: 0,
+            want_low_water: false,
             batches_appended: 0,
             pending_change: None,
             next_blob_nonce: 1,
@@ -2513,6 +2525,7 @@ impl Replica {
             self.lost_recovery_sent = now;
         }
         self.progress(now, out);
+        self.maybe_broadcast_low_water(out);
         self.maybe_clear_exposure(now, out);
         self.trim(now);
     }
@@ -2743,6 +2756,7 @@ impl Replica {
                         now, from, stint, view, head, hash, round, low_water,
                     );
                     self.progress(now, out);
+                    self.maybe_broadcast_low_water(out);
                 }
                 return;
             }
@@ -2756,6 +2770,7 @@ impl Replica {
                 Body::Prepare { .. }
                     | Body::PrepareOk { .. }
                     | Body::Commit { .. }
+                    | Body::LowWater { .. }
                     | Body::StartViewChange
                     | Body::DoViewChange { .. }
                     | Body::StartView { .. }
@@ -2902,9 +2917,19 @@ impl Replica {
                 ) {
                     self.heard[from_pos] = now;
                     self.peer_heard[from_pos] = Some(now);
+                    self.maybe_broadcast_low_water(out);
                 }
             }
             Body::Commit { .. } => self.on_commit(now, from, view, body, out),
+            Body::LowWater { low_water } => {
+                if self.status == Status::Normal
+                    && view == self.view
+                    && !self.is_primary()
+                    && from == self.members.primary_of(self.view)
+                {
+                    self.leader_low_water = self.leader_low_water.max(low_water);
+                }
+            }
         }
         if !self.disk_stalled && self.sb_deferred && self.room() {
             self.sb_deferred = false;
@@ -4627,6 +4652,8 @@ impl Replica {
         self.peer_heard = vec![None; n];
         self.peer_low_water = vec![0; n];
         self.learner_low_water.clear();
+        self.leader_low_water = 0;
+        self.sent_low_water = 0;
         self.pending_change = None;
         self.open_entry = None;
         self.loading_open_entry = None;
@@ -5109,6 +5136,7 @@ impl Replica {
         {
             return;
         }
+        self.maybe_broadcast_low_water(out);
         let mut limit = upto.0.min(self.commit).min(self.readable);
         if let Some(q) = self.log.first_marked_after(self.durable_record.q) {
             limit = limit.min(q.saturating_sub(1));
@@ -5330,6 +5358,9 @@ impl Replica {
     /// members in [`Replica::replay_low_water`].
     pub fn set_local_replay_floor(&mut self, floor: Lsn) {
         self.local_replay_floor = floor;
+        if self.is_primary() {
+            self.sent_low_water = self.sent_low_water.min(floor.0);
+        }
     }
 
     /// The oldest log position this replica last reported via
@@ -5362,6 +5393,9 @@ impl Replica {
     /// returns this replica's own [`Replica::local_replay_floor`].
     pub fn replay_low_water(&self) -> Lsn {
         if !self.is_primary() {
+            if self.status == Status::Normal && !self.idle && self.leader_low_water > 0 {
+                return Lsn(self.leader_low_water.min(self.local_replay_floor.0));
+            }
             return Lsn::ZERO;
         }
         let mut min_lw = self.local_replay_floor.0;
@@ -5392,6 +5426,58 @@ impl Replica {
             min_lw = min_lw.min(lw);
         }
         Lsn(min_lw)
+    }
+
+    /// Enables or disables [`Body::LowWater`] broadcasts from this replica when
+    /// leading, according to whether the partition's erasure gate tracks any
+    /// cryptographic erasures.
+    pub fn set_want_low_water(&mut self, want: bool, out: &mut Vec<Output>) {
+        self.want_low_water = want;
+        if want {
+            self.maybe_broadcast_low_water(out);
+        }
+    }
+
+    /// Broadcasts [`Body::LowWater`] to version-2+ group peers whenever an
+    /// erasure gate wants low-water notices and this primary's aggregated
+    /// [`Replica::replay_low_water`] advances above the last broadcast value in
+    /// the current view.
+    fn maybe_broadcast_low_water(&mut self, out: &mut Vec<Output>) {
+        if !self.want_low_water || !self.is_primary() || !self.v1_peers.is_empty() {
+            return;
+        }
+        let lw = self.replay_low_water().0;
+        if lw <= self.sent_low_water {
+            return;
+        }
+        self.sent_low_water = lw;
+        for j in 0..self.members.len() {
+            if Some(j) == self.me_pos {
+                continue;
+            }
+            let peer = self.members.as_slice()[j].node;
+            if !self.v1_peers.contains(&peer) {
+                self.send(peer, Body::LowWater { low_water: lw }, out);
+            }
+        }
+        if let Some(learner) = self
+            .pending_change
+            .as_ref()
+            .and_then(|p| p.learner.as_ref())
+            .map(|l| l.node)
+            && !self.v1_peers.contains(&learner)
+        {
+            self.send(learner, Body::LowWater { low_water: lw }, out);
+        }
+        if let Some(extra) = self
+            .open_entry
+            .as_ref()
+            .and_then(|o| o.extra.as_ref())
+            .map(|e| e.node)
+            && !self.v1_peers.contains(&extra)
+        {
+            self.send(extra, Body::LowWater { low_water: lw }, out);
+        }
     }
 
     /// Partition number this replica belongs to.
@@ -8501,6 +8587,8 @@ impl Replica {
         self.peer_heard.fill(None);
         self.peer_low_water.fill(0);
         self.learner_low_water.clear();
+        self.leader_low_water = 0;
+        self.sent_low_water = 0;
         self.continued_from = None;
         self.leadership_transfer = None;
         for r in self.reads.drain(..) {
@@ -10593,6 +10681,8 @@ impl Replica {
         self.peer_heard.fill(None);
         self.peer_low_water.fill(0);
         self.learner_low_water.clear();
+        self.leader_low_water = 0;
+        self.sent_low_water = 0;
         self.sent.clear();
         self.view_head = self.log.head();
         if let Some(change) = decided {
@@ -10690,6 +10780,7 @@ impl Replica {
             self.acks[pos] = 0;
             self.acks_mem[pos] = 0;
             self.peer_low_water[pos] = 0;
+            self.sent_low_water = 0;
             self.recovered[pos] = self.round + 1;
             let member_stint = self.members.as_slice()[pos].stint;
             if let Some(bw) = self

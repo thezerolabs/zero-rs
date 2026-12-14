@@ -240,6 +240,9 @@ pub struct Replica<A: App> {
     /// Optional companion directory and spill threshold for persisting
     /// `pending_erasures.bin` beside each saved snapshot.
     pending_dir: Option<(PathBuf, usize)>,
+    /// When `true`, `pending_erasures.bin` is only written once at least one
+    /// pending erasure exists or an existing companion file must be updated.
+    lazy_pending_dir: bool,
 }
 
 impl<A: App> Replica<A> {
@@ -275,6 +278,7 @@ impl<A: App> Replica<A> {
             rebuilt: false,
             discarded_snapshots: 0,
             pending_dir: None,
+            lazy_pending_dir: false,
         }
     }
 
@@ -285,7 +289,38 @@ impl<A: App> Replica<A> {
         self.core
             .set_pending_dir(dir.clone(), spill_threshold_bytes);
         self.pending_dir = Some((dir, spill_threshold_bytes));
+        self.lazy_pending_dir = false;
         self
+    }
+
+    /// Like [`Replica::with_pending_dir`], except `pending_erasures.bin` is
+    /// written only when pending erasures are non-empty or a companion file
+    /// already exists in `dir`.
+    #[doc(hidden)]
+    pub fn with_lazy_pending_dir(
+        mut self,
+        dir: PathBuf,
+        spill_threshold_bytes: usize,
+    ) -> Replica<A> {
+        self.core
+            .set_pending_dir(dir.clone(), spill_threshold_bytes);
+        self.pending_dir = Some((dir, spill_threshold_bytes));
+        self.lazy_pending_dir = true;
+        self
+    }
+
+    /// Configures whether encountering a [`zr_core::DecodeOutcome::Erased`]
+    /// fact during replay halts cleanly before advancing `applied` and records
+    /// [`Replica::erased_barrier`] so a live group member installs a peer
+    /// snapshot `>= q` (Rule 6).
+    pub fn set_stop_on_erased_fact(&mut self, stop: bool) {
+        self.core.set_stop_on_erased_fact(stop);
+    }
+
+    /// Minimum peer snapshot LSN `q` required when replay halted on an erased
+    /// pre-`q` fact under [`Replica::set_stop_on_erased_fact`].
+    pub fn erased_barrier(&self) -> Option<Lsn> {
+        self.core.erased_barrier()
     }
 
     /// Keeps, from now on, each system record the copy applies, to be taken
@@ -394,7 +429,9 @@ impl<A: App> Replica<A> {
             Some((lsn, bytes)) => self.core.restored(lsn, &bytes)?,
             None => self.core.emptied(),
         };
-        if let Some((dir, threshold)) = &self.pending_dir {
+        if let Some((dir, threshold)) = &self.pending_dir
+            && (!self.lazy_pending_dir || dir.join(crate::erasure::PENDING_ERASURES_FILE).exists())
+        {
             core.load_pending_erasures(dir, *threshold)?;
         }
         self.core = core;
@@ -454,7 +491,12 @@ impl<A: App> Replica<A> {
                 return Err(err.into());
             }
         };
-        let staged_count = if let Some((dir, _)) = &self.pending_dir {
+        let should_persist_pending = self.pending_dir.as_ref().is_some_and(|(dir, _)| {
+            !self.lazy_pending_dir
+                || !self.core.pending_erasures().is_empty()
+                || dir.join(crate::erasure::PENDING_ERASURES_FILE).exists()
+        });
+        let staged_count = if should_persist_pending && let Some((dir, _)) = &self.pending_dir {
             match self.core.stage_pending_erasures(dir) {
                 Ok(count) => Some(count),
                 Err(err) => {
@@ -472,7 +514,7 @@ impl<A: App> Replica<A> {
             self.buf = Vec::new();
         }
         if let Err(err) = saved {
-            if let Some((dir, _)) = &self.pending_dir {
+            if should_persist_pending && let Some((dir, _)) = &self.pending_dir {
                 crate::erasure::PendingErasures::discard_staged_companion(dir);
             }
             return Err(err.into());
@@ -488,6 +530,9 @@ impl<A: App> Replica<A> {
         }
         self.newest = self.core.applied();
         self.whole = None;
+        if self.core.last_erasure_lsn() > self.older {
+            let _ = self.settle_newest()?;
+        }
         Ok(true)
     }
 
@@ -518,6 +563,21 @@ impl<A: App> Replica<A> {
             return Ok(false);
         }
         self.older = older;
+        Ok(true)
+    }
+
+    /// Verifies that the newest durable snapshot reads back whole via
+    /// [`SnapshotStore::check`] and advances [`settled`](Follower::settled) to
+    /// `newest` so a post-erasure checkpoint can immediately advance the
+    /// partition's replay floor past `q` even on an idle partition.
+    pub fn settle_newest(&mut self) -> Result<bool, EngineError> {
+        if self.newest == Lsn::ZERO || self.older >= self.newest {
+            return Ok(false);
+        }
+        if !self.newest_is_whole()? {
+            return Ok(false);
+        }
+        self.older = self.newest;
         Ok(true)
     }
 
@@ -580,14 +640,47 @@ impl<A: App> Follower for Replica<A> {
     }
 
     fn step(&mut self) -> Result<bool, EngineError> {
+        if self.core.erased_barrier().is_some() {
+            return Ok(false);
+        }
         let from = self.core.applied().next();
         let limit = self.limit();
         let core = &mut self.core;
-        let next = read_records(self.reader.as_mut(), from, limit, |lsn, payload| {
-            core.apply_record(lsn, payload)
-        })?;
+        let mut failed = None;
+        let mut stopped = false;
+        let mut reached = from;
+        let read = self.reader.read(from, limit, &mut |lsn, payload| match core
+            .apply_record(lsn, payload)
+        {
+            Ok(()) => {
+                if core.erased_barrier().is_some() {
+                    stopped = true;
+                    Err(LogError::Stopped)
+                } else {
+                    reached = lsn.next();
+                    Ok(())
+                }
+            }
+            Err(e) => {
+                let detail = e.to_string();
+                failed = Some(e);
+                Err(LogError::Corrupt { lsn, detail })
+            }
+        });
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        let next = if stopped {
+            reached
+        } else {
+            match read {
+                Ok(next) => next,
+                Err(_) if reached > from => reached,
+                Err(e) => return Err(e.into()),
+            }
+        };
         let mut progress = next != from;
-        if self.due() {
+        if self.due() || (!self.unsupported && self.core.last_erasure_lsn() > self.newest) {
             progress |= self.save()?;
         }
         Ok(progress)

@@ -684,6 +684,9 @@ fn draft_v2<'k, K: KeyStore + ?Sized, N: NonceSource + ?Sized>(
     start: usize,
 ) -> Result<DraftV2<'k>, SealV2Error> {
     let aad = AadBuf::build(ctx, key_id)?;
+    if let Some(by) = keys.tombstone_of(key_id) {
+        return Err(SealV2Error::KeyErased { id: key_id, by });
+    }
     let key = match keys.lookup(key_id) {
         KeyLookup::Key(k) => k,
         KeyLookup::Erased { by } => return Err(SealV2Error::KeyErased { id: key_id, by }),
@@ -797,6 +800,9 @@ pub fn seal_v2_with_key<K: KeyStore + ?Sized, N: NonceSource + ?Sized>(
     out: &mut Vec<u8>,
 ) -> Result<(), SealV2Error> {
     let aad_buf = AadBuf::build(ctx, key_id)?;
+    if let Some(by) = keys.tombstone_of(key_id) {
+        return Err(SealV2Error::KeyErased { id: key_id, by });
+    }
     let key = match keys.lookup(key_id) {
         KeyLookup::Key(k) => k,
         KeyLookup::Erased { by } => return Err(SealV2Error::KeyErased { id: key_id, by }),

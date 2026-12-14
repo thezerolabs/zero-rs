@@ -62,8 +62,8 @@ pub use envelope::{
     AadContext, ContextError, Header, Kind, OpenError, OpenV2Error, SealError, SealV2Error,
 };
 pub use keys::{
-    Algorithm, KeyError, KeyLookup, KeyRef, KeyRing, KeyState, KeyStore, References, RetireError,
-    SealKey, Tombstone, TombstoneError,
+    Algorithm, KeyError, KeyLookup, KeyRef, KeyRing, KeyRingEraseStore, KeyState, KeyStore,
+    References, RetireError, SealKey, Tombstone, TombstoneError,
 };
 pub use multi_scope::{
     ALG_AES_256_GCM, ALG_CHACHA20_POLY1305, ALG_RESERVED_START, ERASED_MARKER_LEN,
