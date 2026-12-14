@@ -1766,20 +1766,36 @@ const VIEW_TRANSFER_PAGE_BYTES: usize = 256 * 1024;
 /// `LinkConfig::max_message`.
 const VIEW_TRANSFER_MAX_ENTRY_BYTES: usize = VIEW_TRANSFER_PAGE_BYTES;
 /// Hard cumulative payload byte cap across all pages of one in-flight peer view
-/// transfer (`256 MiB`) to bound responder/requester memory.
+/// transfer (`256 MiB`) to bound responder/requester memory. The responder
+/// stops reading the view, and refuses, as soon as the entries it read pass it,
+/// and holds what it read in the pages' encoding: about the cap at most.
 const VIEW_TRANSFER_MAX_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum entries decoded from a single view transfer page frame.
 const VIEW_TRANSFER_MAX_PAGE_ENTRIES: usize = 1_000_000;
 /// Maximum total pages accepted for a single peer view transfer.
 const VIEW_TRANSFER_MAX_PAGES: u32 = 65_536;
 /// Maximum inbound view-rebuild request frames queued for the `zr-view-sync`
-/// responder worker.
+/// responder worker. A requester has one queued at most: a newer request from
+/// it takes the place of the one before.
 const VIEW_TRANSFER_MAX_REQUESTS: usize = 64;
-/// Per-peer timeout while fetching a view snapshot over peer links.
+/// Per-peer timeout while fetching a view snapshot over peer links. The
+/// responder drops a request that waited that long in its queue, and stops
+/// reading the view, and refuses, once that long has passed since the request
+/// came.
 const VIEW_TRANSFER_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Key-value entries belonging to one page of a peer view snapshot transfer.
 type ViewPageEntries = Vec<(Vec<u8>, Vec<u8>)>;
+/// Entries a responder reads between two looks at its request's deadline.
+const VIEW_TRANSFER_DEADLINE_EVERY: usize = 256;
+
+/// One page of a view a responder is to send, in its encoding on the wire:
+/// the entries one after another, each a key and a value with their lengths.
+#[derive(Default)]
+struct ViewPageBytes {
+    count: u32,
+    bytes: Vec<u8>,
+}
 /// Registered view rebuild cells keyed by view name and indexed by partition.
 type ViewCellMap = Vec<(String, Vec<Option<Arc<RebuildableViewCell>>>)>;
 
@@ -1796,7 +1812,8 @@ struct PendingViewTransfer {
 
 struct ViewRequestQueue {
     stopped: bool,
-    items: VecDeque<Bytes>,
+    /// Each request frame, and when it came.
+    items: VecDeque<(Instant, Bytes)>,
 }
 
 /// Coordinates peer-to-peer view snapshot requests and paginated replies over
@@ -1843,12 +1860,46 @@ impl PeerViewExchange {
     /// the bounded `zr-view-sync` worker queue without touching any view store
     /// or sending on links.
     fn enqueue_request(&self, frame: Bytes) {
+        self.enqueue_request_at(frame, Instant::now());
+    }
+
+    /// Enqueues `frame`, which came at `now`. A requester waits for one view at
+    /// a time, so a request takes the place of one queued from the same node.
+    fn enqueue_request_at(&self, frame: Bytes, now: Instant) {
         let mut reqs = lock(&self.requests);
-        if reqs.stopped || reqs.items.len() >= VIEW_TRANSFER_MAX_REQUESTS {
+        if reqs.stopped {
             return;
         }
-        reqs.items.push_back(frame);
+        let from = frame.get(13..15).map(<[u8]>::to_vec);
+        if let Some(from) = from
+            && let Some(item) = reqs
+                .items
+                .iter_mut()
+                .find(|(_, queued)| queued.get(13..15) == Some(from.as_slice()))
+        {
+            *item = (now, frame);
+            self.req_cv.notify_one();
+            return;
+        }
+        if reqs.items.len() >= VIEW_TRANSFER_MAX_REQUESTS {
+            return;
+        }
+        reqs.items.push_back((now, frame));
         self.req_cv.notify_one();
+    }
+
+    /// The next queued request whose requester still waits for it at `now`,
+    /// and when it came; the ones it no longer waits for are dropped.
+    fn take_request(
+        items: &mut VecDeque<(Instant, Bytes)>,
+        now: Instant,
+    ) -> Option<(Instant, Bytes)> {
+        while let Some((at, frame)) = items.pop_front() {
+            if now.saturating_duration_since(at) < VIEW_TRANSFER_TIMEOUT {
+                return Some((at, frame));
+            }
+        }
+        None
     }
 
     fn peer_authorized_for_view(
@@ -1920,10 +1971,9 @@ impl PeerViewExchange {
         page_idx: u32,
         total_pages: u32,
         checkpoint: Lsn,
-        entries: &[(Vec<u8>, Vec<u8>)],
-    ) -> Option<Bytes> {
-        let count = u32::try_from(entries.len()).ok()?;
-        let mut out = Vec::with_capacity(44);
+        page: &ViewPageBytes,
+    ) -> Bytes {
+        let mut out = Vec::with_capacity(44 + page.bytes.len());
         out.push(VIEW_REP_TAG);
         out.extend_from_slice(&cluster_id.to_le_bytes());
         out.extend_from_slice(&partition.to_le_bytes());
@@ -1933,18 +1983,13 @@ impl PeerViewExchange {
         out.extend_from_slice(&page_idx.to_le_bytes());
         out.extend_from_slice(&total_pages.to_le_bytes());
         out.extend_from_slice(&checkpoint.0.to_le_bytes());
-        out.extend_from_slice(&count.to_le_bytes());
-        for (k, v) in entries {
-            let k_len = u32::try_from(k.len()).ok()?;
-            let v_len = u32::try_from(v.len()).ok()?;
-            out.extend_from_slice(&k_len.to_le_bytes());
-            out.extend_from_slice(k);
-            out.extend_from_slice(&v_len.to_le_bytes());
-            out.extend_from_slice(v);
-        }
-        Some(Bytes::from(out))
+        out.extend_from_slice(&page.count.to_le_bytes());
+        out.extend_from_slice(&page.bytes);
+        Bytes::from(out)
     }
 
+    /// Answers a view request that came now.
+    #[cfg(test)]
     fn handle_request(
         bytes: &[u8],
         cluster_id: u64,
@@ -1952,6 +1997,28 @@ impl PeerViewExchange {
         view_cells: &[(String, Vec<Option<Arc<RebuildableViewCell>>>)],
         published_node: &PublishedNode,
         links: &dyn PeerLinks,
+    ) {
+        Self::handle_request_by(
+            bytes,
+            cluster_id,
+            me,
+            view_cells,
+            published_node,
+            links,
+            Instant::now() + VIEW_TRANSFER_TIMEOUT,
+        );
+    }
+
+    /// Answers a view request, refusing it once `deadline`, when its
+    /// requester stops waiting, has passed.
+    fn handle_request_by(
+        bytes: &[u8],
+        cluster_id: u64,
+        me: u16,
+        view_cells: &[(String, Vec<Option<Arc<RebuildableViewCell>>>)],
+        published_node: &PublishedNode,
+        links: &dyn PeerLinks,
+        deadline: Instant,
     ) {
         if bytes.len() < 33 || bytes[0] != VIEW_REQ_TAG {
             return;
@@ -2013,37 +2080,53 @@ impl PeerViewExchange {
             send_unavailable();
             return;
         }
-        let Ok(seed) = cell.snapshot_atomic() else {
-            send_unavailable();
-            return;
-        };
-        if seed.checkpoint < min_cp {
+        if Instant::now() >= deadline {
             send_unavailable();
             return;
         }
-        let mut pages: Vec<Vec<(Vec<u8>, Vec<u8>)>> = Vec::new();
-        let mut cur: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        let mut cur_bytes = 0usize;
+        // The view is read into the pages' encoding under its store's lock,
+        // and the read stops as soon as the request is to be refused: past an
+        // entry or a total too large, or past the deadline. The checkpoint is
+        // compared before anything is read.
+        let mut pages: Vec<ViewPageBytes> = Vec::new();
+        let mut cur = ViewPageBytes::default();
         let mut total_bytes = 0usize;
-        for (k, v) in seed.entries {
+        let mut seen = 0usize;
+        let mut refused = false;
+        let scanned = cell.scan_atomic(min_cp, &mut |k, v| {
+            seen += 1;
+            if seen.is_multiple_of(VIEW_TRANSFER_DEADLINE_EVERY) && Instant::now() >= deadline {
+                refused = true;
+                return false;
+            }
             let entry_bytes = 8usize.saturating_add(k.len()).saturating_add(v.len());
-            if entry_bytes > VIEW_TRANSFER_MAX_ENTRY_BYTES {
-                send_unavailable();
-                return;
-            }
             total_bytes = total_bytes.saturating_add(entry_bytes);
-            if total_bytes > VIEW_TRANSFER_MAX_BYTES {
+            if entry_bytes > VIEW_TRANSFER_MAX_ENTRY_BYTES || total_bytes > VIEW_TRANSFER_MAX_BYTES
+            {
+                refused = true;
+                return false;
+            }
+            if cur.count > 0
+                && cur.bytes.len().saturating_add(entry_bytes) > VIEW_TRANSFER_PAGE_BYTES
+            {
+                pages.push(std::mem::take(&mut cur));
+            }
+            // Below VIEW_TRANSFER_MAX_ENTRY_BYTES, so each length fits.
+            cur.bytes.extend_from_slice(&(k.len() as u32).to_le_bytes());
+            cur.bytes.extend_from_slice(k);
+            cur.bytes.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            cur.bytes.extend_from_slice(v);
+            cur.count += 1;
+            true
+        });
+        let checkpoint = match scanned {
+            Ok(Some(checkpoint)) if !refused => checkpoint,
+            _ => {
                 send_unavailable();
                 return;
             }
-            if !cur.is_empty() && cur_bytes.saturating_add(entry_bytes) > VIEW_TRANSFER_PAGE_BYTES {
-                pages.push(std::mem::take(&mut cur));
-                cur_bytes = 0;
-            }
-            cur.push((k, v));
-            cur_bytes = cur_bytes.saturating_add(entry_bytes);
-        }
-        if !cur.is_empty() || pages.is_empty() {
+        };
+        if cur.count > 0 || pages.is_empty() {
             pages.push(cur);
         }
         let Ok(total_pages) = u32::try_from(pages.len()) else {
@@ -2055,19 +2138,16 @@ impl PeerViewExchange {
             return;
         }
         for (idx, page) in pages.iter().enumerate() {
-            let Some(frame) = Self::encode_page_reply(
+            let frame = Self::encode_page_reply(
                 cluster_id,
                 partition,
                 me,
                 req_id,
                 idx as u32,
                 total_pages,
-                seed.checkpoint,
+                checkpoint,
                 page,
-            ) else {
-                send_unavailable();
-                return;
-            };
+            );
             if !links.send(from, version, frame) {
                 return;
             }
@@ -2366,18 +2446,19 @@ fn run_view_exchange_worker<A: App>(
             if reqs.stopped || shared.workers_stop.load(Ordering::SeqCst) {
                 break;
             }
-            reqs.items.pop_front()
+            PeerViewExchange::take_request(&mut reqs.items, Instant::now())
         };
-        let Some(frame) = frame else {
+        let Some((came, frame)) = frame else {
             continue;
         };
-        PeerViewExchange::handle_request(
+        PeerViewExchange::handle_request_by(
             &frame,
             cluster_id,
             me,
             &view_cells,
             &published_node,
             &*links,
+            came + VIEW_TRANSFER_TIMEOUT,
         );
     }
 }
@@ -14503,7 +14584,7 @@ pub(crate) fn answer_copy<A: App>(
 mod tests {
     use std::sync::atomic::AtomicUsize;
 
-    use zr_core::Records;
+    use zr_core::{Records, ViewBatch, ViewStore};
     use zr_io::{SimClock, SimDisk};
     use zr_wal::{SuperblockState, encode_batch};
 
@@ -15592,6 +15673,261 @@ mod tests {
         assert!(own.version > 50, "published at version {}", own.version);
         assert!(!own.draining);
         assert_eq!(own.source, zr_core::placement::Source::Own);
+    }
+
+    /// A view of `entries` entries of a 16-byte key and a `value`-byte value
+    /// each, made up as it is read, that counts the reads and the bytes read.
+    struct CountedView {
+        checkpoint: Lsn,
+        entries: usize,
+        value: Vec<u8>,
+        scans: Arc<AtomicU64>,
+        read_bytes: Arc<AtomicU64>,
+    }
+
+    impl ViewStore for CountedView {
+        fn checkpoint(&self) -> Lsn {
+            self.checkpoint
+        }
+        fn commit(&mut self, _batch: &ViewBatch, _checkpoint: Lsn) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn get(&self, _key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+            Ok(None)
+        }
+        fn scan(
+            &self,
+            _prefix: &[u8],
+            visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+        ) -> Result<(), StoreError> {
+            self.scans.fetch_add(1, Ordering::Relaxed);
+            for i in 0..self.entries {
+                let key = format!("key-{i:012}");
+                self.read_bytes
+                    .fetch_add((8 + key.len() + self.value.len()) as u64, Ordering::Relaxed);
+                if !visit(key.as_bytes(), &self.value) {
+                    break;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct SentFrames {
+        frames: Mutex<Vec<(u16, Bytes)>>,
+    }
+
+    impl PeerLinks for SentFrames {
+        fn start(&self, _inbound: Arc<dyn Inbound>) -> io::Result<()> {
+            Ok(())
+        }
+        fn cluster(&self, _cluster_id: u64) -> Result<(), u64> {
+            Ok(())
+        }
+        fn send(&self, to: u16, _version: u16, message: Bytes) -> bool {
+            lock(&self.frames).push((to, message));
+            true
+        }
+        fn peer(&self, _node: u16, _address: Option<&str>) {}
+        fn stop(&self) {}
+    }
+
+    /// Node 0 holding partition 0 of cluster 7 as an active member.
+    fn node_holding_partition_0() -> PublishedNode {
+        let node = PublishedNode::new(0, 7, 1, Vec::new());
+        let member = ClusterMember::new(
+            0,
+            0,
+            vec![MemberAddress::new(AddressUse::Peer, "127.0.0.1:7000").unwrap()],
+        )
+        .unwrap();
+        let record = GroupRecord {
+            epoch: 1,
+            q: 1,
+            hash: 1,
+            first_view: 1,
+            members: Members::from_vec(vec![member]).unwrap(),
+        };
+        node.set_slot(
+            0,
+            PartitionSlotState::Active(Box::new(ActiveMembers {
+                info: zr_cluster::MembersInfo {
+                    record,
+                    node: 0,
+                    stint: 0,
+                    role: MemberRole::Member,
+                    mark: AreaMark::None,
+                    survives: 0,
+                    wait_reason: None,
+                    pending: None,
+                    open_entry: None,
+                    settling: false,
+                    durable_log_view: Some(1),
+                },
+                durable_epoch: Some(1),
+                consensus_role: Role::Primary,
+                view: 1,
+                leader: Some(0),
+                leader_admin: None,
+                learner_move: None,
+                commit: 10,
+                readable: 10,
+                held: 10,
+            })),
+        );
+        node
+    }
+
+    /// Node 1 asks node 0 for view "v" of partition 0 at `min_checkpoint` or
+    /// later; what node 0 reads of the view, how often, and what it answers.
+    fn ask_for_view(view: CountedView, min_checkpoint: Lsn) -> (u64, u64, Vec<Bytes>) {
+        let scans = view.scans.clone();
+        let read_bytes = view.read_bytes.clone();
+        let cells: ViewCellMap = vec![(
+            "v".to_string(),
+            vec![Some(RebuildableViewCell::new(Box::new(view)))],
+        )];
+        let links = SentFrames::default();
+        let request = PeerViewExchange::encode_request(7, 0, 1, 5, min_checkpoint, "v").unwrap();
+        PeerViewExchange::handle_request(
+            &request,
+            7,
+            0,
+            &cells,
+            &node_holding_partition_0(),
+            &links,
+        );
+        let frames = lock(&links.frames)
+            .iter()
+            .map(|(to, frame)| {
+                assert_eq!(*to, 1);
+                frame.clone()
+            })
+            .collect();
+        (
+            scans.load(Ordering::Relaxed),
+            read_bytes.load(Ordering::Relaxed),
+            frames,
+        )
+    }
+
+    fn counted_view(checkpoint: u64, entries: usize, value: usize) -> CountedView {
+        CountedView {
+            checkpoint: Lsn(checkpoint),
+            entries,
+            value: vec![7u8; value],
+            scans: Arc::new(AtomicU64::new(0)),
+            read_bytes: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Whether `frames` is the one answer that the view is not available.
+    fn refused(frames: &[Bytes]) -> bool {
+        frames.len() == 1 && frames[0][0] == VIEW_REP_TAG && frames[0][23] == 1
+    }
+
+    #[test]
+    fn a_view_responder_stops_reading_a_view_once_it_passes_the_transfer_cap() {
+        // Entries of 8 + 16 + 65,512 bytes: 4,160 of them are 64 entries
+        // past 256 MiB.
+        let entry = 64 * 1024;
+        let entries = VIEW_TRANSFER_MAX_BYTES / entry + 64;
+        let (scans, read, frames) = ask_for_view(counted_view(10, entries, entry - 8 - 16), Lsn(1));
+        assert_eq!(scans, 1);
+        assert!(refused(&frames));
+        assert!(
+            read <= (VIEW_TRANSFER_MAX_BYTES + entry) as u64,
+            "read {read} bytes of a view of {}",
+            entries * entry
+        );
+
+        // A view under the cap is sent whole, page by page.
+        let (scans, read, frames) = ask_for_view(counted_view(10, 100, 10_000), Lsn(1));
+        assert_eq!(scans, 1);
+        assert_eq!(read, 100 * (8 + 16 + 10_000));
+        assert!(!refused(&frames));
+        let mut count = 0u64;
+        for (i, frame) in frames.iter().enumerate() {
+            assert_eq!(frame[23], 0);
+            assert_eq!(
+                u32::from_le_bytes(frame[24..28].try_into().unwrap()),
+                i as u32
+            );
+            assert_eq!(
+                u32::from_le_bytes(frame[28..32].try_into().unwrap()) as usize,
+                frames.len()
+            );
+            assert_eq!(u64::from_le_bytes(frame[32..40].try_into().unwrap()), 10);
+            count += u64::from(u32::from_le_bytes(frame[40..44].try_into().unwrap()));
+            assert!(frame.len() - 44 <= VIEW_TRANSFER_PAGE_BYTES);
+        }
+        assert_eq!(count, 100);
+        assert!(frames.len() > 1);
+    }
+
+    #[test]
+    fn a_view_responder_refuses_a_checkpoint_it_has_not_reached_without_reading_the_view() {
+        let (scans, read, frames) = ask_for_view(counted_view(10, 1_000, 100), Lsn(11));
+        assert!(refused(&frames));
+        assert_eq!((scans, read), (0, 0));
+    }
+
+    #[test]
+    fn a_view_request_waits_in_the_queue_once_per_requester_and_only_while_it_is_waited_for() {
+        let exchange = PeerViewExchange::new(true);
+        let request = |from: u16, req_id: u64| {
+            PeerViewExchange::encode_request(7, 0, from, req_id, Lsn(1), "v").unwrap()
+        };
+        let start = Instant::now();
+        exchange.enqueue_request_at(request(1, 1), start);
+        exchange.enqueue_request_at(request(2, 2), start);
+        exchange.enqueue_request_at(request(1, 3), start + Duration::from_millis(500));
+        let mut reqs = lock(&exchange.requests);
+        assert_eq!(
+            reqs.items.len(),
+            2,
+            "node 1's second request took its first's place"
+        );
+        let (came, frame) = PeerViewExchange::take_request(&mut reqs.items, start).unwrap();
+        assert_eq!(
+            (came, &frame[15..23]),
+            (start + Duration::from_millis(500), &3u64.to_le_bytes()[..])
+        );
+        // Node 2's request waited past the time its requester waits: dropped.
+        assert!(
+            PeerViewExchange::take_request(&mut reqs.items, start + VIEW_TRANSFER_TIMEOUT)
+                .is_none()
+        );
+        assert!(reqs.items.is_empty());
+    }
+
+    #[test]
+    fn a_view_responder_refuses_a_request_its_requester_no_longer_waits_for() {
+        let view = counted_view(10, 100, 100);
+        let scans = view.scans.clone();
+        let cells: ViewCellMap = vec![(
+            "v".to_string(),
+            vec![Some(RebuildableViewCell::new(Box::new(view)))],
+        )];
+        let links = SentFrames::default();
+        let request = PeerViewExchange::encode_request(7, 0, 1, 5, Lsn(1), "v").unwrap();
+        PeerViewExchange::handle_request_by(
+            &request,
+            7,
+            0,
+            &cells,
+            &node_holding_partition_0(),
+            &links,
+            Instant::now(),
+        );
+        assert!(refused(
+            &lock(&links.frames)
+                .iter()
+                .map(|(_, f)| f.clone())
+                .collect::<Vec<_>>()
+        ));
+        assert_eq!(scans.load(Ordering::Relaxed), 0);
     }
 
     #[derive(Default)]

@@ -363,9 +363,15 @@ impl RebuildableViewCell {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Takes an atomic point-in-time snapshot of this view store, refusing if
-    /// the view is currently damaged or out of service.
-    pub(crate) fn snapshot_atomic(&self) -> Result<ViewSeed, StoreError> {
+    /// Visits the entries of this view store in key order under its lock, a
+    /// point-in-time read, until `visit` returns `false`; refuses if the view
+    /// is damaged or out of service. Returns the view's checkpoint, or `None`,
+    /// having read nothing, if it is below `min_checkpoint`.
+    pub(crate) fn scan_atomic(
+        &self,
+        min_checkpoint: Lsn,
+        visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<Option<Lsn>, StoreError> {
         if self.is_out_of_service() {
             return Err(StoreError::Corrupt("view is out of service".to_string()));
         }
@@ -377,15 +383,11 @@ impl RebuildableViewCell {
             return Err(StoreError::Corrupt(reason));
         }
         let checkpoint = store.checkpoint();
-        let mut entries = Vec::new();
-        store.scan(b"", &mut |k, v| {
-            entries.push((k.to_vec(), v.to_vec()));
-            true
-        })?;
-        Ok(ViewSeed {
-            checkpoint,
-            entries,
-        })
+        if checkpoint < min_checkpoint {
+            return Ok(None);
+        }
+        store.scan(b"", visit)?;
+        Ok(Some(checkpoint))
     }
 
     /// Applies `seed` onto the backing store.

@@ -972,7 +972,15 @@ while running, `RuntimeError::Behind` on restart), or projection code changed.
   ```
   This submits `POST /admin/views/rebuild` (`{"partition":<p>,"view":"<name>"}`)
   and polls `GET /admin/commands/<id>` until the rebuilt `RebuildableViewCell`
-  catches up or returns a structured refusal.
+  catches up or returns a structured refusal. Where the log no longer starts
+  at `1`, the node asks each peer in turn for a copy of the view, 2 s each,
+  for up to three rounds. A peer copies at most 256 MiB of keys and values
+  (counting 8 bytes more for each entry) and refuses a view larger than that:
+  it stops reading the view at the first entry past it, as it does once the
+  2 s the asker waits are up, and it refuses a view behind the position the
+  asker needs without reading it. A peer holds one request per asking node,
+  the newest, and drops one that waited 2 s. A view larger than 256 MiB is
+  rebuilt from its own backup (`zr-ctl view restore`) instead (D-L5B-3).
 - For stopped `DiskViewStore` directories, use `zr-ctl view status <DIR>`
   (strictly read-only), `zr-ctl view check <DIR>` (add `--clear-mark` with
   `--data <DIR>` or `--log <DIR>` only after verifying the view is clean),
