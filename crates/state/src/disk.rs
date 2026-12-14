@@ -42,17 +42,18 @@ use crate::footer::Footer;
 use crate::format::{FileId, FormatError, Settings, TableSettings};
 use crate::ladder::{self, LadderError, RecoveryOptions, RecoveryStep};
 use crate::levels::{
-    AppendedWarning, FileMeta, LevelSlot, Levels, PieceOutput, PlannedPiece, RunList,
+    AppendedWarning, FileMeta, LevelSlot, Levels, PieceOutput, PlannedPiece, RunList, RunSource,
+    merge_spans, spans_cover,
 };
 use crate::listing::{DamageMark, DeviceRecord, SEAL_HASH_LEN};
 use crate::merge::{
     self, BackgroundMeasure, BackgroundStep, BackgroundStepEnv, DeviceActivity, DeviceCounters,
     DeviceMeasureMode, DeviceRateBindsWarning, DeviceRateLowWarning, DeviceRateMonitor,
-    DeviceRecordMissing, DeviceWriteTotals, DirRunSource, MeasureConfig, MergeOptions, Pacer,
+    DeviceRecordMissing, DeviceWriteTotals, MeasureConfig, MergeOptions, Pacer,
     ProvisionalRateBindsWarning, RateUpdate, RateWindowSample, SweepHold,
 };
 use crate::parity::Layout;
-use crate::run::{FileBlocks, Found, Reads, Run, RunBuilder, RunError, RunSpec, RunWriter};
+use crate::run::{Blocks, FileBlocks, Found, Reads, Run, RunBuilder, RunError, RunSpec, RunWriter};
 use crate::scrub::Scrubber;
 use crate::transfer::{
     SenderConfig, SenderError, StorePositionReport, TransferPinRegistry, TransferSender,
@@ -81,6 +82,125 @@ pub fn encode_key(table: TableId, key: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&table.0.to_be_bytes());
     out.extend_from_slice(key);
     out
+}
+
+/// The runs a range read scans, opened through the version's cache of footers so that reading
+/// a file a piece at a time does not read its footer again for each piece.
+struct CachedRunSource<'a> {
+    dir: &'a dyn Dir,
+    settings: &'a Settings,
+    reads: Reads,
+    cache: &'a Arc<BlockCache>,
+    meta: &'a RunMetaCache,
+}
+
+impl RunSource for CachedRunSource<'_> {
+    fn with_run<R>(
+        &self,
+        meta: &FileMeta,
+        f: impl FnOnce(&Run, &dyn Blocks, Option<&BlockCache>) -> Result<R, RunError>,
+    ) -> Result<R, RunError> {
+        let run = self
+            .meta
+            .get_or_open(self.dir, meta, self.settings, self.reads)?;
+        let file = self.dir.open(&meta.id.file_name()).map_err(RunError::Io)?;
+        let blocks = FileBlocks::new(&*file, self.settings.block_size as usize, self.reads);
+        f(&run, &blocks, Some(&**self.cache))
+    }
+}
+
+/// One memtable's entries a range read has still to lay over the runs' rows.
+type MemHead<'a> = std::iter::Peekable<Box<dyn Iterator<Item = (&'a Vec<u8>, &'a MemEntry)> + 'a>>;
+
+/// Lays a range read's memtables over the rows its scan of the runs gives, key by key in the
+/// order of the scan, and visits the rows in the range until one past the limit.
+struct Overlay<'a, 'v> {
+    reverse: bool,
+    lanes: usize,
+    range: KeyRange<'a>,
+    /// Each memtable's entries in the scan's span and order, oldest memtable first.
+    heads: Vec<MemHead<'a>>,
+    /// Each memtable's range deletions in the scan's span, as `merge_spans` leaves them.
+    cuts: Vec<Vec<(Vec<u8>, Vec<u8>)>>,
+    limit: usize,
+    emitted: usize,
+    visit: &'v mut dyn FnMut(&[u8], &[u8]),
+}
+
+impl<'a> Overlay<'a, '_> {
+    /// The memtables' next key in the scan's order.
+    fn next_key(&mut self) -> Option<&'a [u8]> {
+        let reverse = self.reverse;
+        let mut best: Option<&'a [u8]> = None;
+        for head in &mut self.heads {
+            if let Some(&(k, _)) = head.peek() {
+                let k: &'a [u8] = k;
+                if best.is_none_or(|b| comes_before(reverse, k, b)) {
+                    best = Some(k);
+                }
+            }
+        }
+        best
+    }
+
+    /// Visits the memtables' rows before `key` in the scan's order, or all that are left for
+    /// `None`; `false` once a row past the limit is found.
+    fn rows_before(&mut self, key: Option<&[u8]>) -> bool {
+        while let Some(k) = self.next_key() {
+            if key.is_some_and(|key| !comes_before(self.reverse, k, key)) {
+                return true;
+            }
+            if !self.row(k, None) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Lays the memtables over `base`, the runs' value of `key`, and visits the row if it is
+    /// live and in the range; `false` if it is a row past the limit.
+    fn row(&mut self, key: &[u8], base: Option<Vec<u8>>) -> bool {
+        let mut value: Option<std::borrow::Cow<'a, [u8]>> = base.map(std::borrow::Cow::Owned);
+        for (head, cuts) in self.heads.iter_mut().zip(&self.cuts) {
+            if spans_cover(cuts, key) {
+                value = None;
+            }
+            if head.peek().is_some_and(|&(k, _)| k.as_slice() == key) {
+                let (_, entry) = head.next().expect("peeked");
+                match entry {
+                    MemEntry::Put(v) => value = Some(std::borrow::Cow::Borrowed(v)),
+                    MemEntry::Delete => value = None,
+                    MemEntry::Add(delta) => {
+                        let mut sum = [0i128; 4];
+                        if let Some(old) = &value {
+                            erase::fold_counter(&mut sum, self.lanes, old);
+                        }
+                        erase::fold_counter(&mut sum, self.lanes, delta);
+                        value = Some(std::borrow::Cow::Owned(erase::encode_counter(
+                            &sum, self.lanes,
+                        )));
+                    }
+                }
+            }
+        }
+        let (Some(value), Some(user_key)) = (value, key.get(2..)) else {
+            return true;
+        };
+        if !self.range.contains(user_key) {
+            return true;
+        }
+        if self.emitted == self.limit {
+            return false;
+        }
+        (self.visit)(user_key, &value);
+        self.emitted += 1;
+        true
+    }
+}
+
+/// Whether `a` comes before `b` in a scan in descending order if `reverse`, else ascending.
+fn comes_before(reverse: bool, a: &[u8], b: &[u8]) -> bool {
+    if reverse { a > b } else { a < b }
 }
 
 /// Exclusive upper key covering every possible key belonging to `table` (`None` for `u16::MAX`).
@@ -911,102 +1031,99 @@ impl StateVersion for DiskVersion {
         limit: usize,
         visit: &mut dyn FnMut(&[u8], &[u8]),
     ) -> Result<bool, StoreError> {
-        let lanes = self.lanes_of(table);
+        let prefix = table.0.to_be_bytes();
         let lo = match range.start() {
             Bound::Included(k) | Bound::Excluded(k) => encode_key(table, k),
-            Bound::Unbounded => table.0.to_be_bytes().to_vec(),
+            Bound::Unbounded => prefix.to_vec(),
         };
-        let hi_owned = match range.end() {
+        // An included end ends the scan at the first key after it.
+        let hi = match range.end() {
             Bound::Excluded(k) => Some(encode_key(table, k)),
-            Bound::Included(_) | Bound::Unbounded => table_end_key(table),
-        };
-        let source = DirRunSource::new(
-            self.dir.clone(),
-            &self.settings,
-            self.reads,
-            Some(self.cache.clone()),
-        );
-        let disk_rows = self
-            .runs
-            .scan_forward(&source, &self.settings, &lo, hi_owned.as_deref())
-            .map_err(run_err_to_store)?;
-
-        let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-        for (k, v) in disk_rows {
-            if k.len() >= 2 && k[..2] == table.0.to_be_bytes() {
-                merged.insert(k, v);
+            Bound::Included(k) => {
+                let mut end = encode_key(table, k);
+                end.push(0);
+                Some(end)
             }
+            Bound::Unbounded => table_end_key(table),
+        };
+        if hi.as_deref().is_some_and(|h| lo.as_slice() >= h) {
+            return Ok(true);
         }
-
-        // Apply frozen tables oldest-to-newest, then active table last so newer layers win.
-        for mt in self
+        let reverse = range.is_reverse();
+        // The memtables oldest first, each read only inside [lo, hi).
+        let layers: Vec<&MemTable> = self
             .frozen
             .iter()
             .rev()
             .chain(std::iter::once(&self.active))
-        {
-            for (rf, rt) in &mt.ranges {
-                let to_drop: Vec<Vec<u8>> = merged
-                    .range(rf.clone()..rt.clone())
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                for k in to_drop {
-                    merged.remove(&k);
-                }
-            }
-            let prefix = table.0.to_be_bytes();
-            let start_bound = Bound::Included(prefix.to_vec());
-            let end_bound = match table_end_key(table) {
-                Some(end) => Bound::Excluded(end),
-                None => Bound::Unbounded,
-            };
-            for (k, entry) in mt.entries.range((start_bound, end_bound)) {
-                match entry {
-                    MemEntry::Put(v) => {
-                        merged.insert(k.clone(), v.clone());
-                    }
-                    MemEntry::Delete => {
-                        merged.remove(k);
-                    }
-                    MemEntry::Add(delta) => {
-                        let mut sum = [0i128; 4];
-                        if let Some(old) = merged.get(k) {
-                            erase::fold_counter(&mut sum, lanes, old);
-                        }
-                        erase::fold_counter(&mut sum, lanes, delta);
-                        merged.insert(k.clone(), erase::encode_counter(&sum, lanes));
-                    }
-                }
-            }
-        }
-
-        let filtered: Vec<(&[u8], &[u8])> = merged
-            .iter()
-            .filter_map(|(k, v)| {
-                let user_key = k.get(2..)?;
-                range.contains(user_key).then_some((user_key, v.as_slice()))
-            })
+            .map(|mt| &**mt)
             .collect();
-
-        let mut emitted = 0usize;
-        if range.is_reverse() {
-            for &(k, v) in filtered.iter().rev() {
-                if emitted == limit {
-                    return Ok(false);
-                }
-                visit(k, v);
-                emitted += 1;
-            }
-        } else {
-            for &(k, v) in &filtered {
-                if emitted == limit {
-                    return Ok(false);
-                }
-                visit(k, v);
-                emitted += 1;
-            }
-        }
-        Ok(true)
+        let span = (
+            Bound::Included(lo.as_slice()),
+            hi.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+        );
+        let mut overlay = Overlay {
+            reverse,
+            lanes: self.lanes_of(table),
+            range,
+            heads: layers
+                .iter()
+                .map(|mt| {
+                    let entries = mt.entries.range::<[u8], _>(span);
+                    let entries: Box<dyn Iterator<Item = (&Vec<u8>, &MemEntry)>> = if reverse {
+                        Box::new(entries.rev())
+                    } else {
+                        Box::new(entries)
+                    };
+                    entries.peekable()
+                })
+                .collect(),
+            cuts: layers
+                .iter()
+                .map(|mt| {
+                    merge_spans(
+                        mt.ranges
+                            .iter()
+                            .filter_map(|(s, e)| {
+                                let s = s.max(&lo).clone();
+                                let e = match &hi {
+                                    Some(h) => e.min(h).clone(),
+                                    None => e.clone(),
+                                };
+                                (s < e).then_some((s, e))
+                            })
+                            .collect(),
+                    )
+                })
+                .collect(),
+            limit,
+            emitted: 0,
+            visit,
+        };
+        let source = CachedRunSource {
+            dir: &*self.dir,
+            settings: &self.settings,
+            reads: self.reads,
+            cache: &self.cache,
+            meta: &self.meta_cache,
+        };
+        let complete = self
+            .runs
+            .scan(
+                &source,
+                &self.settings,
+                &lo,
+                hi.as_deref(),
+                reverse,
+                &mut |k, v| {
+                    if k.len() < 2 || k[..2] != prefix {
+                        return true;
+                    }
+                    overlay.rows_before(Some(k.as_slice())) && overlay.row(&k, Some(v))
+                },
+            )
+            .map_err(run_err_to_store)?;
+        Ok(complete && overlay.rows_before(None))
     }
 }
 

@@ -661,10 +661,51 @@ impl RunList {
         from: &[u8],
         to: Option<&[u8]>,
     ) -> Result<Vec<ScanRow>, RunError> {
+        let mut out = Vec::new();
+        self.scan(source, settings, from, to, false, &mut |k, v| {
+            out.push((k, v));
+            true
+        })?;
+        Ok(out)
+    }
+
+    /// Scans all live `(key, value)` pairs in `[from, to)` in descending key order.
+    pub fn scan_backward(
+        &self,
+        source: &impl RunSource,
+        settings: &Settings,
+        from: &[u8],
+        to: Option<&[u8]>,
+    ) -> Result<Vec<ScanRow>, RunError> {
+        let mut out = Vec::new();
+        self.scan(source, settings, from, to, true, &mut |k, v| {
+            out.push((k, v));
+            true
+        })?;
+        Ok(out)
+    }
+
+    /// Visits the live `(key, value)` pairs in `[from, to)`, in ascending key order or in
+    /// descending order if `reverse`, until `visit` returns `false`; returns whether it visited
+    /// them all. A k-way merge across the visible runs that clips active merges at their
+    /// cursors. Each file is read a piece at a time, from where the last piece ended, so what a
+    /// scan reads and holds follows the pairs it visits, not the size of `[from, to)`: a piece
+    /// starts at [`SCAN_PIECE_FIRST`] entries, or one block back, and doubles as the scan goes
+    /// on, up to [`SCAN_PIECE_ENTRIES`] entries or [`SCAN_PIECE_BYTES`] bytes, or
+    /// [`SCAN_PIECE_BLOCKS`] blocks back.
+    pub(crate) fn scan(
+        &self,
+        source: &impl RunSource,
+        settings: &Settings,
+        from: &[u8],
+        to: Option<&[u8]>,
+        reverse: bool,
+        visit: &mut dyn FnMut(Vec<u8>, Vec<u8>) -> bool,
+    ) -> Result<bool, RunError> {
         if let Some(hi) = to
             && from >= hi
         {
-            return Ok(Vec::new());
+            return Ok(true);
         }
         let scan_range = KeyRange::new(
             (!from.is_empty()).then(|| from.to_vec()),
@@ -673,66 +714,10 @@ impl RunList {
 
         // Build ranked sources (rank 0 = newest). Each source is a sorted list of non-overlapping
         // files plus its clipped range deletions.
-        struct RankedSource {
-            files: Vec<FileMeta>,
-            clip: KeyRange,
-            ranges: Vec<(Vec<u8>, Vec<u8>)>,
-            entries: VecDeque<OwnedEntry>,
-            next_file: usize,
-        }
-
-        impl RankedSource {
-            fn refill(&mut self, source: &impl RunSource) -> Result<Option<OwnedEntry>, RunError> {
-                loop {
-                    if let Some(e) = self.entries.pop_front() {
-                        return Ok(Some(e));
-                    }
-                    if self.next_file >= self.files.len() {
-                        return Ok(None);
-                    }
-                    let meta = &self.files[self.next_file];
-                    self.next_file += 1;
-                    let start = self.clip.start.as_deref().unwrap_or(&[]);
-                    let end = self.clip.end.as_deref();
-                    let batch = source.with_run(meta, |run, blocks, _| {
-                        let mut v = Vec::new();
-                        for item in run.cursor(blocks, start)? {
-                            let e = item?;
-                            if end.is_some_and(|hi| e.key.as_slice() >= hi) {
-                                break;
-                            }
-                            v.push(e);
-                        }
-                        Ok(v)
-                    })?;
-                    self.entries.extend(batch);
-                }
-            }
-        }
-
-        let intersect = |a: &KeyRange, b: &KeyRange| -> Option<KeyRange> {
-            let start = match (&a.start, &b.start) {
-                (Some(x), Some(y)) => Some(x.max(y).clone()),
-                (Some(x), None) | (None, Some(x)) => Some(x.clone()),
-                (None, None) => None,
-            };
-            let end = match (&a.end, &b.end) {
-                (Some(x), Some(y)) => Some(x.min(y).clone()),
-                (Some(x), None) | (None, Some(x)) => Some(x.clone()),
-                (None, None) => None,
-            };
-            if let (Some(s), Some(e)) = (&start, &end)
-                && s >= e
-            {
-                return None;
-            }
-            Some(KeyRange { start, end })
-        };
-
-        let mut sources: Vec<RankedSource> = Vec::new();
+        let mut sources: Vec<ScanSource> = Vec::new();
         let mut push_files = |files: &[FileMeta], clip_opt: Option<KeyRange>| {
             let clip = match clip_opt {
-                Some(c) => match intersect(&scan_range, &c) {
+                Some(c) => match intersect_ranges(&scan_range, &c) {
                     Some(x) => x,
                     None => return,
                 },
@@ -754,12 +739,15 @@ impl RunList {
                     }
                 }
             }
-            sources.push(RankedSource {
+            let file = if reverse { matching.len() } else { 0 };
+            sources.push(ScanSource {
                 files: matching,
                 clip,
-                ranges: erase::coalesce(ranges),
+                ranges: merge_spans(ranges),
                 entries: VecDeque::new(),
-                next_file: 0,
+                file,
+                resume: None,
+                piece: if reverse { 1 } else { SCAN_PIECE_FIRST },
             });
         };
 
@@ -783,43 +771,20 @@ impl RunList {
             }
         }
 
-        #[derive(Eq, PartialEq)]
-        struct HeapItem {
-            key: Vec<u8>,
-            rank: usize,
-            op: Op,
-            value: Vec<u8>,
-        }
-        impl Ord for HeapItem {
-            fn cmp(&self, other: &Self) -> Ordering {
-                other
-                    .key
-                    .cmp(&self.key)
-                    .then_with(|| other.rank.cmp(&self.rank))
-            }
-        }
-        impl PartialOrd for HeapItem {
-            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-                Some(self.cmp(other))
-            }
-        }
-
         let mut heap = BinaryHeap::new();
         for (rank, src) in sources.iter_mut().enumerate() {
-            if let Some(e) = src.refill(source)? {
-                heap.push(HeapItem {
+            if let Some(e) = src.next(source, reverse)? {
+                heap.push(ScanItem {
                     key: e.key,
                     rank,
+                    reverse,
                     op: e.op,
                     value: e.value,
                 });
             }
         }
 
-        let mut range_idx = vec![0usize; sources.len()];
-        let mut out = Vec::new();
-        let mut same_key: Vec<HeapItem> = Vec::new();
-
+        let mut same_key: Vec<ScanItem> = Vec::new();
         while let Some(first) = heap.pop() {
             let key = first.key.clone();
             same_key.clear();
@@ -841,49 +806,231 @@ impl RunList {
                 } else {
                     None
                 };
-                let ranges = &src.ranges;
-                let idx = &mut range_idx[rank];
-                while *idx < ranges.len() && ranges[*idx].1.as_slice() <= key.as_slice() {
-                    *idx += 1;
-                }
-                let rdel = *idx < ranges.len() && ranges[*idx].0.as_slice() <= key.as_slice();
+                let rdel = spans_cover(&src.ranges, &key);
                 if pt.is_some() || rdel {
                     run_inputs.push((pt, rdel));
                 }
             }
             let (resolved, _) = erase::resolve_key(lanes, true, false, &run_inputs);
             drop(run_inputs);
-            if let Some((Op::Put | Op::Add, val)) = resolved {
-                out.push((key, val));
-            }
 
             for item in same_key.drain(..) {
-                if let Some(next) = sources[item.rank].refill(source)? {
-                    heap.push(HeapItem {
+                if let Some(next) = sources[item.rank].next(source, reverse)? {
+                    heap.push(ScanItem {
                         key: next.key,
                         rank: item.rank,
+                        reverse,
                         op: next.op,
                         value: next.value,
                     });
                 }
             }
+            if let Some((Op::Put | Op::Add, val)) = resolved
+                && !visit(key, val)
+            {
+                return Ok(false);
+            }
         }
-
-        Ok(out)
+        Ok(true)
     }
+}
 
-    /// Scans all live `(key, value)` pairs in `[from, to)` in descending key order.
-    pub fn scan_backward(
-        &self,
+/// Entries the first piece of a file a forward scan reads holds at most.
+pub(crate) const SCAN_PIECE_FIRST: usize = 32;
+/// Entries a piece of a file a forward scan reads holds at most, once it has grown.
+pub(crate) const SCAN_PIECE_ENTRIES: usize = 4096;
+/// Bytes of keys and values a piece of a file a forward scan reads holds at most, past its
+/// first entry.
+pub(crate) const SCAN_PIECE_BYTES: usize = 256 << 10;
+/// Blocks back from where it ends a piece of a file a reverse scan reads starts at most, once
+/// it has grown.
+pub(crate) const SCAN_PIECE_BLOCKS: usize = 16;
+
+/// One ranked source of a scan: a sorted list of non-overlapping files, read a piece at a time.
+struct ScanSource {
+    files: Vec<FileMeta>,
+    clip: KeyRange,
+    /// Its range deletions inside `clip`, sorted and not overlapping.
+    ranges: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The entries of the piece read last not yet merged, in the scan's order.
+    entries: VecDeque<OwnedEntry>,
+    /// Forward, the file the next piece is read from; in reverse, the one after it.
+    file: usize,
+    /// Where the next piece of that file starts: forward, past this key; in reverse, before it.
+    /// `None` for its start, or in reverse for the clip's end.
+    resume: Option<Vec<u8>>,
+    /// Forward, the entries the next piece holds at most; in reverse, the blocks back it starts.
+    piece: usize,
+}
+
+impl ScanSource {
+    /// Its next entry in the scan's order, reading the next piece if it holds none.
+    fn next(
+        &mut self,
         source: &impl RunSource,
-        settings: &Settings,
-        from: &[u8],
-        to: Option<&[u8]>,
-    ) -> Result<Vec<ScanRow>, RunError> {
-        let mut rows = self.scan_forward(source, settings, from, to)?;
-        rows.reverse();
-        Ok(rows)
+        reverse: bool,
+    ) -> Result<Option<OwnedEntry>, RunError> {
+        loop {
+            if let Some(e) = self.entries.pop_front() {
+                return Ok(Some(e));
+            }
+            if reverse {
+                if self.file == 0 {
+                    return Ok(None);
+                }
+                self.read_back(source)?;
+            } else {
+                if self.file >= self.files.len() {
+                    return Ok(None);
+                }
+                self.read_on(source)?;
+            }
+        }
     }
+
+    /// Reads the next piece of the file a forward scan is in.
+    fn read_on(&mut self, source: &impl RunSource) -> Result<(), RunError> {
+        let meta = &self.files[self.file];
+        let start = self.clip.start.as_deref().unwrap_or(&[]);
+        let end = self.clip.end.as_deref();
+        let resume = self.resume.take();
+        let from = resume.as_deref().unwrap_or(start);
+        let want = self.piece;
+        let (piece, more) = source.with_run(meta, |run, blocks, _| {
+            let mut v = Vec::new();
+            let mut bytes = 0usize;
+            for item in run.cursor(blocks, from)? {
+                let e = item?;
+                if resume.as_deref().is_some_and(|k| e.key.as_slice() <= k) {
+                    continue;
+                }
+                if end.is_some_and(|hi| e.key.as_slice() >= hi) {
+                    return Ok((v, false));
+                }
+                bytes += e.key.len() + e.value.len();
+                v.push(e);
+                if v.len() >= want || bytes >= SCAN_PIECE_BYTES {
+                    return Ok((v, true));
+                }
+            }
+            Ok((v, false))
+        })?;
+        self.piece = want.saturating_mul(2).min(SCAN_PIECE_ENTRIES);
+        match piece.last() {
+            Some(last) if more => self.resume = Some(last.key.clone()),
+            _ => self.file += 1,
+        }
+        self.entries.extend(piece);
+        Ok(())
+    }
+
+    /// Reads the piece before the one read last of the file a reverse scan is in.
+    fn read_back(&mut self, source: &impl RunSource) -> Result<(), RunError> {
+        let meta = &self.files[self.file - 1];
+        let start = self.clip.start.as_deref();
+        let upper = self.resume.take().or_else(|| self.clip.end.clone());
+        let back = self.piece;
+        let (piece, begun) = source.with_run(meta, |run, blocks, _| {
+            let at = run.key_before(blocks, upper.as_deref(), back)?;
+            // The piece starts at `at`, unless the clip starts later.
+            let from = match (at, start) {
+                (Some(k), Some(s)) if k.as_slice() > s => Some(k),
+                (Some(k), None) => Some(k),
+                _ => None,
+            };
+            let mut v = Vec::new();
+            let first = from.as_deref().or(start).unwrap_or(&[]);
+            for item in run.cursor(blocks, first)? {
+                let e = item?;
+                if upper.as_deref().is_some_and(|hi| e.key.as_slice() >= hi) {
+                    break;
+                }
+                v.push(e);
+            }
+            Ok((v, from))
+        })?;
+        self.piece = back.saturating_mul(2).min(SCAN_PIECE_BLOCKS);
+        match begun {
+            Some(k) => self.resume = Some(k),
+            None => self.file -= 1,
+        }
+        self.entries.extend(piece.into_iter().rev());
+        Ok(())
+    }
+}
+
+/// An entry of a scan's merge: its source's rank (0 is the newest) breaks ties of key.
+#[derive(Eq, PartialEq)]
+struct ScanItem {
+    key: Vec<u8>,
+    rank: usize,
+    /// Whether the scan goes in descending key order.
+    reverse: bool,
+    op: Op,
+    value: Vec<u8>,
+}
+
+impl Ord for ScanItem {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let by_key = if self.reverse {
+            self.key.cmp(&other.key)
+        } else {
+            other.key.cmp(&self.key)
+        };
+        by_key.then_with(|| other.rank.cmp(&self.rank))
+    }
+}
+
+impl PartialOrd for ScanItem {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// The keys in both `a` and `b`, if any.
+fn intersect_ranges(a: &KeyRange, b: &KeyRange) -> Option<KeyRange> {
+    let start = match (&a.start, &b.start) {
+        (Some(x), Some(y)) => Some(x.max(y).clone()),
+        (Some(x), None) | (None, Some(x)) => Some(x.clone()),
+        (None, None) => None,
+    };
+    let end = match (&a.end, &b.end) {
+        (Some(x), Some(y)) => Some(x.min(y).clone()),
+        (Some(x), None) | (None, Some(x)) => Some(x.clone()),
+        (None, None) => None,
+    };
+    if let (Some(s), Some(e)) = (&start, &end)
+        && s >= e
+    {
+        return None;
+    }
+    Some(KeyRange { start, end })
+}
+
+/// Half-open spans `[s, e)` sorted, with those that overlap or touch made one, whatever
+/// tables they are in, so that [`spans_cover`] can search them.
+pub(crate) fn merge_spans(mut spans: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    spans.retain(|(s, e)| s < e);
+    spans.sort_unstable();
+    let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(spans.len());
+    for (s, e) in spans {
+        if let Some((_, le)) = out.last_mut()
+            && *le >= s
+        {
+            if e > *le {
+                *le = e;
+            }
+            continue;
+        }
+        out.push((s, e));
+    }
+    out
+}
+
+/// Whether one of `spans`, as [`merge_spans`] leaves them, holds `key`.
+pub(crate) fn spans_cover(spans: &[(Vec<u8>, Vec<u8>)], key: &[u8]) -> bool {
+    let i = spans.partition_point(|(s, _)| s.as_slice() <= key);
+    i > 0 && key < spans[i - 1].1.as_slice()
 }
 
 /// What a single planned background piece performs.

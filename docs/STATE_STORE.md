@@ -215,7 +215,12 @@ that, the standby waits only at two bounded caps: `frozen_max` (2 tables
 awaiting flush) and `l0_hard` (16 owed runs).
 
 **Known costs:** cold range scans issue a first read per overlapping run
-(10–19 at 100 GiB); one-read cold lookups require filters and index in RAM;
+(10–19 at 100 GiB); a range read merges the runs and memtables as it goes
+and stops at the first row past its limit, reading each file a piece at a
+time from where it last stopped (32 entries first, doubling to 4,096 entries
+or 256 KiB; in reverse, from 1 block back doubling to 16, found through the
+file's index), so what one call reads and holds follows the rows it returns,
+not what is left of the table (D-L5B-2); one-read cold lookups require filters and index in RAM;
 background merges, read-backs, and parity consume continuous sequential I/O;
 and blind counter additions (`add`) must be summed across runs until merged.
 

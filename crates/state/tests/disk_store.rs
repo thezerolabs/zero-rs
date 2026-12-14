@@ -4,6 +4,7 @@
 //! rate measurements, admission by runs owed, cache sizing, and view pool sizing.
 
 use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
@@ -34,6 +35,7 @@ use zero_rs_state::merge::{
     read_device_record,
 };
 use zero_rs_state::parity::Layout;
+use zero_rs_state::reader::{DiskSnapshot, Page, Snapshot};
 use zero_rs_state::run::Reads;
 use zero_rs_state::scrub::{ScrubMode, ScrubStep, Scrubber};
 
@@ -2396,4 +2398,194 @@ fn merge_device_io_ns_counts_input_reads() {
         .scan_forward(&src, &cfg.settings, b"", None)
         .unwrap();
     assert!(src_io.load(Ordering::Relaxed) >= 5_000);
+}
+
+/// A table of `keys` keys written over twelve flushes, each spread across the whole table so
+/// that the runs on every level span it, with deletions, a range deletion, and rows still in
+/// a frozen and in the active memtable; and what it holds.
+fn wide_table(
+    disk: &SimDisk,
+    clock: &Arc<SimClock>,
+    keys: usize,
+) -> (DiskStore, BTreeMap<Vec<u8>, Vec<u8>>) {
+    let tables = vec![TableSpec::records(TableId(1), "t").filter_bits(10)];
+    let cfg = base_config(&tables, 64 << 20, 10_000);
+    let mut store = DiskStore::open(
+        disk.dir("part"),
+        disk.dir("dev"),
+        &tables,
+        cfg,
+        clock.clone(),
+        1,
+    )
+    .unwrap();
+    let key = |i: usize| format!("k{i:08}").into_bytes();
+    let mut model = BTreeMap::new();
+    let rounds = 12usize;
+    for r in 0..rounds {
+        let w = store.record(Lsn(r as u64 + 1)).unwrap();
+        for i in (r..keys).step_by(rounds) {
+            let value = format!("v{r:02}-{i:08}-{}", "x".repeat(80)).into_bytes();
+            w.put(TableId(1), &key(i), &value);
+            model.insert(key(i), value);
+        }
+        if r == 7 {
+            for i in (0..keys).step_by(97) {
+                w.delete(TableId(1), &key(i));
+                model.remove(&key(i));
+            }
+            w.delete_range(TableId(1), &key(keys / 2), &key(keys / 2 + 40));
+            model.retain(|k, _| *k < key(keys / 2) || *k >= key(keys / 2 + 40));
+        }
+        store.freeze_boundary(false, Vec::new());
+        if r + 1 < rounds {
+            let _ = store.flush_next().unwrap();
+            drain_all_steps(&mut store);
+        }
+    }
+    // The last round stays frozen; a few more rows stay in the active memtable.
+    let w = store.record(Lsn(rounds as u64 + 1)).unwrap();
+    for i in (5..keys).step_by(501) {
+        w.put(TableId(1), &key(i), b"in the active memtable");
+        model.insert(key(i), b"in the active memtable".to_vec());
+    }
+    w.delete(TableId(1), &key(3));
+    model.remove(&key(3));
+    let _ = store.publish();
+    (store, model)
+}
+
+#[test]
+fn a_range_read_reads_blocks_for_the_rows_it_returns_not_for_the_rest_of_the_table() {
+    let clock = Arc::new(SimClock::new(0));
+    let disk = SimDisk::new(35, (*clock).clone());
+    let keys = 24_000usize;
+    let (store, model) = wide_table(&disk, &clock, keys);
+    let levels: Vec<usize> = store
+        .levels()
+        .installed()
+        .levels
+        .iter()
+        .map(|l| l.len())
+        .collect();
+    assert!(
+        levels.iter().filter(|&&n| n > 0).count() >= 2,
+        "runs on several levels: {levels:?}"
+    );
+    let ver = store.disk_version();
+    // Every read of a block now takes the clock a nanosecond on: the stalls count them.
+    disk.set_faults(zr_io::Faults {
+        stall: (1, 1),
+        stall_for: (1, 1),
+        ..zr_io::Faults::default()
+    });
+    let reads = |f: &mut dyn FnMut()| {
+        let before = disk.stats().stalls;
+        f();
+        disk.stats().stalls - before
+    };
+    let read = |range: KeyRange<'_>, limit: usize| {
+        let mut rows = Vec::new();
+        let mut done = false;
+        let n = reads(&mut || {
+            rows.clear();
+            done = ver
+                .range(TableId(1), range, limit, &mut |k, v| {
+                    rows.push((k.to_vec(), v.to_vec()));
+                })
+                .unwrap();
+        });
+        (rows, done, n)
+    };
+    let expect = |range: KeyRange<'_>, limit: usize| {
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = model
+            .iter()
+            .filter(|(k, _)| range.contains(k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let done = rows.len() <= limit;
+        let rows: Vec<_> = if range.is_reverse() {
+            rows.into_iter().rev().take(limit).collect()
+        } else {
+            rows.into_iter().take(limit).collect()
+        };
+        (rows, done)
+    };
+
+    let (all, done, whole) = read(KeyRange::all(), usize::MAX);
+    assert!(done);
+    assert_eq!(all.len(), model.len());
+    assert!(whole > 400, "the whole table reads {whole} blocks");
+
+    // A bound on the blocks one small read takes, whatever is left of the table past it.
+    let bound = 48;
+    let from = format!("k{:08}", 100).into_bytes();
+    let to = format!("k{:08}", 20_000).into_bytes();
+    let near_end = format!("k{:08}", keys - 200).into_bytes();
+    for (range, limit) in [
+        (KeyRange::starting_at(&from), 10),
+        (
+            KeyRange::new(Bound::Included(&from[..]), Bound::Included(&to[..])),
+            10,
+        ),
+        (
+            KeyRange::new(Bound::Excluded(&from[..]), Bound::Unbounded),
+            10,
+        ),
+        (
+            KeyRange::new(Bound::Unbounded, Bound::Excluded(&near_end[..])).rev(),
+            10,
+        ),
+        (
+            KeyRange::new(Bound::Included(&from[..]), Bound::Included(&to[..])).rev(),
+            10,
+        ),
+        (KeyRange::all().rev(), 10),
+    ] {
+        let (rows, done, n) = read(range, limit);
+        assert_eq!((rows, done), expect(range, limit), "{range:?}");
+        assert!(n <= bound, "{range:?} with limit {limit} read {n} blocks");
+    }
+
+    // One page of a view's scan, and paging through the whole table both ways: each page
+    // reads a bounded number of blocks, so the whole costs blocks in proportion to the table.
+    let snapshot = DiskSnapshot::new(ver.clone());
+    for reverse in [false, true] {
+        let range = if reverse {
+            KeyRange::all().rev()
+        } else {
+            KeyRange::all()
+        };
+        let mut after: Option<Vec<u8>> = None;
+        let mut seen = Vec::new();
+        let mut total = 0;
+        let mut pages = 0;
+        loop {
+            let mut page = Page::new(100, 1 << 20);
+            let mut done = false;
+            let n = reads(&mut || {
+                done = snapshot
+                    .scan(TableId(1), range, after.as_deref(), &mut page)
+                    .unwrap();
+            });
+            assert!(n <= bound, "page {pages} read {n} blocks");
+            total += n;
+            pages += 1;
+            seen.extend(page.iter().map(|(k, v)| (k.to_vec(), v.to_vec())));
+            after = page.iter().last().map(|(k, _)| k.to_vec());
+            if done {
+                break;
+            }
+        }
+        let mut want: Vec<(Vec<u8>, Vec<u8>)> =
+            model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        if reverse {
+            want.reverse();
+        }
+        assert_eq!(seen, want);
+        assert!(
+            total <= pages * bound,
+            "{pages} pages read {total} blocks; the whole table reads {whole}"
+        );
+    }
 }

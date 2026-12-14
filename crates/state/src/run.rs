@@ -970,6 +970,67 @@ impl Run {
         }
         Ok(cursor)
     }
+
+    /// A key from which a [`Run::cursor`] reads the entries of about `back` blocks before
+    /// `before`: the last key of the block `back` blocks ahead of the one holding the first key
+    /// at or after `before`, or ahead of the data's end for `None`. `None` if no block is that
+    /// far ahead: a cursor from the run's first key then reads them. It reads the index block
+    /// that names the block holding `before`, and the ones ahead of it as far as `back` blocks
+    /// go.
+    pub(crate) fn key_before<B: Blocks + ?Sized>(
+        &self,
+        blocks: &B,
+        before: Option<&[u8]>,
+        back: usize,
+    ) -> Result<Option<Vec<u8>>, RunError> {
+        let dir = &self.footer.index;
+        if dir.is_empty() {
+            return Ok(None);
+        }
+        let (mut d, mut from) = match before {
+            Some(k) => {
+                let d = dir.partition_point(|e| e.last_key.as_slice() < k);
+                if d == dir.len() {
+                    (d - 1, None)
+                } else {
+                    (d, Some(k))
+                }
+            }
+            None => (dir.len() - 1, None),
+        };
+        // Entries to step back from the block holding `before`, to the one whose last key it is.
+        let mut need = back + 1;
+        let mut ib = vec![0u8; self.bs()];
+        loop {
+            let e = &dir[d];
+            blocks.read(e.slot, &mut ib)?;
+            check_crc(&ib, e.crc, "an index block")?;
+            let index = IndexBlock::parse(&ib, self.id(), e.slot)?;
+            let at = match from.take() {
+                Some(k) => {
+                    let (mut lo, mut hi) = (0, index.len());
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2;
+                        if index.entry(mid).last_key < k {
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    lo
+                }
+                None => index.len(),
+            };
+            if at >= need {
+                return Ok(Some(index.entry(at - need).last_key.to_vec()));
+            }
+            need -= at;
+            if d == 0 {
+                return Ok(None);
+            }
+            d -= 1;
+        }
+    }
 }
 
 /// Reads a run's entries in key order. See [`Run::cursor`].
