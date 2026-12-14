@@ -35,7 +35,7 @@ use zr_state::{DiskStore, DiskStoreConfig, ViewPool, ViewPoolStats};
 
 use crate::admin::{AdminHandle, AdminQueue};
 use crate::blob::{self, BlobJob, BlobShared, LoadTo, StoreTo};
-use crate::config::{Profile, RuntimeConfig};
+use crate::config::{Profile, RuntimeConfig, RuntimeWatermarkConfig};
 use crate::edge::{EdgePort, Notify, Origin};
 use crate::error::RuntimeError;
 use crate::follow::{self, DiskStandby, OpenedViewsStart, PartFollowers, open_view};
@@ -47,15 +47,15 @@ use crate::observer::{
     BoundedObserverTap, ObserverCatchUp, ObserverCatchUpDriver, ObserverConfig, StateCatchUpReader,
 };
 use crate::partition::Partition;
-use crate::priority_admission::PriorityAdmissionConfig;
+use crate::priority_admission::{BlobEvictingWatermarkListener, PriorityAdmissionConfig};
 use crate::request::{CommandMeta, QueryMeta, Request, Stamped, Token};
 use crate::resident::{
     PartitionWake, PathCounts, Resident, ResidentClose, ResidentExit, ResidentHandle,
     ResidentPortSlot,
 };
 use crate::shared::{
-    DroppedMessage, EmbeddedShare, PartShared, PeerDrops, Shared, Sleeps, ViewEntry, later,
-    shutting_down,
+    DroppedMessage, EmbeddedShare, PartShared, PeerDrops, RuntimeWatermarkState, Shared, Sleeps,
+    ViewEntry, later, shutting_down,
 };
 use crate::slot::{self, Call};
 use crate::stats::{FollowerKind, FollowerLag, PartitionStats};
@@ -91,6 +91,8 @@ pub struct Builder<A: App, H: Hooks<A> = ()> {
     blobs: Option<Box<dyn BlobStore>>,
     clock: Arc<dyn Clock>,
     observer: Option<Arc<dyn WalObserver>>,
+    disk_usage_source: Option<Arc<dyn zr_wal::DiskUsageSource>>,
+    blob_cache_evictors: Vec<Arc<dyn zr_blob::BlobCacheEvictor>>,
     group: Option<GroupSetup<H>>,
 }
 
@@ -200,6 +202,8 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             blobs: self.blobs,
             clock: self.clock,
             observer: self.observer,
+            disk_usage_source: self.disk_usage_source,
+            blob_cache_evictors: self.blob_cache_evictors,
             group: self.group.map(|g| GroupSetup {
                 cfg: g.cfg,
                 links: g.links,
@@ -310,6 +314,30 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         self
     }
 
+    /// Enables storage capacity watermark monitoring (`80%` cached-blob
+    /// eviction / `90%` non-critical client write shedding).
+    pub fn storage_watermark(mut self, cfg: RuntimeWatermarkConfig) -> Self {
+        self.cfg.storage_watermark = Some(cfg);
+        self
+    }
+
+    /// Supplies an explicit [`zr_wal::DiskUsageSource`] (such as
+    /// [`zr_wal::SimDiskUsage`], [`zr_wal::ManualDiskUsage`], or
+    /// [`zr_wal::PathDiskUsage`]) for [`Builder::storage_watermark`].
+    pub fn disk_usage_source(mut self, source: Arc<dyn zr_wal::DiskUsageSource>) -> Self {
+        self.disk_usage_source = Some(source);
+        self
+    }
+
+    /// Registers a [`zr_blob::BlobCacheEvictor`] (such as
+    /// [`zr_blob::EvictableBlobCache`]) invoked automatically whenever storage
+    /// utilization enters [`zr_wal::StorageWatermarkLevel::Warn`] (`80%`) or
+    /// [`zr_wal::StorageWatermarkLevel::Shed`] (`90%`).
+    pub fn blob_cache_evictor(mut self, evictor: Arc<dyn zr_blob::BlobCacheEvictor>) -> Self {
+        self.blob_cache_evictors.push(evictor);
+        self
+    }
+
     /// Opens every partition, replays what has to be replayed, and starts
     /// the threads.
     pub fn start(self) -> Result<Runtime<A>, RuntimeError> {
@@ -333,6 +361,8 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             blobs,
             clock,
             observer,
+            disk_usage_source,
+            blob_cache_evictors,
             group,
         } = self;
         let bad = |why: &str| Err(RuntimeError::Config(why.to_string()));
@@ -359,6 +389,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         cfg.check_log_writes_in_flight()?;
         cfg.check_drr()?;
         cfg.check_priority_admission()?;
+        cfg.check_storage_watermark()?;
         cfg.check_follower_caps()?;
         cfg.check_sink_poll()?;
         cfg.check_tables(!app.tables().is_empty())?;
@@ -448,6 +479,12 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         if group.is_some() && cfg.disk_state.is_some() {
             return bad("disk_state is not yet supported in a replication group");
         }
+        let storage_watermark = build_runtime_watermark(
+            &cfg,
+            storage.filesystem_path(),
+            disk_usage_source,
+            blob_cache_evictors,
+        )?;
         if let Some(setup) = group {
             let Some(clone_hooks) = setup.clone_hooks else {
                 return bad("the hooks were replaced after the group was set: call group() last");
@@ -485,6 +522,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 threads,
                 lease,
                 notes: &mut notes,
+                storage_watermark,
             })?;
             let watch = crate::watch::spawn(
                 &runtime
@@ -1093,6 +1131,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             peers_refused: Mutex::new(Vec::new()),
             peer_drops: PeerDrops::default(),
             release_hold: Arc::default(),
+            storage_watermark,
             cfg,
             system: Arc::new(SystemShared::new(0)),
         });
@@ -1278,6 +1317,65 @@ fn settle_memory(cfg: &RuntimeConfig) -> Notes {
         notes.push(("lock_memory", e.to_string()));
     }
     notes
+}
+
+fn build_runtime_watermark(
+    cfg: &RuntimeConfig,
+    fs_path: Option<&Path>,
+    explicit_source: Option<Arc<dyn zr_wal::DiskUsageSource>>,
+    evictors: Vec<Arc<dyn zr_blob::BlobCacheEvictor>>,
+) -> Result<Option<Arc<RuntimeWatermarkState>>, RuntimeError> {
+    let Some(wm_cfg) = cfg.storage_watermark else {
+        return Ok(None);
+    };
+    let source: Arc<dyn zr_wal::DiskUsageSource> = match (explicit_source, fs_path) {
+        (Some(source), _) => source,
+        (None, Some(path)) => match wm_cfg.total_bytes {
+            Some(total) => Arc::new(zr_wal::PathDiskUsage::new(path.to_path_buf(), total)),
+            None => Arc::new(
+                zr_wal::PathDiskUsage::from_filesystem(path)
+                    .map_err(|e| RuntimeError::Storage(StoreError::Io(e)))?,
+            ),
+        },
+        (None, None) => {
+            return Err(RuntimeError::Config(
+                "storage_watermark requires a filesystem-backed storage path or \
+                 Builder::disk_usage_source"
+                    .to_string(),
+            ));
+        }
+    };
+    let sample = source
+        .sample()
+        .map_err(|e| RuntimeError::Storage(StoreError::Io(e)))?;
+    let total_bytes = wm_cfg.total_bytes.unwrap_or(sample.total_bytes);
+    let monitor_cfg = zr_wal::StorageWatermarkConfig {
+        warn_pct: wm_cfg.warn_pct,
+        shed_pct: wm_cfg.shed_pct,
+        total_bytes,
+        hysteresis_pct: wm_cfg.hysteresis_pct,
+    };
+    let monitor = Arc::new(
+        zr_wal::StorageWatermarkMonitor::with_source(monitor_cfg, source)
+            .map_err(|e| RuntimeError::Config(e.to_string()))?,
+    );
+    let mut evict_listeners = Vec::with_capacity(evictors.len());
+    for evictor in evictors {
+        let listener = Arc::new(BlobEvictingWatermarkListener::new(
+            evictor,
+            wm_cfg.evict_target_pct,
+        ));
+        monitor.add_listener(Arc::clone(&listener) as Arc<dyn zr_wal::StorageWatermarkListener>);
+        evict_listeners.push(listener);
+    }
+    let _ = monitor
+        .poll_source()
+        .map_err(|e| RuntimeError::Storage(StoreError::Io(e)))?;
+    Ok(Some(Arc::new(RuntimeWatermarkState {
+        monitor,
+        evict_listeners: evict_listeners.into_boxed_slice(),
+        poll_interval: wm_cfg.poll_interval,
+    })))
 }
 
 /// Shared node-wide handles passed into each partition open when `disk_state`
@@ -1720,6 +1818,8 @@ impl<A: App> Runtime<A> {
             blobs: None,
             clock: Arc::new(SystemClock::new()),
             observer: None,
+            disk_usage_source: None,
+            blob_cache_evictors: Vec::new(),
             group: None,
         }
     }
@@ -2088,6 +2188,17 @@ impl<A: App> Runtime<A> {
     /// How the partitions and their followers are doing.
     pub fn health(&self) -> Health {
         health(&self.shared)
+    }
+
+    /// Lock-free point-in-time snapshot of storage watermark state and eviction
+    /// counters (`(stats, evictions_total, reclaimed_bytes_total)`), or `None`
+    /// when [`RuntimeConfig::storage_watermark`] is disabled.
+    #[doc(hidden)]
+    pub fn storage_watermark_snapshot(&self) -> Option<(zr_wal::StorageWatermarkStats, u64, u64)> {
+        self.shared
+            .storage_watermark
+            .as_ref()
+            .map(|wm| wm.snapshot())
     }
 
     /// Command latency merged across every partition's histogram, read without
@@ -2973,6 +3084,18 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
         device_rate_low,
         device_record_missing,
         filters_not_pinned,
+        storage_watermark: shared
+            .storage_watermark
+            .as_ref()
+            .map(|wm| wm.monitor.stats()),
+        storage_watermark_evictions: shared
+            .storage_watermark
+            .as_ref()
+            .map_or(0, |wm| wm.evictions_total()),
+        storage_watermark_reclaimed_bytes: shared
+            .storage_watermark
+            .as_ref()
+            .map_or(0, |wm| wm.reclaimed_bytes_total()),
     }
 }
 
@@ -3238,6 +3361,18 @@ pub struct Health {
     /// half cannot hold all filter and index bytes declared by live run
     /// footers. Does not affect [`Health::is_ok`].
     pub filters_not_pinned: Vec<(PartitionId, String)>,
+    /// Latest storage capacity watermark level, utilization, and shedding
+    /// counters when [`RuntimeConfig::storage_watermark`] is enabled (`None`
+    /// when disabled). [`zr_wal::StorageWatermarkLevel::Shed`] marks
+    /// [`Health::is_ok`] `false` (`"degraded"`, HTTP `200` on `/healthz`)
+    /// without marking the server stopped.
+    pub storage_watermark: Option<zr_wal::StorageWatermarkStats>,
+    /// Cumulative cached-blob eviction passes triggered by storage watermark
+    /// transitions that reclaimed at least one cached blob.
+    pub storage_watermark_evictions: u64,
+    /// Cumulative on-disk bytes reclaimed by storage watermark cached-blob
+    /// eviction passes.
+    pub storage_watermark_reclaimed_bytes: u64,
 }
 
 impl Health {
@@ -3259,6 +3394,9 @@ impl Health {
             && self.left_running == 0
             && self.stuck_timers.is_empty()
             && self.watch_error.is_none()
+            && !self
+                .storage_watermark
+                .is_some_and(|wm| wm.level == zr_wal::StorageWatermarkLevel::Shed)
     }
 }
 
@@ -3943,6 +4081,17 @@ impl<A: App> Handle<A> {
     /// How the partitions and their followers are doing.
     pub fn health(&self) -> Health {
         health(&self.shared)
+    }
+
+    /// Lock-free point-in-time snapshot of storage watermark state and eviction
+    /// counters (`(stats, evictions_total, reclaimed_bytes_total)`), or `None`
+    /// when [`RuntimeConfig::storage_watermark`] is disabled.
+    #[doc(hidden)]
+    pub fn storage_watermark_snapshot(&self) -> Option<(zr_wal::StorageWatermarkStats, u64, u64)> {
+        self.shared
+            .storage_watermark
+            .as_ref()
+            .map(|wm| wm.snapshot())
     }
 
     /// Acquires a release hold preventing log segments and replica batch files

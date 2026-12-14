@@ -389,3 +389,21 @@ space:
   follow the same rule. Because macOS runs on APFS and issues full flushes,
   per-append latency is governed by `F_FULLFSYNC` and APFS copy-on-write
   metadata commits rather than in-place `RWF_DSYNC`.
+
+### Storage capacity watermarks (`RuntimeConfig::storage_watermark`)
+
+Enable `Builder::storage_watermark(RuntimeWatermarkConfig::new())` in
+production deployments to reserve the final `10%` of device capacity for
+consensus replication, snapshots, WAL/replica log release, staged-blob sweeps,
+and crash recovery:
+
+- At `warn_pct` (`80%` default), `zr-watch` triggers registered
+  `Builder::blob_cache_evictor` caches (`EvictableBlobCache`) down toward
+  `evict_target_pct` (`70%` default) while keeping external writes open.
+- At `shed_pct` (`90%` default), external client commands and client blob
+  uploads are shed immediately with `RefusalCode::Overloaded` (`HTTP 503` with
+  retry hint) and `/healthz` reports HTTP `200` `"status": "degraded"` until
+  disk utilization drops below `shed_pct - hysteresis_pct` (`88%` default).
+- Omit `total_bytes` on `DirStorage::open` paths to derive capacity
+  automatically from `statfs` / `statvfs`, or set `with_total_bytes(...)` when
+  enforcing a smaller sub-volume quota.

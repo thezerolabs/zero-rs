@@ -14,44 +14,72 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+/// Returns `(free_bytes, total_bytes)` on the file system that holds `path`:
+/// the bytes an unprivileged caller may still write and the total capacity in
+/// bytes, as reported by `statfs` / `statvfs`.
+pub fn disk_space(path: &Path) -> io::Result<(u64, u64)> {
+    let name = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL in it"))?;
+    space_of(&name)
+}
+
 /// The bytes a program without privilege may still write on the file
 /// system that holds `path`, as the system counts them.
 pub fn free_bytes(path: &Path) -> io::Result<u64> {
-    let name = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL in it"))?;
-    free_of(&name)
+    disk_space(path).map(|(free, _)| free)
+}
+
+/// Total capacity in bytes of the file system that holds `path`, as the
+/// system counts it.
+pub fn total_bytes(path: &Path) -> io::Result<u64> {
+    disk_space(path).map(|(_, total)| total)
 }
 
 #[cfg(target_os = "macos")]
-fn free_of(name: &CString) -> io::Result<u64> {
+fn space_of(name: &CString) -> io::Result<(u64, u64)> {
     // `statfs` here, as `statvfs` counts blocks in 32 bits on macOS.
     let mut st = MaybeUninit::<libc::statfs>::zeroed();
-    // SAFETY: `statfs` reads the name, which ends in a NUL and lives across
-    // the call, and fills the struct it is given.
+    // SAFETY: `statfs` reads the NUL-terminated path in `name`, which outlives
+    // the call, and writes into the valid writable `libc::statfs` pointer.
     if unsafe { libc::statfs(name.as_ptr(), st.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: all zeros is a valid `statfs`, and the call filled it.
+    // SAFETY: all-zero is a valid `statfs`, and `libc::statfs` succeeded and
+    // initialized `st`.
     let st = unsafe { st.assume_init() };
-    Ok(st.f_bavail.saturating_mul(u64::from(st.f_bsize)))
+    let block = u64::from(st.f_bsize);
+    let free = st.f_bavail.saturating_mul(block);
+    let total = st.f_blocks.saturating_mul(block);
+    Ok((free, total))
 }
 
 #[cfg(not(target_os = "macos"))]
-fn free_of(name: &CString) -> io::Result<u64> {
+fn space_of(name: &CString) -> io::Result<(u64, u64)> {
     let mut st = MaybeUninit::<libc::statvfs>::zeroed();
-    // SAFETY: `statvfs` reads the name, which ends in a NUL and lives across
-    // the call, and fills the struct it is given.
+    // SAFETY: `statvfs` reads the NUL-terminated path in `name`, which outlives
+    // the call, and writes into the valid writable `libc::statvfs` pointer.
     if unsafe { libc::statvfs(name.as_ptr(), st.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: all zeros is a valid `statvfs`, and the call filled it.
+    // SAFETY: all-zero is a valid `statvfs`, and `libc::statvfs` succeeded and
+    // initialized `st`.
     let st = unsafe { st.assume_init() };
     #[allow(
         clippy::unnecessary_cast,
         reason = "the fields are of other types on other targets"
     )]
-    let free = (st.f_bavail as u64).saturating_mul(st.f_frsize as u64);
-    Ok(free)
+    let unit = st.f_frsize as u64;
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "the fields are of other types on other targets"
+    )]
+    let free = (st.f_bavail as u64).saturating_mul(unit);
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "the fields are of other types on other targets"
+    )]
+    let total = (st.f_blocks as u64).saturating_mul(unit);
+    Ok((free, total))
 }
 
 /// The type of the file system that holds `path`, where it is one whose

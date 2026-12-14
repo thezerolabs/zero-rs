@@ -1369,12 +1369,15 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         // Where no listener serves `/metrics`, no binding for it is made.
         let metrics = (!config.metrics_listeners.is_empty()).then(|| {
             let handle = self.runtime.handle();
+            let wm_handle = self.runtime.handle();
             let partitions = move || {
                 let (stats, merged) = handle.stats_with_latency();
                 (stats, merged.summary())
             };
+            let watermark = move || wm_handle.storage_watermark_snapshot();
             let metrics = MetricsBinding::new(
                 partitions,
+                watermark,
                 edge_stats.clone(),
                 budget.clone(),
                 certificates.clone(),
