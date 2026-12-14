@@ -6,6 +6,7 @@
 
 - **Behaviour change:** opening a data directory that already holds initialized partition directories (`p<NNNN>`), a run book (`runs` / `runs.tmp`), or a non-regular `partitions` entry (such as a dangling symlink or directory) without a regular `partitions` file now refuses startup with `StoreError::Corrupt` instead of drawing a new routing seed and writing a new `partitions` file (`zero-rs-runtime`, D-041-1).
 - **Behaviour change:** `backup_dir` and `Runtime::backup` now copy single-generation view stores before partition logs (retrying across concurrent view compactions and trimming torn live `.journal` tails in the destination copy), retain all WAL segments kept on the node below the newest snapshot for lagging views and sinks, and verify that mapped single-node view checkpoints lie within the copied log range; single-node startup and `verify_dir` now refuse or flag a view checkpoint ahead of `log.last()` (`zero-rs-runtime`, `zero-rs-store`, D-041-2).
+- `verify_dir`, `backup_dir`, `Runtime::backup`, and `restore_dir` now verify, back up, and restore `p<NNNN>/state` checkpoints and run files for `disk_state` applications, holding `DiskStore` checkpoint seal, intent, and run unlinking while `ReleaseHold` is active and sweeping deferred files once `ReleaseHold` drops (`zero-rs-runtime`, `zero-rs-state`, D-041-3).
 
 ## 0.4.0 — 2026-12-15
 

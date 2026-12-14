@@ -569,6 +569,7 @@ pub fn verify_dir(root: &Path, opts: &VerifyOptions) -> io::Result<VerifyReport>
         }
     }
 
+    let mut state_latest_by_part: BTreeMap<u32, Lsn> = BTreeMap::new();
     for id in discovered_parts {
         let pname = format!("p{id:04}");
         let Some(pdir) = ro_root.open_subdir(&pname)? else {
@@ -580,6 +581,7 @@ pub fn verify_dir(root: &Path, opts: &VerifyOptions) -> io::Result<VerifyReport>
 
         let wal_dir = pdir.open_subdir("log")?;
         let snap_dir = pdir.open_subdir("snap")?;
+        let state_dir = pdir.open_subdir("state")?;
         let rep_dir = pdir.open_subdir("replica")?;
 
         if wal_dir.is_none() && rep_dir.is_none() {
@@ -625,21 +627,57 @@ pub fn verify_dir(root: &Path, opts: &VerifyOptions) -> io::Result<VerifyReport>
             None
         };
 
-        // Ensure an intact snapshot covers any released log prefix.
+        let disk_state = if let Some(st_dir) = state_dir {
+            let ds = verify_disk_state(&*st_dir, &format!("{pname}/state"))?;
+            report.findings.extend(ds.findings.iter().cloned());
+            if let Some(&latest) = ds.intact_positions.last() {
+                state_latest_by_part.insert(id, Lsn(latest));
+            }
+            Some(ds)
+        } else {
+            None
+        };
+
+        // Ensure an intact snapshot or disk-state sealed checkpoint covers any released log prefix.
         if let Some(wr) = &wal
             && let Some(first) = wr.first_lsn
             && first.0 > 1
         {
-            let covered = snapshots
+            let snap_covered = snapshots
                 .as_ref()
                 .is_some_and(|sr| sr.positions.iter().any(|&p| p >= first.0 - 1));
-            if !covered {
+            let state_covered = disk_state
+                .as_ref()
+                .is_some_and(|ds| ds.intact_positions.iter().any(|&p| p >= first.0 - 1));
+            if !snap_covered && !state_covered {
+                let target = if disk_state.is_some() && snapshots.is_none() {
+                    format!("{pname}/state")
+                } else {
+                    format!("{pname}/snap")
+                };
                 report.findings.push(DirFinding::new(
-                    format!("{pname}/snap"),
+                    target,
                     0,
                     format!(
                         "no intact snapshot covers released log prefix (log starts at position {})",
                         first.0
+                    ),
+                ));
+            }
+        }
+
+        if let Some(wr) = &wal
+            && let Some(ds) = &disk_state
+            && let Some(state_cp) = ds.max_seal_position
+            && state_cp > 0
+        {
+            let wal_last = wr.last_lsn.map_or(0, |l| l.0);
+            if state_cp > wal_last {
+                report.findings.push(DirFinding::new(
+                    format!("{pname}/state"),
+                    0,
+                    format!(
+                        "disk-state checkpoint {state_cp} is ahead of partition {pname} log end {wal_last}"
                     ),
                 ));
             }
@@ -839,11 +877,13 @@ pub fn verify_dir(root: &Path, opts: &VerifyOptions) -> io::Result<VerifyReport>
             && p_rep.replica.is_none()
             && let Some(wal) = &p_rep.wal
         {
+            let state_latest = state_latest_by_part.get(&pid).copied().unwrap_or(Lsn::ZERO);
             let snap_latest = p_rep
                 .snapshots
                 .as_ref()
                 .and_then(|s| s.latest)
-                .unwrap_or(Lsn::ZERO);
+                .unwrap_or(Lsn::ZERO)
+                .max(state_latest);
             let effective_last = wal.last_lsn.map_or(snap_latest, |l| l.max(snap_latest));
             if cp > effective_last {
                 report.findings.push(DirFinding::new(
@@ -1725,6 +1765,12 @@ fn backup_single_partition(
         }
     }
 
+    let mut state_cp_lsn = Lsn::ZERO;
+    if let Some(st_dir) = pdir.open_subdir("state")? {
+        state_cp_lsn = backup_disk_state_dir(src, pname, &*st_dir, dst, live, buf, files)?;
+    }
+    let checkpoint_lsn = snap_lsn.max(state_cp_lsn);
+
     let ldir = pdir.open_subdir("log")?.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1758,7 +1804,7 @@ fn backup_single_partition(
 
         let mut prev: Option<(Lsn, u8, u64)> = None;
         let mut secret: Option<LogSecret> = None;
-        let min_needed_last = snap_lsn.max(required_last);
+        let min_needed_last = checkpoint_lsn.max(required_last);
 
         for (idx, (summary, name)) in keep.iter().enumerate() {
             let is_last = idx + 1 == keep.len();
@@ -1821,7 +1867,7 @@ fn backup_single_partition(
                             None => final_scanned.header_first,
                         };
                         if got_after >= next_first
-                            || final_scanned.last_lsn.unwrap_or(snap_lsn) >= min_needed_last
+                            || final_scanned.last_lsn.unwrap_or(checkpoint_lsn) >= min_needed_last
                         {
                             break;
                         }
@@ -1884,35 +1930,38 @@ fn backup_single_partition(
         }
     }
 
-    if snap_lsn.0 > 0 {
+    if checkpoint_lsn.0 > 0 {
         if let Some(first) = log_first
-            && snap_lsn.0.checked_add(1).is_some_and(|next| first.0 > next)
+            && checkpoint_lsn
+                .0
+                .checked_add(1)
+                .is_some_and(|next| first.0 > next)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
                     "{pname}: log starts at {}, past snapshot {} (was release hold active?)",
-                    first.0, snap_lsn.0
+                    first.0, checkpoint_lsn.0
                 ),
             ));
         }
-        let effective_last = log_last.unwrap_or(snap_lsn);
-        if effective_last.0 < snap_lsn.0 {
+        let effective_last = log_last.unwrap_or(checkpoint_lsn);
+        if effective_last.0 < checkpoint_lsn.0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
                     "{pname}: copied log ends at {}, before snapshot {}",
-                    effective_last.0, snap_lsn.0
+                    effective_last.0, checkpoint_lsn.0
                 ),
             ));
         }
     }
 
     if !part_views.is_empty() {
-        let effective_last = log_last.unwrap_or(snap_lsn);
+        let effective_last = log_last.unwrap_or(checkpoint_lsn);
         let effective_first = log_first
             .or_else(|| keep.first().map(|(s, _)| s.first))
-            .unwrap_or_else(|| snap_lsn.next());
+            .unwrap_or_else(|| checkpoint_lsn.next());
         for (vlabel, view_cp) in part_views {
             if view_cp.0 == 0 {
                 continue;
@@ -1941,14 +1990,499 @@ fn backup_single_partition(
     Ok(PartitionBackup {
         partition,
         kind: PartitionKind::Single,
-        snapshot: snap_lsn,
+        snapshot: checkpoint_lsn,
         log_first: log_first.unwrap_or(Lsn::ZERO),
-        log_last: log_last.unwrap_or(snap_lsn),
+        log_last: log_last.unwrap_or(checkpoint_lsn),
         base: Lsn::ZERO,
         base_chain_hash: 0,
         store: StoreKind::BatchFiles,
         cluster_id: 0,
     })
+}
+
+struct DiskStateVerifySummary {
+    intact_positions: Vec<u64>,
+    max_seal_position: Option<u64>,
+    findings: Vec<DirFinding>,
+}
+
+fn verify_disk_state(st_dir: &dyn Dir, prefix: &str) -> io::Result<DiskStateVerifySummary> {
+    use zr_state::checkpoint::{
+        intent_file_name, parse_intent_file_name, parse_seal_file_name, read_intent, read_seal,
+        seal_file_name,
+    };
+    use zr_state::run::Reads;
+    use zr_state::scrub::{read_damage_marks, verify_run};
+    use zr_state::{FileId, Parity, Settings};
+
+    let mut findings = Vec::new();
+    let mut names = st_dir.list()?;
+    names.sort();
+
+    let mut seal_bounds = Vec::new();
+    let mut intent_bounds = BTreeSet::new();
+    let mut on_disk_runs = BTreeSet::new();
+    let mut saw_damage = false;
+
+    for name in &names {
+        if name.ends_with(".tmp") {
+            findings.push(DirFinding::new(
+                format!("{prefix}/{name}"),
+                0,
+                "leftover temporary disk-state file",
+            ));
+        } else if name.ends_with(".damage") {
+            saw_damage = true;
+        } else if let Some(b) = parse_seal_file_name(name) {
+            seal_bounds.push(b);
+        } else if let Some(b) = parse_intent_file_name(name) {
+            intent_bounds.insert(b);
+        } else if let Some(id) = FileId::parse_file_name(name) {
+            on_disk_runs.insert(id);
+        } else {
+            findings.push(DirFinding::new(
+                format!("{prefix}/{name}"),
+                0,
+                "unexpected file in disk-state directory",
+            ));
+        }
+    }
+
+    if saw_damage {
+        match read_damage_marks(st_dir) {
+            Ok(marks) => {
+                for m in marks {
+                    findings.push(DirFinding::new(
+                        format!("{prefix}/{}", m.file_name()),
+                        0,
+                        format!(
+                            "standing damage mark for run {} block {} ({:?})",
+                            m.file, m.block, m.check
+                        ),
+                    ));
+                }
+            }
+            Err(e) => {
+                findings.push(DirFinding::new(
+                    prefix,
+                    0,
+                    format!("corrupt damage mark in disk-state directory: {e}"),
+                ));
+            }
+        }
+    }
+
+    let mut decoded_intents = BTreeMap::new();
+    let mut ref_settings: Option<Settings> = None;
+
+    for &b in &intent_bounds {
+        let iname = intent_file_name(b);
+        let ipath = format!("{prefix}/{iname}");
+        match read_intent(st_dir, b, Reads::ThroughCache) {
+            Ok(intent) => {
+                if let Err(e) = zr_state::rule::check_version(intent.settings.rule_version) {
+                    findings.push(DirFinding::new(
+                        &ipath,
+                        0,
+                        format!("unsupported merge rule version: {e}"),
+                    ));
+                }
+                if let Err(e) = intent.settings.validate() {
+                    findings.push(DirFinding::new(
+                        &ipath,
+                        0,
+                        format!("invalid checkpoint intent settings: {e}"),
+                    ));
+                }
+                if let Some(ref s) = ref_settings {
+                    if let Err(e) = intent.settings.compare(s) {
+                        findings.push(DirFinding::new(
+                            &ipath,
+                            0,
+                            format!("checkpoint intent settings differ from store: {e}"),
+                        ));
+                    }
+                } else {
+                    ref_settings = Some(intent.settings.clone());
+                }
+                if intent.position > 0 && intent.small.is_empty() {
+                    findings.push(DirFinding::new(
+                        &ipath,
+                        0,
+                        "checkpoint intent is missing kernel state",
+                    ));
+                }
+                decoded_intents.insert(b, intent);
+            }
+            Err(e) => {
+                findings.push(DirFinding::new(
+                    ipath,
+                    0,
+                    format!("corrupt checkpoint intent: {e}"),
+                ));
+            }
+        }
+    }
+
+    seal_bounds.sort_unstable();
+    let mut verified_runs: BTreeMap<(FileId, u64, [u8; 32]), bool> = BTreeMap::new();
+    let mut checked_run_ids = BTreeSet::new();
+    let mut intact_positions = Vec::new();
+    let mut max_seal_position: Option<u64> = None;
+
+    for b in seal_bounds {
+        let sname = seal_file_name(b);
+        let spath = format!("{prefix}/{sname}");
+        let (seal, _) = match read_seal(st_dir, b, Reads::ThroughCache) {
+            Ok(pair) => pair,
+            Err(e) => {
+                findings.push(DirFinding::new(
+                    spath,
+                    0,
+                    format!("corrupt checkpoint seal: {e}"),
+                ));
+                continue;
+            }
+        };
+        max_seal_position = Some(max_seal_position.map_or(seal.position, |m| m.max(seal.position)));
+        let mut seal_ok = true;
+
+        if let Err(e) = zr_state::rule::check_version(seal.settings.rule_version) {
+            findings.push(DirFinding::new(
+                &spath,
+                0,
+                format!("unsupported merge rule version: {e}"),
+            ));
+            seal_ok = false;
+        }
+        if let Err(e) = seal.settings.validate() {
+            findings.push(DirFinding::new(
+                &spath,
+                0,
+                format!("invalid checkpoint seal settings: {e}"),
+            ));
+            seal_ok = false;
+        }
+        if let Some(ref s) = ref_settings {
+            if let Err(e) = seal.settings.compare(s) {
+                findings.push(DirFinding::new(
+                    &spath,
+                    0,
+                    format!("checkpoint seal settings differ from store: {e}"),
+                ));
+                seal_ok = false;
+            }
+        } else {
+            ref_settings = Some(seal.settings.clone());
+        }
+
+        match decoded_intents.get(&b) {
+            None => {
+                findings.push(DirFinding::new(
+                    format!("{prefix}/{}", intent_file_name(b)),
+                    0,
+                    format!("missing or unreadable companion intent for seal at boundary {b}"),
+                ));
+                seal_ok = false;
+            }
+            Some(intent) => {
+                if intent.boundary != seal.boundary || intent.position != seal.position {
+                    findings.push(DirFinding::new(
+                        &spath,
+                        0,
+                        "companion intent boundary or position does not match seal",
+                    ));
+                    seal_ok = false;
+                }
+                if let Err(e) = intent.settings.compare(&seal.settings) {
+                    findings.push(DirFinding::new(
+                        &spath,
+                        0,
+                        format!("companion intent settings do not match seal: {e}"),
+                    ));
+                    seal_ok = false;
+                }
+                if seal.position > 0 && intent.small.is_empty() {
+                    seal_ok = false;
+                }
+            }
+        }
+
+        for sf in &seal.files {
+            checked_run_ids.insert(sf.id);
+            let key = (sf.id, sf.len, sf.footer_hash);
+            let run_ok = if let Some(&ok) = verified_runs.get(&key) {
+                ok
+            } else {
+                let rname = sf.id.file_name();
+                let rpath = format!("{prefix}/{rname}");
+                let ok = match st_dir.open(&rname).and_then(|f| f.len()) {
+                    Err(e) => {
+                        findings.push(DirFinding::new(
+                            rpath,
+                            0,
+                            format!("missing or unreadable sealed run file: {e}"),
+                        ));
+                        false
+                    }
+                    Ok(len) if len != sf.len => {
+                        findings.push(DirFinding::new(
+                            rpath,
+                            0,
+                            format!(
+                                "sealed run file length {len} differs from seal's {}",
+                                sf.len
+                            ),
+                        ));
+                        false
+                    }
+                    Ok(_) => {
+                        let (marks, _) = verify_run(
+                            st_dir,
+                            sf.id,
+                            seal.settings.block_size as usize,
+                            seal.settings.parity,
+                            Some(&sf.footer_hash),
+                            Reads::ThroughCache,
+                        );
+                        if marks.is_empty() {
+                            true
+                        } else {
+                            for m in marks {
+                                findings.push(DirFinding::new(
+                                    &rpath,
+                                    0,
+                                    format!("damaged run block {} ({:?})", m.block, m.check),
+                                ));
+                            }
+                            false
+                        }
+                    }
+                };
+                verified_runs.insert(key, ok);
+                ok
+            };
+            if !run_ok {
+                seal_ok = false;
+            }
+        }
+
+        if seal_ok {
+            intact_positions.push(seal.position);
+        }
+    }
+
+    for id in on_disk_runs {
+        if checked_run_ids.contains(&id) {
+            continue;
+        }
+        let rname = id.file_name();
+        let rpath = format!("{prefix}/{rname}");
+        if let Some(ref settings) = ref_settings {
+            let (marks, _) = verify_run(
+                st_dir,
+                id,
+                settings.block_size as usize,
+                settings.parity,
+                None,
+                Reads::ThroughCache,
+            );
+            for m in marks {
+                findings.push(DirFinding::new(
+                    &rpath,
+                    0,
+                    format!("damaged unsealed run block {} ({:?})", m.block, m.check),
+                ));
+            }
+        } else {
+            let len = match st_dir.open(&rname).and_then(|f| f.len()) {
+                Ok(l) => l,
+                Err(e) => {
+                    findings.push(DirFinding::new(
+                        rpath,
+                        0,
+                        format!("unreadable unsealed run file: {e}"),
+                    ));
+                    continue;
+                }
+            };
+            let mut valid_any = false;
+            'probe: for bs in [4096usize, 8192, 16384, 32768, 65536] {
+                for parity in [Parity::OneInSixteen, Parity::FourteenPlusTwo] {
+                    if zr_state::parity::Layout::for_file(len, bs, parity).is_ok()
+                        && verify_run(st_dir, id, bs, parity, None, Reads::ThroughCache)
+                            .0
+                            .is_empty()
+                    {
+                        valid_any = true;
+                        break 'probe;
+                    }
+                }
+            }
+            if !valid_any {
+                findings.push(DirFinding::new(
+                    rpath,
+                    0,
+                    "damaged or unrecognized unsealed run file",
+                ));
+            }
+        }
+    }
+
+    intact_positions.sort_unstable();
+    Ok(DiskStateVerifySummary {
+        intact_positions,
+        max_seal_position,
+        findings,
+    })
+}
+
+fn backup_disk_state_dir(
+    src: &Path,
+    pname: &str,
+    st_dir: &dyn Dir,
+    dst: &mut TargetDir,
+    live: bool,
+    buf: &mut [u8],
+    files: &mut Vec<ManifestFile>,
+) -> io::Result<Lsn> {
+    use zr_state::checkpoint::{
+        CheckpointError, intent_file_name, list_checkpoints, read_intent, read_seal, seal_file_name,
+    };
+    use zr_state::run::Reads;
+
+    if !live {
+        let ds = verify_disk_state(st_dir, &format!("{pname}/state"))?;
+        if !ds.findings.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: {}", ds.findings[0].path, ds.findings[0].detail),
+            ));
+        }
+    }
+
+    let max_attempts = if live { 3 } else { 1 };
+    for attempt in 0..max_attempts {
+        let listing = list_checkpoints(st_dir)?;
+        if listing.seals.is_empty() {
+            return Ok(Lsn::ZERO);
+        }
+
+        let mut selected = Vec::with_capacity(2);
+        for &boundary in listing.seals.iter().rev() {
+            let (seal, _) = match read_seal(st_dir, boundary, Reads::ThroughCache) {
+                Ok(pair) => pair,
+                Err(CheckpointError::Io(e)) if live && e.kind() == io::ErrorKind::NotFound => {
+                    continue;
+                }
+                Err(e) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{pname}/state/{}: {e}", seal_file_name(boundary)),
+                    ));
+                }
+            };
+            let intent = match read_intent(st_dir, boundary, Reads::ThroughCache) {
+                Ok(int) => int,
+                Err(CheckpointError::Io(e)) if live && e.kind() == io::ErrorKind::NotFound => {
+                    continue;
+                }
+                Err(e) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{pname}/state/{}: {e}", intent_file_name(boundary)),
+                    ));
+                }
+            };
+            if zr_state::rule::check_version(seal.settings.rule_version).is_err()
+                || zr_state::rule::check_version(intent.settings.rule_version).is_err()
+                || seal.settings.validate().is_err()
+                || intent.settings.validate().is_err()
+                || intent.boundary != seal.boundary
+                || intent.position != seal.position
+                || intent.settings.compare(&seal.settings).is_err()
+                || (seal.position > 0 && intent.small.is_empty())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{pname}/state: checkpoint seal and intent at boundary {boundary} do not match"
+                    ),
+                ));
+            }
+            selected.push((seal, intent));
+            if selected.len() == 2 {
+                break;
+            }
+        }
+
+        if selected.is_empty() {
+            if live && attempt + 1 < max_attempts {
+                std::thread::yield_now();
+                continue;
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{pname}/state: listed checkpoint seals vanished during backup"),
+            ));
+        }
+
+        let mut names_to_copy = Vec::new();
+        let mut run_ids = BTreeSet::new();
+        for (seal, _) in selected.iter().rev() {
+            names_to_copy.push(intent_file_name(seal.boundary));
+            names_to_copy.push(seal_file_name(seal.boundary));
+            for sf in &seal.files {
+                run_ids.insert(sf.id);
+            }
+        }
+        for id in run_ids {
+            names_to_copy.push(id.file_name());
+        }
+
+        let mut copied_entries = Vec::with_capacity(names_to_copy.len());
+        let mut vanished = false;
+        for name in &names_to_copy {
+            let rel = format!("{pname}/state/{name}");
+            match copy_file_hashed(src, &rel, dst, &rel, buf) {
+                Ok(entry) => copied_entries.push(entry),
+                Err(e) if live && e.kind() == io::ErrorKind::NotFound => {
+                    vanished = true;
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if vanished {
+            for entry in &copied_entries {
+                let _ = fs::remove_file(join_rel(&dst.root, &entry.path));
+            }
+            if attempt + 1 < max_attempts {
+                std::thread::yield_now();
+            }
+            continue;
+        }
+
+        let dst_st_ro = ReadOnlyDir::open(dst.root.join(pname).join("state"))?;
+        let dst_ds = verify_disk_state(&*dst_st_ro, &format!("{pname}/state"))?;
+        if !dst_ds.findings.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "copied disk-state failed verification: {}: {}",
+                    dst_ds.findings[0].path, dst_ds.findings[0].detail
+                ),
+            ));
+        }
+
+        let newest_cp = Lsn(selected[0].0.position);
+        files.extend(copied_entries);
+        return Ok(newest_cp);
+    }
+
+    Err(io::Error::other(format!(
+        "{pname}/state: checkpoint files changed repeatedly during live backup (is ReleaseHold active?)"
+    )))
 }
 
 #[allow(clippy::too_many_arguments)]

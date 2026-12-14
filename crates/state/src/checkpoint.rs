@@ -493,6 +493,8 @@ pub struct CountedSealOutcome {
 pub struct CheckpointManager {
     ring: SealRing,
     newest_hash: Option<(u64, [u8; SEAL_HASH_LEN])>,
+    reclaim_held: bool,
+    deferred_reclaim: bool,
 }
 
 impl CheckpointManager {
@@ -539,6 +541,20 @@ impl CheckpointManager {
         self.ring.record(boundary, hash);
         if self.newest_hash.is_none_or(|(b, _)| boundary >= b) {
             self.newest_hash = Some((boundary, hash));
+        }
+
+        if self.reclaim_held {
+            self.deferred_reclaim = true;
+            let floor = Self::floor(levels);
+            return Ok(CountedSealOutcome {
+                boundary,
+                position,
+                seal_name,
+                seal_hash: hash,
+                evicted_boundary: evicted.map(|e| e.boundary),
+                removed_runs: Vec::new(),
+                floor,
+            });
         }
 
         let on_disk_names = dir.list()?;
@@ -593,6 +609,7 @@ impl CheckpointManager {
                 dir.sync()?;
             }
         }
+        self.deferred_reclaim = false;
 
         let floor = Self::floor(levels);
         Ok(CountedSealOutcome {
@@ -634,5 +651,75 @@ impl CheckpointManager {
     /// Mutable access to the 64-seal comparison ring.
     pub fn ring_mut(&mut self) -> &mut SealRing {
         &mut self.ring
+    }
+
+    pub(crate) fn set_reclaim_held(
+        &mut self,
+        held: bool,
+        dir: &dyn Dir,
+        levels: &Levels,
+        extra_pinned: &BTreeSet<FileId>,
+    ) -> io::Result<Vec<FileId>> {
+        self.reclaim_held = held;
+        if held || !self.deferred_reclaim {
+            return Ok(Vec::new());
+        }
+        self.sweep_unheld(dir, levels, extra_pinned)
+    }
+
+    pub(crate) fn sweep_unheld(
+        &mut self,
+        dir: &dyn Dir,
+        levels: &Levels,
+        extra_pinned: &BTreeSet<FileId>,
+    ) -> io::Result<Vec<FileId>> {
+        let on_disk_names = dir.list()?;
+        let on_disk_runs: Vec<FileId> = on_disk_names
+            .iter()
+            .filter_map(|n| FileId::parse_file_name(n))
+            .collect();
+        let obsolete = levels.reclaimable_files(on_disk_runs, extra_pinned);
+
+        // Remove deferred old `.seal` and `.intent` files strictly below the oldest kept seal
+        // and sync `dir` BEFORE unlinking any obsolete `.run` files and syncing `dir`.
+        let mut removed_cp = false;
+        if let Some(oldest) = levels.kept_seals().first().map(|s| s.boundary) {
+            for name in &on_disk_names {
+                if let Some(sb) = parse_seal_file_name(name)
+                    && sb < oldest
+                    && dir.exists(name)?
+                {
+                    dir.remove(name)?;
+                    removed_cp = true;
+                }
+            }
+            for name in &on_disk_names {
+                if let Some(ib) = parse_intent_file_name(name)
+                    && ib < oldest
+                    && dir.exists(name)?
+                {
+                    dir.remove(name)?;
+                    removed_cp = true;
+                }
+            }
+        }
+        if removed_cp {
+            dir.sync()?;
+        }
+
+        let mut removed_runs = Vec::with_capacity(obsolete.len());
+        if !obsolete.is_empty() {
+            for id in obsolete {
+                let rname = id.file_name();
+                if dir.exists(&rname)? {
+                    dir.remove(&rname)?;
+                }
+                removed_runs.push(id);
+            }
+            dir.sync()?;
+        }
+
+        self.deferred_reclaim = false;
+        Ok(removed_runs)
     }
 }

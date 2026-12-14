@@ -3051,6 +3051,33 @@ impl DiskStore {
         self.reader_pinned = pinned;
     }
 
+    /// Holds or releases on-disk unlinking of evicted checkpoint seals, intents, and
+    /// obsolete run files during a live backup; when released (`held == false`), sweeps
+    /// any deferred checkpoint and run files in strict seal-before-runs order.
+    #[doc(hidden)]
+    pub fn set_reclaim_held(&mut self, held: bool) -> io::Result<()> {
+        if self.is_stopped() {
+            return Ok(());
+        }
+        let pinned = self.all_pinned();
+        match self
+            .checkpoints
+            .set_reclaim_held(held, &*self.dir, &self.levels, &pinned)
+        {
+            Ok(removed) => {
+                if !removed.is_empty() {
+                    self.meta_cache.remove_many(&removed);
+                }
+                Ok(())
+            }
+            Err(err) => {
+                let _ =
+                    self.latch_fatal(StoreError::Io(io::Error::new(err.kind(), err.to_string())));
+                Err(err)
+            }
+        }
+    }
+
     /// Shared checkpoint transfer pin registry protecting files pinned by active
     /// [`TransferSender`] streams and [`TransferReceiver`](crate::transfer::TransferReceiver)
     /// held-file leases against checkpoint reclamation.

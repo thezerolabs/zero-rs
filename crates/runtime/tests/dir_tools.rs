@@ -26,10 +26,15 @@ use zr_core::{
 };
 use zr_engine::EngineError;
 use zr_io::{Dir, ReadOnlyDir, StdDir, StdOptions};
+use zr_state::merge::DeviceMeasureMode;
+use zr_state::{DiskStoreConfig, Settings as StateSettings};
 use zr_store::batches::{BATCH_AT, BatchStore, DOUBT_MARK, batch_file};
 use zr_store::segments::{PARK_DIR, SegmentStore, Shape};
 use zr_store::{FileViewStore, ViewConfig, latest_intact_snapshot, verify_view};
 use zr_testkit::ledger::{Command, Fact, Ledger, Query};
+use zr_testkit::shelf::{
+    Answer as ShelfAnswer, Command as ShelfCommand, Query as ShelfQuery, Shelf,
+};
 use zr_wal::batch::encode_batch;
 use zr_wal::{
     LogSecret, SUPERBLOCK_NAME, SUPERBLOCK_TWIN_NAME, Superblock, SuperblockState, Wal, WalConfig,
@@ -2018,4 +2023,403 @@ fn backup_and_restore_retain_log_segments_needed_by_lagging_view() {
         }
         restored.shutdown();
     }
+}
+
+fn test_disk_state_config(table_bytes: u64, snapshot_every: u64) -> DiskStoreConfig {
+    DiskStoreConfig {
+        settings: StateSettings {
+            block_size: 4096,
+            table_bytes,
+            snapshot_every,
+            tier_ratio: 2,
+            piece_bytes: 64 * 1024,
+            ..StateSettings::default()
+        },
+        stated_device_rate: Some(6_000_000_000),
+        device_measure: DeviceMeasureMode::Never,
+        block_cache_bytes: Some(16 * 1024),
+        cache_account_bytes: 16 * 1024,
+        cache_shards: 1,
+        log_reserve_bytes: 0,
+        ..DiskStoreConfig::default()
+    }
+}
+
+fn count_files_with_suffix(dir: &Path, suffix: &str) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(suffix)))
+        .count()
+}
+
+#[test]
+fn disk_state_offline_backup_restore_and_verify_round_trip_after_log_release() {
+    let tmp = TempDir::new("disk-state-offline");
+    let src = tmp.path().join("src");
+    let bak = tmp.path().join("bak");
+    let dst = tmp.path().join("dst");
+
+    let rt = Runtime::builder(Shelf::new())
+        .partitions(1)
+        .configure(|cfg| {
+            cfg.snapshot_every = 6;
+            cfg.snapshot_on_shutdown = false;
+            cfg.publish_gap = Duration::from_millis(1);
+            cfg.publish_floor = Duration::from_millis(1);
+            cfg.follower_idle = Duration::from_millis(1);
+            cfg.engine.state_table_bytes = 4 * 1024;
+            cfg.engine.pin_bytes = 0;
+            cfg.disk_state = Some(test_disk_state_config(2 * 1024, 6));
+        })
+        .storage(DirStorage::open(&src).unwrap().segment_size(4096))
+        .start()
+        .unwrap();
+
+    let h = rt.handle();
+    let mut expected_items: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let mut expected_counters: BTreeMap<Vec<u8>, i128> = BTreeMap::new();
+
+    for i in 0..80u64 {
+        let key = format!("item-{i:03}").into_bytes();
+        let mut val = vec![0u8; 180];
+        val[..8].copy_from_slice(&(1000 + i).to_le_bytes());
+        match h
+            .command(
+                key.clone(),
+                ShelfCommand::Put {
+                    item: key.clone(),
+                    value: val.clone(),
+                },
+            )
+            .wait()
+        {
+            Outcome::Accepted { .. } => {}
+            other => panic!("unexpected Put outcome: {other:?}"),
+        }
+        expected_items.insert(key.clone(), val);
+
+        let ckey = format!("cnt-{:02}", i % 10).into_bytes();
+        match h
+            .command(
+                ckey.clone(),
+                ShelfCommand::Add {
+                    counter: ckey.clone(),
+                    n: 7,
+                },
+            )
+            .wait()
+        {
+            Outcome::Accepted { .. } => {}
+            other => panic!("unexpected Add outcome: {other:?}"),
+        }
+        *expected_counters.entry(ckey).or_insert(0) += 7;
+    }
+
+    // Wait until p0000 has >= 2 sealed checkpoints and has released WAL segments (`first_lsn > 1`).
+    let release_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let st_dir = src.join("p0000/state");
+        let log_dir = src.join("p0000/log");
+        let seals = count_files_with_suffix(&st_dir, ".seal");
+        let first = ReadOnlyDir::open(&log_dir)
+            .ok()
+            .and_then(|d| zr_wal::verify_wal(&*d).ok())
+            .and_then(|w| w.first_lsn)
+            .unwrap_or(Lsn(1));
+        if seals >= 2 && first > Lsn(1) {
+            break;
+        }
+        assert!(
+            Instant::now() < release_deadline,
+            "timed out waiting for disk_state partition to seal and release first WAL segment"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Append an uncheckpointed WAL tail (< snapshot_every = 6) and stop without a shutdown seal.
+    for tail_i in 0..4u64 {
+        let key = format!("tail-{tail_i:02}").into_bytes();
+        let val = (9000 + tail_i).to_le_bytes().to_vec();
+        match h
+            .command(
+                key.clone(),
+                ShelfCommand::Put {
+                    item: key.clone(),
+                    value: val.clone(),
+                },
+            )
+            .wait()
+        {
+            Outcome::Accepted { .. } => {}
+            other => panic!("unexpected tail Put outcome: {other:?}"),
+        }
+        expected_items.insert(key, val);
+    }
+    drop(h);
+    rt.shutdown();
+
+    // Read-only verify_dir on chmod 0555/0444 must pass cleanly and mutate zero bytes.
+    let before = tree_snapshot(&src);
+    make_readonly_tree(&src);
+    let src_report = verify_dir(&src, &VerifyOptions::default()).unwrap();
+    restore_writable_tree(&src);
+    assert!(src_report.is_clean(), "{}", src_report.render_text());
+    assert_eq!(
+        tree_snapshot(&src),
+        before,
+        "verify_dir mutated disk_state directory"
+    );
+
+    // Injecting a leftover `.tmp` or corrupting a `.run` in a copy must be flagged by verify_dir.
+    let bad = tmp.path().join("bad-state");
+    copy_tree(&src, &bad);
+    fs::write(bad.join("p0000/state/orphan.tmp"), b"partial").unwrap();
+    let bad_tmp_rep = verify_dir(&bad, &VerifyOptions::default()).unwrap();
+    assert!(
+        bad_tmp_rep
+            .findings
+            .iter()
+            .any(|f| f.path == "p0000/state/orphan.tmp"),
+        "expected orphan.tmp finding, got {:?}",
+        bad_tmp_rep.findings
+    );
+    fs::remove_file(bad.join("p0000/state/orphan.tmp")).unwrap();
+    let run_file = first_matching(&bad.join("p0000/state"), ".run");
+    flip_byte(&run_file, 24, 0xff);
+    let bad_run_rep = verify_dir(&bad, &VerifyOptions::default()).unwrap();
+    assert!(
+        bad_run_rep
+            .findings
+            .iter()
+            .any(|f| f.path.starts_with("p0000/state/") && f.path.ends_with(".run")),
+        "expected damaged .run finding, got {:?}",
+        bad_run_rep.findings
+    );
+
+    // Offline backup + restore + verify_dir + Runtime restart.
+    let manifest = backup_dir(&src, &bak, &BackupOptions::default()).unwrap();
+    assert!(
+        manifest
+            .files
+            .iter()
+            .any(|f| f.path.starts_with("p0000/state/") && f.path.ends_with(".seal"))
+    );
+    assert!(
+        manifest
+            .files
+            .iter()
+            .any(|f| f.path.starts_with("p0000/state/") && f.path.ends_with(".intent"))
+    );
+    assert!(
+        manifest
+            .files
+            .iter()
+            .any(|f| f.path.starts_with("p0000/state/") && f.path.ends_with(".run"))
+    );
+    assert!(
+        !manifest
+            .files
+            .iter()
+            .any(|f| f.path.starts_with("state-device")),
+        "node-local state-device must not be included in backup"
+    );
+
+    restore_dir(&bak, &dst).unwrap();
+    let dst_report = verify_dir(&dst, &VerifyOptions::default()).unwrap();
+    assert!(dst_report.is_clean(), "{}", dst_report.render_text());
+
+    let restored = Runtime::builder(Shelf::new())
+        .partitions(1)
+        .configure(|cfg| {
+            cfg.snapshot_every = 6;
+            cfg.publish_gap = Duration::from_millis(1);
+            cfg.publish_floor = Duration::from_millis(1);
+            cfg.follower_idle = Duration::from_millis(1);
+            cfg.engine.state_table_bytes = 4 * 1024;
+            cfg.engine.pin_bytes = 0;
+            cfg.disk_state = Some(test_disk_state_config(2 * 1024, 6));
+        })
+        .storage(DirStorage::open(&dst).unwrap().segment_size(4096))
+        .start()
+        .unwrap();
+    let rh = restored.handle();
+    for (key, want) in &expected_items {
+        match rh.query(key.clone(), ShelfQuery::Item(key.clone())).wait() {
+            Outcome::Answer {
+                answer: ShelfAnswer::Value(got),
+                ..
+            } => assert_eq!(
+                got.as_ref(),
+                Some(want),
+                "item {:?}",
+                String::from_utf8_lossy(key)
+            ),
+            other => panic!("unexpected Item query outcome: {other:?}"),
+        }
+    }
+    for (ckey, &want) in &expected_counters {
+        match rh
+            .query(ckey.clone(), ShelfQuery::Count(ckey.clone()))
+            .wait()
+        {
+            Outcome::Answer {
+                answer: ShelfAnswer::Count(got),
+                ..
+            } => assert_eq!(got, want, "counter {:?}", String::from_utf8_lossy(ckey)),
+            other => panic!("unexpected Count query outcome: {other:?}"),
+        }
+    }
+    restored.shutdown();
+}
+
+#[test]
+fn live_backup_with_disk_state_holds_checkpoint_reclaim_and_restores_clean() {
+    let tmp = TempDir::new("disk-state-live");
+    let src = tmp.path().join("src");
+
+    let rt = Runtime::builder(Shelf::new())
+        .partitions(1)
+        .configure(|cfg| {
+            cfg.snapshot_every = 4;
+            cfg.publish_gap = Duration::from_millis(1);
+            cfg.publish_floor = Duration::from_millis(1);
+            cfg.follower_idle = Duration::from_millis(1);
+            cfg.engine.state_table_bytes = 4 * 1024;
+            cfg.engine.pin_bytes = 0;
+            cfg.disk_state = Some(test_disk_state_config(1024, 4));
+        })
+        .storage(DirStorage::open(&src).unwrap().segment_size(4096))
+        .start()
+        .unwrap();
+
+    // 1. Prove holding `ReleaseHold` defers unlinking across 3+ new checkpoint seals without stalling flushes,
+    //    and dropping `ReleaseHold` sweeps deferred seals/intents/runs down to <= 2 kept seals.
+    let state_dir = src.join("p0000/state");
+    let hold = rt.hold_release();
+    for i in 0..24u64 {
+        let key = format!("held-{i:03}").into_bytes();
+        let mut val = vec![0u8; 200];
+        val[..8].copy_from_slice(&(i + 1).to_le_bytes());
+        match rt
+            .handle()
+            .command(
+                key.clone(),
+                ShelfCommand::Put {
+                    item: key,
+                    value: val,
+                },
+            )
+            .wait()
+        {
+            Outcome::Accepted { .. } => {}
+            other => panic!("unexpected Put outcome: {other:?}"),
+        }
+    }
+    let seal_deadline = Instant::now() + Duration::from_secs(10);
+    while count_files_with_suffix(&state_dir, ".seal") < 4 {
+        assert!(
+            Instant::now() < seal_deadline,
+            "expected >= 4 seals retained on disk while ReleaseHold is active (found {})",
+            count_files_with_suffix(&state_dir, ".seal")
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(hold);
+
+    let sweep_deadline = Instant::now() + Duration::from_secs(10);
+    while count_files_with_suffix(&state_dir, ".seal") > 2 {
+        assert!(
+            Instant::now() < sweep_deadline,
+            "deferred checkpoint seals were not reclaimed after ReleaseHold dropped (found {})",
+            count_files_with_suffix(&state_dir, ".seal")
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // 2. Run live backups while a continuous writer thread drives 3+ new checkpoint seals.
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer_h = rt.handle();
+    let writer_stop = stop.clone();
+    let writer = std::thread::spawn(move || {
+        let mut seq = 0u64;
+        while !writer_stop.load(Ordering::Relaxed) {
+            let key = format!("live-{:02}", seq % 24).into_bytes();
+            let mut val = vec![0u8; 180];
+            val[..8].copy_from_slice(&seq.to_le_bytes());
+            let _ = writer_h
+                .command(
+                    key.clone(),
+                    ShelfCommand::Put {
+                        item: key,
+                        value: val,
+                    },
+                )
+                .wait();
+            seq += 1;
+        }
+        seq
+    });
+
+    for round in 0..3 {
+        let bak = tmp.path().join(format!("bak-{round}"));
+        let dst = tmp.path().join(format!("dst-{round}"));
+        rt.backup(&src, &bak, &BackupOptions::default()).unwrap();
+        restore_dir(&bak, &dst).unwrap();
+
+        let vr = verify_dir(&dst, &VerifyOptions::default()).unwrap();
+        assert!(vr.is_clean(), "round {round}: {}", vr.render_text());
+
+        let restored = Runtime::builder(Shelf::new())
+            .partitions(1)
+            .configure(|cfg| {
+                cfg.snapshot_every = 4;
+                cfg.publish_gap = Duration::from_millis(1);
+                cfg.publish_floor = Duration::from_millis(1);
+                cfg.follower_idle = Duration::from_millis(1);
+                cfg.engine.state_table_bytes = 4 * 1024;
+                cfg.engine.pin_bytes = 0;
+                cfg.disk_state = Some(test_disk_state_config(1024, 4));
+            })
+            .storage(DirStorage::open(&dst).unwrap().segment_size(4096))
+            .start()
+            .unwrap();
+        let rh = restored.handle();
+        for i in 0..24u64 {
+            let key = format!("held-{i:03}").into_bytes();
+            match rh.query(key.clone(), ShelfQuery::Item(key.clone())).wait() {
+                Outcome::Answer {
+                    answer: ShelfAnswer::Value(Some(v)),
+                    ..
+                } => {
+                    let n = u64::from_le_bytes(v[..8].try_into().unwrap());
+                    assert_eq!(n, i + 1, "round {round} held-{i:03}");
+                }
+                other => panic!("round {round} unexpected query for held-{i:03}: {other:?}"),
+            }
+        }
+        let probe = b"post-restore-probe".to_vec();
+        assert!(matches!(
+            rh.command(probe.clone(), ShelfCommand::Bump { item: probe })
+                .wait(),
+            Outcome::Accepted { reply: 0, .. }
+        ));
+        restored.shutdown();
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = writer.join().unwrap();
+
+    // Confirm `src` finishes reclaiming any deferred seals down to <= 2 after live backups return.
+    let final_sweep = Instant::now() + Duration::from_secs(10);
+    while count_files_with_suffix(&state_dir, ".seal") > 2 {
+        assert!(
+            Instant::now() < final_sweep,
+            "src left > 2 seals after live backup returned"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    rt.shutdown();
 }

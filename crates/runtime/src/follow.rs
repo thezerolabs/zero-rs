@@ -2470,33 +2470,39 @@ impl<A: App> PartFollowers<A> {
                     ds.store.set_reader_pins(tables.collect_disk_pins());
 
                     if !waits {
-                        let t0 = shared.clock.now();
-                        let w0 = ds.store.store_bytes_written();
-                        let step_res = ds.store.step();
-                        let t1 = shared.clock.now();
-                        let w1 = ds.store.store_bytes_written();
-                        ds.window_io_ns = ds.window_io_ns.saturating_add(t1.saturating_sub(t0));
-                        ds.window_bytes_moved =
-                            ds.window_bytes_moved.saturating_add(w1.saturating_sub(w0));
-                        match step_res {
-                            Ok(did_work) => {
-                                if did_work {
-                                    progress = true;
-                                    made_clean_progress = true;
-                                    ds.dirty_version = true;
+                        let reclaim_guard = shared.release_hold.try_enter();
+                        if let Err(err) = ds.store.set_reclaim_held(reclaim_guard.is_none()) {
+                            stop_reason = Some(format!("disk state store failed: {err}"));
+                        } else {
+                            let t0 = shared.clock.now();
+                            let w0 = ds.store.store_bytes_written();
+                            let step_res = ds.store.step();
+                            let t1 = shared.clock.now();
+                            let w1 = ds.store.store_bytes_written();
+                            ds.window_io_ns = ds.window_io_ns.saturating_add(t1.saturating_sub(t0));
+                            ds.window_bytes_moved =
+                                ds.window_bytes_moved.saturating_add(w1.saturating_sub(w0));
+                            match step_res {
+                                Ok(did_work) => {
+                                    if did_work {
+                                        progress = true;
+                                        made_clean_progress = true;
+                                        ds.dirty_version = true;
+                                    }
                                 }
-                            }
-                            Err(StoreError::Full(msg)) => {
-                                transient_fail = true;
-                                if !ds.had_sticky_note {
-                                    ds.had_transient_note = true;
-                                    note_update = Some(Some(msg));
+                                Err(StoreError::Full(msg)) => {
+                                    transient_fail = true;
+                                    if !ds.had_sticky_note {
+                                        ds.had_transient_note = true;
+                                        note_update = Some(Some(msg));
+                                    }
                                 }
-                            }
-                            Err(err) => {
-                                stop_reason = Some(format!("disk state store failed: {err}"));
+                                Err(err) => {
+                                    stop_reason = Some(format!("disk state store failed: {err}"));
+                                }
                             }
                         }
+                        drop(reclaim_guard);
                     }
                 }
 
@@ -3287,7 +3293,15 @@ impl<A: App> PartFollowers<A> {
                     // Refresh live reader, loader, and published snapshot pins
                     // before checkpoint seal reclamation can unlink obsolete runs.
                     ds.store.set_reader_pins(tables.collect_disk_pins());
-                    match ds.store.step() {
+                    let reclaim_guard = shared.release_hold.try_enter();
+                    if let Err(err) = ds.store.set_reclaim_held(reclaim_guard.is_none()) {
+                        drop(reclaim_guard);
+                        disk_stop_reason = Some(format!("disk state store failed: {err}"));
+                        break;
+                    }
+                    let step_res = ds.store.step();
+                    drop(reclaim_guard);
+                    match step_res {
                         Ok(true) => {
                             if let Some(seal) = ds.store.levels().kept_seals().last()
                                 && seal.boundary > ds.last_sealed_boundary
