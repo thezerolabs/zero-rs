@@ -110,6 +110,17 @@ enum Ahead {
     Other,
 }
 
+/// What the gateway's checks made of the caller of a `STORE_BLOB` that is
+/// arriving, judged by the request id and the credential at its front.
+#[derive(Debug)]
+enum BlobHead {
+    /// Let through: what they decided, to hand back with the blob.
+    Judged(SharedCredential),
+    /// Refused: the rest of the frame is passed over as it arrives, and the
+    /// request is answered with this once it has all come.
+    Refused(RequestId, Refusal),
+}
+
 /// A subscription the carrier keeps count of.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct Sub {
@@ -136,7 +147,14 @@ struct Sub {
 /// What it holds when it returns, part of a frame that is arriving and
 /// output the client has not taken, is charged to the server's budget that
 /// [`Dispatch`] gives. When that has no room, the client is told
-/// `Overloaded` and the connection closes.
+/// `Overloaded` and the connection closes. Before the blob of a
+/// `STORE_BLOB` that arrives in pieces is kept, the gateway's checks judge
+/// its caller by the request id and credential at its front
+/// ([`Dispatch::judge_head`]): the rest of a frame whose caller they refuse
+/// is read and thrown away, and its request refused when the frame ends. A
+/// `MESSAGE` or a `MESSAGE_BATCH` is judged once it has arrived, so at most
+/// one of them, of up to `max_frame` or `max_batch_frame` bytes, is held
+/// for a caller nobody has judged.
 ///
 /// How long it holds these is bounded too. Output that waits for the
 /// client may stand still for [`WireConfig::write_timeout`], and a frame
@@ -270,6 +288,9 @@ pub struct WireCarrier {
     kept_early: bool,
     /// When the first byte of the frame currently in `decoder` was read.
     frame_at: Option<Nanos>,
+    /// What the checks made of the caller of the `STORE_BLOB` currently in
+    /// `decoder`, once they have judged it at its head.
+    blob_head: Option<BlobHead>,
     /// Output the connection has not taken yet, from `sent` on.
     out: Vec<u8>,
     sent: usize,
@@ -351,6 +372,7 @@ impl WireCarrier {
             kept_at: None,
             kept_early: false,
             frame_at: None,
+            blob_head: None,
             out: Vec::new(),
             sent: 0,
             written: 0,
@@ -543,6 +565,7 @@ impl WireCarrier {
     /// frame that is arriving. If what is left to send still does not fit,
     /// the connection is given up.
     fn charge_held(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
+        self.judge_blob_head(conn, gateway);
         if self.phase == Phase::Done || self.charge.hold(gateway.budget(), self.holds()) {
             return;
         }
@@ -551,6 +574,46 @@ impl WireCarrier {
         if self.phase != Phase::Done && !self.charge.hold(gateway.budget(), self.holds()) {
             self.abandon(conn, SHORT_OF_MEMORY.as_bytes());
         }
+    }
+
+    /// Has the gateway's checks judge the caller of a `STORE_BLOB` whose
+    /// blob is to be kept while the rest of it arrives, by the request id
+    /// and the credential at its front, before any of the blob is kept
+    /// (see [`Dispatch::judge_head`]). Once for a frame, at the end of the
+    /// first turn by which its credential has arrived, which ends at most
+    /// 65,545 bytes into its body. A caller they refuse has what has
+    /// arrived let go and the rest passed over as it comes, and its request
+    /// is refused once the frame has ended, as a frame too large is. What
+    /// they decided of a caller they let through goes with the blob, so
+    /// that the checks of its credential alone judge it once. A blob that
+    /// arrives in one turn is judged once, when it is taken.
+    ///
+    /// While the connection is in early data its frames are not judged at
+    /// their heads: a frame is early data only if it ends in it, as it is
+    /// judged whole, and what early data holds is bounded by the handshake.
+    /// A frame that ends after the handshake is judged at the end of the
+    /// first turn after it.
+    fn judge_blob_head(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch) {
+        if self.blob_head.is_some()
+            || !matches!(self.phase, Phase::Open | Phase::Draining)
+            || conn.in_early_data()
+        {
+            return;
+        }
+        let Some((frame::STORE_BLOB, body)) = self.decoder.arriving() else {
+            return;
+        };
+        let Some((request, credential)) = frame::store_blob_head(body) else {
+            return;
+        };
+        let ask = Message::store_blob(request).with_credential(Bytes::copy_from_slice(credential));
+        self.blob_head = Some(match gateway.judge_head(ask) {
+            Ok(decided) => BlobHead::Judged(decided),
+            Err(refusal) => {
+                self.decoder.pass_over();
+                BlobHead::Refused(request, refusal)
+            }
+        });
     }
 
     /// Sends what is queued, and ends the stream if the carrier is closing
@@ -824,7 +887,7 @@ impl WireCarrier {
                             self.arriving = None;
                             let wire_len = match &item {
                                 Item::Frame(frame) => 1 + frame.body.len(),
-                                Item::Oversize { len, .. } => *len,
+                                Item::Oversize { len, .. } | Item::PassedOver { len } => *len,
                             };
                             gateway.frame_decoded(wire_len);
                             let non_tcp =
@@ -839,7 +902,11 @@ impl WireCarrier {
                                     max,
                                     head,
                                 } => self.on_oversize(kind, len, max, &head, started, gateway, now),
+                                Item::PassedOver { .. } => self.on_passed_over(started, gateway),
                             }
+                            // What was made of a blob's caller is for that
+                            // frame alone.
+                            self.blob_head = None;
                         }
                         Ok(None) => {
                             let moved = offered - input.len();
@@ -958,7 +1025,13 @@ impl WireCarrier {
                 }
                 let mut ask = Message::store_blob(request).with_credential(credential);
                 ask.early = early;
-                match gateway.store_blob(ask, data) {
+                let stored = match self.blob_head.take() {
+                    Some(BlobHead::Judged(mut decided)) => {
+                        gateway.store_blob_shared(ask, data, &mut decided)
+                    }
+                    _ => gateway.store_blob(ask, data),
+                };
+                match stored {
                     Ok(()) => {
                         self.in_flight += 1;
                         self.note_in_flight(request, started);
@@ -1195,6 +1268,20 @@ impl WireCarrier {
         if unsubscribe {
             self.refuse_ending(request, refusal, started, gateway);
         } else if !self.refuse_id_in_use(request, started, gateway) {
+            self.refuse(request, refusal, started);
+        }
+    }
+
+    /// Answers a `STORE_BLOB` whose caller the checks refused at its head,
+    /// now that the rest of it has been passed over.
+    fn on_passed_over(&mut self, started: Nanos, gateway: &mut dyn Dispatch) {
+        self.idle_at = None;
+        self.first_frame = false;
+        let Some(BlobHead::Refused(request, refusal)) = self.blob_head.take() else {
+            return;
+        };
+        self.sent(request);
+        if !self.refuse_id_in_use(request, started, gateway) {
             self.refuse(request, refusal, started);
         }
     }

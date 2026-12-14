@@ -179,6 +179,14 @@ check lets any client hold bodies up to `connection_share`, so on a public
 listener with no credential check also set `max_connections_per_address` and
 lower `connection_share`, as below.
 
+A native connection judges the caller of a `STORE_BLOB` that arrives in pieces
+the same way, by the request id and credential at the front of the frame,
+before it keeps the blob; a caller the checks refuse holds none of it. A
+`MESSAGE` or a `MESSAGE_BATCH` is judged when it has all arrived, so a caller
+nobody has judged holds at most one frame on each native connection:
+`WireConfig::max_frame` (`1 MiB + 16 KiB`) or `max_batch_frame`
+(`4 MiB + 64 B`), charged as it arrives.
+
 Output a client has not taken is charged too, and is kept only while the
 client takes it fast enough. The minimum rate (`H2Config::min_rate`, `1,024 B/s`
 by default, and the same for HTTP/3) is raised for a connection that holds

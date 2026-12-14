@@ -952,6 +952,12 @@ pub(crate) enum Item {
         /// The first bytes of its body, up to 12.
         head: Bytes,
     },
+    /// A frame the receiver chose to pass over while it arrived (see
+    /// [`FrameDecoder::pass_over`]), which has now all come.
+    PassedOver {
+        /// Its length.
+        len: usize,
+    },
 }
 
 /// A frame the decoder discards as it arrives.
@@ -962,8 +968,10 @@ struct Skip {
     /// Its length.
     len: usize,
     /// The limit it is over, if it is too large; `None` for a frame of a
-    /// type that may be skipped.
+    /// type that may be skipped, or one passed over.
     over: Option<usize>,
+    /// Passed over by the receiver as it arrived.
+    passed: bool,
     /// The first bytes of its body, of a frame that is too large.
     head: [u8; OVERSIZE_HEAD],
     head_len: usize,
@@ -1072,6 +1080,9 @@ impl FrameDecoder {
                 self.failed = Some(error.clone());
                 Err(error)
             }
+            // Only a frame the receiver passed over, with
+            // `pass_over`, which reads with `decode_item`.
+            Some(Item::PassedOver { .. }) => self.decode(input),
         }
     }
 
@@ -1126,6 +1137,9 @@ impl FrameDecoder {
         let skip = self.skip.take()?;
         self.have = 0;
         let kind = self.header[4];
+        if skip.passed {
+            return Some(Item::PassedOver { len: skip.len });
+        }
         Some(match skip.over {
             None => Item::Frame(Frame {
                 kind,
@@ -1172,6 +1186,7 @@ impl FrameDecoder {
                     left: len - 1,
                     len,
                     over: (len > max).then_some(max),
+                    passed: false,
                     head: [0; OVERSIZE_HEAD],
                     head_len: 0,
                 });
@@ -1219,6 +1234,35 @@ impl FrameDecoder {
     /// stream ends now, the frame was cut short.
     pub fn is_mid_frame(&self) -> bool {
         self.have != 0
+    }
+
+    /// The type of the frame whose body is being kept as it arrives, and
+    /// what has arrived of the body: `None` between frames, while a header
+    /// is arriving, and for a frame that is being discarded.
+    pub(crate) fn arriving(&self) -> Option<(u8, &[u8])> {
+        (self.have == HEADER_LEN && self.skip.is_none() && self.failed.is_none())
+            .then(|| (self.header[4], &self.body[..]))
+    }
+
+    /// Lets go of what has arrived of the frame whose body is being kept,
+    /// and discards the rest of it as it arrives, as a frame too large is
+    /// discarded. Once it has all come, [`decode_item`](Self::decode_item)
+    /// returns [`Item::PassedOver`]. Does nothing where no body is being
+    /// kept.
+    pub(crate) fn pass_over(&mut self) {
+        if self.arriving().is_none() {
+            return;
+        }
+        let left = self.need - self.body.len();
+        self.body = Vec::new();
+        self.skip = Some(Skip {
+            left,
+            len: self.need + 1,
+            over: None,
+            passed: true,
+            head: [0; OVERSIZE_HEAD],
+            head_len: 0,
+        });
     }
 
     /// How many bytes of an unfinished frame the decoder holds.
@@ -1365,6 +1409,16 @@ impl ClientFrame {
             kind => Err(FrameError::UnknownType(kind)),
         }
     }
+}
+
+/// The request id and the credential at the front of the body of a
+/// `STORE_BLOB`, once `body`, what has arrived of it, holds them.
+pub(crate) fn store_blob_head(body: &[u8]) -> Option<(RequestId, &[u8])> {
+    if body.len() < 10 {
+        return None;
+    }
+    let end = 10 + u16_at(body, 8);
+    (body.len() >= end).then(|| (u64_at(body, 0), &body[10..end]))
 }
 
 /// Checks the layout of the body of a `MESSAGE_BATCH` against `limits`, and

@@ -645,6 +645,13 @@ checks see it as a command named `zr.blob.store` or a query named
 `zr.blob.load`. A blob is stored whole or not at all, and is never stored
 from early data.
 
+A server may judge the caller of a `STORE_BLOB` by its request id and
+credential, which come first, before it keeps the blob. Where its checks
+refuse the caller, the rest of the frame is read and thrown away as it
+arrives, and the request is refused when the frame ends, as if the whole
+frame had been read. The client sees what it would see either way: one
+refusal for the request, after the frame.
+
 ### 7.6 Partition-affine connections (`ATTACH` and `ATTACHED`)
 
 When both the client's hello and the server's hello name `CAP_AFFINE` (bit 2,

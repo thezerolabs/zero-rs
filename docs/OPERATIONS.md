@@ -287,7 +287,9 @@ A request body that arrives in pieces is kept only for a caller the
 gateway's `Authenticate`, `Tenant` and `Authorize` checks let through by the
 request's head. A caller they refuse there is answered at once (401 for a
 missing credential), holds none of the body, and is counted in
-`zr_gateway_refused_total{reason="checks"}`. With no such check installed,
+`zr_gateway_refused_total{reason="checks"}`. The same holds for the blob of a
+native `STORE_BLOB`, judged by its request id and credential: the rest of the
+frame is read and thrown away, and the request refused when the frame ends. With no such check installed,
 any client may hold bodies up to `connection_share`: on a public listener,
 also set `max_connections_per_address`.
 

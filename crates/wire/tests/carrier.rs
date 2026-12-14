@@ -17,9 +17,9 @@ use zr_core::{
 use zr_gateway::message::Promised;
 use zr_gateway::testing::{MemConn, Recorder};
 use zr_gateway::{
-    BLOB_LOAD, BLOB_STORE, Backend, Budget, Carrier, Checks, CloseReason, ConnEvent, ConnInfo,
-    ConnState, Connection, Gateway, Kind, Limits, Message, Outbound, Read, Reply, RequestId,
-    StreamError, StreamId, StreamKind,
+    BLOB_LOAD, BLOB_STORE, Backend, Budget, Carrier, Check, CheckCtx, Checks, CloseReason,
+    ConnEvent, ConnInfo, ConnState, Connection, Gateway, Kind, Limits, Message, Outbound, Read,
+    Reply, RequestId, Slot, StreamError, StreamId, StreamKind, Verdict,
 };
 
 const SECOND: Nanos = 1_000_000_000;
@@ -2715,6 +2715,179 @@ fn in_a_batch_sent_as_early_data_what_is_not_safe_to_repeat_is_refused_on_its_ow
         refused,
         vec![(1, RefusalCode::TooEarly), (4, RefusalCode::TooEarly)]
     );
+}
+
+/// Knows a caller by its credential, and refuses one that sent none, as an
+/// authentication check does. Counts the messages it is given, and notes
+/// whether any was marked as early data.
+#[derive(Clone, Default)]
+struct Credentialed(
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+);
+
+impl Credentialed {
+    fn count(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn saw_early(&self) -> bool {
+        self.1.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl Check for Credentialed {
+    fn name(&self) -> &'static str {
+        "credentialed"
+    }
+
+    fn check(&mut self, message: &mut Message, _: &CheckCtx<'_>) -> Verdict {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if message.early {
+            self.1.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if message.credential.is_empty() {
+            return Verdict::Refuse(Refusal::new(RefusalCode::Unauthorized, "who are you?"));
+        }
+        message.principal = message.credential.clone();
+        Verdict::Pass
+    }
+
+    fn credential_only(&self) -> bool {
+        true
+    }
+}
+
+/// A carrier in front of a gateway whose checks know callers by their
+/// credentials, under a budget that counts what the carrier holds.
+struct Judging {
+    client: MemConn,
+    server: MemConn,
+    carrier: WireCarrier,
+    gateway: Gateway<Takes>,
+    state: ConnState,
+    budget: Budget,
+    check: Credentialed,
+}
+
+impl Judging {
+    fn open() -> Judging {
+        let (client, server) = MemConn::pair_single();
+        let budget = Budget::new(1 << 30);
+        let check = Credentialed::default();
+        let checks = Checks::new().with(Slot::Authenticate, Box::new(check.clone()));
+        let mut judging = Judging {
+            client,
+            server,
+            carrier: WireCarrier::new(WireConfig::default()),
+            gateway: Gateway::new(Takes::default(), checks, Limits::default())
+                .with_budget(budget.clone()),
+            state: ConnState::new(ConnInfo::memory(1)),
+            budget,
+            check,
+        };
+        judging.write(&PREFACE);
+        judging
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        self.client.write_all(S, bytes);
+        self.carrier.drive(
+            &mut self.server,
+            &mut self.gateway.conn(&mut self.state),
+            SECOND,
+        );
+    }
+
+    /// What the client was sent since the last read, in order.
+    fn events(&mut self) -> Vec<ClientEvent> {
+        let (bytes, _) = self.client.read_available(S).expect("read failed");
+        let mut decoder = FrameDecoder::new(Direction::ToClient, FrameLimits::default());
+        let mut input = &bytes[..];
+        let mut events = Vec::new();
+        while let Some(got) = decoder.decode(&mut input).expect("a bad frame") {
+            events_of(got, &FrameLimits::default(), &mut events);
+        }
+        events
+    }
+}
+
+/// A `STORE_BLOB` of 4 MiB under `credential`, and how much of it to send
+/// at a time: less than the in-memory connection takes at once.
+fn blob_in_pieces(credential: &[u8]) -> (Vec<u8>, usize) {
+    let mut bytes = Vec::new();
+    frame::put_store_blob(&mut bytes, 7, credential, &vec![b'x'; 4 << 20], usize::MAX).unwrap();
+    (bytes, 32 << 10)
+}
+
+#[test]
+fn the_caller_of_a_blob_that_arrives_in_pieces_is_judged_before_any_of_the_blob_is_kept() {
+    let mut j = Judging::open();
+    let (bytes, piece) = blob_in_pieces(b"");
+    // None of the blob of a caller the checks refuse is kept, however
+    // much of it comes.
+    for part in bytes.chunks(piece) {
+        j.write(part);
+        assert!(j.budget.used() < 1024, "{} bytes held", j.budget.used());
+    }
+    // It is refused once it has all come, and nothing reached the backend.
+    let refused: Vec<(RequestId, RefusalCode)> = j
+        .events()
+        .into_iter()
+        .map(|event| match event {
+            ClientEvent::Outbound(Outbound {
+                request,
+                reply: Reply::Refused(refusal),
+                ..
+            }) => (request, refusal.code),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(refused, vec![(7, RefusalCode::Unauthorized)]);
+    assert_eq!(j.carrier.in_flight(), 0);
+    assert_eq!(j.budget.used(), 0);
+    // The connection goes on.
+    j.write(&ping_frame(b"after"));
+    assert_eq!(j.events(), vec![pong(b"after")]);
+}
+
+#[test]
+fn the_caller_of_a_blob_that_arrives_in_pieces_is_judged_once() {
+    let mut j = Judging::open();
+    let (bytes, piece) = blob_in_pieces(b"alice");
+    let mut parts = bytes.chunks(piece);
+    j.write(parts.next().unwrap());
+    // A caller the checks let through has its blob kept, and charged.
+    assert!(j.budget.used() >= piece - 64);
+    for part in parts {
+        j.write(part);
+    }
+    assert_eq!(j.events(), vec![]);
+    assert_eq!(j.carrier.in_flight(), 1);
+    assert_eq!(j.budget.used(), 0);
+    // The check that looks at the credential alone ran once for it.
+    assert_eq!(j.check.count(), 1);
+}
+
+#[test]
+fn a_blob_that_begins_in_early_data_is_judged_by_its_head_once_the_handshake_is_through() {
+    let mut j = Judging::open();
+    let (bytes, piece) = blob_in_pieces(b"alice");
+    // Less than the early data a handshake takes.
+    let mut parts = bytes.chunks(piece / 4);
+    j.client.set_early(true);
+    j.write(parts.next().unwrap());
+    // The frame ends after the handshake, so it is not early data, and its
+    // caller is not judged as if it were.
+    assert_eq!(j.check.count(), 0);
+    j.client.set_early(false);
+    for part in parts {
+        j.write(part);
+    }
+    assert_eq!(j.events(), vec![]);
+    assert_eq!(j.carrier.in_flight(), 1);
+    assert_eq!(j.check.count(), 1);
+    assert!(!j.check.saw_early());
 }
 
 #[test]
