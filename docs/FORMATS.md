@@ -257,20 +257,26 @@ or the group code (`crates/cluster`, through the area given to
 | 84..88 | u32 | `incarnation` | placed; no code writes it yet. By every pair that sets the log view, whoever writes it (a new primary, a backup that takes the view, a replica that recovers): the incarnation of the replica's own log at its head, which goes down when a truncate cut an incarnation entry. A record for the operator and for builds without the code: the replica never reads it back to decide | replica | refuses the start when not 0 |
 | 88..96 | u64 | `incarnation_at`: when the incarnation was decided, in milliseconds since the Unix epoch by the wall clock; 0 = never | placed; no code writes it yet. With `incarnation`, in the same pair: the decision time of the log's incarnation at its head. Never read back to decide. It is the decision time of `incarnation` (84..88), written with it as one pair. Carried unchanged while `incarnation` moves on, it would be stale, and fields written as one pair belong in one area class | replica | refuses the start when not 0 |
 | 96..2048 | 1,952 | the rest of the area that must be understood: zero, no field yet | never yet | | refuses the start when a byte is set |
-| 2048..2192 | 144 | the give-up record (below) | placed; no code writes it yet. By the pair of a view change in which the replica gives up its view for a reason the store gives | replica, for the store | carries it unchanged |
+| 2048..2060 | 12 | the wire versions of the replica's group: magic `ZRWV`, the lowest version it takes (`u16`), the version it sends (`u16`), and a CRC-32C of those 8 bytes; zero when none is recorded, which means 1 and 1 | by a pair, at a step of a rolling upgrade (`Superblock::write_wire_versions`, from `crates/cluster`) | replica | carries it unchanged |
+| 2060..2192 | 132 | zero, no field yet | never yet | | carries it unchanged |
 | 2192..2208 | 16 | the secret of a replica's log in segments: magic `ZRSS`, the secret (`u64`), and a CRC-32C of those 12 bytes; zero when none is recorded | once, at the first start of a replica whose log in segments holds nothing yet, before its first segment is written: by a pair into a superblock that is trusted (D-L5A-2); into one that is not, or none, as on a replica started without a format, by making it again at generation 0 with the record, so that a start still does not trust it (D-L5B-4); and the same ways at a start that reads the secret from a segment header and finds none recorded, as after the superblock was made again under a written log or on a log 0.3.1 wrote (D-L5B-4) | group code | carries it unchanged; a build without it reads the secret from the segment headers alone |
-| 2208..4092 | 1,884 | the rest of the carried area: zero, no field yet | never yet | | carries it unchanged |
+| 2208..2352 | 144 | the give-up record (below) | placed; no code writes it yet. By the pair of a view change in which the replica gives up its view for a reason the store gives | replica, for the store | carries it unchanged |
+| 2352..4092 | 1,740 | the rest of the carried area: zero, no field yet | never yet | | carries it unchanged |
 | 4092..4096 | u32 | CRC-32C of 0..4092 and then 4096 to the end of the file | at every write | wal | |
 | 4096..4096+L | L | the group area, which the wal does not read | by a pair given one | group code | `open` refuses it; `open_with_area` hands it up whole |
 | 4096+L..the end of the file | 8,192 − L, and the zeros to the end of the file | zero | never | wal | refuses the start when a byte is set |
 
-The give-up record: 2048..2056 the view of the newest batch in the
+The give-up record: 2208..2216 the view of the newest batch in the
 replica's log when it last gave up its view for being behind, 0 for never;
-2056..2064 the view in which it last gave up for damage, 0 for never; 2064
-the number of ids used in the list, 0 to 15; 2065 flags, bit 0 when more
+2216..2224 the view in which it last gave up for damage, 0 for never; 2224
+the number of ids used in the list, 0 to 15; 2225 flags, bit 0 when more
 damaged files were given up for than the list holds, the other bits 0;
-2066..2072 zero; 2072..2192 the list, 15 u64 ids of the damaged files
-given up for.
+2226..2232 zero; 2232..2352 the list, 15 u64 ids of the damaged files
+given up for. It was placed at 2048..2192 before, over the place the wire
+versions took first in the code; since no code writes it, no superblock
+holds it there, and it takes the next free place (D-L5B-6). No two records
+the code writes overlap: the wire versions at 2048..2060 and the secret at
+2192..2208.
 
 **Whole.** A copy is whole when its file is one of those four lengths, its
 magic says version 4, its CRC matches and its generation is of its file's

@@ -62,8 +62,9 @@ const WIRE_VERSIONS_MAGIC: [u8; 4] = *b"ZRWV";
 /// `active_wire_ver` + 4-byte CRC-32C.
 const WIRE_VERSIONS_LEN: usize = 12;
 /// Where the record of the secret of a replica's log in segments lies in
-/// the carried area (bytes 2192..2208 of a copy), after the give-up record
-/// placed at 2048..2192 (D-L5A-2).
+/// the carried area (bytes 2192..2208 of a copy, D-L5A-2), after the wire
+/// versions at 2048..2060. The give-up record, which no code writes yet, is
+/// placed after it, at 2208..2352 (D-L5B-6).
 const SEGMENT_SECRET_AT: usize = 2192 - CARRIED_AT;
 /// Magic prefix of the record of the secret of a replica's log in segments.
 const SEGMENT_SECRET_MAGIC: [u8; 4] = *b"ZRSS";
@@ -2182,6 +2183,54 @@ mod tests {
                 Superblock::record_untrusted_segment_secret(disk.dir(dir), secret),
                 Err(LogError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists
             ));
+        }
+    }
+
+    #[test]
+    fn the_carried_records_lie_where_the_format_says_and_do_not_overlap() {
+        let disk = zr_io::SimDisk::new(10, zr_io::SimClock::new(0));
+        let state = SuperblockState {
+            cluster_id: 11,
+            partition: 3,
+            view: 1,
+            voted_view: 1,
+            ..SuperblockState::default()
+        };
+        Superblock::format(disk.dir("sb"), &state, StoreKind::Segments).unwrap();
+        // Every record the code writes, and a group area, the longest.
+        let mut sb = Superblock::open_with_area(disk.dir("sb")).unwrap();
+        let secret = LogSecret::new(0x1234_5678_9abc_def0);
+        sb.set_segment_secret(secret);
+        let versions = SuperblockWireVersions::new(1, 2).unwrap();
+        sb.write_wire_versions(versions).unwrap();
+        let area = vec![0x5a; GROUP_AREA_MAX];
+        sb.begin_write(&state, Some(&area)).unwrap();
+        while sb.write_step().unwrap().is_none() {}
+        drop(sb);
+        for name in NAMES {
+            let b = disk.read_file("sb", name).unwrap();
+            // The fixed fields end at 96; zero to the carried area.
+            assert!(b[96..2048].iter().all(|&x| x == 0), "{name}: 96..2048");
+            assert_eq!(
+                SuperblockWireVersions::decode_from_carried(&b[2048..2060]),
+                Some(versions),
+                "{name}"
+            );
+            assert!(b[2060..2192].iter().all(|&x| x == 0), "{name}: 2060..2192");
+            assert!(
+                decode_segment_secret(&b[CARRIED_AT..CRC_AT]) == Some(secret),
+                "{name}"
+            );
+            assert_eq!(&b[2192..2196], b"ZRSS", "{name}");
+            // The place of the give-up record, and the rest, hold nothing.
+            assert!(
+                b[2208..CRC_AT].iter().all(|&x| x == 0),
+                "{name}: 2208..4092"
+            );
+            assert!(
+                b[AREA_AT..AREA_AT + area.len()] == area[..],
+                "{name}: the area"
+            );
         }
     }
 

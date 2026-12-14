@@ -976,7 +976,7 @@ it gives up its view once for that damaged `FileId`.
    for `behind` (> `store_lag_max + pipeline` or reaching `l0_hard`) or
    `damage` (past `repair_max`), **at most once per cause** and never when alone
    or when every heard peer already led since the newest batch's view. Persisted
-   in superblock format 4 (bytes `2048..2192`: `behind_view: u64`,
+   in superblock format 4 (bytes `2208..2352`, placed and not yet written: `behind_view: u64`,
    `damage_view: u64`, `damage_count: u8`, `flags: u8`, 6 zero bytes,
    `damage_files: [u64; 15]`) inside the existing two-copy `start_view_change`
    write.
