@@ -1401,7 +1401,10 @@ repairs any file. Checks `partitions` metadata (printing routing fingerprint,
 never the raw seed), single-node WAL segments (formats `1`, `2`, `3`, and `5`
 kind `0`/`1`, pooled `.pool` spares, headers, batch padding, trailing zeros,
 chain links, `closed`, `settle`, blank prepared above gap), snapshots (`.snap`,
-`.tmp`, `.unsynced`), replicated format-4 superblocks (single- vs both-copy,
+`.tmp`, `.unsynced`), disk-backed table stores (`p<NNNN>/state` checkpoint
+`.seal`/`.intent` companion pairs, sealed and unsealed `.run` files, `.tmp`, and
+standing `.damage` marks, accepting an intact disk-state seal as covering a
+released WAL prefix), replicated format-4 superblocks (single- vs both-copy,
 `superblock.unsynced`, `superblock.new`, legacy `1`–`3` and unsupported `> 4`),
 replica logs (`.frame`, refusing legacy `.batch`, flagging `.part`, validating
 two-copy `doubt.mark`, and inspecting `.rseg` + `park/`), views (base v1/v2,
@@ -1422,12 +1425,16 @@ zr-ctl backup /var/lib/zero-rs/data /var/backups/zero-rs/2026-12-07
   `--view`.
 - Copies embedded or explicitly passed `--view` directories (single newest
   generation per view) **before** partition logs, then copies each partition's
-  **newest intact snapshot** (skipping `.unsynced` or damaged snapshots) and all
-  WAL segments currently retained on the node (preserving segments below the
-  newest snapshot still needed by lagging views, sinks, or older snapshots) or
-  replica `.frame` batches covering that snapshot onward, and finally copies
-  embedded or `--blobs` directories. Refuses if any mapped view's checkpoint is
-  ahead of its partition's copied log end or behind its copied log start.
+  **newest intact snapshot** (skipping `.unsynced` or damaged snapshots), up to
+  two intact `p<NNNN>/state` sealed checkpoints (`.intent`, `.seal`, and their
+  referenced `.run` files, omitting node-local `state-device` and transient
+  `exports/`, `incoming/`, `*.tmp`, and `*.damage` entries), and all WAL
+  segments currently retained on the node (preserving segments below the newest
+  snapshot or disk-state seal still needed by lagging views, sinks, or older
+  checkpoints) or replica `.frame` batches covering that snapshot onward, and
+  finally copies embedded or `--blobs` directories. Refuses if any mapped view's
+  checkpoint is ahead of its partition's copied log end or behind its copied log
+  start.
 - Syncs every copied file and subdirectory, writes streamed SHA-256 digests into
   `manifest.tmp` (`ZRBK 1` plain-text format ending with a self-checksum line),
   atomically renames to `manifest`, and syncs `<DST>` and newly created parent
@@ -1438,8 +1445,10 @@ zr-ctl backup /var/lib/zero-rs/data /var/backups/zero-rs/2026-12-07
 - **Preferred (in-process):** call `Runtime::backup(src, dst, &opts)` or
   `Handle::backup(src, dst, &opts)`. Both automatically acquire a `ReleaseHold`
   (`Runtime::hold_release()` / `Handle::hold_release()`), pausing single-node
-  follower retention (`PartFollowers::release`) and replicated group disk-thread
-  releases (`DiskOp::Release`) while draining any release already in flight.
+  follower retention (`PartFollowers::release`), deferring `DiskStore`
+  checkpoint seal/intent/run file unlinking (`p<NNNN>/state`) without stalling
+  flushes or merges, and pausing replicated group disk-thread releases
+  (`DiskOp::Release`) while draining any release already in flight.
 - **External CLI:**
   ```sh
   zr-ctl backup --live /var/lib/zero-rs/data /var/backups/zero-rs/live-copy
@@ -1468,8 +1477,11 @@ zr-ctl verify /var/lib/zero-rs/data.new
 - Refuses a non-empty `<DST>` or overlapping `<BACKUP>` / `<DST>`.
 - Validates `manifest` size (`<= 64 MiB`), strict line grammar, and
   self-checksum; rejects symlinks and unsafe paths before writing to `<DST>`.
-- Verifies exact byte length and SHA-256 for every file while streaming, syncs
-  every file, verifies `partitions` metadata matches the manifest.
+- Verifies exact byte length and SHA-256 for every file while streaming
+  (including `p<NNNN>/state` `.intent`, `.seal`, and `.run` files recorded in
+  `ZRBK 1`), syncs every file, verifies `partitions` metadata matches the
+  manifest. Node-local `state-device` is recreated automatically when a
+  `disk_state` runtime starts on `<DST>`.
 - **Superblock resealing:** for every restored `p<NNNN>/replica/meta`, `restore`
   writes both `superblock` and `superblock.1` with `recovering = true`,
   `view = 0`, `voted_view = 0`, `commit_lsn = base`, and
