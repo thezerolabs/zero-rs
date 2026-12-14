@@ -42,7 +42,9 @@ use zr_state::ns_migration::{
     reclaim_dropped_sealed_runs, seal_namespace_key_scopes,
 };
 use zr_state::prefix_index::PrefixKey;
-use zr_state::sealed_block::{BlockSealer, SealedRunImage};
+use zr_state::sealed_block::{
+    BlockScope, BlockSealError, BlockSealer, SealedRunError, SealedRunImage,
+};
 use zr_state::timer_wheel::{
     DiskTimerWheel, DrainReport, TimerBudgetConfig, TimerRecord, TimerWheelConfig,
 };
@@ -862,6 +864,13 @@ impl<S: StateStore> NamespacePartition<S> {
     ///
     /// Because export is a pure read, it stays permitted even while the
     /// cluster-wide read-only fence is active.
+    ///
+    /// A registered sealed run whose name, as [`Self::seal_namespace_runs`]
+    /// names its files, says another scope than the one read from the run,
+    /// when either is of `namespace_id`, refuses the export with
+    /// [`BlockSealError::ScopeMismatch`]: a whole run file of another scope
+    /// under the same id would otherwise leave the rows of the run it
+    /// replaced out of the snapshot.
     pub fn export_namespace(
         &mut self,
         namespace_id: NamespaceId,
@@ -869,6 +878,25 @@ impl<S: StateStore> NamespacePartition<S> {
         sealer: Option<&dyn BlockSealer>,
     ) -> Result<NamespaceSnapshot, PartitionMigrationError> {
         self.fence.check_read(namespace_id)?;
+        // The scope of a run is read from its file; only its name says which
+        // scope the file is to hold. A run of another scope under the name
+        // would be exported as its own scope's, and the rows of the run it
+        // replaced left out without an error.
+        for (name, image) in &self.sealed_runs {
+            if let Some(named) = sealed_run_scope(name)
+                && named != image.scope
+                && (named.namespace_id == namespace_id || image.scope.namespace_id == namespace_id)
+            {
+                return Err(PartitionMigrationError::Migration(
+                    NamespaceMigrationError::SealedRun(SealedRunError::Seal(
+                        BlockSealError::ScopeMismatch {
+                            expected: named,
+                            found: image.scope,
+                        },
+                    )),
+                ));
+            }
+        }
         let cutover_lsn = self.current_lsn();
         let hlc_ts = self.hlc.tick(now_ms.saturating_mul(1_000));
         let sealed_refs: Vec<&SealedRunImage> =
@@ -1014,12 +1042,7 @@ impl<S: StateStore> NamespacePartition<S> {
 
         let mut names = Vec::with_capacity(images.len());
         for image in images {
-            let name = format!(
-                "ns_{:032x}_scope_{:032x}_{:016x}.srun",
-                namespace_id.get(),
-                image.scope.key_scope.get(),
-                image.id.get()
-            );
+            let name = sealed_run_name(image.scope, image.id);
             if let Some(d) = dir {
                 image
                     .write_to_dir(d, &name)
@@ -1249,6 +1272,36 @@ pub fn migrate_namespace<Src: StateStore, Dst: StateStore>(
         reclaim_report,
         target_sealed_runs,
     })
+}
+
+/// The inventory name of the sealed run `id` of `scope`, as
+/// [`NamespacePartition::seal_namespace_runs`] names its files:
+/// `ns_<namespace>_scope_<key scope>_<id>.srun`, in hexadecimal digits.
+fn sealed_run_name(scope: BlockScope, id: FileId) -> String {
+    format!(
+        "ns_{:032x}_scope_{:032x}_{:016x}.srun",
+        scope.namespace_id.get(),
+        scope.key_scope.get(),
+        id.get()
+    )
+}
+
+/// The scope an inventory name made by [`sealed_run_name`] says its run
+/// holds; `None` for a name made otherwise.
+fn sealed_run_scope(name: &str) -> Option<BlockScope> {
+    let rest = name.strip_prefix("ns_")?.strip_suffix(".srun")?;
+    let (namespace, rest) = rest.split_once("_scope_")?;
+    let (key_scope, id) = rest.split_once('_')?;
+    let hex = |digits: &str, len: usize| {
+        (digits.len() == len && digits.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| u128::from_str_radix(digits, 16).ok())
+            .flatten()
+    };
+    hex(id, 16)?;
+    Some(BlockScope::new(
+        NamespaceId::new(hex(namespace, 32)?),
+        KeyScopeId::new(hex(key_scope, 32)?),
+    ))
 }
 
 #[cfg(test)]
@@ -1503,6 +1556,57 @@ mod tests {
         builder
             .finish_sealed(BlockScope::new(ns, scope), sealer)
             .unwrap()
+    }
+
+    #[test]
+    fn a_namespace_export_refuses_a_sealed_run_whose_name_says_another_scope() {
+        let sealer = TestSealer;
+        let ns_a = NamespaceId::new(1);
+        let ns_b = NamespaceId::new(2);
+        let scope = KeyScopeId::new(7);
+        // The runs of every namespace are numbered from 0: the same id.
+        let run_a = build_sealed_run(ns_a, scope, 5, b"a-key", b"a-value", &sealer);
+        let run_b = build_sealed_run(ns_b, scope, 5, b"b-key", b"b-value", &sealer);
+        assert_eq!(run_a.id, run_b.id);
+        let name_a = sealed_run_name(run_a.scope, run_a.id);
+        assert_eq!(sealed_run_scope(&name_a), Some(run_a.scope));
+
+        // B's whole run file found under A's name.
+        let mut cell = make_partition(1);
+        cell.register_sealed_run(name_a.clone(), run_b.clone())
+            .unwrap();
+        let refused = cell.export_namespace(ns_a, 1_000, Some(&sealer));
+        assert!(
+            matches!(
+                refused,
+                Err(PartitionMigrationError::Migration(
+                    NamespaceMigrationError::SealedRun(SealedRunError::Seal(
+                        BlockSealError::ScopeMismatch { expected, found }
+                    ))
+                )) if expected == run_a.scope && found == run_b.scope
+            ),
+            "{refused:?}"
+        );
+        // And B's export refuses it too: the run is not the one its name says.
+        assert!(cell.export_namespace(ns_b, 1_000, Some(&sealer)).is_err());
+
+        // A's own run under its name exports its rows.
+        let mut cell = make_partition(1);
+        cell.register_sealed_run(name_a, run_a).unwrap();
+        let snapshot = cell.export_namespace(ns_a, 1_000, Some(&sealer)).unwrap();
+        let rows: Vec<(&[u8], &[u8])> = snapshot
+            .chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                NamespaceSnapshotChunk::KeyScopeData { key, value, .. } => {
+                    Some((key.as_slice(), value.as_slice()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rows, vec![(&b"a-key"[..], &b"a-value"[..])]);
+        // A name made otherwise says nothing of the scope.
+        assert_eq!(sealed_run_scope("a-run.srun"), None);
     }
 
     #[test]
