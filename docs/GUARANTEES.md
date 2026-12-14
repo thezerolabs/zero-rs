@@ -170,7 +170,9 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   thread, and only once it is durable, under either durability.
 - **The application may refuse a subscription or move its start.**
   `App::admit` runs on the partition thread, in order with commands, for
-  every subscribe and resume. With `Admit::Refuse` the client gets the
+  every subscribe and resume that names its caller (the principal its
+  connection authenticated as); one made without a caller is not put to it.
+  With `Admit::Refuse` the client gets the
   application's own refusal in place of `Subscribed`; with `Admit::From` the
   subscription resumes after the position the application names instead of
   the one asked for (D592).

@@ -567,8 +567,9 @@ pub struct LinkConfig {
     /// the connection or stopping the node. On non-Linux systems any non-zero
     /// value is a no-op counted in [`LinkStats::busy_poll_unset`].
     pub busy_poll_us: u32,
-    /// RDMA peer-link settings (`auto` by default; stays on TCP with zero
-    /// extra threads or mapped memory when no usable hardware device is found).
+    /// RDMA peer-link settings (off by default, D591; under `Auto` it stays on
+    /// TCP with zero extra threads or mapped memory when no usable hardware
+    /// device is found).
     pub rdma: RdmaConfig,
 }
 
