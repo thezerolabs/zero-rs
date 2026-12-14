@@ -179,6 +179,18 @@ check lets any client hold bodies up to `connection_share`, so on a public
 listener with no credential check also set `max_connections_per_address` and
 lower `connection_share`, as below.
 
+Output a client has not taken is charged too, and is kept only while the
+client takes it fast enough. The minimum rate (`H2Config::min_rate`, `1,024 B/s`
+by default, and the same for HTTP/3) is raised for a connection that holds
+more: what it holds must be able to drain within `H2Config::drain_time` and
+`H3Config::drain_time` (`600 s` by default), so a client owed `16 MiB` must
+take about `28 KB/s` of it at first, and one that holds a whole `128 MiB`
+share about `224 KB/s`. A client slower than that is given up after about one
+stall timeout (`30 s`). So a slow reader holds `S` bytes for at most about
+`30 s` while `S > min_rate × drain_time` (about `600 KiB`), and the last
+`600 KiB` for at most `drain_time`. Raise `drain_time` for clients that must
+fetch large responses over slow links; `0` turns the raise off.
+
 What is not charged is bounded per connection: one header block arriving at a
 time, at most `H2Config::max_header_block_size` (`64 KiB`) on HTTP/2, and the
 part of a packet the TCP reader holds (`64 KiB`). HTTP/3 charges the part of a

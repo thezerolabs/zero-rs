@@ -260,6 +260,41 @@ fn a_client_that_takes_a_response_at_the_minimum_rate_is_not_cut_off() {
 }
 
 #[test]
+fn a_client_that_takes_a_large_response_at_the_minimum_rate_is_reset_within_twice_the_time_for_a_stalled_stream()
+ {
+    // 3 MB could not drain within ten minutes at 1,024 bytes a second: the
+    // client has to take it faster than that.
+    let budget = Budget::new(4 << 20);
+    let mut s = Session::open_with(
+        H2Config::default(),
+        Script::new(Answer::Hold),
+        &[(setting::INITIAL_WINDOW_SIZE, 0)],
+    );
+    s.gateway.budget = budget.clone();
+    let before = budget.used();
+    s.grant(0, 4 << 20);
+    s.get(1, "/");
+    s.reply(vec![whole(1, 3_000_000)]);
+    assert_eq!(s.exchange(1).status(), 200);
+    assert!(budget.used() >= before + 3_000_000);
+
+    let start = s.now;
+    while !all_reset(&s, &[1]) {
+        assert!(
+            s.now < start + 2 * GRACE,
+            "the stream is still open after twice the time for a stalled stream"
+        );
+        s.grant(1, 1_024);
+        s.advance(SECOND);
+    }
+    let got = s.exchange(1);
+    assert_eq!(got.reset, Some(code::CANCEL));
+    assert!(!got.ended);
+    assert_eq!(budget.used(), before);
+    s.expect_alive();
+}
+
+#[test]
 fn a_client_that_takes_a_response_at_half_the_minimum_rate_is_reset_within_twice_the_time_for_a_stalled_stream()
  {
     let (mut s, budget) = no_room();

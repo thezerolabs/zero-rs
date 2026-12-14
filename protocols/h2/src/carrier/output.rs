@@ -431,6 +431,13 @@ impl<H: HttpHandler> H2Carrier<H> {
     /// Makes frames of what the streams have to send, and writes what the
     /// connection takes. Returns false if the connection failed.
     pub(super) fn send(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch) -> bool {
+        // The more the connection holds, the faster its client has to take
+        // it: what it holds must be able to drain within the drain time.
+        self.out_rate = Pace::rate_to_drain(
+            self.config.min_rate,
+            gateway.budget().used(),
+            self.config.drain_time,
+        );
         loop {
             // The streams take turns, one frame each, so that none waits
             // behind the whole of another's response.
@@ -472,9 +479,10 @@ impl<H: HttpHandler> H2Carrier<H> {
                 && !pace.expired(self.now)
             {
                 // What the connection took buys the time it is worth at the
-                // minimum rate, and nothing once the time has run out.
+                // rate output is owed at, and nothing once the time has run
+                // out.
                 let grace = self.config.write_timeout;
-                pace.moved(self.now, taken, self.config.min_rate, grace);
+                pace.moved(self.now, taken, self.out_rate, grace);
             }
             if self.out_pos == self.out.len() {
                 self.out.clear();
@@ -581,7 +589,7 @@ impl<H: HttpHandler> H2Carrier<H> {
     fn send_frame(&mut self, id: u32) {
         let now = self.now;
         let grace = self.config.stream_timeout;
-        let min_rate = self.config.min_rate;
+        let min_rate = self.out_rate;
         let Some(stream) = self.streams.get_mut(&id) else {
             return;
         };

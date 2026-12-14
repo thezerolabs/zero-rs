@@ -1656,7 +1656,15 @@ impl<H: HttpHandler> H3Carrier<H> {
                 if (wrote > 0 || told) && !pace.expired(self.now) {
                     let moved = self.written - x.mark;
                     let grace = self.config.request_idle_timeout;
-                    pace.moved(self.now, moved as usize, self.min_rate, grace);
+                    // The more the connection holds, the faster its client
+                    // has to take it: what it holds must be able to drain
+                    // within the drain time.
+                    let rate = Pace::rate_to_drain(
+                        self.min_rate,
+                        gateway.budget().used(),
+                        self.config.drain_time,
+                    );
+                    pace.moved(self.now, moved as usize, rate, grace);
                     x.mark = self.written;
                 }
                 Some(pace)

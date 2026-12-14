@@ -805,7 +805,7 @@ Source root: `protocols/h2/src/lib.rs` (11 public items).
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
 | `H2Carrier` | struct | opaque | opaque struct (private fields) |
-| `H2Config` | struct | frozen | config/options struct (18 pub fields); construct via `Default`/`new` |
+| `H2Config` | struct | frozen | config/options struct (19 pub fields); construct via `Default`/`new` |
 | `hpack::DEFAULT_TABLE_SIZE` | const | — | constant |
 | `hpack::DecodeError` | enum | frozen | error enum (9 variants) |
 | `hpack::Decoder` | struct | opaque | opaque struct (private fields) |
@@ -823,7 +823,7 @@ Source root: `protocols/h3/src/lib.rs` (70 public items).
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
 | `H3Carrier` | struct | opaque | opaque struct (private fields) |
-| `H3Config` | struct | frozen | config/options struct (5 pub fields); construct via `Default`/`new` |
+| `H3Config` | struct | frozen | config/options struct (6 pub fields); construct via `Default`/`new` |
 | `error::ConnectionError` | struct | frozen | fixed value struct (2 pub fields) |
 | `error::H3_CLOSED_CRITICAL_STREAM` | const | — | constant |
 | `error::H3_CONNECT_ERROR` | const | — | constant |

@@ -7,6 +7,7 @@ mod support;
 
 use support::*;
 use zero_rs_h3::error::*;
+use zero_rs_h3::frame;
 use zr_core::Nanos;
 use zr_gateway::{Budget, Carrier, StreamId};
 
@@ -192,6 +193,86 @@ fn a_client_that_takes_a_response_at_the_minimum_rate_is_not_cut_off() {
     h.client.set_window(64 * 1024);
     assert_eq!(h.reply(stream).body, pattern(200_000));
     assert_eq!(budget.used(), 0);
+    h.expect_open();
+}
+
+#[test]
+fn a_client_that_takes_a_large_response_at_the_minimum_rate_is_reset_within_twice_the_time_for_a_stalled_stream()
+ {
+    // 3 MB could not drain within ten minutes at 1,024 bytes a second: the
+    // client has to take it faster than that.
+    let (mut h, budget) = budgeted();
+    h.client.set_window(1_024);
+    let stream = h.send(&get("/big?n=3000000"));
+    assert!(budget.used() >= 2_900_000);
+    let start = h.now;
+    while !reset(&mut h, stream) {
+        assert!(
+            h.now < start + 2 * GRACE,
+            "the stream is still open after twice the time for a stalled stream"
+        );
+        h.advance(SECOND);
+        h.take(stream, 1_024);
+        h.drive();
+    }
+    assert_eq!(h.resets(stream), [H3_REQUEST_CANCELLED]);
+    assert_eq!(budget.used(), 0);
+    h.expect_open();
+}
+
+/// Begins an upload on a new stream of `h`: a head that declares 50,000
+/// bytes of content, and 40,000 of them.
+fn begin_upload(h: &mut Harness) -> StreamId {
+    let mut bytes = request("POST", "/hello", &[("content-length", "50000")]);
+    bytes.extend(int(frame::DATA));
+    bytes.extend(int(50_000));
+    bytes.extend([b'x'; 40_000]);
+    h.begin(&bytes)
+}
+
+#[test]
+fn an_upload_the_budget_has_no_room_for_finds_room_once_clients_that_take_their_output_at_the_minimum_rate_are_given_up()
+ {
+    // Two clients owed 1.5 MB each, which they take at the minimum rate,
+    // hold the budget between them.
+    let budget = Budget::new(3_020_000);
+    let mut slow: Vec<(Harness, StreamId)> = (0..2)
+        .map(|_| {
+            let mut h = Harness::new();
+            h.gateway.budget = budget.clone();
+            h.client.set_window(1_024);
+            let stream = h.send(&get("/big?n=1500000"));
+            (h, stream)
+        })
+        .collect();
+    assert!(budget.used() >= 2_990_000);
+
+    // A further client's upload finds no room for now.
+    let mut h = Harness::new();
+    h.gateway.budget = budget.clone();
+    let upload = begin_upload(&mut h);
+    let inbox = h.read(upload);
+    assert_eq!(message(&inbox.bytes).status, 503);
+
+    // Within twice the time for a stalled stream the slow clients are given
+    // up, and then an upload fits.
+    let start = slow[0].0.now;
+    while !slow.iter_mut().all(|(h, stream)| reset(h, *stream)) {
+        assert!(
+            slow[0].0.now < start + 2 * GRACE,
+            "the slow clients still hold the budget after twice the time for a stalled stream"
+        );
+        for (h, stream) in &mut slow {
+            h.advance(SECOND);
+            h.take(*stream, 1_024);
+            h.drive();
+        }
+    }
+    assert_eq!(budget.used(), 0);
+    let upload = begin_upload(&mut h);
+    let inbox = h.read(upload);
+    assert!(inbox.bytes.is_empty(), "{:?}", message(&inbox.bytes));
+    assert!(budget.used() >= 40_000);
     h.expect_open();
 }
 

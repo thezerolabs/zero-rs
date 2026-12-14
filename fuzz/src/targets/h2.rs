@@ -111,6 +111,7 @@ fn config(input: &mut Input<'_>, small: bool) -> H2Config {
         stream_timeout: 2 * SECOND,
         write_timeout: 3 * SECOND,
         min_rate: 1024,
+        drain_time: 20 * SECOND,
         alt_svc: Some(String::from("h3=\":443\"; ma=60")),
     }
 }

@@ -83,7 +83,10 @@
 //! * Output that waits, whole responses and the carrier's own answers
 //!   included, is held to the same minimum rate as a request: it is given
 //!   [`H3Config::request_idle_timeout`], and what the connection writes on
-//!   request streams buys more at the rate. Output that runs out of time has
+//!   request streams buys more at the rate. Where what the connection holds
+//!   could not drain at that rate within [`H3Config::drain_time`], output is
+//!   owed at the rate that would drain it in that time: the more it holds,
+//!   the faster the client has to take it. Output that runs out of time has
 //!   its stream reset with `H3_REQUEST_CANCELLED`, and the handler is told
 //!   through `stream_closed`.
 //! * What a stream holds when the carrier stops reading or writing it, the
@@ -193,7 +196,7 @@
 //!   written, and the stream is finished.
 //! * A whole response is not counted against
 //!   [`H3Config::max_pending_output`]: the handler chose its size. It waits
-//!   for as long as the client takes it at the minimum rate.
+//!   for as long as the client takes it at the rate output is owed at.
 //! * The client's `SETTINGS_MAX_FIELD_SECTION_SIZE` is recorded, and can be
 //!   read with [`H3Carrier::peer_settings`], but responses are not measured
 //!   against it.

@@ -44,12 +44,26 @@ pub struct H3Config {
     /// long has passed a request is answered 408 and output is given up. A
     /// time too far ahead to count, such as `Nanos::MAX`, means no limit.
     pub request_idle_timeout: Nanos,
+    /// The time in which what the connection holds for its client must be
+    /// able to drain at the client's pace, in nanoseconds. Output waits only
+    /// for a client that takes it at least at the rate that would drain all
+    /// the connection holds in this time, counted as its share of the
+    /// server's budget counts it, or at the minimum rate where that is more
+    /// ([`Pace::rate_to_drain`](zr_gateway::Pace::rate_to_drain)). So a
+    /// client that holds a large backlog at the minimum rate is given up
+    /// after about [`request_idle_timeout`](H3Config::request_idle_timeout),
+    /// not after the backlog's length at that rate. At the default, a client
+    /// owed 16 MiB has to take about 28 KB a second of it at first, and one
+    /// owed less than 600 KiB only the minimum rate. Zero asks for nothing
+    /// beyond the minimum rate.
+    pub drain_time: Nanos,
 }
 
 impl Default for H3Config {
     /// Field sections of 64 KiB, 1 MiB of pending output, 128 request
-    /// streams, all of which may hold a partial request, and 30 seconds for
-    /// a request to make progress.
+    /// streams, all of which may hold a partial request, 30 seconds for a
+    /// request to make progress and ten minutes for what the connection
+    /// holds to drain.
     fn default() -> H3Config {
         H3Config {
             max_field_section_size: 64 * 1024,
@@ -57,6 +71,7 @@ impl Default for H3Config {
             max_request_streams: 128,
             max_partial_requests: 128,
             request_idle_timeout: 30 * SECOND,
+            drain_time: 600 * SECOND,
         }
     }
 }
@@ -73,5 +88,6 @@ mod tests {
         assert_eq!(config.max_request_streams, 128);
         assert_eq!(config.max_partial_requests, 128);
         assert_eq!(config.request_idle_timeout, 30_000_000_000);
+        assert_eq!(config.drain_time, 600_000_000_000);
     }
 }

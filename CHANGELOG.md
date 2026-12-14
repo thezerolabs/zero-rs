@@ -38,6 +38,14 @@
 - **An MQTT session that is not kept counts against the memory budget (`zero-rs-mqtt`, D-L4-1):** the client identifier of a clean session, up to the 65,535 bytes MQTT allows, and the filters of its subscriptions are now charged to the connection's share of `ServerConfig::memory_budget` while the connection lives; a CONNECT that finds no room is answered with return code 3, and a connection whose subscriptions find none is closed.
 - **An affine pipeline keeps what it reads within the client's queue limits (`zero-rs-client`, D-L4-2):** `AffinePipeline::send`, waiting for room, now fails with `io::ErrorKind::WouldBlock` once as many replies and pushes wait to be received, across the connections and what the pipeline kept, as `AffineClient::set_max_queued` or `set_max_queued_bytes` allows, instead of keeping every reply and push it reads; the caller receives and sends again.
 - **Callers are judged before their request bodies are kept (`zero-rs-gateway`, `zero-rs-http`, `zero-rs-h1`, `zero-rs-h2`, `zero-rs-h3`, `zero-rs-web`, `zero-rs-server`, D-L4-3):** before a body that arrives in pieces is kept, or a client that waits is sent `100 Continue`, the gateway's size limits and its `Authenticate`, `Tenant` and `Authorize` checks now judge the caller by the message the plain binding makes of the head of `POST /c`, `/q`, `/s` and `/blobs`; a caller they refuse is answered at once, 401 for a missing credential, and none of its body is kept. A request whose body arrives with its head is judged once, as before. The plain binding no longer reads a body for any other request: one that comes with a body is answered 413. Added `Dispatch::judge_head`, `HttpBinding::head_caller` and `HttpHandler::holding_body`, each with a default.
+- **Output a client takes slowly must drain within a bounded time (`zero-rs-h2`, `zero-rs-h3`, `zero-rs-gateway`, D-L4-4):** output that waits for a client is now owed at the rate that would drain everything the connection holds within `H2Config::drain_time` or `H3Config::drain_time` (600 s by default), when that is more than the minimum rate; a client that holds a large backlog at the minimum rate is given up after about one stall timeout instead of after `held / min_rate` seconds. `0` asks only for the minimum rate. Added `Pace::rate_to_drain`.
+
+#### Breaking API changes
+
+- **`zero-rs-h2`:**
+  - `zero-rs-h2::H2Config` gained `drain_time`.
+- **`zero-rs-h3`:**
+  - `zero-rs-h3::H3Config` gained `drain_time`.
 
 ## 0.3.1 — 2026-12-09
 

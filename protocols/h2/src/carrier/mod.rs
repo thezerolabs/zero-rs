@@ -437,6 +437,10 @@ pub struct H2Carrier<H: HttpHandler> {
     /// and when it is given up on. Only bytes that the connection takes
     /// move it, at the minimum rate.
     stall: Option<Pace>,
+    /// The rate output is owed at, in bytes a second: the minimum rate, or
+    /// more where what the connection holds could not drain at it within
+    /// [`H2Config::drain_time`]. Set as each round of sending begins.
+    out_rate: u32,
     /// No stream's deadline is earlier than this.
     scan_at: Option<Nanos>,
 
@@ -461,6 +465,7 @@ impl<H: HttpHandler> H2Carrier<H> {
         config.stream_timeout = config.stream_timeout.max(1);
         config.write_timeout = config.write_timeout.max(1);
         let decoder = hpack::Decoder::new(DEFAULT_TABLE_SIZE, config.max_header_list_size as usize);
+        let out_rate = config.min_rate;
         H2Carrier {
             handler,
             config,
@@ -515,6 +520,7 @@ impl<H: HttpHandler> H2Carrier<H> {
             idle_deadline: None,
             drain_deadline: None,
             stall: None,
+            out_rate,
             scan_at: None,
             scratch: Vec::new(),
             date: None,

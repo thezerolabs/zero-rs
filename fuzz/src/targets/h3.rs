@@ -86,6 +86,7 @@ fn config(input: &mut Input<'_>, small: bool) -> H3Config {
         max_request_streams: 1 + usize::from(input.byte() % 8),
         max_partial_requests: 1 + usize::from(input.byte() % 8),
         request_idle_timeout: 2 * SECOND,
+        drain_time: 20 * SECOND,
     }
 }
 

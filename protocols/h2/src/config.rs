@@ -161,6 +161,19 @@ pub struct H2Config {
     /// Zero asks for no rate, and then any byte that moves starts the time
     /// again, as it did before there was a rate.
     pub min_rate: u32,
+    /// The time in which what the connection holds for its client must be
+    /// able to drain at the client's pace, in nanoseconds. Output waits only
+    /// for a client that takes it at least at the rate that would drain all
+    /// the connection holds in this time, counted as its share of the
+    /// server's budget counts it, or at [`min_rate`](H2Config::min_rate)
+    /// where that is more ([`Pace::rate_to_drain`](zr_gateway::Pace::rate_to_drain)).
+    /// So a client that holds a large backlog at the minimum rate is given
+    /// up after about [`stream_timeout`](H2Config::stream_timeout), not
+    /// after the backlog's length at that rate. At the default, a client
+    /// owed 16 MiB has to take about 28 KB a second of it at first, and one
+    /// owed less than 600 KiB only the minimum rate. Zero asks for nothing
+    /// beyond the minimum rate.
+    pub drain_time: Nanos,
     /// If set, sent as an `alt-svc` header field with every response, which
     /// is how clients learn that HTTP/3 is available. For example
     /// `h3=":443"; ma=86400`.
@@ -174,8 +187,9 @@ impl Default for H2Config {
     /// stream, 1,000 resets in 30 seconds, 128 queued PING and 32 queued
     /// SETTINGS acknowledgements, 16 empty frames in a row, 10 seconds for
     /// the handshake, 60 seconds idle, 30 seconds for a stalled stream, 30
-    /// seconds for stalled output, a minimum rate of 1,024 bytes a second
-    /// and no `alt-svc`.
+    /// seconds for stalled output, a minimum rate of 1,024 bytes a second,
+    /// ten minutes for what the connection holds to drain and no
+    /// `alt-svc`.
     fn default() -> H2Config {
         H2Config {
             max_concurrent_streams: 128,
@@ -195,6 +209,7 @@ impl Default for H2Config {
             stream_timeout: 30 * SECOND,
             write_timeout: 30 * SECOND,
             min_rate: 1024,
+            drain_time: 600 * SECOND,
             alt_svc: None,
         }
     }

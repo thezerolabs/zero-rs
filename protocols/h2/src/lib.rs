@@ -63,7 +63,10 @@
 //!   [`H2Config::min_rate`], or sends a request body more slowly than
 //!   that, is treated as one that moves none: bytes that move push a
 //!   deadline on only by the time they are worth at that rate, and a frame
-//!   that carries none of a response or a body pushes on none.
+//!   that carries none of a response or a body pushes on none. Output is
+//!   owed at a higher rate where what the connection holds could not drain
+//!   at the minimum rate within [`H2Config::drain_time`]: the more it
+//!   holds, the faster the client has to take it.
 //! * What a stream holds for the client is charged to the server's budget
 //!   that [`Dispatch`](zr_gateway::Dispatch) gives: the head of a request
 //!   whose body is still to come, from its header block on, counted by

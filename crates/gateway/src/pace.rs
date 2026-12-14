@@ -37,7 +37,8 @@ const SECOND: u128 = 1_000_000_000;
 /// - when it starts to wait, [`Pace::start`] with the timeout it has
 ///   today as `grace`;
 /// - each time bytes moved, [`Pace::moved`] with how many, the protocol's
-///   minimum rate and the same `grace`;
+///   minimum rate and the same `grace`; for output, the rate
+///   [`Pace::rate_to_drain`] asks for what the connection holds;
 /// - in `drive`, give the client up once [`Pace::expired`];
 /// - report [`Pace::deadline`] from `next_timeout`;
 /// - when nothing is owed any more, drop the pace, and start a new one the
@@ -93,6 +94,38 @@ impl Pace {
             Nanos::try_from(nanos).unwrap_or(Nanos::MAX)
         };
         self.deadline = self.deadline.saturating_add(worth).min(latest);
+    }
+
+    /// The rate, in bytes a second, at which a client must take the `held`
+    /// bytes kept for it for them to drain within `drain` nanoseconds:
+    /// `held / drain`, rounded up, and never less than `min_rate`. A
+    /// carrier passes it to [`Pace::moved`] in place of `min_rate` for
+    /// output it holds, so that the more it holds, the faster the client
+    /// must take it: a client at `min_rate` cannot keep a large backlog
+    /// for `held / min_rate` seconds, and is given up after about `grace`
+    /// once it holds more than `min_rate` is worth in `drain`.
+    ///
+    /// A `min_rate` of zero asks for no rate and is returned as it is, and
+    /// so is `min_rate` where `drain` is zero, which asks for none of this.
+    ///
+    /// ```
+    /// use zero_rs_gateway::Pace;
+    ///
+    /// const SECOND: u64 = 1_000_000_000;
+    /// // 16 MiB to drain in ten minutes asks for about 28 KB a second.
+    /// assert_eq!(Pace::rate_to_drain(1024, 16 << 20, 600 * SECOND), 27_963);
+    /// // A little held asks for the minimum rate.
+    /// assert_eq!(Pace::rate_to_drain(1024, 4096, 600 * SECOND), 1024);
+    /// assert_eq!(Pace::rate_to_drain(1024, 16 << 20, 0), 1024);
+    /// assert_eq!(Pace::rate_to_drain(0, 16 << 20, 600 * SECOND), 0);
+    /// ```
+    pub fn rate_to_drain(min_rate: u32, held: usize, drain: Nanos) -> u32 {
+        if min_rate == 0 || drain == 0 {
+            return min_rate;
+        }
+        // At most 2^64 bytes by 10^9: well inside 128 bits.
+        let rate = (held as u128 * SECOND).div_ceil(u128::from(drain));
+        u32::try_from(rate).unwrap_or(u32::MAX).max(min_rate)
     }
 
     /// Whether the deadline has come.
