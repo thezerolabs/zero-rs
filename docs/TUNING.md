@@ -319,8 +319,10 @@ store kind from the superblock when reopened.
 
 A new log in segments is sealed under a secret drawn at random at its first
 start, unless `GroupConfig::with_segment_secret` gives one. The secret is
-recorded in the superblock before the first segment is written, and in
-every segment header. A log written by 0.3.1 keeps the secret it was
+recorded in the superblock before the first segment is written, on a
+replica started without a format or whose superblock was made again too,
+and in every segment header; a start that finds it in a header and not in
+the superblock records it there (D-L5B-4). A log written by 0.3.1 keeps the secret it was
 written with, which 0.3.1 derived from the cluster id, the partition and
 the routing key. To give such a log a random secret, rebuild the replica
 from its peers on an empty directory, one replica at a time

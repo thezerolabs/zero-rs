@@ -607,7 +607,8 @@ impl GroupConfig {
     /// where it records one. Otherwise, where no segment holds a byte, the
     /// log is new: its secret is the one [`Self::with_segment_secret`] gives,
     /// or one drawn at random, and it is recorded in the superblock, both
-    /// copies synced, before any segment is sealed under it. Otherwise the
+    /// copies synced, before any segment is sealed under it, in a superblock
+    /// a start does not trust too (D-L5B-4). Otherwise the
     /// log was written by 0.3.1, which recorded no secret, and its secret is
     /// the one it was written with: the one `with_segment_secret` gives, or
     /// the one 0.3.1 derived from the cluster, the partition and the routing
@@ -4262,7 +4263,7 @@ fn read_segment_head(file: &dyn File) -> io::Result<Option<[u8; 64]>> {
 
 /// Recovers the segment [`Shape`] from the earliest intact `.rseg` header in
 /// `log` matching `cluster_id`, returning `None` when no intact segment exists.
-fn probe_existing_shape(log: &dyn Dir, cluster_id: u64) -> io::Result<Option<Shape>> {
+fn probe_existing_shape(log: &dyn Dir, cluster_id: u64) -> io::Result<Option<(Shape, LogSecret)>> {
     let mut segs: Vec<(u64, String)> = log
         .list()?
         .into_iter()
@@ -4283,7 +4284,7 @@ fn probe_existing_shape(log: &dyn Dir, cluster_id: u64) -> io::Result<Option<Sha
             && let Ok(units) = u32::try_from(header.size / u64::from(unit))
             && let Some(shape) = Shape::new(unit, units, secret, cluster_id)
         {
-            return Ok(Some(shape));
+            return Ok(Some((shape, secret)));
         }
     }
     Ok(None)
@@ -4320,36 +4321,40 @@ fn segments_hold_bytes(log: &dyn Dir) -> io::Result<bool> {
 }
 
 /// Records `secret`, the secret of a new log in segments, in the superblock
-/// in `meta`, both copies synced (D-L5A-2). Only a superblock that is
-/// trusted is written: one made again, or with no whole copy, is left to
-/// the store, and the secret is then kept in the segment headers alone.
+/// in `meta`, both copies synced (D-L5A-2). A superblock that a start does not
+/// trust, or none at all, as on a replica started without a format, is made
+/// again at generation 0 holding the record and naming the store as
+/// segments, as the store would make it: a start still does not trust it,
+/// and the replica still recovers from its peers, but every start opens the
+/// log in segments under `secret` (D-L5B-4).
 fn record_segment_secret(
     partition: PartitionId,
     meta: &Arc<dyn Dir>,
     secret: LogSecret,
 ) -> Result<(), RuntimeError> {
     let log_err = |error: LogError| RuntimeError::Log { partition, error };
-    if !BatchStore::formatted(&**meta).map_err(|e| log_err(LogError::Io(e)))? {
-        return Ok(());
+    if BatchStore::formatted(&**meta).map_err(|e| log_err(LogError::Io(e)))? {
+        match Superblock::open_with_area(meta.clone()) {
+            Ok(mut sb) if sb.trusted() => {
+                sb.set_segment_secret(secret);
+                let state = *sb.state();
+                sb.write(&state).map_err(log_err)?;
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(LogError::Io(e)) => return Err(log_err(LogError::Io(e))),
+            // No copy is whole: the store would make it again.
+            Err(_) => {}
+        }
     }
-    let mut sb = match Superblock::open_with_area(meta.clone()) {
-        Ok(sb) => sb,
-        Err(LogError::Io(e)) => return Err(log_err(LogError::Io(e))),
-        Err(_) => return Ok(()),
-    };
-    if !sb.trusted() {
-        return Ok(());
-    }
-    sb.set_segment_secret(secret);
-    let state = *sb.state();
-    sb.write(&state).map_err(log_err)?;
-    Ok(())
+    Superblock::record_untrusted_segment_secret(meta.clone(), secret).map_err(log_err)
 }
 
 /// Decides whether `dirs` should be opened with [`SegmentStore`] (`true`) or
 /// [`BatchStore`] (`false`) without mutating on-disk state, preferring the
 /// active superblock copy's recorded store kind and falling back to log
-/// directory file names only when no active superblock copy is readable.
+/// directory file names only when no active superblock copy is readable or
+/// the one read was made again, at generation 0.
 fn detect_store_kind(
     dirs: &crate::storage::ReplicaDirs,
     default_segments: bool,
@@ -4358,7 +4363,11 @@ fn detect_store_kind(
         return Ok(default_segments);
     }
     let report = verify_superblock(&*dirs.meta)?;
-    if let Some((_, _, _, store)) = report.active {
+    // A copy at generation 0 was made again, naming batch files until its
+    // first write whatever the log holds: the log's files say (D-L5B-4).
+    if let Some((_, generation, _, store)) = report.active
+        && generation > 0
+    {
         return Ok(store == StoreKind::Segments);
     }
     let names = dirs.log.list()?;
@@ -10442,7 +10451,19 @@ fn boot_partition_store(
             dirs.log.clone()
         };
         let shape = match probe_existing_shape(&*dirs.log, group.cluster_id).map_err(io)? {
-            Some(shape) => shape,
+            Some((shape, secret)) => {
+                // A superblock that records no secret, as one made again or
+                // one 0.3.1 wrote, records the one the headers say before
+                // the store opens it, so that a start that later loses every
+                // header opens the log under it (D-L5B-4).
+                if read_superblock_segment_secret(&*dirs.meta)
+                    .map_err(io)?
+                    .is_none()
+                {
+                    record_segment_secret(partition, &dirs.meta, secret)?;
+                }
+                shape
+            }
             None => {
                 // The size is checked before a secret is drawn and recorded.
                 group.segment_shape(partition, &*log_dir, LogSecret::PUBLIC)?;
@@ -16530,50 +16551,186 @@ mod tests {
         assert!(header_secret(&*dirs.log) == Some(secret));
     }
 
+    /// Starts the replica in `dirs` without a format, as one rebuilt from its
+    /// peers, on a superblock a start does not trust; appends batches 1 to 3;
+    /// loses every segment header; and checks that each start after opens
+    /// the log under the secret it was sealed with and finds every batch.
+    fn a_new_log_opens_under_its_secret_where_no_superblock_is_trusted(
+        name: &str,
+        dirs: &crate::storage::ReplicaDirs,
+    ) {
+        let seed = RoutingSeed::from_bytes([4; 16]);
+        let group = on_segments(seed);
+        let derived = legacy_segment_secret(9, 0, seed);
+        let tally = Arc::new(AtomicDiskStats::default());
+        let mut active = boot_active(&group, dirs, false, &tally);
+        assert!(active.boot.superblock.is_none(), "{name}: trusted");
+        append_through(&mut active.store, &tally, 1, 3, 0);
+        drop(active);
+        let secret = header_secret(&*dirs.log).unwrap();
+        assert!(secret != derived, "{name}: the derived secret");
+        assert!(
+            read_superblock_segment_secret(&*dirs.meta).unwrap() == Some(secret),
+            "{name}: not recorded"
+        );
+
+        // With every header lost, a start opens the log in segments under
+        // the secret recorded, not under the one derived for a log 0.3.1
+        // wrote, and finds every batch, as often as it starts.
+        lose_segment_headers(&*dirs.log);
+        for _ in 0..2 {
+            assert!(
+                group.segment_secret_at_start(0, dirs).unwrap() == secret,
+                "{name}: not the log's secret"
+            );
+            let active = boot_active(&group, dirs, false, &tally);
+            assert!(active.boot.superblock.is_none(), "{name}: trusted");
+            assert_eq!(whole(&active.boot), [1, 2, 3], "{name}");
+        }
+    }
+
+    #[test]
+    fn a_new_log_on_a_replica_started_without_a_format_records_its_secret() {
+        let disk = quick_disk(44);
+        let dirs = replica_dirs(&disk, "unformatted");
+        a_new_log_opens_under_its_secret_where_no_superblock_is_trusted("unformatted", &dirs);
+    }
+
+    #[test]
+    fn a_new_log_on_a_replica_whose_superblock_was_made_again_records_its_secret() {
+        let disk = quick_disk(46);
+        let dirs = replica_dirs(&disk, "remade");
+        // Formatted, then both copies of its superblock damaged, with nothing
+        // in its log: a start makes the superblock again.
+        SegmentStore::format(&*dirs.log, dirs.meta.clone(), 9, 0).unwrap();
+        for file in [SUPERBLOCK_NAME, SUPERBLOCK_TWIN_NAME] {
+            let mut file = dirs.meta.open(file).unwrap();
+            file.write_at(100, &[0xff; 8]).unwrap();
+            file.sync().unwrap();
+        }
+        a_new_log_opens_under_its_secret_where_no_superblock_is_trusted("remade", &dirs);
+    }
+
+    /// Damages both copies of the superblock in `meta`.
+    fn damage_superblock(meta: &dyn Dir) {
+        for file in [SUPERBLOCK_NAME, SUPERBLOCK_TWIN_NAME] {
+            let mut file = meta.open(file).unwrap();
+            file.write_at(100, &[0xff; 8]).unwrap();
+            file.sync().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_log_in_segments_whose_superblock_is_made_again_records_its_secret_again() {
+        let group = on_segments(RoutingSeed::from_bytes([6; 16]));
+        let disk = quick_disk(47);
+        let dirs = replica_dirs(&disk, "a");
+        let tally = Arc::new(AtomicDiskStats::default());
+        let mut active = boot_active(&group, &dirs, true, &tally);
+        append_through(&mut active.store, &tally, 1, 3, 0);
+        drop(active);
+        let secret = header_secret(&*dirs.log).unwrap();
+
+        // Both copies lost: a start makes the superblock again, and takes the
+        // secret from the segment headers.
+        damage_superblock(&*dirs.meta);
+        let active = boot_active(&group, &dirs, false, &tally);
+        assert!(active.boot.superblock.is_none(), "trusted");
+        assert_eq!(whole(&active.boot), [1, 2, 3]);
+        drop(active);
+        assert!(
+            read_superblock_segment_secret(&*dirs.meta).unwrap() == Some(secret),
+            "not recorded again"
+        );
+
+        // A start before the superblock is next written opens the log in
+        // segments, and with every header lost too, under the secret.
+        let active = boot_active(&group, &dirs, false, &tally);
+        assert_eq!(whole(&active.boot), [1, 2, 3], "started again");
+        drop(active);
+        lose_segment_headers(&*dirs.log);
+        let active = boot_active(&group, &dirs, false, &tally);
+        assert_eq!(whole(&active.boot), [1, 2, 3], "headers lost");
+    }
+
+    #[test]
+    fn a_superblock_made_again_does_not_decide_the_store_of_a_log() {
+        let group = on_segments(RoutingSeed::from_bytes([8; 16]));
+        let disk = quick_disk(48);
+        let dirs = replica_dirs(&disk, "a");
+        let tally = Arc::new(AtomicDiskStats::default());
+        let mut active = boot_active(&group, &dirs, true, &tally);
+        append_through(&mut active.store, &tally, 1, 1, 0);
+        drop(active);
+        // Made again as the store makes it, before its next write: at
+        // generation 0, naming batch files.
+        damage_superblock(&*dirs.meta);
+        drop(Superblock::remake(dirs.meta.clone()).unwrap());
+        let report = verify_superblock(&*dirs.meta).unwrap();
+        assert!(matches!(
+            report.active,
+            Some((_, 0, _, StoreKind::BatchFiles))
+        ));
+        // The log's files say which store it is.
+        assert!(detect_store_kind(&dirs, false).unwrap());
+        assert!(detect_store_kind(&dirs, true).unwrap());
+    }
+
     #[test]
     fn a_log_in_segments_written_by_0_3_1_opens_under_the_secret_it_was_written_with() {
         let seed = RoutingSeed::from_bytes([5; 16]);
         let group = on_segments(seed);
         let derived = legacy_segment_secret(9, 0, seed);
         let disk = quick_disk(43);
-        let dirs = replica_dirs(&disk, "a");
         let tally = Arc::new(AtomicDiskStats::default());
         // Written as 0.3.1 wrote it: formatted, its first segment sealed
         // under the secret derived from the cluster, the partition and the
         // routing seed, and no secret recorded in the superblock.
-        SegmentStore::format(&*dirs.log, dirs.meta.clone(), 9, 0).unwrap();
-        let shape = group.segment_shape(0, &*dirs.log, derived).unwrap();
-        let (store, _, _) = SegmentStore::boot_with_config(
-            dirs.log.clone(),
-            dirs.meta.clone(),
-            shape,
-            group.segment_config(),
-        )
-        .unwrap();
-        let mut store = ReplicaLogStore::Segments {
-            store: Box::new(store),
-            group_appends: true,
+        let written_by_0_3_1 = |name: &str| {
+            let dirs = replica_dirs(&disk, name);
+            SegmentStore::format(&*dirs.log, dirs.meta.clone(), 9, 0).unwrap();
+            let shape = group.segment_shape(0, &*dirs.log, derived).unwrap();
+            let (store, _, _) = SegmentStore::boot_with_config(
+                dirs.log.clone(),
+                dirs.meta.clone(),
+                shape,
+                group.segment_config(),
+            )
+            .unwrap();
+            let mut store = ReplicaLogStore::Segments {
+                store: Box::new(store),
+                group_appends: true,
+            };
+            let parent = append_through(&mut store, &tally, 1, 2, 0);
+            drop(store);
+            assert!(
+                read_superblock_segment_secret(&*dirs.meta)
+                    .unwrap()
+                    .is_none()
+            );
+            (dirs, parent)
         };
-        let parent = append_through(&mut store, &tally, 1, 2, 0);
-        drop(store);
-        assert!(
-            read_superblock_segment_secret(&*dirs.meta)
-                .unwrap()
-                .is_none()
-        );
 
         // A start of this build finds its batches and appends after them
-        // under the same secret.
+        // under the same secret, which it records from the headers
+        // (D-L5B-4).
+        let (dirs, parent) = written_by_0_3_1("a");
         let mut active = boot_active(&group, &dirs, false, &tally);
         assert_eq!(whole(&active.boot), [1, 2]);
         append_through(&mut active.store, &tally, 3, 3, parent);
         drop(active);
         assert!(header_secret(&*dirs.log) == Some(derived));
-
-        // With no header left to read and no secret recorded, a start opens
-        // it under the secret 0.3.1 derived.
+        assert!(read_superblock_segment_secret(&*dirs.meta).unwrap() == Some(derived));
         lose_segment_headers(&*dirs.log);
         let active = boot_active(&group, &dirs, false, &tally);
         assert_eq!(whole(&active.boot), [1, 2, 3]);
+
+        // With no header left to read and no secret recorded, as when the
+        // headers were lost before a start of this build, a start opens it
+        // under the secret 0.3.1 derived.
+        let (dirs, _) = written_by_0_3_1("b");
+        lose_segment_headers(&*dirs.log);
+        let active = boot_active(&group, &dirs, false, &tally);
+        assert_eq!(whole(&active.boot), [1, 2]);
     }
 }

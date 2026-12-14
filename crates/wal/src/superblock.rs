@@ -1283,6 +1283,48 @@ impl Superblock {
         self.next_segment_secret = Some(secret);
     }
 
+    /// Records `secret` as the secret of the replica's log in segments in a
+    /// superblock that a start does not trust: one made again at generation
+    /// 0, one no copy of which is whole, or none at all. It is made again at
+    /// generation 0 holding the record, naming the store as
+    /// [`StoreKind::Segments`], and what else the copy taken held, under the
+    /// mark, as an open makes a new one: a start still does not trust it, so
+    /// the replica still recovers from its peers, but it opens the log in
+    /// segments under `secret`, and every write after it carries the record. What an open refuses is refused as
+    /// by an open; a trusted superblock is refused with [`LogError::Io`] of
+    /// kind [`io::ErrorKind::AlreadyExists`], and its secret goes in with
+    /// [`Superblock::set_segment_secret`] and a write.
+    pub fn record_untrusted_segment_secret(
+        dir: Arc<dyn Dir>,
+        secret: LogSecret,
+    ) -> Result<(), LogError> {
+        let sb = Superblock::remake(dir.clone())?;
+        if sb.trusted() {
+            return Err(refused(
+                io::ErrorKind::AlreadyExists,
+                "the superblock is trusted: a write records its secret".to_string(),
+            ));
+        }
+        if sb.segment_secret() == Some(secret) && sb.store == StoreKind::Segments {
+            return Ok(());
+        }
+        let mut carried = sb.inner.carried.clone();
+        encode_segment_secret(secret, &mut carried);
+        let bytes = encode(
+            0,
+            &sb.state,
+            StoreKind::Segments,
+            &carried,
+            &sb.inner.area,
+            sb.inner.len,
+        );
+        drop(sb);
+        mark(&*dir).map_err(refuses_empty)?;
+        drop(remake_file(&*dir, SUPERBLOCK_NAME, &bytes, true)?);
+        remove_if_there(&*dir, SUPERBLOCK_MARK_NAME)?;
+        Ok(())
+    }
+
     /// Records `state` as the next generation, and syncs it. Returns the
     /// generation of the last copy written: one more than the one held for a
     /// write of the commit point alone, two more for one of both copies. The
@@ -2098,6 +2140,49 @@ mod tests {
             read_superblock_wire_versions(&*disk.dir("sb")).unwrap(),
             Some(v2)
         );
+    }
+
+    #[test]
+    fn a_secret_recorded_in_a_superblock_made_again_leaves_it_untrusted_and_is_carried_on() {
+        let disk = zr_io::SimDisk::new(9, zr_io::SimClock::new(0));
+        let secret = LogSecret::new(0x0dd5_ec2e_7000_0001);
+        // None at all, and one no copy of which is whole.
+        let state = SuperblockState {
+            cluster_id: 11,
+            partition: 3,
+            view: 1,
+            voted_view: 1,
+            ..SuperblockState::default()
+        };
+        Superblock::format(disk.dir("damaged"), &state, StoreKind::Segments).unwrap();
+        for name in NAMES {
+            let mut file = disk.dir("damaged").open(name).unwrap();
+            file.write_at(100, &[0xff; 8]).unwrap();
+            file.sync().unwrap();
+        }
+        for dir in ["none", "damaged"] {
+            Superblock::record_untrusted_segment_secret(disk.dir(dir), secret).unwrap();
+            assert!(!disk.dir(dir).exists(SUPERBLOCK_MARK_NAME).unwrap());
+            let mut sb = Superblock::open(disk.dir(dir)).unwrap();
+            assert!(!sb.trusted(), "{dir}");
+            assert_eq!(sb.generation(), 0, "{dir}");
+            assert_eq!(*sb.state(), SuperblockState::default(), "{dir}");
+            assert_eq!(sb.store(), StoreKind::Segments, "{dir}");
+            assert!(sb.segment_secret() == Some(secret), "{dir}");
+            // Recording it again changes nothing; the next write carries it.
+            Superblock::record_untrusted_segment_secret(disk.dir(dir), secret).unwrap();
+            sb.write(&state).unwrap();
+            drop(sb);
+            let sb = Superblock::open(disk.dir(dir)).unwrap();
+            assert!(sb.trusted());
+            assert!(sb.segment_secret() == Some(secret), "{dir}");
+            drop(sb);
+            // A superblock a start trusts is refused.
+            assert!(matches!(
+                Superblock::record_untrusted_segment_secret(disk.dir(dir), secret),
+                Err(LogError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists
+            ));
+        }
     }
 
     #[test]
