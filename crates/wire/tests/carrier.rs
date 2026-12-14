@@ -4327,6 +4327,35 @@ fn a_client_that_takes_its_output_at_the_minimum_rate_is_never_closed_for_being_
 }
 
 #[test]
+fn a_client_that_takes_a_large_backlog_at_the_minimum_rate_is_closed_within_twice_the_write_timeout()
+ {
+    // 3 MB could not drain within ten minutes at 1,024 bytes a second: the
+    // client has to take it faster than that.
+    let config = WireConfig::default();
+    let (grace, rate) = (config.write_timeout, config.min_rate as usize);
+    let mut rig = Rig::open(config);
+    rig.gateway.budget = Budget::new(4 << 20);
+    rig.send(&message_frame(&query(1)));
+    rig.client.set_window(rate);
+    rig.deliver(1, answer(3_000_000));
+    assert!(rig.gateway.budget.used() >= 2_900_000);
+    let start = rig.now;
+    while !rig.carrier.is_done() {
+        assert!(
+            rig.now < start + 2 * grace,
+            "still open {} seconds after the output began to wait",
+            (rig.now - start) / SECOND
+        );
+        let (_, bytes) = rig.read_counted();
+        assert!(bytes <= rate, "{bytes}");
+        rig.now += SECOND;
+        rig.drive();
+    }
+    assert_eq!(rig.closed(), abandoned("client is not reading"));
+    assert_eq!(rig.gateway.budget.used(), 0);
+}
+
+#[test]
 fn output_taken_once_the_time_is_up_buys_no_more_of_it() {
     let config = WireConfig::default();
     let grace = config.write_timeout;

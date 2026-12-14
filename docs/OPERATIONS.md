@@ -294,9 +294,9 @@ any client may hold bodies up to `connection_share`: on a public listener,
 also set `max_connections_per_address`.
 
 Output that waits for a slow client is given up once the client takes it
-more slowly than its connection's holdings could drain within
-`h2.drain_time` or `h3.drain_time` (`600 s`), or than `min_rate`, whichever
-is faster. A `zr_memory_held_bytes` that stays high with few requests in
+more slowly than its connection's holdings could drain within the
+carrier's `drain_time` (`h1`, `h2`, `h3`, `wire`, `mqtt` and `smtp`, `600 s`
+each), or than `min_rate`, whichever is faster. A `zr_memory_held_bytes` that stays high with few requests in
 flight points at slow readers; lower `drain_time` to give them up sooner.
 
 ### TLS and peer link Prometheus families

@@ -97,6 +97,7 @@ fn the_default_settings() {
     assert_eq!(config.max_recipients, 100);
     assert_eq!(config.command_timeout, 300 * SECOND);
     assert_eq!(config.min_rate, 1024);
+    assert_eq!(config.drain_time, 600 * SECOND);
     assert_eq!(config.max_command_line, 512);
     assert_eq!(config.max_data_line, 998);
     assert_eq!(config.max_errors, 10);

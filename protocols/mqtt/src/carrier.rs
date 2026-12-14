@@ -1508,7 +1508,7 @@ impl MqttCarrier {
                 if self.out.pending() == 0 {
                     self.written = 0;
                 }
-                self.note_output(moved, now);
+                self.note_output(moved, gateway, now);
             }
             Err(SendError::Full) => self.abandon(conn, b"client is not reading"),
             Err(SendError::Failed) => self.abandon(conn, b"write failed"),
@@ -1525,7 +1525,7 @@ impl MqttCarrier {
                 if self.out.pending() == 0 {
                     self.written = 0;
                 }
-                self.note_output(moved, now);
+                self.note_output(moved, gateway, now);
                 true
             }
             Err(_) => {
@@ -1550,17 +1550,24 @@ impl MqttCarrier {
     }
 
     /// Keeps the pace of waiting output in step with the queue, after the
-    /// connection took `moved` bytes.
-    fn note_output(&mut self, moved: usize, now: Nanos) {
+    /// connection took `moved` bytes. The more the connection holds, the
+    /// faster its client has to take it: what it holds must be able to
+    /// drain within the drain time.
+    fn note_output(&mut self, moved: usize, gateway: &dyn Dispatch, now: Nanos) {
         if self.out.pending() == 0 {
             self.stall = None;
             return;
         }
         let grace = self.config.write_timeout;
+        let rate = Pace::rate_to_drain(
+            self.config.min_rate,
+            gateway.budget().used(),
+            self.config.drain_time,
+        );
         match &mut self.stall {
             // Bytes taken once the time has run out buy no more of it.
             Some(pace) if pace.expired(now) => {}
-            Some(pace) => pace.moved(now, moved, self.config.min_rate, grace),
+            Some(pace) => pace.moved(now, moved, rate, grace),
             None => self.stall = Some(Pace::start(now, grace)),
         }
     }

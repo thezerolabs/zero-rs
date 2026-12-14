@@ -40,15 +40,24 @@
 - **Callers are judged before their request bodies are kept (`zero-rs-gateway`, `zero-rs-http`, `zero-rs-h1`, `zero-rs-h2`, `zero-rs-h3`, `zero-rs-web`, `zero-rs-server`, D-L4-3):** before a body that arrives in pieces is kept, or a client that waits is sent `100 Continue`, the gateway's size limits and its `Authenticate`, `Tenant` and `Authorize` checks now judge the caller by the message the plain binding makes of the head of `POST /c`, `/q`, `/s` and `/blobs`; a caller they refuse is answered at once, 401 for a missing credential, and none of its body is kept. A request whose body arrives with its head is judged once, as before. The plain binding no longer reads a body for any other request: one that comes with a body is answered 413. Added `Dispatch::judge_head`, `HttpBinding::head_caller` and `HttpHandler::holding_body`, each with a default.
 - **Output a client takes slowly must drain within a bounded time (`zero-rs-h2`, `zero-rs-h3`, `zero-rs-gateway`, D-L4-4):** output that waits for a client is now owed at the rate that would drain everything the connection holds within `H2Config::drain_time` or `H3Config::drain_time` (600 s by default), when that is more than the minimum rate; a client that holds a large backlog at the minimum rate is given up after about one stall timeout instead of after `held / min_rate` seconds. `0` asks only for the minimum rate. Added `Pace::rate_to_drain`.
 - **A caller judged at the head of its request is judged once by the checks of its credential (`zero-rs-gateway`, `zero-rs-web`, `zero-rs-server`, D-L4B-1):** for a request whose body arrives in pieces, the checks that look at nothing but the credential, such as `TokenAuth` with its count of failed credentials, now run at the head only, and what they decided is taken for the message the request sends while their grant holds; they run again for a credential that has run out or been revoked since. The other `Authenticate`, `Tenant` and `Authorize` checks run for the head and for the message, as before. `Dispatch::judge_head` now returns a `SharedCredential` to hand to `Dispatch::submit_shared` or the new `Dispatch::store_blob_shared`, and `submit_shared` takes the shared decision for a message whose own credential is the shared one.
+- **Output a client takes slowly must drain within a bounded time on HTTP/1.1, native, MQTT and SMTP connections too (`zero-rs-h1`, `zero-rs-wire`, `zero-rs-mqtt`, `zero-rs-smtp`, D-L4B-3):** output that waits for a client is now owed at `Pace::rate_to_drain` of what the connection holds and the new `drain_time` of `H1Config`, `WireConfig`, `MqttConfig` and `SmtpConfig` (600 s by default), as on HTTP/2 and HTTP/3, when that is more than the minimum rate; a client that holds a large response or backlog at the minimum rate is given up after about one stall timeout instead of after `held / min_rate` seconds. `0` asks only for the minimum rate.
 - **The caller of a native blob is judged before the blob is kept (`zero-rs-wire`, D-L4B-2):** the native carrier now has the gateway's size limits and `Authenticate`, `Tenant` and `Authorize` checks judge the caller of a `STORE_BLOB` that arrives in pieces by the request id and credential at its front, before any of its blob is kept; a caller they refuse holds none of it, the rest of the frame is read and thrown away, and the request is refused when the frame ends. Before, up to a whole blob frame, 64 MiB by default, was kept and charged for a caller with no credential.
 - **QUIC memory beside the budget documented (`zero-rs-server`, D-L4-5):** `ServerConfig::memory_budget` and docs/SIZING.md, "QUIC memory", now give the worst case of what QUIC holds for HTTP/3 connections outside the budget, `quic.max_connections` × (`receive_window` + `send_window`) per listener per edge, 128 GiB at the defaults, and the settings that bound it.
 
 #### Breaking API changes
 
+- **`zero-rs-h1`:**
+  - `zero-rs-h1::H1Config` gained `drain_time`.
 - **`zero-rs-h2`:**
   - `zero-rs-h2::H2Config` gained `drain_time`.
 - **`zero-rs-h3`:**
   - `zero-rs-h3::H3Config` gained `drain_time`.
+- **`zero-rs-mqtt`:**
+  - `zero-rs-mqtt::MqttConfig` gained `drain_time`.
+- **`zero-rs-smtp`:**
+  - `zero-rs-smtp::SmtpConfig` gained `drain_time`.
+- **`zero-rs-wire`:**
+  - `zero-rs-wire::WireConfig` gained `drain_time`.
 
 ## 0.3.1 — 2026-12-09
 

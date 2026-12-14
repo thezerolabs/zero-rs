@@ -97,7 +97,9 @@ pub struct WireConfig {
     pub preface_timeout: Nanos,
     /// How long output that waits for the client may stand still before
     /// the connection is closed. What the client takes buys time only at
-    /// [`WireConfig::min_rate`], and never more than this much (DX11800).
+    /// [`WireConfig::min_rate`], or at the higher rate
+    /// [`WireConfig::drain_time`] asks of a connection that holds more, and
+    /// never more than this much (DX11800).
     /// It is also the longest a connection is kept open to send what was
     /// queued ahead of a `GOAWAY`, at whatever rate the client takes it.
     pub write_timeout: Nanos,
@@ -109,8 +111,22 @@ pub struct WireConfig {
     /// `grace` is `write_timeout` for output and `idle_timeout` for a
     /// frame. Zero asks for no rate: any byte the client takes then starts
     /// `write_timeout` again, and a frame has no time of its own (DX11801,
-    /// DX11803).
+    /// DX11803). For output the rate is raised for a connection that holds
+    /// more than it drains within [`WireConfig::drain_time`].
     pub min_rate: u32,
+    /// The time in which what the connection holds for its client must be
+    /// able to drain at the client's pace, in nanoseconds. Output waits only
+    /// for a client that takes it at least at the rate that would drain all
+    /// the connection holds in this time, counted as its share of the
+    /// server's budget counts it, or at [`WireConfig::min_rate`] where that
+    /// is more ([`Pace::rate_to_drain`](zr_gateway::Pace::rate_to_drain)).
+    /// So a client that holds a large backlog at the minimum rate is given
+    /// up after about [`WireConfig::write_timeout`], not after the
+    /// backlog's length at that rate. At the default, a client owed 4 MiB
+    /// has to take about 7 KB a second of it at first, and one owed less
+    /// than 600 KiB only the minimum rate. Zero asks for nothing beyond the
+    /// minimum rate.
+    pub drain_time: Nanos,
     /// The capabilities the server names in its hello, of those this crate
     /// knows: [`CAPABILITIES`] and [`CAP_AFFINE`](crate::frame::CAP_AFFINE).
     /// A bit it does not know is not named. A capability is in use where the
@@ -125,7 +141,8 @@ impl Default for WireConfig {
     /// with at most 4096 messages,
     /// 1024 requests in flight, 1024 subscriptions, 4 MiB of pending output,
     /// 60 seconds idle, 5 seconds for the preface, 30 seconds for stalled
-    /// output and a minimum rate of 1024 bytes a second.
+    /// output, a minimum rate of 1024 bytes a second and ten minutes for
+    /// what the connection holds to drain.
     fn default() -> WireConfig {
         WireConfig {
             max_frame: DEFAULT_MAX_FRAME,
@@ -139,6 +156,7 @@ impl Default for WireConfig {
             preface_timeout: 5 * SECOND,
             write_timeout: 30 * SECOND,
             min_rate: 1024,
+            drain_time: 600 * SECOND,
             capabilities: CAPABILITIES,
         }
     }
@@ -174,6 +192,7 @@ mod tests {
         assert_eq!(config.preface_timeout, 5_000_000_000);
         assert_eq!(config.write_timeout, 30_000_000_000);
         assert_eq!(config.min_rate, 1024);
+        assert_eq!(config.drain_time, 600_000_000_000);
         assert_eq!(config.capabilities, CAPABILITIES);
         assert_eq!(config.limits(), FrameLimits::default());
     }

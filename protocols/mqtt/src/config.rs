@@ -45,8 +45,22 @@ pub struct MqttConfig {
     /// One below it is closed after about
     /// `write_timeout / (1 - rate / min_rate)`, and one that moves a byte
     /// now and then after about `write_timeout`. Zero asks for no rate: any
-    /// byte then starts `write_timeout` again (DX11601).
+    /// byte then starts `write_timeout` again (DX11601). For output the
+    /// rate is raised for a connection that holds more than it drains
+    /// within [`drain_time`](MqttConfig::drain_time).
     pub min_rate: u32,
+    /// The time in which what the connection holds for its client must be
+    /// able to drain at the client's pace, in nanoseconds. Output waits only
+    /// for a client that takes it at least at the rate that would drain all
+    /// the connection holds in this time, counted as its share of the
+    /// server's budget counts it, or at [`min_rate`](MqttConfig::min_rate) where
+    /// that is more ([`Pace::rate_to_drain`](zr_gateway::Pace::rate_to_drain)).
+    /// So a client that holds a large backlog at the minimum rate is given
+    /// up after about [`write_timeout`](MqttConfig::write_timeout), not after the
+    /// backlog's length at that rate. At the default, a connection that
+    /// holds less than 600 KiB asks only the minimum rate. Zero asks for
+    /// nothing beyond the minimum rate.
+    pub drain_time: Nanos,
     /// How long a client that asked for no keep-alive may say nothing
     /// between packets before the connection is closed. A client that asked
     /// for a keep-alive is held to one and a half times that instead. Zero
@@ -82,7 +96,8 @@ impl Default for MqttConfig {
     /// Packets of up to 1 MiB, 10 seconds to connect, 64 publishes in
     /// flight, 256 subscriptions, 16 unanswered SUBSCRIBE packets, 1 MiB of
     /// pending output, 30 seconds for owed bytes that stand still, 1 KiB a
-    /// second as the minimum rate, and for a client with no keep-alive the
+    /// second as the minimum rate, ten minutes for what the connection holds
+    /// to drain, and for a client with no keep-alive the
     /// silence the longest keep-alive allows: 65,535 seconds and half as
     /// much again. No credential is required to connect. 4,096 pushes may
     /// wait for their PUBACK, and a new table has the bounds
@@ -97,6 +112,7 @@ impl Default for MqttConfig {
             max_pending_output: 1024 * 1024,
             write_timeout: 30 * SECOND,
             min_rate: 1024,
+            drain_time: 600 * SECOND,
             idle_timeout: 65_535 * SECOND * 3 / 2,
             require_credential: false,
             max_unacknowledged: 4096,

@@ -39,9 +39,10 @@
 //! * Output that waits is held to a minimum rate, in every phase and for a
 //!   whole response too. It is given [`H1Config::write_timeout`], and what
 //!   the connection takes buys only the time it is worth at
-//!   [`H1Config::min_rate`]. A client that keeps to the rate is never cut
-//!   off; one that takes nothing, or a byte now and then, has its
-//!   connection closed. The wait for the next request starts only once the
+//!   [`H1Config::min_rate`], or at the rate that would drain all the
+//!   connection holds within [`H1Config::drain_time`] where that is more.
+//!   A client that keeps to the rate is never cut off; one that takes
+//!   nothing, or a byte now and then, has its connection closed. The wait for the next request starts only once the
 //!   last response has left.
 //! * A request that is arriving is held to the same rate. A body is given
 //!   [`H1Config::body_timeout`] and a head [`H1Config::head_timeout`], and

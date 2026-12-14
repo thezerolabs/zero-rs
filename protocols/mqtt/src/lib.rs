@@ -101,7 +101,8 @@
 //!   still for [`MqttConfig::write_timeout`]. Bytes that move buy time only
 //!   at [`MqttConfig::min_rate`], so a client that moves a byte now and
 //!   then is disconnected as one that moves none is, while one that keeps
-//!   to the rate never is.
+//!   to the rate never is. Output is owed faster by a connection that holds
+//!   more than the minimum rate drains within [`MqttConfig::drain_time`].
 //!
 //! # Choices worth knowing
 //!

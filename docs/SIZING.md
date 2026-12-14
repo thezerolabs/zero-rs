@@ -189,9 +189,11 @@ nobody has judged holds at most one frame on each native connection:
 
 Output a client has not taken is charged too, and is kept only while the
 client takes it fast enough. The minimum rate (`H2Config::min_rate`, `1,024 B/s`
-by default, and the same for HTTP/3) is raised for a connection that holds
-more: what it holds must be able to drain within `H2Config::drain_time` and
-`H3Config::drain_time` (`600 s` by default), so a client owed `16 MiB` must
+by default, and the same for HTTP/1.1, HTTP/3, native, MQTT and SMTP) is
+raised for a connection that holds more: what it holds must be able to drain
+within the carrier's `drain_time` (`H1Config`, `H2Config`, `H3Config`,
+`WireConfig`, `MqttConfig` and `SmtpConfig`, `600 s` by default), so a client
+owed `16 MiB` must
 take about `28 KB/s` of it at first, and one that holds a whole `128 MiB`
 share about `224 KB/s`. A client slower than that is given up after about one
 stall timeout (`30 s`). So a slow reader holds `S` bytes for at most about

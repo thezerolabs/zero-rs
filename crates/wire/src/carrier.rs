@@ -162,10 +162,11 @@ struct Sub {
 /// move buy time only at [`WireConfig::min_rate`]: a client that moves a
 /// byte now and then is closed all the same, and one that keeps to the
 /// rate is given the time a frame or a reply of any size needs (DX11800,
-/// DX11802). A client that is idle for [`WireConfig::idle_timeout`], or
-/// whose frame falls behind the rate, is told so with a `GOAWAY` of the
-/// code `ShuttingDown`, and the connection closes as any closing one does
-/// (DX11901, DX11902). A client that does not take its output is given up
+/// DX11802). Output is owed faster by a connection that holds more than
+/// the minimum rate drains within [`WireConfig::drain_time`]. A client
+/// that is idle for [`WireConfig::idle_timeout`], or whose frame falls
+/// behind the rate, is told so with a `GOAWAY` of the code `ShuttingDown`,
+/// and the connection closes as any closing one does (DX11901, DX11902). A client that does not take its output is given up
 /// without one, since it would not take that either.
 ///
 /// On a transport with many streams the protocol runs on stream 0, the first
@@ -651,6 +652,14 @@ impl WireCarrier {
         // What is offered may be taken in part, and what is left moves, so
         // nothing queued from here on is gathered into it.
         self.joinable = None;
+        // The more the connection holds, the faster its client has to take
+        // it: what it holds must be able to drain within the drain time.
+        // Without the gateway, as when the server says goodbye, what the
+        // carrier holds stands for it.
+        let held = gateway
+            .as_deref()
+            .map_or_else(|| self.holds(), |gateway| gateway.budget().used());
+        let rate = Pace::rate_to_drain(self.config.min_rate, held, self.config.drain_time);
         let mut moved = 0;
         if !self.write_blocked && self.sent < self.out.len() {
             let offered = self.out.len() - self.sent;
@@ -688,7 +697,7 @@ impl WireCarrier {
                 // Bytes taken once the time has run out buy no more of it:
                 // the carrier sends before it looks at its deadlines.
                 Some(pace) if pace.expired(now) => {}
-                Some(pace) => pace.moved(now, moved, self.config.min_rate, grace),
+                Some(pace) => pace.moved(now, moved, rate, grace),
                 None => self.stall = Some(Pace::start(now, grace)),
             }
         }

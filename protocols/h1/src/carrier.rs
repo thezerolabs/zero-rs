@@ -1101,13 +1101,20 @@ impl<H: HttpHandler> H1Carrier<H> {
         {
             gateway.request_finished(started);
         }
-        self.note_output(taken, now);
+        // The more the connection holds, the faster its client has to take
+        // it: what it holds must be able to drain within the drain time.
+        let rate = Pace::rate_to_drain(
+            self.config.min_rate,
+            gateway.budget().used(),
+            self.config.drain_time,
+        );
+        self.note_output(taken, rate, now);
         true
     }
 
     /// Keeps the deadline for stalled output in step with the queue, of
-    /// which the connection has just taken `taken` bytes.
-    fn note_output(&mut self, taken: usize, now: Nanos) {
+    /// which the connection has just taken `taken` bytes, owed at `rate`.
+    fn note_output(&mut self, taken: usize, rate: u32, now: Nanos) {
         if self.out.is_empty() {
             if !matches!(self.phase, Phase::Streaming | Phase::Tunnel) {
                 self.bounded = false;
@@ -1124,7 +1131,7 @@ impl<H: HttpHandler> H1Carrier<H> {
         match &mut self.stall {
             // Bytes taken once the time has run out buy no more of it.
             Some(pace) if pace.expired(now) => {}
-            Some(pace) => pace.moved(now, taken, self.config.min_rate, grace),
+            Some(pace) => pace.moved(now, taken, rate, grace),
             None => self.stall = Some(Pace::start(now, grace)),
         }
     }

@@ -1034,7 +1034,15 @@ impl SmtpCarrier {
                 self.listen(now);
             }
         } else if let Some(stall) = &mut self.stall {
-            stall.moved(now, taken, self.config.min_rate, grace);
+            // The more the connection holds, the faster its client has to
+            // take it: what it holds must be able to drain within the drain
+            // time.
+            let rate = Pace::rate_to_drain(
+                self.config.min_rate,
+                gateway.budget().used(),
+                self.config.drain_time,
+            );
+            stall.moved(now, taken, rate, grace);
         } else {
             self.stall = Some(Pace::start(now, grace));
         }

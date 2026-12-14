@@ -216,6 +216,35 @@ fn a_client_that_takes_its_response_at_half_the_minimum_rate_is_given_up_after_a
 }
 
 #[test]
+fn a_client_that_takes_a_large_response_at_the_minimum_rate_is_given_up_within_twice_the_time_for_stalled_output()
+ {
+    // 3 MB could not drain within ten minutes at 1,024 bytes a second: the
+    // client has to take it faster than that.
+    let mut h = Harness::with(H1Config::default());
+    h.gateway.budget = Budget::new(4 << 20);
+    let before = h.gateway.budget.used();
+    h.client.write_all(
+        StreamId::SINGLE,
+        b"GET /big?n=3000000 HTTP/1.1\r\nHost: h\r\n\r\n",
+    );
+    h.client.set_window(1024);
+    h.drive();
+    assert!(!h.carrier.is_done());
+    assert!(h.gateway.budget.used() >= before + 2_900_000);
+    let grace = H1Config::default().write_timeout;
+    let started = h.now;
+    trickle(&mut h, Step::Take(1024), SECOND, started + 4 * grace);
+    assert!(
+        h.carrier.is_done(),
+        "still connected {} seconds on",
+        (h.now - started) / SECOND
+    );
+    assert!(h.now <= started + 2 * grace);
+    assert!(h.abandoned_for("client is not reading"));
+    assert_eq!(h.gateway.budget.used(), before);
+}
+
+#[test]
 fn with_no_minimum_rate_any_byte_starts_the_time_for_stalled_output_again() {
     let mut h = Harness::with(H1Config {
         min_rate: 0,

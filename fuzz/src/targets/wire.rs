@@ -270,6 +270,7 @@ fn config(input: &mut Input<'_>) -> WireConfig {
         preface_timeout: 5 * SECOND,
         write_timeout: 30 * SECOND,
         min_rate: 1024,
+        drain_time: 20 * SECOND,
         capabilities: frame::CAPABILITIES,
     }
 }

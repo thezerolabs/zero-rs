@@ -796,7 +796,7 @@ Source root: `protocols/h1/src/lib.rs` (2 public items).
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
 | `H1Carrier` | struct | opaque | opaque struct (private fields) |
-| `H1Config` | struct | frozen | config/options struct (9 pub fields); construct via `Default`/`new` |
+| `H1Config` | struct | frozen | config/options struct (10 pub fields); construct via `Default`/`new` |
 
 ## `zero-rs-h2`
 
@@ -1320,7 +1320,7 @@ Source root: `protocols/mqtt/src/lib.rs` (24 public items).
 |---|---|---|---|
 | `CONNECT_NAME` | const | — | constant |
 | `MqttCarrier` | struct | opaque | opaque struct (private fields) |
-| `MqttConfig` | struct | frozen | config/options struct (12 pub fields); construct via `Default`/`new` |
+| `MqttConfig` | struct | frozen | config/options struct (13 pub fields); construct via `Default`/`new` |
 | `SessionLimits` | struct | frozen | config/options struct (6 pub fields); construct via `Default`/`new` |
 | `Sessions` | struct | opaque | opaque struct (private fields) |
 | `codec::Connack` | struct | frozen | fixed value struct (2 pub fields) |
@@ -1955,7 +1955,7 @@ Source root: `protocols/smtp/src/lib.rs` (6 public items).
 | `COMMAND_NAME` | const | — | constant |
 | `ENVELOPE_NAME` | const | — | constant |
 | `SmtpCarrier` | struct | opaque | opaque struct (private fields) |
-| `SmtpConfig` | struct | frozen | config/options struct (13 pub fields); construct via `Default`/`new` |
+| `SmtpConfig` | struct | frozen | config/options struct (14 pub fields); construct via `Default`/`new` |
 | `idem_input` | fn | — | function |
 
 ## `zero-rs-state`
@@ -3195,7 +3195,7 @@ Source root: `crates/wire/src/lib.rs` (128 public items).
 | `SignatureAlg` | enum | non_exhaustive | `#[non_exhaustive]` enum (5 variants) |
 | `VERSION` | const | — | constant |
 | `WireCarrier` | struct | opaque | opaque struct (private fields) |
-| `WireConfig` | struct | frozen | config/options struct (12 pub fields); construct via `Default`/`new` |
+| `WireConfig` | struct | frozen | config/options struct (13 pub fields); construct via `Default`/`new` |
 | `WireVersionCheckError` | enum | frozen | error enum (3 variants) |
 | `WireVersionPolicy` | struct | frozen | fixed value struct (3 pub fields) |
 | `check_peer_wire_version` | fn | — | function |

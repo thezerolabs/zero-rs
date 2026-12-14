@@ -264,9 +264,11 @@
 //! * If the client takes none of the waiting output for the write timeout
 //!   (30 seconds unless set otherwise), the server closes the connection.
 //!   What the client takes buys it time only at the server's minimum rate
-//!   (1024 bytes a second unless set otherwise): a client that takes its
-//!   output at that rate or faster is never closed for being slow, and one
-//!   that takes a byte now and then is closed all the same.
+//!   (1024 bytes a second unless set otherwise), or at the rate that would
+//!   drain all the connection holds within ten minutes where that is more:
+//!   a client that takes its output at that rate or faster is never closed
+//!   for being slow, and one that takes a byte now and then is closed all
+//!   the same.
 //!
 //! ## Errors and closing
 //!
