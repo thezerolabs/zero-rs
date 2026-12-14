@@ -575,6 +575,37 @@ fn blob_name(blob: &BlobRef) -> String {
     format!("{}-{}.blob", blob.hex(), blob.len)
 }
 
+fn corrupt_name(blob: &BlobRef) -> String {
+    format!("{}-{}.corrupt", blob.hex(), blob.len)
+}
+
+fn corrupt_staged_name(expires: Timestamp, blob: &BlobRef) -> String {
+    format!(
+        "corrupt-staged-{:020}-{}-{}.corrupt",
+        expires.0,
+        blob.hex(),
+        blob.len
+    )
+}
+
+fn parse_corrupt_staged(name: &str) -> Option<(Timestamp, BlobRef)> {
+    let rest = name
+        .strip_prefix("corrupt-staged-")?
+        .strip_suffix(".corrupt")?;
+    let (expires, rest) = rest.split_at_checked(20)?;
+    let (hex, len) = rest.strip_prefix('-')?.split_at_checked(64)?;
+    let len = len.strip_prefix('-')?;
+    if !expires.bytes().all(|b| b.is_ascii_digit()) || !len.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let expires = Timestamp(expires.parse().ok()?);
+    let blob = BlobRef::from_hex(hex, len.parse().ok()?)?;
+    if blob.len > MAX_BLOB_BYTES {
+        return None;
+    }
+    (corrupt_staged_name(expires, &blob) == name).then_some((expires, blob))
+}
+
 fn write_name(id: u64) -> String {
     format!("write-{id:020}.tmp")
 }
@@ -1070,6 +1101,8 @@ struct Staged {
     /// For each tenant with a blob in `blobs` that counts for it, by the
     /// tenant's key: how many, and their length added up.
     tenants: HashMap<[u8; 32], (usize, u64)>,
+    /// Quarantined staged files in `root` awaiting replacement or sweep.
+    quarantined: HashMap<BlobRef, Timestamp>,
 }
 
 impl Staged {
@@ -1138,6 +1171,9 @@ struct Names {
     /// The names given there whose sync has not ended. A blob is not looked
     /// up by one of these: see [`Shared::names_for`].
     unsynced: HashSet<BlobRef>,
+    /// Permanent blobs quarantined as `<hex>-<len>.corrupt` in this
+    /// subdirectory awaiting cleanup once a verified replacement is synced.
+    quarantined: HashSet<BlobRef>,
 }
 
 /// The names one handle has given in a subdirectory and that still wait
@@ -1254,6 +1290,8 @@ struct Shared {
     /// by the tenant's key: for at most [`BlobConfig::max_counted_tenants`]
     /// tenants.
     added: Mutex<HashMap<[u8; 32], Added>>,
+    /// Serializes durable `joined.mark` writes and quarantine removals across handles.
+    joined: Mutex<()>,
 }
 
 /// What `expiry.time` holds. The latest time there is, [`HELD_FOR_GOOD`],
@@ -1726,6 +1764,24 @@ impl FileBlobStore {
         for name in left_over {
             remove_if_present(&*dir, name)?;
         }
+        let mut found_corrupt_staged: Vec<(Timestamp, BlobRef, &String)> = listed
+            .iter()
+            .filter_map(|name| {
+                parse_corrupt_staged(name).map(|(expires, blob)| (expires, blob, name))
+            })
+            .collect();
+        found_corrupt_staged.sort_by_key(|(expires, _, _)| std::cmp::Reverse(*expires));
+        for (expires, blob, name) in found_corrupt_staged {
+            let index = blob.hash[0] as usize;
+            if shards[index].exists(&blob_name(&blob))?
+                || staged.blobs.contains_key(&blob)
+                || staged.quarantined.contains_key(&blob)
+            {
+                remove_if_present(&*dir, name)?;
+            } else {
+                staged.quarantined.insert(blob, expires);
+            }
+        }
         let mut pin_keys = PinKeyTable::default();
         for name in &listed {
             if let Some(partition) = parse_pin_keys_name(name)
@@ -1800,6 +1856,7 @@ impl FileBlobStore {
             released: Mutex::new(released),
             expiry: Mutex::new(expiry),
             added: Mutex::new(HashMap::new()),
+            joined: Mutex::new(()),
         })))
     }
 
@@ -2039,7 +2096,16 @@ impl FileBlobStore {
                 // The subdirectory is synced with its names free for
                 // others to look up and to give (DX20004).
                 let added = matches!(found, Found::Nothing);
-                return unsynced.sync(upto).map(|()| added);
+                unsynced.sync(upto)?;
+                let had_corrupt = shared.names_write(index).quarantined.remove(name);
+                if had_corrupt {
+                    let _ = remove_if_present(&*shared.shards[index], &corrupt_name(name));
+                }
+                let old_corrupt_staged = shared.staged().quarantined.remove(name);
+                if let Some(old_exp) = old_corrupt_staged {
+                    let _ = remove_if_present(&*shared.root, &corrupt_staged_name(old_exp, name));
+                }
+                return Ok(added);
             }
             drop(names);
             // Another finish has given a name there, perhaps this one.
@@ -2196,6 +2262,7 @@ impl FileBlobStore {
                 .map(Some),
             None => self.stage_new(name, content, id, written, kept, expires),
         };
+        let mut old_corrupt_staged = None;
         let mut staged = shared.staged();
         match (&outcome, before) {
             (Ok(Some(until)), _) => {
@@ -2204,12 +2271,20 @@ impl FileBlobStore {
                     blob.busy = false;
                     blob.durable = true;
                 }
+                old_corrupt_staged = staged.quarantined.remove(name);
             }
-            (Ok(None), _) | (Err(_), None) => staged.remove(name),
+            (Ok(None), _) => {
+                staged.remove(name);
+                old_corrupt_staged = staged.quarantined.remove(name);
+            }
+            (Err(_), None) => staged.remove(name),
             (Err(_), Some(_)) => staged.settle(name),
         }
         drop(staged);
         shared.settled.notify_all();
+        if let Some(old_exp) = old_corrupt_staged {
+            let _ = remove_if_present(&*shared.root, &corrupt_staged_name(old_exp, name));
+        }
         outcome
     }
 
@@ -2783,7 +2858,13 @@ impl FileBlobStore {
         for &(at, expires) in claimed.iter() {
             // Best effort: a staged name that stays while the final one is
             // there is removed when the store is opened again.
-            let _ = remove_if_present(&*shared.root, &staged_name(expires, &blobs[at]));
+            let blob = &blobs[at];
+            let _ = remove_if_present(&*shared.root, &staged_name(expires, blob));
+            let shard_idx = blob.hash[0] as usize;
+            let had_corrupt = shared.names_write(shard_idx).quarantined.remove(blob);
+            if had_corrupt {
+                let _ = remove_if_present(&*shared.shards[shard_idx], &corrupt_name(blob));
+            }
         }
         Ok(())
     }
@@ -3285,6 +3366,7 @@ impl BlobStore for FileBlobStore {
             // finds it gone.
             shared.replaced.fetch_add(1, Ordering::SeqCst);
         }
+        let mut expired_corrupt = Vec::new();
         let mut staged = shared.staged();
         for (at, (blob, _)) in claimed.iter().enumerate() {
             if at < removed {
@@ -3293,8 +3375,19 @@ impl BlobStore for FileBlobStore {
                 staged.settle(blob);
             }
         }
+        staged.quarantined.retain(|blob, expires| {
+            if *expires < before {
+                expired_corrupt.push((*blob, *expires));
+                false
+            } else {
+                true
+            }
+        });
         drop(staged);
         shared.settled.notify_all();
+        for (blob, expires) in expired_corrupt {
+            let _ = remove_if_present(&*shared.root, &corrupt_staged_name(expires, &blob));
+        }
         // The released blobs once no staged blob is held busy any more,
         // since a pin waiting for one may hold `pin_keys`.
         if failure.is_none() && removed < max {
@@ -3547,12 +3640,17 @@ impl BlobStore for FileBlobStore {
         let mut added = 0usize;
         for shard in start_shard..SHARDS {
             let mut entries: BTreeMap<([u8; 32], u64), Option<Timestamp>> = BTreeMap::new();
+            let mut found_corrupt: Vec<BlobRef> = Vec::new();
             {
                 let names = shared.names_read(shard);
                 if shared.failed() {
                     return Err(stopped());
                 }
                 for fname in shared.shards[shard].list()? {
+                    if let Some(cblob) = parse_corrupt_name(&fname, shard) {
+                        found_corrupt.push(cblob);
+                        continue;
+                    }
                     let Some(blob) = parse_blob_name(&fname, shard) else {
                         continue;
                     };
@@ -3563,6 +3661,15 @@ impl BlobStore for FileBlobStore {
                         continue;
                     }
                     entries.insert((blob.hash, blob.len), None);
+                }
+            }
+            if !found_corrupt.is_empty() {
+                for cblob in found_corrupt {
+                    if entries.get(&(cblob.hash, cblob.len)) == Some(&None) {
+                        let _ = remove_if_present(&*shared.shards[shard], &corrupt_name(&cblob));
+                    } else {
+                        shared.names_write(shard).quarantined.insert(cblob);
+                    }
                 }
             }
             while let Some(&(blob, expires)) = staged_snap.get(si) {
@@ -3611,6 +3718,10 @@ impl BlobStore for FileBlobStore {
     /// Writes and syncs `joined.mark` durably.
     fn mark_joined(&mut self) -> Result<(), StoreError> {
         let shared = &*self.shared;
+        if shared.failed() {
+            return Err(stopped());
+        }
+        let _guard = shared.joined.lock().unwrap_or_else(|e| e.into_inner());
         if shared.failed() {
             return Err(stopped());
         }
@@ -3667,6 +3778,157 @@ impl BlobStore for FileBlobStore {
         }
         Ok(())
     }
+
+    /// Quarantines any permanent or staged copy of `blob` in place and removes
+    /// `joined.mark` so a crash before peer repair completes restarts in
+    /// not-whole sync mode.
+    fn quarantine(&mut self, blob: &BlobRef) -> Result<Option<Option<Timestamp>>, StoreError> {
+        let shared = self.shared.clone();
+        if shared.failed() {
+            return Err(stopped());
+        }
+        if blob.len > MAX_BLOB_BYTES {
+            return Ok(None);
+        }
+
+        // 1. Quarantine permanent copy in its shard under `names_write` + `Unsynced`.
+        let index = blob.hash[0] as usize;
+        let shard = &*shared.shards[index];
+        let file_name = blob_name(blob);
+        let mut quarantined_perm = false;
+        {
+            let mut unsynced = Unsynced::none(&shared, index);
+            let mut names = loop {
+                let names = shared.names_write(index);
+                if !names.unsynced.contains(blob) {
+                    break names;
+                }
+                drop(names);
+                drop(shared.names_for(index, blob));
+            };
+            if shared.failed() {
+                return Err(stopped());
+            }
+            let exists = match shard.exists(&file_name) {
+                Ok(exists) => exists,
+                Err(e) => {
+                    shared.stop();
+                    return Err(e.into());
+                }
+            };
+            if exists {
+                names.unsynced.insert(*blob);
+                unsynced.names.push(*blob);
+                match shard.rename(&file_name, &corrupt_name(blob)) {
+                    Ok(()) => {
+                        names.quarantined.insert(*blob);
+                        names.given += 1;
+                        let upto = names.given;
+                        shared.replaced.fetch_add(1, Ordering::SeqCst);
+                        drop(names);
+                        match unsynced.sync(upto) {
+                            Ok(()) => quarantined_perm = true,
+                            Err(PublishError::Io(e)) => return Err(e.into()),
+                            Err(_) => return Err(stopped()),
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        names.unsynced.remove(blob);
+                        unsynced.names.clear();
+                    }
+                    Err(e) => {
+                        shared.stop();
+                        return Err(e.into());
+                    }
+                }
+            }
+        }
+
+        // 2. Quarantine staged copy in `root` under `shared.staged` busy claim.
+        let claimed_staged = {
+            let mut staged = shared.staged();
+            loop {
+                if shared.failed() {
+                    return Err(stopped());
+                }
+                match staged.blobs.get_mut(blob) {
+                    Some(entry) if entry.busy => staged = shared.wait(staged),
+                    Some(entry) => {
+                        entry.busy = true;
+                        break Some(entry.expires);
+                    }
+                    None => break None,
+                }
+            }
+        };
+        let mut quarantined_staged = None;
+        let mut root_joined_cleared = false;
+        if let Some(expires) = claimed_staged {
+            let old_name = staged_name(expires, blob);
+            let bad_name = corrupt_staged_name(expires, blob);
+            let io_res = (|| -> io::Result<bool> {
+                match shared.root.rename(&old_name, &bad_name) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+                    Err(e) => return Err(e),
+                }
+                let _guard = shared.joined.lock().unwrap_or_else(|e| e.into_inner());
+                remove_if_present(&*shared.root, JOINED)?;
+                shared.root.sync()?;
+                Ok(true)
+            })();
+            match io_res {
+                Ok(true) => {
+                    shared.replaced.fetch_add(1, Ordering::SeqCst);
+                    let mut staged = shared.staged();
+                    staged.remove(blob);
+                    let prev_corrupt = staged.quarantined.insert(*blob, expires);
+                    drop(staged);
+                    shared.settled.notify_all();
+                    if let Some(prev_exp) = prev_corrupt
+                        && prev_exp != expires
+                    {
+                        let _ =
+                            remove_if_present(&*shared.root, &corrupt_staged_name(prev_exp, blob));
+                    }
+                    quarantined_staged = Some(expires);
+                    root_joined_cleared = true;
+                }
+                Ok(false) => {
+                    let mut staged = shared.staged();
+                    staged.remove(blob);
+                    drop(staged);
+                    shared.settled.notify_all();
+                }
+                Err(e) => {
+                    shared.stop();
+                    let mut staged = shared.staged();
+                    staged.settle(blob);
+                    drop(staged);
+                    shared.settled.notify_all();
+                    return Err(e.into());
+                }
+            }
+        }
+
+        if quarantined_perm && !root_joined_cleared {
+            let _guard = shared.joined.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(e) =
+                remove_if_present(&*shared.root, JOINED).and_then(|()| shared.root.sync())
+            {
+                shared.stop();
+                return Err(e.into());
+            }
+        }
+
+        if quarantined_perm {
+            Ok(Some(None))
+        } else if let Some(expires) = quarantined_staged {
+            Ok(Some(Some(expires)))
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 /// The blob of a file name [`blob_name`] gives, found in subdirectory
@@ -3680,6 +3942,19 @@ fn parse_blob_name(name: &str, shard: usize) -> Option<BlobRef> {
     }
     let blob = BlobRef::from_hex(hex, len.parse().ok()?)?;
     (blob.len <= MAX_BLOB_BYTES && usize::from(blob.hash[0]) == shard && blob_name(&blob) == name)
+        .then_some(blob)
+}
+
+fn parse_corrupt_name(name: &str, shard: usize) -> Option<BlobRef> {
+    let (hex, len) = name.strip_suffix(".corrupt")?.split_at_checked(64)?;
+    let len = len.strip_prefix('-')?;
+    if !len.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let blob = BlobRef::from_hex(hex, len.parse().ok()?)?;
+    (blob.len <= MAX_BLOB_BYTES
+        && usize::from(blob.hash[0]) == shard
+        && corrupt_name(&blob) == name)
         .then_some(blob)
 }
 
@@ -7639,5 +7914,65 @@ mod tests {
             read_mark(&*fresh, EXPIRY, EXPIRY_MAGIC).unwrap(),
             Mark::Holds(at) if at == 1_000 + EXPIRY_SLACK
         ));
+    }
+
+    #[test]
+    fn quarantine_moves_permanent_and_staged_blobs_aside_clears_joined_and_cleans_up_on_repair() {
+        let disk = disk();
+        let root = disk.dir("b");
+        let mut store = FileBlobStore::open(root.clone(), BlobConfig::default()).unwrap();
+        store.mark_joined().unwrap();
+        assert!(store.joined().unwrap());
+
+        let perm_body = b"permanent-corrupt-body";
+        let perm = put(&mut store, perm_body);
+        let perm_shard = disk.dir(&shard_path(&perm));
+        assert!(perm_shard.exists(&blob_name(&perm)).unwrap());
+
+        assert_eq!(store.quarantine(&perm).unwrap(), Some(None));
+        assert_eq!(store.quarantine(&perm).unwrap(), None);
+        assert!(!store.joined().unwrap());
+        assert!(store.stat(&perm).unwrap().is_none());
+        assert!(!perm_shard.exists(&blob_name(&perm)).unwrap());
+        assert!(perm_shard.exists(&corrupt_name(&perm)).unwrap());
+
+        // Repairing the permanent blob via finish_copy removes the `.corrupt` file.
+        let wid = store.begin().unwrap();
+        store.write(wid, perm_body).unwrap();
+        assert_eq!(store.finish_copy(wid, perm, perm.hash, None).unwrap(), None);
+        assert!(store.stat(&perm).unwrap().is_some());
+        assert!(!perm_shard.exists(&corrupt_name(&perm)).unwrap());
+
+        // Quarantine a staged blob, confirm `joined.mark` is cleared, and confirm
+        // replacement cleans up `corrupt-staged-*`.
+        store.mark_joined().unwrap();
+        assert!(store.joined().unwrap());
+        let staged_body = b"staged-corrupt-body";
+        let st = stage(&mut store, b"", staged_body, 5_000).unwrap();
+        assert!(root.exists(&staged_name(Timestamp(5_000), &st)).unwrap());
+
+        assert_eq!(store.quarantine(&st).unwrap(), Some(Some(Timestamp(5_000))));
+        assert!(!store.joined().unwrap());
+        assert!(store.stat(&st).unwrap().is_none());
+        assert!(!root.exists(&staged_name(Timestamp(5_000), &st)).unwrap());
+        assert!(
+            root.exists(&corrupt_staged_name(Timestamp(5_000), &st))
+                .unwrap()
+        );
+
+        let wid2 = store.begin().unwrap();
+        store.write(wid2, staged_body).unwrap();
+        assert_eq!(
+            store
+                .finish_copy(wid2, st, st.hash, Some(Timestamp(6_000)))
+                .unwrap(),
+            Some(Timestamp(6_000))
+        );
+        assert!(
+            !root
+                .exists(&corrupt_staged_name(Timestamp(5_000), &st))
+                .unwrap()
+        );
+        assert_eq!(get(&store, &st), staged_body);
     }
 }
