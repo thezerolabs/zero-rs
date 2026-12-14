@@ -32,7 +32,9 @@ use zr_wal::{
     scan_copied_segment, verify_superblock, verify_wal,
 };
 
-use crate::storage::{RUNS_FILE, RUNS_TMP, read_partitions_file, verify_runs_file};
+use crate::storage::{
+    RUNS_FILE, RUNS_TMP, parse_partition_dir_name, read_partitions_file, verify_runs_file,
+};
 
 const COPY_BUF: usize = 64 * 1024;
 const MANIFEST_NAME: &str = "manifest";
@@ -3089,15 +3091,6 @@ fn collect_view_dirs(
         collect_view_dirs(&path, &format!("{label}/{name}"), depth + 1, out)?;
     }
     Ok(())
-}
-
-fn parse_partition_dir_name(name: &str) -> Option<u32> {
-    let digits = name.strip_prefix('p')?;
-    if digits.len() < 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let id: u32 = digits.parse().ok()?;
-    (format!("p{id:04}") == name).then_some(id)
 }
 
 fn parse_partition_line(rest: &str) -> io::Result<PartitionBackup> {

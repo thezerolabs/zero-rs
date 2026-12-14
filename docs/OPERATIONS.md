@@ -574,7 +574,7 @@ wire):
 | Number | Variant | Meaning and action |
 |---:|---|---|
 | `1` | `Config` | Invalid `RuntimeConfig` (e.g., `stall_after < 10 ms`, `sink_poll == 0`, zero/unknown/view/unmeasurable `max_follower_lag_bytes`, `LeaderOnly` sink without lag cap in a group, `Latency` profile without `pin_from` or spare core, `max_batches < 2 * snapshot_every`). Fix configuration and restart. |
-| `2` | `Storage` | Storage directory could not be opened or `partitions` metadata mismatched partition count / routing scheme. Never change partition count on existing data. |
+| `2` | `Storage` | Storage directory could not be opened, `partitions` metadata was missing or not a regular file beside existing runtime data (`p<NNNN>`, `runs`, `runs.tmp`), or `partitions` mismatched partition count, routing scheme, routing seed, or partition rule. Restore a missing `partitions` file from backup rather than recreating it; never change partition count, seed, or rule on existing data. |
 | `3` | `Log` | A partition's log could not be opened (corruption, unsupported format version, `closed`/`settle` mismatch, legacy `.batch` file, or prepared segment above gap). Run `zr-ctl verify`. |
 | `4` | `Partition` | Snapshot or log replay failed when rebuilding partition state. Run `zr-ctl verify`; restore from backup or rebuild replica from peers. |
 | `5` | `Behind` | A view or sink checkpoint is below the first record still retained by its partition's log. Rebuild, reseed, or drop the view/sink (D380). |

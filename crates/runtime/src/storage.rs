@@ -533,6 +533,107 @@ impl DirStorage {
         Ok(())
     }
 
+    /// Ensures a directory without a `partitions` file is genuinely fresh before
+    /// drawing a new routing seed or recording a partition count.
+    ///
+    /// Pre-created `lock`, `blobs`, `views`, `sink`, `fleet.*`, `partitions.tmp`,
+    /// pre-calibrated `state-device`, an uninitialized `p<NNNN>/state/exports`
+    /// directory, and (when a group supplies an explicit `given` seed) a
+    /// pre-formatted `p<NNNN>/replica` directory (`id < requested_partitions`)
+    /// holding a superblock with empty `batches/` and `snap/` may exist before
+    /// first start; `runs`, `runs.tmp`, or any other `p<NNNN>` directory refuses
+    /// startup without writing `partitions`.
+    fn check_absent_partitions_is_fresh(
+        &self,
+        requested_partitions: u32,
+        given: Option<RoutingSeed>,
+    ) -> Result<(), StoreError> {
+        let allow_preformatted_replica = given.is_some();
+        if let Some(path) = &self.path {
+            match std::fs::symlink_metadata(path.join(PARTITIONS)) {
+                Ok(meta) if !meta.file_type().is_file() => {
+                    return Err(StoreError::Corrupt(
+                        "the `partitions` metadata entry is not a regular file".to_string(),
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(StoreError::Io(e)),
+            }
+            let mut names = Vec::new();
+            for entry in std::fs::read_dir(path)? {
+                let entry = entry?;
+                if let Ok(name) = entry.file_name().into_string() {
+                    names.push(name);
+                }
+            }
+            names.sort();
+            for name in names {
+                if matches!(name.as_str(), RUNS_FILE | RUNS_TMP) {
+                    return Err(StoreError::Corrupt(format!(
+                        "missing `partitions` metadata file in existing data directory \
+                         (found `{name}`); restore `partitions` from a backup"
+                    )));
+                }
+                if let Some(pid) = parse_partition_dir_name(&name) {
+                    let ppath = path.join(&name);
+                    let allowed = is_uninitialized_exports_only_fs(&ppath)?
+                        || (allow_preformatted_replica
+                            && pid < requested_partitions
+                            && is_preformatted_empty_replica_fs(&ppath)?);
+                    if !allowed {
+                        return Err(StoreError::Corrupt(format!(
+                            "missing `partitions` metadata file in existing data directory \
+                             (found `{name}`); restore `partitions` from a backup"
+                        )));
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        for name in [RUNS_FILE, RUNS_TMP] {
+            if self.root.exists(name)? {
+                return Err(StoreError::Corrupt(format!(
+                    "missing `partitions` metadata file in existing data directory \
+                     (found `{name}`); restore `partitions` from a backup"
+                )));
+            }
+        }
+        match self.root.open_subdir(PARTITIONS) {
+            Ok(Some(_)) => {
+                return Err(StoreError::Corrupt(
+                    "the `partitions` metadata entry is not a regular file".to_string(),
+                ));
+            }
+            Ok(None) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => return Ok(()),
+            Err(e) => return Err(StoreError::Io(e)),
+        }
+        let probe_limit = requested_partitions.clamp(1, 4096).max(64);
+        for id in 0..probe_limit {
+            let name = format!("p{id:04}");
+            match self.root.open_subdir(&name) {
+                Ok(Some(pdir)) => {
+                    let allowed = is_uninitialized_exports_only_dir(&*pdir)?
+                        || (allow_preformatted_replica
+                            && id < requested_partitions
+                            && is_preformatted_empty_replica_dir(&*pdir)?);
+                    if !allowed {
+                        return Err(StoreError::Corrupt(format!(
+                            "missing `partitions` metadata file in existing data directory \
+                             (found `{name}`); restore `partitions` from a backup"
+                        )));
+                    }
+                }
+                Ok(None) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Unsupported => break,
+                Err(e) => return Err(StoreError::Io(e)),
+            }
+        }
+        Ok(())
+    }
+
     /// The directory of a partition, made if it is not there. The storage's
     /// own directory is synced once it is, so that a crash does not take the
     /// partition's directory and all that is in it.
@@ -836,6 +937,16 @@ pub(crate) fn read_partitions_file(
     Ok(Some((count, seed, rule)))
 }
 
+/// Parses a canonical partition directory name (`p0000`, `p0001`, ..., `p10000`).
+pub(crate) fn parse_partition_dir_name(name: &str) -> Option<u32> {
+    let digits = name.strip_prefix('p')?;
+    if digits.len() < 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let id: u32 = digits.parse().ok()?;
+    (format!("p{id:04}") == name).then_some(id)
+}
+
 /// Parses one byte encoded as exactly two lowercase ASCII hex digits.
 fn byte_from_hex(hex: &str) -> Option<u8> {
     if hex.len() != 2 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
@@ -899,6 +1010,186 @@ fn made_in(parent: &dyn Dir, name: &str) -> std::io::Result<Arc<dyn Dir>> {
     let dir = parent.subdir(name)?;
     parent.sync()?;
     Ok(dir)
+}
+
+/// Returns `true` only when `pdir` on the OS filesystem is a pre-startup
+/// `p<NNNN>/state/exports` directory containing zero log, replica, snapshot, or
+/// state checkpoint/run files.
+fn is_uninitialized_exports_only_fs(pdir: &Path) -> std::io::Result<bool> {
+    let meta = match std::fs::symlink_metadata(pdir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if !meta.file_type().is_dir() {
+        return Ok(false);
+    }
+    let mut saw_state = false;
+    for entry in std::fs::read_dir(pdir)? {
+        let entry = entry?;
+        if entry.file_name().to_str() == Some("state") && entry.file_type()?.is_dir() {
+            saw_state = true;
+        } else {
+            return Ok(false);
+        }
+    }
+    if !saw_state {
+        return Ok(false);
+    }
+    let mut saw_exports = false;
+    for entry in std::fs::read_dir(pdir.join("state"))? {
+        let entry = entry?;
+        if entry.file_name().to_str() == Some("exports") && entry.file_type()?.is_dir() {
+            saw_exports = true;
+        } else {
+            return Ok(false);
+        }
+    }
+    Ok(saw_exports)
+}
+
+/// Returns `true` only when `pdir` on a `Dir` is a pre-startup
+/// `p<NNNN>/state/exports` directory containing zero log, replica, snapshot, or
+/// state checkpoint/run files.
+fn is_uninitialized_exports_only_dir(pdir: &dyn Dir) -> std::io::Result<bool> {
+    if !pdir.list()?.is_empty() {
+        return Ok(false);
+    }
+    for sub in ["log", "replica", "snap"] {
+        match pdir.open_subdir(sub) {
+            Ok(Some(_)) => return Ok(false),
+            Ok(None) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+    let st = match pdir.open_subdir("state") {
+        Ok(Some(st)) => st,
+        Ok(None) => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if !st.list()?.is_empty() {
+        return Ok(false);
+    }
+    if matches!(st.open_subdir("incoming"), Ok(Some(_))) {
+        return Ok(false);
+    }
+    Ok(matches!(st.open_subdir("exports"), Ok(Some(_))))
+}
+
+/// Returns `true` only when `pdir` on the OS filesystem was pre-formatted by
+/// `zr-ctl format` / `Superblock::format` (`p<NNNN>/replica/meta` holds a
+/// superblock while `batches/` and `snap/` hold zero files or subdirectories and
+/// no `log`, `snap`, or `state` exists under `p<NNNN>`).
+fn is_preformatted_empty_replica_fs(pdir: &Path) -> std::io::Result<bool> {
+    let meta = match std::fs::symlink_metadata(pdir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if !meta.file_type().is_dir() {
+        return Ok(false);
+    }
+    let mut saw_replica = false;
+    for entry in std::fs::read_dir(pdir)? {
+        let entry = entry?;
+        if entry.file_name().to_str() == Some("replica") && entry.file_type()?.is_dir() {
+            saw_replica = true;
+        } else {
+            return Ok(false);
+        }
+    }
+    if !saw_replica {
+        return Ok(false);
+    }
+    let rpath = pdir.join("replica");
+    let mut saw_meta = false;
+    for entry in std::fs::read_dir(&rpath)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            return Ok(false);
+        }
+        match entry.file_name().to_str() {
+            Some("meta") => saw_meta = true,
+            Some("batches" | "snap") => {
+                if std::fs::read_dir(entry.path())?.next().is_some() {
+                    return Ok(false);
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+    if !saw_meta {
+        return Ok(false);
+    }
+    let mut saw_superblock = false;
+    for entry in std::fs::read_dir(rpath.join("meta"))? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            return Ok(false);
+        }
+        match entry.file_name().to_str() {
+            Some(zr_wal::SUPERBLOCK_NAME | zr_wal::SUPERBLOCK_TWIN_NAME) => {
+                saw_superblock = true;
+            }
+            Some(zr_wal::SUPERBLOCK_MARK_NAME | "superblock.new") => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(saw_superblock)
+}
+
+/// Returns `true` only when `pdir` on a `Dir` was pre-formatted via
+/// `Superblock::format` (`p<NNNN>/replica/meta` holds a superblock while
+/// `batches/` and `snap/` hold zero files and no `log`, `snap`, `state`, or
+/// `archive` exists).
+fn is_preformatted_empty_replica_dir(pdir: &dyn Dir) -> std::io::Result<bool> {
+    if !pdir.list()?.is_empty() {
+        return Ok(false);
+    }
+    for sub in ["log", "snap", "state"] {
+        match pdir.open_subdir(sub) {
+            Ok(Some(_)) => return Ok(false),
+            Ok(None) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+    let rdir = match pdir.open_subdir("replica") {
+        Ok(Some(r)) => r,
+        Ok(None) => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if !rdir.list()?.is_empty() {
+        return Ok(false);
+    }
+    if matches!(rdir.open_subdir("archive"), Ok(Some(_))) {
+        return Ok(false);
+    }
+    for empty_sub in ["batches", "snap"] {
+        if let Some(sub) = rdir.open_subdir(empty_sub)? {
+            if !sub.list()?.is_empty() {
+                return Ok(false);
+            }
+            if empty_sub == "batches" && matches!(sub.open_subdir("park"), Ok(Some(_))) {
+                return Ok(false);
+            }
+        }
+    }
+    let Some(mdir) = rdir.open_subdir("meta")? else {
+        return Ok(false);
+    };
+    let mut saw_superblock = false;
+    for name in mdir.list()? {
+        match name.as_str() {
+            zr_wal::SUPERBLOCK_NAME | zr_wal::SUPERBLOCK_TWIN_NAME => saw_superblock = true,
+            zr_wal::SUPERBLOCK_MARK_NAME | "superblock.new" => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(saw_superblock)
 }
 
 impl Storage for DirStorage {
@@ -978,6 +1269,7 @@ impl Storage for DirStorage {
             .map_err(|e| StoreError::Invalid(e.to_string()))?;
         self.partitions = Some(partitions);
         let Some((found, seed, stored_rule)) = self.read_partitions()? else {
+            self.check_absent_partitions_is_fresh(partitions, given)?;
             // A new directory: a group's seed, or else this storage's.
             let seed = match (given, self.new_seed) {
                 (Some(seed), _) | (None, NewSeed::Fixed(seed)) => seed,
@@ -1544,6 +1836,42 @@ mod tests {
                 Err(StoreError::Corrupt(_)) => {}
                 other => panic!("{bad:?}: {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn a_missing_partitions_file_beside_existing_data_is_refused_without_writing_a_new_one() {
+        for existing_subdir in ["p0000", "p0012", "p0063"] {
+            let disk = sim_disk();
+            let dir = disk.dir("existing-sub");
+            let _ = dir.subdir(existing_subdir).unwrap();
+            dir.sync().unwrap();
+            for requested in [1u32, 4] {
+                match DirStorage::new(dir.clone()).check_routing(requested, None) {
+                    Err(StoreError::Corrupt(why)) => {
+                        assert!(why.contains("partitions"), "{why}");
+                        assert!(why.contains(existing_subdir), "{why}");
+                    }
+                    other => panic!(
+                        "{existing_subdir} (requested {requested}): expected Corrupt, got {other:?}"
+                    ),
+                }
+                assert!(!dir.exists(PARTITIONS).unwrap());
+            }
+        }
+
+        for existing_file in [RUNS_FILE, RUNS_TMP] {
+            let disk = sim_disk();
+            let dir = disk.dir("existing-file");
+            write_file(&*dir, existing_file, b"present");
+            match DirStorage::new(dir.clone()).check_routing(2, None) {
+                Err(StoreError::Corrupt(why)) => {
+                    assert!(why.contains("partitions"), "{why}");
+                    assert!(why.contains(existing_file), "{why}");
+                }
+                other => panic!("{existing_file}: expected Corrupt, got {other:?}"),
+            }
+            assert!(!dir.exists(PARTITIONS).unwrap());
         }
     }
 }

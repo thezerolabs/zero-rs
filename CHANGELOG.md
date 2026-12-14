@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Behaviour change:** opening a data directory that already holds initialized partition directories (`p<NNNN>`), a run book (`runs` / `runs.tmp`), or a non-regular `partitions` entry (such as a dangling symlink or directory) without a regular `partitions` file now refuses startup with `StoreError::Corrupt` instead of drawing a new routing seed and writing a new `partitions` file (`zero-rs-runtime`, D-041-1).
+
 ## 0.4.0 — 2026-12-15
 
 `0.4.0` fixes security and data-integrity defects found in the review of `0.3.1`. Some defaults and public API change: see "Behaviour changes", the lines marked "Behaviour change" and "Breaking API changes" below.
