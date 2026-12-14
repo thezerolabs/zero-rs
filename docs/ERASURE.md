@@ -324,7 +324,14 @@ the key, or replayed without the key):
 3. **Blob pins:** extend the pin store entry format to record the placement key
    of the fact that pinned each blob. When the pin follower reaches `q`, release
    every pin recorded under the erased placement key. A blob still pinned under
-   any other placement key remains pinned.
+   any other placement key remains pinned. A blob whose last recorded pin is
+   released is not removed at `q`: a sweep removes it once the horizon has
+   passed the later of the time of `q` and the expiry of every upload of it
+   answered so far, unless a fact pins it again first. A store that may hold
+   blobs named with no recorded pin (one that kept a blob for good outside
+   `pin_for_key`, ran `keep_staged`, or was written by an earlier version)
+   removes none (D-L5B-1). What a store holds besides the pin entries is not
+   part of the pin store compared across replicas.
 4. **Application obligation:** the erasure fact at `q` must delete every effect
    of prior facts for that placement key and recompute from scratch any state
    outside the placement key that those facts touched (for example, a

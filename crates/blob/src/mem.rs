@@ -45,6 +45,14 @@ struct Blobs {
     pinned: HashMap<PartitionId, Lsn>,
     /// Placement-keyed blob pins across partitions.
     pin_keys: PinKeyTable,
+    /// Whether every fact that named a blob of the store has had its pin
+    /// recorded, as the file-backed store keeps in `recorded.mark`.
+    complete: bool,
+    /// The blobs whose last recorded pin an erasure released, each with the
+    /// time it is held until.
+    released: HashMap<BlobRef, Timestamp>,
+    /// A time no earlier than the expiry of any upload staged or found kept.
+    expiry: Timestamp,
     /// The latest time blobs were swept before.
     swept: Timestamp,
     /// Whether this store has joined a replication group as a whole replica.
@@ -84,6 +92,37 @@ impl Blobs {
             tenant: writing.namer.key(),
             content: writing.content,
         })
+    }
+
+    /// From now on no release holds a blob to be removed, and the blobs
+    /// released already are kept for good: a fact whose pin was not
+    /// recorded may name any of them.
+    fn unrecord(&mut self) {
+        self.complete = false;
+        self.released.clear();
+    }
+
+    /// Holds `blob` until `expires` at least, if an erasure released it.
+    fn hold_released(&mut self, blob: &BlobRef, expires: Timestamp) {
+        if let Some(until) = self.released.get_mut(blob) {
+            *until = (*until).max(expires);
+        }
+    }
+
+    /// Keeps the blobs for good, as [`BlobStore::pin`] does, without
+    /// recording that a blob may be named with no recorded pin.
+    fn pin(&mut self, blobs: &[BlobRef], out: &mut Vec<BlobPin>) {
+        for blob in blobs {
+            let found = if let Some(content) = self.unstage(blob) {
+                self.stored.entry(*blob).or_insert(content);
+                BlobPin::Pinned
+            } else if self.stored.contains_key(blob) {
+                BlobPin::Kept
+            } else {
+                BlobPin::Missing
+            };
+            out.push(found);
+        }
     }
 
     /// Takes the staged blob `blob` out of the staged blobs, and its count
@@ -155,6 +194,9 @@ impl MemBlobStore {
                 next_id: 1,
                 pinned: HashMap::new(),
                 pin_keys: PinKeyTable::default(),
+                complete: true,
+                released: HashMap::new(),
+                expiry: Timestamp(0),
                 swept: Timestamp(0),
                 joined: false,
                 sync_marks: HashMap::new(),
@@ -257,6 +299,9 @@ impl BlobStore for MemBlobStore {
             content,
             tenant,
         } = state.take(id)?;
+        // A blob kept for good by `finish` may be named by a fact with no
+        // recorded pin.
+        state.unrecord();
         if state.stored.contains_key(&name) {
             return Ok(name);
         }
@@ -364,6 +409,9 @@ impl BlobStore for MemBlobStore {
             content,
             tenant,
         } = state.take(id)?;
+        // A release holds the blob at least until the upload's expiry.
+        state.expiry = state.expiry.max(expires);
+        state.hold_released(&name, expires);
         if state.stored.contains_key(&name) {
             return Ok(name);
         }
@@ -387,22 +435,17 @@ impl BlobStore for MemBlobStore {
         Ok(name)
     }
 
+    /// A blob kept for good with no recorded pin may be named by a fact
+    /// whose pin is not recorded, so from then on no release removes a blob.
     fn pin(&mut self, blobs: &[BlobRef], out: &mut Vec<BlobPin>) -> Result<(), StoreError> {
         let mut state = self.lock();
-        for blob in blobs {
-            let found = if let Some(content) = state.unstage(blob) {
-                state.stored.entry(*blob).or_insert(content);
-                BlobPin::Pinned
-            } else if state.stored.contains_key(blob) {
-                BlobPin::Kept
-            } else {
-                BlobPin::Missing
-            };
-            out.push(found);
-        }
+        state.unrecord();
+        state.pin(blobs, out);
         Ok(())
     }
 
+    /// Pins and records under one lock, so that no release or sweep takes
+    /// a blob in between.
     fn pin_for_key(
         &mut self,
         partition: PartitionId,
@@ -410,12 +453,13 @@ impl BlobStore for MemBlobStore {
         blobs: &[BlobRef],
         out: &mut Vec<BlobPin>,
     ) -> Result<(), StoreError> {
-        let start = out.len();
-        self.pin(blobs, out)?;
         let mut state = self.lock();
+        let start = out.len();
+        state.pin(blobs, out);
         for (blob, found) in blobs.iter().zip(&out[start..]) {
             if matches!(found, BlobPin::Pinned | BlobPin::Kept) {
                 state.pin_keys.insert(partition, placement_key, *blob)?;
+                state.released.remove(blob);
             }
         }
         Ok(())
@@ -426,12 +470,30 @@ impl BlobStore for MemBlobStore {
         partition: PartitionId,
         placement_key: &[u8],
     ) -> Result<usize, StoreError> {
+        self.release_placement_key_at(partition, placement_key, Timestamp(0))
+    }
+
+    /// A blob whose last pin is released is held until the later of `at`
+    /// and the latest expiry of any upload, and removed by a sweep past
+    /// that time, as the file-backed store does.
+    fn release_placement_key_at(
+        &mut self,
+        partition: PartitionId,
+        placement_key: &[u8],
+        at: Timestamp,
+    ) -> Result<usize, StoreError> {
         let mut state = self.lock();
         let (removed, orphans) = state
             .pin_keys
             .release_placement_key(partition, placement_key);
-        for blob in orphans {
-            state.stored.remove(&blob);
+        if state.complete {
+            let until = at.max(state.expiry);
+            for blob in orphans {
+                if state.pin_keys.pin_count(&blob) == 0 && state.stored.contains_key(&blob) {
+                    let held = state.released.entry(blob).or_insert(until);
+                    *held = (*held).max(until);
+                }
+            }
         }
         Ok(removed)
     }
@@ -442,6 +504,8 @@ impl BlobStore for MemBlobStore {
 
     fn keep_staged(&mut self) -> Result<usize, StoreError> {
         let mut state = self.lock();
+        // Records released unpinned may name any blob the store holds.
+        state.unrecord();
         let staged = std::mem::take(&mut state.staged);
         state.staged_bytes = 0;
         state.staged_for.clear();
@@ -471,7 +535,26 @@ impl BlobStore for MemBlobStore {
         for (blob, _) in &expired {
             state.unstage(blob);
         }
-        Ok(expired.len())
+        // Then the released blobs held until before `before`, in the same
+        // order; one pinned again meanwhile is kept for good instead.
+        let mut due: Vec<(BlobRef, Timestamp)> = state
+            .released
+            .iter()
+            .filter(|(_, until)| **until < before)
+            .map(|(blob, until)| (*blob, *until))
+            .collect();
+        due.sort_unstable_by_key(|(blob, until)| (*until, blob.hash, blob.len));
+        due.truncate(max - expired.len());
+        let mut gone = 0;
+        for (blob, _) in &due {
+            state.released.remove(blob);
+            if state.pin_keys.pin_count(blob) == 0 {
+                state.swept = state.swept.max(before);
+                state.stored.remove(blob);
+                gone += 1;
+            }
+        }
+        Ok(expired.len() + gone)
     }
 
     fn swept(&self) -> Result<Timestamp, StoreError> {
@@ -547,11 +630,14 @@ impl BlobStore for MemBlobStore {
         }
         match expires {
             None => {
+                state.released.remove(&name);
                 state.unstage(&name);
                 state.stored.entry(name).or_insert(writing.content);
                 Ok(None)
             }
             Some(expires) => {
+                state.expiry = state.expiry.max(expires);
+                state.hold_released(&name, expires);
                 if state.stored.contains_key(&name) {
                     return Ok(None);
                 }
@@ -1023,5 +1109,70 @@ mod tests {
         assert!(keyed_store.admits_for(b"a", &ba));
         assert!(!keyed_store.admits_for(b"b", &ba));
         assert!(!keyed_store.admits_for(b"", &b1));
+    }
+
+    fn staged_upload(store: &mut MemBlobStore, content: &[u8], expires: u64) -> BlobRef {
+        let id = store.begin().unwrap();
+        store.write(id, content).unwrap();
+        store.finish_staged(id, Timestamp(expires)).unwrap()
+    }
+
+    #[test]
+    fn a_release_holds_a_blob_until_the_sweep_and_a_later_pin_keeps_it() {
+        let mut store = MemBlobStore::new();
+        let blob = staged_upload(&mut store, b"named twice", 1_000);
+        let mut out = Vec::new();
+        store.pin_for_key(0, b"k1", &[blob], &mut out).unwrap();
+        assert_eq!(out, vec![BlobPin::Pinned]);
+        // Another upload is answered before the release.
+        assert_eq!(staged_upload(&mut store, b"named twice", 2_000), blob);
+        assert_eq!(
+            store
+                .release_placement_key_at(0, b"k1", Timestamp(10))
+                .unwrap(),
+            1
+        );
+        assert_eq!(store.sweep(Timestamp(2_000), 16).unwrap(), 0);
+        out.clear();
+        store.pin_for_key(1, b"k2", &[blob], &mut out).unwrap();
+        assert_eq!(out, vec![BlobPin::Kept]);
+        assert_eq!(store.sweep(Timestamp(u64::MAX), 16).unwrap(), 0);
+        assert_eq!(store.get(&blob).unwrap(), b"named twice");
+        // Once no fact names it, a sweep past the time it is held until
+        // removes it.
+        store
+            .release_placement_key_at(1, b"k2", Timestamp(3_000))
+            .unwrap();
+        assert_eq!(store.sweep(Timestamp(3_000), 16).unwrap(), 0);
+        assert_eq!(store.sweep(Timestamp(3_001), 16).unwrap(), 1);
+        assert!(store.get(&blob).is_none());
+    }
+
+    #[test]
+    fn a_release_removes_nothing_once_a_blob_was_kept_with_no_recorded_pin() {
+        for how in ["finish", "pin", "keep_staged"] {
+            let mut store = MemBlobStore::new();
+            let blob = staged_upload(&mut store, b"kept for good", 1_000);
+            let mut out = Vec::new();
+            match how {
+                "finish" => {
+                    store.pin_for_key(0, b"k1", &[blob], &mut out).unwrap();
+                    let id = store.begin().unwrap();
+                    store.write(id, b"kept for good").unwrap();
+                    assert_eq!(store.finish(id).unwrap(), blob);
+                }
+                "pin" => {
+                    store.pin_for_key(0, b"k1", &[blob], &mut out).unwrap();
+                    store.pin(&[blob], &mut out).unwrap();
+                }
+                _ => {
+                    assert_eq!(store.keep_staged().unwrap(), 1);
+                    store.pin_for_key(0, b"k1", &[blob], &mut out).unwrap();
+                }
+            }
+            assert_eq!(store.release_placement_key(0, b"k1").unwrap(), 1);
+            store.sweep(Timestamp(u64::MAX), 16).unwrap();
+            assert_eq!(store.get(&blob).unwrap(), b"kept for good", "{how}");
+        }
     }
 }

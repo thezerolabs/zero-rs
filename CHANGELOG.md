@@ -69,6 +69,7 @@
   - `zero-rs-cluster::DeltaSyncStats` gained `origin_cursors_dropped` and `peers_refused`.
 - **`zero-rs-runtime`:**
   - `zero-rs-runtime::PartitionMigrationError` gained `ClockDrift`.
+- **An erasure no longer removes blobs that facts still name (`zero-rs-blob`, `zero-rs-core`, `zero-rs-engine`, D-L5B-1):** releasing an erased placement key's pins removed at once every blob whose last recorded pin it dropped, including content another tenant had just uploaded and was about to name, and blobs kept with no recorded pin (from 0.2, `keep_staged` or `finish`). A released blob is now held until the later of the erasure's time and the expiry of every upload of it answered so far, and a sweep removes it only then, unless a fact pins it again; a store that may hold blobs named with no recorded pin removes none. New provided method `BlobStore::release_placement_key_at`, which the pin follower calls with the erasure's time. `MemBlobStore` now pins and records under one lock.
 
 ## 0.3.1 — 2026-12-09
 

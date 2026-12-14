@@ -32,6 +32,8 @@ the code named in its row; this page does not repeat it.
 | Staged blob | `staged-<expires>-<name>-<length>.blob` | a blob file, 1 | none | writes, reads | `crates/blob/src/file.rs` |
 | Pin mark | `pinned-<partition>.lsn`, `pinned-<partition>.tmp` | 1: `ZRPN` | none | writes, reads | `crates/blob/src/file.rs` |
 | Sweep mark | `swept.time`, `swept.tmp` | 1: `ZRSW` | none | writes, reads | `crates/blob/src/file.rs` |
+| Upload expiry mark | `expiry.time`, `expiry.tmp` | 1: `ZREX` | none | writes, reads | `crates/blob/src/file.rs` |
+| Released blob mark | `released-<until>-<name>-<length>.mark`, empty | none | none | writes, reads | `crates/blob/src/file.rs` |
 | JSON Lines export | `<name>-<number>.jsonl`, `<name>-<number>.jsonl.tmp`, `<name>.lock` | none; in this version every line ends with its `crc32c` | writes, reads its newest file's header; refuses an export this version has opened | reads both forms, writes lines with checksums | `ext/sinks/src/jsonl.rs` |
 | Sealed envelope | the sealed bytes of a fact, a reply or a snapshot | 1 and 2, its first byte; 2 binds the item's key id, partition, position, domain and (for facts and replies) routing key into the authenticated data | writes and reads 1, refuses 2 | reads 1 and 2, writes 2 | `ext/seal/src/envelope.rs` |
 | Partition count | `partitions`, `partitions.tmp` | none: the count in decimal and a line feed; then, when the directory has a routing seed, `seed siphash-1-3 ` and the seed's 16 bytes in 32 lowercase hex digits and a line feed, written with the count in one write | writes and reads the count; refuses a seed line as damage | writes, reads both; leaves a count alone as it is; refuses another routing scheme by name | `crates/runtime/src/storage.rs` |
@@ -39,9 +41,9 @@ the code named in its row; this page does not repeat it.
 
 Numbers in file names are decimal and padded with zeros: ten digits for a
 log segment, twenty for a replica's segment, a batch's first position, a
-snapshot's position, a view's generation, a write's number and a staged
-blob's expiry, ten for a partition in a pin mark, and at least six for a
-JSON Lines file.
+snapshot's position, a view's generation, a write's number, a staged
+blob's expiry and a released blob's time, ten for a partition in a pin
+mark, and at least six for a JSON Lines file.
 
 ## Where the files are
 
@@ -396,6 +398,14 @@ own directory under a name that carries their expiry, and two marks there:
 how far each partition's log has had its blobs pinned (`ZRPN`), and the
 latest time a sweep removed staged blobs before (`ZRSW`). 0.2 does not look
 at any of them.
+
+A store that stages also keeps a time no earlier than the expiry of any
+upload it has answered (`ZREX`), or `2^64 - 1` once a fact may name one of
+its blobs with no recorded pin, and an empty mark for each blob an erasure
+released, whose name carries the time it is held until. A store that 0.3.1
+wrote has neither; this version takes one without `expiry.time` that holds
+blobs as one whose blobs no erasure removes, and writes nothing for it.
+0.3.1 ignores both.
 
 ## Exports and sealed bytes
 

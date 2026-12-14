@@ -2332,6 +2332,10 @@ fn run_stage_b(seed: u64, rule: PartitionRule, victim_idx: usize) -> StageBResul
             .expect("pins without"),
         "BlobPinFollower stores WITH vs WITHOUT key must converge byte-for-byte"
     );
+    // The released blob goes at the next sweep past the time it is held until.
+    blobs_with
+        .sweep(Timestamp(u64::MAX), 16)
+        .expect("sweep the released blob");
     assert!(!blobs_with.contains(&b_victim_only).expect("contains"));
     assert!(blobs_with.contains(&b_shared).expect("contains"));
     assert!(blobs_with.contains(&b_survivor_only).expect("contains"));

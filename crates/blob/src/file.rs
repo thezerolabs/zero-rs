@@ -33,6 +33,15 @@
 //! with the letters `ZRSW` and the time in nanoseconds since the Unix epoch.
 //! It is replaced through a file called `swept.tmp`.
 //!
+//! A time no earlier than the expiry of any upload the store has staged or
+//! found kept already is in a file called `expiry.time`, laid out the same
+//! way with the letters `ZREX`, or the latest time there is, `2^64 - 1`, if
+//! a fact may name a blob of the store with no recorded pin. It is replaced
+//! through `expiry.tmp`. A blob whose last recorded pin an erasure released
+//! is marked by an empty file called `released-<until>-<name>-<length>.mark`
+//! in the store's own directory, where `<until>` is the time it is held
+//! until, as twenty decimal digits. See Erasure.
+//!
 //! The store touches no other file.
 //!
 //! The blob is written in the store's directory because its name, and so
@@ -148,6 +157,37 @@
 //! While one handle changes a staged blob, the others wait to read it or
 //! to change it.
 //!
+//! # Erasure
+//!
+//! [`BlobStore::pin_for_key`] records, for each blob it pins, the partition
+//! and the placement key of the fact that named it, in
+//! `pins-<partition>.bin`. [`BlobStore::release_placement_key_at`] drops
+//! the pins recorded under an erased placement key. A blob whose last
+//! recorded pin it drops is not removed then: it is marked as released,
+//! held until the later of the erasure's time and the time in
+//! `expiry.time`, which is no earlier than the expiry of any upload of it
+//! answered so far. A sweep past that time removes it. A fact pinned
+//! meanwhile that names it keeps it for good again, and so does a copy of
+//! it kept for good; an upload of it holds it until the upload's expiry at
+//! least. `expiry.time` is raised before an upload is answered, to 60 s
+//! past its expiry, so that it is replaced about once a minute at most.
+//!
+//! A release marks blobs as released only while every fact that named a
+//! blob of the store has had its pin recorded. A store that held nothing
+//! when its first upload or copy came starts so, and writes `expiry.time`
+//! then. It stops for good, and keeps for good every blob released so far,
+//! once a blob is kept for good with no recorded pin: by `finish`, by
+//! [`BlobStore::pin`], or by [`BlobStore::keep_staged`], which a runtime
+//! calls when records were released from the log unpinned. `expiry.time`
+//! then holds `2^64 - 1`; a store that has no `expiry.time` and holds blobs
+//! is taken the same way, as one written by an earlier version is, and no
+//! release removes any of its blobs.
+//!
+//! A crash in the middle of a release leaves the blob kept for good, or
+//! released with its pins still recorded, which keeps it too; one in the
+//! middle of a sweep leaves the blob kept, or gone with its mark left,
+//! which the next opening removes.
+//!
 //! # Tenants
 //!
 //! Under [tenant keying](crate::scope) the store counts, for each tenant,
@@ -195,6 +235,10 @@
 //! removed. Every other staged blob is staged again, until the expiry in
 //! its name. A `swept.time` that is damaged is [`StoreError::Corrupt`]: the
 //! time it held cannot be known, and the runtime needs it after a restart.
+//! An `expiry.time` that is damaged is written again with `2^64 - 1`, so
+//! that no blob is removed by a release from then on. A released mark whose
+//! blob file is gone is removed, and so is every released mark of a store
+//! whose `expiry.time` is missing or holds `2^64 - 1`.
 //! After opening, every blob the store reports as held is durable.
 //!
 //! # Handles
@@ -313,6 +357,15 @@ const SWEPT_TMP: &str = "swept.tmp";
 /// The file written once this store serves a replication group as whole.
 const JOINED: &str = "joined.mark";
 const JOINED_TMP: &str = "joined.tmp";
+const EXPIRY_MAGIC: [u8; 4] = *b"ZREX";
+/// The file that holds a time no earlier than the expiry of any upload the
+/// store has staged or found kept already, or the latest time there is if a
+/// fact may name a blob of the store with no recorded pin.
+const EXPIRY: &str = "expiry.time";
+const EXPIRY_TMP: &str = "expiry.tmp";
+/// How far past an upload's expiry `expiry.time` is set when it has to be
+/// raised, so that it is replaced about once a minute at most: 60 s.
+const EXPIRY_SLACK: u64 = 60_000_000_000;
 /// The most staged blobs [`BlobStore::keep_staged`] pins at once.
 const KEEP_BATCH: usize = 1024;
 
@@ -563,6 +616,30 @@ fn parse_staged(name: &str) -> Option<(Timestamp, BlobRef)> {
         return None;
     }
     (staged_name(expires, &blob) == name).then_some((expires, blob))
+}
+
+/// The name of the file that marks `blob` as released by an erasure and
+/// held until `until`.
+fn released_name(until: Timestamp, blob: &BlobRef) -> String {
+    format!("released-{:020}-{}-{}.mark", until.0, blob.hex(), blob.len)
+}
+
+/// The time and the blob of a released mark, from its name. Only names
+/// [`released_name`] gives are taken.
+fn parse_released(name: &str) -> Option<(Timestamp, BlobRef)> {
+    let rest = name.strip_prefix("released-")?.strip_suffix(".mark")?;
+    let (until, rest) = rest.split_at_checked(20)?;
+    let (hex, len) = rest.strip_prefix('-')?.split_at_checked(64)?;
+    let len = len.strip_prefix('-')?;
+    if !until.bytes().all(|b| b.is_ascii_digit()) || !len.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let until = Timestamp(until.parse().ok()?);
+    let blob = BlobRef::from_hex(hex, len.parse().ok()?)?;
+    if blob.len > MAX_BLOB_BYTES {
+        return None;
+    }
+    (released_name(until, &blob) == name).then_some((until, blob))
 }
 
 fn pinned_name(partition: PartitionId) -> String {
@@ -1163,12 +1240,40 @@ struct Shared {
     /// Placement-keyed blob pins across partitions, mirrored durably in
     /// `pins-<partition>.bin`.
     pin_keys: Mutex<PinKeyTable>,
+    /// The blobs an erasure released, each with the time it is held until,
+    /// mirrored durably in `released-*.mark`. A sweep past that time removes
+    /// it, unless it has been pinned again. Held while a mark changes. Taken
+    /// after `pin_keys`, never before it, and never while a staged blob is
+    /// held busy.
+    released: Mutex<HashMap<BlobRef, Timestamp>>,
+    /// The time in `expiry.time`. Held while it is replaced, and taken after
+    /// `released`, never before it.
+    expiry: Mutex<Expiry>,
     /// Under tenant keying and a limit on the bytes a tenant adds, the
     /// bytes each tenant has added by `finish` since the store was opened,
     /// by the tenant's key: for at most [`BlobConfig::max_counted_tenants`]
     /// tenants.
     added: Mutex<HashMap<[u8; 32], Added>>,
 }
+
+/// What `expiry.time` holds. The latest time there is, [`HELD_FOR_GOOD`],
+/// says that a fact may name a blob of the store with no recorded pin, so
+/// that no release may remove one.
+enum Expiry {
+    /// The store had no `expiry.time` when it was opened: it is found out
+    /// the first time it is needed. `root_empty` says whether the store's
+    /// directory held no staged blob and no pin table then.
+    Unknown { root_empty: bool },
+    /// Found out to hold nothing, and the file not written yet: as 0.
+    Fresh,
+    /// The time in the file, or [`HELD_FOR_GOOD`] for a store without the
+    /// file that has blobs in it.
+    Known(u64),
+}
+
+/// The time in `expiry.time` of a store that may hold blobs named with no
+/// recorded pin: a released blob would be held for good.
+const HELD_FOR_GOOD: u64 = u64::MAX;
 
 /// The bytes one tenant has added by `finish` since the store was opened.
 #[derive(Default)]
@@ -1385,6 +1490,130 @@ impl Shared {
         let _names = self.names_for(index, blob);
         self.shards[index].exists(&blob_name(blob))
     }
+
+    fn released(&self) -> MutexGuard<'_, HashMap<BlobRef, Timestamp>> {
+        self.released.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn expiry(&self) -> MutexGuard<'_, Expiry> {
+        self.expiry.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The time in `expiry.time`, found out first if the store had none
+    /// when it was opened: a store that held nothing then starts with 0,
+    /// written by the first upload or copy; any other has blobs a fact may
+    /// name with no recorded pin.
+    fn known_expiry(&self, expiry: &mut Expiry) -> io::Result<u64> {
+        if let Expiry::Unknown { root_empty } = *expiry {
+            *expiry = if root_empty && Shared::holds_nothing(&self.shards)? {
+                Expiry::Fresh
+            } else {
+                Expiry::Known(HELD_FOR_GOOD)
+            };
+        }
+        Ok(match *expiry {
+            Expiry::Known(value) => value,
+            Expiry::Fresh | Expiry::Unknown { .. } => 0,
+        })
+    }
+
+    /// Before a blob is added by an upload or a copy: raises the time in
+    /// `expiry.time` durably to `expires` or later, so that a release holds
+    /// a blob at least until the expiry of an upload about to be answered.
+    /// It is set [`EXPIRY_SLACK`] past it, so that it is replaced seldom.
+    fn cover_expiry(&self, expires: Timestamp) -> io::Result<()> {
+        let mut expiry = self.expiry();
+        let mark = self.known_expiry(&mut expiry)?;
+        let fresh = matches!(*expiry, Expiry::Fresh);
+        if mark >= expires.0 && !fresh {
+            return Ok(());
+        }
+        let value = if mark >= expires.0 {
+            mark
+        } else {
+            expires
+                .0
+                .saturating_add(EXPIRY_SLACK)
+                .min(HELD_FOR_GOOD - 1)
+        };
+        write_mark(&*self.root, EXPIRY_TMP, EXPIRY, EXPIRY_MAGIC, value)?;
+        *expiry = Expiry::Known(value);
+        Ok(())
+    }
+
+    /// Records that a fact may name a blob of the store with no recorded
+    /// pin: no release holds a blob to be removed any more, and the blobs
+    /// released already are kept for good. The time is written to
+    /// `expiry.time` if the file is there; a store without it that has
+    /// blobs in it is taken so when it is opened again, and `durable` writes
+    /// it anyway, for a store that may hold nothing yet.
+    fn unrecord(&self, durable: bool) -> io::Result<()> {
+        let mut released = self.released();
+        let mut expiry = self.expiry();
+        let write = match *expiry {
+            Expiry::Known(HELD_FOR_GOOD) => return Ok(()),
+            Expiry::Known(_) => true,
+            Expiry::Fresh | Expiry::Unknown { .. } => durable,
+        };
+        if write {
+            write_mark(&*self.root, EXPIRY_TMP, EXPIRY, EXPIRY_MAGIC, HELD_FOR_GOOD)?;
+        }
+        *expiry = Expiry::Known(HELD_FOR_GOOD);
+        drop(expiry);
+        if released.is_empty() {
+            return Ok(());
+        }
+        for (blob, until) in std::mem::take(&mut *released) {
+            remove_if_present(&*self.root, &released_name(until, &blob))?;
+        }
+        self.root.sync()
+    }
+
+    /// Holds `blob` until `expires` at least, if an erasure released it,
+    /// so that a sweep leaves it for an upload answered with that expiry.
+    fn hold_released(&self, blob: &BlobRef, expires: Timestamp) -> io::Result<()> {
+        let mut released = self.released();
+        let Some(until) = released.get(blob).copied() else {
+            return Ok(());
+        };
+        if until >= expires {
+            return Ok(());
+        }
+        self.root
+            .rename(&released_name(until, blob), &released_name(expires, blob))?;
+        self.root.sync()?;
+        released.insert(*blob, expires);
+        Ok(())
+    }
+
+    /// Keeps for good again each blob of `blobs` an erasure released.
+    fn keep_released<'b>(&self, blobs: impl IntoIterator<Item = &'b BlobRef>) -> io::Result<()> {
+        let mut released = self.released();
+        if released.is_empty() {
+            return Ok(());
+        }
+        let mut changed = false;
+        for blob in blobs {
+            if let Some(until) = released.remove(blob) {
+                remove_if_present(&*self.root, &released_name(until, blob))?;
+                changed = true;
+            }
+        }
+        if changed {
+            self.root.sync()?;
+        }
+        Ok(())
+    }
+
+    /// Whether no subdirectory holds a file: no blob is kept for good.
+    fn holds_nothing(shards: &[Arc<dyn Dir>]) -> io::Result<bool> {
+        for shard in shards {
+            if !shard.list()?.is_empty() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// Takes one of the places that `taken` counts, if fewer than `max` are
@@ -1437,6 +1666,7 @@ impl FileBlobStore {
                     || is_sync_tmp(name)
                     || *name == SWEPT_TMP
                     || *name == JOINED_TMP
+                    || *name == EXPIRY_TMP
             })
             .collect();
         // A blob being written still there means a finish may have been cut
@@ -1514,6 +1744,39 @@ impl FileBlobStore {
                 )));
             }
         };
+        // A store without `expiry.time` finds out what it holds the first
+        // time it needs to. A damaged time is not known, so no release
+        // removes a blob from then on.
+        let expiry = match read_mark(&*dir, EXPIRY, EXPIRY_MAGIC)? {
+            Mark::Holds(at) => Expiry::Known(at),
+            Mark::Missing => Expiry::Unknown {
+                root_empty: !listed.iter().any(|name| {
+                    parse_staged(name).is_some() || parse_pin_keys_name(name).is_some()
+                }),
+            },
+            Mark::Damaged => {
+                write_mark(&*dir, EXPIRY_TMP, EXPIRY, EXPIRY_MAGIC, HELD_FOR_GOOD)?;
+                Expiry::Known(HELD_FOR_GOOD)
+            }
+        };
+        // A released blob whose file is gone was removed by a sweep cut
+        // short; its mark goes, so that it cannot stand for a copy stored
+        // again later. A store whose releases hold nothing holds none.
+        let holds = matches!(expiry, Expiry::Known(at) if at != HELD_FOR_GOOD);
+        let mut released = HashMap::new();
+        let mut marks: Vec<(Timestamp, BlobRef, &String)> = listed
+            .iter()
+            .filter_map(|name| parse_released(name).map(|(until, blob)| (until, blob, name)))
+            .collect();
+        marks.sort_by_key(|(until, _, _)| std::cmp::Reverse(*until));
+        for (until, blob, name) in marks {
+            let index = blob.hash[0] as usize;
+            if holds && !released.contains_key(&blob) && shards[index].exists(&blob_name(&blob))? {
+                released.insert(blob, until);
+            } else {
+                remove_if_present(&*dir, name)?;
+            }
+        }
         dir.sync()?;
         Ok(FileBlobStore::with(Arc::new(Shared {
             root: dir,
@@ -1534,6 +1797,8 @@ impl FileBlobStore {
             settled: Condvar::new(),
             swept: Mutex::new(swept),
             pin_keys: Mutex::new(pin_keys),
+            released: Mutex::new(released),
+            expiry: Mutex::new(expiry),
             added: Mutex::new(HashMap::new()),
         })))
     }
@@ -2270,6 +2535,181 @@ impl FileBlobStore {
         })
     }
 
+    /// Marks each blob of `orphans` whose last pin `table` has dropped as
+    /// released, held until the later of `at` and the time in
+    /// `expiry.time`, unless that is [`HELD_FOR_GOOD`]. Called holding
+    /// `pin_keys`.
+    fn hold_orphans(
+        &self,
+        table: &PinKeyTable,
+        orphans: &[BlobRef],
+        at: Timestamp,
+    ) -> io::Result<()> {
+        let shared = &*self.shared;
+        let mut released = shared.released();
+        let mark = shared.known_expiry(&mut shared.expiry())?;
+        if mark == HELD_FOR_GOOD {
+            return Ok(());
+        }
+        let until = Timestamp(at.0.max(mark));
+        let mut changed = false;
+        for blob in orphans {
+            if table.pin_count(blob) != 0 || !shared.in_place(blob)? {
+                continue;
+            }
+            match released.get(blob).copied() {
+                Some(held) if held >= until => {}
+                Some(held) => {
+                    shared
+                        .root
+                        .rename(&released_name(held, blob), &released_name(until, blob))?;
+                    released.insert(*blob, until);
+                    changed = true;
+                }
+                None => {
+                    let name = released_name(until, blob);
+                    remove_if_present(&*shared.root, &name)?;
+                    drop(shared.root.create(&name)?);
+                    released.insert(*blob, until);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            shared.root.sync()?;
+        }
+        Ok(())
+    }
+
+    /// Removes at most `max` released blobs held until before `before`,
+    /// those held until the earliest first and, among equals, in the order
+    /// of their names, and returns how many it removed. A blob pinned again
+    /// meanwhile is kept for good instead. Called holding no staged blob
+    /// busy, since it takes `pin_keys`.
+    fn sweep_released(&self, before: Timestamp, max: usize) -> io::Result<usize> {
+        let shared = &*self.shared;
+        let table = shared.pin_keys.lock().unwrap_or_else(|e| e.into_inner());
+        let mut released = shared.released();
+        let mut due: Vec<(Timestamp, BlobRef)> = released
+            .iter()
+            .filter(|(_, until)| **until < before)
+            .map(|(blob, until)| (*until, *blob))
+            .collect();
+        if due.is_empty() || max == 0 {
+            return Ok(0);
+        }
+        let order = |(until, blob): &(Timestamp, BlobRef)| (*until, blob.hash, blob.len);
+        if due.len() > max {
+            due.select_nth_unstable_by_key(max, order);
+            due.truncate(max);
+        }
+        due.sort_unstable_by_key(order);
+        let gone: Vec<&(Timestamp, BlobRef)> = due
+            .iter()
+            .filter(|(_, blob)| table.pin_count(blob) == 0)
+            .collect();
+        if !gone.is_empty() {
+            let mut swept = shared.swept();
+            if *swept < before.0 {
+                write_mark(&*shared.root, SWEPT_TMP, SWEPT, SWEPT_MAGIC, before.0)?;
+                *swept = before.0;
+            }
+        }
+        let mut touched = BTreeSet::new();
+        for (_, blob) in &gone {
+            let shard = blob.hash[0] as usize;
+            remove_if_present(&*shared.shards[shard], &blob_name(blob))?;
+            touched.insert(shard);
+        }
+        // Each subdirectory is synced before the marks go, so that a crash
+        // does not leave for good a blob that was to go. A mark left beside
+        // no file is removed when the store is opened again.
+        for shard in touched {
+            let _sync = shared.synced[shard]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            shared.shards[shard].sync()?;
+        }
+        if !gone.is_empty() {
+            shared.replaced.fetch_add(1, Ordering::SeqCst);
+        }
+        for (until, blob) in &due {
+            remove_if_present(&*shared.root, &released_name(*until, blob))?;
+            released.remove(blob);
+        }
+        shared.root.sync()?;
+        Ok(gone.len())
+    }
+
+    /// Keeps the blobs for good, as [`BlobStore::pin`] does, without
+    /// recording that a blob may be named with no recorded pin: for
+    /// `pin_for_key`, which records the pins, and `keep_staged`.
+    fn pin_inner(&mut self, blobs: &[BlobRef], out: &mut Vec<BlobPin>) -> Result<(), StoreError> {
+        let shared = self.shared.clone();
+        let start = out.len();
+        out.resize(start + blobs.len(), BlobPin::Missing);
+        let mut pending: Vec<usize> = (0..blobs.len()).collect();
+        let mut claimed: Vec<(usize, Timestamp)> = Vec::new();
+        let mut unstaged: Vec<usize> = Vec::new();
+        while !pending.is_empty() {
+            claimed.clear();
+            unstaged.clear();
+            let mut staged = shared.staged();
+            loop {
+                if shared.failed() {
+                    return Err(stopped());
+                }
+                let mut deferred = Vec::new();
+                for at in pending.drain(..) {
+                    match staged.blobs.get_mut(&blobs[at]) {
+                        // Busy with another handle, or claimed already for
+                        // the same name earlier in `blobs`.
+                        Some(blob) if blob.busy => deferred.push(at),
+                        Some(blob) => {
+                            blob.busy = true;
+                            claimed.push((at, blob.expires));
+                        }
+                        None => unstaged.push(at),
+                    }
+                }
+                pending = deferred;
+                if !claimed.is_empty() || !unstaged.is_empty() || pending.is_empty() {
+                    break;
+                }
+                // Waits holding no claim, so that two handles pinning the
+                // same blobs cannot wait for each other.
+                staged = shared.wait(staged);
+            }
+            drop(staged);
+            let pinned = self.pin_claimed(blobs, &mut claimed);
+            let mut staged = shared.staged();
+            for &(at, _) in &claimed {
+                if pinned.is_ok() {
+                    staged.remove(&blobs[at]);
+                } else {
+                    staged.settle(&blobs[at]);
+                }
+            }
+            drop(staged);
+            shared.settled.notify_all();
+            pinned?;
+            for &(at, _) in &claimed {
+                out[start + at] = BlobPin::Pinned;
+            }
+            for &at in &unstaged {
+                out[start + at] = match shared.in_place(&blobs[at]) {
+                    Ok(true) => BlobPin::Kept,
+                    Ok(false) => BlobPin::Missing,
+                    Err(e) => {
+                        shared.stop();
+                        return Err(e.into());
+                    }
+                };
+            }
+        }
+        Ok(())
+    }
+
     /// Pins the staged blobs `claimed` holds, each an index into `blobs`
     /// and the expiry of its staged file, all marked busy by this handle:
     /// gives each its final name, syncs each subdirectory once, and then
@@ -2443,11 +2883,18 @@ impl BlobStore for FileBlobStore {
         };
         let name = writing.namer.name(&content);
         let file = &mut *writing.file;
-        let published = match writing.namer.key() {
-            Some(tenant) => self.publish_for(&tenant, &name, &content, id.0, file, &writing.given),
-            None => self
-                .publish(&name, &content, id.0, file, &writing.given)
-                .map(|_| ()),
+        // A blob kept for good by `finish` may be named by a fact with no
+        // recorded pin, so no release may remove it.
+        let published = match self.shared.unrecord(false) {
+            Err(e) => Err(PublishError::Io(e)),
+            Ok(()) => match writing.namer.key() {
+                Some(tenant) => {
+                    self.publish_for(&tenant, &name, &content, id.0, file, &writing.given)
+                }
+                None => self
+                    .publish(&name, &content, id.0, file, &writing.given)
+                    .map(|_| ()),
+            },
         };
         drop(writing.file);
         // The file of the write is closed, so its place is free.
@@ -2601,86 +3048,43 @@ impl BlobStore for FileBlobStore {
         };
         let name = writing.namer.name(&content);
         let tenant = writing.namer.key();
-        let staged = self.stage(
-            &name,
-            &content,
-            id.0,
-            &mut *writing.file,
-            &writing.given,
-            expires,
-            tenant.as_ref(),
-        );
+        // Before the upload is answered, a release must hold the blob at
+        // least until its expiry, whether it is staged, found kept or
+        // released already.
+        let covered = self
+            .shared
+            .cover_expiry(expires)
+            .and_then(|()| self.shared.hold_released(&name, expires));
+        let staged = match covered {
+            Err(e) => Err(PublishError::Io(e)),
+            Ok(()) => self.stage(
+                &name,
+                &content,
+                id.0,
+                &mut *writing.file,
+                &writing.given,
+                expires,
+                tenant.as_ref(),
+            ),
+        };
         drop(writing.file);
         self.shared.open_writes.fetch_sub(1, Ordering::SeqCst);
         self.settle_write(id.0, staged).map(|()| name)
     }
 
     /// Keeps the blobs for good. See the module documentation. A blob being
-    /// changed by another handle is waited for.
+    /// changed by another handle is waited for. A blob kept for good with
+    /// no recorded pin may be named by a fact whose pin is not recorded, so
+    /// from then on no release removes a blob.
     fn pin(&mut self, blobs: &[BlobRef], out: &mut Vec<BlobPin>) -> Result<(), StoreError> {
-        let shared = self.shared.clone();
-        let start = out.len();
-        out.resize(start + blobs.len(), BlobPin::Missing);
-        let mut pending: Vec<usize> = (0..blobs.len()).collect();
-        let mut claimed: Vec<(usize, Timestamp)> = Vec::new();
-        let mut unstaged: Vec<usize> = Vec::new();
-        while !pending.is_empty() {
-            claimed.clear();
-            unstaged.clear();
-            let mut staged = shared.staged();
-            loop {
-                if shared.failed() {
-                    return Err(stopped());
-                }
-                let mut deferred = Vec::new();
-                for at in pending.drain(..) {
-                    match staged.blobs.get_mut(&blobs[at]) {
-                        // Busy with another handle, or claimed already for
-                        // the same name earlier in `blobs`.
-                        Some(blob) if blob.busy => deferred.push(at),
-                        Some(blob) => {
-                            blob.busy = true;
-                            claimed.push((at, blob.expires));
-                        }
-                        None => unstaged.push(at),
-                    }
-                }
-                pending = deferred;
-                if !claimed.is_empty() || !unstaged.is_empty() || pending.is_empty() {
-                    break;
-                }
-                // Waits holding no claim, so that two handles pinning the
-                // same blobs cannot wait for each other.
-                staged = shared.wait(staged);
-            }
-            drop(staged);
-            let pinned = self.pin_claimed(blobs, &mut claimed);
-            let mut staged = shared.staged();
-            for &(at, _) in &claimed {
-                if pinned.is_ok() {
-                    staged.remove(&blobs[at]);
-                } else {
-                    staged.settle(&blobs[at]);
-                }
-            }
-            drop(staged);
-            shared.settled.notify_all();
-            pinned?;
-            for &(at, _) in &claimed {
-                out[start + at] = BlobPin::Pinned;
-            }
-            for &at in &unstaged {
-                out[start + at] = match shared.in_place(&blobs[at]) {
-                    Ok(true) => BlobPin::Kept,
-                    Ok(false) => BlobPin::Missing,
-                    Err(e) => {
-                        shared.stop();
-                        return Err(e.into());
-                    }
-                };
-            }
+        if self.shared.failed() {
+            return Err(stopped());
         }
-        Ok(())
+        if let Err(e) = self.shared.unrecord(false) {
+            self.shared.stop();
+            return Err(e.into());
+        }
+        self.pin_inner(blobs, out)
     }
 
     fn pin_for_key(
@@ -2690,15 +3094,15 @@ impl BlobStore for FileBlobStore {
         blobs: &[BlobRef],
         out: &mut Vec<BlobPin>,
     ) -> Result<(), StoreError> {
-        // Hold `pin_keys` across both blob promotion/confirmation (`self.pin`)
-        // and the pin-table update so a concurrent `release_placement_key` on
-        // another partition cannot unlink a blob between `self.pin` confirming
-        // it and `table.insert` recording the new pin (lock order:
-        // `pin_keys` -> `staged` / `names` / `synced`).
+        // Hold `pin_keys` across both blob promotion/confirmation and the
+        // pin-table update, so that a concurrent release or sweep cannot
+        // take a blob between the pin confirming it and the table recording
+        // the new pin (lock order: `pin_keys` -> `staged` / `names` /
+        // `synced` / `released`).
         let shared = self.shared.clone();
         let mut table = shared.pin_keys.lock().unwrap_or_else(|e| e.into_inner());
         let start = out.len();
-        self.pin(blobs, out)?;
+        self.pin_inner(blobs, out)?;
         if shared.failed() {
             return Err(stopped());
         }
@@ -2720,6 +3124,16 @@ impl BlobStore for FileBlobStore {
                 return Err(e.into());
             }
         }
+        // A released blob a fact names again is kept for good again.
+        let named = blobs
+            .iter()
+            .zip(&out[start..])
+            .filter(|(_, found)| matches!(found, BlobPin::Pinned | BlobPin::Kept))
+            .map(|(blob, _)| blob);
+        if let Err(e) = shared.keep_released(named) {
+            shared.stop();
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -2728,18 +3142,39 @@ impl BlobStore for FileBlobStore {
         partition: PartitionId,
         placement_key: &[u8],
     ) -> Result<usize, StoreError> {
+        self.release_placement_key_at(partition, placement_key, Timestamp(0))
+    }
+
+    /// Releases the pins recorded under the placement key. A blob whose
+    /// last pin is released stays where it is, marked as released until
+    /// the later of `at` and the time in `expiry.time`; a sweep past that
+    /// time removes it. See the module documentation.
+    fn release_placement_key_at(
+        &mut self,
+        partition: PartitionId,
+        placement_key: &[u8],
+        at: Timestamp,
+    ) -> Result<usize, StoreError> {
         let shared = &*self.shared;
         if shared.failed() {
             return Err(stopped());
         }
-        // Hold `pin_keys` across the pin-table release, metadata persist, and
-        // orphan unlink + shard sync so no concurrent `pin_for_key` can observe
-        // an orphan as `Kept` and then have it deleted underneath it.
+        // Hold `pin_keys` across the release, so that no concurrent
+        // `pin_for_key` records a pin between the table dropping the last
+        // pin of a blob and the blob being marked as released.
         let mut table = shared.pin_keys.lock().unwrap_or_else(|e| e.into_inner());
         if shared.failed() {
             return Err(stopped());
         }
         let (removed, orphans) = table.release_placement_key(partition, placement_key);
+        // The marks first: a crash before the table is written leaves the
+        // pins in place, and the release is done again from the log.
+        if !orphans.is_empty()
+            && let Err(e) = self.hold_orphans(&table, &orphans, at)
+        {
+            shared.stop();
+            return Err(e.into());
+        }
         if removed > 0 {
             let encoded = table.encode_partition(partition);
             if let Err(e) = write_atomic_bytes(
@@ -2751,30 +3186,6 @@ impl BlobStore for FileBlobStore {
                 shared.stop();
                 return Err(e.into());
             }
-        }
-        if !orphans.is_empty() {
-            let mut touched = BTreeSet::new();
-            for blob in &orphans {
-                if table.pin_count(blob) != 0 {
-                    continue;
-                }
-                let shard = blob.hash[0] as usize;
-                if let Err(e) = remove_if_present(&*shared.shards[shard], &blob_name(blob)) {
-                    shared.stop();
-                    return Err(e.into());
-                }
-                touched.insert(shard);
-            }
-            for shard in touched {
-                let _sync = shared.synced[shard]
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Err(e) = shared.shards[shard].sync() {
-                    shared.stop();
-                    return Err(e.into());
-                }
-            }
-            shared.replaced.fetch_add(1, Ordering::AcqRel);
         }
         Ok(removed)
     }
@@ -2791,6 +3202,15 @@ impl BlobStore for FileBlobStore {
     /// Pins every blob staged when it is called, a batch at a time. See the
     /// module documentation.
     fn keep_staged(&mut self) -> Result<usize, StoreError> {
+        if self.shared.failed() {
+            return Err(stopped());
+        }
+        // Records released unpinned may name any blob the store holds, or
+        // one it is yet to copy.
+        if let Err(e) = self.shared.unrecord(true) {
+            self.shared.stop();
+            return Err(e.into());
+        }
         let mut staged: Vec<BlobRef> = self.shared.staged().blobs.keys().copied().collect();
         // In the order of their names, not the map's, so that the same
         // store does the same operations every time.
@@ -2799,7 +3219,7 @@ impl BlobStore for FileBlobStore {
         let mut found = Vec::with_capacity(KEEP_BATCH);
         for batch in staged.chunks(KEEP_BATCH) {
             found.clear();
-            self.pin(batch, &mut found)?;
+            self.pin_inner(batch, &mut found)?;
             kept += found.iter().filter(|pin| **pin == BlobPin::Pinned).count();
         }
         Ok(kept)
@@ -2875,6 +3295,14 @@ impl BlobStore for FileBlobStore {
         }
         drop(staged);
         shared.settled.notify_all();
+        // The released blobs once no staged blob is held busy any more,
+        // since a pin waiting for one may hold `pin_keys`.
+        if failure.is_none() && removed < max {
+            match self.sweep_released(before, max - removed) {
+                Ok(gone) => removed += gone,
+                Err(e) => failure = Some(e),
+            }
+        }
         if let Some(e) = failure {
             shared.stop();
             return Err(e.into());
@@ -3029,11 +3457,24 @@ impl BlobStore for FileBlobStore {
             hash: sha256,
             len: name.len,
         };
-        let outcome = match expires {
+        // A copy kept for good keeps a released blob for good again; a
+        // staged copy holds it until its expiry, as an upload does.
+        let covered = match expires {
             None => self
+                .shared
+                .cover_expiry(Timestamp(0))
+                .and_then(|()| self.shared.keep_released([&name])),
+            Some(until) => self
+                .shared
+                .cover_expiry(until)
+                .and_then(|()| self.shared.hold_released(&name, until)),
+        };
+        let outcome = match (covered, expires) {
+            (Err(e), _) => Err(PublishError::Io(e)),
+            (Ok(()), None) => self
                 .publish(&name, &content, id.0, &mut *writing.file, &writing.given)
                 .map(|_| None),
-            Some(until) => self.stage_with_expiry(
+            (Ok(()), Some(until)) => self.stage_with_expiry(
                 &name,
                 &content,
                 id.0,
@@ -3700,8 +4141,32 @@ pub fn verify_blobs(dir: &dyn Dir, keyed: bool) -> io::Result<BlobReport> {
                     .findings
                     .push(BlobFinding::new(name, 0, other.to_string())),
             }
+        } else if name == EXPIRY {
+            match read_mark(dir, &name, EXPIRY_MAGIC) {
+                Ok(Mark::Holds(_)) => {
+                    report.bytes_checked += MARK_LEN as u64;
+                }
+                Ok(Mark::Damaged) => {
+                    let what = format!("{name} is damaged or truncated");
+                    report.findings.push(BlobFinding::new(name, 0, what));
+                }
+                Ok(Mark::Missing) => {}
+                Err(StoreError::Io(e)) => return Err(e),
+                Err(other) => report
+                    .findings
+                    .push(BlobFinding::new(name, 0, other.to_string())),
+            }
+        } else if name.starts_with("released-") && name.ends_with(".mark") {
+            if parse_released(&name).is_none() {
+                report.findings.push(BlobFinding::new(
+                    name,
+                    0,
+                    "malformed released mark filename",
+                ));
+            }
         } else if name == SWEPT_TMP
             || name == JOINED_TMP
+            || name == EXPIRY_TMP
             || name == INCOMING
             || is_write_name(&name)
             || is_pinned_tmp(&name)
@@ -3985,6 +4450,13 @@ mod tests {
         let n = store.read(blob, 0, &mut out).unwrap();
         out.truncate(n);
         out
+    }
+
+    /// The names in the store's directory but `expiry.time`.
+    fn listed(dir: &Arc<dyn Dir>) -> Vec<String> {
+        let mut names = dir.list().unwrap();
+        names.retain(|name| name != EXPIRY);
+        names
     }
 
     fn shard_path(blob: &BlobRef) -> String {
@@ -5908,13 +6380,10 @@ mod tests {
         assert_eq!(blob, content_ref(&content));
         assert_eq!(
             disk.stats().dir_syncs,
-            before + 1,
-            "the store's directory is synced, and no subdirectory"
+            before + 2,
+            "the store's directory is synced, for `expiry.time` and for the staged name, and no subdirectory"
         );
-        assert_eq!(
-            dir.list().unwrap(),
-            vec![staged_name(Timestamp(1_000), &blob)]
-        );
+        assert_eq!(listed(&dir), vec![staged_name(Timestamp(1_000), &blob)]);
         assert!(
             !disk
                 .dir(&shard_path(&blob))
@@ -5933,7 +6402,7 @@ mod tests {
         assert_eq!(get(&store, &blob), content);
         assert_eq!(store.sweep(Timestamp(1_001), 10).unwrap(), 1);
         assert_eq!(
-            dir.list().unwrap(),
+            listed(&dir),
             vec![SWEPT.to_string()],
             "the staged file is gone, and the time of the sweep is recorded"
         );
@@ -6002,7 +6471,7 @@ mod tests {
             "one subdirectory is synced"
         );
         assert_eq!(
-            dir.list().unwrap(),
+            listed(&dir),
             Vec::<String>::new(),
             "the staged name is gone"
         );
@@ -6024,7 +6493,7 @@ mod tests {
         let dir = disk.dir("b");
         let store = FileBlobStore::new(dir.clone()).unwrap();
         assert_eq!(get(&store, &staged), b"staged");
-        assert_eq!(dir.list().unwrap(), Vec::<String>::new());
+        assert_eq!(listed(&dir), Vec::<String>::new());
     }
 
     #[test]
@@ -6047,15 +6516,9 @@ mod tests {
         let mut store = FileBlobStore::new(dir.clone()).unwrap();
         let blob = stage(&mut store, b"", b"twice", 1_000).unwrap();
         assert_eq!(stage(&mut store, b"", b"twice", 3_000).unwrap(), blob);
-        assert_eq!(
-            dir.list().unwrap(),
-            vec![staged_name(Timestamp(3_000), &blob)]
-        );
+        assert_eq!(listed(&dir), vec![staged_name(Timestamp(3_000), &blob)]);
         assert_eq!(stage(&mut store, b"", b"twice", 2_000).unwrap(), blob);
-        assert_eq!(
-            dir.list().unwrap(),
-            vec![staged_name(Timestamp(3_000), &blob)]
-        );
+        assert_eq!(listed(&dir), vec![staged_name(Timestamp(3_000), &blob)]);
         assert_eq!(store.staged(), (1, 5));
         assert_eq!(store.sweep(Timestamp(3_000), 10).unwrap(), 0);
         assert_eq!(store.sweep(Timestamp(3_001), 10).unwrap(), 1);
@@ -6074,10 +6537,7 @@ mod tests {
             Err(StoreError::Corrupt(_))
         ));
         assert_eq!(stage(&mut store, b"", &content, 500).unwrap(), blob);
-        assert_eq!(
-            dir.list().unwrap(),
-            vec![staged_name(Timestamp(1_000), &blob)]
-        );
+        assert_eq!(listed(&dir), vec![staged_name(Timestamp(1_000), &blob)]);
         assert_eq!(
             get(&store, &blob),
             content,
@@ -6085,10 +6545,7 @@ mod tests {
         );
         assert!(disk.corrupt("b", &staged_name(Timestamp(1_000), &blob), 10, 0x04));
         assert_eq!(stage(&mut store, b"", &content, 2_000).unwrap(), blob);
-        assert_eq!(
-            dir.list().unwrap(),
-            vec![staged_name(Timestamp(2_000), &blob)]
-        );
+        assert_eq!(listed(&dir), vec![staged_name(Timestamp(2_000), &blob)]);
         assert_eq!(
             get(&store, &blob),
             content,
@@ -6190,7 +6647,7 @@ mod tests {
             kept
         );
         assert_eq!(
-            sorted(dir.list().unwrap()),
+            sorted(listed(&dir)),
             sorted(vec![
                 staged_name(Timestamp(1_000), &six),
                 staged_name(Timestamp(2_000), &four)
@@ -6238,7 +6695,7 @@ mod tests {
             "the subdirectory of the pinned blob, and the store's directory"
         );
         assert_eq!(
-            sorted(dir.list().unwrap()),
+            sorted(listed(&dir)),
             sorted(vec![
                 staged_name(Timestamp(5_000), &first),
                 staged_name(Timestamp(2_000), &second)
@@ -6931,10 +7388,7 @@ mod tests {
                     assert_eq!(got, payload.as_bytes());
                 }
                 BlobPin::Missing => {
-                    assert!(
-                        !store.contains(&blob).unwrap(),
-                        "blob reported Missing must have been removed (round {round})"
-                    );
+                    panic!("a release removed a blob a pin found in place (round {round})");
                 }
             }
             assert!(
@@ -6943,5 +7397,247 @@ mod tests {
                     .is_clean()
             );
         }
+    }
+
+    /// Sweeps with a horizon past every expiry there is.
+    const FAR: Timestamp = Timestamp(u64::MAX);
+
+    #[test]
+    fn a_release_keeps_a_blob_an_upload_was_answered_for_before_it() {
+        let disk = disk();
+        let mut store = FileBlobStore::open(disk.dir("b"), BlobConfig::default()).unwrap();
+        let blob = stage(&mut store, b"", b"named twice", 10_000).unwrap();
+        let mut out = Vec::new();
+        store.pin_for_key(0, b"k1", &[blob], &mut out).unwrap();
+        assert_eq!(out, vec![BlobPin::Pinned]);
+        // Another upload of the same content is answered before the release.
+        assert_eq!(
+            stage(&mut store, b"", b"named twice", 20_000).unwrap(),
+            blob
+        );
+        assert_eq!(store.release_placement_key(0, b"k1").unwrap(), 1);
+        // Its fact is pinned after the release.
+        out.clear();
+        store.pin_for_key(0, b"k2", &[blob], &mut out).unwrap();
+        assert!(matches!(out[0], BlobPin::Kept | BlobPin::Pinned), "{out:?}");
+        assert_eq!(get(&store, &blob), b"named twice");
+        store.sweep(FAR, 16).unwrap();
+        assert_eq!(get(&store, &blob), b"named twice");
+        assert!(
+            verify_blobs(disk.dir("b").as_ref(), false)
+                .unwrap()
+                .is_clean()
+        );
+    }
+
+    #[test]
+    fn a_release_keeps_the_blobs_of_a_store_that_did_not_record_every_pin() {
+        let disk = disk();
+        let mut store = FileBlobStore::open(disk.dir("b"), BlobConfig::default()).unwrap();
+        let blob = stage(&mut store, b"", b"older than the pins", 10_000).unwrap();
+        let mut out = Vec::new();
+        store.pin_for_key(0, b"k0", &[blob], &mut out).unwrap();
+        assert_eq!(out, vec![BlobPin::Pinned]);
+        drop(store);
+        // As a store written by an earlier version, whose facts named blobs
+        // with no record of their pins.
+        let root = disk.dir("b");
+        let _ = root.remove("expiry.time");
+        root.remove(&pin_keys_name(0)).unwrap();
+        let mut store = FileBlobStore::open(root, BlobConfig::default()).unwrap();
+        out.clear();
+        store.pin_for_key(0, b"k1", &[blob], &mut out).unwrap();
+        assert_eq!(out, vec![BlobPin::Kept]);
+        assert_eq!(store.release_placement_key(0, b"k1").unwrap(), 1);
+        store.sweep(FAR, 16).unwrap();
+        assert_eq!(get(&store, &blob), b"older than the pins");
+        drop(store);
+        let store = FileBlobStore::open(disk.dir("b"), BlobConfig::default()).unwrap();
+        assert_eq!(get(&store, &blob), b"older than the pins");
+    }
+
+    #[test]
+    fn a_release_keeps_blobs_kept_with_keep_staged() {
+        let disk = disk();
+        let mut store = FileBlobStore::open(disk.dir("b"), BlobConfig::default()).unwrap();
+        let blob = stage(&mut store, b"", b"kept unpinned", 10_000).unwrap();
+        assert_eq!(store.keep_staged().unwrap(), 1);
+        let mut out = Vec::new();
+        store.pin_for_key(0, b"k1", &[blob], &mut out).unwrap();
+        assert_eq!(out, vec![BlobPin::Kept]);
+        assert_eq!(store.release_placement_key(0, b"k1").unwrap(), 1);
+        store.sweep(FAR, 16).unwrap();
+        assert_eq!(get(&store, &blob), b"kept unpinned");
+    }
+
+    #[test]
+    fn a_release_keeps_a_blob_kept_for_good_by_finish_or_pin() {
+        for how in ["finish", "pin"] {
+            let disk = disk();
+            let mut store = FileBlobStore::open(disk.dir("b"), BlobConfig::default()).unwrap();
+            let blob = stage(&mut store, b"", b"kept for good", 10_000).unwrap();
+            let mut out = Vec::new();
+            store.pin_for_key(0, b"k1", &[blob], &mut out).unwrap();
+            assert_eq!(out, vec![BlobPin::Pinned]);
+            if how == "finish" {
+                assert_eq!(put(&mut store, b"kept for good"), blob);
+            } else {
+                out.clear();
+                store.pin(&[blob], &mut out).unwrap();
+                assert_eq!(out, vec![BlobPin::Kept]);
+            }
+            assert_eq!(store.release_placement_key(0, b"k1").unwrap(), 1);
+            store.sweep(FAR, 16).unwrap();
+            assert_eq!(get(&store, &blob), b"kept for good", "{how}");
+        }
+    }
+
+    /// The names of the released marks in the store's directory.
+    fn released_marks(disk: &SimDisk) -> Vec<String> {
+        let mut names: Vec<String> = disk
+            .dir("b")
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|name| name.starts_with("released-"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_released_blob_is_swept_once_the_time_it_is_held_until_has_passed() {
+        let disk = disk();
+        let mut store = FileBlobStore::open(disk.dir("b"), BlobConfig::default()).unwrap();
+        let blob = stage(&mut store, b"", b"erased content", 1_000).unwrap();
+        let mut out = Vec::new();
+        store.pin_for_key(0, b"k1", &[blob], &mut out).unwrap();
+        assert_eq!(out, vec![BlobPin::Pinned]);
+        // Held until the later of the erasure's time and the latest expiry
+        // of an upload, rounded up.
+        let at = 5_000_000_000_000;
+        assert_eq!(
+            store
+                .release_placement_key_at(0, b"k1", Timestamp(at))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            released_marks(&disk),
+            vec![released_name(Timestamp(at), &blob)]
+        );
+        assert!(
+            verify_blobs(disk.dir("b").as_ref(), false)
+                .unwrap()
+                .is_clean()
+        );
+        drop(store);
+        let mut store = FileBlobStore::open(disk.dir("b"), BlobConfig::default()).unwrap();
+        assert_eq!(store.sweep(Timestamp(at), 16).unwrap(), 0);
+        assert_eq!(get(&store, &blob), b"erased content");
+        assert_eq!(store.sweep(Timestamp(at + 1), 16).unwrap(), 1);
+        assert!(!store.contains(&blob).unwrap());
+        assert_eq!(store.swept().unwrap(), Timestamp(at + 1));
+        assert!(released_marks(&disk).is_empty());
+        assert!(
+            verify_blobs(disk.dir("b").as_ref(), false)
+                .unwrap()
+                .is_clean()
+        );
+    }
+
+    #[test]
+    fn an_upload_answered_after_a_release_holds_the_blob_until_its_expiry() {
+        let disk = disk();
+        let mut store = FileBlobStore::open(disk.dir("b"), BlobConfig::default()).unwrap();
+        let blob = stage(&mut store, b"", b"uploaded again", 1_000).unwrap();
+        let mut out = Vec::new();
+        store.pin_for_key(0, b"k1", &[blob], &mut out).unwrap();
+        store
+            .release_placement_key_at(0, b"k1", Timestamp(10))
+            .unwrap();
+        let held = 1_000 + EXPIRY_SLACK;
+        assert_eq!(
+            released_marks(&disk),
+            vec![released_name(Timestamp(held), &blob)]
+        );
+        // Answered after the release, with a later expiry.
+        let later = held + 1_000;
+        assert_eq!(
+            stage(&mut store, b"", b"uploaded again", later).unwrap(),
+            blob
+        );
+        assert_eq!(
+            released_marks(&disk),
+            vec![released_name(Timestamp(later), &blob)]
+        );
+        assert_eq!(store.sweep(Timestamp(held + 1), 16).unwrap(), 0);
+        out.clear();
+        store.pin_for_key(1, b"k2", &[blob], &mut out).unwrap();
+        assert_eq!(out, vec![BlobPin::Kept]);
+        assert!(released_marks(&disk).is_empty());
+        store.sweep(FAR, 16).unwrap();
+        assert_eq!(get(&store, &blob), b"uploaded again");
+    }
+
+    #[test]
+    fn a_released_mark_without_its_blob_is_removed_at_open() {
+        let disk = disk();
+        let mut store = FileBlobStore::open(disk.dir("b"), BlobConfig::default()).unwrap();
+        let blob = stage(&mut store, b"", b"cut short", 1_000).unwrap();
+        let mut out = Vec::new();
+        store.pin_for_key(0, b"k1", &[blob], &mut out).unwrap();
+        store
+            .release_placement_key_at(0, b"k1", Timestamp(10))
+            .unwrap();
+        drop(store);
+        // As a sweep cut short after it removed the blob's file.
+        disk.dir(&shard_path(&blob))
+            .remove(&blob_name(&blob))
+            .unwrap();
+        let mut store = FileBlobStore::open(disk.dir("b"), BlobConfig::default()).unwrap();
+        assert!(released_marks(&disk).is_empty());
+        // The same content stored again and named is not taken for the
+        // released copy.
+        assert_eq!(stage(&mut store, b"", b"cut short", 2_000).unwrap(), blob);
+        out.clear();
+        store.pin_for_key(0, b"k2", &[blob], &mut out).unwrap();
+        assert_eq!(out, vec![BlobPin::Pinned]);
+        store.sweep(FAR, 16).unwrap();
+        assert_eq!(get(&store, &blob), b"cut short");
+    }
+
+    #[test]
+    fn a_store_written_by_an_earlier_version_opens_and_releases_nothing() {
+        let disk = disk();
+        let mut store = FileBlobStore::open(disk.dir("b"), BlobConfig::default()).unwrap();
+        let blob = stage(&mut store, b"", b"from 0.3.1", 1_000).unwrap();
+        let mut out = Vec::new();
+        store.pin_for_key(0, b"k1", &[blob], &mut out).unwrap();
+        drop(store);
+        let root = disk.dir("b");
+        root.remove(EXPIRY).unwrap();
+        let mut store = FileBlobStore::open(root.clone(), BlobConfig::default()).unwrap();
+        stage(&mut store, b"", b"another", 2_000).unwrap();
+        assert!(!root.exists(EXPIRY).unwrap());
+        assert_eq!(
+            store
+                .release_placement_key_at(0, b"k1", Timestamp(10))
+                .unwrap(),
+            1
+        );
+        assert!(released_marks(&disk).is_empty());
+        store.sweep(FAR, 16).unwrap();
+        assert_eq!(get(&store, &blob), b"from 0.3.1");
+        assert!(verify_blobs(root.as_ref(), false).unwrap().is_clean());
+        // A store that holds nothing when its first upload comes records
+        // the time, and releases.
+        let fresh = disk.dir("c");
+        let mut store = FileBlobStore::open(fresh.clone(), BlobConfig::default()).unwrap();
+        stage(&mut store, b"", b"new", 1_000).unwrap();
+        assert!(matches!(
+            read_mark(&*fresh, EXPIRY, EXPIRY_MAGIC).unwrap(),
+            Mark::Holds(at) if at == 1_000 + EXPIRY_SLACK
+        ));
     }
 }

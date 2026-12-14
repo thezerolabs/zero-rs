@@ -884,7 +884,8 @@ report its blobs never loses one. When uploads are staged:
   `/healthz`) and keeps the latest 16 in `Health::last_missing`. A fact that
   names a blob never stored is counted the same way. A load of a swept blob
   is `NotFound`.
-- **Blobs kept for good stay for ever:** nothing removes a pinned blob.
+- **Blobs kept for good stay for ever,** unless an erasure releases the
+  last recorded pin of one: see Cryptographic erasure.
 
 ### Stores written by zero-rs 0.2
 
@@ -1035,6 +1036,18 @@ commits an erasure record at position `q` naming a placement key through
   keep personal data out of keys. Repeated idempotent commands decided before
   `q` under an erased placement key return `ReplyErased` to clients advertising
   `CAP_REPLY_ERASED` and `Internal` (code 12) to earlier clients.
+- **Blobs an erasure releases.** When the pin follower reaches `q`, it drops
+  the blob pins recorded under the erased placement key. A blob no other
+  recorded pin holds is removed only by a sweep, once the horizon has passed
+  the later of the time of `q` and the expiry of every upload of the blob
+  answered so far (D-L5B-1). A fact decided before that, whether before or
+  after `q`, that names the blob keeps it for good again, and so does an
+  upload answered after the release and named in time. A command decided
+  after a release that names a blob without uploading it within `blob_ttl`
+  may find it gone. A blob store that may hold blobs named with no recorded
+  pin removes none on erasure: one that kept a blob for good by `finish` or
+  `pin`, one whose runtime found records released from the log unpinned,
+  and one written by an earlier version.
 - **Replica recovery behind `q`.** A live group member that falls behind an
   erasure whose key was tombstoned or destroyed returns via peer snapshot or
   checkpoint install at or past `q` rather than replaying across the destroyed

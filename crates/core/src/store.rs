@@ -708,10 +708,11 @@ pub trait BlobStore: Send + 'static {
         self.pin(blobs, out)
     }
 
-    /// Releases every blob pin recorded under `(partition, placement_key)` and
-    /// removes any blob whose last recorded placement-key pin was released,
-    /// returning the number of pin entries released. Blobs still pinned under
-    /// any other placement key remain held.
+    /// Releases every blob pin recorded under `(partition, placement_key)`,
+    /// returning the number of pin entries released, as
+    /// [`BlobStore::release_placement_key_at`] does for an erasure stamped at
+    /// time zero. Blobs still pinned under any other placement key remain
+    /// held.
     ///
     /// The default releases nothing and returns `Ok(0)`.
     fn release_placement_key(
@@ -721,6 +722,31 @@ pub trait BlobStore: Send + 'static {
     ) -> Result<usize, StoreError> {
         let _ = (partition, placement_key);
         Ok(0)
+    }
+
+    /// Releases every blob pin recorded under `(partition, placement_key)`
+    /// for an erasure whose record is stamped `at` or earlier, returning the
+    /// number of pin entries released. Blobs still pinned under any other
+    /// placement key remain held.
+    ///
+    /// A blob whose last recorded pin is released is not removed at once.
+    /// It is held until a time no earlier than `at` and than the expiry of
+    /// every upload of it answered so far, and a [`BlobStore::sweep`] past
+    /// that time removes it unless a fact has pinned it again. A store that
+    /// may hold blobs that facts name with no recorded pin (one that has
+    /// kept blobs for good by [`BlobStore::finish`], [`BlobStore::pin`] or
+    /// [`BlobStore::keep_staged`], or one written by an earlier version)
+    /// removes none.
+    ///
+    /// The default calls [`BlobStore::release_placement_key`].
+    fn release_placement_key_at(
+        &mut self,
+        partition: PartitionId,
+        placement_key: &[u8],
+        at: Timestamp,
+    ) -> Result<usize, StoreError> {
+        let _ = at;
+        self.release_placement_key(partition, placement_key)
     }
 
     /// Returns the canonical deterministic binary encoding of all placement-key
@@ -744,9 +770,12 @@ pub trait BlobStore: Send + 'static {
 
     /// Removes at most `max` staged blobs whose expiry is before `before`,
     /// those with the earliest expiry first and, among equals, in the order
-    /// of their names, and returns how many it removed. Before it removes
-    /// any, it records `before` durably for [`BlobStore::swept`], unless a
-    /// later time is recorded already. The default removes none.
+    /// of their names, and returns how many it removed. Blobs whose last
+    /// pin an erasure released ([`BlobStore::release_placement_key_at`])
+    /// are removed in the same way once the time they are held until is
+    /// before `before`. Before it removes any, it records `before` durably
+    /// for [`BlobStore::swept`], unless a later time is recorded already.
+    /// The default removes none.
     fn sweep(&mut self, before: Timestamp, max: usize) -> Result<usize, StoreError> {
         let _ = (before, max);
         Ok(0)

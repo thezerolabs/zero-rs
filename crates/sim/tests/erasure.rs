@@ -1151,6 +1151,8 @@ fn replay_with_key_without_key_and_archive_restore_converge_byte_for_byte_at_and
         blobs_without.pin_entries_snapshot(PART).unwrap(),
         "blob pin stores must match byte-for-byte at and after q"
     );
+    // The released blob goes at the next sweep past the time it is held until.
+    blobs_with.sweep(Timestamp(u64::MAX), 16).unwrap();
     assert!(!blobs_with.contains(&b_t1_only).unwrap());
     assert!(blobs_with.contains(&b_shared).unwrap());
     assert!(blobs_with.contains(&b_t2_only).unwrap());

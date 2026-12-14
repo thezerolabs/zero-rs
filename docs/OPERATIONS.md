@@ -763,8 +763,10 @@ superblock open refused while `superblock.unsynced` exists (cannot write
      default (D48); verify old `.tmp` files are not left from failed writes.
    - **Views (`view-*.base`, `view-*.journal`)**: check compaction thresholds.
    - **Blob store (`00..ff/*.blob`, `staged-*.blob`)**: permanent blobs are
-     never deleted (D200). If `staged-*.blob` is large, check whether a stopped
-     partition or `sweep_error` is blocking sweeps.
+     never deleted (D200), except those whose last pin an erasure released,
+     which a sweep removes once the time in their `released-*.mark` has passed
+     (D-L5B-1). If `staged-*.blob` is large, check whether a stopped partition
+     or `sweep_error` is blocking sweeps.
    - **JSON Lines exports (`<name>-*.jsonl`)**: rotate/archive old completed
      export files off the data volume once ingested downstream.
 2. Immediately create headroom by freeing unrelated files (logs, old archives,

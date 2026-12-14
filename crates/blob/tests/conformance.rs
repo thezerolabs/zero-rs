@@ -114,7 +114,7 @@ fn file_blob_store_stages_on_a_simulated_disk() {
         .expect("list")
         .into_iter()
         .filter(|name| !(name.starts_with("pinned-") && name.ends_with(".lsn")))
-        .filter(|name| name != "swept.time")
+        .filter(|name| name != "swept.time" && name != "expiry.time")
         .collect();
     assert_eq!(leftovers, Vec::<String>::new());
 }

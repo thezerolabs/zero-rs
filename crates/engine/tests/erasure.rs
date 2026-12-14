@@ -923,6 +923,10 @@ fn all_three_sealing_modes_decode_and_apply_erasure_record_after_scope_key_destr
             blobs_without.pin_entries_snapshot(PART).unwrap(),
             "blob pins diverged in mode {mode:?}"
         );
+        // The released blob goes at the next sweep past the time it is held
+        // until.
+        assert!(blobs_with.contains(&b_only_t1).unwrap());
+        blobs_with.sweep(Timestamp(u64::MAX), 16).unwrap();
         assert!(!blobs_with.contains(&b_only_t1).unwrap());
         assert!(blobs_with.contains(&b_shared).unwrap());
         assert!(blobs_with.contains(&b_only_t2).unwrap());
@@ -1122,6 +1126,15 @@ fn file_blob_store_placement_key_pins_survive_reopen_verify_and_converge_on_eras
     .with_partition_rule(rule);
     while pf_a2.step().unwrap() {}
     assert_eq!(pf_a2.pinned_to(), Lsn(3));
+    // The released blob goes at the next sweep past the time it is held
+    // until, and stays released across a reopen.
+    assert!(store_a_reopened.contains(&b_only_t1).unwrap());
+    assert!(verify_blobs(std_a.as_ref(), false).unwrap().is_clean());
+    drop(pf_a2);
+    drop(shared_a2);
+    drop(store_a_reopened);
+    let mut store_a_reopened = FileBlobStore::open(std_a.clone(), BlobConfig::default()).unwrap();
+    store_a_reopened.sweep(Timestamp(u64::MAX), 16).unwrap();
     assert!(!store_a_reopened.contains(&b_only_t1).unwrap());
     assert!(store_a_reopened.contains(&b_shared).unwrap());
     assert!(store_a_reopened.contains(&b_only_t2).unwrap());
@@ -1164,6 +1177,94 @@ fn file_blob_store_placement_key_pins_survive_reopen_verify_and_converge_on_eras
     assert!(store_b.contains(&b_shared).unwrap());
     assert!(store_b.contains(&b_only_t2).unwrap());
     assert!(verify_blobs(std_b.as_ref(), false).unwrap().is_clean());
+}
+
+#[test]
+fn a_fact_committed_after_an_erasure_keeps_the_blob_it_names() {
+    let rule = PartitionRule::prefix(b':', 1).unwrap();
+    let mode = SealMode::AllScope {
+        deployment_key: DEPLOY_KEY,
+    };
+    let dir = TempDir::new("file-blobs-after-q");
+    let std = StdDir::open(dir.path(), StdOptions::default()).unwrap();
+    let mut store = FileBlobStore::open(std.clone(), BlobConfig::default()).unwrap();
+    let upload = |s: &mut FileBlobStore, expires: u64| -> BlobRef {
+        let id = s.begin().unwrap();
+        s.write(id, b"content both tenants name").unwrap();
+        s.finish_staged(id, Timestamp(expires)).unwrap()
+    };
+    let blob = upload(&mut store, 100_000);
+
+    let log = MemLog::new();
+    let app = Arc::new(ScopeEraseApp::new(mode, rule, make_ring()));
+    let cfg = EngineConfig {
+        partition: PART,
+        partition_rule: rule,
+        ..EngineConfig::default()
+    };
+    let mut e: Engine<ScopeEraseApp, u64, ()> =
+        Engine::open(Arc::clone(&app), (), Box::new(log.clone()), None, cfg).unwrap();
+    e.set_time(Timestamp(1_000));
+    e.command(
+        1,
+        &Caller::key(b"t1:doc"),
+        None,
+        ScopeCmd::Write {
+            value: 1,
+            blobs: vec![blob],
+            timer: None,
+        },
+    );
+    let _ = settle(&mut e);
+
+    let shared: SharedBlobStore = Arc::new(Mutex::new(store.share().unwrap()));
+    let pins = Arc::new(BlobPins::new(PART + 1));
+    let mut pf = BlobPinFollower::new(
+        Arc::clone(&app),
+        PART,
+        Arc::clone(&shared),
+        log.reopen().reader().unwrap(),
+        Arc::clone(&pins),
+        log.reopen().first(),
+    )
+    .unwrap()
+    .with_partition_rule(rule);
+    while pf.step().unwrap() {}
+    assert_eq!(pf.pinned_to(), Lsn(1));
+
+    // A client of t2 uploads the same content and is answered; then t1 is
+    // erased, and t2's command naming the blob is committed after the erasure.
+    assert_eq!(upload(&mut store, 200_000), blob);
+    e.command(
+        2,
+        &Caller::key(b"t1:erase"),
+        None,
+        ScopeCmd::Erase {
+            placement_key: b"t1".to_vec(),
+        },
+    );
+    let _ = settle(&mut e);
+    while pf.step().unwrap() {}
+    assert_eq!(pf.pinned_to(), Lsn(2));
+    e.command(
+        3,
+        &Caller::key(b"t2:doc"),
+        None,
+        ScopeCmd::Write {
+            value: 2,
+            blobs: vec![blob],
+            timer: None,
+        },
+    );
+    let _ = settle(&mut e);
+    while pf.step().unwrap() {}
+    assert_eq!(pf.pinned_to(), Lsn(3));
+
+    assert_eq!(pins.missing(), 0, "{:?}", pins.recent_missing());
+    assert!(store.contains(&blob).unwrap());
+    store.sweep(Timestamp(u64::MAX), 16).unwrap();
+    assert!(store.contains(&blob).unwrap());
+    assert!(verify_blobs(std.as_ref(), false).unwrap().is_clean());
 }
 
 #[test]

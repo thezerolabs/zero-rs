@@ -1063,6 +1063,15 @@ impl<A: App> BlobPinFollower<A> {
         Ok(last)
     }
 
+    /// The time an erasure whose record is stamped `stamp` releases its
+    /// blobs at: the later of the stamp and the latest time any partition
+    /// has published. A blob whose last pin it releases is held at least
+    /// until then, so that a sweep leaves it until every fact decided
+    /// before the release that may name it has been pinned.
+    fn release_time(&self, stamp: Timestamp) -> Timestamp {
+        stamp.max(self.pins.latest())
+    }
+
     /// Pins every gathered blob with its record's placement key, grouping
     /// contiguous blobs that share the same placement key.
     fn pin_gathered(&mut self) -> Result<(), EngineError> {
@@ -1198,9 +1207,10 @@ impl<A: App> BlobPinFollower<A> {
         if let Some((last_lsn, last_stamp)) = advanced_to {
             let erased_here = !self.erased_keys.is_empty() && Some(last_lsn) == gathered;
             if erased_here {
+                let at = self.release_time(last_stamp);
                 let mut store = lock(&self.store);
                 for pk in &self.erased_keys {
-                    store.release_placement_key(self.partition, pk)?;
+                    store.release_placement_key_at(self.partition, pk, at)?;
                 }
             }
             self.at = last_lsn;
@@ -1254,9 +1264,10 @@ impl<A: App> Follower for BlobPinFollower<A> {
                 }
             }
             if !self.erased_keys.is_empty() {
+                let at = self.release_time(self.last_stamp.unwrap_or(Timestamp(0)));
                 let mut store = lock(&self.store);
                 for pk in &self.erased_keys {
-                    store.release_placement_key(self.partition, pk)?;
+                    store.release_placement_key_at(self.partition, pk, at)?;
                 }
             }
             self.at = last;
