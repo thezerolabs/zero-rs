@@ -225,7 +225,9 @@ impl BlockSealHeader {
 /// Storage placement context authenticated into each sealed block's AAD.
 ///
 /// Binding `(run_id, slot, kind)` prevents swapping or transplanting an
-/// encrypted block to a different slot, run file, or block kind.
+/// encrypted block to a different slot, run file, or block kind. It does not
+/// bind the scope: run ids repeat across scopes, so a reader compares the
+/// scope a block was sealed under with its run's ([`SealedBlocks`] does).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BlockContext {
     /// Run file identifier holding this block.
@@ -369,6 +371,14 @@ pub enum BlockSealError {
         /// Actual buffer byte count provided.
         actual: usize,
     },
+    /// A block opened at a slot of a run was sealed under another scope than
+    /// the run's ([`SealedRunImage::scope`]).
+    ScopeMismatch {
+        /// The scope of the run.
+        expected: BlockScope,
+        /// The scope the block was sealed under.
+        found: BlockScope,
+    },
 }
 
 impl BlockSealError {
@@ -427,6 +437,11 @@ impl fmt::Display for BlockSealError {
             BlockSealError::BufferLength { expected, actual } => write!(
                 f,
                 "plaintext buffer length mismatch: expected {expected} bytes, got {actual}"
+            ),
+            BlockSealError::ScopeMismatch { expected, found } => write!(
+                f,
+                "sealed block of namespace {} scope {} in a run of namespace {} scope {}",
+                found.namespace_id, found.key_scope, expected.namespace_id, expected.key_scope
             ),
         }
     }
@@ -796,7 +811,10 @@ impl std::error::Error for SealedRunError {}
 pub struct SealedRunImage {
     /// Run file identifier (`FileId`).
     pub id: FileId,
-    /// Two-level `(namespace_id, key_scope)` owning this run.
+    /// Two-level `(namespace_id, key_scope)` owning this run. Read from the
+    /// header of its first block, which is not opened for it: a
+    /// [`SealedRun`] refuses every block sealed under another scope, so a
+    /// reader that expects a scope compares it with this one.
     pub scope: BlockScope,
     /// Underlying plaintext `zr-state` block size in bytes.
     pub plain_block_size: usize,
@@ -1027,6 +1045,12 @@ impl SealedRunImage {
 
 /// [`Blocks`] adapter that transparently decrypts blocks from a [`SealedRunImage`]
 /// into RAM on demand while preserving typed [`BlockSealError`] causes.
+///
+/// A block that opens but was sealed under another scope than the image's
+/// [`SealedRunImage::scope`] is refused with [`BlockSealError::ScopeMismatch`]
+/// (D-L5A-4), so every block it hands on is of that scope. The image's scope
+/// is read from the file and not authenticated on its own: a reader that
+/// expects a run of a given scope compares it with the image's.
 pub struct SealedBlocks<'a, S: BlockSealer + ?Sized> {
     image: &'a SealedRunImage,
     sealer: &'a S,
@@ -1083,10 +1107,25 @@ impl<S: BlockSealer + ?Sized> Blocks for SealedBlocks<'_, S> {
             };
             let p_at = i * bs;
             let ctx = BlockContext::for_run_slot(self.image.id, cur_slot);
-            if let Err(err) = self
+            // A block of another scope with the same run id and slot opens
+            // too, under its own key: it is refused unless it is of the
+            // run's scope.
+            let opened = self
                 .sealer
                 .open_block(ctx, sealed_slice, &mut out[p_at..p_at + bs])
-            {
+                .and_then(|header| {
+                    let found = header.scope();
+                    if found == self.image.scope {
+                        Ok(())
+                    } else {
+                        out[p_at..p_at + bs].fill(0);
+                        Err(BlockSealError::ScopeMismatch {
+                            expected: self.image.scope,
+                            found,
+                        })
+                    }
+                });
+            if let Err(err) = opened {
                 let msg = err.to_string();
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
                 return Err(RunError::Io(io::Error::new(
@@ -1724,5 +1763,127 @@ mod tests {
                 value: b"v2".to_vec(),
             }
         );
+    }
+
+    /// Two runs of one id and one layout, of scopes `a` and `b`, holding the
+    /// same keys with values of `a` and `b` bytes.
+    fn twin_runs(
+        sealer: &MockSealer,
+        a: BlockScope,
+        b: BlockScope,
+    ) -> (SealedRunImage, SealedRunImage, Vec<Vec<u8>>) {
+        let settings = Settings {
+            block_size: 4096,
+            tables: vec![TableSettings::records(1)],
+            ..Settings::default()
+        };
+        let keys: Vec<Vec<u8>> = (0..200u32)
+            .map(|i| key(1, format!("k{i:05}").as_bytes()))
+            .collect();
+        let build = |scope, fill: u8| {
+            let spec = RunSpec {
+                id: FileId::new(1, 0, 0).unwrap(),
+                level: 0,
+                last_level: false,
+                last: true,
+                first_position: 1,
+                last_position: 1,
+                inputs: Vec::new(),
+            };
+            let mut rb = RunBuilder::with_capacity(spec, &settings, 1 << 16);
+            for k in &keys {
+                rb.add(Op::Put, k, &[fill; 100]).unwrap();
+            }
+            rb.finish_sealed(scope, sealer).unwrap()
+        };
+        let (ra, rb) = (build(a, b'a'), build(b, b'b'));
+        assert_eq!(ra.id, rb.id);
+        assert_eq!(ra.total_blocks, rb.total_blocks);
+        assert!(ra.total_blocks > 3);
+        (ra, rb, keys)
+    }
+
+    /// `run` with its slots `slots` taken from `other`.
+    fn spliced(
+        run: &SealedRunImage,
+        other: &SealedRunImage,
+        slots: std::ops::Range<u32>,
+    ) -> SealedRunImage {
+        let sbs = run.sealed_block_size();
+        let mut out = run.clone();
+        for slot in slots {
+            let at = slot as usize * sbs;
+            out.bytes[at..at + sbs].copy_from_slice(&other.bytes[at..at + sbs]);
+        }
+        out
+    }
+
+    fn is_scope_mismatch(err: &SealedRunError, a: BlockScope, b: BlockScope) -> bool {
+        matches!(
+            err,
+            SealedRunError::Seal(BlockSealError::ScopeMismatch { expected, found })
+                if *expected == a && *found == b
+        )
+    }
+
+    #[test]
+    fn a_block_of_another_scope_at_the_same_slot_of_a_run_of_the_same_id_is_refused() {
+        let sealer = MockSealer::new();
+        let a = BlockScope::new(NamespaceId::new(1), KeyScopeId::new(10));
+        let b = BlockScope::new(NamespaceId::new(2), KeyScopeId::new(10));
+        sealer.set_gen(a, 1);
+        sealer.set_gen(b, 1);
+        let (ra, rb, keys) = twin_runs(&sealer, a, b);
+
+        // One data block of b's run in a's: the run opens, and no read hands
+        // on what b's block holds. A scan reads the block with no checksum
+        // the run's index names for it.
+        let one = spliced(&ra, &rb, 1..2);
+        let run = SealedRun::open(&one, &sealer).unwrap();
+        let scans = [
+            run.scan_range(&key(1, b""), None),
+            run.scan_prefix(&key(1, b"k")),
+        ];
+        for scan in scans {
+            match scan {
+                Ok(entries) => panic!(
+                    "a scan handed on {} entries of the other scope",
+                    entries.iter().filter(|e| e.value == [b'b'; 100]).count()
+                ),
+                Err(err) => assert!(is_scope_mismatch(&err, a, b), "{err}"),
+            }
+        }
+        let mut refused = 0;
+        for k in &keys {
+            match run.get(None, k) {
+                Ok(Found::Entry { value, .. }) => assert_eq!(value, [b'a'; 100], "{k:?}"),
+                Ok(other) => panic!("{k:?}: {other:?}"),
+                Err(err) => {
+                    assert!(is_scope_mismatch(&err, a, b), "{err}");
+                    refused += 1;
+                }
+            }
+        }
+        assert!(refused > 0, "no read met the block of the other scope");
+
+        // Every block of b's run but the first, which names the run's
+        // scope: it does not open.
+        let all = spliced(&ra, &rb, 1..ra.total_blocks);
+        assert_eq!(all.scope, a);
+        match SealedRun::open(&all, &sealer) {
+            Err(err) => assert!(is_scope_mismatch(&err, a, b), "{err}"),
+            Ok(run) => {
+                let err = run.scan_range(&key(1, b""), None).unwrap_err();
+                assert!(is_scope_mismatch(&err, a, b), "{err}");
+            }
+        }
+
+        // The runs as they were still read whole.
+        for (image, fill) in [(&ra, b'a'), (&rb, b'b')] {
+            let run = SealedRun::open(image, &sealer).unwrap();
+            let entries = run.scan_range(&key(1, b""), None).unwrap();
+            assert_eq!(entries.len(), keys.len());
+            assert!(entries.iter().all(|e| e.value == [fill; 100]));
+        }
     }
 }

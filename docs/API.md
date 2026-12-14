@@ -9,8 +9,7 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Metric | Count |
 |---|---:|
 | Published crates | 32 |
-| Externally visible public items | 3014 |
-| Externally visible public items | 3013 |
+| Externally visible public items | 3015 |
 | Public `enum` types | 373 |
 | Public `struct` types with public fields | 631 |
 | Decisions — `non_exhaustive` (enums & public-field structs) | 158 |
@@ -1966,7 +1965,7 @@ Source root: `crates/state/src/lib.rs` (555 public items).
 | `Behind` | struct | frozen | fixed value struct (1 pub field) |
 | `BlockContext` | struct | frozen | fixed value struct (3 pub fields) |
 | `BlockScope` | struct | frozen | fixed value struct (2 pub fields) |
-| `BlockSealError` | enum | non_exhaustive | `#[non_exhaustive]` enum (7 variants) |
+| `BlockSealError` | enum | non_exhaustive | `#[non_exhaustive]` enum (8 variants) |
 | `BlockSealHeader` | struct | frozen | fixed value struct (4 pub fields) |
 | `BlockSealer` | trait | — | trait (4 required, 1 default) |
 | `CountingBloomFilter` | struct | opaque | opaque struct (private fields) |
