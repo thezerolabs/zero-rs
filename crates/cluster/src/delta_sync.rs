@@ -43,8 +43,9 @@
 //!   ahead of the local wall time than
 //!   [`DeltaSyncConfig::max_clock_drift_us`] is not merged: its hello or its
 //!   batch is refused and the clock stays where it was, so one fast or wrong
-//!   clock does not move the others. A timestamp in the past is always
-//!   taken, however old.
+//!   clock does not move the others. A record the application appends with
+//!   [`DeltaSyncSession::append_local_record`] is held to the same bound. A
+//!   timestamp in the past is always taken, however old.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -1287,6 +1288,12 @@ impl DeltaSyncSession {
 
     /// Restores a previously committed record from local WAL replay on startup
     /// without emitting duplicate [`DeltaSyncOutput::CommitDelta`] events.
+    ///
+    /// A restored record is never refused, and its timestamp is merged into
+    /// the clock as it is: the session took it under
+    /// [`DeltaSyncConfig::max_clock_drift_us`] when it came. A log written by
+    /// a version before that bound may hold a record stamped further ahead,
+    /// and restoring it moves the clock there.
     pub fn restore_committed_record(&mut self, record: DeltaRecord) {
         let _ = self.record_internal(record, None);
     }
@@ -1294,8 +1301,21 @@ impl DeltaSyncSession {
     /// Records an already-constructed local [`DeltaRecord`] into the outbound
     /// WAL delta log, advancing local durable cursors and HLC state.
     ///
-    /// Returns `false` if the record was suppressed as a duplicate.
-    pub fn append_local_record(&mut self, record: DeltaRecord) -> bool {
+    /// `now_us` is the local wall time. The record's timestamp is bounded as
+    /// a peer's is: a record stamped further ahead of `now_us` than
+    /// [`DeltaSyncConfig::max_clock_drift_us`] allows is refused, counted in
+    /// [`DeltaSyncStats::clock_drift_refused`], and does not move the clock.
+    /// A record of another origin was stamped by another node's clock, and
+    /// the session sends every record it keeps to its peers, which refuse a
+    /// batch that holds one stamped that far ahead.
+    ///
+    /// Returns `false` if the record was suppressed as a duplicate or refused
+    /// for its timestamp.
+    pub fn append_local_record(&mut self, record: DeltaRecord, now_us: u64) -> bool {
+        if self.clock_refusal(now_us, record.envelope.hlc_ts).is_some() {
+            bump(&mut self.stats.clock_drift_refused);
+            return false;
+        }
         self.record_internal(record, None)
     }
 
@@ -1597,9 +1617,9 @@ impl DeltaSyncSession {
         if origin == self.config.local_node && seq > self.local_origin_seq {
             self.local_origin_seq = seq;
         }
-        // A record of the application's own is taken as stamped. A record
-        // from a peer comes here only after its batch passed the bound of
-        // `max_clock_drift_us`.
+        // A record the application appends, and one from a peer's batch,
+        // come here only after their timestamps passed the bound of
+        // `max_clock_drift_us`; a restored record was taken under it.
         if record.envelope.hlc_ts > self.hlc.last() {
             let _ = self
                 .hlc
@@ -3250,8 +3270,8 @@ mod tests {
             tombstone: false,
             wire_ver: DELTA_WIRE_VER_CURRENT,
         };
-        assert!(a.append_local_record(rec_c.clone()));
-        assert!(a.append_local_record(rec_a));
+        assert!(a.append_local_record(rec_c.clone(), 3_000_000));
+        assert!(a.append_local_record(rec_a, 3_000_000));
 
         let batches: Vec<DeltaSyncMsg> = a
             .tick(3_000_000)
@@ -3278,7 +3298,7 @@ mod tests {
         assert_eq!(b.stats().out_of_order_buffered, 1);
 
         // B learns rec_c from another peer, advancing durable_cursors[c_id]=1.
-        assert!(b.append_local_record(rec_c));
+        assert!(b.append_local_record(rec_c, 3_000_000));
         let pull = DeltaSyncMsg::PullRequest {
             from_node: b_id,
             session_epoch: b.peer(a_id).unwrap().local_epoch,
@@ -3388,8 +3408,8 @@ mod tests {
             tombstone: false,
             wire_ver: DELTA_WIRE_VER_CURRENT,
         };
-        assert!(a.append_local_record(rec_high));
-        assert!(a.append_local_record(rec_low));
+        assert!(a.append_local_record(rec_high, 3_000_000));
+        assert!(a.append_local_record(rec_low, 3_000_000));
 
         let batches: Vec<DeltaSyncMsg> = a
             .tick(3_000_000)
@@ -3821,7 +3841,7 @@ mod tests {
         // cursor, sends them, and they are committed.
         let mut hub = session_of(honest, DeltaScopeFilter::namespace(ns));
         for seq in 1..=3 {
-            assert!(hub.append_local_record(record_of(origin, seq, ns, ks, T0)));
+            assert!(hub.append_local_record(record_of(origin, seq, ns, ks, T0), T0));
         }
         let committed = carry(&mut [&mut session, &mut hub], &[(0, 1)], T0 + 10, 200);
         let taken: Vec<u64> = committed[0]
@@ -3899,7 +3919,7 @@ mod tests {
             DeltaSyncConfig::new(local, make_caps(1, 3, 3), filter).with_max_peer_cursors(2);
         let mut session = DeltaSyncSession::new(config);
         for seq in 1..=2 {
-            assert!(session.append_local_record(record_of(NodeId::new(30), seq, ns, ks, T0)));
+            assert!(session.append_local_record(record_of(NodeId::new(30), seq, ns, ks, T0), T0));
         }
 
         // The peer says it holds three origins, one of them the origin whose
@@ -3983,7 +4003,7 @@ mod tests {
             .with_compactor(Arc::new(KeepNothing));
         let mut hub = DeltaSyncSession::new(config);
         for seq in 1..=5 {
-            assert!(hub.append_local_record(record_of(origin, seq, ns, ks, T0)));
+            assert!(hub.append_local_record(record_of(origin, seq, ns, ks, T0), T0));
         }
 
         let committed = carry(&mut [&mut edge, &mut hub], &[(0, 1)], T0 + 10, 200);
@@ -4075,7 +4095,7 @@ mod tests {
             .with_compactor(Arc::new(KeepNothing));
         let mut hub = DeltaSyncSession::new(config);
         for i in 0..ORIGINS as u128 {
-            assert!(hub.append_local_record(record_of(NodeId::new(1_000 + i), 1, ns, ks, T0)));
+            assert!(hub.append_local_record(record_of(NodeId::new(1_000 + i), 1, ns, ks, T0), T0));
         }
 
         // The wave is two batches of cursors only, and the hub is told back
@@ -4108,7 +4128,7 @@ mod tests {
         let mut hub = session_of(hub_id, filter);
         let mut edge = session_of(edge_id, filter);
         for i in 0..ORIGINS as u128 {
-            assert!(hub.append_local_record(record_of(NodeId::new(1_000 + i), 1, ns, ks, T0)));
+            assert!(hub.append_local_record(record_of(NodeId::new(1_000 + i), 1, ns, ks, T0), T0));
         }
         // The edge writes too, so records and cursors go both ways.
         edge.emit_local_mutation(ns, ks, b"edge".to_vec(), vec![7], false, [9; 32], T0);
@@ -4282,7 +4302,7 @@ mod tests {
         let filter = DeltaScopeFilter::namespace(ns);
         let mut session = session_of(local, filter);
         let record = record_of(local, 1, ns, ks, T0);
-        assert!(session.append_local_record(record.clone()));
+        assert!(session.append_local_record(record.clone(), T0));
         let (wire_ver, _) = open_link(&mut session, peer, filter, T0);
         let pull = DeltaSyncMsg::PullRequest {
             from_node: peer,
@@ -4343,5 +4363,38 @@ mod tests {
         );
         let out = session.on_message(batch, T0 + 1);
         assert!(out.contains(&DeltaSyncOutput::CommitDelta(old)));
+    }
+
+    #[test]
+    fn a_record_appended_stamped_far_ahead_is_refused_and_leaves_the_clock_as_it_was() {
+        let ns = NamespaceId::new(1);
+        let ks = KeyScopeId::new(10);
+        let (local, other) = (NodeId::new(1), NodeId::new(2));
+        let mut session = session_of(local, DeltaScopeFilter::namespace(ns));
+        session.hlc_clock_mut().tick(T0);
+        let before = session.hlc_clock().last();
+
+        // Records another node stamped a day ahead, or at the end of time,
+        // and one of this node's own stamped a day ahead.
+        let ahead = [
+            record_of(other, 1, ns, ks, T0 + DAY_US),
+            record_of(other, 2, ns, ks, u64::MAX),
+            record_of(local, 1, ns, ks, T0 + DAY_US),
+        ];
+        for record in ahead {
+            assert!(!session.append_local_record(record, T0 + 1));
+            assert_eq!(session.hlc_clock().last(), before);
+        }
+        assert!(session.local_records().is_empty());
+        assert!(session.durable_cursors().is_empty());
+        assert_eq!(session.stats().clock_drift_refused, 3);
+
+        // A record stamped within the bound is taken, and a restored record
+        // is taken whatever its timestamp.
+        let in_bound = record_of(other, 1, ns, ks, T0 + 1_000_000);
+        assert!(session.append_local_record(in_bound.clone(), T0 + 1));
+        assert_eq!(session.local_records(), [in_bound]);
+        session.restore_committed_record(record_of(other, 2, ns, ks, T0 + DAY_US));
+        assert_eq!(session.local_records().len(), 2);
     }
 }

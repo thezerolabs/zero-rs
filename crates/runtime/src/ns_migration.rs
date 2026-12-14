@@ -25,10 +25,10 @@ use std::fmt;
 use std::io;
 use std::ops::Bound;
 
-use zr_base::{HlcClock, KeyScopeId, NamespaceId};
+use zr_base::{HlcClock, HlcDriftError, KeyScopeId, NamespaceId};
 use zr_cluster::{
-    ClusterWriteFence, FenceEpochError, FencedReadOnly, MovedOrFrozen, NamespaceFenceError,
-    NamespaceLifecycleState, WriteFenceRefusal,
+    ClusterWriteFence, DEFAULT_DELTA_MAX_CLOCK_DRIFT_US, FenceEpochError, FencedReadOnly,
+    MovedOrFrozen, NamespaceFenceError, NamespaceLifecycleState, WriteFenceRefusal,
 };
 use zr_core::{KeyRange, Lsn, Refusal, StateStore, StoreError, TableId};
 use zr_io::Dir;
@@ -91,6 +91,10 @@ pub enum PartitionMigrationError {
     Store(StoreError),
     /// Underlying directory or file I/O failure.
     Io(io::Error),
+    /// A snapshot to import was stamped further ahead of the local wall time
+    /// than [`NamespacePartition::with_max_clock_drift_us`] allows. Nothing
+    /// was imported, and the partition's clock did not move.
+    ClockDrift(HlcDriftError),
 }
 
 impl PartitionMigrationError {
@@ -103,7 +107,8 @@ impl PartitionMigrationError {
             PartitionMigrationError::Lifecycle(_)
             | PartitionMigrationError::Migration(_)
             | PartitionMigrationError::Store(_)
-            | PartitionMigrationError::Io(_) => None,
+            | PartitionMigrationError::Io(_)
+            | PartitionMigrationError::ClockDrift(_) => None,
         }
     }
 }
@@ -117,6 +122,9 @@ impl fmt::Display for PartitionMigrationError {
             PartitionMigrationError::Migration(e) => write!(f, "{e}"),
             PartitionMigrationError::Store(e) => write!(f, "{e}"),
             PartitionMigrationError::Io(e) => write!(f, "{e}"),
+            PartitionMigrationError::ClockDrift(e) => {
+                write!(f, "{e} (NamespacePartition::with_max_clock_drift_us)")
+            }
         }
     }
 }
@@ -207,6 +215,7 @@ pub struct NamespacePartition<S: StateStore> {
     idem: TtlIdempotencyStore,
     dropped: DroppedNamespaces,
     hlc: HlcClock,
+    max_clock_drift_us: u64,
     logical_lsn: u64,
     wal_tail: Vec<WalDeltaEntry>,
     sealed_runs: Vec<(String, SealedRunImage)>,
@@ -222,12 +231,35 @@ impl<S: StateStore> NamespacePartition<S> {
             idem: TtlIdempotencyStore::new(config.idem),
             dropped: DroppedNamespaces::new(),
             hlc: HlcClock::new(config.hlc_node_id),
+            max_clock_drift_us: DEFAULT_DELTA_MAX_CLOCK_DRIFT_US,
             logical_lsn: initial_lsn,
             wal_tail: Vec::new(),
             sealed_runs: Vec::new(),
             config,
             store,
         }
+    }
+
+    /// Sets how far ahead of the local wall time the timestamp of a snapshot
+    /// may be for [`Self::import_namespace`] to take it, in microseconds
+    /// (default [`DEFAULT_DELTA_MAX_CLOCK_DRIFT_US`], five minutes).
+    ///
+    /// The source partition stamps a snapshot with its own clock. One
+    /// stamped further ahead is refused with
+    /// [`PartitionMigrationError::ClockDrift`] before anything is imported,
+    /// so a source whose clock runs ahead does not move this partition's
+    /// clock. A stamp in the past is never refused. `u64::MAX` sets no
+    /// bound.
+    #[must_use]
+    pub fn with_max_clock_drift_us(mut self, max_clock_drift_us: u64) -> Self {
+        self.max_clock_drift_us = max_clock_drift_us;
+        self
+    }
+
+    /// The bound [`Self::with_max_clock_drift_us`] sets, in microseconds.
+    #[inline]
+    pub const fn max_clock_drift_us(&self) -> u64 {
+        self.max_clock_drift_us
     }
 
     /// Active coordinator configuration.
@@ -864,6 +896,9 @@ impl<S: StateStore> NamespacePartition<S> {
     /// cutover `wal_delta` idempotently onto this partition.
     ///
     /// Hard-refused with [`FencedReadOnly`] if this partition is fenced read-only.
+    /// Refused with [`PartitionMigrationError::ClockDrift`], before anything is
+    /// imported, if the snapshot is stamped further ahead of `now_ms` than
+    /// [`Self::with_max_clock_drift_us`] allows.
     pub fn import_namespace(
         &mut self,
         namespace_id: NamespaceId,
@@ -872,6 +907,17 @@ impl<S: StateStore> NamespacePartition<S> {
         now_ms: u64,
     ) -> Result<NamespaceImportReport, PartitionMigrationError> {
         self.fence.read_only_mut().check_namespace_mutation()?;
+        // The stamp comes from the source partition's clock, which may be
+        // another node's: it is bounded before anything is imported.
+        let now_us = now_ms.saturating_mul(1_000);
+        let stamp = snapshot.header.hlc_ts;
+        if stamp.physical_us > now_us.saturating_add(self.max_clock_drift_us) {
+            return Err(PartitionMigrationError::ClockDrift(HlcDriftError {
+                remote_us: stamp.physical_us,
+                local_us: now_us,
+                max_drift_us: self.max_clock_drift_us,
+            }));
+        }
 
         let report = import_namespace_snapshot(
             namespace_id,
@@ -885,9 +931,7 @@ impl<S: StateStore> NamespacePartition<S> {
         )?;
         self.fence.namespaces_mut().reactivate(namespace_id);
         self.dropped.unmark(namespace_id);
-        let _ = self
-            .hlc
-            .observe_unbounded(now_ms.saturating_mul(1_000), snapshot.header.hlc_ts);
+        let _ = self.hlc.observe_unbounded(now_us, stamp);
         self.logical_lsn = self
             .logical_lsn
             .max(self.store.position().0)
@@ -1621,5 +1665,77 @@ mod tests {
         let reclaim = cell.compact_dropped_sealed_runs(None).unwrap();
         assert_eq!(reclaim.runs_removed, 1);
         assert!(cell.sealed_runs().is_empty());
+    }
+
+    #[test]
+    fn an_import_stamped_far_ahead_is_refused_and_leaves_the_target_as_it_was() {
+        const NOW_MS: u64 = 1_700_000_000_000;
+        const DAY_MS: u64 = 24 * 3_600 * 1_000;
+        let mut src = make_partition(1);
+        let mut dst = make_partition(2);
+        let ns = NamespaceId::new(1);
+        let scope = KeyScopeId::new(10);
+        src.put_data(ns, scope, b"acct", b"100", None, b"", NOW_MS)
+            .unwrap();
+        dst.put_data(
+            NamespaceId::new(2),
+            scope,
+            b"other",
+            b"1",
+            None,
+            b"",
+            NOW_MS,
+        )
+        .unwrap();
+
+        // The source's clock runs a day ahead of the target's.
+        let snapshot = src.export_namespace(ns, NOW_MS + DAY_MS, None).unwrap();
+        let before = dst.hlc.last();
+        let result = dst.import_namespace(ns, &snapshot, &[], NOW_MS);
+        assert!(result.is_err(), "the import must be refused");
+        let Err(PartitionMigrationError::ClockDrift(drift)) = result else {
+            panic!("refused for its stamp");
+        };
+        assert_eq!(drift.max_drift_us, DEFAULT_DELTA_MAX_CLOCK_DRIFT_US);
+        assert_eq!(dst.hlc.last(), before);
+        assert_eq!(dst.get_data(ns, scope, b"acct").unwrap(), None);
+
+        // A cutover from that snapshot fails the same way and leaves the
+        // source taking writes again.
+        let opts = NamespaceMigrationOptions {
+            target_hint: None,
+            now_ms: NOW_MS,
+            source_sealer: None,
+            source_dir: None,
+            target_sealer: None,
+            target_seal_settings: None,
+            target_dir: None,
+            target_run_boundary: 1,
+        };
+        let result = cutover_namespace_migration(&mut src, &mut dst, ns, &snapshot, &[], &opts);
+        assert!(matches!(
+            result,
+            Err(PartitionMigrationError::ClockDrift(_))
+        ));
+        assert_eq!(
+            src.fence().namespace_state(ns),
+            NamespaceLifecycleState::Active
+        );
+        assert_eq!(dst.hlc.last(), before);
+
+        // Within the bound, or with the bound raised, the snapshot is taken.
+        let mut dst = make_partition(2).with_max_clock_drift_us(2 * DAY_MS * 1_000);
+        assert_eq!(dst.max_clock_drift_us(), 2 * DAY_MS * 1_000);
+        dst.import_namespace(ns, &snapshot, &[], NOW_MS).unwrap();
+        assert_eq!(
+            dst.get_data(ns, scope, b"acct").unwrap().as_deref(),
+            Some(b"100".as_slice())
+        );
+        let mut near = make_partition(4);
+        near.put_data(ns, scope, b"acct", b"100", None, b"", NOW_MS)
+            .unwrap();
+        let in_bound = near.export_namespace(ns, NOW_MS + 1_000, None).unwrap();
+        let mut dst = make_partition(3);
+        dst.import_namespace(ns, &in_bound, &[], NOW_MS).unwrap();
     }
 }

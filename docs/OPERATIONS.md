@@ -427,9 +427,12 @@ Embedded callers access additional counters not emitted on `GET /metrics`:
   - `clock_drift_refused`: hellos, batches and acknowledgements that held a
     timestamp further ahead of the local wall time than
     `DeltaSyncConfig::max_clock_drift_us` (default 300,000,000, five
-    minutes). The hello or the batch was refused with `BadMessage`, with
-    the timestamp, the bound and the local time in the detail, and the
-    session's clock did not move. It rises when a peer's wall clock runs
+    minutes), and records the application appended with
+    `DeltaSyncSession::append_local_record` stamped that far ahead of the
+    wall time it passed. The hello or the batch was refused with
+    `BadMessage`, with the timestamp, the bound and the local time in the
+    detail, the appended record was not kept, and the session's clock did
+    not move. It rises when a peer's wall clock runs
     ahead, or the local one runs behind: correct the clock, and connect the
     peer again. A record a peer wrote while its clock was ahead is refused
     until the local time comes within the bound of the record's timestamp;

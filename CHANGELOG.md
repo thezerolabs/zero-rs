@@ -44,6 +44,7 @@
 - **The caller of a native blob is judged before the blob is kept (`zero-rs-wire`, D-L4B-2):** the native carrier now has the gateway's size limits and `Authenticate`, `Tenant` and `Authorize` checks judge the caller of a `STORE_BLOB` that arrives in pieces by the request id and credential at its front, before any of its blob is kept; a caller they refuse holds none of it, the rest of the frame is read and thrown away, and the request is refused when the frame ends. Before, up to a whole blob frame, 64 MiB by default, was kept and charged for a caller with no credential.
 - **What the memory budget counts documented (`zero-rs-server`, D-L4B-4):** `ServerConfig::memory_budget` and docs/SIZING.md, "What `memory_budget` counts", now name everything charged to the budget, among them the request heads kept with arriving bodies, HTTP/3 header sections still arriving, the client identifier and filters of an MQTT session that is not kept, kept MQTT sessions, subscription keys, link buffers and the buffer pool, and what is left out, such as the head of an HTTP/1.1 request whose body is arriving.
 - **QUIC memory beside the budget documented (`zero-rs-server`, D-L4-5):** `ServerConfig::memory_budget` and docs/SIZING.md, "QUIC memory", now give the worst case of what QUIC holds for HTTP/3 connections outside the budget, `quic.max_connections` × (`receive_window` + `send_window`) per listener per edge, 128 GiB at the defaults, and the settings that bound it.
+- **Delta sync and namespace imports bound timestamps from another node's clock (`zero-rs-cluster`, `zero-rs-runtime`, D-L3B-1):** `DeltaSyncSession::append_local_record` now takes the local wall time and refuses a record stamped more than `DeltaSyncConfig::max_clock_drift_us` ahead of it, counted in `DeltaSyncStats::clock_drift_refused`; and `NamespacePartition::import_namespace` refuses a snapshot stamped more than five minutes ahead of its `now_ms` with the new `PartitionMigrationError::ClockDrift`, before anything is imported (`NamespacePartition::with_max_clock_drift_us` sets the bound; `u64::MAX` sets none). Before, both merged the timestamp into the clock however far ahead it was.
 
 #### Breaking API changes
 
@@ -59,6 +60,10 @@
   - `zero-rs-smtp::SmtpConfig` gained `drain_time`.
 - **`zero-rs-wire`:**
   - `zero-rs-wire::WireConfig` gained `drain_time`.
+- **`zero-rs-cluster`:**
+  - `zero-rs-cluster::DeltaSyncSession::append_local_record` takes the local wall time as a second argument.
+- **`zero-rs-runtime`:**
+  - `zero-rs-runtime::PartitionMigrationError` gained `ClockDrift`.
 
 ## 0.3.1 — 2026-12-09
 
