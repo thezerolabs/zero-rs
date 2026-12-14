@@ -2018,6 +2018,16 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         self.log.reader()
     }
 
+    /// A thread-safe factory producing independent [`LogReader`] handles from
+    /// any thread without asking the engine's thread, if the underlying log
+    /// provides one. A poisoned engine gives `None`.
+    pub fn reader_factory(&self) -> Option<zr_core::LogReaderFactory> {
+        if self.is_poisoned() {
+            return None;
+        }
+        self.log.reader_factory()
+    }
+
     /// Combined capacity in bytes currently held by the engine's four reusable
     /// byte buffers (`building`, `encoded`, `reply`, and `body`).
     fn buffer_bytes(&self) -> usize {

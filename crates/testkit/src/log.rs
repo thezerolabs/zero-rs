@@ -231,6 +231,15 @@ impl Log for MemLog {
             inner: self.inner.clone(),
         }))
     }
+
+    fn reader_factory(&self) -> Option<zr_core::LogReaderFactory> {
+        let inner = self.inner.clone();
+        Some(Arc::new(move || {
+            Ok(Box::new(MemReader {
+                inner: inner.clone(),
+            }))
+        }))
+    }
 }
 
 struct MemReader {

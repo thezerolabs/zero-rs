@@ -12,15 +12,18 @@
 //! [`ObserverEvent::ObserverLagged`] on its next poll and can resynchronize
 //! cleanly through [`ObserverCatchUp`] / [`StateCatchUpReader`].
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
 use zr_base::{HlcTimestamp, NamespaceId, spsc};
 use zr_core::record::RecordView;
-use zr_core::{CodecError, KeyRange, LogError, LogReader, Lsn, StateVersion, StoreError, TableId};
+use zr_core::{
+    CodecError, KeyRange, LogError, LogReader, Lsn, PartitionId, Position, StateVersion,
+    StoreError, TableId,
+};
 use zr_wal::{
     CausalEnvelope, ENVELOPE_SCHEMA_VER, EnvelopeDecodeError, decode_enveloped_record,
     has_envelope_magic,
@@ -103,7 +106,10 @@ impl EnvelopeHistory {
 /// Plaintext committed WAL delta delivered to a [`WalObserver`] once durable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommittedDelta {
-    /// Committed log sequence number (cursor) of this record.
+    /// Partition that committed this record.
+    pub partition: PartitionId,
+    /// Committed log sequence number (cursor) of this record within
+    /// [`Self::partition`].
     pub cursor: u64,
     /// Namespace that owns this committed record.
     pub namespace_id: NamespaceId,
@@ -127,6 +133,15 @@ impl CommittedDelta {
     pub const fn lsn(&self) -> Lsn {
         Lsn(self.cursor)
     }
+
+    /// Returns `(partition, cursor)` wrapped as a [`Position`].
+    #[inline]
+    pub const fn position(&self) -> Position {
+        Position {
+            partition: self.partition,
+            lsn: Lsn(self.cursor),
+        }
+    }
 }
 
 /// Event delivered to a [`WalObserver`] or polled from a bounded tap.
@@ -136,15 +151,20 @@ impl CommittedDelta {
     reason = "Delta is the hot-path variant; boxing would heap-allocate on every committed WAL record"
 )]
 pub enum ObserverEvent {
-    /// A committed plaintext delta in ascending cursor order.
+    /// A committed plaintext delta in ascending per-partition cursor order.
     Delta(CommittedDelta),
-    /// One or more committed deltas were dropped because the bounded observer
-    /// ring filled while the observer lagged. The observer must catch up from
-    /// `missed_from_cursor` through at least `current_cursor`.
+    /// One or more committed deltas for `partition` were dropped because the
+    /// bounded observer ring filled while the observer lagged. The observer
+    /// must catch `partition` up from `missed_from_cursor` through at least
+    /// `current_cursor`.
     ObserverLagged {
-        /// First committed cursor whose live notification was dropped.
+        /// Partition whose live notifications lagged.
+        partition: PartitionId,
+        /// First committed cursor whose live notification was dropped for
+        /// `partition`.
         missed_from_cursor: u64,
-        /// Highest committed cursor observed when lag was reported.
+        /// Highest committed cursor observed for `partition` when lag was
+        /// reported.
         current_cursor: u64,
     },
 }
@@ -183,15 +203,52 @@ pub struct ObserverTapStats {
     pub latest_cursor: u64,
 }
 
+#[derive(Default)]
+struct PartitionTapState {
+    missed_from_cursor: Option<u64>,
+    latest_cursor: u64,
+    buffered: usize,
+}
+
 struct RingInner {
     ring: VecDeque<CommittedDelta>,
     capacity: usize,
-    missed_from_cursor: Option<u64>,
-    latest_cursor: u64,
+    partitions: BTreeMap<PartitionId, PartitionTapState>,
+    lagged_queue: VecDeque<PartitionId>,
+    last_polled_lag: bool,
     enqueued: u64,
     delivered: u64,
     dropped: u64,
     lag_events: u64,
+}
+
+impl RingInner {
+    fn take_ready_lag(&mut self) -> Option<ObserverEvent> {
+        let idx = self.lagged_queue.iter().position(|p| {
+            self.partitions
+                .get(p)
+                .is_some_and(|st| st.buffered == 0 && st.missed_from_cursor.is_some())
+        })?;
+        let partition = self.lagged_queue.remove(idx)?;
+        let st = self.partitions.get_mut(&partition)?;
+        let missed_from_cursor = st.missed_from_cursor.take()?;
+        let current_cursor = st.latest_cursor.max(missed_from_cursor);
+        self.lag_events = self.lag_events.saturating_add(1);
+        Some(ObserverEvent::ObserverLagged {
+            partition,
+            missed_from_cursor,
+            current_cursor,
+        })
+    }
+
+    fn pop_ring_delta(&mut self) -> Option<ObserverEvent> {
+        let delta = self.ring.pop_front()?;
+        if let Some(st) = self.partitions.get_mut(&delta.partition) {
+            st.buffered = st.buffered.saturating_sub(1);
+        }
+        self.delivered = self.delivered.saturating_add(1);
+        Some(ObserverEvent::Delta(delta))
+    }
 }
 
 /// Non-blocking, fixed-capacity ring tap implementing [`WalObserver`].
@@ -199,10 +256,12 @@ struct RingInner {
 /// On commit, the hot partition calls [`WalObserver::on_event`] (or
 /// [`BoundedObserverTap::push_delta`]) in O(1) without ever blocking on a slow
 /// or stalled consumer. When full, excess deltas are dropped immediately,
-/// `missed_from_cursor` is latched, and subsequent live pushes stay dropped
-/// until the consumer drains the contiguous buffered prefix and receives
-/// [`ObserverEvent::ObserverLagged`] — guaranteeing zero gaps inside the
-/// buffered prefix and zero backpressure on WAL/VSR commits.
+/// `missed_from_cursor` is latched per partition, and subsequent live pushes
+/// for that lagged partition stay dropped until the consumer drains that
+/// partition's contiguous buffered prefix and receives
+/// [`ObserverEvent::ObserverLagged`] — guaranteeing zero unannounced gaps per
+/// partition while allowing non-lagged partitions to continue enqueuing as
+/// ring space frees, with zero backpressure on WAL/VSR commits.
 pub struct BoundedObserverTap {
     inner: Mutex<RingInner>,
 }
@@ -215,8 +274,9 @@ impl BoundedObserverTap {
             inner: Mutex::new(RingInner {
                 ring: VecDeque::with_capacity(cap),
                 capacity: cap,
-                missed_from_cursor: None,
-                latest_cursor: 0,
+                partitions: BTreeMap::new(),
+                lagged_queue: VecDeque::new(),
+                last_polled_lag: false,
                 enqueued: 0,
                 delivered: 0,
                 dropped: 0,
@@ -227,16 +287,31 @@ impl BoundedObserverTap {
 
     /// Pushes `delta` into the bounded ring in O(1) without blocking on any
     /// consumer work. Returns `true` if queued, or `false` if dropped due to
-    /// ring capacity or an active lag latch.
+    /// ring capacity or an active lag latch on `delta.partition`.
     pub fn push_delta(&self, delta: CommittedDelta) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        inner.latest_cursor = inner.latest_cursor.max(delta.cursor);
-        if inner.missed_from_cursor.is_some() {
+        let ring_full = inner.ring.len() >= inner.capacity;
+        let partition = delta.partition;
+        let cursor = delta.cursor;
+        let already_lagged = {
+            let st = inner.partitions.entry(partition).or_default();
+            st.latest_cursor = st.latest_cursor.max(cursor);
+            if st.missed_from_cursor.is_some() {
+                true
+            } else if ring_full {
+                st.missed_from_cursor = Some(cursor);
+                false
+            } else {
+                st.buffered += 1;
+                false
+            }
+        };
+        if already_lagged {
             inner.dropped = inner.dropped.saturating_add(1);
             return false;
         }
-        if inner.ring.len() >= inner.capacity {
-            inner.missed_from_cursor = Some(delta.cursor);
+        if ring_full {
+            inner.lagged_queue.push_back(partition);
             inner.dropped = inner.dropped.saturating_add(1);
             return false;
         }
@@ -247,24 +322,24 @@ impl BoundedObserverTap {
 
     /// Polls the next [`ObserverEvent`] without blocking.
     ///
-    /// Drains any contiguous buffered deltas first; once the buffered prefix is
-    /// empty and lag was latched, clears the lag latch and returns
-    /// [`ObserverEvent::ObserverLagged`].
+    /// For any partition, drains all of its contiguous buffered deltas strictly
+    /// before emitting its [`ObserverEvent::ObserverLagged`] notice, while
+    /// alternating ready lag notices with buffered deltas from other partitions
+    /// so neither live drainage nor lag recovery can starve.
     pub fn poll(&self) -> Option<ObserverEvent> {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(delta) = inner.ring.pop_front() {
-            inner.delivered = inner.delivered.saturating_add(1);
-            return Some(ObserverEvent::Delta(delta));
+        if inner.ring.is_empty() {
+            inner.last_polled_lag = false;
+            return inner.take_ready_lag();
         }
-        if let Some(missed_from_cursor) = inner.missed_from_cursor.take() {
-            inner.lag_events = inner.lag_events.saturating_add(1);
-            let current_cursor = inner.latest_cursor.max(missed_from_cursor);
-            return Some(ObserverEvent::ObserverLagged {
-                missed_from_cursor,
-                current_cursor,
-            });
+        if !inner.last_polled_lag
+            && let Some(lag) = inner.take_ready_lag()
+        {
+            inner.last_polled_lag = true;
+            return Some(lag);
         }
-        None
+        inner.last_polled_lag = false;
+        inner.pop_ring_delta()
     }
 
     /// Drains up to `max` available events into `out`, returning how many were
@@ -301,21 +376,54 @@ impl BoundedObserverTap {
     /// Returns `true` when no deltas are buffered and no lag notice is pending.
     pub fn is_empty(&self) -> bool {
         let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        inner.ring.is_empty() && inner.missed_from_cursor.is_none()
+        inner.ring.is_empty() && inner.lagged_queue.is_empty()
     }
 
-    /// Returns `true` when lag is currently latched.
+    /// Returns `true` when lag is currently latched for at least one partition.
     pub fn is_lagged(&self) -> bool {
+        !self
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .lagged_queue
+            .is_empty()
+    }
+
+    /// Returns `true` when lag is currently latched for `partition`.
+    pub fn is_partition_lagged(&self, partition: PartitionId) -> bool {
         self.inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .missed_from_cursor
-            .is_some()
+            .partitions
+            .get(&partition)
+            .is_some_and(|st| st.missed_from_cursor.is_some())
+    }
+
+    /// Returns the highest committed cursor observed so far for `partition`, or
+    /// `0` if no event for `partition` has been observed yet.
+    pub fn partition_latest_cursor(&self, partition: PartitionId) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .partitions
+            .get(&partition)
+            .map_or(0, |st| st.latest_cursor)
     }
 
     /// Returns a snapshot of ring counters and lag state.
     pub fn stats(&self) -> ObserverTapStats {
         let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let missed_from_cursor = inner
+            .partitions
+            .values()
+            .filter_map(|st| st.missed_from_cursor)
+            .min();
+        let latest_cursor = inner
+            .partitions
+            .values()
+            .map(|st| st.latest_cursor)
+            .max()
+            .unwrap_or(0);
         ObserverTapStats {
             enqueued: inner.enqueued,
             delivered: inner.delivered,
@@ -323,9 +431,9 @@ impl BoundedObserverTap {
             lag_events: inner.lag_events,
             queued: inner.ring.len(),
             capacity: inner.capacity,
-            lagged: inner.missed_from_cursor.is_some(),
-            missed_from_cursor: inner.missed_from_cursor,
-            latest_cursor: inner.latest_cursor,
+            lagged: !inner.lagged_queue.is_empty(),
+            missed_from_cursor,
+            latest_cursor,
         }
     }
 }
@@ -337,15 +445,24 @@ impl WalObserver for BoundedObserverTap {
                 let _ = self.push_delta(delta);
             }
             ObserverEvent::ObserverLagged {
+                partition,
                 missed_from_cursor,
                 current_cursor,
             } => {
                 let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-                inner.latest_cursor = inner.latest_cursor.max(current_cursor);
-                inner.missed_from_cursor = Some(match inner.missed_from_cursor {
-                    Some(prev) => prev.min(missed_from_cursor),
-                    None => missed_from_cursor,
-                });
+                let was_lagged = {
+                    let st = inner.partitions.entry(partition).or_default();
+                    st.latest_cursor = st.latest_cursor.max(current_cursor);
+                    let had_lag = st.missed_from_cursor.is_some();
+                    st.missed_from_cursor = Some(match st.missed_from_cursor {
+                        Some(prev) => prev.min(missed_from_cursor),
+                        None => missed_from_cursor,
+                    });
+                    had_lag
+                };
+                if !was_lagged {
+                    inner.lagged_queue.push_back(partition);
+                }
             }
         }
     }
@@ -357,6 +474,7 @@ struct SpscShared {
     capacity: usize,
     /// `0` when no lag is latched; otherwise the first dropped cursor (`>= 1`).
     lagged_from: AtomicU64,
+    lagged_partition: AtomicU32,
     latest_cursor: AtomicU64,
     enqueued: AtomicU64,
     delivered: AtomicU64,
@@ -391,10 +509,10 @@ pub struct ObserverSender {
 pub struct ObserverReceiver {
     rx: spsc::Consumer<CommittedDelta>,
     shared: Arc<SpscShared>,
-    /// Highest `current_cursor` already covered by a reported
+    /// Highest `current_cursor` already covered per partition by a reported
     /// [`ObserverEvent::ObserverLagged`], preventing duplicate live delivery
     /// across the lock-free reset boundary.
-    last_lag_end: u64,
+    last_lag_end: BTreeMap<PartitionId, u64>,
 }
 
 /// Creates a lock-free bounded SPSC observer channel backed by
@@ -406,6 +524,7 @@ pub fn observer_channel(capacity: usize) -> (ObserverSender, ObserverReceiver) {
     let shared = Arc::new(SpscShared {
         capacity: cap,
         lagged_from: AtomicU64::new(0),
+        lagged_partition: AtomicU32::new(0),
         latest_cursor: AtomicU64::new(0),
         enqueued: AtomicU64::new(0),
         delivered: AtomicU64::new(0),
@@ -420,7 +539,7 @@ pub fn observer_channel(capacity: usize) -> (ObserverSender, ObserverReceiver) {
         ObserverReceiver {
             rx,
             shared,
-            last_lag_end: 0,
+            last_lag_end: BTreeMap::new(),
         },
     )
 }
@@ -432,6 +551,7 @@ impl ObserverSender {
     /// full or lag is currently latched.
     pub fn push(&mut self, delta: CommittedDelta) -> bool {
         let cursor = delta.cursor.max(1);
+        let partition = delta.partition;
         self.shared
             .latest_cursor
             .fetch_max(cursor, Ordering::SeqCst);
@@ -445,6 +565,9 @@ impl ObserverSender {
                 true
             }
             Err(_) => {
+                self.shared
+                    .lagged_partition
+                    .store(partition, Ordering::SeqCst);
                 self.shared.lagged_from.store(cursor, Ordering::SeqCst);
                 self.shared.dropped.fetch_add(1, Ordering::Relaxed);
                 false
@@ -472,7 +595,12 @@ impl ObserverReceiver {
     /// Polls the next [`ObserverEvent`] from the lock-free SPSC channel.
     pub fn poll(&mut self) -> Option<ObserverEvent> {
         while let Some(delta) = self.rx.pop() {
-            if delta.cursor <= self.last_lag_end {
+            let last_end = self
+                .last_lag_end
+                .get(&delta.partition)
+                .copied()
+                .unwrap_or(0);
+            if delta.cursor <= last_end {
                 continue;
             }
             self.shared.delivered.fetch_add(1, Ordering::Relaxed);
@@ -484,19 +612,27 @@ impl ObserverReceiver {
         }
         // Drain any items published before the producer latched `lagged_from`.
         while let Some(delta) = self.rx.pop() {
-            if delta.cursor <= self.last_lag_end {
+            let last_end = self
+                .last_lag_end
+                .get(&delta.partition)
+                .copied()
+                .unwrap_or(0);
+            if delta.cursor <= last_end {
                 continue;
             }
             self.shared.delivered.fetch_add(1, Ordering::Relaxed);
             return Some(ObserverEvent::Delta(delta));
         }
+        let partition = self.shared.lagged_partition.load(Ordering::SeqCst);
         // Clear the latch before reading `latest_cursor` under `SeqCst` so no
         // dropped cursor can escape the reported `[missed, current]` range.
         self.shared.lagged_from.store(0, Ordering::SeqCst);
         let current_cursor = self.shared.latest_cursor.load(Ordering::SeqCst).max(missed);
-        self.last_lag_end = self.last_lag_end.max(current_cursor);
+        let entry = self.last_lag_end.entry(partition).or_insert(0);
+        *entry = (*entry).max(current_cursor);
         self.shared.lag_events.fetch_add(1, Ordering::Relaxed);
         Some(ObserverEvent::ObserverLagged {
+            partition,
             missed_from_cursor: missed,
             current_cursor,
         })
@@ -684,19 +820,40 @@ pub struct StateCatchUpReader {
     state_version: Option<Arc<dyn StateVersion>>,
     decryptor: Option<Arc<dyn PayloadDecryptor>>,
     default_namespace: NamespaceId,
+    partition: PartitionId,
     node_id: u64,
+    explicit_node_id: bool,
 }
 
 impl StateCatchUpReader {
-    /// Constructs a catch-up reader over `log_reader`.
+    /// Constructs a catch-up reader over `log_reader` (defaulting to partition
+    /// `0`).
     pub fn new(log_reader: Box<dyn LogReader>) -> StateCatchUpReader {
         StateCatchUpReader {
             log_reader,
             state_version: None,
             decryptor: None,
             default_namespace: NamespaceId::DEFAULT,
+            partition: 0,
             node_id: 0,
+            explicit_node_id: false,
         }
+    }
+
+    /// Sets the [`PartitionId`] tagged onto every [`CommittedDelta`] recovered
+    /// by this reader (and used as the default HLC tie-breaker unless
+    /// [`Self::with_node_id`] was called explicitly).
+    pub fn with_partition(mut self, partition: PartitionId) -> StateCatchUpReader {
+        self.partition = partition;
+        if !self.explicit_node_id {
+            self.node_id = u64::from(partition);
+        }
+        self
+    }
+
+    /// Returns the [`PartitionId`] associated with this catch-up reader.
+    pub const fn partition(&self) -> PartitionId {
+        self.partition
     }
 
     /// Attaches a committed [`StateVersion`] (from `zr-state`) for range
@@ -724,6 +881,7 @@ impl StateCatchUpReader {
     /// [`HlcTimestamp`] for legacy records without a [`CausalEnvelope`].
     pub fn with_node_id(mut self, node_id: u64) -> StateCatchUpReader {
         self.node_id = node_id;
+        self.explicit_node_id = true;
         self
     }
 
@@ -812,6 +970,7 @@ impl ObserverCatchUp for StateCatchUpReader {
         let mut last_seen = start.saturating_sub(1);
         let mut visit_err: Option<CatchUpError> = None;
         let default_ns = self.default_namespace;
+        let partition = self.partition;
         let node_id = self.node_id;
         let decryptor = self.decryptor.as_ref();
 
@@ -876,6 +1035,7 @@ impl ObserverCatchUp for StateCatchUpReader {
                 Bytes::copy_from_slice(inner)
             };
             deltas.push(CommittedDelta {
+                partition,
                 cursor: lsn.0,
                 namespace_id,
                 hlc_ts,
@@ -976,6 +1136,7 @@ pub(crate) fn delta_from_record_bytes(
     );
     let schema_ver = envelope.map_or(ENVELOPE_SCHEMA_VER, |e| e.schema_ver);
     CommittedDelta {
+        partition,
         cursor: lsn.0,
         namespace_id,
         hlc_ts,
@@ -991,17 +1152,22 @@ pub(crate) fn delta_from_record_bytes(
 mod tests {
     use super::*;
 
-    fn mk_delta(cursor: u64) -> CommittedDelta {
+    fn mk_delta_part(partition: PartitionId, cursor: u64) -> CommittedDelta {
         CommittedDelta {
+            partition,
             cursor,
             namespace_id: NamespaceId::new(1),
-            hlc_ts: HlcTimestamp::new(1_000 + cursor, 0, 1),
-            key: Bytes::from(format!("k-{cursor}")),
+            hlc_ts: HlcTimestamp::new(1_000 + cursor, 0, u64::from(partition)),
+            key: Bytes::from(format!("p{partition}-k-{cursor}")),
             facts: vec![Bytes::from(format!("f-{cursor}"))],
             payload: Bytes::from(format!("p-{cursor}")),
             schema_ver: ENVELOPE_SCHEMA_VER,
             envelope: None,
         }
+    }
+
+    fn mk_delta(cursor: u64) -> CommittedDelta {
+        mk_delta_part(0, cursor)
     }
 
     #[test]
@@ -1021,13 +1187,17 @@ mod tests {
         // Buffered contiguous prefix arrives first, then ObserverLagged(5..=10).
         for expected in 1..=4u64 {
             match tap.poll() {
-                Some(ObserverEvent::Delta(d)) => assert_eq!(d.cursor, expected),
+                Some(ObserverEvent::Delta(d)) => {
+                    assert_eq!(d.partition, 0);
+                    assert_eq!(d.cursor, expected);
+                }
                 other => panic!("expected Delta({expected}), got {other:?}"),
             }
         }
         assert_eq!(
             tap.poll(),
             Some(ObserverEvent::ObserverLagged {
+                partition: 0,
                 missed_from_cursor: 5,
                 current_cursor: 10,
             })
@@ -1042,25 +1212,77 @@ mod tests {
     }
 
     #[test]
+    fn bounded_tap_scopes_lag_latch_per_partition_without_blocking_healthy_partitions() {
+        let tap = BoundedObserverTap::new(4);
+        assert!(tap.push_delta(mk_delta_part(0, 1)));
+        assert!(tap.push_delta(mk_delta_part(0, 2)));
+        assert!(tap.push_delta(mk_delta_part(1, 1)));
+        assert!(tap.push_delta(mk_delta_part(1, 2)));
+        // Partition 0 overflows; partition 1 is not lagged.
+        assert!(!tap.push_delta(mk_delta_part(0, 3)));
+        assert!(tap.is_partition_lagged(0));
+        assert!(!tap.is_partition_lagged(1));
+        assert_eq!(tap.partition_latest_cursor(0), 3);
+        assert_eq!(tap.partition_latest_cursor(1), 2);
+
+        // Popping one item frees space: partition 0 stays latched until its
+        // buffered prefix drains and ObserverLagged(0) is polled, while
+        // partition 1 can enqueue immediately!
+        assert_eq!(tap.poll(), Some(ObserverEvent::Delta(mk_delta_part(0, 1))));
+        assert!(!tap.push_delta(mk_delta_part(0, 4)));
+        assert!(tap.push_delta(mk_delta_part(1, 3)));
+
+        // Popping partition 0's remaining buffered item (cursor 2) allows
+        // ObserverLagged(0, 3..=4) to emit immediately ahead of partition 1's
+        // buffered items, unlatching partition 0.
+        assert_eq!(tap.poll(), Some(ObserverEvent::Delta(mk_delta_part(0, 2))));
+        assert_eq!(
+            tap.poll(),
+            Some(ObserverEvent::ObserverLagged {
+                partition: 0,
+                missed_from_cursor: 3,
+                current_cursor: 4,
+            })
+        );
+        assert!(!tap.is_partition_lagged(0));
+        assert!(tap.push_delta(mk_delta_part(0, 5)));
+
+        let mut rest = Vec::new();
+        tap.drain(16, &mut rest);
+        assert_eq!(
+            rest,
+            vec![
+                ObserverEvent::Delta(mk_delta_part(1, 1)),
+                ObserverEvent::Delta(mk_delta_part(1, 2)),
+                ObserverEvent::Delta(mk_delta_part(1, 3)),
+                ObserverEvent::Delta(mk_delta_part(0, 5)),
+            ]
+        );
+    }
+
+    #[test]
     fn lock_free_spsc_channel_latches_lag_without_gaps() {
         let (mut tx, mut rx) = observer_channel(4);
         for c in 1..=12u64 {
-            let _ = tx.push(mk_delta(c));
+            let _ = tx.push(mk_delta_part(3, c));
         }
         let mut seen = Vec::new();
         let mut lag = None;
         while let Some(ev) = rx.poll() {
             match ev {
-                ObserverEvent::Delta(d) => seen.push(d.cursor),
+                ObserverEvent::Delta(d) => seen.push((d.partition, d.cursor)),
                 ObserverEvent::ObserverLagged {
+                    partition,
                     missed_from_cursor,
                     current_cursor,
-                } => lag = Some((missed_from_cursor, current_cursor)),
+                } => lag = Some((partition, missed_from_cursor, current_cursor)),
             }
         }
-        assert_eq!(seen, vec![1, 2, 3, 4]);
-        assert_eq!(lag, Some((5, 12)));
-        assert!(tx.push(mk_delta(13)));
-        assert!(matches!(rx.poll(), Some(ObserverEvent::Delta(d)) if d.cursor == 13));
+        assert_eq!(seen, vec![(3, 1), (3, 2), (3, 3), (3, 4)]);
+        assert_eq!(lag, Some((3, 5, 12)));
+        assert!(tx.push(mk_delta_part(3, 13)));
+        assert!(
+            matches!(rx.poll(), Some(ObserverEvent::Delta(d)) if d.partition == 3 && d.cursor == 13)
+        );
     }
 }

@@ -397,7 +397,7 @@ fn vsr_three_node_rolling_upgrade_under_live_writes_leader_changes_and_crash_res
 #[derive(Default)]
 struct RecordingObserver {
     deltas: Mutex<Vec<CommittedDelta>>,
-    lags: Mutex<Vec<(u64, u64)>>,
+    lags: Mutex<Vec<(zr_core::PartitionId, u64, u64)>>,
 }
 
 impl WalObserver for RecordingObserver {
@@ -410,13 +410,14 @@ impl WalObserver for RecordingObserver {
                     .push(delta);
             }
             ObserverEvent::ObserverLagged {
+                partition,
                 missed_from_cursor,
                 current_cursor,
             } => {
                 self.lags
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .push((missed_from_cursor, current_cursor));
+                    .push((partition, missed_from_cursor, current_cursor));
             }
         }
     }
@@ -548,8 +549,8 @@ fn stalled_wal_observer_never_blocks_commits_reports_lag_and_catches_up_without_
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
     assert!(
-        lags.contains(&(25, 80)),
-        "expected lag (25, 80), got {lags:?}"
+        lags.contains(&(0, 25, 80)),
+        "expected lag (0, 25, 80), got {lags:?}"
     );
 
     let mut replayed_balances: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
@@ -684,4 +685,176 @@ fn causal_command_metadata_and_decrypted_state_catch_up_reader() {
     assert_eq!(batch.deltas[0].cursor, 1);
     assert_eq!(batch.deltas[0].namespace_id, ns);
     assert!(batch.caught_up);
+}
+
+#[test]
+fn four_partition_runtime_observer_recovers_uneven_load_and_overflows_without_gaps_or_duplicates() {
+    use zr_core::PartitionId;
+    use zr_runtime::Runtime;
+    use zr_testkit::ledger::Query;
+
+    let tap = Arc::new(BoundedObserverTap::new(6));
+    let rt = Runtime::builder(Ledger)
+        .partitions(4)
+        .memory()
+        .observer(Arc::clone(&tap) as Arc<dyn WalObserver>)
+        .start()
+        .unwrap();
+    let handle = rt.handle();
+
+    let collector = Arc::new(RecordingObserver::default());
+    let mut driver = handle
+        .observer_driver(
+            Arc::clone(&tap),
+            Arc::clone(&collector) as Arc<dyn WalObserver>,
+            ObserverConfig {
+                ring_capacity: 6,
+                catch_up_batch_size: 4,
+                ..ObserverConfig::default()
+            },
+        )
+        .unwrap();
+
+    // Discover 4 distinct account keys per partition so we can generate uneven
+    // per-partition load deterministically regardless of random routing seed.
+    let mut keys_by_part: BTreeMap<PartitionId, Vec<Vec<u8>>> = BTreeMap::new();
+    for probe in 0..512u32 {
+        if (0..4u32).all(|p| keys_by_part.get(&p).is_some_and(|v| v.len() >= 4)) {
+            break;
+        }
+        let candidate = format!("probe-acct-{probe}").into_bytes();
+        let p = handle.partition_of(&candidate);
+        let list = keys_by_part.entry(p).or_default();
+        if list.len() < 4 {
+            list.push(candidate);
+        }
+    }
+    for p in 0..4u32 {
+        assert_eq!(
+            keys_by_part.get(&p).map(Vec::len),
+            Some(4),
+            "failed to find 4 keys for partition {p}"
+        );
+    }
+
+    let mut expected_balances: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+    let mut expected_per_part: [u64; 4] = [0; 4];
+
+    let mut deposit = |p: PartitionId, seq: u64| {
+        let keys = &keys_by_part[&p];
+        let key = keys[(seq as usize) % keys.len()].clone();
+        let amount = (u64::from(p) + 1) * 100 + seq + 1;
+        match handle
+            .command(key.as_slice(), Command::Deposit(amount))
+            .wait()
+        {
+            Outcome::Accepted { position, .. } => {
+                assert_eq!(position.partition, p);
+                expected_per_part[p as usize] += 1;
+                assert_eq!(position.lsn.0, expected_per_part[p as usize]);
+            }
+            other => panic!("expected Accepted on partition {p}, got {other:?}"),
+        }
+        *expected_balances.entry(key).or_insert(0) += amount;
+    };
+
+    // Wave 1: live low-rate commits across all 4 partitions drained without lag.
+    for round in 0..3u64 {
+        for p in 0..4u32 {
+            deposit(p, round);
+        }
+        let stats = driver.drain_until_idle(64).unwrap();
+        assert_eq!(stats.lag_events, 0);
+    }
+
+    // Wave 2: consumer stalls completely while uneven bursts hit the 4
+    // partitions (P0=45, P2=33, P1=9, P3=4 — overflowing the 6-slot tap!).
+    let wave2_counts: [(PartitionId, u64); 4] = [(0, 45), (2, 33), (1, 9), (3, 4)];
+    for &(p, count) in &wave2_counts {
+        for i in 0..count {
+            deposit(p, 10 + i);
+        }
+    }
+    assert!(tap.is_lagged());
+
+    // Wave 3: begin draining only partway (leaving P0 and P2 mid-catch-up!),
+    // then commit fresh live writes across ALL 4 partitions while catch-up is
+    // actively paging so live-during-catch-up target extension and interleaved
+    // healthy/lagged partitions are both exercised.
+    for _ in 0..10 {
+        driver.step().unwrap();
+    }
+    assert!(driver.is_catching_up());
+    for p in 0..4u32 {
+        let extra = if p % 2 == 0 { 11 } else { 3 };
+        for i in 0..extra {
+            deposit(p, 200 + i);
+        }
+    }
+
+    let final_stats = driver.drain_until_idle(2_048).unwrap();
+    assert!(!driver.is_catching_up());
+    assert!(tap.is_empty());
+    for p in 0..4u32 {
+        assert_eq!(
+            final_stats.delivered_through_by_partition.get(&p).copied(),
+            Some(expected_per_part[p as usize]),
+            "partition {p} delivered_through mismatch"
+        );
+    }
+
+    let lags = collector
+        .lags
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert!(
+        !lags.is_empty(),
+        "expected at least one per-partition lag event under 6-slot tap overflow"
+    );
+
+    let deltas = collector
+        .deltas
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let mut cursors_by_part: BTreeMap<PartitionId, Vec<u64>> = BTreeMap::new();
+    let mut replayed_balances: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+    for delta in &deltas {
+        cursors_by_part
+            .entry(delta.partition)
+            .or_default()
+            .push(delta.cursor);
+        let ctx = CodecCtx::new(0, &delta.key, delta.position());
+        for fact_bytes in &delta.facts {
+            match Ledger.decode_fact(fact_bytes, &ctx).unwrap() {
+                DecodeOutcome::Value(Fact::Deposited(amount)) => {
+                    *replayed_balances.entry(delta.key.to_vec()).or_insert(0) += amount;
+                }
+                other => panic!("unexpected fact decoded: {other:?}"),
+            }
+        }
+    }
+
+    // Every committed record of every partition must be delivered in strict
+    // ascending per-partition cursor order 1..=N with zero gaps or duplicates.
+    for p in 0..4u32 {
+        let expected_cursors: Vec<u64> = (1..=expected_per_part[p as usize]).collect();
+        assert_eq!(
+            cursors_by_part.get(&p),
+            Some(&expected_cursors),
+            "partition {p} cursor sequence had gaps or duplicates"
+        );
+    }
+    assert_eq!(replayed_balances, expected_balances);
+
+    for (acct, expected_bal) in &expected_balances {
+        match handle.query(acct.as_slice(), Query::Balance).wait() {
+            Outcome::Answer { answer: bal, .. } => {
+                assert_eq!(bal, zr_testkit::ledger::Answer(*expected_bal))
+            }
+            other => panic!("unexpected query outcome: {other:?}"),
+        }
+    }
+    rt.shutdown();
 }
