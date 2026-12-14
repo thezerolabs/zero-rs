@@ -344,6 +344,25 @@ impl H3 {
         stream.0
     }
 
+    /// As [`H3::open_with`], ending the stream, but sends the last `tail`
+    /// bytes of the request, and the end of the stream with them, only
+    /// once the rest has had time to arrive: so they come in one packet,
+    /// read at once with the end.
+    fn open_with_tail(&mut self, fields: &[(&[u8], &[u8])], body: &[u8], tail: usize) -> u64 {
+        let stream = self.conn().open(StreamKind::Bi).unwrap();
+        let mut section = Vec::new();
+        qpack::encode_field_section(fields.iter().copied(), &mut section);
+        let mut out = Vec::new();
+        frame::encode_frame(frame::HEADERS, &section, &mut out);
+        frame::encode_frame(frame::DATA, body, &mut out);
+        let (first, last) = out.split_at(out.len() - tail);
+        self.write_all(stream, first);
+        wait(self, Duration::from_millis(50));
+        self.write_all(stream, last);
+        self.conn().finish(stream).unwrap();
+        stream.0
+    }
+
     /// Abandons a request that is still being sent: resets the stream.
     fn reset(&mut self, stream: u64) {
         self.conn().reset(StreamId(stream), H3_REQUEST_CANCELLED);
@@ -1835,6 +1854,8 @@ fn eleven_http3_resets_close_nothing_under_the_default_limit_or_spread_beyond_th
 fn over_http3_jmap_answers_limit_for_requests_over_the_share_and_accepts_advertised_size() {
     const SHARE: usize = 40_000;
     const CALL_HELD: usize = "Foo/get".len() + "c0".len();
+    // More than the head of these requests takes, less than a packet.
+    const TAIL: usize = 512;
     let jmap_body = |len: usize| {
         let prefix = format!(
             r#"{{"using":["{}"],"methodCalls":[["Foo/get",{{"accountId":"A1","pad":""#,
@@ -1937,9 +1958,12 @@ fn over_http3_jmap_answers_limit_for_requests_over_the_share_and_accepts_adverti
     h3.until("budget back", |_| server.memory_held() == quic(1, 1));
 
     // Body + first call's held bytes == share succeeds; one byte more gets
-    // the limit problem.
+    // the limit problem. While a body is still arriving the carrier charges
+    // the request's head with it, which leaves less than this room: so the
+    // last of each body comes in one packet with the end of the stream,
+    // and the binding judges it whole.
     let fits = jmap_body(SHARE - CALL_HELD);
-    let stream = h3.open_with(
+    let stream = h3.open_with_tail(
         &[
             (b":method", b"POST"),
             (b":scheme", b"https"),
@@ -1948,14 +1972,14 @@ fn over_http3_jmap_answers_limit_for_requests_over_the_share_and_accepts_adverti
             (b"content-type", b"application/json"),
         ],
         &fits,
-        true,
+        TAIL,
     );
     assert_eq!(h3.response(stream).status, 200);
     h3.until("budget back", |_| server.memory_held() == quic(1, 1));
 
     let before = server.memory_refused().share;
     let over = jmap_body(SHARE - CALL_HELD + 1);
-    let stream = h3.open_with(
+    let stream = h3.open_with_tail(
         &[
             (b":method", b"POST"),
             (b":scheme", b"https"),
@@ -1964,7 +1988,7 @@ fn over_http3_jmap_answers_limit_for_requests_over_the_share_and_accepts_adverti
             (b"content-type", b"application/json"),
         ],
         &over,
-        true,
+        TAIL,
     );
     assert_limit(&h3.response(stream));
     assert!(server.memory_refused().share > before);
