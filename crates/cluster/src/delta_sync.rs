@@ -1065,6 +1065,12 @@ pub struct DeltaSyncStats {
     /// were not kept because it already kept [`DeltaSyncConfig::max_peers`]
     /// peers. Such a hello was refused with [`RefusalCode::Overloaded`].
     pub peers_refused: u64,
+    /// Total records a peer sent of this node's own origin that the session
+    /// did not hold. None was taken, and none moved the sequence the session
+    /// gives its next local record: only this node writes its own records.
+    /// A record of its own that the session holds, sent back by a peer, is
+    /// counted in `duplicates_suppressed` instead.
+    pub own_origin_refused: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -1718,7 +1724,13 @@ impl DeltaSyncSession {
         if !self.dedup.insert(idem, origin, seq, record.envelope.hlc_ts) {
             return false;
         }
-        if origin == self.config.local_node && seq > self.local_origin_seq {
+        // Only a record of the local log, or one the application appends,
+        // sets the sequence of the next local record; a peer's never comes
+        // here for this node's own origin.
+        if origin == self.config.local_node
+            && !matches!(taken, Taken::From(_))
+            && seq > self.local_origin_seq
+        {
             self.local_origin_seq = seq;
         }
         // A record the application appends, and one from a peer's batch,
@@ -2615,6 +2627,13 @@ impl DeltaSyncSession {
                 if let Some(hlc_ts) = self.dedup.held_at(origin, seq) {
                     self.hold_next(DeltaCursor::new(origin, seq, hlc_ts));
                 }
+                continue;
+            }
+            if origin == self.config.local_node {
+                // Only this node writes records of its own origin. One a
+                // peer says it wrote, that the session does not hold, is not
+                // taken: it would give a later local record's sequence away.
+                bump(&mut self.stats.own_origin_refused);
                 continue;
             }
 
@@ -5025,5 +5044,55 @@ mod tests {
         assert!(!session.durable_cursors().contains_key(&NodeId::new(7)));
         let config = DeltaSyncConfig::new(local, make_caps(1, 3, 3), filter).with_max_origins(2);
         assert_eq!(config.max_origins, 2);
+    }
+
+    #[test]
+    fn records_a_peer_sends_of_this_nodes_own_origin_are_refused_and_leave_its_sequence() {
+        let ns = NamespaceId::new(1);
+        let ks = KeyScopeId::new(10);
+        let (local, forger) = (NodeId::new(1), NodeId::new(2));
+        let filter = DeltaScopeFilter::namespace(ns);
+        let mut session = session_of(local, filter);
+        let first = session.emit_local_mutation(ns, ks, b"a".to_vec(), vec![1], false, [7; 32], T0);
+        assert_eq!(first.envelope.origin_seq, 1);
+
+        // A peer sends records it says this node wrote: one at the highest
+        // sequence there is, one at the next sequence this node would give,
+        // and this node's own first record back again.
+        let link = open_link(&mut session, forger, filter, T0);
+        let at_end = record_of(local, u64::MAX, ns, ks, T0);
+        let next = record_of(local, 2, ns, ks, T0);
+        let batch = batch_of(
+            forger,
+            link,
+            1,
+            vec![at_end.clone(), next.clone(), first.clone()],
+            vec![at_end.cursor()],
+            false,
+        );
+        let out = session.on_message(batch, T0 + 1);
+        assert!(
+            !out.iter()
+                .any(|o| matches!(o, DeltaSyncOutput::CommitDelta(_))),
+            "{out:?}"
+        );
+        assert_eq!(session.local_records(), [first]);
+        assert_eq!(session.stats().records_committed, 0);
+        // The record this node holds is a duplicate, as before.
+        assert_eq!(session.stats().duplicates_suppressed, 1);
+        assert_eq!(session.durable_cursors()[&local].origin_seq, 1);
+
+        assert_eq!(session.stats().own_origin_refused, 2);
+
+        // This node's next records take the sequences after its own, and
+        // are kept.
+        for seq in 2..=3 {
+            let key = format!("k{seq}").into_bytes();
+            let record =
+                session.emit_local_mutation(ns, ks, key, vec![1], false, [seq as u8; 32], T0 + 2);
+            assert_eq!(record.envelope.origin_seq, seq);
+            assert_eq!(session.local_records().last(), Some(&record));
+            assert_eq!(session.durable_cursors()[&local].origin_seq, seq);
+        }
     }
 }

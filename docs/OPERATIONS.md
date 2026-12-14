@@ -479,6 +479,15 @@ Embedded callers access additional counters not emitted on `GET /metrics`:
     `Overloaded`. `DeltaSyncSession::forget_peer` frees the place of a peer
     gone for good; `DeltaSyncSession::connect_peer` adds a peer whatever the
     limit.
+  - `own_origin_refused`: records a peer sent of this node's own origin
+    that the session did not hold. They are not taken: only this node
+    writes its own records, and taking one would give away the sequence of
+    a later local record, which peers would then drop as a duplicate. A
+    record of its own that the session holds, sent back by a peer, is a
+    duplicate as before. Any rise means a peer sends records it says this
+    node wrote. A node that lost its log does not get its own records or
+    its sequence back from peers: restore the log with
+    `DeltaSyncSession::restore_committed_record` before it writes again.
 
 ---
 

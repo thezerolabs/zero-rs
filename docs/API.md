@@ -344,7 +344,7 @@ Source root: `crates/cluster/src/lib.rs` (148 public items).
 | `DeltaSyncOutput` | enum | frozen | fixed enum (4 variants) |
 | `DeltaSyncPeer` | struct | opaque | opaque struct (private fields) |
 | `DeltaSyncSession` | struct | opaque | opaque struct (private fields) |
-| `DeltaSyncStats` | struct | frozen | stats/report struct (18 pub fields); read via field access |
+| `DeltaSyncStats` | struct | frozen | stats/report struct (19 pub fields); read via field access |
 | `DestroyReason` | enum | frozen | fixed enum (2 variants) |
 | `DiskDone` | enum | frozen | fixed enum (5 variants) |
 | `DiskOp` | enum | frozen | fixed enum (12 variants) |
