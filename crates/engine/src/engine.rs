@@ -3384,13 +3384,18 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// A subscription catching up is answered once its follower has
     /// stopped, so that nothing comes for it after the answer. A resume still
     /// waiting for a check of the log is answered `Subscribed` first, giving
-    /// back the asked mark and run, then `Unsubscribed`, at once.
+    /// back the asked mark and run, then `Unsubscribed`, at once. A
+    /// subscribe still set aside, for the rows its
+    /// [`App::admit`](zr_core::App::admit) reads or behind another request
+    /// of its key, is refused `NotFound` without being admitted, then the
+    /// unsubscribe is answered `Unsubscribed`.
     pub fn unsubscribe(&mut self, token: T, key: &[u8]) {
         self.check();
         if let Some(refusal) = &self.stopped {
             let refusal = refusal.clone();
             return self.refuse(token, refusal);
         }
+        self.end_parked_subscribes(&token, key);
         // Answered at the subscription's point, after its last item.
         let mut at = Point::Durable;
         if let Some(id) = self.jobs.find(&token, key) {
@@ -3423,9 +3428,15 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// follower has reported. A resume still waiting for a check of the log is
     /// gone at once. Its `Subscribed` still comes out, so that every subscribe
     /// has its one answer, and the driver drops it as it drops anything for a
-    /// subscriber that has gone.
+    /// subscriber that has gone. A subscribe still set aside, for the rows
+    /// its [`App::admit`](zr_core::App::admit) reads or behind another
+    /// request of its key, is gone at once too, refused `NotFound` for the
+    /// same reason.
     pub fn drop_subscription(&mut self, token: &T, key: &[u8]) -> bool {
         self.check();
+        // A subscription of the token may be in place as well, with another
+        // subscribe of it set aside behind a request of its key.
+        let ended = self.end_parked_subscribes(token, key);
         if let Some(id) = self.jobs.find(token, key) {
             if let Some(job) = self.jobs.get_mut(id)
                 && job.running
@@ -3437,7 +3448,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             }
             return true;
         }
-        self.subs.remove(key, token) || self.mem_subs.remove(key, token)
+        self.subs.remove(key, token) || self.mem_subs.remove(key, token) || ended
     }
 
     /// The next part of a catch-up to hand to a
@@ -7174,6 +7185,53 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         if counted {
             // Taken when it was set aside, and again with its answer.
             self.taken -= 1;
+        }
+    }
+
+    /// Ends every subscribe of `token` to `key` that is set aside, waiting
+    /// for the rows its `admit` reads or behind another request of its key:
+    /// each is refused `NotFound` at once and never put to `admit`, and the
+    /// rest of its chain keeps its order (D-L2-3). Returns whether there was
+    /// one.
+    fn end_parked_subscribes(&mut self, token: &T, key: &[u8]) -> bool {
+        let mut ended = false;
+        loop {
+            let Some(t) = self.tables.as_deref_mut() else {
+                return ended;
+            };
+            let found = t.park.find_in_chain(
+                key,
+                |r| matches!(r, Request::Subscribe { token: theirs, .. } if theirs == token),
+            );
+            let Some((at, prev)) = found else {
+                return ended;
+            };
+            let request = t
+                .park
+                .slot_mut(at)
+                .request
+                .take()
+                .expect("a request set aside");
+            let theirs = request.into_token().expect("a subscribe has a token");
+            if prev == NONE {
+                // Its slot may be taken again before the queue of those
+                // ready comes to it.
+                t.park.unready(at);
+                self.leave(at, true);
+            } else {
+                // Behind the first of its chain, it has never run.
+                t.release_jobs(at);
+                t.park.unlink(at, prev);
+                self.taken -= 1;
+            }
+            self.refuse(
+                theirs,
+                Refusal::new(
+                    RefusalCode::NotFound,
+                    "the subscription was ended before it was admitted",
+                ),
+            );
+            ended = true;
         }
     }
 }

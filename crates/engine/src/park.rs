@@ -391,6 +391,49 @@ impl<A: App, T> Park<A, T> {
         } else {
             self.chains[i].head = next;
         }
+        self.free_slot(at);
+        (next != NONE).then_some(next)
+    }
+
+    /// The first request of the chain for `key` that `pick` chooses, with
+    /// the request before it in the chain, [`NONE`] if it is the first.
+    pub(crate) fn find_in_chain(
+        &self,
+        key: &[u8],
+        mut pick: impl FnMut(&Request<A, T>) -> bool,
+    ) -> Option<(u32, u32)> {
+        let mut prev = NONE;
+        let mut at = self.chain(key)?;
+        while at != NONE {
+            let s = &self.slots[at as usize];
+            if s.request.as_ref().is_some_and(&mut pick) {
+                return Some((at, prev));
+            }
+            prev = at;
+            at = s.next;
+        }
+        None
+    }
+
+    /// Removes a request that is not the first of its chain, the one after
+    /// `prev`, whose request has been taken and whose jobs have been given
+    /// back. The chain keeps its order.
+    pub(crate) fn unlink(&mut self, at: u32, prev: u32) {
+        let i = self
+            .find_chain(self.key(at))
+            .expect("a parked request is in its chain");
+        debug_assert_ne!(self.chains[i].head, at);
+        debug_assert_eq!(self.slots[prev as usize].next, at);
+        let next = self.slots[at as usize].next;
+        self.slots[prev as usize].next = next;
+        if self.chains[i].tail == at {
+            self.chains[i].tail = prev;
+        }
+        self.free_slot(at);
+    }
+
+    /// Frees the slot of a request that has left its chain.
+    fn free_slot(&mut self, at: u32) {
         let s = &mut self.slots[at as usize];
         debug_assert!(s.held == NONE && s.out == 0);
         s.used = false;
@@ -410,7 +453,6 @@ impl<A: App, T> Park<A, T> {
             self.remove_tenant(t);
         }
         self.free.push(at);
-        (next != NONE).then_some(next)
     }
 
     fn remove_chain(&mut self, mut i: usize) {
@@ -485,6 +527,12 @@ impl<A: App, T> Park<A, T> {
     /// when the turn ends before it could run.
     pub(crate) fn ready_first(&mut self, at: u32) {
         self.ready.push_front(at);
+    }
+
+    /// Takes the first request of a chain off the queue of those ready to
+    /// run, when it leaves before it runs: its slot may be taken again.
+    pub(crate) fn unready(&mut self, at: u32) {
+        self.ready.retain(|&ready| ready != at);
     }
 
     pub(crate) fn next_ready(&mut self) -> Option<u32> {
@@ -673,6 +721,58 @@ mod tests {
             }
             assert_eq!(park.len(), model.iter().map(VecDeque::len).sum::<usize>());
         }
+    }
+
+    #[test]
+    fn a_request_taken_from_inside_its_chain_leaves_the_rest_in_order() {
+        let mut park: Park<Nothing, u32> = Park::new(64, 64, 1 << 20);
+        let mut rng = zr_base::Rng::new(11);
+        let keys: [&[u8]; 3] = [b"a", b"b", b"c"];
+        let mut model: Vec<VecDeque<(u32, u32)>> = vec![VecDeque::new(); keys.len()];
+        let mut n = 0;
+        for _ in 0..20_000 {
+            let k = rng.below(keys.len() as u64) as usize;
+            match rng.below(3) {
+                0 if park.full(&caller(keys[k], b"t")).is_none() => {
+                    n += 1;
+                    let (at, first) = park.park(&caller(keys[k], b"t"), command(n));
+                    assert_eq!(first, model[k].is_empty());
+                    model[k].push_back((at, n));
+                }
+                1 if model[k].len() >= 2 => {
+                    let i = 1 + rng.below(model[k].len() as u64 - 1) as usize;
+                    let (at, wanted) = model[k][i];
+                    let found = park.find_in_chain(keys[k], |r| token(r) == wanted);
+                    assert_eq!(found, Some((at, model[k][i - 1].0)));
+                    park.slot_mut(at).request = None;
+                    park.unlink(at, model[k][i - 1].0);
+                    model[k].remove(i);
+                }
+                _ => {
+                    if let Some((head, wanted)) = model[k].pop_front() {
+                        assert_eq!(park.chain(keys[k]), Some(head));
+                        let r = park.slot_mut(head).request.take().unwrap();
+                        assert_eq!(token(&r), wanted);
+                        assert_eq!(park.leave(head), model[k].front().map(|&(at, _)| at));
+                    } else {
+                        assert_eq!(park.chain(keys[k]), None);
+                    }
+                }
+            }
+            assert_eq!(park.len(), model.iter().map(VecDeque::len).sum::<usize>());
+        }
+        // Every chain still runs to its end in order, and every slot is free.
+        for k in 0..keys.len() {
+            while let Some((head, wanted)) = model[k].pop_front() {
+                let r = park.slot_mut(head).request.take().unwrap();
+                assert_eq!(token(&r), wanted);
+                assert_eq!(park.leave(head), model[k].front().map(|&(at, _)| at));
+            }
+            assert_eq!(park.chain(keys[k]), None);
+        }
+        assert!(park.is_empty());
+        assert_eq!(park.free.len(), 64);
+        assert_eq!(park.bytes, 0);
     }
 
     #[test]

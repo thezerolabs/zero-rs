@@ -52,6 +52,10 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   - An unsubscribe is a request like any other and counts against the
     connection until it is answered. It is taken even when the connection
     is at its limit, so a client can always end a subscription (D148).
+  - An unsubscribe or a drop that reaches a subscribe before it is admitted,
+    as while an application with tables loads the rows `App::admit` reads,
+    ends it: the subscribe is refused `NotFound` and the unsubscribe is
+    answered `Unsubscribed` after it (D-L2-3).
 - **A subscription whose client has gone is let go of.** If its partition's
   queue is full, the drop is kept and sent again until the queue takes it
   (D150). With the fair queue or priority admission on, a drop or an

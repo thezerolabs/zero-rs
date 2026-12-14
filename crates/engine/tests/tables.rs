@@ -20,10 +20,10 @@ use std::time::Duration;
 
 use zr_base::Rng;
 use zr_core::{
-    App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, IdemKey, KeyRange, Log,
+    Admit, App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, IdemKey, KeyRange, Log,
     LogReader, Lsn, NotLoaded, PartitionId, QueryCtx, ReadSet, Refusal, RefusalCode, SnapshotCtx,
-    StateStore, StateVersion, StateWrite, StoreError, TableId, TableSpec, Timer, Timestamp,
-    counter_add, counter_lanes, hash64, limits,
+    StateRead, StateStore, StateVersion, StateWrite, StoreError, TableId, TableSpec, Timer,
+    Timestamp, counter_add, counter_lanes, hash64, limits,
 };
 use zr_state::MemStore;
 use zr_testkit::MemLog;
@@ -500,6 +500,21 @@ impl App for Shelf {
 
     fn tables(&self) -> &[TableSpec] {
         &self.tables
+    }
+
+    /// A subscribe to a key of R's shape reads that record first.
+    fn admit(
+        &self,
+        _state: &Seen,
+        key: &[u8],
+        _caller: &[u8],
+        _after: Option<Lsn>,
+        store: &dyn StateRead,
+    ) -> Admit {
+        if key.first() == Some(&b'k') {
+            let _ = store.get(R, key);
+        }
+        Admit::Yes
     }
 
     fn apply_reads(&self, fact: &Fact, reads: &mut ReadSet) {
@@ -3215,6 +3230,161 @@ fn a_timer_whose_command_breaks_a_limit_fires_once() {
             "nothing of the fill was kept"
         );
         rig.same_state();
+    }
+}
+
+// ---- subscribes set aside
+
+/// Where a subscribe waits in its key's chain.
+#[derive(Clone, Copy, Debug)]
+enum Place {
+    /// First, for the rows its `admit` reads.
+    First,
+    /// First, with a command behind it.
+    FirstOfTwo,
+    /// Behind a command that waits for its rows.
+    Behind,
+    /// Between two commands, the first waiting for its rows.
+    Between,
+    /// Behind a command, with a subscription of the same token in place.
+    BehindItsOwn,
+}
+
+/// Ticks the engine until it is idle, with what comes out kept in `seen`
+/// and the loads it asks for kept back, not run.
+fn ticks(rig: &mut Rig, seen: &mut Vec<(u64, Outcome<Shelf>)>) {
+    for _ in 0..1_000 {
+        rig.e.tick();
+        while let Some(item) = rig.e.next_outcome() {
+            seen.push(item);
+        }
+        while let Some(job) = rig.e.next_load() {
+            rig.kept.push(job);
+        }
+        if rig.e.is_idle() {
+            return;
+        }
+    }
+    panic!("the engine never became idle: {:?}", rig.e.stats());
+}
+
+/// Runs the loads asked and ticks until nothing is set aside.
+fn loads_in(rig: &mut Rig, seen: &mut Vec<(u64, Outcome<Shelf>)>) {
+    for _ in 0..100 {
+        rig.pump();
+        ticks(rig, seen);
+        if rig.e.stats().parked == 0 {
+            return;
+        }
+    }
+    panic!("requests are still set aside: {:?}", rig.e.stats());
+}
+
+/// Sends a command routed by `key` that appends `tag` to `record`, and
+/// returns its token.
+fn append(rig: &mut Rig, key: &[u8], record: Vec<u8>, tag: u8) -> u64 {
+    rig.token += 1;
+    rig.e
+        .command(rig.token, &Caller::key(key), None, Cmd::Append(record, tag));
+    rig.token
+}
+
+/// A subscribe set aside, for the rows its `admit` reads or behind a
+/// command of its key, is ended by an unsubscribe or a drop that comes
+/// meanwhile. It is refused `NotFound` at once and never put to `admit`,
+/// and the unsubscribe is answered after it; once the rows come in, no
+/// subscription is left, and the commands of its chain run.
+#[test]
+fn an_end_while_a_subscribe_is_set_aside_cancels_it() {
+    let places = [
+        Place::First,
+        Place::FirstOfTwo,
+        Place::Behind,
+        Place::Between,
+        Place::BehindItsOwn,
+    ];
+    for dropped in [false, true] {
+        for place in places {
+            let mut rig = Rig::new(patient(), Mode::Cold);
+            rig.at(1);
+            let key = record(1);
+            let sub = 1_000;
+            let mut seen = Vec::new();
+            let mut commands = Vec::new();
+            match place {
+                Place::Behind | Place::Between => {
+                    commands.push(append(&mut rig, &key, key.clone(), 1));
+                }
+                Place::BehindItsOwn => {
+                    rig.e.subscribe_as(sub, b"alice", &key, None);
+                    loads_in(&mut rig, &mut seen);
+                    assert!(
+                        matches!(seen[..], [(1_000, Outcome::Subscribed { .. })]),
+                        "{seen:?}"
+                    );
+                    assert_eq!(rig.e.stats().subscriptions, 1);
+                    // Its own record is in; this one waits for another.
+                    commands.push(append(&mut rig, &key, record(2), 1));
+                }
+                Place::First | Place::FirstOfTwo => {}
+            }
+            rig.e.subscribe_as(sub, b"alice", &key, None);
+            if let Place::FirstOfTwo | Place::Between = place {
+                commands.push(append(&mut rig, &key, key.clone(), 2));
+            }
+            ticks(&mut rig, &mut seen);
+            let before = seen.len();
+            assert_eq!(before, usize::from(matches!(place, Place::BehindItsOwn)));
+            assert_eq!(rig.e.stats().parked, 1 + commands.len(), "{place:?}");
+
+            if dropped {
+                assert!(rig.e.drop_subscription(&sub, &key), "{place:?}");
+            } else {
+                rig.e.unsubscribe(sub, &key);
+            }
+            ticks(&mut rig, &mut seen);
+            let ended = {
+                let answers: Vec<&Outcome<Shelf>> = seen[before..]
+                    .iter()
+                    .filter(|(token, _)| *token == sub)
+                    .map(|(_, outcome)| outcome)
+                    .collect();
+                let refused = matches!(
+                    answers.first(),
+                    Some(Outcome::Refused(r)) if r.code == RefusalCode::NotFound
+                );
+                assert!(refused, "{place:?}, drop {dropped}: {answers:?}");
+                if dropped {
+                    assert_eq!(answers.len(), 1, "{place:?}: {answers:?}");
+                } else {
+                    assert!(
+                        matches!(answers[1..], [Outcome::Unsubscribed]),
+                        "{place:?}: {answers:?}"
+                    );
+                }
+                assert_eq!(rig.e.stats().parked, commands.len(), "{place:?}");
+                assert_eq!(rig.e.stats().subscriptions, 0, "{place:?}");
+                answers.len()
+            };
+
+            // The rows come in: what is left of the chain runs, and nothing
+            // subscribes.
+            loads_in(&mut rig, &mut seen);
+            assert_eq!(rig.e.stats().subscriptions, 0, "{place:?}, drop {dropped}");
+            for token in &commands {
+                assert!(
+                    seen.iter()
+                        .any(|(t, o)| t == token && matches!(o, Outcome::Accepted { .. })),
+                    "{place:?}: {seen:?}"
+                );
+            }
+            let after: Vec<&Outcome<Shelf>> = seen[before..]
+                .iter()
+                .filter(|(token, _)| *token == sub)
+                .map(|(_, outcome)| outcome)
+                .collect();
+            assert_eq!(after.len(), ended, "{place:?}: {after:?}");
+        }
     }
 }
 
