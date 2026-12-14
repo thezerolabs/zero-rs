@@ -8922,6 +8922,19 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             self.after();
             worked = true;
         }
+        {
+            let me = &self.shared.parts[self.id as usize];
+            let stalled = me.stall.is_marked()
+                || (me.stall.is_busy()
+                    && me
+                        .stall
+                        .exceeded(Instant::now(), self.shared.cfg.stall_after));
+            if stalled != self.replica.is_disk_stalled() {
+                self.replica.set_disk_stalled(now, stalled, &mut self.out);
+                self.after();
+                worked = true;
+            }
+        }
         while let Some((version, message)) = self.peers.pop_front() {
             let transfer = &self.transfer;
             self.driver.prepare_peer_message(

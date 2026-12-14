@@ -15,7 +15,10 @@
 //! how long each has waited, and leaves out at once one whose write has
 //! ended.
 //!
-//! Nothing is retried and nothing is answered early: the watch only tells.
+//! Nothing is retried and nothing is answered early on a single node or a
+//! sole-member group: the watch tells health and metrics, while in a
+//! multi-replica group a primary whose log device stalls steps down without
+//! issuing another disk write so the remaining quorum can fail over.
 //! The cost on the command path is the stamp: a reading of the clock
 //! (`Instant::now()`) as a write-and-sync begins and two stores to a line of
 //! its own for each write, one as it begins and one as it ends, and in a
@@ -144,6 +147,25 @@ impl Stall {
         }
     }
 
+    /// Whether a write-and-sync is currently outstanding on this partition.
+    pub(crate) fn is_busy(&self) -> bool {
+        self.since.load(Ordering::Relaxed) != 0
+    }
+
+    /// Whether the currently outstanding write-and-sync has waited at least
+    /// `after` as of `now`.
+    pub(crate) fn exceeded(&self, now: Instant, after: Duration) -> bool {
+        let stamp = self.since.load(Ordering::Relaxed);
+        stamp != 0 && since(stamp, now) >= after
+    }
+
+    /// Lock-free check whether the watch currently marks this partition's
+    /// still-outstanding write-and-sync as stalled.
+    pub(crate) fn is_marked(&self) -> bool {
+        let marked = self.found.stalled.load(Ordering::Relaxed);
+        marked != 0 && self.since.load(Ordering::Relaxed) == marked
+    }
+
     /// If the watch has marked the partition stalled and the write it
     /// marked is still outstanding, how long it has been waited for at
     /// `now`. The stamp is read as well as the mark: a write that ended
@@ -166,19 +188,20 @@ impl Stall {
     /// `marked` is the stamp the watch marked last, kept by the watch so
     /// that a look reads one line only. A write is counted once, however
     /// long it lasts; one that ends unmarks the partition, and the next
-    /// that stalls counts again.
-    pub(crate) fn look(&self, now: Instant, stall_after: Duration, marked: &mut u64) {
+    /// that stalls counts again. Returns `true` when the stall mark changed.
+    pub(crate) fn look(&self, now: Instant, stall_after: Duration, marked: &mut u64) -> bool {
         let stamp = self.since.load(Ordering::Relaxed);
         let stalled = stamp != 0 && since(stamp, now) >= stall_after;
         let mark = if stalled { stamp } else { 0 };
         if mark == *marked {
-            return;
+            return false;
         }
         *marked = mark;
         self.found.stalled.store(mark, Ordering::Relaxed);
         if stalled {
             self.found.stalls.fetch_add(1, Ordering::Relaxed);
         }
+        true
     }
 
     /// Tests only: the stores made to the stamp so far.
@@ -210,7 +233,9 @@ fn run<A: App>(shared: &Shared<A>) {
     while !shared.workers_stop.load(Ordering::SeqCst) {
         let now = Instant::now();
         for (part, marked) in shared.parts.iter().zip(&mut marked) {
-            part.stall.look(now, stall_after, marked);
+            if part.stall.look(now, stall_after, marked) && part.group.get().is_some() {
+                part.wake();
+            }
         }
         let mut sleep_for = stall_tick;
         if let (Some(wm), Some(iv), Some(due)) =
