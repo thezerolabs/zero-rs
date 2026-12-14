@@ -48,7 +48,9 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   (D150).
 - **Nothing waits without a bound.** Every queue has a limit. A request that
   does not fit is refused `Overloaded`, with a hint of when to try again
-  (fixed rule 7).
+  (fixed rule 7). A primary whose local archive reaches 95% of
+  `archive_local_max` also refuses new commands `Overloaded`, cause
+  `archive`, until there is room again (docs/ARCHIVE.md section 5; D592).
 - **The counters answer at once, however full a partition's queue is.**
   `Handle::stats`, `Handle::stats_snapshot`, `GET /metrics` and `zr-ctl
   stats` read what each partition and each edge last published, and queue
@@ -166,6 +168,12 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   the log and are not caught up on.
 - **The history is read on a follower thread,** never on the partition's
   thread, and only once it is durable, under either durability.
+- **The application may refuse a subscription or move its start.**
+  `App::admit` runs on the partition thread, in order with commands, for
+  every subscribe and resume. With `Admit::Refuse` the client gets the
+  application's own refusal in place of `Subscribed`; with `Admit::From` the
+  subscription resumes after the position the application names instead of
+  the one asked for (D592).
 - **A position the key cannot resume after is refused.** One from another
   partition than the key's, or one the partition has not reached, is refused
   `BadMessage`. Past 4,096 catch-ups at once on a partition, a resume is

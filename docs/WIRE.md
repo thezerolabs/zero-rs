@@ -389,7 +389,7 @@ server gave it.
 
 | Code | Name | Meaning | May a command it answers have been carried out? |
 |---|---|---|---|
-| 1 | `Overloaded` | a queue was full; try again after the hint | no |
+| 1 | `Overloaded` | a queue was full, or a bound was reached (catch-ups at once on a partition; a primary whose local archive reaches 95% of its bound, cause `archive`, docs/ARCHIVE.md section 5); try again after the hint | no |
 | 2 | `Stopped` | the partition has stopped; or, for a client that does not read code 13, the replica is not the primary (the detail names the primary and any members when known); or, for a client without `CAP_MOVED`, the key has moved (the detail names the partition when known) | yes: the outcome is not known |
 | 3 | `Unauthorized` | no valid credential | no |
 | 4 | `Forbidden` | the caller may not do this | no |

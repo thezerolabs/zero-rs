@@ -9,7 +9,7 @@
 
 ### Documentation
 
-- **Key destruction bound marked not yet provided (D592):** docs/GUARANTEES.md now says the standard runtime does not destroy an erased placement key's key on a schedule until issue #165 is fixed. D592 records the acceptance of the other guarantees RM-29 narrowed; D593 and D594 record the deferred thread-model and snapshot-mode decisions.
+- **Key destruction bound marked not yet provided (D592):** docs/GUARANTEES.md now says the standard runtime does not destroy an erased placement key's key on a schedule until issue #165 is fixed. D592 records the acceptance of the other guarantees RM-29 narrowed, and docs/WIRE.md and GUARANTEES.md now name refusals by `App::admit` and the archive's `Overloaded`; D593 and D594 record the deferred thread-model and snapshot-mode decisions.
 
 ## 0.3.1 — 2026-12-09
 
