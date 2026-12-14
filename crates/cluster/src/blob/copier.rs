@@ -17,7 +17,9 @@
 //!   the current member set and, while a membership change is registered, in
 //!   the proposed member set hold the body durably in the offer's epoch and
 //!   view with an expiry covering the requested expiry (`0` means kept
-//!   permanently and covers every staged expiry).
+//!   permanently and covers every staged expiry). An offer that was open
+//!   while a proposed member set was registered needs that set's quorum
+//!   until the offer ends, also after the set is dropped.
 //! * **Missing bodies:** a [`want`](BlobCopier::want) or
 //!   [`load`](BlobCopier::load) concludes [`BlobOutput::Absent`] (or
 //!   [`RefusalCode::NotFound`]) only once `w(n) = n - quorum(n) + 1` **whole**
@@ -43,6 +45,7 @@
 //! [`BlobOutput::Stopped`] once and ignores all later work.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use zr_base::{Rng, crc32c};
@@ -867,9 +870,31 @@ struct Offer {
     /// Next byte offset a peer must reach before extending `deadline` again.
     peer_next_offset: BTreeMap<PeerId, u64>,
     peer_last_want: BTreeMap<PeerId, Nanos>,
+    /// Proposed member sets that were dropped or replaced while this offer
+    /// was open, at most [`OFFER_DROPPED_SETS`]. The offer needs an R1 quorum
+    /// of each until it ends: see [`BlobCopier::set_proposed`].
+    dropped_next: Vec<Arc<[PeerId]>>,
     next_send: Nanos,
     deadline: Nanos,
 }
+
+impl Offer {
+    /// Whether the holders are an R1 quorum of every member set this offer
+    /// answers for: the sets of `members` and every proposed set dropped
+    /// while it was open.
+    fn has_quorum(&self, members: &BlobMembers) -> bool {
+        let holds = |r: PeerId| self.holders.contains(&r);
+        members.has_quorum(holds)
+            && self
+                .dropped_next
+                .iter()
+                .all(|set| set_threshold(set, BlobMembers::quorum_of(set.len()), None, &holds))
+    }
+}
+
+/// Most dropped proposed sets one open offer keeps. An offer that would need
+/// one more ends with [`RefusalCode::Overloaded`], and its caller tries again.
+const OFFER_DROPPED_SETS: usize = 4;
 
 #[derive(Copy, Clone)]
 struct OfferReply {
@@ -1750,9 +1775,14 @@ impl BlobCopier {
     /// When `Some(next)` arrives, every already-open offer is immediately
     /// upgraded to require R1 quorum in both `current` and `next` and sends
     /// `Have` to any newly added learner. When `None` arrives, `next` is
-    /// stripped without synchronously completing open offers so a step-down
-    /// output sequence cannot complete an offer on `current` alone before
-    /// [`BlobCopier::set_role`] cancels it.
+    /// stripped for offers made from then on. An offer that was open under
+    /// `next` keeps needing a quorum of it until the offer ends, whatever the
+    /// driver calls next: a step-down reaches the copier as this call and a
+    /// later [`BlobCopier::set_role`], and a tick or a `Held` may run between
+    /// the two. Such an offer completes once both sets have their quorum, is
+    /// cancelled by the role change, or ends at its deadline. No `Have` goes
+    /// to a member that only the dropped set named, so an offer that needs
+    /// such a member ends at its deadline and its caller tries again.
     pub fn set_proposed(
         &mut self,
         now: Nanos,
@@ -2183,16 +2213,23 @@ impl BlobCopier {
         members: BlobMembers,
         out: &mut Vec<BlobOutput>,
     ) {
+        // A proposed set that this update drops or replaces stays a
+        // requirement of every offer that was open under it. The copier
+        // cannot tell a dropped change from the first half of a step-down,
+        // whose role change arrives in a later call, so an open offer never
+        // comes to need less than it did.
+        let dropped_next: Option<Arc<[PeerId]>> = match (self.members.next(), members.next()) {
+            (Some(old), new) if new != Some(old) && !self.offers.is_empty() => Some(old.into()),
+            _ => None,
+        };
         self.members = members;
         let self_peer = self.self_peer();
         self.scope_mismatches
             .retain(|&p, _| p != self_peer && self.members.contains_current(p.0, p.1));
 
         // Update offers: prune departed peers and allocate asks for newly added
-        // peers. Open offers are NEVER synchronously completed here so a
-        // step-down output sequence cannot complete an offer on `current` alone
-        // before `set_role` cancels it; live primaries complete eligible offers
-        // in `tick_offers` or on the next `Held`.
+        // peers. Open offers are never completed here: live primaries complete
+        // eligible offers in `tick_offers` or on the next `Held`.
         let offer_ids: Vec<u64> = self.offers.keys().copied().collect();
         let all_peers: Vec<PeerId> = self.members.peers(self_peer).collect();
         let cur_peers: Vec<PeerId> = self.members.current_peers(self_peer).collect();
@@ -2203,7 +2240,22 @@ impl BlobCopier {
                 let Some(offer) = self.offers.get_mut(&id) else {
                     continue;
                 };
-                offer.holders.retain(|&r| self.members.contains(r.0, r.1));
+                if let Some(set) = &dropped_next
+                    && !offer.dropped_next.iter().any(|kept| kept[..] == set[..])
+                {
+                    if offer.dropped_next.len() >= OFFER_DROPPED_SETS {
+                        let refusal = self.overloaded();
+                        self.fail_offer(id, refusal, out);
+                        continue;
+                    }
+                    offer.dropped_next.push(set.clone());
+                }
+                // A holder in a dropped set still counts toward that set.
+                let dropped = &offer.dropped_next;
+                offer.holders.retain(|&r| {
+                    self.members.contains(r.0, r.1)
+                        || dropped.iter().any(|set| set.binary_search(&r).is_ok())
+                });
                 offer
                     .peer_next_offset
                     .retain(|&p, _| self.members.contains(p.0, p.1));
@@ -2348,7 +2400,8 @@ impl BlobCopier {
     /// [`RefusalCode::NotLeader`]. Local durability is confirmed via
     /// [`BlobOp::Stat`] before counting this replica or sending `Have` to
     /// peers. Completes with [`BlobOutput::Held`] once `quorum(n)` members in
-    /// `current` and, while active, `next` hold `blob` with a covering expiry
+    /// `current`, in `next` while it is active, and in every proposed set
+    /// dropped while the offer was open hold `blob` with a covering expiry
     /// in the offer's epoch and view, or [`BlobOutput::TimedOut`] if the offer
     /// times out, fails local confirmation, or this replica steps down.
     pub fn offer(
@@ -2413,6 +2466,7 @@ impl BlobCopier {
                 peer_asks,
                 peer_next_offset: BTreeMap::new(),
                 peer_last_want: BTreeMap::new(),
+                dropped_next: Vec::new(),
                 next_send: now.saturating_add(self.config.retry),
                 deadline: now.saturating_add(self.config.offer_timeout),
             },
@@ -2924,10 +2978,7 @@ impl BlobCopier {
                     .deadline
                     .max(now.saturating_add(self.config.offer_timeout));
             }
-            (
-                self.members.has_quorum(|r| offer.holders.contains(&r)),
-                offer.effective_expires,
-            )
+            (offer.has_quorum(&self.members), offer.effective_expires)
         };
         if done {
             self.remove_offer(offer_id);
@@ -3603,7 +3654,7 @@ impl BlobCopier {
         let sha256 = offer.sha256;
         let expires = offer.expires;
         let offer_view = offer.view;
-        if self.members.has_quorum(|r| offer.holders.contains(&r)) {
+        if offer.has_quorum(&self.members) {
             self.remove_offer(offer_id);
             self.counters.offers_held += 1;
             out.push(BlobOutput::Held {
@@ -5043,9 +5094,7 @@ impl BlobCopier {
                 };
                 if !is_primary || offer.epoch != cur_epoch || offer.view != cur_view {
                     OfferTick::FailNotLeader
-                } else if offer.local_confirmed
-                    && self.members.has_quorum(|r| offer.holders.contains(&r))
-                {
+                } else if offer.local_confirmed && offer.has_quorum(&self.members) {
                     OfferTick::Held(offer.blob, offer.effective_expires)
                 } else if now >= offer.deadline {
                     OfferTick::Expired

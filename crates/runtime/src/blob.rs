@@ -3511,6 +3511,166 @@ mod tests {
             }
         );
     }
+
+    /// A replace `{0, 1, 2}` to `{1, 2, 3}` whose primary, node 0, leaves. The
+    /// partition thread hands the copier the dropped proposed set and the role
+    /// change as two control events, so the copier's thread can run a turn
+    /// between them. No upload may be answered in that turn unless a quorum of
+    /// the group that continues holds it.
+    #[test]
+    fn partition_blob_hub_step_down_in_two_turns_answers_only_uploads_the_next_group_holds() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use zr_cluster::{
+            BlobBody, BlobConfig, BlobDone, BlobMembers, BlobStart, BlobStat, Member,
+        };
+
+        let record = GroupRecord::formation(
+            Members::from_vec(vec![
+                Member::formation(0),
+                Member::formation(1),
+                Member::formation(2),
+            ])
+            .unwrap(),
+        );
+        let next = Members::from_vec(vec![
+            Member::formation(1),
+            Member::formation(2),
+            Member::formation(3),
+        ])
+        .unwrap();
+        let continuing: [u16; 3] = [1, 2, 3];
+
+        let mut hub = PartitionBlobHub::new(7, 0, 10_000_000);
+        let copier = BlobCopier::new(
+            BlobConfig::new(7, 0, 1),
+            0,
+            BlobMembers::from_members(&record.members).unwrap(),
+            BlobStart::Whole,
+        )
+        .unwrap();
+        hub.add_partition(0, copier, record.to_bytes(), 0, None);
+
+        let sha = [0xCD; 32];
+        let blob_of = |id: u64| BlobRef {
+            hash: [id as u8; 32],
+            len: 16,
+        };
+        /// Who holds each upload, the ask sent to each backup for it, and
+        /// which uploads were answered or cancelled.
+        #[derive(Default)]
+        struct Uploads {
+            holders: BTreeMap<u64, BTreeSet<u16>>,
+            asks: BTreeMap<(u64, u16), u64>,
+            answered: BTreeSet<u64>,
+            cancelled: BTreeSet<u64>,
+        }
+        impl Uploads {
+            /// Carries out the store operations and notes what the hub sends
+            /// and answers.
+            fn settle(
+                &mut self,
+                hub: &mut PartitionBlobHub,
+                now: Nanos,
+                out: &mut PartitionBlobOutputs,
+            ) {
+                loop {
+                    let items = std::mem::take(&mut out.copier_outputs);
+                    if items.is_empty() {
+                        break;
+                    }
+                    for (partition, item) in items {
+                        match item {
+                            BlobOutput::Store { id, .. } => {
+                                let stat = BlobStat {
+                                    sha256: [0xCD; 32],
+                                    expires: 0,
+                                };
+                                hub.store_done(now, partition, id, BlobDone::Stat(Some(stat)), out);
+                            }
+                            BlobOutput::Send { to, message } => {
+                                if let BlobBody::Have { blob, .. } = message.body {
+                                    let upload = u64::from(blob.hash[0]);
+                                    self.asks.insert((upload, to), message.ask);
+                                    self.holders.entry(upload).or_default().insert(0);
+                                }
+                            }
+                            BlobOutput::Held { id, .. } => {
+                                self.answered.insert(id);
+                            }
+                            BlobOutput::TimedOut { id, .. } => {
+                                self.cancelled.insert(id);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            fn held(&self, upload: u64, from: u16, blob: BlobRef) -> BlobMessage {
+                BlobMessage {
+                    cluster_id: 7,
+                    partition: 0,
+                    from,
+                    epoch: 0,
+                    stint: 0,
+                    view: 1,
+                    ask: self.asks[&(upload, from)],
+                    body: BlobBody::Held { blob, expires: 0 },
+                }
+            }
+        }
+        let mut uploads = Uploads::default();
+
+        let mut out = PartitionBlobOutputs::default();
+        hub.set_role(0, 0, Role::Primary, 1, false, &mut out);
+        hub.set_proposed(0, 0, record.epoch, Some(&next), &mut out)
+            .unwrap();
+        for id in 1..=3u64 {
+            hub.submit_offer(10, 0, id, blob_of(id), sha, 0, &mut out)
+                .unwrap();
+        }
+        uploads.settle(&mut hub, 10, &mut out);
+
+        // Upload 1 reaches members 1 and 2 before the step-down. Uploads 2
+        // and 3 reach one backup each: with the primary that is a quorum of
+        // the old group and one member of the new one.
+        for (upload, from) in [(1, 1), (1, 2), (2, 1), (3, 2)] {
+            let message = uploads.held(upload, from, blob_of(upload));
+            hub.deliver_peer(20, message, &mut out);
+            uploads.holders.entry(upload).or_default().insert(from);
+            uploads.settle(&mut hub, 20, &mut out);
+        }
+        assert_eq!(uploads.answered, BTreeSet::from([1]));
+
+        // First turn of the copier's thread: it finds the dropped proposed
+        // set alone, then delivers peer frames and runs its tick.
+        hub.set_proposed(30, 0, record.epoch, None, &mut out)
+            .unwrap();
+        let repeated = uploads.held(2, 1, blob_of(2));
+        hub.deliver_peer(30, repeated, &mut out);
+        hub.tick(30, &mut out);
+        uploads.settle(&mut hub, 30, &mut out);
+
+        // Second turn: the role change.
+        hub.set_role(40, 0, Role::ViewChange, 2, false, &mut out);
+        hub.tick(40, &mut out);
+        uploads.settle(&mut hub, 40, &mut out);
+
+        for id in &uploads.answered {
+            let have = continuing
+                .iter()
+                .filter(|node| uploads.holders[id].contains(node))
+                .count();
+            assert!(
+                have >= 2,
+                "upload {id} was answered with {have} of 3 holders in the group that continues"
+            );
+        }
+        assert_eq!(uploads.answered, BTreeSet::from([1]));
+        assert_eq!(uploads.cancelled, BTreeSet::from([2, 3]));
+        assert_eq!(hub.copier(0).unwrap().open_offers(), 0);
+    }
 }
 
 /// The ports marked as carrying tenants while a blob that names no tenant is

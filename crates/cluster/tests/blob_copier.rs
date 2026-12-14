@@ -1361,7 +1361,8 @@ fn joint_membership_upload_and_set_members_transition() {
         }]
     );
 
-    // Offer 2 held only by {0, 1}, then shrink membership back to [0, 1, 2] -> resolves immediately.
+    // Offer 2 held only by {0, 1}, then shrink membership back to [0, 1, 2]:
+    // the offer was open under [1, 2, 3] and still needs its quorum.
     sim.events.clear();
     sim.isolate(3);
     let data2 = pattern_bytes(34, 200);
@@ -1376,8 +1377,16 @@ fn joint_membership_upload_and_set_members_transition() {
         .set_members(now, old_only, &mut out)
         .unwrap();
     sim.handle_outputs(0, out);
-    // `set_members` does not synchronously complete offers; the next tick on the live primary does.
+    // {0, 1} is a quorum of [0, 1, 2] and one of three in the dropped set.
     sim.run_for(20_000_000);
+    assert!(
+        sim.events.is_empty(),
+        "an offer open under a proposed set must not complete on the current set alone"
+    );
+
+    // Heal node 2: {0, 1, 2} covers [0, 1, 2], and {1, 2} covers [1, 2, 3] -> Held.
+    sim.heal_both_ways(0, 2);
+    sim.run_for(400_000_000);
     assert_eq!(
         sim.events,
         vec![Event::Held {

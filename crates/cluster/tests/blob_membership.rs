@@ -766,7 +766,8 @@ fn step_down_cancels_open_offers_and_never_completes_on_old_list_alone() {
     assert_eq!(copier.open_offers(), 0);
 
     // Contrast: live primary drops an un-handed-out change (`drop_change`) while
-    // STAYING primary -> next tick completes the offer on `current` alone.
+    // STAYING primary -> the offer still needs the quorum of the dropped set it
+    // was open under, and completes once member 2 holds the body as well.
     let mut live = BlobCopier::new(
         copier_cfg(0, 23),
         PARTITION,
@@ -781,13 +782,16 @@ fn step_down_cancels_open_offers_and_never_completes_on_old_list_alone() {
     out.clear();
     live.offer(10, 7, blob, sha, 0, &mut out).unwrap();
     let emitted = exec_all_store_ops(&mut live, &mut store, 10, &mut out);
-    let ask_1 = emitted
-        .iter()
-        .find_map(|o| match o {
-            BlobOutput::Send { to: 1, message } => Some(message.ask),
-            _ => None,
-        })
-        .unwrap();
+    let ask_of = |node: u16| {
+        emitted
+            .iter()
+            .find_map(|o| match o {
+                BlobOutput::Send { to, message } if *to == node => Some(message.ask),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let (ask_1, ask_2) = (ask_of(1), ask_of(2));
     out.clear();
     live.receive(
         20,
@@ -800,9 +804,19 @@ fn step_down_cancels_open_offers_and_never_completes_on_old_list_alone() {
     out.clear();
     live.tick(40, &mut out);
     assert!(
+        !out.iter().any(|o| matches!(o, BlobOutput::Held { .. })),
+        "{{0, 1}} is one of three in the dropped set, got {out:?}"
+    );
+    out.clear();
+    live.receive(
+        45,
+        msg(2, 0, 0, 1, ask_2, BlobBody::Held { blob, expires: 0 }),
+        &mut out,
+    );
+    assert!(
         out.iter()
             .any(|o| matches!(o, BlobOutput::Held { id: 7, .. })),
-        "live primary completes eligible offer on next tick after drop_change, got {out:?}"
+        "live primary completes the offer once the dropped set has its quorum, got {out:?}"
     );
 
     // Calling `set_members` with a member set excluding self clears `is_primary`
@@ -828,6 +842,181 @@ fn step_down_cancels_open_offers_and_never_completes_on_old_list_alone() {
         "set_members dropping self from current must cancel open offers with NotLeader, got {out:?}"
     );
     assert_eq!(live.open_offers(), 0);
+}
+
+/// Opens offer `id` on a primary of `{0, 1, 2}` with `proposed` registered,
+/// confirms the local copy and delivers `Held` from member 1. Returns the
+/// copier and the asks sent to members 1 and 2.
+fn primary_with_offer_held_by_one_backup(
+    seed: u64,
+    proposed: Vec<(u16, u64)>,
+    id: u64,
+    blob: BlobRef,
+    sha: [u8; 32],
+    store: &mut MemBlobStore,
+) -> (BlobCopier, u64, u64) {
+    let mut copier = BlobCopier::new(
+        copier_cfg(0, seed),
+        PARTITION,
+        BlobMembers::single_stints(vec![(0, 0), (1, 0), (2, 0)]).unwrap(),
+        BlobStart::Whole,
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    copier.set_role(0, Role::Primary, 1, false, &mut out);
+    copier
+        .set_proposed_stints(0, 0, Some(proposed), &mut out)
+        .unwrap();
+    out.clear();
+    copier.offer(10, id, blob, sha, 0, &mut out).unwrap();
+    let emitted = exec_all_store_ops(&mut copier, store, 10, &mut out);
+    let ask_of = |node: u16| {
+        emitted
+            .iter()
+            .find_map(|o| match o {
+                BlobOutput::Send { to, message } if *to == node => Some(message.ask),
+                _ => None,
+            })
+            .expect("Have sent to the backup")
+    };
+    let (ask_1, ask_2) = (ask_of(1), ask_of(2));
+    out.clear();
+    copier.receive(
+        20,
+        msg(1, 0, 0, 1, ask_1, BlobBody::Held { blob, expires: 0 }),
+        &mut out,
+    );
+    assert!(
+        out.is_empty(),
+        "holders {{0, 1}} are one of three in the proposed set, got {out:?}"
+    );
+    (copier, ask_1, ask_2)
+}
+
+#[test]
+fn dropped_proposed_set_is_still_needed_before_the_role_change_arrives() {
+    let mut store = MemBlobStore::default();
+    let (blob, sha) = make_blob(21, b"dropped proposal payload");
+    store.put(blob, sha, b"dropped proposal payload", 0);
+
+    // {0, 1, 2} -> {1, 2, 3}: holders {0, 1} are a quorum of the current set
+    // and one of three in the proposed set.
+    let (mut copier, ask_1, _) = primary_with_offer_held_by_one_backup(
+        24,
+        vec![(1, 0), (2, 0), (3, 10)],
+        1,
+        blob,
+        sha,
+        &mut store,
+    );
+    let mut out = Vec::new();
+
+    // A step-down reaches the copier as two calls. Between them a tick runs
+    // and a holder repeats its `Held`.
+    copier.set_proposed_stints(30, 0, None, &mut out).unwrap();
+    copier.tick(31, &mut out);
+    copier.receive(
+        32,
+        msg(1, 0, 0, 1, ask_1, BlobBody::Held { blob, expires: 0 }),
+        &mut out,
+    );
+    copier.tick(33, &mut out);
+    assert!(
+        !out.iter().any(|o| matches!(o, BlobOutput::Held { .. })),
+        "an offer opened under a proposed set must not complete on the current set alone, got {out:?}"
+    );
+    assert_eq!(copier.open_offers(), 1);
+
+    out.clear();
+    copier.set_role(34, Role::ViewChange, 2, false, &mut out);
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            BlobOutput::TimedOut { id: 1, refusal, .. } if refusal.code == RefusalCode::NotLeader
+        )),
+        "the role change cancels the offer with NotLeader, got {out:?}"
+    );
+    assert_eq!(copier.open_offers(), 0);
+}
+
+#[test]
+fn offer_completes_after_a_dropped_change_once_both_sets_have_a_quorum() {
+    let mut store = MemBlobStore::default();
+    let (blob, sha) = make_blob(22, b"dropped change, live primary");
+    store.put(blob, sha, b"dropped change, live primary", 0);
+
+    let (mut copier, _, ask_2) = primary_with_offer_held_by_one_backup(
+        25,
+        vec![(1, 0), (2, 0), (3, 10)],
+        7,
+        blob,
+        sha,
+        &mut store,
+    );
+    let mut out = Vec::new();
+
+    // The primary drops the change and stays primary.
+    copier.set_proposed_stints(30, 0, None, &mut out).unwrap();
+    copier.tick(40, &mut out);
+    assert!(
+        !out.iter().any(|o| matches!(o, BlobOutput::Held { .. })),
+        "holders {{0, 1}} are not a quorum of the dropped set, got {out:?}"
+    );
+
+    // Member 2 confirms: {0, 1, 2} holds a quorum of {0, 1, 2} and of
+    // {1, 2, 3}.
+    out.clear();
+    copier.receive(
+        50,
+        msg(2, 0, 0, 1, ask_2, BlobBody::Held { blob, expires: 0 }),
+        &mut out,
+    );
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, BlobOutput::Held { id: 7, .. })),
+        "the offer completes once the dropped set has its quorum too, got {out:?}"
+    );
+    assert_eq!(copier.open_offers(), 0);
+}
+
+#[test]
+fn offer_that_cannot_reach_a_dropped_set_ends_at_its_deadline() {
+    let mut store = MemBlobStore::default();
+    let (blob, sha) = make_blob(23, b"dropped change, unreachable set");
+    store.put(blob, sha, b"dropped change, unreachable set", 0);
+
+    // The proposed set {0, 3, 4} needs member 3 or 4 beside the primary.
+    let (mut copier, _, ask_2) = primary_with_offer_held_by_one_backup(
+        26,
+        vec![(0, 0), (3, 10), (4, 10)],
+        9,
+        blob,
+        sha,
+        &mut store,
+    );
+    let mut out = Vec::new();
+    copier.set_proposed_stints(30, 0, None, &mut out).unwrap();
+    copier.receive(
+        40,
+        msg(2, 0, 0, 1, ask_2, BlobBody::Held { blob, expires: 0 }),
+        &mut out,
+    );
+    copier.tick(41, &mut out);
+    assert!(
+        !out.iter().any(|o| matches!(o, BlobOutput::Held { .. })),
+        "every current member holds the body, the dropped set does not, got {out:?}"
+    );
+
+    out.clear();
+    copier.tick(10 * 1_000 * MS, &mut out);
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            BlobOutput::TimedOut { id: 9, refusal, .. } if refusal.code == RefusalCode::Overloaded
+        )),
+        "the offer ends at its deadline, got {out:?}"
+    );
+    assert_eq!(copier.open_offers(), 0);
 }
 
 // ---------------------------------------------------------------------------
