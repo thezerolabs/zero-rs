@@ -14,10 +14,10 @@ use zero_rs_transport::rustls::server::ProducesTickets;
 use zero_rs_transport::rustls::{self, CipherSuite, NamedGroup, ProtocolVersion};
 use zero_rs_transport::{
     Aes256GcmTicketer, ByteLink, CertTable, ClientAuth, ClientCerts, ClientIdentity, Crls,
-    DEFAULT_CLIENT_SESSION_CACHE_SIZE, DEFAULT_TICKET_LIFETIME_SECS, ServerCerts, ServerRoots,
-    TlsClientLink, TlsLink, TlsProfile, TlsSessionResumptionConfig, client_config,
-    client_config_with_resumption, client_session_cache, fast_resumption_client_config,
-    mutual_client_config_from, server_config, server_config_from,
+    DEFAULT_CLIENT_SESSION_CACHE_SIZE, DEFAULT_TICKET_LIFETIME_SECS, QuicConfig, QuicEndpoint,
+    ServerCerts, ServerRoots, TlsClientLink, TlsLink, TlsProfile, TlsSessionResumptionConfig,
+    TransportError, client_config, client_config_with_resumption, client_session_cache,
+    fast_resumption_client_config, mutual_client_config_from, server_config, server_config_from,
     server_config_from_with_resumption, server_config_with_resumption,
     server_config_with_resumption_clock,
 };
@@ -195,6 +195,80 @@ fn default_and_hybrid_pq_configs_negotiate_x25519mlkem768_and_aes256_gcm() {
     assert_eq!(c.negotiated_key_exchange_group(), Some(NamedGroup::X25519));
     assert_eq!(s.negotiated_key_exchange_group(), Some(NamedGroup::X25519));
     exchange_pair(&mut c, &mut s, &mut wire, "classical-fallback");
+}
+
+/// The `fast_resume` configuration only resumes. Against a server that
+/// cannot open the stored tickets (here a second server with another ticket
+/// key, as after a restart), it refuses the full handshake it would
+/// otherwise make on X25519 alone, and it stores no ticket from that server,
+/// so the next attempts are refused too until `initial_pq` connects again.
+#[test]
+fn fast_resume_refuses_a_full_handshake_and_stores_no_classical_ticket() {
+    let (chain, key) = identity();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(chain[0].clone()).unwrap();
+    let resumption = TlsSessionResumptionConfig::default();
+    let server = |seed| {
+        server_config_with_resumption(
+            chain.clone(),
+            key.clone_key(),
+            ALPN,
+            TlsProfile::HybridPq256,
+            &resumption,
+            &SimRng::new(seed),
+        )
+        .unwrap()
+    };
+    let server_a = server(0x0310_0a0a);
+    let server_b = server(0x0310_0b0b);
+
+    let store = client_session_cache(16);
+    let (initial_pq, fast_resume) =
+        fast_resumption_client_config(roots, ALPN, store, false).unwrap();
+
+    // Fill the store from server A.
+    let (c, _, from_c, _, _) = connect(&server_a, &initial_pq);
+    assert_eq!(from_c, vec![ConnEvent::Connected]);
+    assert!(!c.is_resumed());
+
+    // Server B cannot open A's tickets. Every fast attempt is refused, none
+    // comes up on X25519 alone, and none leaves a ticket from B behind:
+    // the two tickets from A are used up, and the attempt after them offers
+    // none.
+    for attempt in 0..3 {
+        let (c, s, from_c, from_s, _) = connect(&server_b, &fast_resume);
+        assert!(
+            !from_c.contains(&ConnEvent::Connected) && refused(&from_c),
+            "attempt {attempt}: fast_resume must refuse a full handshake, got {from_c:?}"
+        );
+        assert!(!from_s.contains(&ConnEvent::Connected), "attempt {attempt}");
+        assert!(!c.is_resumed() && !s.is_resumed(), "attempt {attempt}");
+    }
+
+    // initial_pq connects to B with ML-KEM, and fast_resume resumes after it.
+    let (c, s, from_c, _, _) = connect(&server_b, &initial_pq);
+    assert_eq!(from_c, vec![ConnEvent::Connected]);
+    assert!(!c.is_resumed() && !s.is_resumed());
+    assert_eq!(
+        c.negotiated_key_exchange_group(),
+        Some(NamedGroup::X25519MLKEM768)
+    );
+    let (mut c, mut s, from_c, from_s, mut wire) = connect(&server_b, &fast_resume);
+    assert_eq!(from_c, vec![ConnEvent::Connected]);
+    assert_eq!(from_s, vec![ConnEvent::Connected]);
+    assert!(c.is_resumed() && s.is_resumed());
+    assert_eq!(c.negotiated_key_exchange_group(), Some(NamedGroup::X25519));
+    exchange_pair(&mut c, &mut s, &mut wire, "fast-after-pq");
+
+    // QUIC cannot refuse a full handshake on fast_resume, so it refuses the
+    // configuration itself.
+    let mut endpoint = QuicEndpoint::new(QuicConfig::default(), None, [1; 32]).unwrap();
+    let peer = "127.0.0.1:4433".parse().unwrap();
+    match endpoint.connect(0, fast_resume, peer, "localhost") {
+        Err(TransportError::Config(why)) => assert!(why.contains("fast-resume"), "{why}"),
+        Err(other) => panic!("unexpected error: {other:?}"),
+        Ok(_) => panic!("QUIC must refuse the fast_resume configuration"),
+    }
 }
 
 #[test]

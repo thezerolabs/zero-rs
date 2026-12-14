@@ -14,7 +14,11 @@ use rustls::client::{
     ClientSessionMemoryCache, ClientSessionStore, ResolvesClientCert, Resumption,
     WebPkiServerVerifier, verify_server_name,
 };
-use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
+use rustls::crypto::{
+    ActiveKeyExchange, CompletedKeyExchange, CryptoProvider, SupportedKxGroup,
+    WebPkiSupportedAlgorithms,
+};
+use rustls::ffdhe_groups::FfdheGroup;
 use rustls::pki_types::DnsName;
 use rustls::pki_types::{
     CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName, UnixTime,
@@ -83,10 +87,10 @@ pub enum TlsProfile {
     /// Classical ECDHE (`X25519`, `SECP256R1`, `SECP384R1`) without ML-KEM,
     /// with 256-bit cipher suites prioritized first.
     ///
-    /// Also used by fast PSK resumption clients that share a
-    /// [`ClientSessionMemoryCache`] populated by an initial `X25519MLKEM768`
-    /// handshake so reconnect storms skip ML-KEM key exchange while remaining
-    /// post-quantum safe via the 256-bit symmetric PSK.
+    /// A full handshake on this profile has no post-quantum protection. For
+    /// reconnects that skip ML-KEM yet stay post-quantum safe, use the
+    /// second configuration of [`fast_resumption_client_config`], which only
+    /// resumes sessions that began with an `X25519MLKEM768` handshake.
     Classical,
 }
 
@@ -138,6 +142,88 @@ pub fn classical_crypto_provider() -> CryptoProvider {
     ];
     provider
 }
+
+/// A key-exchange group that marks a client configuration as one that only
+/// resumes. The second configuration of [`fast_resumption_client_config`]
+/// offers its groups through these. Each behaves exactly as the group it
+/// wraps, so the handshake's bytes are unchanged; what differs is that
+/// [`TlsClientLink`] refuses a full handshake on a configuration that offers
+/// one of them, and the QUIC client refuses the configuration.
+struct ResumeOnlyGroup(fn() -> &'static dyn SupportedKxGroup);
+
+impl fmt::Debug for ResumeOnlyGroup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ResumeOnlyGroup").field(&(self.0)()).finish()
+    }
+}
+
+impl SupportedKxGroup for ResumeOnlyGroup {
+    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, rustls::Error> {
+        (self.0)().start()
+    }
+
+    fn start_and_complete(
+        &self,
+        peer_pub_key: &[u8],
+    ) -> Result<CompletedKeyExchange, rustls::Error> {
+        (self.0)().start_and_complete(peer_pub_key)
+    }
+
+    fn ffdhe_group(&self) -> Option<FfdheGroup<'static>> {
+        (self.0)().ffdhe_group()
+    }
+
+    fn name(&self) -> NamedGroup {
+        (self.0)().name()
+    }
+
+    fn fips(&self) -> bool {
+        (self.0)().fips()
+    }
+
+    fn usable_for_version(&self, version: ProtocolVersion) -> bool {
+        (self.0)().usable_for_version(version)
+    }
+}
+
+fn x25519() -> &'static dyn SupportedKxGroup {
+    rustls::crypto::aws_lc_rs::kx_group::X25519
+}
+
+fn secp256r1() -> &'static dyn SupportedKxGroup {
+    rustls::crypto::aws_lc_rs::kx_group::SECP256R1
+}
+
+fn secp384r1() -> &'static dyn SupportedKxGroup {
+    rustls::crypto::aws_lc_rs::kx_group::SECP384R1
+}
+
+static RESUME_ONLY_X25519: ResumeOnlyGroup = ResumeOnlyGroup(x25519);
+static RESUME_ONLY_SECP256R1: ResumeOnlyGroup = ResumeOnlyGroup(secp256r1);
+static RESUME_ONLY_SECP384R1: ResumeOnlyGroup = ResumeOnlyGroup(secp384r1);
+
+/// The groups of [`classical_crypto_provider`], each marked resume-only.
+fn resume_only_groups() -> Vec<&'static dyn SupportedKxGroup> {
+    vec![
+        &RESUME_ONLY_X25519,
+        &RESUME_ONLY_SECP256R1,
+        &RESUME_ONLY_SECP384R1,
+    ]
+}
+
+/// Whether a configuration with `provider` only resumes: it offers at least
+/// one resume-only group.
+pub(crate) fn is_resume_only(provider: &CryptoProvider) -> bool {
+    provider.kx_groups.iter().any(|group| {
+        resume_only_groups()
+            .iter()
+            .any(|marker| std::ptr::addr_eq(*group, *marker))
+    })
+}
+
+/// Why a link on a resume-only configuration failed.
+const FULL_HANDSHAKE_REFUSED: &str = "the server did not resume the session, and this \
+    fast-resume configuration refuses a full handshake: connect with the initial configuration";
 
 /// Configuration for 256-bit symmetric TLS 1.3 PSK session resumption.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1815,10 +1901,22 @@ pub fn client_config_with_resumption(
 ///
 /// `initial_pq` negotiates `X25519MLKEM768` + 256-bit AEAD on a fresh
 /// handshake and stores stateless 256-bit PSK tickets in `session_store`.
-/// Reconnecting with `fast_resume` resumes over `X25519` + 256-bit PSK —
-/// skipping ML-KEM encapsulation and decapsulation during reconnect storms
-/// while keeping post-quantum security and satisfying `rustls`'s `Arc::ptr_eq`
-/// verifier and credential identity check for cross-config resumption.
+/// Reconnecting with `fast_resume` resumes over `X25519` + 256-bit PSK,
+/// skipping ML-KEM encapsulation and decapsulation during reconnect storms,
+/// and satisfies `rustls`'s `Arc::ptr_eq` verifier and credential identity
+/// check for cross-config resumption.
+///
+/// `fast_resume` only resumes. A resumed session is post-quantum safe only
+/// if the chain of tickets behind it began with an ML-KEM handshake, so a
+/// [`TlsClientLink`] on `fast_resume` refuses a full handshake: when the
+/// server takes no stored ticket (none is left, it expired, or the server
+/// restarted and lost its ticket key), the link fails with
+/// [`CloseReason::Failed`] right after the server's hello, before any
+/// ticket from that server is stored, and the caller connects again with
+/// `initial_pq`. A server that asks for a different key share
+/// (`HelloRetryRequest`) is refused the same way. The QUIC client refuses
+/// `fast_resume` outright, since it cannot make that check; hand it
+/// `initial_pq`. `fast_resume` passed to `rustls` directly is not checked.
 pub fn fast_resumption_client_config(
     roots: rustls::RootCertStore,
     alpn: &[&[u8]],
@@ -1847,6 +1945,7 @@ pub fn fast_resumption_client_config(
     let shared_creds = Arc::clone(&initial.client_auth_cert_resolver);
 
     let mut fast_provider = classical_crypto_provider();
+    fast_provider.kx_groups = resume_only_groups();
     fast_provider.cipher_suites = vec![
         rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
         rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
@@ -2083,11 +2182,12 @@ impl TlsClientLink {
             Some(size) => size.saturating_sub(RECORD_HEADER).clamp(1, MAX_FRAGMENT),
             None => MAX_FRAGMENT,
         };
+        let resume_only = is_resume_only(config.crypto_provider());
         let conn = rustls::ClientConnection::new(config, name).map_err(config_error)?;
         info.server_name = server_name.to_string();
-        Ok(TlsClientLink {
-            tls: Tls::new(rustls::Connection::Client(conn), info, limits, fragment),
-        })
+        let mut tls = Tls::new(rustls::Connection::Client(conn), info, limits, fragment);
+        tls.resume_only = resume_only;
+        Ok(TlsClientLink { tls })
     }
 
     /// Whether the handshake resumed an earlier session instead of doing a
@@ -2283,6 +2383,33 @@ impl RecordTracker {
         self.hdr_have == 0 && self.rem == 0
     }
 
+    /// How many leading bytes of `bytes`, fed next, reach the end of the
+    /// record they are in, or all of them if they do not. At least one when
+    /// `bytes` is not empty.
+    fn to_boundary(&self, bytes: &[u8]) -> usize {
+        let mut used = 0;
+        let mut rem = usize::from(self.rem);
+        let mut hdr = self.hdr;
+        let mut have = usize::from(self.hdr_have);
+        loop {
+            if rem > 0 {
+                return used + rem.min(bytes.len() - used);
+            }
+            let take = (RECORD_HEADER - have).min(bytes.len() - used);
+            hdr[have..have + take].copy_from_slice(&bytes[used..used + take]);
+            have += take;
+            used += take;
+            if have < RECORD_HEADER {
+                return used;
+            }
+            rem = usize::from(u16::from_be_bytes([hdr[3], hdr[4]]));
+            if rem == 0 {
+                return used;
+            }
+            have = 0;
+        }
+    }
+
     fn note(&mut self, mut bytes: &[u8]) {
         while !bytes.is_empty() {
             if self.rem > 0 {
@@ -2362,6 +2489,9 @@ struct Tls {
     broken: bool,
     /// The socket failed; output is dropped.
     mute: bool,
+    /// A client on a resume-only configuration: a full handshake is refused
+    /// (see [`fast_resumption_client_config`]).
+    resume_only: bool,
 }
 
 impl Tls {
@@ -2398,6 +2528,7 @@ impl Tls {
             closed: false,
             broken: false,
             mute: false,
+            resume_only: false,
         }
     }
 
@@ -2533,13 +2664,17 @@ impl Tls {
         while !rest.is_empty() && !self.early_pending {
             self.wire.before_read();
             let before = rest;
-            match self.conn.read_tls(&mut rest) {
+            let mut offer = &rest[..self.offer_len(rest)];
+            let offered = offer.len();
+            let result = self.conn.read_tls(&mut offer);
+            let used = offered - offer.len();
+            rest = &rest[used..];
+            match result {
                 Ok(0) => {
                     self.input_refused();
                     return data.len();
                 }
                 Ok(_) => {
-                    let used = before.len() - rest.len();
                     self.wire.note(&before[..used]);
                 }
                 // The engine's buffer of decrypted bytes is full. The reader
@@ -2563,10 +2698,11 @@ impl Tls {
         let mut moved = false;
         while !self.inbox.is_empty() && !self.early_pending {
             self.wire.before_read();
-            let mut front = self.inbox.front();
-            let before = front;
+            let before = self.inbox.front();
+            let mut front = &before[..self.offer_len(before)];
+            let offered = front.len();
             let result = self.conn.read_tls(&mut front);
-            let used = before.len() - front.len();
+            let used = offered - front.len();
             match result {
                 Ok(0) => {
                     self.input_refused();
@@ -2602,10 +2738,40 @@ impl Tls {
         }
     }
 
+    /// How much of `data` to give the engine at once. A resume-only client
+    /// gives it one record at a time until the server's hello has shown
+    /// whether the session resumed, so that a refused full handshake has
+    /// read nothing after the hello: no certificate, and no ticket sent with
+    /// the server's first flight.
+    fn offer_len(&self, data: &[u8]) -> usize {
+        if self.resume_only && self.conn.handshake_kind().is_none() {
+            self.wire.to_boundary(data)
+        } else {
+            data.len()
+        }
+    }
+
+    /// Whether this is a resume-only client whose server has answered with
+    /// a full handshake, or asked for another key share first.
+    fn refuses_handshake(&self) -> bool {
+        self.resume_only
+            && matches!(
+                self.conn.handshake_kind(),
+                Some(HandshakeKind::Full | HandshakeKind::FullWithHelloRetryRequest)
+            )
+    }
+
     /// Lets the engine work through what it was given. Returns false if the
     /// connection failed.
     fn process(&mut self) -> bool {
         match self.conn.process_new_packets() {
+            Ok(_) if self.refuses_handshake() => {
+                // Nothing this side queued goes out, and no more input is
+                // read, so the handshake never finishes and no ticket from
+                // this server reaches the store.
+                self.fail(FULL_HANDSHAKE_REFUSED);
+                false
+            }
             Ok(state) => {
                 self.after_progress(state.plaintext_bytes_to_read() > 0, state.peer_has_closed());
                 true
@@ -4151,6 +4317,30 @@ mod tests {
         assert!(t.deframer_grown);
         t.note(&[10]);
         assert!(t.at_record_boundary());
+    }
+
+    #[test]
+    fn record_tracker_measures_the_bytes_up_to_the_next_record_boundary() {
+        let two = [22u8, 3, 3, 0, 4, 1, 2, 3, 4, 23, 3, 3, 0, 2, 9, 9];
+        let mut t = RecordTracker::default();
+        // At a boundary: the whole first record, header and body.
+        assert_eq!(t.to_boundary(&two), 9);
+        // Not enough bytes for the record: all of them.
+        assert_eq!(t.to_boundary(&two[..3]), 3);
+        assert_eq!(t.to_boundary(&two[..7]), 7);
+        // Inside a header, then inside a body.
+        t.note(&two[..2]);
+        assert_eq!(t.to_boundary(&two[2..]), 7);
+        t.note(&two[2..6]);
+        assert_eq!(t.to_boundary(&two[6..]), 3);
+        t.note(&two[6..9]);
+        assert!(t.at_record_boundary());
+        assert_eq!(t.to_boundary(&two[9..]), 7);
+        // A record with an empty body ends with its header.
+        assert_eq!(
+            RecordTracker::default().to_boundary(&[23, 3, 3, 0, 0, 1]),
+            5
+        );
     }
 
     #[test]

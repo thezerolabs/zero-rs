@@ -1937,6 +1937,14 @@ impl QuicEndpoint {
             return Ok(config.clone());
         }
         let unusable = |why: String| TransportError::Config(why);
+        if crate::tls::is_resume_only(client.crypto_provider()) {
+            // A QUIC connection cannot be stopped from completing a full
+            // handshake on it, which would have no post-quantum protection.
+            return Err(unusable(
+                "a fast-resume configuration is for TLS over TCP; give QUIC the initial one"
+                    .to_string(),
+            ));
+        }
         if client.alpn_protocols.is_empty() {
             return Err(unusable(
                 "QUIC needs at least one application protocol".to_string(),
