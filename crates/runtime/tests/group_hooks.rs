@@ -16,13 +16,14 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use zero_rs_runtime::{
-    ARCHIVE_CAUSE, ArchiveFollowerConfig, ArchiveFollowerHealth, ArchiveRole, Call,
-    DeviceTransferConfig, DirStorage, DiskTransferHub, GossipConfig, GroupConfig, Inbound,
-    MembershipError, Outcome, PeerLinks, RebuildViewResult, ReplicaConfig, Runtime,
-    TRANSFER_PACED_DETAIL, TransferError, TransferStatus, plan_drain_transfers,
-    plan_leader_transfers,
+    ARCHIVE_CAUSE, ActiveMembers, AddressUse, ArchiveFollowerConfig, ArchiveFollowerHealth,
+    ArchiveRole, Call, ChangeError, DEFAULT_CHANGE_HOLD, DeviceTransferConfig, DirStorage,
+    DiskTransferHub, GossipConfig, GroupConfig, Inbound, LearnerMove, Member, MemberAddress,
+    MemberChange, MemberRole, MembershipError, Outcome, PeerLinks, RebuildViewResult,
+    ReplicaConfig, Role, Runtime, TRANSFER_PACED_DETAIL, TransferError, TransferStatus,
+    plan_drain_transfers, plan_leader_transfers,
 };
-use zr_archive::{ArchiveConfig, CutPolicy};
+use zr_archive::{Archive, ArchiveConfig, CutPolicy, HeadComparison, SecondCopy, compare_heads};
 use zr_blob::{BlobConfig, FileBlobStore};
 use zr_cluster::StorePosition;
 use zr_core::placement::{Lists, Marks};
@@ -440,6 +441,337 @@ fn archive_hook_backfills_corrupt_segment_from_peer_and_enforces_primary_only_ov
 
     for rt in nodes2 {
         rt.shutdown();
+    }
+}
+
+fn quick_archive_snap(c: &mut ReplicaConfig) {
+    c.heartbeat = 15 * MS;
+    c.election_timeout = 220 * MS;
+    c.request_timeout = 6 * MS;
+    c.max_batches = 64;
+    c.release_step = 2;
+}
+
+fn batch_firsts(disk: &SimDisk) -> Vec<u64> {
+    let mut out: Vec<u64> = disk
+        .dir("node/p0000/replica/batches")
+        .list()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|name| zr_store::batches::batch_of(&name))
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+fn has_part_file(dir: &Arc<dyn zr_io::Dir>) -> bool {
+    dir.list()
+        .unwrap_or_default()
+        .iter()
+        .any(|name| name.ends_with(".part"))
+}
+
+fn pad_group(nodes: &[Runtime<Ledger>], key: &str, bytes: usize) -> (usize, Lsn) {
+    let (leader, out) = ask_ledger(nodes, |rt| {
+        answered(rt.handle().command(key, Command::Pad(bytes)))
+    });
+    match out {
+        Outcome::Accepted { position, .. } => (leader, position.lsn),
+        other => panic!("expected Accepted for pad({key}, {bytes}), got {other:?}"),
+    }
+}
+
+fn active_group_info(rt: &Runtime<Ledger>) -> Option<ActiveMembers> {
+    rt.members(0).ok().and_then(|m| m.active().cloned())
+}
+
+fn sim_peer_addr(node: u16) -> String {
+    format!("127.0.0.1:{}", 19_000 + node)
+}
+
+fn sim_peer_member(node: u16, stint: u64) -> Member {
+    Member::new(
+        node,
+        stint,
+        vec![MemberAddress {
+            use_kind: AddressUse::Peer,
+            address: sim_peer_addr(node),
+        }],
+    )
+    .unwrap()
+}
+
+#[test]
+fn archive_hook_recovers_snapshot_installed_backups_with_and_without_open_part_and_new_member() {
+    let cluster_id = 43;
+    let net = Net::new(6);
+    let disks: Vec<SimDisk> = (0..6).map(|_| fast_disk()).collect();
+    let archive_dirs: Vec<Arc<dyn zr_io::Dir>> = (0..6).map(|i| disks[i].dir("archive")).collect();
+
+    let cut = CutPolicy {
+        max_segment_bytes: 380,
+        max_segment_age_ns: 0,
+    };
+    let make_arch_cfg =
+        || ArchiveFollowerConfig::new(ArchiveConfig::new(0, 0, cut, 16 << 20), ArchiveRole::Backup);
+    let formation: Vec<Member> = (0..5u16).map(|i| sim_peer_member(i, 0)).collect();
+
+    let mut nodes: Vec<Runtime<Ledger>> = (0..5u16)
+        .map(|me| {
+            let dir = archive_dirs[usize::from(me)].clone();
+            let mut gcfg = GroupConfig::new(cluster_id, me, 5, GROUP_SEED)
+                .with_formation_members(formation.clone())
+                .with_peer_address(sim_peer_addr(me))
+                .with_archive_dirs(make_arch_cfg(), move |_| Ok(dir.clone()));
+            gcfg.new_group = true;
+            gcfg.tune = quick_archive_snap;
+            Runtime::builder(Ledger)
+                .partitions(1)
+                .storage(DirStorage::new(disks[usize::from(me)].dir("node")))
+                .configure(|cfg| {
+                    cfg.snapshot_every = 4;
+                    cfg.snapshot_on_shutdown = false;
+                    cfg.scrub_rate = 0;
+                })
+                .group(gcfg, net.links(me))
+                .start()
+                .unwrap()
+        })
+        .collect();
+
+    // Commit two deposits plus one segment-closing pad so every member closes
+    // its tail segment cleanly with zero `.part` staging files on disk.
+    let _ = deposit(&nodes, "alice", 1);
+    let _ = deposit(&nodes, "alice", 2);
+    let (leader, closed_lsn) = pad_group(&nodes, "alice", 260);
+    for (idx, rt) in nodes.iter().enumerate() {
+        wait_for("initial closed archive segment on all 5 nodes", || {
+            rt.archive_log_floor(0) == Some(closed_lsn) && !has_part_file(&archive_dirs[idx])
+        });
+    }
+
+    let backups: Vec<usize> = (0..5).filter(|&i| i != leader).collect();
+    let b_clean = backups[0];
+    let b_part = backups[1];
+
+    // Isolate backup `b_clean` right on a closed segment boundary (no `.part`).
+    net.cut(b_clean, true);
+
+    // Commit one small deposit so `b_part` stages an open `.part` file, then isolate `b_part`.
+    let (_, staged_lsn) = deposit(&nodes, "alice", 3);
+    wait_for("b_part stages open .part file", || {
+        nodes[b_part]
+            .archive_stats(0)
+            .is_some_and(|s| s.records_archived >= staged_lsn.0)
+            && has_part_file(&archive_dirs[b_part])
+    });
+    net.cut(b_part, true);
+
+    // Advance the remaining 3-node quorum across multiple multi-record segments
+    // and snapshot boundaries (straddling CutPolicy segment cuts) and past
+    // `hold_timeout` so the quorum releases old replica batches/WAL before `staged_lsn`.
+    for i in 4..=24u64 {
+        let _ = deposit(&nodes, "alice", i);
+    }
+    std::thread::sleep(Duration::from_millis(450));
+    for i in 25..=30u64 {
+        let _ = deposit(&nodes, "alice", i);
+    }
+    let (_, quorum_lsn) = pad_group(&nodes, "alice", 260);
+
+    let active_quorum: Vec<usize> = (0..5).filter(|&i| i != b_clean && i != b_part).collect();
+    for &idx in &active_quorum {
+        wait_for(
+            "quorum archives and truncates replica log past isolated backups",
+            || {
+                nodes[idx].archive_log_floor(0) == Some(quorum_lsn)
+                    && batch_firsts(&disks[idx])
+                        .first()
+                        .is_some_and(|&first| first > staged_lsn.0 + 4)
+            },
+        );
+    }
+    let released_floor = batch_firsts(&disks[active_quorum[0]])[0];
+    assert!(
+        released_floor > staged_lsn.0 + 4,
+        "quorum must have truncated logs past isolated backups: {released_floor} vs {staged_lsn}"
+    );
+
+    // Reconnect both isolated backups AND join + promote a newly added 6th member
+    // with an empty archive directory.
+    net.cut(b_clean, false);
+    net.cut(b_part, false);
+
+    let dir5 = archive_dirs[5].clone();
+    let mut gcfg5 = GroupConfig::node(cluster_id, 5, GROUP_SEED)
+        .with_peer_address(sim_peer_addr(5))
+        .with_archive_dirs(make_arch_cfg(), move |_| Ok(dir5.clone()));
+    gcfg5.tune = quick_archive_snap;
+    let node5 = Runtime::builder(Ledger)
+        .partitions(1)
+        .storage(DirStorage::new(disks[5].dir("node")))
+        .configure(|cfg| {
+            cfg.snapshot_every = 4;
+            cfg.snapshot_on_shutdown = false;
+            cfg.scrub_rate = 0;
+        })
+        .group(gcfg5, net.links(5))
+        .start()
+        .unwrap();
+
+    let rec = active_quorum
+        .iter()
+        .find_map(|&idx| active_group_info(&nodes[idx]))
+        .expect("active group record")
+        .info
+        .record;
+    let joined5 = node5.join(0, rec, LearnerMove::default()).unwrap();
+    nodes.push(node5);
+
+    let add_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        assert!(Instant::now() < add_deadline, "timed out adding node 5");
+        let Some(primary_rt) = nodes
+            .iter()
+            .find(|rt| active_group_info(rt).is_some_and(|a| a.consensus_role == Role::Primary))
+        else {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        };
+        let member5 = sim_peer_member(5, joined5.stint);
+        match primary_rt.change(0, MemberChange::Add(member5), DEFAULT_CHANGE_HOLD) {
+            Ok(_) => break,
+            Err(MembershipError::Change {
+                error:
+                    ChangeError::NotPrimary { .. }
+                    | ChangeError::AnotherInProgress
+                    | ChangeError::EntryOpen
+                    | ChangeError::HandedOut,
+                ..
+            })
+            | Err(MembershipError::Busy(_)) => {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(err) => panic!("unexpected MemberChange::Add error: {err}"),
+        }
+    }
+
+    wait_for("epoch 1 durable across all 6 members", || {
+        nodes.iter().all(|rt| {
+            active_group_info(rt).is_some_and(|a| {
+                a.info.role == MemberRole::Member
+                    && a.info.record.epoch >= 1
+                    && a.durable_epoch.is_some_and(|d| d >= 1)
+            })
+        })
+    });
+
+    // Commit further deposits across another snapshot + segment close so every
+    // recovered member archives live records and can release its local WAL past
+    // the snapshot base it installed.
+    for i in 31..=42u64 {
+        let _ = deposit(&nodes, "alice", i);
+    }
+    let (_, final_lsn) = pad_group(&nodes, "alice", 260);
+
+    let recover_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < recover_deadline {
+        let all_ready = (0..6).all(|idx| {
+            nodes[idx].archive_health(0) == Some(ArchiveFollowerHealth::Healthy)
+                && nodes[idx].archive_log_floor(0) == Some(final_lsn)
+                && !has_part_file(&archive_dirs[idx])
+                && batch_firsts(&disks[idx])
+                    .first()
+                    .is_some_and(|&first| first >= released_floor)
+        }) && [b_clean, b_part, 5].into_iter().all(|idx| {
+            nodes[idx]
+                .archive_stats(0)
+                .is_some_and(|s| s.repairs_from_peer >= 1)
+        });
+        if all_ready {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    for idx in 0..6 {
+        assert_eq!(
+            nodes[idx].archive_health(0),
+            Some(ArchiveFollowerHealth::Healthy),
+            "node {idx} archive health must be Healthy"
+        );
+        assert!(
+            nodes[idx]
+                .health()
+                .followers
+                .iter()
+                .all(|(p, name, _)| !(*p == 0 && name == ARCHIVE_CAUSE)),
+            "node {idx} must report no archive follower error: {:?}",
+            nodes[idx].health().followers
+        );
+        assert_eq!(
+            nodes[idx].archive_log_floor(0),
+            Some(final_lsn),
+            "node {idx} archive log floor must reach final closed LSN {final_lsn}, stats={:?}",
+            nodes[idx].archive_stats(0)
+        );
+        assert!(
+            !has_part_file(&archive_dirs[idx]),
+            "node {idx} must have zero leftover .part files"
+        );
+        let first_batch = batch_firsts(&disks[idx]).first().copied().unwrap_or(0);
+        assert!(
+            first_batch >= released_floor,
+            "node {idx} must release local replica batches past installed snapshot base ({first_batch} < {released_floor})"
+        );
+    }
+    for idx in [b_clean, b_part, 5] {
+        let stats = nodes[idx].archive_stats(0).expect("archive stats");
+        assert!(
+            stats.repairs_from_peer >= 1,
+            "recovered node {idx} must have backfilled skipped segments from peers: {stats:?}"
+        );
+    }
+
+    for rt in nodes {
+        rt.shutdown();
+    }
+
+    // Reopen every node's archive directory and verify whole, gap-free,
+    // cryptographically identical chain heads across all 6 members.
+    let reopened: Vec<Archive> = (0..6)
+        .map(|idx| {
+            Archive::open(
+                archive_dirs[idx].clone(),
+                ArchiveConfig::new(0, 0, cut, 16 << 20),
+            )
+            .unwrap()
+        })
+        .collect();
+    let ref_head = reopened[active_quorum[0]].head();
+    assert_eq!(ref_head.last_lsn, final_lsn);
+    assert!(ref_head.is_whole);
+    assert_eq!(ref_head.gap_count, 0);
+
+    for (idx, arch) in reopened.iter().enumerate() {
+        assert!(arch.is_whole(), "node {idx} archive must be whole");
+        assert!(
+            arch.manifest().gaps.is_empty(),
+            "node {idx} archive must have zero unfilled gaps: {:?}",
+            arch.manifest().gaps
+        );
+        let report = arch.verify_archive::<dyn SecondCopy>(None);
+        assert!(
+            report.is_ok(),
+            "node {idx} archive verification failed: {report:?}"
+        );
+        assert_eq!(
+            compare_heads(&arch.head(), &ref_head),
+            HeadComparison::Equal,
+            "node {idx} archive head {:?} diverged from quorum {:?}",
+            arch.head(),
+            ref_head
+        );
     }
 }
 

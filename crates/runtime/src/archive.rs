@@ -203,6 +203,16 @@ pub enum ArchiveFollowerHealth {
         /// Current local quota snapshot.
         quota: ArchiveQuota,
     },
+    /// Archiving or background segment repair is stalled (for example, a
+    /// non-transient log reader error or pending gap/segment repairs that
+    /// remained unhealed after exhausting candidate peers and any configured
+    /// second copy).
+    Stalled {
+        /// Health cause label (`"archive"`).
+        cause: &'static str,
+        /// Human-readable stall description.
+        reason: String,
+    },
     /// An unrecoverable write, sync, rename, or remove failure latched the
     /// archive stopped.
     Stopped {
@@ -229,18 +239,24 @@ impl ArchiveFollowerHealth {
         matches!(self, ArchiveFollowerHealth::Full { .. })
     }
 
+    /// Returns `true` when log polling or background repair is stalled.
+    pub fn is_stalled(&self) -> bool {
+        matches!(self, ArchiveFollowerHealth::Stalled { .. })
+    }
+
     /// Returns `true` when latched stopped on an I/O failure.
     pub fn is_stopped(&self) -> bool {
         matches!(self, ArchiveFollowerHealth::Stopped { .. })
     }
 
-    /// Returns `Some("archive")` when degraded, full, or stopped, and `None`
-    /// when healthy.
+    /// Returns `Some("archive")` when degraded, full, stalled, or stopped, and
+    /// `None` when healthy.
     pub fn cause(&self) -> Option<&'static str> {
         match self {
             ArchiveFollowerHealth::Healthy => None,
             ArchiveFollowerHealth::Degraded { cause, .. }
             | ArchiveFollowerHealth::Full { cause, .. }
+            | ArchiveFollowerHealth::Stalled { cause, .. }
             | ArchiveFollowerHealth::Stopped { cause, .. } => Some(cause),
         }
     }
@@ -348,6 +364,7 @@ struct ActivePeerFetch {
     target: PeerFetchTarget,
     peer: u16,
     tried_peers: Vec<u16>,
+    probe_left_on_peer: bool,
     resolved_first_lsn: Option<Lsn>,
     total_len: Option<u64>,
     digest: Option<Digest>,
@@ -361,6 +378,7 @@ impl ActivePeerFetch {
             target,
             peer,
             tried_peers: Vec::new(),
+            probe_left_on_peer: false,
             resolved_first_lsn: None,
             total_len: None,
             digest: None,
@@ -372,19 +390,20 @@ impl ActivePeerFetch {
         if !self.tried_peers.contains(&peer) {
             self.tried_peers.push(peer);
         }
+        self.probe_left_on_peer = false;
         self.resolved_first_lsn = None;
         self.total_len = None;
         self.digest = None;
         self.buffer = Vec::new();
     }
 
-    fn matches_target_lsn(&self, seg_first: Lsn) -> bool {
+    fn expected_probe_lsn(&self) -> Lsn {
         if let Some(resolved) = self.resolved_first_lsn {
-            seg_first == resolved
-        } else if self.target.is_gap {
-            seg_first >= self.target.first_lsn && seg_first <= self.target.last_lsn
+            resolved
+        } else if self.target.is_gap && !self.probe_left_on_peer {
+            self.target.last_lsn
         } else {
-            seg_first == self.target.first_lsn
+            self.target.first_lsn
         }
     }
 }
@@ -398,6 +417,8 @@ pub struct PartitionArchive {
     repair_queue: VecDeque<PeerFetchTarget>,
     active_fetch: Option<ActivePeerFetch>,
     served_cache: Option<(Lsn, Digest, Bytes)>,
+    poll_stall: Option<String>,
+    repair_stall: Option<String>,
     stats: ArchiveFollowerStats,
 }
 
@@ -436,6 +457,8 @@ impl PartitionArchive {
             repair_queue: VecDeque::new(),
             active_fetch: None,
             served_cache: None,
+            poll_stall: None,
+            repair_stall: None,
             stats: ArchiveFollowerStats::default(),
         };
         this.sync_gaps_to_repair_queue();
@@ -501,14 +524,39 @@ impl PartitionArchive {
             return Ok(false);
         }
         let closed = self.archive.append(lsn, timestamp, payload)?;
+        self.poll_stall = None;
         self.stats.records_archived = self.stats.records_archived.saturating_add(1);
         self.stats.segments_closed = self.stats.segments_closed.saturating_add(closed as u64);
         Ok(true)
     }
 
+    /// Reconciles the archive against the partition log's current earliest
+    /// retained position `log_first` (`reader.first()`), discarding any
+    /// incomplete open `.part` staging segment and queueing any newly recorded
+    /// or extended trailing [`zr_archive::GapSpan`] for peer repair.
+    pub fn reconcile_log_first(&mut self, log_first: Lsn) -> Result<bool, ArchiveError> {
+        let changed = self.archive.reconcile_log_first(log_first)?;
+        self.poll_stall = None;
+        if changed {
+            self.durable_commit = self
+                .durable_commit
+                .max(self.archive.manifest().highest_lsn());
+            self.sync_gaps_to_repair_queue();
+        }
+        Ok(changed)
+    }
+
     /// Polls up to `max_records` durable records from `reader`, never advancing
     /// past `durable_commit`, and appends them into the archive using each
     /// record's [`RecordView::at`] timestamp.
+    ///
+    /// If the partition log has already released records ahead of the archive
+    /// (`reader.first() > expected_next_lsn` or [`LogError::OutOfRange`]), the
+    /// skipped span is reconciled into a repairable [`zr_archive::GapSpan`]
+    /// rather than stalling on a permanent out-of-range error. While a trailing
+    /// gap with unknown `end_digest` awaits right-edge peer backfill, polling
+    /// pauses (`Ok(0)`) so new segments never diverge from quorum cut and
+    /// SHA-256 chain boundaries.
     ///
     /// Intended to run on a background follower step off the partition command
     /// thread so archiving adds zero allocations or wakes to command handling.
@@ -525,9 +573,23 @@ impl PartitionArchive {
         if max_records == 0 {
             return Ok(0);
         }
-        let Some(from) = self.archive.expected_next_lsn() else {
+        let Some(mut from) = self.archive.expected_next_lsn() else {
             return Ok(0);
         };
+        if let Some(first) = reader.first()
+            && first > from
+        {
+            self.reconcile_log_first(first)?;
+            let Some(next_from) = self.archive.expected_next_lsn() else {
+                return Ok(0);
+            };
+            from = next_from;
+        }
+        if self.archive.open_record_count() == 0
+            && self.archive.manifest().has_trailing_unknown_gap()
+        {
+            return Ok(0);
+        }
         let limit = self.durable_commit.min(reader.last());
         if from > limit {
             return Ok(0);
@@ -572,11 +634,33 @@ impl PartitionArchive {
             }
         });
 
+        if archived > 0 {
+            self.poll_stall = None;
+        }
         if let Some(err) = first_err {
+            if !self.archive.is_stopped() {
+                self.poll_stall = Some(err.to_string());
+            }
             return Err(err);
         }
         if let Err(log_err) = read_res {
-            return Err(map_log_error(log_err));
+            if let LogError::OutOfRange(at) = log_err {
+                let cur = self.archive.expected_next_lsn().unwrap_or(at);
+                let next_first = reader
+                    .first()
+                    .unwrap_or_else(|| at.next())
+                    .max(at.next())
+                    .max(cur.next());
+                self.reconcile_log_first(next_first)?;
+                return Ok(archived);
+            }
+            let err = map_log_error(log_err);
+            if !self.archive.is_stopped()
+                && !matches!(&err, ArchiveError::Io(io_err) if io_err.kind() == io::ErrorKind::WouldBlock)
+            {
+                self.poll_stall = Some(err.to_string());
+            }
+            return Err(err);
         }
         Ok(archived)
     }
@@ -628,6 +712,18 @@ impl PartitionArchive {
             };
         }
         let quota = self.archive.quota();
+        if quota.health() == ArchiveHealth::Full {
+            return ArchiveFollowerHealth::Full {
+                cause: ARCHIVE_CAUSE,
+                quota,
+            };
+        }
+        if let Some(reason) = self.poll_stall.as_ref().or(self.repair_stall.as_ref()) {
+            return ArchiveFollowerHealth::Stalled {
+                cause: ARCHIVE_CAUSE,
+                reason: reason.clone(),
+            };
+        }
         match quota.health() {
             ArchiveHealth::Ok => ArchiveFollowerHealth::Healthy,
             ArchiveHealth::Degraded => ArchiveFollowerHealth::Degraded {
@@ -642,8 +738,8 @@ impl PartitionArchive {
     }
 
     /// Formats a `(partition, follower, error)` tuple suitable for
-    /// [`crate::Health::followers`] whenever the archive is degraded, full, or
-    /// stopped, and `None` when healthy.
+    /// [`crate::Health::followers`] whenever the archive is degraded, full,
+    /// stalled, or stopped, and `None` when healthy.
     pub fn health_follower_entry(&self) -> Option<(PartitionId, String, String)> {
         let partition = self.archive.manifest().partition;
         match self.health() {
@@ -668,6 +764,9 @@ impl PartitionArchive {
                     quota.max_bytes
                 ),
             )),
+            ArchiveFollowerHealth::Stalled { cause, reason } => {
+                Some((partition, cause.to_owned(), format!("stalled: {reason}")))
+            }
             ArchiveFollowerHealth::Stopped { cause, reason } => {
                 Some((partition, cause.to_owned(), format!("stopped: {reason}")))
             }
@@ -898,8 +997,22 @@ impl PartitionArchive {
         last_lsn: Lsn,
         end_digest: Option<Digest>,
     ) -> Result<(), ArchiveError> {
+        let mut effective_first = first_lsn;
+        if self.archive.open_record_count() > 0
+            && self.archive.expected_next_lsn() == Some(first_lsn)
+            && first_lsn != Lsn::ZERO
+            && last_lsn >= first_lsn
+            && end_digest != Some(GENESIS_DIGEST)
+            && let Some(open_first) = self.archive.discard_open_segment()?
+        {
+            effective_first = open_first;
+        }
         self.archive
-            .record_gap_with_head(first_lsn, last_lsn, end_digest)?;
+            .record_gap_with_head(effective_first, last_lsn, end_digest)?;
+        self.poll_stall = None;
+        self.durable_commit = self
+            .durable_commit
+            .max(self.archive.manifest().highest_lsn());
         self.sync_gaps_to_repair_queue();
         Ok(())
     }
@@ -955,6 +1068,9 @@ impl PartitionArchive {
             if self.enqueue_target(target) {
                 added += 1;
             }
+        }
+        if !self.has_pending_repairs() {
+            self.repair_stall = None;
         }
         added
     }
@@ -1079,7 +1195,8 @@ impl PartitionArchive {
         }
     }
 
-    /// Answers an incoming [`Body::ArchiveSegRequest`] from a peer.
+    /// Answers an incoming [`Body::ArchiveSegRequest`] from a peer using only
+    /// local closed `.zra` files.
     ///
     /// Returns `None` if `request` is not an `ArchiveSegRequest` for this
     /// partition and cluster. Otherwise reads and verifies the local closed
@@ -1091,6 +1208,18 @@ impl PartitionArchive {
         &mut self,
         request: &Message,
         ctx: ArchivePeerContext,
+    ) -> Option<Message> {
+        self.handle_peer_request_with_remote::<NoSecondCopy>(request, ctx, None)
+    }
+
+    /// Answers an incoming [`Body::ArchiveSegRequest`] from a peer, falling
+    /// back to `remote` when a matching closed segment has already been
+    /// verified and evicted from local disk (`!local && verified_remote`).
+    pub fn handle_peer_request_with_remote<S: SecondCopy + ?Sized>(
+        &mut self,
+        request: &Message,
+        ctx: ArchivePeerContext,
+        remote: Option<&S>,
     ) -> Option<Message> {
         let Body::ArchiveSegRequest {
             first_lsn,
@@ -1137,13 +1266,14 @@ impl PartitionArchive {
             return Some(absent(&mut self.stats));
         }
 
-        let Some(meta) = self.find_local_segment_for_request(Lsn(first_lsn), digest) else {
+        let Some(meta) = self.find_segment_for_request(Lsn(first_lsn), digest, remote.is_some())
+        else {
             return Some(absent(&mut self.stats));
         };
 
-        // Serve from the 1-entry verified cache when this segment is still
-        // local and matches its manifest digest; otherwise read and verify
-        // full SHA-256 once before caching.
+        // Serve from the 1-entry verified cache when this segment matches its
+        // manifest digest and length; otherwise read from local disk (or
+        // verified SecondCopy when evicted) and verify full SHA-256 once before caching.
         let bytes: Bytes = if let Some((cached_lsn, cached_digest, cached_bytes)) =
             &self.served_cache
             && *cached_lsn == meta.first_lsn
@@ -1152,9 +1282,38 @@ impl PartitionArchive {
         {
             cached_bytes.clone()
         } else {
-            let Ok(raw) = self.archive.read_segment_bytes(meta.first_lsn) else {
-                self.served_cache = None;
-                return Some(absent(&mut self.stats));
+            let raw = if meta.local {
+                let Ok(raw) = self.archive.read_segment_bytes(meta.first_lsn) else {
+                    self.served_cache = None;
+                    return Some(absent(&mut self.stats));
+                };
+                raw
+            } else {
+                let Some(store) = remote else {
+                    return Some(absent(&mut self.stats));
+                };
+                let key = SecondCopyKey {
+                    partition,
+                    first_lsn: meta.first_lsn,
+                    digest: meta.digest,
+                };
+                let Ok(raw) = store.get(&key) else {
+                    self.served_cache = None;
+                    return Some(absent(&mut self.stats));
+                };
+                let Ok(verified) = zr_archive::verify_segment_bytes(
+                    &raw,
+                    Some(partition),
+                    Some(expected_incarnation),
+                ) else {
+                    self.served_cache = None;
+                    return Some(absent(&mut self.stats));
+                };
+                if !meta.matches_verified(&verified) {
+                    self.served_cache = None;
+                    return Some(absent(&mut self.stats));
+                }
+                raw
             };
             let loaded = Bytes::from(raw);
             if (loaded.len() as u64) <= self.config.max_repair_segment_bytes {
@@ -1238,8 +1397,10 @@ impl PartitionArchive {
         let manifest = self.archive.manifest();
         let request_lsn = if let Some(first) = active.resolved_first_lsn {
             first.0
-        } else if active.target.is_gap && active.target.expected_digest.is_some() {
-            // Reverse-order backfill from the cryptographically anchored right edge.
+        } else if active.target.is_gap && !active.probe_left_on_peer {
+            // Probe the right edge first so anchored gaps backfill in reverse
+            // order and trailing unknown gaps immediately discover and anchor
+            // (or straddle) the peer's covering segment.
             active.target.last_lsn.0
         } else {
             active.target.first_lsn.0
@@ -1300,6 +1461,11 @@ impl PartitionArchive {
         {
             self.repair_queue.push_back(active.target);
         }
+        if self.has_pending_repairs() {
+            self.note_repair_cycle_exhausted();
+        } else {
+            self.repair_stall = None;
+        }
     }
 
     /// Processes an incoming [`Body::ArchiveSegReply`] from a peer, appending
@@ -1343,8 +1509,20 @@ impl PartitionArchive {
         let seg_first = Lsn(first_lsn);
 
         if !found {
-            if incarnation != expected_incarnation || !active.matches_target_lsn(seg_first) {
+            if incarnation != expected_incarnation || seg_first != active.expected_probe_lsn() {
                 return Ok(PeerFetchOutcome::Ignored);
+            }
+            if target.is_gap
+                && target.expected_digest.is_none()
+                && !active.probe_left_on_peer
+                && active.resolved_first_lsn.is_none()
+                && target.first_lsn < target.last_lsn
+            {
+                // The peer's tail segment covering `target.last_lsn` may still
+                // be an open `.part` staging file; fall back to probing from
+                // `target.first_lsn` on the same peer without failing it.
+                active.probe_left_on_peer = true;
+                return Ok(PeerFetchOutcome::PeerMissing { peer, target });
             }
             active.mark_peer_failed(peer);
             return Ok(PeerFetchOutcome::PeerMissing { peer, target });
@@ -1470,12 +1648,15 @@ impl PartitionArchive {
         }
 
         let candidate = std::mem::take(&mut active.buffer);
+        let install_digest = target.expected_digest.or(active.digest);
         match self
             .archive
-            .install_repaired_segment(&candidate, target.expected_digest)
+            .install_repaired_segment(&candidate, install_digest)
         {
             Ok(meta) => {
                 self.active_fetch = None;
+                self.repair_stall = None;
+                self.durable_commit = self.durable_commit.max(meta.last_lsn);
                 if self
                     .served_cache
                     .as_ref()
@@ -1616,9 +1797,33 @@ impl PartitionArchive {
         }
         self.repair_queue = remaining;
         if repaired > 0 {
+            self.repair_stall = None;
+            self.durable_commit = self
+                .durable_commit
+                .max(self.archive.manifest().highest_lsn());
             self.sync_gaps_to_repair_queue();
+        } else if self.has_pending_repairs() {
+            self.note_repair_cycle_exhausted();
+        } else {
+            self.repair_stall = None;
         }
         Ok(repaired)
+    }
+
+    fn note_repair_cycle_exhausted(&mut self) {
+        let next = self
+            .active_fetch
+            .as_ref()
+            .map(|a| a.target)
+            .or_else(|| self.repair_queue.front().copied());
+        if let Some(target) = next {
+            self.repair_stall = Some(format!(
+                "{} archive repair target(s) pending after exhausting peers (next {}..={})",
+                self.pending_repairs(),
+                target.first_lsn,
+                target.last_lsn
+            ));
+        }
     }
 
     fn enqueue_target(&mut self, target: PeerFetchTarget) -> bool {
@@ -1636,10 +1841,11 @@ impl PartitionArchive {
         true
     }
 
-    fn find_local_segment_for_request(
+    fn find_segment_for_request(
         &self,
         target_lsn: Lsn,
         req_digest: Digest,
+        allow_remote: bool,
     ) -> Option<SegmentMeta> {
         let segs = &self.archive.manifest().segments;
         let idx = match segs.binary_search_by_key(&target_lsn, |s| s.first_lsn) {
@@ -1655,13 +1861,29 @@ impl PartitionArchive {
             }
         };
         let meta = segs[idx];
-        if !meta.local {
+        if !meta.local && !(allow_remote && meta.verified_remote) {
             return None;
         }
         if req_digest != GENESIS_DIGEST && meta.digest != req_digest {
             return None;
         }
         Some(meta)
+    }
+}
+
+enum NoSecondCopy {}
+
+impl SecondCopy for NoSecondCopy {
+    fn put(&self, _key: &SecondCopyKey, _bytes: &[u8]) -> Result<(), ArchiveError> {
+        match *self {}
+    }
+
+    fn get(&self, _key: &SecondCopyKey) -> Result<Vec<u8>, ArchiveError> {
+        match *self {}
+    }
+
+    fn exists(&self, _key: &SecondCopyKey) -> Result<bool, ArchiveError> {
+        match *self {}
     }
 }
 

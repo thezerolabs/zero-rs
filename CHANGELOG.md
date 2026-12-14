@@ -7,6 +7,7 @@
 - **Behaviour change:** opening a data directory that already holds initialized partition directories (`p<NNNN>`), a run book (`runs` / `runs.tmp`), or a non-regular `partitions` entry (such as a dangling symlink or directory) without a regular `partitions` file now refuses startup with `StoreError::Corrupt` instead of drawing a new routing seed and writing a new `partitions` file (`zero-rs-runtime`, D-041-1).
 - **Behaviour change:** `backup_dir` and `Runtime::backup` now copy single-generation view stores before partition logs (retrying across concurrent view compactions and trimming torn live `.journal` tails in the destination copy), retain all WAL segments kept on the node below the newest snapshot for lagging views and sinks, and verify that mapped single-node view checkpoints lie within the copied log range; single-node startup and `verify_dir` now refuse or flag a view checkpoint ahead of `log.last()` (`zero-rs-runtime`, `zero-rs-store`, D-041-2).
 - `verify_dir`, `backup_dir`, `Runtime::backup`, and `restore_dir` now verify, back up, and restore `p<NNNN>/state` checkpoints and run files for `disk_state` applications, holding `DiskStore` checkpoint seal, intent, and run unlinking while `ReleaseHold` is active and sweeping deferred files once `ReleaseHold` drops (`zero-rs-runtime`, `zero-rs-state`, D-041-3).
+- Partition archives on snapshot-installed backups and newly joined members now reconcile gaps against the partition log's earliest retained position (`reader.first()` and `LogError::OutOfRange`), discard incomplete open `.part` staging segments before recording or coalescing a trailing gap, probe and install peer segments covering or straddling the right edge of a trailing unknown gap so live archiving and local WAL release resume immediately while earlier segments backfill in reverse order, serve evicted verified-remote segments to peers when a `SecondCopy` is configured, and report stalled log polling or exhausted background repairs via `ArchiveFollowerHealth::Stalled` and `Health::followers` (`zero-rs-archive`, `zero-rs-runtime`, D-041-4).
 
 ## 0.4.0 — 2026-12-15
 
@@ -92,7 +93,11 @@
   - `zero-rs-cluster::DeltaSyncConfig` gained `max_origins`, `max_peers` and `max_peer_cursors_total`.
   - `zero-rs-cluster::DeltaSyncStats` gained `origin_cursors_dropped`, `peers_refused` and `own_origin_refused`.
 - **`zero-rs-runtime`:**
+<<<<<<< HEAD
   - `zero-rs-runtime::GossipConfig` gained `max_nodes`.
+=======
+  - `zero-rs-runtime::ArchiveFollowerHealth` gained `Stalled`.
+>>>>>>> 8b6aeacb (Reconcile archive gaps after snapshot install and report stalled archive followers)
   - `zero-rs-runtime::PartitionMigrationError` gained `ClockDrift`.
 - **`zero-rs-server`:**
   - `zero-rs-server::ServerConfig` gained `memory_reserve` and `quic_memory`.
