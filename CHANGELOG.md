@@ -51,6 +51,7 @@
 - **Placement gossip takes a node's entry only from that node where it can tell (`zero-rs-runtime`, D-L3B-4):** a node no longer takes its own entry from a peer, and takes a link peer's entry only from that peer; a member it has no link to is still learned through relays. New counter `GossipStats::nodes_dropped_not_owner`, and `PlacementGossip::own_version_offered`, with which a restarted node publishes its entry past the version its peers held for it.
 - **Delta sync no longer takes records of this node's own origin from peers (`zero-rs-cluster`, D-L3C-1):** a `DeltaSyncSession` no longer takes a record a peer says this node wrote and that the session does not hold; it is dropped and counted in the new `DeltaSyncStats::own_origin_refused`. Before, such a record raised the sequence the session gives its next local record, so one at the highest sequence stopped every later local record from being kept, and one at the next sequence took that sequence from the record this node wrote next.
 - **Delta sync bounds the clock a restored record moves (`zero-rs-cluster`, D-L3C-2):** `DeltaSyncSession::restore_committed_record` now takes the local wall time; a record stamped more than `DeltaSyncConfig::max_clock_drift_us` ahead of it is kept, with its cursor and sequence, without moving the session's clock, and counted in `DeltaSyncStats::clock_drift_refused`. Before, restoring a log that held a record stamped far ahead moved the clock there, and every later record was stamped from there.
+- **Delta sync bounds the cursors a session keeps for all its peers together (`zero-rs-cluster`, D-L3C-3):** the maps a `DeltaSyncSession` keeps for its peers hold at most `DeltaSyncConfig::max_peer_cursors_total` cursors together (default 1,048,576, at most about 150 MiB); a cursor past it is dropped and counted in `DeltaSyncStats::peer_cursors_dropped`, and forgetting a peer or resetting its cursors frees its share. Before, peers could make one session keep up to `max_peers` × 2 × `max_peer_cursors` cursors, some 13 GB at the defaults. New `DEFAULT_DELTA_MAX_PEER_CURSORS_TOTAL` and `DeltaSyncConfig::with_max_peer_cursors_total`.
 
 #### Breaking API changes
 
@@ -69,7 +70,7 @@
 - **`zero-rs-cluster`:**
   - `zero-rs-cluster::DeltaSyncSession::append_local_record` takes the local wall time as a second argument.
   - `zero-rs-cluster::DeltaSyncSession::restore_committed_record` takes the local wall time as a second argument.
-  - `zero-rs-cluster::DeltaSyncConfig` gained `max_origins` and `max_peers`.
+  - `zero-rs-cluster::DeltaSyncConfig` gained `max_origins`, `max_peers` and `max_peer_cursors_total`.
   - `zero-rs-cluster::DeltaSyncStats` gained `origin_cursors_dropped`, `peers_refused` and `own_origin_refused`.
 - **`zero-rs-runtime`:**
   - `zero-rs-runtime::PartitionMigrationError` gained `ClockDrift`.

@@ -428,9 +428,12 @@ Embedded callers access additional counters not emitted on `GET /metrics`:
     scope with a peer clears what that peer said of its cursors.
   - `peer_cursors_dropped`: cursors dropped because the maps the session
     keeps for one peer already held `DeltaSyncConfig::max_peer_cursors`
-    origins (default 65,536). While it rises, the session goes on sending
-    that peer records of the origins it could not note, which the peer drops
-    as duplicates: set the limit above the number of origins the peers hold.
+    origins (default 65,536), or the maps of all peers together
+    `DeltaSyncConfig::max_peer_cursors_total` cursors (default 1,048,576).
+    While it rises, the session goes on sending that peer records of the
+    origins it could not note, which the peer drops as duplicates: set the
+    limits above the number of origins the peers hold, and the total above
+    the number of peers times that.
   `DeltaSyncSession::reset_peer_cursors` forgets what one peer has said of
   its cursors, for a peer restored from an older copy or one whose cursors
   were wrong; the maps only move forward otherwise.
@@ -467,10 +470,15 @@ Embedded callers access additional counters not emitted on `GET /metrics`:
   `DeltaSyncConfig::max_origins` origins besides its own (default 65,536,
   about 100 bytes each, so about 6.5 MB), and state for at most
   `DeltaSyncConfig::max_peers` peers (default 1,024). Each peer's two cursor
-  maps hold at most `max_peer_cursors` origins, so at the defaults what
-  peers can make one session keep is bounded at about 1,024 × 2 × 65,536
-  entries, some 13 GB; lower `max_peers` and `max_peer_cursors` together
-  where peers are not trusted.
+  maps hold at most `max_peer_cursors` origins each, and the maps of all
+  peers together at most `DeltaSyncConfig::max_peer_cursors_total` cursors
+  (default 1,048,576). A cursor kept for a peer takes about 100 to 150
+  bytes (measured on Linux x86-64: 98 bytes each in large maps filled in no
+  order, 122 in maps filled in order, 141 in maps of 16), so at the
+  defaults what peers can make one session keep in cursors is at most about
+  150 MiB, whatever they send, besides the session's own cursors. Without
+  the total, 1,024 peers × 2 maps × 65,536 origins would have allowed some
+  13 GB.
   - `origin_cursors_dropped`: times a cursor of an origin past
     `max_origins` was not kept as the session's own, once for each record
     and once for each batch cursor of it. The records are still taken, and

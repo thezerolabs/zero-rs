@@ -110,6 +110,10 @@ pub const DEFAULT_DELTA_MAX_ORIGINS: usize = 65_536;
 /// keeps state for.
 pub const DEFAULT_DELTA_MAX_PEERS: usize = 1_024;
 
+/// Default of [`DeltaSyncConfig::max_peer_cursors_total`]: the most cursors
+/// the session keeps for all its peers together, about 100 to 150 MiB.
+pub const DEFAULT_DELTA_MAX_PEER_CURSORS_TOTAL: usize = 1_048_576;
+
 /// Maximum UTF-8 byte length of a [`DeltaSyncMsg::Refusal`] detail string.
 const MAX_REFUSAL_DETAIL_LEN: usize = 4_096;
 
@@ -815,7 +819,8 @@ pub struct DeltaSyncConfig {
     /// cursor for one origin more is dropped and counted in
     /// [`DeltaSyncStats::peer_cursors_dropped`]; the session then goes on
     /// sending that peer the origin's records. Set it above the number of
-    /// origins the peers hold.
+    /// origins the peers hold. All peers together are held to
+    /// [`DeltaSyncConfig::max_peer_cursors_total`] as well.
     pub max_peer_cursors: usize,
     /// How far ahead of the local wall time a peer's timestamp may be, in
     /// microseconds (default [`DEFAULT_DELTA_MAX_CLOCK_DRIFT_US`], five
@@ -849,8 +854,19 @@ pub struct DeltaSyncConfig {
     /// [`DeltaSyncSession::connect_peer`] adds a peer whatever the limit,
     /// and [`DeltaSyncSession::forget_peer`] frees a place. Each peer's
     /// cursor maps hold up to [`DeltaSyncConfig::max_peer_cursors`] origins,
-    /// so the two limits bound what peers can make the session keep.
+    /// and all of them together up to
+    /// [`DeltaSyncConfig::max_peer_cursors_total`] cursors.
     pub max_peers: usize,
+    /// The most cursors the session keeps for all its peers together, in
+    /// what each says it holds and what its waves said they covered
+    /// (default [`DEFAULT_DELTA_MAX_PEER_CURSORS_TOTAL`], 1,048,576; at
+    /// least 1). Each takes about 100 to 150 bytes, so the default bounds
+    /// them at about 100 to 150 MiB whatever peers send. A cursor for one
+    /// more is dropped and counted in [`DeltaSyncStats::peer_cursors_dropped`],
+    /// as past [`DeltaSyncConfig::max_peer_cursors`]; forgetting a peer, or
+    /// resetting its cursors, frees its share. Set it above the number of
+    /// peers times the number of origins each holds.
+    pub max_peer_cursors_total: usize,
     /// Optional pre-upload delta compaction hook invoked before transmitting
     /// accumulated offline WAL deltas.
     pub compactor: Option<Arc<dyn DeltaCompactor>>,
@@ -871,6 +887,7 @@ impl fmt::Debug for DeltaSyncConfig {
             .field("max_clock_drift_us", &self.max_clock_drift_us)
             .field("max_origins", &self.max_origins)
             .field("max_peers", &self.max_peers)
+            .field("max_peer_cursors_total", &self.max_peer_cursors_total)
             .field("has_compactor", &self.compactor.is_some())
             .finish()
     }
@@ -897,6 +914,7 @@ impl DeltaSyncConfig {
             max_clock_drift_us: DEFAULT_DELTA_MAX_CLOCK_DRIFT_US,
             max_origins: DEFAULT_DELTA_MAX_ORIGINS,
             max_peers: DEFAULT_DELTA_MAX_PEERS,
+            max_peer_cursors_total: DEFAULT_DELTA_MAX_PEER_CURSORS_TOTAL,
             compactor: None,
         }
     }
@@ -962,6 +980,13 @@ impl DeltaSyncConfig {
     /// ([`DeltaSyncConfig::max_peers`], at least 1).
     pub fn with_max_peers(mut self, max_peers: usize) -> DeltaSyncConfig {
         self.max_peers = max_peers.max(1);
+        self
+    }
+
+    /// Overrides the most cursors kept for all peers together
+    /// ([`DeltaSyncConfig::max_peer_cursors_total`], at least 1).
+    pub fn with_max_peer_cursors_total(mut self, max_peer_cursors_total: usize) -> DeltaSyncConfig {
+        self.max_peer_cursors_total = max_peer_cursors_total.max(1);
         self
     }
 
@@ -1047,7 +1072,8 @@ pub struct DeltaSyncStats {
     /// it too.
     pub cursors_unproven: u64,
     /// Total cursors dropped because a peer's map already held
-    /// [`DeltaSyncConfig::max_peer_cursors`] origins.
+    /// [`DeltaSyncConfig::max_peer_cursors`] origins, or the maps of all
+    /// peers together [`DeltaSyncConfig::max_peer_cursors_total`] cursors.
     pub peer_cursors_dropped: u64,
     /// Total hellos, batches and acknowledgements that held a timestamp
     /// further ahead of the local wall time than
@@ -1267,6 +1293,9 @@ pub struct DeltaSyncSession {
     dedup: BoundedIdempotencySet,
     local_records: Vec<DeltaRecord>,
     peers: BTreeMap<NodeId, DeltaSyncPeer>,
+    /// The cursors the peers' two maps hold together, within
+    /// [`DeltaSyncConfig::max_peer_cursors_total`].
+    peer_cursors_kept: usize,
     stats: DeltaSyncStats,
 }
 
@@ -1305,6 +1334,7 @@ impl DeltaSyncSession {
             dedup,
             local_records: Vec::new(),
             peers: BTreeMap::new(),
+            peer_cursors_kept: 0,
             stats: DeltaSyncStats::default(),
         }
     }
@@ -1501,6 +1531,7 @@ impl DeltaSyncSession {
         let Some(peer) = self.peers.get_mut(&peer_id) else {
             return false;
         };
+        self.peer_cursors_kept -= peer.peer_durable_cursors.len() + peer.covered.len();
         peer.peer_durable_cursors.clear();
         peer.covered.clear();
         peer.local_caught_up = false;
@@ -1514,7 +1545,11 @@ impl DeltaSyncSession {
     /// does not know, and the records it sent stay. For a peer gone for
     /// good, so that its place under [`DeltaSyncConfig::max_peers`] is free.
     pub fn forget_peer(&mut self, peer_id: NodeId) -> bool {
-        self.peers.remove(&peer_id).is_some()
+        let Some(peer) = self.peers.remove(&peer_id) else {
+            return false;
+        };
+        self.peer_cursors_kept -= peer.peer_durable_cursors.len() + peer.covered.len();
+        true
     }
 
     /// Initiates a bidirectional sync handshake with `peer_id` at `now_us`.
@@ -1722,6 +1757,15 @@ impl DeltaSyncSession {
             }
         }
         out
+    }
+
+    /// The limits of the cursors kept for peers: for one peer's map, and for
+    /// all peers' maps together.
+    fn peer_cursor_limits(&self) -> PeerCursorLimits {
+        PeerCursorLimits {
+            per_peer: self.config.max_peer_cursors.max(1),
+            total: self.config.max_peer_cursors_total.max(1),
+        }
     }
 
     fn alloc_epoch(&mut self) -> u64 {
@@ -2083,10 +2127,11 @@ impl DeltaSyncSession {
             }
             if session_epoch == prev {
                 // Duplicate or retransmitted Hello for the current epoch.
-                let limit = self.config.max_peer_cursors.max(1);
+                let limits = self.peer_cursor_limits();
                 if let Some(peer) = self.peers.get_mut(&peer_id) {
                     for cursor in peer_cursors.into_values() {
-                        if !merge_peer_cursor(&mut peer.peer_durable_cursors, cursor, limit) {
+                        let map = &mut peer.peer_durable_cursors;
+                        if !merge_peer_cursor(map, cursor, limits, &mut self.peer_cursors_kept) {
                             bump(&mut self.stats.peer_cursors_dropped);
                         }
                     }
@@ -2155,7 +2200,7 @@ impl DeltaSyncSession {
         };
 
         {
-            let limit = self.config.max_peer_cursors.max(1);
+            let limits = self.peer_cursor_limits();
             let peer = self.peers.get_mut(&peer_id).expect("peer inserted above");
             if reset_session {
                 peer.reset_volatile_for_reconnect(local_epoch);
@@ -2174,12 +2219,14 @@ impl DeltaSyncSession {
             if peer.cursors_filter != Some(effective_filter) {
                 // What the peer said it holds, and what its waves said they
                 // covered, hold for the scope they were said under only.
+                self.peer_cursors_kept -= peer.peer_durable_cursors.len() + peer.covered.len();
                 peer.peer_durable_cursors.clear();
                 peer.covered.clear();
                 peer.cursors_filter = Some(effective_filter);
             }
             for cursor in peer_cursors.into_values() {
-                if !merge_peer_cursor(&mut peer.peer_durable_cursors, cursor, limit) {
+                let map = &mut peer.peer_durable_cursors;
+                if !merge_peer_cursor(map, cursor, limits, &mut self.peer_cursors_kept) {
                     bump(&mut self.stats.peer_cursors_dropped);
                 }
             }
@@ -2309,14 +2356,15 @@ impl DeltaSyncSession {
         let mut retransmits = Vec::new();
         let should_build_wave;
         {
-            let limit = self.config.max_peer_cursors.max(1);
+            let limits = self.peer_cursor_limits();
             let peer = self.peers.get_mut(&peer_id).expect("peer checked above");
             peer.peer_acknowledged_hello = true;
             if max_records > 0 {
                 peer.peer_max_records = (max_records as usize).min(self.config.max_batch_records);
             }
             for cursor in since_cursors.into_values() {
-                if !merge_peer_cursor(&mut peer.peer_durable_cursors, cursor, limit) {
+                let map = &mut peer.peer_durable_cursors;
+                if !merge_peer_cursor(map, cursor, limits, &mut self.peer_cursors_kept) {
                     bump(&mut self.stats.peer_cursors_dropped);
                 }
             }
@@ -2592,7 +2640,7 @@ impl DeltaSyncSession {
         // (`covered`): it is told back to this peer, drops this peer's
         // records at or below it, and is never told to another peer or used
         // for another peer's records.
-        let limit = self.config.max_peer_cursors.max(1);
+        let limits = self.peer_cursor_limits();
         let own_cursor_holds = effective_filter == self.config.scope_filter;
         let mut claims: Vec<DeltaCursor> = Vec::new();
         let mut peer_seen_cursors: Vec<DeltaCursor> = Vec::with_capacity(
@@ -2689,22 +2737,25 @@ impl DeltaSyncSession {
         }
 
         if let Some(peer) = self.peers.get_mut(&peer_id) {
+            let kept = &mut self.peer_cursors_kept;
             for cursor in peer_seen_cursors {
-                if !merge_peer_cursor(&mut peer.peer_durable_cursors, cursor, limit) {
+                if !merge_peer_cursor(&mut peer.peer_durable_cursors, cursor, limits, kept) {
                     bump(&mut self.stats.peer_cursors_dropped);
                 }
             }
             for cursor in claims {
-                if !merge_peer_cursor(&mut peer.covered, cursor, limit) {
+                if !merge_peer_cursor(&mut peer.covered, cursor, limits, kept) {
                     bump(&mut self.stats.peer_cursors_dropped);
                 }
             }
             // What the session has since taken itself needs no telling back.
             let held = &self.durable_cursors;
+            let before = peer.covered.len();
             peer.covered.retain(|origin, cursor| {
                 held.get(origin)
                     .is_none_or(|held| held.origin_seq < cursor.origin_seq)
             });
+            *kept -= before - peer.covered.len();
             peer.next_expected_batch_seq = peer.next_expected_batch_seq.saturating_add(1);
             if !batch.has_more {
                 peer.remote_caught_up = true;
@@ -2733,7 +2784,7 @@ impl DeltaSyncSession {
         }
         let check_follow_up;
         {
-            let limit = self.config.max_peer_cursors.max(1);
+            let limits = self.peer_cursor_limits();
             let Some(peer) = self.peers.get_mut(&peer_id) else {
                 return;
             };
@@ -2749,7 +2800,8 @@ impl DeltaSyncSession {
             }
             peer.peer_acknowledged_hello = true;
             for cursor in durable_cursors.into_values() {
-                if !merge_peer_cursor(&mut peer.peer_durable_cursors, cursor, limit) {
+                let map = &mut peer.peer_durable_cursors;
+                if !merge_peer_cursor(map, cursor, limits, &mut self.peer_cursors_kept) {
                     bump(&mut self.stats.peer_cursors_dropped);
                 }
             }
@@ -3109,18 +3161,33 @@ enum Taken {
     From(NodeId),
 }
 
-/// Merges `cursor` into a map kept for one peer, which holds at most `limit`
-/// origins. Returns `false` if the cursor names one origin too many and was
-/// dropped.
+/// The limits of the cursors a session keeps for its peers.
+#[derive(Clone, Copy, Debug)]
+struct PeerCursorLimits {
+    /// The most origins one map kept for one peer holds.
+    per_peer: usize,
+    /// The most cursors the maps of all peers hold together.
+    total: usize,
+}
+
+/// Merges `cursor` into a map kept for one peer, which holds at most
+/// `limits.per_peer` origins, while the maps of all peers hold `kept`
+/// cursors of at most `limits.total`. Returns `false` if the cursor names
+/// one origin too many and was dropped.
 fn merge_peer_cursor(
     cursors: &mut BTreeMap<NodeId, DeltaCursor>,
     cursor: DeltaCursor,
-    limit: usize,
+    limits: PeerCursorLimits,
+    kept: &mut usize,
 ) -> bool {
-    if cursors.len() >= limit && !cursors.contains_key(&cursor.origin_node) {
+    if !cursors.contains_key(&cursor.origin_node)
+        && (cursors.len() >= limits.per_peer || *kept >= limits.total)
+    {
         return false;
     }
+    let before = cursors.len();
     merge_delta_cursor(cursors, cursor);
+    *kept += cursors.len() - before;
     true
 }
 
@@ -4056,6 +4123,9 @@ mod tests {
                 let out = node.tick(now_us);
                 take(at, out, &mut queue);
             }
+        }
+        for node in nodes.iter() {
+            assert_eq!(node.peer_cursors_kept, cursors_kept_for_peers(node));
         }
         committed
     }
@@ -5146,5 +5216,93 @@ mod tests {
         let in_bound = record_of(other, 2, ns, ks, T0 + 1_000_000);
         session.restore_committed_record(in_bound.clone(), T0 + 1);
         assert!(session.hlc_clock().last() >= in_bound.envelope.hlc_ts);
+    }
+
+    /// A hello from `peer` that says it holds record 1 of each of `count`
+    /// origins from `first` on.
+    fn hello_holding(
+        peer: NodeId,
+        filter: DeltaScopeFilter,
+        first: u128,
+        count: usize,
+    ) -> DeltaSyncMsg {
+        let mut hello = hello_of(peer, filter, HlcTimestamp::new(T0, 0, 9));
+        if let DeltaSyncMsg::Hello { cursors, .. } = &mut hello {
+            for i in 0..count as u128 {
+                let origin = NodeId::new(first + i);
+                cursors.insert(
+                    origin,
+                    DeltaCursor::new(origin, 1, HlcTimestamp::new(T0, 0, 1)),
+                );
+            }
+        }
+        hello
+    }
+
+    /// The cursors `session` keeps for all its peers together.
+    fn cursors_kept_for_peers(session: &DeltaSyncSession) -> usize {
+        session
+            .peers()
+            .values()
+            .map(|peer| peer.peer_durable_cursors.len() + peer.covered.len())
+            .sum()
+    }
+
+    #[test]
+    fn the_cursors_kept_for_all_peers_stop_at_the_total_limit() {
+        let ns = NamespaceId::new(1);
+        let filter = DeltaScopeFilter::namespace(ns);
+        let mut session = session_of(NodeId::new(1), filter);
+        let per_peer = DEFAULT_DELTA_MAX_PEER_CURSORS;
+        let total = DEFAULT_DELTA_MAX_PEER_CURSORS_TOTAL;
+
+        // Peers that each say they hold records of as many origins as the
+        // session keeps for one peer, more of them than the total allows.
+        let peers = total / per_peer + 1;
+        for p in 0..peers as u128 {
+            let peer = NodeId::new(1_000 + p);
+            let first = 1_000_000 * (p + 1);
+            session.on_message(hello_holding(peer, filter, first, per_peer), T0);
+        }
+        assert_eq!(session.peers().len(), peers);
+        assert_eq!(cursors_kept_for_peers(&session), total);
+        assert_eq!(session.peer_cursors_kept, total);
+        let over = (peers * per_peer - total) as u64;
+        assert_eq!(session.stats().peer_cursors_dropped, over);
+        let last = NodeId::new(1_000 + peers as u128 - 1);
+        assert!(session.peer(last).unwrap().remote_cursors().is_empty());
+
+        // Forgetting a peer frees its share for another, and so does
+        // resetting a peer's cursors.
+        assert!(session.forget_peer(NodeId::new(1_000)));
+        assert_eq!(session.peer_cursors_kept, total - per_peer);
+        let first = 1_000_000 * peers as u128;
+        session.on_message(hello_holding(last, filter, first, per_peer), T0 + 1);
+        assert_eq!(session.peer(last).unwrap().remote_cursors().len(), per_peer);
+        assert_eq!(session.peer_cursors_kept, total);
+        assert!(session.reset_peer_cursors(last));
+        assert_eq!(session.peer_cursors_kept, total - per_peer);
+
+        // So does a hello that agrees another scope.
+        let rescoped_peer = NodeId::new(1_001);
+        let narrower = DeltaScopeFilter::scoped(ns, KeyScopeId::new(10));
+        let mut rescoped = hello_of(rescoped_peer, narrower, HlcTimestamp::new(T0, 0, 9));
+        if let DeltaSyncMsg::Hello { session_epoch, .. } = &mut rescoped {
+            *session_epoch = 2;
+        }
+        session.on_message(rescoped, T0 + 2);
+        assert!(
+            session
+                .peer(rescoped_peer)
+                .unwrap()
+                .remote_cursors()
+                .is_empty()
+        );
+        assert_eq!(session.peer_cursors_kept, total - 2 * per_peer);
+        assert_eq!(session.peer_cursors_kept, cursors_kept_for_peers(&session));
+
+        let config = DeltaSyncConfig::new(NodeId::new(1), make_caps(1, 3, 3), filter)
+            .with_max_peer_cursors_total(0);
+        assert_eq!(config.max_peer_cursors_total, 1);
     }
 }
