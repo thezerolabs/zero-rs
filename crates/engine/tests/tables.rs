@@ -520,12 +520,17 @@ impl App for Shelf {
     }
 
     /// A timer's command appends 9 to the record of R under the timer's
-    /// key; for a key of P's shape it puts 9 there, blind.
+    /// key; for a key of P's shape it puts 9 there, blind; for one of
+    /// [`breaking_timer`]'s it writes one entry more than a record may.
     fn on_timer(&self, _state: &Seen, timer: &Timer) -> Option<Cmd> {
-        Some(if timer.key.first() == Some(&b'p') {
-            Cmd::Put(timer.key.clone(), vec![9])
-        } else {
-            Cmd::Append(timer.key.clone(), 9)
+        Some(match timer.key.first() {
+            Some(&b'p') => Cmd::Put(timer.key.clone(), vec![9]),
+            Some(&b'f') => Cmd::Fill {
+                from: 3_000_000 + timer.id as u32 * 10_000,
+                n: limits::RECORD_ENTRIES as u32 + 1,
+                len: 1,
+            },
+            _ => Cmd::Append(timer.key.clone(), 9),
         })
     }
 
@@ -3138,6 +3143,79 @@ fn a_timer_retried_100_times_in_a_row_is_named() {
     rig.settle();
     assert_eq!(rig.value(R, &record(4)), Some(vec![9]));
     assert!(rig.e.stuck_timers().is_empty());
+}
+
+/// The key of a timer whose command breaks a limit of one record.
+fn breaking_timer(i: u8) -> Vec<u8> {
+    vec![b'f', i]
+}
+
+/// A due timer whose command breaks a limit of one record is recorded as
+/// fired with nothing else, counted as dropped. Once the engine has taken
+/// its state again from the standby the timer is gone, the engine asks for
+/// no other copy, the timer due after it fires and the command set aside
+/// is answered. Opened again from its log instead, the engine finds the
+/// timer gone too.
+#[test]
+fn a_timer_whose_command_breaks_a_limit_fires_once() {
+    for reopen in [false, true] {
+        let mut rig = Rig::new(patient(), Mode::Cold);
+        rig.at(1);
+        set_timer(&mut rig, 1, 2, breaking_timer(1));
+        set_timer(&mut rig, 2, 3, point(7));
+        let parked = cold(&mut rig, 1, b"", b"");
+        rig.quiet();
+        assert_eq!(rig.e.stats().parked, 1);
+        assert_eq!(rig.e.stats().timers, 2);
+
+        rig.at(4);
+        if reopen {
+            // The engine goes once the batch with the timer's record is
+            // durable, before it is given a copy.
+            for _ in 0..1_000 {
+                rig.e.tick();
+                rig.drain();
+                if rig.e.wants_state().is_some() {
+                    break;
+                }
+            }
+            assert!(rig.e.wants_state().is_some(), "{:?}", rig.e.stats());
+            rig.reopen();
+        } else {
+            rig.flush_breach();
+            assert!(
+                rig.out.contains_key(&parked),
+                "the command set aside was not answered"
+            );
+        }
+        let s = rig.e.stats();
+        if !reopen {
+            assert_eq!(
+                (s.limit_breaches, s.timers_dropped, s.limit_rebuilds),
+                (1, 1, 1),
+                "{s:?}"
+            );
+        }
+        for _ in 0..20 {
+            rig.turn();
+            assert!(rig.e.wants_state().is_none(), "{:?}", rig.e.stats());
+        }
+        rig.settle();
+        let s = rig.e.stats();
+        assert_eq!(s.timers, 0, "{s:?}");
+        assert_eq!(s.limit_breaches, if reopen { 0 } else { 1 }, "{s:?}");
+        assert_eq!(
+            rig.value(R, &point(7)),
+            Some(vec![9]),
+            "the second timer fired"
+        );
+        assert_eq!(
+            rig.value(P, &point(3_010_000)),
+            None,
+            "nothing of the fill was kept"
+        );
+        rig.same_state();
+    }
 }
 
 // ---- the standby that waits

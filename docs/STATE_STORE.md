@@ -522,7 +522,11 @@ never deciding anything, never blocking repeats of already-decided commands):
   skips a timer **only** if its current stamp matches the parked command's
   stamp, so re-set timers and later timers fire on time. On a bound or after 8
   runs, a timer command is dropped and retried after `timer_retry` (10 ms);
-  health flags any timer retried 100 consecutive times.
+  health flags any timer retried 100 consecutive times. A timer command whose
+  `apply` breaks a limit of one record (3.2) is recorded as fired with nothing
+  else and counted in `timers_dropped` (D72): the copy of the state is taken at
+  a position past that record, so the timer does not fire again after the copy
+  or after a restart.
 - **Replies and leaving.** Parked commands have no reply until decided and
   synced. On step-down, stop, or shutdown, parked commands receive the same
   answer as undecided inbox requests and their loads are dropped.

@@ -5503,9 +5503,6 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         let lsn = match self.write_record(key, None, Some(id), b"") {
             Ok(lsn) => lsn,
             Err((Cause::Record | Cause::Limit, _)) => {
-                if self.tables.is_some() && self.core.is_poisoned() {
-                    return false;
-                }
                 // What the timer led to can never be written, on this tick or
                 // a later one: its record is longer than the log takes in one
                 // append. The timer is recorded as fired with nothing else,
@@ -5513,8 +5510,12 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 // with it, and counted as dropped once that record is
                 // written. If there is no room for it, the loop stops and the
                 // timer is tried again, from the start, in the next batch.
-                // One whose `apply` broke a limit is recorded so too: it is
-                // not fired again after the state is taken again.
+                // One whose `apply` broke a limit is recorded so too, though
+                // the state holds part of that record: with tables, the copy
+                // of the state is taken at a position past the timer's record,
+                // so it is not fired again; without them, the engine stops
+                // once the timer's record is durable, and a restart finds it
+                // fired (D-L2-1).
                 self.facts.clear();
                 let bare = match self.write_record(key, None, Some(id), b"") {
                     Err((Cause::Record, _)) => {
