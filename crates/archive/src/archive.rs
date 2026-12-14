@@ -479,6 +479,88 @@ impl Archive {
         Ok(Some(meta))
     }
 
+    /// Discards any currently open staging `.part` segment without closing it
+    /// into the manifest, removing its `.part` file and syncing the directory.
+    ///
+    /// Used when the partition log releases records ahead of the archive after
+    /// installing a peer snapshot so an incomplete `.part` segment cannot force
+    /// a non-deterministic segment boundary that diverges from quorum members.
+    /// Returns the discarded staging segment's `first_lsn`, or `None` when no
+    /// staging segment was open.
+    pub fn discard_open_segment(&mut self) -> Result<Option<Lsn>, ArchiveError> {
+        self.check_stopped()?;
+        let Some(open) = self.open.take() else {
+            return Ok(None);
+        };
+        let first_lsn = open.first_lsn;
+        drop(open);
+        let part_name = part_file_name(first_lsn);
+        self.remove_if_exists(&part_name, "remove discarded staging segment")?;
+        if let Err(err) = self.dir.sync() {
+            return Err(self.latch_io("sync directory after discarding staging segment", err));
+        }
+        Ok(Some(first_lsn))
+    }
+
+    /// Reconciles the archive against the partition log's current earliest
+    /// retained position `log_first` (`reader.first()`).
+    ///
+    /// When `log_first` is at or below [`expected_next_lsn`](Self::expected_next_lsn),
+    /// no needed records were released and any open `.part` staging segment is
+    /// left intact (`Ok(false)`). When `log_first > expected_next_lsn`, any
+    /// open `.part` staging segment is discarded and a trailing unknown
+    /// [`GapSpan`] through `log_first - 1` is recorded (or extended in place
+    /// when a trailing unknown gap is already present) and durably committed to
+    /// `manifest.zrm`, returning `Ok(true)`.
+    pub fn reconcile_log_first(&mut self, log_first: Lsn) -> Result<bool, ArchiveError> {
+        self.check_stopped()?;
+        if log_first <= Lsn(1) {
+            return Ok(false);
+        }
+        let Some(expected) = self.expected_next_lsn() else {
+            return Ok(false);
+        };
+        if log_first <= expected {
+            return Ok(false);
+        }
+
+        let released_through = Lsn(log_first.0 - 1);
+        let extend_existing = self.open.is_none() && self.manifest.has_trailing_unknown_gap();
+        if !extend_existing && self.manifest.gaps.len() >= MAX_MANIFEST_GAPS {
+            return Err(ArchiveError::Config(format!(
+                "manifest gap limit {MAX_MANIFEST_GAPS} reached"
+            )));
+        }
+        let next_gen = self
+            .manifest
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| ArchiveError::Config("manifest generation overflow".into()))?;
+
+        if self.open.is_some() {
+            self.discard_open_segment()?;
+        }
+
+        let mut next = self.manifest.clone();
+        next.generation = next_gen;
+        if next.has_trailing_unknown_gap() {
+            if let Some(last_gap) = next.gaps.last_mut() {
+                last_gap.last_lsn = released_through;
+            }
+        } else {
+            let gap_first = Lsn(next.highest_lsn().0 + 1);
+            next.gaps.push(GapSpan {
+                first_lsn: gap_first,
+                last_lsn: released_through,
+                end_digest: GENESIS_DIGEST,
+            });
+        }
+        let encoded = encode_manifest(&next)?;
+        self.write_manifest_bytes(&encoded)?;
+        self.manifest = next;
+        Ok(true)
+    }
+
     /// Uploads the closed local segment starting at `first_lsn` to `remote`,
     /// reads the complete object back, verifies its length and full SHA-256
     /// digest against the manifest, and durably records `verified_remote = true`
@@ -676,16 +758,19 @@ impl Archive {
     /// 1. Match an existing manifest entry at the same `first_lsn` (replacing a
     ///    corrupted/missing local file or re-hydrating an evicted segment while
     ///    preserving `verified_remote`), or
-    /// 2. Fall wholly inside a single recorded [`GapSpan`], linking cleanly to
-    ///    any adjacent segment or recorded `end_digest`. Every gap repair must
-    ///    be cryptographically authenticated either by an explicit
-    ///    `expected_digest: Some(...)` or by ending at a cryptographically
-    ///    anchored right edge (`gap.end_digest != GENESIS_DIGEST`, or an
-    ///    immediately following closed or open segment with non-zero
-    ///    `prev_digest`). Forward left-edge splits, middle splits, and repairs
-    ///    into unanchored gaps require `expected_digest: Some(...)`. When a
-    ///    left remainder gap is created, its `end_digest` is pinned to the
-    ///    installed segment's `prev_digest` so reverse-order backfill is
+    /// 2. Fall wholly inside a single recorded [`GapSpan`] (or, when
+    ///    authenticated by `expected_digest: Some(...)` and no closed or open
+    ///    segment follows, straddle the right edge of the trailing unknown
+    ///    gap), linking cleanly to any adjacent segment or recorded
+    ///    `end_digest`. Every gap repair must be cryptographically
+    ///    authenticated either by an explicit `expected_digest: Some(...)` or
+    ///    by ending at a cryptographically anchored right edge
+    ///    (`gap.end_digest != GENESIS_DIGEST`, or an immediately following
+    ///    closed or open segment with non-zero `prev_digest`). Forward
+    ///    left-edge splits, middle splits, straddling right-edge repairs, and
+    ///    repairs into unanchored gaps require `expected_digest: Some(...)`.
+    ///    When a left remainder gap is created, its `end_digest` is pinned to
+    ///    the installed segment's `prev_digest` so reverse-order backfill is
     ///    cryptographically authenticated back to genesis.
     ///
     /// Invalid or mismatched candidates are rejected with zero on-disk mutation
@@ -744,6 +829,11 @@ impl Archive {
                 (next, updated, added)
             }
             Err(insert_idx) => {
+                if first_lsn > Lsn(1) && verified.header.prev_digest == GENESIS_DIGEST {
+                    return Err(ArchiveError::RepairRejected(
+                        "non-genesis repair segment must have non-zero prev_digest".into(),
+                    ));
+                }
                 if insert_idx > 0 && self.manifest.segments[insert_idx - 1].last_lsn >= first_lsn {
                     return Err(ArchiveError::RepairRejected(format!(
                         "candidate segment {first_lsn}..={last_lsn} overlaps existing segment ending at {}",
@@ -759,11 +849,23 @@ impl Archive {
                     )));
                 }
 
+                let num_gaps = self.manifest.gaps.len();
+                let is_tail_insert =
+                    insert_idx == self.manifest.segments.len() && self.open.is_none();
                 let gi = self
                     .manifest
                     .gaps
                     .iter()
-                    .position(|g| g.first_lsn <= first_lsn && last_lsn <= g.last_lsn)
+                    .enumerate()
+                    .position(|(i, g)| {
+                        (g.first_lsn <= first_lsn && last_lsn <= g.last_lsn)
+                            || (i + 1 == num_gaps
+                                && is_tail_insert
+                                && g.end_digest == GENESIS_DIGEST
+                                && g.first_lsn <= first_lsn
+                                && first_lsn <= g.last_lsn
+                                && last_lsn > g.last_lsn)
+                    })
                     .ok_or_else(|| {
                         ArchiveError::RepairRejected(format!(
                             "candidate segment {first_lsn}..={last_lsn} does not match an existing segment or fit inside one gap"
@@ -773,6 +875,7 @@ impl Archive {
 
                 let touches_left = first_lsn == gap.first_lsn;
                 let touches_right = last_lsn == gap.last_lsn;
+                let covers_right = last_lsn >= gap.last_lsn;
                 let has_succ_anchor = insert_idx < self.manifest.segments.len()
                     && last_lsn.0.checked_add(1)
                         == Some(self.manifest.segments[insert_idx].first_lsn.0)
@@ -862,7 +965,7 @@ impl Archive {
                         end_digest: verified.header.prev_digest,
                     });
                 }
-                if !touches_right {
+                if !covers_right {
                     replacement_gaps.push(GapSpan {
                         first_lsn: Lsn(last_lsn.0 + 1),
                         last_lsn: gap.last_lsn,
