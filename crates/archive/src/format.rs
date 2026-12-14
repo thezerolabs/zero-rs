@@ -50,13 +50,27 @@ pub const MAX_RECORD_BYTES: usize = 256 << 20;
 /// Magic bytes starting every manifest file (`ZRAMAN01`).
 pub const MANIFEST_MAGIC: [u8; 8] = *b"ZRAMAN01";
 
-/// Current on-disk manifest format version.
+/// Baseline on-disk manifest format version (no sealed manifest pages).
 pub const MANIFEST_VERSION: u32 = 1;
 
-/// Encoded length of a manifest header in bytes.
+/// Two-tier paged on-disk manifest format version (carries a 104-byte
+/// [`SealedPrefix`] summary in the header when `sealed.segment_count > 0`).
+pub const MANIFEST_VERSION_V2: u32 = 2;
+
+/// Encoded length of a v1 manifest header in bytes.
 pub const MANIFEST_HEADER_LEN: usize = 56;
 
-/// Encoded length of one segment entry inside a manifest in bytes.
+/// Encoded length of the [`SealedPrefix`] summary inside a v2 manifest header.
+pub const MANIFEST_SEALED_PREFIX_LEN: usize = 104;
+
+/// Encoded length of a v2 manifest header in bytes (`56 + 104`).
+pub const MANIFEST_V2_HEADER_LEN: usize = MANIFEST_HEADER_LEN + MANIFEST_SEALED_PREFIX_LEN;
+
+/// Maximum closed segments kept inline in `manifest.zrm` before spilling
+/// contiguous prefix batches into sealed `mpage-*.zrm` page files.
+pub const ACTIVE_MANIFEST_MAX_SEGMENTS: usize = 64;
+
+/// Encoded length of one segment entry inside a manifest or manifest page in bytes.
 pub const MANIFEST_SEGMENT_LEN: usize = 113;
 
 /// Encoded length of one gap span entry inside a manifest in bytes.
@@ -64,6 +78,36 @@ pub const MANIFEST_GAP_LEN: usize = 48;
 
 /// Encoded length of a manifest trailer (SHA-256 digest) in bytes.
 pub const MANIFEST_TRAILER_LEN: usize = 32;
+
+/// Magic bytes starting every sealed manifest page file (`ZRAMPG01`).
+pub const MANIFEST_PAGE_MAGIC: [u8; 8] = *b"ZRAMPG01";
+
+/// Current on-disk sealed manifest page format version.
+pub const MANIFEST_PAGE_VERSION: u32 = 1;
+
+/// Encoded length of a sealed manifest page header in bytes.
+pub const MANIFEST_PAGE_HEADER_LEN: usize = 152;
+
+/// Encoded length of a sealed manifest page trailer (SHA-256 digest) in bytes.
+pub const MANIFEST_PAGE_TRAILER_LEN: usize = 32;
+
+/// Maximum segment entries stored inside a single sealed `mpage-*.zrm` file.
+pub const MANIFEST_PAGE_MAX_SEGMENTS: usize = 1_024;
+
+/// Maximum valid encoded sealed manifest page file length in bytes (`115,896` B).
+pub const MAX_MANIFEST_PAGE_BYTES: u64 = (MANIFEST_PAGE_HEADER_LEN as u64)
+    + (MANIFEST_PAGE_MAX_SEGMENTS as u64) * (MANIFEST_SEGMENT_LEN as u64)
+    + (MANIFEST_PAGE_TRAILER_LEN as u64);
+
+/// Prefix shared by sealed manifest page file names.
+pub const MANIFEST_PAGE_PREFIX: &str = "mpage-";
+
+/// Suffix of sealed manifest page files.
+pub const MANIFEST_PAGE_EXT: &str = ".zrm";
+
+/// Temporary staging file name written before atomically renaming a sealed
+/// manifest page file.
+pub const MANIFEST_PAGE_TMP: &str = "mpage.tmp";
 
 /// Manifest segment entry flag bit indicating the `.zra` file is stored locally.
 pub const FLAG_LOCAL: u8 = 0x01;
@@ -74,16 +118,18 @@ pub const FLAG_VERIFIED_REMOTE: u8 = 0x02;
 
 const FLAG_KNOWN_MASK: u8 = FLAG_LOCAL | FLAG_VERIFIED_REMOTE;
 
-/// Hard upper bound on segment entries accepted by [`decode_manifest`] and
-/// [`encode_manifest`] to bound memory allocation on untrusted inputs.
+/// Hard upper bound on inline segment entries accepted in a single
+/// `manifest.zrm` by [`decode_manifest`] and [`encode_manifest`] to bound
+/// memory allocation on untrusted inputs (while still decoding legacy `0.3.1`
+/// v1 manifests up to `1,000,000` inline entries for automatic paged upgrade).
 pub const MAX_MANIFEST_SEGMENTS: usize = 1_000_000;
 
 /// Hard upper bound on gap span entries accepted by [`decode_manifest`] and
 /// [`encode_manifest`] to bound memory allocation on untrusted inputs.
 pub const MAX_MANIFEST_GAPS: usize = 100_000;
 
-/// Maximum valid encoded manifest file length in bytes.
-pub const MAX_MANIFEST_BYTES: u64 = (MANIFEST_HEADER_LEN as u64)
+/// Maximum valid encoded `manifest.zrm` file length in bytes.
+pub const MAX_MANIFEST_BYTES: u64 = (MANIFEST_V2_HEADER_LEN as u64)
     + (MAX_MANIFEST_SEGMENTS as u64) * (MANIFEST_SEGMENT_LEN as u64)
     + (MAX_MANIFEST_GAPS as u64) * (MANIFEST_GAP_LEN as u64)
     + (MANIFEST_TRAILER_LEN as u64);
@@ -120,6 +166,37 @@ pub fn segment_file_name(first_lsn: Lsn) -> String {
 /// Returns the canonical staging file name for `first_lsn`.
 pub fn part_file_name(first_lsn: Lsn) -> String {
     format!("{SEGMENT_PREFIX}{:020}{PART_EXT}", first_lsn.0)
+}
+
+/// Returns the canonical sealed manifest page file name covering
+/// `[first_lsn, last_lsn]`.
+pub fn manifest_page_file_name(first_lsn: Lsn, last_lsn: Lsn) -> String {
+    format!(
+        "{MANIFEST_PAGE_PREFIX}{:020}-{:020}{MANIFEST_PAGE_EXT}",
+        first_lsn.0, last_lsn.0
+    )
+}
+
+/// Parses a canonical sealed manifest page file name
+/// (`mpage-<first_lsn:020>-<last_lsn:020>.zrm`), returning `(first_lsn, last_lsn)`.
+pub fn parse_manifest_page_file_name(name: &str) -> Option<(Lsn, Lsn)> {
+    let rest = name
+        .strip_prefix(MANIFEST_PAGE_PREFIX)?
+        .strip_suffix(MANIFEST_PAGE_EXT)?;
+    let (first_str, last_str) = rest.split_once('-')?;
+    if first_str.len() != 20
+        || last_str.len() != 20
+        || !first_str.bytes().all(|b| b.is_ascii_digit())
+        || !last_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let first = first_str.parse::<u64>().ok()?;
+    let last = last_str.parse::<u64>().ok()?;
+    if first == 0 || last < first {
+        return None;
+    }
+    Some((Lsn(first), Lsn(last)))
 }
 
 /// Formats a 32-byte SHA-256 digest as 64 lowercase hexadecimal ASCII characters.
@@ -296,6 +373,72 @@ pub struct GapSpan {
     pub end_digest: Digest,
 }
 
+/// Summary of the contiguous gap-free prefix of closed segments spilled out of
+/// `manifest.zrm` into sealed `mpage-*.zrm` page files.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SealedPrefix {
+    /// Total number of closed segments stored across all sealed manifest pages.
+    pub segment_count: u64,
+    /// Total number of sealed manifest page files (`mpage-*.zrm`).
+    pub page_count: u64,
+    /// Inclusive `last_lsn` of the newest segment in the sealed prefix
+    /// ([`Lsn::ZERO`] when `segment_count == 0`).
+    pub last_lsn: Lsn,
+    /// SHA-256 digest of the newest segment in the sealed prefix
+    /// ([`GENESIS_DIGEST`] when `segment_count == 0`).
+    pub last_digest: Digest,
+    /// Total encoded byte size of sealed-prefix segments currently marked
+    /// `local == true`.
+    pub local_bytes: u64,
+    /// `first_lsn` of the newest (tail) sealed manifest page ([`Lsn::ZERO`]
+    /// when `segment_count == 0`).
+    pub head_page_first_lsn: Lsn,
+    /// Immutable `chain_digest` of the newest (tail) sealed manifest page
+    /// ([`GENESIS_DIGEST`] when `segment_count == 0`).
+    pub head_page_chain_digest: Digest,
+}
+
+/// One sealed manifest page (`mpage-<first_lsn:020>-<last_lsn:020>.zrm`)
+/// holding up to [`MANIFEST_PAGE_MAX_SEGMENTS`] contiguous closed segments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManifestPage {
+    /// Partition identifier this page belongs to.
+    pub partition: PartitionId,
+    /// Group life (incarnation) identifier (`0` when unused).
+    pub incarnation: u64,
+    /// First record [`Lsn`] of `segments[0]`.
+    pub first_lsn: Lsn,
+    /// Last record [`Lsn`] of `segments[segments.len() - 1]`.
+    pub last_lsn: Lsn,
+    /// `first_lsn` of the immediately preceding sealed page, or [`Lsn::ZERO`]
+    /// for the genesis page starting at `Lsn(1)`.
+    pub prev_page_first_lsn: Lsn,
+    /// Immutable `chain_digest` of the immediately preceding sealed page, or
+    /// [`GENESIS_DIGEST`] for the genesis page starting at `Lsn(1)`.
+    pub prev_page_chain_digest: Digest,
+    /// SHA-256 digest of the segment immediately preceding `segments[0]`, or
+    /// [`GENESIS_DIGEST`] when `first_lsn == Lsn(1)`.
+    pub prev_segment_digest: Digest,
+    /// Immutable SHA-256 chain digest over the page identity, predecessor page
+    /// chain link, and the 112 immutable bytes (excluding mutable presence
+    /// flags) of every segment entry in [`segments`](Self::segments).
+    pub chain_digest: Digest,
+    /// Contiguous closed segments (`1..=MANIFEST_PAGE_MAX_SEGMENTS`), strictly
+    /// ascending by [`SegmentMeta::first_lsn`].
+    pub segments: Vec<SegmentMeta>,
+}
+
+impl ManifestPage {
+    /// Returns the total encoded byte count of segments in this page marked
+    /// `local == true` (saturating on overflow).
+    pub fn local_bytes(&self) -> u64 {
+        self.segments
+            .iter()
+            .filter(|seg| seg.local)
+            .fold(0u64, |acc, seg| acc.saturating_add(seg.byte_len))
+    }
+}
+
 /// Partition archive manifest stored atomically in `manifest.zrm`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Manifest {
@@ -307,10 +450,15 @@ pub struct Manifest {
     pub cut_policy: CutPolicy,
     /// Monotonically increasing durable manifest update counter.
     pub generation: u64,
-    /// Closed segments, strictly ascending by [`SegmentMeta::first_lsn`].
+    /// Summary of any contiguous gap-free prefix spilled into sealed
+    /// `mpage-*.zrm` page files (`SealedPrefix::default()` when all segments
+    /// live inline in [`segments`](Self::segments)).
+    pub sealed: SealedPrefix,
+    /// Active tail closed segments after [`sealed`](Self::sealed), strictly
+    /// ascending by [`SegmentMeta::first_lsn`].
     pub segments: Vec<SegmentMeta>,
     /// Unfilled gap spans, strictly ascending by [`GapSpan::first_lsn`] and
-    /// disjoint from [`segments`](Self::segments).
+    /// disjoint from [`sealed`](Self::sealed) and [`segments`](Self::segments).
     pub gaps: Vec<GapSpan>,
 }
 
@@ -322,9 +470,18 @@ impl Manifest {
             incarnation,
             cut_policy,
             generation: 0,
+            sealed: SealedPrefix::default(),
             segments: Vec::new(),
             gaps: Vec::new(),
         }
+    }
+
+    /// Returns the total number of closed segments tracked across both sealed
+    /// `mpage-*.zrm` pages and inline [`segments`](Self::segments).
+    pub fn total_segment_count(&self) -> u64 {
+        self.sealed
+            .segment_count
+            .saturating_add(self.segments.len() as u64)
     }
 
     /// Returns `true` if there are no gaps and every closed segment is either
@@ -337,19 +494,25 @@ impl Manifest {
                 .all(|seg| seg.local || seg.verified_remote)
     }
 
-    /// Returns the total encoded byte count of all closed segments marked
-    /// `local == true` (saturating on overflow).
+    /// Returns the total encoded byte count of all closed segments (across
+    /// sealed pages and inline tail segments) marked `local == true`
+    /// (saturating on overflow).
     pub fn local_bytes(&self) -> u64 {
         self.segments
             .iter()
             .filter(|seg| seg.local)
-            .fold(0u64, |acc, seg| acc.saturating_add(seg.byte_len))
+            .fold(self.sealed.local_bytes, |acc, seg| {
+                acc.saturating_add(seg.byte_len)
+            })
     }
 
     /// Returns the highest [`Lsn`] covered by either a closed segment or a
     /// recorded gap, or [`Lsn::ZERO`] when empty.
     pub fn highest_lsn(&self) -> Lsn {
-        let seg_last = self.segments.last().map_or(Lsn::ZERO, |s| s.last_lsn);
+        let seg_last = self
+            .segments
+            .last()
+            .map_or(self.sealed.last_lsn, |s| s.last_lsn);
         let gap_last = self.gaps.last().map_or(Lsn::ZERO, |g| g.last_lsn);
         seg_last.max(gap_last)
     }
@@ -357,13 +520,17 @@ impl Manifest {
     /// Returns the `prev_digest` that the next contiguous segment starting
     /// after [`highest_lsn`](Self::highest_lsn) must carry.
     pub fn next_prev_digest(&self) -> Digest {
-        match (self.segments.last(), self.gaps.last()) {
-            (None, None) => GENESIS_DIGEST,
-            (Some(seg), None) => seg.digest,
-            (None, Some(gap)) => gap.end_digest,
-            (Some(seg), Some(gap)) => {
-                if seg.last_lsn > gap.last_lsn {
-                    seg.digest
+        let (seg_last, seg_digest) = self
+            .segments
+            .last()
+            .map_or((self.sealed.last_lsn, self.sealed.last_digest), |s| {
+                (s.last_lsn, s.digest)
+            });
+        match self.gaps.last() {
+            None => seg_digest,
+            Some(gap) => {
+                if seg_last > gap.last_lsn {
+                    seg_digest
                 } else {
                     gap.end_digest
                 }
@@ -374,12 +541,13 @@ impl Manifest {
     /// Returns `true` when the highest-LSN entry in the manifest is a
     /// [`GapSpan`] whose `end_digest` is unknown ([`GENESIS_DIGEST`]).
     pub fn has_trailing_unknown_gap(&self) -> bool {
-        match (self.segments.last(), self.gaps.last()) {
-            (_, None) => false,
-            (None, Some(gap)) => gap.end_digest == GENESIS_DIGEST,
-            (Some(seg), Some(gap)) => {
-                gap.last_lsn > seg.last_lsn && gap.end_digest == GENESIS_DIGEST
-            }
+        let seg_last = self
+            .segments
+            .last()
+            .map_or(self.sealed.last_lsn, |s| s.last_lsn);
+        match self.gaps.last() {
+            None => false,
+            Some(gap) => gap.last_lsn > seg_last && gap.end_digest == GENESIS_DIGEST,
         }
     }
 }
@@ -868,12 +1036,25 @@ pub(crate) fn stream_verified_file_records(
     Ok(delivered)
 }
 
-/// Validates and encodes `manifest` into its SHA-256-checked wire format.
+/// Validates and encodes `manifest` into its canonical SHA-256-checked wire
+/// format (`version = 1` when `manifest.sealed.segment_count == 0`,
+/// `version = 2` when `manifest.sealed.segment_count > 0`).
 pub fn encode_manifest(manifest: &Manifest) -> Result<Vec<u8>, ArchiveError> {
     validate_manifest(manifest)?;
+    let has_sealed = manifest.sealed.segment_count > 0;
+    let version = if has_sealed {
+        MANIFEST_VERSION_V2
+    } else {
+        MANIFEST_VERSION
+    };
+    let header_len = if has_sealed {
+        MANIFEST_V2_HEADER_LEN
+    } else {
+        MANIFEST_HEADER_LEN
+    };
     let seg_count = manifest.segments.len();
     let gap_count = manifest.gaps.len();
-    let total_len = manifest_encoded_len(seg_count, gap_count)?;
+    let total_len = manifest_encoded_len_with_header(header_len, seg_count, gap_count)?;
     let seg_count_u32 = u32::try_from(seg_count)
         .map_err(|_| ArchiveError::Corrupt("manifest segment_count exceeds u32".into()))?;
     let gap_count_u32 = u32::try_from(gap_count)
@@ -881,7 +1062,7 @@ pub fn encode_manifest(manifest: &Manifest) -> Result<Vec<u8>, ArchiveError> {
 
     let mut out = Vec::with_capacity(total_len);
     out.extend_from_slice(&MANIFEST_MAGIC);
-    out.extend_from_slice(&MANIFEST_VERSION.to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(&manifest.partition.to_le_bytes());
     out.extend_from_slice(&manifest.incarnation.to_le_bytes());
     out.extend_from_slice(&manifest.cut_policy.max_segment_bytes.to_le_bytes());
@@ -890,16 +1071,18 @@ pub fn encode_manifest(manifest: &Manifest) -> Result<Vec<u8>, ArchiveError> {
     out.extend_from_slice(&gap_count_u32.to_le_bytes());
     out.extend_from_slice(&manifest.generation.to_le_bytes());
 
+    if has_sealed {
+        out.extend_from_slice(&manifest.sealed.segment_count.to_le_bytes());
+        out.extend_from_slice(&manifest.sealed.page_count.to_le_bytes());
+        out.extend_from_slice(&manifest.sealed.last_lsn.0.to_le_bytes());
+        out.extend_from_slice(&manifest.sealed.last_digest);
+        out.extend_from_slice(&manifest.sealed.local_bytes.to_le_bytes());
+        out.extend_from_slice(&manifest.sealed.head_page_first_lsn.0.to_le_bytes());
+        out.extend_from_slice(&manifest.sealed.head_page_chain_digest);
+    }
+
     for seg in &manifest.segments {
-        out.extend_from_slice(&seg.first_lsn.0.to_le_bytes());
-        out.extend_from_slice(&seg.last_lsn.0.to_le_bytes());
-        out.extend_from_slice(&seg.record_count.to_le_bytes());
-        out.extend_from_slice(&seg.byte_len.to_le_bytes());
-        out.extend_from_slice(&seg.first_timestamp.0.to_le_bytes());
-        out.extend_from_slice(&seg.last_timestamp.0.to_le_bytes());
-        out.extend_from_slice(&seg.prev_digest);
-        out.extend_from_slice(&seg.digest);
-        out.push(seg.flags());
+        encode_segment_meta_into(&mut out, seg);
     }
 
     for gap in &manifest.gaps {
@@ -914,7 +1097,8 @@ pub fn encode_manifest(manifest: &Manifest) -> Result<Vec<u8>, ArchiveError> {
 }
 
 /// Decodes and validates a manifest from untrusted bytes, checking the SHA-256
-/// digest and bounds before allocating entry vectors.
+/// digest, canonical v1/v2 version rule, and bounds before allocating entry
+/// vectors.
 pub fn decode_manifest(bytes: &[u8]) -> Result<Manifest, ArchiveError> {
     let min_len = MANIFEST_HEADER_LEN + MANIFEST_TRAILER_LEN;
     if bytes.len() < min_len {
@@ -927,9 +1111,20 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<Manifest, ArchiveError> {
         return Err(ArchiveError::Corrupt("invalid manifest magic".into()));
     }
     let version = read_u32_le(bytes, 8)?;
-    if version != MANIFEST_VERSION {
+    let header_len = match version {
+        MANIFEST_VERSION => MANIFEST_HEADER_LEN,
+        MANIFEST_VERSION_V2 => MANIFEST_V2_HEADER_LEN,
+        _ => {
+            return Err(ArchiveError::Corrupt(format!(
+                "unsupported manifest version {version}"
+            )));
+        }
+    };
+    if bytes.len() < header_len + MANIFEST_TRAILER_LEN {
         return Err(ArchiveError::Corrupt(format!(
-            "unsupported manifest version {version}"
+            "manifest v{version} length {} is smaller than minimum {}",
+            bytes.len(),
+            header_len + MANIFEST_TRAILER_LEN
         )));
     }
     let partition = read_u32_le(bytes, 12)?;
@@ -957,7 +1152,7 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<Manifest, ArchiveError> {
             "manifest gap_count {gap_count} exceeds limit {MAX_MANIFEST_GAPS}"
         )));
     }
-    let expected_len = manifest_encoded_len(seg_count, gap_count)?;
+    let expected_len = manifest_encoded_len_with_header(header_len, seg_count, gap_count)?;
     if bytes.len() != expected_len {
         return Err(ArchiveError::Corrupt(format!(
             "manifest length {} != expected {expected_len}",
@@ -976,35 +1171,30 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<Manifest, ArchiveError> {
         )));
     }
 
-    let mut pos = MANIFEST_HEADER_LEN;
+    let sealed = if version == MANIFEST_VERSION_V2 {
+        let s = SealedPrefix {
+            segment_count: read_u64_le(bytes, 56)?,
+            page_count: read_u64_le(bytes, 64)?,
+            last_lsn: Lsn(read_u64_le(bytes, 72)?),
+            last_digest: read_digest(bytes, 80)?,
+            local_bytes: read_u64_le(bytes, 112)?,
+            head_page_first_lsn: Lsn(read_u64_le(bytes, 120)?),
+            head_page_chain_digest: read_digest(bytes, 128)?,
+        };
+        if s.segment_count == 0 {
+            return Err(ArchiveError::Corrupt(
+                "manifest v2 requires non-zero sealed segment_count".into(),
+            ));
+        }
+        s
+    } else {
+        SealedPrefix::default()
+    };
+
+    let mut pos = header_len;
     let mut segments = Vec::with_capacity(seg_count);
     for _ in 0..seg_count {
-        let first_lsn = Lsn(read_u64_le(bytes, pos)?);
-        let last_lsn = Lsn(read_u64_le(bytes, pos + 8)?);
-        let record_count = read_u64_le(bytes, pos + 16)?;
-        let byte_len = read_u64_le(bytes, pos + 24)?;
-        let first_timestamp = Timestamp(read_u64_le(bytes, pos + 32)?);
-        let last_timestamp = Timestamp(read_u64_le(bytes, pos + 40)?);
-        let prev_digest = read_digest(bytes, pos + 48)?;
-        let digest = read_digest(bytes, pos + 80)?;
-        let flags = bytes[pos + 112];
-        if flags & !FLAG_KNOWN_MASK != 0 {
-            return Err(ArchiveError::Corrupt(format!(
-                "manifest segment entry at LSN {first_lsn} has reserved flag bits {flags:#04x}"
-            )));
-        }
-        segments.push(SegmentMeta {
-            first_lsn,
-            last_lsn,
-            record_count,
-            byte_len,
-            first_timestamp,
-            last_timestamp,
-            prev_digest,
-            digest,
-            local: flags & FLAG_LOCAL != 0,
-            verified_remote: flags & FLAG_VERIFIED_REMOTE != 0,
-        });
+        segments.push(decode_segment_meta_at(bytes, pos)?);
         pos += MANIFEST_SEGMENT_LEN;
     }
 
@@ -1029,6 +1219,7 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<Manifest, ArchiveError> {
             max_segment_age_ns,
         },
         generation,
+        sealed,
         segments,
         gaps,
     };
@@ -1036,8 +1227,341 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<Manifest, ArchiveError> {
     Ok(manifest)
 }
 
+/// Computes the immutable `chain_digest` for a [`ManifestPage`], hashing the
+/// page identity, predecessor page chain link, and the 112 immutable bytes
+/// (`0..112`, excluding mutable presence flags) of every segment entry.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_manifest_page_chain_digest(
+    partition: PartitionId,
+    incarnation: u64,
+    first_lsn: Lsn,
+    last_lsn: Lsn,
+    prev_page_first_lsn: Lsn,
+    prev_page_chain_digest: &Digest,
+    prev_segment_digest: &Digest,
+    segments: &[SegmentMeta],
+) -> Digest {
+    let mut hasher = Sha256::new();
+    hasher.update(b"ZRAMPG01-CHAIN");
+    hasher.update(MANIFEST_PAGE_VERSION.to_le_bytes());
+    hasher.update(partition.to_le_bytes());
+    hasher.update(incarnation.to_le_bytes());
+    hasher.update(first_lsn.0.to_le_bytes());
+    hasher.update(last_lsn.0.to_le_bytes());
+    let count_u32 = u32::try_from(segments.len()).unwrap_or(u32::MAX);
+    hasher.update(count_u32.to_le_bytes());
+    hasher.update(prev_page_first_lsn.0.to_le_bytes());
+    hasher.update(prev_page_chain_digest);
+    hasher.update(prev_segment_digest);
+    for seg in segments {
+        hasher.update(seg.first_lsn.0.to_le_bytes());
+        hasher.update(seg.last_lsn.0.to_le_bytes());
+        hasher.update(seg.record_count.to_le_bytes());
+        hasher.update(seg.byte_len.to_le_bytes());
+        hasher.update(seg.first_timestamp.0.to_le_bytes());
+        hasher.update(seg.last_timestamp.0.to_le_bytes());
+        hasher.update(seg.prev_digest);
+        hasher.update(seg.digest);
+    }
+    hasher.finalize().into()
+}
+
+/// Validates and encodes a [`ManifestPage`] into its SHA-256-checked wire format.
+pub fn encode_manifest_page(page: &ManifestPage) -> Result<Vec<u8>, ArchiveError> {
+    validate_manifest_page(page)?;
+    let seg_count = page.segments.len();
+    let total_len = manifest_page_encoded_len(seg_count)?;
+    let seg_count_u32 = u32::try_from(seg_count)
+        .map_err(|_| ArchiveError::Corrupt("manifest page segment_count exceeds u32".into()))?;
+
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&MANIFEST_PAGE_MAGIC);
+    out.extend_from_slice(&MANIFEST_PAGE_VERSION.to_le_bytes());
+    out.extend_from_slice(&page.partition.to_le_bytes());
+    out.extend_from_slice(&page.incarnation.to_le_bytes());
+    out.extend_from_slice(&page.first_lsn.0.to_le_bytes());
+    out.extend_from_slice(&page.last_lsn.0.to_le_bytes());
+    out.extend_from_slice(&seg_count_u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // reserved = 0
+    out.extend_from_slice(&page.prev_page_first_lsn.0.to_le_bytes());
+    out.extend_from_slice(&page.prev_page_chain_digest);
+    out.extend_from_slice(&page.prev_segment_digest);
+    out.extend_from_slice(&page.chain_digest);
+
+    for seg in &page.segments {
+        encode_segment_meta_into(&mut out, seg);
+    }
+
+    let file_digest: Digest = Sha256::digest(&out).into();
+    out.extend_from_slice(&file_digest);
+    Ok(out)
+}
+
+/// Decodes and validates a [`ManifestPage`] from untrusted bytes, checking the
+/// full file SHA-256 digest, immutable `chain_digest`, bounds, and segment
+/// contiguity before returning.
+pub fn decode_manifest_page(bytes: &[u8]) -> Result<ManifestPage, ArchiveError> {
+    let min_len = MANIFEST_PAGE_HEADER_LEN + MANIFEST_SEGMENT_LEN + MANIFEST_PAGE_TRAILER_LEN;
+    if bytes.len() < min_len {
+        return Err(ArchiveError::Corrupt(format!(
+            "manifest page length {} is smaller than minimum {min_len}",
+            bytes.len()
+        )));
+    }
+    if (bytes.len() as u64) > MAX_MANIFEST_PAGE_BYTES {
+        return Err(ArchiveError::Corrupt(format!(
+            "manifest page length {} exceeds limit {MAX_MANIFEST_PAGE_BYTES}",
+            bytes.len()
+        )));
+    }
+    if bytes[0..8] != MANIFEST_PAGE_MAGIC {
+        return Err(ArchiveError::Corrupt("invalid manifest page magic".into()));
+    }
+    let version = read_u32_le(bytes, 8)?;
+    if version != MANIFEST_PAGE_VERSION {
+        return Err(ArchiveError::Corrupt(format!(
+            "unsupported manifest page version {version}"
+        )));
+    }
+    let partition = read_u32_le(bytes, 12)?;
+    let incarnation = read_u64_le(bytes, 16)?;
+    let first_lsn = Lsn(read_u64_le(bytes, 24)?);
+    let last_lsn = Lsn(read_u64_le(bytes, 32)?);
+    let seg_count = usize::try_from(read_u32_le(bytes, 40)?)
+        .map_err(|_| ArchiveError::Corrupt("manifest page segment_count exceeds usize".into()))?;
+    let reserved = read_u32_le(bytes, 44)?;
+    if reserved != 0 {
+        return Err(ArchiveError::Corrupt(format!(
+            "manifest page has non-zero reserved header field {reserved:#010x}"
+        )));
+    }
+    if seg_count == 0 || seg_count > MANIFEST_PAGE_MAX_SEGMENTS {
+        return Err(ArchiveError::Corrupt(format!(
+            "manifest page segment_count {seg_count} outside 1..={MANIFEST_PAGE_MAX_SEGMENTS}"
+        )));
+    }
+    let expected_len = manifest_page_encoded_len(seg_count)?;
+    if bytes.len() != expected_len {
+        return Err(ArchiveError::Corrupt(format!(
+            "manifest page length {} != expected {expected_len}",
+            bytes.len()
+        )));
+    }
+
+    let body_end = bytes.len() - MANIFEST_PAGE_TRAILER_LEN;
+    let stored_digest = read_digest(bytes, body_end)?;
+    let computed: Digest = Sha256::digest(&bytes[..body_end]).into();
+    if computed != stored_digest {
+        return Err(ArchiveError::Corrupt(format!(
+            "manifest page digest mismatch: expected {}, got {}",
+            hex_digest(&stored_digest),
+            hex_digest(&computed)
+        )));
+    }
+
+    let prev_page_first_lsn = Lsn(read_u64_le(bytes, 48)?);
+    let prev_page_chain_digest = read_digest(bytes, 56)?;
+    let prev_segment_digest = read_digest(bytes, 88)?;
+    let chain_digest = read_digest(bytes, 120)?;
+
+    let mut pos = MANIFEST_PAGE_HEADER_LEN;
+    let mut segments = Vec::with_capacity(seg_count);
+    for _ in 0..seg_count {
+        segments.push(decode_segment_meta_at(bytes, pos)?);
+        pos += MANIFEST_SEGMENT_LEN;
+    }
+
+    let page = ManifestPage {
+        partition,
+        incarnation,
+        first_lsn,
+        last_lsn,
+        prev_page_first_lsn,
+        prev_page_chain_digest,
+        prev_segment_digest,
+        chain_digest,
+        segments,
+    };
+    validate_manifest_page(&page)?;
+    Ok(page)
+}
+
+fn encode_segment_meta_into(out: &mut Vec<u8>, seg: &SegmentMeta) {
+    out.extend_from_slice(&seg.first_lsn.0.to_le_bytes());
+    out.extend_from_slice(&seg.last_lsn.0.to_le_bytes());
+    out.extend_from_slice(&seg.record_count.to_le_bytes());
+    out.extend_from_slice(&seg.byte_len.to_le_bytes());
+    out.extend_from_slice(&seg.first_timestamp.0.to_le_bytes());
+    out.extend_from_slice(&seg.last_timestamp.0.to_le_bytes());
+    out.extend_from_slice(&seg.prev_digest);
+    out.extend_from_slice(&seg.digest);
+    out.push(seg.flags());
+}
+
+fn decode_segment_meta_at(bytes: &[u8], pos: usize) -> Result<SegmentMeta, ArchiveError> {
+    let first_lsn = Lsn(read_u64_le(bytes, pos)?);
+    let last_lsn = Lsn(read_u64_le(bytes, pos + 8)?);
+    let record_count = read_u64_le(bytes, pos + 16)?;
+    let byte_len = read_u64_le(bytes, pos + 24)?;
+    let first_timestamp = Timestamp(read_u64_le(bytes, pos + 32)?);
+    let last_timestamp = Timestamp(read_u64_le(bytes, pos + 40)?);
+    let prev_digest = read_digest(bytes, pos + 48)?;
+    let digest = read_digest(bytes, pos + 80)?;
+    let flags = bytes[pos + 112];
+    if flags & !FLAG_KNOWN_MASK != 0 {
+        return Err(ArchiveError::Corrupt(format!(
+            "manifest segment entry at LSN {first_lsn} has reserved flag bits {flags:#04x}"
+        )));
+    }
+    Ok(SegmentMeta {
+        first_lsn,
+        last_lsn,
+        record_count,
+        byte_len,
+        first_timestamp,
+        last_timestamp,
+        prev_digest,
+        digest,
+        local: flags & FLAG_LOCAL != 0,
+        verified_remote: flags & FLAG_VERIFIED_REMOTE != 0,
+    })
+}
+
+fn validate_segment_meta(seg: &SegmentMeta) -> Result<(), ArchiveError> {
+    if seg.first_lsn == Lsn::ZERO {
+        return Err(ArchiveError::Corrupt(
+            "manifest segment first_lsn is zero".into(),
+        ));
+    }
+    if seg.record_count == 0 {
+        return Err(ArchiveError::Corrupt(format!(
+            "manifest segment at LSN {} has zero record_count",
+            seg.first_lsn
+        )));
+    }
+    let expected_last = seg
+        .first_lsn
+        .0
+        .checked_add(seg.record_count - 1)
+        .ok_or_else(|| ArchiveError::Corrupt("manifest segment last_lsn overflows u64".into()))?;
+    if seg.last_lsn.0 != expected_last {
+        return Err(ArchiveError::Corrupt(format!(
+            "manifest segment at LSN {} has last_lsn {} != expected {expected_last}",
+            seg.first_lsn, seg.last_lsn
+        )));
+    }
+    let min_bytes = seg
+        .record_count
+        .checked_mul(RECORD_HEADER_LEN as u64)
+        .and_then(|n| n.checked_add(SEGMENT_OVERHEAD_LEN as u64))
+        .ok_or_else(|| {
+            ArchiveError::Corrupt("manifest segment minimum byte_len overflows u64".into())
+        })?;
+    if seg.byte_len < min_bytes {
+        return Err(ArchiveError::Corrupt(format!(
+            "manifest segment at LSN {} byte_len {} < minimum {min_bytes}",
+            seg.first_lsn, seg.byte_len
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_manifest_page(page: &ManifestPage) -> Result<(), ArchiveError> {
+    if page.segments.is_empty() || page.segments.len() > MANIFEST_PAGE_MAX_SEGMENTS {
+        return Err(ArchiveError::Corrupt(format!(
+            "manifest page segment_count {} outside 1..={MANIFEST_PAGE_MAX_SEGMENTS}",
+            page.segments.len()
+        )));
+    }
+    for seg in &page.segments {
+        validate_segment_meta(seg)?;
+    }
+    let first = page.segments[0];
+    let last = page.segments[page.segments.len() - 1];
+    if page.first_lsn != first.first_lsn || page.last_lsn != last.last_lsn {
+        return Err(ArchiveError::Corrupt(format!(
+            "manifest page bounds {}..={} do not match segments {}..={}",
+            page.first_lsn, page.last_lsn, first.first_lsn, last.last_lsn
+        )));
+    }
+    if page.first_lsn == Lsn(1) {
+        if page.prev_page_first_lsn != Lsn::ZERO
+            || page.prev_page_chain_digest != GENESIS_DIGEST
+            || page.prev_segment_digest != GENESIS_DIGEST
+        {
+            return Err(ArchiveError::Corrupt(
+                "genesis manifest page must have zero predecessor links".into(),
+            ));
+        }
+    } else {
+        if page.prev_page_first_lsn == Lsn::ZERO || page.prev_page_first_lsn >= page.first_lsn {
+            return Err(ArchiveError::Corrupt(format!(
+                "manifest page at {} has invalid prev_page_first_lsn {}",
+                page.first_lsn, page.prev_page_first_lsn
+            )));
+        }
+        if page.prev_page_chain_digest == GENESIS_DIGEST
+            || page.prev_segment_digest == GENESIS_DIGEST
+        {
+            return Err(ArchiveError::Corrupt(
+                "non-genesis manifest page must carry non-zero predecessor digests".into(),
+            ));
+        }
+    }
+
+    let mut expected_prev_digest = page.prev_segment_digest;
+    let mut prev_last: Option<Lsn> = None;
+    for seg in &page.segments {
+        if let Some(last_lsn) = prev_last
+            && last_lsn.0.checked_add(1) != Some(seg.first_lsn.0)
+        {
+            return Err(ArchiveError::Corrupt(format!(
+                "manifest page segments non-contiguous between {last_lsn} and {}",
+                seg.first_lsn
+            )));
+        }
+        if seg.prev_digest != expected_prev_digest {
+            return Err(ArchiveError::Corrupt(format!(
+                "manifest page digest chain broken at segment LSN {}",
+                seg.first_lsn
+            )));
+        }
+        if seg.digest == GENESIS_DIGEST {
+            return Err(ArchiveError::Corrupt(format!(
+                "manifest page segment at LSN {} has zero digest",
+                seg.first_lsn
+            )));
+        }
+        prev_last = Some(seg.last_lsn);
+        expected_prev_digest = seg.digest;
+    }
+
+    if page.chain_digest == GENESIS_DIGEST {
+        return Err(ArchiveError::Corrupt(
+            "manifest page chain_digest is zero".into(),
+        ));
+    }
+    let expected_chain = compute_manifest_page_chain_digest(
+        page.partition,
+        page.incarnation,
+        page.first_lsn,
+        page.last_lsn,
+        page.prev_page_first_lsn,
+        &page.prev_page_chain_digest,
+        &page.prev_segment_digest,
+        &page.segments,
+    );
+    if page.chain_digest != expected_chain {
+        return Err(ArchiveError::Corrupt(format!(
+            "manifest page chain_digest mismatch at LSN {}",
+            page.first_lsn
+        )));
+    }
+    Ok(())
+}
+
 /// Validates ordering, contiguity, bounds, and SHA-256 chain continuity across
-/// a manifest's segment and gap tables.
+/// a manifest's sealed prefix, segment table, and gap table.
 pub(crate) fn validate_manifest(manifest: &Manifest) -> Result<(), ArchiveError> {
     if manifest.cut_policy.max_segment_bytes == 0 {
         return Err(ArchiveError::Corrupt(
@@ -1057,44 +1581,77 @@ pub(crate) fn validate_manifest(manifest: &Manifest) -> Result<(), ArchiveError>
         )));
     }
 
-    for seg in &manifest.segments {
-        if seg.first_lsn == Lsn::ZERO {
+    let sealed = &manifest.sealed;
+    if sealed.segment_count == 0 {
+        if *sealed != SealedPrefix::default() {
             return Err(ArchiveError::Corrupt(
-                "manifest segment first_lsn is zero".into(),
+                "manifest with zero sealed segments has non-zero sealed prefix fields".into(),
             ));
         }
-        if seg.record_count == 0 {
+    } else {
+        if sealed.page_count == 0 || sealed.page_count > sealed.segment_count {
             return Err(ArchiveError::Corrupt(format!(
-                "manifest segment at LSN {} has zero record_count",
-                seg.first_lsn
+                "manifest sealed page_count {} invalid for segment_count {}",
+                sealed.page_count, sealed.segment_count
             )));
         }
-        let expected_last = seg
-            .first_lsn
-            .0
-            .checked_add(seg.record_count - 1)
-            .ok_or_else(|| {
-                ArchiveError::Corrupt("manifest segment last_lsn overflows u64".into())
-            })?;
-        if seg.last_lsn.0 != expected_last {
+        if let Some(max_segs) = sealed
+            .page_count
+            .checked_mul(MANIFEST_PAGE_MAX_SEGMENTS as u64)
+            && sealed.segment_count > max_segs
+        {
             return Err(ArchiveError::Corrupt(format!(
-                "manifest segment at LSN {} has last_lsn {} != expected {expected_last}",
-                seg.first_lsn, seg.last_lsn
+                "manifest sealed segment_count {} exceeds capacity {} of {} page(s)",
+                sealed.segment_count, max_segs, sealed.page_count
             )));
         }
-        let min_bytes = seg
-            .record_count
-            .checked_mul(RECORD_HEADER_LEN as u64)
-            .and_then(|n| n.checked_add(SEGMENT_OVERHEAD_LEN as u64))
-            .ok_or_else(|| {
-                ArchiveError::Corrupt("manifest segment minimum byte_len overflows u64".into())
-            })?;
-        if seg.byte_len < min_bytes {
+        if sealed.last_lsn == Lsn::ZERO || sealed.last_lsn.0 < sealed.segment_count {
             return Err(ArchiveError::Corrupt(format!(
-                "manifest segment at LSN {} byte_len {} < minimum {min_bytes}",
-                seg.first_lsn, seg.byte_len
+                "manifest sealed last_lsn {} < segment_count {}",
+                sealed.last_lsn, sealed.segment_count
             )));
         }
+        if sealed.last_digest == GENESIS_DIGEST {
+            return Err(ArchiveError::Corrupt(
+                "manifest sealed last_digest is zero".into(),
+            ));
+        }
+        if sealed.head_page_first_lsn == Lsn::ZERO || sealed.head_page_first_lsn > sealed.last_lsn {
+            return Err(ArchiveError::Corrupt(format!(
+                "manifest sealed head_page_first_lsn {} outside 1..={}",
+                sealed.head_page_first_lsn, sealed.last_lsn
+            )));
+        }
+        if sealed.page_count == 1 && sealed.head_page_first_lsn != Lsn(1) {
+            return Err(ArchiveError::Corrupt(format!(
+                "manifest with 1 sealed page must start at LSN 1, found {}",
+                sealed.head_page_first_lsn
+            )));
+        }
+        if sealed.page_count > 1 && sealed.head_page_first_lsn.0 < sealed.page_count {
+            return Err(ArchiveError::Corrupt(format!(
+                "manifest sealed head_page_first_lsn {} < page_count {}",
+                sealed.head_page_first_lsn, sealed.page_count
+            )));
+        }
+        if sealed.head_page_chain_digest == GENESIS_DIGEST {
+            return Err(ArchiveError::Corrupt(
+                "manifest sealed head_page_chain_digest is zero".into(),
+            ));
+        }
+        if sealed
+            .segment_count
+            .checked_add(manifest.segments.len() as u64)
+            .is_none()
+        {
+            return Err(ArchiveError::Corrupt(
+                "manifest total segment count overflows u64".into(),
+            ));
+        }
+    }
+
+    for seg in &manifest.segments {
+        validate_segment_meta(seg)?;
     }
 
     for gap in &manifest.gaps {
@@ -1112,7 +1669,8 @@ pub(crate) fn validate_manifest(manifest: &Manifest) -> Result<(), ArchiveError>
     }
 
     // Two-pointer merge walk verifying strict ascending order, mutual
-    // disjointness, contiguous coverage from LSN 1, and digest chain links.
+    // disjointness, contiguous coverage from LSN 1 (or `sealed.last_lsn + 1`),
+    // and digest chain links.
     enum Prev {
         Segment { last: Lsn, digest: Digest },
         Gap { last: Lsn, end_digest: Digest },
@@ -1120,7 +1678,14 @@ pub(crate) fn validate_manifest(manifest: &Manifest) -> Result<(), ArchiveError>
 
     let mut si = 0usize;
     let mut gi = 0usize;
-    let mut prev: Option<Prev> = None;
+    let mut prev: Option<Prev> = if sealed.segment_count > 0 {
+        Some(Prev::Segment {
+            last: sealed.last_lsn,
+            digest: sealed.last_digest,
+        })
+    } else {
+        None
+    };
 
     while si < manifest.segments.len() || gi < manifest.gaps.len() {
         let take_seg = match (manifest.segments.get(si), manifest.gaps.get(gi)) {
@@ -1288,18 +1853,32 @@ pub(crate) fn read_exact_at(
     Ok(())
 }
 
-fn manifest_encoded_len(seg_count: usize, gap_count: usize) -> Result<usize, ArchiveError> {
+fn manifest_encoded_len_with_header(
+    header_len: usize,
+    seg_count: usize,
+    gap_count: usize,
+) -> Result<usize, ArchiveError> {
     let seg_bytes = seg_count
         .checked_mul(MANIFEST_SEGMENT_LEN)
         .ok_or_else(|| ArchiveError::Corrupt("manifest segment table size overflow".into()))?;
     let gap_bytes = gap_count
         .checked_mul(MANIFEST_GAP_LEN)
         .ok_or_else(|| ArchiveError::Corrupt("manifest gap table size overflow".into()))?;
-    MANIFEST_HEADER_LEN
+    header_len
         .checked_add(seg_bytes)
         .and_then(|n| n.checked_add(gap_bytes))
         .and_then(|n| n.checked_add(MANIFEST_TRAILER_LEN))
         .ok_or_else(|| ArchiveError::Corrupt("manifest total size overflow".into()))
+}
+
+fn manifest_page_encoded_len(seg_count: usize) -> Result<usize, ArchiveError> {
+    let seg_bytes = seg_count
+        .checked_mul(MANIFEST_SEGMENT_LEN)
+        .ok_or_else(|| ArchiveError::Corrupt("manifest page segment table size overflow".into()))?;
+    MANIFEST_PAGE_HEADER_LEN
+        .checked_add(seg_bytes)
+        .and_then(|n| n.checked_add(MANIFEST_PAGE_TRAILER_LEN))
+        .ok_or_else(|| ArchiveError::Corrupt("manifest page total size overflow".into()))
 }
 
 fn check_header_identity(

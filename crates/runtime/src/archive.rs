@@ -118,11 +118,19 @@ pub struct ArchiveFollowerConfig {
     /// oldest remote-verified local segments whenever usage reaches 80% until
     /// usage returns below 80%.
     pub auto_evict_below_degraded: bool,
+    /// When `true`, automatic periodic background scrubs verify evicted
+    /// remote-only objects against `SecondCopy` in addition to the manifest
+    /// page chain and local `.zra` files (default: `false`, so 7-day periodic
+    /// scrubs verify local segments and the full `mpage-*.zrm` chain without
+    /// re-downloading evicted remote history; explicit on-demand
+    /// `Runtime::archive_scrub_now` still verifies `SecondCopy` when present).
+    pub scrub_remote: bool,
 }
 
 impl ArchiveFollowerConfig {
     /// Builds a configuration with default 7-day scrub interval, 1 MiB peer
-    /// chunk size, 256 MiB repair segment cap, and automatic eviction at 80%.
+    /// chunk size, 256 MiB repair segment cap, automatic eviction at 80%, and
+    /// local-only periodic scrubs (`scrub_remote = false`).
     pub fn new(archive: ArchiveConfig, role: ArchiveRole) -> Self {
         ArchiveFollowerConfig {
             archive,
@@ -131,6 +139,7 @@ impl ArchiveFollowerConfig {
             peer_chunk_bytes: DEFAULT_ARCHIVE_CHUNK_BYTES,
             max_repair_segment_bytes: MAX_REPAIR_SEGMENT_BYTES,
             auto_evict_below_degraded: true,
+            scrub_remote: false,
         }
     }
 
@@ -156,6 +165,13 @@ impl ArchiveFollowerConfig {
     /// evicts oldest verified-remote segments while health is degraded or full.
     pub fn with_auto_evict_below_degraded(mut self, enable: bool) -> Self {
         self.auto_evict_below_degraded = enable;
+        self
+    }
+
+    /// Sets whether automatic periodic background scrubs download and verify
+    /// evicted remote-only segments from `SecondCopy` (default: `false`).
+    pub fn with_scrub_remote(mut self, enable: bool) -> Self {
+        self.scrub_remote = enable;
         self
     }
 
@@ -414,6 +430,8 @@ pub struct PartitionArchive {
     config: ArchiveFollowerConfig,
     durable_commit: Lsn,
     next_scrub_at_ns: Option<u64>,
+    unverified_cursor: Lsn,
+    evict_cursor: Lsn,
     repair_queue: VecDeque<PeerFetchTarget>,
     active_fetch: Option<ActivePeerFetch>,
     served_cache: Option<(Lsn, Digest, Bytes)>,
@@ -454,6 +472,8 @@ impl PartitionArchive {
             config,
             durable_commit,
             next_scrub_at_ns,
+            unverified_cursor: Lsn(1),
+            evict_cursor: Lsn(1),
             repair_queue: VecDeque::new(),
             active_fetch: None,
             served_cache: None,
@@ -847,21 +867,36 @@ impl PartitionArchive {
         &mut self,
         remote: &S,
     ) -> Result<usize, ArchiveError> {
-        let pending: Vec<SegmentMeta> = self
-            .archive
-            .manifest()
-            .segments
-            .iter()
-            .copied()
-            .filter(|seg| seg.local && !seg.verified_remote)
-            .collect();
+        let highest = self.archive.manifest().highest_lsn();
+        if self.unverified_cursor > highest {
+            return Ok(0);
+        }
+        let mut pending = Vec::new();
+        self.archive
+            .visit_segments_from(self.unverified_cursor, |seg| {
+                if seg.local && !seg.verified_remote {
+                    pending.push(seg);
+                }
+                Ok(true)
+            })?;
+        let after_highest = highest.0.checked_add(1).map_or(Lsn(u64::MAX), Lsn);
+        if pending.is_empty() {
+            self.unverified_cursor = after_highest;
+            return Ok(0);
+        }
         let mut uploaded = 0usize;
         let mut first_err: Option<ArchiveError> = None;
+        let mut earliest_remaining: Option<Lsn> = None;
         for meta in pending {
             match self.archive.copy_and_verify(meta.first_lsn, remote) {
                 Ok(_) => {
                     uploaded += 1;
                     self.stats.segments_uploaded = self.stats.segments_uploaded.saturating_add(1);
+                    self.evict_cursor = self.evict_cursor.min(meta.first_lsn);
+                    if earliest_remaining.is_none() {
+                        self.unverified_cursor =
+                            meta.last_lsn.0.checked_add(1).map_or(Lsn(u64::MAX), Lsn);
+                    }
                 }
                 Err(err) => {
                     if self.archive.is_stopped() {
@@ -891,15 +926,20 @@ impl PartitionArchive {
                             expected_digest: Some(meta.digest),
                             is_gap: false,
                         });
+                        if earliest_remaining.is_none() {
+                            earliest_remaining = Some(meta.first_lsn);
+                        }
                         if first_err.is_none() {
                             first_err = Some(err);
                         }
                         continue;
                     }
+                    self.unverified_cursor = earliest_remaining.unwrap_or(meta.first_lsn);
                     return Err(err);
                 }
             }
         }
+        self.unverified_cursor = earliest_remaining.unwrap_or(after_highest);
         if let Some(err) = first_err {
             return Err(err);
         }
@@ -910,17 +950,31 @@ impl PartitionArchive {
     /// verified in a second copy (`local && verified_remote`), persisting the
     /// manifest update before deleting the local `.zra` file.
     pub fn evict_oldest_verified(&mut self) -> Result<Option<(Lsn, u64)>, ArchiveError> {
-        let candidate = self
-            .archive
-            .manifest()
-            .segments
-            .iter()
-            .find(|seg| seg.local && seg.verified_remote)
-            .map(|seg| seg.first_lsn);
-        let Some(first_lsn) = candidate else {
+        let highest = self.archive.manifest().highest_lsn();
+        if self.evict_cursor > highest {
+            return Ok(None);
+        }
+        let mut candidate: Option<SegmentMeta> = None;
+        let mut first_unverified_local: Option<Lsn> = None;
+        self.archive.visit_segments_from(self.evict_cursor, |seg| {
+            if seg.local && seg.verified_remote {
+                candidate = Some(seg);
+                return Ok(false);
+            }
+            if seg.local && first_unverified_local.is_none() {
+                first_unverified_local = Some(seg.first_lsn);
+            }
+            Ok(true)
+        })?;
+        let Some(meta) = candidate else {
+            let after_highest = highest.0.checked_add(1).map_or(Lsn(u64::MAX), Lsn);
+            self.evict_cursor = first_unverified_local.unwrap_or(after_highest);
             return Ok(None);
         };
+        let first_lsn = meta.first_lsn;
         let freed = self.archive.evict_local(first_lsn)?;
+        let after_evicted = meta.last_lsn.0.checked_add(1).map_or(Lsn(u64::MAX), Lsn);
+        self.evict_cursor = first_unverified_local.unwrap_or(after_evicted);
         if self
             .served_cache
             .as_ref()
@@ -1138,18 +1192,13 @@ impl PartitionArchive {
                 | DamageKind::MissingRemote
                 | DamageKind::RemoteMismatch => self
                     .archive
-                    .manifest()
-                    .segments
-                    .binary_search_by_key(&span.first_lsn, |s| s.first_lsn)
+                    .find_segment_meta(span.first_lsn)
                     .ok()
-                    .map(|idx| {
-                        let meta = self.archive.manifest().segments[idx];
-                        PeerFetchTarget {
-                            first_lsn: meta.first_lsn,
-                            last_lsn: meta.last_lsn,
-                            expected_digest: Some(meta.digest),
-                            is_gap: false,
-                        }
+                    .map(|meta| PeerFetchTarget {
+                        first_lsn: meta.first_lsn,
+                        last_lsn: meta.last_lsn,
+                        expected_digest: Some(meta.digest),
+                        is_gap: false,
                     }),
                 // Gaps are already synced via `sync_gaps_counting`;
                 // unrecoverable or broken-chain spans stay in the report.
@@ -1657,6 +1706,7 @@ impl PartitionArchive {
                 self.active_fetch = None;
                 self.repair_stall = None;
                 self.durable_commit = self.durable_commit.max(meta.last_lsn);
+                self.note_repaired_segment_for_cursors(&meta);
                 if self
                     .served_cache
                     .as_ref()
@@ -1723,6 +1773,7 @@ impl PartitionArchive {
                     match self.archive.install_repaired_segment(&bytes, Some(digest)) {
                         Ok(meta) => {
                             installed = true;
+                            self.note_repaired_segment_for_cursors(&meta);
                             if self
                                 .served_cache
                                 .as_ref()
@@ -1761,6 +1812,7 @@ impl PartitionArchive {
                     match self.archive.install_repaired_segment(&bytes, Some(digest)) {
                         Ok(meta) => {
                             installed = true;
+                            self.note_repaired_segment_for_cursors(&meta);
                             if self
                                 .served_cache
                                 .as_ref()
@@ -1826,6 +1878,15 @@ impl PartitionArchive {
         }
     }
 
+    fn note_repaired_segment_for_cursors(&mut self, meta: &SegmentMeta) {
+        if meta.local && !meta.verified_remote {
+            self.unverified_cursor = self.unverified_cursor.min(meta.first_lsn);
+        }
+        if meta.local && meta.verified_remote {
+            self.evict_cursor = self.evict_cursor.min(meta.first_lsn);
+        }
+    }
+
     fn enqueue_target(&mut self, target: PeerFetchTarget) -> bool {
         if self
             .active_fetch
@@ -1847,20 +1908,7 @@ impl PartitionArchive {
         req_digest: Digest,
         allow_remote: bool,
     ) -> Option<SegmentMeta> {
-        let segs = &self.archive.manifest().segments;
-        let idx = match segs.binary_search_by_key(&target_lsn, |s| s.first_lsn) {
-            Ok(i) => i,
-            Err(0) => return None,
-            Err(i) => {
-                let cand = i - 1;
-                if target_lsn <= segs[cand].last_lsn {
-                    cand
-                } else {
-                    return None;
-                }
-            }
-        };
-        let meta = segs[idx];
+        let meta = self.archive.find_segment_containing(target_lsn).ok()??;
         if !meta.local && !(allow_remote && meta.verified_remote) {
             return None;
         }

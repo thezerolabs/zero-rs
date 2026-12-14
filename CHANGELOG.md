@@ -8,6 +8,7 @@
 - **Behaviour change:** `backup_dir` and `Runtime::backup` now copy single-generation view stores before partition logs (retrying across concurrent view compactions and trimming torn live `.journal` tails in the destination copy), retain all WAL segments kept on the node below the newest snapshot for lagging views and sinks, and verify that mapped single-node view checkpoints lie within the copied log range; single-node startup and `verify_dir` now refuse or flag a view checkpoint ahead of `log.last()` (`zero-rs-runtime`, `zero-rs-store`, D-041-2).
 - `verify_dir`, `backup_dir`, `Runtime::backup`, and `restore_dir` now verify, back up, and restore `p<NNNN>/state` checkpoints and run files for `disk_state` applications, holding `DiskStore` checkpoint seal, intent, and run unlinking while `ReleaseHold` is active and sweeping deferred files once `ReleaseHold` drops (`zero-rs-runtime`, `zero-rs-state`, D-041-3).
 - Partition archives on snapshot-installed backups and newly joined members now reconcile gaps against the partition log's earliest retained position (`reader.first()` and `LogError::OutOfRange`), discard incomplete open `.part` staging segments before recording or coalescing a trailing gap, probe and install peer segments covering or straddling the right edge of a trailing unknown gap so live archiving and local WAL release resume immediately while earlier segments backfill in reverse order, serve evicted verified-remote segments to peers when a `SecondCopy` is configured, and report stalled log polling or exhausted background repairs via `ArchiveFollowerHealth::Stalled` and `Health::followers` (`zero-rs-archive`, `zero-rs-runtime`, D-041-4).
+- Partition archives now store closed segment metadata in a two-tier paged manifest (`manifest.zrm` holding at most 64 active tail entries `<= 7.4 KiB` plus copy-on-write 1,024-entry sealed `mpage-<first_lsn:020>-<last_lsn:020>.zrm` page files `<= 113 KiB`), automatically spilling `0.3.1` v1 manifests past 64 segments and scaling past `1,000,000` segments with `O(1)` per-close metadata I/O, `O(1)` second-copy upload and local eviction cursors, and local-only periodic 7-day scrubs by default (`ArchiveFollowerConfig::scrub_remote = false`, configurable via `with_scrub_remote(true)`), measured by `zr-bench archive-manifest` (`zero-rs-archive`, `zero-rs-runtime`, `zero-rs-client`, `zero-rs-bench`, D-041-5).
 
 ## 0.4.0 — 2026-12-15
 
@@ -79,6 +80,8 @@
 
 #### Breaking API changes
 
+- **`zero-rs-archive`:**
+  - `zero-rs-archive::Manifest` gained `sealed`.
 - **`zero-rs-h1`:**
   - `zero-rs-h1::H1Config` gained `drain_time`.
 - **`zero-rs-h2`:**

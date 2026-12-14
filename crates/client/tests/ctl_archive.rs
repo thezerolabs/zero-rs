@@ -12,9 +12,11 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zr_archive::{
-    Archive, ArchiveConfig, CutPolicy, GENESIS_DIGEST, MANIFEST_FILE, MANIFEST_TMP, MemSecondCopy,
-    RECORD_HEADER_LEN, SEGMENT_HEADER_LEN, SEGMENT_TRAILER_LEN, hex_digest, part_file_name,
-    segment_file_name,
+    Archive, ArchiveConfig, CutPolicy, GENESIS_DIGEST, MANIFEST_FILE, MANIFEST_PAGE_MAX_SEGMENTS,
+    MANIFEST_PAGE_TMP, MANIFEST_TMP, Manifest, ManifestPage, MemSecondCopy, RECORD_HEADER_LEN,
+    SEGMENT_HEADER_LEN, SEGMENT_TRAILER_LEN, SealedPrefix, SegmentMeta,
+    compute_manifest_page_chain_digest, encode_manifest, encode_manifest_page, hex_digest,
+    manifest_page_file_name, part_file_name, segment_file_name,
 };
 use zr_core::record::{RecordView, RecordWriter};
 use zr_core::{IdemKey, Lsn, Timestamp};
@@ -986,4 +988,229 @@ fn usage_errors_and_help_exit_codes() {
             text(&out.stderr)
         );
     }
+}
+
+#[test]
+fn ctl_archive_head_verify_compare_and_restore_over_one_million_paged_segments() {
+    let tmp = TempDir::new("paged-1m");
+    let dir_a = tmp.sub("a");
+    let dir_b = tmp.sub("b");
+    let partition = 4u32;
+    let incarnation = 9u64;
+    let cut = CutPolicy {
+        max_segment_bytes: 160,
+        max_segment_age_ns: 0,
+    };
+    let cfg = ArchiveConfig::new(partition, incarnation, cut, 64 << 20);
+
+    // Seed 977 full 1,024-entry sealed manifest pages = 1,000,448 evicted verified-remote segments.
+    let page_count = 977u64;
+    let sealed_segments = page_count * (MANIFEST_PAGE_MAX_SEGMENTS as u64);
+    assert!(sealed_segments > 1_000_000);
+
+    let mut prev_seg_digest = GENESIS_DIGEST;
+    let mut prev_page_first = Lsn::ZERO;
+    let mut prev_page_chain = GENESIS_DIGEST;
+    let mut first_page_name = String::new();
+
+    for page_idx in 0..page_count {
+        let base_lsn = page_idx * (MANIFEST_PAGE_MAX_SEGMENTS as u64) + 1;
+        let page_prev_seg = prev_seg_digest;
+        let mut segs = Vec::with_capacity(MANIFEST_PAGE_MAX_SEGMENTS);
+        for offset in 0..(MANIFEST_PAGE_MAX_SEGMENTS as u64) {
+            let lsn = base_lsn + offset;
+            let mut digest = [0u8; 32];
+            digest[0..8].copy_from_slice(&lsn.to_le_bytes());
+            digest[8..16].copy_from_slice(&lsn.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes());
+            digest[31] = 0x5C;
+            segs.push(SegmentMeta {
+                first_lsn: Lsn(lsn),
+                last_lsn: Lsn(lsn),
+                record_count: 1,
+                byte_len: 160,
+                first_timestamp: Timestamp(10_000 + lsn),
+                last_timestamp: Timestamp(10_000 + lsn),
+                prev_digest: prev_seg_digest,
+                digest,
+                local: false,
+                verified_remote: true,
+            });
+            prev_seg_digest = digest;
+        }
+        let first_lsn = Lsn(base_lsn);
+        let last_lsn = Lsn(base_lsn + (MANIFEST_PAGE_MAX_SEGMENTS as u64) - 1);
+        let chain_digest = compute_manifest_page_chain_digest(
+            partition,
+            incarnation,
+            first_lsn,
+            last_lsn,
+            prev_page_first,
+            &prev_page_chain,
+            &page_prev_seg,
+            &segs,
+        );
+        let page = ManifestPage {
+            partition,
+            incarnation,
+            first_lsn,
+            last_lsn,
+            prev_page_first_lsn: prev_page_first,
+            prev_page_chain_digest: prev_page_chain,
+            prev_segment_digest: page_prev_seg,
+            chain_digest,
+            segments: segs,
+        };
+        let page_bytes = encode_manifest_page(&page).expect("encode manifest page");
+        let fname = manifest_page_file_name(first_lsn, last_lsn);
+        if page_idx == 0 {
+            first_page_name.clone_from(&fname);
+        }
+        fs::write(dir_a.join(&fname), &page_bytes).expect("write page to dir_a");
+        prev_page_first = first_lsn;
+        prev_page_chain = chain_digest;
+    }
+
+    let seed_manifest = Manifest {
+        partition,
+        incarnation,
+        cut_policy: cut,
+        generation: sealed_segments,
+        sealed: SealedPrefix {
+            segment_count: sealed_segments,
+            page_count,
+            last_lsn: Lsn(sealed_segments),
+            last_digest: prev_seg_digest,
+            local_bytes: 0,
+            head_page_first_lsn: prev_page_first,
+            head_page_chain_digest: prev_page_chain,
+        },
+        segments: Vec::new(),
+        gaps: Vec::new(),
+    };
+    let man_bytes = encode_manifest(&seed_manifest).expect("encode v2 seed manifest");
+    fs::write(dir_a.join(MANIFEST_FILE), &man_bytes).expect("write v2 manifest");
+
+    // Reopen via `StdDir` and append 70 real local 1-record segments (spilling 1 batch into
+    // sealed page 978 and leaving active tail segments in `manifest.zrm`).
+    let mut arch = open_std_archive(&dir_a, cfg);
+    let extra = 70u64;
+    for offset in 1..=extra {
+        let lsn = sealed_segments + offset;
+        assert_eq!(
+            arch.append(Lsn(lsn), Timestamp(10_000 + lsn), &lsn.to_le_bytes())
+                .expect("append local tail segment"),
+            1
+        );
+    }
+    let total_segments = sealed_segments + extra;
+    let head_hex = hex_digest(&arch.head().digest);
+    drop(arch);
+
+    // Clone directory A to B for `zr-ctl archive compare`.
+    for entry in fs::read_dir(&dir_a).expect("read dir_a") {
+        let entry = entry.expect("entry");
+        fs::copy(entry.path(), dir_b.join(entry.file_name())).expect("copy file");
+    }
+
+    // 1. `zr-ctl archive head --json` reports >1,000,000 segments, whole=true, and exact local_bytes.
+    let head_out = run_ctl(&["archive", "head", "--dir", s(&dir_a), "--json"]);
+    assert_eq!(head_out.status.code(), Some(0));
+    let htxt = text(&head_out.stdout);
+    assert_json_line(&htxt);
+    assert!(
+        htxt.contains(&format!("\"last_lsn\":{total_segments}")),
+        "{htxt}"
+    );
+    assert!(
+        htxt.contains(&format!("\"segments\":{total_segments}")),
+        "{htxt}"
+    );
+    assert!(
+        htxt.contains(&format!("\"digest\":\"{head_hex}\"")),
+        "{htxt}"
+    );
+    assert!(htxt.contains("\"whole\":true"), "{htxt}");
+    assert!(
+        htxt.contains(&format!("\"local_bytes\":{}", extra * 160)),
+        "{htxt}"
+    );
+
+    // 2. `zr-ctl archive compare --json` across two >1,000,000-segment directories reports equal.
+    let cmp_out = run_ctl(&[
+        "archive",
+        "compare",
+        "--a",
+        s(&dir_a),
+        "--b",
+        s(&dir_b),
+        "--json",
+    ]);
+    assert_eq!(cmp_out.status.code(), Some(0));
+    assert!(text(&cmp_out.stdout).contains("\"status\":\"equal\""));
+
+    // 3. `zr-ctl archive verify --json` verifies all 978 sealed manifest pages + 70 local segments.
+    let ver_out = run_ctl(&["archive", "verify", "--dir", s(&dir_a), "--json"]);
+    assert_eq!(
+        ver_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        text(&ver_out.stderr)
+    );
+    let vtxt = text(&ver_out.stdout);
+    assert_json_line(&vtxt);
+    assert!(vtxt.contains("\"ok\":true"), "{vtxt}");
+    assert!(
+        vtxt.contains(&format!("\"segments_checked\":{extra}")),
+        "{vtxt}"
+    );
+    assert!(
+        vtxt.contains(&format!("\"remote_only_unchecked\":{sealed_segments}")),
+        "{vtxt}"
+    );
+
+    // 4. `zr-ctl archive restore` jumps past the 977 evicted pages to `sealed_segments + 1`.
+    let out_file = tmp.path.join("tail-restored.bin");
+    let res_out = run_ctl(&[
+        "archive",
+        "restore",
+        "--dir",
+        s(&dir_a),
+        "--from",
+        &(sealed_segments + 1).to_string(),
+        "--out",
+        s(&out_file),
+        "--json",
+    ]);
+    assert_eq!(
+        res_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        text(&res_out.stderr)
+    );
+    let decoded = decode_restored_stream(&fs::read(&out_file).expect("read restored"));
+    assert_eq!(decoded.len(), extra as usize);
+    assert_eq!(decoded[0].0, Lsn(sealed_segments + 1));
+    assert_eq!(decoded.last().unwrap().0, Lsn(total_segments));
+
+    // 5. Orphan `mpage-*.zrm` fails `verify` with exit code 1 without deleting files.
+    let orphan_page = manifest_page_file_name(Lsn(9_000_001), Lsn(9_000_010));
+    let orphan_path = dir_a.join(&orphan_page);
+    fs::write(&orphan_path, b"unreferenced-mpage").expect("write orphan mpage");
+    let orph_out = run_ctl(&["archive", "verify", "--dir", s(&dir_a), "--json"]);
+    assert_eq!(orph_out.status.code(), Some(1));
+    assert!(
+        text(&orph_out.stdout).contains(&orphan_page),
+        "{}",
+        text(&orph_out.stdout)
+    );
+    assert!(orphan_path.is_file());
+    fs::remove_file(&orphan_path).expect("remove orphan mpage");
+
+    // 6. Corrupt `mpage-*.zrm` fails `verify` with exit code 1 while preserving `mpage.tmp`.
+    let mpage_tmp_path = dir_a.join(MANIFEST_PAGE_TMP);
+    fs::write(&mpage_tmp_path, b"leftover-mpage-tmp").expect("write mpage.tmp");
+    flip_byte(&dir_a.join(&first_page_name), 24, 0x01);
+    let bad_page = run_ctl(&["archive", "verify", "--dir", s(&dir_a)]);
+    assert_eq!(bad_page.status.code(), Some(1));
+    assert!(mpage_tmp_path.is_file());
 }
