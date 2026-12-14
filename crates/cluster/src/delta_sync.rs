@@ -1051,9 +1051,11 @@ pub struct DeltaSyncStats {
     pub peer_cursors_dropped: u64,
     /// Total hellos, batches and acknowledgements that held a timestamp
     /// further ahead of the local wall time than
-    /// [`DeltaSyncConfig::max_clock_drift_us`] allows. The hello or the
-    /// batch was refused; an acknowledgement was taken without its
-    /// timestamp. None moved the session's clock.
+    /// [`DeltaSyncConfig::max_clock_drift_us`] allows, and records appended
+    /// or restored stamped that far ahead. The hello, the batch and the
+    /// appended record were refused; an acknowledgement was taken without
+    /// its timestamp, and a restored record was kept without it. None moved
+    /// the session's clock.
     pub clock_drift_refused: u64,
     /// Total times the session did not keep a cursor as its own because it
     /// already kept cursors for [`DeltaSyncConfig::max_origins`] origins,
@@ -1383,18 +1385,28 @@ impl DeltaSyncSession {
     /// Restores a previously committed record from local WAL replay on startup
     /// without emitting duplicate [`DeltaSyncOutput::CommitDelta`] events.
     ///
-    /// A restored record is never refused, and its timestamp is merged into
-    /// the clock as it is: the session took it under
-    /// [`DeltaSyncConfig::max_clock_drift_us`] when it came. A log written by
-    /// a version before that bound may hold a record stamped further ahead,
-    /// and restoring it moves the clock there.
+    /// `now_us` is the local wall time. A restored record is never refused,
+    /// but its timestamp moves the clock only within the bound a peer's
+    /// does: a record stamped further ahead of `now_us` than
+    /// [`DeltaSyncConfig::max_clock_drift_us`], or the clock's own bound,
+    /// allows is kept without moving the clock, and counted in
+    /// [`DeltaSyncStats::clock_drift_refused`]. A log written by a version
+    /// before that bound, or under a clock a peer had moved far ahead, may
+    /// hold such records; restoring them used to move the clock there, so
+    /// that every later record was stamped from there and refused by peers.
+    /// A wall clock that is behind at start makes records of the last
+    /// minutes look ahead in the same way: restore once the clock is right.
     ///
     /// A restored record of this node's own origin moves that origin's
-    /// cursor to it. One of another origin moves its cursor only as a record
+    /// cursor to it, and the session gives its next local record a later
+    /// sequence. One of another origin moves its cursor only as a record
     /// from a peer does, when it is the record right after it, since the log
     /// does not say whether the application or a peer gave it.
-    pub fn restore_committed_record(&mut self, record: DeltaRecord) {
-        let _ = self.record_internal(record, Taken::Restored);
+    pub fn restore_committed_record(&mut self, record: DeltaRecord, now_us: u64) {
+        let ahead = self.clock_refusal(now_us, record.envelope.hlc_ts).is_some();
+        if self.record_internal(record, Taken::Restored, !ahead) && ahead {
+            bump(&mut self.stats.clock_drift_refused);
+        }
     }
 
     /// Records an already-constructed local [`DeltaRecord`] into the outbound
@@ -1415,7 +1427,7 @@ impl DeltaSyncSession {
             bump(&mut self.stats.clock_drift_refused);
             return false;
         }
-        self.record_internal(record, Taken::Appended)
+        self.record_internal(record, Taken::Appended, true)
     }
 
     /// Convenience helper that allocates the next local `origin_seq`, ticks
@@ -1456,7 +1468,7 @@ impl DeltaSyncSession {
                 .active_wire_ver
                 .clamp(DELTA_WIRE_VER_MIN, DELTA_WIRE_VER_CURRENT),
         };
-        let _ = self.record_internal(record.clone(), Taken::Appended);
+        let _ = self.record_internal(record.clone(), Taken::Appended, true);
         record
     }
 
@@ -1717,7 +1729,10 @@ impl DeltaSyncSession {
         self.epoch_counter
     }
 
-    fn record_internal(&mut self, record: DeltaRecord, taken: Taken) -> bool {
+    /// Takes `record` into the log and the cursors. Its timestamp is merged
+    /// into the clock only if `merge_clock`: the caller has checked it
+    /// against the bound of [`DeltaSyncConfig::max_clock_drift_us`].
+    fn record_internal(&mut self, record: DeltaRecord, taken: Taken, merge_clock: bool) -> bool {
         let origin = record.envelope.origin_node;
         let seq = record.envelope.origin_seq;
         let idem = record.envelope.idempotency_key;
@@ -1735,8 +1750,9 @@ impl DeltaSyncSession {
         }
         // A record the application appends, and one from a peer's batch,
         // come here only after their timestamps passed the bound of
-        // `max_clock_drift_us`; a restored record was taken under it.
-        if record.envelope.hlc_ts > self.hlc.last() {
+        // `max_clock_drift_us`; a restored record stamped past it does not
+        // move the clock.
+        if merge_clock && record.envelope.hlc_ts > self.hlc.last() {
             let _ = self
                 .hlc
                 .observe_unbounded(record.envelope.hlc_ts.physical_us, record.envelope.hlc_ts);
@@ -2637,7 +2653,7 @@ impl DeltaSyncSession {
                 continue;
             }
 
-            if self.record_internal(record.clone(), Taken::From(peer_id)) {
+            if self.record_internal(record.clone(), Taken::From(peer_id), true) {
                 self.stats.records_committed = self.stats.records_committed.saturating_add(1);
                 out.push(DeltaSyncOutput::CommitDelta(record));
             } else {
@@ -4657,7 +4673,7 @@ mod tests {
         let in_bound = record_of(other, 1, ns, ks, T0 + 1_000_000);
         assert!(session.append_local_record(in_bound.clone(), T0 + 1));
         assert_eq!(session.local_records(), [in_bound]);
-        session.restore_committed_record(record_of(other, 2, ns, ks, T0 + DAY_US));
+        session.restore_committed_record(record_of(other, 2, ns, ks, T0 + DAY_US), T0 + 1);
         assert_eq!(session.local_records().len(), 2);
     }
 
@@ -5094,5 +5110,41 @@ mod tests {
             assert_eq!(session.local_records().last(), Some(&record));
             assert_eq!(session.durable_cursors()[&local].origin_seq, seq);
         }
+    }
+
+    #[test]
+    fn a_record_restored_stamped_far_ahead_is_kept_and_leaves_the_clock_as_it_was() {
+        let ns = NamespaceId::new(1);
+        let ks = KeyScopeId::new(10);
+        let (local, other) = (NodeId::new(1), NodeId::new(2));
+        let mut session = session_of(local, DeltaScopeFilter::namespace(ns));
+        session.hlc_clock_mut().tick(T0);
+        let before = session.hlc_clock().last();
+
+        // A log written before the bound may hold records stamped a day
+        // ahead, or at the end of time, of this node's and of another.
+        let ahead = [
+            record_of(other, 1, ns, ks, T0 + DAY_US),
+            record_of(local, 1, ns, ks, u64::MAX),
+        ];
+        for record in ahead.clone() {
+            session.restore_committed_record(record, T0 + 1);
+            assert_eq!(session.hlc_clock().last(), before);
+        }
+        // Both are kept, with their cursors, and this node's next record
+        // takes the sequence after its own.
+        assert_eq!(session.local_records(), ahead);
+        assert_eq!(session.durable_cursors()[&other].origin_seq, 1);
+        assert_eq!(session.durable_cursors()[&local].origin_seq, 1);
+        let next =
+            session.emit_local_mutation(ns, ks, b"k".to_vec(), vec![1], false, [9; 32], T0 + 1);
+        assert_eq!(next.envelope.origin_seq, 2);
+        assert!(next.envelope.hlc_ts.physical_us < T0 + DAY_US);
+        assert_eq!(session.stats().clock_drift_refused, 2);
+
+        // A record stamped within the bound still moves the clock.
+        let in_bound = record_of(other, 2, ns, ks, T0 + 1_000_000);
+        session.restore_committed_record(in_bound.clone(), T0 + 1);
+        assert!(session.hlc_clock().last() >= in_bound.envelope.hlc_ts);
     }
 }

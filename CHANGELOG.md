@@ -50,6 +50,7 @@
 - **Delta sync bounds the origins and peers a session keeps (`zero-rs-cluster`, D-L3B-3):** a `DeltaSyncSession` keeps its own cursors for at most `DeltaSyncConfig::max_origins` origins besides its own (default 65,536) and state for at most `DeltaSyncConfig::max_peers` peers (default 1,024). Past the first, an origin's records are still taken and its cursor is kept for the sender's link; past the second, a hello from a new peer is refused with `Overloaded`. New counters `DeltaSyncStats::origin_cursors_dropped` and `peers_refused`, and `DeltaSyncSession::forget_peer`. Before, records of new origins and hellos from new node ids grew the session's maps without a bound.
 - **Placement gossip takes a node's entry only from that node where it can tell (`zero-rs-runtime`, D-L3B-4):** a node no longer takes its own entry from a peer, and takes a link peer's entry only from that peer; a member it has no link to is still learned through relays. New counter `GossipStats::nodes_dropped_not_owner`, and `PlacementGossip::own_version_offered`, with which a restarted node publishes its entry past the version its peers held for it.
 - **Delta sync no longer takes records of this node's own origin from peers (`zero-rs-cluster`, D-L3C-1):** a `DeltaSyncSession` no longer takes a record a peer says this node wrote and that the session does not hold; it is dropped and counted in the new `DeltaSyncStats::own_origin_refused`. Before, such a record raised the sequence the session gives its next local record, so one at the highest sequence stopped every later local record from being kept, and one at the next sequence took that sequence from the record this node wrote next.
+- **Delta sync bounds the clock a restored record moves (`zero-rs-cluster`, D-L3C-2):** `DeltaSyncSession::restore_committed_record` now takes the local wall time; a record stamped more than `DeltaSyncConfig::max_clock_drift_us` ahead of it is kept, with its cursor and sequence, without moving the session's clock, and counted in `DeltaSyncStats::clock_drift_refused`. Before, restoring a log that held a record stamped far ahead moved the clock there, and every later record was stamped from there.
 
 #### Breaking API changes
 
@@ -67,6 +68,7 @@
   - `zero-rs-wire::WireConfig` gained `drain_time`.
 - **`zero-rs-cluster`:**
   - `zero-rs-cluster::DeltaSyncSession::append_local_record` takes the local wall time as a second argument.
+  - `zero-rs-cluster::DeltaSyncSession::restore_committed_record` takes the local wall time as a second argument.
   - `zero-rs-cluster::DeltaSyncConfig` gained `max_origins` and `max_peers`.
   - `zero-rs-cluster::DeltaSyncStats` gained `origin_cursors_dropped`, `peers_refused` and `own_origin_refused`.
 - **`zero-rs-runtime`:**

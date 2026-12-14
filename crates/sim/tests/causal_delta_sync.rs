@@ -312,7 +312,8 @@ fn run_72h_offline_chaos_sync(seed: u64) -> ChaosRunDigest {
     reopened_wal
         .replay(Lsn(1), &mut |_lsn, raw| {
             let rec = decode_wal_delta_record(raw).expect("valid persisted WAL delta record");
-            edge_session.restore_committed_record(rec);
+            // Restored at the end of the 72 hours, within the edge's skew.
+            edge_session.restore_committed_record(rec, base_us + OFFLINE_72H_US);
             replayed_count += 1;
             Ok(())
         })

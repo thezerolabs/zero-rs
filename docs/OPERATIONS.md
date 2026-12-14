@@ -438,11 +438,15 @@ Embedded callers access additional counters not emitted on `GET /metrics`:
     timestamp further ahead of the local wall time than
     `DeltaSyncConfig::max_clock_drift_us` (default 300,000,000, five
     minutes), and records the application appended with
-    `DeltaSyncSession::append_local_record` stamped that far ahead of the
-    wall time it passed. The hello or the batch was refused with
+    `DeltaSyncSession::append_local_record` or restored with
+    `DeltaSyncSession::restore_committed_record` stamped that far ahead of
+    the wall time it passed. The hello or the batch was refused with
     `BadMessage`, with the timestamp, the bound and the local time in the
-    detail, the appended record was not kept, and the session's clock did
-    not move. It rises when a peer's wall clock runs
+    detail, the appended record was not kept, the restored record was kept,
+    and the session's clock did not move. A restored record that counts
+    here comes from a log written under a clock that ran ahead, or is
+    restored while the local wall clock is behind: restore once the clock
+    is right. It rises when a peer's wall clock runs
     ahead, or the local one runs behind: correct the clock, and connect the
     peer again. A record a peer wrote while its clock was ahead is refused
     until the local time comes within the bound of the record's timestamp;
