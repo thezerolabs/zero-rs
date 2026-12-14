@@ -1970,3 +1970,165 @@ fn buffered_seq_reader_handles_many_records_crossing_64kib_boundaries() {
         assert_eq!(&rec.payload[..8], &expected_lsn.to_le_bytes());
     }
 }
+
+#[test]
+fn reconcile_log_first_discards_open_part_coalesces_trailing_gap_and_installs_straddling_segment() {
+    let disk = SimDisk::new(66, SimClock::new(0));
+    // 132 overhead + 3 * (20 + 10) = 222 B per 3-record segment.
+    let cfg = ArchiveConfig::new(
+        7,
+        3,
+        CutPolicy {
+            max_segment_bytes: 222,
+            max_segment_age_ns: 0,
+        },
+        1024 * 1024,
+    );
+
+    let mut source = Archive::open(disk.dir("src"), cfg).expect("open src");
+    for i in 1..=15u64 {
+        source
+            .append(Lsn(i), Timestamp(1_000 + i), &[i as u8; 10])
+            .expect("append src");
+    }
+    assert_eq!(source.manifest().segments.len(), 5);
+
+    let dir_b = disk.dir("backup");
+    let mut backup = Archive::open(Arc::clone(&dir_b), cfg).expect("open backup");
+    // Close seg 1 (1..=3) and stage LSN 4 into an open `.part`.
+    for i in 1..=4u64 {
+        backup
+            .append(Lsn(i), Timestamp(1_000 + i), &[i as u8; 10])
+            .expect("append backup");
+    }
+    assert_eq!(backup.manifest().segments.len(), 1);
+    assert_eq!(backup.open_record_count(), 1);
+    assert!(dir_b.exists(&part_file_name(Lsn(4))).expect("part exists"));
+
+    // `log_first <= expected_next_lsn()` (LSN 5) is a no-op and preserves the open `.part`.
+    assert!(
+        !backup
+            .reconcile_log_first(Lsn(1))
+            .expect("reconcile LSN 1 no-op")
+    );
+    assert!(
+        !backup
+            .reconcile_log_first(Lsn(5))
+            .expect("reconcile LSN 5 no-op")
+    );
+    assert_eq!(backup.open_record_count(), 1);
+    assert!(dir_b.exists(&part_file_name(Lsn(4))).expect("part kept"));
+
+    // Snapshot releases WAL through LSN 8 (`log_first = LSN 9`): discards `.part` at 4
+    // and records trailing unknown gap `4..=8`.
+    assert!(
+        backup
+            .reconcile_log_first(Lsn(9))
+            .expect("reconcile LSN 9 records gap")
+    );
+    assert_eq!(backup.open_record_count(), 0);
+    assert!(
+        !dir_b
+            .exists(&part_file_name(Lsn(4)))
+            .expect("part discarded")
+    );
+    assert_eq!(
+        backup.manifest().gaps,
+        vec![GapSpan {
+            first_lsn: Lsn(4),
+            last_lsn: Lsn(8),
+            end_digest: GENESIS_DIGEST,
+        }]
+    );
+
+    // Second snapshot install releases through LSN 11 (`log_first = LSN 12`, straddling
+    // peer segment 4 = `10..=12`): coalesces in place to `4..=11`.
+    assert!(
+        backup
+            .reconcile_log_first(Lsn(12))
+            .expect("reconcile LSN 12 coalesces")
+    );
+    assert_eq!(
+        backup.manifest().gaps,
+        vec![GapSpan {
+            first_lsn: Lsn(4),
+            last_lsn: Lsn(11),
+            end_digest: GENESIS_DIGEST,
+        }]
+    );
+    assert!(backup.manifest().has_trailing_unknown_gap());
+
+    let seg4_bytes = source.read_segment_bytes(Lsn(10)).expect("seg4 bytes");
+    let seg4_meta = source.manifest().segments[3];
+    assert_eq!(
+        (seg4_meta.first_lsn, seg4_meta.last_lsn),
+        (Lsn(10), Lsn(12))
+    );
+
+    // Unauthenticated straddling install (`expected_digest = None`) is rejected.
+    assert!(matches!(
+        backup.install_repaired_segment(&seg4_bytes, None),
+        Err(ArchiveError::RepairRejected(_))
+    ));
+    // Forged non-genesis segment with zero `prev_digest` is rejected even when digest is supplied.
+    let forged_zero_prev = build_valid_segment(
+        7,
+        3,
+        GENESIS_DIGEST,
+        &[
+            (Lsn(10), Timestamp(1_010), &[10u8; 10]),
+            (Lsn(11), Timestamp(1_011), &[11u8; 10]),
+            (Lsn(12), Timestamp(1_012), &[12u8; 10]),
+        ],
+    );
+    let forged_verified =
+        verify_segment_bytes(&forged_zero_prev, Some(7), Some(3)).expect("valid framing");
+    assert!(matches!(
+        backup.install_repaired_segment(&forged_zero_prev, Some(forged_verified.trailer.digest)),
+        Err(ArchiveError::RepairRejected(_))
+    ));
+
+    // Authenticated straddling install (`Some(seg4_meta.digest)`) anchors left gap `4..=9`
+    // to `seg3.digest`, clears `has_trailing_unknown_gap`, and advances `expected_next_lsn` to 13.
+    let installed4 = backup
+        .install_repaired_segment(&seg4_bytes, Some(seg4_meta.digest))
+        .expect("straddling install");
+    assert_eq!(installed4.first_lsn, Lsn(10));
+    assert_eq!(installed4.last_lsn, Lsn(12));
+    assert!(!backup.manifest().has_trailing_unknown_gap());
+    assert_eq!(backup.expected_next_lsn(), Some(Lsn(13)));
+    assert_eq!(
+        backup.manifest().gaps,
+        vec![GapSpan {
+            first_lsn: Lsn(4),
+            last_lsn: Lsn(9),
+            end_digest: source.manifest().segments[2].digest,
+        }]
+    );
+
+    // Live appends resume immediately at LSN 13..=15 with identical chain digest to `source`
+    // even before `4..=9` finishes backfilling!
+    for i in 13..=15u64 {
+        backup
+            .append(Lsn(i), Timestamp(1_000 + i), &[i as u8; 10])
+            .expect("append post-straddle");
+    }
+    assert_eq!(backup.log_floor(), Lsn(15));
+    assert_eq!(
+        compare_heads(&backup.head(), &source.head()),
+        HeadComparison::Equal
+    );
+    assert!(!backup.is_whole());
+
+    // Reverse-order backfill of `7..=9` and `4..=6` succeeds from the anchored right edge.
+    let seg3_bytes = source.read_segment_bytes(Lsn(7)).expect("seg3 bytes");
+    let seg2_bytes = source.read_segment_bytes(Lsn(4)).expect("seg2 bytes");
+    backup
+        .install_repaired_segment(&seg3_bytes, None)
+        .expect("backfill seg3");
+    backup
+        .install_repaired_segment(&seg2_bytes, None)
+        .expect("backfill seg2");
+    assert!(backup.is_whole());
+    assert!(backup.verify_archive(None::<&MemSecondCopy>).is_ok());
+}

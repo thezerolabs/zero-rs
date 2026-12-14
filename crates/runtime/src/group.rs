@@ -3156,7 +3156,14 @@ fn run_archive_worker<A: App>(
                     partition,
                     mounted: mut m,
                 } => {
-                    sync_archive_health(&shared, partition, &mut m.state);
+                    drive_mounted_archive_repairs(
+                        &shared,
+                        &*links,
+                        partition,
+                        &mut m,
+                        now,
+                        repair_timeout,
+                    );
                     mounted.insert(partition, m);
                 }
                 ArchiveEvent::Unmount { partition, reply } => {
@@ -3177,16 +3184,20 @@ fn run_archive_worker<A: App>(
                         m.state.archive.set_role(role);
                         m.ctx = ctx;
                         m.peers = peers;
-                        sync_archive_health(&shared, partition, &mut m.state);
+                        drive_mounted_archive_repairs(
+                            &shared,
+                            &*links,
+                            partition,
+                            m,
+                            now,
+                            repair_timeout,
+                        );
                     }
                 }
                 ArchiveEvent::InstalledGap { partition, lsn } => {
                     if let Some(m) = mounted.get_mut(&partition) {
-                        if let Some(next) = m.state.archive.archive().expected_next_lsn()
-                            && lsn >= next
-                        {
-                            let _ = m.state.archive.record_installed_gap(next, lsn, None);
-                        }
+                        let log_first = m.state.reader.first().unwrap_or_else(|| lsn.next());
+                        let _ = m.state.archive.reconcile_log_first(log_first);
                         drive_mounted_archive_repairs(
                             &shared,
                             &*links,
@@ -3203,9 +3214,11 @@ fn run_archive_worker<A: App>(
                     };
                     match &message.body {
                         Body::ArchiveSegRequest { .. } => {
-                            if let Some(reply) =
-                                m.state.archive.handle_peer_request(&message, m.ctx)
-                            {
+                            if let Some(reply) = m.state.archive.handle_peer_request_with_remote(
+                                &message,
+                                m.ctx,
+                                m.state.second_copy.as_deref(),
+                            ) {
                                 let _ = send_archive_msg(&*links, message.from, &reply);
                             }
                             sync_archive_health(&shared, partition, &mut m.state);
@@ -3217,6 +3230,18 @@ fn run_archive_worker<A: App>(
                                 && m.state.inflight_peer.is_some_and(|(p, _)| p == from)
                             {
                                 m.state.inflight_peer = None;
+                            }
+                            if matches!(outcome, Ok(PeerFetchOutcome::Installed { .. }))
+                                && !m
+                                    .state
+                                    .archive
+                                    .archive()
+                                    .manifest()
+                                    .has_trailing_unknown_gap()
+                                && let Some(sig) = handle.signals.get(partition as usize)
+                            {
+                                sig.dirty.store(false, Ordering::Release);
+                                poll_mounted_archive_commits(&shared, partition, m, sig, false);
                             }
                             if let Ok(
                                 PeerFetchOutcome::InProgress { .. }
@@ -3402,12 +3427,17 @@ fn open_partition_archive(
     cfg.role = initial_role;
     cfg.validate()
         .map_err(|e| RuntimeError::Config(format!("partition {partition}: archive config: {e}")))?;
-    let archive = PartitionArchive::open_at(dir, cfg, started)
+    let mut archive = PartitionArchive::open_at(dir, cfg, started)
         .map_err(|e| RuntimeError::Config(format!("partition {partition}: archive open: {e}")))?;
     let reader = committed_reader(open, point).map_err(|e| RuntimeError::Partition {
         partition,
         error: e.into(),
     })?;
+    if let Some(first) = reader.first() {
+        archive.reconcile_log_first(first).map_err(|e| {
+            RuntimeError::Config(format!("partition {partition}: archive reconcile: {e}"))
+        })?;
+    }
     let published = ArchivePublished::new(&archive);
     Ok(Some(Box::new(GroupArchiveState {
         archive,

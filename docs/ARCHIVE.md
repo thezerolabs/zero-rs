@@ -202,6 +202,14 @@ memory buffer size influences segment boundaries.
   - `>= 80%` and `< 95%`: `ArchiveHealth::Degraded` (health cause `archive`).
   - `>= 95%`: `ArchiveHealth::Full` (primary refuses new commands with
     `Overloaded`, cause `archive`).
+- **Stalled log polling or background repair (`ArchiveFollowerHealth::Stalled`):**
+  if `poll_from_log` encounters a non-transient log reader error or pending
+  gap/segment repairs remain unhealed after exhausting candidate peers and any
+  configured `SecondCopy`, `PartitionArchive::health()` reports
+  `ArchiveFollowerHealth::Stalled` (cause `archive`, surfaced in
+  `Health::followers` prefixed with `stalled:`) without triggering primary
+  command refusal. The stall clears automatically as soon as log polling or
+  segment repair makes progress.
 - **Backups:** a backup reports `degraded` at 80% and `full` at 95% in its own
   health (cause `archive`). `PrepareOk` carries no archive field; the primary
   does not directly refuse for a backup's archive threshold. If a backup's
@@ -262,12 +270,24 @@ locally (`local == true`) or verified in the second copy
   transfer limit (two optional peer protocol tags under the peer version rule;
   a peer that does not recognize the tags drops the request and the member asks
   another peer or the second copy).
-- **Checkpoint-installed members (`GapSpan`):** a member installed from a peer
-  checkpoint has not executed the records before that checkpoint (`D380`). It
-  records the skipped span `[first_lsn, last_lsn]` (together with the expected
-  `end_digest` of the segment ending at `last_lsn`, when supplied by the peer,
-  so newly archived segments continue the exact same SHA-256 chain immediately).
-  Until every gap span is filled, `is_whole()` returns `false`.
+- **Checkpoint-installed members (`GapSpan`, `D-041-4`):** a member installed
+  from a peer checkpoint (or opened behind `reader.first()`) reconciles its
+  archive against the partition log's earliest retained position `log_first`
+  (`Archive::reconcile_log_first`, and on `LogError::OutOfRange`). If
+  `log_first <= expected_next_lsn`, no needed records were released and any open
+  `.part` staging segment stays intact; if `log_first > expected_next_lsn`, any
+  open `.part` staging segment is discarded (`Archive::discard_open_segment`) so
+  it cannot create a non-deterministic segment cut, and a trailing unknown
+  `GapSpan` through `log_first - 1` is recorded (or coalesced in place). The
+  requester probes peers for the segment covering `gap.last_lsn` first (falling
+  back to `gap.first_lsn` on the same peer if the peer's covering tail segment
+  is still an open `.part`), installs the covering or straddling right-edge
+  segment so live archiving and local WAL truncation resume immediately on the
+  exact quorum SHA-256 chain, and backfills any left remainder gap in reverse
+  order (`prev_digest` -> `end_digest`). Peers with a configured `SecondCopy`
+  also serve verified remote-only (`!local && verified_remote`) segments via
+  `PartitionArchive::handle_peer_request_with_remote`. Until every gap span is
+  filled, `is_whole()` returns `false`.
 - **Verification on install (`install_repaired_segment`):** every candidate
   segment fetched from a peer or second copy is parsed and verified end to end
   (magic, version, partition, incarnation, contiguous record LSNs, record count,

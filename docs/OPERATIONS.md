@@ -61,8 +61,8 @@ exits `1` for `degraded` or `stopped`.
 | `stalled` | root | array of objects | `degraded` | Partitions whose log write-and-sync (or replica batch release) has been outstanding past `RuntimeConfig::stall_after` (default `2 s`). | Follow [Stalled storage device](#stalled-storage-device). |
 | `waited_ms` | `stalled[]` | `u64` | — | Milliseconds the outstanding disk operation has waited. | Monitor growth; check kernel block I/O queues, device errors, and latency. |
 | `left_running` | root | `usize` | `degraded` | Threads left running after `Runtime::shutdown()` hit `shutdown_grace` that have not yet exited. Each holds the directory `lock` until it ends. | Wait until `0` before reopening the directory; otherwise start fails with `RuntimeError::StorageInUse`. |
-| `followers` | root | array of objects | `degraded` | Followers currently failing (`snapshots`, view name, sink name, `blob pins`, or `catch-up`). Panics begin with `panicked:`. | Follow [Failing or lagging follower or sink](#failing-or-lagging-follower-or-sink). |
-| `follower` | `followers[]`, `follower_lag[]` | string | — | Name of the follower (`"snapshots"`, view name, sink name, `"blob pins"`, or `"catch-up"`). | Identify the specific view, sink, snapshot standby, or catch-up stream. |
+| `followers` | root | array of objects | `degraded` | Followers currently failing (`snapshots`, view name, sink name, `blob pins`, `archive`, or `catch-up`). Panics begin with `panicked:`. | Follow [Failing or lagging follower or sink](#failing-or-lagging-follower-or-sink). |
+| `follower` | `followers[]`, `follower_lag[]` | string | — | Name of the follower (`"snapshots"`, view name, sink name, `"blob pins"`, `"archive"`, or `"catch-up"`). | Identify the specific view, sink, snapshot standby, archive follower, or catch-up stream. |
 | `error` | `followers[]`, `udp[]` | string | — | Last error reported by the failing follower or UDP socket. | Diagnose downstream disk/permissions/corruption or host UDP buffer errors. |
 | `follower_lag` | root | array of objects | `degraded` if any `slow` is `true` | Live lag sample for every active follower on every partition. | Alert when `slow` is `true`, `cut` is `true`, or `bytes` climbs toward disk limits. |
 | `kind` | `follower_lag[]` | `"snapshot"`, `"view"`, `"sink"`, `"blob_pins"` | — | Follower category (`FollowerKind::as_str`). | Distinguishes snapshot standby, views, sinks, and staged-blob pinning. |
@@ -959,6 +959,18 @@ on the same partition. A panicking follower enters exponential back-off
      `Sink::position` afresh, and resumes at-least-once delivery with no gap. If
      backup `zr_follower_lag_bytes` climbs, verify the backup can read the
      shared sink's `position()` and that `sink_poll` is healthy.
+7. **If `follower` is `"archive"`**:
+   - `degraded:` (`>= 80%` of `archive_local_max`) or `full:` (`>= 95%`): verify
+     the configured `SecondCopy` store is reachable so verified-remote segments
+     evict automatically, or expand `archive_local_max` / local disk capacity.
+   - `stalled:`: either `poll_from_log` hit a non-transient log reader error or
+     pending gap/segment repairs remained unhealed after trying all reachable
+     peers and any configured `SecondCopy`. Verify peer connectivity and
+     `SecondCopy` availability, or run `zr-ctl archive verify <DIR>`; the entry
+     clears automatically once polling or peer/second-copy repair advances.
+   - `stopped:`: a local archive disk write, sync, rename, or remove failed and
+     latched the partition archive fail-stop; inspect storage health and free
+     space before restarting the node.
 
 ### Rebuilding a view
 

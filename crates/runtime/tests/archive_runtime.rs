@@ -1704,3 +1704,240 @@ fn peer_request_cache_reads_segment_once_and_scrub_queues_remote_damage() {
         Body::ArchiveSegReply { found: false, .. }
     ));
 }
+
+#[test]
+fn out_of_range_reconciliation_open_tail_fallback_remote_peer_serving_and_stalled_health() {
+    struct CustomRangeReader {
+        first_hint: Option<Lsn>,
+        min_retained: Lsn,
+        records: Vec<(Lsn, Vec<u8>)>,
+        corrupt_at: Option<Lsn>,
+    }
+
+    impl zr_core::LogReader for CustomRangeReader {
+        fn first(&self) -> Option<Lsn> {
+            self.first_hint
+        }
+
+        fn last(&self) -> Lsn {
+            self.records.last().map_or(Lsn::ZERO, |(lsn, _)| *lsn)
+        }
+
+        fn release_before(&mut self, _lsn: Lsn) -> Result<(), zr_core::LogError> {
+            Ok(())
+        }
+
+        fn read(
+            &mut self,
+            from: Lsn,
+            max: usize,
+            visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), zr_core::LogError>,
+        ) -> Result<Lsn, zr_core::LogError> {
+            if from < self.min_retained {
+                return Err(zr_core::LogError::OutOfRange(from));
+            }
+            if let Some(bad) = self.corrupt_at
+                && from <= bad
+            {
+                return Err(zr_core::LogError::Corrupt {
+                    lsn: bad,
+                    detail: "injected log corruption".into(),
+                });
+            }
+            let mut next = from;
+            let mut count = 0usize;
+            for (lsn, bytes) in &self.records {
+                if *lsn < from {
+                    continue;
+                }
+                if count >= max {
+                    break;
+                }
+                visit(*lsn, bytes)?;
+                next = lsn.next();
+                count += 1;
+            }
+            Ok(next)
+        }
+    }
+
+    // 2 records close a segment; 1 record stays in an open `.part`.
+    let sample = encode_record(Timestamp(1_001), 1, 80);
+    let two_rec_seg = (zr_archive::SEGMENT_OVERHEAD_LEN
+        + 2 * (zr_archive::RECORD_HEADER_LEN + sample.len())) as u64;
+    let cut = CutPolicy {
+        max_segment_bytes: two_rec_seg,
+        max_segment_age_ns: 0,
+    };
+    let archive_cfg = ArchiveConfig::new(PARTITION, INCARNATION, cut, 64 * 1024);
+
+    let d_src = sim_disk(131);
+    let d_bak = sim_disk(132);
+    let mut source = PartitionArchive::open(
+        d_src.dir("src"),
+        ArchiveFollowerConfig::new(archive_cfg, ArchiveRole::Primary).with_peer_chunk_bytes(128),
+    )
+    .unwrap();
+    let dir_bak = d_bak.dir("bak");
+    let mut backup = PartitionArchive::open(
+        dir_bak.clone(),
+        ArchiveFollowerConfig::new(archive_cfg, ArchiveRole::Backup).with_peer_chunk_bytes(128),
+    )
+    .unwrap();
+
+    // Source archives LSNs 1..=5: seg1 = 1..=2 (closed), seg2 = 3..=4 (closed),
+    // and LSN 5 sits in an open `.part` on source!
+    let mut all_recs = Vec::new();
+    source.advance_durable_commit(Lsn(7));
+    for seq in 1..=5u64 {
+        let p = encode_record(Timestamp(1_000 + seq), seq, 80);
+        source
+            .append_if_durable(Lsn(seq), Timestamp(1_000 + seq), &p)
+            .unwrap();
+        all_recs.push((Lsn(seq), p));
+    }
+    for seq in 6..=7u64 {
+        all_recs.push((Lsn(seq), encode_record(Timestamp(1_000 + seq), seq, 80)));
+    }
+    assert_eq!(source.archive().manifest().segments.len(), 2);
+    assert_eq!(source.archive().open_record_count(), 1);
+
+    // Evict seg1 (`1..=2`) from `source` to `remote` so peer backfill must also
+    // exercise `handle_peer_request_with_remote` for remote-only segments!
+    let remote = MemSecondCopy::new();
+    assert_eq!(source.sync_second_copy(&remote).unwrap(), 2);
+    assert_eq!(source.evict_oldest_verified().unwrap().unwrap().0, Lsn(1));
+    assert!(!source.archive().manifest().segments[0].local);
+    assert!(source.archive().manifest().segments[0].verified_remote);
+
+    // Backup stages LSN 1 in an open `.part`, then its log releases 1..=5
+    // (`min_retained = LSN 6`) WITH `first() == None` so `poll_from_log` hits `OutOfRange(Lsn(2))`.
+    backup.advance_durable_commit(Lsn(1));
+    backup
+        .append_if_durable(Lsn(1), Timestamp(1_001), &all_recs[0].1)
+        .unwrap();
+    assert_eq!(backup.archive().open_record_count(), 1);
+
+    let mut reader = CustomRangeReader {
+        first_hint: None,
+        min_retained: Lsn(6),
+        records: all_recs[5..].to_vec(),
+        corrupt_at: Some(Lsn(6)),
+    };
+    // First `poll_from_log` hits `OutOfRange(Lsn(2))` -> reconciles to LSN 3, then
+    // next `poll_from_log` with `first_hint = Some(Lsn(6))` coalesces trailing gap `1..=5`
+    // and pauses (`Ok(0)`) while `1..=5` has an unknown `end_digest`.
+    assert_eq!(backup.poll_from_log(&mut reader, Lsn(7), 16).unwrap(), 0);
+    assert_eq!(backup.archive().open_record_count(), 0);
+    reader.first_hint = Some(Lsn(6));
+    assert_eq!(backup.poll_from_log(&mut reader, Lsn(7), 16).unwrap(), 0);
+    assert_eq!(backup.archive().manifest().gaps.len(), 1);
+    assert_eq!(
+        (
+            backup.archive().manifest().gaps[0].first_lsn,
+            backup.archive().manifest().gaps[0].last_lsn
+        ),
+        (Lsn(1), Lsn(5))
+    );
+    assert_eq!(backup.health(), ArchiveFollowerHealth::Healthy);
+
+    // Peer 1 (`source`) still has LSN 5 in an open `.part`, so right-edge probe for LSN 5
+    // returns `found = false`; `backup` must fall back to probing LSN 1 on peer 1 WITHOUT
+    // marking peer 1 failed, fetch remote-only seg1 (`1..=2`) via `handle_peer_request_with_remote`,
+    // then fetch seg2 (`3..=4`), leaving `5..=5` pending until peer 1 closes `5..=6`!
+    let peers = [1u16];
+    let (peer, req_right) = backup.next_peer_request(&peers, peer_ctx(0)).unwrap();
+    assert_eq!(peer, 1);
+    assert!(matches!(
+        req_right.body,
+        Body::ArchiveSegRequest { first_lsn: 5, .. }
+    ));
+    let rep_right = source
+        .handle_peer_request_with_remote(&req_right, peer_ctx(1), Some(&remote))
+        .unwrap();
+    assert!(matches!(
+        rep_right.body,
+        Body::ArchiveSegReply { found: false, .. }
+    ));
+    assert!(matches!(
+        backup.handle_peer_reply(&rep_right).unwrap(),
+        PeerFetchOutcome::PeerMissing { peer: 1, .. }
+    ));
+    assert!(
+        !backup.peers_exhausted(&peers, 0),
+        "right-edge miss on open tail must fall back to left-edge probe without exhausting peer"
+    );
+
+    // Drive left-to-right transfer of remote-backed seg1 (`1..=2`) and local seg2 (`3..=4`).
+    while backup.archive().manifest().segments.len() < 2 {
+        let (_, req) = backup.next_peer_request(&peers, peer_ctx(0)).unwrap();
+        let rep = source
+            .handle_peer_request_with_remote(&req, peer_ctx(1), Some(&remote))
+            .unwrap();
+        let _ = backup.handle_peer_reply(&rep).unwrap();
+    }
+    assert_eq!(backup.archive().manifest().segments.len(), 2);
+    assert_eq!(backup.archive().manifest().gaps[0].first_lsn, Lsn(5));
+    assert_eq!(backup.archive().manifest().gaps[0].last_lsn, Lsn(5));
+
+    // For single-LSN gap `5..=5`, peer 1 still has LSN 5 open -> exhausts peer 1;
+    // empty second copy + `reset_peer_retries` surfaces `ArchiveFollowerHealth::Stalled`!
+    let (_, req5_miss) = backup.next_peer_request(&peers, peer_ctx(0)).unwrap();
+    let rep5_miss = source
+        .handle_peer_request_with_remote(&req5_miss, peer_ctx(1), Some(&remote))
+        .unwrap();
+    assert!(matches!(
+        backup.handle_peer_reply(&rep5_miss).unwrap(),
+        PeerFetchOutcome::PeerMissing { peer: 1, .. }
+    ));
+    assert!(backup.peers_exhausted(&peers, 0));
+    backup.reset_peer_retries();
+    assert!(backup.health().is_stalled());
+    assert_eq!(backup.health().cause(), Some(ARCHIVE_CAUSE));
+    let entry = backup
+        .health_follower_entry()
+        .expect("stalled follower entry");
+    assert_eq!(entry.0, PARTITION);
+    assert_eq!(entry.1, ARCHIVE_CAUSE);
+    assert!(
+        entry.2.starts_with("stalled:"),
+        "unexpected note: {}",
+        entry.2
+    );
+
+    // Now `source` appends LSN 6 (closing straddling segment `5..=6`) and LSN 7!
+    source
+        .append_if_durable(Lsn(6), Timestamp(1_006), &all_recs[5].1)
+        .unwrap();
+    source
+        .append_if_durable(Lsn(7), Timestamp(1_007), &all_recs[6].1)
+        .unwrap();
+    source.flush_segment().unwrap();
+
+    // Next retry installs straddling segment `5..=6`, clearing `repair_stall` and `gaps`!
+    while !backup.is_whole() {
+        let (_, req) = backup.next_peer_request(&peers, peer_ctx(0)).unwrap();
+        let rep = source
+            .handle_peer_request_with_remote(&req, peer_ctx(1), Some(&remote))
+            .unwrap();
+        let _ = backup.handle_peer_reply(&rep).unwrap();
+    }
+    assert_eq!(backup.health(), ArchiveFollowerHealth::Healthy);
+    assert_eq!(backup.archive().expected_next_lsn(), Some(Lsn(7)));
+
+    // Inject a log corruption error on LSN 7 -> `poll_from_log` surfaces `Stalled`,
+    // then clearing the corruption and polling LSN 7 restores `Healthy` and `Equal` heads!
+    reader.corrupt_at = Some(Lsn(7));
+    assert!(backup.poll_from_log(&mut reader, Lsn(7), 16).is_err());
+    assert!(backup.health().is_stalled());
+
+    reader.corrupt_at = None;
+    assert_eq!(backup.poll_from_log(&mut reader, Lsn(7), 16).unwrap(), 1);
+    backup.flush_segment().unwrap();
+    assert_eq!(backup.health(), ArchiveFollowerHealth::Healthy);
+    assert!(backup.health_follower_entry().is_none());
+    assert_eq!(
+        compare_heads(&backup.head(), &source.head()),
+        HeadComparison::Equal
+    );
+}
