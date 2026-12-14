@@ -13,6 +13,10 @@
 - **Snapshot memory measured (D594):** `zr-bench snapshot-memory` and docs/BENCHMARKS.md, "Snapshot memory": snapshots on cost 2.01 times the state's memory with them off, about 2.65 at the peak while a snapshot is written; docs/SIZING.md now leaves room for the peak.
 - **The superblock's carried records are documented where they lie (`zero-rs-wal`, D631):** docs/FORMATS.md placed the give-up record at 2048..2192, over the wire versions record the code writes at 2048..2060. No two records on disk overlap and no code writes the give-up record; its place moves to 2208..2352, and the format now gives the wire versions record its row.
 
+### Fixed
+
+- **Partitions that share the block cache no longer read each other's blocks (`zero-rs-state`, `zero-rs-runtime`, D-R1-1):** run file ids repeat across partitions, and the node-wide `BlockCache` was keyed by file id and place alone, so with `RuntimeConfig::disk_state` and two or more partitions one partition could take another's filter parts, index blocks and data blocks, and its decides, queries and reader views read a key as absent, older or another partition's. Each store now holds its blocks under an identity of its own: `BlockCache` is a store's handle on the shared cache, every `DiskStore` open takes one with the new `BlockCache::for_store`, and a block taken from the cache is used only when its trailer carries the checksum its file names. The filter parts and index blocks of an unlinked run file now leave the cache. No format changes.
+
 ### Security fixes
 
 - **`App::admit` judges every network subscribe (`zero-rs-gateway`, `zero-rs-server`, D595):** a subscribe or resume that no check named a principal for, as from a client the checks let in without a credential, is now put to `App::admit` with the empty caller instead of being put in place unjudged; only the embedding program's own `Handle::subscribe` and `Handle::subscribe_after` skip it. `ApplyCtx::end_subscriptions_for` with an empty caller now ends such subscriptions.

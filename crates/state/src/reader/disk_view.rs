@@ -544,8 +544,13 @@ fn load_index_block(
     file_id: FileId,
     entry: &DirEntry,
 ) -> Result<Arc<[u8]>, StoreError> {
+    // A held block counts only when its trailer carries the checksum the footer names; one
+    // that carries another leaves the cache and is read again.
     if let Some(cached) = cache.get(Class::Part, file_id, entry.slot) {
-        return Ok(cached);
+        if block::trailer_crc(&cached) == entry.crc {
+            return Ok(cached);
+        }
+        cache.remove(file_id, entry.slot..entry.slot + 1);
     }
     let file = dir.open(&file_id.file_name())?;
     let mut buf = vec![0u8; block_size];

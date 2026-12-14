@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use zero_rs_state::block::{self, BlockKind, Op};
-use zero_rs_state::cache::BlockCache;
+use zero_rs_state::cache::{BlockCache, Class};
 use zero_rs_state::filter;
 use zero_rs_state::footer::Footer;
 use zero_rs_state::format::{FileId, Parity, Settings, TableSettings};
@@ -377,6 +377,60 @@ fn a_new_runs_parts_are_in_memory_before_its_first_lookup() {
         }
         assert_eq!(cache.stats().part_reads, before);
         assert!(cache.holds(built.footer.id, built.footer.parts[0].slot));
+    }
+}
+
+#[test]
+fn a_held_block_whose_checksum_is_not_the_files_is_read_again() {
+    // Two runs of the same id and keys of their own. The cache holds the first one's parts,
+    // index blocks and data blocks under the handle the second one is read through; each
+    // carries a checksum other than the one the second's footer and index name, so each is
+    // read again and replaced, and every key of the second is found.
+    let s = settings(Parity::OneInSixteen);
+    let mut rng = Rng(21);
+    let maps: Vec<Map> = (0..2)
+        .map(|_| {
+            let mut m = Map::new();
+            for _ in 0..5_000 {
+                m.insert(key(1, 2 * rng.below(1 << 30)), (Op::Put, vec![9u8; 40]));
+            }
+            m
+        })
+        .collect();
+    let first = build(0, true, &s, &maps[0], &[]);
+    let second = build(0, true, &s, &maps[1], &[]);
+    assert_eq!(first.footer.id, second.footer.id);
+    let cache = BlockCache::new(1 << 30, 16);
+    cache.install(first.footer.id, first.pinned.iter().cloned());
+    let run = open(&first, &s);
+    let image = Image {
+        bytes: &first.image,
+        block_size: BS,
+    };
+    for k in maps[0].keys() {
+        assert!(matches!(
+            run.get(&image, Some(&cache), k).unwrap(),
+            Found::Entry { .. }
+        ));
+    }
+    let run = open(&second, &s);
+    let image = Image {
+        bytes: &second.image,
+        block_size: BS,
+    };
+    for (k, (op, v)) in &maps[1] {
+        assert_eq!(
+            run.get(&image, Some(&cache), k).unwrap(),
+            Found::Entry {
+                op: *op,
+                value: v.clone()
+            }
+        );
+    }
+    // What the cache now holds of that id is the second run's.
+    for (slot, bytes) in &second.pinned {
+        let held = cache.get(Class::Part, second.footer.id, *slot).unwrap();
+        assert_eq!(&held[..], &bytes[..]);
     }
 }
 

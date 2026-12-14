@@ -26,7 +26,7 @@ use zr_core::{
 };
 use zr_io::{Clock, Dir};
 
-use crate::block::{BlockKind, Op};
+use crate::block::{self, BlockKind, Op};
 use crate::cache::{self, BlockCache, Class, NotPinned};
 use crate::checkpoint::{
     CheckpointError, CheckpointManager, CountedSealOutcome, DEFAULT_FROZEN_MAX, DEFAULT_L0_HARD,
@@ -509,7 +509,7 @@ impl DiskVersion {
         &self.runs
     }
 
-    /// Shared block cache backing this version.
+    /// Its store's handle on the shared block cache backing this version.
     pub fn cache(&self) -> &Arc<BlockCache> {
         &self.cache
     }
@@ -819,8 +819,11 @@ impl DiskVersion {
                 hit_damaged = true;
                 break;
             }
+            // A held part counts only when its trailer carries the checksum the footer names;
+            // otherwise the lookup below reads it again.
             if let Some(req) = filter_part_req_for_key(&run, table.0, &ikey)
                 && let Some(part_bytes) = self.cache.get(Class::Part, req.file, req.slot)
+                && block::trailer_crc(&part_bytes) == req.expected_crc
             {
                 let part = FilterPart::body(&part_bytes)
                     .map_err(|e| StoreError::Corrupt(e.to_string()))?;
@@ -983,11 +986,16 @@ impl StateVersion for DiskVersion {
                 continue;
             }
             let p = &parts[idx];
-            let block = self
+            let part = self
                 .cache
                 .get(Class::Part, footer.id, p.slot)
                 .ok_or(NotLoaded)?;
-            let fp = FilterPart::body(&block).map_err(|_| NotLoaded)?;
+            // A held part whose trailer does not carry the checksum the footer names is not
+            // this file's: the load reads it again.
+            if block::trailer_crc(&part) != p.crc {
+                return Err(NotLoaded);
+            }
+            let fp = FilterPart::body(&part).map_err(|_| NotLoaded)?;
             if fp.may_contain(hash) {
                 return Err(NotLoaded);
             }
@@ -1929,7 +1937,8 @@ impl DiskStore {
     }
 
     /// Opens or recovers a partition store sharing an existing node-wide [`BlockCache`] and
-    /// device-wide [`DeviceCounters`].
+    /// device-wide [`DeviceCounters`]. The store takes a handle of its own on the cache
+    /// ([`BlockCache::for_store`]), so that it finds only its own blocks.
     #[allow(
         clippy::too_many_arguments,
         reason = "explicit dependency injection for runtime and simulator callers"
@@ -1958,7 +1967,8 @@ impl DiskStore {
     }
 
     /// Opens or recovers a partition store sharing an existing node-wide [`BlockCache`],
-    /// [`SharedCacheTracker`], and device-wide [`DeviceCounters`].
+    /// [`SharedCacheTracker`], and device-wide [`DeviceCounters`]. The store takes a handle of
+    /// its own on the cache ([`BlockCache::for_store`]), so that it finds only its own blocks.
     ///
     /// Registers `partition`'s declared filter and index bytes into `cache_tracker` *before*
     /// calling [`BlockCache::follow`], so opening another partition on the same node never
@@ -2007,6 +2017,9 @@ impl DiskStore {
         counters: Arc<DeviceCounters>,
         shared_cache_tracker: Option<(u32, Arc<SharedCacheTracker>)>,
     ) -> Result<DiskStore, DiskOpenError> {
+        // A handle of its own on the cache: the ids of its files repeat in the other stores
+        // that share it, so its blocks are held under this handle's identity.
+        let block_cache = Arc::new(block_cache.for_store());
         let mut specs = tables.to_vec();
         specs.sort_by_key(|s| s.id);
         let settings = if config.settings.tables.is_empty() {
@@ -2533,7 +2546,7 @@ impl DiskStore {
                 .checkpoints
                 .save_and_count_seal(&*self.dir, &mut self.levels, seal, &pinned, reads)
                 .map_err(cp_err_to_store)?;
-            self.meta_cache.remove_many(&counted.removed_runs);
+            self.forget_runs(&counted.removed_runs);
             seals_counted.push(counted);
         }
 
@@ -2675,7 +2688,7 @@ impl DiskStore {
                 .checkpoints
                 .save_and_count_seal(&*self.dir, &mut self.levels, seal, &pinned, reads)
                 .map_err(cp_err_to_store)?;
-            self.meta_cache.remove_many(&counted.removed_runs);
+            self.forget_runs(&counted.removed_runs);
             seals_counted.push(counted);
         }
 
@@ -2904,7 +2917,7 @@ impl DiskStore {
         &self.settings
     }
 
-    /// Shared block cache.
+    /// This store's handle on the shared block cache.
     pub fn cache(&self) -> &Arc<BlockCache> {
         &self.cache
     }
@@ -3142,6 +3155,21 @@ impl DiskStore {
             cache: self.cache.clone(),
             meta_cache: self.meta_cache.clone(),
         }
+    }
+
+    /// Forgets run files that were unlinked: their verified footers, and the filter parts and
+    /// index blocks this store's handle holds of them, so that the pinned half keeps its room
+    /// for live files. Their data blocks are left to the data clock, which takes blocks not
+    /// asked for first.
+    fn forget_runs(&self, ids: &[FileId]) {
+        for &id in ids {
+            if let Some(run) = self.meta_cache.get(id) {
+                let footer = run.footer();
+                self.cache
+                    .remove(id, footer.first_part_slot()..footer.first_footer_slot());
+            }
+        }
+        self.meta_cache.remove_many(ids);
     }
 
     fn all_pinned(&self) -> BTreeSet<FileId> {

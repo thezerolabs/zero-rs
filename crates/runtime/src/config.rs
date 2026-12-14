@@ -473,7 +473,9 @@ pub struct RuntimeConfig {
     /// in a [`zr_state::DiskStore`] backed by [`Storage::state_dir`](crate::Storage::state_dir)
     /// and a shared [`Storage::state_device_dir`](crate::Storage::state_device_dir),
     /// sharing one node-wide [`zr_state::cache::BlockCache`] and one device-wide
-    /// [`zr_state::ViewPool`].
+    /// [`zr_state::ViewPool`]. Each partition's store holds its blocks in the cache under an
+    /// identity of its own ([`zr_state::cache::BlockCache::for_store`]): the partitions' run
+    /// files have ids that repeat, and each finds only its own blocks.
     ///
     /// Replication groups with `disk_state` set are refused at start until
     /// checkpoint stream transfer is wired.

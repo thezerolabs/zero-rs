@@ -64,7 +64,11 @@ struct File {
 
 impl File {
     fn build(f: u32) -> File {
-        let id = id(f);
+        File::build_as(f, id(f))
+    }
+
+    /// File `f`'s keys under the id `id`, as another store's file of the same id holds its own.
+    fn build_as(f: u32, id: FileId) -> File {
         let per = 2 * KEYS / u64::from(PARTS);
         let parts = (0..PARTS)
             .map(|p| {
@@ -509,6 +513,46 @@ fn a_file_no_list_names_leaves_the_cache() {
     // Asking again reads it, and it enters again.
     assert!(file.lookup(&cache, 0));
     assert_eq!(cache.stats().part_reads, 2);
+}
+
+#[test]
+fn two_stores_with_equal_file_ids_do_not_see_each_others_blocks() {
+    // Two stores on one cache, each with a file of the same id and keys of its own, as two
+    // partitions that flush at the same boundary have.
+    let first = BlockCache::new(cache::DEFAULT_LEAST, SHARDS);
+    let second = first.for_store();
+    let mine = File::build(1);
+    let theirs = File::build_as(2, mine.id);
+    assert_eq!(mine.id, theirs.id);
+    mine.install(&first);
+    theirs.install(&second);
+    // Each store's parts and index blocks are held, the two files' side by side.
+    assert_eq!(first.stats().part_bytes, 2 * PINNED * BLOCK);
+    for (slot, bytes) in mine.pinned() {
+        assert_eq!(first.get(Class::Part, mine.id, slot).unwrap(), bytes);
+    }
+    for (slot, bytes) in theirs.pinned() {
+        assert_eq!(second.get(Class::Part, theirs.id, slot).unwrap(), bytes);
+    }
+    // A data block one store enters is not the other's.
+    assert!(first.insert(Class::Data, mine.id, 0, Arc::from(vec![1u8; BS])));
+    assert!(second.get(Class::Data, theirs.id, 0).is_none());
+    assert!(second.insert(Class::Data, theirs.id, 0, Arc::from(vec![2u8; BS])));
+    assert_eq!(first.get(Class::Data, mine.id, 0).unwrap()[0], 1);
+    assert_eq!(second.get(Class::Data, theirs.id, 0).unwrap()[0], 2);
+    // Every key of each file is found through its own store's parts, without a read.
+    let reads = part_reads(&first);
+    for i in (0..2 * KEYS).step_by(2) {
+        assert!(mine.lookup(&first, i), "key {i} of the first store");
+        assert!(theirs.lookup(&second, i), "key {i} of the second store");
+    }
+    assert_eq!(part_reads(&first), reads);
+    // A third store finds none of them, and removing one store's blocks leaves the other's.
+    let third = second.for_store();
+    assert!(mine.holds_none(&third) && !third.holds(mine.id, 0));
+    second.remove(theirs.id, 0..DATA + PARTS + INDEX);
+    assert!(theirs.holds_none(&second) && !second.holds(theirs.id, 0));
+    assert!(mine.holds_all(&first) && first.holds(mine.id, 0));
 }
 
 #[test]

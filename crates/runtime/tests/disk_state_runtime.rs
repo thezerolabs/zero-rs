@@ -1,6 +1,7 @@
 //! Single-node integration tests for the disk-backed table store and shared
 //! reader view pool wired into [`Runtime`].
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -9,6 +10,7 @@ use zero_rs_runtime::{DirStorage, Runtime, RuntimeConfig, RuntimeError, Storage}
 use zr_core::{Lsn, PartitionId, RefusalCode};
 use zr_engine::Outcome;
 use zr_io::{Faults, SimClock, SimDisk};
+use zr_state::format::FileId;
 use zr_state::merge::DeviceMeasureMode;
 use zr_state::{DiskStoreConfig, ExpiredReason, ReadError, Settings};
 use zr_testkit::shelf::{Answer, Command, ITEMS, Query, Shelf, TAGS};
@@ -1148,6 +1150,214 @@ fn multi_partition_lowered_device_rate_stays_lowered_on_shared_view_pool() {
     );
     assert!(rt.health().device_record_missing.is_empty());
     rt.shutdown();
+}
+
+/// The config of [`partitions_sharing_the_cache_read_their_own_blocks`]: two partitions whose
+/// stores share one block cache large enough to hold every block, and an engine that keeps few
+/// records in memory, so that decides and queries load from the stores.
+fn shared_cache_config(cfg: &mut RuntimeConfig) {
+    tune_fast_tables(cfg, 15, 4 * 1024);
+    cfg.disk_state = Some(DiskStoreConfig {
+        settings: Settings {
+            block_size: 4096,
+            table_bytes: 2 * 1024,
+            snapshot_every: 15,
+            tier_ratio: 2,
+            piece_bytes: 64 * 1024,
+            ..Settings::default()
+        },
+        stated_device_rate: Some(6_000_000_000),
+        device_measure: DeviceMeasureMode::Never,
+        block_cache_bytes: None,
+        cache_account_bytes: 64 << 20,
+        cache_shards: 2,
+        log_reserve_bytes: 0,
+        ..DiskStoreConfig::default()
+    });
+}
+
+/// A routing key for `target` of one length whatever the salt, so that two partitions given
+/// the same writes fill their tables alike and flush and merge at the same boundaries.
+fn even_key_for_partition(rt: &Runtime<Shelf>, target: PartitionId, idx: usize) -> Vec<u8> {
+    let handle = rt.handle();
+    for salt in 0u64..100_000 {
+        let candidate = format!("k{target}-{idx:04}-{salt:05}").into_bytes();
+        if handle.partition_of(&candidate) == target {
+            return candidate;
+        }
+    }
+    panic!("could not find routing key for partition {target}");
+}
+
+/// The run files in a partition's state directory, by id.
+fn run_files(root: &Arc<dyn zr_io::Dir>, partition: PartitionId) -> BTreeSet<u64> {
+    let state = root
+        .subdir(&format!("p{partition:04}"))
+        .and_then(|p| p.subdir("state"))
+        .expect("state dir");
+    state
+        .list()
+        .expect("list state dir")
+        .iter()
+        .filter_map(|name| name.strip_suffix(".run"))
+        .map(|stem| u64::from_str_radix(stem, 16).expect("run file id"))
+        .collect()
+}
+
+fn settled(rt: &Runtime<Shelf>, partition: PartitionId) -> bool {
+    rt.disk_store_health(partition)
+        .is_some_and(|h| h.sealed_frontier > 0 && h.frozen_tables == 0 && h.runs_owed == 0)
+}
+
+/// Reads every key back through each partition's reader view and through queries, and
+/// expects `items`, by partition.
+fn read_back(rt: &Runtime<Shelf>, items: &[Vec<(Vec<u8>, Vec<u8>)>], at: &[Lsn], when: &str) {
+    for (partition, keys) in items.iter().enumerate() {
+        let partition = partition as PartitionId;
+        let view = rt
+            .handle()
+            .reader(partition)
+            .expect("reader")
+            .wait(at[partition as usize], WAIT_TIMEOUT)
+            .expect("view");
+        let mut got = Vec::new();
+        for (key, value) in keys {
+            let name = String::from_utf8_lossy(key);
+            assert!(
+                view.get(ITEMS, key, &mut got).expect("view get"),
+                "{when}: partition {partition}'s view misses {name}"
+            );
+            assert_eq!(
+                &got, value,
+                "{when}: partition {partition}'s view of {name}"
+            );
+            assert_eq!(
+                query_item(rt, key).as_ref(),
+                Some(value),
+                "{when}: a query of partition {partition}'s {name}"
+            );
+        }
+    }
+}
+
+/// Bumps every key, expecting each decide to read the number its value holds, and returns
+/// the values the bumps wrote and the last position of each partition.
+fn bump_all(rt: &Runtime<Shelf>, items: &mut [Vec<(Vec<u8>, Vec<u8>)>], when: &str) -> Vec<Lsn> {
+    let mut at = vec![Lsn::ZERO; items.len()];
+    for (partition, keys) in items.iter_mut().enumerate() {
+        for (key, value) in keys.iter_mut() {
+            let number = zr_testkit::shelf::number(value);
+            let (lsn, read) = send_cmd(rt, key, Command::Bump { item: key.clone() });
+            assert_eq!(
+                read,
+                number,
+                "{when}: partition {partition}'s decide read {}",
+                String::from_utf8_lossy(key)
+            );
+            *value = (number + 1).to_le_bytes().to_vec();
+            at[partition] = lsn;
+        }
+    }
+    at
+}
+
+#[test]
+fn partitions_sharing_the_cache_read_their_own_blocks() {
+    // Two partitions share the node's block cache. Each is given the same writes, of keys of its
+    // own, one partition after the other, so that both flush and merge at the same boundaries
+    // and write run files of the same ids. Every key of both must read back as written, through
+    // decides, queries and reader views, before a restart and after it.
+    let (sim_disk, clock) = fast_sim_disk(163);
+    let clock: Arc<SimClock> = Arc::new(clock);
+    let root = sim_disk.dir("root");
+    let start = || {
+        Runtime::builder(Shelf::new())
+            .partitions(2)
+            .clock(clock.clone())
+            .configure(shared_cache_config)
+            .storage(DirStorage::new(sim_disk.dir("root")))
+            .start()
+            .expect("disk runtime starts")
+    };
+    let rt = start();
+
+    const KEYS: usize = 48;
+    let mut items: Vec<Vec<(Vec<u8>, Vec<u8>)>> = Vec::new();
+    let mut at = Vec::new();
+    for partition in 0..2 {
+        let keys: Vec<(Vec<u8>, Vec<u8>)> = (0..KEYS)
+            .map(|i| {
+                let key = even_key_for_partition(&rt, partition, i);
+                let value = patterned_bytes(10_000 * u64::from(partition + 1) + i as u64, 256);
+                (key, value)
+            })
+            .collect();
+        // In three passes over the keys, so that the flushed runs' key ranges overlap and are
+        // merged, not moved.
+        let mut last = Lsn::ZERO;
+        for pass in 0..3 {
+            for (key, value) in keys.iter().skip(pass).step_by(3) {
+                let (lsn, _) = send_cmd(
+                    &rt,
+                    key,
+                    Command::Put {
+                        item: key.clone(),
+                        value: value.clone(),
+                    },
+                );
+                last = lsn;
+            }
+        }
+        wait_until("the partition flushes, merges and settles", || {
+            settled(&rt, partition)
+        });
+        items.push(keys);
+        at.push(last);
+    }
+
+    // The two partitions hold run files of the same ids: flushes and merge pieces alike.
+    let p0_runs = run_files(&root, 0);
+    let p1_runs = run_files(&root, 1);
+    let shared: Vec<FileId> = p0_runs
+        .intersection(&p1_runs)
+        .map(|&raw| FileId::from_u64(raw).expect("file id"))
+        .collect();
+    assert!(
+        shared.iter().any(|f| f.job() == 0) && shared.iter().any(|f| f.job() != 0),
+        "expected flushes and merge pieces of the same ids, got {p0_runs:x?} and {p1_runs:x?}"
+    );
+
+    // The views read through the stores and the cache. The engines still hold every record
+    // they wrote, and answer these decides from memory.
+    read_back(&rt, &items, &at, "as written");
+    let at = bump_all(&rt, &mut items, "before a restart");
+    read_back(&rt, &items, &at, "before a restart");
+    wait_until("both partitions settle", || {
+        settled(&rt, 0) && settled(&rt, 1)
+    });
+    rt.shutdown();
+
+    // After each restart the engines hold nothing: each decide, then each query, loads its
+    // record from its store through the cache, which both stores read their files' blocks
+    // ahead into as they open.
+    for when in ["after the first restart", "after the second restart"] {
+        let rt = start();
+        assert!(rt.health().is_ok(), "{when}: {:?}", rt.health());
+        let at = bump_all(&rt, &mut items, when);
+        for partition in 0..2 {
+            let stats = rt.handle().stats(partition).wait().expect("stats");
+            assert!(
+                stats.loads > 0,
+                "{when}: partition {partition}'s decides loaded nothing: {stats:?}"
+            );
+        }
+        read_back(&rt, &items, &at, when);
+        wait_until("both partitions settle", || {
+            settled(&rt, 0) && settled(&rt, 1)
+        });
+        assert!(rt.health().is_ok(), "{when}: {:?}", rt.health());
+        rt.shutdown();
+    }
 }
 
 #[test]

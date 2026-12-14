@@ -790,6 +790,10 @@ impl Run {
 
     /// The block at `slot` as `class`, from `cache` when it holds it, else read, checked
     /// against `crc`, and entered.
+    ///
+    /// A held block is taken only when the checksum its trailer carries is `crc`, the one this
+    /// file names for it: a compare of two stored values, with nothing computed. One that
+    /// carries another is not this file's block; it leaves the cache and the block is read.
     fn block(
         &self,
         blocks: &(impl Blocks + ?Sized),
@@ -799,8 +803,13 @@ impl Run {
         crc: u32,
         what: &'static str,
     ) -> Result<Arc<[u8]>, RunError> {
-        if let Some(b) = cache.and_then(|c| c.get(class, self.id(), slot)) {
-            return Ok(b);
+        if let Some(c) = cache
+            && let Some(b) = c.get(class, self.id(), slot)
+        {
+            if block::trailer_crc(&b) == crc {
+                return Ok(b);
+            }
+            c.remove(self.id(), slot..slot + 1);
         }
         let mut buf = vec![0u8; self.bs()];
         blocks.read(slot, &mut buf)?;
