@@ -599,8 +599,12 @@ fn timer_count_and_byte_limits_refuse_before_writing_and_report_in_stats() {
 }
 
 /// Application that sets timers directly inside `apply` without overriding
-/// `App::apply_timers`.
-struct UndeclaredTimers;
+/// `App::apply_timers`. With `rearm`, a timer's command sets timer `id + 100`
+/// with a payload of that many bytes.
+#[derive(Default)]
+struct UndeclaredTimers {
+    rearm: Option<usize>,
+}
 
 impl App for UndeclaredTimers {
     type Command = (u64, usize);
@@ -638,6 +642,10 @@ impl App for UndeclaredTimers {
 
     fn query(&self, state: &u64, _query: &(), _ctx: &QueryCtx<'_>) -> u64 {
         *state
+    }
+
+    fn on_timer(&self, _state: &u64, timer: &Timer) -> Option<(u64, usize)> {
+        self.rearm.map(|len| (timer.id + 100, len))
     }
 
     fn encode_fact(&self, fact: &(u64, usize), _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
@@ -678,7 +686,7 @@ fn undeclared_timers_in_apply_are_still_enforced() {
         ..EngineConfig::default()
     };
     let mut e: Engine<UndeclaredTimers, u64, ()> = Engine::open(
-        Arc::new(UndeclaredTimers),
+        Arc::new(UndeclaredTimers::default()),
         (),
         Box::new(log.reopen()),
         None,
@@ -711,7 +719,7 @@ fn undeclared_timers_in_apply_are_still_enforced() {
     // Byte limit is also enforced for undeclared timers.
     let log2 = MemLog::new();
     let mut e2: Engine<UndeclaredTimers, u64, ()> = Engine::open(
-        Arc::new(UndeclaredTimers),
+        Arc::new(UndeclaredTimers::default()),
         (),
         Box::new(log2.reopen()),
         None,
@@ -729,6 +737,137 @@ fn undeclared_timers_in_apply_are_still_enforced() {
     assert!(log2.payloads().is_empty());
     assert_eq!(e2.stats().timers, 0);
     assert_eq!(e2.stats().timer_refusals, 1);
+}
+
+/// A breach of a timer limit by timers `apply` did not declare leaves the
+/// state with part of the record: the engine stops, naming the breach, once
+/// the records before it are durable. It gives no due time, though its
+/// timers are overdue, and refuses everything after with the reason.
+#[test]
+fn an_undeclared_timer_breach_stops_the_engine() {
+    let log = MemLog::new();
+    let cfg = EngineConfig {
+        max_timers: 2,
+        max_timer_bytes: 16,
+        ..EngineConfig::default()
+    };
+    let mut e: Engine<UndeclaredTimers, u64, ()> = Engine::open(
+        Arc::new(UndeclaredTimers::default()),
+        (),
+        Box::new(log.reopen()),
+        None,
+        cfg,
+    )
+    .unwrap();
+    e.command(1, &Caller::key(b"k"), None, (1, 4));
+    e.command(2, &Caller::key(b"k"), None, (2, 4));
+    e.command(3, &Caller::key(b"k"), None, (3, 4));
+    let out = settle(&mut e);
+    // The two before the breach are durable and answered as they are.
+    assert!(matches!(out[0], (1, Outcome::Accepted { .. })), "{out:?}");
+    assert!(matches!(out[1], (2, Outcome::Accepted { .. })), "{out:?}");
+    assert_eq!(
+        out[2].1.refusal().map(|r| r.code),
+        Some(RefusalCode::Overloaded)
+    );
+    assert_eq!(log.payloads().len(), 2);
+
+    assert!(e.is_stopped(), "{:?}", e.stats());
+    let reason = e.stop_reason().expect("a reason").to_string();
+    assert!(reason.contains("limit of timers"), "{reason}");
+    assert!(e.stats().stopped);
+    e.set_time(Timestamp(1_000_000));
+    assert_eq!(e.next_timer(), None, "a stopped engine has nothing due");
+
+    e.command(4, &Caller::key(b"k"), None, (4, 1));
+    let (_, outcome) = e.next_outcome().expect("an immediate refusal");
+    let refusal = outcome.refusal().expect("refused");
+    assert_eq!(refusal.code, RefusalCode::Stopped);
+    assert_eq!(refusal.detail, reason);
+    assert!(e.stamp().is_err());
+    assert!(e.system(1, &[(&b"x"[..], Timestamp(u64::MAX))]).is_err());
+    assert_eq!(log.payloads().len(), 2, "nothing more was written");
+}
+
+/// A timer whose command breaks a timer limit with a timer `apply` did not
+/// declare is recorded as fired with nothing else before the engine stops,
+/// so the partition opened again from its log comes back without it, and
+/// stays up.
+#[test]
+fn a_timer_whose_command_breaks_an_undeclared_limit_fires_once() {
+    let log = MemLog::new();
+    let cfg = EngineConfig {
+        max_timers: 8,
+        max_timer_bytes: 16,
+        ..EngineConfig::default()
+    };
+    let app = Arc::new(UndeclaredTimers { rearm: Some(64) });
+    let mut e: Engine<UndeclaredTimers, u64, ()> = Engine::open(
+        Arc::clone(&app),
+        (),
+        Box::new(log.reopen()),
+        None,
+        cfg.clone(),
+    )
+    .unwrap();
+    e.command(1, &Caller::key(b"k"), None, (1, 4));
+    let out = settle(&mut e);
+    assert!(
+        matches!(out[..], [(1, Outcome::Accepted { .. })]),
+        "{out:?}"
+    );
+    assert_eq!(e.stats().timers, 1);
+
+    // The timer is due: its command sets one of 64 bytes past the limit.
+    e.set_time(Timestamp(10_000));
+    settle(&mut e);
+    assert!(e.is_stopped(), "{:?}", e.stats());
+    let reason = e.stop_reason().expect("a reason").to_string();
+    assert!(reason.contains("limit of timer bytes"), "{reason}");
+    let s = e.stats();
+    assert_eq!((s.timers_fired, s.timers_dropped), (1, 1), "{s:?}");
+    assert_eq!(
+        log.payloads().len(),
+        2,
+        "the timer's bare record is written"
+    );
+
+    // Opened again from the log: the timer has fired, and the partition
+    // serves.
+    for _ in 0..2 {
+        let mut e: Engine<UndeclaredTimers, u64, ()> = Engine::open(
+            Arc::clone(&app),
+            (),
+            Box::new(log.reopen()),
+            None,
+            cfg.clone(),
+        )
+        .unwrap();
+        assert_eq!(e.stats().timers, 0);
+        assert_eq!(*e.state(), 1, "the bare record applied nothing");
+        e.set_time(Timestamp(20_000));
+        settle(&mut e);
+        assert!(!e.is_stopped() && !e.is_poisoned(), "{:?}", e.stop_reason());
+        assert_eq!(e.next_timer(), None);
+    }
+    // A command after it is taken, and its timer fires, with no command.
+    let mut e: Engine<UndeclaredTimers, u64, ()> = Engine::open(
+        Arc::new(UndeclaredTimers::default()),
+        (),
+        Box::new(log.reopen()),
+        None,
+        cfg,
+    )
+    .unwrap();
+    e.set_time(Timestamp(20_000));
+    e.command(2, &Caller::key(b"k"), None, (2, 4));
+    let out = settle(&mut e);
+    assert!(
+        matches!(out[..], [(2, Outcome::Accepted { .. })]),
+        "{out:?}"
+    );
+    assert!(!e.is_stopped());
+    assert_eq!(e.stats().timers, 0);
 }
 
 // ---- bounded record encoding

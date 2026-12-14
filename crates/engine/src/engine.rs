@@ -203,12 +203,16 @@ pub struct EngineConfig {
     /// The most durable timers held by this partition at once. A command that
     /// would add a timer past this is refused as overloaded before anything is
     /// written to the log. Replacing an existing timer identifier does not
-    /// increase the count.
+    /// increase the count. That holds for the timers
+    /// [`App::apply_timers`] declares; one that `apply` sets without
+    /// declaring it is met only as `apply` runs, and for an application
+    /// without tables a breach then stops the partition
+    /// ([`Engine::is_poisoned`]).
     pub max_timers: usize,
     /// The most bytes one durable timer may hold: its routing key and payload
     /// together (`key.len() + payload.len()`). A command that would set a
     /// timer past this is refused as too large before anything is written to
-    /// the log.
+    /// the log, for a timer declared as for [`EngineConfig::max_timers`].
     pub max_timer_bytes: usize,
     /// Maximum age, in committed records, of legacy idempotency entries
     /// (remembered from version-1 records or version-2 snapshots) while
@@ -1365,6 +1369,11 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     /// `Stopped` that gives the reason, or, after a step-down, a
     /// `NotLeader` that names the primary.
     stopped: Option<Refusal>,
+    /// For an application without tables: why the engine stops, set when a
+    /// record's `apply` broke a timer limit with timers it did not declare
+    /// and left part of the record in the state. The engine stops with it
+    /// once every record written before is durable (D-L2-1).
+    breach_stop: Option<String>,
     /// Set while a call that runs the application or the hooks is under
     /// way. A call that panics never clears it, and the engine is poisoned
     /// from then on (DX11230).
@@ -1591,6 +1600,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             history: RunHistory::default(),
             memo: FloorMemo::default(),
             stopped: None,
+            breach_stop: None,
             inside: false,
             facts: Vec::new(),
             encoded: Vec::new(),
@@ -1778,17 +1788,49 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     ///
     /// A panic in a query does not poison the engine: see
     /// [`Engine::query`].
+    ///
+    /// An application without tables also poisons the engine when a
+    /// record's `apply` sets timers it did not declare in
+    /// [`App::apply_timers`] and breaks
+    /// [`EngineConfig::max_timers`] or [`EngineConfig::max_timer_bytes`]:
+    /// the state then holds part of that record. The record is refused, and
+    /// so is every request after it, `Stopped`. The engine writes the records
+    /// decided before it, and, if the record was a timer's, the timer's record
+    /// with nothing else, so that it does not fire again after a restart. It
+    /// stops once they are durable, with a reason that names the limit, and
+    /// is then a stopped engine as above (D-L2-1).
     pub fn is_poisoned(&self) -> bool {
         self.inside || (self.core.is_poisoned() && !self.waits_state())
     }
 
     /// Stops the engine if an earlier call into the application never
-    /// returned. First thing in every call that takes or gives anything
-    /// (DX11230).
+    /// returned, or once what was written before a breach that left part of
+    /// a record in the state is durable. First thing in every call that
+    /// takes or gives anything (DX11230).
     fn check(&mut self) {
         if self.inside && self.stopped.is_none() {
             self.stop(crate::POISONED.to_string());
         }
+        self.stop_after_breach();
+    }
+
+    /// Stops an engine without tables that a breach of a timer limit left
+    /// with part of a record in its state, once every record it wrote
+    /// before is durable and nothing is left to write (D-L2-1).
+    fn stop_after_breach(&mut self) -> bool {
+        if self.breach_stop.is_none()
+            || self.stopped.is_some()
+            || !self.flying.is_empty()
+            || !self.building.is_empty()
+            || self.change.is_some()
+            || self.durable < self.assigned
+        {
+            return false;
+        }
+        if let Some(reason) = self.breach_stop.take() {
+            self.stop(reason);
+        }
+        true
     }
 
     /// Stops the engine because its replica is no longer the primary of the
@@ -1954,7 +1996,13 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         if self.stopped.is_some() {
             None
         } else {
-            [self.next_due(), self.gather.until(), self.load_deadline()]
+            // A poisoned engine fires no timer, however overdue.
+            let due = if self.is_poisoned() {
+                None
+            } else {
+                self.next_due()
+            };
+            [due, self.gather.until(), self.load_deadline()]
                 .into_iter()
                 .flatten()
                 .min()
@@ -3664,7 +3712,8 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// ([`Core::system`]), which drops first the entries of its kind that
     /// have ended at its time. The application never sees it.
     ///
-    /// Refused, with nothing changed: when the engine has stopped; when the
+    /// Refused, with nothing changed: when the engine has stopped, or is
+    /// poisoned and waits to stop ([`Engine::is_poisoned`]); when the
     /// log has no position left; `BadMessage` when the kind is zero, there
     /// is no entry, a key is empty or longer than
     /// [`SYSTEM_KEY_MAX`](zr_core::record::SYSTEM_KEY_MAX), or the entries
@@ -3676,6 +3725,9 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         self.check();
         if let Some(refusal) = &self.stopped {
             return Err(refusal.clone());
+        }
+        if self.breach_stop.is_some() {
+            return Err(self.timer_poisoned());
         }
         if self.assigned.0 >= u64::MAX - 1 {
             // No record takes the last position there is (D478).
@@ -3733,7 +3785,8 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// partition's committed log timestamp moves forward for staged-blob
     /// sweeping in a replication group.
     ///
-    /// Refused, with nothing changed: when the engine has stopped; when the
+    /// Refused, with nothing changed: when the engine has stopped, or is
+    /// poisoned and waits to stop ([`Engine::is_poisoned`]); when the
     /// log has no position left; `TooLarge` when the empty record exceeds the
     /// hard batch byte limit; and `Overloaded`, with the retry hint, when the
     /// batch being built has no room for it.
@@ -3741,6 +3794,9 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         self.check();
         if let Some(refusal) = &self.stopped {
             return Err(refusal.clone());
+        }
+        if self.breach_stop.is_some() {
+            return Err(self.timer_poisoned());
         }
         if self.assigned.0 >= u64::MAX - 1 {
             return Err(Refusal::new(
@@ -3982,7 +4038,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 }
             }
         }
-        progress
+        progress | self.stop_after_breach()
     }
 
     /// How many outcomes the engine holds, waiting or ready to come out:
@@ -4161,7 +4217,9 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// written (D419). A batch the engine can add nothing more to does
     /// not.
     fn hold_back(&mut self) -> bool {
-        let full = !self.can_accept();
+        // An engine that is to stop once its batch is durable takes nothing
+        // more to add to it.
+        let full = !self.can_accept() || self.breach_stop.is_some();
         self.gather.hold(self.now, self.building.len(), full)
     }
 
@@ -4426,7 +4484,9 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     fn timer_poisoned(&self) -> Refusal {
         Refusal::new(
             RefusalCode::Stopped,
-            "the partition state was left incomplete after an undeclared timer limit breach",
+            self.breach_stop.as_deref().unwrap_or(
+                "the partition state was left incomplete after an undeclared timer limit breach",
+            ),
         )
     }
 
@@ -4709,6 +4769,16 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 self.sub_ends.clear();
                 self.building.pop();
                 self.stats.timer_refusals += 1;
+                // `apply` changed the state before the limit was met, and
+                // there is no copy to take it again from: the engine stops
+                // once what it wrote before is durable (D-L2-1).
+                if self.breach_stop.is_none() {
+                    self.breach_stop = Some(format!(
+                        "a record's apply set timers that App::apply_timers did not declare, \
+                         and the state holds part of the record: {}",
+                        breach.detail()
+                    ));
+                }
                 return Err((Cause::Limit, breach.refusal(self.cfg.retry_after_ms)));
             }
         } else if let Err(refused) = self.apply_tables(lsn, key, idem, timer, (from, to), tenant) {
@@ -5433,7 +5503,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         let lsn = match self.write_record(key, None, Some(id), b"") {
             Ok(lsn) => lsn,
             Err((Cause::Record | Cause::Limit, _)) => {
-                if self.core.is_poisoned() {
+                if self.tables.is_some() && self.core.is_poisoned() {
                     return false;
                 }
                 // What the timer led to can never be written, on this tick or

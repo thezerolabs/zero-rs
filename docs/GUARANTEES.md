@@ -26,6 +26,15 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   - The other partitions carry on, and `/healthz` reports the stopped one.
   - A restart opens the log again. If the command carried an idempotency
     key, sending it again then says what happened (D41).
+- **A record that breaks a timer limit with timers `apply` did not declare
+  stops the partition** of an application without tables, since the state
+  then holds part of the record (D-L2-1). The record is refused, and so is
+  everything after it, `Stopped`, with a reason that names the limit. What
+  was decided before it is written and answered first, and a timer whose
+  command it was is recorded as fired, so a restart comes back without it.
+  `/healthz` reports the stopped partition. Timers declared in
+  `App::apply_timers` are refused before anything is written, without a
+  stop.
 
 ## Answers
 

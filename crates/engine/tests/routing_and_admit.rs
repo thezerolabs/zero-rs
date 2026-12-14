@@ -1193,7 +1193,9 @@ fn catchup_ended_with_more_than_splice_max_parked_drains_via_part_items() {
 #[test]
 fn timer_triggered_end_and_timer_limit_breach_rollback() {
     // Part A: a record whose apply records end_subscriptions and then breaches
-    // max_timers is rolled back without emitting Ended.
+    // max_timers with a timer it did not declare is refused without emitting
+    // its Ended(Moved). The state holds part of it, so the partition stops,
+    // and the subscriber is told that instead (D-L2-1).
     {
         let app = Arc::new(RoomApp::whole());
         let cfg = EngineConfig {
@@ -1240,7 +1242,18 @@ fn timer_triggered_end_and_timer_limit_breach_rollback() {
         );
         drive_all(&app, &mut e, &mut f, &mut events);
         assert!(matches!(events[&3].as_slice(), [Event::Refused { .. }]));
-        assert_eq!(events[&1], vec![Event::Subscribed(Lsn(0))]);
+        assert_eq!(
+            events[&1],
+            vec![
+                Event::Subscribed(Lsn(0)),
+                Event::Ended {
+                    key: b"room".to_vec(),
+                    code: RefusalCode::Stopped,
+                    partition: None,
+                },
+            ]
+        );
+        assert!(e.is_stopped());
     }
 
     // Part B: a due timer whose apply calls end_subscriptions delivers the

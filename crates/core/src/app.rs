@@ -286,7 +286,12 @@ pub trait App: Send + Sync + Sized + 'static {
     /// identifiers and byte counts (no allocations) and keeps the partition
     /// healthy if a command is refused for passing a timer limit. The default
     /// declares none; timers set inside `apply` without being declared here
-    /// are still enforced against the engine's timer limits when applied.
+    /// are still enforced against the engine's timer limits when applied,
+    /// but `apply` has changed the state by then. For an application without
+    /// tables, that record is refused and its partition stops, with a reason
+    /// that names the limit; one with tables takes its state again from its
+    /// standby. An application whose timers clients can drive declares them
+    /// here.
     fn apply_timers(&self, _fact: &Self::Fact, _key: &[u8], _timers: &mut TimerPlan) {}
 
     // ---- what crosses the network (server mode only)
