@@ -407,6 +407,16 @@ Embedded callers access additional counters not emitted on `GET /metrics`:
   `DeltaSyncSession::reset_peer_cursors` forgets what one peer has said of
   its cursors, for a peer restored from an older copy or one whose cursors
   were wrong; the maps only move forward otherwise.
+  A session may hold cursors for any number of origins. One message carries
+  at most 4,096 cursors (`MAX_DELTA_BATCH_CURSORS`), so a session that holds
+  more tells a peer the cursors of the origins that peer has just sent
+  first and the others in turn over the following messages, and a wave that
+  closes with more cursors than one batch holds ends with batches of
+  cursors only. After a restart of a session with more than 8,192 origins,
+  a peer may be sent records of the origins it has not yet been told of
+  once more; it drops them as duplicates. Nothing removes an origin's
+  cursor from a session: its map grows by one entry (about 100 bytes) for
+  each origin that ever wrote.
 
 ---
 
