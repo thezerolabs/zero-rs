@@ -587,7 +587,9 @@ fn shm_enforces_uid_policy_symlink_safety_invalid_handshake_and_slowloris_timeou
     );
     assert_eq!(fs::read(&reg).unwrap(), b"untouched");
 
-    // 2. Peer UID mismatch rejected without leaking slots.
+    // 2. Peer UID mismatch rejected without leaking slots. Off Linux the
+    //    shared memory cannot be sealed against truncation, so a rule that
+    //    admits another user is refused when the server starts.
     let uid_sock = dir.socket("uid.sock");
     let own_uid = fs::metadata(&dir.path).unwrap().uid();
     let wrong_uid = own_uid.wrapping_add(1);
@@ -596,18 +598,25 @@ fn shm_enforces_uid_policy_symlink_safety_invalid_handshake_and_slowloris_timeou
         .configure(|c| {
             c.shm_peer_uid = PeerUidRule::Exact(wrong_uid);
         })
-        .start()
-        .unwrap();
-    assert!(Client::connect_shm_timeout(&uid_sock, Duration::from_secs(2)).is_err());
-    wait_for("UID-rejected connection leaves 0 open slots", || {
-        let accept_errors: u64 = uid_server
-            .edge_stats()
-            .iter()
-            .map(|s| s.accept_errors)
-            .sum();
-        total_open_connections(&uid_server) == 0 && accept_errors >= 1
-    });
-    uid_server.shutdown();
+        .start();
+    if cfg!(target_os = "linux") {
+        let uid_server = uid_server.unwrap();
+        assert!(Client::connect_shm_timeout(&uid_sock, Duration::from_secs(2)).is_err());
+        wait_for("UID-rejected connection leaves 0 open slots", || {
+            let accept_errors: u64 = uid_server
+                .edge_stats()
+                .iter()
+                .map(|s| s.accept_errors)
+                .sum();
+            total_open_connections(&uid_server) == 0 && accept_errors >= 1
+        });
+        uid_server.shutdown();
+    } else {
+        let refused = uid_server
+            .err()
+            .expect("a rule admitting another user must not start");
+        assert!(refused.to_string().contains("shm_peer_uid"), "{refused}");
+    }
 
     // 2b. Default Frugal server refuses client-requested busy-poll (`ShmWakeMode::None`)
     //     so clients cannot force 100% CPU spinning on frugal edges.

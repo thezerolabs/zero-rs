@@ -15,7 +15,7 @@ use zr_runtime::{CoreSet, Profile, RuntimeConfig};
 use zr_smtp::SmtpConfig;
 use zr_transport::pki_types::pem::PemObject;
 use zr_transport::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer};
-use zr_transport::shm::ShmConfig;
+use zr_transport::shm::{ShmConfig, ShmRawServerConfig};
 use zr_transport::{
     BLOCK_SIZE, CertTable, ClientAuth, ClientCerts, Crls, DEFAULT_SESSION_CACHE_SIZE, LinkLimits,
     MAX_BLOCKS, MAX_SESSION_CACHE_SIZE, PeerUidRule, QuicConfig, ShmWakeMode,
@@ -1171,6 +1171,12 @@ pub struct ServerConfig {
     /// Kernel-verified Unix peer UID authorization rule for shared-memory
     /// clients on [`ServerConfig::shm_path`]. Defaults to
     /// [`PeerUidRule::SameAsOwner`].
+    ///
+    /// Only Linux seals the shared memory against a client that truncates
+    /// it, which would end the server with `SIGBUS`. On every other platform
+    /// the rule must admit only the server's own user
+    /// ([`PeerUidRule::SameAsOwner`], or [`PeerUidRule::Exact`] naming that
+    /// user); the server refuses to start otherwise.
     pub shm_peer_uid: PeerUidRule,
     /// POSIX permission mode applied to the Unix-domain socket at
     /// [`ServerConfig::shm_path`] before listening. Defaults to
@@ -1367,6 +1373,20 @@ impl ServerConfig {
                 return Err(ServerError::Config(format!(
                     "shm_socket_mode ({:#o}) must be between 0o1 and 0o777",
                     self.shm_socket_mode
+                )));
+            }
+            // The edges make their mappings with no directory, as the default
+            // raw configuration does.
+            let edge_side = ShmRawServerConfig {
+                peer_uid: self.shm_peer_uid,
+                ..ShmRawServerConfig::default()
+            };
+            if edge_side.check_peer_uid().is_err() {
+                return Err(ServerError::Config(format!(
+                    "shm_peer_uid ({:?}) must admit only the server's own user on this \
+                     platform: its shared memory cannot be sealed against a client that \
+                     truncates it; use PeerUidRule::SameAsOwner",
+                    self.shm_peer_uid
                 )));
             }
         }
@@ -2266,6 +2286,23 @@ mod tests {
             );
         }
         config.shm_socket_mode = 0o600;
+        config.check_limits().unwrap();
+
+        // A rule that admits other users stands where the mapping is sealed
+        // (Linux), and is refused at start everywhere else.
+        config.shm_peer_uid = PeerUidRule::Any;
+        if cfg!(target_os = "linux") {
+            config.check_limits().unwrap();
+        } else {
+            assert!(
+                config
+                    .check_limits()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("shm_peer_uid")
+            );
+        }
+        config.shm_peer_uid = PeerUidRule::SameAsOwner;
         config.check_limits().unwrap();
 
         // Native wire limits are validated when only shm_path is set.

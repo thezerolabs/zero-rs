@@ -1043,6 +1043,11 @@ impl ShmMapping {
     /// F_SEAL_GROW | F_SEAL_SEAL`, never silently falling back to an unsealed
     /// file), or an immediately unlinked temp file on non-Linux platforms.
     ///
+    /// Whoever holds the descriptor of an unsealed file can truncate it,
+    /// after which the creator's next access past the new end raises
+    /// `SIGBUS`. The handshake servers therefore hand such a mapping only to
+    /// peers of their own user ([`ShmRawServerConfig::check_peer_uid`]).
+    ///
     /// Callers on Linux that explicitly want an unsealed directory-backed file
     /// must call [`ShmMapping::create_in`] together with
     /// [`ShmMapping::attach_unsealed`].
@@ -2370,6 +2375,10 @@ pub enum PeerUidRule {
     Exact(u32),
     /// Accept any kernel-verified peer UID. Callers should inspect the returned
     /// credentials and owner UID themselves.
+    ///
+    /// A server whose mapping cannot be sealed against truncation (every
+    /// platform but Linux, or a file in a chosen directory) still admits
+    /// only peers of its own effective user.
     Any,
 }
 
@@ -2502,9 +2511,15 @@ pub struct ShmRawServerConfig {
     /// cannot force an edge thread into busy-polling.
     pub allow_no_wake: bool,
     /// Peer UID authorization rule checked before transmitting the mapping fd.
+    ///
+    /// When the mapping cannot be sealed against truncation (on every
+    /// platform but Linux, and wherever [`ShmRawServerConfig::dir`] is set),
+    /// only peers of the server's own effective user are admitted, whatever
+    /// the rule; see [`ShmRawServerConfig::check_peer_uid`].
     pub peer_uid: PeerUidRule,
     /// Optional directory for an unlinked file-backed mapping created with
-    /// [`ShmMapping::create_in`] instead of [`ShmMapping::create`].
+    /// [`ShmMapping::create_in`] instead of [`ShmMapping::create`]. Such a
+    /// mapping goes only to peers of the server's own user.
     pub dir: Option<PathBuf>,
 }
 
@@ -2517,6 +2532,26 @@ impl Default for ShmRawServerConfig {
             peer_uid: PeerUidRule::SameAsOwner,
             dir: None,
         }
+    }
+}
+
+impl ShmRawServerConfig {
+    /// Checks that [`ShmRawServerConfig::peer_uid`] fits the mapping this
+    /// configuration makes, so a server can refuse it when it starts.
+    ///
+    /// A mapping that cannot be sealed against truncation (on every platform
+    /// but Linux, and wherever [`ShmRawServerConfig::dir`] is set) goes only
+    /// to peers of the server's own effective user: a peer holding its
+    /// descriptor could shrink it and end the server with `SIGBUS`. There the
+    /// rule must be [`PeerUidRule::SameAsOwner`] or [`PeerUidRule::Exact`]
+    /// naming that user. The handshake refuses every other peer whether or
+    /// not this is called.
+    pub fn check_peer_uid(&self) -> Result<(), ShmError> {
+        check_unsealed_rule(
+            self.peer_uid,
+            server_mapping_unsealed(self),
+            effective_uid(),
+        )
     }
 }
 
@@ -2581,26 +2616,63 @@ fn negotiate_wake_mode(server: ShmWakeMode, client: ShmWakeMode) -> ShmWakeMode 
     }
 }
 
-fn check_server_peer_uid_early(rule: PeerUidRule, peer_cred: PeerCred) -> Result<(), ShmError> {
+/// This process's effective user ID.
+fn effective_uid() -> u32 {
+    // SAFETY: `geteuid` takes no pointers and always succeeds on Unix.
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "uid_t width may vary across Unix platforms"
+    )]
+    let euid = unsafe { libc::geteuid() } as u32;
+    euid
+}
+
+/// Whether the mapping a server with `config` creates can be resized by
+/// whoever holds its descriptor. Only the size-sealed `memfd` that
+/// [`ShmMapping::create`] makes on Linux cannot; a regular file, which every
+/// other platform uses and `dir` asks for, can be truncated, and the
+/// server's next access past the new end raises `SIGBUS`, which ends the
+/// whole process.
+fn server_mapping_unsealed(config: &ShmRawServerConfig) -> bool {
+    !cfg!(target_os = "linux") || config.dir.is_some()
+}
+
+/// Checks `rule` for a server whose mapping is `unsealed` and whose
+/// effective user ID is `euid`: an unsealed mapping may go only to peers of
+/// that user, so the rule must admit no one else.
+fn check_unsealed_rule(rule: PeerUidRule, unsealed: bool, euid: u32) -> Result<(), ShmError> {
     match rule {
+        _ if !unsealed => Ok(()),
+        PeerUidRule::SameAsOwner => Ok(()),
+        PeerUidRule::Exact(uid) if uid == euid => Ok(()),
+        PeerUidRule::Exact(_) | PeerUidRule::Any => Err(ShmError::Permissions(
+            "the mapping cannot be sealed against truncation, so only peers of the server's own \
+             user may be admitted",
+        )),
+    }
+}
+
+fn check_server_peer_uid_early(
+    config: &ShmRawServerConfig,
+    peer_cred: PeerCred,
+) -> Result<(), ShmError> {
+    let euid = effective_uid();
+    // A peer that could truncate the mapping must be one that could signal
+    // the server anyway, whatever the rule admits.
+    if server_mapping_unsealed(config) && peer_cred.uid != euid {
+        return Err(ShmError::Permissions(
+            "peer uid differs from the server's, and the mapping cannot be sealed against \
+             truncation",
+        ));
+    }
+    match config.peer_uid {
         PeerUidRule::Exact(expected) if peer_cred.uid != expected => {
             Err(ShmError::Permissions("peer uid rejected by server policy"))
         }
-        PeerUidRule::SameAsOwner => {
-            // SAFETY: `geteuid` takes no pointers and always succeeds on Unix.
-            #[allow(
-                clippy::unnecessary_cast,
-                reason = "uid_t width may vary across Unix platforms"
-            )]
-            let euid = unsafe { libc::geteuid() } as u32;
-            if peer_cred.uid != euid {
-                return Err(ShmError::Permissions(
-                    "peer uid does not match server effective uid",
-                ));
-            }
-            Ok(())
-        }
-        PeerUidRule::Exact(_) | PeerUidRule::Any => Ok(()),
+        PeerUidRule::SameAsOwner if peer_cred.uid != euid => Err(ShmError::Permissions(
+            "peer uid does not match server effective uid",
+        )),
+        PeerUidRule::SameAsOwner | PeerUidRule::Exact(_) | PeerUidRule::Any => Ok(()),
     }
 }
 
@@ -2613,6 +2685,10 @@ fn prepare_server_response(
     {
         return Err(ShmError::Protocol("server requires wakeup descriptors"));
     }
+    // The callers checked this before reading the request; checked again
+    // here so that no unsealed mapping is ever made for a peer of another
+    // user.
+    check_server_peer_uid_early(config, peer_cred)?;
     let (mapping, map_fd) = match &config.dir {
         Some(dir) => ShmMapping::create_in(dir, config.shm)?,
         None => ShmMapping::create(config.shm)?,
@@ -2695,7 +2771,7 @@ pub fn accept_shm_raw(
 ) -> Result<ShmRawHandshake, ShmError> {
     let _ = config.shm.validate()?;
     let peer_cred = peer_credentials(stream)?;
-    check_server_peer_uid_early(config.peer_uid, peer_cred)?;
+    check_server_peer_uid_early(config, peer_cred)?;
 
     let req = read_exact_no_fds(stream)?;
     let client_wake = decode_request(&req)?;
@@ -2764,7 +2840,7 @@ impl ShmServerHandshake {
         let _ = config.shm.validate()?;
         stream.set_nonblocking(true)?;
         let peer_cred = peer_credentials(&stream)?;
-        check_server_peer_uid_early(config.peer_uid, peer_cred)?;
+        check_server_peer_uid_early(&config, peer_cred)?;
         Ok(ShmServerHandshake {
             stream,
             config,
@@ -3268,6 +3344,130 @@ fn read_response_with_fds(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A peer of another user than this process.
+    fn foreign_peer() -> PeerCred {
+        PeerCred {
+            uid: effective_uid().wrapping_add(1),
+            gid: 0,
+            pid: None,
+        }
+    }
+
+    /// A mapping in a regular file can be truncated by whoever holds its
+    /// descriptor, which kills the server with `SIGBUS` on its next access.
+    /// The server hands such a mapping only to a peer of its own user, who
+    /// could signal it anyway, whatever the configured rule admits.
+    #[test]
+    fn unsealed_mappings_go_only_to_peers_of_the_server_user() {
+        let unsealed = ShmRawServerConfig {
+            peer_uid: PeerUidRule::Any,
+            dir: Some(std::env::temp_dir()),
+            ..ShmRawServerConfig::default()
+        };
+        let foreign = foreign_peer();
+        assert!(matches!(
+            prepare_server_response(&unsealed, foreign, ShmWakeMode::Enabled),
+            Err(ShmError::Permissions(_))
+        ));
+        assert!(matches!(
+            check_server_peer_uid_early(&unsealed, foreign),
+            Err(ShmError::Permissions(_))
+        ));
+        assert!(matches!(
+            unsealed.check_peer_uid(),
+            Err(ShmError::Permissions(_))
+        ));
+        let exact = ShmRawServerConfig {
+            peer_uid: PeerUidRule::Exact(foreign.uid),
+            ..unsealed.clone()
+        };
+        assert!(matches!(
+            prepare_server_response(&exact, foreign, ShmWakeMode::Enabled),
+            Err(ShmError::Permissions(_))
+        ));
+        assert!(matches!(
+            check_server_peer_uid_early(&exact, foreign),
+            Err(ShmError::Permissions(_))
+        ));
+        assert!(matches!(
+            exact.check_peer_uid(),
+            Err(ShmError::Permissions(_))
+        ));
+
+        // A peer of the server's own user is still served.
+        let own = PeerCred {
+            uid: foreign.uid.wrapping_sub(1),
+            ..foreign
+        };
+        assert!(check_server_peer_uid_early(&unsealed, own).is_ok());
+        assert!(prepare_server_response(&unsealed, own, ShmWakeMode::Enabled).is_ok());
+        let own_exact = ShmRawServerConfig {
+            peer_uid: PeerUidRule::Exact(own.uid),
+            ..unsealed.clone()
+        };
+        assert!(own_exact.check_peer_uid().is_ok());
+        let same_as_owner = ShmRawServerConfig {
+            peer_uid: PeerUidRule::SameAsOwner,
+            ..unsealed
+        };
+        assert!(same_as_owner.check_peer_uid().is_ok());
+    }
+
+    /// The rule for an unsealed mapping, on any platform.
+    #[test]
+    fn unsealed_rules_admit_only_the_server_user() {
+        assert!(check_unsealed_rule(PeerUidRule::SameAsOwner, true, 501).is_ok());
+        assert!(check_unsealed_rule(PeerUidRule::Exact(501), true, 501).is_ok());
+        assert!(check_unsealed_rule(PeerUidRule::Exact(502), true, 501).is_err());
+        assert!(check_unsealed_rule(PeerUidRule::Any, true, 501).is_err());
+        for rule in [
+            PeerUidRule::SameAsOwner,
+            PeerUidRule::Exact(502),
+            PeerUidRule::Any,
+        ] {
+            assert!(check_unsealed_rule(rule, false, 501).is_ok());
+        }
+    }
+
+    /// On Linux the default mapping is a size-sealed `memfd`, which no peer
+    /// can truncate, so a rule that admits other users still holds.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sealed_mappings_go_to_peers_the_rule_admits() {
+        let sealed = ShmRawServerConfig {
+            peer_uid: PeerUidRule::Any,
+            ..ShmRawServerConfig::default()
+        };
+        let foreign = foreign_peer();
+        assert!(check_server_peer_uid_early(&sealed, foreign).is_ok());
+        assert!(sealed.check_peer_uid().is_ok());
+        assert!(prepare_server_response(&sealed, foreign, ShmWakeMode::Enabled).is_ok());
+    }
+
+    /// On macOS no mapping can be sealed, so the default one goes only to a
+    /// peer of the server's own user too.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_mappings_go_only_to_peers_of_the_server_user() {
+        let default = ShmRawServerConfig {
+            peer_uid: PeerUidRule::Any,
+            ..ShmRawServerConfig::default()
+        };
+        let foreign = foreign_peer();
+        assert!(matches!(
+            check_server_peer_uid_early(&default, foreign),
+            Err(ShmError::Permissions(_))
+        ));
+        assert!(matches!(
+            default.check_peer_uid(),
+            Err(ShmError::Permissions(_))
+        ));
+        assert!(matches!(
+            prepare_server_response(&default, foreign, ShmWakeMode::Enabled),
+            Err(ShmError::Permissions(_))
+        ));
+    }
 
     fn put_ring_frame(ring: &mut [u8], pos: &mut u64, payload: &[u8]) {
         let cap = ring.len();

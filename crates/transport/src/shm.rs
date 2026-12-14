@@ -44,6 +44,13 @@
 //! back to `0`, closes its outbound ring slot, latches a permanent fault, and
 //! emits [`ConnEvent::Closed`] with [`CloseReason::Failed`]. Sibling links
 //! are unaffected.
+//!
+//! A peer could also shrink the mapping, after which the server's next
+//! access past the new end raises `SIGBUS` and ends the whole process. On
+//! Linux the default mapping is sealed against that. Where it cannot be (on
+//! every other platform, and with [`ShmServerConfig::dir`] set), the server
+//! admits only peers of its own user, who could signal it anyway, whatever
+//! [`ShmServerConfig::peer_uid`] says.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -91,6 +98,10 @@ pub struct ShmServerConfig {
     /// when both sides request it (trusted peers or controlled benchmarks).
     pub wake: ShmWakeMode,
     /// Peer UID authorization rule checked before transmitting the mapping fd.
+    ///
+    /// Where the mapping cannot be sealed against truncation (every platform
+    /// but Linux, and with [`ShmServerConfig::dir`] set), only peers of the
+    /// server's own effective user are admitted, whatever the rule.
     pub peer_uid: PeerUidRule,
     /// Optional directory for an unlinked file-backed mapping created with
     /// [`ShmMapping::create_in`] instead of [`ShmMapping::create`].
@@ -98,7 +109,8 @@ pub struct ShmServerConfig {
     /// On Linux, `None` (the default) uses a pre-allocated, size-sealed
     /// `memfd` (`F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`). Regular files
     /// created with `Some(dir)` cannot carry `memfd` seals, so Linux clients
-    /// must explicitly enable [`ShmClientConfig::allow_unsealed`].
+    /// must explicitly enable [`ShmClientConfig::allow_unsealed`], and the
+    /// server admits only peers of its own user.
     pub dir: Option<PathBuf>,
 }
 
