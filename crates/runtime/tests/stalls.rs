@@ -1849,3 +1849,295 @@ fn a_stall_ends_with_its_write_while_a_hook_holds_the_thread() {
     }
     runtime.shutdown();
 }
+
+enum GroupNode {
+    Waiting(std::collections::VecDeque<(u16, Bytes)>),
+    Running(Arc<dyn Inbound>),
+    Stopped,
+}
+
+struct GroupNet {
+    nodes: Mutex<Vec<GroupNode>>,
+    cut: Mutex<Vec<bool>>,
+}
+
+impl GroupNet {
+    fn new(n: usize) -> Arc<GroupNet> {
+        Arc::new(GroupNet {
+            nodes: Mutex::new(
+                (0..n)
+                    .map(|_| GroupNode::Waiting(std::collections::VecDeque::new()))
+                    .collect(),
+            ),
+            cut: Mutex::new(vec![false; n]),
+        })
+    }
+
+    fn links(self: &Arc<GroupNet>, me: u16) -> Arc<dyn PeerLinks> {
+        Arc::new(GroupNetLinks {
+            me,
+            net: self.clone(),
+        })
+    }
+
+    fn cut(&self, node: usize, cut: bool) {
+        lock(&self.cut)[node] = cut;
+    }
+}
+
+struct GroupNetLinks {
+    me: u16,
+    net: Arc<GroupNet>,
+}
+
+impl PeerLinks for GroupNetLinks {
+    fn start(&self, inbound: Arc<dyn Inbound>) -> io::Result<()> {
+        let waiting = {
+            let mut nodes = lock(&self.net.nodes);
+            let slot = &mut nodes[usize::from(self.me)];
+            let GroupNode::Waiting(waiting) =
+                std::mem::replace(slot, GroupNode::Running(inbound.clone()))
+            else {
+                return Err(io::Error::other("started twice"));
+            };
+            waiting
+        };
+        for (version, message) in waiting {
+            inbound.deliver(version, message);
+        }
+        Ok(())
+    }
+
+    fn cluster(&self, _cluster_id: u64) -> Result<(), u64> {
+        Ok(())
+    }
+
+    fn send(&self, to: u16, version: u16, message: Bytes) -> bool {
+        {
+            let cut = lock(&self.net.cut);
+            if cut[usize::from(self.me)] || cut.get(usize::from(to)).is_none_or(|&c| c) {
+                return false;
+            }
+        }
+        let inbound = {
+            let mut nodes = lock(&self.net.nodes);
+            match nodes.get_mut(usize::from(to)) {
+                Some(GroupNode::Running(inbound)) => inbound.clone(),
+                Some(GroupNode::Waiting(waiting)) if waiting.len() < 4096 => {
+                    waiting.push_back((version, message));
+                    return true;
+                }
+                _ => return false,
+            }
+        };
+        inbound.deliver(version, message);
+        true
+    }
+
+    fn stop(&self) {
+        lock(&self.net.nodes)[usize::from(self.me)] = GroupNode::Stopped;
+    }
+}
+
+/// In a 3-replica group, a primary whose log device stalls past `stall_after`
+/// steps down without issuing another disk write so the remaining quorum
+/// elects a new primary and accepts commands, refuses writes with `NotLeader`
+/// without taking the view back while its disk stays wedged, and rejoins the
+/// group cleanly once its disk answers again (#169).
+#[test]
+fn a_stalled_primary_in_a_group_steps_down_without_a_disk_write_and_rejoins_when_its_disk_answers()
+{
+    let net = GroupNet::new(3);
+    let disks: Vec<SimDisk> = (0..3).map(|_| disk()).collect();
+    let gates: Vec<Arc<Gate>> = (0..3).map(|_| Arc::new(Gate::default())).collect();
+    let _opens: Vec<Opens> = gates.iter().cloned().map(Opens).collect();
+
+    let runtimes: Vec<Runtime<Ledger>> = (0..3)
+        .map(|i| {
+            let mut cfg = GroupConfig::new(9, i as u16, 3, GROUP_SEED);
+            cfg.new_group = true;
+            cfg.tune = quick;
+            Runtime::builder(Ledger)
+                .partitions(1)
+                .configure(|rc| {
+                    rc.shutdown_grace = GRACE;
+                    rc.stall_after = STALL_AFTER;
+                })
+                .storage(DirStorage::new(StuckDir::wrap(
+                    disks[i].dir("data"),
+                    &gates[i],
+                    false,
+                )))
+                .group(cfg, net.links(i as u16))
+                .start()
+                .expect("start group replica")
+        })
+        .collect();
+    let handles: Vec<Handle<Ledger>> = runtimes.iter().map(Runtime::handle).collect();
+
+    // Find the initial primary and commit the first deposit.
+    let primary = {
+        let deadline = Instant::now() + PATIENCE;
+        let mut found = None;
+        while Instant::now() < deadline && found.is_none() {
+            for (i, h) in handles.iter().enumerate() {
+                match h
+                    .command_once("a", IdemKey(1), Command::Deposit(1))
+                    .wait_timeout(PATIENCE)
+                    .unwrap_or_else(|_| panic!("initial deposit wait timed out"))
+                {
+                    Outcome::Accepted {
+                        reply: Balance(1), ..
+                    } => {
+                        found = Some(i);
+                        break;
+                    }
+                    Outcome::Refused(r)
+                        if matches!(r.code, RefusalCode::NotLeader | RefusalCode::Overloaded) => {}
+                    other => panic!("unexpected initial deposit outcome on replica {i}: {other:?}"),
+                }
+            }
+            if found.is_none() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        found.expect("3-replica group never elected an initial primary")
+    };
+
+    // Wedge the initial primary's log device and trigger a batch write so its
+    // disk thread stalls past `STALL_AFTER`.
+    gates[primary].shut();
+    let began = Instant::now();
+    let in_flight = handles[primary].command_once("a", IdemKey(2), Command::Deposit(1));
+    wait_stalled(&handles[primary], began);
+    assert_eq!(gates[primary].holding(), 1);
+    assert_eq!(stalls(&handles[primary]), 1);
+    let made_at_stall = gates[primary].made();
+
+    // Within bounded time, the stalled primary must step down (`NotLeader`)
+    // without touching disk, and one of the two healthy peers must take over
+    // and accept a new command.
+    let failover_bound = Duration::from_secs(5);
+    let failover_start = Instant::now();
+    loop {
+        let probe = handles[primary]
+            .command_once("a", IdemKey(100), Command::Deposit(1))
+            .wait_timeout(PATIENCE)
+            .unwrap_or_else(|_| panic!("probe stalled primary timed out"));
+        if matches!(&probe, Outcome::Refused(r) if r.code == RefusalCode::NotLeader) {
+            break;
+        }
+        assert!(
+            failover_start.elapsed() < failover_bound,
+            "stalled primary {primary} never stepped down to NotLeader within {failover_bound:?}; \
+             last probe outcome: {probe:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let new_primary = {
+        let mut leader = None;
+        while failover_start.elapsed() < failover_bound && leader.is_none() {
+            for (i, h) in handles.iter().enumerate() {
+                if i == primary {
+                    continue;
+                }
+                match h
+                    .command_once("a", IdemKey(3), Command::Deposit(1))
+                    .wait_timeout(PATIENCE)
+                    .unwrap_or_else(|_| panic!("failover command wait timed out"))
+                {
+                    Outcome::Accepted { .. } => {
+                        leader = Some(i);
+                        break;
+                    }
+                    Outcome::Refused(r)
+                        if matches!(r.code, RefusalCode::NotLeader | RefusalCode::Overloaded) => {}
+                    other => panic!("unexpected failover outcome on replica {i}: {other:?}"),
+                }
+            }
+            if leader.is_none() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        leader.unwrap_or_else(|| {
+            panic!("remaining healthy quorum did not fail over within {failover_bound:?}")
+        })
+    };
+
+    // Across multiple election timeouts while `gates[primary]` remains shut,
+    // the stalled node must keep refusing writes with `NotLeader`, never take
+    // leadership back, perform zero additional storage mutations, and not halt.
+    let hold_check = Duration::from_millis(950);
+    let check_start = Instant::now();
+    while check_start.elapsed() < hold_check {
+        let probe = handles[primary]
+            .command_once("a", IdemKey(101), Command::Deposit(1))
+            .wait_timeout(PATIENCE)
+            .unwrap_or_else(|_| panic!("stalled primary NotLeader check timed out"));
+        match probe {
+            Outcome::Refused(r) => assert_eq!(
+                r.code,
+                RefusalCode::NotLeader,
+                "stalled primary must refuse with NotLeader: {r:?}"
+            ),
+            other => {
+                panic!("stalled primary accepted or mis-answered write while wedged: {other:?}")
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        gates[primary].made(),
+        made_at_stall,
+        "stalled primary must not perform storage mutations while its disk is wedged"
+    );
+    assert!(
+        handles[primary].health().stopped.is_empty(),
+        "stalled primary must not halt: {:?}",
+        handles[primary].health()
+    );
+    let healthy_out = handles[new_primary]
+        .command_once("a", IdemKey(4), Command::Deposit(1))
+        .wait_timeout(PATIENCE)
+        .unwrap_or_else(|_| panic!("healthy quorum write while old primary wedged timed out"));
+    assert!(
+        matches!(healthy_out, Outcome::Accepted { .. }),
+        "healthy primary {new_primary} lost quorum while stalled node stayed wedged: {healthy_out:?}"
+    );
+
+    // Reopen the stalled primary's disk gate: the stall clears, no error stops
+    // the partition, and the recovered replica catches up and forms a working
+    // quorum with `new_primary` when the third replica is cut off.
+    gates[primary].open();
+    let _ = in_flight.wait_timeout(PATIENCE);
+    let clear_start = Instant::now();
+    while !handles[primary].health().stalled.is_empty() {
+        assert!(
+            clear_start.elapsed() < tick(STALL_AFTER) + SLACK,
+            "old primary still stalled after disk answered: {:?}",
+            handles[primary].health()
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        handles[primary].health().is_ok(),
+        "recovered primary health not ok: {:?}",
+        handles[primary].health()
+    );
+
+    let other_backup = (0..3)
+        .find(|&i| i != primary && i != new_primary)
+        .expect("third replica");
+    net.cut(other_backup, true);
+    let rejoined_balance = deposit(&handles[new_primary], "a", 5);
+    assert!(
+        rejoined_balance >= 4,
+        "expected balance >= 4 after rejoin commit, got {rejoined_balance}"
+    );
+    net.cut(other_backup, false);
+
+    for rt in runtimes {
+        rt.shutdown();
+    }
+}

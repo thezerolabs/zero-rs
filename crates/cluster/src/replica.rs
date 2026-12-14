@@ -1614,6 +1614,11 @@ pub struct Replica {
     /// Two-phase rolling upgrade state tracking peer wire capabilities and
     /// superblock wire version activation.
     rolling_upgrade: RollingUpgradeState,
+    /// Whether the runtime watchdog currently marks this replica's log device
+    /// stalled past `stall_after`.
+    disk_stalled: bool,
+    /// Whether a superblock write was deferred while `disk_stalled` or `!room()`.
+    sb_deferred: bool,
     counters: Counters,
 }
 
@@ -2004,6 +2009,8 @@ impl Replica {
             noted: None,
             base_incarnation: (0, 0),
             rolling_upgrade,
+            disk_stalled: false,
+            sb_deferred: false,
             counters: Counters::default(),
             cfg: config,
         };
@@ -2422,8 +2429,9 @@ impl Replica {
                 }
             }
             Status::ViewChange => {
-                if self.member_role != MemberRole::Member {
-                    // Learners and retired nodes never participate in view changes.
+                if self.member_role != MemberRole::Member || self.disk_stalled {
+                    // Learners, retired nodes, and replicas whose log device is
+                    // stalled never initiate or repeat view-change messages.
                 } else {
                     if self.overdue(now) && !self.promised(now) {
                         self.ask(now, out);
@@ -2448,19 +2456,28 @@ impl Replica {
             }
             Status::Normal => {
                 if self.is_primary() {
-                    if self.snapshot_commit().is_some() {
-                        self.try_commit(now, out);
-                    }
-                    let blocked = self.blocked(now);
-                    let deserted = !blocked && self.deserted(now);
-                    if (blocked || deserted) && self.raise(now, out) {
-                        if deserted {
+                    if self.disk_stalled && self.has_peers() {
+                        if self.raise(now, out) {
                             self.counters.step_downs += 1;
                         }
-                    } else if now >= self.next_heartbeat {
-                        self.heartbeat(now, out);
+                    } else {
+                        if self.snapshot_commit().is_some() {
+                            self.try_commit(now, out);
+                        }
+                        let blocked = self.blocked(now);
+                        let deserted = !blocked && self.deserted(now);
+                        if (blocked || deserted) && self.raise(now, out) {
+                            if deserted {
+                                self.counters.step_downs += 1;
+                            }
+                        } else if now >= self.next_heartbeat {
+                            self.heartbeat(now, out);
+                        }
                     }
-                } else if now >= self.last_heard + self.patience && !self.promised(now) {
+                } else if !self.disk_stalled
+                    && now >= self.last_heard + self.patience
+                    && !self.promised(now)
+                {
                     if self.member_role == MemberRole::Member && self.anchored {
                         self.ask(now, out);
                     } else {
@@ -2889,6 +2906,10 @@ impl Replica {
             }
             Body::Commit { .. } => self.on_commit(now, from, view, body, out),
         }
+        if !self.disk_stalled && self.sb_deferred && self.room() {
+            self.sb_deferred = false;
+            self.write_superblock(out);
+        }
         self.progress(now, out);
     }
 
@@ -3309,10 +3330,14 @@ impl Replica {
             self.counters.bad_notices += 1;
             return;
         }
-        // Never start crossing or R10 mid-adoption or while a two-member
-        // recovery's anchoring superblock is in flight: finish the durable
-        // write first; later peer frames re-deliver newer notices.
-        if self.adopting.is_some() || self.pair_recovery.is_some_and(|pr| pr.anchored_written) {
+        // Never start crossing or R10 mid-adoption, while stalled on disk, or
+        // while a two-member recovery's anchoring superblock is in flight:
+        // finish the durable write first; later peer frames re-deliver newer
+        // notices.
+        if self.disk_stalled
+            || self.adopting.is_some()
+            || self.pair_recovery.is_some_and(|pr| pr.anchored_written)
+        {
             return;
         }
         if self
@@ -4756,7 +4781,9 @@ impl Replica {
             MemberRole::Learner => {
                 self.become_backup(now, out);
             }
-            MemberRole::Member if self.primary_of(self.view) == self.cfg.replica => {
+            MemberRole::Member
+                if !self.disk_stalled && self.primary_of(self.view) == self.cfg.replica =>
+            {
                 self.become_primary(now, out);
                 if stay_primary {
                     self.continued_from = Some((old_epoch, old_view));
@@ -4815,7 +4842,7 @@ impl Replica {
 
     fn can_serve_disk(&self, from: u16, is_member: bool) -> bool {
         let cap = self.cfg.fetch_window * self.members.len();
-        if self.serving >= cap || !self.room() {
+        if self.disk_stalled || self.serving >= cap || !self.room() {
             return false;
         }
         if is_member {
@@ -5035,6 +5062,10 @@ impl Replica {
                 }
             }
         }
+        if !self.disk_stalled && self.sb_deferred && self.room() {
+            self.sb_deferred = false;
+            self.write_superblock(out);
+        }
         self.progress(now, out);
     }
 
@@ -5121,7 +5152,7 @@ impl Replica {
                 }
             }
         }
-        if self.releasing || !self.room() {
+        if self.disk_stalled || self.releasing || !self.room() {
             return;
         }
         if let Some(r) = self.reads.front() {
@@ -5480,7 +5511,7 @@ impl Replica {
         if self.adopting.as_ref().is_some_and(|a| a.stay_primary) {
             return Err(Refusal::overloaded(1));
         }
-        if !self.is_primary() {
+        if !self.is_primary() || (self.disk_stalled && self.has_peers()) {
             return Err(self.not_leader());
         }
         if self.log.has_marked_after(self.commit.max(self.record.q))
@@ -5678,6 +5709,7 @@ impl Replica {
         self.last_now = self.last_now.max(now);
         if self.status != Status::Normal
             || !self.is_primary()
+            || (self.disk_stalled && self.has_peers())
             || self.member_role != MemberRole::Member
             || !self.anchored
             || self.adopting.is_some()
@@ -5811,9 +5843,13 @@ impl Replica {
         if self.adopting.as_ref().is_some_and(|a| a.stay_primary) {
             return Err(ChangeError::EntryOpen);
         }
-        if !self.is_primary() {
+        if !self.is_primary() || (self.disk_stalled && self.has_peers()) {
             return Err(ChangeError::NotPrimary {
-                leader: self.leader(),
+                leader: if self.disk_stalled {
+                    None
+                } else {
+                    self.leader()
+                },
             });
         }
         if self.leadership_transfer.is_some() {
@@ -5928,9 +5964,13 @@ impl Replica {
         if self.adopting.as_ref().is_some_and(|a| a.stay_primary) {
             return Err(ChangeError::EntryOpen);
         }
-        if !self.is_primary() {
+        if !self.is_primary() || (self.disk_stalled && self.has_peers()) {
             return Err(ChangeError::NotPrimary {
-                leader: self.leader(),
+                leader: if self.disk_stalled {
+                    None
+                } else {
+                    self.leader()
+                },
             });
         }
         if self.log.has_marked_after(self.commit.max(self.record.q))
@@ -5987,7 +6027,7 @@ impl Replica {
         if self.adopting.as_ref().is_some_and(|a| a.stay_primary) {
             return Err(Refusal::overloaded(1));
         }
-        if !self.is_primary() {
+        if !self.is_primary() || (self.disk_stalled && self.has_peers()) {
             return Err(self.not_leader());
         }
         if self.log.has_marked_after(self.commit.max(self.record.q))
@@ -6334,7 +6374,7 @@ impl Replica {
         if self.adopting.as_ref().is_some_and(|a| a.stay_primary) {
             return Err(Refusal::overloaded(1));
         }
-        if !self.is_primary() {
+        if !self.is_primary() || (self.disk_stalled && self.has_peers()) {
             return Err(self.not_leader());
         }
         if self.log.has_marked_after(self.commit.max(self.record.q)) || self.adopting.is_some() {
@@ -6370,7 +6410,8 @@ impl Replica {
     /// batch that reads back damaged is faulty, and is repaired from the
     /// peers (D319). One such read is on its way at a time.
     pub fn suspect(&mut self, lsn: Lsn, out: &mut Vec<Output>) {
-        if self.status == Status::Stopped
+        if self.disk_stalled
+            || self.status == Status::Stopped
             || self.member_role == MemberRole::Retired
             || self
                 .adopting
@@ -6796,6 +6837,62 @@ impl Replica {
     /// Returns a read-only view of this replica's rolling-upgrade state.
     pub fn rolling_upgrade(&self) -> &RollingUpgradeState {
         &self.rolling_upgrade
+    }
+
+    /// Returns whether this replica's log device is currently marked stalled.
+    pub fn is_disk_stalled(&self) -> bool {
+        self.disk_stalled
+    }
+
+    /// Marks or clears whether this replica's log device has a write-and-sync
+    /// or log release stalled past the runtime watchdog threshold.
+    ///
+    /// On a transition to `true` in a multi-replica group (`has_peers()`), an
+    /// active primary steps down immediately to `(view + 1, Status::ViewChange)`
+    /// without issuing any [`DiskOp`] (deferring its superblock write until the
+    /// stall clears) so the remaining quorum fails over cleanly. Single-member
+    /// groups stay in place and wait for their disk. While `stalled` is `true`,
+    /// the replica suppresses pre-votes, view-change participation, and new
+    /// superblock, truncate, release, sync, or scrub disk operations. When
+    /// `stalled` returns to `false`, any deferred superblock write is flushed
+    /// and normal catch-up progress resumes.
+    pub fn set_disk_stalled(&mut self, now: Nanos, stalled: bool, out: &mut Vec<Output>) {
+        self.last_now = self.last_now.max(now);
+        if stalled == self.disk_stalled {
+            return;
+        }
+        if self.status == Status::Stopped || self.idle {
+            self.disk_stalled = false;
+            self.sb_deferred = false;
+            return;
+        }
+        self.disk_stalled = stalled;
+        if stalled {
+            self.asking = None;
+            if self.has_peers() {
+                if self.status == Status::Normal && self.is_primary() {
+                    if self.raise(now, out) {
+                        self.counters.step_downs += 1;
+                    }
+                } else if self.status == Status::Crossing
+                    && let Some(ad) = self.adopting.as_mut()
+                    && ad.stay_primary
+                {
+                    ad.stay_primary = false;
+                    out.push(Output::Role {
+                        epoch: self.record.epoch,
+                        view: self.view,
+                        role: Role::Recovering,
+                    });
+                }
+            }
+        } else {
+            if self.sb_deferred {
+                self.sb_deferred = false;
+                self.write_superblock(out);
+            }
+            self.progress(now, out);
+        }
     }
 
     /// Returns the wire capabilities advertised by this replica.
@@ -7877,6 +7974,10 @@ impl Replica {
                     ..SuperblockState::default()
                 };
                 if state != self.sb || self.area_dirty {
+                    if self.disk_stalled || !self.room() {
+                        self.sb_deferred = true;
+                        return false;
+                    }
                     if self.area_dirty {
                         let rec = self.record.clone();
                         let raw = self.notice_bytes.clone();
@@ -7896,6 +7997,10 @@ impl Replica {
             self.counters.anomalies += 1;
             return false;
         };
+        if self.disk_stalled || !self.room() {
+            self.sb_deferred = true;
+            return false;
+        }
         if !self.anchored {
             self.anchored = true;
             self.hint_only = false;
@@ -9493,7 +9598,7 @@ impl Replica {
     /// of it the primary had when it was last heard from, and drops
     /// anything of its own beyond that (D309, D316).
     fn declare(&mut self, out: &mut Vec<Output>) {
-        if self.log_view == self.view {
+        if self.disk_stalled || self.log_view == self.view {
             return;
         }
         let Some(s) = &self.sync else {
@@ -9806,7 +9911,11 @@ impl Replica {
     /// timeout starts with no answer counted, so that a yes is never used
     /// long after it was given.
     fn ask(&mut self, now: Nanos, out: &mut Vec<Output>) {
-        if self.member_role != MemberRole::Member || !self.anchored || self.idle {
+        if self.disk_stalled
+            || self.member_role != MemberRole::Member
+            || !self.anchored
+            || self.idle
+        {
             return;
         }
         let Some(next) = self.next_view() else {
@@ -9865,7 +9974,7 @@ impl Replica {
             Status::ViewChange => true,
             Status::Recovering | Status::Crossing | Status::Stopped => false,
         };
-        let yes = free && quiet && self.anchored && !self.promised(now);
+        let yes = !self.disk_stalled && free && quiet && self.anchored && !self.promised(now);
         self.send(from, Body::PreVoteAnswer { nonce, yes }, out);
     }
 
@@ -10001,6 +10110,7 @@ impl Replica {
             || self.sb_durable.recovering
             || self.sb_durable.voted_view < self.view
             || self.barred
+            || self.disk_stalled
         {
             // A barred replica takes no part in forming its view: it chooses
             // no log, and so never comes to lead it. It still serves its
@@ -10233,6 +10343,9 @@ impl Replica {
     }
 
     fn finish_install(&mut self, now: Nanos, out: &mut Vec<Output>) {
+        if self.disk_stalled {
+            return;
+        }
         let Some(inst) = self.install.clone() else {
             return;
         };
@@ -11085,7 +11198,7 @@ impl Replica {
     }
 
     fn sync_progress(&mut self, now: Nanos, out: &mut Vec<Output>) {
-        if self.sync.is_none() || self.transfer.is_some() {
+        if self.disk_stalled || self.sync.is_none() || self.transfer.is_some() {
             // A snapshot on its way decides where the log starts: the
             // source is asked for more once it is installed.
             return;
@@ -11269,6 +11382,9 @@ impl Replica {
     /// Takes the header of the source's batch that follows what the source
     /// has shown so far. Returns false if it cannot be taken, or not yet.
     fn take_header(&mut self, now: Nanos, mh: MarkedHeader, out: &mut Vec<Output>) -> bool {
+        if self.disk_stalled {
+            return false;
+        }
         let h = mh.header;
         let mark = mh.mark;
         let hash = mh.hash();
@@ -11715,6 +11831,9 @@ impl Replica {
         want: u8,
         out: &mut Vec<Output>,
     ) {
+        if self.disk_stalled {
+            return;
+        }
         let h = mh.header;
         let first = h.first.0;
         let Some((shown, shown_hash)) = self.sync.as_ref().map(|s| (s.shown, s.shown_hash)) else {
@@ -12096,6 +12215,9 @@ impl Replica {
         frame: Option<Bytes>,
         out: &mut Vec<Output>,
     ) {
+        if self.disk_stalled {
+            return;
+        }
         let Some((f_hash, f_kind, f_peer)) =
             self.fetch.get(&first).map(|f| (f.hash, f.kind, f.peer))
         else {
@@ -12338,7 +12460,7 @@ impl Replica {
     /// Writes held repair frames of split or cut runs in position order once
     /// the preceding part of each run has been given to the store.
     fn drain_repairs(&mut self, out: &mut Vec<Output>) {
-        if self.repairs.is_empty() {
+        if self.disk_stalled || self.repairs.is_empty() {
             return;
         }
         let mut from = 0u64;
@@ -12388,7 +12510,7 @@ impl Replica {
 
     /// Asks peers for faulty batches whose chain hash is known.
     fn request_repairs(&mut self, now: Nanos, out: &mut Vec<Output>) {
-        if !self.has_peers() || self.log.faulty().is_empty() {
+        if self.disk_stalled || !self.has_peers() || self.log.faulty().is_empty() {
             return;
         }
         let window = self.cfg.fetch_window;
@@ -12860,7 +12982,8 @@ impl Replica {
     /// Reads back the next batch of the log, to find damage while running
     /// (D319).
     fn scrub(&mut self, now: Nanos, out: &mut Vec<Output>) {
-        if self.member_role == MemberRole::Retired
+        if self.disk_stalled
+            || self.member_role == MemberRole::Retired
             || self
                 .adopting
                 .as_ref()
@@ -13086,6 +13209,9 @@ impl Replica {
     /// written, installs the snapshot once it is whole, and asks for the
     /// next window, or again when an answer is late.
     fn transfer_progress(&mut self, now: Nanos, out: &mut Vec<Output>) {
+        if self.disk_stalled {
+            return;
+        }
         let base = self.log.base();
         let chunk = self.cfg.snapshot_chunk as u64;
         let window = self.cfg.snapshot_window as u64;
@@ -15897,6 +16023,189 @@ mod tests {
             r.fence_view(),
             0,
             "old epoch sb_durable.voted_view must not leak into new epoch fence_view"
+        );
+    }
+
+    #[test]
+    fn stalled_multi_replica_primary_steps_down_without_disk_ops_and_single_replica_stays_put() {
+        // 1. Single-replica group (`!has_peers()`) stays primary when stalled.
+        let cfg1 = Config::new(CLUSTER, 0, 0, 1, 17);
+        let boot1 = Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                ..SuperblockState::default()
+            }),
+            area: None,
+            batches: Vec::new(),
+            repairs: true,
+        };
+        let mut out = Vec::new();
+        let mut r1 = Replica::new(cfg1, boot1, 0, &mut out).expect("1-replica start");
+        while let Some(op) = out.iter().find_map(|o| match o {
+            Output::Disk(DiskOp::Superblock(_)) => Some(DiskDone::Done),
+            _ => None,
+        }) {
+            out.clear();
+            r1.disk_done(1, op, &mut out);
+        }
+        assert_eq!(r1.role(), Role::Primary);
+        out.clear();
+        r1.set_disk_stalled(100, true, &mut out);
+        assert!(r1.is_disk_stalled());
+        assert_eq!(r1.role(), Role::Primary);
+        assert!(out.is_empty());
+
+        // 2. 3-replica primary steps down to `(v + 1, ViewChange)` with zero
+        //    `Output::Disk` items, fails open reads with `NotLeader`, refuses
+        //    pre-votes while stalled, and flushes its deferred superblock once
+        //    unstalled.
+        let mut cfg3 = Config::new(CLUSTER, 0, 1, 3, 29);
+        cfg3.scrub_interval = 10;
+        let boot3 = Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                view: 0,
+                voted_view: 0,
+                ..SuperblockState::default()
+            }),
+            area: None,
+            batches: Vec::new(),
+            repairs: true,
+        };
+        out.clear();
+        let mut r = Replica::new(cfg3, boot3, 0, &mut out).expect("3-replica start");
+        out.clear();
+        // Drive view change to view 1 where replica 1 is primary.
+        r.start_view_change(10, 1, &mut out);
+        assert!(
+            out.iter()
+                .any(|o| matches!(o, Output::Disk(DiskOp::Superblock(_))))
+        );
+        out.clear();
+        r.disk_done(11, DiskDone::Done, &mut out);
+        out.clear();
+        r.receive(
+            12,
+            Message {
+                cluster_id: CLUSTER,
+                partition: 0,
+                from: 0,
+                epoch: 0,
+                stint: 0,
+                view: 1,
+                body: Body::DoViewChange {
+                    log_view: 0,
+                    commit: 0,
+                    head: 0,
+                    head_hash: 0,
+                    whole: true,
+                    flags: 0,
+                    q_rec: 0,
+                    incarnation: 0,
+                    incarnation_at: 0,
+                },
+            },
+            &mut out,
+        );
+        // Complete anchoring superblock write for view 1.
+        out.clear();
+        r.disk_done(13, DiskDone::Done, &mut out);
+        assert_eq!(r.role(), Role::Primary);
+        assert_eq!(r.view(), 1);
+
+        // Enqueue an open read before stalling.
+        out.clear();
+        r.read(20, 42, &mut out).expect("read accepted as primary");
+        out.clear();
+
+        // Transition to stalled: steps down to view 2 with zero DiskOps!
+        r.set_disk_stalled(100, true, &mut out);
+        assert!(r.is_disk_stalled());
+        assert_eq!(r.view(), 2);
+        assert_eq!(r.role(), Role::ViewChange);
+        assert_eq!(r.counters().step_downs, 1);
+        assert!(
+            !out.iter().any(|o| matches!(o, Output::Disk(_))),
+            "set_disk_stalled(true) must emit zero DiskOps: {out:?}"
+        );
+        assert!(out.iter().any(|o| matches!(
+            o,
+            Output::Role {
+                view: 2,
+                role: Role::ViewChange,
+                ..
+            }
+        )));
+        assert!(out.iter().any(|o| matches!(
+            o,
+            Output::ReadFailed { id: 42, refusal } if refusal.code == zr_core::RefusalCode::NotLeader
+        )));
+
+        // Ticking, receiving pre-votes, and attempting reads/submits while
+        // stalled emit zero DiskOps and grant no pre-votes.
+        out.clear();
+        let err = r.read(110, 43, &mut out).expect_err("stalled must refuse");
+        assert_eq!(err.code, zr_core::RefusalCode::NotLeader);
+        r.tick(10_000_000_000, &mut out);
+        assert!(
+            !out.iter().any(|o| matches!(o, Output::Disk(_))),
+            "tick while stalled must emit zero DiskOps: {out:?}"
+        );
+        assert!(
+            !out.iter().any(|o| matches!(
+                o,
+                Output::Send {
+                    message: Message {
+                        body: Body::PreVote { .. }
+                            | Body::StartViewChange
+                            | Body::DoViewChange { .. },
+                        ..
+                    },
+                    ..
+                }
+            )),
+            "tick while stalled must not start elections or send view-change messages: {out:?}"
+        );
+
+        out.clear();
+        r.receive(
+            20_000_000_000,
+            Message {
+                cluster_id: CLUSTER,
+                partition: 0,
+                from: 2,
+                epoch: 0,
+                stint: 0,
+                view: 2,
+                body: Body::PreVote { nonce: 77 },
+            },
+            &mut out,
+        );
+        assert!(out.iter().any(|o| matches!(
+            o,
+            Output::Send {
+                to: 2,
+                message: Message {
+                    body: Body::PreVoteAnswer {
+                        nonce: 77,
+                        yes: false
+                    },
+                    ..
+                }
+            }
+        )));
+        assert!(!out.iter().any(|o| matches!(o, Output::Disk(_))));
+
+        // Unstalling flushes the deferred superblock write for view 2.
+        out.clear();
+        r.set_disk_stalled(20_000_000_100, false, &mut out);
+        assert!(!r.is_disk_stalled());
+        assert!(
+            out.iter().any(|o| matches!(
+                o,
+                Output::Disk(DiskOp::Superblock(sb)) if sb.voted_view == 2
+            )),
+            "clearing disk_stalled must flush deferred superblock: {out:?}"
         );
     }
 }
