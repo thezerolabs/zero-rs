@@ -4974,10 +4974,14 @@ impl<V: Verbs> Node<V> {
         true
     }
 
-    /// Returns whether any peer currently has a session setting up or closing.
+    /// Returns whether any peer currently has a session setting up or closing
+    /// (excluding closing sessions whose hand-over has already reached `Done`).
     pub fn has_setting_up_or_closing(&self) -> bool {
         self.peers.values().any(|entry| {
-            entry.closing.is_some()
+            entry
+                .closing
+                .as_ref()
+                .is_some_and(|rx| rx.session.state.load() != HandoverState::Done)
                 || entry
                     .active
                     .as_ref()

@@ -1460,3 +1460,116 @@ fn control_queue_cap_and_ping_pong_guards_reject_floods_and_duplicates() {
     let _ = nb2.stop(now2);
     assert_eq!(fabric2.mapped_regions(), 0);
 }
+
+#[test]
+fn closing_handover_done_clears_transitioning_and_idle_poller_wakes_twenty_times_per_second() {
+    let shapes = [
+        Shape {
+            recv: 8,
+            send: 4,
+            inline: 64,
+        },
+        Shape {
+            recv: 8,
+            send: 4,
+            inline: 64,
+        },
+        Shape {
+            recv: 8,
+            send: 4,
+            inline: 64,
+        },
+    ];
+
+    // 1. Stand-in Node pair: once a closed session completes hand-over (`Done`),
+    //    `has_setting_up_or_closing()` must return `false` on both offerer and acceptor.
+    let (fabric, mut na, mut nb, mut ta, mut tb, _ga, _gb, mut now) =
+        setup_connected_nodes(61, shapes);
+    assert!(!na.has_setting_up_or_closing());
+    assert!(!nb.has_setting_up_or_closing());
+
+    assert!(na.fail_lane_qp(1, Lane::Protocol));
+    let _ = na.poll_batch(now);
+    assert!(na.has_setting_up_or_closing());
+
+    let mut ba = TcpWriteBatch::default();
+    let mut bb = TcpWriteBatch::default();
+    for _ in 0..8 {
+        now += Duration::from_millis(5);
+        na.tick(now);
+        nb.tick(now);
+        ta.step(now, &mut ba);
+        tb.step(now, &mut bb);
+        for item in parse_tcp_wire(&ba.bytes, DEFAULT_MAX_MESSAGE, true).unwrap() {
+            if let WireItem::Control(f) = item {
+                nb.on_control_frame(0, f, now);
+            }
+        }
+        for item in parse_tcp_wire(&bb.bytes, DEFAULT_MAX_MESSAGE, true).unwrap() {
+            if let WireItem::Control(f) = item {
+                na.on_control_frame(1, f, now);
+            }
+        }
+    }
+    assert!(
+        !na.has_setting_up_or_closing(),
+        "offerer closing slot at Done must not keep node transitioning"
+    );
+    assert!(
+        !nb.has_setting_up_or_closing(),
+        "acceptor closing slot at Done must not keep node transitioning"
+    );
+    drop(ta);
+    drop(tb);
+    let _ = na.stop(now);
+    let _ = nb.stop(now);
+    assert_eq!(fabric.mapped_regions(), 0);
+
+    // 2. Poller wake-up count over 1 second after session closes with no live session:
+    //    expect ~20 wakes (50 ms IDLE_POLL_WAIT), not thousands (200 us spin).
+    let sysfs = TempSysfs::new(&["sim0"], &[]);
+    let fabric_live = Fabric::new(62);
+    let (l0, l1, addrs) = bind_pair();
+    let auto = auto_rdma();
+    let mut tcfg_a = RdmaTestConfig::new(fabric_live.stand_in(), sysfs.sysfs());
+    tcfg_a.guard_rdma_bias_ns = 50_000_000;
+    let tcfg_b = RdmaTestConfig::new(fabric_live.stand_in(), sysfs.sysfs());
+    let a = TcpLinks::new(0, l0, addrs.clone(), cfg_with(auto))
+        .unwrap()
+        .with_rdma_provider(RdmaProvider::custom(tcfg_a));
+    let b = TcpLinks::new(1, l1, addrs, cfg_with(auto))
+        .unwrap()
+        .with_rdma_provider(RdmaProvider::custom(tcfg_b));
+    let ga = Collector::new();
+    let gb = Collector::new();
+    a.start(ga.clone()).unwrap();
+    b.start(gb.clone()).unwrap();
+    prove_pair(&a, &b, &ga, &gb);
+
+    // Wait for 3 guard rejections so backoff reaches 4 s, giving a quiet >= 1 s window
+    // with closed sessions on both nodes and no live RDMA session.
+    wait_until("guard rejects three offers into 4 s backoff", || {
+        a.rdma().counters.cause_count(Cause::SlowerThanTcp) >= 3
+            && a.stats().rdma_peers == 0
+            && b.stats().rdma_peers == 0
+    });
+    thread::sleep(Duration::from_millis(80));
+
+    let wa0 = a.rdma_poller_wakes();
+    let wb0 = b.rdma_poller_wakes();
+    thread::sleep(Duration::from_secs(1));
+    let da = a.rdma_poller_wakes().saturating_sub(wa0);
+    let db = b.rdma_poller_wakes().saturating_sub(wb0);
+
+    a.stop();
+    b.stop();
+
+    assert!(
+        (8..=60).contains(&da),
+        "expected ~20 idle poller wake-ups/s on offerer after close, got {da}"
+    );
+    assert!(
+        (8..=60).contains(&db),
+        "expected ~20 idle poller wake-ups/s on acceptor after close, got {db}"
+    );
+}

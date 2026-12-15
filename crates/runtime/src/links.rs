@@ -3869,6 +3869,15 @@ impl TcpLinks {
             .is_some_and(|layer| layer.fail_lane_qp(peer, l))
     }
 
+    /// Cumulative outer-loop iterations of the `zr-rdma` completion poller thread.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[doc(hidden)]
+    pub fn rdma_poller_wakes(&self) -> u64 {
+        self.state
+            .rdma_layer()
+            .map_or(0, |layer| layer.poller_wakes())
+    }
+
     /// What the links have done.
     pub fn stats(&self) -> LinkStats {
         let s = &self.state;
