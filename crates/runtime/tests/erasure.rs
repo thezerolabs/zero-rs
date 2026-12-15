@@ -1121,3 +1121,513 @@ fn single_node_runtime_tombstones_and_destroys_erased_scope_key_and_persists_acr
     }
     rt2.shutdown();
 }
+
+#[derive(Clone, Debug)]
+enum BlobEraseCmd {
+    Attach(Vec<zr_core::BlobRef>),
+    Erase(Vec<u8>),
+    Tick,
+}
+
+#[derive(Clone, Debug)]
+enum BlobEraseFact {
+    Attached(Vec<zr_core::BlobRef>),
+    Erase(Vec<u8>),
+    Tick,
+}
+
+#[derive(Clone)]
+struct BlobEraseApp;
+
+impl App for BlobEraseApp {
+    type State = BTreeMap<Vec<u8>, usize>;
+    type Command = BlobEraseCmd;
+    type Fact = BlobEraseFact;
+    type Reply = usize;
+    type Query = ();
+    type Answer = Option<usize>;
+    type Rejection = &'static str;
+
+    const TRACKS_BLOBS: bool = true;
+
+    fn init(&self, _partition: PartitionId) -> Self::State {
+        BTreeMap::new()
+    }
+
+    fn decide(
+        &self,
+        _state: &Self::State,
+        cmd: &Self::Command,
+        _ctx: &DecideCtx<'_>,
+        facts: &mut Vec<Self::Fact>,
+    ) -> Result<Self::Reply, Self::Rejection> {
+        match cmd {
+            BlobEraseCmd::Attach(refs) => {
+                facts.push(BlobEraseFact::Attached(refs.clone()));
+                Ok(refs.len())
+            }
+            BlobEraseCmd::Erase(pk) => {
+                facts.push(BlobEraseFact::Erase(pk.clone()));
+                Ok(0)
+            }
+            BlobEraseCmd::Tick => {
+                facts.push(BlobEraseFact::Tick);
+                Ok(0)
+            }
+        }
+    }
+
+    fn apply(&self, state: &mut Self::State, fact: &Self::Fact, ctx: &mut ApplyCtx<'_>) {
+        match fact {
+            BlobEraseFact::Attached(refs) => {
+                state.insert(ctx.key.to_vec(), refs.len());
+            }
+            BlobEraseFact::Erase(pk) => {
+                state.retain(|k, _| {
+                    let prefix = k.split(|&b| b == b':').next().unwrap_or(k.as_slice());
+                    prefix != pk.as_slice()
+                });
+            }
+            BlobEraseFact::Tick => {}
+        }
+    }
+
+    fn query(&self, state: &Self::State, (): &(), ctx: &QueryCtx<'_>) -> Self::Answer {
+        state.get(ctx.key).copied()
+    }
+
+    fn blob_refs(&self, fact: &Self::Fact, out: &mut Vec<zr_core::BlobRef>) {
+        if let BlobEraseFact::Attached(refs) = fact {
+            out.extend_from_slice(refs);
+        }
+    }
+
+    fn erases<'a>(&self, fact: &'a Self::Fact) -> Option<&'a [u8]> {
+        match fact {
+            BlobEraseFact::Erase(pk) => Some(pk.as_slice()),
+            _ => None,
+        }
+    }
+
+    fn encode_fact(&self, fact: &Self::Fact, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        match fact {
+            BlobEraseFact::Attached(refs) => {
+                out.push(1);
+                out.extend_from_slice(&(refs.len() as u32).to_le_bytes());
+                for r in refs {
+                    out.extend_from_slice(&r.hash);
+                    out.extend_from_slice(&r.len.to_le_bytes());
+                }
+            }
+            BlobEraseFact::Erase(pk) => {
+                out.push(2);
+                out.extend_from_slice(&(pk.len() as u32).to_le_bytes());
+                out.extend_from_slice(pk);
+            }
+            BlobEraseFact::Tick => out.push(3),
+        }
+    }
+
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Self::Fact>, CodecError> {
+        let (&tag, rest) = bytes
+            .split_first()
+            .ok_or_else(|| CodecError::new("empty blob erase fact"))?;
+        match tag {
+            1 => {
+                if rest.len() < 4 {
+                    return Err(CodecError::new("short attach count"));
+                }
+                let count = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+                let mut pos = 4usize;
+                let mut refs = Vec::with_capacity(count);
+                for _ in 0..count {
+                    if pos + 40 > rest.len() {
+                        return Err(CodecError::new("short blob ref"));
+                    }
+                    let hash: [u8; 32] = rest[pos..pos + 32].try_into().unwrap();
+                    let len = u64::from_le_bytes(rest[pos + 32..pos + 40].try_into().unwrap());
+                    refs.push(zr_core::BlobRef { hash, len });
+                    pos += 40;
+                }
+                Ok(DecodeOutcome::Value(BlobEraseFact::Attached(refs)))
+            }
+            2 => {
+                if rest.len() < 4 {
+                    return Err(CodecError::new("short erase len"));
+                }
+                let n = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+                if rest.len() != 4 + n {
+                    return Err(CodecError::new("bad erase len"));
+                }
+                Ok(DecodeOutcome::Value(BlobEraseFact::Erase(
+                    rest[4..].to_vec(),
+                )))
+            }
+            3 => Ok(DecodeOutcome::Value(BlobEraseFact::Tick)),
+            _ => Err(CodecError::new("unknown blob erase fact tag")),
+        }
+    }
+
+    fn encode_reply(&self, reply: &usize, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        out.extend_from_slice(&(*reply as u64).to_le_bytes());
+    }
+
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<usize>, CodecError> {
+        if bytes.len() != 8 {
+            return Err(CodecError::new("bad reply len"));
+        }
+        Ok(DecodeOutcome::Value(
+            u64::from_le_bytes(bytes.try_into().unwrap()) as usize,
+        ))
+    }
+
+    fn snapshot(&self, state: &Self::State, _ctx: SnapshotCtx, out: &mut Vec<u8>) -> bool {
+        out.extend_from_slice(&(state.len() as u32).to_le_bytes());
+        for (k, v) in state {
+            out.extend_from_slice(&(k.len() as u32).to_le_bytes());
+            out.extend_from_slice(k);
+            out.extend_from_slice(&(*v as u64).to_le_bytes());
+        }
+        true
+    }
+
+    fn restore(&self, bytes: &[u8], _ctx: SnapshotCtx) -> Result<Self::State, CodecError> {
+        if bytes.len() < 4 {
+            return Err(CodecError::new("short snapshot"));
+        }
+        let count = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+        let mut pos = 4usize;
+        let mut map = BTreeMap::new();
+        for _ in 0..count {
+            if pos + 4 > bytes.len() {
+                return Err(CodecError::new("short snap key len"));
+            }
+            let klen = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if pos + klen + 8 > bytes.len() {
+                return Err(CodecError::new("short snap entry"));
+            }
+            let k = bytes[pos..pos + klen].to_vec();
+            pos += klen;
+            let v = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap()) as usize;
+            pos += 8;
+            map.insert(k, v);
+        }
+        Ok(map)
+    }
+}
+
+#[test]
+fn prefix_rule_blob_erasure_removes_erased_tenant_blobs_and_keeps_shared_and_other_tenants_on_single_node_and_group()
+ {
+    use zero_rs_runtime::DirStorage;
+    use zr_blob::{BlobConfig, FileBlobStore};
+    use zr_io::{Faults, SimClock, SimDisk};
+
+    let make_disk = |seed: u64| {
+        let d = SimDisk::new(seed, SimClock::new(0));
+        d.set_faults(Faults {
+            latency: (0, 0),
+            ..Faults::default()
+        });
+        d
+    };
+
+    let only_a_bytes = Bytes::from_static(b"tenant-a-exclusive-blob-payload");
+    let shared_bytes = Bytes::from_static(b"shared-between-tenant-a-and-b");
+    let only_b_bytes = Bytes::from_static(b"tenant-b-exclusive-blob-payload");
+
+    // Part A: Single-node runtime with PartitionRule::prefix(b':', 1) and FileBlobStore.
+    {
+        let clock_base = SharedClockBase::new(1_700_000_000_000 * MS);
+        let disk = make_disk(27601);
+        let blobs = FileBlobStore::open(disk.dir("blobs"), BlobConfig::default()).unwrap();
+        let rt = Runtime::builder(BlobEraseApp)
+            .partitions(1)
+            .partition_rule(PartitionRule::prefix(b':', 1).unwrap())
+            .clock(clock_base.boot_clock())
+            .storage(DirStorage::new(disk.dir("node")))
+            .blobs(blobs)
+            .configure(|c| {
+                c.blob_ttl = Duration::from_millis(50);
+                c.sweep_every = Duration::from_millis(15);
+            })
+            .start()
+            .expect("start single-node blob erasure runtime");
+        let h = rt.handle();
+        let only_a = h.store_blob(only_a_bytes.clone()).wait().unwrap();
+        let shared = h.store_blob(shared_bytes.clone()).wait().unwrap();
+        let only_b = h.store_blob(only_b_bytes.clone()).wait().unwrap();
+
+        assert!(matches!(
+            h.command_once(
+                "tenant-a:order-1",
+                IdemKey(1),
+                BlobEraseCmd::Attach(vec![only_a, shared])
+            )
+            .wait(),
+            Outcome::Accepted { .. }
+        ));
+        assert!(matches!(
+            h.command_once(
+                "tenant-b:order-1",
+                IdemKey(2),
+                BlobEraseCmd::Attach(vec![shared, only_b])
+            )
+            .wait(),
+            Outcome::Accepted { .. }
+        ));
+
+        // Wait for the pin follower to reach the two attachment records, then advance
+        // past `blob_ttl` so unpinned staging TTL alone would have expired them.
+        wait_until("single-node pin follower catches up to attachments", || {
+            rt.health().follower_lag.iter().all(|f| f.records == 0)
+        });
+        clock_base.advance(200 * MS);
+        assert!(matches!(
+            h.command_once("__tick__:1", IdemKey(3), BlobEraseCmd::Tick)
+                .wait(),
+            Outcome::Accepted { .. }
+        ));
+        wait_until("single-node pin follower catches up to tick 1", || {
+            rt.health().follower_lag.iter().all(|f| f.records == 0)
+        });
+        assert_eq!(h.load_blob(only_a).wait().unwrap(), only_a_bytes);
+        assert_eq!(h.load_blob(shared).wait().unwrap(), shared_bytes);
+        assert_eq!(h.load_blob(only_b).wait().unwrap(), only_b_bytes);
+
+        // Erase placement key `tenant-a`.
+        assert!(matches!(
+            h.command_once(
+                "__control__:erase-a",
+                IdemKey(4),
+                BlobEraseCmd::Erase(TENANT_A.to_vec())
+            )
+            .wait(),
+            Outcome::Accepted { .. }
+        ));
+        wait_until("single-node pin follower processes erasure", || {
+            rt.health().follower_lag.iter().all(|f| f.records == 0)
+        });
+        clock_base.advance(65_000 * MS);
+        assert!(matches!(
+            h.command_once("__tick__:2", IdemKey(5), BlobEraseCmd::Tick)
+                .wait(),
+            Outcome::Accepted { .. }
+        ));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut swept = false;
+        while Instant::now() < deadline {
+            clock_base.advance(30 * MS);
+            if matches!(
+                h.load_blob(only_a).wait(),
+                Err(ref r) if r.code == RefusalCode::NotFound
+            ) {
+                swept = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if !swept {
+            rt.shutdown();
+            panic!(
+                "single-node failed to sweep erased tenant-a exclusive blob under prefix PartitionRule"
+            );
+        }
+        assert_eq!(h.load_blob(shared).wait().unwrap(), shared_bytes);
+        assert_eq!(h.load_blob(only_b).wait().unwrap(), only_b_bytes);
+        rt.shutdown();
+    }
+
+    // Part B: 3-node replication group with PartitionRule::prefix(b':', 1) and FileBlobStore.
+    {
+        let clock_base = SharedClockBase::new(1_700_000_000_000 * MS);
+        let net = Net::new(3);
+        let disks: Vec<SimDisk> = (0..3).map(|i| make_disk(27610 + i)).collect();
+        let nodes: Vec<Runtime<BlobEraseApp>> = (0..3u16)
+            .map(|me| {
+                let blobs =
+                    FileBlobStore::open(disks[usize::from(me)].dir("blobs"), BlobConfig::default())
+                        .unwrap();
+                let mut gcfg = GroupConfig::new(276, me, 3, GROUP_SEED);
+                gcfg.new_group = true;
+                gcfg.tune = quick;
+                gcfg.blob_copy_timeout = Duration::from_secs(5);
+                Runtime::builder(BlobEraseApp)
+                    .partitions(1)
+                    .partition_rule(PartitionRule::prefix(b':', 1).unwrap())
+                    .clock(clock_base.boot_clock())
+                    .storage(DirStorage::new(disks[usize::from(me)].dir("node")))
+                    .blobs(blobs)
+                    .group(gcfg, net.links(me))
+                    .configure(|c| {
+                        c.blob_ttl = Duration::from_millis(50);
+                        c.sweep_every = Duration::from_millis(15);
+                    })
+                    .start()
+                    .expect("start group blob erasure node")
+            })
+            .collect();
+
+        // Find primary by committing a tick and upload all 3 blobs there.
+        let mut primary_idx = 0usize;
+        wait_until("3-node group elects a primary", || {
+            clock_base.advance(40 * MS);
+            for (i, rt) in nodes.iter().enumerate() {
+                if matches!(
+                    rt.handle()
+                        .command_once("__tick__:0", IdemKey(10), BlobEraseCmd::Tick)
+                        .wait(),
+                    Outcome::Accepted { .. }
+                ) {
+                    primary_idx = i;
+                    return true;
+                }
+            }
+            false
+        });
+        let ph = nodes[primary_idx].handle();
+        let only_a = ph.store_blob(only_a_bytes.clone()).wait().unwrap();
+        let shared = ph.store_blob(shared_bytes.clone()).wait().unwrap();
+        let only_b = ph.store_blob(only_b_bytes.clone()).wait().unwrap();
+
+        assert!(matches!(
+            ph.command_once(
+                "tenant-a:order-1",
+                IdemKey(11),
+                BlobEraseCmd::Attach(vec![only_a, shared])
+            )
+            .wait(),
+            Outcome::Accepted { .. }
+        ));
+        assert!(matches!(
+            ph.command_once(
+                "tenant-b:order-1",
+                IdemKey(12),
+                BlobEraseCmd::Attach(vec![shared, only_b])
+            )
+            .wait(),
+            Outcome::Accepted { .. }
+        ));
+
+        wait_until("all 3 group members replicate and pin all 3 blobs", || {
+            clock_base.advance(30 * MS);
+            nodes.iter().all(|rt| {
+                let h = rt.handle();
+                rt.health().blobs_whole
+                    && rt.health().blobs_wanted == 0
+                    && rt.health().follower_lag.iter().all(|f| f.records == 0)
+                    && h.load_blob(only_a).wait().as_ref() == Ok(&only_a_bytes)
+                    && h.load_blob(shared).wait().as_ref() == Ok(&shared_bytes)
+                    && h.load_blob(only_b).wait().as_ref() == Ok(&only_b_bytes)
+            })
+        });
+
+        // Advance past `blob_ttl` and verify pins keep all 3 blobs alive on every member.
+        clock_base.advance(200 * MS);
+        assert!(matches!(
+            ph.command_once("__tick__:1", IdemKey(13), BlobEraseCmd::Tick)
+                .wait(),
+            Outcome::Accepted { .. }
+        ));
+        for rt in &nodes {
+            assert_eq!(rt.handle().load_blob(only_a).wait().unwrap(), only_a_bytes);
+            assert_eq!(rt.handle().load_blob(shared).wait().unwrap(), shared_bytes);
+            assert_eq!(rt.handle().load_blob(only_b).wait().unwrap(), only_b_bytes);
+        }
+
+        // Erase placement key `tenant-a`.
+        assert!(matches!(
+            ph.command_once(
+                "__control__:erase-a",
+                IdemKey(14),
+                BlobEraseCmd::Erase(TENANT_A.to_vec())
+            )
+            .wait(),
+            Outcome::Accepted { .. }
+        ));
+        wait_until("all 3 group members process erasure", || {
+            clock_base.advance(30 * MS);
+            nodes
+                .iter()
+                .all(|rt| rt.health().follower_lag.iter().all(|f| f.records == 0))
+        });
+        clock_base.advance(65_000 * MS);
+        wait_until("group commits post-expiry tick after clock jump", || {
+            for rt in &nodes {
+                if matches!(
+                    rt.handle()
+                        .command_once("__tick__:2", IdemKey(15), BlobEraseCmd::Tick)
+                        .wait(),
+                    Outcome::Accepted { .. }
+                ) {
+                    return true;
+                }
+            }
+            false
+        });
+        wait_until("all 3 group members pin followers process tick 2", || {
+            clock_base.advance(30 * MS);
+            nodes
+                .iter()
+                .all(|rt| rt.health().follower_lag.iter().all(|f| f.records == 0))
+        });
+
+        // Trigger a sweep on every member using `shared` (not `only_a`, so an earlier
+        // sweeper does not peer-fetch `only_a` back from a member that has not swept yet).
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut swept = false;
+        while Instant::now() < deadline {
+            clock_base.advance(40 * MS);
+            for rt in &nodes {
+                assert_eq!(rt.handle().load_blob(shared).wait().unwrap(), shared_bytes);
+            }
+            if (0..3).all(|i| {
+                !disks[i]
+                    .dir(&format!("blobs/b/{}", &only_a.hex()[..2]))
+                    .list()
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|n| n.starts_with(&only_a.hex()))
+                    && !disks[i]
+                        .dir("blobs")
+                        .list()
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|n| n.contains(&only_a.hex()))
+            }) {
+                swept = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if !swept {
+            for rt in nodes {
+                rt.shutdown();
+            }
+            panic!(
+                "3-node group failed to sweep erased tenant-a exclusive blob under prefix PartitionRule"
+            );
+        }
+        for rt in &nodes {
+            let got = rt.handle().load_blob(only_a).wait();
+            assert!(
+                matches!(got, Err(ref r) if r.code == RefusalCode::NotFound),
+                "expected NotFound for erased tenant-a blob, got {got:?}"
+            );
+            assert_eq!(rt.handle().load_blob(shared).wait().unwrap(), shared_bytes);
+            assert_eq!(rt.handle().load_blob(only_b).wait().unwrap(), only_b_bytes);
+        }
+        for rt in nodes {
+            rt.shutdown();
+        }
+    }
+}
