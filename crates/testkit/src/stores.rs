@@ -476,6 +476,18 @@ impl ViewStore for Agreed {
         self.store.isolates_behind()
     }
 
+    fn is_durable(&self) -> bool {
+        self.store.is_durable()
+    }
+
+    fn replace_all(
+        &mut self,
+        entries: &[(Vec<u8>, Vec<u8>)],
+        checkpoint: Lsn,
+    ) -> Result<bool, StoreError> {
+        self.store.replace_all(entries, checkpoint)
+    }
+
     fn serve(
         &mut self,
         anchor: &mut dyn FnMut(Lsn) -> Option<zr_core::LogAnchor>,
@@ -646,6 +658,18 @@ impl ViewStore for CommitHook {
 
     fn isolates_behind(&self) -> bool {
         self.inner.isolates_behind()
+    }
+
+    fn is_durable(&self) -> bool {
+        self.inner.is_durable()
+    }
+
+    fn replace_all(
+        &mut self,
+        entries: &[(Vec<u8>, Vec<u8>)],
+        checkpoint: Lsn,
+    ) -> Result<bool, StoreError> {
+        self.inner.replace_all(entries, checkpoint)
     }
 
     fn serve(

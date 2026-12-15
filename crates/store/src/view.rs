@@ -3306,6 +3306,78 @@ impl ViewStore for FileViewStore {
             scan_page_bytes: self.config.scan_page_bytes,
         }))
     }
+
+    fn is_durable(&self) -> bool {
+        true
+    }
+
+    fn replace_all(
+        &mut self,
+        entries: &[(Vec<u8>, Vec<u8>)],
+        checkpoint: Lsn,
+    ) -> Result<bool, StoreError> {
+        if self.failed {
+            return Err(stopped("view"));
+        }
+        if self.holds_taken() || self.finishing() {
+            let newest = self.newest_taken();
+            if checkpoint.0 < newest {
+                return Err(StoreError::Invalid(format!(
+                    "a replace at checkpoint {checkpoint} is behind the newest batch taken, at \
+                     {newest}"
+                )));
+            }
+            self.drain()?;
+        }
+        let current = read(&self.state).checkpoint;
+        if checkpoint.0 < current {
+            return Err(StoreError::Invalid(format!(
+                "a replace at checkpoint {checkpoint} is behind the current checkpoint {current}"
+            )));
+        }
+        for (key, value) in entries {
+            if key.len() > self.config.max_key_bytes {
+                return Err(StoreError::Invalid(format!(
+                    "a key of {} bytes is over the limit of {} bytes",
+                    key.len(),
+                    self.config.max_key_bytes
+                )));
+            }
+            if value.len() > self.config.max_value_bytes {
+                return Err(StoreError::Invalid(format!(
+                    "a value of {} bytes is over the limit of {} bytes",
+                    value.len(),
+                    self.config.max_value_bytes
+                )));
+            }
+        }
+        if self.generation == u64::MAX {
+            return Err(StoreError::Invalid(
+                "the store is at its last generation and cannot be compacted".into(),
+            ));
+        }
+        let mut next_state = State::default();
+        for (key, value) in entries {
+            next_state.put(key, value);
+        }
+        next_state.checkpoint = checkpoint.0;
+        let next = self.generation + 1;
+        if self.compaction.take().is_some() {
+            let _ = remove_if_present(&*self.dir, &temp_name(&base_name(next)));
+        }
+        let written = write_base(&*self.dir, next, &next_state, &mut self.buf)
+            .and_then(|()| self.start_generation(next));
+        if let Err(e) = written {
+            self.failed = true;
+            return Err(e.into());
+        }
+        *write(&self.state) = next_state;
+        self.commits += 1;
+        if self.buf.capacity() > WRITE_BUFFER {
+            self.buf = Vec::new();
+        }
+        Ok(true)
+    }
 }
 
 /// Reads a [`FileViewStore`] from other threads.

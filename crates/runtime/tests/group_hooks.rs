@@ -30,7 +30,7 @@ use zr_core::placement::{Lists, Marks};
 use zr_core::{Lsn, PartitionId, Projection, RefusalCode, RoutingSeed, Timestamp, ViewBatch};
 use zr_io::{Faults, SimClock, SimDisk};
 use zr_state::transfer::{DiskRoomLedger, PacingPlan};
-use zr_store::MemViewStore;
+use zr_store::{FileViewStore, MemViewStore, ViewConfig};
 use zr_testkit::inbox::{Command as InboxCommand, Inbox, Query as InboxQuery};
 use zr_testkit::ledger::{Answer, Command, Fact, Ledger, Query};
 
@@ -100,6 +100,10 @@ impl Net {
 
     fn cut(&self, node: usize, cut: bool) {
         lock(&self.cut)[node] = cut;
+    }
+
+    fn restart(&self, node: usize) {
+        lock(&self.nodes)[node] = NetSlot::Waiting(VecDeque::new());
     }
 }
 
@@ -1333,6 +1337,214 @@ fn rebuild_view_recovers_skipped_view_from_healthy_peer_and_follows_new_writes()
     );
 
     for rt in nodes {
+        rt.shutdown();
+    }
+}
+
+#[test]
+fn rebuild_view_keeps_file_view_store_durable_across_node_restart() {
+    fn small_log(c: &mut ReplicaConfig) {
+        quick(c);
+        c.max_batches = 32;
+        c.release_step = 4;
+    }
+
+    let net = Net::new(3);
+    let disks: Vec<SimDisk> = (0..3).map(|_| fast_disk()).collect();
+    let start_node =
+        |me: u16, new_group: bool| -> Result<Runtime<Ledger>, zero_rs_runtime::RuntimeError> {
+            let mut gcfg = GroupConfig::new(48, me, 3, GROUP_SEED);
+            gcfg.new_group = new_group;
+            gcfg.tune = small_log;
+            let view_dir = disks[usize::from(me)].dir("view");
+            Runtime::builder(Ledger)
+                .partitions(1)
+                .configure(|c| {
+                    c.snapshot_every = 8;
+                })
+                .storage(DirStorage::new(disks[usize::from(me)].dir("node")))
+                .view(move |_| {
+                    let store = FileViewStore::open(view_dir.clone(), ViewConfig::default())?;
+                    Ok((Box::new(BalancesProjection), Box::new(store)))
+                })
+                .group(gcfg, net.links(me))
+                .start()
+        };
+
+    let mut nodes: Vec<Option<Runtime<Ledger>>> = (0..3u16)
+        .map(|me| Some(start_node(me, true).unwrap()))
+        .collect();
+    let deposit_opt = |nodes: &[Option<Runtime<Ledger>>], key: &str, amount: u64| -> (usize, Lsn) {
+        let mut at = 0usize;
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            assert!(Instant::now() < deadline, "deposit timed out");
+            let Some(rt) = nodes[at].as_ref() else {
+                at = (at + 1) % nodes.len();
+                continue;
+            };
+            match answered(rt.handle().command(key, Command::Deposit(amount))) {
+                Outcome::Accepted { position, .. } => return (at, position.lsn),
+                Outcome::Refused(r) => {
+                    at = r
+                        .leader
+                        .map(usize::from)
+                        .filter(|&l| l < nodes.len() && l != at && nodes[l].is_some())
+                        .unwrap_or((at + 1) % nodes.len());
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                other => panic!("unexpected deposit outcome: {other:?}"),
+            }
+        }
+    };
+
+    let (primary, _) = deposit_opt(&nodes, "alice", 10);
+    let _ = deposit_opt(&nodes, "bob", 20);
+    let lagged = (primary + 2) % 3;
+    let healthy = (lagged + 1) % 3;
+
+    wait_for("initial FileViewStore views reach checkpoint 2", || {
+        nodes.iter().flatten().all(|rt| {
+            rt.handle()
+                .view("balances")
+                .and_then(|v| v.checkpoint(0).ok())
+                .is_some_and(|cp| cp >= Lsn(2))
+        })
+    });
+
+    // Cut `lagged` while the surviving quorum snapshots and releases past LSN 2.
+    net.cut(lagged, true);
+    let mut last_lsn = Lsn(2);
+    for i in 1..=36u64 {
+        let acct = match i % 3 {
+            0 => "alice",
+            1 => "bob",
+            _ => "carol",
+        };
+        let (_, at) = deposit_opt(&nodes, acct, 100 + i);
+        last_lsn = at;
+    }
+
+    // Reconnect `lagged` so it installs a peer snapshot past its view checkpoint.
+    net.cut(lagged, false);
+    wait_for("lagged node skips FileViewStore view", || {
+        nodes[lagged]
+            .as_ref()
+            .unwrap()
+            .health()
+            .followers
+            .iter()
+            .any(|(p, name, _)| *p == 0 && name == "balances")
+    });
+    wait_for(
+        "healthy peer FileViewStore catches up through last_lsn",
+        || {
+            nodes[healthy]
+                .as_ref()
+                .unwrap()
+                .handle()
+                .view("balances")
+                .and_then(|v| v.checkpoint(0).ok())
+                .is_some_and(|cp| cp >= last_lsn)
+        },
+    );
+
+    // Rebuild the skipped `FileViewStore` view online from a healthy peer.
+    let rebuilt: RebuildViewResult = nodes[lagged]
+        .as_ref()
+        .unwrap()
+        .rebuild_view(0, "balances")
+        .expect("online rebuild_view over FileViewStore must succeed");
+    assert_eq!(rebuilt.partition, 0);
+    assert_eq!(rebuilt.name, "balances");
+    assert!(rebuilt.checkpoint >= last_lsn);
+    assert!(nodes[lagged].as_ref().unwrap().health().is_ok());
+
+    // Commit one post-rebuild deposit and wait for the rebuilt view to apply it.
+    let (_, after_lsn) = deposit_opt(&nodes, "dave", 777);
+    wait_for(
+        "rebuilt FileViewStore catches up on post-rebuild commit",
+        || {
+            let v_l = nodes[lagged]
+                .as_ref()
+                .unwrap()
+                .handle()
+                .view("balances")
+                .unwrap();
+            let v_h = nodes[healthy]
+                .as_ref()
+                .unwrap()
+                .handle()
+                .view("balances")
+                .unwrap();
+            v_l.checkpoint(0).unwrap() >= after_lsn && v_h.checkpoint(0).unwrap() >= after_lsn
+        },
+    );
+
+    // Restart `lagged`: its rebuilt `FileViewStore` must still hold the rebuilt
+    // and post-rebuild state on disk rather than reverting to checkpoint 2 and
+    // failing startup with `RuntimeError::Behind`.
+    nodes[lagged].take().unwrap().shutdown();
+    net.restart(lagged);
+    let restarted =
+        start_node(lagged as u16, false).expect("restarted node with rebuilt FileViewStore starts");
+    assert!(restarted.health().is_ok(), "{:?}", restarted.health());
+    let v_restarted = restarted.handle().view("balances").unwrap();
+    let v_healthy = nodes[healthy]
+        .as_ref()
+        .unwrap()
+        .handle()
+        .view("balances")
+        .unwrap();
+    assert!(
+        v_restarted.checkpoint(0).unwrap() >= after_lsn,
+        "restarted FileViewStore checkpoint {:?} regressed below {after_lsn:?}",
+        v_restarted.checkpoint(0)
+    );
+    for key in [
+        b"acct/alice".as_slice(),
+        b"acct/bob",
+        b"acct/carol",
+        b"acct/dave",
+    ] {
+        assert_eq!(
+            v_restarted.get(0, key).unwrap(),
+            v_healthy.get(0, key).unwrap(),
+            "key {:?} mismatch after restart",
+            String::from_utf8_lossy(key)
+        );
+    }
+    nodes[lagged] = Some(restarted);
+
+    // One more commit after restart must still advance `FileViewStore` on disk.
+    let (_, final_lsn) = deposit_opt(&nodes, "erin", 888);
+    wait_for(
+        "restarted FileViewStore applies post-restart commit",
+        || {
+            nodes[lagged]
+                .as_ref()
+                .unwrap()
+                .handle()
+                .view("balances")
+                .unwrap()
+                .checkpoint(0)
+                .unwrap()
+                >= final_lsn
+        },
+    );
+    nodes[lagged].take().unwrap().shutdown();
+    let reopened_view =
+        FileViewStore::open(disks[lagged].dir("view"), ViewConfig::default()).unwrap();
+    assert!(!zr_core::ViewStore::isolates_behind(&reopened_view));
+    assert!(zr_core::ViewStore::checkpoint(&reopened_view) >= final_lsn);
+    assert!(
+        zr_core::ViewStore::get(&reopened_view, b"acct/erin")
+            .unwrap()
+            .is_some()
+    );
+    drop(reopened_view);
+
+    for rt in nodes.into_iter().flatten() {
         rt.shutdown();
     }
 }

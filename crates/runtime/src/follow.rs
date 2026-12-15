@@ -324,22 +324,35 @@ fn commit_seed_to_store(
 pub(crate) struct RebuildableViewCell {
     store: Mutex<Box<dyn ViewStore>>,
     reader: Mutex<Option<Arc<dyn ViewReader>>>,
-    /// Whether the underlying store is disk-backed (`ViewStore::isolates_behind()`).
-    /// Disk-backed views are never silently downgraded to a volatile [`MemViewStore`].
-    is_disk_backed: bool,
+    /// Whether the underlying store persists state on durable storage
+    /// (`ViewStore::is_durable()`). Durable views are never silently downgraded
+    /// to a volatile [`MemViewStore`].
+    is_durable: bool,
     /// Whether this view is currently marked out of service on its follower thread.
     out_of_service: AtomicBool,
+    /// Set while chunked in-place seeding runs so concurrent readers never
+    /// observe half-seeded state at the old checkpoint.
+    seeding: AtomicBool,
+}
+
+struct SeedingGuard<'a>(&'a AtomicBool);
+
+impl Drop for SeedingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl RebuildableViewCell {
     pub(crate) fn new(store: Box<dyn ViewStore>) -> Arc<Self> {
-        let is_disk_backed = store.isolates_behind();
+        let is_durable = store.is_durable();
         let reader = store.reader();
         Arc::new(Self {
             store: Mutex::new(store),
             reader: Mutex::new(reader),
-            is_disk_backed,
+            is_durable,
             out_of_service: AtomicBool::new(false),
+            seeding: AtomicBool::new(false),
         })
     }
 
@@ -349,6 +362,10 @@ impl RebuildableViewCell {
 
     pub(crate) fn is_out_of_service(&self) -> bool {
         self.out_of_service.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn is_seeding(&self) -> bool {
+        self.seeding.load(Ordering::Acquire)
     }
 
     fn lock_store(&self) -> std::sync::MutexGuard<'_, Box<dyn ViewStore>> {
@@ -372,11 +389,11 @@ impl RebuildableViewCell {
         min_checkpoint: Lsn,
         visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
     ) -> Result<Option<Lsn>, StoreError> {
-        if self.is_out_of_service() {
+        if self.is_out_of_service() || self.is_seeding() {
             return Err(StoreError::Corrupt("view is out of service".to_string()));
         }
         let store = self.lock_store();
-        if self.is_out_of_service() {
+        if self.is_out_of_service() || self.is_seeding() {
             return Err(StoreError::Corrupt("view is out of service".to_string()));
         }
         if let Some(reason) = store.damage() {
@@ -395,11 +412,13 @@ impl RebuildableViewCell {
     /// * Memory-backed views build and populate a fresh [`MemViewStore`] off-lock
     ///   and swap both store and reader atomically so concurrent readers never
     ///   observe half-deleted or half-seeded state.
-    /// * Disk-backed views (`isolates_behind() == true`) are never downgraded to
-    ///   volatile memory: they are updated in place only when undamaged and
-    ///   monotonic, and return an explicit error otherwise.
+    /// * Durable views (`is_durable() == true`, including `FileViewStore` and
+    ///   `DiskViewStore`) are never downgraded to volatile memory: stores that
+    ///   support [`ViewStore::replace_all`] write a single crash-atomic
+    ///   generation, while chunked stores gate concurrent readers via `seeding`
+    ///   until the final chunk commits at `seed.checkpoint`.
     pub(crate) fn apply_seed(&self, seed: &ViewSeed) -> Result<(), StoreError> {
-        if self.is_disk_backed {
+        if self.is_durable {
             let mut store = self.lock_store();
             if let Some(reason) = store.damage() {
                 return Err(StoreError::Corrupt(format!(
@@ -414,7 +433,11 @@ impl RebuildableViewCell {
                     seed.checkpoint
                 )));
             }
-            commit_seed_to_store(&mut **store, seed, true)?;
+            if !store.replace_all(&seed.entries, seed.checkpoint)? {
+                self.seeding.store(true, Ordering::Release);
+                let _guard = SeedingGuard(&self.seeding);
+                commit_seed_to_store(&mut **store, seed, true)?;
+            }
             let new_reader = store.reader();
             *self.lock_reader() = new_reader;
             return Ok(());
@@ -444,6 +467,9 @@ impl ViewReader for RebuildableViewReader {
     }
 
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        if self.cell.is_seeding() {
+            return Err(StoreError::Corrupt("view rebuild in progress".to_string()));
+        }
         let reader = self.cell.lock_reader().clone();
         match reader {
             Some(r) => r.get(key),
@@ -456,6 +482,9 @@ impl ViewReader for RebuildableViewReader {
         prefix: &[u8],
         visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
     ) -> Result<(), StoreError> {
+        if self.cell.is_seeding() {
+            return Err(StoreError::Corrupt("view rebuild in progress".to_string()));
+        }
         let reader = self.cell.lock_reader().clone();
         match reader {
             Some(r) => r.scan(prefix, visit),
@@ -551,6 +580,18 @@ impl ViewStore for RebuildableViewStore {
 
     fn isolates_behind(&self) -> bool {
         self.cell.lock_store().isolates_behind()
+    }
+
+    fn is_durable(&self) -> bool {
+        self.cell.is_durable
+    }
+
+    fn replace_all(
+        &mut self,
+        entries: &[(Vec<u8>, Vec<u8>)],
+        checkpoint: Lsn,
+    ) -> Result<bool, StoreError> {
+        self.cell.lock_store().replace_all(entries, checkpoint)
     }
 
     fn serve(

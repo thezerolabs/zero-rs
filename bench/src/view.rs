@@ -1007,6 +1007,23 @@ impl ViewStore for Timed {
         self.inner.isolates_behind()
     }
 
+    fn is_durable(&self) -> bool {
+        self.inner.is_durable()
+    }
+
+    fn replace_all(
+        &mut self,
+        entries: &[(Vec<u8>, Vec<u8>)],
+        checkpoint: Lsn,
+    ) -> Result<bool, StoreError> {
+        let start = Instant::now();
+        let done = self.inner.replace_all(entries, checkpoint);
+        if matches!(done, Ok(true)) {
+            self.record(start);
+        }
+        done
+    }
+
     fn serve(
         &mut self,
         anchor: &mut dyn FnMut(Lsn) -> Option<zr_core::LogAnchor>,
