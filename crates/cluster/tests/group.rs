@@ -511,6 +511,7 @@ fn superblock(commit: u64, hash: u64) -> SuperblockState {
         q_rec: 0,
         incarnation: 0,
         incarnation_at: 0,
+        read_only_fence: Default::default(),
     }
 }
 

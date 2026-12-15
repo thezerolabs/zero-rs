@@ -594,7 +594,7 @@ Byte `0` is never a refusal code. Free bytes `18..=254` decode as `Unknown`
 | `14` | `PositionLost` | `positionlost` | `500` | — | `0.3.0` | Position belongs to an earlier log incarnation above that incarnation's kept `boundary` (`incarnation` and `boundary` populated). Never returned for a command; nothing was carried out. | Client: re-read state from current head and discard the lost position. Operator: inspect prior incarnation transition. |
 | `15` | `NotCaughtUp` | `notcaughtup` | `500` | `retry-after`, `zr-retry-after-ms` (when non-zero) | `0.3.0` | Position belongs to a log incarnation this server has not reached yet (`incarnation` holds the server's current incarnation). Nothing was carried out. | Client: retry after `retry_after_ms` or send to a caught-up replica. Operator: check replication lag if persistent. |
 | `16` | `Damaged` | `damaged` | `500` | — | `0.3.0` | Subscription catch-up hit a corrupt or undecodable log record at `boundary` (ends the subscription after delivering every item before `boundary`). Never returned for a command. Unlike `Lagged`, resubscribing before `boundary` hits the same damage. | Client: do not loop resubscribing at the same position; read current state once recovered. Operator: follow [Cold-segment scrubbing and snapshot-covered damage](#cold-segment-scrubbing-and-snapshot-covered-damage). |
-| `17` | `Unavailable` | `unavailable` | `503` | `retry-after`, `zr-retry-after-ms` | `0.3.0` | Node cannot serve the request now; nothing was carried out. Currently raised when a token check runs on a node whose partition-0 revocation feed has gone stale (`1000 ms` hint). | Client: retry on another node or after the retry hint. Operator: check connectivity to partition 0's primary and partition 0 health. |
+| `17` | `Unavailable` | `unavailable` | `503` | `retry-after`, `zr-retry-after-ms` | `0.3.0` | Node cannot serve the request now; nothing was carried out. Raised when a token check runs on a node whose partition-0 revocation feed has gone stale (`1000 ms` hint), or when a write arrives while the partition is fenced read-only via `ReadOnlyFence` / `/admin/fence`. | Client: retry on another node or after the retry hint (or redirect to promoted DR target if fenced read-only). Operator: check `/admin/fence` or connectivity to partition 0's primary. |
 | `18` | `Moved` | `moved` | `503` | — | `0.3.0` | Caller's key belongs to another partition (`partition` populated when the key is the caller's own; cross-tenant position lookups keep `BadMessage` without naming a partition). Sent only where `CAP_MOVED` is in use; other clients receive `Stopped` (code 2). Command outcome is unknown. | Client: follow redirect within the shared 3-hop bound (`NotLeader` + `Moved`) only when safe to repeat (queries, subscriptions, and commands with an idempotency key). |
 | `255` | `Unknown` | `unknown` | `503` | — | `0.3.0` | Wire decoder fallback for any unrecognized non-zero byte (`19..=254`) from a newer peer; never emitted by this version itself (D303). | Client: treat as a transient refusal and retry cautiously; upgrade client library to match server. |
 
@@ -650,10 +650,11 @@ admin listener cannot also appear in `client_auth`.
 - **Early data**: `POST` arriving as TLS 0-RTT early data is rejected with `425`.
 - **Methods & caching**: read-only routes (`/admin/node`, `/admin/placement`,
   `/admin/members/<partition>`, `/admin/commands/<id>`) allow `GET` and `HEAD`
-  only (others return `405` with `allow: GET, HEAD`); TLS and token routes allow
-  `GET`, `HEAD`, and `POST` only (`allow: GET, HEAD, POST`); membership and
-  view-rebuild mutation routes (`/admin/members/*` and `/admin/views/rebuild`)
-  allow `POST` only (`allow: POST`). Every response sets
+  only (others return `405` with `allow: GET, HEAD`); `/admin/fence`, TLS, and
+  token routes allow `GET`, `HEAD`, and `POST` only (`allow: GET, HEAD, POST`);
+  membership, view-rebuild, and `/admin/unfence` mutation routes
+  (`/admin/members/*`, `/admin/views/rebuild`, and `/admin/unfence`) allow
+  `POST` only (`allow: POST`). Every response sets
   `cache-control: no-store`.
 - **No secrets over HTTP**: `/admin/reload-tls` and `/admin/rotate-token-keys`
   enforce a `0`-byte `POST` body limit (`413` on non-empty bodies). Private keys
@@ -688,6 +689,8 @@ admin listener cannot also appear in `client_auth`.
 | `/admin/members/new-group` | `POST` only; `{"partition":<u32>,"members":[...]}` (up to `32` members, `3` addresses each) | `16,384` B | — (poll `/admin/commands/<id>`) |
 | `/admin/members/transfer-leadership` | `POST` only; `{"partition":<u32>,"target":<u16>}` (`target != 65535`) | `16,384` B | — (poll `/admin/commands/<id>`) |
 | `/admin/views/rebuild` | `POST` only; `{"partition":<u32>,"view":"<name>"}` (or `"name"`, mutually exclusive, non-empty) | `16,384` B | — (poll `/admin/commands/<id>`) |
+| `/admin/fence` | `GET`/`HEAD` (no query) or `POST` `{"epoch":<u64>,"partition":<u32>\|null}` (`partition` optional; fences all partitions when omitted) | `16,384` B | `{"fenced":<bool>,"partitions":[{"partition":<u32>,"fenced":<bool>,"current_epoch":<u64>,"fenced_epoch":<u64\|null>,"blocked_client_commands":<u64>,"blocked_namespace_mutations":<u64>,"blocked_timer_commits":<u64>}]}` (poll `/admin/commands/<id>` on `POST`) |
+| `/admin/unfence` | `POST` only; `{"epoch":<u64>,"partition":<u32>\|null}` (requires strictly higher `epoch > current_epoch`; stale epochs return `reason: "stale_epoch"`) | `16,384` B | — (poll `/admin/commands/<id>`) |
 | `/admin/reload-tls` | Optional `?client-crls=<path>&peer-crls=<path>` (paths on server host); empty body | `0` B | `{"asked":N,"begun":N,"done":N,"result":"none\|reloaded\|unchanged\|refused","detail":"..."}` |
 | `/admin/rotate-token-keys` | No query; empty body (invokes `ServerBuilder::token_keys_loader`) | `0` B | Optional `?id=N`; `result` is `none`, `pending`, `applied` (`edges`, `checks`, `dead`), or `refused` (`reason`, optional `refusal_code`, `leader`, `unwritten_keys`, `detail`) |
 | `/admin/retire-token-keys` | No query; `{"keys":[<u32>,...]}` (1–256 ids) | `4,096` B | Same token job report schema (with optional `?id=N`) |

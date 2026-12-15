@@ -3,16 +3,16 @@
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use zr_base::{AtomicHistogram, CachePadded, Histogram, mpsc};
-use zr_cluster::{DecodeError, MAX_REPLICAS};
+use zr_cluster::{DecodeError, MAX_REPLICAS, ReadOnlyFence, ReadOnlyFenceStats};
 use zr_core::{
-    App, EraseKeyStore, IdemDeriver, LogHalt, LogReaderFactory, OpenCut, PartitionId, Partitioner,
-    Refusal,
-    RefusalCode,
+    App, EraseKeyStore, IdemDeriver, LogHalt, LogReaderFactory, Lsn, OpenCut, PartitionId,
+    Partitioner, Refusal, RefusalCode,
 };
 use zr_engine::{BlobPins, SharedView};
 use zr_io::{Clock, Doorbell};
@@ -148,6 +148,9 @@ pub(crate) struct PartShared<A: App> {
     /// the adjacent fields because senders and the partition thread both update
     /// it.
     pub(crate) path_counts: CachePadded<AtomicPathCounts>,
+    /// Lock-free published read-only fence state and control submission slot
+    /// for this partition.
+    pub(crate) fence: FenceSlot,
 }
 
 impl<A: App> PartShared<A> {
@@ -189,6 +192,7 @@ impl<A: App> PartShared<A> {
             resident_waker: Mutex::new(None),
             resident_port: Mutex::new(ResidentPortSlot::Unallocated),
             path_counts: CachePadded::default(),
+            fence: FenceSlot::new(),
         }
     }
 
@@ -1773,6 +1777,241 @@ pub(crate) fn shutting_down() -> Refusal {
 /// Refusal answered for a partition slot that currently holds no replica.
 pub(crate) fn no_replica() -> Refusal {
     Refusal::not_leader(None, "this node does not hold a replica of the partition")
+}
+
+/// Default timeout waiting for a partition's read-only fence or unfence control
+/// record to become durable (single-node) or VSR-committed (replication group).
+pub(crate) const DEFAULT_FENCE_WAIT: Duration = Duration::from_secs(30);
+
+/// A read-only fence or unfence control write waiting for a partition thread.
+pub(crate) struct FenceWrite {
+    pub(crate) fenced: bool,
+    pub(crate) epoch: u64,
+    pub(crate) answer: SyncSender<Result<Lsn, Refusal>>,
+}
+
+#[derive(Default)]
+struct FenceQueue {
+    writes: Vec<FenceWrite>,
+    closed: Option<Refusal>,
+}
+
+/// Per-partition lock-free published [`ReadOnlyFence`] snapshot and bounded
+/// control submission slot.
+pub(crate) struct FenceSlot {
+    slot: Mutex<FenceQueue>,
+    news: AtomicBool,
+    seq: AtomicU64,
+    current_epoch: AtomicU64,
+    fenced: AtomicBool,
+    blocked_client_commands: AtomicU64,
+    blocked_namespace_mutations: AtomicU64,
+    blocked_timer_commits: AtomicU64,
+}
+
+impl Default for FenceSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FenceSlot {
+    pub(crate) fn new() -> Self {
+        Self {
+            slot: Mutex::new(FenceQueue::default()),
+            news: AtomicBool::new(false),
+            seq: AtomicU64::new(0),
+            current_epoch: AtomicU64::new(0),
+            fenced: AtomicBool::new(false),
+            blocked_client_commands: AtomicU64::new(0),
+            blocked_namespace_mutations: AtomicU64::new(0),
+            blocked_timer_commits: AtomicU64::new(0),
+        }
+    }
+
+    /// Publishes `fence` from the partition's thread.
+    pub(crate) fn publish(&self, fence: &ReadOnlyFence) {
+        let stats = fence.stats();
+        self.blocked_client_commands
+            .store(stats.blocked_client_commands, Ordering::Relaxed);
+        self.blocked_namespace_mutations
+            .store(stats.blocked_namespace_mutations, Ordering::Relaxed);
+        self.blocked_timer_commits
+            .store(stats.blocked_timer_commits, Ordering::Relaxed);
+        let cur_ep = self.current_epoch.load(Ordering::Relaxed);
+        let cur_f = self.fenced.load(Ordering::Relaxed);
+        if cur_ep == fence.current_epoch() && cur_f == fence.is_fenced() {
+            return;
+        }
+        let s = self.seq.load(Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(1), Ordering::Release);
+        self.current_epoch
+            .store(fence.current_epoch(), Ordering::Release);
+        self.fenced.store(fence.is_fenced(), Ordering::Release);
+        self.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    /// Reads the last published [`ReadOnlyFence`] snapshot without locking or
+    /// blocking any edge or caller thread.
+    pub(crate) fn snapshot(&self) -> ReadOnlyFence {
+        let (epoch, fenced) = loop {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let epoch = self.current_epoch.load(Ordering::Acquire);
+            let fenced = self.fenced.load(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Acquire);
+            if s1 == s2 {
+                break (epoch, fenced);
+            }
+        };
+        let stats = ReadOnlyFenceStats {
+            blocked_client_commands: self.blocked_client_commands.load(Ordering::Relaxed),
+            blocked_namespace_mutations: self.blocked_namespace_mutations.load(Ordering::Relaxed),
+            blocked_timer_commits: self.blocked_timer_commits.load(Ordering::Relaxed),
+        };
+        ReadOnlyFence::from_parts(epoch, fenced, stats)
+    }
+
+    #[inline]
+    pub(crate) fn has_news(&self) -> bool {
+        self.news.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn take_writes(&self) -> Vec<FenceWrite> {
+        self.news.store(false, Ordering::Release);
+        std::mem::take(&mut lock(&self.slot).writes)
+    }
+
+    pub(crate) fn close(&self, refusal: &Refusal) {
+        let left = {
+            let mut slot = lock(&self.slot);
+            slot.closed.get_or_insert_with(|| refusal.clone());
+            std::mem::take(&mut slot.writes)
+        };
+        for write in left {
+            let _ = write.answer.try_send(Err(refusal.clone()));
+        }
+    }
+}
+
+struct FenceWaiting {
+    view: u64,
+    lsn: Lsn,
+    answer: SyncSender<Result<Lsn, Refusal>>,
+}
+
+/// Per-partition thread tracker settling in-flight fence/unfence control writes
+/// once durable (single-node) or VSR-committed in the view they were written in.
+#[derive(Default)]
+pub(crate) struct FenceSide {
+    waiting: VecDeque<FenceWaiting>,
+}
+
+impl FenceSide {
+    pub(crate) fn wait(&mut self, view: u64, lsn: Lsn, answer: SyncSender<Result<Lsn, Refusal>>) {
+        self.waiting.push_back(FenceWaiting { view, lsn, answer });
+    }
+
+    pub(crate) fn settle(&mut self, view: u64, through: Lsn, left: impl Fn() -> Refusal) -> bool {
+        let mut any = false;
+        while let Some(w) = self.waiting.front() {
+            let answer = if w.view != view {
+                Err(left())
+            } else if w.lsn <= through {
+                Ok(w.lsn)
+            } else {
+                break;
+            };
+            if let Some(w) = self.waiting.pop_front() {
+                let _ = w.answer.try_send(answer);
+            }
+            any = true;
+        }
+        any
+    }
+
+    pub(crate) fn refuse_all(&mut self, refusal: &Refusal) -> bool {
+        let any = !self.waiting.is_empty();
+        for w in self.waiting.drain(..) {
+            let _ = w.answer.try_send(Err(refusal.clone()));
+        }
+        any
+    }
+
+    pub(crate) fn is_waiting(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+}
+
+impl<A: App> Shared<A> {
+    /// Lock-free snapshot of `partition`'s published [`ReadOnlyFence`], or
+    /// `None` if `partition` is out of range.
+    pub(crate) fn read_only_fence_state(&self, partition: PartitionId) -> Option<ReadOnlyFence> {
+        self.parts
+            .get(partition as usize)
+            .map(|p| p.fence.snapshot())
+    }
+
+    /// Submits a read-only fence (`fenced = true`) or unfence (`fenced = false`)
+    /// control write to `partition` and waits up to `wait` for durability or
+    /// replication group commitment.
+    pub(crate) fn submit_fence(
+        &self,
+        partition: PartitionId,
+        fenced: bool,
+        epoch: u64,
+        wait: Duration,
+    ) -> Result<Lsn, Refusal> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Err(shutting_down());
+        }
+        let Some(part) = self.parts.get(partition as usize) else {
+            return Err(Refusal::no_such_position());
+        };
+        if part.stopped.load(Ordering::SeqCst) {
+            let detail = lock(&part.reason)
+                .clone()
+                .unwrap_or_else(|| format!("partition {partition} has stopped"));
+            return Err(Refusal::new(RefusalCode::Stopped, detail).with_partition(partition));
+        }
+        if part.no_replica.load(Ordering::SeqCst) {
+            return Err(no_replica().with_partition(partition));
+        }
+        let (answer, answered) = sync_channel(1);
+        {
+            let mut slot = lock(&part.fence.slot);
+            if let Some(closed) = &slot.closed {
+                return Err(closed.clone());
+            }
+            slot.writes.push(FenceWrite {
+                fenced,
+                epoch,
+                answer,
+            });
+        }
+        part.fence.news.store(true, Ordering::Release);
+        part.wake();
+        match answered.recv_timeout(wait) {
+            Ok(res) => res,
+            Err(RecvTimeoutError::Timeout) => Err(Refusal::new(
+                RefusalCode::Stopped,
+                format!(
+                    "no answer from partition {partition} within {wait:?}: the fence record may or may not be written"
+                ),
+            )
+            .with_partition(partition)),
+            Err(RecvTimeoutError::Disconnected) => Err(Refusal::new(
+                RefusalCode::ShuttingDown,
+                format!(
+                    "partition {partition} is gone: the fence record may or may not be written"
+                ),
+            )
+            .with_partition(partition)),
+        }
+    }
 }
 
 /// Models of the embedding program's count of places and of its drops that

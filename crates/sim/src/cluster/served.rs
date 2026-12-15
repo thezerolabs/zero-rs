@@ -1095,6 +1095,8 @@ impl Served {
                     Ok(standby) if standby.core().applied() >= replica.base() => {
                         let at = standby.core().applied();
                         replica.note_time(at, standby.core().at(), standby.core().incarnations());
+                        let f = standby.core().read_only_fence();
+                        replica.restore_read_only_fence(f.current_epoch(), f.is_fenced(), out);
                         if let Some(host) = self.hosts[i].as_mut() {
                             host.standby = standby;
                             host.installed_seen = installed;
@@ -2147,6 +2149,36 @@ impl Served {
         protocol: &mut History,
     ) {
         let _ = self.submit(Some(c), node, what, replica, now, out, protocol);
+    }
+
+    /// Submits a cluster-wide read-only write fence at `fence_epoch` through
+    /// replica `node`'s [`Member`].
+    pub(crate) fn fence_read_only(
+        &mut self,
+        node: usize,
+        fence_epoch: u64,
+        replica: &mut Replica,
+        out: &mut Vec<Output>,
+    ) -> Result<Lsn, Refusal> {
+        let Some(host) = self.hosts.get_mut(node).and_then(Option::as_mut) else {
+            return Err(Refusal::new(RefusalCode::Stopped, "the replica is down"));
+        };
+        host.member.fence_read_only(replica, fence_epoch, out)
+    }
+
+    /// Submits a cluster-wide unfence at strictly higher `new_epoch` through
+    /// replica `node`'s [`Member`].
+    pub(crate) fn unfence_read_only(
+        &mut self,
+        node: usize,
+        new_epoch: u64,
+        replica: &mut Replica,
+        out: &mut Vec<Output>,
+    ) -> Result<Lsn, Refusal> {
+        let Some(host) = self.hosts.get_mut(node).and_then(Option::as_mut) else {
+            return Err(Refusal::new(RefusalCode::Stopped, "the replica is down"));
+        };
+        host.member.unfence_read_only(replica, new_epoch, out)
     }
 
     /// Submits a request directly on behalf of a scenario (not tied to any

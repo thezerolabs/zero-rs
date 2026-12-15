@@ -15,6 +15,7 @@
 - Replicated-group blob workers and `BlobCopier` now quarantine corrupt local blobs in place (`.corrupt` / `corrupt-staged-*.corrupt`, clearing `joined.mark` until active partition copiers finish repairing) on peer serving reads, offer/have/sync stats, and client loads instead of stopping the node's blob service or voting for absence, count each quarantined copy once in `Health::blob_damage` (`BlobCounters::damaged_local`), fall through to peer fetch on client loads, and repair the body in the background from healthy peers while continuing to serve other blobs and cleaning up quarantined files on replacement or sweep (`BlobStore::quarantine`, `BlobDone::Corrupt`, `BlobCopier::{note_corrupt, repairing}`; `zero-rs-core`, `zero-rs-blob`, `zero-rs-cluster`, `zero-rs-runtime`, `zero-rs-sim`, D-041-9).
 - Multi-replica VSR primaries whose log device stalls past `RuntimeConfig::stall_after` now step down immediately to `(view + 1, Status::ViewChange)` without issuing a superblock or log write (`Replica::{set_disk_stalled, is_disk_stalled}`, waking sleeping partition threads on `zr-watch` stall transitions), refuse pre-votes, view-change formation, and primary client intake (`RefusalCode::NotLeader`) without emitting `DiskOp`s while wedged so the remaining healthy quorum fails over cleanly, and flush the deferred superblock write and rejoin as a backup once the disk answers (`zero-rs-cluster`, `zero-rs-runtime`, D-041-10).
 - `Runtime` now drives per-partition cryptographic erasure end to end on both replication groups and single-node runtimes (`EraseKeyStore`, `KeyDestroyReason`, two-stage `KeyRing::{mark_tombstoned, is_tombstoned}` + `KeyRingEraseStore`, `RuntimeConfig::erase_deadline`, `Builder::{erase_deadline, erase_key_store}`, `Runtime::installed_snapshot_lsn`, durable `erasure_gate.bin` `ZREG0001`, immediate post-erasure standby checkpointing + `Replica::settle_newest`, optional v2+ peer control tag `23` `Body::LowWater`, and Rule-6 peer snapshot install via `Replica::need_snapshot_at` / `Core::set_stop_on_erased_fact`), tombstoning erased scope keys once durable and wiping key material once `replay_low_water` passes `q` or `erase_deadline` elapses (`zero-rs-core`, `zero-rs-seal`, `zero-rs-engine`, `zero-rs-cluster`, `zero-rs-runtime`, D-041-11).
+- Cluster-wide monotonic `ReadOnlyFence` transitions are now replicated as durable VSR system control records (`SYSTEM_KIND_READ_ONLY_FENCE = 254` with `RECORD_FLAG_SYSTEM`), persisted across restarts in `Core` snapshots and Format 4 superblock carried area `ZRRF` (`2352..2376`, `SuperblockReadOnlyFence` / `SuperblockState::read_only_fence`), enforced across `Core`, `Engine`, `Member`, `Replica`, and `Runtime`/`Handle` (`{Runtime, Handle}::{fence_read_only, unfence_read_only, fence_partition_read_only, unfence_partition_read_only, read_only_fence_state}`, blocking client commands, membership changes, system writes, stamps, and durable timer commits with `RefusalCode::Unavailable` while keeping queries and subscriptions open), and exposed over HTTP on `GET /admin/fence`, `POST /admin/fence`, and `POST /admin/unfence` (`AdminCommand::{FenceReadOnly, UnfenceReadOnly}`, `AdminOutcome::{FencedReadOnly, UnfencedReadOnly}`, `MembershipError::StaleFenceEpoch`; `zero-rs-core`, `zero-rs-wal`, `zero-rs-engine`, `zero-rs-cluster`, `zero-rs-runtime`, `zero-rs-server`, `zero-rs-sim`, D-041-12).
 
 #### Breaking API changes
 
@@ -29,12 +30,17 @@
   - `zero-rs-engine::CommittedDelta` gained `partition`.
   - `zero-rs-engine::ObserverEvent::ObserverLagged` gained `partition`.
 - **`zero-rs-runtime`:**
+  - `zero-rs-runtime::AdminCommand` gained `FenceReadOnly` and `UnfenceReadOnly`.
+  - `zero-rs-runtime::AdminOutcome` gained `FencedReadOnly` and `UnfencedReadOnly`.
   - `zero-rs-runtime::ArchiveFollowerHealth` gained `Stalled`.
   - `zero-rs-runtime::Builder::sink` now requires `Send` on its maker closure.
   - `zero-rs-runtime::Builder::view` now requires `Send` on its maker closure.
+  - `zero-rs-runtime::MembershipError` gained `StaleFenceEpoch`.
   - `zero-rs-runtime::ObserverDrainStats` gained `delivered_through_by_partition` and no longer implements `Copy`.
   - `zero-rs-runtime::ObserverStepOutcome` gained `partition` on `Delivered`, `LagEntered` and `CaughtUpBatch`.
   - `zero-rs-runtime::RuntimeConfig` gained `storage_watermark` and `erase_deadline`.
+- **`zero-rs-wal`:**
+  - `zero-rs-wal::SuperblockState` gained `read_only_fence`.
 
 ## 0.4.0 — 2026-12-15
 

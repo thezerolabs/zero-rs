@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use zr_base::{CachePadded, DrrConfig, Histogram, Latency, SmallBytes, mpsc};
-use zr_cluster::MemoryStats;
+use zr_cluster::{MemoryStats, ReadOnlyFence};
 use zr_core::{
     App, BlobRef, BlobStore, CodecError, EraseKeyStore, Hooks, IdemDeriver, IdemKey, LogAnchor,
     LogError, LogHalt, LogReader, LogReaderFactory, Lsn, OpenCut, PartitionId, PartitionRule,
@@ -55,8 +55,8 @@ use crate::resident::{
     ResidentPortSlot,
 };
 use crate::shared::{
-    DroppedMessage, EmbeddedShare, PartShared, PeerDrops, RuntimeWatermarkState, Shared, Sleeps,
-    ViewEntry, later, shutting_down,
+    DEFAULT_FENCE_WAIT, DroppedMessage, EmbeddedShare, PartShared, PeerDrops,
+    RuntimeWatermarkState, Shared, Sleeps, ViewEntry, later, shutting_down,
 };
 use crate::slot::{self, Call};
 use crate::stats::{FollowerKind, FollowerLag, PartitionStats};
@@ -2335,6 +2335,72 @@ impl<A: App> Runtime<A> {
             .map(|inbox| inbox.discarded_snapshots())
     }
 
+    /// Lock-free point-in-time snapshot of `partition`'s published
+    /// [`ReadOnlyFence`] state, or `None` when `partition` is out of range.
+    pub fn read_only_fence_state(&self, partition: PartitionId) -> Option<ReadOnlyFence> {
+        self.shared.read_only_fence_state(partition)
+    }
+
+    /// Hard-fences `partition` into read-only mode at monotonic `fence_epoch`,
+    /// waiting for durability (single-node) or VSR commitment (group).
+    pub fn fence_partition_read_only(
+        &self,
+        partition: PartitionId,
+        fence_epoch: u64,
+    ) -> Result<Lsn, Refusal> {
+        if self.down {
+            return Err(shutting_down());
+        }
+        self.shared
+            .submit_fence(partition, true, fence_epoch, DEFAULT_FENCE_WAIT)
+    }
+
+    /// Clears `partition`'s read-only write fence at strictly higher monotonic
+    /// `new_epoch`, waiting for durability (single-node) or VSR commitment (group).
+    pub fn unfence_partition_read_only(
+        &self,
+        partition: PartitionId,
+        new_epoch: u64,
+    ) -> Result<Lsn, Refusal> {
+        if self.down {
+            return Err(shutting_down());
+        }
+        self.shared
+            .submit_fence(partition, false, new_epoch, DEFAULT_FENCE_WAIT)
+    }
+
+    /// Hard-fences every partition of this runtime into read-only mode at
+    /// monotonic `fence_epoch`.
+    pub fn fence_read_only(&self, fence_epoch: u64) -> Result<Vec<(PartitionId, Lsn)>, Refusal> {
+        if self.down {
+            return Err(shutting_down());
+        }
+        let mut out = Vec::with_capacity(self.shared.cfg.partitions as usize);
+        for p in 0..self.shared.cfg.partitions {
+            let lsn = self
+                .shared
+                .submit_fence(p, true, fence_epoch, DEFAULT_FENCE_WAIT)?;
+            out.push((p, lsn));
+        }
+        Ok(out)
+    }
+
+    /// Clears the read-only write fence across every partition of this runtime
+    /// at strictly higher monotonic `new_epoch`.
+    pub fn unfence_read_only(&self, new_epoch: u64) -> Result<Vec<(PartitionId, Lsn)>, Refusal> {
+        if self.down {
+            return Err(shutting_down());
+        }
+        let mut out = Vec::with_capacity(self.shared.cfg.partitions as usize);
+        for p in 0..self.shared.cfg.partitions {
+            let lsn = self
+                .shared
+                .submit_fence(p, false, new_epoch, DEFAULT_FENCE_WAIT)?;
+            out.push((p, lsn));
+        }
+        Ok(out)
+    }
+
     /// Latest point-in-time health snapshot for a disk-backed partition's
     /// state store, or `None` when `disk_state` is disabled or `partition` is
     /// out of range.
@@ -4031,6 +4097,60 @@ impl<A: App> Handle<A> {
             .get(partition as usize)
             .and_then(|part| part.group.get())
             .map(|inbox| inbox.discarded_snapshots())
+    }
+
+    /// Lock-free point-in-time snapshot of `partition`'s published
+    /// [`ReadOnlyFence`] state, or `None` when `partition` is out of range.
+    pub fn read_only_fence_state(&self, partition: PartitionId) -> Option<ReadOnlyFence> {
+        self.shared.read_only_fence_state(partition)
+    }
+
+    /// Hard-fences `partition` into read-only mode at monotonic `fence_epoch`,
+    /// waiting for durability (single-node) or VSR commitment (group).
+    pub fn fence_partition_read_only(
+        &self,
+        partition: PartitionId,
+        fence_epoch: u64,
+    ) -> Result<Lsn, Refusal> {
+        self.shared
+            .submit_fence(partition, true, fence_epoch, DEFAULT_FENCE_WAIT)
+    }
+
+    /// Clears `partition`'s read-only write fence at strictly higher monotonic
+    /// `new_epoch`, waiting for durability (single-node) or VSR commitment (group).
+    pub fn unfence_partition_read_only(
+        &self,
+        partition: PartitionId,
+        new_epoch: u64,
+    ) -> Result<Lsn, Refusal> {
+        self.shared
+            .submit_fence(partition, false, new_epoch, DEFAULT_FENCE_WAIT)
+    }
+
+    /// Hard-fences every partition of this runtime into read-only mode at
+    /// monotonic `fence_epoch`.
+    pub fn fence_read_only(&self, fence_epoch: u64) -> Result<Vec<(PartitionId, Lsn)>, Refusal> {
+        let mut out = Vec::with_capacity(self.shared.cfg.partitions as usize);
+        for p in 0..self.shared.cfg.partitions {
+            let lsn = self
+                .shared
+                .submit_fence(p, true, fence_epoch, DEFAULT_FENCE_WAIT)?;
+            out.push((p, lsn));
+        }
+        Ok(out)
+    }
+
+    /// Clears the read-only write fence across every partition of this runtime
+    /// at strictly higher monotonic `new_epoch`.
+    pub fn unfence_read_only(&self, new_epoch: u64) -> Result<Vec<(PartitionId, Lsn)>, Refusal> {
+        let mut out = Vec::with_capacity(self.shared.cfg.partitions as usize);
+        for p in 0..self.shared.cfg.partitions {
+            let lsn = self
+                .shared
+                .submit_fence(p, false, new_epoch, DEFAULT_FENCE_WAIT)?;
+            out.push((p, lsn));
+        }
+        Ok(out)
     }
 
     /// Records the operator's volatile word to waive the memory view-change

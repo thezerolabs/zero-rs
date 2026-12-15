@@ -4294,6 +4294,7 @@ mod tests {
             q_rec: 0,
             incarnation: 0,
             incarnation_at: 0,
+            read_only_fence: Default::default(),
         };
         assert_eq!(store.run(DiskOp::Superblock(sb)), DiskDone::Done);
         drop(store);
@@ -4556,6 +4557,7 @@ mod tests {
             q_rec: 0,
             incarnation: 0,
             incarnation_at: 0,
+            read_only_fence: Default::default(),
         };
         assert_eq!(store.run(DiskOp::Superblock(sb)), DiskDone::Done);
         drop(store);
@@ -4922,6 +4924,7 @@ mod tests {
             q_rec: 0,
             incarnation: 0,
             incarnation_at: 0,
+            read_only_fence: Default::default(),
         };
         assert_eq!(store.run(DiskOp::Superblock(sb1)), DiskDone::Done);
         let old_twin = fs::read(meta_path.join("superblock.1")).unwrap();

@@ -56,13 +56,17 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use zr_base::{Rng, crc32c};
-use zr_core::record::{IncarnationBody, RECORD_FLAG_INCARNATION, RecordView};
+use zr_core::record::{
+    IncarnationBody, RECORD_FLAG_INCARNATION, RECORD_FLAG_SYSTEM, RecordView,
+    SYSTEM_KIND_READ_ONLY_FENCE, decode_read_only_fence_key, encode_read_only_fence_key,
+    put_system_record,
+};
 use zr_core::{Lsn, Nanos, PartitionId, Promise, Records, Refusal, RefusalCode, Timestamp};
 use zr_wal::batch::{
     BATCH_HEADER, BatchHeader, BatchMark, batch_header_hash_for, batch_len, batch_records,
     decode_batch_header, encode_batch,
 };
-use zr_wal::{SuperblockState, SuperblockWireVersions};
+use zr_wal::{SuperblockReadOnlyFence, SuperblockState, SuperblockWireVersions};
 
 use crate::blob::BlobWholeQuestion;
 
@@ -78,6 +82,7 @@ use crate::members::{
     parse_marked_batch_body, plan_member_change,
 };
 use crate::message::{Body, MarkedHeader, Message, StorePosition, Versions};
+use crate::ns_fence::{FenceEpochError, ReadOnlyFence};
 use crate::rolling_upgrade::{
     PeerWireCaps, RollingUpgradeState, SuperblockUpgradeAction, WireVersionRefusal,
 };
@@ -477,6 +482,7 @@ enum Pending {
         header: BatchHeader,
         mark: BatchMark,
         inc_body: Option<IncarnationBody>,
+        frame: Bytes,
         view: u64,
     },
     /// A batch to be written over a headerless batch held past the log's
@@ -1623,6 +1629,11 @@ pub struct Replica {
     /// Two-phase rolling upgrade state tracking peer wire capabilities and
     /// superblock wire version activation.
     rolling_upgrade: RollingUpgradeState,
+    /// Committed cluster-wide monotonic epoch-gated read-only write fence.
+    read_only_fence: ReadOnlyFence,
+    /// Uncommitted `(fenced, epoch)` transitions present in this replica's log
+    /// strictly above `self.commit`, keyed by LSN.
+    pending_fences: BTreeMap<u64, (bool, u64)>,
     /// Whether the runtime watchdog currently marks this replica's log device
     /// stalled past `stall_after`.
     disk_stalled: bool,
@@ -1857,10 +1868,22 @@ impl Replica {
         let headerless = config.max_batch_bytes as u64;
         let (log, open_end) = load(&found[..kept], base, base_hash, headerless, &inc_map)?;
         let hint_only = boot.superblock.is_none();
+        let mut init_fence = match boot.superblock {
+            Some(sb) => ReadOnlyFence::from_persisted(
+                sb.read_only_fence.current_epoch,
+                sb.read_only_fence.fenced,
+            ),
+            None => ReadOnlyFence::new(),
+        };
+        let _ = init_fence.advance_epoch(u64::from(record.epoch));
         let blank = SuperblockState {
             cluster_id: config.cluster_id,
             partition: config.partition,
             recovering: hint_only,
+            read_only_fence: SuperblockReadOnlyFence::new(
+                init_fence.current_epoch(),
+                init_fence.is_fenced(),
+            ),
             ..SuperblockState::default()
         };
         let durable_record = record.clone();
@@ -2021,6 +2044,8 @@ impl Replica {
             noted: None,
             base_incarnation: (0, 0),
             rolling_upgrade,
+            read_only_fence: init_fence,
+            pending_fences: BTreeMap::new(),
             disk_stalled: false,
             sb_deferred: false,
             counters: Counters::default(),
@@ -3595,6 +3620,9 @@ impl Replica {
         self.hint_only = false;
         self.has_whole_record = false;
         self.record = rec.clone();
+        let _ = self
+            .read_only_fence
+            .advance_epoch(u64::from(self.record.epoch));
         self.notice_bytes = raw.clone();
         self.members = self.record.members.clone();
         self.member_role = new_role;
@@ -3621,6 +3649,7 @@ impl Replica {
                 base: Lsn(base),
                 base_chain_hash: base_hash,
                 recovering: true,
+                read_only_fence: self.superblock_read_only_fence(),
                 ..SuperblockState::default()
             };
             let mark = self.mark;
@@ -4437,6 +4466,7 @@ impl Replica {
                         q_rec: 0,
                         incarnation: inc,
                         incarnation_at: inc_at,
+                        read_only_fence: self.superblock_read_only_fence(),
                     },
                     ca,
                     ch,
@@ -4452,6 +4482,7 @@ impl Replica {
                     base: Lsn(base_at),
                     base_chain_hash: 0,
                     recovering: true,
+                    read_only_fence: self.superblock_read_only_fence(),
                     ..SuperblockState::default()
                 },
                 base_at,
@@ -4613,6 +4644,7 @@ impl Replica {
             q_rec: 0,
             incarnation: inc,
             incarnation_at: inc_at,
+            read_only_fence: self.superblock_read_only_fence(),
         };
         let next_mark = if ad.clear_mark || ad.new_role == MemberRole::Retired {
             AreaMark::None
@@ -4724,6 +4756,9 @@ impl Replica {
         self.crossing = None;
         self.verifying_notice = None;
         self.record = ad.record.clone();
+        let _ = self
+            .read_only_fence
+            .advance_epoch(u64::from(self.record.epoch));
         self.durable_record = ad.record;
         self.notice_bytes = ad.record_bytes.clone();
         self.durable_notice_bytes = ad.record_bytes;
@@ -4939,6 +4974,7 @@ impl Replica {
                 header,
                 mark,
                 inc_body,
+                frame,
                 view,
             } => {
                 self.writes -= 1;
@@ -4946,10 +4982,10 @@ impl Replica {
                 // one cuts anything.
                 match done {
                     DiskDone::Done => {
-                        self.written_over(now, header, mark, inc_body, view, true, out)
+                        self.written_over(now, header, mark, inc_body, frame, view, true, out)
                     }
                     DiskDone::Refused => {
-                        self.written_over(now, header, mark, inc_body, view, false, out)
+                        self.written_over(now, header, mark, inc_body, frame, view, false, out)
                     }
                     _ => self.counters.anomalies += 1,
                 }
@@ -5566,6 +5602,204 @@ impl Replica {
         }
     }
 
+    /// Committed cluster-wide read-only write fence state on this replica.
+    pub fn read_only_fence(&self) -> &ReadOnlyFence {
+        &self.read_only_fence
+    }
+
+    /// Effective [`ReadOnlyFence`] combining the committed fence with any
+    /// uncommitted fence or unfence entries currently in this replica's log.
+    pub fn effective_fence(&self) -> ReadOnlyFence {
+        let mut eff = self.read_only_fence.clone();
+        let _ = eff.advance_epoch(u64::from(self.record.epoch));
+        for &(fenced, epoch) in self.pending_fences.values() {
+            Self::apply_fence_transition(&mut eff, fenced, epoch);
+        }
+        eff
+    }
+
+    /// Effective fenced epoch combining the committed fence with any uncommitted
+    /// fence or unfence entries currently in this replica's log.
+    pub fn effective_fenced_epoch(&self) -> Option<u64> {
+        self.effective_fence().fenced_epoch()
+    }
+
+    fn superblock_read_only_fence(&self) -> SuperblockReadOnlyFence {
+        SuperblockReadOnlyFence::new(
+            self.read_only_fence.current_epoch(),
+            self.read_only_fence.is_fenced(),
+        )
+    }
+
+    fn apply_fence_transition(target: &mut ReadOnlyFence, fenced: bool, epoch: u64) {
+        if fenced {
+            let _ = target.fence_read_only(epoch);
+        } else {
+            let _ = target.unfence(epoch);
+        }
+    }
+
+    fn parse_record_fence_transition(rec: &[u8]) -> Result<Option<(bool, u64)>, &'static str> {
+        if rec.first() != Some(&1) || rec.get(1) != Some(&RECORD_FLAG_SYSTEM) {
+            return Ok(None);
+        }
+        let view = RecordView::parse(rec).map_err(|_| "malformed system record")?;
+        let Some(sys) = view.system else {
+            return Ok(None);
+        };
+        if sys.kind() != SYSTEM_KIND_READ_ONLY_FENCE {
+            return Ok(None);
+        }
+        let mut found = None;
+        for (key, end) in sys.entries() {
+            let (fenced, epoch) =
+                decode_read_only_fence_key(key).ok_or("malformed read-only fence system key")?;
+            if end != Timestamp(0) {
+                if found.is_some() {
+                    return Err("read-only fence system record holds multiple live keys");
+                }
+                found = Some((fenced, epoch));
+            }
+        }
+        match found {
+            Some(v) => Ok(Some(v)),
+            None => Err("read-only fence system record holds no live key"),
+        }
+    }
+
+    fn note_frame_fences(&mut self, first: u64, frame: &[u8]) -> bool {
+        let Ok((h, mark)) = decode_replica_batch_header_mark(frame) else {
+            return false;
+        };
+        if mark != BatchMark::Plain || h.first.0 != first {
+            return false;
+        }
+        let prev = self.superblock_read_only_fence();
+        for (idx, rec) in batch_records(frame).enumerate() {
+            let lsn = first.saturating_add(idx as u64);
+            if let Ok(Some((fenced, epoch))) = Self::parse_record_fence_transition(rec) {
+                if lsn <= self.commit {
+                    Self::apply_fence_transition(&mut self.read_only_fence, fenced, epoch);
+                    let _ = self
+                        .read_only_fence
+                        .advance_epoch(u64::from(self.record.epoch));
+                } else if lsn <= self.log.head() {
+                    self.pending_fences.insert(lsn, (fenced, epoch));
+                }
+            }
+        }
+        self.superblock_read_only_fence() != prev
+    }
+
+    /// Scans a single WAL record read from disk at startup so any committed or
+    /// prepared [`SYSTEM_KIND_READ_ONLY_FENCE`] record above `base` is reflected
+    /// in `read_only_fence` and `pending_fences` immediately.
+    pub fn note_boot_record(&mut self, lsn: Lsn, raw: &[u8], out: &mut Vec<Output>) {
+        if lsn.0 <= self.log.base() || lsn.0 > self.log.head() {
+            return;
+        }
+        let prev = self.superblock_read_only_fence();
+        if let Ok(Some((fenced, epoch))) = Self::parse_record_fence_transition(raw) {
+            if lsn.0 <= self.commit {
+                Self::apply_fence_transition(&mut self.read_only_fence, fenced, epoch);
+                let _ = self
+                    .read_only_fence
+                    .advance_epoch(u64::from(self.record.epoch));
+            } else {
+                self.pending_fences.insert(lsn.0, (fenced, epoch));
+            }
+        }
+        if self.superblock_read_only_fence() != prev && self.anchored && !self.sb.recovering {
+            self.write_superblock(out);
+        }
+    }
+
+    /// Scans an intact WAL batch read from disk at startup so any committed or
+    /// prepared [`SYSTEM_KIND_READ_ONLY_FENCE`] record above `base` is reflected
+    /// in `read_only_fence` and `pending_fences` immediately.
+    pub fn note_boot_batch(&mut self, first: u64, frame: &[u8], out: &mut Vec<Output>) {
+        if first <= self.log.base() || first > self.log.head() {
+            return;
+        }
+        if self.note_frame_fences(first, frame) && self.anchored && !self.sb.recovering {
+            self.write_superblock(out);
+        }
+    }
+
+    /// Appends a cluster-wide read-only fence record at `fence_epoch` as a
+    /// durable VSR batch on this primary.
+    pub fn submit_read_only_fence(
+        &mut self,
+        fence_epoch: u64,
+        out: &mut Vec<Output>,
+    ) -> Result<Lsn, Refusal> {
+        let key = encode_read_only_fence_key(true, fence_epoch);
+        let at = Timestamp(self.wall_ms.saturating_mul(1_000_000));
+        let mut raw = Vec::with_capacity(32);
+        put_system_record(
+            &mut raw,
+            at,
+            SYSTEM_KIND_READ_ONLY_FENCE,
+            &[(&key, Timestamp(u64::MAX))],
+        )
+        .map_err(|e| Refusal::new(RefusalCode::BadMessage, e.to_string()))?;
+        let mut records = Records::new();
+        records.push(&raw);
+        self.submit_with_promise(&records, Promise::Durable, out)
+    }
+
+    /// Appends a cluster-wide unfence record at strictly higher `new_epoch` as a
+    /// durable VSR batch on this primary.
+    pub fn submit_unfence(
+        &mut self,
+        new_epoch: u64,
+        out: &mut Vec<Output>,
+    ) -> Result<Lsn, Refusal> {
+        let key = encode_read_only_fence_key(false, new_epoch);
+        let at = Timestamp(self.wall_ms.saturating_mul(1_000_000));
+        let mut raw = Vec::with_capacity(32);
+        put_system_record(
+            &mut raw,
+            at,
+            SYSTEM_KIND_READ_ONLY_FENCE,
+            &[(&key, Timestamp(u64::MAX))],
+        )
+        .map_err(|e| Refusal::new(RefusalCode::BadMessage, e.to_string()))?;
+        let mut records = Records::new();
+        records.push(&raw);
+        self.submit_with_promise(&records, Promise::Durable, out)
+    }
+
+    /// Restores committed read-only fence state `(current_epoch, fenced)` from a
+    /// verified snapshot and persists it to the superblock when strictly newer
+    /// in the total `(epoch, fenced)` order.
+    pub fn restore_read_only_fence(
+        &mut self,
+        current_epoch: u64,
+        fenced: bool,
+        out: &mut Vec<Output>,
+    ) {
+        let cur = (
+            self.read_only_fence.current_epoch(),
+            self.read_only_fence.is_fenced(),
+        );
+        if (current_epoch, fenced) <= cur {
+            return;
+        }
+        let prev = self.superblock_read_only_fence();
+        if fenced {
+            let _ = self.read_only_fence.fence_read_only(current_epoch);
+        } else {
+            let _ = self.read_only_fence.unfence(current_epoch);
+        }
+        let _ = self
+            .read_only_fence
+            .advance_epoch(u64::from(self.record.epoch));
+        if self.superblock_read_only_fence() != prev && self.anchored && !self.sb.recovering {
+            self.write_superblock(out);
+        }
+    }
+
     /// Appends `records` as one batch asking for [`Promise::Durable`] (no early
     /// memory acknowledgement requested), if this replica is the primary.
     /// Returns the position of the last record. The batch is committed
@@ -5613,6 +5847,8 @@ impl Replica {
         if records.is_empty() {
             return Err(Refusal::new(RefusalCode::BadMessage, "an empty batch"));
         }
+        let mut eff_fence = self.effective_fence();
+        let mut has_fence_record = false;
         for i in 0..records.len() {
             let rec = records.get(i);
             if rec.first() == Some(&1)
@@ -5624,7 +5860,33 @@ impl Replica {
                     "incarnation records are placed only by the view-change collector",
                 ));
             }
+            match Self::parse_record_fence_transition(rec) {
+                Ok(Some((fenced, epoch))) => {
+                    has_fence_record = true;
+                    if fenced {
+                        eff_fence
+                            .fence_read_only(epoch)
+                            .map_err(FenceEpochError::to_refusal)?;
+                    } else {
+                        eff_fence
+                            .unfence(epoch)
+                            .map_err(FenceEpochError::to_refusal)?;
+                    }
+                }
+                Ok(None) => {
+                    if let Err(err) = eff_fence.check_write() {
+                        let _ = self.read_only_fence.check_client_command();
+                        return Err(err.to_refusal());
+                    }
+                }
+                Err(msg) => return Err(Refusal::new(RefusalCode::BadMessage, msg)),
+            }
         }
+        let promise = if has_fence_record {
+            Promise::Durable
+        } else {
+            promise
+        };
         let len = batch_len(records);
         if len > self.cfg.max_batch_bytes {
             return Err(Refusal::new(
@@ -6115,6 +6377,10 @@ impl Replica {
         }
         if !self.is_primary() || (self.disk_stalled && self.has_peers()) {
             return Err(self.not_leader());
+        }
+        if let Err(err) = self.effective_fence().check_write() {
+            let _ = self.read_only_fence.check_namespace_mutation();
+            return Err(err.to_refusal());
         }
         if self.log.has_marked_after(self.commit.max(self.record.q))
             || self.open_entry.is_some()
@@ -7539,6 +7805,7 @@ impl Replica {
         let cutoff = after.saturating_add(1);
         let _ = self.log_incarnations.split_off(&cutoff);
         let _ = self.incarnations_taken_since_log_view.split_off(&cutoff);
+        let _ = self.pending_fences.split_off(&cutoff);
         self.sb_incarnation_trusted = false;
     }
 
@@ -8057,6 +8324,7 @@ impl Replica {
                     base: Lsn(base),
                     base_chain_hash: hash,
                     recovering: true,
+                    read_only_fence: self.superblock_read_only_fence(),
                     ..SuperblockState::default()
                 };
                 if state != self.sb || self.area_dirty {
@@ -8115,6 +8383,7 @@ impl Replica {
             q_rec,
             incarnation: self.sb_incarnation,
             incarnation_at: self.sb_incarnation_at,
+            read_only_fence: self.superblock_read_only_fence(),
         };
         if self.area_dirty {
             let rec = self.record.clone();
@@ -8458,6 +8727,7 @@ impl Replica {
 
     /// Keeps a recent batch for peers that ask for it.
     fn remember(&mut self, first: u64, hash: u64, frame: Bytes) {
+        let _ = self.note_frame_fences(first, &frame);
         if self.cache.insert(first, (hash, frame)).is_none() {
             self.cache_order.push_back(first);
         }
@@ -8475,6 +8745,18 @@ impl Replica {
         if c <= self.commit {
             return;
         }
+        let prev_fence = self.superblock_read_only_fence();
+        while let Some((&lsn, &(fenced, epoch))) = self.pending_fences.first_key_value() {
+            if lsn > c {
+                break;
+            }
+            self.pending_fences.pop_first();
+            Self::apply_fence_transition(&mut self.read_only_fence, fenced, epoch);
+            let _ = self
+                .read_only_fence
+                .advance_epoch(u64::from(self.record.epoch));
+        }
+        let fence_changed = self.superblock_read_only_fence() != prev_fence;
         self.commit = c;
         self.commit_mem = self.commit_mem.max(c);
         self.prune_queued_at();
@@ -8484,7 +8766,7 @@ impl Replica {
             .log
             .index_after(c)
             .saturating_sub(self.log.index_after(self.sb.commit_lsn.0));
-        if since as u64 >= self.cfg.commit_every {
+        if since as u64 >= self.cfg.commit_every || fence_changed {
             self.write_superblock(out);
         }
     }
@@ -11788,6 +12070,7 @@ impl Replica {
         h: BatchHeader,
         mark: BatchMark,
         inc_body: Option<IncarnationBody>,
+        frame: Bytes,
         view: u64,
         done: bool,
         out: &mut Vec<Output>,
@@ -11839,6 +12122,7 @@ impl Replica {
         }
         self.log.rewritten_mark(i, h, mark, self.done_seq);
         self.learner_named_marks.remove(&h.first.0);
+        let _ = self.note_frame_fences(first, &frame);
         self.counters.repaired += 1;
         if self.sync.as_ref().is_some_and(|s| s.exact) {
             self.wait_on(now);
@@ -12533,13 +12817,17 @@ impl Replica {
                 debug_assert!(!self.log.is_joined(first));
                 self.fetch.remove(&first);
                 self.held = self.held.min(first - 1);
-                let op = DiskOp::Overwrite { first, frame };
+                let op = DiskOp::Overwrite {
+                    first,
+                    frame: frame.clone(),
+                };
                 self.issue(
                     op,
                     Pending::Overwrite {
                         header: h,
                         mark,
                         inc_body,
+                        frame,
                         view,
                     },
                     out,
@@ -13871,8 +14159,11 @@ impl Replica {
         }
         if !follows {
             self.held = self.held.min(id.base);
-            if !self.anchored || !kept {
+            if self.anchored && kept {
+                self.pending_fences = self.pending_fences.split_off(&(id.base.saturating_add(1)));
+            } else {
                 self.queued_at.clear();
+                self.pending_fences.clear();
             }
         }
         self.snapshot = self.snapshot.max(id.lsn);
@@ -14014,6 +14305,7 @@ impl Replica {
         self.held = self.held.min(id.base);
         if !follows {
             self.queued_at.clear();
+            self.pending_fences.clear();
         }
         self.snapshot = self.snapshot.max(id.lsn);
         if id.lsn >= self.log.base().max(self.snapshot_needed_at.0) {
@@ -14088,6 +14380,7 @@ impl Replica {
         // and any active mark/healing flag.
         if !follows && head > id.base {
             let _ = self.log.truncate_after(id.base);
+            self.truncate_incarnations(id.base);
             let _ = self.past.split_off(&(id.base.saturating_add(1)));
             self.issue(DiskOp::Truncate { after: id.base }, Pending::Truncate, out);
         }
@@ -14097,6 +14390,9 @@ impl Replica {
         self.hint_only = false;
         self.stop_acting_in_old_epoch(out);
         self.record = rec.clone();
+        let _ = self
+            .read_only_fence
+            .advance_epoch(u64::from(self.record.epoch));
         self.notice_bytes = raw.clone();
         self.has_whole_record = false;
         self.members = self.record.members.clone();
@@ -14127,6 +14423,7 @@ impl Replica {
             base: Lsn(id.base),
             base_chain_hash: id.base_hash,
             recovering: true,
+            read_only_fence: self.superblock_read_only_fence(),
             ..SuperblockState::default()
         };
         let mark = self.mark;

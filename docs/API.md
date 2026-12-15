@@ -9,12 +9,12 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Metric | Count |
 |---|---:|
 | Published crates | 32 |
-| Externally visible public items | 3054 |
+| Externally visible public items | 3060 |
 | Public `enum` types | 374 |
-| Public `struct` types with public fields | 635 |
+| Public `struct` types with public fields | 636 |
 | Decisions — `non_exhaustive` (enums & public-field structs) | 159 |
 | Decisions — `private-constructor` (public-field structs) | 6 |
-| Decisions — `frozen` (enums & public-field structs) | 844 |
+| Decisions — `frozen` (enums & public-field structs) | 845 |
 | Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 439 |
 
 ## Stability Rules
@@ -465,7 +465,7 @@ Source root: `crates/cluster/src/lib.rs` (149 public items).
 
 ## `zero-rs-core`
 
-Source root: `crates/core/src/lib.rs` (176 public items).
+Source root: `crates/core/src/lib.rs` (181 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -629,14 +629,19 @@ Source root: `crates/core/src/lib.rs` (176 public items).
 | `record::INCARNATION_BODY_LEN` | const | — | constant |
 | `record::INCARNATION_RECORD_LEN` | const | — | constant |
 | `record::IncarnationBody` | struct | frozen | fixed value struct (4 pub fields) |
+| `record::READ_ONLY_FENCE_KEY_LEN` | const | — | constant |
 | `record::RECORD_FLAG_INCARNATION` | const | — | constant |
+| `record::RECORD_FLAG_SYSTEM` | const | — | constant |
 | `record::RecordView` | struct | private-constructor | constructor-built (9 pub fields, 2 private fields) |
 | `record::RecordWriter` | struct | opaque | opaque struct (private fields) |
 | `record::SYSTEM_BODY_MAX` | const | — | constant |
 | `record::SYSTEM_KEY_MAX` | const | — | constant |
+| `record::SYSTEM_KIND_READ_ONLY_FENCE` | const | — | constant |
 | `record::SYSTEM_RECORD_MAX` | const | — | constant |
 | `record::SystemBody` | struct | opaque | opaque struct (private fields) |
 | `record::VarRefusal` | enum | frozen | fixed enum (3 variants) |
+| `record::decode_read_only_fence_key` | fn | — | function |
+| `record::encode_read_only_fence_key` | fn | — | function |
 | `record::get_var` | fn | — | function |
 | `record::put_group_record` | fn | — | function |
 | `record::put_incarnation_record` | fn | — | function |
@@ -1383,11 +1388,11 @@ Source root: `crates/runtime/src/lib.rs` (381 public items).
 |---|---|---|---|
 | `ARCHIVE_CAUSE` | const | — | constant |
 | `ActiveMembers` | struct | frozen | fixed value struct (10 pub fields) |
-| `AdminCommand` | enum | frozen | fixed enum (6 variants) |
+| `AdminCommand` | enum | frozen | fixed enum (10 variants) |
 | `AdminCommandStatus` | enum | frozen | fixed enum (5 variants) |
 | `AdminHandle` | struct | opaque | opaque struct (private fields) |
 | `AdminNodeSnapshot` | struct | frozen | fixed value struct (3 pub fields) |
-| `AdminOutcome` | enum | frozen | fixed enum (6 variants) |
+| `AdminOutcome` | enum | frozen | fixed enum (10 variants) |
 | `AdminQueueError` | enum | frozen | error enum (2 variants) |
 | `AdmissionClass` | enum | frozen | fixed enum (2 variants) |
 | `AdmissionShedError` | struct | frozen | fixed value struct (3 pub fields) |
@@ -1483,7 +1488,7 @@ Source root: `crates/runtime/src/lib.rs` (381 public items).
 | `MAX_ARCHIVE_CHUNK_BYTES` | const | — | constant |
 | `MAX_REPAIR_SEGMENT_BYTES` | const | — | constant |
 | `MAX_RUN_BOOK` | const | — | constant |
-| `MembershipError` | enum | frozen | error enum (12 variants) |
+| `MembershipError` | enum | frozen | error enum (14 variants) |
 | `ModeDecision` | enum | frozen | fixed enum (5 variants) |
 | `NamespaceMigrationOptions` | struct | frozen | config/options struct (8 pub fields); construct via `Default`/`new` |
 | `NamespaceMigrationReport` | struct | frozen | stats/report struct (7 pub fields); read via field access |
@@ -2939,7 +2944,7 @@ Source root: `crates/transport/src/lib.rs` (58 public items).
 
 ## `zero-rs-wal`
 
-Source root: `crates/wal/src/lib.rs` (150 public items).
+Source root: `crates/wal/src/lib.rs` (151 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -3008,8 +3013,9 @@ Source root: `crates/wal/src/lib.rs` (150 public items).
 | `StorageWatermarkStats` | struct | frozen | stats/report struct (10 pub fields); read via field access |
 | `StoreKind` | enum | frozen | fixed enum (2 variants) |
 | `Superblock` | struct | opaque | opaque struct (private fields) |
+| `SuperblockReadOnlyFence` | struct | frozen | fixed value struct (2 pub fields) |
 | `SuperblockReport` | struct | non_exhaustive | `#[non_exhaustive]` struct (5 pub fields) |
-| `SuperblockState` | struct | frozen | fixed value struct (13 pub fields) |
+| `SuperblockState` | struct | frozen | fixed value struct (14 pub fields) |
 | `SuperblockWireVersions` | struct | frozen | fixed value struct (2 pub fields) |
 | `Wal` | struct | opaque | opaque struct (private fields) |
 | `WalArchiveCallback` | trait | — | trait (1 required, 0 default) |

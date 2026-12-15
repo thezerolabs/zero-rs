@@ -330,6 +330,7 @@ fn superblock_verify_distinguishes_single_vs_both_and_marks_recovering() {
         q_rec: 0,
         incarnation: 0,
         incarnation_at: 0,
+        read_only_fence: Default::default(),
     };
     let mut sb = Superblock::format(dir.clone(), &state, StoreKind::BatchFiles).unwrap();
     let area = b"group-membership-payload";
