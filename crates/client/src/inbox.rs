@@ -95,6 +95,11 @@ impl Inbox {
         }
         outbound
     }
+
+    /// Iterates over queued items starting at index `start` (`0` is the oldest).
+    pub(crate) fn iter_from(&self, start: usize) -> impl Iterator<Item = &Outbound> {
+        self.queue.iter().skip(start)
+    }
 }
 
 /// What an item counts for against the limit on bytes: the bytes it

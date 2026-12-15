@@ -2349,12 +2349,12 @@ impl Client {
         self.send_batch(&mut messages)?;
         // Commands are given ids one after another.
         let first = messages.first().map_or(0, |m| m.request);
-        let mut replies: Vec<Option<Reply>> = vec![None; messages.len()];
-        let mut left = replies.len();
+        let mut collected: Vec<Option<Outbound>> = vec![None; messages.len()];
+        let mut left = collected.len();
         while left > 0 {
             let slot = |request: RequestId| {
                 let at = request.wrapping_sub(first) as usize;
-                (at < replies.len() && replies[at].is_none()).then_some(at)
+                (at < collected.len() && collected[at].is_none()).then_some(at)
             };
             let waited = self.wait(|event| match event {
                 WireEvent::Outbound(outbound)
@@ -2364,25 +2364,25 @@ impl Client {
                 }
                 other => ControlFlow::Continue(other),
             });
-            let delivered = waited.and_then(|outbound| self.delivered(outbound));
-            match delivered {
+            let checked = waited.and_then(|outbound| self.check_outcome_unknown(outbound));
+            match checked {
                 Ok(outbound) => {
                     let at = outbound.request.wrapping_sub(first) as usize;
-                    replies[at] = Some(outbound.reply);
+                    collected[at] = Some(outbound);
                     left -= 1;
                 }
                 Err(error) => {
-                    for (at, reply) in replies.into_iter().enumerate() {
-                        if let Some(reply) = reply {
-                            let request = first.wrapping_add(at as RequestId);
-                            self.inbox.push(Outbound::new(request, reply));
-                        }
+                    for outbound in collected.into_iter().flatten() {
+                        self.inbox.push(outbound);
                     }
                     return Err(error);
                 }
             }
         }
-        Ok(replies.into_iter().flatten().collect())
+        if self.promises.has_pending_boundaries() {
+            self.resolve_boundaries();
+        }
+        Ok(collected.into_iter().flatten().map(|o| o.reply).collect())
     }
 
     /// Sends a query and waits for its reply: `Answer` or a refusal.
@@ -3048,10 +3048,9 @@ impl Client {
             .and_then(|limit| started.checked_add(limit))
     }
 
-    /// Turns the client's own word for a request it may not send again
-    /// into the error the caller gets for it, and resolves any incarnation
-    /// boundaries needed to report lost kept answers.
-    fn delivered(&mut self, outbound: Outbound) -> io::Result<Outbound> {
+    /// Translates the reconnect sentinel for a non-idempotent request into
+    /// [`ClientError::OutcomeUnknown`] without triggering nested boundary fetches.
+    fn check_outcome_unknown(&mut self, outbound: Outbound) -> io::Result<Outbound> {
         if let Reply::Refused(refusal) = &outbound.reply
             && refusal.code == RefusalCode::Unknown
             && self.lost.remove(&outbound.request)
@@ -3061,6 +3060,14 @@ impl Client {
                 why: refusal.detail.clone(),
             }));
         }
+        Ok(outbound)
+    }
+
+    /// Turns the client's own word for a request it may not send again
+    /// into the error the caller gets for it, and resolves any incarnation
+    /// boundaries needed to report lost kept answers.
+    fn delivered(&mut self, outbound: Outbound) -> io::Result<Outbound> {
+        let outbound = self.check_outcome_unknown(outbound)?;
         if self.promises.has_pending_boundaries() {
             self.resolve_boundaries();
         }
@@ -4059,6 +4066,7 @@ impl Pipeline<'_> {
     /// arrives for `recv`.
     fn make_room(&mut self, n: usize) -> io::Result<()> {
         let most = self.max.saturating_sub(n);
+        self.count_queued_in_inbox();
         while self.in_flight > most {
             let open = &self.open;
             let outbound = self.client.wait(|event| match event {
@@ -4077,6 +4085,36 @@ impl Pipeline<'_> {
             self.client.inbox.push(outbound);
         }
         Ok(())
+    }
+
+    /// Accounts for any open pipeline answers already moved into `client.inbox`
+    /// by an earlier nested wait (such as incarnation boundary resolution).
+    fn count_queued_in_inbox(&mut self) {
+        if self.in_flight == 0 {
+            return;
+        }
+        let mut seen: HashMap<RequestId, usize> = HashMap::new();
+        for outbound in self.client.inbox.iter_from(self.before) {
+            if answers(&outbound.reply)
+                && (self.open.contains_key(&outbound.request)
+                    || self.counted.contains_key(&outbound.request))
+            {
+                *seen.entry(outbound.request).or_insert(0) += 1;
+            }
+        }
+        for (request, total_in_inbox) in seen {
+            let already = self.counted.get(&request).copied().unwrap_or(0);
+            if total_in_inbox > already {
+                let open_left = self.open.get(&request).copied().unwrap_or(0);
+                let newly = (total_in_inbox - already).min(open_left);
+                for _ in 0..newly {
+                    self.answered(request);
+                }
+                if newly > 0 {
+                    *self.counted.entry(request).or_insert(0) += newly;
+                }
+            }
+        }
     }
 
     /// Counts a request that has been sent.
