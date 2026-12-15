@@ -17,7 +17,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use zr_cluster::{
     AddressUse, ChangeAccepted, ChangeError, GroupRecord, JoinError, MemberAddress, MemberChange,
-    MemberRole, Members, MembersInfo, NO_NODE, Role, TransferError, TransferStatus,
+    MemberRole, Members, MembersInfo, NO_NODE, ReadOnlyFence, Role, TransferError, TransferStatus,
 };
 use zr_core::{Lsn, Nanos, PartitionId};
 
@@ -375,6 +375,8 @@ pub enum MembershipError {
     /// A learner drop was refused because a registered change or open entry
     /// names the learner, or the learner's move record or stint differs.
     DropRefused(String),
+    /// A read-only fence or unfence request supplied a stale monotonic epoch.
+    StaleFenceEpoch(String),
     /// Configuration, validation, or storage failure.
     Invalid(String),
     /// Underlying I/O or runtime error.
@@ -447,6 +449,7 @@ impl MembershipError {
             Self::ConflictingMove { .. } => "conflicting_move",
             Self::ChangeMismatch { .. } => "change_mismatch",
             Self::DropRefused(_) => "drop_refused",
+            Self::StaleFenceEpoch(_) => "stale_epoch",
             Self::Invalid(_) => "invalid",
             Self::Failed(_) => "failed",
         }
@@ -480,9 +483,11 @@ impl fmt::Display for MembershipError {
                 f,
                 "this node does not hold an active replica for partition {p}"
             ),
-            Self::Busy(why) | Self::DropRefused(why) | Self::Invalid(why) | Self::Failed(why) => {
-                f.write_str(why)
-            }
+            Self::Busy(why)
+            | Self::DropRefused(why)
+            | Self::StaleFenceEpoch(why)
+            | Self::Invalid(why)
+            | Self::Failed(why) => f.write_str(why),
             Self::Join(e) => write!(f, "{e}"),
             Self::Change { error, .. } => write!(f, "{error}"),
             Self::Transfer { error, .. } => write!(f, "{error}"),
@@ -582,6 +587,22 @@ pub enum AdminCommand {
         /// Registered view name.
         name: String,
     },
+    /// Hard-fence `partition` (or every partition when `None`) into read-only
+    /// mode at monotonic `epoch`.
+    FenceReadOnly {
+        /// Optional target partition (`None` fences every partition).
+        partition: Option<PartitionId>,
+        /// Monotonic fence epoch (`>= current_epoch`).
+        epoch: u64,
+    },
+    /// Clear the read-only write fence on `partition` (or every partition when
+    /// `None`) at strictly higher monotonic `epoch`.
+    UnfenceReadOnly {
+        /// Optional target partition (`None` unfences every partition).
+        partition: Option<PartitionId>,
+        /// Strictly higher monotonic epoch (`> current_epoch`).
+        epoch: u64,
+    },
 }
 
 /// Successful completion payload of an [`AdminCommand`].
@@ -608,6 +629,20 @@ pub enum AdminOutcome {
     },
     /// Result of [`AdminCommand::RebuildView`].
     RebuiltView(RebuildViewResult),
+    /// Result of [`AdminCommand::FenceReadOnly`].
+    FencedReadOnly {
+        /// Monotonic epoch committed for the fence.
+        epoch: u64,
+        /// Committed `(partition, lsn)` positions.
+        partitions: Vec<(PartitionId, Lsn)>,
+    },
+    /// Result of [`AdminCommand::UnfenceReadOnly`].
+    UnfencedReadOnly {
+        /// Strictly higher monotonic epoch committed for the unfence.
+        epoch: u64,
+        /// Committed `(partition, lsn)` positions.
+        partitions: Vec<(PartitionId, Lsn)>,
+    },
 }
 
 /// Polling status of an asynchronous command submitted to [`AdminHandle`].
@@ -682,6 +717,8 @@ pub(crate) struct PublishedNode {
     own_addresses: Mutex<Vec<MemberAddress>>,
     /// Non-blocking reader for the node's live [`PlacementSnapshot`].
     placement_reader: OnceLock<Arc<dyn Fn() -> PlacementSnapshot + Send + Sync>>,
+    /// Non-blocking reader for per-partition published [`ReadOnlyFence`] state.
+    fence_reader: OnceLock<Arc<dyn Fn(PartitionId) -> Option<ReadOnlyFence> + Send + Sync>>,
 }
 
 impl PublishedNode {
@@ -700,6 +737,7 @@ impl PublishedNode {
             slots,
             own_addresses: Mutex::new(own_addresses),
             placement_reader: OnceLock::new(),
+            fence_reader: OnceLock::new(),
         }
     }
 
@@ -712,6 +750,17 @@ impl PublishedNode {
 
     pub(crate) fn placement_snapshot(&self) -> Option<PlacementSnapshot> {
         self.placement_reader.get().map(|f| f())
+    }
+
+    pub(crate) fn set_fence_reader(
+        &self,
+        reader: Arc<dyn Fn(PartitionId) -> Option<ReadOnlyFence> + Send + Sync>,
+    ) {
+        let _ = self.fence_reader.set(reader);
+    }
+
+    pub(crate) fn read_only_fence(&self, partition: PartitionId) -> Option<ReadOnlyFence> {
+        self.fence_reader.get().and_then(|f| f(partition))
     }
 
     pub(crate) fn node(&self) -> u16 {
@@ -1030,10 +1079,34 @@ impl AdminHandle {
         self.published.placement_snapshot()
     }
 
+    /// Non-blocking snapshot of `partition`'s published [`ReadOnlyFence`]
+    /// state, or `None` when `partition` is out of range.
+    pub fn read_only_fence(&self, partition: PartitionId) -> Option<ReadOnlyFence> {
+        self.published.read_only_fence(partition)
+    }
+
     /// Queues an asynchronous administration command on the runtime's
     /// `zr-rt-admin` thread without blocking, returning its command number.
     pub fn submit(&self, command: AdminCommand) -> Result<u64, AdminQueueError> {
         self.queue.submit(command)
+    }
+
+    /// Convenience helper queuing [`AdminCommand::FenceReadOnly`].
+    pub fn fence_read_only(
+        &self,
+        partition: Option<PartitionId>,
+        epoch: u64,
+    ) -> Result<u64, AdminQueueError> {
+        self.submit(AdminCommand::FenceReadOnly { partition, epoch })
+    }
+
+    /// Convenience helper queuing [`AdminCommand::UnfenceReadOnly`].
+    pub fn unfence_read_only(
+        &self,
+        partition: Option<PartitionId>,
+        epoch: u64,
+    ) -> Result<u64, AdminQueueError> {
+        self.submit(AdminCommand::UnfenceReadOnly { partition, epoch })
     }
 
     /// Convenience helper queuing [`AdminCommand::TransferLeadership`].

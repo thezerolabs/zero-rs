@@ -28,7 +28,7 @@ use crate::resident::{
     DoneSignal, IDLE_POLL_EVERY, PollMode, Resident, ResidentClose, ResidentExit,
 };
 use crate::shared::{
-    AWAKE, IN_POLL, IN_RING, PARKED, Shared, from_embedding, later, shutting_down,
+    AWAKE, FenceSide, IN_POLL, IN_RING, PARKED, Shared, from_embedding, later, shutting_down,
 };
 use crate::stream::Offer;
 use crate::system::{SystemEvent, SystemSide, set_of};
@@ -107,6 +107,8 @@ pub(crate) struct Partition<A: App, H: Hooks<A>> {
     /// Partition 0's side of the system records ([`crate::system`]);
     /// `None` on every other partition.
     system: Option<SystemSide>,
+    /// Per-partition read-only fence control write tracker.
+    fence: FenceSide,
     /// Optional partition-resident driver serving attached connections on this
     /// thread.
     resident: Option<MountedResident>,
@@ -186,6 +188,9 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         shared.parts[id as usize]
             .incarnation
             .store(engine.incarnation(), Ordering::Release);
+        shared.parts[id as usize]
+            .fence
+            .publish(engine.read_only_fence());
         let (drr, priority_admission) = match (shared.cfg.priority_admission, shared.cfg.drr) {
             (Some(pa_cfg), Some(drr_cfg)) => (
                 None,
@@ -222,6 +227,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             resubmits: zr_io::Resubmits::default(),
             tables: None,
             system: (id == 0).then(SystemSide::default),
+            fence: FenceSide::default(),
             resident: None,
             #[cfg(feature = "latency-breakdown")]
             engine_at: 0,
@@ -243,6 +249,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         let me = &self.shared.parts[self.id as usize];
         me.incarnation
             .store(self.engine.incarnation(), Ordering::Release);
+        me.fence.publish(self.engine.read_only_fence());
         if stats != self.published {
             if let Some(tables) = &mut self.tables {
                 tables.note_health(&self.engine, &stats, &self.published);
@@ -437,6 +444,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                     || me.catch_up.has_reports()
                     || self.tables.as_ref().is_some_and(PartitionTables::has_news)
                     || (self.system.is_some() && shared.system.has_news())
+                    || me.fence.has_news()
                     || me.resident.has_command();
                 if !waiting && !shared.shutdown.load(Ordering::SeqCst) && !wait.is_zero() {
                     if wait_in_ring {
@@ -482,6 +490,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                     || me.catch_up.has_reports()
                     || self.tables.as_ref().is_some_and(PartitionTables::has_news)
                     || (self.system.is_some() && shared.system.has_news())
+                    || me.fence.has_news()
                     || me.resident.has_command();
                 if !waiting && !shared.shutdown.load(Ordering::SeqCst) && !base_wait.is_zero() {
                     if in_ring {
@@ -961,11 +970,13 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             // built, as the requests just taken do.
             worked |= self.take_system_writes();
         }
+        worked |= self.take_fence_writes();
         let clock = &self.shared.clock;
         worked |= self.engine.tick_with_timer_clock(|| clock.now() / 1_000);
         if self.system.is_some() {
             worked |= self.system_after_tick();
         }
+        worked |= self.fence_after_tick();
         self.note_write();
         if worked {
             // Before anything is handed out, so that whoever has an answer
@@ -1111,6 +1122,56 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             side.refuse_all(refusal);
             self.shared.system.close(refusal);
         }
+    }
+
+    fn take_fence_writes(&mut self) -> bool {
+        let slot = &self.shared.parts[self.id as usize].fence;
+        if !slot.has_news() {
+            return false;
+        }
+        for write in slot.take_writes() {
+            let res = if write.fenced {
+                self.engine.fence_read_only(write.epoch)
+            } else {
+                self.engine.unfence_read_only(write.epoch)
+            };
+            match res {
+                Ok(lsn) => self.fence.wait(0, lsn, write.answer),
+                Err(refusal) => {
+                    let _ = write.answer.try_send(Err(refusal));
+                }
+            }
+        }
+        self.shared.parts[self.id as usize]
+            .fence
+            .publish(self.engine.read_only_fence());
+        true
+    }
+
+    fn fence_after_tick(&mut self) -> bool {
+        if !self.fence.is_waiting() {
+            return false;
+        }
+        let mut worked = self.fence.settle(0, self.engine.durable(), shutting_down);
+        if self.engine.is_stopped() && self.fence.is_waiting() {
+            worked |= self.fence.refuse_all(&Refusal::new(
+                RefusalCode::Stopped,
+                format!(
+                    "partition {} stopped before the fence record was durable: {}",
+                    self.id,
+                    self.engine.stop_reason().unwrap_or("stopped")
+                ),
+            ));
+        }
+        self.shared.parts[self.id as usize]
+            .fence
+            .publish(self.engine.read_only_fence());
+        worked
+    }
+
+    fn refuse_fence(&mut self, refusal: &Refusal) {
+        self.fence.refuse_all(refusal);
+        self.shared.parts[self.id as usize].fence.close(refusal);
     }
 
     /// Hands out everything the engine releases, and wakes the edges that
@@ -1671,6 +1732,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         guarded(|| self.publish());
         let refusal = Refusal::new(RefusalCode::Stopped, reason.clone());
         guarded(|| self.refuse_system(&refusal));
+        guarded(|| self.refuse_fence(&refusal));
         for edge in std::mem::take(&mut self.touched) {
             if let Some(port) = shared.edge(edge) {
                 guarded(|| port.wake());
@@ -1733,6 +1795,9 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             // made durable in the grace below.
             self.shared.system.close(&shutting_down());
         }
+        self.shared.parts[self.id as usize]
+            .fence
+            .close(&shutting_down());
         // Nothing more comes in, so what is built is written as it is.
         self.engine.stop_gathering();
         let shared = self.shared.clone();
@@ -1768,6 +1833,8 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             self.system_after_tick();
             self.refuse_system(&shutting_down());
+            self.fence_after_tick();
+            self.refuse_fence(&shutting_down());
         }));
         self.publish();
         self.report_stop();

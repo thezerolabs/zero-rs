@@ -31,12 +31,19 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use zero_rs_sim::{ClusterConfig, ClusterWorld, NetFaults};
+use zero_rs_sim::{
+    ClusterConfig, ClusterWorld, NetFaults, ShippedClusterConfig, ShippedClusterWorld,
+};
 use zr_base::{Entropy, HlcTimestamp, KeyScopeId, NamespaceId, NodeId, SimRng};
 use zr_cluster::{
     FenceEpochError, FencedReadOnly, MovedOrFrozen, NamespaceLifecycleState, WriteFenceRefusal,
 };
-use zr_core::{Nanos, Refusal, RefusalCode, StateStore, TableId, TableSpec};
+use zr_core::{
+    App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, IdemKey, Nanos, PartitionId,
+    QueryCtx, Refusal, RefusalCode, SnapshotCtx, StateStore, TableId, TableSpec, Timer, TimerPlan,
+    Timestamp,
+};
+use zr_engine::{Caller, Outcome};
 use zr_io::{Dir, SimClock, SimDisk};
 use zr_runtime::{
     NamespaceMigrationOptions, NamespacePartition, NamespacePartitionConfig,
@@ -58,6 +65,7 @@ use zr_state::sealed_block::{BlockScope, SealedCompactionOptions, SealedRun, Sea
 use zr_state::timer_wheel::{
     TIMER_TABLE_ID, TimerBudgetConfig, TimerRecord, TimerWheelConfig, timer_table_spec,
 };
+use zr_testkit::ledger::{Answer, Balance, Command as LedgerCommand, Query as LedgerQuery};
 use zr_wal::CausalEnvelope;
 
 const DATA_TABLE: TableId = TableId(1);
@@ -1080,15 +1088,212 @@ fn live_migration_100_namespaces_zero_loss_exact_once_timers_and_reclaim() {
 
 #[test]
 fn dr_split_brain_fence_read_only_blocks_all_writes_and_timers_allows_reads() {
-    // 1. Set up a 3-replica ClusterWorld and network-partition its primary to
-    //    model a partitioned Primary Cell prior to DR promotion.
+    // 1. Set up a real 3-replica served ClusterWorld, commit a pre-fence write,
+    //    partition the old primary, commit `fence_read_only(5)` on the majority
+    //    quorum, and verify neither the isolated old primary nor any quorum
+    //    replica acknowledges writes while linearizable reads continue.
     let mut cluster_cfg = ClusterConfig::new(0x0311_58D8, 3);
     cluster_cfg.net = NetFaults::none();
+    cluster_cfg.max_drift_ppm = 0;
+    cluster_cfg.max_offset = 0;
     let mut world = ClusterWorld::served(cluster_cfg);
     world.settle(SETTLE).expect("cluster settles");
     let partitioned_primary = world.primary().expect("initial primary elected");
+    let acct = Caller::key(b"account/1");
+
+    // Pre-fence write succeeds on initial primary.
+    let pre_tok = world
+        .submit_command(
+            partitioned_primary,
+            &acct,
+            Some(IdemKey(1)),
+            LedgerCommand::Deposit(500),
+        )
+        .expect("submit pre-fence deposit");
+    for _ in 0..80 {
+        if world.take_outcome(pre_tok).is_some() {
+            break;
+        }
+        world.advance(10 * MS);
+    }
+    let pre_read_tok = world
+        .submit_query(partitioned_primary, &acct, LedgerQuery::Balance)
+        .expect("submit pre-fence query");
+    let mut pre_balance = None;
+    for _ in 0..80 {
+        if let Some(Outcome::Answer {
+            answer: Answer(b), ..
+        }) = world.take_outcome(pre_read_tok)
+        {
+            pre_balance = Some(b);
+            break;
+        }
+        world.advance(10 * MS);
+    }
+    assert_eq!(pre_balance, Some(500));
+
+    // Partition old primary and wait for majority quorum to elect a new primary.
     world.isolate(partitioned_primary, true);
-    world.advance(500 * MS);
+    let mut quorum_primary = None;
+    for _ in 0..200 {
+        world.advance(15 * MS);
+        if let Some(p) = world.primary()
+            && p != partitioned_primary
+        {
+            quorum_primary = Some(p);
+            break;
+        }
+    }
+    let quorum_primary = quorum_primary.expect("quorum elects new primary");
+
+    // Commit cluster-wide `fence_read_only(5)` on the quorum primary.
+    let fence_lsn = world
+        .fence_read_only(quorum_primary, 5)
+        .expect("fence_read_only(5) accepted on quorum primary");
+    for _ in 0..100 {
+        world.advance(10 * MS);
+        let quorum_fenced = (0..3)
+            .filter(|&i| i != partitioned_primary)
+            .all(|i| world.replica_fence(i).and_then(|f| f.fenced_epoch()) == Some(5));
+        if quorum_fenced
+            && world
+                .replica(quorum_primary)
+                .is_some_and(|r| r.commit() >= fence_lsn)
+        {
+            break;
+        }
+    }
+    for i in 0..3 {
+        if i != partitioned_primary {
+            assert_eq!(
+                world.replica_fence(i).and_then(|f| f.fenced_epoch()),
+                Some(5),
+                "quorum replica {i} must enforce committed fence epoch 5"
+            );
+        }
+    }
+
+    // Submit writes to BOTH the isolated old primary AND every quorum replica:
+    // none may ever acknowledge `Outcome::Accepted`!
+    let iso_write_tok = world
+        .submit_command(
+            partitioned_primary,
+            &acct,
+            Some(IdemKey(2)),
+            LedgerCommand::Deposit(999),
+        )
+        .expect("submit to isolated old primary");
+    let qp_write_tok = world
+        .submit_command(
+            quorum_primary,
+            &acct,
+            Some(IdemKey(3)),
+            LedgerCommand::Deposit(777),
+        )
+        .expect("submit to fenced quorum primary");
+    for _ in 0..25 {
+        world.advance(10 * MS);
+    }
+    if let Some(out) = world.take_outcome(iso_write_tok) {
+        assert!(
+            !matches!(out, Outcome::Accepted { .. }),
+            "isolated old primary must NEVER acknowledge a write: {out:?}"
+        );
+    }
+    match world
+        .take_outcome(qp_write_tok)
+        .expect("fenced quorum primary immediately refuses write")
+    {
+        Outcome::Refused(r) => assert_eq!(r.code, RefusalCode::Unavailable),
+        other => panic!("expected Unavailable refusal on fenced quorum primary, got {other:?}"),
+    }
+
+    // Linearizable reads on the fenced quorum primary MUST still succeed!
+    let read_tok = world
+        .submit_query(quorum_primary, &acct, LedgerQuery::Balance)
+        .expect("query on fenced quorum primary");
+    let mut fenced_balance = None;
+    for _ in 0..100 {
+        match world.take_outcome(read_tok) {
+            Some(Outcome::Answer {
+                answer: Answer(b), ..
+            }) => {
+                fenced_balance = Some(b);
+                break;
+            }
+            Some(other) => {
+                panic!("expected Answer(500) on fenced quorum primary, got {other:?}")
+            }
+            None => {}
+        }
+        world.advance(10 * MS);
+    }
+    assert_eq!(fenced_balance, Some(500));
+
+    // Stale fence/unfence epochs MUST be refused with BadMessage.
+    assert_eq!(
+        world.fence_read_only(quorum_primary, 4).unwrap_err().code,
+        RefusalCode::BadMessage
+    );
+    assert_eq!(
+        world.unfence_read_only(quorum_primary, 5).unwrap_err().code,
+        RefusalCode::BadMessage
+    );
+
+    // Heal partition, unfence at epoch 6, and verify writes resume cleanly.
+    world.heal_links();
+    world.settle(SETTLE).expect("cluster settles while fenced");
+    for i in 0..3 {
+        assert_eq!(
+            world.replica_fence(i).and_then(|f| f.fenced_epoch()),
+            Some(5),
+            "all 3 replicas must agree on fence epoch 5 after partition heals"
+        );
+    }
+    let active_primary = world.primary().expect("settled primary");
+    let unfence_lsn = world
+        .unfence_read_only(active_primary, 6)
+        .expect("unfence_read_only(6) accepted");
+    for _ in 0..100 {
+        world.advance(10 * MS);
+        if (0..3).all(|i| {
+            world
+                .replica_fence(i)
+                .is_some_and(|f| !f.is_fenced() && f.current_epoch() == 6)
+        }) && world
+            .replica(active_primary)
+            .is_some_and(|r| r.commit() >= unfence_lsn)
+        {
+            break;
+        }
+    }
+    for i in 0..3 {
+        let f = world.replica_fence(i).expect("running replica");
+        assert!(!f.is_fenced());
+        assert_eq!(f.current_epoch(), 6);
+    }
+    let post_tok = world
+        .submit_command(
+            active_primary,
+            &acct,
+            Some(IdemKey(4)),
+            LedgerCommand::Deposit(250),
+        )
+        .expect("post-unfence write");
+    let mut post_balance = None;
+    for _ in 0..100 {
+        if let Some(Outcome::Accepted {
+            reply: Balance(b), ..
+        }) = world.take_outcome(post_tok)
+        {
+            post_balance = Some(b);
+            break;
+        }
+        world.advance(10 * MS);
+    }
+    assert_eq!(post_balance, Some(750));
+    world.settle(SETTLE).expect("cluster settles after unfence");
+    world.check().expect("zero VSR or engine rule violations");
 
     // 2. Partitioned Primary Cell state coordinator with active namespaces,
     //    live records, secondary indexes, idempotency entries, and due timers.
@@ -1331,6 +1536,520 @@ fn dr_split_brain_fence_read_only_blocks_all_writes_and_timers_allows_reads() {
         .expect("timers resume after unfence");
     assert_eq!(drain.fired, 2);
     assert_eq!(fired_after_unfence, vec![1, 2]);
+}
+
+#[derive(Clone, Copy, Default)]
+struct TimerKvApp;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TimerKvCmd {
+    Put(Vec<u8>),
+    Schedule {
+        id: u64,
+        delay_ns: u64,
+        value: Vec<u8>,
+    },
+    TimerFired(Vec<u8>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TimerKvGet;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TimerKvFact {
+    Put(Vec<u8>),
+    Scheduled { id: u64, due: u64, value: Vec<u8> },
+    Fired(Vec<u8>),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct TimerKvState {
+    kv: BTreeMap<Vec<u8>, Vec<u8>>,
+    timer_fires: u64,
+}
+
+impl App for TimerKvApp {
+    type Command = TimerKvCmd;
+    type Query = TimerKvGet;
+    type Fact = TimerKvFact;
+    type Reply = u64;
+    type Answer = Option<Vec<u8>>;
+    type Rejection = String;
+    type State = TimerKvState;
+
+    fn init(&self, _partition: PartitionId) -> Self::State {
+        TimerKvState::default()
+    }
+
+    fn decide(
+        &self,
+        state: &Self::State,
+        command: &Self::Command,
+        ctx: &DecideCtx<'_>,
+        facts: &mut Vec<Self::Fact>,
+    ) -> Result<Self::Reply, Self::Rejection> {
+        match command {
+            TimerKvCmd::Put(v) => {
+                facts.push(TimerKvFact::Put(v.clone()));
+                Ok(state.kv.len() as u64 + 1)
+            }
+            TimerKvCmd::Schedule {
+                id,
+                delay_ns,
+                value,
+            } => {
+                let due = ctx.now.0.saturating_add(*delay_ns);
+                facts.push(TimerKvFact::Scheduled {
+                    id: *id,
+                    due,
+                    value: value.clone(),
+                });
+                Ok(due)
+            }
+            TimerKvCmd::TimerFired(v) => {
+                facts.push(TimerKvFact::Fired(v.clone()));
+                Ok(state.timer_fires + 1)
+            }
+        }
+    }
+
+    fn apply_timers(&self, fact: &Self::Fact, key: &[u8], timers: &mut TimerPlan) {
+        if let TimerKvFact::Scheduled { id, value, .. } = fact {
+            timers.set(*id, key.len(), value.len());
+        }
+    }
+
+    fn apply(&self, state: &mut Self::State, fact: &Self::Fact, ctx: &mut ApplyCtx<'_>) {
+        match fact {
+            TimerKvFact::Put(v) => {
+                state.kv.insert(ctx.key.to_vec(), v.clone());
+            }
+            TimerKvFact::Scheduled { id, due, value } => {
+                ctx.timers.set(Timer::new(
+                    *id,
+                    Timestamp(*due),
+                    ctx.key.to_vec(),
+                    value.clone(),
+                ));
+            }
+            TimerKvFact::Fired(v) => {
+                state.timer_fires += 1;
+                state.kv.insert(ctx.key.to_vec(), v.clone());
+            }
+        }
+    }
+
+    fn query(&self, state: &Self::State, _query: &Self::Query, ctx: &QueryCtx<'_>) -> Self::Answer {
+        state.kv.get(ctx.key).cloned()
+    }
+
+    fn on_timer(&self, _state: &Self::State, timer: &Timer) -> Option<Self::Command> {
+        Some(TimerKvCmd::TimerFired(timer.payload.clone()))
+    }
+
+    fn encode_fact(&self, fact: &Self::Fact, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        match fact {
+            TimerKvFact::Put(v) => {
+                out.push(1);
+                out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                out.extend_from_slice(v);
+            }
+            TimerKvFact::Scheduled { id, due, value } => {
+                out.push(2);
+                out.extend_from_slice(&id.to_le_bytes());
+                out.extend_from_slice(&due.to_le_bytes());
+                out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+                out.extend_from_slice(value);
+            }
+            TimerKvFact::Fired(v) => {
+                out.push(3);
+                out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                out.extend_from_slice(v);
+            }
+        }
+    }
+
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Self::Fact>, CodecError> {
+        let (&tag, rest) = bytes
+            .split_first()
+            .ok_or_else(|| CodecError::new("truncated"))?;
+        match tag {
+            1 | 3 => {
+                if rest.len() < 4 {
+                    return Err(CodecError::new("truncated"));
+                }
+                let len = u32::from_le_bytes(rest[0..4].try_into().unwrap()) as usize;
+                if rest.len() != 4 + len {
+                    return Err(CodecError::new("bad fact len"));
+                }
+                let v = rest[4..].to_vec();
+                Ok(DecodeOutcome::Value(if tag == 1 {
+                    TimerKvFact::Put(v)
+                } else {
+                    TimerKvFact::Fired(v)
+                }))
+            }
+            2 => {
+                if rest.len() < 20 {
+                    return Err(CodecError::new("truncated"));
+                }
+                let id = u64::from_le_bytes(rest[0..8].try_into().unwrap());
+                let due = u64::from_le_bytes(rest[8..16].try_into().unwrap());
+                let len = u32::from_le_bytes(rest[16..20].try_into().unwrap()) as usize;
+                if rest.len() != 20 + len {
+                    return Err(CodecError::new("bad schedule len"));
+                }
+                Ok(DecodeOutcome::Value(TimerKvFact::Scheduled {
+                    id,
+                    due,
+                    value: rest[20..].to_vec(),
+                }))
+            }
+            _ => Err(CodecError::new("unknown fact tag")),
+        }
+    }
+
+    fn encode_reply(&self, reply: &Self::Reply, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        out.extend_from_slice(&reply.to_le_bytes());
+    }
+
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Self::Reply>, CodecError> {
+        let arr: [u8; 8] = bytes.try_into().map_err(|_| CodecError::new("bad reply"))?;
+        Ok(DecodeOutcome::Value(u64::from_le_bytes(arr)))
+    }
+
+    fn snapshot(&self, state: &Self::State, _ctx: SnapshotCtx, out: &mut Vec<u8>) -> bool {
+        out.extend_from_slice(&state.timer_fires.to_le_bytes());
+        out.extend_from_slice(&(state.kv.len() as u32).to_le_bytes());
+        for (k, v) in &state.kv {
+            out.extend_from_slice(&(k.len() as u32).to_le_bytes());
+            out.extend_from_slice(k);
+            out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            out.extend_from_slice(v);
+        }
+        true
+    }
+
+    fn restore(&self, bytes: &[u8], _ctx: SnapshotCtx) -> Result<Self::State, CodecError> {
+        if bytes.len() < 12 {
+            return Err(CodecError::new("truncated"));
+        }
+        let timer_fires = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+        let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let mut pos = 12;
+        let mut kv = BTreeMap::new();
+        for _ in 0..count {
+            if pos + 4 > bytes.len() {
+                return Err(CodecError::new("truncated"));
+            }
+            let klen = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if pos + klen + 4 > bytes.len() {
+                return Err(CodecError::new("truncated"));
+            }
+            let k = bytes[pos..pos + klen].to_vec();
+            pos += klen;
+            let vlen = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if pos + vlen > bytes.len() {
+                return Err(CodecError::new("truncated"));
+            }
+            let v = bytes[pos..pos + vlen].to_vec();
+            pos += vlen;
+            kv.insert(k, v);
+        }
+        if pos != bytes.len() {
+            return Err(CodecError::new("trailing snapshot bytes"));
+        }
+        Ok(TimerKvState { kv, timer_fires })
+    }
+}
+
+fn wait_shipped_outcome(
+    world: &mut ShippedClusterWorld<TimerKvApp>,
+    tok: u64,
+    max_steps: usize,
+) -> Option<Outcome<TimerKvApp>> {
+    for _ in 0..max_steps {
+        if let Some(out) = world.take_outcome(tok) {
+            return Some(out);
+        }
+        world.advance(10 * MS);
+    }
+    world.take_outcome(tok)
+}
+
+#[test]
+fn vsr_three_replica_read_only_fence_survives_partition_full_restart_view_change_and_unfence() {
+    let cfg = ShippedClusterConfig::calm(0x0166_F3EC_0005, 3, &[]);
+    let mut world = ShippedClusterWorld::with_app(TimerKvApp, cfg);
+    assert!(world.settle(SETTLE), "initial 3-replica group settles");
+    let old_primary = world.primary().expect("initial primary");
+
+    // 1. Pre-fence client write + schedule a durable timer due in 500 ms.
+    let put_tok = world
+        .submit_command(
+            old_primary,
+            b"k1",
+            Some(IdemKey(10)),
+            TimerKvCmd::Put(b"v1".to_vec()),
+        )
+        .expect("submit pre-fence Put");
+    assert!(matches!(
+        wait_shipped_outcome(&mut world, put_tok, 100),
+        Some(Outcome::Accepted { .. })
+    ));
+
+    let timer_tok = world
+        .submit_command(
+            old_primary,
+            b"timer-key",
+            Some(IdemKey(11)),
+            TimerKvCmd::Schedule {
+                id: 77,
+                delay_ns: 600 * MS,
+                value: b"fired-payload".to_vec(),
+            },
+        )
+        .expect("submit pre-fence timer schedule");
+    assert!(matches!(
+        wait_shipped_outcome(&mut world, timer_tok, 100),
+        Some(Outcome::Accepted { .. })
+    ));
+    assert!(world.settle(SETTLE));
+
+    // 2. Partition old primary; wait for remaining 2-replica quorum to elect a
+    //    new primary and promote its engine, then commit `fence_read_only(5)`.
+    let old_primary = world.primary().expect("primary before partition");
+    world.isolate(old_primary, true);
+    let mut quorum_primary = None;
+    for _ in 0..120 {
+        world.advance(15 * MS);
+        if let Some(p) = world.primary()
+            && p != old_primary
+        {
+            quorum_primary = Some(p);
+            break;
+        }
+    }
+    let quorum_primary = quorum_primary.expect("majority quorum elects new primary");
+    // Give standby -> engine promotion one slice if needed.
+    world.advance(30 * MS);
+
+    let fence_lsn = world
+        .fence_read_only(quorum_primary, 5)
+        .expect("commit fence_read_only(5) on majority quorum");
+    for _ in 0..80 {
+        world.advance(10 * MS);
+        let committed = (0..3).filter(|&i| i != old_primary).all(|i| {
+            world.replica_fence(i).and_then(|f| f.fenced_epoch()) == Some(5)
+                && world.replica(i).is_some_and(|r| r.commit() >= fence_lsn)
+        });
+        if committed {
+            break;
+        }
+    }
+    for i in 0..3 {
+        if i != old_primary {
+            assert_eq!(
+                world.replica_fence(i).and_then(|f| f.fenced_epoch()),
+                Some(5),
+                "quorum replica {i} must hold committed fence epoch 5"
+            );
+        }
+    }
+    let commit_at_fence = world.replica(quorum_primary).unwrap().commit();
+
+    // 3. Advance clock well past the scheduled timer due time (1,000 ms > 600 ms)
+    //    and attempt client writes on BOTH the isolated old primary and quorum!
+    let iso_tok = world
+        .submit_command(
+            old_primary,
+            b"k-split",
+            Some(IdemKey(12)),
+            TimerKvCmd::Put(b"isolated-write".to_vec()),
+        )
+        .expect("submit to isolated old primary");
+    let fenced_tok = world
+        .submit_command(
+            quorum_primary,
+            b"k-fenced",
+            Some(IdemKey(13)),
+            TimerKvCmd::Put(b"quorum-write".to_vec()),
+        )
+        .expect("submit to fenced quorum primary");
+    world.advance(1_000 * MS);
+
+    if let Some(out) = world.take_outcome(iso_tok) {
+        assert!(
+            !matches!(out, Outcome::Accepted { .. }),
+            "isolated old primary must NEVER acknowledge any write: {out:?}"
+        );
+    }
+    match world
+        .take_outcome(fenced_tok)
+        .expect("fenced quorum primary immediately refuses client write")
+    {
+        Outcome::Refused(r) => assert_eq!(r.code, RefusalCode::Unavailable),
+        other => panic!("expected Unavailable refusal while fenced, got {other:?}"),
+    }
+    assert_eq!(
+        world.replica(quorum_primary).unwrap().commit(),
+        commit_at_fence,
+        "fenced primary must NOT commit any due durable timer record while fenced"
+    );
+    for i in 0..3 {
+        if i != old_primary {
+            let st = world.standby_state(i).expect("quorum standby state");
+            assert_eq!(st.timer_fires, 0, "zero timers may fire while fenced");
+            assert!(!st.kv.contains_key(b"timer-key".as_slice()));
+        }
+    }
+
+    // Reads MUST continue succeeding while fenced!
+    let read_tok = world
+        .submit_query(quorum_primary, b"k1", TimerKvGet)
+        .expect("query while fenced");
+    match wait_shipped_outcome(&mut world, read_tok, 80) {
+        Some(Outcome::Answer { answer, .. }) => assert_eq!(answer.as_deref(), Some(&b"v1"[..])),
+        other => panic!("expected read Answer(Some(b\"v1\")) while fenced, got {other:?}"),
+    }
+
+    // 4. Heal partition, then crash and restart EVERY replica (0, 1, 2) from disk!
+    world.heal_links();
+    assert!(world.settle(SETTLE), "group converges after healing links");
+    for slot in 0..3 {
+        world.restart_node(slot);
+    }
+    assert!(
+        world.settle(SETTLE),
+        "group recovers from disk after full 3-node restart"
+    );
+    for slot in 0..3 {
+        assert_eq!(
+            world.replica_fence(slot).and_then(|f| f.fenced_epoch()),
+            Some(5),
+            "fence epoch 5 must survive full restart from disk on replica {slot}"
+        );
+    }
+    let post_restart_primary = world.primary().expect("primary after full restart");
+    let post_restart_write = world
+        .submit_command(
+            post_restart_primary,
+            b"k-after-restart",
+            Some(IdemKey(14)),
+            TimerKvCmd::Put(b"still-blocked".to_vec()),
+        )
+        .expect("write after full restart");
+    match wait_shipped_outcome(&mut world, post_restart_write, 40) {
+        Some(Outcome::Refused(r)) => assert_eq!(r.code, RefusalCode::Unavailable),
+        other => panic!("expected Unavailable after full restart, got {other:?}"),
+    }
+    let post_restart_read = world
+        .submit_query(post_restart_primary, b"k1", TimerKvGet)
+        .expect("read after full restart");
+    match wait_shipped_outcome(&mut world, post_restart_read, 80) {
+        Some(Outcome::Answer { answer, .. }) => assert_eq!(answer.as_deref(), Some(&b"v1"[..])),
+        other => panic!("expected read Answer after full restart, got {other:?}"),
+    }
+
+    // 5. Force a view change to a new primary and verify fence STILL holds and
+    //    stale epochs (`<= 5`) are refused!
+    world.isolate(post_restart_primary, true);
+    let mut new_view_primary = None;
+    for _ in 0..120 {
+        world.advance(15 * MS);
+        if let Some(p) = world.primary()
+            && p != post_restart_primary
+        {
+            new_view_primary = Some(p);
+            break;
+        }
+    }
+    let new_view_primary = new_view_primary.expect("view change elects new primary");
+    assert_ne!(new_view_primary, post_restart_primary);
+    world.heal_links();
+    assert!(world.settle(SETTLE));
+    let active_primary = world.primary().expect("settled primary after view change");
+    assert_eq!(
+        world
+            .replica_fence(active_primary)
+            .and_then(|f| f.fenced_epoch()),
+        Some(5)
+    );
+    assert_eq!(
+        world.fence_read_only(active_primary, 4).unwrap_err().code,
+        RefusalCode::BadMessage
+    );
+    assert_eq!(
+        world.unfence_read_only(active_primary, 5).unwrap_err().code,
+        RefusalCode::BadMessage
+    );
+
+    // 6. Commit `unfence_read_only(6)` -> verify fence clears, due timer fires
+    //    durably, and client writes resume cleanly!
+    let unfence_lsn = world
+        .unfence_read_only(active_primary, 6)
+        .expect("commit unfence_read_only(6)");
+    for _ in 0..100 {
+        world.advance(15 * MS);
+        let all_unfenced = (0..3).all(|i| {
+            world
+                .replica_fence(i)
+                .is_some_and(|f| !f.is_fenced() && f.current_epoch() == 6)
+                && world.replica(i).is_some_and(|r| r.commit() >= unfence_lsn)
+        });
+        if all_unfenced {
+            break;
+        }
+    }
+    // Give the now-unfenced primary engine a tick slice to fire the overdue timer
+    // and replicate its commit.
+    world.advance(200 * MS);
+    assert!(world.settle(SETTLE));
+
+    for slot in 0..3 {
+        let f = world.replica_fence(slot).expect("running replica");
+        assert!(!f.is_fenced());
+        assert_eq!(f.current_epoch(), 6);
+        let st = world.standby_state(slot).expect("standby state");
+        assert_eq!(
+            st.timer_fires, 1,
+            "due timer must fire once unfence(6) commits (slot {slot})"
+        );
+        assert_eq!(
+            st.kv.get(b"timer-key".as_slice()).map(Vec::as_slice),
+            Some(&b"fired-payload"[..])
+        );
+    }
+
+    let final_primary = world.primary().expect("final primary");
+    let resume_tok = world
+        .submit_command(
+            final_primary,
+            b"k2",
+            Some(IdemKey(15)),
+            TimerKvCmd::Put(b"resumed".to_vec()),
+        )
+        .expect("write after unfence");
+    assert!(matches!(
+        wait_shipped_outcome(&mut world, resume_tok, 100),
+        Some(Outcome::Accepted { .. })
+    ));
+    assert!(world.settle(SETTLE));
+    assert!(
+        world.violations().is_empty(),
+        "unexpected cluster violations: {:?}",
+        world.violations()
+    );
 }
 
 #[test]

@@ -11,8 +11,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bytes::Bytes;
 use zr_base::CachePadded;
+use zr_cluster::{FenceEpochError, ReadOnlyFence};
 use zr_core::record::{
-    GROUP_RECORD_MAX, RecordView, RecordWriter, put_group_record, put_system_record, put_var,
+    GROUP_RECORD_MAX, RecordView, RecordWriter, SYSTEM_KIND_READ_ONLY_FENCE,
+    encode_read_only_fence_key, put_group_record, put_system_record, put_var,
 };
 use zr_core::{
     Admit, App, CodecCtx, DecideCtx, DecodeOutcome, Fact, Follow, Hooks, IdemKey, Log, LogError,
@@ -2153,6 +2155,11 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         let poisoned = self.inside;
         self.inside = true;
         self.stats.commands += 1;
+        if let Err(err) = self.core.read_only_fence.check_client_command() {
+            self.refuse(token, err.to_refusal());
+            self.inside = poisoned;
+            return;
+        }
         self.take_scope(caller, idem.is_some());
         if idem.is_some() && self.cfg.idem_scope && self.scope.len() > self.cfg.idem_scope_bytes {
             let refusal = Refusal::new(
@@ -2288,6 +2295,10 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         meta: Option<Box<CommandMeta>>,
         promise: Promise,
     ) -> Option<(Aside, Request<A, T>)> {
+        if let Err(err) = self.core.read_only_fence.check_client_command() {
+            self.refuse(token, err.to_refusal());
+            return None;
+        }
         let at = Point::of(promise);
         let scope = (!self.scope.is_empty()).then_some(&self.scope[..]);
         let place = idem.map(|key| self.core.idem.place(key, caller.key, scope));
@@ -3648,6 +3659,9 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         if let Some(refusal) = &self.stopped {
             return Err(refusal.clone());
         }
+        if let Err(err) = self.core.read_only_fence.check_namespace_mutation() {
+            return Err(err.to_refusal());
+        }
         if self.change.is_some() {
             let mut refusal = Refusal::overloaded(self.cfg.retry_after_ms);
             refusal.detail =
@@ -3747,6 +3761,11 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         if let Some(refusal) = &self.stopped {
             return Err(refusal.clone());
         }
+        if kind != SYSTEM_KIND_READ_ONLY_FENCE
+            && let Err(err) = self.core.read_only_fence.check_namespace_mutation()
+        {
+            return Err(err.to_refusal());
+        }
         if self.breach_stop.is_some() {
             return Err(self.timer_poisoned());
         }
@@ -3811,10 +3830,82 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// log has no position left; `TooLarge` when the empty record exceeds the
     /// hard batch byte limit; and `Overloaded`, with the retry hint, when the
     /// batch being built has no room for it.
+    /// Cluster-wide monotonic epoch-gated read-only write fence state enforced
+    /// by this engine.
+    pub fn read_only_fence(&self) -> &ReadOnlyFence {
+        &self.core.read_only_fence
+    }
+
+    /// Monotonically synchronizes this engine's [`ReadOnlyFence`] with an
+    /// authoritative `fence` state.
+    /// Does nothing once the engine is stopped.
+    pub fn sync_read_only_fence(&mut self, fence: &ReadOnlyFence) {
+        self.check();
+        if self.stopped.is_none() {
+            self.core.sync_read_only_fence(fence);
+        }
+    }
+
+    /// Writes a durable [`SYSTEM_KIND_READ_ONLY_FENCE`] record fencing this
+    /// partition read-only at monotonic `fence_epoch`, expiring any prior fence
+    /// entry in [`Core::system`].
+    pub fn fence_read_only(&mut self, fence_epoch: u64) -> Result<Lsn, Refusal> {
+        self.check();
+        if let Some(refusal) = &self.stopped {
+            return Err(refusal.clone());
+        }
+        let mut probe = self.core.read_only_fence.clone();
+        probe
+            .fence_read_only(fence_epoch)
+            .map_err(FenceEpochError::to_refusal)?;
+        self.write_read_only_fence_record(true, fence_epoch)
+    }
+
+    /// Writes a durable [`SYSTEM_KIND_READ_ONLY_FENCE`] record clearing the
+    /// read-only write fence at strictly higher monotonic `new_epoch`.
+    pub fn unfence_read_only(&mut self, new_epoch: u64) -> Result<Lsn, Refusal> {
+        self.check();
+        if let Some(refusal) = &self.stopped {
+            return Err(refusal.clone());
+        }
+        let mut probe = self.core.read_only_fence.clone();
+        probe
+            .unfence(new_epoch)
+            .map_err(FenceEpochError::to_refusal)?;
+        self.write_read_only_fence_record(false, new_epoch)
+    }
+
+    fn write_read_only_fence_record(&mut self, fenced: bool, epoch: u64) -> Result<Lsn, Refusal> {
+        let new_key = encode_read_only_fence_key(fenced, epoch);
+        let prev_keys: Vec<Vec<u8>> = self
+            .core
+            .system
+            .entries()
+            .filter(|&(kind, key, _)| {
+                kind == SYSTEM_KIND_READ_ONLY_FENCE && key != new_key.as_slice()
+            })
+            .map(|(_, key, _)| key.to_vec())
+            .collect();
+        let mut entries: Vec<(&[u8], Timestamp)> = Vec::with_capacity(prev_keys.len() + 1);
+        for old in &prev_keys {
+            entries.push((old.as_slice(), Timestamp(0)));
+        }
+        entries.push((&new_key, Timestamp(u64::MAX)));
+        let lsn = self.system(SYSTEM_KIND_READ_ONLY_FENCE, &entries)?;
+        self.building_promise = Promise::Durable;
+        Ok(lsn)
+    }
+
+    /// Appends an empty record stamped with the engine's current clock so
+    /// downstream staged-blob pin followers advance their time horizon on an
+    /// otherwise idle partition.
     pub fn stamp(&mut self) -> Result<Lsn, Refusal> {
         self.check();
         if let Some(refusal) = &self.stopped {
             return Err(refusal.clone());
+        }
+        if let Err(err) = self.core.read_only_fence.check_namespace_mutation() {
+            return Err(err.to_refusal());
         }
         if self.breach_stop.is_some() {
             return Err(self.timer_poisoned());
@@ -5458,6 +5549,12 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         clock_us_fn: &mut Option<&mut dyn FnMut() -> u64>,
         timer_start_us: &mut Option<u64>,
     ) -> usize {
+        if self.core.read_only_fence.is_fenced() {
+            if self.due_timer().is_some() {
+                let _ = self.core.read_only_fence.check_timer_commit();
+            }
+            return 0;
+        }
         let mut fired = 0;
         let max_us = self.cfg.timer_budget.max_us_per_tick;
         while fired < budget
@@ -6939,6 +7036,10 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         command: A::Command,
     ) -> Option<(Aside, Request<A, T>)> {
         if self.core.stamps.get(id) != Some(stamp) {
+            return None;
+        }
+        if self.core.read_only_fence.check_timer_commit().is_err() {
+            self.retry_timer(id, stamp);
             return None;
         }
         let reads = self.tables.as_deref().map(Tables::reads);

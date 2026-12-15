@@ -114,8 +114,41 @@ const HAS_TIMER: u8 = 2;
 /// The flag of a group record. No other flag goes with it.
 const GROUP: u8 = 4;
 
-/// The flag of a system record. No other flag goes with it.
-const SYSTEM: u8 = 8;
+/// The flag of a system record (bit 3). No other flag goes with it.
+pub const RECORD_FLAG_SYSTEM: u8 = 1 << 3;
+const SYSTEM: u8 = RECORD_FLAG_SYSTEM;
+
+/// Reserved system record kind carrying cluster-wide monotonic epoch-gated
+/// read-only write fence transitions (`mode = 1` fenced, `mode = 0` unfenced).
+pub const SYSTEM_KIND_READ_ONLY_FENCE: u8 = 254;
+
+/// Exact key length in bytes of a [`SYSTEM_KIND_READ_ONLY_FENCE`] system record
+/// entry: 1-byte mode (`1` fenced, `0` unfenced) + 8-byte little-endian epoch.
+pub const READ_ONLY_FENCE_KEY_LEN: usize = 9;
+
+/// Encodes `(fenced, epoch)` into the 9-byte key stored under
+/// [`SYSTEM_KIND_READ_ONLY_FENCE`].
+#[inline]
+pub fn encode_read_only_fence_key(fenced: bool, epoch: u64) -> [u8; READ_ONLY_FENCE_KEY_LEN] {
+    let mut key = [0u8; READ_ONLY_FENCE_KEY_LEN];
+    key[0] = u8::from(fenced);
+    key[1..9].copy_from_slice(&epoch.to_le_bytes());
+    key
+}
+
+/// Decodes a 9-byte [`SYSTEM_KIND_READ_ONLY_FENCE`] key into `(fenced, epoch)`,
+/// returning `None` if `key` has another length or an invalid mode byte.
+#[inline]
+pub fn decode_read_only_fence_key(key: &[u8]) -> Option<(bool, u64)> {
+    let &[mode, e0, e1, e2, e3, e4, e5, e6, e7] = key.first_chunk::<READ_ONLY_FENCE_KEY_LEN>()?;
+    if key.len() != READ_ONLY_FENCE_KEY_LEN || mode > 1 {
+        return None;
+    }
+    Some((
+        mode == 1,
+        u64::from_le_bytes([e0, e1, e2, e3, e4, e5, e6, e7]),
+    ))
+}
 
 /// The flag of an incarnation record (bit 4). No other flag goes with it.
 pub const RECORD_FLAG_INCARNATION: u8 = 1 << 4;

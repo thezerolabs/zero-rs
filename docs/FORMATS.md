@@ -261,7 +261,8 @@ or the group code (`crates/cluster`, through the area given to
 | 2060..2192 | 132 | zero, no field yet | never yet | | carries it unchanged |
 | 2192..2208 | 16 | the secret of a replica's log in segments: magic `ZRSS`, the secret (`u64`), and a CRC-32C of those 12 bytes; zero when none is recorded | once, at the first start of a replica whose log in segments holds nothing yet, before its first segment is written: by a pair into a superblock that is trusted (D602); into one that is not, or none, as on a replica started without a format, by making it again at generation 0 with the record, so that a start still does not trust it (D629); and the same ways at a start that reads the secret from a segment header and finds none recorded, as after the superblock was made again under a written log or on a log 0.3.1 wrote (D629) | group code | carries it unchanged; a build without it reads the secret from the segment headers alone |
 | 2208..2352 | 144 | the give-up record (below) | placed; no code writes it yet. By the pair of a view change in which the replica gives up its view for a reason the store gives | replica, for the store | carries it unchanged |
-| 2352..4092 | 1,740 | the rest of the carried area: zero, no field yet | never yet | | carries it unchanged |
+| 2352..2376 | 24 | the read-only write fence: magic `ZRRF`, flags (`u8`, bit 0 = `fenced`, bits 1..8 zero), 7 zero bytes, `current_epoch` (`u64` LE), and a CRC-32C of those 20 bytes (`u32` LE); all-zeros when unfenced at epoch 0 and no `ZRRF` record has been written yet | by a pair whenever a committed `SYSTEM_KIND_READ_ONLY_FENCE` (`254`) transition or peer snapshot install changes `(current_epoch, fenced)` (`SuperblockState::read_only_fence`) | replica | carries it unchanged |
+| 2376..4092 | 1,716 | the rest of the carried area: zero, no field yet | never yet | | carries it unchanged |
 | 4092..4096 | u32 | CRC-32C of 0..4092 and then 4096 to the end of the file | at every write | wal | |
 | 4096..4096+L | L | the group area, which the wal does not read | by a pair given one | group code | `open` refuses it; `open_with_area` hands it up whole |
 | 4096+L..the end of the file | 8,192 − L, and the zeros to the end of the file | zero | never | wal | refuses the start when a byte is set |
@@ -275,8 +276,8 @@ damaged files were given up for than the list holds, the other bits 0;
 given up for. It was placed at 2048..2192 before, over the place the wire
 versions took first in the code; since no code writes it, no superblock
 holds it there, and it takes the next free place (D631). No two records
-the code writes overlap: the wire versions at 2048..2060 and the secret at
-2192..2208.
+the code writes overlap: the wire versions at 2048..2060, the secret at
+2192..2208, and the read-only fence at 2352..2376.
 
 **Whole.** A copy is whole when its file is one of those four lengths, its
 magic says version 4, its CRC matches and its generation is of its file's

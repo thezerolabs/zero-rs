@@ -1414,29 +1414,42 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             } else {
                 self.admin_runtime.take().unwrap_or_else(|| {
                     let handle = self.runtime.handle();
+                    let handle_for_fence = handle.clone();
                     let node = certificates
                         .peer()
                         .map(PeerTls::me)
                         .filter(|&n| n != NO_NODE);
-                    Arc::new(FnAdminRuntime::new(move || {
-                        let count = handle.partitions();
-                        let mut partitions = Vec::with_capacity(count as usize);
-                        for partition in 0..count {
-                            let role = match handle.stats_snapshot(partition) {
-                                Some(stats) if stats.group.is_some() => "member",
-                                _ => "standalone",
-                            };
-                            partitions.push(PartitionRole {
-                                partition,
-                                role: role.to_string(),
-                            });
-                        }
-                        NodeSnapshot {
-                            node,
-                            cluster: None,
-                            partitions,
-                        }
-                    }))
+                    Arc::new(FnAdminRuntime::with_fence(
+                        move || {
+                            let count = handle.partitions();
+                            let mut partitions = Vec::with_capacity(count as usize);
+                            for partition in 0..count {
+                                let role = match handle.stats_snapshot(partition) {
+                                    Some(stats) if stats.group.is_some() => "member",
+                                    _ => "standalone",
+                                };
+                                partitions.push(PartitionRole {
+                                    partition,
+                                    role: role.to_string(),
+                                });
+                            }
+                            NodeSnapshot {
+                                node,
+                                cluster: None,
+                                partitions,
+                            }
+                        },
+                        move || {
+                            let count = handle_for_fence.partitions();
+                            let mut out = Vec::with_capacity(count as usize);
+                            for p in 0..count {
+                                if let Some(f) = handle_for_fence.read_only_fence_state(p) {
+                                    out.push((p, f));
+                                }
+                            }
+                            out
+                        },
+                    ))
                 })
             }
         });

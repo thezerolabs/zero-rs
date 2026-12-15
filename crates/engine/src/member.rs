@@ -300,7 +300,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
         if let Some(lsn) = self.point.take_suspect() {
             replica.suspect(lsn, out);
         }
-        let stay = if let Some(seat) = self.seat.as_mut() {
+        let mut stay = if let Some(seat) = self.seat.as_mut() {
             if replica.role() == Role::Primary
                 && replica.epoch() == seat.epoch
                 && replica.view() == seat.view
@@ -316,6 +316,12 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
         } else {
             false
         };
+        if stay && let Some(seat) = self.seat.as_mut() {
+            seat.engine.sync_read_only_fence(&replica.effective_fence());
+            if !seat.feed.busy() && replica.head() > seat.engine.core().applied() {
+                stay = false;
+            }
+        }
         if self.seat.is_some() && !stay {
             self.leave(replica);
         }
@@ -385,12 +391,13 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
     pub fn promote(
         &mut self,
         replica: &Replica,
-        core: Core<A>,
+        mut core: Core<A>,
         hooks: H,
     ) -> Result<bool, EngineError> {
         let Some(head) = self.wants_core(replica) else {
             return Ok(false);
         };
+        core.sync_read_only_fence(&replica.effective_fence());
         if let Some(seat) = self.seat.as_mut() {
             seat.engine.rebuild(core)?;
             return Ok(false);
@@ -751,6 +758,62 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
                 self.answers
                     .push_back((token, Outcome::Refused(refusal), inc, refusal_release()));
             }
+        }
+    }
+
+    /// Submits a cluster-wide read-only write fence at monotonic `fence_epoch`
+    /// on this primary, writing through the mounted [`Engine`] when promoted or
+    /// directly through `replica` before engine promotion.
+    pub fn fence_read_only(
+        &mut self,
+        replica: &mut Replica,
+        fence_epoch: u64,
+        out: &mut Vec<Output>,
+    ) -> Result<Lsn, Refusal> {
+        if replica.role() != Role::Primary {
+            let mut refusal = self.refusal();
+            if refusal.code != RefusalCode::NotLeader {
+                let (leader, route) = committed_route_with_leader(replica);
+                refusal = Refusal::not_leader(leader, "the replica is not the primary");
+                enrich_not_leader(&mut refusal, replica.partition(), leader, &route);
+            }
+            return Err(refusal);
+        }
+        let eff = replica.effective_fence();
+        match self.seat.as_mut() {
+            Some(seat) => {
+                seat.engine.sync_read_only_fence(&eff);
+                seat.engine.fence_read_only(fence_epoch)
+            }
+            None => replica.submit_read_only_fence(fence_epoch, out),
+        }
+    }
+
+    /// Submits a cluster-wide unfence at strictly higher monotonic `new_epoch`
+    /// on this primary, writing through the mounted [`Engine`] when promoted or
+    /// directly through `replica` before engine promotion.
+    pub fn unfence_read_only(
+        &mut self,
+        replica: &mut Replica,
+        new_epoch: u64,
+        out: &mut Vec<Output>,
+    ) -> Result<Lsn, Refusal> {
+        if replica.role() != Role::Primary {
+            let mut refusal = self.refusal();
+            if refusal.code != RefusalCode::NotLeader {
+                let (leader, route) = committed_route_with_leader(replica);
+                refusal = Refusal::not_leader(leader, "the replica is not the primary");
+                enrich_not_leader(&mut refusal, replica.partition(), leader, &route);
+            }
+            return Err(refusal);
+        }
+        let eff = replica.effective_fence();
+        match self.seat.as_mut() {
+            Some(seat) => {
+                seat.engine.sync_read_only_fence(&eff);
+                seat.engine.unfence_read_only(new_epoch)
+            }
+            None => replica.submit_unfence(new_epoch, out),
         }
     }
 
@@ -1170,6 +1233,7 @@ mod tests {
             q_rec: 0,
             incarnation: 0,
             incarnation_at: 0,
+            read_only_fence: Default::default(),
         }
     }
 
