@@ -137,6 +137,8 @@ pub struct BackupRecordError {
     pub found_crc: u32,
 }
 
+const UNSUPPORTED_BACKUP_VERSION_REASON: &str = "unsupported BACKUP format version";
+
 impl BackupRecordError {
     const fn new(reason: &'static str) -> Self {
         Self {
@@ -144,6 +146,21 @@ impl BackupRecordError {
             expected_crc: 0,
             found_crc: 0,
         }
+    }
+
+    const fn version(found: u32) -> Self {
+        Self {
+            reason: UNSUPPORTED_BACKUP_VERSION_REASON,
+            expected_crc: BACKUP_VERSION,
+            found_crc: found,
+        }
+    }
+
+    pub(crate) fn unsupported_version(&self) -> Option<u32> {
+        (self.reason == UNSUPPORTED_BACKUP_VERSION_REASON
+            && self.expected_crc == BACKUP_VERSION
+            && self.found_crc != BACKUP_VERSION)
+            .then_some(self.found_crc)
     }
 
     const fn crc(reason: &'static str, expected_crc: u32, found_crc: u32) -> Self {
@@ -157,7 +174,12 @@ impl BackupRecordError {
 
 impl fmt::Display for BackupRecordError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.expected_crc != self.found_crc {
+        if let Some(found) = self.unsupported_version() {
+            write!(
+                f,
+                "BACKUP record has format version {found}; this code reads version {BACKUP_VERSION}"
+            )
+        } else if self.expected_crc != self.found_crc {
             write!(
                 f,
                 "{} (expected {:08x}, found {:08x})",
@@ -173,7 +195,11 @@ impl std::error::Error for BackupRecordError {}
 
 impl From<BackupRecordError> for StoreError {
     fn from(e: BackupRecordError) -> StoreError {
-        StoreError::Corrupt(format!("the backup record failed its check: {e}"))
+        if e.unsupported_version().is_some() {
+            StoreError::Invalid(format!("the backup record cannot be read: {e}"))
+        } else {
+            StoreError::Corrupt(format!("the backup record failed its check: {e}"))
+        }
     }
 }
 
@@ -274,9 +300,6 @@ impl BackupRecord {
         if raw[0..4] != BACKUP_MAGIC {
             return Err(BackupRecordError::new("bad BACKUP magic"));
         }
-        if le_u32(raw, 4) != BACKUP_VERSION {
-            return Err(BackupRecordError::new("unsupported BACKUP format version"));
-        }
         let stored_crc = le_u32(raw, BACKUP_HEADER_SEALED_BYTES);
         let computed_crc = crc32c(&raw[..BACKUP_HEADER_SEALED_BYTES]);
         if stored_crc != computed_crc {
@@ -285,6 +308,10 @@ impl BackupRecord {
                 stored_crc,
                 computed_crc,
             ));
+        }
+        let version = le_u32(raw, 4);
+        if version != BACKUP_VERSION {
+            return Err(BackupRecordError::version(version));
         }
         if raw[BACKUP_HEADER_BYTES..].iter().any(|&b| b != 0) {
             return Err(BackupRecordError::new("nonzero trailing padding in BACKUP"));
@@ -510,43 +537,70 @@ fn encode_backup_index(generations: &[u64], unit_bytes: usize) -> Result<Vec<u8>
     Ok(out)
 }
 
+#[derive(Debug)]
+enum BackupIndexDecodeError {
+    Corrupt(&'static str),
+    Version(u32),
+}
+
 /// Decodes and strictly validates a one-unit `BACKUPS` generation index.
-fn decode_backup_index(raw: &[u8]) -> Result<Vec<u64>, &'static str> {
+fn decode_backup_index(raw: &[u8]) -> Result<Vec<u64>, BackupIndexDecodeError> {
     if !is_valid_unit(raw.len()) {
-        return Err("BACKUPS length is not a valid storage unit");
+        return Err(BackupIndexDecodeError::Corrupt(
+            "BACKUPS length is not a valid storage unit",
+        ));
     }
     if raw[0..4] != BACKUP_INDEX_MAGIC {
-        return Err("bad BACKUPS magic");
-    }
-    if le_u32(raw, 4) != BACKUP_INDEX_VERSION {
-        return Err("unsupported BACKUPS format version");
+        return Err(BackupIndexDecodeError::Corrupt("bad BACKUPS magic"));
     }
     let count = le_u32(raw, 8) as usize;
-    if count > MAX_INDEXED_BACKUPS {
-        return Err("BACKUPS count exceeds maximum");
-    }
-    if le_u32(raw, 12) != 0 {
-        return Err("nonzero reserved bytes in BACKUPS");
-    }
-    let sealed = 16 + count * 8;
-    let total = sealed + 4;
+    let Some(sealed) = count.checked_mul(8).and_then(|n| 16usize.checked_add(n)) else {
+        return Err(BackupIndexDecodeError::Corrupt(
+            "BACKUPS count overflows unit",
+        ));
+    };
+    let Some(total) = sealed.checked_add(4) else {
+        return Err(BackupIndexDecodeError::Corrupt(
+            "BACKUPS count overflows unit",
+        ));
+    };
     if total > raw.len() {
-        return Err("BACKUPS count overflows unit");
+        return Err(BackupIndexDecodeError::Corrupt(
+            "BACKUPS count overflows unit",
+        ));
     }
     let stored = le_u32(raw, sealed);
     let computed = crc32c(&raw[..sealed]);
     if stored != computed {
-        return Err("BACKUPS checksum mismatch");
+        return Err(BackupIndexDecodeError::Corrupt("BACKUPS checksum mismatch"));
+    }
+    let version = le_u32(raw, 4);
+    if version != BACKUP_INDEX_VERSION {
+        return Err(BackupIndexDecodeError::Version(version));
+    }
+    if count > MAX_INDEXED_BACKUPS {
+        return Err(BackupIndexDecodeError::Corrupt(
+            "BACKUPS count exceeds maximum",
+        ));
+    }
+    if le_u32(raw, 12) != 0 {
+        return Err(BackupIndexDecodeError::Corrupt(
+            "nonzero reserved bytes in BACKUPS",
+        ));
     }
     if raw[total..].iter().any(|&b| b != 0) {
-        return Err("nonzero trailing padding in BACKUPS");
+        return Err(BackupIndexDecodeError::Corrupt(
+            "nonzero trailing padding in BACKUPS",
+        ));
     }
     let mut gens = Vec::with_capacity(count);
     let mut prev = 0u64;
     for idx in 0..count {
         let g = le_u64(raw, 16 + idx * 8);
         if g == 0 || g <= prev {
-            return Err("BACKUPS generations are not strictly ascending and nonzero");
+            return Err(BackupIndexDecodeError::Corrupt(
+                "BACKUPS generations are not strictly ascending and nonzero",
+            ));
         }
         prev = g;
         gens.push(g);
@@ -575,7 +629,21 @@ pub(crate) fn read_backup_index(dir: &dyn Dir) -> Result<Vec<u64>, StoreError> {
             "unexpected end of {BACKUP_INDEX_NAME}"
         )));
     }
-    decode_backup_index(&raw).map_err(|reason| StoreError::Corrupt(reason.into()))
+    decode_backup_index(&raw).map_err(|err| match err {
+        BackupIndexDecodeError::Version(v) => StoreError::Invalid(format!(
+            "{BACKUP_INDEX_NAME} has format version {v}; this code reads version {BACKUP_INDEX_VERSION}"
+        )),
+        BackupIndexDecodeError::Corrupt(reason) => StoreError::Corrupt(reason.into()),
+    })
+}
+
+/// Checks whether `BACKUPS` has a valid-CRC unsupported format version, leaving
+/// absent or corrupt index files to `link_backup`'s repair path.
+pub(crate) fn check_backup_index_version(dir: &dyn Dir) -> Result<(), StoreError> {
+    match read_backup_index(dir) {
+        Ok(_) | Err(StoreError::Corrupt(_)) => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Returns the highest generation recorded in `BACKUPS`, or `0` when absent or

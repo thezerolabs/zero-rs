@@ -392,9 +392,6 @@ impl ManifestHeader {
         if raw[0..4] != MANIFEST_MAGIC {
             return Err(ManifestError::new("bad manifest magic"));
         }
-        if le_u32(raw, 4) != MANIFEST_VERSION {
-            return Err(ManifestError::new("unsupported manifest format version"));
-        }
         let stored_crc = le_u32(raw, MANIFEST_HEADER_SEALED_BYTES);
         let computed_crc = crc32c(&raw[..MANIFEST_HEADER_SEALED_BYTES]);
         if stored_crc != computed_crc {
@@ -405,6 +402,10 @@ impl ManifestHeader {
                 stored_crc,
                 computed_crc,
             ));
+        }
+        let version = le_u32(raw, 4);
+        if version != MANIFEST_VERSION {
+            return Err(ManifestError::version(version));
         }
         let generation = le_u64(raw, 8);
         let position = Lsn(le_u64(raw, 16));
@@ -1035,6 +1036,8 @@ pub struct ManifestError {
     pub found: u32,
 }
 
+const UNSUPPORTED_MANIFEST_VERSION_REASON: &str = "unsupported manifest format version";
+
 impl ManifestError {
     fn new(reason: &'static str) -> Self {
         Self {
@@ -1044,6 +1047,23 @@ impl ManifestError {
             expected: 0,
             found: 0,
         }
+    }
+
+    fn version(found: u32) -> Self {
+        Self {
+            reason: UNSUPPORTED_MANIFEST_VERSION_REASON,
+            unit: 0,
+            last_lsn: Lsn(0),
+            expected: MANIFEST_VERSION,
+            found,
+        }
+    }
+
+    pub(crate) fn unsupported_version(&self) -> Option<u32> {
+        (self.reason == UNSUPPORTED_MANIFEST_VERSION_REASON
+            && self.expected == MANIFEST_VERSION
+            && self.found != MANIFEST_VERSION)
+            .then_some(self.found)
     }
 
     fn at(reason: &'static str, unit: u64, last_lsn: Lsn) -> Self {
@@ -1081,7 +1101,12 @@ impl ManifestError {
 
 impl fmt::Display for ManifestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.expected != self.found {
+        if let Some(found) = self.unsupported_version() {
+            write!(
+                f,
+                "manifest has format version {found}; this code reads version {MANIFEST_VERSION}"
+            )
+        } else if self.expected != self.found {
             write!(
                 f,
                 "manifest at unit {}: {} (expected {:08x}, found {:08x})",
@@ -1097,7 +1122,11 @@ impl std::error::Error for ManifestError {}
 
 impl From<ManifestError> for StoreError {
     fn from(e: ManifestError) -> StoreError {
-        StoreError::Corrupt(e.to_string())
+        if e.unsupported_version().is_some() {
+            StoreError::Invalid(e.to_string())
+        } else {
+            StoreError::Corrupt(e.to_string())
+        }
     }
 }
 
@@ -1150,8 +1179,16 @@ pub(crate) fn read_manifest(
             ManifestError::new("unexpected end of manifest file").into_damage(generation, found_by),
         ));
     }
-    Manifest::decode(&raw, Some(generation))
-        .map_err(|e| BackError::Damage(e.into_damage(generation, found_by)))
+    Manifest::decode(&raw, Some(generation)).map_err(|e| {
+        if e.unsupported_version().is_some() {
+            BackError::Store(StoreError::Invalid(format!(
+                "manifest {}: {e}",
+                manifest_file_name(generation)
+            )))
+        } else {
+            BackError::Damage(e.into_damage(generation, found_by))
+        }
+    })
 }
 
 /// Reads and validates only the 108-byte header of `MANIFEST-<generation>`.

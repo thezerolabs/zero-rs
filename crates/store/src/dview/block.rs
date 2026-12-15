@@ -131,6 +131,8 @@ pub struct BlockError {
     pub found_crc: u32,
 }
 
+pub(crate) const UNSUPPORTED_RUN_VERSION_REASON: &str = "unsupported run format version";
+
 impl BlockError {
     /// Builds a structural corruption error with no checksum mismatch pair.
     #[inline]
@@ -140,6 +142,22 @@ impl BlockError {
             expected_crc: 0,
             found_crc: 0,
         }
+    }
+
+    /// Builds a run-header unsupported format version refusal naming `found` and `expected`.
+    #[inline]
+    pub(crate) const fn run_version(expected: u32, found: u32) -> Self {
+        Self {
+            reason: UNSUPPORTED_RUN_VERSION_REASON,
+            expected_crc: expected,
+            found_crc: found,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn unsupported_run_version(&self) -> Option<(u32, u32)> {
+        (self.reason == UNSUPPORTED_RUN_VERSION_REASON && self.expected_crc != self.found_crc)
+            .then_some((self.expected_crc, self.found_crc))
     }
 
     /// Builds a checksum mismatch error carrying both checksums.
@@ -155,7 +173,12 @@ impl BlockError {
 
 impl fmt::Display for BlockError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.expected_crc != self.found_crc {
+        if let Some((expected, found)) = self.unsupported_run_version() {
+            write!(
+                f,
+                "run has format version {found}; this code reads version {expected}"
+            )
+        } else if self.expected_crc != self.found_crc {
             write!(
                 f,
                 "{} (expected {:08x}, found {:08x})",

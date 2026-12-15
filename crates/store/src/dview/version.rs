@@ -35,15 +35,22 @@ use crate::util::le_u64;
 /// vanished manifest-named run files to [`BackError::Damage`].
 pub(crate) fn map_run_error(err: RunError, meta: &RunMeta, found_by: FoundBy) -> BackError {
     match err {
-        RunError::Corrupt(d) => BackError::Damage(Damage {
-            found_by,
-            file: d.file,
-            unit: d.unit,
-            first: d.first,
-            last: d.last,
-            expected: d.expected,
-            found: d.found,
-        }),
+        RunError::Corrupt(d) => {
+            let (expected, found) = if d.unsupported_version().is_some() {
+                (0, 0)
+            } else {
+                (d.expected, d.found)
+            };
+            BackError::Damage(Damage {
+                found_by,
+                file: d.file,
+                unit: d.unit,
+                first: d.first,
+                last: d.last,
+                expected,
+                found,
+            })
+        }
         RunError::Io(e) if e.kind() == io::ErrorKind::NotFound => BackError::Damage(Damage {
             found_by,
             file: meta.header.run,

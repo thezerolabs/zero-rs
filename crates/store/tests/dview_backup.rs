@@ -2866,3 +2866,183 @@ fn clear_damage_mark_crash_at_every_step_never_leaves_uncounted_clear() {
         }
     }
 }
+
+#[test]
+fn later_format_versions_refuse_naming_version_without_damage_or_directory_change() {
+    let unit = 4096usize;
+    let cfg = config_for_unit(unit);
+
+    // 1. MANIFEST of version 2 with valid header CRC.
+    {
+        let disk = SimDisk::new(32901, SimClock::new(0));
+        let mut store = DiskViewStore::open_runs(disk.dir(DIR), cfg.clone()).expect("open");
+        store
+            .commit(&put_batch(b"k1", b"v1"), Lsn(1))
+            .expect("commit");
+        drop(store);
+
+        let dir = disk.dir(DIR);
+        let (mgen, _) = highest_manifest(&*dir);
+        let mname = manifest_file_name(mgen);
+        let mut mraw = read_file_bytes(&*dir, &mname);
+        mraw[4..8].copy_from_slice(&2u32.to_le_bytes());
+        let hcrc = crc32c(&mraw[..MANIFEST_HEADER_SEALED_BYTES]);
+        mraw[MANIFEST_HEADER_SEALED_BYTES..MANIFEST_HEADER_SEALED_BYTES + 4]
+            .copy_from_slice(&hcrc.to_le_bytes());
+        write_file_bytes(&*dir, &mname, &mraw);
+
+        let before = snapshot_tree(&*dir, &[]);
+        let err = match DiskViewStore::open_runs(disk.dir(DIR), cfg.clone()) {
+            Ok(_) => panic!("v2 manifest must be refused, not opened marked as damage"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains('2'),
+            "manifest refusal must name version 2: {msg}"
+        );
+        assert!(!dir.exists("DAMAGE").unwrap());
+        assert!(!dir.exists("DAMAGE.tmp").unwrap());
+        assert_eq!(snapshot_tree(&*dir, &[]), before);
+    }
+
+    // 2. MARKS_CLEARED of version 2 with valid CRC.
+    {
+        let disk = SimDisk::new(32902, SimClock::new(0));
+        let mut store = DiskViewStore::open_runs(disk.dir(DIR), cfg.clone()).expect("open");
+        store
+            .commit(&put_batch(b"k1", b"v1"), Lsn(1))
+            .expect("commit");
+        drop(store);
+
+        let dir = disk.dir(DIR);
+        let mut mc = vec![0u8; unit];
+        mc[0..4].copy_from_slice(b"ZRVC");
+        mc[4..8].copy_from_slice(&2u32.to_le_bytes());
+        mc[8..16].copy_from_slice(&1u64.to_le_bytes());
+        let mc_crc = crc32c(&mc[..16]);
+        mc[16..20].copy_from_slice(&mc_crc.to_le_bytes());
+        write_file_bytes(&*dir, "MARKS_CLEARED", &mc);
+
+        let before = snapshot_tree(&*dir, &[]);
+        let err = match DiskViewStore::open_runs(disk.dir(DIR), cfg.clone()) {
+            Ok(_) => panic!("v2 MARKS_CLEARED must be refused, not opened marked as damage"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains('2'),
+            "MARKS_CLEARED refusal must name version 2: {msg}"
+        );
+        assert!(!dir.exists("DAMAGE").unwrap());
+        assert!(!dir.exists("DAMAGE.tmp").unwrap());
+        assert_eq!(snapshot_tree(&*dir, &[]), before);
+    }
+
+    // 3. BACKUPS of version 2 with valid CRC (online linked backup and offline linked backup).
+    {
+        let disk = SimDisk::new(32903, SimClock::new(0));
+        let mut store = DiskViewStore::open_runs(disk.dir(DIR), cfg.clone()).expect("open");
+        store
+            .commit(&put_batch(b"k1", b"v1"), Lsn(1))
+            .expect("commit");
+        let bk1 = store
+            .backup_linked(7, Some(anchor_for(Lsn(1), 7)))
+            .expect("bk1");
+        store
+            .commit(&put_batch(b"k2", b"v2"), Lsn(2))
+            .expect("commit 2");
+
+        let dir = disk.dir(DIR);
+        let bk_gens = [bk1.generation];
+        let mut idx = read_file_bytes(&*dir, BACKUP_INDEX_NAME);
+        idx[4..8].copy_from_slice(&2u32.to_le_bytes());
+        let count = u32::from_le_bytes(idx[8..12].try_into().unwrap()) as usize;
+        let sealed = 16 + count * 8;
+        let idx_crc = crc32c(&idx[..sealed]);
+        idx[sealed..sealed + 4].copy_from_slice(&idx_crc.to_le_bytes());
+        write_file_bytes(&*dir, BACKUP_INDEX_NAME, &idx);
+
+        let before_online = snapshot_tree(&*dir, &bk_gens);
+        let err_online = store
+            .backup_linked(7, Some(anchor_for(Lsn(2), 7)))
+            .expect_err("online backup over v2 BACKUPS must fail");
+        assert!(
+            err_online.to_string().contains('2'),
+            "online BACKUPS refusal must name version 2: {err_online}"
+        );
+        assert!(!dir.exists("DAMAGE").unwrap());
+        assert!(!dir.exists("DAMAGE.tmp").unwrap());
+        assert_eq!(snapshot_tree(&*dir, &bk_gens), before_online);
+
+        drop(store);
+        let before_offline = snapshot_tree(&*dir, &bk_gens);
+        let err_offline =
+            DiskViewStore::backup_offline(disk.dir(DIR), &cfg, 7, |pos| Some(anchor_for(pos, 7)))
+                .expect_err("offline backup over v2 BACKUPS must fail");
+        assert!(
+            err_offline.to_string().contains('2'),
+            "offline BACKUPS refusal must name version 2: {err_offline}"
+        );
+        assert!(!dir.exists("DAMAGE").unwrap());
+        assert!(!dir.exists("DAMAGE.tmp").unwrap());
+        assert_eq!(snapshot_tree(&*dir, &bk_gens), before_offline);
+
+        // 4. BACKUP record of version 2 with valid CRC.
+        let bk_dir = dir
+            .subdir(&backup_dir_name(bk1.generation))
+            .expect("bk subdir");
+        let mut bk_raw = read_file_bytes(&*bk_dir, BACKUP_RECORD_NAME);
+        bk_raw[4..8].copy_from_slice(&2u32.to_le_bytes());
+        let bk_crc = crc32c(&bk_raw[..72]);
+        bk_raw[72..76].copy_from_slice(&bk_crc.to_le_bytes());
+        write_file_bytes(&*bk_dir, BACKUP_RECORD_NAME, &bk_raw);
+        let rec_err = BackupRecord::read_from(&*bk_dir, Some(unit))
+            .expect_err("v2 BACKUP record must be refused");
+        assert!(
+            rec_err.to_string().contains('2'),
+            "BACKUP record refusal must name version 2: {rec_err}"
+        );
+        let chk_bk_err = DiskViewStore::check_backup(&*bk_dir)
+            .expect_err("check_backup on v2 BACKUP record must refuse");
+        assert!(
+            chk_bk_err.to_string().contains('2'),
+            "check_backup refusal must name version 2: {chk_bk_err}"
+        );
+
+        // Run header of version 2 with valid CRC names version 2.
+        let run_name = zero_rs_store::dview::run::run_file_name(1);
+        let mut run_hdr = read_file_bytes(&*dir, &run_name)[..unit].to_vec();
+        run_hdr[4..8].copy_from_slice(&2u32.to_le_bytes());
+        let run_crc = crc32c(&run_hdr[..62]);
+        run_hdr[62..66].copy_from_slice(&run_crc.to_le_bytes());
+        let run_err = zero_rs_store::dview::run::RunHeader::decode(&run_hdr, Some(1), unit)
+            .expect_err("v2 run header must be refused");
+        assert!(
+            run_err.to_string().contains('2'),
+            "run header refusal must name version 2: {run_err}"
+        );
+    }
+
+    // 5. Bit flip in version field (version 2 with invalid CRC) is still treated as damage.
+    {
+        let disk = SimDisk::new(32904, SimClock::new(0));
+        let mut store = DiskViewStore::open_runs(disk.dir(DIR), cfg.clone()).expect("open");
+        store
+            .commit(&put_batch(b"k1", b"v1"), Lsn(1))
+            .expect("commit");
+        drop(store);
+
+        let dir = disk.dir(DIR);
+        let (mgen, _) = highest_manifest(&*dir);
+        let mname = manifest_file_name(mgen);
+        let mut mraw = read_file_bytes(&*dir, &mname);
+        mraw[4..8].copy_from_slice(&2u32.to_le_bytes()); // CRC NOT updated -> bit flip!
+        write_file_bytes(&*dir, &mname, &mraw);
+
+        let reopened = DiskViewStore::open_runs(disk.dir(DIR), cfg)
+            .expect("bit-flipped manifest marks damage");
+        assert!(reopened.damage().is_some());
+        assert!(dir.exists("DAMAGE").unwrap());
+    }
+}
