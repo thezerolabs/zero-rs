@@ -9,10 +9,10 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Metric | Count |
 |---|---:|
 | Published crates | 32 |
-| Externally visible public items | 3063 |
-| Public `enum` types | 375 |
-| Public `struct` types with public fields | 636 |
-| Decisions — `non_exhaustive` (enums & public-field structs) | 159 |
+| Externally visible public items | 3067 |
+| Public `enum` types | 376 |
+| Public `struct` types with public fields | 637 |
+| Decisions — `non_exhaustive` (enums & public-field structs) | 161 |
 | Decisions — `private-constructor` (public-field structs) | 6 |
 | Decisions — `frozen` (enums & public-field structs) | 846 |
 | Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 440 |
@@ -2947,12 +2947,14 @@ Source root: `crates/transport/src/lib.rs` (58 public items).
 
 ## `zero-rs-wal`
 
-Source root: `crates/wal/src/lib.rs` (151 public items).
+Source root: `crates/wal/src/lib.rs` (155 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
 | `ArchiveHookError` | enum | frozen | error enum (5 variants) |
 | `ArchiveReplayError` | enum | frozen | error enum (6 variants) |
+| `ArchiveReplaySpec` | struct | non_exhaustive | `#[non_exhaustive]` struct (7 pub fields) |
+| `ArchiveStreamError` | enum | non_exhaustive | `#[non_exhaustive]` enum (2 variants) |
 | `ArchivedRecord` | struct | frozen | fixed value struct (4 pub fields) |
 | `BatchError` | struct | frozen | newtype/tuple value (1 pub field) |
 | `BatchHeader` | struct | frozen | fixed value struct (6 pub fields) |
@@ -3072,6 +3074,7 @@ Source root: `crates/wal/src/lib.rs` (151 public items).
 | `read_superblock_wire_versions` | fn | — | function |
 | `replay_archived_segments` | fn | — | function |
 | `replay_archived_segments_up_to` | fn | — | function |
+| `replay_archived_segments_with_spec` | fn | — | function |
 | `scan_copied_segment` | fn | — | function |
 | `segments::Anchor` | struct | frozen | fixed value struct (3 pub fields) |
 | `segments::Classed` | struct | frozen | fixed value struct (9 pub fields) |
@@ -3099,6 +3102,7 @@ Source root: `crates/wal/src/lib.rs` (151 public items).
 | `segments::frame_fits` | fn | — | function |
 | `segments::replica_frame_batch` | fn | — | function |
 | `segments::scan_segment` | fn | — | function |
+| `stream_archived_segments` | fn | — | function |
 | `usage_percent` | fn | — | function |
 | `verify_superblock` | fn | — | function |
 | `verify_wal` | fn | — | function |
