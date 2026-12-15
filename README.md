@@ -236,14 +236,22 @@ raw output. They show where the engine stands, and are not a promise.
 | sixteen native clients over loopback | memory | 99,469/s | 135 µs | 451 µs | 58,243/s | 229 µs | 1.2 ms |
 | the same, four edge threads | memory | 119,131/s | 115 µs | 385 µs | 158,721/s | 81.9 µs | 467 µs |
 | sixteen HTTP/3 clients, four edge threads | memory | 68,630/s | 205 µs | 557 µs | 150,785/s | 90.1 µs | 369 µs |
-| one caller, one command at a time | disk, `fsync` | 24,485/s | 31.7 µs | 102 µs | 4,635/s | 197 µs | 541 µs |
-| one caller, one command at a time | disk, full flush | 221/s | 4.3 ms | 6.2 ms | 4,613/s | 188 µs | 688 µs |
-| 1,000,000 commands a second, open loop | disk, full flush | 995,677/s | 25.2 ms | 48.2 ms | 999,574/s | 1.1 ms | 3.9 ms |
+| one caller, one command at a time | disk, `fsync` (`--sync os`: Mac internal SSD cache **not power-loss safe**; Linux KVM virtual disk w/ write-back cache, host flush semantics unknown) | 24,485/s | 31.7 µs | 102 µs | 4,635/s | 197 µs | 541 µs |
+| one caller, one command at a time | disk, full flush (`--sync full`: Mac `F_FULLFSYNC` on internal SSD, **power-loss safe**; Linux `fdatasync` on KVM virtual disk w/ write-back cache, host flush semantics unknown) | 221/s | 4.3 ms | 6.2 ms | 4,613/s | 188 µs | 688 µs |
+| 1,000,000 commands a second, open loop | disk, full flush (`--sync full`: Mac `F_FULLFSYNC` on internal SSD, **power-loss safe**; Linux `fdatasync` on KVM virtual disk w/ write-back cache, host flush semantics unknown) | 995,677/s | 25.2 ms | 48.2 ms | 999,574/s | 1.1 ms | 3.9 ms |
 
-A full flush, the default, is `F_FULLFSYNC` on macOS and `fdatasync` on
-Linux. With the log on disk every acknowledgement waits for the disk, so the
-drive sets the latency: `F_FULLFSYNC`, which survives a loss of power, takes
-about 4.3 ms on the Mac. Group commit lets every command written before a
+A full flush (`--sync full`), the default, is `F_FULLFSYNC` on macOS and
+`fdatasync` on Linux; `--sync os` calls plain `fsync`. With the log on disk
+every acknowledgement waits for the configured sync call, so the device and its
+cache policy set what "durable" means: on the Apple M1 internal SSD,
+`F_FULLFSYNC` flushes the drive's volatile cache and is power-loss safe (`4.3 ms`
+p50), whereas macOS `fsync` (`31.7 µs` p50) leaves data in the drive cache and is
+**not** power-loss safe; on the Linux KVM guest (`ext4` over a virtual disk
+reporting a write-back cache), both `fdatasync` (`188 µs` p50) and `fsync`
+(`197 µs` p50) flush only to the virtual disk, whose power-loss durability
+depends on the host hypervisor's unknown cache mode (with `~2.5×` throughput
+swings depending on time since the last host sync; no figure on a Linux drive
+with verified power-loss protection is recorded yet). Group commit lets every command written before a
 flush share it, so the throughput holds. On Linux each edge thread has
 sockets of its own and serves HTTP/3; on macOS the edge threads share one
 socket per TCP listener and the first serves HTTP/3, so there four edge

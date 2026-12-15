@@ -19,7 +19,8 @@ time for a zero-rs deployment, given a connection count and workload mix.
   pair slab growth equals 8.5 KiB (4.25 KiB = 4,352 B per socket end).
 - Every `measured` input below comes verbatim from the Linux server recorded in
   [BENCHMARKS.md](BENCHMARKS.md): **AMD EPYC, 12 virtual CPUs of a KVM guest,
-  47 GiB RAM, Linux 6.8, ext4 on a virtual disk with write-back cache,
+  47 GiB RAM, Linux 6.8, ext4 on a KVM virtual disk with write-back cache
+  (`fdatasync` / `fsync` host cache flush and power-loss semantics unknown),
   Rust 1.100.0, release profile (`opt-level = 3`, thin LTO, 1 codegen unit)**.
   Connection measurements ran over loopback with server and holder sharing that
   host (2 Dec 2026 at `b3ad0f2`, and 8 Dec 2026 at `6c7ab3cd` / `d7934849` for
@@ -60,7 +61,7 @@ time for a zero-rs deployment, given a connection count and workload mix.
 | `t_storm_plain` | Server CPU per connection in a 50k plain TCP storm (32 threads ≤ 128 backlog) | `78.0–80.6 µs` (1 edge, wall `3.52–3.59 s`); `112.0–133.0 µs` (4 edges, wall `1.61–2.05 s`) | `measured` | `BENCHMARKS.md`, commit `b3ad0f2`, Linux server |
 | `t_storm_tls` | Server CPU per connection in a 50k TLS 1.3 storm (full ECDSA P-256, 32 threads ≤ 128 backlog) | `251.8–275.8 µs` (1 edge, wall `10.87–13.15 s`); `304.2–360.8 µs` (4 edges, wall `4.49–5.42 s`) | `measured` | `BENCHMARKS.md`, commit `b3ad0f2`, Linux server |
 | `r_part_mem` | 4-partition closed-loop command rate, in memory (`4 × 64`, sample ledger) | `2,976,722–3,274,480 cmd/s`, mean `3,085,266/s` | `measured` | `BENCHMARKS.md`, commit `46f3cf3`, Linux server |
-| `r_part_dur` | 4-partition closed-loop command rate, durable (`--sync full`, virtual disk, 16 rounds) | `185,171–607,886 cmd/s`, mean `354,454/s` | `measured` | `BENCHMARKS.md`, commit `46f3cf3`, Linux server |
+| `r_part_dur` | 4-partition closed-loop command rate, durable (`--sync full` / `fdatasync`, KVM virtual disk w/ write-back cache, host flush & power-loss semantics unknown, 16 rounds) | `185,171–607,886 cmd/s`, mean `354,454/s` | `measured` | `BENCHMARKS.md`, commit `46f3cf3`, Linux server |
 | `r_net_d1` | Network native rate, depth 1, 16 clients, 4 edges, in memory | `185,373–202,558 cmd/s`, mean `194,138/s` (`~20.6 µs` edge CPU equiv/req) | `measured` | `BENCHMARKS.md`, commit `46f3cf3`, Linux server |
 | `r_net_batch` | Network native rate, depth 64 batch 64, 16 clients, 4 edges, in memory | `1,885,464–2,385,708 cmd/s`, mean `2,092,737/s` | `measured` | `BENCHMARKS.md`, commit `46f3cf3`, Linux server |
 | `r_busy_4` | 4 busy plain TCP connections (4 B queries, 1 edge, 10 s) | `34,768–66,836 req/s` (0 held, p50 `53.1–59.1 µs`, p99 `152.7–948.4 µs`); `54,551–67,316 req/s` (99,996 held, p50 `51.7–55.0 µs`, p99 `161.5–432.1 µs`) | `measured` | `BENCHMARKS.md`, commit `b3ad0f2`, Linux server |
