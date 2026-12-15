@@ -1084,3 +1084,43 @@ fn exception_cache_ttl_expiry_cap_disabled_and_loop_cutoff() {
     ));
     assert_eq!(looper.hops(), u64::from(MAX_HOPS));
 }
+
+#[test]
+fn carrier_only_idem_input_command_not_leader_refusal_is_returned_not_followed() {
+    use std::sync::atomic::AtomicUsize;
+    use zr_core::IdemDomain;
+
+    let seen_n1 = Arc::new(AtomicUsize::new(0));
+    let seen_n1_srv = seen_n1.clone();
+    let n0 = ScriptNode::start(frame::CAPABILITIES, false, |_| {
+        Reply::Refused(Refusal::not_leader(Some(1), "stepped down"))
+    });
+    let n1 = ScriptNode::start(frame::CAPABILITIES, false, move |_| {
+        seen_n1_srv.fetch_add(1, Ordering::SeqCst);
+        Reply::Accepted {
+            position: Position {
+                partition: 0,
+                lsn: Lsn(1),
+            },
+            body: Bytes::new(),
+        }
+    });
+
+    let mut group = GroupClient::new(vec![n0.addr, n1.addr]);
+    group.set_read_timeout(Some(PATIENCE)).unwrap();
+    let cmd = Message::command(0, "debit", "acct-1", "10")
+        .with_idem_text(IdemDomain::Http, Bytes::from_static(b"order-42"));
+    let reply = group.call(cmd).unwrap();
+    assert!(
+        matches!(
+            reply,
+            Reply::Refused(Refusal {
+                code: RefusalCode::NotLeader,
+                ..
+            })
+        ),
+        "NotLeader refusal on carrier-only idem_input command must not be followed, got {reply:?}"
+    );
+    assert_eq!(group.hops(), 0);
+    assert_eq!(seen_n1.load(Ordering::SeqCst), 0);
+}
