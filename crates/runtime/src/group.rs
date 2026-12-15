@@ -157,6 +157,9 @@ use crate::stream::Offer;
 use crate::system::{SystemShared, SystemSide};
 use crate::watch::Stall;
 
+/// Default maximum concurrent learner replicas held by one node at once (`2`).
+pub const DEFAULT_MAX_MOVES: usize = 2;
+
 /// Optional per-partition archive directory factory and second-copy configuration
 /// attached to [`GroupConfig`].
 type ArchiveDirFactory = Arc<dyn Fn(PartitionId) -> Result<Arc<dyn Dir>, io::Error> + Send + Sync>;
@@ -282,6 +285,14 @@ pub struct GroupConfig {
     /// `accept_loss` flag required to waive the memory view-change rule in one
     /// view. `None` uses a strict majority (`f + 1`).
     pub restart_quorum: Option<usize>,
+    /// Maximum concurrent learner replicas held by this node at once.
+    ///
+    /// Enforced under a node-wide admission lock on [`Runtime::join`]
+    /// ([`DEFAULT_MAX_MOVES`], `2`): a join that would create another learner
+    /// past this bound is refused with [`MembershipError::Overloaded`], while
+    /// an idempotent re-join for an already-held learner on the same partition
+    /// succeeds.
+    pub max_moves: usize,
     /// Optional per-partition immutable segment archive setup (`None` disables
     /// archiving on group replicas).
     archive: Option<GroupArchiveConfig>,
@@ -324,6 +335,7 @@ impl fmt::Debug for GroupConfig {
                 &self.incarnation_auto_window_ms,
             )
             .field("restart_quorum", &self.restart_quorum)
+            .field("max_moves", &self.max_moves)
             .field("archive", &self.archive)
             .field("transfer_hub", &self.transfer_hub.is_some())
             .field("gossip", &self.gossip)
@@ -401,6 +413,7 @@ impl GroupConfig {
             on_loss: OnLoss::Automatic,
             incarnation_auto_window_ms: DEFAULT_INCARNATION_AUTO_WINDOW_MS,
             restart_quorum: None,
+            max_moves: DEFAULT_MAX_MOVES,
             archive: None,
             transfer_hub: None,
             gossip: GossipConfig::default(),
@@ -478,6 +491,68 @@ impl GroupConfig {
     /// Configured advertised addresses of this node.
     pub fn addresses(&self) -> &[MemberAddress] {
         &self.addresses
+    }
+
+    /// Sets the maximum number of concurrent learner replicas this node admits
+    /// via [`Runtime::join`] (default [`DEFAULT_MAX_MOVES`]).
+    pub fn with_max_moves(mut self, max_moves: usize) -> Self {
+        self.max_moves = max_moves;
+        self
+    }
+
+    /// Applies this node's [`max_moves`](Self::max_moves) learner admission
+    /// bound ([`zr_core::placement::join`]) to a learner join on `partition`.
+    ///
+    /// `held` is any learner already held on `partition` (`(stint, move_info)`),
+    /// and `learners` is the total number of learner replicas currently held by
+    /// this node across all partitions. Returns `Ok(Some(stint))` for an
+    /// idempotent re-join of an already-held learner with a matching move
+    /// record, `Ok(None)` when a new learner is admitted,
+    /// [`MembershipError::ConflictingMove`] when an existing learner on
+    /// `partition` has a different move record, or
+    /// [`MembershipError::Overloaded`] when admitting a new learner would
+    /// exceed `self.max_moves`.
+    pub fn admit_learner_join(
+        &self,
+        partition: PartitionId,
+        held: Option<(u64, Option<LearnerMoveInfo>)>,
+        learners: usize,
+        requested: LearnerMove,
+    ) -> Result<Option<u64>, MembershipError> {
+        use zr_core::placement::{JoinAnswer as PlacementJoinAnswer, Learner as PlacementLearner};
+
+        let (held_learner, joined_at_ms) = match held {
+            Some((stint, Some(info))) => (
+                Some(PlacementLearner::new(stint, info.move_for.replace)),
+                info.joined_at_ms,
+            ),
+            Some((stint, None)) => (Some(PlacementLearner::new(stint, None)), 0),
+            None => (None, 0),
+        };
+        match zr_core::placement::join(
+            held_learner.as_ref(),
+            requested.replace,
+            learners,
+            self.max_moves,
+        ) {
+            PlacementJoinAnswer::Has(stint) => Ok(Some(stint)),
+            PlacementJoinAnswer::Refused(other) => Err(MembershipError::ConflictingMove {
+                partition,
+                node: self.me,
+                existing_stint: other.stint(),
+                existing_replace: other.record(),
+                joined_at_ms,
+            }),
+            PlacementJoinAnswer::Overloaded => Err(MembershipError::Overloaded(format!(
+                "node {} already holds {learners} learner(s) (max_moves = {})",
+                self.me, self.max_moves
+            ))),
+            PlacementJoinAnswer::Join => Ok(None),
+            _ => Err(MembershipError::Overloaded(format!(
+                "node {} refused learner join (max_moves = {})",
+                self.me, self.max_moves
+            ))),
+        }
     }
 
     fn peer_address(&self) -> Option<&str> {
@@ -7688,7 +7763,7 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
         *lock(&me.reason) = None;
         me.no_replica.store(false, Ordering::SeqCst);
         self.inbox.set_phase(PHASE_RUNNING);
-        let _ = go.ack.send(());
+        let ack = go.ack;
         let last_commit = replica.commit();
         let last_committed_boundaries = replica.committed_boundaries();
         let initial_record = replica.group_record().clone();
@@ -7759,6 +7834,7 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
         };
         part.publish_fence();
         part.publish_members(true);
+        let _ = ack.send(());
         part
     }
 
@@ -10878,6 +10954,9 @@ pub(crate) struct GroupControl<A: App> {
     archive_worker: Option<Arc<ArchiveWorkerHandle>>,
     transfer_hub: Option<Arc<DiskTransferHub>>,
     transfers: Vec<Option<Arc<PartitionTransferHandle>>>,
+    /// Serializes learner join admission across partitions so `max_moves` is
+    /// enforced atomically before formatting or starting a new learner.
+    join_lock: Mutex<()>,
     slots: Vec<SlotControl<A>>,
     address_book: Arc<AddressBook>,
     published_node: Arc<PublishedNode>,
@@ -12552,33 +12631,6 @@ impl<A: App> GroupControl<A> {
             .ok_or(MembershipError::UnknownPartition(partition))
     }
 
-    fn check_learner_move_match(
-        &self,
-        partition: PartitionId,
-        stint: u64,
-        existing: Option<LearnerMoveInfo>,
-        requested: LearnerMove,
-    ) -> Result<(), MembershipError> {
-        match existing {
-            Some(info) if info.move_for == requested => Ok(()),
-            Some(info) => Err(MembershipError::ConflictingMove {
-                partition,
-                node: self.group.me,
-                existing_stint: stint,
-                existing_replace: info.move_for.replace,
-                joined_at_ms: info.joined_at_ms,
-            }),
-            None if requested.replace.is_none() => Ok(()),
-            None => Err(MembershipError::ConflictingMove {
-                partition,
-                node: self.group.me,
-                existing_stint: stint,
-                existing_replace: None,
-                joined_at_ms: 0,
-            }),
-        }
-    }
-
     fn join(
         &self,
         shared: &Arc<Shared<A>>,
@@ -12591,7 +12643,9 @@ impl<A: App> GroupControl<A> {
         }
         let links = self.links.upgrade().ok_or(MembershipError::ShuttingDown)?;
         let slot = self.slot_checked(partition)?;
+        let _join_guard = lock(&self.join_lock);
         let op = lock(&slot.op_lock);
+        let other_learners = self.published_node.learner_count(Some(partition));
         let started_inbox = match &*lock(&slot.state) {
             SlotState::NeverStarted { .. } => None,
             SlotState::SpawnFailed => {
@@ -12621,10 +12675,10 @@ impl<A: App> GroupControl<A> {
                             stint,
                             learner_move,
                         }) => {
-                            self.check_learner_move_match(
+                            self.group.admit_learner_join(
                                 partition,
-                                stint,
-                                learner_move,
+                                Some((stint, learner_move)),
+                                other_learners + 1,
                                 move_for,
                             )?;
                             return Ok(JoinResult {
@@ -12692,7 +12746,12 @@ impl<A: App> GroupControl<A> {
                     Some((s, info)) if s == stint => Some(info),
                     _ => None,
                 };
-                self.check_learner_move_match(partition, stint, existing_move, move_for)?;
+                self.group.admit_learner_join(
+                    partition,
+                    Some((stint, existing_move)),
+                    other_learners + 1,
+                    move_for,
+                )?;
                 let prepared = self
                     .preflight_live_start(shared, partition, &dirs)
                     .map_err(|e| MembershipError::Failed(e.to_string()))?;
@@ -12708,6 +12767,8 @@ impl<A: App> GroupControl<A> {
                 })
             }
             JoinDecision::Fresh => {
+                self.group
+                    .admit_learner_join(partition, None, other_learners, move_for)?;
                 let has_log = dir_has_files(&*dirs.log)
                     .map_err(|e| MembershipError::Failed(e.to_string()))?;
                 let has_snaps = match &dirs.snapshots {
@@ -12756,6 +12817,8 @@ impl<A: App> GroupControl<A> {
                 })
             }
             JoinDecision::ReplaceRetired => {
+                self.group
+                    .admit_learner_join(partition, None, other_learners, move_for)?;
                 let old_stint = existing_area.as_ref().map(|a| a.stint);
                 let stint = draw_nonzero_stint(old_stint)
                     .map_err(|e| MembershipError::Failed(e.to_string()))?;
@@ -15498,6 +15561,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         archive_worker: archive_worker.clone(),
         transfer_hub: group.transfer_hub.clone(),
         transfers,
+        join_lock: Mutex::new(()),
         slots: slot_controls,
         address_book: address_book.clone(),
         published_node: published_node.clone(),

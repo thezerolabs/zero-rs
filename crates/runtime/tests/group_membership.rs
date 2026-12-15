@@ -2359,3 +2359,136 @@ fn damaged_superblock_on_one_partition_lets_other_partitions_start_on_fleet_node
     let [Some(rt2)] = nodes2 else { unreachable!() };
     rt2.shutdown();
 }
+
+#[test]
+fn concurrent_joins_to_one_node_enforce_max_moves_and_allow_idempotent_rejoin() {
+    use std::sync::Barrier;
+
+    let cluster_id = 21201;
+    let root = TempDir::new("max-moves-212");
+    let data = root.sub("target");
+
+    let l = bind_ephemeral();
+    let addr = l.local_addr().unwrap();
+    let links = Arc::new(TcpLinks::listen(3, l, LinkConfig::default()).unwrap());
+    let mut cfg = GroupConfig::node(cluster_id, 3, SEED).with_peer_address(addr.to_string());
+    cfg.tune = quick;
+    let rt = Arc::new(
+        Runtime::builder(Ledger)
+            .partitions(4)
+            .storage(DirStorage::open(&data).unwrap())
+            .group(cfg, links)
+            .start()
+            .unwrap(),
+    );
+
+    let other_addr: SocketAddr = "127.0.0.1:29998".parse().unwrap();
+    let incoming = zr_cluster::GroupRecord::formation(
+        Members::from_vec(vec![peer_member(0, 0, other_addr)]).unwrap(),
+    );
+    let move_for = LearnerMove {
+        replace: Some((0, 0)),
+    };
+
+    // Default `max_moves` is 2: send 3 concurrent joins for partitions 0, 1, 2.
+    let barrier = Arc::new(Barrier::new(3));
+    let mut handles = Vec::new();
+    for partition in 0..3u32 {
+        let rt2 = rt.clone();
+        let bar2 = barrier.clone();
+        let rec = incoming.clone();
+        handles.push(std::thread::spawn(move || {
+            bar2.wait();
+            (partition, rt2.join(partition, rec, move_for))
+        }));
+    }
+    let results: Vec<(u32, Result<_, MembershipError>)> =
+        handles.into_iter().map(|h| h.join().unwrap()).collect();
+
+    let ok_partitions: Vec<u32> = results
+        .iter()
+        .filter_map(|(p, r)| r.as_ref().ok().map(|_| *p))
+        .collect();
+    let overloaded: Vec<u32> = results
+        .iter()
+        .filter_map(|(p, r)| match r {
+            Err(MembershipError::Overloaded(msg)) => {
+                assert_eq!(r.as_ref().unwrap_err().reason_code(), "overloaded");
+                assert!(msg.contains("max_moves = 2"), "unexpected detail: {msg}");
+                Some(*p)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ok_partitions.len(),
+        2,
+        "default max_moves = 2 must admit exactly 2 concurrent joins, got results: {results:?}"
+    );
+    assert_eq!(
+        overloaded.len(),
+        1,
+        "third concurrent join must fail with MembershipError::Overloaded: {results:?}"
+    );
+
+    // Idempotent re-join for one of the already-admitted partitions must still
+    // succeed while the node is at `max_moves = 2`, whereas a fresh join on
+    // partition 3 must be refused with `Overloaded`.
+    let rejoin = rt
+        .join(ok_partitions[0], incoming.clone(), move_for)
+        .expect("idempotent rejoin of held learner must succeed at max_moves");
+    assert!(rejoin.already_learner);
+    assert!(matches!(
+        rt.join(3, incoming.clone(), move_for),
+        Err(MembershipError::Overloaded(_))
+    ));
+
+    if let Ok(rt) = Arc::try_unwrap(rt) {
+        rt.shutdown();
+    } else {
+        panic!("worker threads still hold Runtime Arc");
+    }
+
+    // Also verify custom `with_max_moves(1)` with 2 concurrent joins.
+    let data1 = root.sub("target_cap1");
+    let l1 = bind_ephemeral();
+    let addr1 = l1.local_addr().unwrap();
+    let links1 = Arc::new(TcpLinks::listen(4, l1, LinkConfig::default()).unwrap());
+    let mut cfg1 = GroupConfig::node(cluster_id, 4, SEED)
+        .with_peer_address(addr1.to_string())
+        .with_max_moves(1);
+    cfg1.tune = quick;
+    let rt1 = Arc::new(
+        Runtime::builder(Ledger)
+            .partitions(2)
+            .storage(DirStorage::open(&data1).unwrap())
+            .group(cfg1, links1)
+            .start()
+            .unwrap(),
+    );
+    let barrier1 = Arc::new(Barrier::new(2));
+    let mut handles1 = Vec::new();
+    for partition in 0..2u32 {
+        let rt_c = rt1.clone();
+        let bar_c = barrier1.clone();
+        let rec = incoming.clone();
+        handles1.push(std::thread::spawn(move || {
+            bar_c.wait();
+            rt_c.join(partition, rec, move_for)
+        }));
+    }
+    let res1: Vec<Result<_, MembershipError>> =
+        handles1.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(res1.iter().filter(|r| r.is_ok()).count(), 1);
+    assert_eq!(
+        res1.iter()
+            .filter(|r| matches!(r, Err(MembershipError::Overloaded(_))))
+            .count(),
+        1
+    );
+    if let Ok(rt1) = Arc::try_unwrap(rt1) {
+        rt1.shutdown();
+    } else {
+        panic!("worker threads still hold Runtime Arc");
+    }
+}

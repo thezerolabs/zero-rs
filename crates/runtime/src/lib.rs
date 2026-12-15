@@ -228,7 +228,7 @@ pub use gossip::{
     NodePlacementSnapshot, PartitionPlacementSnapshot, PlacementGossip, PlacementSnapshot,
     ReplicaLagInfo,
 };
-pub use group::{GroupConfig, GroupTimeNote};
+pub use group::{DEFAULT_MAX_MOVES, GroupConfig, GroupTimeNote};
 #[doc(hidden)]
 pub use group::{MemberDiskSink, MemberDriver, MemberStepSink, send_retired_peer_notice};
 pub use ingress::{

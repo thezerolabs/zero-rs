@@ -377,6 +377,8 @@ pub enum MembershipError {
     DropRefused(String),
     /// A read-only fence or unfence request supplied a stale monotonic epoch.
     StaleFenceEpoch(String),
+    /// This node already holds [`crate::GroupConfig::max_moves`] learner replicas.
+    Overloaded(String),
     /// Configuration, validation, or storage failure.
     Invalid(String),
     /// Underlying I/O or runtime error.
@@ -450,6 +452,7 @@ impl MembershipError {
             Self::ChangeMismatch { .. } => "change_mismatch",
             Self::DropRefused(_) => "drop_refused",
             Self::StaleFenceEpoch(_) => "stale_epoch",
+            Self::Overloaded(_) => "overloaded",
             Self::Invalid(_) => "invalid",
             Self::Failed(_) => "failed",
         }
@@ -486,6 +489,7 @@ impl fmt::Display for MembershipError {
             Self::Busy(why)
             | Self::DropRefused(why)
             | Self::StaleFenceEpoch(why)
+            | Self::Overloaded(why)
             | Self::Invalid(why)
             | Self::Failed(why) => f.write_str(why),
             Self::Join(e) => write!(f, "{e}"),
@@ -863,6 +867,21 @@ impl PublishedNode {
             cluster_id: self.cluster_id,
             partitions,
         }
+    }
+
+    pub(crate) fn learner_count(&self, except: Option<PartitionId>) -> usize {
+        let mut count = 0usize;
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if except == Some(idx as PartitionId) {
+                continue;
+            }
+            if let PartitionSlotState::Active(a) = &*lock(&slot.state)
+                && a.info.role == MemberRole::Learner
+            {
+                count += 1;
+            }
+        }
+        count
     }
 
     pub(crate) fn members(&self, partition: PartitionId) -> Option<PartitionMembers> {
