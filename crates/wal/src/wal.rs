@@ -12,12 +12,13 @@ use zr_io::{Dir, File, IoBuf, MAX_WRITES_IN_FLIGHT, Pending};
 
 use crate::archive_hook::{SealedWalSegment, WalArchiveCallback};
 use crate::format::{
-    Batch, CLOSED_LEN, CLOSED_NAME, COPY_NAME, Closed, Discarded, FRAME_HEADER, Format, IDLE_NAME,
-    IDLE_SLOT_MIN, IdleMark, LogSecret, MAX_PAD, Peek, Rewrite, SECTOR, SEG_HEADER, Scan, Seal,
-    SegHeader, SegKind, SegReader, Torn, batch_after, check_body, encode_frame_with_flight,
-    formats_read, frame_len, hole_is_damage, noise, parse_pool_name, parse_segment_name,
-    peek_frame, pool_name, seal_frame_header, sealed_after, sector_split_zero, segment_magic_stem,
-    segment_name, segment_noise, segment_noise_for, unknown_format,
+    ARCHIVED_LEN, ARCHIVED_NAME, ARCHIVED_TMP_NAME, ArchivedMark, Batch, CLOSED_LEN, CLOSED_NAME,
+    COPY_NAME, Closed, Discarded, FRAME_HEADER, Format, IDLE_NAME, IDLE_SLOT_MIN, IdleMark,
+    LogSecret, MAX_PAD, Peek, Rewrite, SECTOR, SEG_HEADER, Scan, Seal, SegHeader, SegKind,
+    SegReader, Torn, batch_after, check_body, encode_frame_with_flight, formats_read, frame_len,
+    hole_is_damage, noise, parse_pool_name, parse_segment_name, peek_frame, pool_name,
+    seal_frame_header, sealed_after, sector_split_zero, segment_magic_stem, segment_name,
+    segment_noise, segment_noise_for, unknown_format,
 };
 use crate::reader::WalReader;
 
@@ -116,6 +117,10 @@ pub(crate) struct Shared {
     /// The sequence number of the oldest live segment; advanced before a
     /// released segment's file is touched or renamed into the pool.
     pub first_seq: AtomicU64,
+    /// Highest segment sequence number sealed for archival. Any active segment
+    /// at or below this number takes no further appends and rolls on the next
+    /// write.
+    pub archived_seq: AtomicU64,
     /// Target size of segments eligible to enter the reuse pool.
     segment_size: u64,
     /// Maximum number of durable `.pool` files held for reuse.
@@ -925,6 +930,54 @@ fn read_closed(dir: &dyn Dir) -> io::Result<Option<Closed>> {
         got += n;
     }
     Ok(Closed::decode(&b[..got]))
+}
+
+/// Reads and validates the durable [`ArchivedMark`] recorded by
+/// [`Wal::archive_active_segment`].
+fn read_archived_mark(dir: &dyn Dir) -> Result<ArchivedMark, LogError> {
+    let file = dir.open(ARCHIVED_NAME)?;
+    let mut b = [0u8; ARCHIVED_LEN + 1];
+    let mut got = 0;
+    while got < b.len() {
+        let n = file.read_at(got as u64, &mut b[got..])?;
+        if n == 0 {
+            break;
+        }
+        got += n;
+    }
+    let Some(mark) = ArchivedMark::decode(&b[..got]) else {
+        return Err(corrupt(
+            Lsn::ZERO,
+            "the archive seal mark is damaged".to_string(),
+        ));
+    };
+    if mark.seq == 0 || mark.last == Lsn::ZERO || mark.last.0 == u64::MAX {
+        return Err(corrupt(
+            Lsn::ZERO,
+            "the archive seal mark names an invalid segment or position".to_string(),
+        ));
+    }
+    Ok(mark)
+}
+
+/// Persists `mark` atomically via `archived.tmp` -> `sync` -> `rename` ->
+/// `dir.sync()` so an interrupted write never leaves a torn `archived` file.
+fn write_archived_mark(dir: &dyn Dir, mark: ArchivedMark) -> io::Result<()> {
+    if dir.exists(ARCHIVED_TMP_NAME)? {
+        dir.remove(ARCHIVED_TMP_NAME)?;
+    }
+    let mut file = dir.create(ARCHIVED_TMP_NAME)?;
+    let outcome = file.write_at(0, &mark.encode()).and_then(|()| file.sync());
+    drop(file);
+    if let Err(e) = outcome {
+        let _ = dir.remove(ARCHIVED_TMP_NAME);
+        return Err(e);
+    }
+    if let Err(e) = dir.rename(ARCHIVED_TMP_NAME, ARCHIVED_NAME) {
+        let _ = dir.remove(ARCHIVED_TMP_NAME);
+        return Err(e);
+    }
+    dir.sync()
 }
 
 /// Makes the end of the last segment trustworthy before anything is built
@@ -2373,7 +2426,13 @@ impl Wal {
         } else {
             (0, Lsn::ZERO)
         };
-        let effective_floor = floor.max(idle_floor);
+        let archived = if names.iter().any(|n| n == ARCHIVED_NAME) {
+            Some(read_archived_mark(&*dir)?)
+        } else {
+            None
+        };
+        let archived_floor = archived.map_or(Lsn::ZERO, |a| a.last);
+        let effective_floor = floor.max(idle_floor).max(archived_floor);
         let found = end.as_ref().map_or(0, |e| e.next.0 - 1);
         if let Some(c) = closed
             && c.last.0 < u64::MAX
@@ -2395,6 +2454,27 @@ impl Wal {
                     effective_floor.0
                 ),
             ));
+        }
+        if let Some(a) = archived {
+            let last_seq = valid.last().map_or(0, |s| s.seq);
+            if last_seq < a.seq {
+                return Err(corrupt(
+                    Lsn(found + 1),
+                    format!(
+                        "the log ends at segment {last_seq} and was archived through segment {}",
+                        a.seq
+                    ),
+                ));
+            }
+            if last_seq == a.seq && found > a.last.0 {
+                return Err(corrupt(
+                    a.last.next(),
+                    format!(
+                        "segment {} ends at position {found} and was sealed for archive at position {}",
+                        a.seq, a.last.0
+                    ),
+                ));
+            }
         }
         // A log closed in order before anything was appended to it: its
         // first segment and the one after it are as their preparation left
@@ -2632,6 +2712,11 @@ impl Wal {
             dir.remove(COPY_NEW)?;
             dir.sync()?;
         }
+        if dir.exists(ARCHIVED_TMP_NAME)? {
+            dir.remove(ARCHIVED_TMP_NAME)?;
+            dir.sync()?;
+            wrote = true;
+        }
         // The record of a close in order describes the log as long as
         // nothing is written to it. An open that writes, here or in
         // preparing the next segment, removes it now; one that writes
@@ -2652,6 +2737,7 @@ impl Wal {
             // not the first append writes it again.
             headed: AtomicU64::new(active.seq),
             first_seq: AtomicU64::new(first_seq),
+            archived_seq: AtomicU64::new(archived.map_or(0, |a| a.seq)),
             segment_size: cfg.segment_size,
             reuse_segments: cfg.reuse_segments,
             pool_unit_ok,
@@ -2772,15 +2858,29 @@ impl Wal {
         self.build_sealed_active()
     }
 
-    /// Seals the currently active segment (when non-empty) and delivers it to
-    /// the registered [`WalArchiveCallback`], if any.
+    /// Seals the currently active segment (when non-empty), durably marks that
+    /// segment closed to further appends across in-process writes and restarts,
+    /// and delivers it to the registered [`WalArchiveCallback`], if any.
     ///
-    /// Intended for a final archival cut before clean shutdown or failover when
-    /// no further appends will enter the current segment.
+    /// Intended for a final archival cut before clean shutdown or failover; any
+    /// subsequent append rolls onto the next segment.
     pub fn archive_active_segment(&self) -> Result<Option<SealedWalSegment>, LogError> {
         let Some(sealed) = self.seal_active_segment()? else {
             return Ok(None);
         };
+        if self.shared.archived_seq.load(Ordering::Acquire) < sealed.segment_seq {
+            write_archived_mark(
+                &*self.shared.dir,
+                ArchivedMark {
+                    seq: sealed.segment_seq,
+                    last: Lsn(sealed.last_lsn),
+                },
+            )
+            .map_err(LogError::Io)?;
+            self.shared
+                .archived_seq
+                .fetch_max(sealed.segment_seq, Ordering::Release);
+        }
         if let Some(callback) = &self.archive_callback {
             callback
                 .on_segment_sealed(sealed.clone())
@@ -2968,7 +3068,9 @@ impl Wal {
         if k_changed {
             self.first_pending = true;
         }
-        let pending_archive = if self.archive_callback.is_some() {
+        let pending_archive = if self.archive_callback.is_some()
+            && self.shared.archived_seq.load(Ordering::Acquire) < self.active.seq
+        {
             self.build_sealed_active()?
         } else {
             None
@@ -3185,6 +3287,7 @@ impl Wal {
         // whose batches end off the unit the log pads to, as the next batch
         // would go into the unit the last one ends in (D402).
         let needs_roll = self.active.format != Format::WRITTEN
+            || self.shared.archived_seq.load(Ordering::Acquire) >= self.active.seq
             || self.head_offset + frame > self.active.size
             || (self.active.headed && !self.head_offset.is_multiple_of(self.active.align));
         let needs_header = needs_roll || !self.active.headed;
@@ -3410,12 +3513,17 @@ impl Log for Wal {
                 self.poll_spare();
                 if let Some(sealed) = flight.pending_archive.take()
                     && let Some(callback) = &self.archive_callback
-                    && let Err(err) = callback.on_segment_sealed(sealed)
                 {
-                    self.stopped = true;
-                    self.shared.halted.store(true, Ordering::Release);
-                    self.in_flight.clear();
-                    return Some(Err(LogError::Io(io::Error::other(err))));
+                    let sealed_seq = sealed.segment_seq;
+                    if let Err(err) = callback.on_segment_sealed(sealed) {
+                        self.stopped = true;
+                        self.shared.halted.store(true, Ordering::Release);
+                        self.in_flight.clear();
+                        return Some(Err(LogError::Io(io::Error::other(err))));
+                    }
+                    self.shared
+                        .archived_seq
+                        .fetch_max(sealed_seq, Ordering::Release);
                 }
                 Some(Ok(self.last))
             }

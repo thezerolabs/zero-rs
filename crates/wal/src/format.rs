@@ -644,6 +644,47 @@ impl Closed {
     }
 }
 
+/// Durable seal mark written by [`crate::Wal::archive_active_segment`] so an
+/// explicitly archived active segment never accepts further appends before or
+/// after a restart.
+pub(crate) const ARCHIVED_NAME: &str = "archived";
+pub(crate) const ARCHIVED_TMP_NAME: &str = "archived.tmp";
+const ARCHIVED_MAGIC: [u8; 8] = *b"ZRWALA\0\x01";
+pub(crate) const ARCHIVED_LEN: usize = 28;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ArchivedMark {
+    /// Highest segment sequence number sealed and handed to the archive.
+    pub seq: u64,
+    /// Last durable record position covered by that sealed segment.
+    pub last: Lsn,
+}
+
+impl ArchivedMark {
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(ARCHIVED_LEN);
+        out.extend_from_slice(&ARCHIVED_MAGIC);
+        out.extend_from_slice(&self.seq.to_le_bytes());
+        out.extend_from_slice(&self.last.0.to_le_bytes());
+        let crc = crc32c(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    pub(crate) fn decode(b: &[u8]) -> Option<ArchivedMark> {
+        if b.len() != ARCHIVED_LEN || b[..8] != ARCHIVED_MAGIC {
+            return None;
+        }
+        if crc32c(&b[..ARCHIVED_LEN - 4]) != u32_at(b, ARCHIVED_LEN - 4) {
+            return None;
+        }
+        Some(ArchivedMark {
+            seq: u64_at(b, 8),
+            last: Lsn(u64_at(b, 16)),
+        })
+    }
+}
+
 /// The name of the file that holds a copy of what an open writes again at
 /// the end of the log, while it writes it (D511).
 pub(crate) const COPY_NAME: &str = "settle";

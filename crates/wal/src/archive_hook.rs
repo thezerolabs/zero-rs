@@ -1516,4 +1516,72 @@ mod tests {
             assert_eq!(rec.payload, *payload);
         }
     }
+
+    #[test]
+    fn archive_active_segment_close_reopen_append_and_roll_replays_cleanly() {
+        let clock = SimClock::new(0);
+        let wal_disk = SimDisk::new(47, clock.clone());
+        let worm_disk = SimDisk::new(48, clock.clone());
+        let dir_worm = Arc::new(DirWormArchive::open(worm_disk.dir("worm")));
+        let secret = LogSecret::new(0x9999_8888_7777_6666);
+        let cfg = WalConfig {
+            segment_size: 8192,
+            ..WalConfig::default()
+        };
+
+        let mut expected: Vec<(Lsn, Vec<u8>)> = Vec::new();
+        let mut wal = Wal::open_with_secret(wal_disk.dir("wal"), cfg.clone(), secret)
+            .unwrap()
+            .with_archive_callback(dir_worm.clone());
+
+        for i in 0u8..2 {
+            let payload = vec![0x10 + i; 200];
+            let lsn = append_sync(&mut wal, &clock, &[&payload]);
+            expected.push((lsn, payload));
+        }
+        assert_eq!(wal.segments(), 1);
+
+        let first_cut = wal.archive_active_segment().unwrap().unwrap();
+        assert_eq!(first_cut.segment_seq, 1);
+        assert_eq!(first_cut.last_lsn, 2);
+        wal.close().unwrap();
+        drop(wal);
+
+        assert!(crate::verify_wal(&*wal_disk.dir("wal")).unwrap().is_clean());
+
+        // Reopen with the same DirWormArchive, append a small batch (which must
+        // roll onto segment 2 instead of mutating sealed segment 1), then append
+        // past another roll into segment 3.
+        let mut wal = Wal::open_with_secret(wal_disk.dir("wal"), cfg, secret)
+            .unwrap()
+            .with_archive_callback(dir_worm.clone());
+
+        let small = vec![0x33; 128];
+        let lsn = append_sync(&mut wal, &clock, &[&small]);
+        expected.push((lsn, small));
+        assert_eq!(wal.segments(), 2);
+
+        // Also exercise an in-process failover archival cut without closing.
+        let second_cut = wal.archive_active_segment().unwrap().unwrap();
+        assert_eq!(second_cut.segment_seq, 2);
+
+        for i in 0u8..8 {
+            let payload = vec![0xa0 + i; 900];
+            let lsn = append_sync(&mut wal, &clock, &[&payload]);
+            expected.push((lsn, payload));
+        }
+        assert!(wal.segments() >= 4);
+        wal.archive_active_segment().unwrap();
+        wal.close().unwrap();
+        drop(wal);
+
+        assert!(crate::verify_wal(&*wal_disk.dir("wal")).unwrap().is_clean());
+
+        let replayed = replay_archived_segments(&dir_worm.all_segments().unwrap()).unwrap();
+        assert_eq!(replayed.len(), expected.len());
+        for (rec, (lsn, payload)) in replayed.iter().zip(expected.iter()) {
+            assert_eq!(rec.lsn, *lsn);
+            assert_eq!(rec.payload, *payload);
+        }
+    }
 }

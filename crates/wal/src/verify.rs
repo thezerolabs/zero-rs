@@ -10,10 +10,11 @@ use zr_core::Lsn;
 use zr_io::{Dir, File};
 
 use crate::format::{
-    CLOSED_LEN, CLOSED_NAME, COPY_HEADER, COPY_MAGIC, COPY_NAME, Closed, FRAME_HEADER, Format,
-    FrameHeader, IDLE_NAME, IDLE_SLOT_MIN, IdleMark, LogSecret, Peek, SEG_HEADER, Seal, SegHeader,
-    SegKind, batch_after, formats_read, hole_is_damage, parse_pool_name, parse_segment_name,
-    peek_frame, segment_name, segment_noise, unknown_format,
+    ARCHIVED_LEN, ARCHIVED_NAME, ARCHIVED_TMP_NAME, ArchivedMark, CLOSED_LEN, CLOSED_NAME,
+    COPY_HEADER, COPY_MAGIC, COPY_NAME, Closed, FRAME_HEADER, Format, FrameHeader, IDLE_NAME,
+    IDLE_SLOT_MIN, IdleMark, LogSecret, Peek, SEG_HEADER, Seal, SegHeader, SegKind, batch_after,
+    formats_read, hole_is_damage, parse_pool_name, parse_segment_name, peek_frame, segment_name,
+    segment_noise, unknown_format,
 };
 use crate::wal::MAX_SEGMENT;
 
@@ -344,6 +345,19 @@ pub fn verify_wal(dir: &dyn Dir) -> io::Result<WalReport> {
     } else {
         None
     };
+    if names.iter().any(|n| n == ARCHIVED_TMP_NAME) {
+        report.findings.push(WalFinding::new(
+            ARCHIVED_TMP_NAME,
+            0,
+            "leftover temporary archive seal mark",
+        ));
+    }
+    let archived = if names.iter().any(|n| n == ARCHIVED_NAME) {
+        verify_archived_file(dir, &mut report)?
+    } else {
+        None
+    };
+    let mut archived_seg_last: Option<Lsn> = None;
 
     let mut seqs: Vec<u64> = names.iter().filter_map(|n| parse_segment_name(n)).collect();
     seqs.sort_unstable();
@@ -897,6 +911,10 @@ pub fn verify_wal(dir: &dyn Dir) -> io::Result<WalReport> {
             }
         }
 
+        if complete && archived.is_some_and(|a| a.seq == seq) {
+            archived_seg_last = Some(Lsn(next.0.saturating_sub(1)));
+        }
+
         prev = Some(CheckedSeg {
             seq,
             format: header.format,
@@ -992,6 +1010,9 @@ pub fn verify_wal(dir: &dyn Dir) -> io::Result<WalReport> {
 
     if let Some(c) = closed {
         check_closed_consistency(dir, c, prev, &mut report)?;
+    }
+    if let Some(a) = archived {
+        check_archived_consistency(a, prev, archived_seg_last, &mut report);
     }
     if names.iter().any(|n| n == IDLE_NAME) {
         verify_idle_file(dir, keyed.map(|(_, s)| s), closed.is_some(), &mut report)?;
@@ -1784,6 +1805,82 @@ fn verify_closed_file(dir: &dyn Dir, report: &mut WalReport) -> io::Result<Optio
         return Ok(None);
     }
     Ok(Some(closed))
+}
+
+fn verify_archived_file(dir: &dyn Dir, report: &mut WalReport) -> io::Result<Option<ArchivedMark>> {
+    let file = dir.open(ARCHIVED_NAME)?;
+    let len = file.len()?;
+    let mut b = [0u8; ARCHIVED_LEN + 1];
+    let got = read_up_to(&*file, 0, &mut b)?;
+    report.bytes_checked += got as u64;
+    if len != ARCHIVED_LEN as u64 || got != ARCHIVED_LEN {
+        report.findings.push(WalFinding::new(
+            ARCHIVED_NAME,
+            0,
+            format!("archive seal mark is {len} bytes, expected {ARCHIVED_LEN}"),
+        ));
+        return Ok(None);
+    }
+    let Some(mark) = ArchivedMark::decode(&b[..ARCHIVED_LEN]) else {
+        report.findings.push(WalFinding::new(
+            ARCHIVED_NAME,
+            0,
+            "archive seal mark fails its magic or checksum",
+        ));
+        return Ok(None);
+    };
+    if mark.seq == 0 || mark.last == Lsn::ZERO || mark.last.0 == u64::MAX {
+        report.findings.push(WalFinding::new(
+            ARCHIVED_NAME,
+            0,
+            "archive seal mark names invalid segment or position",
+        ));
+        return Ok(None);
+    }
+    Ok(Some(mark))
+}
+
+fn check_archived_consistency(
+    a: ArchivedMark,
+    prev: Option<CheckedSeg>,
+    archived_seg_last: Option<Lsn>,
+    report: &mut WalReport,
+) {
+    let found = report.last_lsn.map_or(0, |l| l.0);
+    if found < a.last.0 {
+        report.findings.push(WalFinding::new(
+            ARCHIVED_NAME,
+            0,
+            format!(
+                "the log ends at position {found} and was archived through position {}",
+                a.last.0
+            ),
+        ));
+        return;
+    }
+    if prev.is_none_or(|last| last.seq < a.seq) {
+        report.findings.push(WalFinding::new(
+            ARCHIVED_NAME,
+            0,
+            format!(
+                "archive seal mark names segment {}, past last segment",
+                a.seq
+            ),
+        ));
+        return;
+    }
+    if let Some(seg_last) = archived_seg_last
+        && seg_last != a.last
+    {
+        report.findings.push(WalFinding::new(
+            ARCHIVED_NAME,
+            0,
+            format!(
+                "archive seal mark names segment {} ending at position {}, segment ends at position {}",
+                a.seq, a.last.0, seg_last.0
+            ),
+        ));
+    }
 }
 
 fn verify_idle_file(
