@@ -418,7 +418,7 @@ Five cases cannot be told apart from a torn write:
    floor at open. Damage that would leave the log ending below either floor
    is refused with `LogError::Corrupt` before any tail byte is wiped, so
    only batches appended since the latest durable idle mark and above the
-   caller's floor remain in the cut window (D-041-P2-5). What the open
+   caller's floor remain in the cut window (D662). What the open
    cuts off beyond the first batch inside that remaining window it says:
    `Log::cut_at_open` gives the
    position it cut from, the number of sealed batches after it and the
@@ -1163,7 +1163,7 @@ commits an erasure record at position `q` naming a placement key through
 - **A snapshot damaged on disk after the log was released behind it, when no
   peer holds a replacement.** When snapshots are enabled (`snapshot_every > 0`)
   and at least one reachable peer holds an intact snapshot covering the log
-  base, the replica fetches a fresh snapshot from a peer (D541, D-041-P2-9) and
+  base, the replica fetches a fresh snapshot from a peer (D541, D666) and
   steps down within `transfer_timeout` if elected primary before its standby
   can build an engine; when no peer can supply one (for example, in a
   single-member group or when every peer's snapshot was also lost), its standby
