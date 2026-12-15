@@ -37,7 +37,7 @@ it.
 | Default periodic scrub cadence | Every 7 days (local segments + manifest page chain by default) | **T** | Bounds how long silent local corruption goes undetected without re-downloading evicted `SecondCopy` history (`ArchiveFollowerConfig::scrub_remote = false` by default; opt in via `with_scrub_remote(true)` or explicit `ScrubNow`). |
 | Restore apply rate per thread | `0.5–0.8 M` records/s (3 writes) or `0.43–0.65 M` records/s (5 writes) | **E** | Bounded by replica apply speed (see [STATE_STORE.md](STATE_STORE.md)). |
 | Segment framing overhead | 132 bytes per segment (`64` B header + `68` B trailer) + 20 bytes per record | **D** | Zero per-log batch header or secret framing stored in the archive. |
-| Manifest overhead | Active `manifest.zrm` `<= 7,424` B (`88` B v1 / `192` B v2 fixed + `<= 64 × 113` B active segments + `48` B/gap) + sealed `mpage-*.zrm` pages (`184` B fixed + `<= 1,024 × 113` B = `<= 115,896` B/page) | **D** | `O(1)` per-close metadata I/O (`~5.6 KiB`/close amortized across 64-segment batch spills) past `1,000,000` segments (`D-041-5`; `zr-bench archive-manifest`). |
+| Manifest overhead | Active `manifest.zrm` `<= 7,424` B (`88` B v1 / `192` B v2 fixed + `<= 64 × 113` B active segments + `48` B/gap) + sealed `mpage-*.zrm` pages (`184` B fixed + `<= 1,024 × 113` B = `<= 115,896` B/page) | **D** | `O(1)` per-close metadata I/O (`~5.6 KiB`/close amortized across 64-segment batch spills) past `1,000,000` segments (`D650`; `zr-bench archive-manifest`). |
 
 ### 1.2 Storage and transfer sizing
 
@@ -324,7 +324,7 @@ and local, or remote with an unreferenced local file).
   transfer limit (two optional peer protocol tags under the peer version rule;
   a peer that does not recognize the tags drops the request and the member asks
   another peer or the second copy).
-- **Checkpoint-installed members (`GapSpan`, `D-041-4`):** a member installed
+- **Checkpoint-installed members (`GapSpan`, `D649`):** a member installed
   from a peer checkpoint (or opened behind `reader.first()`) reconciles its
   archive against the partition log's earliest retained position `log_first`
   (`Archive::reconcile_log_first`, and on `LogError::OutOfRange`). If

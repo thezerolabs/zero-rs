@@ -1,4 +1,4 @@
-//! End-to-end `Server` storage watermark test (`#174` / `D-041-8`):
+//! End-to-end `Server` storage watermark test (`#174` / `D653`):
 //! - builds `Runtime` + `Server` (`listen_with_metrics`) with `ManualDiskUsage`
 //!   and `EvictableBlobCache`;
 //! - crosses `80%` -> evicts cached blobs and reports `"level":"warn"` on

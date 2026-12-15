@@ -1,4 +1,4 @@
-//! End-to-end runtime storage watermark tests (`#174` / `D-041-8`):
+//! End-to-end runtime storage watermark tests (`#174` / `D653`):
 //! 1. Single-node and 3-node replicated group runtimes built through
 //!    `Runtime::builder` with `SimDisk` + `SimDiskUsage` + `EvictableBlobCache`:
 //!    - crossing `80%` automatically evicts cached blobs while keeping pinned
