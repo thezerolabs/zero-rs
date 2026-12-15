@@ -3041,7 +3041,33 @@ impl ClusterWorld {
                                 }
                             },
                             None => {
+                                if let Some(r) = self.nodes[i].replica.as_ref()
+                                    && r.role() != Role::Primary
+                                {
+                                    b.on_role(
+                                        i,
+                                        local_now,
+                                        r.view(),
+                                        r.fence_view(),
+                                        r.role(),
+                                        r.is_loading_open_entry(),
+                                        &mut self.history,
+                                    );
+                                }
                                 b.on_proposed(i, local_now, epoch, None, &mut self.history);
+                                if let Some(r) = self.nodes[i].replica.as_ref()
+                                    && r.role() == Role::Primary
+                                {
+                                    b.on_role(
+                                        i,
+                                        local_now,
+                                        r.view(),
+                                        r.fence_view(),
+                                        r.role(),
+                                        r.is_loading_open_entry(),
+                                        &mut self.history,
+                                    );
+                                }
                             }
                         }
                         for line in b.take_notes() {

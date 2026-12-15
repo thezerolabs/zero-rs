@@ -1391,6 +1391,14 @@ pub struct BlobCopier {
     offers: BTreeMap<u64, Offer>,
     offer_by_ask: BTreeMap<u64, u64>,
     offers_by_blob: BTreeMap<BlobKey, BTreeSet<u64>>,
+    /// Proposed sets dropped in the current epoch while primary before a
+    /// following [`BlobCopier::set_role`] call confirms whether the drop was an
+    /// explicit change cancellation or the first half of a step-down. Any new
+    /// offer opened in that window inherits these sets (or is refused with
+    /// `Overloaded` if more than [`OFFER_DROPPED_SETS`] accumulate before role
+    /// confirmation) so it can never complete on `current` alone.
+    pending_dropped_next: Vec<Arc<[PeerId]>>,
+    pending_dropped_overflow: bool,
 
     tasks: BTreeMap<BlobKey, FetchTask>,
     wanted_count: usize,
@@ -1491,6 +1499,8 @@ impl BlobCopier {
             offers: BTreeMap::new(),
             offer_by_ask: BTreeMap::new(),
             offers_by_blob: BTreeMap::new(),
+            pending_dropped_next: Vec::new(),
+            pending_dropped_overflow: false,
             tasks: BTreeMap::new(),
             wanted_count: 0,
             taking_count: 0,
@@ -1730,6 +1740,8 @@ impl BlobCopier {
         if self.stopped {
             return;
         }
+        self.pending_dropped_next.clear();
+        self.pending_dropped_overflow = false;
         let old_view = self.view;
         if fence_view > self.view {
             self.view = fence_view;
@@ -1958,6 +1970,8 @@ impl BlobCopier {
         self.last_whole_answer = None;
         self.epoch_notice_at.clear();
         self.active_question = None;
+        self.pending_dropped_next.clear();
+        self.pending_dropped_overflow = false;
         self.clear_question_round(out);
 
         // Old-epoch offers cannot receive new-epoch `Held` acknowledgments;
@@ -2254,14 +2268,29 @@ impl BlobCopier {
         out: &mut Vec<BlobOutput>,
     ) {
         // A proposed set that this update drops or replaces stays a
-        // requirement of every offer that was open under it. The copier
-        // cannot tell a dropped change from the first half of a step-down,
-        // whose role change arrives in a later call, so an open offer never
-        // comes to need less than it did.
+        // requirement of every offer that was open under it, and of any new
+        // offer opened before the next `set_role` confirms whether the replica
+        // stayed primary or is stepping down. The copier cannot tell a dropped
+        // change from the first half of a step-down on its own, so neither an
+        // existing offer nor a newly opened offer may complete on `current`
+        // alone during that window.
         let dropped_next: Option<Arc<[PeerId]>> = match (self.members.next(), members.next()) {
-            (Some(old), new) if new != Some(old) && !self.offers.is_empty() => Some(old.into()),
+            (Some(old), new) if new != Some(old) => Some(old.into()),
             _ => None,
         };
+        if let Some(set) = &dropped_next
+            && self.is_primary
+            && !self
+                .pending_dropped_next
+                .iter()
+                .any(|kept| kept[..] == set[..])
+        {
+            if self.pending_dropped_next.len() >= OFFER_DROPPED_SETS {
+                self.pending_dropped_overflow = true;
+            } else {
+                self.pending_dropped_next.push(set.clone());
+            }
+        }
         self.members = members;
         let self_peer = self.self_peer();
         self.scope_mismatches
@@ -2460,7 +2489,7 @@ impl BlobCopier {
             self.counters.non_primary_offers_refused += 1;
             return Err(self.not_leader());
         }
-        if self.loading_open_entry {
+        if self.loading_open_entry || self.pending_dropped_overflow {
             self.counters.non_primary_offers_refused += 1;
             return Err(self.overloaded());
         }
@@ -2506,7 +2535,7 @@ impl BlobCopier {
                 peer_asks,
                 peer_next_offset: BTreeMap::new(),
                 peer_last_want: BTreeMap::new(),
-                dropped_next: Vec::new(),
+                dropped_next: self.pending_dropped_next.clone(),
                 next_send: now.saturating_add(self.config.retry),
                 deadline: now.saturating_add(self.config.offer_timeout),
             },

@@ -6745,6 +6745,14 @@ impl DriverState {
         let mut versions = [0u16; MAX_REPLICAS as usize];
         let mut read = false;
         self.send_queue.clear();
+        // When stepping down out of Primary, notify the blob copier of the role
+        // loss BEFORE any member/proposed update or socket send so no upload
+        // offer can be accepted or completed between a dropped proposed set and
+        // the role change.
+        if replica.role() != Role::Primary {
+            self.sync_blob_role_if_changed(replica, sink, false);
+        }
+        let mut saw_proposed_drop = false;
         for output in out.drain(..) {
             match output {
                 Output::Send { to, mut message } => {
@@ -6834,6 +6842,9 @@ impl DriverState {
                 Output::Proposed { epoch, members } => {
                     summary.publish_force = true;
                     let decoded = members.as_deref().and_then(|b| Members::decode(b).ok());
+                    if decoded.is_none() {
+                        saw_proposed_drop = true;
+                    }
                     sink.on_proposed(epoch, decoded);
                 }
                 Output::Retired { epoch: _, record } => {
@@ -6854,7 +6865,7 @@ impl DriverState {
             }
         }
         self.flush_sends(links, sink);
-        self.sync_blob_hub(replica, sink);
+        self.sync_blob_hub(replica, sink, saw_proposed_drop);
         self.sync_replay_low_water(replica, sink);
         if read {
             self.sync_peer_versions_from(replica, &versions);
@@ -6915,9 +6926,12 @@ impl DriverState {
         sink.on_sends_flushed(sent, unsent);
     }
 
-    /// Pushes changed consensus role / fence view / blob-wholeness question
-    /// updates to `sink` without touching blob state on steady hot-path turns.
-    fn sync_blob_hub<S: MemberStepSink>(&mut self, replica: &Replica, sink: &mut S) {
+    fn sync_blob_role_if_changed<S: MemberStepSink>(
+        &mut self,
+        replica: &Replica,
+        sink: &mut S,
+        force: bool,
+    ) {
         if !sink.wants_blob_sync() {
             return;
         }
@@ -6926,10 +6940,24 @@ impl DriverState {
             replica.fence_view(),
             replica.is_loading_open_entry(),
         );
-        if self.last_blob_role != Some(role_sig) {
+        if force || self.last_blob_role != Some(role_sig) {
             self.last_blob_role = Some(role_sig);
             sink.on_blob_role(role_sig.0, role_sig.1, role_sig.2);
         }
+    }
+
+    /// Pushes changed consensus role / fence view / blob-wholeness question
+    /// updates to `sink` without touching blob state on steady hot-path turns.
+    fn sync_blob_hub<S: MemberStepSink>(
+        &mut self,
+        replica: &Replica,
+        sink: &mut S,
+        force_role: bool,
+    ) {
+        if !sink.wants_blob_sync() {
+            return;
+        }
+        self.sync_blob_role_if_changed(replica, sink, force_role);
         let question = replica.blob_whole_question();
         let q_sig = question
             .as_ref()
