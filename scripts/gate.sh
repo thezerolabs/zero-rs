@@ -4,6 +4,8 @@
 #
 #   lock    Cargo.lock and fuzz/Cargo.lock are what the manifests ask for
 #   fmt     the workspace and the fuzz workspace are formatted
+#   readme  scripts/readme-check.py: README.md names the workspace's release, and its links work
+#           on crates.io, which shows it as the zero-rs crate's README
 #   api     docs/API.md covers every published public item and CHANGELOG.md lists every break
 #   clippy  no lint, in any target, with every feature
 #   test    the tests of the whole workspace, with every feature
@@ -55,7 +57,7 @@
 set -u
 root="$(cd "$(dirname "$0")/.." && pwd)"
 logs="${GATE_LOGS:-$root/target/gate}"
-steps="lock fmt api clippy test doc fuzz msrv deny"
+steps="lock fmt readme api clippy test doc fuzz msrv deny"
 limit="${GATE_TEST_LIMIT:-2700}"
 
 # raise_open_files: on Linux, raise the soft open-files limit to at least 524288 when the hard
@@ -108,6 +110,14 @@ step_lock() {
 step_fmt() {
   cargo fmt --all -- --check &&
     cargo fmt --all --manifest-path fuzz/Cargo.toml -- --check
+}
+
+step_readme() {
+  command -v python3 > /dev/null || {
+    echo "error: python3 is required for the readme step" >&2
+    return 1
+  }
+  python3 -B scripts/readme-check.py
 }
 
 step_api() {

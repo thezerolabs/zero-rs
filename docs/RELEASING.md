@@ -28,3 +28,23 @@ makes `RdmaMode::Auto` the default again must name a recorded run of
 `crates/io/tests/rdma_device.rs` with `ZR_RDMA_DEVICE=required` on an
 InfiniBand or RoCE card, as well as on SoftRoCE (issue #160). Until such a
 run exists, the default stays `RdmaMode::Off`.
+
+## The README
+
+README.md is the `zero-rs` crate's README on crates.io and docs.rs as well
+as the repository's on GitHub. The commit that moves the workspace to a new
+version also:
+
+1. says "Version <v> is the current release." in its Status section, and
+   puts the release first in the list under it, with a line on what it
+   brought and what an upgrade from the release before needs;
+2. moves every `zero-rs` dependency line in it to the new `<major>.<minor>`.
+
+Its links stay absolute: crates.io resolves a relative link against
+`crates/zero-rs/`, where none of the files it names are. The gate's readme
+step (`scripts/readme-check.py`) fails on a README that names another
+version, asks for another `<major>.<minor>`, has a relative link, or links
+to a file of this repository that is not there.
+
+A crate's README on crates.io is the one it was published with, so a fix
+here reaches crates.io with the next release.

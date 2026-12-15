@@ -25,13 +25,16 @@ protocol into the same messages and puts them through the same checks.
 ## Status
 
 Version 0.4.0 is the current release.
-The API is not yet stable (`0.x`, documented in [docs/API.md](docs/API.md) and
-tracked in [CHANGELOG.md](CHANGELOG.md)). It needs Rust 1.100 or later.
+The API is not yet stable (`0.x`, documented in [docs/API.md](https://github.com/thezerolabs/zero-rs/blob/develop/docs/API.md) and
+tracked in [CHANGELOG.md](https://github.com/thezerolabs/zero-rs/blob/develop/CHANGELOG.md)). It needs Rust 1.100 or later.
 
-- **Core engine and server mode (0.2.0):** the partitioned engine, write-ahead
-  log, snapshot/view/blob stores, runtime, gateway, HTTP/1.1, HTTP/2, HTTP/3
-  (QUIC), WebSocket, server-sent events, MQTT, SMTP, JMAP core envelope, and
-  native protocol.
+What each release brought, newest first:
+
+- **0.4.0:** fixes for security and data-integrity defects found in the review of
+  0.3.1: bounds on the memory a client can hold, a block cache that keeps each
+  store's blocks apart, and a reported log cut. Some defaults and public API
+  change; see [CHANGELOG.md](https://github.com/thezerolabs/zero-rs/blob/develop/CHANGELOG.md). Before upgrading from
+  0.3.x, read the [0.4.0 release notes](https://github.com/thezerolabs/zero-rs/releases/tag/v0.4.0).
 - **0.3.1 (includes 0.3.0):**
   - **Post-quantum cryptography and TLS 1.3 (`aws-lc-rs`):** workspace-wide
     migration off `ring` to `aws-lc-rs` with injectable `Entropy` (`OsEntropy` /
@@ -86,28 +89,28 @@ tracked in [CHANGELOG.md](CHANGELOG.md)). It needs Rust 1.100 or later.
     and blob scrubbing, automated API compatibility checks, 39 fuzz targets
     (each verified past 1M inputs), Miri checks, `cargo-deny`, and deterministic
     fault-injection simulators.
-- **0.4.0:** fixes for security and data-integrity defects found in the review of
-  0.3.1: bounds on the memory a client can hold, a block cache that keeps each
-  store's blocks apart, and a reported log cut. Some defaults and public API
-  change; see [CHANGELOG.md](CHANGELOG.md).
+- **Core engine and server mode (0.2.0):** the partitioned engine, write-ahead
+  log, snapshot/view/blob stores, runtime, gateway, HTTP/1.1, HTTP/2, HTTP/3
+  (QUIC), WebSocket, server-sent events, MQTT, SMTP, JMAP core envelope, and
+  native protocol.
 
 ## Documentation
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — system architecture and crate layering
-- [docs/GUARANTEES.md](docs/GUARANTEES.md) — durability, ordering, replication, and isolation guarantees
-- [docs/API.md](docs/API.md) — public API inventory, stability policy, and release compatibility gate
-- [docs/OPERATIONS.md](docs/OPERATIONS.md) — health, Prometheus metrics, `/admin/*` endpoints, `zr-ctl`, and runbooks
-- [docs/FORMATS.md](docs/FORMATS.md) — on-disk WAL, superblock, snapshot, view, blob, and backup formats
-- [docs/STATE_STORE.md](docs/STATE_STORE.md) — disk-backed partition state store design and sizing bounds
-- [docs/PLACEMENT.md](docs/PLACEMENT.md) — multi-partition fleet placement, gossip, moves, and routing
-- [docs/ERASURE.md](docs/ERASURE.md) — per-scope sealing and cryptographic erasure design
-- [docs/ARCHIVE.md](docs/ARCHIVE.md) — hash-chained immutable partition archive design
-- [docs/WIRE.md](docs/WIRE.md) — native wire protocol, capabilities, and peer framing
-- [docs/PROTOCOLS.md](docs/PROTOCOLS.md) — HTTP/1.1, HTTP/2, HTTP/3, WebSocket, MQTT, SMTP, and JMAP bindings
-- [docs/SIZING.md](docs/SIZING.md) & [docs/TUNING.md](docs/TUNING.md) — capacity formulas, host limits, and latency tuning
-- [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — reproducible benchmark method and measured numbers
-- [docs/DECISIONS.md](docs/DECISIONS.md) — permanent record of every design decision and its rationale
-- [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md) — release history, development gate rules, and security reporting policy
+- [docs/ARCHITECTURE.md](https://github.com/thezerolabs/zero-rs/blob/develop/docs/ARCHITECTURE.md) — system architecture and crate layering
+- [docs/GUARANTEES.md](https://github.com/thezerolabs/zero-rs/blob/develop/docs/GUARANTEES.md) — durability, ordering, replication, and isolation guarantees
+- [docs/API.md](https://github.com/thezerolabs/zero-rs/blob/develop/docs/API.md) — public API inventory, stability policy, and release compatibility gate
+- [docs/OPERATIONS.md](https://github.com/thezerolabs/zero-rs/blob/develop/docs/OPERATIONS.md) — health, Prometheus metrics, `/admin/*` endpoints, `zr-ctl`, and runbooks
+- [docs/FORMATS.md](https://github.com/thezerolabs/zero-rs/blob/develop/docs/FORMATS.md) — on-disk WAL, superblock, snapshot, view, blob, and backup formats
+- [docs/STATE_STORE.md](https://github.com/thezerolabs/zero-rs/blob/develop/docs/STATE_STORE.md) — disk-backed partition state store design and sizing bounds
+- [docs/PLACEMENT.md](https://github.com/thezerolabs/zero-rs/blob/develop/docs/PLACEMENT.md) — multi-partition fleet placement, gossip, moves, and routing
+- [docs/ERASURE.md](https://github.com/thezerolabs/zero-rs/blob/develop/docs/ERASURE.md) — per-scope sealing and cryptographic erasure design
+- [docs/ARCHIVE.md](https://github.com/thezerolabs/zero-rs/blob/develop/docs/ARCHIVE.md) — hash-chained immutable partition archive design
+- [docs/WIRE.md](https://github.com/thezerolabs/zero-rs/blob/develop/docs/WIRE.md) — native wire protocol, capabilities, and peer framing
+- [docs/PROTOCOLS.md](https://github.com/thezerolabs/zero-rs/blob/develop/docs/PROTOCOLS.md) — HTTP/1.1, HTTP/2, HTTP/3, WebSocket, MQTT, SMTP, and JMAP bindings
+- [docs/SIZING.md](https://github.com/thezerolabs/zero-rs/blob/develop/docs/SIZING.md) & [docs/TUNING.md](https://github.com/thezerolabs/zero-rs/blob/develop/docs/TUNING.md) — capacity formulas, host limits, and latency tuning
+- [docs/BENCHMARKS.md](https://github.com/thezerolabs/zero-rs/blob/develop/docs/BENCHMARKS.md) — reproducible benchmark method and measured numbers
+- [docs/DECISIONS.md](https://github.com/thezerolabs/zero-rs/blob/develop/docs/DECISIONS.md) — permanent record of every design decision and its rationale
+- [CHANGELOG.md](https://github.com/thezerolabs/zero-rs/blob/develop/CHANGELOG.md), [CONTRIBUTING.md](https://github.com/thezerolabs/zero-rs/blob/develop/CONTRIBUTING.md), and [SECURITY.md](https://github.com/thezerolabs/zero-rs/blob/develop/SECURITY.md) — release history, development gate rules, and security reporting policy
 
 ## Embedded
 
@@ -116,7 +119,7 @@ cargo add zero-rs
 ```
 
 An application implements `App`. The whole program is in
-[`crates/zero-rs/examples/counter.rs`](crates/zero-rs/examples/counter.rs):
+[`crates/zero-rs/examples/counter.rs`](https://github.com/thezerolabs/zero-rs/blob/develop/crates/zero-rs/examples/counter.rs):
 
 ```rust
 impl App for Counter {
@@ -168,7 +171,7 @@ No async runtime is imposed.
 ## Server mode
 
 ```toml
-zero-rs = { version = "0.2", features = ["server"] }
+zero-rs = { version = "0.4", features = ["server"] }
 ```
 
 ```rust
@@ -222,7 +225,7 @@ None is on by default.
 loop from the moment it was due, until it is answered. These numbers are
 from a release build on an Apple M1 laptop with other applications
 running, and on a Linux server, a KVM guest with 12 virtual CPUs;
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md) has the method, every case and the
+[docs/BENCHMARKS.md](https://github.com/thezerolabs/zero-rs/blob/develop/docs/BENCHMARKS.md) has the method, every case and the
 raw output. They show where the engine stands, and are not a promise.
 
 | Load | Log | Mac | p50 | p99 | Linux | p50 | p99 |
