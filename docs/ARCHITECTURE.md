@@ -7,17 +7,17 @@ layers below it. Every decision named here as `Dn` is in
 ```
    clients: HTTP/1.1, HTTP/2, HTTP/3, HTTPS, WebSocket, SSE, MQTT, SMTP, native
                                      │
-   server        edge threads: socket → link → carrier → gateway → decode
-                                     │      edge port (bounded queues)
-   runtime       partition threads · follower threads · blob workers
+   server        edge threads: socket/SHM/kTLS → link → carrier → gateway → checks
+                                     │      edge port (bounded queues, DRR / admission)
+   runtime       partition threads · VSR & fleet gossip · followers · blob workers · peers (TCP/TLS/RDMA)
                                      │
-   engine        decide → apply → batch → write → sync → answer
+   engine        decide → apply (state, tables, timers, erasure) → batch → write → sync → answer
                                      │
-   storage       log (wal) · snapshots and views (store) · blobs (blob)
+   storage       log (wal) · tables (state) · snapshots & views (store) · archive (archive) · blobs (blob)
                                      │
-   io            files with completions · clocks · threads · simulated disk
+   io / base     completion files (io_uring) · RDMA verbs & SHM · clocks · pinned threads · SimDisk · queues
                                      │
-   core          the App contract, ids, records, storage traits
+   core          the App contract, ids, placement rules, records, storage traits
 ```
 
 ## The contract: `zero-rs-core`
@@ -41,30 +41,53 @@ An application implements `App`:
 The log holds facts, not commands (fixed rule 6). Replay is `apply` over the
 facts, so a change to `decide` never changes the past.
 
-This crate also defines the interfaces of everything that stores something:
-`Log`, `LogReader`, `SnapshotStore`, `ViewStore` and the `ViewReader` that
-reads a view while it is written, `BlobStore` and `Sink`. It does no I/O and
-reads no clock.
+This crate also defines the interfaces of everything that stores something —
+`Log`, `LogReader`, `StateRead`, `StateWrite`, `StateVersion`, `SnapshotStore`,
+`ViewStore` and the `ViewReader` that reads a view while it is written,
+`BlobStore` and `Sink` — together with key routing (`PartitionRule`) and pure
+fleet placement and leader-preference planning (`placement`). It does no I/O
+and reads no clock.
 
 ## Below the engine
 
 - **`zero-rs-base`** holds the building blocks: bounded single- and
-  multi-producer queues, a slab, a histogram, CRC-32C, a seeded random
-  number generator, and `SmallBytes`, the byte string that keys travel in,
-  which holds a short key inline.
+  multi-producer queues, a slab, a histogram, CRC-32C, SipHash, injectable
+  entropy (`OsEntropy` / `SimRng`), a seeded random number generator, and
+  `SmallBytes`, the byte string that keys travel in, which holds a short key
+  inline.
 - **`zero-rs-io`** holds files with a completion interface (`Pending`, then
-  `Ready`), the real directory (`StdDir`, with io_uring on Linux when
-  available), a simulated disk with fault injection (`SimDisk`), clocks, and
-  threads pinned to cores.
-- **`zero-rs-wal`** is the log. Each partition has one append-only log in
-  preallocated, zero-filled segment files. A batch is one write with two
-  checksums, and an append is reported only after it is synced. At open, a
-  torn last batch is cut off; damage anywhere else is reported and never
-  skipped. The format is documented in the crate.
-- **`zero-rs-store`** holds snapshot stores and view stores, on files or in
-  memory. A view's checkpoint is written in the same write as the changes it
-  covers (fixed rule 5).
-- **`zero-rs-blob`** stores content-addressed blobs, named by their SHA-256.
+  `Ready`), the real directory (`StdDir`, with Linux `io_uring`, provided-buffer
+  multishot receive, and startup-probed `kTLS` support where available), dynamic
+  `libibverbs` RDMA bindings and deterministic RDMA stand-ins, sealed
+  shared-memory rings, a simulated disk with fault injection (`SimDisk`),
+  clocks, and threads pinned to cores.
+- **`zero-rs-wal`** is the log. Each partition has an append-only log in
+  preallocated segment files (single-node format 5 with pooled `.pool` reuse,
+  and format 4 for segment-backed replicas) plus Format 4 dual-copy replica
+  superblocks, causal envelopes, and WORM archive hooks. A batch is one write
+  with checksums, and a strict-durability append is reported only after it is
+  synced. At open, a torn last batch is cut off; damage anywhere else is
+  reported and never skipped (see [FORMATS.md](FORMATS.md)).
+- **`zero-rs-state`** stores a partition's structured tables (`App::tables`),
+  either in memory (`MemStore`) or on disk (`DiskStore`): lazy-levelled sorted
+  runs with 15+1 XOR parity, direct read-back verification before sealing
+  checkpoints, a store-isolated two-share `BlockCache`, a device-paced
+  multi-threaded `MergePool`, a budgeted `DiskTimerWheel`, TTL-bounded
+  `DiskIdemStore`, and checkpoint stream transfer (see
+  [STATE_STORE.md](STATE_STORE.md)).
+- **`zero-rs-store`** holds snapshot stores, single-file and durable LSM-style
+  view stores (`FileViewStore`, `DiskViewStore`, `MemViewStore`), and replica
+  batch-file and segment stores (`batches`, `segments`). A view's checkpoint is
+  written atomically with the changes it covers (fixed rule 5).
+- **`zero-rs-archive`** maintains each replicated partition's hash-chained,
+  immutable record archive (`seg-*.zra`, two-tier paged `manifest.zrm` and
+  `mpage-*.zrm`), deterministic size- and timestamp-based segment cuts,
+  `SecondCopy` upload with mandatory read-back SHA-256 verification prior to
+  local eviction, gap-span tracking, and peer segment repair (see
+  [ARCHIVE.md](ARCHIVE.md)).
+- **`zero-rs-blob`** stores content-addressed blobs named by their SHA-256,
+  staged uploads with TTL sweeps, and placement-keyed pin tables for
+  cryptographic erasure.
 
 ## The engine: `zero-rs-engine`
 
@@ -96,10 +119,17 @@ retried (fixed rule 2).
 Followers read the log behind the partition, and only ever see durable
 records:
 
-- the **replica** keeps a second copy of the state and saves snapshots from
-  it, so the partition never pauses for one (D47);
-- **view followers** feed projections into view stores;
-- **sink followers** deliver records downstream, at least once (D74).
+- the **replica** (standby) keeps a second copy of the state (and table store)
+  and saves snapshots or checkpoints from it, so the partition never pauses for
+  one (D47);
+- **blob-pin and archive followers** pin referenced blobs by placement key
+  (releasing them on `App::erases`; see [ERASURE.md](ERASURE.md)) and cut
+  immutable archive segments behind the committed log;
+- **view followers** feed projections into in-memory, file-backed, or
+  disk-backed view stores;
+- **sink followers** and **WAL observers** (`WalObserver`, `ObserverWorker`)
+  deliver committed records and deltas downstream without blocking the
+  partition thread (D74).
 
 ## The runtime: `zero-rs-runtime`
 
@@ -110,8 +140,12 @@ records:
 - blob workers, four by default, each with its own handle onto the blob
   store (D234).
 
-A key is routed to its partition by a hash. The number of partitions is
-recorded on disk and cannot change (D86).
+A key is routed to its partition by keyed SipHash-1-3 over its placement key
+(`PartitionRule`). The number of partitions and routing rule are recorded on
+disk and cannot change after formatting (D86). The runtime also enforces
+per-namespace deficit-round-robin fair queuing, priority catch-up admission,
+`StorageWatermarkMonitor` disk-capacity eviction and write shedding, and
+per-partition `ErasureGate` key destruction deadlines.
 
 Embedded callers use a `Handle`. Each request returns a `Call`, which is a
 future and also has a blocking `wait` (D80). Once a call is over, its reply
@@ -127,29 +161,44 @@ answer (D82). Sleeping and waking use a flag and a fence on both sides, so
 no wake-up is lost (D83). A panic in the application stops only its
 partition (D84).
 
-## Replication: `zero-rs-cluster`
+## Replication and fleet placement: `zero-rs-cluster`
 
-A runtime started with `Builder::group` is one node of a group of 2f + 1.
-Each of its partitions drives a `Replica` of `zero-rs-cluster`: Viewstamped
-Replication with protocol-aware recovery, as a state machine that does no
-I/O. The primary of the current view orders the batches its engine writes,
-and a batch is committed once f + 1 replicas hold it durably. A replica that
-cannot trust its superblock takes no part until it has followed its primary
-(D311).
+A runtime started with `Builder::group` is one node of a replication group
+(or multi-partition fleet node via `GroupConfig::node`). Each held partition
+drives a sans-IO `Replica` of `zero-rs-cluster`: Viewstamped Replication with
+protocol-aware recovery, online joint-consensus membership reconfiguration
+(epochs, learners, add/remove/replace/move, and retirement), cluster-wide
+monotonic `ReadOnlyFence`, and opt-in replicated-memory acknowledgements
+(`MemoryAcks`). The primary of the current view orders the batches its engine
+writes, and under strict durability a batch is committed once a quorum holds it
+durably. A replica that cannot trust its superblock takes no part until it has
+followed its primary (D311).
 
-- A replica's log is a file per batch (`zr_store::batches`, D350), kept apart
-  from the partition's log as a single node, which a replica never reads
-  (D359).
-- Every replica keeps a standby, a copy of the partition fed only by
-  committed batches, which snapshots, views and sinks follow (D340, D353).
-  Its snapshots let the log go (D366, D379, D486), and go to a replica that
-  needs what its peers released (D367, D368).
+- A replica's log uses either one file per batch (`zr_store::batches`, D350) or
+  preallocated format-4 segment files with `.rpool` reuse
+  (`zr_store::segments`, enabled via `GroupConfig::with_segments`, D538), kept
+  apart from the single-node partition log (D359).
+- Every replica keeps a standby fed only by committed batches, which snapshots,
+  tables, views, archives, and sinks follow (D340, D353). Its snapshots and
+  archive `log_floor` govern log release (D366, D379, D486), and peer snapshot
+  transfer recovers replicas whose log base has moved ahead of local snapshots
+  (D367, D368, D541).
+- Replicated groups can also replicate content-addressed blobs across members
+  via `BlobCopier` (`f + 1` upload durability, whole-quorum absence checks, and
+  background corruption quarantine and peer repair) and coordinate fleet
+  membership, node health/drain/archive-full marks, and leader preference via
+  `fleet.block`, `fleet.hints`, and `GroupGossip` (see
+  [PLACEMENT.md](PLACEMENT.md)).
 - Replicas talk through `PeerLinks`: in memory in tests, `TcpLinks`, or
-  `TlsLinks` with mutual TLS in the server (D351, D392). Over TCP and TLS
-  a link begins with a hello each way that says the cluster, replica,
-  versions of the peer protocol, and how its node places keys; a link whose
-  ends share no version or place keys otherwise carries nothing.
-- Queries are answered through a quorum by default (D384).
+  `TlsLinks` with mutual TLS 1.3 (hybrid post-quantum `X25519MLKEM768` with
+  classical fallback and CRL hot-reload; D351, D392), plus opt-in RDMA queue
+  pairs (`RdmaMode`, dynamic `libibverbs` loading with traffic-class framing
+  and automatic TCP hand-over; off by default per D591). Over TCP and TLS a
+  link begins with a hello each way that says the cluster, node, versions of
+  the peer protocol (see [WIRE.md](WIRE.md)), and how its node places keys; a
+  link whose ends share no version or place keys otherwise carries nothing.
+- Queries are answered through a quorum by default, or under bounded backup
+  leases when configured (D382, D384).
 
 ## The gateway: `zero-rs-gateway`
 
@@ -293,25 +342,38 @@ Each one plugs into an interface that is already there: a check slot, an
   groups of replicas over a simulated network, with partitions, crashes,
   lost disks and damaged snapshot chunks, and holds every replica's log and
   every snapshot to the log the group committed (D374).
-- **`fuzz/`** holds twelve fuzz targets, for the protocol parsers, the log's
-  records, and the files of snapshots, blobs and views, in a workspace of
-  its own (D459).
-- **`zero-rs-testkit`** holds the sample ledger application, a log in
-  memory and checks that any `Log`, snapshot store or view store must pass.
-- **`zero-rs-bench`** measures latency and throughput, and runs a sample
-  server to try clients against.
+- **`fuzz/`** (`zero-rs-fuzz`) holds 39 fuzz targets, covering the protocol
+  parsers, wire frames, WAL records and envelopes, superblocks, state-store runs
+  and manifests, archive segments and manifests, placement tables, RDMA
+  frames, and snapshot, blob and view files, in a workspace of its own (D459).
+- **`zero-rs-testkit`** holds the sample ledger and table applications, logs and
+  stores in memory, and contract suites that any `Log`, snapshot store or view
+  store must pass.
+- **`zero-rs-bench`** (`zr-bench`) measures latency, throughput, allocations,
+  held connections, archive manifests, and software RDMA, and runs a sample
+  server or multi-node cluster; `zero-rs-client` also ships the operator CLIs
+  `zr-ctl` and `zr-members` (see [OPERATIONS.md](OPERATIONS.md)).
 
 ## The repository
 
 ```
-crates/     core base io wal store blob engine cluster runtime gateway
-            transport wire client server sim testkit zero-rs (the facade)
+crates/     core base io wal state store archive blob engine cluster runtime
+            gateway transport wire client server sim testkit zero-rs (the facade)
 protocols/  http h1 web hcodec h2 h3 mqtt smtp jmap
 ext/        auth tenancy seal sinks
-bench/      benchmarks and the sample server
-fuzz/       fuzz targets, a workspace of its own
-docs/       this file, GUARANTEES.md, DECISIONS.md, BENCHMARKS.md
+bench/      zero-rs-bench: benchmarks and sample server/cluster runner
+fuzz/       zero-rs-fuzz: 39 fuzz targets, in a workspace of its own
+docs/       ARCHITECTURE.md (this file), API.md, ARCHIVE.md, BENCHMARKS.md,
+            COMPARISON.md, DECISIONS.md, ERASURE.md, FORMATS.md, GUARANTEES.md,
+            OPERATIONS.md, PLACEMENT.md, PROTOCOLS.md, RELEASING.md, SIZING.md,
+            STATE_STORE.md, TUNING.md, WIRE.md, and api-baseline-v0.3.1.json
 ```
 
-Packages are named `zero-rs-<name>`. The facade, `zero-rs`, re-exports each
-of them as a module, behind features.
+Published library packages are named `zero-rs-<name>` (plus the facade crate
+`zero-rs`; `zero-rs-bench` and `zero-rs-fuzz` are internal `publish = false`
+packages). The facade `zero-rs` re-exports `core`, `runtime`, `engine`, `io`,
+`wal`, `store`, `blob`, and `base` by default and `server`, `gateway`,
+`transport`, `http` (`h1`, `h2`, `h3`, `web`), `wire`, `mqtt`, `smtp`,
+`client`, `jmap`, `auth`, `tenancy`, `seal`, `sinks`, `sim`, and `testkit`
+behind feature flags; applications needing `zero-rs-cluster`, `zero-rs-state`,
+`zero-rs-archive`, or `zero-rs-hcodec` directly depend on those crates.

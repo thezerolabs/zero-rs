@@ -69,6 +69,55 @@ def publishable_crates(root):
     return sorted(set(crates))
 
 
+def all_workspace_crates(root):
+    text = open(os.path.join(root, "Cargo.toml"), encoding="utf-8").read()
+    ws = re.search(r"^\[workspace\]\n(.*?)(?=^\[|\Z)", text, re.S | re.M)
+    if not ws:
+        return []
+    members_match = re.search(r"^members\s*=\s*\[(.*?)\]", ws.group(1), re.S | re.M)
+    patterns = re.findall(r'"([^"]+)"', members_match.group(1)) if members_match else []
+    crates = []
+    for pat in patterns + ["fuzz"]:
+        for member_dir in sorted(glob.glob(os.path.join(root, pat))):
+            manifest = os.path.join(member_dir, "Cargo.toml")
+            if not os.path.isfile(manifest):
+                continue
+            mtext = open(manifest, encoding="utf-8").read()
+            pkg = re.search(r"^\[package\]\n(.*?)(?=^\[|\Z)", mtext, re.S | re.M)
+            if not pkg:
+                continue
+            name = re.search(r'^name\s*=\s*"([^"]+)"', pkg.group(1), re.M)
+            if name:
+                crates.append(name.group(1))
+    return sorted(set(crates))
+
+
+def architecture_problems(root):
+    arch_path = os.path.join(root, "docs", "ARCHITECTURE.md")
+    if not os.path.isfile(arch_path):
+        return []
+    arch_text = open(arch_path, encoding="utf-8").read()
+    found = []
+    for crate in all_workspace_crates(root):
+        short = crate[len("zero-rs-") :] if crate.startswith("zero-rs-") else crate
+        if crate not in arch_text and not re.search(rf"\b{re.escape(short)}\b", arch_text):
+            found.append(f"docs/ARCHITECTURE.md does not name workspace crate `{crate}`")
+    docs_dir = os.path.join(root, "docs")
+    if os.path.isdir(docs_dir):
+        for entry in sorted(os.listdir(docs_dir)):
+            if entry.endswith(".md") and entry != "ARCHITECTURE.md":
+                if entry not in arch_text:
+                    found.append(f"docs/ARCHITECTURE.md does not name `docs/{entry}`")
+    fuzz_dir = os.path.join(root, "fuzz", "fuzz_targets")
+    if os.path.isdir(fuzz_dir):
+        fuzz_count = len([f for f in os.listdir(fuzz_dir) if f.endswith(".rs")])
+        if f"{fuzz_count} fuzz targets" not in arch_text:
+            found.append(
+                f"docs/ARCHITECTURE.md does not state the current `{fuzz_count} fuzz targets` count"
+            )
+    return found
+
+
 def security_problems(root):
     sec_path = os.path.join(root, "SECURITY.md")
     if not os.path.isfile(sec_path):
@@ -225,6 +274,7 @@ def problems(root, require_fresh_bench=False):
     found.extend(durable_row_problems(text))
     found.extend(performance_section_problems(root, text, version, require_fresh_bench))
     found.extend(security_problems(root))
+    found.extend(architecture_problems(root))
     return found
 
 
