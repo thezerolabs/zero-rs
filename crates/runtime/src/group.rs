@@ -979,8 +979,14 @@ fn format_with_area(
     let log_err = |error: LogError| RuntimeError::Log { partition, error };
     area.check()
         .map_err(|why| RuntimeError::Config(format!("partition {partition}: {why}")))?;
+    if BatchStore::formatted(&*dirs.meta).map_err(io)? {
+        return Err(io(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "the superblock is already formatted",
+        )));
+    }
     let area_bytes = area.to_arc();
-    if group.uses_segments() {
+    let format_res = if group.uses_segments() {
         let log_dir = if group.segment.direct_io {
             dirs.log.direct().unwrap_or_else(|_| dirs.log.clone())
         } else {
@@ -993,11 +999,13 @@ fn format_with_area(
             .segment_config()
             .validate(shape)
             .map_err(|e| RuntimeError::Config(format!("partition {partition}: {e}")))?;
-        SegmentStore::format(&*dirs.log, dirs.meta.clone(), group.cluster_id, partition)
-            .map_err(io)?;
+        SegmentStore::format(&*dirs.log, dirs.meta.clone(), group.cluster_id, partition).map_err(io)
     } else {
-        BatchStore::format(&*dirs.log, dirs.meta.clone(), group.cluster_id, partition)
-            .map_err(io)?;
+        BatchStore::format(&*dirs.log, dirs.meta.clone(), group.cluster_id, partition).map_err(io)
+    };
+    if let Err(err) = format_res {
+        let _ = clear_superblock_files(&*dirs.meta);
+        return Err(err);
     }
     let write_res = (|| -> Result<(), RuntimeError> {
         let mut sb = Superblock::open_with_area(dirs.meta.clone()).map_err(log_err)?;
@@ -10755,6 +10763,10 @@ enum SlotInit<A: App, H: Hooks<A>> {
         retired: Option<(GroupArea, bool)>,
         spawn: SpawnPartFn<A>,
     },
+    Failed {
+        tx: mpsc::Sender<Request<A>>,
+        reason: String,
+    },
 }
 
 enum SlotState<A: App> {
@@ -10767,6 +10779,9 @@ enum SlotState<A: App> {
         disk: Arc<DiskQueue>,
     },
     SpawnFailed,
+    BootFailed {
+        reason: String,
+    },
 }
 
 struct SlotControl<A: App> {
@@ -10800,6 +10815,15 @@ impl<A: App> SlotControl<A> {
             state: Mutex::new(SlotState::NeverStarted { rx, spawn }),
             has_boot_retired: AtomicBool::new(has_retired),
             boot_retired: Mutex::new(retired),
+        }
+    }
+
+    fn boot_failed(reason: String) -> Self {
+        SlotControl {
+            op_lock: Mutex::new(()),
+            state: Mutex::new(SlotState::BootFailed { reason }),
+            has_boot_retired: AtomicBool::new(false),
+            boot_retired: Mutex::new(None),
         }
     }
 
@@ -11875,6 +11899,11 @@ impl<A: App> GroupControl<A> {
                     "partition {partition} thread failed to spawn earlier"
                 )));
             }
+            SlotState::BootFailed { reason } => {
+                return Err(RuntimeError::Config(format!(
+                    "partition {partition} failed to start at boot: {reason}"
+                )));
+            }
         };
         let dirs = lock(&self.storage).replica(partition)?;
         let prepared = match prepared {
@@ -12336,6 +12365,11 @@ impl<A: App> GroupControl<A> {
                     "partition {partition} thread failed to spawn earlier"
                 )));
             }
+            SlotState::BootFailed { reason } => {
+                return Err(RuntimeError::Config(format!(
+                    "partition {partition} failed to start at boot: {reason}"
+                )));
+            }
             SlotState::Started { inbox, disk } => (inbox.clone(), disk.clone()),
         };
         let (inbox, disk) = started;
@@ -12408,6 +12442,12 @@ impl<A: App> GroupControl<A> {
                     "partition {partition} thread failed to spawn earlier"
                 )));
             }
+            SlotState::BootFailed { reason } => {
+                return Err(RuntimeError::Config(format!(
+                    "partition {partition} failed to start at boot and cannot be forgotten while \
+                     the runtime runs: {reason}"
+                )));
+            }
             SlotState::Started { inbox, .. } => {
                 match inbox.phase() {
                     PHASE_RUNNING | PHASE_RETIRING => {
@@ -12469,7 +12509,9 @@ impl<A: App> GroupControl<A> {
         };
         match &*lock(&slot.state) {
             SlotState::Started { inbox, .. } => inbox.phase() == PHASE_RUNNING,
-            SlotState::NeverStarted { .. } | SlotState::SpawnFailed => false,
+            SlotState::NeverStarted { .. }
+            | SlotState::SpawnFailed
+            | SlotState::BootFailed { .. } => false,
         }
     }
 
@@ -12480,7 +12522,7 @@ impl<A: App> GroupControl<A> {
         match &*lock(&slot.state) {
             SlotState::NeverStarted { .. } => slot.has_boot_retired.load(Ordering::Acquire),
             SlotState::Started { inbox, .. } => inbox.has_retired(),
-            SlotState::SpawnFailed => false,
+            SlotState::SpawnFailed | SlotState::BootFailed { .. } => false,
         }
     }
 
@@ -12557,6 +12599,9 @@ impl<A: App> GroupControl<A> {
                     "partition {partition} thread failed to spawn earlier"
                 )));
             }
+            SlotState::BootFailed { reason } => {
+                return Err(MembershipError::Failed(reason.clone()));
+            }
             SlotState::Started { inbox, .. } => Some(inbox.clone()),
         };
         if let Some(inbox) = &started_inbox {
@@ -12618,23 +12663,22 @@ impl<A: App> GroupControl<A> {
         let dirs = lock(&self.storage)
             .replica(partition)
             .map_err(|e| MembershipError::Failed(e.to_string()))?;
+        if is_recoverable_half_format(partition, &dirs)
+            .map_err(|e| MembershipError::Failed(e.to_string()))?
+        {
+            clear_superblock_files(&*dirs.meta)
+                .map_err(|e| MembershipError::Failed(e.to_string()))?;
+            let _ = remove_learner_move(&*dirs.meta);
+        }
         let existing_disk =
             read_disk_area(partition, &dirs).map_err(|e| MembershipError::Failed(e.to_string()))?;
         let existing_area = match existing_disk {
             None => None,
             Some(None) => {
-                if is_recoverable_half_format(partition, &dirs)
-                    .map_err(|e| MembershipError::Failed(e.to_string()))?
-                {
-                    clear_superblock_files(&*dirs.meta)
-                        .map_err(|e| MembershipError::Failed(e.to_string()))?;
-                    None
-                } else {
-                    return Err(MembershipError::Invalid(format!(
-                        "partition {partition} already holds a formatted replica without a group \
-                         area"
-                    )));
-                }
+                return Err(MembershipError::Invalid(format!(
+                    "partition {partition} already holds a formatted replica without a group \
+                     area"
+                )));
             }
             Some(Some(area)) => Some(area),
         };
@@ -12790,6 +12834,9 @@ impl<A: App> GroupControl<A> {
                     "partition {partition} thread failed to spawn earlier"
                 )));
             }
+            SlotState::BootFailed { reason } => {
+                return Err(MembershipError::Failed(reason.clone()));
+            }
             _ => return Err(MembershipError::NotHeld(partition)),
         };
         let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
@@ -12826,6 +12873,9 @@ impl<A: App> GroupControl<A> {
                     "partition {partition} thread failed to spawn earlier"
                 )));
             }
+            SlotState::BootFailed { reason } => {
+                return Err(MembershipError::Failed(reason.clone()));
+            }
             _ => return Err(MembershipError::NotHeld(partition)),
         };
         let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
@@ -12857,6 +12907,9 @@ impl<A: App> GroupControl<A> {
                 return Err(MembershipError::Failed(format!(
                     "partition {partition} thread failed to spawn earlier"
                 )));
+            }
+            SlotState::BootFailed { reason } => {
+                return Err(MembershipError::Failed(reason.clone()));
             }
             SlotState::Started { inbox, .. } => Some(inbox.clone()),
         };
@@ -12992,6 +13045,9 @@ impl<A: App> GroupControl<A> {
                     "partition {partition} thread failed to spawn earlier"
                 )));
             }
+            SlotState::BootFailed { reason } => {
+                return Err(MembershipError::Failed(reason.clone()));
+            }
             SlotState::Started { inbox, .. } => {
                 Self::wait_while_retiring(inbox);
                 match inbox.phase() {
@@ -13121,6 +13177,9 @@ impl<A: App> GroupControl<A> {
                     "partition {partition} thread failed to spawn earlier"
                 )));
             }
+            SlotState::BootFailed { reason } => {
+                return Err(MembershipError::Failed(reason.clone()));
+            }
             SlotState::Started { inbox, .. } => Some(inbox.clone()),
         };
         if let Some(inbox) = &started_inbox {
@@ -13166,19 +13225,15 @@ impl<A: App> GroupControl<A> {
         let dirs = lock(&self.storage)
             .replica(partition)
             .map_err(|e| MembershipError::Failed(e.to_string()))?;
+        if is_recoverable_half_format(partition, &dirs)
+            .map_err(|e| MembershipError::Failed(e.to_string()))?
+        {
+            clear_superblock_files(&*dirs.meta)
+                .map_err(|e| MembershipError::Failed(e.to_string()))?;
+            let _ = remove_learner_move(&*dirs.meta);
+        }
         let existing_disk =
             read_disk_area(partition, &dirs).map_err(|e| MembershipError::Failed(e.to_string()))?;
-        let existing_disk = match existing_disk {
-            Some(None)
-                if is_recoverable_half_format(partition, &dirs)
-                    .map_err(|e| MembershipError::Failed(e.to_string()))? =>
-            {
-                clear_superblock_files(&*dirs.meta)
-                    .map_err(|e| MembershipError::Failed(e.to_string()))?;
-                None
-            }
-            other => other,
-        };
         match existing_disk {
             Some(Some(area))
                 if area.role == MemberRole::Member
@@ -13251,6 +13306,9 @@ impl<A: App> GroupControl<A> {
         };
         let inbox = match &*lock(&slot.state) {
             SlotState::Started { inbox, .. } => inbox.clone(),
+            SlotState::BootFailed { reason } => {
+                return Err(Refusal::new(RefusalCode::Stopped, reason.clone()));
+            }
             SlotState::NeverStarted { .. } | SlotState::SpawnFailed => return Err(no_replica()),
         };
         let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
@@ -13316,6 +13374,9 @@ impl<A: App> GroupControl<A> {
                     "partition {partition} thread failed to spawn earlier"
                 )));
             }
+            SlotState::BootFailed { reason } => {
+                return Err(MembershipError::Failed(reason.clone()));
+            }
             _ => return Err(MembershipError::NotHeld(partition)),
         }
         let Some(ref worker) = self.archive_worker else {
@@ -13346,6 +13407,9 @@ impl<A: App> GroupControl<A> {
                 return Err(MembershipError::Failed(format!(
                     "partition {partition} thread failed to spawn earlier"
                 )));
+            }
+            SlotState::BootFailed { reason } => {
+                return Err(MembershipError::Failed(reason.clone()));
             }
             _ => return Err(MembershipError::NotHeld(partition)),
         }
@@ -13417,6 +13481,9 @@ impl<A: App> GroupControl<A> {
                     "partition {partition} thread failed to spawn earlier"
                 )));
             }
+            SlotState::BootFailed { reason } => {
+                return Err(MembershipError::Failed(reason.clone()));
+            }
             _ => return Err(MembershipError::NotHeld(partition)),
         };
         let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
@@ -13450,6 +13517,9 @@ impl<A: App> GroupControl<A> {
                 return Err(MembershipError::Failed(format!(
                     "partition {partition} thread failed to spawn earlier"
                 )));
+            }
+            SlotState::BootFailed { reason } => {
+                return Err(MembershipError::Failed(reason.clone()));
             }
             _ => return Err(MembershipError::NotHeld(partition)),
         };
@@ -14491,20 +14561,46 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 partition,
                 error: LogError::Io(e),
             };
+            if is_recoverable_half_format(partition, &dirs)? {
+                clear_superblock_files(&*dirs.meta).map_err(io_err)?;
+                let _ = remove_learner_move(&*dirs.meta);
+            }
             if !BatchStore::formatted(&*dirs.meta).map_err(io_err)? {
                 let has_log = dir_has_files(&*dirs.log).map_err(io_err)?;
-                let has_snaps = match &dirs.snapshots {
-                    Some(dir) => !FileSnapshotStore::open(dir.clone(), dirs.keep_snapshots)?
-                        .held()
-                        .is_empty(),
-                    None => false,
+                let snap_check = match &dirs.snapshots {
+                    Some(dir) => FileSnapshotStore::open(dir.clone(), dirs.keep_snapshots)
+                        .map(|s| !s.held().is_empty()),
+                    None => Ok(false),
                 };
-                if has_log || has_snaps {
-                    return Err(RuntimeError::Config(format!(
-                        "partition {partition} holds data without a superblock; cannot start \
-                         without a formation list"
-                    )));
+                match snap_check {
+                    Err(err) => {
+                        any_has_data = true;
+                        let (tx, _rx) = make_empty_slot(cfg.request_queue);
+                        slot_inits.push(SlotInit::Failed {
+                            tx,
+                            reason: format!(
+                                "partition {partition} holds unreadable snapshots without a \
+                                 superblock: {err}"
+                            ),
+                        });
+                        continue;
+                    }
+                    Ok(has_snaps) if has_log || has_snaps => {
+                        any_has_data = true;
+                        let (tx, _rx) = make_empty_slot(cfg.request_queue);
+                        slot_inits.push(SlotInit::Failed {
+                            tx,
+                            reason: format!(
+                                "partition {partition} holds data without a superblock; cannot \
+                                 start without a formation list"
+                            ),
+                        });
+                        continue;
+                    }
+                    Ok(_) => {}
                 }
+                let _ = clear_superblock_files(&*dirs.meta);
+                let _ = remove_learner_move(&*dirs.meta);
                 if let Some(ref p) = pins {
                     p.set_active(partition, false);
                 }
@@ -14516,6 +14612,38 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                     retired: None,
                     spawn,
                 });
+                continue;
+            }
+            let sb_report = verify_superblock(&*dirs.meta).map_err(io_err)?;
+            let isolate_reason = match sb_report.active {
+                None => {
+                    let detail = sb_report
+                        .findings
+                        .first()
+                        .map(|f| f.detail.as_str())
+                        .unwrap_or("no whole superblock copy");
+                    Some(format!(
+                        "partition {partition} has no whole superblock copy ({detail}); cannot \
+                         discover membership without a formation list"
+                    ))
+                }
+                Some((slot, _, _, _))
+                    if matches!(
+                        sb_report.copies[slot],
+                        CopyStatus::Whole { area_len: 0, .. }
+                    ) =>
+                {
+                    Some(format!(
+                        "partition {partition} superblock carries no group area; cannot discover \
+                         membership without a formation list"
+                    ))
+                }
+                Some(_) => None,
+            };
+            if let Some(reason) = isolate_reason {
+                any_has_data = true;
+                let (tx, _rx) = make_empty_slot(cfg.request_queue);
+                slot_inits.push(SlotInit::Failed { tx, reason });
                 continue;
             }
         }
@@ -14575,10 +14703,16 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             boot_area,
         } = active_boot;
         if discover_only && boot_area.is_none() {
-            return Err(RuntimeError::Config(format!(
-                "partition {partition} superblock carries no group area; cannot discover \
-                 membership without a formation list"
-            )));
+            any_has_data = true;
+            let (tx, _rx) = make_empty_slot(cfg.request_queue);
+            slot_inits.push(SlotInit::Failed {
+                tx,
+                reason: format!(
+                    "partition {partition} superblock carries no group area; cannot discover \
+                     membership without a formation list"
+                ),
+            });
+            continue;
         }
         if let Some(area) = &boot_area {
             address_book.seed_from_record(partition, &area.record);
@@ -15193,6 +15327,12 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 let part = make_slot(tx, true);
                 let retired_area = retired.map(|(area, _)| area);
                 slot_controls.push(SlotControl::never_started(rx, spawn, retired_area));
+                parts.push(part);
+            }
+            SlotInit::Failed { tx, reason } => {
+                let part = make_slot(tx, false);
+                part.report_stop(reason.clone());
+                slot_controls.push(SlotControl::boot_failed(reason));
                 parts.push(part);
             }
         }

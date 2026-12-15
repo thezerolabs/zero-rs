@@ -1879,3 +1879,483 @@ fn single_member_blob_group_with_skipped_pin_or_leftover_sync_mark_boots_whole_a
     rt1.shutdown();
     rt0.shutdown();
 }
+
+#[test]
+fn join_and_new_group_sync_stops_recover_on_fleet_node_restart() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use zr_io::{Dir, DirLock, File, IoBuf, Pending, Ready, SimClock, SimDisk};
+
+    struct SyncStopControl {
+        disk: SimDisk,
+        armed: AtomicBool,
+        stopped: AtomicBool,
+        syncs: AtomicUsize,
+        limit: AtomicUsize,
+    }
+
+    impl SyncStopControl {
+        fn new(disk: SimDisk) -> Self {
+            Self {
+                disk,
+                armed: AtomicBool::new(false),
+                stopped: AtomicBool::new(false),
+                syncs: AtomicUsize::new(0),
+                limit: AtomicUsize::new(0),
+            }
+        }
+
+        fn arm(&self, limit: usize) {
+            self.syncs.store(0, Ordering::SeqCst);
+            self.limit.store(limit, Ordering::SeqCst);
+            self.stopped.store(false, Ordering::SeqCst);
+            self.armed.store(true, Ordering::SeqCst);
+        }
+
+        fn disarm(&self) {
+            self.armed.store(false, Ordering::SeqCst);
+            self.stopped.store(false, Ordering::SeqCst);
+        }
+
+        fn check_open(&self) -> io::Result<()> {
+            if self.stopped.load(Ordering::SeqCst) {
+                return Err(io::Error::other("simulated stop after sync"));
+            }
+            Ok(())
+        }
+
+        fn before_sync(&self) -> io::Result<()> {
+            self.check_open()?;
+            if self.armed.load(Ordering::SeqCst) && self.limit.load(Ordering::SeqCst) == 0 {
+                self.stopped.store(true, Ordering::SeqCst);
+                self.disk.crash();
+                return Err(io::Error::other("simulated crash before first sync"));
+            }
+            Ok(())
+        }
+
+        fn after_sync(&self) -> io::Result<()> {
+            if !self.armed.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            let done = self.syncs.fetch_add(1, Ordering::SeqCst) + 1;
+            let limit = self.limit.load(Ordering::SeqCst);
+            if done >= limit {
+                self.stopped.store(true, Ordering::SeqCst);
+                self.disk.crash();
+                return Err(io::Error::other(format!(
+                    "simulated crash after sync {done}"
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    struct SyncStopDir {
+        inner: Arc<dyn Dir>,
+        ctl: Arc<SyncStopControl>,
+    }
+
+    struct SyncStopFile {
+        inner: Box<dyn File>,
+        ctl: Arc<SyncStopControl>,
+    }
+
+    impl File for SyncStopFile {
+        fn len(&self) -> io::Result<u64> {
+            self.ctl.check_open()?;
+            self.inner.len()
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            self.ctl.check_open()?;
+            self.inner.read_at(offset, buf)
+        }
+
+        fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+            self.ctl.check_open()?;
+            self.inner.write_at(offset, data)
+        }
+
+        fn sync(&mut self) -> io::Result<()> {
+            self.ctl.before_sync()?;
+            self.inner.sync()?;
+            self.ctl.after_sync()
+        }
+
+        fn set_len(&mut self, len: u64) -> io::Result<()> {
+            self.ctl.check_open()?;
+            self.inner.set_len(len)
+        }
+
+        fn begin_write_sync(&mut self, offset: u64, buf: IoBuf) -> io::Result<()> {
+            self.ctl.before_sync()?;
+            self.inner.begin_write_sync(offset, buf)
+        }
+
+        fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
+            let (buf, res) = self.inner.poll_write_sync()?;
+            let out = match res {
+                Ok(()) => self.ctl.after_sync(),
+                Err(e) => Err(e),
+            };
+            Some((buf, out))
+        }
+
+        fn write_unit(&self) -> usize {
+            self.inner.write_unit()
+        }
+    }
+
+    impl Dir for SyncStopDir {
+        fn list(&self) -> io::Result<Vec<String>> {
+            self.ctl.check_open()?;
+            self.inner.list()
+        }
+
+        fn exists(&self, name: &str) -> io::Result<bool> {
+            self.ctl.check_open()?;
+            self.inner.exists(name)
+        }
+
+        fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+            self.ctl.check_open()?;
+            Ok(Box::new(SyncStopFile {
+                inner: self.inner.open(name)?,
+                ctl: self.ctl.clone(),
+            }))
+        }
+
+        fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+            self.ctl.check_open()?;
+            Ok(Box::new(SyncStopFile {
+                inner: self.inner.create(name)?,
+                ctl: self.ctl.clone(),
+            }))
+        }
+
+        fn remove(&self, name: &str) -> io::Result<()> {
+            self.ctl.check_open()?;
+            self.inner.remove(name)
+        }
+
+        fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+            self.ctl.check_open()?;
+            self.inner.rename(from, to)
+        }
+
+        fn sync(&self) -> io::Result<()> {
+            self.ctl.before_sync()?;
+            self.inner.sync()?;
+            self.ctl.after_sync()
+        }
+
+        fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+            self.ctl.check_open()?;
+            Ok(Arc::new(SyncStopDir {
+                inner: self.inner.subdir(name)?,
+                ctl: self.ctl.clone(),
+            }))
+        }
+
+        fn open_subdir(&self, name: &str) -> io::Result<Option<Arc<dyn Dir>>> {
+            self.ctl.check_open()?;
+            Ok(self.inner.open_subdir(name)?.map(|inner| {
+                Arc::new(SyncStopDir {
+                    inner,
+                    ctl: self.ctl.clone(),
+                }) as Arc<dyn Dir>
+            }))
+        }
+
+        fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+            if let Err(e) = self.ctl.before_sync() {
+                return Box::new(Ready(Some(Err(e))));
+            }
+            let mut p = self.inner.begin_prepare(name, len);
+            let res = loop {
+                if let Some(r) = p.poll() {
+                    break r;
+                }
+                p.wait(Duration::from_millis(1));
+            };
+            Box::new(Ready(Some(res.and_then(|()| self.ctl.after_sync()))))
+        }
+
+        fn lock(&self, name: &str) -> io::Result<Option<DirLock>> {
+            self.inner.lock(name)
+        }
+
+        fn lock_anywhere(&self, name: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+            self.inner.lock_anywhere(name)
+        }
+
+        fn write_unit(&self) -> usize {
+            self.inner.write_unit()
+        }
+    }
+
+    let cluster_id = 20801;
+    let other_addr: SocketAddr = "127.0.0.1:29999".parse().unwrap();
+    let incoming = zr_cluster::GroupRecord::formation(
+        Members::from_vec(vec![peer_member(0, 0, other_addr)]).unwrap(),
+    );
+    let move_for = LearnerMove {
+        replace: Some((0, 0)),
+    };
+
+    // 1. Run `join` on a `GroupConfig::node` runtime over a `Dir` that stops
+    //    after each sync in turn (`limit = 0, 1, 2, ...`).
+    for (join_stops, limit) in (0..64usize).enumerate() {
+        let clock = SimClock::new(1_000_000_000);
+        let disk = SimDisk::new(208 + limit as u64, clock);
+        let ctl = Arc::new(SyncStopControl::new(disk.clone()));
+        let wrapped: Arc<dyn Dir> = Arc::new(SyncStopDir {
+            inner: disk.dir("node1"),
+            ctl: ctl.clone(),
+        });
+
+        let l1 = bind_ephemeral();
+        let addr1 = l1.local_addr().unwrap();
+        let links1 = Arc::new(TcpLinks::listen(1, l1, LinkConfig::default()).unwrap());
+        let mut cfg1 = GroupConfig::node(cluster_id, 1, SEED).with_peer_address(addr1.to_string());
+        cfg1.tune = quick;
+        let rt1 = Runtime::builder(Ledger)
+            .partitions(1)
+            .storage(DirStorage::new(wrapped).segment_size(64 << 10))
+            .group(cfg1, links1)
+            .start()
+            .expect("empty fleet node must start");
+
+        ctl.arm(limit);
+        let res = rt1.join(0, incoming.clone(), move_for);
+        ctl.disarm();
+        rt1.shutdown();
+
+        if res.is_ok() {
+            assert!(
+                join_stops >= 5,
+                "expected multiple sync stops before join completed, got {join_stops}"
+            );
+            break;
+        }
+
+        // Start a brand-new `GroupConfig::node` runtime on the exact same directories.
+        let l2 = bind_ephemeral();
+        let addr2 = l2.local_addr().unwrap();
+        let links2 = Arc::new(TcpLinks::listen(1, l2, LinkConfig::default()).unwrap());
+        let mut cfg2 = GroupConfig::node(cluster_id, 1, SEED).with_peer_address(addr2.to_string());
+        cfg2.tune = quick;
+        let rt2 = Runtime::builder(Ledger)
+            .partitions(1)
+            .storage(DirStorage::new(disk.dir("node1")).segment_size(64 << 10))
+            .group(cfg2, links2)
+            .start()
+            .unwrap_or_else(|e| {
+                panic!("fleet node restart after join sync stop {limit} failed: {e}")
+            });
+
+        let state = rt2.members(0).expect("members(0)").state;
+        match &state {
+            PartitionSlotState::Empty => {}
+            PartitionSlotState::Active(active) => {
+                assert_eq!(
+                    active.info.role,
+                    MemberRole::Learner,
+                    "join sync stop {limit}: active slot must be a learner, got {active:?}"
+                );
+            }
+            other => panic!("join sync stop {limit}: unexpected slot state {other:?}"),
+        }
+
+        let repeated = rt2
+            .join(0, incoming.clone(), move_for)
+            .unwrap_or_else(|e| panic!("repeated join after sync stop {limit} failed: {e}"));
+        assert_eq!(repeated.move_for, move_for);
+        match rt2
+            .members(0)
+            .expect("members(0) after repeated join")
+            .state
+        {
+            PartitionSlotState::Active(active) => {
+                assert_eq!(active.info.role, MemberRole::Learner);
+            }
+            other => panic!("expected learner after repeated join at {limit}, got {other:?}"),
+        }
+        rt2.shutdown();
+    }
+
+    // 2. Run `new_group` on a `GroupConfig::node` runtime over a `Dir` that
+    //    stops after each sync in turn (`limit = 0, 1, 2, ...`).
+    for (ng_stops, limit) in (0..64usize).enumerate() {
+        let clock = SimClock::new(1_000_000_000);
+        let disk = SimDisk::new(1208 + limit as u64, clock);
+        let ctl = Arc::new(SyncStopControl::new(disk.clone()));
+        let wrapped: Arc<dyn Dir> = Arc::new(SyncStopDir {
+            inner: disk.dir("node1"),
+            ctl: ctl.clone(),
+        });
+
+        let l1 = bind_ephemeral();
+        let addr1 = l1.local_addr().unwrap();
+        let links1 = Arc::new(TcpLinks::listen(1, l1, LinkConfig::default()).unwrap());
+        let mut cfg1 = GroupConfig::node(cluster_id, 1, SEED).with_peer_address(addr1.to_string());
+        cfg1.tune = quick;
+        let rt1 = Runtime::builder(Ledger)
+            .partitions(1)
+            .storage(DirStorage::new(wrapped).segment_size(64 << 10))
+            .group(cfg1, links1)
+            .start()
+            .expect("empty fleet node must start");
+
+        let members1 = Members::from_vec(vec![peer_member(1, 0, addr1)]).unwrap();
+        ctl.arm(limit);
+        let res = rt1.new_group(0, members1.clone());
+        ctl.disarm();
+        rt1.shutdown();
+
+        if res.is_ok() {
+            assert!(
+                ng_stops >= 4,
+                "expected multiple sync stops before new_group completed, got {ng_stops}"
+            );
+            break;
+        }
+
+        let l2 = rebind(addr1);
+        let links2 = Arc::new(TcpLinks::listen(1, l2, LinkConfig::default()).unwrap());
+        let mut cfg2 = GroupConfig::node(cluster_id, 1, SEED).with_peer_address(addr1.to_string());
+        cfg2.tune = quick;
+        let rt2 = Runtime::builder(Ledger)
+            .partitions(1)
+            .storage(DirStorage::new(disk.dir("node1")).segment_size(64 << 10))
+            .group(cfg2, links2)
+            .start()
+            .unwrap_or_else(|e| {
+                panic!("fleet node restart after new_group sync stop {limit} failed: {e}")
+            });
+
+        let state = rt2.members(0).expect("members(0)").state;
+        match state {
+            PartitionSlotState::Empty => {
+                // Half-format was cleared back to empty: a join on this slot must succeed!
+                let joined = rt2.join(0, incoming.clone(), move_for).unwrap_or_else(|e| {
+                    panic!("join after new_group half-format stop {limit} failed: {e}")
+                });
+                assert!(!joined.already_learner);
+            }
+            PartitionSlotState::Active(active) => {
+                assert_eq!(active.info.role, MemberRole::Member);
+                let repeated = rt2.new_group(0, members1).unwrap_or_else(|e| {
+                    panic!("repeated new_group after sync stop {limit} failed: {e}")
+                });
+                assert!(repeated.already_formed);
+            }
+            other => panic!("new_group sync stop {limit}: unexpected slot state {other:?}"),
+        }
+        rt2.shutdown();
+    }
+}
+
+#[test]
+fn damaged_superblock_on_one_partition_lets_other_partitions_start_on_fleet_node() {
+    let cluster_id = 20802;
+    let root = TempDir::new("damaged-sb-fleet-208");
+    let data = root.sub("node0");
+
+    let l0 = bind_ephemeral();
+    let addr0 = l0.local_addr().unwrap();
+    let links0 = Arc::new(TcpLinks::listen(0, l0, LinkConfig::default()).unwrap());
+    let mut cfg0 = GroupConfig::node(cluster_id, 0, SEED).with_peer_address(addr0.to_string());
+    cfg0.tune = quick;
+    let rt0 = Runtime::builder(Ledger)
+        .partitions(2)
+        .storage(DirStorage::open(&data).unwrap())
+        .group(cfg0, links0)
+        .start()
+        .unwrap();
+
+    let members0 = Members::from_vec(vec![peer_member(0, 0, addr0)]).unwrap();
+    rt0.new_group(0, members0.clone()).unwrap();
+    rt0.new_group(1, members0).unwrap();
+
+    let key_p0 = (0..10_000u32)
+        .map(|i| format!("acct-{i}"))
+        .find(|k| rt0.handle().partition_of(k.as_bytes()) == 0)
+        .unwrap();
+    let key_p1 = (0..10_000u32)
+        .map(|i| format!("acct-{i}"))
+        .find(|k| rt0.handle().partition_of(k.as_bytes()) == 1)
+        .unwrap();
+
+    let nodes = [Some(rt0)];
+    assert_eq!(deposit(&nodes, &key_p0, 1, 40), 40);
+    assert_eq!(deposit(&nodes, &key_p1, 2, 75), 75);
+    let [Some(rt0)] = nodes else { unreachable!() };
+    rt0.shutdown();
+
+    // Corrupt both superblock copies of partition 0 while leaving partition 1 intact.
+    let rep0 = data.join("p0000").join("replica").join("meta");
+    for name in ["superblock", "superblock.1"] {
+        let path = rep0.join(name);
+        let mut bytes = std::fs::read(&path).expect("superblock copy must exist");
+        bytes[24] ^= 0xff;
+        std::fs::write(&path, &bytes).unwrap();
+    }
+
+    // Restart with `GroupConfig::node`: partition 1 must start and serve while
+    // partition 0 is isolated as stopped (and its damaged copies are not
+    // silently remade at generation 0).
+    let l1 = rebind(addr0);
+    let links1 = Arc::new(TcpLinks::listen(0, l1, LinkConfig::default()).unwrap());
+    let mut cfg1 = GroupConfig::node(cluster_id, 0, SEED).with_peer_address(addr0.to_string());
+    cfg1.tune = quick;
+    let rt1 = Runtime::builder(Ledger)
+        .partitions(2)
+        .storage(DirStorage::open(&data).unwrap())
+        .group(cfg1, links1)
+        .start()
+        .expect(
+            "fleet node must start surviving partitions when one partition has damaged superblocks",
+        );
+
+    assert!(
+        rt1.health().stopped.iter().any(|(p, _)| *p == 0),
+        "damaged partition 0 must appear in health().stopped: {:?}",
+        rt1.health().stopped
+    );
+    match answered(rt1.handle().query(key_p0.as_str(), Query::Balance)) {
+        Outcome::Refused(r) => assert_eq!(r.code, RefusalCode::Stopped),
+        other => panic!("expected Stopped refusal on damaged partition 0, got {other:?}"),
+    }
+
+    let nodes1 = [Some(rt1)];
+    assert_eq!(balance(&nodes1, &key_p1), 75);
+    assert_eq!(deposit(&nodes1, &key_p1, 3, 25), 100);
+    let [Some(rt1)] = nodes1 else { unreachable!() };
+    rt1.shutdown();
+
+    // Also remove both superblock files of partition 0 while keeping its log
+    // files ("holds data without a superblock"): partition 1 must still start.
+    for name in ["superblock", "superblock.1"] {
+        std::fs::remove_file(rep0.join(name)).unwrap();
+    }
+    let l2 = rebind(addr0);
+    let links2 = Arc::new(TcpLinks::listen(0, l2, LinkConfig::default()).unwrap());
+    let mut cfg2 = GroupConfig::node(cluster_id, 0, SEED).with_peer_address(addr0.to_string());
+    cfg2.tune = quick;
+    let rt2 = Runtime::builder(Ledger)
+        .partitions(2)
+        .storage(DirStorage::open(&data).unwrap())
+        .group(cfg2, links2)
+        .start()
+        .expect("fleet node must start surviving partitions when one partition lacks a superblock");
+    assert!(
+        rt2.health().stopped.iter().any(|(p, _)| *p == 0),
+        "superblock-less partition 0 with log files must appear in health().stopped: {:?}",
+        rt2.health().stopped
+    );
+    let nodes2 = [Some(rt2)];
+    assert_eq!(balance(&nodes2, &key_p1), 100);
+    let [Some(rt2)] = nodes2 else { unreachable!() };
+    rt2.shutdown();
+}
