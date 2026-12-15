@@ -1020,6 +1020,10 @@ impl PeerLinks for TlsLinks {
         self.links.peer(node, address);
     }
 
+    fn peer_count(&self) -> usize {
+        self.links.peer_count()
+    }
+
     fn stop(&self) {
         self.links.stop();
     }

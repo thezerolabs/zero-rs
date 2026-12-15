@@ -426,12 +426,24 @@ softirq overhead must be measured on your target network.
 
 ### File descriptors
 
-Each live client socket consumes one file descriptor on the server, plus listen
-sockets, epoll/io_uring instances, WAL/snapshot files, and replication links:
+Each live client socket consumes one file descriptor on the server (two under
+shared-memory wake descriptors), plus listen sockets, epoll/`io_uring`
+instances, `eventfd` doorbells, WAL/snapshot/view/state files, and replication
+peer links. Linux server startup enforces a strict fail-closed floor
+(`crates/server/src/open_files.rs`):
 
 ```text
-FD_server >= N_total + E + 4 * P + 1,024
+FD_required = E * (max_connections * fds_per_conn + L + 2)
+            + 32 + 8 * P + (2 + 4 * R_peers  when group links are active)
+
+FD_server   >= FD_required + 1,024   (recommended operator headroom)
 ```
+
+where `E` is `edges`, `L` is configured listeners (including any SHM Unix
+listener), `P` is partitions, and `R_peers` is remote replication peers. Leave
+at least `1,024` extra descriptors above `FD_required` in production service
+units for operator tooling, rolling certificate/CRL reloads, and background
+compactions.
 
 For single-host **loopback** testing where both ends live in separate processes
 on one host, each process needs `>= N_total + overhead`, and the kernel system
@@ -471,10 +483,11 @@ edge opens its own socket, giving an aggregate pending-accept queue of
 **`listen_backlog × E`** (for example, `512` on 4 edges at default `128`).
 Raise `net.core.somaxconn` and `net.ipv4.tcp_max_syn_backlog` to at least
 `listen_backlog` (and higher if an external proxy terminates TCP in front) so
-the kernel does not clamp the backlog below what zero-rs requests. On Linux,
-server startup also validates `/proc/self/limits` (`Max open files`) and fails
-closed if the soft descriptor limit cannot cover `edges * max_connections` plus
-runtime overhead. Use `ServerConfig::tcp_keepalive` and
+the kernel does not clamp the backlog below what zero-rs requests. On Linux, server startup also validates `/proc/self/limits` (`Max open files`)
+and fails closed if the soft descriptor limit is below `FD_required`
+(`edges * (max_connections * fds_per_conn + listeners + 2)` plus `32` base
+runtime descriptors, `8 * partitions`, and `2 + 4 * remote_peers` when
+replication group links are active). Use `ServerConfig::tcp_keepalive` and
 `ServerConfig::tcp_user_timeout` to detect dead silent peers without shortening
 application-level ping intervals.
 
