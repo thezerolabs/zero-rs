@@ -1,43 +1,55 @@
 # Formats on disk
 
 Every file zero-rs writes and reads back, with its version, the releases
-that read and write it, and where its code is. "0.2" is zero-rs 0.2.0, the
-only release so far. "This version" is what the repository holds now, after
-0.2, not released yet. The layout of each format is in the documentation of
-the code named in its row; this page does not repeat it.
+that read and write it, and where its code is. "0.2" is zero-rs 0.2.0; "0.3.1"
+is zero-rs 0.3.1 (the release that superseded 0.3.0); "This version" is the
+current 0.4.x series (0.4.0 and the development branch after it). The layout of
+each format is in the documentation of the code or subsystem guide named in its
+row; this page does not repeat it. (In-flight wire, delta-sync, and shared-memory
+handshake frame magics `ZRW1`, `ZRHI`, `ZRDS`, `ZRSHM001`, and `ZRSHMHS1` are
+transport headers rather than durable files; see [WIRE.md](WIRE.md).)
 
 ## At a glance
 
-| Format | Files | Version | 0.2 | This version | Code |
-|---|---|---|---|---|---|
-| Log segment | `NNNNNNNNNN.seg` | 1: `ZRWAL\0\0` and 1, batches `ZRB1` | writes, reads | reads, never writes | `crates/wal/src/format.rs`, layout in `crates/wal/src/lib.rs` |
-| Log segment | `NNNNNNNNNN.seg` | 2: batches `ZRB2` | refuses | reads, never writes | as above |
-| Log segment | `NNNNNNNNNN.seg` | 3: the log's secret in the header, batches `ZRB3`, sealed | refuses | reads, never writes | as above |
-| A replica's log segment | `<seq>.rseg` | 4: `ZRWAL\0\0` and 4, marks `ZRM4` | none | writes, reads; nothing uses it yet | `crates/wal/src/format.rs` (`segments`), `crates/store/src/segments.rs` |
-| Log segment | `NNNNNNNNNN.seg` (`NNNNNNNNNN.pool` while pooled) | 5: format 3 header with kind byte at offset 56 (`0` fresh `ZRB3`, `1` reused keyed at offset 44..48) | refuses | writes, reads | `crates/wal/src/format.rs`, layout in `crates/wal/src/lib.rs` |
-| Close record | `closed` | 1: `ZRWALC\0` and 1 | writes, reads | writes, reads | `crates/wal/src/format.rs` |
-| Copy of the log's end | `settle`, `settle.new` | 1: `ZRWALS\0` and 1 | none | writes, reads | `crates/wal/src/format.rs` |
-| Superblock | `superblock`, `superblock.1`, `superblock.new` | 4: `ZRSUP\0\0` and 4, one copy in each file; 1, 2 and 3 are refused | none | writes and reads 4 | `crates/wal/src/superblock.rs`, layout in [The superblock, version 4](#the-superblock-version-4) |
-| Superblock mark | `superblock.unsynced`, empty | none | none | writes, reads | `crates/wal/src/superblock.rs` |
-| A replica's batch file | `<first>.batch` | the batch in format 2, after a sector that holds its persist record | none | writes, reads | `crates/store/src/batches.rs`, `crates/wal/src/batch.rs` |
-| Snapshot file | `snap-<P>.snap`, `snap-<P>.tmp` | 1: `ZRSS` | writes, reads | writes, reads | `crates/store/src/snapshot.rs` |
-| Snapshot mark | `snap-<P>.unsynced`, empty | none | none | writes, reads | `crates/store/src/snapshot.rs` |
-| A partition's snapshot | the payload of a snapshot file | 2 and 3: `ZRSNAP\0` and the version; 3 while the partition remembers an idempotency key with its scope | writes and reads 2, refuses 3 | writes, reads both | `crates/engine/src/part.rs` |
-| Record | the payload of a log record | 1 and 2, its first byte; 2 for a command with an idempotency key and its scope | writes, reads 1 | writes, reads both | `crates/core/src/record.rs` |
-| View journal | `view-<G>.journal`, `view-<G>.journal.tmp` | 1: `ZRVJ`, records `ZRVR` | writes, reads | reads, never appends to | `crates/store/src/view.rs` |
-| View journal | as above | 2: the write unit in the header, records on units, copies `ZRVC` | refuses | writes, reads | as above |
-| View mark | `view.open`, empty | none | none | writes, reads | `crates/store/src/view.rs` |
-| View base | `view-<G>.base`, `view-<G>.base.tmp` | 1 and 2: `ZRVB` | writes and reads 1, refuses 2 | writes, reads both | `crates/store/src/view.rs` |
-| Blob file | `<name>-<length>.blob` in `00` to `ff`; `write-<id>.tmp`, `incoming.tmp` | 1: `ZRBL` | writes, reads | writes, reads | `crates/blob/src/file.rs` |
-| Staged blob | `staged-<expires>-<name>-<length>.blob` | a blob file, 1 | none | writes, reads | `crates/blob/src/file.rs` |
-| Pin mark | `pinned-<partition>.lsn`, `pinned-<partition>.tmp` | 1: `ZRPN` | none | writes, reads | `crates/blob/src/file.rs` |
-| Sweep mark | `swept.time`, `swept.tmp` | 1: `ZRSW` | none | writes, reads | `crates/blob/src/file.rs` |
-| Upload expiry mark | `expiry.time`, `expiry.tmp` | 1: `ZREX` | none | writes, reads | `crates/blob/src/file.rs` |
-| Released blob mark | `released-<until>-<name>-<length>.mark`, empty | none | none | writes, reads | `crates/blob/src/file.rs` |
-| JSON Lines export | `<name>-<number>.jsonl`, `<name>-<number>.jsonl.tmp`, `<name>.lock` | none; in this version every line ends with its `crc32c` | writes, reads its newest file's header; refuses an export this version has opened | reads both forms, writes lines with checksums | `ext/sinks/src/jsonl.rs` |
-| Sealed envelope | the sealed bytes of a fact, a reply or a snapshot | 1 and 2, its first byte; 2 binds the item's key id, partition, position, domain and (for facts and replies) routing key into the authenticated data | writes and reads 1, refuses 2 | reads 1 and 2, writes 2 | `ext/seal/src/envelope.rs` |
-| Partition count | `partitions`, `partitions.tmp` | none: the count in decimal and a line feed; then, when the directory has a routing seed, `seed siphash-1-3 ` and the seed's 16 bytes in 32 lowercase hex digits and a line feed, written with the count in one write | writes and reads the count; refuses a seed line as damage | writes, reads both; leaves a count alone as it is; refuses another routing scheme by name | `crates/runtime/src/storage.rs` |
-| Storage lock | `lock`, empty | none: held by an exclusive lock (`flock`) while a runtime's threads run | none | makes, locks | `crates/runtime/src/storage.rs` |
+| Format | Files | Version | 0.2 | 0.3.1 | This version | Code |
+|---|---|---|---|---|---|---|
+| Log segment | `NNNNNNNNNN.seg` | 1: `ZRWAL\0\0` and 1, batches `ZRB1` | writes, reads | reads, never writes | reads, never writes | `crates/wal/src/format.rs`, layout in `crates/wal/src/lib.rs` |
+| Log segment | `NNNNNNNNNN.seg` | 2: batches `ZRB2` | refuses | reads, never writes | reads, never writes | as above |
+| Log segment | `NNNNNNNNNN.seg` | 3: the log's secret in the header, batches `ZRB3` (`ZRB3seal`), sealed | refuses | reads, never writes | reads, never writes | as above |
+| A replica's log segment | `<seq>.rseg` (`<seq>.rpool` while pooled) | 4: `ZRWAL\0\0` and 4, marks `ZRM4` (`ZRM4seal`) | none | writes, reads (`GroupConfig::with_segments`, D538) | writes, reads (`GroupConfig::with_segments`) | `crates/wal/src/format.rs` (`segments`), `crates/store/src/segments.rs` |
+| Log segment | `NNNNNNNNNN.seg` (`NNNNNNNNNN.pool` while pooled) | 5: format 3 header with kind byte at offset 56 (`0` fresh `ZRB3`, `1` reused `ZRB5seal` / `ZRB5magc` at offset 44..48) | refuses | writes, reads | writes, reads | `crates/wal/src/format.rs`, layout in `crates/wal/src/lib.rs` |
+| Close record | `closed` | 1: `ZRWALC\0` and 1 | writes, reads | writes, reads | writes, reads | `crates/wal/src/format.rs` |
+| Copy of the log's end | `settle`, `settle.new` | 1: `ZRWALS\0` and 1 | none | writes, reads | writes, reads | `crates/wal/src/format.rs` |
+| Log idle high-water mark | `idle` | 1: two-slot ping-pong `ZRWALI\0` and 1 (`ZRI1seal`), removed on clean close | none | none (ignores) | writes, reads (`writes_in_flight > 1`, D662) | `crates/wal/src/format.rs`, `crates/wal/src/wal.rs` |
+| WORM sealed WAL segment | `seg-<seq>.zrws` | 1: `ZRWS\0\0\0` and 1 (`SealedWalSegment`) | none | writes, reads (library API) | writes, reads (library API) | `crates/wal/src/archive_hook.rs` |
+| Causal WAL / delta frames | payload / stream frames | `ZREN` causal envelope; `ZRDB` / `ZRDR` delta-stream batch and record frames | none | writes, reads (library API) | writes, reads (library API) | `crates/wal/src/envelope.rs`, `crates/wal/src/delta_stream.rs` |
+| Superblock | `superblock`, `superblock.1`, `superblock.new` | 4: `ZRSUP\0\0` and 4 (`ZRWV`, `ZRSS`, `ZRRF` carried records), one copy in each file; 1, 2 and 3 are refused | none | writes and reads 4 (`ZRWV` carried) | writes and reads 4 (`ZRWV`, `ZRSS`, `ZRRF`) | `crates/wal/src/superblock.rs`, layout in [The superblock, version 4](#the-superblock-version-4) |
+| Superblock mark | `superblock.unsynced`, empty | none | none | writes, reads | writes, reads | `crates/wal/src/superblock.rs` |
+| A replica's batch file | `<first>.batch` | the batch in format 2, after a sector that holds its persist record | none | writes, reads | writes, reads | `crates/store/src/batches.rs`, `crates/wal/src/batch.rs` |
+| Snapshot file | `snap-<P>.snap`, `snap-<P>.tmp`, `received.part` | 1: `ZRSS` | writes, reads | writes, reads | writes, reads | `crates/store/src/snapshot.rs` |
+| Snapshot mark | `snap-<P>.unsynced`, empty | none | none | writes, reads | writes, reads | `crates/store/src/snapshot.rs` |
+| A partition's snapshot | the payload of a snapshot file | 2..=6: `ZRSNAP\0` and version (`2` base, `3` scoped idem, `4` tables, `5` incarnation boundaries, `6` read-only fence) | writes and reads 2, refuses 3+ | writes, reads 2..=5 | writes, reads 2..=6 | `crates/engine/src/part.rs` |
+| Record | the payload of a log record | 1 and 2, its first byte; 2 for a command with an idempotency key and its scope | writes, reads 1 | writes, reads both | writes, reads both | `crates/core/src/record.rs` |
+| View journal | `view-<G>.journal`, `view-<G>.journal.tmp` | 1: `ZRVJ`, records `ZRVR` | writes, reads | reads, never appends to | reads, never appends to | `crates/store/src/view.rs` |
+| View journal | as above | 2: the write unit in the header, records on units, copies `ZRVC` | refuses | writes, reads | writes, reads | as above |
+| View marks | `view.open`, `view.unsynced`, empty | none | none | writes, reads `view.open` | writes, reads both (`view.unsynced` added in D658) | `crates/store/src/view.rs` |
+| View base | `view-<G>.base`, `view-<G>.base.tmp` | 1 and 2: `ZRVB` | writes and reads 1, refuses 2 | writes, reads both | writes, reads both | `crates/store/src/view.rs` |
+| Disk view store (`DiskViewStore`) | `MANIFEST-<G>`, `CURRENT`, `<id>.run`, `<seq>.jseg`, `MARKS_CLEARED`, `DAMAGE`, `BACKUP`, `BACKUPS` | 1: manifest `ZRVM`, run `ZRVN` (blocks `ZRVK`), marks `ZRVC` / `ZRVD`, backup `ZRVB` / `ZRVI` | none | writes, reads | writes, reads (random `journal_secret` in D603) | `crates/store/src/dview/` |
+| Raw block store | raw block device / file | 1: super-table `ZRSTAB\0\0`, block frames `ZRBLK\0\0\0` | none | writes, reads (library API) | writes, reads (library API) | `crates/store/src/block/format.rs` |
+| Table state store (`MemStore` / `DiskStore`) | `ZRMEMST1` snapshot section; `p<NNNN>/state/` listings, `<id>.run`, checkpoint, `incoming/` | 1: listing `ZRSS` (`ZRIN` intent, `ZRSL` seal, `ZRDV` device, `ZRDM` damage), run footer `ZRSF`, checkpoint `ZRDSKCP1`, transfer `ZRTP`, sealed block `ZRS2` | none | writes, reads (`DiskStore` single-node; `ZRTP` / `ZRS2` library APIs) | writes, reads (store-scoped cache in D637, table additions in D661) | `crates/state/src/`, [STATE_STORE.md](STATE_STORE.md) |
+| Partition archive | `manifest.zrm`, `manifest.tmp`, `mpage-<first>-<last>.zrm`, `seg-<lsn>.zra`, `.part` | 1 / 2: segments `ZRASEG01` + trailer `ZRAE`; manifest `ZRAMAN01` (v1 in 0.3.1, v2 paged with `ZRAMPG01` / `ZRAMPG01-CHAIN` in D650) | none | writes, reads v1 | writes, reads v1 and v2 | `crates/archive/src/format.rs`, [ARCHIVE.md](ARCHIVE.md) |
+| Blob file | `<name>-<length>.blob` in `00` to `ff`; `write-<id>.tmp`, `incoming.tmp`, `.corrupt` | 1: `ZRBL` (and off-WAL library envelope `ZROB`) | writes, reads | writes, reads | writes, reads (quarantines `.corrupt` in D654) | `crates/blob/src/file.rs`, `crates/blob/src/off_wal.rs` |
+| Staged blob | `staged-<expires>-<name>-<length>.blob` | a blob file, 1 | none | writes, reads | writes, reads | `crates/blob/src/file.rs` |
+| Blob pin & sync marks | `pinned-<partition>.lsn` (`ZRPN`), `joined.mark` (`ZRJN`), `sync-<partition>.lsn` (`ZRSY`), `pins-<partition>.bin` (`ZRPK`) | 1: `ZRPN`, `ZRJN`, `ZRSY`, `ZRPK` | none | writes, reads | writes, reads | `crates/blob/src/file.rs`, `crates/blob/src/pins.rs` |
+| Sweep mark | `swept.time`, `swept.tmp` | 1: `ZRSW` | none | writes, reads | writes, reads | `crates/blob/src/file.rs` |
+| Upload expiry mark | `expiry.time`, `expiry.tmp` | 1: `ZREX` | none | none | writes, reads | `crates/blob/src/file.rs` |
+| Released blob mark | `released-<until>-<name>-<length>.mark`, empty | none | none | none | writes, reads | `crates/blob/src/file.rs` |
+| JSON Lines export | `<name>-<number>.jsonl`, `<name>-<number>.jsonl.tmp`, `<name>.lock` | none; in 0.3.1+ every line ends with its `crc32c` | writes, reads its newest file's header; refuses an export 0.3.1+ has opened | reads both forms, writes lines with checksums | reads both forms, writes lines with checksums | `ext/sinks/src/jsonl.rs` |
+| Sealed envelope & erasure files | sealed fact/reply/snapshot bytes; `ZRE1` erased fact; `ZRTB0001` key tombstones; `pending_erasures.bin` (`ZRPE0001` / `ZRPEND01`); `erasure_gate.bin` (`ZREG0001`) | envelopes 1 and 2; `ZRE1`, `ZRTB0001`, `ZRPE0001`, `ZREG0001` v1 | writes and reads envelope 1, refuses 2 | reads 1 and 2, writes 2; `ZRE1`, `ZRTB0001`, `ZRPE0001` | as 0.3.1, plus runtime `erasure_gate.bin` (`ZREG0001`, D656) | `ext/seal/src/`, `crates/engine/src/erasure.rs`, `crates/runtime/src/erasure.rs`, [ERASURE.md](ERASURE.md) |
+| Partition count & rule | `partitions`, `partitions.tmp` | decimal count, optional `seed siphash-1-3 <32 hex>`, and optional `rule prefix <sep_hex> <fields>` | writes and reads the count; refuses extra lines as damage | writes, reads count, seed, and prefix rule | writes, reads count, seed, and prefix rule | `crates/runtime/src/storage.rs` |
+| Run book | `runs`, `runs.tmp` | 1: `ZRUN` | none | writes, reads | writes, reads | `crates/runtime/src/storage.rs` |
+| Learner move & fleet files | `learner.move`, `fleet.block`, `fleet.block.1`, `fleet.hints` | 1: `ZRMOVE\0\x01`, `ZRFLTB01`, `ZRFHNT01` | none | writes, reads (`fleet.*` library API) | writes, reads | `crates/runtime/src/group.rs`, `crates/runtime/src/fleet.rs`, [PLACEMENT.md](PLACEMENT.md) |
+| Storage lock | `lock`, empty | none: held by an exclusive lock (`flock`) while a runtime's threads run | none | makes, locks | makes, locks | `crates/runtime/src/storage.rs` |
 
 Numbers in file names are decimal and padded with zeros: ten digits for a
 log segment, twenty for a replica's segment, a batch's first position, a
@@ -47,23 +59,34 @@ mark, and at least six for a JSON Lines file.
 
 ## Where the files are
 
-A runtime that keeps its data in a directory (`DirStorage`) writes the
-partition count at the top, with the empty file `lock`, which it holds
-locked from its start until the last of its threads has ended, and gives
+A runtime that keeps its data in a directory (`DirStorage`) writes `partitions`
+(with its optional routing seed and prefix rule lines), the run book `runs`
+(`ZRUN`), and the empty file `lock` (held locked from start until the last
+thread ends) at the top, plus `fleet.block` / `fleet.block.1` (`ZRFLTB01`) and
+`fleet.hints` (`ZRFHNT01`) when fleet state is persisted, and gives
 each partition a directory
 `p<NNNN>`, the partition in four digits. In it, `log` holds the partition's
-log segments and close record, and `snap` its snapshot files. A partition
+log segments, `closed`, `settle`, and `idle`; `snap` holds its snapshot files
+(and `pending_erasures.bin` when offline/standby erasures are persisted);
+`state` holds `DiskStore` listings, sorted runs, `checkpoint`, and `incoming/`
+transfers when `disk_state` is enabled; and `erasure_gate.bin` (`ZREG0001`)
+records durable cryptographic erasure progress. A partition
 that is a replica of a replication group has `replica` too, which holds
-`batches` (a file per batch), `meta` (the superblock) and `snap` (the
-replica's snapshot files) (D359). A view, a blob store and a JSON Lines
-sink each write in the directory they are given.
+`batches` (a file per batch) or `segments` (`.rseg` and pooled `.rpool` under
+`GroupConfig::with_segments`), `meta` (the superblock and `learner.move` while
+joining as a learner), and `snap` (the replica's snapshot files and
+`received.part`) (D359). A view (`FileViewStore` or `DiskViewStore`), a
+partition archive (`manifest.zrm`, `mpage-*.zrm`, `seg-*.zra`), a blob store,
+and a JSON Lines sink each write in the directory they are given.
 
 ## The log
 
 The log of a partition is a directory of segments, each made at its full
 size, filled with zeros, before it is written. Every segment starts with a
 64-byte header, whose bytes 0 to 8 are `ZRWAL\0\0` and the segment's format,
-and whose CRC-32C is in bytes 60 to 64 in every format so far.
+and whose CRC-32C is in bytes 60 to 64 in every format so far; every batch
+links to its predecessor via SipHash-2-4 under the fixed 16-byte public key
+`ZRCHAIN2ZRCHAIN2` (`crates/base/src/chain.rs`).
 
 - **Format 1** is what 0.2 writes.
 - **Format 2** was written by builds after 0.2 and before format 3, and
@@ -76,9 +99,11 @@ and whose CRC-32C is in bytes 60 to 64 in every format so far.
   batch header (D401). Padding that is not zero is damage, except in the last
   batch of the log, which an open keeps and whose padding it writes as
   zeros (D512).
-- **Format 4** is the format of a replica's log in segments, in files
-  named `.rseg`. The store that writes it is in this version; nothing
-  uses that store yet. It is never pooled for reuse.
+- **Format 4** is the format of a replica's log in segments (`SegmentStore`,
+  enabled via `GroupConfig::with_segments`, D538), in files named
+  `<seq:020>.rseg` with marks `ZRM4` (`ZRM4seal`). Released format-4 segments
+  kept for reuse (`DEFAULT_REPLICA_REUSE_SEGMENTS = 4`) are pooled as
+  `<seq:020>.rpool`.
 - **Format 5** is what this version writes. Its 64-byte segment header keeps
   format 3's layout with format version 5 in byte 7, a segment kind byte at
   byte 56 (`0` for a zero-filled segment, `1` for a segment renamed in from
@@ -213,9 +238,10 @@ writes any of it (D317).
   the batch's header written once the batch is durable. A snapshot
   received from a peer is written to `received.part` in the snapshot
   directory until it is checked.
-- **Segments of format 4** are the same log in files made ahead and written
-  in place, in units of 4,096 to 65,536 bytes, with marks between batches.
-  The store that writes them is in the repository; nothing uses it yet.
+- **Segments of format 4** (`GroupConfig::with_segments`, D538) store the same
+  replica log in preallocated `<seq:020>.rseg` files written in place in units
+  of 4,096 to 65,536 bytes, with `ZRM4` marks between batches and released
+  segments pooled for reuse as `<seq:020>.rpool`.
 
 ### The superblock, version 4
 
@@ -243,9 +269,9 @@ or the group code (`crates/cluster`, through the area given to
 | 24..28 | u32 | partition | as the cluster | replica | |
 | 28 | u8 | the store: 0 batch files, 1 segments | by a pair: at the format, and at the next write after the store moves; 0 when made again, 1 when made again holding the secret of a log in segments (D629). A start takes the store from a copy above generation 0 only; at generation 0, from the log's file names | store | refuses the start above 1 |
 | 29, bit 0 | bit | recovering: the replica lost what it knew of its views and has not caught up | by a pair: set at a start that does not trust the superblock, written by a pair with every write while set, cleared by the write that takes a view as the log view | replica | |
-| 29, bit 1 | bit | `exposed`: the replica acknowledged from memory | placed; no code writes it yet. By a pair: set before the first acknowledgement from memory; cleared when clean, by the last write of a clean shutdown, by an adopting write, or with a new incarnation | replica | refuses the start when set |
+| 29, bit 1 | bit | `exposed`: the replica acknowledged from memory (`MemoryAcks::On`) | by a pair: set together with `q_rec > 0` before the first acknowledgement from memory; cleared (with `q_rec = 0`) when clean, at clean shutdown, by an adopting write, or with a new incarnation | replica | refuses the start when `exposed != (q_rec != 0)` |
 | 29, bits 2..8 | 6 bits | zero | never | | refuses the start when set |
-| 30 | u8 | `q_rec`: the smallest quorum acknowledged under while `exposed` | placed; no code writes it yet. By a pair: set with `exposed`, lowered before the first acknowledgement under a smaller quorum, 0 when `exposed` is cleared | replica | refuses the start when not 0 |
+| 30 | u8 | `q_rec`: the smallest quorum acknowledged under while `exposed` | by a pair: set non-zero with `exposed`, lowered before the first acknowledgement under a smaller quorum, `0` when `exposed` is `false` | replica | refuses the start when `(q_rec != 0) != exposed` |
 | 31 | u8 | zero | never | | refuses the start when not 0 |
 | 32..40 | u64 | the log view | by a pair, at a new log view, and when `recovering` is set | replica | |
 | 40..48 | u64 | the highest view voted in | by a pair, at a vote, and when `recovering` is set | replica | |
@@ -254,8 +280,8 @@ or the group code (`crates/cluster`, through the area given to
 | 64..72 | u64 | the last position released, 0 when none | by a pair, at a release and at a snapshot installed | replica | |
 | 72..80 | u64 | the chain hash at that position, 0 when none | with 64..72 | replica | |
 | 80..84 | u32 | L, the length of the group area: 0 to 8,192 | by a pair given a group area | wal | refuses the start above 8,192; `open` refuses it above 0 |
-| 84..88 | u32 | `incarnation` | placed; no code writes it yet. By every pair that sets the log view, whoever writes it (a new primary, a backup that takes the view, a replica that recovers): the incarnation of the replica's own log at its head, which goes down when a truncate cut an incarnation entry. A record for the operator and for builds without the code: the replica never reads it back to decide | replica | refuses the start when not 0 |
-| 88..96 | u64 | `incarnation_at`: when the incarnation was decided, in milliseconds since the Unix epoch by the wall clock; 0 = never | placed; no code writes it yet. With `incarnation`, in the same pair: the decision time of the log's incarnation at its head. Never read back to decide. It is the decision time of `incarnation` (84..88), written with it as one pair. Carried unchanged while `incarnation` moves on, it would be stale, and fields written as one pair belong in one area class | replica | refuses the start when not 0 |
+| 84..88 | u32 | `incarnation` | by every pair that sets the log view (new primary, backup taking a view, or recovery): the incarnation of the replica's own log at its head, which decreases if a truncate cut an incarnation entry. Recorded for operators and older builds; replicas derive the authoritative incarnation from their log and base snapshot list | replica | accepted (`0` or non-zero) |
+| 88..96 | u64 | `incarnation_at`: when `incarnation` was decided, in milliseconds since the Unix epoch by the wall clock; `0` when `incarnation == 0` | written with `incarnation` in the same pair (`0` whenever `incarnation == 0`); never read back to decide | replica | refuses the start when `incarnation == 0` and `incarnation_at != 0` |
 | 96..2048 | 1,952 | the rest of the area that must be understood: zero, no field yet | never yet | | refuses the start when a byte is set |
 | 2048..2060 | 12 | the wire versions of the replica's group: magic `ZRWV`, the lowest version it takes (`u16`), the version it sends (`u16`), and a CRC-32C of those 8 bytes; zero when none is recorded, which means 1 and 1 | by a pair, at a step of a rolling upgrade (`Superblock::write_wire_versions`, from `crates/cluster`) | replica | carries it unchanged |
 | 2060..2192 | 132 | zero, no field yet | never yet | | carries it unchanged |
