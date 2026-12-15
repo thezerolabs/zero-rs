@@ -28,9 +28,14 @@ use crate::store::BlobRef;
 /// * A reply is released only after the facts behind it are durable.
 /// * A command that carries an [`IdemKey`](crate::IdemKey) the partition
 ///   still remembers is not decided again; the stored reply is returned.
-/// * `apply` is also how state is rebuilt after a restart, so it must depend
-///   only on the state, the fact and the context it is given, and on the
-///   records the fact names ahead ([`App::apply_reads`]).
+/// * `apply` is how state is built whenever a record is applied from the log
+///   (after a restart, on every replica's standby, in the snapshot follower,
+///   and in the standby copy a backup is promoted with, where
+///   [`ApplyCtx::replay`] is `true`, whereas `replay` is `false` only on the
+///   primary that decided the record). It must depend only on the state, the
+///   fact, the context's deterministic fields (`lsn`, `at`, `key`), and the
+///   records the fact names ahead ([`App::apply_reads`]), and must make the
+///   same state, timer, and table changes whatever `ctx.replay` is.
 /// * A run of `decide` or `query` that reads data not in memory is
 ///   discarded with all it returned, and runs again once the data is in
 ///   ([`NotLoaded`](crate::NotLoaded)). Commands for other keys go on
@@ -76,6 +81,10 @@ pub trait App: Send + Sync + Sized + 'static {
     ) -> Result<Self::Reply, Self::Rejection>;
 
     /// Folds one fact into the state.
+    ///
+    /// Must make the exact same changes to `state`, `ctx.timers`, and
+    /// `ctx.store` whether [`ApplyCtx::replay`] is `true` or `false`, using
+    /// `ctx.replay` only for effects outside the partition.
     fn apply(&self, state: &mut Self::State, fact: &Self::Fact, ctx: &mut ApplyCtx<'_>);
 
     /// Answers a query from the state.
@@ -482,7 +491,14 @@ pub struct ApplyCtx<'a> {
     pub at: Timestamp,
     /// The routing key of the command that caused the fact.
     pub key: &'a [u8],
-    /// True while the log is being replayed after a restart.
+    /// True whenever the record is applied from the log (after a restart, on
+    /// a replica's standby, in the snapshot follower, and in the standby copy
+    /// a backup is promoted with); false only on the primary that decided the
+    /// record.
+    ///
+    /// [`App::apply`] must make the same state, timer, and table changes
+    /// whatever `replay` is, using `replay` only for effects outside the
+    /// partition.
     pub replay: bool,
     /// The partition's durable timers.
     pub timers: &'a mut dyn TimerOps,
@@ -490,8 +506,9 @@ pub struct ApplyCtx<'a> {
     /// ahead ([`App::apply_reads`]). An application that declares no table
     /// has a store with none.
     pub store: &'a mut dyn StateWrite,
-    /// Primary-only sink for subscription end requests; `None` during replay
-    /// and on followers so calls do nothing without allocating.
+    /// Primary-only sink for subscription end requests; `None` whenever
+    /// `replay` is `true` (log replay, standbys, and followers) so calls do
+    /// nothing without allocating.
     sub_ends: Option<&'a mut Vec<SubscriptionEnd>>,
 }
 
@@ -534,8 +551,9 @@ impl<'a> ApplyCtx<'a> {
     /// catch-up under `placement_key` with `refusal`, after emitting every item
     /// up to and including the current record.
     ///
-    /// Acts on the primary only and is not replicated state: calls during
-    /// replay or on followers without a sink are ignored without allocating.
+    /// Acts on the primary that decided the record only and is not replicated
+    /// state: calls when [`ApplyCtx::replay`] is `true` (restart, standbys,
+    /// and followers) or without a sink are ignored without allocating.
     pub fn end_subscriptions(&mut self, placement_key: &[u8], refusal: Refusal) {
         if self.replay {
             return;
@@ -554,8 +572,9 @@ impl<'a> ApplyCtx<'a> {
     /// the empty caller, so an empty `caller` ends those. The embedding
     /// program's own subscriptions made without a caller (`Handle::subscribe`
     /// and `Handle::subscribe_after`) were not judged and are never matched.
-    /// Acts on the primary only and is not replicated state: calls during
-    /// replay or on followers without a sink are ignored without allocating.
+    /// Acts on the primary that decided the record only and is not replicated
+    /// state: calls when [`ApplyCtx::replay`] is `true` (restart, standbys,
+    /// and followers) or without a sink are ignored without allocating.
     pub fn end_subscriptions_for(&mut self, placement_key: &[u8], caller: &[u8], refusal: Refusal) {
         if self.replay {
             return;

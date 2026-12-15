@@ -524,8 +524,8 @@ where
             return;
         }
         self.stats.looks += 1;
-        let mut keys: Vec<(TableId, Vec<u8>)> =
-            std::mem::take(&mut self.touched).into_iter().collect();
+        let mut keys: BTreeSet<(TableId, Vec<u8>)> = std::mem::take(&mut self.touched);
+        keys.extend(engine.table_keys());
         let specs: Vec<TableSpec> = self.store.specs().cloned().collect();
         let mut all: Vec<(TableId, &[u8])> = Vec::new();
         for spec in &specs {
@@ -535,7 +535,7 @@ where
         if !all.is_empty() {
             for _ in 0..SAMPLE {
                 let (table, key) = all[rng.below(all.len() as u64) as usize];
-                keys.push((table, key.to_vec()));
+                keys.insert((table, key.to_vec()));
             }
         }
         let mut found = Vec::new();

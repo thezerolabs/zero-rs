@@ -951,6 +951,19 @@ impl Table {
         }
     }
 
+    /// Every `(TableId, key)` currently known whole in this table, for the
+    /// simulator's oracle.
+    pub(crate) fn resident_keys(&self) -> Vec<(TableId, Vec<u8>)> {
+        let mut out = Vec::new();
+        for (idx, e) in self.entries.iter().enumerate() {
+            if e.table != u16::MAX && (e.flags & PARTIAL) == 0 {
+                let table = self.kinds[e.table as usize].id;
+                out.push((table, self.key(idx as u32).to_vec()));
+            }
+        }
+        out
+    }
+
     /// For a counter that is not whole, read from a version at `x` at or
     /// above R: adds into `lanes` the operands held above `x`, and returns
     /// whether the base at `x` is to be read as absent (a pinned range above
