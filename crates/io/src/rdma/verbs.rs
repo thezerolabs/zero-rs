@@ -255,16 +255,46 @@ enum Backing {
 /// The alignment of memory from the heap: a page, as a mapping has.
 const PAGE: usize = 4096;
 
+/// Linux `mmap` flag encoding an explicit 2 MiB (`2^21`) huge-page size so
+/// `MAP_HUGETLB` matches `HUGE_PAGE` regardless of `default_hugepagesz`.
+const MAP_HUGE_2MB: c_int = 21 << libc::MAP_HUGE_SHIFT;
+const _: () = assert!((1usize << 21) == HUGE_PAGE);
+
+/// Count of mappings kept because `munmap` returned an error.
+static UNMAP_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Memory {
     /// An anonymous mapping of at least `len` bytes, marked `MADV_DONTFORK`.
-    /// It takes huge pages from `MAP_HUGETLB` when `huge` is asked and the
-    /// system has them free, and normal pages otherwise.
+    /// It takes 2 MiB huge pages from `MAP_HUGETLB | MAP_HUGE_2MB` when `huge`
+    /// is asked and the system has them free, and falls back to normal pages
+    /// when 2 MiB huge pages are unavailable or `madvise` refuses them.
     pub(crate) fn map(len: usize, huge: bool) -> Result<Self, Failed> {
+        Self::map_with_madvise(len, huge, |address, mapped, _is_huge| {
+            // SAFETY: the range is the mapping just made, which only the local
+            // `Memory` refers to; the advice changes what a child of `fork`
+            // gets, never what this process reads.
+            if unsafe { libc::madvise(address, mapped, libc::MADV_DONTFORK) } == 0 {
+                Ok(())
+            } else {
+                Err(Failed::last("madvise"))
+            }
+        })
+    }
+
+    fn map_with_madvise(
+        len: usize,
+        huge: bool,
+        mut advise: impl FnMut(*mut libc::c_void, usize, bool) -> Result<(), Failed>,
+    ) -> Result<Self, Failed> {
         assert!(len > 0, "memory for registration has a length");
         let normal = len.next_multiple_of(PAGE);
         let tries: &[(usize, c_int, bool)] = if huge {
             &[
-                (len.next_multiple_of(HUGE_PAGE), libc::MAP_HUGETLB, true),
+                (
+                    len.next_multiple_of(HUGE_PAGE),
+                    libc::MAP_HUGETLB | MAP_HUGE_2MB,
+                    true,
+                ),
                 (normal, 0, false),
             ]
         } else {
@@ -296,15 +326,21 @@ impl Memory {
                 len,
                 backing: Backing::Mapped { mapped, huge },
             };
-            // SAFETY: the range is the mapping just made, which only
-            // `memory` refers to; the advice changes what a child of `fork`
-            // gets, never what this process reads.
-            if unsafe { libc::madvise(address, mapped, libc::MADV_DONTFORK) } != 0 {
-                return Err(Failed::last("madvise"));
+            match advise(address, mapped, huge) {
+                Ok(()) => return Ok(memory),
+                Err(err) => {
+                    last = err;
+                    drop(memory);
+                }
             }
-            return Ok(memory);
         }
         Err(last)
+    }
+
+    /// Number of mappings kept for process life because `munmap` failed.
+    #[doc(hidden)]
+    pub fn unmap_failed_count() -> u64 {
+        UNMAP_FAILED.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// `len` bytes of zeroed memory from the heap, aligned to a page.
@@ -368,7 +404,9 @@ impl Drop for Memory {
                 // this length. A region that the device may still reach holds
                 // its memory and never drops it (see `Region`), so nothing
                 // reaches this mapping any more.
-                unsafe { libc::munmap(self.base.as_ptr().cast(), mapped) };
+                if unsafe { libc::munmap(self.base.as_ptr().cast(), mapped) } != 0 {
+                    UNMAP_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
             }
             // SAFETY: allocated by `heap` with this layout, and freed once.
             Backing::Heap(layout) => unsafe { alloc::dealloc(self.base.as_ptr(), layout) },
@@ -2838,5 +2876,45 @@ mod tests {
         ];
         assert_eq!(verbs.post_send(&qp, &sends), Ok(()));
         assert_eq!(steps(), 3 + 2, "three requests, two scatter entries");
+    }
+
+    #[test]
+    fn memory_map_requests_2mb_hugepages_falls_back_on_madvise_failure_and_unmaps_cleanly() {
+        let before_unmap_failed = Memory::unmap_failed_count();
+
+        // Standard map(len, true) succeeds on 2 MiB huge pages (if free) or normal pages
+        // and unmaps cleanly on drop without incrementing `unmap_failed_count`.
+        let mem = Memory::map(64 * 1024, true).expect("map with huge=true must succeed");
+        assert_eq!(mem.len(), 64 * 1024);
+        drop(mem);
+        assert_eq!(Memory::unmap_failed_count(), before_unmap_failed);
+
+        // Simulated madvise(EINVAL) on the first mapping attempt unmaps that mapping
+        // and falls back to normal pages on the second attempt (or returns the madvise
+        // error cleanly when only normal pages were tried).
+        let mut calls = 0usize;
+        let fallback = Memory::map_with_madvise(64 * 1024, true, |address, mapped, is_huge| {
+            calls += 1;
+            if is_huge {
+                return Err(Failed::new("madvise", libc::EINVAL));
+            }
+            // SAFETY: `address..address+mapped` is the freshly mapped anonymous region.
+            if unsafe { libc::madvise(address, mapped, libc::MADV_DONTFORK) } == 0 {
+                Ok(())
+            } else {
+                Err(Failed::last("madvise"))
+            }
+        })
+        .expect("madvise failure on huge attempt must fall back to normal pages");
+        assert!(!fallback.huge());
+        assert!(calls >= 1);
+        drop(fallback);
+        assert_eq!(Memory::unmap_failed_count(), before_unmap_failed);
+
+        let err = Memory::map_with_madvise(64 * 1024, false, |_, _, _| {
+            Err(Failed::new("madvise", libc::EINVAL))
+        });
+        assert!(matches!(err, Err(f) if f == Failed::new("madvise", libc::EINVAL)));
+        assert_eq!(Memory::unmap_failed_count(), before_unmap_failed);
     }
 }
