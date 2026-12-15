@@ -92,6 +92,46 @@ def all_workspace_crates(root):
     return sorted(set(crates))
 
 
+def formats_problems(root):
+    fmt_path = os.path.join(root, "docs", "FORMATS.md")
+    if not os.path.isfile(fmt_path):
+        return []
+    fmt_text = open(fmt_path, encoding="utf-8").read()
+    found = []
+    if "| 0.2 | 0.3.1 |" not in fmt_text:
+        found.append("docs/FORMATS.md table header does not include the `0.3.1` release column")
+    if "nothing uses it yet" in fmt_text or "nothing\n  uses that store yet" in fmt_text:
+        found.append("docs/FORMATS.md still claims Format 4 `.rseg` is unused")
+
+    corpus = [fmt_text]
+    for linked in set(re.findall(r"\]\(([A-Z0-9_]+\.md)\)", fmt_text)):
+        lpath = os.path.join(root, "docs", linked)
+        if os.path.isfile(lpath):
+            corpus.append(open(lpath, encoding="utf-8").read())
+    combined = "\n".join(corpus)
+
+    for top in ("crates", "ext", "protocols"):
+        base = os.path.join(root, top)
+        if not os.path.isdir(base):
+            continue
+        for rdir, _, files in os.walk(base):
+            if os.path.basename(rdir) == "tests" or "/tests/" in rdir.replace("\\", "/"):
+                continue
+            for fn in files:
+                if not fn.endswith(".rs"):
+                    continue
+                fpath = os.path.join(rdir, fn)
+                src = open(fpath, encoding="utf-8").read()
+                for m in re.finditer(r'b"(ZR[A-Za-z0-9_]{2,12})', src):
+                    prefix = m.group(1)
+                    if prefix not in combined:
+                        rel = os.path.relpath(fpath, root)
+                        found.append(
+                            f"docs/FORMATS.md (and linked docs) omits magic `{prefix}` from {rel}"
+                        )
+    return sorted(set(found))
+
+
 def architecture_problems(root):
     arch_path = os.path.join(root, "docs", "ARCHITECTURE.md")
     if not os.path.isfile(arch_path):
@@ -275,6 +315,7 @@ def problems(root, require_fresh_bench=False):
     found.extend(performance_section_problems(root, text, version, require_fresh_bench))
     found.extend(security_problems(root))
     found.extend(architecture_problems(root))
+    found.extend(formats_problems(root))
     return found
 
 
