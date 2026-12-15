@@ -410,6 +410,7 @@ impl Config {
             || self.snapshot_chunk == 0
             || self.snapshot_window == 0
             || self.catch_up_bytes == 0
+            || self.restart_quorum == Some(0)
         {
             return Err("a bound is zero");
         }

@@ -1266,3 +1266,321 @@ fn peer_protocol_version_one_disables_memory_acks_until_upgraded_to_version_two(
         node.shutdown();
     }
 }
+
+#[test]
+fn restart_quorum_and_memory_acks_reconcile_across_membership_shrink_and_grow_restarts() {
+    use zero_rs_runtime::{
+        AddressUse, ChangeAccepted, DEFAULT_CHANGE_HOLD, LearnerMove, Member, MemberAddress,
+        MemberChange,
+    };
+
+    fn peer_addr(me: u16) -> String {
+        format!("127.0.0.1:{}", 19_000 + me)
+    }
+
+    fn member_with_peer(me: u16, stint: u64) -> Member {
+        Member::new(
+            me,
+            stint,
+            vec![MemberAddress::new(AddressUse::Peer, peer_addr(me)).unwrap()],
+        )
+        .unwrap()
+    }
+
+    fn wait_durable_epoch(nodes: &[&Runtime<Ledger>], want_epoch: u32, want_len: usize) {
+        wait_until("durable epoch convergence", || {
+            nodes.iter().all(|rt| {
+                rt.members(0).ok().is_some_and(|m| {
+                    m.durable_epoch() == Some(want_epoch)
+                        && m.active()
+                            .is_some_and(|a| a.info.record.members.len() == want_len)
+                })
+            })
+        });
+    }
+
+    fn apply_change(nodes: &[&Runtime<Ledger>], change: MemberChange) {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            assert!(Instant::now() < deadline, "timed out applying {change:?}");
+            for rt in nodes {
+                if let Ok(ChangeAccepted::UnderWay | ChangeAccepted::Done) =
+                    rt.change(0, change.clone(), DEFAULT_CHANGE_HOLD)
+                {
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    // 1. Shrink 3 -> 2 with `restart_quorum = Some(3)` and restart remaining nodes.
+    {
+        let disks: Vec<SimDisk> = (0..3).map(|i| new_disk(2530 + i)).collect();
+        let net = Net::new(3);
+        let formation: Vec<Member> = (0..3u16).map(|me| member_with_peer(me, 0)).collect();
+        let nodes: Vec<Runtime<Ledger>> = (0..3u16)
+            .map(|me| {
+                let mut gcfg = GroupConfig::new(2531, me, 3, GROUP_SEED)
+                    .with_formation_members(formation.clone())
+                    .with_peer_address(peer_addr(me));
+                gcfg.new_group = true;
+                gcfg.tune = fast_tuning;
+                gcfg.memory_acks = MemoryAcks::with_defaults(MemoryQuorum::Majority);
+                gcfg.restart_quorum = Some(3);
+                Runtime::builder(Ledger)
+                    .partitions(1)
+                    .configure(|c: &mut RuntimeConfig| {
+                        c.snapshot_every = 0;
+                    })
+                    .storage(DirStorage::new(disks[usize::from(me)].dir("node")))
+                    .group(gcfg, net.links(me))
+                    .start()
+                    .expect("start initial 3-node group with restart_quorum = 3")
+            })
+            .collect();
+
+        let (_, _, bal) = deposit_on_leader(&nodes, 10, Some(Promise::Durable));
+        assert_eq!(bal, 10);
+        let refs: Vec<&Runtime<Ledger>> = nodes.iter().collect();
+        apply_change(&refs, MemberChange::Remove { node: 2, stint: 0 });
+        wait_durable_epoch(&[&nodes[0], &nodes[1]], 1, 2);
+        for node in nodes {
+            node.shutdown();
+        }
+
+        let net2 = Net::new(3);
+        let restarted: Vec<Runtime<Ledger>> = (0..2u16)
+            .map(|me| {
+                let mut gcfg = GroupConfig::new(2531, me, 3, GROUP_SEED)
+                    .with_formation_members(formation.clone())
+                    .with_peer_address(peer_addr(me));
+                gcfg.tune = fast_tuning;
+                gcfg.memory_acks = MemoryAcks::with_defaults(MemoryQuorum::Majority);
+                gcfg.restart_quorum = Some(3);
+                Runtime::builder(Ledger)
+                    .partitions(1)
+                    .configure(|c: &mut RuntimeConfig| {
+                        c.snapshot_every = 0;
+                    })
+                    .storage(DirStorage::new(disks[usize::from(me)].dir("node")))
+                    .group(gcfg, net2.links(me))
+                    .start()
+                    .expect("remaining 2-member replica must boot with restart_quorum = Some(3)")
+            })
+            .collect();
+        assert!(
+            restarted[0]
+                .health()
+                .refused
+                .iter()
+                .any(|(k, _)| *k == "restart_quorum"),
+            "expected restart_quorum clamp note in health().refused: {:?}",
+            restarted[0].health().refused
+        );
+        let (_, _, bal2) = deposit_on_leader(&restarted, 5, Some(Promise::Durable));
+        assert_eq!(bal2, 15);
+        for node in restarted {
+            node.shutdown();
+        }
+    }
+
+    // 2. Grow 3 -> 4 with `restart_quorum = Some(2)` (majority becomes 3 > 2) and restart.
+    {
+        let disks: Vec<SimDisk> = (0..4).map(|i| new_disk(2540 + i)).collect();
+        let net = Net::new(4);
+        let formation: Vec<Member> = (0..3u16).map(|me| member_with_peer(me, 0)).collect();
+        let mut nodes: Vec<Runtime<Ledger>> = (0..3u16)
+            .map(|me| {
+                let mut gcfg = GroupConfig::new(2532, me, 3, GROUP_SEED)
+                    .with_formation_members(formation.clone())
+                    .with_peer_address(peer_addr(me));
+                gcfg.new_group = true;
+                gcfg.tune = fast_tuning;
+                gcfg.memory_acks = MemoryAcks::with_defaults(MemoryQuorum::Majority);
+                gcfg.restart_quorum = Some(2);
+                Runtime::builder(Ledger)
+                    .partitions(1)
+                    .configure(|c: &mut RuntimeConfig| {
+                        c.snapshot_every = 0;
+                    })
+                    .storage(DirStorage::new(disks[usize::from(me)].dir("node")))
+                    .group(gcfg, net.links(me))
+                    .start()
+                    .expect("start initial 3-node group with restart_quorum = 2")
+            })
+            .collect();
+
+        let (_, _, bal) = deposit_on_leader(&nodes, 7, Some(Promise::Durable));
+        assert_eq!(bal, 7);
+
+        let mut cfg3 = GroupConfig::node(2532, 3, GROUP_SEED).with_peer_address(peer_addr(3));
+        cfg3.tune = fast_tuning;
+        cfg3.memory_acks = MemoryAcks::with_defaults(MemoryQuorum::Majority);
+        cfg3.restart_quorum = Some(2);
+        let rt3 = Runtime::builder(Ledger)
+            .partitions(1)
+            .configure(|c: &mut RuntimeConfig| {
+                c.snapshot_every = 0;
+            })
+            .storage(DirStorage::new(disks[3].dir("node")))
+            .group(cfg3, net.links(3))
+            .start()
+            .expect("start empty fleet node 3");
+        let rec0 = nodes[0]
+            .members(0)
+            .unwrap()
+            .active()
+            .unwrap()
+            .info
+            .record
+            .clone();
+        let joined3 = rt3.join(0, rec0, LearnerMove::default()).unwrap();
+        nodes.push(rt3);
+
+        let refs: Vec<&Runtime<Ledger>> = nodes.iter().collect();
+        apply_change(
+            &refs[..3],
+            MemberChange::Add(member_with_peer(3, joined3.stint)),
+        );
+        wait_durable_epoch(&refs, 1, 4);
+        for node in nodes {
+            node.shutdown();
+        }
+
+        let net2 = Net::new(4);
+        let restarted: Vec<Runtime<Ledger>> = (0..4u16)
+            .map(|me| {
+                let mut gcfg = if me < 3 {
+                    GroupConfig::new(2532, me, 3, GROUP_SEED)
+                        .with_formation_members(formation.clone())
+                        .with_peer_address(peer_addr(me))
+                } else {
+                    GroupConfig::node(2532, me, GROUP_SEED).with_peer_address(peer_addr(me))
+                };
+                gcfg.tune = fast_tuning;
+                gcfg.memory_acks = MemoryAcks::with_defaults(MemoryQuorum::Majority);
+                gcfg.restart_quorum = Some(2);
+                Runtime::builder(Ledger)
+                    .partitions(1)
+                    .configure(|c: &mut RuntimeConfig| {
+                        c.snapshot_every = 0;
+                    })
+                    .storage(DirStorage::new(disks[usize::from(me)].dir("node")))
+                    .group(gcfg, net2.links(me))
+                    .start()
+                    .expect("grown 4-member replica must boot with restart_quorum = Some(2)")
+            })
+            .collect();
+        assert!(
+            restarted[0]
+                .health()
+                .refused
+                .iter()
+                .any(|(k, _)| *k == "restart_quorum")
+        );
+        let (_, _, bal2) = deposit_on_leader(&restarted, 8, Some(Promise::Durable));
+        assert_eq!(bal2, 15);
+        for node in restarted {
+            node.shutdown();
+        }
+    }
+
+    // 3. Shrink 3 -> 2 -> 1 with `memory_acks` enabled and restart sole member.
+    {
+        let disks: Vec<SimDisk> = (0..3).map(|i| new_disk(2550 + i)).collect();
+        let net = Net::new(3);
+        let formation: Vec<Member> = (0..3u16).map(|me| member_with_peer(me, 0)).collect();
+        let nodes: Vec<Runtime<Ledger>> = (0..3u16)
+            .map(|me| {
+                let mut gcfg = GroupConfig::new(2533, me, 3, GROUP_SEED)
+                    .with_formation_members(formation.clone())
+                    .with_peer_address(peer_addr(me));
+                gcfg.new_group = true;
+                gcfg.tune = fast_tuning;
+                gcfg.memory_acks = MemoryAcks::with_defaults(MemoryQuorum::Majority);
+                Runtime::builder(Ledger)
+                    .partitions(1)
+                    .configure(|c: &mut RuntimeConfig| {
+                        c.snapshot_every = 0;
+                    })
+                    .storage(DirStorage::new(disks[usize::from(me)].dir("node")))
+                    .group(gcfg, net.links(me))
+                    .start()
+                    .expect("start initial 3-node group with memory_acks")
+            })
+            .collect();
+
+        let (_, _, bal) = deposit_on_leader(&nodes, 12, Some(Promise::Durable));
+        assert_eq!(bal, 12);
+        use zero_rs_runtime::Role;
+
+        apply_change(
+            &[&nodes[0], &nodes[1], &nodes[2]],
+            MemberChange::Remove { node: 2, stint: 0 },
+        );
+        wait_durable_epoch(&[&nodes[0], &nodes[1]], 1, 2);
+        wait_until("2-member primary elected", || {
+            [0usize, 1].iter().any(|&i| {
+                nodes[i]
+                    .members(0)
+                    .ok()
+                    .and_then(|m| m.active().map(|a| a.consensus_role))
+                    == Some(Role::Primary)
+            })
+        });
+        let survivor = if nodes[0]
+            .members(0)
+            .unwrap()
+            .active()
+            .is_some_and(|a| a.consensus_role == Role::Primary)
+        {
+            0u16
+        } else {
+            1u16
+        };
+        let leaver = 1 - survivor;
+        apply_change(
+            &[&nodes[0], &nodes[1]],
+            MemberChange::Remove {
+                node: leaver,
+                stint: 0,
+            },
+        );
+        wait_durable_epoch(&[&nodes[usize::from(survivor)]], 2, 1);
+        for node in nodes {
+            node.shutdown();
+        }
+
+        let net2 = Net::new(3);
+        let mut gcfg_solo = GroupConfig::new(2533, survivor, 3, GROUP_SEED)
+            .with_formation_members(formation)
+            .with_peer_address(peer_addr(survivor));
+        gcfg_solo.tune = fast_tuning;
+        gcfg_solo.memory_acks = MemoryAcks::with_defaults(MemoryQuorum::Majority);
+        let rt0 = Runtime::builder(Ledger)
+            .partitions(1)
+            .configure(|c: &mut RuntimeConfig| {
+                c.snapshot_every = 0;
+            })
+            .storage(DirStorage::new(disks[usize::from(survivor)].dir("node")))
+            .group(gcfg_solo, net2.links(survivor))
+            .start()
+            .expect("sole remaining member must boot with memory_acks configured inactive");
+        assert!(!rt0.memory_stats(0).unwrap().active);
+        assert!(
+            rt0.health()
+                .refused
+                .iter()
+                .any(|(k, _)| *k == "memory_acks"),
+            "expected memory_acks inactive note in health().refused: {:?}",
+            rt0.health().refused
+        );
+        let solo = [rt0];
+        let (_, _, bal2) = deposit_on_leader(&solo, 3, Some(Promise::Durable));
+        assert_eq!(bal2, 15);
+        for node in solo {
+            node.shutdown();
+        }
+    }
+}
