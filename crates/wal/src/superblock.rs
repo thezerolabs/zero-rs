@@ -2345,6 +2345,107 @@ mod tests {
     }
 
     #[test]
+    fn the_carried_records_and_the_give_up_record_survive_together_in_one_copy() {
+        let disk = zr_io::SimDisk::new(10, zr_io::SimClock::new(0));
+        let state = SuperblockState {
+            cluster_id: 19,
+            partition: 2,
+            view: 3,
+            voted_view: 3,
+            ..SuperblockState::default()
+        };
+        Superblock::format(disk.dir("sb"), &state, StoreKind::Segments).unwrap();
+        let mut sb = Superblock::open_with_area(disk.dir("sb")).unwrap();
+        let secret = LogSecret::new(0x0123_4567_89ab_cdef);
+        sb.set_segment_secret(secret);
+        let versions = SuperblockWireVersions::new(1, 2).unwrap();
+        sb.write_wire_versions(versions).unwrap();
+        let fence = SuperblockReadOnlyFence::new(7, true);
+        let fenced_state = SuperblockState {
+            read_only_fence: fence,
+            ..state
+        };
+        let area = vec![0xa5; 512];
+        sb.begin_write(&fenced_state, Some(&area)).unwrap();
+        while sb.write_step().unwrap().is_none() {}
+        drop(sb);
+
+        // Build a synthetic give-up record at 2208..2352 (144 bytes) per FORMATS.md:
+        // behind-view (u64), damage-view (u64), count=15 (u8), flags=1 (u8), 6 zero bytes,
+        // and fifteen non-zero damaged file ids (15 * u64 = 120 bytes).
+        let mut give_up = [0u8; 144];
+        give_up[0..8].copy_from_slice(&11u64.to_le_bytes());
+        give_up[8..16].copy_from_slice(&13u64.to_le_bytes());
+        give_up[16] = 15;
+        give_up[17] = 1;
+        for i in 0..15usize {
+            let file_id = 0x9000_0000_0000_0001u64 + i as u64;
+            give_up[24 + i * 8..24 + (i + 1) * 8].copy_from_slice(&file_id.to_le_bytes());
+        }
+
+        // Write the give-up record into both copies alongside ZRWV (2048..2060),
+        // ZRSS (2192..2208), and ZRRF (2352..2376), recomputing each copy's CRC-32C.
+        for name in NAMES {
+            let mut b = disk.read_file("sb", name).unwrap();
+            b[2208..2352].copy_from_slice(&give_up);
+            let crc = checksum(&b);
+            b[CRC_AT..CRC_AT + 4].copy_from_slice(&crc.to_le_bytes());
+            let mut file = disk.dir("sb").open(name).unwrap();
+            file.write_at(0, &b).unwrap();
+            file.sync().unwrap();
+        }
+
+        // Reopen, verify every carried record reads back intact, advance the
+        // superblock pair with another write, and confirm all four non-overlapping
+        // carried records survive unchanged in both copies.
+        let mut reopened = Superblock::open_with_area(disk.dir("sb")).unwrap();
+        assert_eq!(reopened.wire_versions(), versions);
+        assert_eq!(reopened.segment_secret(), Some(secret));
+        assert_eq!(reopened.state().read_only_fence, fence);
+        assert_eq!(reopened.area(), &area[..]);
+
+        let next_state = SuperblockState {
+            view: 4,
+            voted_view: 4,
+            commit_lsn: Lsn(9),
+            commit_chain_hash: 42,
+            ..fenced_state
+        };
+        reopened.begin_write(&next_state, Some(&area)).unwrap();
+        while reopened.write_step().unwrap().is_none() {}
+        drop(reopened);
+
+        for name in NAMES {
+            let b = disk.read_file("sb", name).unwrap();
+            assert_eq!(
+                SuperblockWireVersions::decode_from_carried(&b[2048..2060]),
+                Some(versions),
+                "{name}: ZRWV at 2048..2060"
+            );
+            assert!(b[2060..2192].iter().all(|&x| x == 0), "{name}: 2060..2192");
+            assert_eq!(
+                decode_segment_secret(&b[CARRIED_AT..CRC_AT]),
+                Some(secret),
+                "{name}: ZRSS at 2192..2208"
+            );
+            assert_eq!(
+                &b[2208..2352],
+                &give_up[..],
+                "{name}: give-up at 2208..2352"
+            );
+            assert_eq!(
+                SuperblockReadOnlyFence::decode_from_carried(&b[CARRIED_AT..CRC_AT]),
+                Some(fence),
+                "{name}: ZRRF at 2352..2376"
+            );
+            assert!(
+                b[2376..CRC_AT].iter().all(|&x| x == 0),
+                "{name}: 2376..4092"
+            );
+        }
+    }
+
+    #[test]
     fn the_secret_of_a_log_in_segments_is_recorded_once_and_carried_by_every_write_after() {
         let disk = zr_io::SimDisk::new(8, zr_io::SimClock::new(0));
         let state = SuperblockState {
