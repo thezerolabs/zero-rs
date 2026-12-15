@@ -1322,8 +1322,8 @@ impl GroupClient {
         } else {
             self.current_target()
         };
-        // Only what is safe to send again is kept to be sent again.
-        let template = message.safe_to_repeat().then(|| message.clone());
+        // Only what is safe to send again over the native wire is kept to be sent again.
+        let template = crate::native_safe_to_repeat(&message).then(|| message.clone());
         let mut outgoing = message;
         let mut used_hops = 0u32;
         let mut hop_named_leader = false;

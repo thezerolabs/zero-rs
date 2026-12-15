@@ -2663,3 +2663,73 @@ fn a_mixed_fleet_resume_from_an_older_node_to_a_newer_one_misses_nothing() {
     drop(client);
     thread.join().unwrap();
 }
+
+#[test]
+fn carrier_only_idem_input_command_is_not_resent_across_reconnect() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zr_core::IdemDomain;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let seen_srv = seen.clone();
+
+    let thread = thread::spawn(move || {
+        let (s1, _) = listener.accept().unwrap();
+        let mut p1 = Peer::new(s1);
+        let msg = p1.message();
+        assert_eq!(msg.kind, Kind::Command);
+        assert_eq!(msg.idem, None, "native wire never carries idem_input");
+        seen_srv.fetch_add(1, Ordering::SeqCst);
+        drop(p1);
+
+        let (s2, _) = listener.accept().unwrap();
+        let mut p2 = Peer::new(s2);
+        // After reconnect, a follow-up query uses the new connection, proving
+        // no duplicate resend of the keyless command came ahead of it.
+        let q = p2.message();
+        if q.kind == Kind::Command {
+            seen_srv.fetch_add(1, Ordering::SeqCst);
+        }
+        p2.reply(
+            q.request,
+            Reply::Answer {
+                body: Bytes::from_static(b"ok"),
+                position: at(1),
+            },
+        );
+        p2.expect_end();
+    });
+
+    let mut client = Client::connect(addr).unwrap();
+    client.set_reconnect(Some(PATIENCE)).unwrap();
+    let cmd = Message::command(0, "debit", "acct-1", "10")
+        .with_idem_text(IdemDomain::Http, Bytes::from_static(b"order-42"));
+    let res = client.call(cmd);
+    let err = res.expect_err("carrier-only idem_input command must report OutcomeUnknown");
+    let ce = err
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<ClientError>())
+        .expect("OutcomeUnknown carries ClientError");
+    assert!(
+        matches!(
+            ce,
+            ClientError::OutcomeUnknown {
+                request: Some(_),
+                ..
+            }
+        ),
+        "expected per-request OutcomeUnknown, got {ce:?}"
+    );
+
+    let ans = client.query("balance", "acct-1", "").unwrap();
+    assert!(matches!(ans, Reply::Answer { .. }));
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        1,
+        "server must observe the command only once"
+    );
+    drop(client);
+    thread.join().unwrap();
+}

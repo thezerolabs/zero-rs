@@ -884,7 +884,7 @@ impl Again {
         }
         let full = Again::cost(Some(&message));
         let keep = message.kind == Kind::Subscribe
-            || (message.safe_to_repeat() && self.bytes + full <= MAX_KEPT);
+            || (native_safe_to_repeat(&message) && self.bytes + full <= MAX_KEPT);
         let kept = keep.then(|| Box::new(message));
         self.bytes += Again::cost(kept.as_deref());
         if let Some(old) = self.open.insert(request, kept) {
@@ -2249,7 +2249,7 @@ impl Client {
         let started = Instant::now();
         let first = message.kind == Kind::Subscribe;
         let retryable = self.supports_promises()
-            && message.safe_to_repeat()
+            && native_safe_to_repeat(&message)
             && (message.after_incarnation.is_some() || message.kind == Kind::WaitDurable);
         let mut attempts = 0usize;
         loop {
@@ -4108,6 +4108,17 @@ impl Pipeline<'_> {
             }
             self.in_flight -= 1;
         }
+    }
+}
+
+/// Whether a request sent over the native wire protocol is safe to repeat:
+/// unlike carrier-side gateway bindings, the native wire format encodes only
+/// [`Message::idem`] and never sends [`Message::idem_input`], so a `Command`
+/// carrying only `idem_input` has no deduplication key on the server.
+pub(crate) fn native_safe_to_repeat(message: &Message) -> bool {
+    match message.kind {
+        Kind::Command => message.idem.is_some(),
+        _ => message.safe_to_repeat(),
     }
 }
 
