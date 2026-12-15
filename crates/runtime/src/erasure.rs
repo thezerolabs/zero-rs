@@ -85,6 +85,41 @@ impl RuntimeErasureGate {
         self.has_entries
     }
 
+    /// Reconciles persisted gate state against the partition's durable log
+    /// floor at boot, cancelling any uncommitted entries above `durable_floor`
+    /// and clamping `max_scanned_lsn` if an unclosed crash cut truncated tail
+    /// batches.
+    pub(crate) fn reconcile_boot(&mut self, durable_floor: Lsn, clock: &dyn Clock) {
+        let cancelled = self
+            .gate
+            .cancel_uncommitted_from(self.partition, durable_floor.next());
+        let clamped_scan = self.max_scanned_lsn > durable_floor;
+        if clamped_scan {
+            self.max_scanned_lsn = durable_floor;
+        }
+        if cancelled == 0 && !clamped_scan {
+            return;
+        }
+        let mut max_lsn = 0u64;
+        let mut any = false;
+        for entry in self.gate.entries() {
+            any = true;
+            max_lsn = max_lsn.max(entry.at.lsn.0);
+        }
+        self.has_entries = any;
+        self.max_erasure_lsn.store(max_lsn, Ordering::Release);
+        if self.has_entries {
+            if self.persist(clock).is_err() {
+                self.dirty = true;
+            }
+        } else if let Some(dir) = &self.meta_dir {
+            let _ = dir.remove(ERASURE_GATE_TMP);
+            let _ = dir.remove(ERASURE_GATE_FILE);
+            let _ = dir.sync();
+            self.dirty = false;
+        }
+    }
+
     #[inline]
     fn gate_now(&self, clock: &dyn Clock) -> Nanos {
         clock.now().saturating_add(self.clock_offset)

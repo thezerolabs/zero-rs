@@ -487,7 +487,12 @@ fn memory_ack_restart_between_memory_commit_and_durable_commit_does_not_destroy_
 
     let deadline = world.replica(p).unwrap().erase_deadline();
     let mut gate = ErasureGate::new(deadline).unwrap();
-    gate.schedule(b"mem-key-survives".to_vec(), q_pos).unwrap();
+    gate.schedule_replica(
+        world.replica(p).unwrap(),
+        b"mem-key-survives".to_vec(),
+        q_lsn,
+    )
+    .unwrap();
 
     // Even if time jumps past erase_deadline while q is only memory-committed
     // (commit < q <= commit_mem), ErasureGate emits ZERO actions.
@@ -544,7 +549,14 @@ fn memory_ack_restart_between_memory_commit_and_durable_commit_does_not_destroy_
     };
 
     let mut gate2 = ErasureGate::new(500 * MS).unwrap();
-    gate2.schedule(b"mem-key-lost".to_vec(), q2_pos).unwrap();
+    gate2
+        .schedule_replica(
+            world_all.replica(p_all).unwrap(),
+            b"mem-key-lost".to_vec(),
+            q2_lsn,
+        )
+        .unwrap();
+    assert_eq!(gate2.entry(b"mem-key-lost").unwrap().at, q2_pos);
 
     // Crash all three replicas before disk sync finishes, then restart all.
     world_all.crash_all();
@@ -569,9 +581,35 @@ fn memory_ack_restart_between_memory_commit_and_durable_commit_does_not_destroy_
         actions.is_empty(),
         "key must never be tombstoned or destroyed when q never became durable"
     );
+
+    // Write new records until durable commit passes the lost `q2_lsn` and step
+    // `gate2`: the lost erasure's key must stay untouched, and scheduling a new
+    // erasure of the same key at its new position must succeed.
+    let _ = commit_until_lsn(&mut world_all, Lsn(q2_lsn.0 + 3));
+    let p_reused = wait_primary(&mut world_all, 5_000 * MS);
+    assert!(world_all.replica(p_reused).unwrap().commit() > q2_lsn);
+    actions.clear();
+    gate2.step_replica(
+        world_all.replica(p_reused).unwrap(),
+        world_all.now() + 2_000 * MS,
+        &mut actions,
+    );
+    assert!(
+        actions.is_empty(),
+        "reused LSN after accepted loss must not tombstone or destroy lost erasure key, got {actions:?}"
+    );
+    assert_eq!(gate2.phase(b"mem-key-lost"), None);
+
+    let q3_lsn = commit_until_lsn(&mut world_all, Lsn(q2_lsn.0 + 5));
+    let p_q3 = wait_primary(&mut world_all, 5_000 * MS);
     assert_eq!(
-        gate2.phase(b"mem-key-lost"),
-        Some(ErasurePhase::AwaitingDurable)
+        gate2.schedule_replica(
+            world_all.replica(p_q3).unwrap(),
+            b"mem-key-lost".to_vec(),
+            q3_lsn,
+        ),
+        Ok(true),
+        "new erasure of the same key at its new position must be accepted"
     );
 }
 

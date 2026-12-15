@@ -146,12 +146,28 @@ pub struct ErasureEntry {
     pub phase: ErasurePhase,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct EntryBinding {
+    chain_hash: u64,
+    incarnation: u32,
+}
+
+fn replica_incarnation_at(boundaries: &[(u32, Lsn, u64)], head_incarnation: u32, lsn: Lsn) -> u32 {
+    for &(inc, boundary, _) in boundaries {
+        if lsn <= boundary {
+            return inc;
+        }
+    }
+    head_incarnation
+}
+
 /// Pure sans-IO controller governing tombstone timing, low-water/deadline key
 /// destruction, and live-member snapshot floors across cryptographic erasures.
 #[derive(Clone, Debug)]
 pub struct ErasureGate {
     erase_deadline: Nanos,
     entries: BTreeMap<Vec<u8>, ErasureEntry>,
+    bindings: BTreeMap<Vec<u8>, EntryBinding>,
 }
 
 impl Default for ErasureGate {
@@ -169,6 +185,7 @@ impl ErasureGate {
         Ok(ErasureGate {
             erase_deadline,
             entries: BTreeMap::new(),
+            bindings: BTreeMap::new(),
         })
     }
 
@@ -177,6 +194,7 @@ impl ErasureGate {
         ErasureGate {
             erase_deadline: DEFAULT_ERASE_DEADLINE,
             entries: BTreeMap::new(),
+            bindings: BTreeMap::new(),
         }
     }
 
@@ -222,6 +240,169 @@ impl ErasureGate {
         Ok(true)
     }
 
+    /// Schedules `key_id` at `at` bound to the batch `chain_hash` and log
+    /// `incarnation` that held the erasure record when scheduled.
+    ///
+    /// Before tombstoning `key_id`, [`ErasureGate::step_replica`] verifies that
+    /// the replica's durably committed record at `at.lsn` still belongs to
+    /// `incarnation` and carries `chain_hash`. If an incarnation boundary cuts
+    /// `incarnation` below `at.lsn` or a different batch commits at `at.lsn`,
+    /// the uncommitted entry is dropped so the key is not destroyed and a new
+    /// erasure of `key_id` can be scheduled at its new position.
+    pub fn schedule_bound(
+        &mut self,
+        key_id: impl Into<Vec<u8>>,
+        at: Position,
+        chain_hash: u64,
+        incarnation: u32,
+    ) -> Result<bool, ErasureGateError> {
+        let key_id = key_id.into();
+        if at.lsn == Lsn::ZERO {
+            return Err(ErasureGateError::InvalidPosition { key_id, at });
+        }
+        let next_binding = EntryBinding {
+            chain_hash,
+            incarnation,
+        };
+        if let Some(existing) = self.entries.get(&key_id) {
+            if existing.at == at {
+                if let Some(&prev) = self.bindings.get(&key_id) {
+                    if prev == next_binding {
+                        return Ok(false);
+                    }
+                    if matches!(existing.phase, ErasurePhase::AwaitingDurable) {
+                        self.bindings.insert(key_id, next_binding);
+                        return Ok(true);
+                    }
+                } else {
+                    self.bindings.insert(key_id, next_binding);
+                    return Ok(false);
+                }
+            }
+            return Err(ErasureGateError::ConflictingPosition {
+                key_id,
+                existing: existing.at,
+                requested: at,
+            });
+        }
+        self.bindings.insert(key_id.clone(), next_binding);
+        self.entries.insert(
+            key_id.clone(),
+            ErasureEntry {
+                key_id,
+                at,
+                phase: ErasurePhase::AwaitingDurable,
+            },
+        );
+        Ok(true)
+    }
+
+    /// Schedules `key_id` at `lsn` on `replica`, binding the entry to
+    /// `replica`'s current [`Replica::chain_hash_at`] and log incarnation at
+    /// `lsn` after pruning any previously scheduled uncommitted entries whose
+    /// log branch has been replaced on `replica`.
+    ///
+    /// Returns [`ErasureGateError::InvalidPosition`] when `lsn` is zero or its
+    /// batch chain hash is not held in `replica`'s log.
+    pub fn schedule_replica(
+        &mut self,
+        replica: &Replica,
+        key_id: impl Into<Vec<u8>>,
+        lsn: Lsn,
+    ) -> Result<bool, ErasureGateError> {
+        self.prune_abandoned(replica);
+        let key_id = key_id.into();
+        let at = Position {
+            partition: replica.partition(),
+            lsn,
+        };
+        if lsn == Lsn::ZERO {
+            return Err(ErasureGateError::InvalidPosition { key_id, at });
+        }
+        let Some(chain_hash) = replica.chain_hash_at(lsn) else {
+            return Err(ErasureGateError::InvalidPosition { key_id, at });
+        };
+        let boundaries = replica.committed_boundaries();
+        let incarnation = replica_incarnation_at(&boundaries, replica.incarnation(), lsn);
+        self.schedule_bound(key_id, at, chain_hash, incarnation)
+    }
+
+    /// Returns the `(chain_hash, incarnation)` binding recorded for `key_id` by
+    /// [`ErasureGate::schedule_bound`] or [`ErasureGate::schedule_replica`], if
+    /// any.
+    pub fn binding(&self, key_id: &[u8]) -> Option<(u64, u32)> {
+        self.bindings
+            .get(key_id)
+            .map(|b| (b.chain_hash, b.incarnation))
+    }
+
+    /// Drops all uncommitted ([`ErasurePhase::AwaitingDurable`]) entries on
+    /// `partition` at or above `from`, returning how many entries were removed.
+    ///
+    /// Already-tombstoned or destroyed entries are never removed.
+    pub fn cancel_uncommitted_from(&mut self, partition: PartitionId, from: Lsn) -> usize {
+        let doomed: Vec<Vec<u8>> = self
+            .entries
+            .values()
+            .filter(|e| {
+                e.at.partition == partition
+                    && matches!(e.phase, ErasurePhase::AwaitingDurable)
+                    && e.at.lsn >= from
+            })
+            .map(|e| e.key_id.clone())
+            .collect();
+        let removed = doomed.len();
+        for key in doomed {
+            self.entries.remove(&key);
+            self.bindings.remove(&key);
+        }
+        removed
+    }
+
+    fn prune_abandoned(&mut self, replica: &Replica) {
+        let partition = replica.partition();
+        let commit = replica.commit();
+        let head_inc = replica.incarnation();
+        let boundaries = replica.committed_boundaries();
+        let doomed: Vec<Vec<u8>> = self
+            .entries
+            .values()
+            .filter(|entry| {
+                if entry.at.partition != partition
+                    || !matches!(entry.phase, ErasurePhase::AwaitingDurable)
+                {
+                    return false;
+                }
+                let Some(binding) = self.bindings.get(&entry.key_id) else {
+                    return false;
+                };
+                if boundaries
+                    .iter()
+                    .any(|&(j, h_j, _)| j == binding.incarnation && h_j < entry.at.lsn)
+                {
+                    return true;
+                }
+                if entry.at.lsn <= commit {
+                    let committed_inc = replica_incarnation_at(&boundaries, head_inc, entry.at.lsn);
+                    if committed_inc != binding.incarnation {
+                        return true;
+                    }
+                    if let Some(now_hash) = replica.chain_hash_at(entry.at.lsn)
+                        && now_hash != binding.chain_hash
+                    {
+                        return true;
+                    }
+                }
+                false
+            })
+            .map(|entry| entry.key_id.clone())
+            .collect();
+        for key in doomed {
+            self.entries.remove(&key);
+            self.bindings.remove(&key);
+        }
+    }
+
     /// Advances all tracked erasures on `partition` against the partition's
     /// **durable** commit point `durable_commit`, its aggregated
     /// `replay_low_water`, and monotonic time `now`.
@@ -240,6 +421,7 @@ impl ErasureGate {
                 continue;
             }
             if matches!(entry.phase, ErasurePhase::AwaitingDurable)
+                && !self.bindings.contains_key(&entry.key_id)
                 && entry.at.lsn <= durable_commit
             {
                 entry.phase = ErasurePhase::Tombstoned { durable_at: now };
@@ -272,17 +454,62 @@ impl ErasureGate {
         }
     }
 
-    /// Convenience wrapper over [`ErasureGate::step`] reading `replica`'s
-    /// partition, **durable** commit point ([`Replica::commit`], never
-    /// `commit_mem`), and [`Replica::replay_low_water`].
+    /// Advances all tracked erasures on `replica`'s partition against its
+    /// **durable** commit point ([`Replica::commit`], never `commit_mem`),
+    /// [`Replica::replay_low_water`], and committed batch chain hashes and
+    /// incarnation boundaries.
     pub fn step_replica(&mut self, replica: &Replica, now: Nanos, out: &mut Vec<ErasureAction>) {
-        self.step(
-            replica.partition(),
-            replica.commit(),
-            replica.replay_low_water(),
-            now,
-            out,
-        );
+        self.prune_abandoned(replica);
+        let partition = replica.partition();
+        let durable_commit = replica.commit();
+        let replay_low_water = replica.replay_low_water();
+        let head_inc = replica.incarnation();
+        let boundaries = replica.committed_boundaries();
+        for entry in self.entries.values_mut() {
+            if entry.at.partition != partition {
+                continue;
+            }
+            if matches!(entry.phase, ErasurePhase::AwaitingDurable)
+                && entry.at.lsn <= durable_commit
+            {
+                let verified = match self.bindings.get(&entry.key_id) {
+                    None => true,
+                    Some(binding) => {
+                        replica_incarnation_at(&boundaries, head_inc, entry.at.lsn)
+                            == binding.incarnation
+                            && replica.chain_hash_at(entry.at.lsn) == Some(binding.chain_hash)
+                    }
+                };
+                if verified {
+                    entry.phase = ErasurePhase::Tombstoned { durable_at: now };
+                    out.push(ErasureAction::Tombstone {
+                        key_id: entry.key_id.clone(),
+                        at: entry.at,
+                    });
+                }
+            }
+            if let ErasurePhase::Tombstoned { durable_at } = entry.phase {
+                let reason = if replay_low_water > entry.at.lsn {
+                    Some(DestroyReason::LowWaterPassed)
+                } else if now.saturating_sub(durable_at) >= self.erase_deadline {
+                    Some(DestroyReason::DeadlineElapsed)
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    entry.phase = ErasurePhase::Destroyed {
+                        durable_at,
+                        destroyed_at: now,
+                        reason,
+                    };
+                    out.push(ErasureAction::Destroy {
+                        key_id: entry.key_id.clone(),
+                        at: entry.at,
+                        reason,
+                    });
+                }
+            }
+        }
     }
 
     /// Earliest monotonic timestamp at which a tombstoned key on `partition`
@@ -436,6 +663,37 @@ mod tests {
                 at: pos(15),
                 reason: DestroyReason::DeadlineElapsed,
             }]
+        );
+    }
+
+    #[test]
+    fn bound_entry_awaits_matching_replica_hash_and_cancel_uncommitted_clears_cut_suffix() {
+        let mut gate = ErasureGate::new(1000).unwrap();
+        assert_eq!(
+            gate.schedule_bound(b"kb".to_vec(), pos(7), 0xdead_beef, 0),
+            Ok(true)
+        );
+        assert_eq!(gate.binding(b"kb"), Some((0xdead_beef, 0)));
+        assert_eq!(
+            gate.schedule_bound(b"kb".to_vec(), pos(7), 0xdead_beef, 0),
+            Ok(false)
+        );
+
+        // Plain `step` without replica hash proof never tombstones a bound entry.
+        let mut actions = Vec::new();
+        gate.step(0, Lsn(10), Lsn(20), 500, &mut actions);
+        assert!(actions.is_empty());
+        assert_eq!(gate.phase(b"kb"), Some(ErasurePhase::AwaitingDurable));
+
+        // Cancelling uncommitted entries from Lsn(6) drops `kb` so it can be
+        // rescheduled cleanly at a new position.
+        assert_eq!(gate.cancel_uncommitted_from(0, Lsn(8)), 0);
+        assert_eq!(gate.cancel_uncommitted_from(0, Lsn(6)), 1);
+        assert_eq!(gate.phase(b"kb"), None);
+        assert_eq!(gate.binding(b"kb"), None);
+        assert_eq!(
+            gate.schedule_bound(b"kb".to_vec(), pos(9), 0xcafe_babe, 1),
+            Ok(true)
         );
     }
 }
