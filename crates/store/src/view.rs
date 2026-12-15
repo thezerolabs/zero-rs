@@ -333,10 +333,16 @@
 //! exist, a compaction stopped between steps 1 and 2: the directory is
 //! synced, as step 1 does, and an empty journal is created. A journal of a
 //! higher generation than any base file means a base file has been lost,
-//! which is [`StoreError::Corrupt`]. Once the directory has been synced,
-//! files of lower generations are removed. A crash at any step of a
-//! compaction therefore opens as the old generation or as the new one, and
-//! both hold the same entries.
+//! which is [`StoreError::Corrupt`]. Before a compaction gives a new base
+//! or journal its final name (or an open creates a missing journal), it
+//! creates `view.unsynced`, and removes it only after the directory sync
+//! covering the journal's name succeeds. An open that finds `view.unsynced`
+//! treats the newest generation's names as in doubt: it writes and syncs
+//! that generation's base and journal anew, removes `view.unsynced` and
+//! syncs the directory before removing any file of a lower generation. A
+//! crash at any step of a compaction, even after an earlier failed directory
+//! sync and reopen, therefore opens as the old generation or as the new one,
+//! and both hold the same entries.
 //!
 //! A compaction spread over several commits that had not come to its end
 //! leaves only a temporary file. It is removed like any other, the store
@@ -467,6 +473,11 @@ const COPY_PREFIX: usize = 8;
 /// The mark: an empty file that every open makes before it changes anything
 /// and that a clean stop removes.
 const MARK_NAME: &str = "view.open";
+/// Empty mark created before renaming a new base or journal file into place
+/// and removed only after the directory sync covering the journal rename
+/// succeeds. While present, the newest generation's directory entries are
+/// treated as in doubt at open.
+pub(crate) const UNSYNCED_MARK_NAME: &str = "view.unsynced";
 const VERSION: u32 = 1;
 /// The version of a base file that holds parts.
 const BASE_VERSION_PARTS: u32 = 2;
@@ -1591,6 +1602,7 @@ fn base_header(
 /// Writes the base file of `generation` from `state`, synced, under its
 /// final name. The caller syncs the directory. `buf` is scratch space.
 fn write_base(dir: &dyn Dir, generation: u64, state: &State, buf: &mut Vec<u8>) -> io::Result<()> {
+    ensure_unsynced_mark(dir)?;
     let name = base_name(generation);
     let temp = temp_name(&name);
     let mut file = dir.create(&temp)?;
@@ -1627,6 +1639,13 @@ fn write_base(dir: &dyn Dir, generation: u64, state: &State, buf: &mut Vec<u8>) 
     file.sync()?;
     drop(file);
     dir.rename(&temp, &name)
+}
+
+fn ensure_unsynced_mark(dir: &dyn Dir) -> io::Result<()> {
+    if !dir.exists(UNSYNCED_MARK_NAME)? {
+        drop(dir.create(UNSYNCED_MARK_NAME)?);
+    }
+    Ok(())
 }
 
 /// A compaction spread over several commits or groups: the base file of
@@ -2157,8 +2176,10 @@ impl FileViewStore {
         let mut bases = BTreeSet::new();
         let mut journals = BTreeSet::new();
         let mut unclean = false;
+        let mut in_doubt = false;
         for name in dir.list()? {
             unclean |= name == MARK_NAME;
+            in_doubt |= name == UNSYNCED_MARK_NAME;
             match parse_name(&name) {
                 Some((generation, Kind::Base)) => {
                     bases.insert(generation);
@@ -2171,7 +2192,7 @@ impl FileViewStore {
             }
         }
         let newest_base = bases.last().copied();
-        let generation = newest_base.unwrap_or(0);
+        let mut generation = newest_base.unwrap_or(0);
         if let Some(&newest) = journals.last()
             && newest > generation
         {
@@ -2215,20 +2236,46 @@ impl FileViewStore {
                 ))
             })?;
         }
-        let opened = match replayed {
-            Some(mut opened) => {
-                repair_journal(&mut opened, generation, unclean)?;
-                opened
-            }
-            None => {
-                if newest_base.is_some() {
-                    // As in a compaction: the base file is durable before
-                    // the journal gets its name.
-                    dir.sync()?;
-                }
+        let mut buf = Vec::new();
+        let opened = if in_doubt {
+            // An earlier directory sync failed or did not finish while base or
+            // journal names were in flight. Re-create the active generation's
+            // files under fresh renames and sync the directory before removing
+            // `view.unsynced` or any file of an older generation.
+            drop(replayed);
+            let doubt_io = |e: io::Error| {
+                StoreError::Io(io::Error::new(
+                    e.kind(),
+                    format!("the view cannot settle its directory names at open ({e})"),
+                ))
+            };
+            ensure_unsynced_mark(&*dir).map_err(doubt_io)?;
+            if newest_base.is_none() && state.entries.is_empty() && state.checkpoint == 0 {
                 let layout = Layout::new(unit);
+                let file = create_journal(&*dir, 0, unit).map_err(doubt_io)?;
+                dir.sync().map_err(doubt_io)?;
+                remove_if_present(&*dir, UNSYNCED_MARK_NAME).map_err(doubt_io)?;
+                dir.sync().map_err(doubt_io)?;
                 OpenedJournal {
-                    file: create_journal(&*dir, generation, unit)?,
+                    file,
+                    end: layout.start,
+                    layout,
+                    retired: false,
+                    torn: false,
+                    pad: None,
+                    last: None,
+                }
+            } else {
+                generation = generation.saturating_add(1);
+                write_base(&*dir, generation, &state, &mut buf).map_err(doubt_io)?;
+                dir.sync().map_err(doubt_io)?;
+                let layout = Layout::new(unit);
+                let file = create_journal(&*dir, generation, unit).map_err(doubt_io)?;
+                dir.sync().map_err(doubt_io)?;
+                remove_if_present(&*dir, UNSYNCED_MARK_NAME).map_err(doubt_io)?;
+                dir.sync().map_err(doubt_io)?;
+                OpenedJournal {
+                    file,
                     end: layout.start,
                     layout,
                     retired: false,
@@ -2237,9 +2284,40 @@ impl FileViewStore {
                     last: None,
                 }
             }
+        } else {
+            let mut created_journal = false;
+            let opened = match replayed {
+                Some(mut opened) => {
+                    repair_journal(&mut opened, generation, unclean)?;
+                    opened
+                }
+                None => {
+                    if newest_base.is_some() {
+                        // As in a compaction: the base file is durable before
+                        // the journal gets its name.
+                        dir.sync()?;
+                    }
+                    ensure_unsynced_mark(&*dir)?;
+                    created_journal = true;
+                    let layout = Layout::new(unit);
+                    OpenedJournal {
+                        file: create_journal(&*dir, generation, unit)?,
+                        end: layout.start,
+                        layout,
+                        retired: false,
+                        torn: false,
+                        pad: None,
+                        last: None,
+                    }
+                }
+            };
+            // The mark, as well as the journal.
+            dir.sync()?;
+            if created_journal {
+                let _ = remove_if_present(&*dir, UNSYNCED_MARK_NAME);
+            }
+            opened
         };
-        // The mark, as well as the journal.
-        dir.sync()?;
         // Superseded files are removed on a best-effort basis: one that stays
         // is ignored by every later open and removed by one of them.
         for &old in bases.range(..generation) {
@@ -2257,7 +2335,7 @@ impl FileViewStore {
             journal_len: opened.end,
             layout: opened.layout,
             unit,
-            buf: Vec::new(),
+            buf,
             compaction: None,
             retired: opened.retired,
             failed: false,
@@ -2429,6 +2507,7 @@ impl FileViewStore {
             return Ok(());
         }
         let next = self.generation + 1;
+        ensure_unsynced_mark(&*self.dir)?;
         let header = base_header(
             BASE_VERSION_PARTS,
             next,
@@ -2452,8 +2531,10 @@ impl FileViewStore {
         // The base file is durable before the journal gets its name: a
         // journal is never found without the base file it builds on.
         self.dir.sync()?;
+        ensure_unsynced_mark(&*self.dir)?;
         let journal = create_journal(&*self.dir, next, self.unit)?;
         self.dir.sync()?;
+        let _ = remove_if_present(&*self.dir, UNSYNCED_MARK_NAME);
         self.switch(next, journal);
         Ok(())
     }
@@ -2547,6 +2628,7 @@ impl FileViewStore {
                 if finish.header || finish.start {
                     return Ok(());
                 }
+                ensure_unsynced_mark(&*self.dir)?;
                 let name = base_name(next);
                 self.dir.rename(&temp_name(&name), &name)?;
                 // The base file is durable before the journal gets its
@@ -2570,6 +2652,7 @@ impl FileViewStore {
                     return Ok(());
                 };
                 synced?;
+                let _ = remove_if_present(&*self.dir, UNSYNCED_MARK_NAME);
                 let finish = self
                     .compaction
                     .take()
@@ -3307,6 +3390,14 @@ pub fn verify_view(dir: &dyn Dir) -> io::Result<ViewReport> {
             ));
             continue;
         }
+        if name == UNSYNCED_MARK_NAME {
+            report.findings.push(StoreFinding::new(
+                name,
+                0,
+                "view.unsynced mark is present (directory sync left generation names in doubt)",
+            ));
+            continue;
+        }
         let Some((generation, kind)) = parse_name(name) else {
             continue;
         };
@@ -3415,10 +3506,10 @@ pub fn scan_copied_view(dir: &dyn Dir, live: bool) -> io::Result<(Lsn, Option<St
     let mut bases = BTreeSet::new();
     let mut journals = BTreeSet::new();
     for name in dir.list()? {
-        if name == MARK_NAME {
+        if name == MARK_NAME || name == UNSYNCED_MARK_NAME {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "copied view directory unexpectedly contains view.open mark",
+                format!("copied view directory unexpectedly contains {name} mark"),
             ));
         }
         let Some((generation, kind)) = parse_name(&name) else {
