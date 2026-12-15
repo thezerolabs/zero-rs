@@ -1650,6 +1650,107 @@ impl Front {
         self.note_peaks();
         Ok(())
     }
+
+    /// Atomically replaces the entire durable contents of this view with
+    /// `entries` at `checkpoint` in one manifest generation without exposing
+    /// intermediate deletes or partial chunks at the old checkpoint.
+    fn replace_all(
+        &mut self,
+        entries: &[(Vec<u8>, Vec<u8>)],
+        checkpoint: Lsn,
+    ) -> Result<bool, StoreError> {
+        if self.failed || self.back.is_stopped() {
+            return Err(stopped("view"));
+        }
+        let current = self.shared.checkpoint();
+        if checkpoint < current {
+            return Err(StoreError::Invalid(format!(
+                "a replace at checkpoint {checkpoint} is behind the current checkpoint {current}"
+            )));
+        }
+        for (key, value) in entries {
+            if key.len() > self.config.max_key_bytes {
+                return Err(StoreError::Invalid(format!(
+                    "a key of {} bytes is over the limit of {} bytes",
+                    key.len(),
+                    self.config.max_key_bytes
+                )));
+            }
+            if value.len() > self.config.max_value_bytes {
+                return Err(StoreError::Invalid(format!(
+                    "a value of {} bytes is over the limit of {} bytes",
+                    value.len(),
+                    self.config.max_value_bytes
+                )));
+            }
+            if let Some(unit_bytes) = self.back.unit_bytes()
+                && DataBlockBuilder::single_entry_units(key.len(), Some(value.len()), unit_bytes)
+                    .is_none()
+            {
+                return Err(StoreError::Invalid(format!(
+                    "a key of {} bytes and value of {} bytes exceed the single-block run limit \
+                     for unit size {unit_bytes}",
+                    key.len(),
+                    value.len()
+                )));
+            }
+        }
+        if let Err(e) = self.settle() {
+            self.failed = true;
+            return Err(e);
+        }
+        if self.owed.is_some() || !self.back.ready() {
+            self.wait_for_back()?;
+        }
+        let seq = self.journal.last();
+        let mark = JournalMark {
+            epoch: self.epoch,
+            seq,
+        };
+        let replaced = match self.back.replace_all(entries, checkpoint, mark) {
+            Ok(done) => done,
+            Err(BackError::Store(e)) => {
+                if self.back.is_stopped() {
+                    self.failed = true;
+                }
+                return Err(e);
+            }
+            Err(BackError::Damage(damage)) => {
+                return Err(self.shared.health.record(damage, current));
+            }
+        };
+        if !replaced {
+            return Ok(false);
+        }
+        let new_version = self.back.version();
+        let freed = {
+            let mut state = self.shared.write();
+            let old_active = mem::take(&mut state.active);
+            let old_frozen = state.frozen.take();
+            let old_version = mem::replace(&mut state.version, new_version);
+            state.checkpoint = checkpoint;
+            state.journal_seq = seq;
+            state.back_mark = mark;
+            self.shared.account.set_active(0);
+            (old_active, old_frozen, old_version)
+        };
+        drop(freed);
+        self.owed = None;
+        self.owed_bytes = 0;
+        self.begun_at = self.journal.written_bytes();
+        if let Err(e) = self.back.reap().map_err(|e| self.shared.tell(e)) {
+            self.failed = true;
+            return Err(e);
+        }
+        if seq > 0
+            && let Err(e) = self.journal.release(seq)
+        {
+            self.failed = true;
+            return Err(e);
+        }
+        self.note_peaks();
+        Ok(true)
+    }
 }
 
 /// Outcome distinguishing recoverable out-of-space or transient merge read
@@ -1738,6 +1839,18 @@ impl ViewStore for DiskViewStore {
 
     fn isolates_behind(&self) -> bool {
         true
+    }
+
+    fn replace_all(
+        &mut self,
+        entries: &[(Vec<u8>, Vec<u8>)],
+        checkpoint: Lsn,
+    ) -> Result<bool, StoreError> {
+        let replaced = self.front_mut()?.replace_all(entries, checkpoint)?;
+        if replaced {
+            self.commits += 1;
+        }
+        Ok(replaced)
     }
 
     fn serve(

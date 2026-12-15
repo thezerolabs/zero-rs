@@ -30,7 +30,7 @@ use zr_core::placement::{Lists, Marks};
 use zr_core::{Lsn, PartitionId, Projection, RefusalCode, RoutingSeed, Timestamp, ViewBatch};
 use zr_io::{Faults, SimClock, SimDisk};
 use zr_state::transfer::{DiskRoomLedger, PacingPlan};
-use zr_store::{FileViewStore, MemViewStore, ViewConfig};
+use zr_store::{DiskViewConfig, DiskViewStore, FileViewStore, MemViewStore, ViewConfig};
 use zr_testkit::inbox::{Command as InboxCommand, Inbox, Query as InboxQuery};
 use zr_testkit::ledger::{Answer, Command, Fact, Ledger, Query};
 
@@ -2494,5 +2494,218 @@ mod group_resident {
             with, expected,
             "group round counts with idle residents must match baseline"
         );
+    }
+
+    #[test]
+    fn rebuild_view_over_disk_view_store_swaps_atomically_for_concurrent_scanners_and_isolates_failed_seed()
+     {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use zr_core::StoreError;
+
+        struct BulkProjection;
+
+        impl Projection<Ledger> for BulkProjection {
+            fn name(&self) -> &str {
+                "bulk"
+            }
+
+            fn project(
+                &mut self,
+                _lsn: Lsn,
+                _at: Timestamp,
+                key: &[u8],
+                fact: &Fact,
+                out: &mut ViewBatch,
+            ) {
+                let Fact::Deposited(gen_num) = *fact else {
+                    return;
+                };
+                match key {
+                    b"gen1" => {
+                        for i in 0..600u32 {
+                            out.put(format!("k/{i:04}"), format!("g{gen_num}-{i:04}"));
+                        }
+                    }
+                    b"gen2" => {
+                        for i in 0..300u32 {
+                            out.delete(format!("k/{i:04}"));
+                        }
+                        for i in 300..900u32 {
+                            out.put(format!("k/{i:04}"), format!("g{gen_num}-{i:04}"));
+                        }
+                    }
+                    b"gen3" => {
+                        for i in 300..600u32 {
+                            out.delete(format!("k/{i:04}"));
+                        }
+                        for i in 600..1200u32 {
+                            out.put(format!("k/{i:04}"), format!("g{gen_num}-{i:04}"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let net = Net::new(3);
+        let node_disks: Vec<SimDisk> = (0..3).map(|_| fast_disk()).collect();
+        let view_disks: Vec<SimDisk> = (0..3).map(|_| fast_disk()).collect();
+
+        let nodes: Vec<Runtime<Ledger>> = (0..3u16)
+            .map(|me| {
+                let mut gcfg = GroupConfig::new(71, me, 3, GROUP_SEED);
+                gcfg.new_group = true;
+                gcfg.tune = quick;
+                let vdir = view_disks[usize::from(me)].dir("dview");
+                Runtime::builder(Ledger)
+                    .partitions(1)
+                    .storage(DirStorage::new(node_disks[usize::from(me)].dir("node")))
+                    .view(move |_| {
+                        let cfg = DiskViewConfig {
+                            partition: 0,
+                            projection: "bulk".to_string(),
+                            app_version: "1".to_string(),
+                            cluster: 71,
+                            max_batch_bytes: 256 << 10,
+                            scan_page_bytes: 256,
+                            table_bytes: 8 << 10,
+                            ..DiskViewConfig::default()
+                        };
+                        let store = DiskViewStore::open_runs(vdir.clone(), cfg)?;
+                        Ok((Box::new(BulkProjection), Box::new(store)))
+                    })
+                    .group(gcfg, net.links(me))
+                    .start()
+                    .unwrap()
+            })
+            .collect();
+
+        let (primary, lsn1) = deposit(&nodes, "gen1", 1);
+        let target = (primary + 2) % 3;
+        let healthy = (target + 1) % 3;
+
+        wait_for("all DiskViewStore views reach gen1", || {
+            nodes.iter().all(|rt| {
+                rt.handle()
+                    .view("bulk")
+                    .and_then(|v| v.checkpoint(0).ok())
+                    .is_some_and(|cp| cp >= lsn1)
+            })
+        });
+
+        let expected_gen1: BTreeMap<Vec<u8>, Vec<u8>> = (0..600u32)
+            .map(|i| {
+                (
+                    format!("k/{i:04}").into_bytes(),
+                    format!("g1-{i:04}").into_bytes(),
+                )
+            })
+            .collect();
+        let expected_gen2: BTreeMap<Vec<u8>, Vec<u8>> = (300..900u32)
+            .map(|i| {
+                (
+                    format!("k/{i:04}").into_bytes(),
+                    format!("g2-{i:04}").into_bytes(),
+                )
+            })
+            .collect();
+
+        // Cut `target` so its DiskViewStore stays live at `gen1` (600 keys), while
+        // the remaining quorum commits `gen2` (900 changed keys: 300 deleted,
+        // 300 updated, 300 inserted -> > 512 changed keys).
+        net.cut(target, true);
+        let (_, lsn2) = deposit(&nodes, "gen2", 2);
+        wait_for("healthy peer DiskViewStore reaches gen2", || {
+            nodes[healthy]
+                .handle()
+                .view("bulk")
+                .and_then(|v| v.checkpoint(0).ok())
+                .is_some_and(|cp| cp >= lsn2)
+        });
+
+        // Continuously scan `target`'s multi-page DiskViewStore while `rebuild_view_from`
+        // seeds > 512 changed keys: every scan must equal either `expected_gen1` or
+        // `expected_gen2`, never a half-deleted or half-seeded intermediate mix.
+        let v_target = nodes[target].handle().view("bulk").unwrap();
+        let v_healthy = nodes[healthy].handle().view("bulk").unwrap();
+        let stop_scan = Arc::new(AtomicBool::new(false));
+        let scans_completed = Arc::new(AtomicUsize::new(0));
+        let v_scan = v_target.clone();
+        let stop_bg = Arc::clone(&stop_scan);
+        let count_bg = Arc::clone(&scans_completed);
+        let g1 = expected_gen1.clone();
+        let g2 = expected_gen2.clone();
+        let scanner = std::thread::spawn(move || {
+            let mut saw_g2 = false;
+            while !stop_bg.load(Ordering::Acquire) || !saw_g2 {
+                let mut got = BTreeMap::new();
+                v_scan
+                    .scan(0, b"", |k, v| {
+                        got.insert(k.to_vec(), v.to_vec());
+                        true
+                    })
+                    .expect("scan during online DiskViewStore rebuild must not fail");
+                if got == g2 {
+                    saw_g2 = true;
+                } else {
+                    assert_eq!(
+                        got,
+                        g1,
+                        "concurrent scan observed torn intermediate state ({} entries)",
+                        got.len()
+                    );
+                }
+                count_bg.fetch_add(1, Ordering::Release);
+            }
+        });
+
+        while scans_completed.load(Ordering::Acquire) < 4 {
+            std::thread::yield_now();
+        }
+        let cp = nodes[target]
+            .rebuild_view_from(0, "bulk", &v_healthy)
+            .expect("online DiskViewStore rebuild must succeed");
+        assert!(cp.checkpoint >= lsn2);
+        stop_scan.store(true, Ordering::Release);
+        scanner.join().expect("scanner thread must pass cleanly");
+        assert!(scans_completed.load(Ordering::Acquire) >= 5);
+
+        // Advance `healthy` to `gen3` (another 900 changed keys), inject a disk-full
+        // write failure on `target`'s view disk during `rebuild_view_from`, and
+        // confirm the failed seed leaves the view out of service and refusing reads.
+        let (_, lsn3) = deposit(&nodes, "gen3", 3);
+        wait_for("healthy peer DiskViewStore reaches gen3", || {
+            nodes[healthy]
+                .handle()
+                .view("bulk")
+                .and_then(|v| v.checkpoint(0).ok())
+                .is_some_and(|cp| cp >= lsn3)
+        });
+        view_disks[target].set_faults(Faults {
+            full: (1, 1),
+            latency: (0, 0),
+            ..Faults::default()
+        });
+        let err = nodes[target]
+            .rebuild_view_from(0, "bulk", &v_healthy)
+            .expect_err("injected full fault during seed must fail rebuild");
+        assert!(matches!(err, MembershipError::Failed(_)), "{err:?}");
+        let h = nodes[target].health();
+        assert_eq!(h.views_out_of_service, 1);
+        assert!(!h.is_ok());
+        assert!(matches!(
+            v_target.get(0, b"k/0400"),
+            Err(StoreError::Corrupt(_))
+        ));
+        assert!(matches!(
+            v_target.scan(0, b"", |_, _| true),
+            Err(StoreError::Corrupt(_))
+        ));
+
+        net.cut(target, false);
+        for rt in nodes {
+            rt.shutdown();
+        }
     }
 }

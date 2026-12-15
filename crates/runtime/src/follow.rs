@@ -322,6 +322,10 @@ fn commit_seed_to_store(
 /// rebuilds can atomically seed or swap the backing store without invalidating
 /// existing [`SharedView`] / [`crate::View`] handles.
 pub(crate) struct RebuildableViewCell {
+    /// Reader/seeder gate ensuring multi-page reader scans never straddle an
+    /// online view rebuild swap or observe intermediate chunked seed commits.
+    /// Normal follower commits do not acquire this lock.
+    swap_gate: std::sync::RwLock<()>,
     store: Mutex<Box<dyn ViewStore>>,
     reader: Mutex<Option<Arc<dyn ViewReader>>>,
     /// Whether the underlying store persists state on durable storage
@@ -330,6 +334,9 @@ pub(crate) struct RebuildableViewCell {
     is_durable: bool,
     /// Whether this view is currently marked out of service on its follower thread.
     out_of_service: AtomicBool,
+    /// Explicit refusal reason installed when the view is marked out of service
+    /// at runtime or when an online seed/rebuild fails mid-way.
+    forced_refusal: std::sync::RwLock<Option<String>>,
     /// Set while chunked in-place seeding runs so concurrent readers never
     /// observe half-seeded state at the old checkpoint.
     seeding: AtomicBool,
@@ -348,16 +355,38 @@ impl RebuildableViewCell {
         let is_durable = store.is_durable();
         let reader = store.reader();
         Arc::new(Self {
+            swap_gate: std::sync::RwLock::new(()),
             store: Mutex::new(store),
             reader: Mutex::new(reader),
             is_durable,
             out_of_service: AtomicBool::new(false),
+            forced_refusal: std::sync::RwLock::new(None),
             seeding: AtomicBool::new(false),
         })
     }
 
     pub(crate) fn set_out_of_service(&self, out_of_service: bool) {
         self.out_of_service.store(out_of_service, Ordering::Release);
+        if !out_of_service {
+            *self
+                .forced_refusal
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        }
+    }
+
+    pub(crate) fn set_forced_refusal(&self, reason: Option<String>) {
+        *self
+            .forced_refusal
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = reason;
+    }
+
+    pub(crate) fn forced_refusal(&self) -> Option<String> {
+        self.forced_refusal
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub(crate) fn is_out_of_service(&self) -> bool {
@@ -366,6 +395,18 @@ impl RebuildableViewCell {
 
     pub(crate) fn is_seeding(&self) -> bool {
         self.seeding.load(Ordering::Acquire)
+    }
+
+    fn lock_swap_read(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.swap_gate
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lock_swap_write(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
+        self.swap_gate
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn lock_store(&self) -> std::sync::MutexGuard<'_, Box<dyn ViewStore>> {
@@ -389,6 +430,10 @@ impl RebuildableViewCell {
         min_checkpoint: Lsn,
         visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
     ) -> Result<Option<Lsn>, StoreError> {
+        let _swap = self.lock_swap_read();
+        if let Some(reason) = self.forced_refusal() {
+            return Err(StoreError::Corrupt(reason));
+        }
         if self.is_out_of_service() || self.is_seeding() {
             return Err(StoreError::Corrupt("view is out of service".to_string()));
         }
@@ -415,10 +460,11 @@ impl RebuildableViewCell {
     /// * Durable views (`is_durable() == true`, including `FileViewStore` and
     ///   `DiskViewStore`) are never downgraded to volatile memory: stores that
     ///   support [`ViewStore::replace_all`] write a single crash-atomic
-    ///   generation, while chunked stores gate concurrent readers via `seeding`
-    ///   until the final chunk commits at `seed.checkpoint`.
+    ///   generation while `swap_gate` drains any active multi-page reader scan,
+    ///   and any mid-seed failure leaves the view marked out of service.
     pub(crate) fn apply_seed(&self, seed: &ViewSeed) -> Result<(), StoreError> {
         if self.is_durable {
+            let _swap = self.lock_swap_write();
             let mut store = self.lock_store();
             if let Some(reason) = store.damage() {
                 return Err(StoreError::Corrupt(format!(
@@ -433,22 +479,35 @@ impl RebuildableViewCell {
                     seed.checkpoint
                 )));
             }
-            if !store.replace_all(&seed.entries, seed.checkpoint)? {
-                self.seeding.store(true, Ordering::Release);
-                let _guard = SeedingGuard(&self.seeding);
-                commit_seed_to_store(&mut **store, seed, true)?;
+            let outcome = match store.replace_all(&seed.entries, seed.checkpoint) {
+                Ok(true) => Ok(()),
+                Ok(false) => {
+                    self.seeding.store(true, Ordering::Release);
+                    let _guard = SeedingGuard(&self.seeding);
+                    commit_seed_to_store(&mut **store, seed, true)
+                }
+                Err(err) => Err(err),
+            };
+            if let Err(err) = outcome {
+                let reason = format!("view is out of service after failed seed: {err}");
+                self.out_of_service.store(true, Ordering::Release);
+                self.set_forced_refusal(Some(reason));
+                return Err(err);
             }
             let new_reader = store.reader();
             *self.lock_reader() = new_reader;
+            self.set_forced_refusal(None);
             return Ok(());
         }
         let mut fresh = MemViewStore::new();
         commit_seed_to_store(&mut fresh, seed, false)?;
         let new_reader = fresh.reader();
+        let _swap = self.lock_swap_write();
         let mut store = self.lock_store();
         let mut reader = self.lock_reader();
         *store = Box::new(fresh);
         *reader = new_reader;
+        self.set_forced_refusal(None);
         Ok(())
     }
 }
@@ -459,6 +518,7 @@ struct RebuildableViewReader {
 
 impl ViewReader for RebuildableViewReader {
     fn checkpoint(&self) -> Lsn {
+        let _swap = self.cell.lock_swap_read();
         let reader = self.cell.lock_reader().clone();
         match reader {
             Some(r) => r.checkpoint(),
@@ -467,14 +527,22 @@ impl ViewReader for RebuildableViewReader {
     }
 
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        let _swap = self.cell.lock_swap_read();
+        if let Some(reason) = self.cell.forced_refusal() {
+            return Err(StoreError::Corrupt(reason));
+        }
         if self.cell.is_seeding() {
             return Err(StoreError::Corrupt("view rebuild in progress".to_string()));
         }
         let reader = self.cell.lock_reader().clone();
-        match reader {
+        let res = match reader {
             Some(r) => r.get(key),
             None => self.cell.lock_store().get(key),
+        };
+        if res.is_ok() && self.cell.is_out_of_service() {
+            return Err(StoreError::Corrupt("view is out of service".to_string()));
         }
+        res
     }
 
     fn scan(
@@ -482,14 +550,22 @@ impl ViewReader for RebuildableViewReader {
         prefix: &[u8],
         visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
     ) -> Result<(), StoreError> {
+        let _swap = self.cell.lock_swap_read();
+        if let Some(reason) = self.cell.forced_refusal() {
+            return Err(StoreError::Corrupt(reason));
+        }
         if self.cell.is_seeding() {
             return Err(StoreError::Corrupt("view rebuild in progress".to_string()));
         }
         let reader = self.cell.lock_reader().clone();
-        match reader {
+        let res = match reader {
             Some(r) => r.scan(prefix, visit),
             None => self.cell.lock_store().scan(prefix, visit),
+        };
+        if res.is_ok() && self.cell.is_out_of_service() {
+            return Err(StoreError::Corrupt("view is out of service".to_string()));
         }
+        res
     }
 }
 
@@ -1900,12 +1976,14 @@ impl<A: App> PartFollowers<A> {
                 self.partition
             ))
         })?;
-        cell.apply_seed(&seed).map_err(|err| {
-            MembershipError::Failed(format!(
+        if let Err(err) = cell.apply_seed(&seed) {
+            let reason = format!(
                 "failed to seed view {name:?} on partition {}: {err}",
                 self.partition
-            ))
-        })?;
+            );
+            self.mark_out_of_service(shared, at, reason.clone());
+            return Err(MembershipError::Failed(reason));
+        }
         let mut rebuilt = ViewFollower::new(
             shared.app.clone(),
             self.partition,
@@ -1919,17 +1997,21 @@ impl<A: App> PartFollowers<A> {
                 Ok(Ok(true)) => {}
                 Ok(Ok(false)) => break,
                 Ok(Err(err)) => {
-                    return Err(MembershipError::Failed(format!(
+                    let reason = format!(
                         "rebuilt view {name:?} on partition {} failed during catch-up: {err}",
                         self.partition
-                    )));
+                    );
+                    self.mark_out_of_service(shared, at, reason.clone());
+                    return Err(MembershipError::Failed(reason));
                 }
                 Err(panic_text) => {
-                    return Err(MembershipError::Failed(format!(
+                    let reason = format!(
                         "rebuilt view {name:?} on partition {} panicked during catch-up: \
                          {panic_text}",
                         self.partition
-                    )));
+                    );
+                    self.mark_out_of_service(shared, at, reason.clone());
+                    return Err(MembershipError::Failed(reason));
                 }
             }
         }
@@ -2267,12 +2349,11 @@ impl<A: App> PartFollowers<A> {
         if self.out_of_service.len() <= at {
             self.out_of_service.resize(at + 1, false);
         }
-        if self.out_of_service[at] {
-            return;
-        }
+        let already = self.out_of_service[at];
         self.out_of_service[at] = true;
         if let Some(meta) = self.view_meta.iter().find(|m| m.at == at) {
             meta.cell.set_out_of_service(true);
+            meta.cell.set_forced_refusal(Some(reason.clone()));
         }
         if let Some(wait) = self.waits.get_mut(at) {
             *wait = Backoff::default();
@@ -2284,7 +2365,9 @@ impl<A: App> PartFollowers<A> {
             slot.deactivate();
         }
         let name = self.others[at].name().to_string();
-        shared.views_out_of_service.fetch_add(1, Ordering::Relaxed);
+        if !already {
+            shared.views_out_of_service.fetch_add(1, Ordering::Relaxed);
+        }
         self.set_note(shared, &name, Some(format!("out of service: {reason}")));
     }
 
