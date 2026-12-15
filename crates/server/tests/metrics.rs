@@ -1022,3 +1022,102 @@ fn the_counters_answer_at_once_and_exactly_while_a_partition_queue_is_full() {
     server.shutdown();
     runtime.shutdown();
 }
+
+#[test]
+fn get_metrics_reports_archive_local_bytes_max_and_overloaded() {
+    use zr_core::RoutingSeed;
+    use zr_io::{Faults, SimClock, SimDisk};
+    use zr_runtime::{
+        ArchiveConfig, ArchiveFollowerConfig, ArchiveRole, CutPolicy, DirStorage, GroupConfig,
+        LinkConfig, TcpLinks,
+    };
+
+    let disk = SimDisk::new(1, SimClock::new(0));
+    disk.set_faults(Faults {
+        latency: (0, 0),
+        ..Faults::default()
+    });
+    let peer_listener = std::net::TcpListener::bind(local()).unwrap();
+    let peer_addr = peer_listener.local_addr().unwrap();
+    let links = std::sync::Arc::new(
+        TcpLinks::new(0, peer_listener, vec![peer_addr], LinkConfig::default()).unwrap(),
+    );
+    let max_bytes = 512u64;
+    let arch_cfg = ArchiveFollowerConfig::new(
+        ArchiveConfig::new(
+            0,
+            0,
+            CutPolicy {
+                max_segment_bytes: 200,
+                ..CutPolicy::default()
+            },
+            max_bytes,
+        ),
+        ArchiveRole::Primary,
+    );
+    let mut group_cfg = GroupConfig::new(7, 0, 1, RoutingSeed::from_bytes([7; 16]));
+    group_cfg.new_group = true;
+    let group_cfg = group_cfg.with_archive(arch_cfg);
+    let runtime = Runtime::builder(Ledger)
+        .storage(DirStorage::new(disk.dir("node0")))
+        .partitions(1)
+        .group(group_cfg, links)
+        .start()
+        .unwrap();
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Http, local())
+        .configure(|config| config.metrics_listeners.push(0))
+        .start()
+        .unwrap();
+    let addr = server.addrs()[0].1;
+
+    let initial = http(addr, "GET", "/metrics", "");
+    assert_eq!(initial.status, 200);
+    assert_eq!(
+        sample(
+            initial.text(),
+            "zr_archive_local_max_bytes{partition=\"0\"}"
+        ),
+        max_bytes
+    );
+    assert_eq!(
+        sample(initial.text(), "zr_archive_local_bytes{partition=\"0\"}"),
+        0
+    );
+    assert_eq!(
+        sample(initial.text(), "zr_archive_overloaded{partition=\"0\"}"),
+        0
+    );
+
+    let handle = runtime.handle();
+    wait_for("archive quota reaches 95% and overloaded turns 1", || {
+        let _ = handle.command("acct-a", Command::Deposit(10)).wait();
+        let _ = runtime.archive_flush_segment(0);
+        runtime.archive_overloaded(0)
+    });
+
+    let full = http(addr, "GET", "/metrics", "");
+    assert_eq!(full.status, 200);
+    let local_bytes = sample(full.text(), "zr_archive_local_bytes{partition=\"0\"}");
+    assert!(
+        local_bytes * 100 >= max_bytes * 95,
+        "expected >= 95% of {max_bytes}, got {local_bytes}"
+    );
+    assert_eq!(
+        sample(full.text(), "zr_archive_local_max_bytes{partition=\"0\"}"),
+        max_bytes
+    );
+    assert_eq!(
+        sample(full.text(), "zr_archive_overloaded{partition=\"0\"}"),
+        1
+    );
+    assert!(
+        sample(
+            full.text(),
+            "zr_archive_segments_closed_total{partition=\"0\"}"
+        ) >= 1
+    );
+
+    server.shutdown();
+    runtime.shutdown();
+}

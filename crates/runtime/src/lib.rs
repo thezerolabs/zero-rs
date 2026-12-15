@@ -201,10 +201,11 @@ pub use admin::{
     PartitionMembers, PartitionSlotState, RebuildViewResult,
 };
 pub use archive::{
-    ARCHIVE_CAUSE, ArchiveFollowerConfig, ArchiveFollowerHealth, ArchiveFollowerStats,
-    ArchivePeerContext, ArchiveRole, ArchiveScrubOutcome, DEFAULT_ARCHIVE_CHUNK_BYTES,
-    DEFAULT_ARCHIVE_SCRUB_INTERVAL, MAX_ARCHIVE_CHUNK_BYTES, MAX_REPAIR_SEGMENT_BYTES,
-    PartitionArchive, PeerFetchOutcome, PeerFetchTarget, archive_overloaded_refusal,
+    ARCHIVE_CAUSE, ArchiveConfig, ArchiveFollowerConfig, ArchiveFollowerHealth,
+    ArchiveFollowerStats, ArchivePeerContext, ArchiveRole, ArchiveScrubOutcome, CutPolicy,
+    DEFAULT_ARCHIVE_CHUNK_BYTES, DEFAULT_ARCHIVE_SCRUB_INTERVAL, MAX_ARCHIVE_CHUNK_BYTES,
+    MAX_REPAIR_SEGMENT_BYTES, PartitionArchive, PeerFetchOutcome, PeerFetchTarget,
+    archive_overloaded_refusal,
 };
 pub use blob::PartitionBlobCounters;
 #[doc(hidden)]
