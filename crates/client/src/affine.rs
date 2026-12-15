@@ -648,7 +648,11 @@ impl AffineClient {
     /// It also bounds what an [`AffinePipeline`] keeps while it waits for
     /// room: counted with what the connections hold, once that many wait to
     /// be received, the pipeline's `send` fails with
-    /// [`io::ErrorKind::WouldBlock`] until the caller receives.
+    /// [`io::ErrorKind::WouldBlock`] until the caller receives. What the
+    /// pipeline keeps stays within this number; what one read brought in
+    /// beyond it waits in its connection's queue, within that connection's
+    /// own limit. So at most this number for the pipeline and this number
+    /// for each connection wait in all.
     pub fn set_max_queued(&mut self, max: usize) {
         self.settings.max_queued = max;
         self.stashed.set_max(max);
@@ -662,7 +666,8 @@ impl AffineClient {
 
     /// Sets the maximum bytes of replies and pushes queued per connection.
     /// Like [`set_max_queued`](AffineClient::set_max_queued), it also bounds
-    /// what an [`AffinePipeline`] keeps while it waits for room.
+    /// what an [`AffinePipeline`] keeps while it waits for room, which may
+    /// pass it by the last item kept.
     pub fn set_max_queued_bytes(&mut self, max: usize) {
         self.settings.max_queued_bytes = max;
         self.stashed.set_max_bytes(max);
@@ -2537,7 +2542,11 @@ impl AffineClient {
 /// [`AffineClient::set_max_queued`] or
 /// [`AffineClient::set_max_queued_bytes`], the send fails with
 /// [`io::ErrorKind::WouldBlock`], sends nothing, and the caller is to
-/// receive first.
+/// receive first. Unlike a [`Pipeline`](crate::Pipeline)'s single queue,
+/// each connection decodes what it reads into a queue of its own, up to
+/// that connection's limit. So the total may pass the limit by what the
+/// last read brought in: the pipeline keeps at most the limit, and each
+/// connection queues at most the limit.
 #[derive(Debug)]
 pub struct AffinePipeline<'a> {
     client: &'a mut AffineClient,
@@ -2626,10 +2635,11 @@ impl AffinePipeline<'_> {
 
     /// Waits until `n` more requests fit under the limit, keeping what
     /// arrives meanwhile for `recv`. What is kept stays within the limits
-    /// on replies and pushes waiting to be received, as
-    /// [`Pipeline`](crate::Pipeline)'s does: once they are reached, it
-    /// fails with [`io::ErrorKind::WouldBlock`], and nothing already read
-    /// is lost.
+    /// on replies and pushes waiting to be received: once what waits, here
+    /// and in the connections, reaches them, it fails with
+    /// [`io::ErrorKind::WouldBlock`], and nothing already read is lost. A
+    /// read before that point may decode more than the room left into its
+    /// connection's queue, within that queue's own limit.
     fn make_room(&mut self, n: usize) -> io::Result<()> {
         let most = self.max.saturating_sub(n);
         while self.in_flight > most {
