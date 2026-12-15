@@ -1208,7 +1208,7 @@ where
     // 10. Wrap TCP reader's Inbound so a TCP partition message closes any open RDMA gate.
     let hook_peers = Arc::clone(&shared_peers);
     let hook_counters = Arc::clone(&counters);
-    let wake = Arc::new(Wake::new());
+    let wake = Arc::new(zr_io::Doorbell::standalone().map_or_else(Wake::new, Wake::with_doorbell));
     let hook_wake = Arc::clone(&wake);
     let hook: TcpCloseHook = Arc::new(move |peer, session_id, delivered| {
         hook_counters.note_cause(Cause::TcpMessageWhileOpen);
@@ -1341,6 +1341,10 @@ where
 {
     let mut local_events = VecDeque::with_capacity(16);
     let mut quiet_loops = 0u32;
+    let channel_fd = {
+        let owner = lock_unpoisoned(node.owner());
+        owner.verbs().channel_fd(owner.channel())
+    };
 
     while !ctx.stopped.load(Ordering::Acquire) {
         ctx.poller_wakes.fetch_add(1, Ordering::Relaxed);
@@ -1513,7 +1517,7 @@ where
         if ctx.stopped.load(Ordering::Acquire) || !lock_unpoisoned(&ctx.events).is_empty() {
             continue;
         }
-        let _ = ctx.wake.wait_timeout(wait);
+        let _ = ctx.wake.wait_channel_timeout(Some(channel_fd), wait);
         let ack_ok = run_guarded(
             || {
                 let owner = lock_unpoisoned(node.owner());

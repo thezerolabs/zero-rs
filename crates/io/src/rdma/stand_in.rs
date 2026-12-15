@@ -564,6 +564,7 @@ struct PdEntry {
 struct ChannelEntry {
     ctx_id: u32,
     destroyed: bool,
+    bell: Option<Arc<crate::Doorbell>>,
 }
 
 struct CqEntry {
@@ -574,6 +575,7 @@ struct CqEntry {
     armed: bool,
     pending_events: u64,
     acknowledged_events: u64,
+    bell: Option<Arc<crate::Doorbell>>,
     /// Per-QP FIFO queues preserving RC order within every queue pair.
     per_qp: BTreeMap<u32, VecDeque<Completion>>,
     /// Arrival-order log used when `interleave_pairs` is `false`.
@@ -593,7 +595,7 @@ struct CqEntry {
 }
 
 impl CqEntry {
-    fn new(ctx_id: u32, channel_id: u32, entries: u32) -> Self {
+    fn new(ctx_id: u32, channel_id: u32, entries: u32, bell: Option<Arc<crate::Doorbell>>) -> Self {
         Self {
             ctx_id,
             channel_id,
@@ -602,6 +604,7 @@ impl CqEntry {
             armed: false,
             pending_events: 0,
             acknowledged_events: 0,
+            bell,
             per_qp: BTreeMap::new(),
             fifo_order: VecDeque::new(),
             priority_qp: None,
@@ -660,6 +663,9 @@ impl CqEntry {
         if self.armed {
             self.armed = false;
             self.pending_events += 1;
+            if let Some(bell) = &self.bell {
+                bell.ring();
+            }
         }
     }
 
@@ -1745,6 +1751,7 @@ impl Verbs for StandIn {
         inner.channels.push(ChannelEntry {
             ctx_id: context.id,
             destroyed: false,
+            bell: crate::Doorbell::standalone(),
         });
         Ok(Channel {
             id: inner.channels.len() as u32,
@@ -1752,8 +1759,22 @@ impl Verbs for StandIn {
         })
     }
 
-    fn channel_fd(&self, _: &Channel) -> RawFd {
-        -1
+    fn channel_fd(&self, channel: &Channel) -> RawFd {
+        #[cfg(target_os = "linux")]
+        {
+            let inner = self.lock();
+            inner
+                .channels
+                .get(channel.id.saturating_sub(1) as usize)
+                .filter(|c| !c.destroyed)
+                .and_then(|c| c.bell.as_ref().map(|b| b.fd()))
+                .unwrap_or(-1)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = channel;
+            -1
+        }
     }
 
     fn create_cq(&self, context: &Context, channel: &Channel, entries: u32) -> Result<Cq, Refused> {
@@ -1768,9 +1789,13 @@ impl Verbs for StandIn {
         {
             return Err(Refused::Failed(Failed::new("ibv_create_cq", libc::EBUSY)));
         }
+        let bell = inner
+            .channels
+            .get(channel.id.saturating_sub(1) as usize)
+            .and_then(|c| c.bell.clone());
         inner
             .cqs
-            .push(CqEntry::new(context.id, channel.id, entries));
+            .push(CqEntry::new(context.id, channel.id, entries, bell));
         Ok(Cq {
             id: inner.cqs.len() as u32,
             ctx_id: context.id,
@@ -2059,6 +2084,11 @@ impl Verbs for StandIn {
         if entry.pending_events > 0 {
             entry.pending_events -= 1;
             entry.acknowledged_events += 1;
+            if entry.pending_events == 0
+                && let Some(bell) = &entry.bell
+            {
+                bell.drain();
+            }
             Ok(true)
         } else {
             Ok(false)
@@ -2129,6 +2159,9 @@ impl Verbs for StandIn {
         let entry = &mut inner.cqs[cq.id as usize - 1];
         entry.acknowledged_events += entry.pending_events;
         entry.pending_events = 0;
+        if let Some(bell) = &entry.bell {
+            bell.drain();
+        }
         entry.destroyed = true;
         inner.events.push(Event::DestroyCq(cq.id));
         Ok(())

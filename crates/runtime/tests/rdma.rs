@@ -1573,3 +1573,100 @@ fn closing_handover_done_clears_transitioning_and_idle_poller_wakes_twenty_times
         "expected ~20 idle poller wake-ups/s on acceptor after close, got {db}"
     );
 }
+
+#[test]
+fn completion_channel_wakes_quiet_event_poller_in_submillisecond_latency() {
+    use std::sync::Condvar;
+
+    #[derive(Default)]
+    struct TimedInbound {
+        state: Mutex<(usize, Option<Instant>)>,
+        cv: Condvar,
+    }
+
+    impl Inbound for TimedInbound {
+        fn deliver(&self, _version: u16, _message: Bytes) {
+            let now = Instant::now();
+            let mut g = self.state.lock().expect("lock timed inbound");
+            g.0 += 1;
+            g.1 = Some(now);
+            self.cv.notify_all();
+        }
+    }
+
+    impl TimedInbound {
+        fn count(&self) -> usize {
+            self.state.lock().expect("lock").0
+        }
+
+        fn wait_for_count(&self, target: usize) -> Instant {
+            let mut g = self.state.lock().expect("lock");
+            let deadline = Instant::now() + WAIT_LIMIT;
+            while g.0 < target {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !rem.is_zero(),
+                    "timed out waiting for inbound count {target}"
+                );
+                let (ng, _) = self.cv.wait_timeout(g, rem).expect("wait");
+                g = ng;
+            }
+            g.1.expect("delivery timestamp")
+        }
+    }
+
+    let sysfs = TempSysfs::new(&["sim0"], &[]);
+    let fabric = Fabric::new(63);
+    let (l0, l1, addrs) = bind_pair();
+    let on = RdmaConfig {
+        mode: RdmaMode::On,
+        ..auto_rdma()
+    };
+    let a = TcpLinks::new(0, l0, addrs.clone(), cfg_with(on))
+        .unwrap()
+        .with_rdma_provider(hw_provider(&fabric, &sysfs));
+    let b = TcpLinks::new(1, l1, addrs, cfg_with(on))
+        .unwrap()
+        .with_rdma_provider(hw_provider(&fabric, &sysfs));
+    let ga = Arc::new(TimedInbound::default());
+    let gb = Arc::new(TimedInbound::default());
+    a.start(ga.clone()).unwrap();
+    b.start(gb.clone()).unwrap();
+
+    let ver = Versions::RELEASED.highest();
+    assert!(a.send(1, ver, make_msg(Lane::Protocol, 0, 0, 0, 8)));
+    assert!(b.send(0, ver, make_msg(Lane::Protocol, 0, 1, 0, 8)));
+    let _ = ga.wait_for_count(1);
+    let _ = gb.wait_for_count(1);
+    wait_until("both sides on RDMA", || {
+        a.stats().rdma_peers == 1 && b.stats().rdma_peers == 1
+    });
+
+    // Warm up one RDMA send on Protocol lane.
+    let base = gb.count();
+    assert!(a.send(1, ver, make_msg(Lane::Protocol, 0, 0, 1, 32)));
+    let _ = gb.wait_for_count(base + 1);
+    wait_until("Protocol send counted on RDMA", || a.stats().rdma_sent >= 1);
+
+    // Measure 5 messages each sent after >= 70 ms of complete quiet (receiving poller
+    // parked in ACTIVE_POLL_SLOW = 5 ms event wait).
+    let mut samples = Vec::with_capacity(5);
+    for seq in 2..=6u64 {
+        thread::sleep(Duration::from_millis(70));
+        let want = gb.count() + 1;
+        let sent_at = Instant::now();
+        assert!(a.send(1, ver, make_msg(Lane::Protocol, 0, 0, seq, 32)));
+        let arrived_at = gb.wait_for_count(want);
+        samples.push(arrived_at.saturating_duration_since(sent_at));
+    }
+    samples.sort_unstable();
+
+    a.stop();
+    b.stop();
+
+    let median = samples[samples.len() / 2];
+    assert!(
+        median < Duration::from_millis(1),
+        "completion channel must wake quiet receiving poller in < 1 ms (samples={samples:?}, median={median:?})"
+    );
+}

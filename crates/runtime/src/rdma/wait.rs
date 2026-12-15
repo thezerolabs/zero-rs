@@ -142,6 +142,23 @@ impl Wake {
         self.pending.swap(false, Ordering::AcqRel)
     }
 
+    /// Parks up to `timeout` until [`Self::ring`] fires or `channel_fd` (when
+    /// `Some(fd)` with `fd >= 0` and an attached [`Doorbell`]) becomes readable
+    /// with a completion notification.
+    pub fn wait_channel_timeout(&self, channel_fd: Option<i32>, timeout: Duration) -> bool {
+        if self.pending.swap(false, Ordering::AcqRel) {
+            if let Some(bell) = &self.bell {
+                bell.drain();
+            }
+            return true;
+        }
+        if let Some(bell) = &self.bell {
+            let woke = bell.wait_or_readable(channel_fd, timeout);
+            return self.pending.swap(false, Ordering::AcqRel) || woke;
+        }
+        self.wait_timeout(timeout)
+    }
+
     /// Waits up to `timeout` until either `ready()` returns `true` or
     /// [`Self::ring`] fires. When `allow_spin` is `true` and `spin` is
     /// non-zero, polls `pending` and `ready()` for at most `spin.min(timeout)`

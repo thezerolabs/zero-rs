@@ -48,6 +48,69 @@ impl Doorbell {
         BELL.with(|slot| slot.borrow().clone())
     }
 
+    /// Creates an independent bell not tied to a thread-local slot.
+    #[doc(hidden)]
+    pub fn standalone() -> Option<Arc<Doorbell>> {
+        Doorbell::new().map(Arc::new)
+    }
+
+    /// Clears any pending rings without blocking.
+    #[doc(hidden)]
+    pub fn drain(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = self.take();
+        }
+        #[cfg(not(target_os = "linux"))]
+        match self.never {}
+    }
+
+    /// Waits up to `timeout` until either this bell rings or `extra_fd` (when
+    /// `Some(fd)` with `fd >= 0`) becomes readable.
+    #[doc(hidden)]
+    pub fn wait_or_readable(&self, extra_fd: Option<i32>, timeout: Duration) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            if self.take() {
+                return true;
+            }
+            let Some(extra) = extra_fd.filter(|&fd| fd >= 0) else {
+                return self.wait(timeout);
+            };
+            let mut fds = [
+                libc::pollfd {
+                    fd: self.fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: extra,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let ts = libc::timespec {
+                tv_sec: timeout.as_secs().min(i64::MAX as u64) as libc::time_t,
+                tv_nsec: timeout.subsec_nanos() as libc::c_long,
+            };
+            // SAFETY: `ppoll` reads two stack-local `pollfd` entries and `ts`
+            // and writes only their `revents`; all live across the call.
+            let n = unsafe { libc::ppoll(fds.as_mut_ptr(), 2, &ts, std::ptr::null()) };
+            if n <= 0 {
+                return false;
+            }
+            if fds[0].revents != 0 {
+                self.take();
+            }
+            true
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (extra_fd, timeout);
+            match self.never {}
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn new() -> Option<Doorbell> {
         // SAFETY: `eventfd` takes no pointers. A descriptor it returns is
