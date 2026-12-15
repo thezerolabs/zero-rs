@@ -43,6 +43,12 @@
 - **`zero-rs-wal`:**
   - `zero-rs-wal::SuperblockState` gained `read_only_fence`.
 
+### Documentation
+
+- **The README's links work on crates.io and docs.rs:** they are absolute. Those sites resolve a relative link against `crates/zero-rs/`, so every link of the README published with 0.4.0 and earlier, `CHANGELOG.md` among them, was broken there. For those READMEs, `crates/zero-rs/` now holds a pointer at each path they link to; the pointers are not part of the published crate.
+- **The README's Status section lists releases newest first,** and its server-mode example asks for `0.4`, not `0.2`.
+- **A new gate step, `readme` (`scripts/readme-check.py`),** fails when the README names another release than the workspace's version, asks for another `major.minor` of `zero-rs`, has a relative link, or links to a file of the repository that is not there.
+
 ## 0.4.0 — 2026-12-15
 
 `0.4.0` fixes security and data-integrity defects found in the review of `0.3.1`. Some defaults and public API change: see "Behaviour changes", the lines marked "Behaviour change" and "Breaking API changes" below.

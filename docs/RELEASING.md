@@ -47,4 +47,10 @@ version, asks for another `<major>.<minor>`, has a relative link, or links
 to a file of this repository that is not there.
 
 A crate's README on crates.io is the one it was published with, so a fix
-here reaches crates.io with the next release.
+here reaches crates.io with the next release. The README published with
+0.4.0 and earlier had relative links; so that they still lead somewhere,
+`crates/zero-rs/` holds a pointer at each path they resolve to:
+`CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `docs/*.md` and
+`crates/zero-rs/examples/counter.rs`. They stay as long as those versions
+are on crates.io, and `exclude` in `crates/zero-rs/Cargo.toml` keeps them
+out of the crate.
