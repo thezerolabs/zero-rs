@@ -21,7 +21,8 @@ transport headers rather than durable files; see [WIRE.md](WIRE.md).)
 | Close record | `closed` | 1: `ZRWALC\0` and 1 | writes, reads | writes, reads | writes, reads | `crates/wal/src/format.rs` |
 | Copy of the log's end | `settle`, `settle.new` | 1: `ZRWALS\0` and 1 | none | writes, reads | writes, reads | `crates/wal/src/format.rs` |
 | Log idle high-water mark | `idle` | 1: two-slot ping-pong `ZRWALI\0` and 1 (`ZRI1seal`), removed on clean close | none | none (ignores) | writes, reads (`writes_in_flight > 1`, D662) | `crates/wal/src/format.rs`, `crates/wal/src/wal.rs` |
-| WORM sealed WAL segment | `seg-<seq>.zrws` | 1: `ZRWS\0\0\0` and 1 (`SealedWalSegment`) | none | writes, reads (library API) | writes, reads (library API) | `crates/wal/src/archive_hook.rs` |
+| Log archive seal mark | `archived`, `archived.tmp` | 1: `ZRWALA\0` and 1 | none | none (ignores) | writes, reads (`Wal::archive_active_segment`) | `crates/wal/src/format.rs`, `crates/wal/src/wal.rs` |
+| WORM sealed WAL segment | `NNNNNNNNNN.wseg`, `tmp-*.part` | 1: `ZRWS\0\0\0` and 1, trailer `ZRW$` (`SealedWalSegment`) | none | writes, reads (library API) | writes, reads (library API) | `crates/wal/src/archive_hook.rs` |
 | Causal WAL / delta frames | payload / stream frames | `ZREN` causal envelope; `ZRDB` / `ZRDR` delta-stream batch and record frames | none | writes, reads (library API) | writes, reads (library API) | `crates/wal/src/envelope.rs`, `crates/wal/src/delta_stream.rs` |
 | Superblock | `superblock`, `superblock.1`, `superblock.new` | 4: `ZRSUP\0\0` and 4 (`ZRWV`, `ZRSS`, `ZRRF` carried records), one copy in each file; 1, 2 and 3 are refused | none | writes and reads 4 (`ZRWV` carried) | writes and reads 4 (`ZRWV`, `ZRSS`, `ZRRF`) | `crates/wal/src/superblock.rs`, layout in [The superblock, version 4](#the-superblock-version-4) |
 | Superblock mark | `superblock.unsynced`, empty | none | none | writes, reads | writes, reads | `crates/wal/src/superblock.rs` |
