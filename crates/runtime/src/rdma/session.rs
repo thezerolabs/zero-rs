@@ -3338,10 +3338,13 @@ impl<V: Verbs> PeerSender<V> {
                             return true;
                         }
                         if !h.prepared
-                            && matches!(
+                            && (matches!(
                                 h.session.state.load(),
                                 HandoverState::Resend | HandoverState::TimedOut
-                            )
+                            ) || (h.session.state.load() == HandoverState::Closed
+                                && h.session.closed_at().is_some_and(|at| {
+                                    now.saturating_duration_since(at) >= HANDOVER_BOUND
+                                })))
                         {
                             return true;
                         }
@@ -3369,6 +3372,7 @@ impl<V: Verbs> PeerSender<V> {
         self.drain_outbound_control(batch);
         let bits = self.shared.ask.take();
         self.process_ask_bits(bits, now, batch, false);
+        self.expire_overdue_holdings(now);
         self.emit_switch_repeats(now, batch);
         if self.tcp_connected {
             self.drive_tcp_turns(now, batch);
@@ -3406,6 +3410,7 @@ impl<V: Verbs> PeerSender<V> {
         self.drain_outbound_control(batch);
         let bits = self.shared.ask.take();
         self.process_ask_bits(bits, now, batch, true);
+        self.expire_overdue_holdings(now);
         self.emit_switch_repeats(now, batch);
         let _ = self.drive_rdma_lanes(now, Some(batch));
         if self.tcp_connected {
@@ -3817,6 +3822,26 @@ impl<V: Verbs> PeerSender<V> {
                 .counters
                 .rdma_lost
                 .fetch_add(total_lost, Ordering::Relaxed);
+        }
+    }
+
+    fn expire_overdue_holdings(&mut self, now: Instant) {
+        let mut timed_out = false;
+        for h in &self.holdings {
+            if !h.prepared
+                && h.session.state.load() == HandoverState::Closed
+                && h.session
+                    .closed_at()
+                    .is_some_and(|at| now.saturating_duration_since(at) >= HANDOVER_BOUND)
+            {
+                let _ = h.session.state.begin_timeout(false);
+                if h.session.state.load() == HandoverState::TimedOut {
+                    timed_out = true;
+                }
+            }
+        }
+        if timed_out {
+            self.prepare_timeout_if_ready(now);
         }
     }
 
@@ -6585,12 +6610,22 @@ impl<V: Verbs> Node<V> {
     }
 
     /// Invoked from the poller's top-level unwind guard when a panic occurs:
-    /// closes every active session on the node cleanly and increments `panics`.
+    /// closes every active session on the node cleanly, completes any closing
+    /// hand-overs into `TimedOut` so sender lanes resume over TCP without
+    /// waiting on a stopped poller, and increments `panics`.
     pub fn on_panic_end_all(&mut self, now: Instant) {
         self.counters.panics.fetch_add(1, Ordering::Relaxed);
         let peer_ids: Vec<u16> = self.peers.keys().copied().collect();
         for peer in peer_ids {
             let _ = self.close_active(peer, Cause::Panic, now);
+            if let Some(entry) = self.peers.get_mut(&peer)
+                && let Some(closing) = entry.closing.as_mut()
+                && closing.session.state.load() == HandoverState::Closed
+                && closing.session.state.begin_timeout(false).is_ok()
+            {
+                closing.down_repeat = None;
+                entry.shared.ask.set(AskWord::TIMED_OUT);
+            }
         }
     }
 

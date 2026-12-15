@@ -441,6 +441,7 @@ enum LayerEvent {
         lane: Lane,
         reply: mpsc::SyncSender<bool>,
     },
+    InjectPanic,
     Snapshot {
         reply: mpsc::SyncSender<RdmaStats>,
     },
@@ -808,6 +809,17 @@ impl Layer {
             reply: tx,
         });
         rx.recv_timeout(RPC_TIMEOUT).unwrap_or(false)
+    }
+
+    pub(crate) fn inject_poller_panic(&self) -> bool {
+        let Some(active) = &self.active else {
+            return false;
+        };
+        if active.stopped.load(Ordering::Acquire) {
+            return false;
+        }
+        self.push_event(LayerEvent::InjectPanic);
+        true
     }
 
     /// Stops and joins the `zr-rdma` poller thread, running `Node::stop` and
@@ -1244,6 +1256,7 @@ where
         rdma_peers: Arc::clone(&rdma_peers),
         poller_wakes: Arc::clone(&poller_wakes),
         final_stats: Arc::clone(&final_stats),
+        mode: params.rdma.mode,
         policy,
         guard: GuardRunner::new(
             params.rdma,
@@ -1328,6 +1341,7 @@ struct PollerCtx {
     rdma_peers: Arc<AtomicU64>,
     poller_wakes: Arc<AtomicU64>,
     final_stats: Arc<Mutex<Option<RdmaStats>>>,
+    mode: RdmaMode,
     policy: WaitPolicy,
     guard: GuardRunner,
 }
@@ -1341,6 +1355,7 @@ where
 {
     let mut local_events = VecDeque::with_capacity(16);
     let mut quiet_loops = 0u32;
+    let mut panicked = false;
     let channel_fd = {
         let owner = lock_unpoisoned(node.owner());
         owner.verbs().channel_fd(owner.channel())
@@ -1397,6 +1412,9 @@ where
                         LayerEvent::FailLaneQp { peer, lane, reply } => {
                             let _ = reply.send(node.fail_lane_qp(peer, lane));
                         }
+                        LayerEvent::InjectPanic => {
+                            panic!("injected RDMA poller panic");
+                        }
                         LayerEvent::Snapshot { reply } => {
                             let _ = reply.send(node.stats(now));
                         }
@@ -1417,6 +1435,7 @@ where
             || {},
         );
         if !ok {
+            panicked = true;
             ctx.guard.clear();
             node.on_panic_end_all(Instant::now());
             ctx.rdma_peers.store(0, Ordering::Relaxed);
@@ -1464,6 +1483,7 @@ where
                 || {},
             );
             if !spin_ok {
+                panicked = true;
                 ctx.guard.clear();
                 node.on_panic_end_all(Instant::now());
                 ctx.rdma_peers.store(0, Ordering::Relaxed);
@@ -1505,6 +1525,7 @@ where
             || {},
         );
         if !arm_ok {
+            panicked = true;
             ctx.guard.clear();
             node.on_panic_end_all(Instant::now());
             ctx.rdma_peers.store(0, Ordering::Relaxed);
@@ -1526,6 +1547,7 @@ where
             || {},
         );
         if !ack_ok {
+            panicked = true;
             ctx.guard.clear();
             node.on_panic_end_all(Instant::now());
             ctx.rdma_peers.store(0, Ordering::Relaxed);
@@ -1537,11 +1559,33 @@ where
     let mut final_snap = node.stats(now);
     let final_counters = node.stop(now);
     final_snap.counters = final_counters;
-    for peer in &mut final_snap.peers {
-        peer.state = PeerState::Tcp;
+    if panicked {
+        let reason = "RDMA poller stopped after panic; carrying traffic on TCP".to_owned();
+        final_snap.unavailable = Some(reason.clone());
+        let failed_state = match ctx.mode {
+            RdmaMode::On => PeerState::RequiredOnTcp,
+            _ => PeerState::BackingOff,
+        };
+        for peer in &mut final_snap.peers {
+            peer.state = failed_state;
+            if peer.last_cause.is_none() {
+                peer.last_cause = Some(Cause::Panic);
+            }
+            if peer.last_reason.is_none() {
+                peer.last_reason = Some(reason.clone());
+            }
+        }
+    } else {
+        for peer in &mut final_snap.peers {
+            peer.state = PeerState::Tcp;
+        }
     }
     *lock_unpoisoned(&ctx.final_stats) = Some(final_snap);
     ctx.rdma_peers.store(0, Ordering::Release);
+    ctx.stopped.store(true, Ordering::Release);
+    let mut leftover = VecDeque::new();
+    lock_unpoisoned(&ctx.events).swap_into(&mut leftover);
+    drop(leftover);
 }
 
 enum GuardPhase {
