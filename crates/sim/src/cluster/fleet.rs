@@ -32,8 +32,7 @@ use zr_core::placement::{
     Address as PlacementAddress, Change as MoveChange, Digest, Entries, Entry as PlacementEntry,
     JoinAnswer, Learner, Lists, MAX_HOPS, Marks, Member as PlacementMember, MemberState, Merged,
     MoveStep, NodeEntry, NodeId, Route, Routes, Source, Step as MoveAction, Table, Target,
-    USE_ADMIN, USE_CLIENT, USE_PEER, answer_limit, join as check_move_join, plan,
-    preferred_leaders, ring,
+    USE_ADMIN, USE_CLIENT, USE_PEER, answer_limit, plan, preferred_leaders, ring,
 };
 use zr_core::record::{put_group_record, put_var};
 use zr_core::{LogError, Lsn, Nanos, Records, RefusalCode, Timestamp};
@@ -4140,25 +4139,44 @@ impl FleetWorld {
         } else {
             self.cfg.max_moves
         };
-        let held = self.nodes[idx].learners.get(&partition);
-        let ans = check_move_join(
+        let node_cfg =
+            zr_runtime::GroupConfig::node(FLEET_CLUSTER, target, zr_core::RoutingSeed::NONE)
+                .with_max_moves(effective_limit);
+        let held = self.nodes[idx].learners.get(&partition).map(|l| {
+            (
+                l.stint(),
+                Some(zr_runtime::LearnerMoveInfo {
+                    move_for: zr_runtime::LearnerMove {
+                        replace: l.record(),
+                    },
+                    joined_at_ms: 0,
+                }),
+            )
+        });
+        match node_cfg.admit_learner_join(
+            partition,
             held,
-            record,
             self.nodes[idx].learners.len(),
-            effective_limit,
-        );
-        match ans {
-            JoinAnswer::Has(stint) => return Ok(stint),
-            JoinAnswer::Refused(other) => {
+            zr_runtime::LearnerMove { replace: record },
+        ) {
+            Ok(Some(stint)) => return Ok(stint),
+            Ok(None) => {}
+            Err(zr_runtime::MembershipError::ConflictingMove {
+                existing_stint,
+                existing_replace,
+                ..
+            }) => {
                 self.report.joins_refused_other_record += 1;
-                return Err(JoinAnswer::Refused(other));
+                return Err(JoinAnswer::Refused(Learner::new(
+                    existing_stint,
+                    existing_replace,
+                )));
             }
-            JoinAnswer::Overloaded => {
+            Err(zr_runtime::MembershipError::Overloaded(_)) => {
                 self.report.joins_refused_overloaded += 1;
                 return Err(JoinAnswer::Overloaded);
             }
-            JoinAnswer::Join => {}
-            _ => return Err(JoinAnswer::Overloaded),
+            Err(_) => return Err(JoinAnswer::Overloaded),
         }
 
         let active_rec = self.partitions[partition as usize].active_record.clone();

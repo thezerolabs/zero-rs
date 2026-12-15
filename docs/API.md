@@ -9,7 +9,7 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Metric | Count |
 |---|---:|
 | Published crates | 32 |
-| Externally visible public items | 3062 |
+| Externally visible public items | 3063 |
 | Public `enum` types | 375 |
 | Public `struct` types with public fields | 636 |
 | Decisions — `non_exhaustive` (enums & public-field structs) | 159 |
@@ -1383,7 +1383,7 @@ Source root: `protocols/mqtt/src/lib.rs` (24 public items).
 
 ## `zero-rs-runtime`
 
-Source root: `crates/runtime/src/lib.rs` (382 public items).
+Source root: `crates/runtime/src/lib.rs` (383 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -1419,6 +1419,7 @@ Source root: `crates/runtime/src/lib.rs` (382 public items).
 | `DEFAULT_INGRESS_MAX_DEPTH` | const | — | constant |
 | `DEFAULT_INGRESS_RETRY_AFTER_MS` | const | — | constant |
 | `DEFAULT_MAX_BACKGROUND_QUEUE` | const | — | constant |
+| `DEFAULT_MAX_MOVES` | const | — | constant |
 | `DEFAULT_MAX_ONLINE_QUEUE` | const | — | constant |
 | `DEFAULT_OBSERVER_CATCH_UP_BATCH` | const | — | constant |
 | `DEFAULT_OBSERVER_POLL_INTERVAL` | const | — | constant |
@@ -1457,7 +1458,7 @@ Source root: `crates/runtime/src/lib.rs` (382 public items).
 | `GossipHandleOutcome` | struct | frozen | fixed value struct (5 pub fields) |
 | `GossipOutbound` | struct | frozen | fixed value struct (2 pub fields) |
 | `GossipStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (22 pub fields) |
-| `GroupConfig` | struct | private-constructor | constructor-built (22 pub fields, 5 private fields) |
+| `GroupConfig` | struct | private-constructor | constructor-built (23 pub fields, 5 private fields) |
 | `GroupStats` | struct | frozen | stats/report struct (2 pub fields); read via field access |
 | `GroupTimeNote` | struct | frozen | fixed value struct (4 pub fields) |
 | `HandOffs` | struct | frozen | fixed value struct (15 pub fields) |
@@ -1489,7 +1490,7 @@ Source root: `crates/runtime/src/lib.rs` (382 public items).
 | `MAX_ARCHIVE_CHUNK_BYTES` | const | — | constant |
 | `MAX_REPAIR_SEGMENT_BYTES` | const | — | constant |
 | `MAX_RUN_BOOK` | const | — | constant |
-| `MembershipError` | enum | frozen | error enum (14 variants) |
+| `MembershipError` | enum | frozen | error enum (15 variants) |
 | `ModeDecision` | enum | frozen | fixed enum (5 variants) |
 | `NamespaceMigrationOptions` | struct | frozen | config/options struct (8 pub fields); construct via `Default`/`new` |
 | `NamespaceMigrationReport` | struct | frozen | stats/report struct (7 pub fields); read via field access |

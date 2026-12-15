@@ -29,6 +29,7 @@
 - Single-member blob-replicating partitions whose saved pin checkpoint lies behind the log's first retained position or that carry a leftover `sync-<partition>.lsn` mark now promote staged blobs, clear the stale sync mark (`Wanted::clear_initial_sync`, `BlobStore::clear_sync_mark`), and boot `BlobStart::Whole` so `Health::blobs_whole` is immediately `true` and `MemberChange::Add` can grow `R = 1` partitions (`zero-rs-engine`, `zero-rs-runtime`, D-041-P2-11).
 - Placement node records now carry an `archive_full` capacity mark (`NodeEntry::{archive_full, with_archive_full}` in flags bit 2, `NodePlacementSnapshot::archive_full`, and `GET /admin/placement`), published by `GroupGossip` whenever a partition archive reaches 95% of `archive_local_max` or stops, and `preferred_leaders`, `plan_leader_transfers`, `plan_drain_transfers`, and `zr-ctl` now rank `archive_full` nodes after all eligible members with archive room (`zero-rs-core`, `zero-rs-cluster`, `zero-rs-runtime`, `zero-rs-server`, `zero-rs-client`, D-041-P2-12).
 - `GroupConfig::node` fleet startup now clears half-formatted empty-area superblocks left by a crash or sync error inside `format_with_area` during `Runtime::join` or `Runtime::new_group` back to empty slots, cleans up superblock files when store formatting fails after `Superblock::format`, and isolates single partitions with damaged, missing, or area-less superblocks into `Health::stopped` (`RefusalCode::Stopped`, without overwriting damaged superblock copies) so healthy sibling partitions on the node start and serve (`zero-rs-runtime`, D-041-P2-13).
+- `Runtime::join` (`POST /admin/members/join`) now enforces node-side `max_moves` concurrent learner admission (`DEFAULT_MAX_MOVES = 2`, `GroupConfig::{max_moves, with_max_moves, admit_learner_join}`) under a node-wide admission lock via `zr_core::placement::join`, refusing excess joins with `MembershipError::Overloaded` (`"overloaded"`) while allowing idempotent re-joins of already-held learners, and `FleetWorld` now exercises `GroupConfig::admit_learner_join` directly (`zero-rs-runtime`, `zero-rs-sim`, D-041-P2-14).
 
 #### Breaking API changes
 
@@ -48,7 +49,8 @@
   - `zero-rs-runtime::ArchiveFollowerHealth` gained `Stalled`.
   - `zero-rs-runtime::Builder::sink` now requires `Send` on its maker closure.
   - `zero-rs-runtime::Builder::view` now requires `Send` on its maker closure.
-  - `zero-rs-runtime::MembershipError` gained `StaleFenceEpoch`.
+  - `zero-rs-runtime::GroupConfig` gained `max_moves`.
+  - `zero-rs-runtime::MembershipError` gained `Overloaded` and `StaleFenceEpoch`.
   - `zero-rs-runtime::NodePlacementSnapshot` gained `archive_full`.
   - `zero-rs-runtime::ObserverCatchUpDriver::delivered_through` and `zero-rs-runtime::ObserverCatchUpDriver::is_catching_up` are no longer `const fn`.
   - `zero-rs-runtime::ObserverDrainStats` gained `delivered_through_by_partition`, `resync_events`, and `skipped_records`, and no longer implements `Copy`.

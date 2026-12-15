@@ -813,6 +813,33 @@ fn negative_rule_move_limit_catches_learner_cap_bypass() {
     let f1 = world.active_record(p1).members.node(0);
     let f2 = world.active_record(p2).members.node(0);
 
+    // Without the defect, runtime `GroupConfig::admit_learner_join` refuses the
+    // second concurrent move to node 6 with `Overloaded` and `MoveLimit` holds.
+    let m1 = world.start_move(p1, f1, 6).expect("start p1 move");
+    let m2 = world.start_move(p2, f2, 6).expect("start p2 move");
+    for _ in 0..8 {
+        world.advance(20 * MS);
+    }
+    world
+        .check()
+        .expect("runtime max_moves admission must uphold FleetRule::MoveLimit");
+    assert!(
+        world.report().joins_refused_overloaded > 0,
+        "runtime max_moves admission must refuse excess concurrent learner join"
+    );
+    let _ = world.cancel_move(m2);
+    let _ = world.cancel_move(m1);
+    wait_moves_done(&mut world, SETTLE);
+    world.settle(SETTLE).expect("settle before bypass defect");
+
+    let unheld: Vec<u32> = (0..7)
+        .filter(|&p| !world.active_record(p).members.contains_node(6))
+        .collect();
+    assert!(unheld.len() >= 2);
+    let (p1, p2) = (unheld[0], unheld[1]);
+    let f1 = world.active_record(p1).members.node(0);
+    let f2 = world.active_record(p2).members.node(0);
+
     world.set_defect(FleetDefect::BypassMaxMoves);
     assert!(world.start_move(p1, f1, 6).is_some());
     assert!(world.start_move(p2, f2, 6).is_some());
