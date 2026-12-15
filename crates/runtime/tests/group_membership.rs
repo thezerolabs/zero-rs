@@ -1667,3 +1667,215 @@ fn live_join_replace_and_restart_with_views_sinks_and_tables_supports_empty_and_
         slot.shutdown();
     }
 }
+
+#[test]
+fn single_member_blob_group_with_skipped_pin_or_leftover_sync_mark_boots_whole_and_adds_second_member()
+ {
+    fn fast_release_blobs(c: &mut ReplicaConfig) {
+        quick(c);
+        c.release_step = 2;
+        c.replicates_blobs = true;
+    }
+
+    let dir = TempDir::new("single-blob-whole");
+    let node0_data = dir.sub("n0-data");
+    let node0_blobs = dir.sub("n0-blobs");
+    let node1_data = dir.sub("n1-data");
+    let node1_blobs = dir.sub("n1-blobs");
+
+    let open_blobs = |p: &Path| {
+        let d = zr_io::StdDir::open(p, zr_io::StdOptions::default()).unwrap();
+        zr_blob::FileBlobStore::open(d, zr_blob::BlobConfig::default()).unwrap()
+    };
+
+    // 1. Form a single-member blob-enabled group on node 0, upload a blob,
+    //    deliver 20 records so snapshots are taken and batch 1 is released
+    //    (`base > 0`, `first > 1`).
+    let l0 = bind_ephemeral();
+    let addr0 = l0.local_addr().unwrap();
+    let m0 = peer_member(0, 0, addr0);
+    let links0 = Arc::new(TcpLinks::listen(0, l0, LinkConfig::default()).unwrap());
+    let mut cfg0 = GroupConfig::new(91, 0, 1, SEED)
+        .with_formation_members(vec![m0.clone()])
+        .with_peer_address(addr0.to_string());
+    cfg0.new_group = true;
+    cfg0.tune = fast_release_blobs;
+    cfg0.blob_copy_timeout = Duration::from_millis(250);
+
+    let rt0 = Runtime::builder(zr_testkit::inbox::Inbox)
+        .partitions(1)
+        .configure(|c| {
+            c.snapshot_every = 4;
+            c.blob_ttl = Duration::from_secs(60);
+        })
+        .storage(DirStorage::open(&node0_data).unwrap())
+        .blobs(open_blobs(&node0_blobs))
+        .group(cfg0, links0)
+        .start()
+        .unwrap();
+    assert!(rt0.health().blobs_whole);
+
+    let payload = Bytes::from_static(b"sole-member-blob-payload");
+    let bref = answered(rt0.handle().store_blob_on(0, Bytes::new(), payload.clone()))
+        .expect("upload on sole member must succeed");
+    for _ in 0..20 {
+        match answered(
+            rt0.handle()
+                .command("box", zr_testkit::inbox::Command::Deliver(bref)),
+        ) {
+            Outcome::Accepted { .. } => {}
+            other => panic!("expected Deliver accepted, got {other:?}"),
+        }
+    }
+    let snap_dir = node0_data.join("p0000").join("replica").join("snap");
+    let log_dir = node0_data.join("p0000").join("replica").join("log");
+    wait_for("node 0 saves snapshots and releases batch 1", || {
+        let snaps = std::fs::read_dir(&snap_dir).ok().map_or(0, |it| {
+            it.filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".snap"))
+                .count()
+        });
+        let has_first_batch = std::fs::read_dir(&log_dir).ok().is_some_and(|mut it| {
+            it.any(|e| {
+                e.ok().is_some_and(|e| {
+                    let n = e.file_name();
+                    let s = n.to_string_lossy();
+                    s.starts_with("00000000000000000001.")
+                        || s.starts_with("batch-00000000000000000001.")
+                })
+            })
+        });
+        snaps >= 2 && !has_first_batch
+    });
+    rt0.shutdown();
+    {
+        let meta = zr_io::StdDir::open(
+            node0_data.join("p0000").join("replica").join("meta"),
+            zr_io::StdOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            zr_wal::Superblock::open_with_area(meta)
+                .unwrap()
+                .state()
+                .base
+                > Lsn::ZERO
+        );
+    }
+
+    // 2. Sub-case A: reset saved pin checkpoint to 0 so `BlobPinFollower::new_group`
+    //    observes `saved < first - 1` (`skipped == true`) on restart.
+    {
+        use zr_core::BlobStore as _;
+        let mut store = open_blobs(&node0_blobs);
+        store.save_pinned(0, Lsn::ZERO).unwrap();
+    }
+    let start_node0 = || {
+        let listener = rebind(addr0);
+        let links = Arc::new(TcpLinks::listen(0, listener, LinkConfig::default()).unwrap());
+        let mut cfg = GroupConfig::node(91, 0, SEED).with_peer_address(addr0.to_string());
+        cfg.tune = fast_release_blobs;
+        cfg.blob_copy_timeout = Duration::from_millis(250);
+        Runtime::builder(zr_testkit::inbox::Inbox)
+            .partitions(1)
+            .configure(|c| {
+                c.snapshot_every = 4;
+                c.blob_ttl = Duration::from_secs(60);
+            })
+            .storage(DirStorage::open(&node0_data).unwrap())
+            .blobs(open_blobs(&node0_blobs))
+            .group(cfg, links)
+            .start()
+            .unwrap()
+    };
+
+    let rt0 = start_node0();
+    let whole_deadline = Instant::now() + Duration::from_secs(3);
+    while !rt0.health().blobs_whole {
+        assert!(
+            Instant::now() < whole_deadline,
+            "sole member with skipped pin checkpoint never became blobs_whole"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    rt0.shutdown();
+
+    // 3. Sub-case B: leave a durable `sync-0.lsn` mark on disk and restart.
+    {
+        use zr_core::BlobStore as _;
+        let mut store = open_blobs(&node0_blobs);
+        store.save_sync_mark(0, Lsn(5)).unwrap();
+        assert_eq!(store.sync_mark(0).unwrap(), Some(Lsn(5)));
+    }
+    let rt0 = start_node0();
+    let whole_deadline = Instant::now() + Duration::from_secs(3);
+    while !rt0.health().blobs_whole {
+        assert!(
+            Instant::now() < whole_deadline,
+            "sole member with leftover sync mark never became blobs_whole"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // 4. Add a second member (`node 1`): `Add` must not deadlock on blob
+    //    wholeness confirmation, and `node 1` must sync `bref` and promote.
+    let l1 = bind_ephemeral();
+    let addr1 = l1.local_addr().unwrap();
+    let links1 = Arc::new(TcpLinks::listen(1, l1, LinkConfig::default()).unwrap());
+    let mut cfg1 = GroupConfig::node(91, 1, SEED).with_peer_address(addr1.to_string());
+    cfg1.tune = fast_release_blobs;
+    cfg1.blob_copy_timeout = Duration::from_millis(250);
+    let rt1 = Runtime::builder(zr_testkit::inbox::Inbox)
+        .partitions(1)
+        .configure(|c| {
+            c.snapshot_every = 4;
+            c.blob_ttl = Duration::from_secs(60);
+        })
+        .storage(DirStorage::open(&node1_data).unwrap())
+        .blobs(open_blobs(&node1_blobs))
+        .group(cfg1, links1)
+        .start()
+        .unwrap();
+
+    let rec0 = rt0
+        .members(0)
+        .unwrap()
+        .active()
+        .unwrap()
+        .info
+        .record
+        .clone();
+    let joined1 = rt1.join(0, rec0, LearnerMove::default()).unwrap();
+    let m1 = peer_member(1, joined1.stint, addr1);
+    let accepted = rt0
+        .change(0, MemberChange::Add(m1), DEFAULT_CHANGE_HOLD)
+        .expect("change(Add) on sole member must accept");
+    assert!(matches!(
+        accepted,
+        ChangeAccepted::UnderWay | ChangeAccepted::Done
+    ));
+
+    let add_deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        assert!(
+            Instant::now() < add_deadline,
+            "Add of second member to sole blob member timed out: {:?}",
+            rt0.members(0)
+        );
+        if let Ok(pm0) = rt0.members(0)
+            && let Some(a0) = pm0.active()
+            && a0.info.record.epoch >= 1
+            && a0.info.record.members.len() == 2
+            && rt1.health().blobs_whole
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let loaded = answered(rt1.handle().load_blob(bref)).expect("node 1 must hold synced blob");
+    assert_eq!(loaded, payload);
+
+    rt1.shutdown();
+    rt0.shutdown();
+}
