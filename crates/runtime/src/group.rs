@@ -11062,6 +11062,7 @@ fn boot_partition_store(
 fn attach_standby<A: App>(
     app: &Arc<A>,
     cfg: &RuntimeConfig,
+    partition_rule: PartitionRule,
     partition: PartitionId,
     dirs: &crate::storage::ReplicaDirs,
     snapshots: Option<Arc<dyn Dir>>,
@@ -11099,7 +11100,7 @@ fn attach_standby<A: App>(
         let begin = StandbyStart {
             app: app.clone(),
             partition,
-            partition_rule: cfg.partition_rule,
+            partition_rule,
             idem_entries: cfg.engine.idem_entries,
             idem_bytes: cfg.engine.idem_bytes,
             idem_legacy_max_records: cfg.engine.effective_idem_legacy_max_records(),
@@ -11149,7 +11150,8 @@ fn attach_standby<A: App>(
                 lsn,
                 &bytes,
             )
-            .map_err(failed)?;
+            .map_err(failed)?
+            .with_partition_rule(partition_rule);
             if chosen_boundaries.is_empty()
                 || core.check_snapshot_against(chosen_boundaries).is_ok()
             {
@@ -11172,6 +11174,7 @@ fn attach_standby<A: App>(
 fn attach_blob_pins<A: App>(
     app: &Arc<A>,
     cfg: &RuntimeConfig,
+    partition_rule: PartitionRule,
     partition: PartitionId,
     open: &OpenReader,
     point: &ReadPoint,
@@ -11206,7 +11209,7 @@ fn attach_blob_pins<A: App>(
         .map_err(failed)?;
         follower = follower
             .with_sync_io(sync_io.clone())
-            .with_partition_rule(cfg.partition_rule);
+            .with_partition_rule(partition_rule);
         follower.set_limits(1024, 4096, pin_slack);
         let pin_at = follower.pinned_to();
         part.push_other(FollowerKind::BlobPins, Box::new(follower), None);
@@ -11222,7 +11225,7 @@ fn attach_blob_pins<A: App>(
         )
         .map_err(failed)?
         .with_commit_horizon()
-        .with_partition_rule(cfg.partition_rule);
+        .with_partition_rule(partition_rule);
         follower.set_limits(1024, 4096, pin_slack);
         let pin_at = follower.pinned_to();
         part.push_other(FollowerKind::BlobPins, Box::new(follower), None);
@@ -11472,6 +11475,7 @@ impl<A: App> GroupControl<A> {
         let newest = attach_standby(
             &shared.app,
             &shared.cfg,
+            shared.placement.rule(),
             partition,
             dirs,
             snapshots,
@@ -11634,6 +11638,7 @@ impl<A: App> GroupControl<A> {
         let (start_pin, skipped) = match attach_blob_pins(
             &shared.app,
             &shared.cfg,
+            shared.placement.rule(),
             partition,
             open,
             point,
@@ -14808,6 +14813,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         let newest = attach_standby(
             &app,
             &cfg,
+            placement.rule(),
             partition,
             &dirs,
             snapshots,
@@ -14945,6 +14951,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         let (start_pin, skipped) = attach_blob_pins(
             &app,
             &cfg,
+            placement.rule(),
             partition,
             &open,
             &point,
