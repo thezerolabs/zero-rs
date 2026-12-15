@@ -392,6 +392,9 @@ struct InFlight {
     /// A batch that opens the next segment and waits until it is prepared.
     /// Present only while this entry is the sole item in `Wal::in_flight`.
     rolling: Option<Rolling>,
+    /// Sealed previous segment awaiting durability of the next segment's first
+    /// write before delivery to `Wal::archive_callback`.
+    pending_archive: Option<SealedWalSegment>,
     /// The chain hash of the last batch once this append is durable.
     chain: u64,
 }
@@ -2810,18 +2813,6 @@ impl Wal {
         Ok(Some(sealed))
     }
 
-    fn notify_archive_on_roll(&self) -> Result<(), LogError> {
-        let Some(callback) = &self.archive_callback else {
-            return Ok(());
-        };
-        let Some(sealed) = self.build_sealed_active()? else {
-            return Ok(());
-        };
-        callback
-            .on_segment_sealed(sealed)
-            .map_err(|err| LogError::Io(io::Error::other(err)))
-    }
-
     /// Whether the log was halted, from this thread or another: it begins
     /// nothing more on the disk.
     fn halted(&self) -> bool {
@@ -2977,7 +2968,14 @@ impl Wal {
         if k_changed {
             self.first_pending = true;
         }
-        self.notify_archive_on_roll()?;
+        let pending_archive = if self.archive_callback.is_some() {
+            self.build_sealed_active()?
+        } else {
+            None
+        };
+        if let Some(front) = self.in_flight.front_mut() {
+            front.pending_archive = pending_archive;
+        }
         if !self.keyed {
             // The log's first keyed segment: every segment before it is of
             // an earlier format, so none holds the secret. Its header goes
@@ -3159,6 +3157,7 @@ impl Wal {
                 empty: true,
                 header_or_first: false,
                 rolling: None,
+                pending_archive: None,
                 chain: self.head_chain,
             });
             return Ok(());
@@ -3263,6 +3262,7 @@ impl Wal {
                     kind: roll_kind,
                     retried: false,
                 }),
+                pending_archive: None,
                 chain,
             });
             self.head_offset = end + pad;
@@ -3328,6 +3328,7 @@ impl Wal {
             empty: false,
             header_or_first,
             rolling: None,
+            pending_archive: None,
             chain,
         });
         self.head_offset = end + pad;
@@ -3391,7 +3392,7 @@ impl Log for Wal {
             }
         }
         let (buf, result) = self.active.file.poll_write_sync()?;
-        let flight = self.in_flight.pop_front()?;
+        let mut flight = self.in_flight.pop_front()?;
         if self.bufs.len() < self.cfg.writes_in_flight {
             self.bufs.push(buf);
         }
@@ -3407,6 +3408,15 @@ impl Log for Wal {
                 self.last = flight.last;
                 self.shared.durable.store(self.last.0, Ordering::Release);
                 self.poll_spare();
+                if let Some(sealed) = flight.pending_archive.take()
+                    && let Some(callback) = &self.archive_callback
+                    && let Err(err) = callback.on_segment_sealed(sealed)
+                {
+                    self.stopped = true;
+                    self.shared.halted.store(true, Ordering::Release);
+                    self.in_flight.clear();
+                    return Some(Err(LogError::Io(io::Error::other(err))));
+                }
                 Some(Ok(self.last))
             }
             Err(e) => {

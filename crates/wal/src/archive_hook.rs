@@ -1368,4 +1368,152 @@ mod tests {
             Err(ArchiveReplayError::InvalidEnvelope { segment_seq: 1, .. })
         ));
     }
+
+    #[test]
+    fn power_cut_during_roll_before_next_segment_durability_or_after_callback_replays_cleanly() {
+        use std::sync::atomic::AtomicBool;
+        use zr_io::Faults;
+
+        // (a1) Power cut while segment S+1's first write is in flight (not yet durable):
+        // the archive callback must not have fired yet, so after restart a smaller batch
+        // fitting into S appends to S and rolls cleanly to DirWormArchive.
+        let clock = SimClock::new(0);
+        let wal_disk = SimDisk::new(43, clock.clone());
+        wal_disk.set_faults(Faults {
+            crash_keep: (0, 1),
+            crash_tear: (0, 1),
+            ..Faults::default()
+        });
+        wal_disk.set_write_unit(1);
+        let worm_disk = SimDisk::new(44, clock.clone());
+        let dir_worm = Arc::new(DirWormArchive::open(worm_disk.dir("worm")));
+        let secret = LogSecret::new(0x1111_2222_3333_4444);
+        let cfg = WalConfig {
+            segment_size: 4096,
+            ..WalConfig::default()
+        };
+
+        let mut wal = Wal::open_with_secret(wal_disk.dir("wal"), cfg.clone(), secret)
+            .unwrap()
+            .with_archive_callback(dir_worm.clone());
+
+        let mut acknowledged: Vec<(Lsn, Vec<u8>)> = Vec::new();
+        for i in 0u8..3 {
+            let payload = vec![0x20 + i; 1100];
+            let lsn = append_sync(&mut wal, &clock, &[&payload]);
+            acknowledged.push((lsn, payload));
+        }
+        assert_eq!(wal.segments(), 1);
+        assert!(dir_worm.list_sequences().unwrap().is_empty());
+
+        // Make spare segment 2 ready, then begin a 1100-byte append that rolls to
+        // segment 2 without advancing the clock so segment 2's write_sync is still
+        // in flight when power is cut.
+        clock.advance(5_000_000);
+        let mut rolling_rec = Records::new();
+        rolling_rec.push(&[0x99; 1100]);
+        wal.begin_append(&rolling_rec).unwrap();
+        assert!(
+            dir_worm.list_sequences().unwrap().is_empty(),
+            "segment 1 must not be archived before segment 2's first write is durable"
+        );
+
+        drop(wal);
+        wal_disk.crash();
+
+        // Reopen with the same DirWormArchive, append a small batch that fits in
+        // segment 1, then fill segment 1 and roll past segment 2.
+        let mut wal = Wal::open_with_secret(wal_disk.dir("wal"), cfg.clone(), secret)
+            .unwrap()
+            .with_archive_callback(dir_worm.clone());
+        assert_eq!(wal.segments(), 1);
+
+        let small = vec![0x77; 120];
+        let small_lsn = append_sync(&mut wal, &clock, &[&small]);
+        acknowledged.push((small_lsn, small));
+        assert_eq!(wal.segments(), 1);
+
+        for i in 0u8..6 {
+            let payload = vec![0x40 + i; 900];
+            let lsn = append_sync(&mut wal, &clock, &[&payload]);
+            acknowledged.push((lsn, payload));
+        }
+        assert!(wal.segments() >= 2);
+        wal.archive_active_segment().unwrap();
+
+        let replayed = replay_archived_segments(&dir_worm.all_segments().unwrap()).unwrap();
+        assert_eq!(replayed.len(), acknowledged.len());
+        for (rec, (lsn, payload)) in replayed.iter().zip(acknowledged.iter()) {
+            assert_eq!(rec.lsn, *lsn);
+            assert_eq!(rec.payload, *payload);
+        }
+
+        // (a2) Power cut immediately after the archive callback stores segment 1:
+        // because segment 2's first write is already durable before the callback
+        // runs, reopening recovers segment 2 and never appends to segment 1 again.
+        struct CrashAfterFirstSeal {
+            inner: Arc<DirWormArchive>,
+            wal_disk: Arc<SimDisk>,
+            crashed: AtomicBool,
+        }
+
+        impl WalArchiveCallback for CrashAfterFirstSeal {
+            fn on_segment_sealed(&self, segment: SealedWalSegment) -> Result<(), ArchiveHookError> {
+                self.inner.on_segment_sealed(segment)?;
+                if !self.crashed.swap(true, Ordering::SeqCst) {
+                    self.wal_disk.crash();
+                }
+                Ok(())
+            }
+        }
+
+        let clock2 = SimClock::new(0);
+        let wal_disk2 = Arc::new(SimDisk::new(45, clock2.clone()));
+        wal_disk2.set_faults(Faults {
+            crash_keep: (0, 1),
+            crash_tear: (0, 1),
+            ..Faults::default()
+        });
+        wal_disk2.set_write_unit(1);
+        let worm_disk2 = SimDisk::new(46, clock2.clone());
+        let dir_worm2 = Arc::new(DirWormArchive::open(worm_disk2.dir("worm")));
+        let wrapper = Arc::new(CrashAfterFirstSeal {
+            inner: dir_worm2.clone(),
+            wal_disk: wal_disk2.clone(),
+            crashed: AtomicBool::new(false),
+        });
+
+        let mut wal2 = Wal::open_with_secret(wal_disk2.dir("wal"), cfg.clone(), secret)
+            .unwrap()
+            .with_archive_callback(wrapper.clone());
+        let mut durable2: Vec<(Lsn, Vec<u8>)> = Vec::new();
+        for i in 0u8..4 {
+            let payload = vec![0x50 + i; 1100];
+            let lsn = append_sync(&mut wal2, &clock2, &[&payload]);
+            durable2.push((lsn, payload));
+        }
+        assert!(wrapper.crashed.load(Ordering::SeqCst));
+        assert_eq!(dir_worm2.list_sequences().unwrap(), vec![1]);
+        drop(wal2);
+
+        let mut wal2 = Wal::open_with_secret(wal_disk2.dir("wal"), cfg, secret)
+            .unwrap()
+            .with_archive_callback(dir_worm2.clone());
+        let small2 = vec![0x66; 100];
+        let lsn = append_sync(&mut wal2, &clock2, &[&small2]);
+        durable2.push((lsn, small2));
+        for i in 0u8..6 {
+            let payload = vec![0x80 + i; 900];
+            let lsn = append_sync(&mut wal2, &clock2, &[&payload]);
+            durable2.push((lsn, payload));
+        }
+        wal2.archive_active_segment().unwrap();
+
+        let replayed2 = replay_archived_segments(&dir_worm2.all_segments().unwrap()).unwrap();
+        assert_eq!(replayed2.len(), durable2.len());
+        for (rec, (lsn, payload)) in replayed2.iter().zip(durable2.iter()) {
+            assert_eq!(rec.lsn, *lsn);
+            assert_eq!(rec.payload, *payload);
+        }
+    }
 }
