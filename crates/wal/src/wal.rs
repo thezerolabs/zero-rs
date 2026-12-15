@@ -12,12 +12,12 @@ use zr_io::{Dir, File, IoBuf, MAX_WRITES_IN_FLIGHT, Pending};
 
 use crate::archive_hook::{SealedWalSegment, WalArchiveCallback};
 use crate::format::{
-    Batch, CLOSED_LEN, CLOSED_NAME, COPY_NAME, Closed, Discarded, FRAME_HEADER, Format, LogSecret,
-    MAX_PAD, Peek, Rewrite, SECTOR, SEG_HEADER, Scan, Seal, SegHeader, SegKind, SegReader, Torn,
-    batch_after, check_body, encode_frame_with_flight, formats_read, frame_len, hole_is_damage,
-    noise, parse_pool_name, parse_segment_name, peek_frame, pool_name, seal_frame_header,
-    sealed_after, sector_split_zero, segment_magic_stem, segment_name, segment_noise,
-    segment_noise_for, unknown_format,
+    Batch, CLOSED_LEN, CLOSED_NAME, COPY_NAME, Closed, Discarded, FRAME_HEADER, Format, IDLE_NAME,
+    IDLE_SLOT_MIN, IdleMark, LogSecret, MAX_PAD, Peek, Rewrite, SECTOR, SEG_HEADER, Scan, Seal,
+    SegHeader, SegKind, SegReader, Torn, batch_after, check_body, encode_frame_with_flight,
+    formats_read, frame_len, hole_is_damage, noise, parse_pool_name, parse_segment_name,
+    peek_frame, pool_name, seal_frame_header, sealed_after, sector_split_zero, segment_magic_stem,
+    segment_name, segment_noise, segment_noise_for, unknown_format,
 };
 use crate::reader::WalReader;
 
@@ -504,6 +504,20 @@ pub struct Wal {
     /// Optional callback notified with an immutable [`SealedWalSegment`] when a
     /// segment rotates out of active use.
     archive_callback: Option<Arc<dyn WalArchiveCallback>>,
+    /// Asynchronous two-slot ping-pong high-water mark written when an
+    /// overlapping (`c > 0`) append burst drains to idle.
+    idle: IdleState,
+}
+
+struct IdleState {
+    file: Option<Box<dyn File>>,
+    slot_bytes: usize,
+    generation: u64,
+    written_lsn: Lsn,
+    in_flight: Option<Lsn>,
+    buf: Option<IoBuf>,
+    unmarked_overlap: bool,
+    disabled: bool,
 }
 
 impl Drop for Wal {
@@ -519,6 +533,7 @@ impl Drop for Wal {
     fn drop(&mut self) {
         self.active.file.watch_fd(None);
         self.active.file.set_wake(None);
+        self.finish_idle();
         if let Spare::Preparing { pending, .. } = std::mem::replace(&mut self.spare, Spare::None) {
             let _ = wait(pending);
         }
@@ -858,6 +873,39 @@ fn drop_copy(dir: &dyn Dir) -> io::Result<()> {
     drop(file);
     dir.remove(COPY_NAME)?;
     dir.sync()
+}
+
+/// Reads the highest-generation valid ping-pong [`IdleMark`] from [`IDLE_NAME`],
+/// ignoring any torn or unauthenticated slot.
+fn read_idle_mark(dir: &dyn Dir, secret: Option<LogSecret>) -> io::Result<(u64, Lsn)> {
+    let file = match dir.open(IDLE_NAME) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((0, Lsn::ZERO)),
+        Err(e) => return Err(e),
+    };
+    let len = file.len()?;
+    let max_idle = (2 * crate::format::MAX_UNIT as u64).max(128 * 1024);
+    if len < IDLE_SLOT_MIN as u64 || len > max_idle || len % 2 != 0 {
+        return Ok((0, Lsn::ZERO));
+    }
+    let total = len as usize;
+    let slot_len = total / 2;
+    if slot_len < IDLE_SLOT_MIN {
+        return Ok((0, Lsn::ZERO));
+    }
+    let mut raw = vec![0u8; total];
+    if read_full(&*file, 0, &mut raw)? < total {
+        return Ok((0, Lsn::ZERO));
+    }
+    let mut best: Option<IdleMark> = None;
+    for chunk in [&raw[..slot_len], &raw[slot_len..]] {
+        if let Some(mark) = IdleMark::decode(chunk, secret)
+            && best.is_none_or(|b| mark.generation > b.generation)
+        {
+            best = Some(mark);
+        }
+    }
+    Ok(best.map_or((0, Lsn::ZERO), |m| (m.generation, m.last)))
 }
 
 /// What a close in order recorded, if the file holds a whole record.
@@ -1822,7 +1870,19 @@ impl Wal {
         cfg: WalConfig,
         secret: LogSecret,
     ) -> Result<Wal, LogError> {
-        Wal::opened(dir, cfg, secret, true)
+        Wal::opened(dir, cfg, secret, true, Lsn::ZERO)
+    }
+
+    /// Opens the log in `dir` as [`Wal::open_deferring`] does, refusing with
+    /// [`LogError::Corrupt`] before modifying any file if the recovered log end
+    /// lies below `floor` (the last position the caller knows was acknowledged).
+    pub fn open_deferring_at_least(
+        dir: Arc<dyn Dir>,
+        cfg: WalConfig,
+        secret: LogSecret,
+        floor: Lsn,
+    ) -> Result<Wal, LogError> {
+        Wal::opened(dir, cfg, secret, true, floor)
     }
 
     /// Opens the log in `dir` as [`Wal::open`] does, creating it with
@@ -1843,7 +1903,19 @@ impl Wal {
         cfg: WalConfig,
         secret: LogSecret,
     ) -> Result<Wal, LogError> {
-        Wal::opened(dir, cfg, secret, false)
+        Wal::opened(dir, cfg, secret, false, Lsn::ZERO)
+    }
+
+    /// Opens the log in `dir` as [`Wal::open_with_secret`] does, refusing with
+    /// [`LogError::Corrupt`] before modifying any file if the recovered log end
+    /// lies below `floor` (the last position the caller knows was acknowledged).
+    pub fn open_at_least(
+        dir: Arc<dyn Dir>,
+        cfg: WalConfig,
+        secret: LogSecret,
+        floor: Lsn,
+    ) -> Result<Wal, LogError> {
+        Wal::opened(dir, cfg, secret, false, floor)
     }
 
     /// The open of both: one that `keeps` the damage inside the segment
@@ -1853,6 +1925,7 @@ impl Wal {
         cfg: WalConfig,
         secret: LogSecret,
         keeps: bool,
+        floor: Lsn,
     ) -> Result<Wal, LogError> {
         if !(MIN_SEGMENT..=MAX_SEGMENT).contains(&cfg.segment_size) {
             return Err(LogError::Io(io::Error::new(
@@ -2292,6 +2365,12 @@ impl Wal {
         // of one batch does when it loses its first sector and reads as one
         // never written; no crash shortens it. A record naming the last
         // position there is names no log (D475) (DX20305).
+        let (idle_gen, idle_floor) = if names.iter().any(|n| n == IDLE_NAME) {
+            read_idle_mark(&*dir, on_disk.or(Some(secret)))?
+        } else {
+            (0, Lsn::ZERO)
+        };
+        let effective_floor = floor.max(idle_floor);
         let found = end.as_ref().map_or(0, |e| e.next.0 - 1);
         if let Some(c) = closed
             && c.last.0 < u64::MAX
@@ -2302,6 +2381,15 @@ impl Wal {
                 format!(
                     "the log ends at position {found} and was closed in order at position {}",
                     c.last.0
+                ),
+            ));
+        }
+        if effective_floor.0 > 0 && effective_floor.0 < u64::MAX && found < effective_floor.0 {
+            return Err(corrupt(
+                Lsn(found + 1),
+                format!(
+                    "the log ends at position {found} and was known to be durable through position {}",
+                    effective_floor.0
                 ),
             ));
         }
@@ -2569,6 +2657,7 @@ impl Wal {
             segments: Mutex::new(valid),
             release_stopped: Mutex::new(false),
         });
+        let slot_bytes = (active.align as usize).max(IDLE_SLOT_MIN);
         let head_offset = active.offset;
         let cap = cfg.writes_in_flight;
         let mut wal = Wal {
@@ -2596,6 +2685,16 @@ impl Wal {
             watch_fd: None,
             wake: None,
             archive_callback: None,
+            idle: IdleState {
+                file: None,
+                slot_bytes,
+                generation: idle_gen,
+                written_lsn: idle_floor,
+                in_flight: None,
+                buf: None,
+                unmarked_overlap: false,
+                disabled: false,
+            },
         };
         if matches!(wal.spare, Spare::None) {
             wal.prepare_spare();
@@ -2926,9 +3025,128 @@ impl Wal {
             .map_err(LogError::Io)
     }
 
+    /// Non-blocking poll of any in-flight asynchronous [`IDLE_NAME`] slot write.
+    fn poll_idle(&mut self) {
+        let Some(target) = self.idle.in_flight else {
+            return;
+        };
+        let Some(file) = self.idle.file.as_mut() else {
+            self.idle.in_flight = None;
+            return;
+        };
+        let Some((buf, result)) = file.poll_write_sync() else {
+            return;
+        };
+        self.idle.in_flight = None;
+        self.idle.buf = Some(buf);
+        match result {
+            Ok(()) => {
+                if target > self.idle.written_lsn {
+                    self.idle.written_lsn = target;
+                }
+            }
+            Err(_) => {
+                self.idle.disabled = true;
+            }
+        }
+    }
+
+    /// Waits for any in-flight [`IDLE_NAME`] slot write before closing or dropping.
+    fn finish_idle(&mut self) {
+        while self.idle.in_flight.is_some() {
+            self.poll_idle();
+            if self.idle.in_flight.is_some()
+                && let Some(file) = self.idle.file.as_mut()
+            {
+                file.wait_write_sync(Duration::from_millis(10));
+            }
+        }
+    }
+
+    /// Begins an asynchronous ping-pong durable high-water mark write when an
+    /// overlapping (`c > 0`) append burst has drained to zero writes in flight.
+    ///
+    /// Adds zero syncs while writes are in flight, never writes at `K = 1` or
+    /// after purely sequential appends, and alternates between two disjoint
+    /// write-unit-aligned slots so a torn mark write never overwrites the prior
+    /// durable slot.
+    pub fn note_idle(&mut self) {
+        self.poll_idle();
+        if self.stopped
+            || self.closed
+            || self.halted()
+            || self.idle.disabled
+            || !self.in_flight.is_empty()
+            || self.idle.in_flight.is_some()
+            || !self.idle.unmarked_overlap
+            || self.last == Lsn::ZERO
+            || self.last <= self.idle.written_lsn
+        {
+            return;
+        }
+        let slot_bytes = (self.active.align as usize)
+            .max(self.idle.slot_bytes)
+            .max(IDLE_SLOT_MIN);
+        self.idle.slot_bytes = slot_bytes;
+        let total_len = (slot_bytes as u64).saturating_mul(2);
+        if self.idle.file.is_none() {
+            let dir = &self.shared.dir;
+            let opened = match dir.exists(IDLE_NAME) {
+                Ok(true) => dir.open(IDLE_NAME).and_then(|mut f| {
+                    if f.len()? < total_len {
+                        f.set_len(total_len)?;
+                    }
+                    Ok(f)
+                }),
+                Ok(false) => dir.create(IDLE_NAME).and_then(|mut f| {
+                    f.set_len(total_len)?;
+                    dir.sync()?;
+                    Ok(f)
+                }),
+                Err(e) => Err(e),
+            };
+            match opened {
+                Ok(f) => self.idle.file = Some(f),
+                Err(_) => {
+                    self.idle.disabled = true;
+                    return;
+                }
+            }
+        }
+        let Some(file) = self.idle.file.as_mut() else {
+            return;
+        };
+        let next_gen = self.idle.generation.saturating_add(1);
+        let slot_idx = (next_gen - 1) & 1;
+        let slot_offset = slot_idx * (slot_bytes as u64);
+        let mem_align = file.direct_mem_align();
+        let mut buf = self.idle.buf.take().unwrap_or_default();
+        let from = lead(&mut buf, mem_align, slot_bytes);
+        buf.resize(from + slot_bytes, 0);
+        IdleMark {
+            generation: next_gen,
+            seq: self.active.seq,
+            last: self.last,
+        }
+        .encode_into(self.secret, &mut buf[from..from + slot_bytes]);
+        match file.begin_write_sync_from(slot_offset, buf, from, 0) {
+            Ok(()) => {
+                self.idle.generation = next_gen;
+                self.idle.in_flight = Some(self.last);
+                self.idle.unmarked_overlap = false;
+            }
+            Err(_) => {
+                self.idle.disabled = true;
+            }
+        }
+    }
+
     fn append(&mut self, view: u64, records: &Records) -> Result<(), LogError> {
         if self.stopped || self.closed || self.halted() {
             return Err(LogError::Stopped);
+        }
+        if self.idle.in_flight.is_some() {
+            self.poll_idle();
         }
         let eff = self.effective_in_flight();
         if self.in_flight.len() >= eff || self.in_flight.iter().any(|f| f.header_or_first) {
@@ -2989,6 +3207,9 @@ impl Wal {
             self.marked = false;
         }
         let c_flag = self.in_flight.iter().filter(|f| !f.empty).count() as u8;
+        if c_flag > 0 {
+            self.idle.unmarked_overlap = true;
+        }
         let k_flag = (eff - 1) as u8;
         let header_or_first = needs_header || self.first_pending;
         // Built where the file writes it from, with room for a segment's
@@ -3273,6 +3494,10 @@ impl Log for Wal {
         }))
     }
 
+    fn note_idle(&mut self) {
+        Wal::note_idle(self);
+    }
+
     /// Records where the log ends, so that the next open can take the end of
     /// the last segment, and the segment prepared after it, as they are
     /// instead of wiping and preparing them again (D201). Everything
@@ -3284,6 +3509,8 @@ impl Log for Wal {
         if !self.in_flight.is_empty() {
             return Err(LogError::Busy);
         }
+        self.finish_idle();
+        self.idle.file = None;
         self.closed = true;
         self.poll_spare();
         let closed = Closed {
@@ -3301,6 +3528,14 @@ impl Log for Wal {
             // Nothing was appended since the open, which left the record
             // it found. One that says what this one would is kept as it is.
             if read_closed(&**dir)? == Some(closed) {
+                if dir.exists(IDLE_NAME)? {
+                    let mut idle_file = dir.open(IDLE_NAME)?;
+                    idle_file.set_len(0)?;
+                    idle_file.sync()?;
+                    drop(idle_file);
+                    dir.remove(IDLE_NAME)?;
+                    dir.sync()?;
+                }
                 return Ok(());
             }
             unmark(&**dir)?;
@@ -3337,6 +3572,14 @@ impl Log for Wal {
         let mut file = dir.create(CLOSED_NAME)?;
         file.write_at(0, &closed.encode())?;
         file.sync()?;
+        drop(file);
+        if dir.exists(IDLE_NAME)? {
+            let mut idle_file = dir.open(IDLE_NAME)?;
+            idle_file.set_len(0)?;
+            idle_file.sync()?;
+            drop(idle_file);
+            dir.remove(IDLE_NAME)?;
+        }
         dir.sync()?;
         Ok(())
     }

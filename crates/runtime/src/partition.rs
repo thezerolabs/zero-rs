@@ -367,6 +367,9 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                 continue;
             }
             if never_sleeps {
+                if self.engine.is_idle() {
+                    self.engine.note_idle();
+                }
                 std::hint::spin_loop();
                 continue;
             }
@@ -387,6 +390,9 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             // it is done: as long as the thread has nothing else to do where
             // a sender can end the wait, for a moment at most where not.
             let at_rest = self.engine.is_idle();
+            if at_rest {
+                self.engine.note_idle();
+            }
             // A batch held back for more commands waits for a sender, or
             // for the time it may wait, which the timers include (D419).
             let gathering = self.engine.is_gathering();

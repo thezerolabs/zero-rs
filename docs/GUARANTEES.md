@@ -406,8 +406,21 @@ Five cases cannot be told apart from a torn write:
    with `K` writes in flight that is any of the last `K` batches in the last
    segment; under a light load, where each batch is durable before the next
    begins, only the last. The batch headers cannot narrow it: a batch begun
-   while another was in flight cannot know that one's fate. What the open
-   cuts off beyond the first batch it says: `Log::cut_at_open` gives the
+   while another was in flight cannot know that one's fate. Two mechanisms
+   narrow that window without adding a sync to the append path while writes
+   are in flight: when an overlapping append burst drains to zero writes in
+   flight and the engine waits (`Log::note_idle`), `Wal` writes an
+   asynchronous two-slot ping-pong high-water mark (`idle`, removed on a
+   clean `close`), and callers that know a durable acknowledged floor
+   (`Wal::open_at_least`, `Wal::open_deferring_at_least`, and
+   `Storage::log_at_least`, which the strict single-node runtime populates
+   from the latest intact snapshot or `DiskStore` checkpoint seal) pass that
+   floor at open. Damage that would leave the log ending below either floor
+   is refused with `LogError::Corrupt` before any tail byte is wiped, so
+   only batches appended since the latest durable idle mark and above the
+   caller's floor remain in the cut window (D-041-P2-5). What the open
+   cuts off beyond the first batch inside that remaining window it says:
+   `Log::cut_at_open` gives the
    position it cut from, the number of sealed batches after it and the
    positions they held, and the runtime lists it in `Health::log_cut` and
    `/healthz` in `log_cut` (D638). It cannot say whether they had been

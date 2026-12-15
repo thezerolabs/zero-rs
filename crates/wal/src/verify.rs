@@ -11,9 +11,9 @@ use zr_io::{Dir, File};
 
 use crate::format::{
     CLOSED_LEN, CLOSED_NAME, COPY_HEADER, COPY_MAGIC, COPY_NAME, Closed, FRAME_HEADER, Format,
-    FrameHeader, LogSecret, Peek, SEG_HEADER, Seal, SegHeader, SegKind, batch_after, formats_read,
-    hole_is_damage, parse_pool_name, parse_segment_name, peek_frame, segment_name, segment_noise,
-    unknown_format,
+    FrameHeader, IDLE_NAME, IDLE_SLOT_MIN, IdleMark, LogSecret, Peek, SEG_HEADER, Seal, SegHeader,
+    SegKind, batch_after, formats_read, hole_is_damage, parse_pool_name, parse_segment_name,
+    peek_frame, segment_name, segment_noise, unknown_format,
 };
 use crate::wal::MAX_SEGMENT;
 
@@ -993,6 +993,9 @@ pub fn verify_wal(dir: &dyn Dir) -> io::Result<WalReport> {
     if let Some(c) = closed {
         check_closed_consistency(dir, c, prev, &mut report)?;
     }
+    if names.iter().any(|n| n == IDLE_NAME) {
+        verify_idle_file(dir, keyed.map(|(_, s)| s), closed.is_some(), &mut report)?;
+    }
 
     Ok(report)
 }
@@ -1781,6 +1784,65 @@ fn verify_closed_file(dir: &dyn Dir, report: &mut WalReport) -> io::Result<Optio
         return Ok(None);
     }
     Ok(Some(closed))
+}
+
+fn verify_idle_file(
+    dir: &dyn Dir,
+    secret: Option<LogSecret>,
+    is_closed: bool,
+    report: &mut WalReport,
+) -> io::Result<()> {
+    let file = dir.open(IDLE_NAME)?;
+    let len = file.len()?;
+    if len == 0 {
+        return Ok(());
+    }
+    if is_closed {
+        report.findings.push(WalFinding::new(
+            IDLE_NAME,
+            0,
+            "leftover non-empty idle mark alongside close record",
+        ));
+    }
+    let max_idle = (2 * crate::format::MAX_UNIT as u64).max(128 * 1024);
+    if len < (2 * IDLE_SLOT_MIN) as u64 || len > max_idle || len % 2 != 0 {
+        report.findings.push(WalFinding::new(
+            IDLE_NAME,
+            0,
+            format!("idle mark file has invalid length {len}"),
+        ));
+        return Ok(());
+    }
+    let total = len as usize;
+    let mut raw = vec![0u8; total];
+    let got = read_up_to(&*file, 0, &mut raw)?;
+    report.bytes_checked += got as u64;
+    if got < total {
+        return Ok(());
+    }
+    let slot_len = total / 2;
+    let mut best: Option<IdleMark> = None;
+    for chunk in [&raw[..slot_len], &raw[slot_len..]] {
+        if let Some(mark) = IdleMark::decode(chunk, secret)
+            && best.is_none_or(|b| mark.generation > b.generation)
+        {
+            best = Some(mark);
+        }
+    }
+    if let Some(mark) = best {
+        let found = report.last_lsn.map_or(0, |l| l.0);
+        if found < mark.last.0 {
+            report.findings.push(WalFinding::new(
+                IDLE_NAME,
+                0,
+                format!(
+                    "the log ends at position {found} and was marked durable while idle through position {}",
+                    mark.last.0
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn check_closed_consistency(

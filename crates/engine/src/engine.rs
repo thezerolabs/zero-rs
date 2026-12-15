@@ -1910,6 +1910,15 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         self.stamp.clone()
     }
 
+    /// Tells the log that the engine has drained its in-flight appends and
+    /// batch building to idle ([`Log::note_idle`]).
+    pub fn note_idle(&mut self) {
+        self.check();
+        if self.is_idle() && !self.is_stopped() {
+            self.log.note_idle();
+        }
+    }
+
     /// Waits until the append in flight may have completed, or until
     /// `timeout` has passed; without one, parks the thread for `timeout` or
     /// until it is unparked. Then [`Engine::tick`] collects what there is.
@@ -1918,6 +1927,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         if !self.flying.is_empty() {
             self.log.wait_append(timeout);
         } else {
+            self.note_idle();
             std::thread::park_timeout(timeout);
         }
     }

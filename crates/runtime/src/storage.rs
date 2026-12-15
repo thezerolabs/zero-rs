@@ -184,6 +184,35 @@ pub trait Storage: Send + 'static {
     /// Opens the log of a partition.
     fn log(&mut self, partition: PartitionId) -> Result<Box<dyn Log>, RuntimeError>;
 
+    /// Opens the log of a partition, refusing with [`zr_core::LogError::Corrupt`]
+    /// before
+    /// settling or wiping tail bytes if the recovered log end lies below
+    /// `floor` (the highest position already known to be durably acknowledged,
+    /// such as a snapshot or disk-state checkpoint seal).
+    ///
+    /// The default delegates to [`Storage::log`] and checks `log.last() >= floor`.
+    fn log_at_least(
+        &mut self,
+        partition: PartitionId,
+        floor: Lsn,
+    ) -> Result<Box<dyn Log>, RuntimeError> {
+        let log = self.log(partition)?;
+        if floor.0 > 0 && log.last() < floor {
+            let found = log.last().0;
+            return Err(RuntimeError::Log {
+                partition,
+                error: zr_core::LogError::Corrupt {
+                    lsn: Lsn(found + 1),
+                    detail: format!(
+                        "the log ends at position {found} and was known to be durable through position {}",
+                        floor.0
+                    ),
+                },
+            });
+        }
+        Ok(log)
+    }
+
     /// Opens the snapshot store of a partition. `None` means the partition
     /// takes no snapshots: it replays its whole log when it opens, and the
     /// log is never shortened.
@@ -1318,6 +1347,14 @@ impl Storage for DirStorage {
     }
 
     fn log(&mut self, partition: PartitionId) -> Result<Box<dyn Log>, RuntimeError> {
+        self.log_at_least(partition, Lsn::ZERO)
+    }
+
+    fn log_at_least(
+        &mut self,
+        partition: PartitionId,
+        floor: Lsn,
+    ) -> Result<Box<dyn Log>, RuntimeError> {
         let root = self
             .log_root
             .as_ref()
@@ -1328,7 +1365,7 @@ impl Storage for DirStorage {
         let dir = dir.map_err(|e| RuntimeError::Storage(StoreError::Io(e)))?;
         // Damage in the segment before the last is kept, for the start to
         // weigh against the snapshot it reads.
-        let wal = Wal::open_deferring(
+        let wal = Wal::open_deferring_at_least(
             dir,
             WalConfig {
                 segment_size: self.segment_size,
@@ -1336,6 +1373,7 @@ impl Storage for DirStorage {
                 ..WalConfig::default()
             },
             fresh_secret(),
+            floor,
         )
         .map_err(|e| RuntimeError::Log {
             partition,

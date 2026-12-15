@@ -1231,3 +1231,120 @@ fn scan_copied_segment_checks_hole_is_damage_starting_at_offset() {
         }
     }
 }
+
+#[test]
+fn caller_floor_and_idle_mark_refuse_damage_to_acknowledged_overlapping_batches_without_wiping() {
+    // 1. Caller floor (`Wal::open_at_least` and `Wal::open_deferring_at_least`)
+    // refuses damage at rest below `floor` without wiping sealed batches past the hole.
+    {
+        let clock = SimClock::new(0);
+        let disk = SimDisk::new(4991, clock.clone());
+        disk.set_faults(clean_faults());
+        disk.set_write_unit(4096);
+
+        let mut wal = open_k(&disk, 64 * 1024, 0, 4).unwrap();
+        assert_eq!(append_sync(&mut wal, &clock, b"b0").unwrap(), Lsn(1));
+        for j in 1..=4u64 {
+            let body = format!("b{j}-body");
+            wal.begin_append(&recs(&[body.as_bytes()])).unwrap();
+        }
+        clock.advance(500_000);
+        for j in 2..=5u64 {
+            assert_eq!(wal.poll_append().unwrap().unwrap(), Lsn(j));
+        }
+        drop(wal);
+
+        // Corrupt acknowledged batch at Lsn(3) (offset 8192), while Lsn(4) and Lsn(5)
+        // remain intact at 12288..20480.
+        assert!(disk.corrupt(DIR, "0000000001.seg", 8192 + FRAME_HEADER as u64, 0xff));
+        let before_tail = disk.read_file(DIR, "0000000001.seg").unwrap()[12288..20480].to_vec();
+
+        let cfg = WalConfig {
+            segment_size: 64 * 1024,
+            reuse_segments: 0,
+            writes_in_flight: 4,
+        };
+        let dir = disk.dir(DIR).writes_in_flight(4).unwrap();
+        assert!(matches!(
+            Wal::open_at_least(Arc::clone(&dir), cfg.clone(), SECRET, Lsn(5)),
+            Err(LogError::Corrupt { lsn: Lsn(3), .. })
+        ));
+        assert!(matches!(
+            Wal::open_deferring_at_least(Arc::clone(&dir), cfg.clone(), SECRET, Lsn(5)),
+            Err(LogError::Corrupt { lsn: Lsn(3), .. })
+        ));
+        // Tail bytes at 12288..20480 were NOT wiped by the refused opens!
+        let after_tail = disk.read_file(DIR, "0000000001.seg").unwrap()[12288..20480].to_vec();
+        assert_eq!(after_tail, before_tail);
+
+        // When the caller's floor is Lsn(2) (so Lsn(3)..=Lsn(5) were never acknowledged),
+        // the open cuts the unacknowledged tail cleanly and reports OpenCut.
+        let reopened = Wal::open_at_least(dir, cfg, SECRET, Lsn(2)).unwrap();
+        assert_eq!(reopened.last(), Lsn(2));
+        assert_eq!(
+            reopened.cut_at_open(),
+            Some(OpenCut::new(Lsn(3), 2, Lsn(4), Lsn(5)))
+        );
+    }
+
+    // 2. Ping-pong asynchronous `idle` mark (`Wal::note_idle`) protects acknowledged
+    // overlapping bursts across unclosed crashes, survives a torn second slot, passes
+    // `verify_wal`, and is removed on clean `close()`.
+    {
+        let clock = SimClock::new(0);
+        let disk = SimDisk::new(4992, clock.clone());
+        disk.set_faults(clean_faults());
+        disk.set_write_unit(4096);
+
+        let mut wal = open_k(&disk, 64 * 1024, 0, 4).unwrap();
+        assert_eq!(append_sync(&mut wal, &clock, b"b0").unwrap(), Lsn(1));
+
+        // Burst 1: Lsn(2)..=Lsn(3) overlap -> drain -> note_idle() writes slot 0 (0..4096).
+        wal.begin_append(&recs(&[b"b1"])).unwrap();
+        wal.begin_append(&recs(&[b"b2"])).unwrap();
+        clock.advance(500_000);
+        assert_eq!(wal.poll_append().unwrap().unwrap(), Lsn(2));
+        assert_eq!(wal.poll_append().unwrap().unwrap(), Lsn(3));
+        wal.note_idle();
+        clock.advance(500_000);
+
+        // Burst 2: Lsn(4)..=Lsn(5) overlap -> drain -> note_idle() writes slot 1 (4096..8192).
+        wal.begin_append(&recs(&[b"b3"])).unwrap();
+        wal.begin_append(&recs(&[b"b4"])).unwrap();
+        clock.advance(500_000);
+        assert_eq!(wal.poll_append().unwrap().unwrap(), Lsn(4));
+        assert_eq!(wal.poll_append().unwrap().unwrap(), Lsn(5));
+        wal.note_idle();
+        clock.advance(500_000);
+        drop(wal);
+        disk.crash();
+
+        assert!(disk.durable_names(DIR).contains(&"idle".to_string()));
+        let report = zero_rs_wal::verify_wal(&*disk.dir(DIR)).unwrap();
+        assert!(
+            report.is_clean(),
+            "verify_wal must accept durable idle mark: {report:?}"
+        );
+
+        // Tear slot 1 (4096..8192) as if a crash interrupted Burst 2's idle mark write:
+        // slot 0 (0..4096, Lsn(3)) remains intact in its own write unit!
+        assert!(disk.corrupt(DIR, "idle", 4096 + 10, 0xff));
+
+        // Damage to Lsn(2) (below slot 0's floor Lsn(3)) is refused even with floor = 0!
+        assert!(disk.corrupt(DIR, "0000000001.seg", 4096 + FRAME_HEADER as u64, 0xff));
+        assert!(matches!(
+            open_k(&disk, 64 * 1024, 0, 4),
+            Err(LogError::Corrupt { lsn: Lsn(2), .. })
+        ));
+        // Undo Lsn(2) corruption so the log is whole at Lsn(5), reopen, and clean close:
+        // `close()` removes `idle` and writes `closed`.
+        assert!(disk.corrupt(DIR, "0000000001.seg", 4096 + FRAME_HEADER as u64, 0xff));
+        let mut clean_wal = open_k(&disk, 64 * 1024, 0, 4).unwrap();
+        assert_eq!(clean_wal.last(), Lsn(5));
+        clean_wal.close().unwrap();
+        assert!(!disk.durable_names(DIR).contains(&"idle".to_string()));
+        assert!(disk.durable_names(DIR).contains(&"closed".to_string()));
+        let closed_report = zero_rs_wal::verify_wal(&*disk.dir(DIR)).unwrap();
+        assert!(closed_report.is_clean(), "{closed_report:?}");
+    }
+}

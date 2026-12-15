@@ -494,7 +494,7 @@ Source root: `crates/core/src/lib.rs` (181 public items).
 | `KERNEL_TABLES` | const | — | constant |
 | `KeyDestroyReason` | enum | frozen | fixed enum (2 variants) |
 | `KeyRange` | struct | opaque | opaque struct (private fields) |
-| `Log` | trait | — | trait (7 required, 16 default) |
+| `Log` | trait | — | trait (7 required, 17 default) |
 | `LogAnchor` | struct | frozen | fixed value struct (3 pub fields) |
 | `LogError` | enum | frozen | error enum (6 variants) |
 | `LogHalt` | struct | opaque | opaque struct (private fields) |
@@ -1557,7 +1557,7 @@ Source root: `crates/runtime/src/lib.rs` (381 public items).
 | `ServeOutcome` | enum | frozen | fixed enum (4 variants) |
 | `Sleeps` | struct | frozen | fixed value struct (5 pub fields) |
 | `StepLatency` | struct | frozen | fixed value struct (6 pub fields); `cfg(feature = "latency-breakdown")` |
-| `Storage` | trait | — | trait (5 required, 10 default) |
+| `Storage` | trait | — | trait (5 required, 11 default) |
 | `Subscription` | struct | opaque | opaque struct (private fields) |
 | `SweepHoldEvalParams` | struct | frozen | fixed value struct (6 pub fields) |
 | `SweepHoldSink` | trait | — | trait (1 required, 0 default) |
