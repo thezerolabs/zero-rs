@@ -45,7 +45,10 @@
 //! methods named after what they send, such as [`Client::command`] and
 //! [`Client::query`], are built on it. A reply is returned as it came: a
 //! server that refuses a request answers with [`Reply::Refused`], which is an
-//! `Ok` here. An `Err` means the connection, not the request, has a problem.
+//! `Ok` here (except `PositionLost` and exhausted `NotCaughtUp` on a
+//! position-bearing request, and any refusal of `wait_durable*` or
+//! `boundaries*`, which return a non-fatal [`io::ErrorKind::Other`] carrying
+//! [`ClientError`] while leaving the connection open).
 //!
 //! # Many requests at once
 //!
@@ -162,10 +165,12 @@
 //! | The request is too large to send | `InvalidInput` | as before |
 //! | A read or write timeout passed | `TimedOut` | as before |
 //! | Replies have to be received first | `WouldBlock` | as before |
+//! | Position lost, server not caught up, or `wait_durable*` / `boundaries*` refused | `Other` | as before |
 //!
-//! An error of one of the first seven kinds, or for a request too large to
-//! send, carries a [`ClientError`], which [`io::Error::get_ref`] gives access
-//! to. One from TLS carries the `rustls::Error` the same way when it comes
+//! An error of one of the first seven kinds, for a request too large to send,
+//! or of kind `Other` above carries a [`ClientError`], which
+//! [`io::Error::get_ref`] gives access to (check [`ClientError::is_fatal`] to
+//! distinguish connection-ending errors from single-request errors). One from TLS carries the `rustls::Error` the same way when it comes
 //! from connecting. Once a connection is over, every call returns the error
 //! that ended it, except that [`Client::recv`] and [`Pipeline::recv`] first
 //! hand out what had already arrived, every reply and push in the order it
@@ -2190,7 +2195,7 @@ impl Client {
         let outbound = self.call_outbound(msg)?;
         match outbound.reply {
             Reply::Durable { position, .. } => Ok(position),
-            Reply::Refused(r) => Err(io::Error::other(format!("{:?}: {}", r.code, r.detail))),
+            Reply::Refused(r) => Err(wire_error(ClientError::Refused(r))),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "unexpected reply to wait_durable",
@@ -2229,7 +2234,7 @@ impl Client {
                 }
                 Ok(boundaries)
             }
-            Reply::Refused(r) => Err(io::Error::other(format!("{:?}: {}", r.code, r.detail))),
+            Reply::Refused(r) => Err(wire_error(ClientError::Refused(r))),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "unexpected reply to boundaries",
@@ -2288,7 +2293,10 @@ impl Client {
                         message = again_msg;
                         continue;
                     }
-                    return Err(wire_error(ClientError::NotCaughtUp { incarnation }));
+                    return Err(wire_error(ClientError::NotCaughtUp {
+                        incarnation,
+                        retry_after_ms: r.retry_after_ms,
+                    }));
                 }
                 _ => return Ok(outbound),
             }
@@ -4109,8 +4117,8 @@ fn answers(reply: &Reply) -> bool {
     reply.is_final() || matches!(reply, Reply::Subscribed { .. })
 }
 
-/// The `io::Error` for a protocol error, which it carries inside.
-fn wire_error(error: impl Into<ClientError>) -> io::Error {
+/// The `io::Error` for a protocol or typed server error, which it carries inside.
+pub(crate) fn wire_error(error: impl Into<ClientError>) -> io::Error {
     let error = error.into();
     let kind = match &error {
         ClientError::Request(_) => io::ErrorKind::InvalidInput,
@@ -4120,8 +4128,9 @@ fn wire_error(error: impl Into<ClientError>) -> io::Error {
             io::ErrorKind::ConnectionAborted
         }
         ClientError::Truncated => io::ErrorKind::UnexpectedEof,
-        ClientError::PositionLost { .. } => io::ErrorKind::NotFound,
-        ClientError::NotCaughtUp { .. } => io::ErrorKind::Interrupted,
+        ClientError::PositionLost { .. }
+        | ClientError::NotCaughtUp { .. }
+        | ClientError::Refused(_) => io::ErrorKind::Other,
     };
     io::Error::new(kind, error)
 }

@@ -32,11 +32,14 @@
 - `Runtime::join` (`POST /admin/members/join`) now enforces node-side `max_moves` concurrent learner admission (`DEFAULT_MAX_MOVES = 2`, `GroupConfig::{max_moves, with_max_moves, admit_learner_join}`) under a node-wide admission lock via `zr_core::placement::join`, refusing excess joins with `MembershipError::Overloaded` (`"overloaded"`) while allowing idempotent re-joins of already-held learners, and `FleetWorld` now exercises `GroupConfig::admit_learner_join` directly (`zero-rs-runtime`, `zero-rs-sim`, D-041-P2-14).
 - `ErasureGate` now binds replica-scheduled uncommitted erasures to `(chain_hash, incarnation)` (`ErasureGate::{schedule_replica, schedule_bound, binding, cancel_uncommitted_from}` and `RuntimeErasureGate::reconcile_boot`), verifying `Replica::chain_hash_at` and committed incarnation boundaries in `ErasureGate::step_replica` before tombstoning and pruning abandoned `AwaitingDurable` entries after log cuts or accepted memory-ack losses so reused log positions never destroy live keys or block rescheduling (`zero-rs-cluster`, `zero-rs-runtime`, `zero-rs-sim`, D-041-P2-15).
 - Replicas booting from a durable superblock group area after a membership shrink or grow now clamp `restart_quorum` into `[quorum, members.len()]` (`Replica::effective_restart_quorum`, while `Config::check_common` still rejects `Some(0)`) and start with `memory_acks` inactive when a partition has shrunk to one voting member, reporting any boot-time adjustment in `Health::refused` instead of failing node startup (`zero-rs-cluster`, `zero-rs-runtime`, D-041-P2-16).
+- **Behaviour change:** `Client` and `AffineClient` now report `ClientError::PositionLost`, `ClientError::NotCaughtUp` (which now carries `retry_after_ms: u32`), and refusals on `wait_durable`, `wait_durable_on`, `boundaries`, and `boundaries_on` (`ClientError::Refused(Refusal)`) under documented `io::ErrorKind::Other` carrying the non-fatal typed `ClientError` (`is_fatal() == false`) instead of `ErrorKind::NotFound`, `ErrorKind::Interrupted`, or formatted `Debug` strings (`zero-rs-client`, D-041-P2-17).
 
 #### Breaking API changes
 
 - **`zero-rs-archive`:**
   - `zero-rs-archive::Manifest` gained `sealed`, and `zero-rs-archive::MAX_MANIFEST_BYTES` uses the v2 manifest header bound.
+- **`zero-rs-client`:**
+  - `zero-rs-client::ClientError` gained `Refused`, and `zero-rs-client::ClientError::NotCaughtUp` gained `retry_after_ms`.
 - **`zero-rs-cluster`:**
   - `zero-rs-cluster::BlobCounters` gained `damaged_local`.
   - `zero-rs-cluster::BlobDone` gained `Corrupt`.
