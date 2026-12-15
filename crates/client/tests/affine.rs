@@ -1846,8 +1846,8 @@ fn an_affine_pipeline_that_only_sends_is_told_to_receive_first_once_its_queue_is
     let refused = refused.expect("sending was refused once four replies waited");
     assert_eq!(refused.kind(), io::ErrorKind::WouldBlock, "{refused}");
     // The pipeline keeps at most four. A read may decode more into its
-    // connection's queue, which holds at most four of its own: the ordinary
-    // connection and each attached one.
+    // connection's queue, which keeps to its own limit of four here, where
+    // no connection is lost: the ordinary connection and each attached one.
     let most_allowed = 4 * (2 + affine.attached_count());
     assert!(
         most <= most_allowed,
@@ -1894,7 +1894,8 @@ fn pushes_read_while_an_affine_pipeline_waits_for_an_answer_stay_within_its_queu
     });
     let refused = refused.expect_err("the second send waited for room for ever");
     assert_eq!(refused.kind(), io::ErrorKind::WouldBlock, "{refused}");
-    // Four kept by the pipeline, and four in each connection's own queue.
+    // Four kept by the pipeline, and up to four in each connection's own
+    // queue, where no connection is lost.
     let most_allowed = 4 * (2 + affine.attached_count());
     assert!(
         waiting <= most_allowed,

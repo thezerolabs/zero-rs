@@ -650,9 +650,9 @@ impl AffineClient {
     /// be received, the pipeline's `send` fails with
     /// [`io::ErrorKind::WouldBlock`] until the caller receives. What the
     /// pipeline keeps stays within this number; what one read brought in
-    /// beyond it waits in its connection's queue, within that connection's
-    /// own limit. So at most this number for the pipeline and this number
-    /// for each connection wait in all.
+    /// beyond it waits in its connection's queues, within that connection's
+    /// own limits, as with a single [`Client`](crate::Client). The total
+    /// across the client is not held to this number.
     pub fn set_max_queued(&mut self, max: usize) {
         self.settings.max_queued = max;
         self.stashed.set_max(max);
@@ -2543,10 +2543,10 @@ impl AffineClient {
 /// [`AffineClient::set_max_queued_bytes`], the send fails with
 /// [`io::ErrorKind::WouldBlock`], sends nothing, and the caller is to
 /// receive first. Unlike a [`Pipeline`](crate::Pipeline)'s single queue,
-/// each connection decodes what it reads into a queue of its own, up to
-/// that connection's limit. So the total may pass the limit by what the
-/// last read brought in: the pipeline keeps at most the limit, and each
-/// connection queues at most the limit.
+/// each connection decodes what it reads into queues of its own, within
+/// that connection's own limits, as a single [`Client`](crate::Client)
+/// does. So the total may pass the limit by what the last read brought in:
+/// the pipeline keeps at most the limit, and each connection holds its own.
 #[derive(Debug)]
 pub struct AffinePipeline<'a> {
     client: &'a mut AffineClient,
@@ -2639,7 +2639,7 @@ impl AffinePipeline<'_> {
     /// and in the connections, reaches them, it fails with
     /// [`io::ErrorKind::WouldBlock`], and nothing already read is lost. A
     /// read before that point may decode more than the room left into its
-    /// connection's queue, within that queue's own limit.
+    /// connection's queues, within that connection's own limits.
     fn make_room(&mut self, n: usize) -> io::Result<()> {
         let most = self.max.saturating_sub(n);
         while self.in_flight > most {
