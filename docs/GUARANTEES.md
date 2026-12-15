@@ -120,7 +120,7 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   or is not a regular file in a directory that already holds runtime data
   (`p<NNNN>`, `runs`, or `runs.tmp`), startup refuses with
   `StoreError::Corrupt` without writing a new `partitions` file or drawing a
-  new seed (D-041-1). Directories created before
+  new seed (D646). Directories created before
   partition rules existed default to `WholeKey` and keep their `partitions`
   file unchanged. Under `Prefix { separator, fields }` (`fields` in `1..=4`),
   the bytes before the `fields`-th separator (or the whole key when fewer
@@ -833,7 +833,7 @@ says so.
   The node continues serving healthy blobs, withholds absence votes and
   wholeness coverage while a repair is open, answers client loads via peer
   fetch, and removes the quarantined file once a verified replacement is
-  synced (D-041-9). Directory rename or sync I/O errors remain fail-stop.
+  synced (D654). Directory rename or sync I/O errors remain fail-stop.
 
 ### Blobs kept apart by tenant
 
@@ -1063,7 +1063,7 @@ commits an erasure record at position `q` naming a placement key through
   material once every group member's reported replay low-water mark passes `q`
   (or the single-node partition's settled checkpoint passes `q`), or at most
   `RuntimeConfig::erase_deadline` (default 24 hours) after `q` becomes durable,
-  whichever comes first (D-041-11).
+  whichever comes first (D656).
 - **Lagging reads before `q`.** Before an erasure position `q`, a replica that
   skipped erased facts may differ in that placement key only; a read on a
   replica behind an erasure may show the erased data without its last changes.

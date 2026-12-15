@@ -72,7 +72,7 @@ const SEGMENT_SECRET_MAGIC: [u8; 4] = *b"ZRSS";
 /// CRC-32C of the twelve bytes before it.
 const SEGMENT_SECRET_LEN: usize = 16;
 /// Where the persisted read-only fence record lies in the carried area
-/// (bytes 2352..2376 of a copy, D-041-12), after the reserved give-up record
+/// (bytes 2352..2376 of a copy, D657), after the reserved give-up record
 /// at 2208..2352.
 const READ_ONLY_FENCE_AT: usize = 2352 - CARRIED_AT;
 /// Magic prefix marking persisted [`SuperblockReadOnlyFence`] inside the

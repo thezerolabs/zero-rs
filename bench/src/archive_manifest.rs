@@ -1,5 +1,5 @@
 //! `zr-bench archive-manifest`: per-segment-close manifest write amplification
-//! and latency across archive history depth (`D-041-5`).
+//! and latency across archive history depth (`D650`).
 //!
 //! Measures `Archive::append` when every record closes a segment across
 //! archive depths from `1,000` through `> 1,000,000` closed segments. At each
