@@ -337,6 +337,33 @@ pub trait ViewStore: Send + 'static {
         false
     }
 
+    /// Whether this view persists its state on durable storage and must never
+    /// be silently replaced with a volatile in-memory store during an online
+    /// rebuild.
+    ///
+    /// Defaults to [`ViewStore::isolates_behind`]. Durable map-view stores that
+    /// still fail startup when behind (rather than isolating themselves out of
+    /// service) override this to return `true`. A store that wraps another
+    /// passes this on.
+    fn is_durable(&self) -> bool {
+        self.isolates_behind()
+    }
+
+    /// Atomically replaces the entire contents of this view with `entries` at
+    /// `checkpoint` in one durable step when supported, returning `Ok(true)` if
+    /// handled or `Ok(false)` when the caller should fall back to chunked
+    /// [`ViewStore::commit`] batches.
+    ///
+    /// A store that wraps another passes this on.
+    fn replace_all(
+        &mut self,
+        entries: &[(Vec<u8>, Vec<u8>)],
+        checkpoint: Lsn,
+    ) -> Result<bool, StoreError> {
+        let _ = (entries, checkpoint);
+        Ok(false)
+    }
+
     /// Serves any pending owner-thread maintenance request (such as an online
     /// backup queued through a handle), querying `anchor` once with the
     /// flushed checkpoint position to record the log's batch anchor.

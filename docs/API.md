@@ -558,7 +558,7 @@ Source root: `crates/core/src/lib.rs` (181 public items).
 | `ViewBatch` | struct | frozen | fixed value struct (2 pub fields) |
 | `ViewRead` | trait | — | trait (1 required, 0 default) |
 | `ViewReader` | trait | — | trait (3 required, 0 default) |
-| `ViewStore` | trait | — | trait (4 required, 13 default) |
+| `ViewStore` | trait | — | trait (4 required, 15 default) |
 | `hash64` | fn | — | function |
 | `limits::COUNTER_LANES` | const | — | constant |
 | `limits::FACT_NAMED` | const | — | constant |

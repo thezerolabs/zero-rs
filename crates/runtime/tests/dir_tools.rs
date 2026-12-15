@@ -1630,6 +1630,18 @@ impl ViewStore for PausableFileView {
     fn reader(&self) -> Option<Arc<dyn ViewReader>> {
         self.inner.reader()
     }
+
+    fn is_durable(&self) -> bool {
+        self.inner.is_durable()
+    }
+
+    fn replace_all(
+        &mut self,
+        entries: &[(Vec<u8>, Vec<u8>)],
+        checkpoint: Lsn,
+    ) -> Result<bool, StoreError> {
+        self.inner.replace_all(entries, checkpoint)
+    }
 }
 
 #[test]
