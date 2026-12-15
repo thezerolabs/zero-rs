@@ -947,8 +947,13 @@ fn gone(read: io::Result<usize>) {
 /// Checks that the node closes `conn` within [`CLOSE_WITHIN`].
 #[track_caller]
 fn closed(conn: &mut TcpStream) {
-    conn.set_read_timeout(Some(CLOSE_WITHIN)).unwrap();
-    gone(conn.read(&mut [0u8; 1]));
+    match conn.set_read_timeout(Some(CLOSE_WITHIN)) {
+        Ok(()) => gone(conn.read(&mut [0u8; 1])),
+        // macOS refuses an option on a socket whose connection the peer has
+        // already reset, with EINVAL: the node closed it.
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => {}
+        Err(e) => panic!("the read timeout could not be set: {e}"),
+    }
 }
 
 /// How often a [`Drip`] sends a byte: far more often than a read of the
