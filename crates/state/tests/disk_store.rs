@@ -2589,3 +2589,92 @@ fn a_range_read_reads_blocks_for_the_rows_it_returns_not_for_the_rest_of_the_tab
         );
     }
 }
+
+#[test]
+fn adding_a_table_across_restarts_preserves_old_data_seals_new_table_and_refuses_table_removal() {
+    let clock = Arc::new(SimClock::new(0));
+    let disk = SimDisk::new(33401, (*clock).clone());
+    let part = disk.dir("part");
+    let dev = disk.dir("dev");
+
+    let t1 = TableSpec::records(TableId(1), "t1").filter_bits(10);
+    let t2 = TableSpec::records(TableId(2), "t2").filter_bits(10);
+    let tables_v1 = vec![t1.clone()];
+    let tables_v2 = vec![t1.clone(), t2];
+
+    let cfg_v1 = base_config(&tables_v1, 1 << 20, 10);
+    let mut store = DiskStore::open(
+        part.clone(),
+        dev.clone(),
+        &tables_v1,
+        cfg_v1,
+        clock.clone(),
+        1,
+    )
+    .expect("open v1");
+    if let Some(w) = store.record(Lsn(1)) {
+        w.put(TableId(1), b"alpha", b"one");
+    }
+    store.freeze_boundary(true, b"small-v1".to_vec());
+    drain_all_steps(&mut store);
+    assert_eq!(store.levels().installed().sealed_frontier, 1);
+    drop(store);
+
+    // Upgrade: reopen with [T1, T2], read T1, write to T2, seal checkpoint 2.
+    let cfg_v2 = base_config(&tables_v2, 1 << 20, 10);
+    let mut store = DiskStore::open(
+        part.clone(),
+        dev.clone(),
+        &tables_v2,
+        cfg_v2.clone(),
+        clock.clone(),
+        1,
+    )
+    .expect("reopen with added table T2");
+    assert_eq!(store.recovered_position(), Lsn(1));
+    assert_eq!(
+        collect_table(&*store.version(), TableId(1)).get(b"alpha".as_slice()),
+        Some(&b"one".to_vec())
+    );
+    assert!(collect_table(&*store.version(), TableId(2)).is_empty());
+
+    if let Some(w) = store.record(Lsn(2)) {
+        w.put(TableId(2), b"beta", b"two");
+    }
+    store.freeze_boundary(true, b"small-v2".to_vec());
+    drain_all_steps(&mut store);
+    assert_eq!(store.levels().installed().sealed_frontier, 2);
+    drop(store);
+
+    // Reopen again with [T1, T2]: both tables hold their rows.
+    let store = DiskStore::open(
+        part.clone(),
+        dev.clone(),
+        &tables_v2,
+        cfg_v2,
+        clock.clone(),
+        1,
+    )
+    .expect("reopen after sealing T2");
+    assert_eq!(store.recovered_position(), Lsn(2));
+    assert_eq!(
+        collect_table(&*store.version(), TableId(1)).get(b"alpha".as_slice()),
+        Some(&b"one".to_vec())
+    );
+    assert_eq!(
+        collect_table(&*store.version(), TableId(2)).get(b"beta".as_slice()),
+        Some(&b"two".to_vec())
+    );
+    drop(store);
+
+    // Removing T2 (reopening with [T1] only) must still be refused with SettingsMismatch.
+    let cfg_removed = base_config(&tables_v1, 1 << 20, 10);
+    let err = match DiskStore::open(part, dev, &tables_v1, cfg_removed, clock, 1) {
+        Ok(_) => panic!("removing a recorded table must fail with SettingsMismatch"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, DiskOpenError::Ladder(LadderError::SettingsMismatch(_))),
+        "expected SettingsMismatch when removing T2, got {err:?}"
+    );
+}

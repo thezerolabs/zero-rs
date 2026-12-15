@@ -549,6 +549,21 @@ impl Settings {
     /// names the first that differs. A table recorded and not configured differs, and so does
     /// one configured and not recorded: whether a table may be added is the caller's rule.
     pub fn compare(&self, configured: &Settings) -> Result<(), FormatError> {
+        self.compare_with(configured, false)
+    }
+
+    /// Compares these recorded settings with `configured`, allowing tables present in
+    /// `configured` and absent from `self` while still rejecting removed or changed tables and
+    /// any store-wide setting difference.
+    pub fn compare_allowing_added_tables(&self, configured: &Settings) -> Result<(), FormatError> {
+        self.compare_with(configured, true)
+    }
+
+    fn compare_with(
+        &self,
+        configured: &Settings,
+        allow_added_tables: bool,
+    ) -> Result<(), FormatError> {
         fn differ<T: PartialEq + fmt::Display>(
             field: &dyn fmt::Display,
             recorded: T,
@@ -582,6 +597,7 @@ impl Settings {
                     differ(&format_args!("table {id} kind"), r.kind, n.kind)?;
                     differ(&format_args!("table {id} appended"), r.appended, n.appended)?;
                 }
+                (None, Some(_)) if allow_added_tables => {}
                 (r, _) => {
                     let side = |s: bool| if s { "present" } else { "absent" };
                     differ(

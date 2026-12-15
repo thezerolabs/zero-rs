@@ -208,7 +208,7 @@ pub fn recover(
             rule::check_version(seal.settings.rule_version)
                 .map_err(LadderError::SettingsMismatch)?;
             seal.settings
-                .compare(configured)
+                .compare_allowing_added_tables(configured)
                 .map_err(LadderError::SettingsMismatch)?;
         }
         decoded_seals.push((boundary, res));
@@ -221,7 +221,7 @@ pub fn recover(
                 .map_err(LadderError::SettingsMismatch)?;
             intent
                 .settings
-                .compare(configured)
+                .compare_allowing_added_tables(configured)
                 .map_err(LadderError::SettingsMismatch)?;
         }
         decoded_intents.insert(boundary, res);
@@ -283,7 +283,7 @@ pub fn recover(
                 rule::check_version(int.settings.rule_version)
                     .map_err(LadderError::SettingsMismatch)?;
                 int.settings
-                    .compare(configured)
+                    .compare_allowing_added_tables(configured)
                     .map_err(LadderError::SettingsMismatch)?;
                 if int.boundary != seal.boundary || int.position != seal.position {
                     let msg = format!(

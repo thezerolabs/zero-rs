@@ -2073,7 +2073,7 @@ fn verify_disk_state(st_dir: &dyn Dir, prefix: &str) -> io::Result<DiskStateVeri
     }
 
     let mut decoded_intents = BTreeMap::new();
-    let mut ref_settings: Option<Settings> = None;
+    let mut prev_intent_settings: Option<Settings> = None;
 
     for &b in &intent_bounds {
         let iname = intent_file_name(b);
@@ -2128,6 +2128,7 @@ fn verify_disk_state(st_dir: &dyn Dir, prefix: &str) -> io::Result<DiskStateVeri
     let mut checked_run_ids = BTreeSet::new();
     let mut intact_positions = Vec::new();
     let mut max_seal_position: Option<u64> = None;
+    let mut prev_seal_settings: Option<Settings> = None;
 
     for b in seal_bounds {
         let sname = seal_file_name(b);
@@ -2162,18 +2163,17 @@ fn verify_disk_state(st_dir: &dyn Dir, prefix: &str) -> io::Result<DiskStateVeri
             ));
             seal_ok = false;
         }
-        if let Some(ref s) = ref_settings {
-            if let Err(e) = seal.settings.compare(s) {
-                findings.push(DirFinding::new(
-                    &spath,
-                    0,
-                    format!("checkpoint seal settings differ from store: {e}"),
-                ));
-                seal_ok = false;
-            }
-        } else {
-            ref_settings = Some(seal.settings.clone());
+        if let Some(ref prev) = prev_seal_settings
+            && let Err(e) = prev.compare_allowing_added_tables(&seal.settings)
+        {
+            findings.push(DirFinding::new(
+                &spath,
+                0,
+                format!("checkpoint seal settings differ from store: {e}"),
+            ));
+            seal_ok = false;
         }
+        prev_seal_settings = Some(seal.settings.clone());
 
         match decoded_intents.get(&b) {
             None => {
@@ -2271,6 +2271,7 @@ fn verify_disk_state(st_dir: &dyn Dir, prefix: &str) -> io::Result<DiskStateVeri
         }
     }
 
+    let ref_settings = prev_seal_settings.or(prev_intent_settings);
     for id in on_disk_runs {
         if checked_run_ids.contains(&id) {
             continue;
@@ -2940,11 +2941,7 @@ fn backup_view_dir(
     let max_attempts = if live { 5 } else { 1 };
     for attempt in 0..max_attempts {
         let names = ro.list()?;
-        if names.iter().any(|n| n == "view.unsynced") {
-            if live && attempt + 1 < max_attempts {
-                std::thread::yield_now();
-                continue;
-            }
+        if !live && names.iter().any(|n| n == "view.unsynced") {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{rel_prefix}: view directory has unsettled names (view.unsynced)"),
