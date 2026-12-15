@@ -38,7 +38,12 @@ version also:
 1. says "Version <v> is the current release." in its Status section, and
    puts the release first in the list under it, with a line on what it
    brought and what an upgrade from the release before needs;
-2. moves every `zero-rs` dependency line in it to the new `<major>.<minor>`.
+2. moves every `zero-rs` dependency line in it to the new `<major>.<minor>`;
+3. in its Performance section, names the measured commit, date, and
+   closed-loop clock placement for the summary table, and either updates the
+   table to a commit at or after the previous release tag (measured with the
+   current pre-hand-over clock) or states explicitly that the current release
+   series has not yet been measured on quiet reference hardware.
 
 Its links stay absolute: crates.io resolves a relative link against
 `crates/zero-rs/`, where none of the files it names are. The gate's readme

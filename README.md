@@ -221,12 +221,35 @@ None is on by default.
 
 ## Performance
 
-`zr-bench` measures each command from the moment it is sent, or in the open
-loop from the moment it was due, until it is answered. These numbers are
-from a release build on an Apple M1 laptop with other applications
+**Historical `0.2.0`-era baseline (commit `a95fd7d`, measured 30 November 2026);
+`0.3.x` and `0.4.x` have not yet been measured on quiet reference hardware.**
+Timed runs on the shared Linux build server are suspended until dedicated
+reference hardware is available (see
+[TODO.md](https://github.com/thezerolabs/zero-rs/blob/develop/TODO.md)); on that
+contended shared host (1-minute load `5.83–11.44`, 8 December 2026, commit
+`d7934849`), an A/B comparison against `0.2.0` (`975ab37`) recorded `25–39%`
+lower in-memory `closed` and `network` medians whose cause (keyed SipHash-1-3
+routing versus hypervisor contention) has not yet been separated.
+
+**Clock placement:** current `zr-bench` (since commit `49e76129`, 2 December
+2026) starts its closed-loop clock *before* `handle.command` is handed over, and
+in the open loop from the moment each command was due, until it is answered. At
+commit `a95fd7d` (30 November 2026, table below) and in the quiet-host follow-up
+at commit `46f3cf3` (1 December 2026), the closed-loop clock started *after*
+`handle.command` returned, omitting queue hand-over time (open-loop and network
+rows already timed from due time or client send). At `46f3cf3` (1 December
+2026; `eab2d4b` on macOS), in-memory closed-loop means reached `3,085,266/s`
+(`4 × 64`) and `451,280/s` (`1 × 1`, `4.05 µs` median p99) on the Linux server,
+`2,110,859/s` and `308,396/s` on the Mac, `1,885,464–2,385,708/s` for 16 native
+clients (`depth 64, batch 64`, 4 edges) on Linux, and `0.00` heap allocations
+per command in memory and on disk.
+
+The numbers in the table below are from commit `a95fd7d` (`v0.2.0`, 30 November
+2026), from a release build on an Apple M1 laptop with other applications
 running, and on a Linux server, a KVM guest with 12 virtual CPUs;
-[docs/BENCHMARKS.md](https://github.com/thezerolabs/zero-rs/blob/develop/docs/BENCHMARKS.md) has the method, every case and the
-raw output. They show where the engine stands, and are not a promise.
+[docs/BENCHMARKS.md](https://github.com/thezerolabs/zero-rs/blob/develop/docs/BENCHMARKS.md)
+has the method, the `46f3cf3` and `d7934849` tables, and the raw output. They
+show where that baseline stood, and are not a promise.
 
 | Load | Log | Mac | p50 | p99 | Linux | p50 | p99 |
 |---|---|--:|--:|--:|--:|--:|--:|

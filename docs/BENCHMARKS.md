@@ -57,8 +57,14 @@ times: see [below](#a-durable-log-synced-with-fdatasync).
   `--depth` commands each on their way; with `--dir`, each replica keeps
   its log on disk.
 
-Latency runs from the moment a command is submitted, or for the open loop
-from the moment it was due, to the moment its answer arrives.
+Latency in current `zr-bench` (since commit `49e76129`, 2 December 2026,
+recorded in [0.3.0](#030)) runs from the moment a command is submitted (before
+`handle.command` is handed over), or for the open loop from the moment it was
+due, to the moment its answer arrives. In the earlier `0.2.0` (`a95fd7d`,
+30 November 2026) and [Since 0.2.0](#since-020) (`46f3cf3` / `eab2d4b`,
+1 December 2026) runs, `zr-bench closed` started its per-command timer *after*
+`handle.command` returned, omitting queue hand-over time (open-loop and network
+cases already timed from due time or client send).
 "Commands/s" counts every command answered; "refused" counts those
 answered with a refusal, such as "overloaded" when a bounded queue is full.
 
