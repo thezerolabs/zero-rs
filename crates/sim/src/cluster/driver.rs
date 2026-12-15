@@ -2009,7 +2009,7 @@ impl<A: App> ShippedClusterWorld<A> {
         self.finish_node_events(slot, sink.events);
     }
 
-    fn finish_node_events(&mut self, slot: usize, events: StepEvents) {
+    fn finish_node_events(&mut self, slot: usize, mut events: StepEvents) {
         self.report.messages_sent += events.sends_sent;
         self.flush_links_to_net(slot);
 
@@ -2101,6 +2101,29 @@ impl<A: App> ShippedClusterWorld<A> {
 
         // Check `Members` agreement and forward to shipped `PartitionBlobHub`.
         let mut blob_out = PartitionBlobOutputs::default();
+        // If stepping down out of Primary, apply role loss to the blob hub
+        // before processing any member or proposed-set updates.
+        let mut remaining_blob_roles = Vec::with_capacity(events.blob_roles.len());
+        for (role, fence_view, loading_open_entry) in events.blob_roles {
+            if role != Role::Primary {
+                if let Some(running) = self.nodes[slot].running.as_mut()
+                    && let Some(blobs) = running.blobs.as_mut()
+                {
+                    blobs.hub.set_role(
+                        clock_now,
+                        PARTITION,
+                        role,
+                        fence_view,
+                        loading_open_entry,
+                        &mut blob_out,
+                    );
+                }
+            } else {
+                remaining_blob_roles.push((role, fence_view, loading_open_entry));
+            }
+        }
+        events.blob_roles = remaining_blob_roles;
+
         for (role, stint, view, record, record_bytes) in events.members {
             if record.epoch > self.report.max_epoch {
                 self.report.max_epoch = record.epoch;

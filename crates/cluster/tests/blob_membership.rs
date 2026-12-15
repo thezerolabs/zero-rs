@@ -940,6 +940,112 @@ fn dropped_proposed_set_is_still_needed_before_the_role_change_arrives() {
 }
 
 #[test]
+fn offer_opened_between_step_down_member_update_and_role_change_cannot_complete_on_current_alone() {
+    let mut store = MemBlobStore::default();
+    let (blob, sha) = make_blob(29, b"new offer in step-down window");
+    store.put(blob, sha, b"new offer in step-down window", 0);
+
+    // {0, 1, 2} with proposed {1, 2, 3}: holders {0, 1} are a quorum of current
+    // (2 of 3) and only 1 of 3 in the proposed set.
+    let mut copier = BlobCopier::new(
+        copier_cfg(0, 29),
+        PARTITION,
+        BlobMembers::single_stints(vec![(0, 0), (1, 0), (2, 0)]).unwrap(),
+        BlobStart::Whole,
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    copier.set_role(0, Role::Primary, 1, false, &mut out);
+    copier
+        .set_proposed_stints(0, 0, Some(vec![(1, 0), (2, 0), (3, 10)]), &mut out)
+        .unwrap();
+    out.clear();
+
+    // First half of step-down arrives: proposed set is dropped while role is
+    // still Primary until set_role arrives.
+    copier.set_proposed_stints(10, 0, None, &mut out).unwrap();
+    out.clear();
+
+    // A new offer is opened in the window before set_role arrives and finishes
+    // local stat + backup 1's Held (reaching 2 of 3 in current {0, 1, 2}).
+    copier.offer(11, 99, blob, sha, 0, &mut out).unwrap();
+    let emitted = exec_all_store_ops(&mut copier, &mut store, 11, &mut out);
+    let ask_1 = emitted
+        .iter()
+        .find_map(|o| match o {
+            BlobOutput::Send { to, message } if *to == 1 => Some(message.ask),
+            _ => None,
+        })
+        .expect("Have sent to backup 1");
+    out.clear();
+    copier.receive(
+        12,
+        msg(1, 0, 0, 1, ask_1, BlobBody::Held { blob, expires: 0 }),
+        &mut out,
+    );
+    copier.tick(13, &mut out);
+    assert!(
+        !out.iter().any(|o| matches!(o, BlobOutput::Held { .. })),
+        "new offer opened before role change must not complete on current members alone, got {out:?}"
+    );
+    assert_eq!(copier.open_offers(), 1);
+
+    // Second half of step-down arrives and cancels the offer with NotLeader.
+    out.clear();
+    copier.set_role(14, Role::ViewChange, 2, false, &mut out);
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            BlobOutput::TimedOut { id: 99, refusal, .. } if refusal.code == RefusalCode::NotLeader
+        )),
+        "step-down role change must cancel the offer with NotLeader, got {out:?}"
+    );
+    assert_eq!(copier.open_offers(), 0);
+
+    // Conversely, when a primary explicitly drops a change and confirms
+    // Role::Primary via set_role, subsequent offers need current alone.
+    let (blob2, sha2) = make_blob(30, b"after confirmed primary drop_change");
+    store.put(blob2, sha2, b"after confirmed primary drop_change", 0);
+    copier.set_role(20, Role::Primary, 3, false, &mut out);
+    copier
+        .set_proposed_stints(21, 0, Some(vec![(1, 0), (2, 0), (3, 10)]), &mut out)
+        .unwrap();
+    copier.set_proposed_stints(22, 0, None, &mut out).unwrap();
+    copier.set_role(22, Role::Primary, 3, false, &mut out);
+    out.clear();
+    copier.offer(23, 100, blob2, sha2, 0, &mut out).unwrap();
+    let emitted2 = exec_all_store_ops(&mut copier, &mut store, 23, &mut out);
+    let ask2_1 = emitted2
+        .iter()
+        .find_map(|o| match o {
+            BlobOutput::Send { to, message } if *to == 1 => Some(message.ask),
+            _ => None,
+        })
+        .expect("Have sent to backup 1");
+    out.clear();
+    copier.receive(
+        24,
+        msg(
+            1,
+            0,
+            0,
+            3,
+            ask2_1,
+            BlobBody::Held {
+                blob: blob2,
+                expires: 0,
+            },
+        ),
+        &mut out,
+    );
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, BlobOutput::Held { id: 100, .. })),
+        "confirmed primary after drop_change completes new offer on current quorum, got {out:?}"
+    );
+}
+
+#[test]
 fn offer_completes_after_a_dropped_change_once_both_sets_have_a_quorum() {
     let mut store = MemBlobStore::default();
     let (blob, sha) = make_blob(22, b"dropped change, live primary");
