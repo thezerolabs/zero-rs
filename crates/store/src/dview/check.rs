@@ -456,6 +456,12 @@ fn read_manifest_for_check(
             Ok(ManifestReadOutcome::Ok(Box::new(m), len))
         }
         Err(err) => {
+            if err.unsupported_version().is_some() {
+                return Err(StoreError::Invalid(format!(
+                    "manifest {}: {err}",
+                    manifest_file_name(generation)
+                )));
+            }
             let reason = err.reason;
             Ok(ManifestReadOutcome::Corrupt {
                 damage: err.into_damage(generation, FoundBy::Check),
@@ -528,7 +534,15 @@ fn check_manifest_runs(
         let reader = match RunReader::open_expected(dir, &entry.meta, unit_bytes) {
             Ok(r) => r,
             Err(RunError::Corrupt(d)) => {
-                let reason = d.reason.to_string();
+                let (reason, expected, found) = if let Some((exp, fnd)) = d.unsupported_version() {
+                    (
+                        format!("run has format version {fnd}; this code reads version {exp}"),
+                        0,
+                        0,
+                    )
+                } else {
+                    (d.reason.to_string(), d.expected, d.found)
+                };
                 return Ok(Some((
                     rname,
                     Damage {
@@ -537,8 +551,8 @@ fn check_manifest_runs(
                         unit: d.unit,
                         first: d.first,
                         last: d.last,
-                        expected: d.expected,
-                        found: d.found,
+                        expected,
+                        found,
                     },
                     reason,
                 )));
@@ -566,7 +580,15 @@ fn check_manifest_runs(
                 *runs_read = runs_read.saturating_add(1);
             }
             Err(RunError::Corrupt(d)) => {
-                let reason = d.reason.to_string();
+                let (reason, expected, found) = if let Some((exp, fnd)) = d.unsupported_version() {
+                    (
+                        format!("run has format version {fnd}; this code reads version {exp}"),
+                        0,
+                        0,
+                    )
+                } else {
+                    (d.reason.to_string(), d.expected, d.found)
+                };
                 return Ok(Some((
                     rname,
                     Damage {
@@ -575,8 +597,8 @@ fn check_manifest_runs(
                         unit: d.unit,
                         first: d.first,
                         last: d.last,
-                        expected: d.expected,
-                        found: d.found,
+                        expected,
+                        found,
                     },
                     reason,
                 )));
@@ -1136,6 +1158,9 @@ pub(crate) fn check_backup_full(
                 return Ok(BackupCheckOutcome::Damaged(Box::new(report)));
             }
             Err(ReadRecordError::Corrupt(err)) => {
+                if err.unsupported_version().is_some() {
+                    return Err(StoreError::from(err));
+                }
                 report.first_finding = Some(CheckFinding {
                     kind: CheckFileKind::BackupRecord,
                     file: BACKUP_RECORD_NAME.to_string(),

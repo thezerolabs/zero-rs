@@ -479,6 +479,7 @@ impl DiskViewStore {
             max_batch_bytes: config.max_batch_bytes,
         };
         journal::check_settings(&*dir, &precheck)?;
+        mark::check_marks_cleared_version(&*dir)?;
 
         let identity = Identity {
             partition: config.partition,
@@ -881,6 +882,7 @@ impl DiskViewStore {
         replica: u64,
         anchor_at: impl FnOnce(Lsn) -> Option<LogAnchor>,
     ) -> Result<BackupResult, StoreError> {
+        backup::check_backup_index_version(&**self.shared.health.dir())?;
         let res = self
             .front_mut()?
             .backup_linked_flushed(replica, anchor_at)?;
@@ -1009,6 +1011,7 @@ impl DiskViewStore {
                 "directory holds no disk-backed view to back up".into(),
             ));
         }
+        backup::check_backup_index_version(&*dir)?;
         let mut store = Self::open_runs_with_clock(dir, config.clone(), clock)?;
         if let Some(text) = store.damage() {
             return Err(StoreError::Corrupt(text));

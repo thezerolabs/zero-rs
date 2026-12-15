@@ -502,32 +502,40 @@ pub(crate) enum ReadMarksCleared {
     },
 }
 
+enum MarksClearedDecodeError {
+    Corrupt(MarksClearedError),
+    Version(u32),
+}
+
 /// Decodes and validates a one-unit `MARKS_CLEARED` record.
-fn decode_marks_cleared(raw: &[u8]) -> Result<u64, MarksClearedError> {
+fn decode_marks_cleared(raw: &[u8]) -> Result<u64, MarksClearedDecodeError> {
     if !is_valid_unit(raw.len()) {
-        return Err(MarksClearedError::new(
+        return Err(MarksClearedDecodeError::Corrupt(MarksClearedError::new(
             "MARKS_CLEARED length is not a valid storage unit",
-        ));
+        )));
     }
     if raw[0..4] != CLEARED_MAGIC {
-        return Err(MarksClearedError::new("bad MARKS_CLEARED magic"));
-    }
-    if le_u32(raw, 4) != CLEARED_VERSION {
-        return Err(MarksClearedError::new("unsupported MARKS_CLEARED version"));
+        return Err(MarksClearedDecodeError::Corrupt(MarksClearedError::new(
+            "bad MARKS_CLEARED magic",
+        )));
     }
     let stored = le_u32(raw, CLEARED_SEALED);
     let computed = crc32c(&raw[..CLEARED_SEALED]);
     if stored != computed {
-        return Err(MarksClearedError {
+        return Err(MarksClearedDecodeError::Corrupt(MarksClearedError {
             reason: "MARKS_CLEARED checksum mismatch",
             expected_crc: stored,
             found_crc: computed,
-        });
+        }));
+    }
+    let version = le_u32(raw, 4);
+    if version != CLEARED_VERSION {
+        return Err(MarksClearedDecodeError::Version(version));
     }
     if raw[CLEARED_HEADER_BYTES..].iter().any(|&b| b != 0) {
-        return Err(MarksClearedError::new(
+        return Err(MarksClearedDecodeError::Corrupt(MarksClearedError::new(
             "nonzero trailing padding in MARKS_CLEARED",
-        ));
+        )));
     }
     Ok(le_u64(raw, 8))
 }
@@ -570,11 +578,21 @@ pub(crate) fn read_marks_cleared_detailed(dir: &dyn Dir) -> Result<ReadMarksClea
             count,
             bytes_read: len,
         }),
-        Err(err) => Ok(ReadMarksCleared::Corrupt {
+        Err(MarksClearedDecodeError::Version(v)) => Err(StoreError::Invalid(format!(
+            "{MARKS_CLEARED_NAME} has format version {v}; this code reads version {CLEARED_VERSION}"
+        ))),
+        Err(MarksClearedDecodeError::Corrupt(err)) => Ok(ReadMarksCleared::Corrupt {
             err,
             bytes_read: len,
         }),
     }
+}
+
+/// Checks only whether `MARKS_CLEARED` carries a valid-CRC later format version,
+/// leaving missing or corrupt files to the normal open flow.
+pub(crate) fn check_marks_cleared_version(dir: &dyn Dir) -> Result<(), StoreError> {
+    let _ = read_marks_cleared_detailed(dir)?;
+    Ok(())
 }
 
 /// Reads the durable count of damage marks cleared via full offline check.

@@ -22,8 +22,8 @@ use zr_io::{Dir, File, MIN_WRITE_UNIT, check_write_unit};
 use super::block::{
     BLOCK_HEADER_BYTES, BlockError, DataBlock, DataBlockBuilder, FilterBlock, IndexBlock,
     IndexBlockBuilder, MAX_BLOCK_BYTES, MAX_SINGLE_BLOCK_UNITS, PendingIndexBlock,
-    TOP_ENTRY_HEADER_BYTES, TopEntry, TopIndexBlock, is_valid_unit, le_u16, shortest_separator,
-    units_for_bytes,
+    TOP_ENTRY_HEADER_BYTES, TopEntry, TopIndexBlock, UNSUPPORTED_RUN_VERSION_REASON, is_valid_unit,
+    le_u16, shortest_separator, units_for_bytes,
 };
 use super::filter::{
     BloomFilter, DEFAULT_FILTER_BITS, MAX_FILTER_BITS, encoded_payload_len, key_hash,
@@ -248,9 +248,6 @@ impl RunHeader {
         if raw[0..4] != RUN_MAGIC {
             return Err(BlockError::new("bad run header magic"));
         }
-        if le_u32(raw, 4) != RUN_VERSION {
-            return Err(BlockError::new("unsupported run format version"));
-        }
         let stored_crc = le_u32(raw, RUN_HEADER_SEALED_BYTES);
         let computed_crc = crc32c(&raw[..RUN_HEADER_SEALED_BYTES]);
         if stored_crc != computed_crc {
@@ -259,6 +256,10 @@ impl RunHeader {
                 stored_crc,
                 computed_crc,
             ));
+        }
+        let version = le_u32(raw, 4);
+        if version != RUN_VERSION {
+            return Err(BlockError::run_version(RUN_VERSION, version));
         }
         let run = le_u64(raw, 8);
         if run == 0 {
@@ -349,9 +350,22 @@ pub struct RunDamage {
     pub reason: &'static str,
 }
 
+impl RunDamage {
+    pub(crate) fn unsupported_version(&self) -> Option<(u32, u32)> {
+        (self.reason == UNSUPPORTED_RUN_VERSION_REASON && self.expected != self.found)
+            .then_some((self.expected, self.found))
+    }
+}
+
 impl fmt::Display for RunDamage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.expected != self.found {
+        if let Some((expected, found)) = self.unsupported_version() {
+            write!(
+                f,
+                "run {} at unit {}: run has format version {found}; this code reads version {expected}",
+                self.file, self.unit
+            )
+        } else if self.expected != self.found {
             write!(
                 f,
                 "run {} at unit {}: {} (expected {:08x}, found {:08x})",
