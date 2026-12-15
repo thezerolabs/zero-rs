@@ -1449,10 +1449,10 @@ impl Levels {
     ) -> Result<Levels, FormatError> {
         settings.validate()?;
         rule::check_version(settings.rule_version)?;
-        seal.settings.compare(settings)?;
+        seal.settings.compare_allowing_added_tables(settings)?;
         rule::check_version(seal.settings.rule_version)?;
         if let Some(int) = intent {
-            int.settings.compare(settings)?;
+            int.settings.compare_allowing_added_tables(settings)?;
             rule::check_version(int.settings.rule_version)?;
             if int.boundary != seal.boundary || int.position != seal.position {
                 return Err(FormatError::Refused {

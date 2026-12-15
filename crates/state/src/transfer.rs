@@ -4051,7 +4051,7 @@ impl TransferReceiver {
                     rule::check_version(s.settings.rule_version)
                         .map_err(ReceiverError::SettingsMismatch)?;
                     s.settings
-                        .compare(&configured)
+                        .compare_allowing_added_tables(&configured)
                         .map_err(ReceiverError::SettingsMismatch)?;
                     seal = Some(s);
                 }
@@ -4631,9 +4631,10 @@ impl TransferReceiver {
             }
 
             // Check format settings BEFORE accepting any run file!
-            if let Err(err) = rule::check_version(seal.settings.rule_version)
-                .and_then(|()| seal.settings.compare(&self.configured))
-            {
+            if let Err(err) = rule::check_version(seal.settings.rule_version).and_then(|()| {
+                seal.settings
+                    .compare_allowing_added_tables(&self.configured)
+            }) {
                 let _ = self.incoming.remove(source_name);
                 let _ = self.incoming.sync();
                 if let Some(ref mut lease) = self.room_lease {

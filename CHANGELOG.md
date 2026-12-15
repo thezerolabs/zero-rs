@@ -19,6 +19,7 @@
 - `FileViewStore` now marks new base and journal renames with `view.unsynced` until the directory sync covering the journal rename succeeds, and on reopen after an unsettled or failed directory sync writes and syncs the active state under a fresh generation before removing `view.unsynced` or older generation files (`zero-rs-store`, `zero-rs-runtime`, D-041-P2-1).
 - Disk-backed view headers (`MANIFEST`, `MARKS_CLEARED`, `BACKUPS`, `BACKUP`, and run headers) now verify their checksums before checking format versions and refuse valid-CRC unsupported format versions with `StoreError::Invalid` naming the version found without writing a durable `DAMAGE` mark, mutating the directory, or rewriting `BACKUPS` (`zero-rs-store`, D-041-P2-2).
 - `DiskViewStore::open_runs`, offline view restore, and `Front::check_batch` now bound `DiskViewConfig::max_value_bytes` (with `max_key_bytes`) by the sorted-run format's single-block limit for the view's run unit (`65535 * unit_bytes - 40 - max_key_bytes`) with `StoreError::Invalid` before creating files or journaling oversized entries (`zero-rs-store`, D-041-P2-3).
+- `DiskStore` recovery, `Levels` checkpoint restoration, checkpoint transfer receivers, and `verify_dir` now accept newly configured application tables absent from earlier checkpoint intents and seals (`Settings::compare_allowing_added_tables`) and carry them into subsequent checkpoints while continuing to reject removed or altered tables (`zero-rs-state`, `zero-rs-runtime`, D-041-P2-4).
 
 #### Breaking API changes
 
