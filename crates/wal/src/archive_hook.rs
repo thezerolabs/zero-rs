@@ -413,6 +413,26 @@ impl MemWormArchive {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Streams and verifies archived segments one at a time in ascending
+    /// sequence order according to `spec`, invoking `visit(segment_seq, lsn,
+    /// view, payload)` for each replayed record in bounded memory.
+    pub fn stream_replay<F>(
+        &self,
+        spec: &ArchiveReplaySpec,
+        visit: F,
+    ) -> Result<Option<Lsn>, ArchiveStreamError>
+    where
+        F: FnMut(u64, Lsn, u64, &[u8]) -> Result<(), ArchiveStreamError>,
+    {
+        let seqs = self.list_sequences();
+        stream_archived_segments(
+            seqs.into_iter()
+                .map(|seq| self.get(seq).map_err(ArchiveStreamError::from)),
+            spec,
+            visit,
+        )
+    }
 }
 
 impl WalArchiveCallback for MemWormArchive {
@@ -520,6 +540,26 @@ impl DirWormArchive {
             out.push(self.get(seq)?);
         }
         Ok(out)
+    }
+
+    /// Streams and verifies archived segments one file at a time from disk in
+    /// ascending sequence order according to `spec`, keeping at most a single
+    /// segment envelope in memory regardless of archive length.
+    pub fn stream_replay<F>(
+        &self,
+        spec: &ArchiveReplaySpec,
+        visit: F,
+    ) -> Result<Option<Lsn>, ArchiveStreamError>
+    where
+        F: FnMut(u64, Lsn, u64, &[u8]) -> Result<(), ArchiveStreamError>,
+    {
+        let seqs = self.list_sequences()?;
+        stream_archived_segments(
+            seqs.into_iter()
+                .map(|seq| self.get(seq).map_err(ArchiveStreamError::from)),
+            spec,
+            visit,
+        )
     }
 
     fn create_temp_file(
@@ -642,6 +682,23 @@ impl WormArchiveSink {
         match self {
             Self::Memory(mem) => mem.all_segments(),
             Self::Dir(dir) => dir.all_segments(),
+        }
+    }
+
+    /// Streams and verifies archived segments one at a time in ascending
+    /// sequence order according to `spec`, keeping memory bounded to a single
+    /// segment regardless of archive length.
+    pub fn stream_replay<F>(
+        &self,
+        spec: &ArchiveReplaySpec,
+        visit: F,
+    ) -> Result<Option<Lsn>, ArchiveStreamError>
+    where
+        F: FnMut(u64, Lsn, u64, &[u8]) -> Result<(), ArchiveStreamError>,
+    {
+        match self {
+            Self::Memory(mem) => mem.stream_replay(spec, visit),
+            Self::Dir(dir) => dir.stream_replay(spec, visit),
         }
     }
 }
@@ -770,21 +827,161 @@ impl fmt::Display for ArchiveReplayError {
 
 impl std::error::Error for ArchiveReplayError {}
 
+/// Expected identity and range bounds checked while replaying archived WAL
+/// segments.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ArchiveReplaySpec {
+    /// Expected cluster id recorded in chained segment headers (`Some(0)` for
+    /// standalone logs, `None` when accepting any single consistent cluster id).
+    pub expected_cluster_id: Option<u64>,
+    /// Expected log secret recorded in keyed segment headers, if known.
+    pub expected_secret: Option<LogSecret>,
+    /// Expected starting LSN of the first replayed segment (defaults to `Lsn(1)`).
+    pub start_lsn: Lsn,
+    /// Optional expected sequence number of the first replayed segment.
+    pub expected_first_segment_seq: Option<u64>,
+    /// Optional expected `prev_chain_hash` on the first replayed chained segment.
+    pub expected_prev_chain_hash: Option<u64>,
+    /// Optional inclusive point-in-time recovery target LSN; replay returns an
+    /// error when `target_lsn > Lsn::ZERO` and the archive ends below it.
+    pub target_lsn: Option<Lsn>,
+    /// Optional expected sequence number of the last segment in the archive.
+    pub expected_last_segment_seq: Option<u64>,
+}
+
+impl Default for ArchiveReplaySpec {
+    fn default() -> Self {
+        Self {
+            expected_cluster_id: None,
+            expected_secret: None,
+            start_lsn: Lsn(1),
+            expected_first_segment_seq: None,
+            expected_prev_chain_hash: None,
+            target_lsn: None,
+            expected_last_segment_seq: None,
+        }
+    }
+}
+
+impl ArchiveReplaySpec {
+    /// Creates a replay specification expecting `expected_cluster_id` starting
+    /// from `Lsn(1)`.
+    pub fn new(expected_cluster_id: u64) -> Self {
+        Self {
+            expected_cluster_id: Some(expected_cluster_id),
+            ..Self::default()
+        }
+    }
+
+    /// Creates a replay specification for a standalone log (`cluster_id == 0`)
+    /// starting from `Lsn(1)`.
+    pub fn standalone() -> Self {
+        Self::new(0)
+    }
+
+    /// Requires keyed segments in the archive to carry `secret`.
+    pub fn with_expected_secret(mut self, secret: LogSecret) -> Self {
+        self.expected_secret = Some(secret);
+        self
+    }
+
+    /// Sets the expected first LSN of the first segment in the archive.
+    pub fn with_start_lsn(mut self, start_lsn: Lsn) -> Self {
+        self.start_lsn = start_lsn;
+        self
+    }
+
+    /// Requires the first segment in the archive to carry `segment_seq`.
+    pub fn with_expected_first_segment_seq(mut self, segment_seq: u64) -> Self {
+        self.expected_first_segment_seq = Some(segment_seq);
+        self
+    }
+
+    /// Requires the first chained segment in the archive to anchor at
+    /// `prev_chain_hash`.
+    pub fn with_expected_prev_chain_hash(mut self, prev_chain_hash: u64) -> Self {
+        self.expected_prev_chain_hash = Some(prev_chain_hash);
+        self
+    }
+
+    /// Sets an inclusive point-in-time recovery target LSN, failing if the
+    /// archive ends before `target_lsn`.
+    pub fn with_target_lsn(mut self, target_lsn: Lsn) -> Self {
+        self.target_lsn = Some(target_lsn);
+        self
+    }
+
+    /// Requires the archive stream to reach segment `segment_seq`.
+    pub fn with_expected_last_segment_seq(mut self, segment_seq: u64) -> Self {
+        self.expected_last_segment_seq = Some(segment_seq);
+        self
+    }
+}
+
+/// Error returned when streaming archived WAL segments from a WORM sink.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ArchiveStreamError {
+    /// Underlying WORM archive read or envelope-lookup error.
+    Hook(ArchiveHookError),
+    /// WAL segment replay or continuity validation error.
+    Replay(ArchiveReplayError),
+}
+
+impl fmt::Display for ArchiveStreamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Hook(err) => fmt::Display::fmt(err, f),
+            Self::Replay(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl std::error::Error for ArchiveStreamError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Hook(err) => Some(err),
+            Self::Replay(err) => Some(err),
+        }
+    }
+}
+
+impl From<ArchiveHookError> for ArchiveStreamError {
+    fn from(err: ArchiveHookError) -> Self {
+        Self::Hook(err)
+    }
+}
+
+impl From<ArchiveReplayError> for ArchiveStreamError {
+    fn from(err: ArchiveReplayError) -> Self {
+        Self::Replay(err)
+    }
+}
+
+impl From<io::Error> for ArchiveStreamError {
+    fn from(err: io::Error) -> Self {
+        Self::Hook(ArchiveHookError::Io(err))
+    }
+}
+
 /// Validates every sealed segment's envelope checksums, SHA-256 digest, WAL
-/// batch seals, body CRC-32C checksums, LSN continuity, and cross-segment hash
-/// chain, returning every verified [`ArchivedRecord`] in ascending LSN order.
+/// batch seals, body CRC-32C checksums, LSN continuity from `Lsn(1)`, and
+/// cross-segment hash chain, returning every verified [`ArchivedRecord`] in
+/// ascending LSN order.
 pub fn replay_archived_segments(
     segments: &[SealedWalSegment],
 ) -> Result<Vec<ArchivedRecord>, ArchiveReplayError> {
-    replay_segments_inner(segments, None)
+    replay_archived_segments_with_spec(segments, &ArchiveReplaySpec::default())
 }
 
-/// Validates and replays archived segments up through `target_lsn` (inclusive)
-/// for deterministic point-in-time recovery (PITR).
+/// Validates and replays archived segments from `Lsn(1)` up through
+/// `target_lsn` (inclusive) for deterministic point-in-time recovery (PITR).
 ///
 /// Every segment visited (including the full segment containing `target_lsn`)
-/// is completely verified before records are returned, and any records after
-/// `target_lsn` are excluded.
+/// is completely verified before records are returned, any records after
+/// `target_lsn` are excluded, and an error is returned when `target_lsn` is not
+/// reached.
 pub fn replay_archived_segments_up_to(
     segments: &[SealedWalSegment],
     target_lsn: Lsn,
@@ -792,55 +989,132 @@ pub fn replay_archived_segments_up_to(
     if target_lsn == Lsn::ZERO {
         return Ok(Vec::new());
     }
-    replay_segments_inner(segments, Some(target_lsn))
+    let spec = ArchiveReplaySpec::default().with_target_lsn(target_lsn);
+    replay_archived_segments_with_spec(segments, &spec)
 }
 
-fn replay_segments_inner(
+/// Validates and replays `segments` against `spec`, returning all verified
+/// [`ArchivedRecord`]s in ascending LSN order.
+pub fn replay_archived_segments_with_spec(
     segments: &[SealedWalSegment],
-    target_lsn: Option<Lsn>,
+    spec: &ArchiveReplaySpec,
 ) -> Result<Vec<ArchivedRecord>, ArchiveReplayError> {
-    if segments.is_empty() {
-        return Ok(Vec::new());
-    }
     let mut out = Vec::new();
+    stream_archived_segments(
+        segments.iter().cloned().map(Ok::<_, ArchiveReplayError>),
+        spec,
+        |segment_seq, lsn, view, payload| {
+            out.push(ArchivedRecord {
+                segment_seq,
+                lsn,
+                view,
+                payload: payload.to_vec(),
+            });
+            Ok(())
+        },
+    )?;
+    Ok(out)
+}
+
+/// Streams and validates archived segments one item at a time against `spec`,
+/// invoking `visit(segment_seq, lsn, view, payload)` for each verified record
+/// and returning the highest replayed [`Lsn`] (or `None` when no records were
+/// replayed).
+///
+/// Each segment is verified end-to-end before any of its records are passed to
+/// `visit`, and dropped before advancing the iterator so memory remains bounded
+/// to a single segment.
+pub fn stream_archived_segments<I, E, F>(
+    segments: I,
+    spec: &ArchiveReplaySpec,
+    mut visit: F,
+) -> Result<Option<Lsn>, E>
+where
+    I: IntoIterator<Item = Result<SealedWalSegment, E>>,
+    E: From<ArchiveReplayError>,
+    F: FnMut(u64, Lsn, u64, &[u8]) -> Result<(), E>,
+{
+    if spec.target_lsn == Some(Lsn::ZERO) {
+        return Ok(None);
+    }
+    if spec.start_lsn == Lsn::ZERO {
+        return Err(ArchiveReplayError::LsnDiscontinuity {
+            segment_seq: 0,
+            expected: 1,
+            actual: 0,
+        }
+        .into());
+    }
+
     let mut prev_seq: Option<u64> = None;
     let mut prev_last_lsn: Option<u64> = None;
     let mut prev_chain: Option<(Format, u64)> = None;
     let mut prev_cluster_id: Option<u64> = None;
     let mut prev_secret: Option<LogSecret> = None;
+    let mut first_lsn_mismatch: Option<(u64, u64)> = None;
+    let mut last_emitted: Option<Lsn> = None;
 
-    for segment in segments {
-        let parsed = segment.verify_and_parse()?;
+    for item in segments {
+        let segment = item?;
+        let parsed = segment.verify_and_parse().map_err(E::from)?;
         let seg_hdr = parsed.seg_hdr;
         let raw = parsed.payload;
 
         if let Some(prev) = prev_seq {
-            let expected = prev.checked_add(1).ok_or(ArchiveReplayError::SequenceGap {
-                expected: u64::MAX,
-                actual: segment.segment_seq,
+            let expected = prev.checked_add(1).ok_or_else(|| {
+                E::from(ArchiveReplayError::SequenceGap {
+                    expected: u64::MAX,
+                    actual: segment.segment_seq,
+                })
             })?;
             if segment.segment_seq != expected {
                 return Err(ArchiveReplayError::SequenceGap {
                     expected,
                     actual: segment.segment_seq,
-                });
+                }
+                .into());
+            }
+        } else {
+            if let Some(expected_seq) = spec.expected_first_segment_seq
+                && segment.segment_seq != expected_seq
+            {
+                return Err(ArchiveReplayError::SequenceGap {
+                    expected: expected_seq,
+                    actual: segment.segment_seq,
+                }
+                .into());
+            }
+            if segment.first_lsn != spec.start_lsn.0 {
+                first_lsn_mismatch = Some((segment.segment_seq, segment.first_lsn));
+            }
+            if seg_hdr.format.chained()
+                && let Some(expected_prev_hash) = spec.expected_prev_chain_hash
+                && seg_hdr.prev_chain_hash != expected_prev_hash
+            {
+                return Err(ArchiveReplayError::ChainBreak {
+                    segment_seq: segment.segment_seq,
+                    expected: expected_prev_hash,
+                    actual: seg_hdr.prev_chain_hash,
+                }
+                .into());
             }
         }
+
         if let Some(prev_last) = prev_last_lsn {
-            let expected =
-                prev_last
-                    .checked_add(1)
-                    .ok_or(ArchiveReplayError::LsnDiscontinuity {
-                        segment_seq: segment.segment_seq,
-                        expected: u64::MAX,
-                        actual: segment.first_lsn,
-                    })?;
+            let expected = prev_last.checked_add(1).ok_or_else(|| {
+                E::from(ArchiveReplayError::LsnDiscontinuity {
+                    segment_seq: segment.segment_seq,
+                    expected: u64::MAX,
+                    actual: segment.first_lsn,
+                })
+            })?;
             if segment.first_lsn != expected {
                 return Err(ArchiveReplayError::LsnDiscontinuity {
                     segment_seq: segment.segment_seq,
                     expected,
                     actual: segment.first_lsn,
-                });
+                }
+                .into());
             }
         }
         if let Some((prev_fmt, prev_end_chain)) = prev_chain {
@@ -852,7 +1126,8 @@ fn replay_segments_inner(
                         seg_hdr.format.number(),
                         prev_fmt.number()
                     ),
-                });
+                }
+                .into());
             }
             if prev_fmt.chained() && seg_hdr.format.chained() {
                 if seg_hdr.prev_chain_hash != prev_end_chain {
@@ -860,15 +1135,30 @@ fn replay_segments_inner(
                         segment_seq: segment.segment_seq,
                         expected: prev_end_chain,
                         actual: seg_hdr.prev_chain_hash,
-                    });
+                    }
+                    .into());
                 }
             } else if !prev_fmt.chained() && seg_hdr.prev_chain_hash != 0 {
                 return Err(ArchiveReplayError::ChainBreak {
                     segment_seq: segment.segment_seq,
                     expected: 0,
                     actual: seg_hdr.prev_chain_hash,
-                });
+                }
+                .into());
             }
+        }
+        if let Some(expected_cluster) = spec.expected_cluster_id
+            && (seg_hdr.format.chained() || expected_cluster != 0)
+            && seg_hdr.cluster_id != expected_cluster
+        {
+            return Err(ArchiveReplayError::MetadataMismatch {
+                segment_seq: segment.segment_seq,
+                detail: format!(
+                    "cluster id {} differs from expected cluster id {expected_cluster}",
+                    seg_hdr.cluster_id
+                ),
+            }
+            .into());
         }
         if seg_hdr.format.chained() {
             if seg_hdr.first == Lsn(1) && seg_hdr.prev_chain_hash != 0 {
@@ -876,7 +1166,8 @@ fn replay_segments_inner(
                     segment_seq: segment.segment_seq,
                     expected: 0,
                     actual: seg_hdr.prev_chain_hash,
-                });
+                }
+                .into());
             }
             match prev_cluster_id {
                 None => prev_cluster_id = Some(seg_hdr.cluster_id),
@@ -887,10 +1178,21 @@ fn replay_segments_inner(
                             "cluster id {} differs from earlier segment cluster id {expected}",
                             seg_hdr.cluster_id
                         ),
-                    });
+                    }
+                    .into());
                 }
                 Some(_) => {}
             }
+        }
+        if let Some(expected_secret) = spec.expected_secret
+            && ((seg_hdr.format.keyed() && seg_hdr.secret != expected_secret)
+                || (!seg_hdr.format.keyed() && expected_secret != LogSecret::PUBLIC))
+        {
+            return Err(ArchiveReplayError::MetadataMismatch {
+                segment_seq: segment.segment_seq,
+                detail: "log secret differs from expected log secret".to_string(),
+            }
+            .into());
         }
         if seg_hdr.format.keyed() {
             match prev_secret {
@@ -899,7 +1201,8 @@ fn replay_segments_inner(
                     return Err(ArchiveReplayError::MetadataMismatch {
                         segment_seq: segment.segment_seq,
                         detail: "log secret differs from earlier archived segment".to_string(),
-                    });
+                    }
+                    .into());
                 }
                 Some(_) => {}
             }
@@ -912,13 +1215,17 @@ fn replay_segments_inner(
         let mut expected_chain = seg_hdr.prev_chain_hash;
         let mut batches_seen = 0u64;
 
+        // Pass 1: fully verify every batch in the segment before emitting any
+        // record to `visit`.
         while offset < raw.len() {
             let hdr_end = offset
                 .checked_add(hdr_len)
                 .filter(|&e| e <= raw.len())
-                .ok_or_else(|| ArchiveReplayError::CorruptSegment {
-                    segment_seq: segment.segment_seq,
-                    detail: format!("truncated batch header at offset {offset}"),
+                .ok_or_else(|| {
+                    E::from(ArchiveReplayError::CorruptSegment {
+                        segment_seq: segment.segment_seq,
+                        detail: format!("truncated batch header at offset {offset}"),
+                    })
                 })?;
             match peek_frame(&raw[offset..hdr_end], seal) {
                 Peek::Header(hdr) => {
@@ -927,37 +1234,46 @@ fn replay_segments_inner(
                             segment_seq: segment.segment_seq,
                             expected: next_lsn.0,
                             actual: hdr.first.0,
-                        });
+                        }
+                        .into());
                     }
                     if seg_hdr.format.chained() && hdr.parent != expected_chain {
                         return Err(ArchiveReplayError::ChainBreak {
                             segment_seq: segment.segment_seq,
                             expected: expected_chain,
                             actual: hdr.parent,
-                        });
+                        }
+                        .into());
                     }
                     let body_end = hdr_end
                         .checked_add(hdr.body_len as usize)
                         .filter(|&e| e <= raw.len())
-                        .ok_or_else(|| ArchiveReplayError::CorruptSegment {
-                            segment_seq: segment.segment_seq,
-                            detail: format!("batch body runs past sealed end at offset {offset}"),
+                        .ok_or_else(|| {
+                            E::from(ArchiveReplayError::CorruptSegment {
+                                segment_seq: segment.segment_seq,
+                                detail: format!(
+                                    "batch body runs past sealed end at offset {offset}"
+                                ),
+                            })
                         })?;
                     let frame_end = body_end
                         .checked_add(hdr.pad as usize)
                         .filter(|&e| e <= raw.len())
-                        .ok_or_else(|| ArchiveReplayError::CorruptSegment {
-                            segment_seq: segment.segment_seq,
-                            detail: format!(
-                                "batch padding runs past sealed end at offset {offset}"
-                            ),
+                        .ok_or_else(|| {
+                            E::from(ArchiveReplayError::CorruptSegment {
+                                segment_seq: segment.segment_seq,
+                                detail: format!(
+                                    "batch padding runs past sealed end at offset {offset}"
+                                ),
+                            })
                         })?;
                     let body = &raw[hdr_end..body_end];
                     if crc32c(body) != hdr.body_crc {
                         return Err(ArchiveReplayError::CorruptSegment {
                             segment_seq: segment.segment_seq,
                             detail: format!("batch body CRC-32C mismatch at LSN {}", hdr.first),
-                        });
+                        }
+                        .into());
                     }
                     if !check_body(body, hdr.count) {
                         return Err(ArchiveReplayError::CorruptSegment {
@@ -966,38 +1282,31 @@ fn replay_segments_inner(
                                 "batch body is not {} framed records at LSN {}",
                                 hdr.count, hdr.first
                             ),
-                        });
+                        }
+                        .into());
                     }
                     if raw[body_end..frame_end].iter().any(|&b| b != 0) {
                         return Err(ArchiveReplayError::CorruptSegment {
                             segment_seq: segment.segment_seq,
                             detail: format!("non-zero batch padding at LSN {}", hdr.first),
-                        });
+                        }
+                        .into());
                     }
                     let next_after =
                         hdr.first
                             .0
                             .checked_add(u64::from(hdr.count))
-                            .ok_or_else(|| ArchiveReplayError::CorruptSegment {
-                                segment_seq: segment.segment_seq,
-                                detail: format!("batch LSN overflow at {}", hdr.first),
+                            .ok_or_else(|| {
+                                E::from(ArchiveReplayError::CorruptSegment {
+                                    segment_seq: segment.segment_seq,
+                                    detail: format!("batch LSN overflow at {}", hdr.first),
+                                })
                             })?;
                     let batch_hash = if seg_hdr.format.chained() {
                         batch_chain_hash(hdr.parent, hdr.view, hdr.first.0, hdr.count, hdr.body_crc)
                     } else {
                         0
                     };
-                    records_of::<ArchiveReplayError>(body, hdr.first, |lsn, payload| {
-                        if target_lsn.is_none_or(|limit| lsn <= limit) {
-                            out.push(ArchivedRecord {
-                                segment_seq: segment.segment_seq,
-                                lsn,
-                                view: hdr.view,
-                                payload: payload.to_vec(),
-                            });
-                        }
-                        Ok(true)
-                    })?;
                     next_lsn = Lsn(next_after);
                     expected_chain = batch_hash;
                     offset = frame_end;
@@ -1009,13 +1318,15 @@ fn replay_segments_inner(
                         detail: format!(
                             "unexpected zero batch slot before sealed end at offset {offset}"
                         ),
-                    });
+                    }
+                    .into());
                 }
                 Peek::Bad(why) | Peek::Wrong(why) => {
                     return Err(ArchiveReplayError::CorruptSegment {
                         segment_seq: segment.segment_seq,
                         detail: format!("{why} at offset {offset}"),
-                    });
+                    }
+                    .into());
                 }
             }
         }
@@ -1024,7 +1335,8 @@ fn replay_segments_inner(
             return Err(ArchiveReplayError::CorruptSegment {
                 segment_seq: segment.segment_seq,
                 detail: "sealed segment contains no durable batches".to_string(),
-            });
+            }
+            .into());
         }
         let actual_last = next_lsn.0.saturating_sub(1);
         if actual_last != segment.last_lsn {
@@ -1032,19 +1344,75 @@ fn replay_segments_inner(
                 segment_seq: segment.segment_seq,
                 expected: segment.last_lsn,
                 actual: actual_last,
-            });
+            }
+            .into());
+        }
+
+        // Pass 2: emit verified records when no leading-segment mismatch is pending.
+        if first_lsn_mismatch.is_none() {
+            let mut emit_offset = SEG_HEADER;
+            while emit_offset < raw.len() {
+                let hdr_end = emit_offset + hdr_len;
+                let Peek::Header(hdr) = peek_frame(&raw[emit_offset..hdr_end], seal) else {
+                    unreachable!("batch headers were verified in pass 1");
+                };
+                let body_end = hdr_end + hdr.body_len as usize;
+                let frame_end = body_end + hdr.pad as usize;
+                let body = &raw[hdr_end..body_end];
+                records_of::<E>(body, hdr.first, |lsn, payload| {
+                    if spec.target_lsn.is_none_or(|limit| lsn <= limit) {
+                        visit(segment.segment_seq, lsn, hdr.view, payload)?;
+                        last_emitted = Some(lsn);
+                    }
+                    Ok(true)
+                })?;
+                emit_offset = frame_end;
+            }
         }
 
         prev_seq = Some(segment.segment_seq);
         prev_last_lsn = Some(segment.last_lsn);
         prev_chain = Some((seg_hdr.format, expected_chain));
 
-        if target_lsn.is_some_and(|limit| segment.last_lsn >= limit.0) {
+        if first_lsn_mismatch.is_none()
+            && spec.expected_last_segment_seq.is_none()
+            && spec
+                .target_lsn
+                .is_some_and(|limit| segment.last_lsn >= limit.0)
+        {
             break;
         }
     }
 
-    Ok(out)
+    if let Some((segment_seq, actual)) = first_lsn_mismatch {
+        return Err(ArchiveReplayError::LsnDiscontinuity {
+            segment_seq,
+            expected: spec.start_lsn.0,
+            actual,
+        }
+        .into());
+    }
+    if let Some(expected_last_seq) = spec.expected_last_segment_seq
+        && prev_seq != Some(expected_last_seq)
+    {
+        return Err(ArchiveReplayError::SequenceGap {
+            expected: expected_last_seq,
+            actual: prev_seq.unwrap_or(0),
+        }
+        .into());
+    }
+    if let Some(limit) = spec.target_lsn
+        && (limit < spec.start_lsn || prev_last_lsn.is_none_or(|last| last < limit.0))
+    {
+        return Err(ArchiveReplayError::LsnDiscontinuity {
+            segment_seq: prev_seq.unwrap_or(0),
+            expected: limit.0,
+            actual: prev_last_lsn.unwrap_or(0),
+        }
+        .into());
+    }
+
+    Ok(last_emitted)
 }
 
 struct ParsedEnvelope<'a> {
@@ -1583,5 +1951,223 @@ mod tests {
             assert_eq!(rec.lsn, *lsn);
             assert_eq!(rec.payload, *payload);
         }
+    }
+
+    #[test]
+    fn replay_rejects_missing_first_segment_missing_last_segment_and_wrong_cluster_id() {
+        use crate::format::{SegKind, segment_name};
+
+        let clock = SimClock::new(0);
+        let wal_disk = SimDisk::new(49, clock.clone());
+        let worm_disk = SimDisk::new(50, clock.clone());
+        let dir_worm = Arc::new(DirWormArchive::open(worm_disk.dir("worm")));
+        let secret = LogSecret::new(0x1234_5678_9abc_def0);
+
+        // Seed segment 1 with cluster_id = 77 so all rotated segments belong to cluster 77.
+        {
+            let dir = wal_disk.dir("wal");
+            let mut f = dir.create(&segment_name(1)).unwrap();
+            f.set_len(4096).unwrap();
+            let mut hdr = Vec::with_capacity(SEG_HEADER);
+            SegHeader {
+                format: Format::V5,
+                seq: 1,
+                first: Lsn(1),
+                size: 4096,
+                cluster_id: 77,
+                prev_chain_hash: 0,
+                secret,
+                kind: SegKind::Fresh,
+            }
+            .encode(&mut hdr);
+            f.write_at(0, &hdr).unwrap();
+            f.sync().unwrap();
+            dir.sync().unwrap();
+        }
+
+        let mut wal = Wal::open_with_secret(
+            wal_disk.dir("wal"),
+            WalConfig {
+                segment_size: 4096,
+                ..WalConfig::default()
+            },
+            secret,
+        )
+        .unwrap()
+        .with_archive_callback(dir_worm.clone());
+
+        for i in 0u8..18 {
+            append_sync(&mut wal, &clock, &[&[i; 600]]);
+        }
+        let last_lsn = wal.last();
+        wal.archive_active_segment().unwrap();
+
+        let all = dir_worm.all_segments().unwrap();
+        assert!(all.len() >= 4);
+
+        // 1. Missing first segment: rejected by both default replay and spec replay.
+        assert!(matches!(
+            replay_archived_segments(&all[1..]),
+            Err(ArchiveReplayError::LsnDiscontinuity {
+                segment_seq: 2,
+                expected: 1,
+                ..
+            })
+        ));
+        assert!(matches!(
+            replay_archived_segments_with_spec(&all[1..], &ArchiveReplaySpec::new(77)),
+            Err(ArchiveReplayError::LsnDiscontinuity {
+                segment_seq: 2,
+                expected: 1,
+                ..
+            })
+        ));
+
+        // 2. Missing last segment (target_lsn beyond last present segment, or expected_last_segment_seq unreached).
+        let truncated_tail = &all[..all.len() - 1];
+        let truncated_last = truncated_tail.last().unwrap().last_lsn;
+        assert!(last_lsn.0 > truncated_last);
+        assert!(matches!(
+            replay_archived_segments_up_to(truncated_tail, last_lsn),
+            Err(ArchiveReplayError::LsnDiscontinuity {
+                expected,
+                actual,
+                ..
+            }) if expected == last_lsn.0 && actual == truncated_last
+        ));
+        let spec_last_seq = ArchiveReplaySpec::new(77)
+            .with_expected_last_segment_seq(all.last().unwrap().segment_seq);
+        assert!(matches!(
+            replay_archived_segments_with_spec(truncated_tail, &spec_last_seq),
+            Err(ArchiveReplayError::SequenceGap { .. })
+        ));
+
+        // 3. Wrong cluster_id (and wrong log secret): rejected with MetadataMismatch.
+        assert!(matches!(
+            replay_archived_segments_with_spec(&all, &ArchiveReplaySpec::new(99)),
+            Err(ArchiveReplayError::MetadataMismatch { segment_seq: 1, .. })
+        ));
+        assert!(matches!(
+            replay_archived_segments_with_spec(&all, &ArchiveReplaySpec::standalone()),
+            Err(ArchiveReplayError::MetadataMismatch { segment_seq: 1, .. })
+        ));
+        assert!(matches!(
+            replay_archived_segments_with_spec(
+                &all,
+                &ArchiveReplaySpec::new(77).with_expected_secret(LogSecret::new(1)),
+            ),
+            Err(ArchiveReplayError::MetadataMismatch { segment_seq: 1, .. })
+        ));
+
+        // Matching cluster_id + secret + target_lsn succeeds cleanly.
+        let ok = replay_archived_segments_with_spec(
+            &all,
+            &ArchiveReplaySpec::new(77)
+                .with_expected_secret(secret)
+                .with_target_lsn(last_lsn),
+        )
+        .unwrap();
+        assert_eq!(ok.len(), 18);
+        assert_eq!(ok.last().unwrap().lsn, last_lsn);
+    }
+
+    #[test]
+    fn stream_replay_reads_one_segment_at_a_time_in_bounded_memory() {
+        let clock = SimClock::new(0);
+        let wal_disk = SimDisk::new(51, clock.clone());
+        let worm_disk = SimDisk::new(52, clock.clone());
+        let dir_worm = Arc::new(DirWormArchive::open(worm_disk.dir("worm")));
+        let secret = LogSecret::new(0xfeed_face_cafe_beef);
+
+        let mut wal = Wal::open_with_secret(
+            wal_disk.dir("wal"),
+            WalConfig {
+                segment_size: 4096,
+                ..WalConfig::default()
+            },
+            secret,
+        )
+        .unwrap()
+        .with_archive_callback(dir_worm.clone());
+
+        let total_records = 72u64;
+        for i in 0..total_records {
+            let payload = vec![(i % 251) as u8; 700];
+            append_sync(&mut wal, &clock, &[&payload]);
+        }
+        wal.archive_active_segment().unwrap();
+        let total_segments = dir_worm.list_sequences().unwrap().len();
+        assert!(
+            total_segments >= 14,
+            "expected >= 14 archived segments, got {total_segments}"
+        );
+
+        // 1. Verify exact one-segment-at-a-time streaming via stream_archived_segments:
+        // when visiting any record in segment `k`, exactly `k` segment files have
+        // been loaded so far and all `k - 1` earlier envelopes have already been dropped.
+        let opened_so_far = AtomicU64::new(0);
+        let seqs = dir_worm.list_sequences().unwrap();
+        let spec = ArchiveReplaySpec::standalone()
+            .with_expected_secret(secret)
+            .with_target_lsn(Lsn(total_records));
+        let mut seen_count = 0u64;
+        let last = stream_archived_segments(
+            seqs.into_iter().map(|seq| {
+                opened_so_far.fetch_add(1, Ordering::SeqCst);
+                dir_worm.get(seq).map_err(ArchiveStreamError::from)
+            }),
+            &spec,
+            |seg_seq, lsn, _view, payload| {
+                assert_eq!(
+                    opened_so_far.load(Ordering::SeqCst),
+                    seg_seq,
+                    "streaming replay must hold only the current segment in memory"
+                );
+                seen_count += 1;
+                assert_eq!(lsn, Lsn(seen_count));
+                assert_eq!(payload.len(), 700);
+                assert_eq!(payload[0], ((seen_count - 1) % 251) as u8);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(last, Some(Lsn(total_records)));
+        assert_eq!(seen_count, total_records);
+
+        // 2. Verify DirWormArchive::stream_replay reads lazily on demand:
+        // full stream succeeds, and when segment `total_segments` is corrupted on disk,
+        // `all_segments()` fails up front whereas PITR `stream_replay` up to LSN 8
+        // succeeds without reading trailing segments.
+        let mut full_seen = 0u64;
+        let full_last = dir_worm
+            .stream_replay(&spec, |_seg_seq, _lsn, _view, _payload| {
+                full_seen += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(full_last, Some(Lsn(total_records)));
+        assert_eq!(full_seen, total_records);
+
+        let last_seg_file = DirWormArchive::segment_file_name(total_segments as u64);
+        assert!(worm_disk.corrupt(
+            "worm",
+            &last_seg_file,
+            SEALED_ENVELOPE_HEADER_LEN as u64 + 70,
+            0x01,
+        ));
+        assert!(dir_worm.all_segments().is_err());
+
+        let mut pitr_count = 0u64;
+        let pitr_last = dir_worm
+            .stream_replay(
+                &ArchiveReplaySpec::standalone().with_target_lsn(Lsn(8)),
+                |_seg_seq, _lsn, _view, _payload| {
+                    pitr_count += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(pitr_last, Some(Lsn(8)));
+        assert_eq!(pitr_count, 8);
     }
 }
