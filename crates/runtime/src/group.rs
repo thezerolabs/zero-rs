@@ -1201,6 +1201,29 @@ impl AddressBook {
         }
     }
 
+    fn remote_peer_count(&self) -> usize {
+        let st = lock(&self.state);
+        let mut peers = std::collections::HashSet::new();
+        for &node in st.published.keys() {
+            if node != self.me {
+                peers.insert(node);
+            }
+        }
+        for slot in &st.partitions {
+            for &node in slot
+                .active
+                .keys()
+                .chain(slot.proposed.keys())
+                .chain(slot.farewell.keys())
+            {
+                if node != self.me {
+                    peers.insert(node);
+                }
+            }
+        }
+        peers.len()
+    }
+
     fn seed_from_record(&self, partition: PartitionId, record: &GroupRecord) {
         let mut st = lock(&self.state);
         if partition as usize >= st.partitions.len() {
@@ -13532,6 +13555,22 @@ impl<A: App> GroupControl<A> {
         self.gossip.stats()
     }
 
+    pub(crate) fn replication_descriptor_shape(&self) -> (bool, usize) {
+        let me = self.group.me;
+        let from_cfg = usize::from(self.group.replicas.saturating_sub(1));
+        let from_links = self.links.upgrade().map_or(0, |links| links.peer_count());
+        let from_book = self.address_book.remote_peer_count();
+        let from_gossip = self
+            .gossip
+            .snapshot()
+            .nodes
+            .iter()
+            .filter(|n| n.node != me)
+            .count();
+        let peers = from_cfg.max(from_links).max(from_book).max(from_gossip);
+        (true, peers)
+    }
+
     fn transfer_leadership(
         &self,
         shared: &Shared<A>,
@@ -14136,6 +14175,17 @@ impl<A: App> Runtime<A> {
             .as_ref()
             .and_then(|b| b.group.as_ref())
             .map(|gb| gb.hub_counters())
+    }
+
+    /// Returns `(has_group_links, remote_peer_count)` for open-file-descriptor
+    /// sizing when starting a server on this runtime.
+    #[doc(hidden)]
+    pub fn replication_descriptor_shape(&self) -> (bool, usize) {
+        self.shared
+            .parts
+            .first()
+            .and_then(|part| part.group_control.get())
+            .map_or((false, 0), |control| control.replication_descriptor_shape())
     }
 
     /// Returns a point-in-time [`PlacementSnapshot`] of this node's live

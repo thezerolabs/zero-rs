@@ -1079,9 +1079,16 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                 Some(_) => {}
             }
         }
-        crate::open_files::check(&config)?;
-
         let partitions = self.runtime.handle().partitions();
+        let (has_group_links, replication_peers) = self.runtime.replication_descriptor_shape();
+        crate::open_files::check(
+            &config,
+            crate::open_files::RuntimeOpenFiles {
+                partitions,
+                has_group_links,
+                replication_peers,
+            },
+        )?;
         let mut lent_ports = LentPortsGuard::new();
         let mut docks_vec = Vec::new();
         let mut resident_active = Vec::new();

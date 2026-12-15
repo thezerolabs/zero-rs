@@ -330,6 +330,13 @@ pub trait PeerLinks: Send + Sync + 'static {
         let _ = (node, address);
     }
 
+    /// Number of distinct remote peers currently registered in this link
+    /// table (`0` for in-memory test doubles that hold no OS sockets).
+    #[doc(hidden)]
+    fn peer_count(&self) -> usize {
+        0
+    }
+
     /// Stops carrying messages. The link threads end soon after.
     fn stop(&self);
 }
@@ -4560,6 +4567,14 @@ impl PeerLinks for TcpLinks {
                 }
             }
         }
+    }
+
+    fn peer_count(&self) -> usize {
+        read_lock(&self.state.peers)
+            .entries
+            .keys()
+            .filter(|&&k| k != self.me)
+            .count()
     }
 
     fn stop(&self) {
