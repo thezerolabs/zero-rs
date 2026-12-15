@@ -132,6 +132,38 @@ def formats_problems(root):
     return sorted(set(found))
 
 
+def guarantees_problems(root):
+    guar_path = os.path.join(root, "docs", "GUARANTEES.md")
+    if not os.path.isfile(guar_path):
+        return []
+    guar_text = open(guar_path, encoding="utf-8").read()
+    found = []
+    for stale in (
+        "A group's membership is fixed",
+        "A group has no blob store",
+        "since no revocation is checked",
+    ):
+        if stale in guar_text:
+            found.append(f'docs/GUARANTEES.md still contains stale statement "{stale}"')
+
+    cluster_src = os.path.join(root, "crates", "cluster", "src")
+    if os.path.isdir(cluster_src):
+        cited = set()
+        for rdir, _, files in os.walk(cluster_src):
+            for fn in files:
+                if not fn.endswith(".rs"):
+                    continue
+                src = open(os.path.join(rdir, fn), encoding="utf-8").read()
+                for m in re.finditer(r"\bR(\d+)\b", src):
+                    cited.add(int(m.group(1)))
+        for num in sorted(cited):
+            if not re.search(rf"\*\*R{num}\b", guar_text):
+                found.append(
+                    f"docs/GUARANTEES.md does not define rule `R{num}` cited in crates/cluster/src"
+                )
+    return found
+
+
 def architecture_problems(root):
     arch_path = os.path.join(root, "docs", "ARCHITECTURE.md")
     if not os.path.isfile(arch_path):
@@ -316,6 +348,7 @@ def problems(root, require_fresh_bench=False):
     found.extend(security_problems(root))
     found.extend(architecture_problems(root))
     found.extend(formats_problems(root))
+    found.extend(guarantees_problems(root))
     return found
 
 
@@ -381,6 +414,23 @@ def self_test():
         )
         errs = problems(tmp)
         assert any("older than previous release tag `v0.3.1`" in e for e in errs), f"got {errs}"
+
+        # Verify GUARANTEES.md stale-statement and cluster R-rule coverage check.
+        os.makedirs(os.path.join(tmp, "docs"), exist_ok=True)
+        os.makedirs(os.path.join(tmp, "crates", "cluster", "src"), exist_ok=True)
+        open(os.path.join(tmp, "crates", "cluster", "src", "lib.rs"), "w", encoding="utf-8").write(
+            "// enforces R4 and R8\n"
+        )
+        open(os.path.join(tmp, "docs", "GUARANTEES.md"), "w", encoding="utf-8").write(
+            "- **A group's membership is fixed.**\n- **R4 (adoption).** Defined.\n"
+        )
+        g_errs = guarantees_problems(tmp)
+        assert any("A group's membership is fixed" in e for e in g_errs), f"got {g_errs}"
+        assert any("does not define rule `R8`" in e for e in g_errs), f"got {g_errs}"
+        open(os.path.join(tmp, "docs", "GUARANTEES.md"), "w", encoding="utf-8").write(
+            "- **R4 (adoption).** Defined.\n- **R8 (views).** Defined.\n"
+        )
+        assert guarantees_problems(tmp) == [], f"expected clean guarantees_problems, got {guarantees_problems(tmp)}"
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return 0
