@@ -2206,20 +2206,29 @@ impl<A: App> PartFollowers<A> {
             // loader slot and readers move up without waiting for new writes.
             tables.note_version(version);
         }
-        if standby.newest() > Lsn::ZERO {
+        let base = Lsn(begin.first().0.saturating_sub(1));
+        let new_newest = standby.newest();
+        if new_newest > Lsn::ZERO && new_newest >= base {
             let core = standby.core();
             let rof = core.read_only_fence();
             inbox.installed_with_fence(
-                standby.newest(),
+                new_newest,
                 core.at(),
                 core.incarnations().to_vec(),
                 (rof.current_epoch(), rof.is_fenced()),
             );
+            self.restarted = installed;
             part.wake();
+        } else if base > Lsn::ZERO && new_newest < base {
+            inbox.reset_newest(Lsn::ZERO, true);
+            self.restarted = Lsn::ZERO;
+            self.restart_failed = Lsn::ZERO;
+            part.wake();
+        } else {
+            self.restarted = installed;
         }
         inbox.set_standby_applied(standby.lag_from());
         self.replica = Some(standby);
-        self.restarted = installed;
         // The new standby watches nothing yet: the feed is handed the
         // whole set again.
         self.fed = 0;
@@ -2380,6 +2389,9 @@ impl<A: App> PartFollowers<A> {
         if unsupported {
             // The application takes no snapshots. Its partitions replay
             // their whole log when they open, and the log is kept.
+            if let Some(inbox) = group_inbox {
+                inbox.set_has_standby(false);
+            }
             self.replica = None;
             if let Some(slot) = self.replica_slot() {
                 slot.deactivate();
@@ -2798,6 +2810,10 @@ impl<A: App> PartFollowers<A> {
                     &self.replica,
                     shared.parts[self.partition as usize].group.get(),
                 ) && replica.newest() > inbox.newest()
+                    && self
+                        .restart
+                        .as_ref()
+                        .is_none_or(|b| replica.newest().next() >= b.first())
                 {
                     let core = replica.core();
                     let rof = core.read_only_fence();

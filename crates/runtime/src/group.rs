@@ -3688,6 +3688,9 @@ pub(crate) struct GroupInbox<A: App> {
     /// Minimum peer snapshot LSN required to jump past a destroyed erasure key
     /// (Rule 6), pausing `Standby::step` while `standby_applied < erasure_snapshot_at`.
     erasure_snapshot_at: AtomicU64,
+    /// Whether this partition's follower thread runs an active snapshot standby
+    /// backed by a snapshot directory.
+    has_standby: AtomicBool,
 }
 
 /// Snapshot metadata forwarded from open, durable save, or peer install to
@@ -3779,6 +3782,7 @@ impl<A: App> GroupInbox<A> {
             replay_low_water: AtomicU64::new(0),
             standby_applied: AtomicU64::new(0),
             erasure_snapshot_at: AtomicU64::new(0),
+            has_standby: AtomicBool::new(false),
         }
     }
 
@@ -3867,6 +3871,7 @@ impl<A: App> GroupInbox<A> {
         self.replay_low_water.store(0, Ordering::Release);
         self.standby_applied.store(0, Ordering::Release);
         self.erasure_snapshot_at.store(0, Ordering::Release);
+        self.has_standby.store(false, Ordering::Release);
         {
             *lock(&self.pending_note) = None;
             self.has_note.store(false, Ordering::Release);
@@ -3917,6 +3922,14 @@ impl<A: App> GroupInbox<A> {
 
     pub(crate) fn erasure_snapshot_at(&self) -> Lsn {
         Lsn(self.erasure_snapshot_at.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn set_has_standby(&self, has: bool) {
+        self.has_standby.store(has, Ordering::Release);
+    }
+
+    pub(crate) fn has_standby(&self) -> bool {
+        self.has_standby.load(Ordering::Acquire)
     }
 
     fn clear_erasure_snapshot_up_to(&self, installed_lsn: Lsn) {
@@ -4035,6 +4048,12 @@ impl<A: App> GroupInbox<A> {
     /// Asks for a copy of the standby that has applied up to `at`.
     fn ask(&self, at: Lsn) {
         lock(&self.copying).asked = Some(at);
+    }
+
+    /// Clears any outstanding standby copy request when the partition no longer
+    /// needs an engine built.
+    fn cancel_ask(&self) {
+        lock(&self.copying).asked = None;
     }
 
     /// Hands the partition the copy it asked for. A request made since,
@@ -4271,7 +4290,7 @@ impl<A: App> StandbyStart<A> {
         let mut store = FileSnapshotStore::open(self.snapshots.clone(), self.keep)?;
         let latest = store.latest()?;
         // The snapshots kept before the one restored, newest first.
-        let before: Vec<Lsn> = match &latest {
+        let mut before: Vec<Lsn> = match &latest {
             Some((lsn, _)) => {
                 let held = store.held().into_iter().rev();
                 held.filter(|h| h < lsn).collect()
@@ -4279,38 +4298,70 @@ impl<A: App> StandbyStart<A> {
             None => Vec::new(),
         };
         let reader = committed_reader(&self.open, &self.point)?;
-        let mut core = match latest {
-            Some((lsn, bytes)) => match current {
-                Some(standby) => standby.restore_core(lsn, &bytes)?,
-                None => Core::restore(
-                    self.app.clone(),
-                    self.partition,
-                    self.idem_entries,
-                    self.idem_bytes,
-                    lsn,
-                    &bytes,
-                )?,
-            },
-            None => Core::new(
+        let empty_core = || {
+            let mut c = Core::new(
                 self.app.clone(),
                 self.partition,
                 self.idem_entries,
                 self.idem_bytes,
-            ),
+            );
+            c.set_partition_rule(self.partition_rule);
+            c.set_idem_legacy_max_records(self.idem_legacy_max_records);
+            c.set_stop_on_erased_fact(self.stop_on_erased_fact);
+            c
         };
-        core.set_partition_rule(self.partition_rule);
-        core.set_idem_legacy_max_records(self.idem_legacy_max_records);
-        core.set_stop_on_erased_fact(self.stop_on_erased_fact);
+        let can_recover_from_peer = self.point.first() > Lsn(1);
+        let mut core = match latest {
+            Some((lsn, bytes)) => {
+                let restored = match current {
+                    Some(standby) => standby.restore_core(lsn, &bytes),
+                    None => Core::restore(
+                        self.app.clone(),
+                        self.partition,
+                        self.idem_entries,
+                        self.idem_bytes,
+                        lsn,
+                        &bytes,
+                    ),
+                };
+                match restored {
+                    Ok(mut core) => {
+                        core.set_partition_rule(self.partition_rule);
+                        core.set_idem_legacy_max_records(self.idem_legacy_max_records);
+                        core.set_stop_on_erased_fact(self.stop_on_erased_fact);
+                        core
+                    }
+                    Err(EngineError::Snapshot(_)) if can_recover_from_peer => {
+                        before.clear();
+                        empty_core()
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            None => empty_core(),
+        };
         if core.applied() > Lsn::ZERO
             && let Some(ref snap_path) = self.snapshots_path
             && snap_path.join(zr_engine::PENDING_ERASURES_FILE).exists()
+            && let Err(err) =
+                core.load_pending_erasures(snap_path, zr_engine::DEFAULT_SPILL_THRESHOLD_BYTES)
         {
-            core.load_pending_erasures(snap_path, zr_engine::DEFAULT_SPILL_THRESHOLD_BYTES)?;
+            if matches!(err, EngineError::Snapshot(_)) && can_recover_from_peer {
+                before.clear();
+                core = empty_core();
+            } else {
+                return Err(err);
+            }
         }
         if !self.app.tables().is_empty() && core.tables_version().is_none() {
-            return Err(EngineError::Snapshot(
-                "the snapshot does not hold the partition's tables".to_string(),
-            ));
+            if can_recover_from_peer {
+                before.clear();
+                core = empty_core();
+            } else {
+                return Err(EngineError::Snapshot(
+                    "the snapshot does not hold the partition's tables".to_string(),
+                ));
+            }
         }
         let mut standby = Standby::new(core, reader, Box::new(store), self.every);
         if let Some(ref snap_path) = self.snapshots_path
@@ -6501,7 +6552,7 @@ impl DriverState {
         if let Some(reset_to) = reset_to {
             replica.reset_snapshot(reset_to);
         }
-        if newest >= min_snapshot_lsn {
+        if newest > Lsn::ZERO && newest >= min_snapshot_lsn && newest >= replica.base() {
             replica.snapshot_saved(newest);
         }
         if min_snapshot_lsn > local_pos
@@ -7265,6 +7316,10 @@ struct GroupPart<A: App, H: Hooks<A>> {
     asked: Option<Lsn>,
     /// When an engine that could not be built is asked for again.
     retry_at: Option<Instant>,
+    /// `(last_progress_at, last_standby_pos)` while this primary is waiting for
+    /// a standby copy so it steps down if its standby makes no progress within
+    /// `transfer_timeout`.
+    want_core_wait: Option<(Nanos, Lsn)>,
     peers: VecDeque<(u16, Message)>,
     dones: VecDeque<(DiskDone, Instant)>,
     /// Edges that were given something this turn and must be woken.
@@ -7643,6 +7698,7 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
             next_tick: started.saturating_add(tick_every),
             asked: None,
             retry_at: None,
+            want_core_wait: None,
             peers: self.peers,
             dones: self.dones,
             touched: self.touched,
@@ -9119,6 +9175,17 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             self.after();
         }
         self.keep(now);
+        if let Some((since, prev_pos)) = self.want_core_wait {
+            let pos = self.local_standby_pos();
+            if pos > prev_pos {
+                self.want_core_wait = Some((now, pos));
+            } else if now.saturating_sub(since) >= self.replica.config().transfer_timeout_in_force()
+                && self.replica.give_up_leadership(now, &mut self.out)
+            {
+                self.after();
+                worked = true;
+            }
+        }
         // Read again for the requests: a query that a primary answers under
         // its backups' leases is answered as of this time, so the margin
         // for drift need not cover the work above (D382).
@@ -9352,6 +9419,13 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         bump(&part.disk_done, self.dones.len() as u64);
     }
 
+    fn local_standby_pos(&self) -> Lsn {
+        self.inbox
+            .standby_applied()
+            .max(self.inbox.installed())
+            .max(self.inbox.newest())
+    }
+
     /// Has the log released behind the standby's snapshots: the replica
     /// learns of the newest, durable, which it can send a peer, and releases
     /// what the one before it, the views and the sinks no longer need, as
@@ -9366,12 +9440,15 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         // `Replica::note_time` before `snapshot_saved` and `release`.
         let newest = self.inbox.newest();
         self.apply_notes();
-        let needs_snapshot = self.inbox.take_needs_snapshot();
         let local_pos = self
             .inbox
             .standby_applied()
             .max(self.inbox.installed())
             .max(newest);
+        let needs_snapshot = self.inbox.take_needs_snapshot()
+            || (self.inbox.has_standby()
+                && self.replica.base() > Lsn::ZERO
+                && local_pos < self.replica.base());
         let destroyed_floor = self
             .erasure_gate
             .as_ref()
@@ -9556,7 +9633,22 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             }
         }
         if let Some(at) = self.member.wants_core(&self.replica) {
+            let pos = self.local_standby_pos();
+            match self.want_core_wait {
+                Some((_, prev_pos)) if pos > prev_pos => {
+                    self.want_core_wait = Some((now, pos));
+                }
+                None => {
+                    self.want_core_wait = Some((now, pos));
+                }
+                Some(_) => {}
+            }
             self.want_core(at);
+        } else if self.want_core_wait.is_some() || self.asked.is_some() || self.retry_at.is_some() {
+            self.want_core_wait = None;
+            self.asked = None;
+            self.retry_at = None;
+            self.inbox.cancel_ask();
         }
     }
 
@@ -9633,6 +9725,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         let hooks = (self.clone_hooks)(&self.hooks);
         match self.member.promote(&self.replica, core, hooks) {
             Ok(true) => {
+                self.want_core_wait = None;
+                self.inbox.cancel_ask();
                 if let Some(tables) = &mut self.tables {
                     tables.on_promote();
                 }
@@ -11122,7 +11216,8 @@ fn attach_standby<A: App>(
             inbox.note_snapshot_discarded();
         }
         newest = standby.newest();
-        if newest > Lsn::ZERO {
+        inbox.set_has_standby(true);
+        if newest > Lsn::ZERO && newest >= base {
             let core = standby.core();
             let rof = core.read_only_fence();
             inbox.saved_with_fence(
@@ -11131,8 +11226,11 @@ fn attach_standby<A: App>(
                 core.incarnations().to_vec(),
                 (rof.current_epoch(), rof.is_fenced()),
             );
-        } else if base > Lsn::ZERO && !chosen_boundaries.is_empty() {
-            inbox.reset_newest(Lsn::ZERO, true);
+        } else {
+            newest = Lsn::ZERO;
+            if base > Lsn::ZERO {
+                inbox.reset_newest(Lsn::ZERO, true);
+            }
         }
         inbox.set_standby_applied(standby.lag_from());
         part.replica = Some(standby);
@@ -11141,7 +11239,9 @@ fn attach_standby<A: App>(
         && let Some(dir) = &dirs.snapshots
     {
         let mut snap_store = FileSnapshotStore::open(dir.clone(), dirs.keep_snapshots)?;
-        if let Some((lsn, bytes)) = snap_store.latest()? {
+        if let Some((lsn, bytes)) = snap_store.latest()?
+            && lsn >= base
+        {
             let core = Core::restore(
                 app.clone(),
                 partition,
@@ -14616,6 +14716,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                             next_tick: started.saturating_add(tick_every),
                             asked: None,
                             retry_at: None,
+                            want_core_wait: None,
                             peers: VecDeque::new(),
                             dones: VecDeque::new(),
                             touched: Vec::new(),
@@ -15378,6 +15479,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                     next_tick: u.started.saturating_add(u.tick_every),
                     asked: None,
                     retry_at: None,
+                    want_core_wait: None,
                     peers: VecDeque::new(),
                     dones: VecDeque::new(),
                     touched: Vec::new(),
