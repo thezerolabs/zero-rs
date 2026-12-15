@@ -11711,6 +11711,7 @@ impl<A: App> GroupControl<A> {
         )?;
         if let Some(ref mut gate) = erasure_gate {
             let boot_up_to = point.get();
+            gate.reconcile_boot(boot_up_to, &*shared.clock);
             if boot_up_to > gate.max_scanned_lsn()
                 && let Ok(mut raw) = (open)()
             {
@@ -15158,6 +15159,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         )?;
         if let Some(ref mut gate) = erasure_gate {
             let boot_up_to = blob_meta.commit.min(point.get());
+            gate.reconcile_boot(blob_meta.commit, &*clock);
             if boot_up_to > gate.max_scanned_lsn()
                 && let Ok(mut raw) = (open)()
             {

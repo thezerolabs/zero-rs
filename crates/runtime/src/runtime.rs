@@ -1096,7 +1096,8 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                     }
                     None => None,
                 };
-                let gate = crate::erasure::RuntimeErasureGate::open(
+                let gate_reader = reader()?;
+                let mut gate = crate::erasure::RuntimeErasureGate::open(
                     partition,
                     cfg.erase_deadline_ns(),
                     meta_dir,
@@ -1104,6 +1105,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                     &*clock,
                     Arc::new(AtomicU64::new(0)),
                 )?;
+                gate.reconcile_boot(gate_reader.last(), &*clock);
                 let max_erased = Lsn(gate.max_erasure_lsn_shared().load(Ordering::Acquire));
                 if let Some(standby) = part.replica.as_mut()
                     && max_erased > standby.settled()
@@ -1111,7 +1113,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 {
                     let _ = standby.settle_newest().map_err(failed)?;
                 }
-                part.erasure_gate = Some((gate, reader()?));
+                part.erasure_gate = Some((gate, gate_reader));
             }
             let lag = part.init_lag(reader()?, cfg.follower_slow_after, Instant::now());
             if !cfg.max_follower_lag_bytes.is_empty() && !lag.can_measure_bytes() {
