@@ -2889,3 +2889,88 @@ fn failed_manifest_dir_sync_survives_process_restart_and_machine_crash() {
     assert_eq!(reopened3.damage(), None);
     assert_no_orphans(&disk3, "after sweeping orphan doubt mark");
 }
+
+#[test]
+fn max_value_bytes_is_bounded_by_single_block_run_limit_and_largest_value_flushes_and_reopens() {
+    let unit = 4096usize;
+    let max_key = 4096usize;
+    // 65535 * 4096 - (32 block header + 6 entry header + 2 offset slot) - max_key_bytes
+    let ceiling = 65535 * unit - 40 - max_key;
+
+    let disk = SimDisk::new(33101, SimClock::new(0));
+    let over_cfg = DiskViewConfig {
+        max_key_bytes: max_key,
+        max_value_bytes: ceiling + 1,
+        max_batch_bytes: 320 << 20,
+        journal_segment_bytes: 384 << 20,
+        ..DiskViewConfig::default()
+    };
+    let err = match DiskViewStore::open_runs(disk.dir(DIR), over_cfg.clone()) {
+        Ok(_) => panic!("open_runs with max_value_bytes above single-block ceiling must fail"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, StoreError::Invalid(_)),
+        "expected StoreError::Invalid, got {err:?}"
+    );
+    assert!(
+        disk.dir(DIR).list().expect("list").is_empty(),
+        "failed open on empty directory must leave no files"
+    );
+
+    let ok_cfg = DiskViewConfig {
+        max_value_bytes: ceiling,
+        // Small table_bytes so the commit freezes immediately and flushes to a run.
+        table_bytes: 1 << 20,
+        ..over_cfg.clone()
+    };
+    let mut store = DiskViewStore::open_runs(disk.dir(DIR), ok_cfg.clone()).expect("open ceiling");
+    drop(store);
+
+    // Reopening an existing 4 KiB-unit view with max_value_bytes = ceiling + 1 is also refused.
+    let reopen_over = match DiskViewStore::open_runs(disk.dir(DIR), over_cfg) {
+        Ok(_) => panic!("reopen with max_value_bytes above manifest unit ceiling must fail"),
+        Err(e) => e,
+    };
+    assert!(matches!(reopen_over, StoreError::Invalid(_)));
+    assert!(!disk.dir(DIR).exists("DAMAGE").expect("exists"));
+
+    store = DiskViewStore::open_runs(disk.dir(DIR), ok_cfg.clone()).expect("reopen ceiling");
+    let key = vec![b'k'; max_key];
+    let mut val = vec![0x5au8; ceiling];
+    val[0] = 0x11;
+    val[ceiling / 2] = 0x22;
+    val[ceiling - 1] = 0x33;
+
+    let mut batch = ViewBatch::new();
+    batch.put(key.clone(), val.clone());
+    store
+        .commit(&batch, Lsn(1))
+        .expect("commit largest accepted value");
+    while store.stats().owed_bytes > 0 || store.stats().frozen_bytes > 0 {
+        store.step().expect("step flush");
+    }
+    assert!(!store.is_failed());
+    assert_eq!(store.damage(), None);
+    assert!(
+        store.stats().installs >= 1,
+        "table must have flushed to a run"
+    );
+    assert_eq!(
+        store.get(&key).expect("get before reopen"),
+        Some(val.clone())
+    );
+    drop(store);
+
+    let mut reopened = DiskViewStore::open_runs(disk.dir(DIR), ok_cfg).expect("reopen after flush");
+    assert!(!reopened.is_failed());
+    assert_eq!(reopened.damage(), None);
+    reopened.step().expect("step after reopen");
+    assert!(!reopened.is_failed());
+    let got = reopened
+        .get(&key)
+        .expect("get after reopen")
+        .expect("value present");
+    assert_eq!(got.len(), val.len());
+    assert!(got == val, "reopened value mismatch");
+}

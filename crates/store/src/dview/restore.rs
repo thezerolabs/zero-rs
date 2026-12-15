@@ -40,6 +40,8 @@ use std::io;
 use zr_core::{Lsn, StoreError};
 use zr_io::{Clock, Dir, SystemClock};
 
+use super::block::check_max_entry_for_unit;
+
 use super::back::{Identity, LogAnchor};
 use super::backup::{
     BACKUP_INDEX_TMP, BackupRecord, CopyRunError, backup_dir_name, copy_run_file,
@@ -255,6 +257,7 @@ fn validate_device_and_journal(
             "device write unit {dir_unit} exceeds backup manifest unit size {unit_bytes}"
         )));
     }
+    check_max_entry_for_unit(config.max_key_bytes, config.max_value_bytes, unit_bytes)?;
     if config.run_bytes < u64::from(backup_manifest.header.block_bytes) {
         return Err(StoreError::Invalid(format!(
             "run_bytes {} is smaller than backup manifest block_bytes {}",

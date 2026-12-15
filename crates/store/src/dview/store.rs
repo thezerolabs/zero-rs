@@ -15,6 +15,7 @@ use super::backup::{
     self, BackupMailbox, BackupResult, BackupTarget, DiskViewHandle, OnlineJournalMeta,
     backup_dir_name,
 };
+use super::block::DataBlockBuilder;
 use super::check::{self, CheckReport, LogPositionConfirmation};
 use super::config::DiskViewConfig;
 use super::journal::{self, AppendError, Journal, JournalSettings};
@@ -1382,6 +1383,17 @@ impl Front {
                     "a value of {} bytes is over the limit of {} bytes",
                     value.len(),
                     config.max_value_bytes
+                )));
+            }
+            if let Some(unit_bytes) = self.back.unit_bytes()
+                && DataBlockBuilder::single_entry_units(key.len(), Some(value.len()), unit_bytes)
+                    .is_none()
+            {
+                return Err(StoreError::Invalid(format!(
+                    "a key of {} bytes and value of {} bytes exceed the single-block run limit \
+                     for unit size {unit_bytes}",
+                    key.len(),
+                    value.len()
                 )));
             }
             size = size.saturating_add(8 + key.len() as u64 + value.len() as u64);
