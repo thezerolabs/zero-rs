@@ -464,7 +464,9 @@ acknowledged line whole (D504). The log is kept from
 the snapshot before the newest one, and never released past the slowest view
 or sink. A damaged newest snapshot can still be rebuilt from the one before
 it (D48). In a replication group, a view or a sink that a snapshot from a
-peer skipped past is the exception: see Replication.
+peer skipped past is the exception (a view can be rebuilt online from a peer
+with `Runtime::rebuild_view` or `zr-ctl rebuild-view`, whereas a sink cannot):
+see Replication.
 
 ## Storage I/O options
 
@@ -510,11 +512,16 @@ peer skipped past is the exception: see Replication.
 
 ## Replication
 
-`zero-rs-cluster` keeps a partition's log on a group of 2f + 1 replicas, 3
-or 5, by Viewstamped Replication with protocol-aware recovery. A runtime
-built with `Builder::group` is one replica of every partition's group, and
-its nodes talk over the links it is given (D351). A runtime built without
-it runs one node, as before, and nothing in this section applies to it.
+`zero-rs-cluster` keeps a partition's log on a group of `n` voting replicas
+(`1..=MAX_REPLICAS`, typically `2f + 1` such as 3 or 5, including even sizes
+such as 2 or 4 across online reconfigurations, with majority quorum
+`n / 2 + 1` and fault tolerance `f = (n - 1) / 2`) plus catching-up learners,
+by Viewstamped Replication with protocol-aware recovery and epoch-fenced
+online membership changes. A runtime built with `Builder::group` or opened on
+a formatted fleet directory (`Runtime::open_fleet` / `GroupConfig::node`)
+hosts replicas for the partitions placed on that node and talks to peers over
+the links it is given (D351, D540). A runtime built without group replication
+runs one node, as before, and nothing in this section applies to it.
 
 - **A batch is committed once f + 1 replicas hold it durably in one view.**
   Written, synced and intact; the primary's own copy counts only once
@@ -582,10 +589,17 @@ it runs one node, as before, and nothing in this section applies to it.
   `TlsLinks` are for a network it does not trust: each connection is TLS 1.3
   on which both ends prove, with a certificate from the group's own
   authority, which replica they are, and each message must name as its
-  sender the replica its connection proved (D392 to D394). They do not
-  shut out a replica whose key is stolen, since no revocation is checked
-  (D399), nor keep someone who can reach a node's peer address from tying
-  up its connection slots for two seconds each (D397).
+  sender the replica its connection proved (D392 to D394). When a peer
+  certificate revocation list (CRL) is configured (`PeerTls::with_crls` /
+  `--peer-tls-crl`), handshakes refuse revoked peer certificates (and stale
+  CRLs unless explicitly allowed), and hot-reloading the CRL closes open links
+  to newly revoked peers (`crates/server/tests/peer_revocation.rs`:
+  `a_peer_whose_certificate_is_on_the_revocation_list_is_refused_both_ways`,
+  `a_certificate_that_a_reload_puts_on_the_list_is_refused_at_the_next_handshake_and_its_links_closed`).
+  Without a configured and current CRL, `TlsLinks` do not shut out a replica
+  whose key is stolen before its certificate expires (D399), nor do they keep
+  someone who can reach a node's peer address from tying up its connection
+  slots for two seconds each (D397).
 
 ### Damage to a replica's disk
 
@@ -655,6 +669,167 @@ it runs one node, as before, and nothing in this section applies to it.
 - **A replica that cannot trust its superblock keeps every batch it
   acknowledged after where its log starts,** including a first batch that
   lost its header (D369).
+
+### Online membership changes
+
+A running group's voting membership and peer addresses can be changed online
+(`Replica::submit_change`, `Runtime::{join, change_members}`, and `zr-ctl`
+`add`, `remove`, `replace`, `address`, `drop-change`, `forget`, and `move`;
+D540, D563, [PLACEMENT.md](PLACEMENT.md)). Each partition tracks its active
+membership in an epoch-numbered `GroupRecord` stored in the replicated log and
+in the Format 4 superblock's durable `GroupArea`. Every replica instance in a
+partition is identified by `(node, stint)`, where `stint` is `0` at formation
+and a fresh non-zero `u64` on each later learner join. While a membership
+change is in flight—including across view changes, crash recoveries, and
+cross-epoch snapshot installs—the following numbered protocol rules hold:
+
+- **R1 (single-step membership changes).** Each membership entry (`GroupRecord`
+  for `epoch + 1` appended as a marked batch at log position `q`) changes the
+  voting list by at most one member—adding one caught-up learner, removing one
+  voting member, replacing one voting member with one caught-up learner, or
+  updating one member's typed addresses while keeping its `stint`—and refuses
+  changes that cannot reach joint quorum with currently active peers
+  (`crates/cluster/tests/entry_change.rs`:
+  `test4_all_single_step_refusals_and_idempotency`,
+  `test18_replace_with_dead_member_in_one_entry`,
+  `test19_new_address_updates_record_and_keeps_stint`,
+  `test31_clause2_blocks_three_to_four_with_one_down_and_allows_four_to_five`).
+- **R2 (no batch after an open membership entry).** While a marked membership
+  entry sits open at `q > max(commit, record.q)`, the primary appends no
+  ordinary or further membership batch after `q` in the current epoch, and
+  peers reject any verified header chain that places a batch after an
+  unadopted membership entry (`crates/cluster/tests/entry_change.rs`:
+  `test3_hand_out_window_and_open_entry_blocks_writes_and_reads`;
+  `crates/cluster/tests/recovery_membership.rs`:
+  `s8_b18_r2_historical_mark_stale_minority_headers_and_early`).
+- **R3 (joint-quorum adoption and view-change inheritance).** An open marked
+  entry at `q` is adopted into `epoch + 1` only once `q` is durably stored on
+  a strict majority of **both** the current epoch's voting list and the
+  proposed `next` voting list (and, when blob replication is enabled, once
+  blob wholeness is confirmed across the new voting list). If a view change
+  intervenes in the old epoch before adoption, any entry held by a majority of
+  the old voting list is inherited intact at `q`, whereas an entry held only
+  by a minority may be replaced unless dropped (`crates/cluster/tests/entry_change.rs`:
+  `test2_remove_three_to_two_waits_for_staying_backup`,
+  `test5_view_change_inherits_majority_entry_and_replaces_minority_entry`;
+  `crates/cluster/tests/membership.rs`:
+  `view_change_inherits_majority_marked_entry_and_replaces_minority_and_learner`).
+- **R4 (strict two-phase durable adoption).** An anchored replica with an
+  intact local chain up to `(q, hash)` and no unverified recovery mark above
+  `q` crosses into the new epoch in two strictly ordered durable steps: it
+  first truncates every log entry above `q` (`DiskOp::Truncate`) and waits for
+  completion, and only then writes the adopting superblock pair
+  (`DiskOp::SuperblockWithArea`) advancing `epoch`, `commit = q`, and
+  `view = first_view` (`crates/cluster/tests/membership.rs`:
+  `r4_adoption_cuts_above_q_before_superblock_pair_and_survives_crash_points`;
+  `crates/cluster/tests/entry_change.rs`:
+  `test6_primary_crashes_at_protocol_steps_and_adopting_write_gate`).
+- **R5 (epoch fencing and epoch notices).** Every consensus message carries
+  the sender's `epoch`. Frames from a lower epoch are never applied to the
+  current view; an active replica drops them and answers with a rate-limited
+  `Body::Epoch` notice carrying its `GroupRecord` (and a retired slot replies
+  statelessly from its retirement record), while higher-epoch frames trigger
+  verified crossing (`R4`) or unanchored entry (`R10`)
+  (`crates/cluster/tests/membership.rs`:
+  `epoch_fence_handles_every_lower_and_higher_epoch_frame_and_non_member_snap`;
+  `crates/cluster/tests/recovery_membership.rs`:
+  `s1_empty_headers_and_lower_q_fake_notices_are_refused`,
+  `s3_s4_higher_epoch_notice_mid_adoption_and_superseded_superblock_with_area`).
+- **R6 (stint fencing and learner restrictions).** Every peer slot is keyed by
+  `(node, stint)`: frames whose `stint` does not match the active or proposed
+  entry for `node` are dropped, isolating a returning old disk or a fresh
+  learner reusing `node`. Learners catch up from snapshots and log batches,
+  acknowledge only durable disk writes (`PrepareOk`), and never pre-vote, vote,
+  grant or hold read leases, or become primary (`crates/cluster/tests/membership.rs`:
+  `stale_pre_vote_receives_notice_learner_never_pre_votes_and_wrong_stint_votes_are_dropped`;
+  `crates/cluster/tests/entry_change.rs`:
+  `test1_add_learner_snapshot_and_repair_with_negative_quorums`,
+  `s3_learner_recovery_during_load_open_entry_blocks_stale_prepare_ok`).
+- **R7 (no client reads while a membership entry is open).** While an
+  unadopted marked membership entry is present above `commit` on the primary,
+  the primary answers neither `QueryMode::Quorum` nor `QueryMode::Lease`
+  reads until adoption finishes, ensuring an isolated old-epoch majority cannot
+  serve stale reads after the group has moved to `epoch + 1`
+  (`crates/cluster/tests/entry_change.rs`:
+  `test3_hand_out_window_and_open_entry_blocks_writes_and_reads`,
+  `test7_and_8_old_majority_elects_after_replace_blocks_writes_and_stale_reads`).
+- **R8 (epoch-scoped view numbering).** Views belong to their epoch and start
+  at `record.first_view` (chosen so leadership stays on the current primary
+  when it remains a voting member), even when `first_view` is numerically
+  lower than the old epoch's view; startup refuses any superblock with
+  `view < first_view` or `voted_view < first_view`, and same-epoch consensus
+  messages below `first_view` are rejected (`crates/cluster/tests/membership.rs`:
+  `r8_epoch_crossing_allows_view_decrease_and_boot_checks_r8_and_r9`;
+  `crates/cluster/tests/entry_change.rs`:
+  `test11_first_view_selection_restart_and_bad_first_view`;
+  `crates/cluster/tests/recovery_membership.rs`:
+  `s7_same_epoch_messages_below_first_view_rejected_while_recovery_and_ro_allowed`).
+- **R9 (commit and log release stop below an unadopted membership entry).**
+  Neither `commit` nor log release advances to or past an unadopted marked
+  membership entry at `q` in the pre-adoption epoch (`commit < q`), even while
+  the adopting superblock write is in flight, and startup refuses a superblock
+  whose `commit >= q` in the old epoch (`crates/cluster/tests/membership.rs`:
+  `r8_epoch_crossing_allows_view_decrease_and_boot_checks_r8_and_r9`,
+  `release_stops_below_unadopted_marked_entry_including_in_flight_adoption`).
+- **R10 (unanchored or recovering cross-epoch entry).** A replica that cannot
+  prove `(q, hash)` from an anchored local chain—a joining learner, a
+  recovering replica, a replica holding an uncleared recovery mark above `q`,
+  or one installing a cross-epoch snapshot past `base`—enters the higher epoch
+  unanchored (`recovering = true` with an epoch recovery mark, preserving any
+  verified committed prefix) and completes a protocol-aware recovery round in
+  the new epoch before voting or giving memory acknowledgements
+  (`crates/cluster/tests/recovery_membership.rs`:
+  `test14_cross_epoch_snapshot_b1_schedule_and_r4_branch`,
+  `test25_healed_members_adopt_past_h_and_safety2_l1_l2_with_contrasts`,
+  `test26_mark_boundary_edges_limit_case_and_persistence_points`,
+  `s5_install_cross_epoch_preserves_committed_tail_and_ignores_retired_snap`).
+
+### Replicated blob stores
+
+When a replication group is configured with a local blob store
+(`Builder::blobs`, unless `GroupConfig::shared_blobs` marks an external shared
+store), `BlobCopier` replicates blob bodies over the authenticated peer links
+using `BlobMessage` frames (tags `64..=70`; D534, D605, D654, D668):
+
+- **R1 (upload quorum durability across active, proposed, and dropped sets).**
+  Any replica accepts a client upload, writes the blob locally, and forwards
+  or offers it to the primary. An upload is answered `Ok` only by the primary,
+  and only once the body is durably stored on a strict majority
+  (`quorum_of(n) = n / 2 + 1`) of `current`, of any active proposed `next`
+  set, and of any `dropped_next` set that was open while the offer was in
+  flight; stepping down immediately cancels open offers
+  (`crates/cluster/tests/blob_copier.rs`;
+  `crates/cluster/tests/blob_membership.rs`:
+  `non_primary_and_open_entry_loading_refuse_blob_uploads`,
+  `step_down_cancels_open_offers_and_never_completes_on_old_list_alone`,
+  `dropped_proposed_set_is_still_needed_before_the_role_change_arrives`,
+  `offer_completes_after_a_dropped_change_once_both_sets_have_a_quorum`).
+- **R2 (absence voting in `current` only).** A missing blob load returns
+  definitive `NotFound` (rather than `Unavailable` while peers are unreachable
+  or repairing damage) only when `whole_quorum_of(n) = (n - 1) / 2 + 1` whole,
+  undamaged members of `current`—never counting `next` or learners—confirm
+  absence, guaranteeing overlap with every `R1` upload quorum of `current`
+  (`crates/cluster/tests/blob_membership.rs`:
+  `small_and_even_groups_r1_r2_r3_thresholds`;
+  `crates/cluster/tests/blob_copier.rs`).
+- **R3 (wholeness name-list sync and reconfiguration gate).** A joining or
+  healing replica marks its blob store `whole` (`joined.mark`) only after
+  syncing name lists from `whole_quorum_of(n)` whole members of `current`,
+  fetching every missing body, and advancing blob pins through its join point.
+  Before adopting a membership change that adds or replaces a voting member,
+  the primary requires `WholeStatement` confirmation across the new voting set
+  so every `R1` quorum of the new epoch preserves all committed blobs
+  (`crates/cluster/tests/blob_membership.rs`:
+  `clause_3_wholeness_check_deadlock_free_and_fenced_by_nonce_and_recovery`,
+  `small_and_even_groups_r1_r2_r3_thresholds`).
+- **R5 and R6 (blob epoch, stint, and learner fencing).** Every `BlobMessage`
+  checks `epoch` before any role, stint, or body handling (`R5`, emitting a
+  rate-limited `EpochNotice` to lower-epoch senders) and rejects senders whose
+  `(node, stint)` mismatches the active or proposed membership lists (`R6`),
+  while serving read-only `Want` and `List` requests to same-epoch catching-up
+  learners without counting learners toward `current` `R1` or `R2` quorums
+  (`crates/cluster/tests/blob_membership.rs`:
+  `epoch_stint_learner_fencing_and_stateless_retired_blob_notice`).
 
 ## Answers from replicated memory (opt-in)
 
@@ -949,8 +1124,10 @@ staged, and a fact naming an old blob leaves it as it is. A store opened
 with tenant keying no longer reaches the blobs it held under shared names;
 there is no migration.
 
-This version adds files to the store's directory only when uploads are
-staged: `staged-*.blob`, `pinned-*.lsn` and `swept.time`. Opened by 0.2
+This version adds files to the store's directory only when staging, blob
+replication, or placement-keyed erasure pins are used: `staged-*.blob`,
+`pinned-*.lsn`, `swept.time`, `joined.mark`, `sync-*.lsn`, `pins-*.bin`, and
+`released-*.mark`. Opened by 0.2
 again, such a store reads every blob kept for good under a shared name as
 before; 0.2 does not see the staged blobs and leaves their files alone; and
 it reads blobs kept under tenant-keyed names as damaged, since their headers
@@ -999,7 +1176,7 @@ Whether zero-rs 0.2.0 can open what 0.3.0 wrote depends on the format:
 | Partition snapshots (`ZRSS` file, `ZRSNAP` payload) | Reads file v1 and payload v2 through v5; writes file v1 and payload v2 when only 0.2-compatible fields are present, or v3 through v5 for newer fields (scoped idempotency keys, system entries, incarnation boundaries). Kernel tables append a trailing section even on v2. | **Only payload v2 without kernel tables.** 0.2.0 reads file v1 carrying payload v2 (with no tables section); it refuses payload v3 and above, naming the version, and refuses a trailing tables section. |
 | Map views (`FileViewStore`: `ZRVB` base, `ZRVJ` journal) | Reads base v1–v2 and journal v1–v2; writes padded journal v2 (D503), base v1 for small one-step compactions, and base v2 for stepped or submitted compactions. | **No, after the first commit in 0.3.0.** Before any commit, a 0.2.0 view stays on v1. Once 0.3.0 commits (moving the view to journal v2) or writes a v2 base, 0.2.0 refuses it, naming version 2. |
 | Disk-backed views (`DiskViewStore`) | New in 0.3.0 (`ZRVD`, `ZRVM`, `ZRVN`, `ZRVK`, `ZRVC`, `ZRVB`, `ZRVI`). | **No:** 0.2.0 has no `DiskViewStore`. |
-| Blob store (`FileBlobStore`: `ZRBL`) | Reads and writes file v1; adds staging files (`staged-*.blob`, `pinned-*.lsn`, `swept.time`) only when staging is used. | **Yes for committed shared-scope blobs.** 0.2.0 ignores staging files and refuses tenant-keyed blobs as damaged (hash mismatch against filename). |
+| Blob store (`FileBlobStore`: `ZRBL`) | Reads and writes file v1; adds auxiliary files (`staged-*.blob`, `pinned-*.lsn`, `swept.time`, `joined.mark`, `sync-*.lsn`, `pins-*.bin`, `released-*.mark`) when staging, blob replication, or erasure pins are used. | **Yes for committed shared-scope blobs.** 0.2.0 ignores staging and mark/pin files and refuses tenant-keyed blobs as damaged (hash mismatch against filename). |
 | Partitions file (`partitions`) | Preserves an unseeded 0.2.0 `WholeKey` file byte for byte; writes seeded or `Prefix`-rule files when configured. | **Only unseeded `WholeKey` files.** 0.2.0 refuses seeded or `Prefix`-rule files as damage. |
 | JSON Lines export (`JsonlSink`) | Opens 0.2.0 exports and begins a new checksummed, unit-padded file on open (D504). | **No, once 0.3.0 has opened the export,** even with nothing appended. |
 | Replica superblock (`ZRSUP`) | Reads and writes version 4; refuses any later version naming the version. | **No:** 0.2.0 has no replication groups or superblock reader. |
@@ -1142,10 +1319,6 @@ commits an erasure record at position `q` naming a placement key through
 - **A node whose disk is lost whole must be started without `new_group`.**
   Started with it, the node cannot be told from a new one: it is formatted
   afresh, and the group may lose what it acknowledged (D354).
-- **A group has no blob store.** Every node refuses uploads and downloads
-  (D357).
-- **A group's membership is fixed.** Replicas cannot be added, removed, or
-  moved to other addresses while it runs.
 - **A group without snapshots keeps its whole log.** With `snapshot_every`
   0, or an application that takes no snapshots, a replica keeps every batch
   its group committed, up to `max_batches` (2^20 batches by default); once
@@ -1153,11 +1326,16 @@ commits an erasure record at position `q` naming a placement key through
   Such a node also cannot take a snapshot from a peer: in a group whose
   other nodes release, it cannot come back once it is behind the first batch
   they keep (D355, D379).
-- **A view or a sink is not rebuilt from a peer.** One whose position a
-  replica's log no longer reaches, on a node that lost its disk or after a
-  snapshot from a peer was installed past it, holds nothing back and is
-  reported failing, and a later start refuses it with `RuntimeError::Behind`
-  until the operator rebuilds it or removes it (D380).
+- **A sink is not rebuilt from a peer, and a skipped view does not rebuild
+  itself automatically.** A view whose position a replica's log no longer
+  reaches (after a disk loss or a peer snapshot install past it) can be
+  rebuilt online from a peer via `Runtime::rebuild_view` or
+  `zr-ctl rebuild-view` (and `zr-ctl move` rebuilds `skipped_views` before
+  promoting a learner; D563, D667, D678). A sink has no peer rebuild path, and
+  any non-isolating view or sink left behind the log's first retained position
+  holds nothing back while running, is reported failing, and causes a later
+  start to refuse with `RuntimeError::Behind` until the operator rebuilds or
+  removes it (D380).
 - **What a partition held as a single node is not carried into a group**
   (D359).
 - **A snapshot damaged on disk after the log was released behind it, when no

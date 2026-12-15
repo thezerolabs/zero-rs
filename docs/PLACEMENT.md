@@ -59,9 +59,12 @@ number of nodes in the fleet.
   disagrees.
 
 Reusing a node number after a node is gone for good is safe for data because
-the stint changes. Because TLS peer authentication uses no revocation list
-(D399), a retired node number may be reused over TLS only after the previous
-node's certificate has expired or the fleet's trust roots have been rotated.
+the stint changes. Over TLS, a retired node number may be reused once the
+previous node's certificate has been revoked on a configured peer CRL (which
+refuses new handshakes and closes open links on reload; see
+`crates/server/tests/peer_revocation.rs`), has expired, or the fleet's trust
+roots have been rotated (when no peer CRL is configured, TLS peer
+authentication checks expiry and trust roots alone; D399).
 
 ## 2. Membership and startup: superblocks and the fleet block
 
