@@ -44,7 +44,7 @@ use crate::system::{SYSTEM_ENTRIES_MAX, SystemApplied};
 use crate::table::{
     Holding, Look, MISSES_MAX, Misses, Overlay, Reads, Sizes, Table, Writes, reserved,
 };
-use crate::timers::TimerLimits;
+use crate::timers::{TimerLimitError, TimerLimits};
 
 /// The largest record the record format can frame: a fact's length and a
 /// record's fact count are written in four bytes of seven bits each.
@@ -886,8 +886,11 @@ struct Commit<A: App> {
 /// only.
 enum Cause {
     /// The record can never be written: it is longer than the log takes in
-    /// one append.
+    /// one append, or declares a timer exceeding `max_timer_bytes`.
     Record,
+    /// Its declared timers do not fit `max_timers` right now: a client sees
+    /// `Overloaded`, while a due timer stays due and is retried later.
+    TimerCount,
     /// There is no room for it: the batch being built is full, and a later
     /// batch may take it, or the log has no position left for any record.
     Room,
@@ -1401,6 +1404,11 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     publish_buf: PublishBuf,
     buf_trim: BufferTrim,
     timer_plan: TimerPlan,
+    /// Due timers whose execution is temporarily backed off (`max_timers`
+    /// count refusal, table bound, or read-only fence), keyed by timer id.
+    timer_retries: HashMap<u64, Retry>,
+    /// `timer_retry_ms`, in nanoseconds.
+    timer_retry_ns: u64,
     /// The published `(topic, fact, body)` items of the most recent record for
     /// topics that had subscribers or catch-ups, so a resume inside the last
     /// assigned record in this run is served without waiting for durability.
@@ -1612,6 +1620,8 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             publish_buf: PublishBuf::new(),
             buf_trim: BufferTrim::default(),
             timer_plan: TimerPlan::new(),
+            timer_retries: HashMap::new(),
+            timer_retry_ns: u64::from(cfg.timer_retry_ms) * 1_000_000,
             last_lsn: Lsn::ZERO,
             last_items: Vec::new(),
             lagging: Vec::new(),
@@ -1914,7 +1924,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// batch building to idle ([`Log::note_idle`]).
     pub fn note_idle(&mut self) {
         self.check();
-        if self.is_idle() && !self.is_stopped() {
+        if self.is_idle() && !self.is_stopped() && !self.is_poisoned() {
             self.log.note_idle();
         }
     }
@@ -4752,7 +4762,11 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             .check_plan(timer, &self.timer_plan, timer_limits)
         {
             self.stats.timer_refusals += 1;
-            return Err((Cause::Record, err.refusal(self.cfg.retry_after_ms)));
+            let cause = match err {
+                TimerLimitError::Count { .. } => Cause::TimerCount,
+                TimerLimitError::Bytes { .. } => Cause::Record,
+            };
+            return Err((cause, err.refusal(self.cfg.retry_after_ms)));
         }
         // Check a strict lower bound on the framed record size before copying
         // the key or reply or encoding any fact.
@@ -5047,9 +5061,9 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             }
             t.last_writes += count;
             if let Some(id) = timer
-                && !t.retries.is_empty()
+                && !self.timer_retries.is_empty()
             {
-                t.retries.remove(&id);
+                self.timer_retries.remove(&id);
             }
             return Ok(());
         };
@@ -5630,6 +5644,15 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         let mut key = key;
         let lsn = match self.write_record(key, None, Some(id), b"") {
             Ok(lsn) => lsn,
+            Err((Cause::TimerCount, _)) => {
+                // `max_timers` is currently full: keep the timer due without
+                // counting `timers_dropped`, back off until `timer_retry_ms` or
+                // until `timers.len()` drops below the current floor, and let
+                // later due timers proceed.
+                let floor = self.core.timers.len();
+                self.retry_timer_with_floor(id, Some(floor));
+                return true;
+            }
             Err((Cause::Record | Cause::Limit, _)) => {
                 // What the timer led to can never be written, on this tick or
                 // a later one: its record is longer than the log takes in one
@@ -5664,6 +5687,9 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             // left for any record.
             Err((Cause::Room, _)) => return false,
         };
+        if !self.timer_retries.is_empty() {
+            self.timer_retries.remove(&id);
+        }
         self.stats.timers_fired += 1;
         let position = Position {
             partition: self.cfg.partition,
@@ -5940,13 +5966,15 @@ enum Wait {
     State,
 }
 
-/// A timer whose command was dropped: the stamp it was dropped at, when it
-/// is tried again, and how many times in a row.
+/// A timer whose command was dropped or deferred: the timer generation it was
+/// deferred at, when it is tried again, how many times in a row, and any live
+/// timer-count floor below which it becomes eligible immediately.
 #[derive(Clone, Copy)]
 struct Retry {
-    stamp: u64,
+    generation: u64,
     at: Timestamp,
     count: u32,
+    count_floor: Option<usize>,
 }
 
 /// The refusal of a repeat of a command that broke a limit.
@@ -6027,10 +6055,6 @@ struct Tables<A: App, T> {
     breaches: Box<Breaches>,
     /// Set from a breach until the state is taken again.
     wait: Option<Wait>,
-    /// Timers whose commands were dropped, by id.
-    retries: HashMap<u64, Retry>,
-    /// `timer_retry_ms`, in nanoseconds.
-    retry: u64,
 }
 
 impl<A: App, T> Tables<A, T> {
@@ -6093,17 +6117,7 @@ impl<A: App, T> Tables<A, T> {
             held_timers: Vec::with_capacity(limits::RECORD_NAMED),
             breaches: Box::new(Breaches::new()),
             wait: None,
-            retries: HashMap::with_capacity(parked),
-            retry: u64::from(cfg.timer_retry_ms) * 1_000_000,
         }
-    }
-
-    /// Whether a timer's command was dropped with the stamp the timer holds
-    /// now, and is not to be tried again before a later time than `now`.
-    fn retrying(&self, id: u64, stamps: &Stamps, now: Timestamp) -> bool {
-        self.retries
-            .get(&id)
-            .is_some_and(|r| r.at > now && stamps.get(id) == Some(r.stamp))
     }
 
     /// The reader for one run, its recorder of misses cleared.
@@ -6660,8 +6674,8 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 }
                 t.overlay.clear();
                 t.held_timers.clear();
-                // The copy's timers hold stamps of their own.
-                t.retries.clear();
+                // The copy's timers hold generations of their own.
+                self.timer_retries.clear();
                 t.last_writes = 0;
             }
         }
@@ -6685,13 +6699,12 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// by id (DX28227).
     #[doc(hidden)]
     pub fn stuck_timers(&self) -> Vec<u64> {
-        let Some(t) = self.tables.as_ref() else {
-            return Vec::new();
-        };
-        let mut ids: Vec<u64> = t
-            .retries
+        let mut ids: Vec<u64> = self
+            .timer_retries
             .iter()
-            .filter(|(id, r)| r.count >= STUCK && self.core.stamps.get(**id) == Some(r.stamp))
+            .filter(|(id, r)| {
+                r.count >= STUCK && self.core.timers.generation(**id) == Some(r.generation)
+            })
             .map(|(id, _)| *id)
             .collect();
         ids.sort_unstable();
@@ -6749,71 +6762,118 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
 
     // ---- inside
 
+    /// Whether timer `id` is currently waiting out a retry back-off with the
+    /// generation it still holds, and (for count-limit deferrals) live timer
+    /// count has not dropped below `count_floor`.
+    fn timer_retrying(&self, id: u64) -> bool {
+        let cur_len = self.core.timers.len();
+        self.timer_retries.get(&id).is_some_and(|r| {
+            r.at > self.now
+                && self.core.timers.generation(id) == Some(r.generation)
+                && r.count_floor.is_none_or(|floor| cur_len >= floor)
+        })
+    }
+
     /// When the earliest timer not set aside is due, or is tried again.
     fn next_due(&self) -> Option<Timestamp> {
         let stamps = &self.core.stamps;
-        match &self.tables {
-            Some(t) if !t.parked_timers.is_empty() || !t.retries.is_empty() => {
-                let due = self
-                    .core
-                    .timers
-                    .in_order()
-                    .find(|x| !t.parks_timer(x.id, stamps) && !t.retrying(x.id, stamps, self.now))
-                    .map(|x| x.due);
-                let again = t
-                    .retries
-                    .iter()
-                    .filter(|(id, r)| stamps.get(**id) == Some(r.stamp))
-                    .filter(|(id, _)| !t.parks_timer(**id, stamps))
-                    .map(|(_, r)| r.at)
-                    .min();
-                due.into_iter().chain(again).min()
-            }
-            _ => self.core.timers.next_due(),
+        let has_parked = self
+            .tables
+            .as_ref()
+            .is_some_and(|t| !t.parked_timers.is_empty());
+        if !has_parked && self.timer_retries.is_empty() {
+            return self.core.timers.next_due();
         }
+        let parks = |id: u64| {
+            self.tables
+                .as_ref()
+                .is_some_and(|t| t.parks_timer(id, stamps))
+        };
+        let due = self
+            .core
+            .timers
+            .in_order()
+            .find(|x| !parks(x.id) && !self.timer_retrying(x.id))
+            .map(|x| x.due);
+        let cur_len = self.core.timers.len();
+        let again = self
+            .timer_retries
+            .iter()
+            .filter(|(id, r)| {
+                self.core.timers.generation(**id) == Some(r.generation)
+                    && r.count_floor.is_none_or(|floor| cur_len >= floor)
+            })
+            .filter(|(id, _)| !parks(**id))
+            .map(|(_, r)| r.at)
+            .min();
+        due.into_iter().chain(again).min()
     }
 
     /// The earliest timer that is due, not set aside and not waiting to be
     /// tried again.
     fn due_timer(&self) -> Option<&Timer> {
         let stamps = &self.core.stamps;
-        match &self.tables {
-            Some(t) if !t.parked_timers.is_empty() || !t.retries.is_empty() => self
-                .core
-                .timers
-                .in_order()
-                .take_while(|x| x.due <= self.now)
-                .find(|x| !t.parks_timer(x.id, stamps) && !t.retrying(x.id, stamps, self.now)),
-            _ => self.core.timers.peek_due(self.now),
+        let has_parked = self
+            .tables
+            .as_ref()
+            .is_some_and(|t| !t.parked_timers.is_empty());
+        if !has_parked && self.timer_retries.is_empty() {
+            return self.core.timers.peek_due(self.now);
+        }
+        self.core
+            .timers
+            .in_order()
+            .take_while(|x| x.due <= self.now)
+            .find(|x| {
+                !self
+                    .tables
+                    .as_ref()
+                    .is_some_and(|t| t.parks_timer(x.id, stamps))
+                    && !self.timer_retrying(x.id)
+            })
+    }
+
+    /// Defers a due timer's execution until `now + timer_retry_ms` (or earlier
+    /// once `timers.len() < floor` when `count_floor` is `Some(floor)`),
+    /// counting consecutive retries on the same timer generation.
+    fn retry_timer_with_floor(&mut self, id: u64, count_floor: Option<usize>) {
+        let Some(generation) = self.core.timers.generation(id) else {
+            return;
+        };
+        let now = self.now;
+        if self.timer_retries.len() >= RETRIES_MAX {
+            let timers = &self.core.timers;
+            self.timer_retries
+                .retain(|id, r| timers.generation(*id) == Some(r.generation));
+        }
+        let r = self.timer_retries.entry(id).or_insert(Retry {
+            generation,
+            at: now,
+            count: 0,
+            count_floor,
+        });
+        if r.generation != generation {
+            *r = Retry {
+                generation,
+                at: now,
+                count: 0,
+                count_floor,
+            };
+        }
+        r.count += 1;
+        r.at = Timestamp(now.0.saturating_add(self.timer_retry_ns));
+        r.count_floor = count_floor;
+        self.stats.timer_retries += 1;
+        if r.count == STUCK {
+            self.stats.timers_stuck += 1;
         }
     }
 
     /// Drops a timer's command: the timer is tried again after
     /// `timer_retry_ms`, and the drops in a row are counted.
     fn retry_timer(&mut self, id: u64, stamp: u64) {
-        let now = self.now;
-        let stamps = &self.core.stamps;
-        let t = self.tables.as_deref_mut().expect(TABLES);
-        if t.retries.len() >= RETRIES_MAX {
-            t.retries.retain(|id, r| stamps.get(*id) == Some(r.stamp));
-        }
-        let r = t.retries.entry(id).or_insert(Retry {
-            stamp,
-            at: now,
-            count: 0,
-        });
-        if r.stamp != stamp {
-            *r = Retry {
-                stamp,
-                at: now,
-                count: 0,
-            };
-        }
-        r.count += 1;
-        r.at = Timestamp(now.0.saturating_add(t.retry));
-        self.stats.timer_retries += 1;
-        if r.count == STUCK {
-            self.stats.timers_stuck += 1;
+        if self.core.stamps.get(id) == Some(stamp) {
+            self.retry_timer_with_floor(id, None);
         }
     }
 

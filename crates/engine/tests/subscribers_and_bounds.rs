@@ -1055,3 +1055,433 @@ fn record_encoding_stops_at_the_limit() {
     assert_eq!(bytes.swap(0, Ordering::Relaxed), 71);
     assert!(small_log.payloads().is_empty());
 }
+
+#[derive(Clone, Debug)]
+enum SpawnTimerCmd {
+    Arm { id: u64, due: u64, mode: u8 },
+    Cancel { id: u64 },
+    FromTimer { id: u64, mode: u8 },
+}
+
+#[derive(Clone, Debug)]
+enum SpawnTimerFact {
+    Arm {
+        id: u64,
+        due: u64,
+        mode: u8,
+    },
+    Cancel {
+        id: u64,
+    },
+    SpawnTwo {
+        a: u64,
+        b: u64,
+        due: u64,
+    },
+    SpawnOversized {
+        id: u64,
+        due: u64,
+        payload_len: usize,
+    },
+    OneShotDone {
+        id: u64,
+    },
+}
+
+struct SpawnTimerApp {
+    specs: Vec<zr_core::TableSpec>,
+}
+
+impl App for SpawnTimerApp {
+    type State = Vec<u64>;
+    type Command = SpawnTimerCmd;
+    type Fact = SpawnTimerFact;
+    type Reply = usize;
+    type Query = ();
+    type Answer = Vec<u64>;
+    type Rejection = &'static str;
+
+    fn tables(&self) -> &[zr_core::TableSpec] {
+        &self.specs
+    }
+
+    fn init(&self, _partition: PartitionId) -> Self::State {
+        Vec::new()
+    }
+
+    fn on_timer(&self, _state: &Self::State, timer: &Timer) -> Option<Self::Command> {
+        let mode = timer.payload.first().copied().unwrap_or(0);
+        Some(SpawnTimerCmd::FromTimer { id: timer.id, mode })
+    }
+
+    fn decide(
+        &self,
+        _state: &Self::State,
+        cmd: &Self::Command,
+        ctx: &DecideCtx<'_>,
+        facts: &mut Vec<Self::Fact>,
+    ) -> Result<Self::Reply, Self::Rejection> {
+        match *cmd {
+            SpawnTimerCmd::Arm { id, due, mode } => {
+                facts.push(SpawnTimerFact::Arm { id, due, mode });
+                Ok(1)
+            }
+            SpawnTimerCmd::Cancel { id } => {
+                facts.push(SpawnTimerFact::Cancel { id });
+                Ok(0)
+            }
+            SpawnTimerCmd::FromTimer { id, mode } => {
+                match mode {
+                    // Mode 1: re-arm `id` AND arm `id + 100` (2 live timers after firing `id`).
+                    1 => facts.push(SpawnTimerFact::SpawnTwo {
+                        a: id,
+                        b: id + 100,
+                        due: ctx.now.0 + 10_000_000_000,
+                    }),
+                    // Mode 2: arm a timer whose bytes exceed `max_timer_bytes` (D72 drop).
+                    2 => facts.push(SpawnTimerFact::SpawnOversized {
+                        id,
+                        due: ctx.now.0 + 10_000_000_000,
+                        payload_len: 64,
+                    }),
+                    // Mode 0: one-shot timer that records completion and arms nothing.
+                    _ => facts.push(SpawnTimerFact::OneShotDone { id }),
+                }
+                Ok(1)
+            }
+        }
+    }
+
+    fn apply_timers(&self, fact: &Self::Fact, key: &[u8], plan: &mut zr_core::TimerPlan) {
+        match *fact {
+            SpawnTimerFact::Arm { id, .. } => plan.set(id, key.len(), 1),
+            SpawnTimerFact::Cancel { id } => plan.cancel(id),
+            SpawnTimerFact::SpawnTwo { a, b, .. } => {
+                plan.set(a, key.len(), 1);
+                plan.set(b, key.len(), 1);
+            }
+            SpawnTimerFact::SpawnOversized {
+                id, payload_len, ..
+            } => {
+                plan.set(id, key.len(), payload_len);
+            }
+            SpawnTimerFact::OneShotDone { .. } => {}
+        }
+    }
+
+    fn apply(&self, state: &mut Self::State, fact: &Self::Fact, ctx: &mut ApplyCtx<'_>) {
+        match *fact {
+            SpawnTimerFact::Arm { id, due, mode } => {
+                ctx.timers
+                    .set(Timer::new(id, Timestamp(due), ctx.key.to_vec(), vec![mode]));
+            }
+            SpawnTimerFact::Cancel { id } => {
+                ctx.timers.cancel(id);
+            }
+            SpawnTimerFact::SpawnTwo { a, b, due } => {
+                state.push(a);
+                ctx.timers
+                    .set(Timer::new(a, Timestamp(due), ctx.key.to_vec(), vec![0]));
+                ctx.timers
+                    .set(Timer::new(b, Timestamp(due), ctx.key.to_vec(), vec![0]));
+            }
+            SpawnTimerFact::SpawnOversized {
+                id,
+                due,
+                payload_len,
+            } => {
+                state.push(id);
+                ctx.timers.set(Timer::new(
+                    id,
+                    Timestamp(due),
+                    ctx.key.to_vec(),
+                    vec![b'x'; payload_len],
+                ));
+            }
+            SpawnTimerFact::OneShotDone { id } => {
+                state.push(id);
+            }
+        }
+    }
+
+    fn query(&self, state: &Self::State, (): &(), _ctx: &QueryCtx<'_>) -> Self::Answer {
+        state.clone()
+    }
+
+    fn encode_fact(&self, fact: &Self::Fact, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        match *fact {
+            SpawnTimerFact::Arm { id, due, mode } => {
+                out.push(1);
+                out.extend_from_slice(&id.to_le_bytes());
+                out.extend_from_slice(&due.to_le_bytes());
+                out.push(mode);
+            }
+            SpawnTimerFact::Cancel { id } => {
+                out.push(2);
+                out.extend_from_slice(&id.to_le_bytes());
+            }
+            SpawnTimerFact::SpawnTwo { a, b, due } => {
+                out.push(3);
+                out.extend_from_slice(&a.to_le_bytes());
+                out.extend_from_slice(&b.to_le_bytes());
+                out.extend_from_slice(&due.to_le_bytes());
+            }
+            SpawnTimerFact::SpawnOversized {
+                id,
+                due,
+                payload_len,
+            } => {
+                out.push(4);
+                out.extend_from_slice(&id.to_le_bytes());
+                out.extend_from_slice(&due.to_le_bytes());
+                out.extend_from_slice(&(payload_len as u32).to_le_bytes());
+            }
+            SpawnTimerFact::OneShotDone { id } => {
+                out.push(5);
+                out.extend_from_slice(&id.to_le_bytes());
+            }
+        }
+    }
+
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Self::Fact>, CodecError> {
+        let (&tag, rest) = bytes
+            .split_first()
+            .ok_or_else(|| CodecError::new("empty fact"))?;
+        match tag {
+            1 if rest.len() == 17 => Ok(DecodeOutcome::Value(SpawnTimerFact::Arm {
+                id: u64::from_le_bytes(rest[0..8].try_into().unwrap()),
+                due: u64::from_le_bytes(rest[8..16].try_into().unwrap()),
+                mode: rest[16],
+            })),
+            2 if rest.len() == 8 => Ok(DecodeOutcome::Value(SpawnTimerFact::Cancel {
+                id: u64::from_le_bytes(rest.try_into().unwrap()),
+            })),
+            3 if rest.len() == 24 => Ok(DecodeOutcome::Value(SpawnTimerFact::SpawnTwo {
+                a: u64::from_le_bytes(rest[0..8].try_into().unwrap()),
+                b: u64::from_le_bytes(rest[8..16].try_into().unwrap()),
+                due: u64::from_le_bytes(rest[16..24].try_into().unwrap()),
+            })),
+            4 if rest.len() == 20 => Ok(DecodeOutcome::Value(SpawnTimerFact::SpawnOversized {
+                id: u64::from_le_bytes(rest[0..8].try_into().unwrap()),
+                due: u64::from_le_bytes(rest[8..16].try_into().unwrap()),
+                payload_len: u32::from_le_bytes(rest[16..20].try_into().unwrap()) as usize,
+            })),
+            5 if rest.len() == 8 => Ok(DecodeOutcome::Value(SpawnTimerFact::OneShotDone {
+                id: u64::from_le_bytes(rest.try_into().unwrap()),
+            })),
+            _ => Err(CodecError::new("bad SpawnTimerFact")),
+        }
+    }
+
+    fn encode_reply(&self, reply: &usize, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        out.extend_from_slice(&(*reply as u64).to_le_bytes());
+    }
+
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<usize>, CodecError> {
+        if bytes.len() != 8 {
+            return Err(CodecError::new("bad reply"));
+        }
+        Ok(DecodeOutcome::Value(
+            u64::from_le_bytes(bytes.try_into().unwrap()) as usize,
+        ))
+    }
+}
+
+#[test]
+fn due_timer_refused_by_max_timers_stays_due_without_dropping_and_fires_once_room_opens() {
+    for with_tables in [false, true] {
+        let specs = if with_tables {
+            vec![zr_core::TableSpec::records(zr_core::TableId(1), "items").point_only()]
+        } else {
+            Vec::new()
+        };
+        let log = MemLog::new();
+        let cfg = EngineConfig {
+            max_timers: 2,
+            max_timer_bytes: 32,
+            timer_retry_ms: 50,
+            ..EngineConfig::default()
+        };
+        let mut e: Engine<SpawnTimerApp, u64, ()> = Engine::open(
+            Arc::new(SpawnTimerApp { specs }),
+            (),
+            Box::new(log.reopen()),
+            None,
+            cfg,
+        )
+        .unwrap();
+        e.set_time(Timestamp(1_000));
+
+        // Fill `max_timers = 2`: timer 1 (due 2_000, mode 1 spawns two timers) and
+        // timer 2 (due 9_000_000_000, parked far in the future).
+        e.command(
+            1,
+            &Caller::key(b"k1"),
+            None,
+            SpawnTimerCmd::Arm {
+                id: 1,
+                due: 2_000,
+                mode: 1,
+            },
+        );
+        e.command(
+            2,
+            &Caller::key(b"k2"),
+            None,
+            SpawnTimerCmd::Arm {
+                id: 2,
+                due: 9_000_000_000,
+                mode: 0,
+            },
+        );
+        let out = settle(&mut e);
+        assert_eq!(out.len(), 2);
+        assert_eq!(e.stats().timers, 2);
+
+        // Advance to `t = 2_000`: timer 1 is due, its plan needs 2 slots (1 replacement +
+        // 1 new = 3 > max_timers=2). It MUST stay due with `timers_dropped == 0`, enter
+        // backoff (`timer_retries == 1`), and NOT spin on subsequent ticks before backoff.
+        e.set_time(Timestamp(2_000));
+        settle_drop(&mut e);
+        let s = e.stats();
+        assert_eq!(
+            (
+                s.timers,
+                s.timers_fired,
+                s.timers_dropped,
+                s.timer_refusals,
+                s.timer_retries
+            ),
+            (2, 0, 0, 1, 1),
+            "with_tables={with_tables}: due timer at max_timers must stay due and not drop: {s:?}"
+        );
+        assert_eq!(
+            e.next_timer(),
+            Some(Timestamp(2_000 + 50_000_000)),
+            "with_tables={with_tables}: next_timer must reflect timer_retry_ms backoff"
+        );
+        // Repeated ticks before `timer_retry_ms` and without room opening must NOT spin.
+        e.set_time(Timestamp(3_000));
+        settle_drop(&mut e);
+        assert_eq!(e.stats().timer_refusals, 1);
+        assert_eq!(e.stats().timer_retries, 1);
+
+        // Cancelling timer 2 drops `timers.len()` below the floor (`1 < 2`), so timer 1
+        // fires IMMEDIATELY on the very next turn (even at `t = 4_000`, well before the
+        // 50 ms retry backoff expires!) and applies its facts!
+        e.set_time(Timestamp(4_000));
+        e.command(
+            3,
+            &Caller::key(b"k2"),
+            None,
+            SpawnTimerCmd::Cancel { id: 2 },
+        );
+        settle_drop(&mut e);
+        let s = e.stats();
+        assert_eq!(
+            (s.timers, s.timers_fired, s.timers_dropped),
+            (2, 1, 0),
+            "with_tables={with_tables}: timer 1 must fire as soon as timer 2 cancels: {s:?}"
+        );
+        e.query(4, &Caller::key(b"k1"), None, ());
+        let q = settle(&mut e);
+        assert!(matches!(&q[0].1, Outcome::Answer { answer, .. } if answer == &vec![1]));
+
+        // Head-of-line non-blocking check: cancel 1 & 101, then arm timer 10 (due 10_000,
+        // mode 1 spawns two) and timer 20 (due 10_000, mode 0 one-shot frees its slot).
+        // Even though timer 10 is ordered ahead of timer 20 (`(10_000, 10) < (10_000, 20)`),
+        // timer 10's count refusal must NOT block timer 20, and once timer 20 fires,
+        // timer 10 fires too!
+        e.command(
+            5,
+            &Caller::key(b"k1"),
+            None,
+            SpawnTimerCmd::Cancel { id: 1 },
+        );
+        e.command(
+            6,
+            &Caller::key(b"k1"),
+            None,
+            SpawnTimerCmd::Cancel { id: 101 },
+        );
+        settle_drop(&mut e);
+        assert_eq!(e.stats().timers, 0);
+
+        e.command(
+            7,
+            &Caller::key(b"k1"),
+            None,
+            SpawnTimerCmd::Arm {
+                id: 10,
+                due: 10_000,
+                mode: 1,
+            },
+        );
+        e.command(
+            8,
+            &Caller::key(b"k2"),
+            None,
+            SpawnTimerCmd::Arm {
+                id: 20,
+                due: 10_000,
+                mode: 0,
+            },
+        );
+        settle_drop(&mut e);
+        assert_eq!(e.stats().timers, 2);
+
+        e.set_time(Timestamp(10_000));
+        settle_drop(&mut e);
+        let s = e.stats();
+        assert_eq!(
+            (s.timers, s.timers_fired, s.timers_dropped),
+            (2, 3, 0),
+            "with_tables={with_tables}: timer 20 must fire past timer 10 and unblock timer 10: {s:?}"
+        );
+        e.query(9, &Caller::key(b"k1"), None, ());
+        let q = settle(&mut e);
+        assert!(matches!(&q[0].1, Outcome::Answer { answer, .. } if answer == &vec![1, 20, 10]));
+
+        // Contrast: a due timer whose plan exceeds `max_timer_bytes` (mode 2) IS permanently
+        // unwriteable and continues to be recorded as fired with no facts (`timers_dropped == 1`, D72).
+        e.command(
+            10,
+            &Caller::key(b"k1"),
+            None,
+            SpawnTimerCmd::Cancel { id: 10 },
+        );
+        e.command(
+            11,
+            &Caller::key(b"k1"),
+            None,
+            SpawnTimerCmd::Cancel { id: 110 },
+        );
+        e.command(
+            12,
+            &Caller::key(b"k1"),
+            None,
+            SpawnTimerCmd::Arm {
+                id: 30,
+                due: 20_000,
+                mode: 2,
+            },
+        );
+        settle_drop(&mut e);
+        e.set_time(Timestamp(20_000));
+        settle_drop(&mut e);
+        let s = e.stats();
+        assert_eq!(
+            (s.timers, s.timers_dropped),
+            (0, 1),
+            "with_tables={with_tables}: oversized timer bytes must still drop per D72: {s:?}"
+        );
+    }
+}

@@ -249,6 +249,7 @@ const CALLS: &[(&str, &str)] = &[
     ("reader", "error"),
     ("reader_factory", "nothing"),
     ("set_time", "nothing"),
+    ("note_idle", "nothing"),
     ("wait", "nothing"),
     ("watch_fd", "nothing"),
     ("set_wake", "nothing"),
@@ -422,6 +423,7 @@ fn every_later_call_is_refused<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)>
         zero_rs_engine::RunHistory::default(),
     );
     assert!(e.current_run().is_none());
+    e.note_idle();
     e.wait(Duration::ZERO);
     assert!(!e.watch_fd(None));
     assert!(!e.watch_fd(Some(0)));
