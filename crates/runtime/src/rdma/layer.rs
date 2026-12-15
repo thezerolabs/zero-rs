@@ -513,6 +513,7 @@ struct ActiveLayer {
     gates: Arc<PeerGates>,
     shared_peers: Arc<RwLock<BTreeMap<u16, Arc<PeerShared>>>>,
     rdma_peers: Arc<AtomicU64>,
+    poller_wakes: Arc<AtomicU64>,
     guard_go_sent: Arc<AtomicU64>,
     guard_stay_sent: Arc<AtomicU64>,
     cq_capacity: u32,
@@ -604,6 +605,13 @@ impl Layer {
     #[inline]
     pub(crate) fn no_reason(&self) -> NoReason {
         self.no_reason
+    }
+
+    #[inline]
+    pub(crate) fn poller_wakes(&self) -> u64 {
+        self.active
+            .as_ref()
+            .map_or(0, |a| a.poller_wakes.load(Ordering::Relaxed))
     }
 
     #[inline]
@@ -1222,6 +1230,7 @@ where
     let events = Arc::new(Mutex::new(EventQueue::default()));
     let stopped = Arc::new(AtomicBool::new(false));
     let rdma_peers = Arc::new(AtomicU64::new(0));
+    let poller_wakes = Arc::new(AtomicU64::new(0));
     let guard_go_sent = Arc::new(AtomicU64::new(0));
     let guard_stay_sent = Arc::new(AtomicU64::new(0));
     let final_stats = Arc::new(Mutex::new(None));
@@ -1233,6 +1242,7 @@ where
         stopped: Arc::clone(&stopped),
         shared_peers: Arc::clone(&shared_peers),
         rdma_peers: Arc::clone(&rdma_peers),
+        poller_wakes: Arc::clone(&poller_wakes),
         final_stats: Arc::clone(&final_stats),
         policy,
         guard: GuardRunner::new(
@@ -1289,6 +1299,7 @@ where
                 gates,
                 shared_peers,
                 rdma_peers,
+                poller_wakes,
                 guard_go_sent,
                 guard_stay_sent,
                 cq_capacity,
@@ -1315,6 +1326,7 @@ struct PollerCtx {
     stopped: Arc<AtomicBool>,
     shared_peers: Arc<RwLock<BTreeMap<u16, Arc<PeerShared>>>>,
     rdma_peers: Arc<AtomicU64>,
+    poller_wakes: Arc<AtomicU64>,
     final_stats: Arc<Mutex<Option<RdmaStats>>>,
     policy: WaitPolicy,
     guard: GuardRunner,
@@ -1331,6 +1343,7 @@ where
     let mut quiet_loops = 0u32;
 
     while !ctx.stopped.load(Ordering::Acquire) {
+        ctx.poller_wakes.fetch_add(1, Ordering::Relaxed);
         let mut made_progress = false;
         let ok = run_guarded(
             || {
