@@ -26,7 +26,7 @@
 //! level 0 reaches `l0_stop` runs, [`Back::ready`] returns `false` so the next
 //! commit that would freeze a table waits in [`Back::wait`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 use std::mem;
@@ -1571,6 +1571,178 @@ impl Back for RunBack {
     fn unit_bytes(&self) -> Option<usize> {
         Some(self.manifest.header.unit_bytes as usize)
     }
+
+    fn replace_all(
+        &mut self,
+        entries: &[(Vec<u8>, Vec<u8>)],
+        upto: Lsn,
+        mark: JournalMark,
+    ) -> Result<bool, BackError> {
+        if self.stopped {
+            return Err(StoreError::Io(io::Error::other(
+                "the sorted-run store stopped after a storage error and must be opened again",
+            ))
+            .into());
+        }
+        if self.flush.is_some() {
+            return Err(StoreError::Invalid(
+                "cannot replace sorted-run store while a table flush is owed".into(),
+            )
+            .into());
+        }
+        if let Some(merge) = self.merge.take() {
+            merge.cleanup_files(&*self.dir, None);
+        }
+
+        let mut sorted: BTreeMap<&[u8], &[u8]> = BTreeMap::new();
+        for (k, v) in entries {
+            sorted.insert(k.as_slice(), v.as_slice());
+        }
+
+        let run_cfg = self.run_config();
+        let write_buf_target = run_cfg.write_buffer_bytes as u64;
+        let mut written_runs: Vec<RunMeta> = Vec::new();
+        let mut writer: Option<RunWriter> = None;
+
+        let finish_one = |mut w: RunWriter,
+                          out: &mut Vec<RunMeta>,
+                          work_written: &mut u64|
+         -> Result<(), (u64, super::run::FinishError)> {
+            let run_id = w.run();
+            let flushed = w.flush_chunked(u64::MAX).map_err(|error| {
+                (
+                    run_id,
+                    super::run::FinishError {
+                        error,
+                        sync_or_rename: false,
+                    },
+                )
+            })?;
+            *work_written = work_written.saturating_add(flushed);
+            w.start_finish().map_err(|err| (run_id, err))?;
+            loop {
+                match w.step_finish(u64::MAX, true) {
+                    Ok(FinishStep::Paused(n)) => {
+                        *work_written = work_written.saturating_add(n);
+                    }
+                    Ok(FinishStep::Done { meta, written }) => {
+                        *work_written = work_written.saturating_add(written);
+                        out.push(meta);
+                        return Ok(());
+                    }
+                    Err(err) => return Err((run_id, err)),
+                }
+            }
+        };
+
+        for (key, val) in sorted {
+            if let Some(w_ref) = writer.as_ref()
+                && !w_ref.has_room_for(key.len(), Some(val.len()))
+            {
+                let w = writer.take().expect("checked Some");
+                if let Err((run_id, err)) =
+                    finish_one(w, &mut written_runs, &mut self.work_written_bytes)
+                {
+                    if err.sync_or_rename || !is_no_room(&err.error) {
+                        self.stopped = true;
+                    }
+                    let _ = remove_if_present(&*self.dir, &run_tmp_name(run_id));
+                    let _ = remove_if_present(&*self.dir, &run_file_name(run_id));
+                    remove_runs_best_effort(&*self.dir, &written_runs);
+                    return Err(BackError::Store(err.error));
+                }
+            }
+            if writer.is_none() {
+                let run_num = match alloc_next_run(&mut self.next_run) {
+                    Ok(n) => n,
+                    Err(err) => {
+                        remove_runs_best_effort(&*self.dir, &written_runs);
+                        return Err(BackError::Store(err));
+                    }
+                };
+                match RunWriter::create(Arc::clone(&self.dir), run_num, upto, upto, run_cfg) {
+                    Ok(w) => writer = Some(w),
+                    Err(err) => {
+                        if !is_no_room(&err) {
+                            self.stopped = true;
+                        }
+                        let _ = remove_if_present(&*self.dir, &run_tmp_name(run_num));
+                        remove_runs_best_effort(&*self.dir, &written_runs);
+                        return Err(BackError::Store(err));
+                    }
+                }
+            }
+            let w = writer.as_mut().expect("writer created");
+            if let Err(err) = w.push_deferred(key, Some(val)) {
+                let run_id = w.run();
+                drop(writer.take());
+                if !is_no_room(&err) {
+                    self.stopped = true;
+                }
+                let _ = remove_if_present(&*self.dir, &run_tmp_name(run_id));
+                remove_runs_best_effort(&*self.dir, &written_runs);
+                return Err(BackError::Store(err));
+            }
+            if w.pending_write_bytes() >= write_buf_target {
+                match w.flush_chunked(u64::MAX) {
+                    Ok(n) => {
+                        self.work_written_bytes = self.work_written_bytes.saturating_add(n);
+                    }
+                    Err(err) => {
+                        let run_id = w.run();
+                        drop(writer.take());
+                        if !is_no_room(&err) {
+                            self.stopped = true;
+                        }
+                        let _ = remove_if_present(&*self.dir, &run_tmp_name(run_id));
+                        remove_runs_best_effort(&*self.dir, &written_runs);
+                        return Err(BackError::Store(err));
+                    }
+                }
+            }
+        }
+
+        if let Some(w) = writer.take()
+            && let Err((run_id, err)) =
+                finish_one(w, &mut written_runs, &mut self.work_written_bytes)
+        {
+            if err.sync_or_rename || !is_no_room(&err.error) {
+                self.stopped = true;
+            }
+            let _ = remove_if_present(&*self.dir, &run_tmp_name(run_id));
+            let _ = remove_if_present(&*self.dir, &run_file_name(run_id));
+            remove_runs_best_effort(&*self.dir, &written_runs);
+            return Err(BackError::Store(err.error));
+        }
+
+        let generation = match self.manifest.header.generation.checked_add(1) {
+            Some(g) => g,
+            None => {
+                remove_runs_best_effort(&*self.dir, &written_runs);
+                return Err(StoreError::Full("manifest generations are exhausted".into()).into());
+            }
+        };
+        let mut new_manifest = self.manifest.clone();
+        new_manifest.header.generation = generation;
+        new_manifest.header.position = upto;
+        new_manifest.header.journal_epoch = mark.epoch;
+        new_manifest.header.journal_seq = mark.seq;
+        new_manifest.header.next_run = self.next_run;
+        new_manifest.identity = self.identity.clone();
+        new_manifest.runs.clear();
+        for meta in &written_runs {
+            new_manifest.runs.push(ManifestRun {
+                level: 1,
+                meta: meta.clone(),
+            });
+        }
+        new_manifest.canonical_sort_runs();
+
+        self.commit_manifest(new_manifest, &written_runs)?;
+        self.installs += 1;
+        self.picker = LevelPicker::new(self.settings.level_policy());
+        Ok(true)
+    }
 }
 
 /// Fault and pacing controller wrapping the real on-disk `RunBack` so the
@@ -2000,6 +2172,29 @@ impl Back for TestRunBack {
 
     fn unit_bytes(&self) -> Option<usize> {
         self.inner.unit_bytes()
+    }
+
+    fn replace_all(
+        &mut self,
+        entries: &[(Vec<u8>, Vec<u8>)],
+        upto: Lsn,
+        mark: JournalMark,
+    ) -> Result<bool, BackError> {
+        if self.stopped {
+            return Err(StoreError::Io(io::Error::other(
+                "the sorted-run store stopped after a storage error and must be opened again",
+            ))
+            .into());
+        }
+        let replaced = self.inner.replace_all(entries, upto, mark)?;
+        if replaced {
+            self.pending_bytes = None;
+            self.steps_left = 0;
+            self.reported_position = self.inner.position();
+            self.hooks.lock().position = self.reported_position.0;
+            self.refresh_version();
+        }
+        Ok(replaced)
     }
 }
 

@@ -393,6 +393,18 @@ pub(crate) trait Back: Send {
     fn unit_bytes(&self) -> Option<usize> {
         None
     }
+
+    /// Atomically replaces the entire durable contents of the back with
+    /// `entries` at `(upto, mark)` in one manifest generation when supported.
+    fn replace_all(
+        &mut self,
+        entries: &[(Vec<u8>, Vec<u8>)],
+        upto: Lsn,
+        mark: JournalMark,
+    ) -> Result<bool, BackError> {
+        let _ = (entries, upto, mark);
+        Ok(false)
+    }
 }
 
 /// A back as it was at one moment.

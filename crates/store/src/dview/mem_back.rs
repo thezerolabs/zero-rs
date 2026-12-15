@@ -602,6 +602,63 @@ impl Back for MemBack {
     fn is_stopped(&self) -> bool {
         self.stopped
     }
+
+    fn replace_all(
+        &mut self,
+        entries: &[(Vec<u8>, Vec<u8>)],
+        upto: Lsn,
+        mark: JournalMark,
+    ) -> Result<bool, BackError> {
+        self.refuse_stopped()?;
+        if self.pending.is_some() {
+            return Err(StoreError::Invalid(
+                "the back was asked to replace its contents while it owes a set of changes".into(),
+            )
+            .into());
+        }
+        let mut durable = self.disk.lock();
+        durable.damage(None, FoundBy::Step)?;
+        if let Some(kept) = durable.failing.take() {
+            if kept {
+                let mut next = Entries::new();
+                let mut bytes = 0u64;
+                for (k, v) in entries {
+                    let prev = next.insert(k.clone(), v.clone());
+                    if let Some(old) = prev {
+                        bytes = bytes.saturating_sub(super::table::entry_size(k.len(), old.len()));
+                    }
+                    bytes = bytes.saturating_add(super::table::entry_size(k.len(), v.len()));
+                }
+                durable.entries = Arc::new(next);
+                durable.bytes = bytes;
+                durable.position = upto;
+                durable.mark = mark.to_bytes();
+            }
+            self.stopped = true;
+            return Err(StoreError::Io(std::io::Error::other(
+                "a sync of the back kept in memory was made to fail",
+            ))
+            .into());
+        }
+        let mut next = Entries::new();
+        let mut bytes = 0u64;
+        for (k, v) in entries {
+            let prev = next.insert(k.clone(), v.clone());
+            if let Some(old) = prev {
+                bytes = bytes.saturating_sub(super::table::entry_size(k.len(), old.len()));
+            }
+            bytes = bytes.saturating_add(super::table::entry_size(k.len(), v.len()));
+        }
+        durable.entries = Arc::new(next);
+        durable.bytes = bytes;
+        durable.position = upto;
+        durable.mark = mark.to_bytes();
+        self.version = MemBack::durable_version(&self.disk, &durable);
+        self.position = (upto, mark);
+        drop(durable);
+        self.installs += 1;
+        Ok(true)
+    }
 }
 
 /// What a back kept in memory held durably at one moment.
