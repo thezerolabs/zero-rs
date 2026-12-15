@@ -9,13 +9,13 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Metric | Count |
 |---|---:|
 | Published crates | 32 |
-| Externally visible public items | 3060 |
-| Public `enum` types | 374 |
+| Externally visible public items | 3062 |
+| Public `enum` types | 375 |
 | Public `struct` types with public fields | 636 |
 | Decisions — `non_exhaustive` (enums & public-field structs) | 159 |
 | Decisions — `private-constructor` (public-field structs) | 6 |
-| Decisions — `frozen` (enums & public-field structs) | 845 |
-| Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 439 |
+| Decisions — `frozen` (enums & public-field structs) | 846 |
+| Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 440 |
 
 ## Stability Rules
 
@@ -654,7 +654,7 @@ Source root: `crates/core/src/lib.rs` (181 public items).
 
 ## `zero-rs-engine`
 
-Source root: `crates/engine/src/lib.rs` (71 public items).
+Source root: `crates/engine/src/lib.rs` (72 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -673,6 +673,7 @@ Source root: `crates/engine/src/lib.rs` (71 public items).
 | `CommittedDelta` | struct | frozen | fixed value struct (9 pub fields) |
 | `Core` | struct | opaque | opaque struct (private fields) |
 | `DEFAULT_SPILL_THRESHOLD_BYTES` | const | — | constant |
+| `DecryptOutcome` | enum | frozen | fixed enum (2 variants) |
 | `Delivery` | enum | frozen | fixed enum (3 variants) |
 | `Durability` | enum | frozen | fixed enum (2 variants) |
 | `Engine` | struct | opaque | opaque struct (private fields) |
@@ -688,15 +689,15 @@ Source root: `crates/engine/src/lib.rs` (71 public items).
 | `MemberStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (7 pub fields) |
 | `MissingBlob` | struct | frozen | fixed value struct (3 pub fields) |
 | `NoopDecryptor` | struct | unit | unit struct |
-| `ObserverCatchUp` | trait | — | trait (2 required, 1 default) |
-| `ObserverEvent` | enum | frozen | fixed enum (2 variants) |
+| `ObserverCatchUp` | trait | — | trait (2 required, 3 default) |
+| `ObserverEvent` | enum | frozen | fixed enum (3 variants) |
 | `ObserverReceiver` | struct | opaque | opaque struct (private fields) |
 | `ObserverSender` | struct | opaque | opaque struct (private fields) |
 | `ObserverTapStats` | struct | frozen | stats/report struct (9 pub fields); read via field access |
 | `Outcome` | enum | non_exhaustive | `#[non_exhaustive]` enum (13 variants) |
 | `PENDING_ERASURES_FILE` | const | — | constant |
 | `POISONED` | const | — | constant |
-| `PayloadDecryptor` | trait | — | trait (1 required, 0 default) |
+| `PayloadDecryptor` | trait | — | trait (1 required, 1 default) |
 | `PendingErasures` | struct | opaque | opaque struct (private fields) |
 | `RECENT_MISSING` | const | — | constant |
 | `Replica` | struct | opaque | opaque struct (private fields) |
@@ -1382,7 +1383,7 @@ Source root: `protocols/mqtt/src/lib.rs` (24 public items).
 
 ## `zero-rs-runtime`
 
-Source root: `crates/runtime/src/lib.rs` (381 public items).
+Source root: `crates/runtime/src/lib.rs` (382 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -1502,8 +1503,9 @@ Source root: `crates/runtime/src/lib.rs` (381 public items).
 | `NowAdmission` | enum | frozen | fixed enum (2 variants) |
 | `ObserverCatchUpDriver` | struct | opaque | opaque struct (private fields) |
 | `ObserverConfig` | struct | frozen | config/options struct (4 pub fields); construct via `Default`/`new` |
-| `ObserverDrainStats` | struct | frozen | stats/report struct (5 pub fields); read via field access |
-| `ObserverStepOutcome` | enum | frozen | fixed enum (4 variants) |
+| `ObserverCursorPin` | struct | opaque | opaque struct (private fields) |
+| `ObserverDrainStats` | struct | frozen | stats/report struct (7 pub fields); read via field access |
+| `ObserverStepOutcome` | enum | frozen | fixed enum (6 variants) |
 | `ObserverWorker` | struct | opaque | opaque struct (private fields) |
 | `Origin` | struct | non_exhaustive | `#[non_exhaustive]` struct (3 pub fields) |
 | `OwnedIngressPermit` | struct | opaque | opaque struct (private fields) |
@@ -1547,7 +1549,7 @@ Source root: `crates/runtime/src/lib.rs` (381 public items).
 | `RunBook` | struct | frozen | fixed value struct (2 pub fields) |
 | `RunEntry` | struct | frozen | fixed value struct (2 pub fields) |
 | `Runtime` | struct | opaque | opaque struct (private fields) |
-| `RuntimeConfig` | struct | frozen | config/options struct (58 pub fields); construct via `Default`/`new` |
+| `RuntimeConfig` | struct | frozen | config/options struct (59 pub fields); construct via `Default`/`new` |
 | `RuntimeError` | enum | frozen | error enum (10 variants) |
 | `RuntimeErrorCode` | enum | frozen | fixed enum (10 variants) |
 | `RuntimeErrorRow` | struct | frozen | fixed value struct (4 pub fields) |

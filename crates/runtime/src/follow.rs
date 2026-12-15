@@ -1097,6 +1097,23 @@ impl FollowerLagTable {
         self.can_measure_bytes
     }
 
+    /// Returns `(reader.last(), held_bytes(from))` under the lag reader lock.
+    pub(crate) fn held_bytes(&self, from: Lsn) -> (Lsn, Option<u64>) {
+        let reader = self
+            .reader
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let last = reader.last();
+        let bytes = if !self.can_measure_bytes {
+            None
+        } else if from > last {
+            Some(0)
+        } else {
+            reader.held_bytes(from)
+        };
+        (last, bytes)
+    }
+
     /// Marks every slot inactive when a partition's followers are given up so
     /// snapshots stop reporting stale active follower lag.
     pub(crate) fn deactivate_all(&self) {
@@ -1665,6 +1682,9 @@ pub(crate) struct PartFollowers<A: App> {
     /// reader, present when `Builder::erase_key_store` is configured on a
     /// single-node runtime.
     pub(crate) erasure_gate: Option<(crate::erasure::RuntimeErasureGate, Box<dyn LogReader>)>,
+    /// Observer cursor pins dropped after passing `observer_pin_bytes` or log
+    /// retention, keyed by pin slot id.
+    dropped_observer_pins: BTreeMap<u64, Lsn>,
 }
 
 impl<A: App> PartFollowers<A> {
@@ -1707,6 +1727,7 @@ impl<A: App> PartFollowers<A> {
             initial_snapshot: Lsn::ZERO,
             view_meta: Vec::new(),
             erasure_gate: None,
+            dropped_observer_pins: BTreeMap::new(),
         }
     }
 
@@ -3136,6 +3157,87 @@ impl<A: App> PartFollowers<A> {
         min_pin
     }
 
+    /// Evaluates active registered observer cursor pins against `first` and
+    /// `RuntimeConfig::observer_pin_bytes`, recording any dropped observer pin
+    /// in `view_pins_dropped` and `view_pin_notes` under `"observer"`.
+    fn eval_observer_pins(&mut self, shared: &Shared<A>, first: Lsn) -> Lsn {
+        let active: Vec<(u64, Lsn)> = {
+            let mut pins = shared.parts[self.partition as usize]
+                .observer_pins
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut out = Vec::with_capacity(pins.len());
+            pins.retain(|weak| match weak.upgrade() {
+                Some(slot) => {
+                    out.push((slot.id(), Lsn(slot.cursor())));
+                    true
+                }
+                None => false,
+            });
+            out
+        };
+        let had_dropped = !self.dropped_observer_pins.is_empty();
+        self.dropped_observer_pins
+            .retain(|id, _| active.iter().any(|(aid, _)| aid == id));
+        if active.is_empty() {
+            if had_dropped {
+                self.set_pin_note(shared, "observer", None);
+            }
+            return Lsn(u64::MAX);
+        }
+        let limit_bytes = shared.cfg.observer_pin_bytes;
+        if limit_bytes == 0 {
+            if had_dropped && self.dropped_observer_pins.is_empty() {
+                self.set_pin_note(shared, "observer", None);
+            }
+            return Lsn(u64::MAX);
+        }
+        let mut min_pin = Lsn(u64::MAX);
+        let mut cleared_any = had_dropped && self.dropped_observer_pins.is_empty();
+        for (id, pin) in active {
+            if self
+                .dropped_observer_pins
+                .get(&id)
+                .is_some_and(|&dropped| pin <= dropped)
+            {
+                continue;
+            }
+            if self.dropped_observer_pins.remove(&id).is_some() {
+                cleared_any = true;
+            }
+            let from = Lsn(pin.0.saturating_add(1));
+            let mut drop_why: Option<String> = None;
+            if from < first {
+                drop_why = Some(format!("the log now starts at {first}, past {from}"));
+            } else if let Some(lag) = &self.lag {
+                let (last, held_opt) = lag.held_bytes(from);
+                if from <= last
+                    && let Some(held) = held_opt
+                    && held > limit_bytes
+                {
+                    drop_why = Some(format!(
+                        "held log bytes ({held}) passed observer_pin_bytes ({limit_bytes})"
+                    ));
+                }
+            }
+            if let Some(why) = drop_why {
+                self.dropped_observer_pins.insert(id, pin);
+                shared.view_pins_dropped.fetch_add(1, Ordering::Relaxed);
+                self.set_pin_note(
+                    shared,
+                    "observer",
+                    Some(format!("observer at {pin} no longer pins the log: {why}")),
+                );
+            } else {
+                min_pin = min_pin.min(pin);
+            }
+        }
+        if cleared_any && self.dropped_observer_pins.is_empty() {
+            self.set_pin_note(shared, "observer", None);
+        }
+        min_pin
+    }
+
     /// Lets the log drop what no follower needs any more.
     fn release(&mut self, shared: &Shared<A>) {
         if self.left_at_shutdown(shared) {
@@ -3153,7 +3255,9 @@ impl<A: App> PartFollowers<A> {
             .or_else(|| self.replica.as_ref().and_then(Replica::first))
             .or_else(|| self.disk_standby.as_ref().and_then(DiskStandby::first))
             .unwrap_or(Lsn::ZERO);
-        let min_pin = self.eval_view_pins(shared, first);
+        let min_pin = self
+            .eval_view_pins(shared, first)
+            .min(self.eval_observer_pins(shared, first));
         let out_of_service = &self.out_of_service;
         let others = self
             .others
