@@ -330,9 +330,9 @@ pub use format::LogSecret;
 pub use reader::{BatchInfo, WalReader};
 pub use superblock::{
     CopyStatus, GROUP_AREA_MAX, SUPERBLOCK_MARK_NAME, SUPERBLOCK_NAME, SUPERBLOCK_TWIN_NAME,
-    StoreKind, Superblock, SuperblockReport, SuperblockState, SuperblockWireVersions,
-    mark_superblock_recovering, read_superblock_segment_secret, read_superblock_wire_versions,
-    verify_superblock,
+    StoreKind, Superblock, SuperblockReadOnlyFence, SuperblockReport, SuperblockState,
+    SuperblockWireVersions, mark_superblock_recovering, read_superblock_segment_secret,
+    read_superblock_wire_versions, verify_superblock,
 };
 pub use verify::{
     CopiedSegment, SegmentSummary, WalFinding, WalReport, drop_prepared_above_gap,

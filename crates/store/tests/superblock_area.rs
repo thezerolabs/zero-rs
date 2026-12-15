@@ -82,6 +82,7 @@ fn state(view: u64, commit: u64, commit_hash: u64, base: u64, base_hash: u64) ->
         q_rec: 0,
         incarnation: 0,
         incarnation_at: 0,
+        read_only_fence: Default::default(),
     }
 }
 

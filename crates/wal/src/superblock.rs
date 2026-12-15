@@ -71,6 +71,17 @@ const SEGMENT_SECRET_MAGIC: [u8; 4] = *b"ZRSS";
 /// Byte length of that record: 4-byte magic, the `u64` secret and a 4-byte
 /// CRC-32C of the twelve bytes before it.
 const SEGMENT_SECRET_LEN: usize = 16;
+/// Where the persisted read-only fence record lies in the carried area
+/// (bytes 2352..2376 of a copy, D-041-12), after the reserved give-up record
+/// at 2208..2352.
+const READ_ONLY_FENCE_AT: usize = 2352 - CARRIED_AT;
+/// Magic prefix marking persisted [`SuperblockReadOnlyFence`] inside the
+/// superblock's carried extension area (`bytes 2352..2376`).
+const READ_ONLY_FENCE_MAGIC: [u8; 4] = *b"ZRRF";
+/// Byte length of the encoded [`SuperblockReadOnlyFence`] record:
+/// 4-byte magic (`*b"ZRRF"`), 1-byte `flags` (`bit 0 = fenced`), 7 zero bytes,
+/// `u64` `current_epoch` LE, and 4-byte CRC-32C LE.
+const READ_ONLY_FENCE_LEN: usize = 24;
 /// The units a file of formats 1 to 3 was laid out on: its second copy
 /// starts at half its length, a power of two in this range.
 const OLD_UNITS: std::ops::RangeInclusive<u64> = 512..=65_536;
@@ -151,6 +162,70 @@ impl Default for SuperblockWireVersions {
     }
 }
 
+/// Persisted cluster-wide monotonic epoch-gated read-only write fence stored
+/// in the Format 4 superblock carried area (`bytes 2352..2376`, magic `ZRRF`).
+///
+/// When absent (such as in pre-existing Format 4 superblocks or freshly
+/// formatted unfenced superblocks at epoch `0`), [`SuperblockState::read_only_fence`]
+/// decodes as [`Self::DEFAULT`] (`current_epoch = 0`, `fenced = false`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SuperblockReadOnlyFence {
+    /// Highest monotonic fence/unfence or membership epoch persisted on disk.
+    pub current_epoch: u64,
+    /// Whether the cluster cell is currently hard-fenced read-only at `current_epoch`.
+    pub fenced: bool,
+}
+
+impl SuperblockReadOnlyFence {
+    /// Default unfenced state at epoch `0`.
+    pub const DEFAULT: SuperblockReadOnlyFence = SuperblockReadOnlyFence {
+        current_epoch: 0,
+        fenced: false,
+    };
+
+    /// Constructs a [`SuperblockReadOnlyFence`] state.
+    pub const fn new(current_epoch: u64, fenced: bool) -> SuperblockReadOnlyFence {
+        SuperblockReadOnlyFence {
+            current_epoch,
+            fenced,
+        }
+    }
+
+    /// Encodes this record into `carried[304..328]` (`bytes 2352..2376` of the
+    /// Format 4 superblock copy).
+    pub fn encode_into_carried(self, carried: &mut [u8]) {
+        assert!(
+            carried.len() >= READ_ONLY_FENCE_AT + READ_ONLY_FENCE_LEN,
+            "carried buffer too small for read-only fence"
+        );
+        let rec = &mut carried[READ_ONLY_FENCE_AT..READ_ONLY_FENCE_AT + READ_ONLY_FENCE_LEN];
+        rec[0..4].copy_from_slice(&READ_ONLY_FENCE_MAGIC);
+        rec[4] = u8::from(self.fenced);
+        rec[5..12].fill(0);
+        rec[12..20].copy_from_slice(&self.current_epoch.to_le_bytes());
+        let crc = crc32c(&rec[0..20]);
+        rec[20..24].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    /// Decodes a persisted read-only fence record from a superblock carried
+    /// buffer (`carried[304..328]`), returning `None` when no valid `ZRRF`
+    /// record is present.
+    pub fn decode_from_carried(carried: &[u8]) -> Option<SuperblockReadOnlyFence> {
+        let rec = carried.get(READ_ONLY_FENCE_AT..READ_ONLY_FENCE_AT + READ_ONLY_FENCE_LEN)?;
+        if rec[0..4] != READ_ONLY_FENCE_MAGIC
+            || (rec[4] & !1) != 0
+            || rec[5..12] != [0u8; 7]
+            || crc32c(&rec[0..20]) != u32_at(rec, 20)
+        {
+            return None;
+        }
+        Some(SuperblockReadOnlyFence {
+            current_epoch: u64_at(rec, 12),
+            fenced: (rec[4] & 1) != 0,
+        })
+    }
+}
+
 /// Writes the record of `secret`, the secret of a replica's log in
 /// segments, into a carried area.
 fn encode_segment_secret(secret: LogSecret, carried: &mut [u8]) {
@@ -224,6 +299,9 @@ pub struct SuperblockState {
     /// Wall-clock decision time of `incarnation` in milliseconds since the
     /// Unix epoch (`bytes 88..96`). Must be `0` when `incarnation` is `0`.
     pub incarnation_at: u64,
+    /// Persisted cluster-wide monotonic epoch-gated read-only write fence
+    /// (`bytes 2352..2376` in the carried extension area, magic `ZRRF`).
+    pub read_only_fence: SuperblockReadOnlyFence,
 }
 
 impl SuperblockState {
@@ -351,6 +429,7 @@ struct Taken {
 
 fn decode(b: &[u8]) -> Taken {
     let len = u32_at(b, AREA_LEN_AT) as usize;
+    let carried_slice = &b[CARRIED_AT..CRC_AT];
     Taken {
         generation: u64_at(b, 8),
         state: SuperblockState {
@@ -367,13 +446,15 @@ fn decode(b: &[u8]) -> Taken {
             q_rec: b[30],
             incarnation: u32_at(b, INCARNATION_AT),
             incarnation_at: u64_at(b, INCARNATION_TIME_AT),
+            read_only_fence: SuperblockReadOnlyFence::decode_from_carried(carried_slice)
+                .unwrap_or_default(),
         },
         store: if b[28] == 1 {
             StoreKind::Segments
         } else {
             StoreKind::BatchFiles
         },
-        carried: b[CARRIED_AT..CRC_AT].to_vec(),
+        carried: carried_slice.to_vec(),
         area: b[AREA_AT..AREA_AT + len].to_vec(),
     }
 }
@@ -953,7 +1034,10 @@ impl Superblock {
                 dir.remove(name)?;
             }
         }
-        let carried = vec![0u8; CARRIED_LEN];
+        let mut carried = vec![0u8; CARRIED_LEN];
+        if state.read_only_fence != SuperblockReadOnlyFence::DEFAULT {
+            state.read_only_fence.encode_into_carried(&mut carried);
+        }
         let mut twin = dir.create(SUPERBLOCK_TWIN_NAME)?;
         twin.write_at(0, &encode(1, state, store, &carried, &[], len))?;
         twin.sync()?;
@@ -1404,14 +1488,24 @@ impl Superblock {
                 ),
             ));
         }
-        let next_carried =
-            (self.next_wire_versions.is_some() || self.next_segment_secret.is_some()).then(|| {
+        let fence_in_carried = SuperblockReadOnlyFence::decode_from_carried(&self.inner.carried);
+        let need_fence_carried = match fence_in_carried {
+            Some(existing) => existing != state.read_only_fence,
+            None => state.read_only_fence != SuperblockReadOnlyFence::DEFAULT,
+        };
+        let next_carried = (self.next_wire_versions.is_some()
+            || self.next_segment_secret.is_some()
+            || need_fence_carried)
+            .then(|| {
                 let mut c = self.inner.carried.clone();
                 if let Some(wv) = self.next_wire_versions {
                     wv.encode_into_carried(&mut c);
                 }
                 if let Some(secret) = self.next_segment_secret {
                     encode_segment_secret(secret, &mut c);
+                }
+                if need_fence_carried {
+                    state.read_only_fence.encode_into_carried(&mut c);
                 }
                 c
             });
@@ -1915,6 +2009,7 @@ pub fn mark_superblock_recovering(
         q_rec: 0,
         incarnation: 0,
         incarnation_at: 0,
+        read_only_fence: prev.read_only_fence,
     };
     sb.write(&next)?;
     dir.sync()?;
@@ -1977,6 +2072,7 @@ mod tests {
             q_rec: 3,
             incarnation: 5,
             incarnation_at: 1_700_000_123_456,
+            read_only_fence: SuperblockReadOnlyFence::DEFAULT,
         };
         // The carried area set, and a group area of the greatest length.
         let carried: Vec<u8> = (0..CARRIED_LEN).map(|i| i as u8 ^ 0x5a).collect();
@@ -2008,6 +2104,7 @@ mod tests {
                 q_rec,
                 incarnation: 0,
                 incarnation_at: 0,
+                read_only_fence: SuperblockReadOnlyFence::DEFAULT,
             };
             assert!(check_exposure(&state).is_ok());
             let b = encode(2, &state, StoreKind::BatchFiles, &carried, &[], COPY);
@@ -2054,6 +2151,7 @@ mod tests {
                 q_rec: 0,
                 incarnation,
                 incarnation_at,
+                read_only_fence: SuperblockReadOnlyFence::DEFAULT,
             };
             assert!(check_exposure(&state).is_ok());
             let b = encode(2, &state, StoreKind::BatchFiles, &carried, &[], COPY);
@@ -2203,8 +2301,13 @@ mod tests {
         sb.set_segment_secret(secret);
         let versions = SuperblockWireVersions::new(1, 2).unwrap();
         sb.write_wire_versions(versions).unwrap();
+        let fence = SuperblockReadOnlyFence::new(5, true);
+        let fenced_state = SuperblockState {
+            read_only_fence: fence,
+            ..state
+        };
         let area = vec![0x5a; GROUP_AREA_MAX];
-        sb.begin_write(&state, Some(&area)).unwrap();
+        sb.begin_write(&fenced_state, Some(&area)).unwrap();
         while sb.write_step().unwrap().is_none() {}
         drop(sb);
         for name in NAMES {
@@ -2222,10 +2325,17 @@ mod tests {
                 "{name}"
             );
             assert_eq!(&b[2192..2196], b"ZRSS", "{name}");
-            // The place of the give-up record, and the rest, hold nothing.
+            // The place of the give-up record (2208..2352) holds zeros.
+            assert!(b[2208..2352].iter().all(|&x| x == 0), "{name}: 2208..2352");
+            assert_eq!(&b[2352..2356], b"ZRRF", "{name}");
+            assert_eq!(
+                SuperblockReadOnlyFence::decode_from_carried(&b[CARRIED_AT..CRC_AT]),
+                Some(fence),
+                "{name}"
+            );
             assert!(
-                b[2208..CRC_AT].iter().all(|&x| x == 0),
-                "{name}: 2208..4092"
+                b[2376..CRC_AT].iter().all(|&x| x == 0),
+                "{name}: 2376..4092"
             );
             assert!(
                 b[AREA_AT..AREA_AT + area.len()] == area[..],

@@ -23,8 +23,8 @@ use zr_cluster::{
     BlobMembers, BlobMessage, BlobName, BlobOp, BlobOpId, BlobOutput, BlobRead, BlobStart,
     BlobStat as ClusterBlobStat, BlobWholeQuestion, Bounded, ChangeAccepted, ChangeError, Config,
     DEFAULT_CHANGE_HOLD, DiskDone, DiskOp, GroupArea, GroupRecord, MAX_REPLICAS,
-    Member as ClusterMember, MemberChange, MemberRole, Members, Message, OpenReader, ReadPoint,
-    Replica, Role, TransferError, TransferStatus, Versions, draw_stint,
+    Member as ClusterMember, MemberChange, MemberRole, Members, Message, OpenReader, ReadOnlyFence,
+    ReadPoint, Replica, Role, TransferError, TransferStatus, Versions, draw_stint,
 };
 use zr_core::{
     App, BlobRef, BlobStat, BlobStore, IdemKey, Lsn, Nanos, Refusal, RefusalCode, StoreError,
@@ -553,6 +553,8 @@ enum ReqKind {
     LedgerQuery,
     InboxDeliver { mailbox: Vec<u8>, blob: BlobRef },
     InboxQuery,
+    AppCommand,
+    AppQuery,
 }
 
 /// Pending upload tracked for Rule R1 and end-to-end blob integrity checks.
@@ -1175,6 +1177,118 @@ impl ShippedClusterWorld<Inbox> {
 }
 
 impl<A: App> ShippedClusterWorld<A> {
+    /// Creates a deterministic simulated cluster serving an arbitrary [`App`]
+    /// through the shipped `MemberDriver`.
+    pub fn with_app(app: A, cfg: ShippedClusterConfig) -> Self {
+        Self::new_inner(Arc::new(app), cfg, None)
+    }
+
+    /// Submits an application command to `slot`, returning its tracking token.
+    pub fn submit_command(
+        &mut self,
+        slot: usize,
+        key: &[u8],
+        idem: Option<IdemKey>,
+        command: A::Command,
+    ) -> Option<u64> {
+        let token = self.alloc_token();
+        let node = self.nodes.get_mut(slot)?;
+        let running = node.running.as_mut()?;
+        let caller = Caller::key(key);
+        running
+            .driver
+            .member_mut()
+            .command(token, &caller, idem, command);
+        self.pending_reqs.insert(
+            token,
+            PendingReq {
+                idem,
+                kind: ReqKind::AppCommand,
+            },
+        );
+        self.drive_node_after(slot);
+        Some(token)
+    }
+
+    /// Submits an application query to `slot`, returning its tracking token.
+    pub fn submit_query(&mut self, slot: usize, key: &[u8], query: A::Query) -> Option<u64> {
+        let token = self.alloc_token();
+        let node = self.nodes.get_mut(slot)?;
+        let clock_now = node.clock.now();
+        let running = node.running.as_mut()?;
+        let caller = Caller::key(key);
+        let (replica, member, out) = running.driver.parts_mut();
+        member.query(replica, clock_now, token, &caller, None, query, out);
+        self.pending_reqs.insert(
+            token,
+            PendingReq {
+                idem: None,
+                kind: ReqKind::AppQuery,
+            },
+        );
+        self.drive_node_after(slot);
+        Some(token)
+    }
+
+    /// Borrows `slot`'s standby application state, if running.
+    pub fn standby_state(&self, slot: usize) -> Option<&A::State> {
+        self.nodes
+            .get(slot)?
+            .running
+            .as_ref()
+            .map(|r| r.standby.core().state())
+    }
+
+    /// Returns `slot`'s committed [`ReadOnlyFence`] state, if running.
+    pub fn replica_fence(&self, slot: usize) -> Option<&ReadOnlyFence> {
+        self.replica(slot).map(Replica::read_only_fence)
+    }
+
+    /// Submits a cluster-wide read-only write fence at `fence_epoch` on `slot`.
+    pub fn fence_read_only(&mut self, slot: usize, fence_epoch: u64) -> Result<Lsn, Refusal> {
+        let Some(node) = self.nodes.get_mut(slot) else {
+            return Err(Refusal::not_leader(None, "unknown node slot"));
+        };
+        let Some(running) = node.running.as_mut() else {
+            return Err(Refusal::new(RefusalCode::Stopped, "node is down"));
+        };
+        let (replica, member, out) = running.driver.parts_mut();
+        let res = member.fence_read_only(replica, fence_epoch, out);
+        self.drive_node_after(slot);
+        res
+    }
+
+    /// Submits a cluster-wide unfence at strictly higher `new_epoch` on `slot`.
+    pub fn unfence_read_only(&mut self, slot: usize, new_epoch: u64) -> Result<Lsn, Refusal> {
+        let Some(node) = self.nodes.get_mut(slot) else {
+            return Err(Refusal::not_leader(None, "unknown node slot"));
+        };
+        let Some(running) = node.running.as_mut() else {
+            return Err(Refusal::new(RefusalCode::Stopped, "node is down"));
+        };
+        let (replica, member, out) = running.driver.parts_mut();
+        let res = member.unfence_read_only(replica, new_epoch, out);
+        self.drive_node_after(slot);
+        res
+    }
+
+    /// Crashes `slot` (dropping all in-memory state and unsynced writes) and
+    /// immediately boots it again from its [`SimDisk`].
+    pub fn restart_node(&mut self, slot: usize) {
+        if slot >= self.nodes.len() {
+            return;
+        }
+        if self.nodes[slot].running.is_some() {
+            self.nodes[slot].links.stop();
+            self.nodes[slot].running = None;
+            self.nodes[slot].disk.crash();
+            self.net.drop_in_flight_for(slot as u16);
+            self.report.crashes += 1;
+        }
+        self.nodes[slot].restart_at = None;
+        self.boot_node(slot, true);
+    }
+
     fn new_inner(
         app: Arc<A>,
         cfg: ShippedClusterConfig,
@@ -1467,7 +1581,7 @@ impl<A: App> ShippedClusterWorld<A> {
         }
         let rcfg = self.replica_config(node_id);
         let mut out = Vec::new();
-        let replica = match Replica::new_with_incarnations(
+        let mut replica = match Replica::new_with_incarnations(
             rcfg,
             boot,
             &boot_incarnations,
@@ -1483,6 +1597,14 @@ impl<A: App> ShippedClusterWorld<A> {
                 return;
             }
         };
+        for (first, frame_res) in disk.undisturbed(|| batches_on(&disk, self.cfg.store)) {
+            if first > replica.base().0
+                && first <= replica.head().0
+                && let Ok(frame) = frame_res
+            {
+                replica.note_boot_batch(first, &frame, &mut out);
+            }
+        }
 
         let open = store.opener();
         let point = ReadPoint::new();
@@ -2350,9 +2472,13 @@ impl<A: App> ShippedClusterWorld<A> {
                 running.installed_seen = installed_count;
                 running.restarted_installed = running.last_installed;
                 let c = running.standby.core();
+                let f = c.read_only_fence().clone();
                 running
                     .driver
                     .note_time(c.applied(), c.at(), c.incarnations());
+                let (rep, rep_out) = running.driver.replica_and_out_mut();
+                rep.restore_read_only_fence(f.current_epoch(), f.is_fenced(), rep_out);
+                need_after = true;
             }
             if running.standby.core().applied() < base {
                 need_peer_snapshot = true;
@@ -3882,6 +4008,7 @@ fn fresh_superblock(cluster_id: u64, partition: u32) -> SuperblockState {
         q_rec: 0,
         incarnation: 0,
         incarnation_at: 0,
+        read_only_fence: Default::default(),
     }
 }
 

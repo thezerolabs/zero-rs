@@ -7,8 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use zr_base::crc32c;
+use zr_cluster::ReadOnlyFence;
 use zr_core::record::{
-    IncarnationBody, RecordView, SYSTEM_KEY_MAX, SystemBody, VarRefusal, put_var, read_var,
+    IncarnationBody, RecordView, SYSTEM_KEY_MAX, SYSTEM_KIND_READ_ONLY_FENCE, SystemBody,
+    VarRefusal, decode_read_only_fence_key, put_var, read_var,
 };
 use zr_core::{
     App, ApplyCtx, CodecCtx, CodecError, DecodeOutcome, IdemKey, Lsn, PartitionId, PartitionRule,
@@ -88,6 +90,9 @@ pub struct Core<A: App> {
     pub(crate) at: Timestamp,
     /// The entries of the system records applied.
     pub(crate) system: SystemTable,
+    /// Cluster-wide monotonic epoch-gated read-only write fence reconstructed
+    /// from [`SYSTEM_KIND_READ_ONLY_FENCE`] system records.
+    pub(crate) read_only_fence: ReadOnlyFence,
     /// Closed incarnations in order: `(incarnation, boundary, decided_at_ms)`.
     /// Entry `j` is closed by the incarnation entry `j + 1` placed after
     /// `boundary` at `decided_at_ms` milliseconds since the Unix epoch.
@@ -183,6 +188,7 @@ impl<A: App> Core<A> {
             applied: Lsn::ZERO,
             at: Timestamp(0),
             system: SystemTable::default(),
+            read_only_fence: ReadOnlyFence::new(),
             incarnations: Vec::new(),
             pending_erasures: PendingErasures::new(),
             erased_replies: BTreeMap::new(),
@@ -336,6 +342,33 @@ impl<A: App> Core<A> {
     /// The [`PartitionRule`] configured on this partition core.
     pub fn partition_rule(&self) -> PartitionRule {
         self.partition_rule
+    }
+
+    /// Cluster-wide monotonic epoch-gated read-only write fence state applied
+    /// on this partition core.
+    pub fn read_only_fence(&self) -> &ReadOnlyFence {
+        &self.read_only_fence
+    }
+
+    /// Monotonically synchronizes this partition core's [`ReadOnlyFence`] with
+    /// an authoritative `fence` (such as a VSR replica's superblock/effective
+    /// fence state).
+    pub fn sync_read_only_fence(&mut self, fence: &ReadOnlyFence) {
+        let cur = (
+            self.read_only_fence.current_epoch(),
+            self.read_only_fence.is_fenced(),
+        );
+        let incoming = (fence.current_epoch(), fence.is_fenced());
+        if incoming <= cur {
+            return;
+        }
+        if fence.is_fenced() {
+            let _ = self.read_only_fence.fence_read_only(fence.current_epoch());
+        } else if self.read_only_fence.is_fenced() {
+            let _ = self.read_only_fence.unfence(fence.current_epoch());
+        } else {
+            let _ = self.read_only_fence.advance_epoch(fence.current_epoch());
+        }
     }
 
     /// Highest record LSN applied by this copy since open/restore that carried
@@ -744,6 +777,19 @@ impl<A: App> Core<A> {
         body: &SystemBody<'_>,
         replay: bool,
     ) {
+        if body.kind() == SYSTEM_KIND_READ_ONLY_FENCE {
+            for (key, end) in body.entries() {
+                if end > at
+                    && let Some((fenced, epoch)) = decode_read_only_fence_key(key)
+                {
+                    if fenced {
+                        let _ = self.read_only_fence.fence_read_only(epoch);
+                    } else {
+                        let _ = self.read_only_fence.unfence(epoch);
+                    }
+                }
+            }
+        }
         self.system.apply(at, body);
         if let Some(watched) = &mut self.watched {
             watched.push(SystemTable::applied(lsn, at, body));
@@ -1744,6 +1790,17 @@ impl<A: App> Core<A> {
         for timer in timers.in_order() {
             stamps.set(timer.id);
         }
+        let mut read_only_fence = ReadOnlyFence::new();
+        for (kind, key, end) in system.entries() {
+            if kind == SYSTEM_KIND_READ_ONLY_FENCE
+                && end > Timestamp(at)
+                && let Some((fenced, epoch)) = decode_read_only_fence_key(key)
+                && (epoch > read_only_fence.current_epoch()
+                    || (epoch == read_only_fence.current_epoch() && fenced))
+            {
+                read_only_fence = ReadOnlyFence::from_persisted(epoch, fenced);
+            }
+        }
         Ok(Core {
             app,
             partition,
@@ -1755,6 +1812,7 @@ impl<A: App> Core<A> {
             applied: lsn,
             at: Timestamp(at),
             system,
+            read_only_fence,
             incarnations,
             pending_erasures: PendingErasures::new(),
             erased_replies,
@@ -1811,6 +1869,7 @@ impl<A: App> Core<A> {
         )?;
         copy.set_partition_rule(self.partition_rule);
         copy.set_idem_legacy_max_records(self.idem.legacy_max_records());
+        copy.sync_read_only_fence(&self.read_only_fence);
         copy.pending_erasures = self.pending_erasures.try_clone()?;
         copy.version = version;
         Ok(Some(copy))

@@ -574,6 +574,30 @@ impl ReadOnlyFence {
         }
     }
 
+    /// Reconstructs a [`ReadOnlyFence`] from persisted `(current_epoch, fenced)`
+    /// superblock or snapshot metadata.
+    pub const fn from_persisted(current_epoch: u64, fenced: bool) -> Self {
+        Self::from_parts(
+            current_epoch,
+            fenced,
+            ReadOnlyFenceStats {
+                blocked_client_commands: 0,
+                blocked_namespace_mutations: 0,
+                blocked_timer_commits: 0,
+            },
+        )
+    }
+
+    /// Reconstructs a [`ReadOnlyFence`] from `(current_epoch, fenced, stats)`
+    /// published lock-free across threads.
+    pub const fn from_parts(current_epoch: u64, fenced: bool, stats: ReadOnlyFenceStats) -> Self {
+        Self {
+            current_epoch,
+            fenced_epoch: if fenced { Some(current_epoch) } else { None },
+            stats,
+        }
+    }
+
     /// Highest monotonic epoch observed by this fence.
     #[inline]
     pub const fn current_epoch(&self) -> u64 {

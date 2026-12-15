@@ -2187,7 +2187,13 @@ impl<A: App> PartFollowers<A> {
         }
         if standby.newest() > Lsn::ZERO {
             let core = standby.core();
-            inbox.installed_with_note(standby.newest(), core.at(), core.incarnations().to_vec());
+            let rof = core.read_only_fence();
+            inbox.installed_with_fence(
+                standby.newest(),
+                core.at(),
+                core.incarnations().to_vec(),
+                (rof.current_epoch(), rof.is_fenced()),
+            );
             part.wake();
         }
         inbox.set_standby_applied(standby.lag_from());
@@ -2242,7 +2248,13 @@ impl<A: App> PartFollowers<A> {
         inbox.reset_newest(new_newest, need_peer);
         if new_newest > Lsn::ZERO {
             let core = standby.core();
-            inbox.installed_with_note(new_newest, core.at(), core.incarnations().to_vec());
+            let rof = core.read_only_fence();
+            inbox.installed_with_fence(
+                new_newest,
+                core.at(),
+                core.incarnations().to_vec(),
+                (rof.current_epoch(), rof.is_fenced()),
+            );
         }
         inbox.set_standby_applied(standby.lag_from());
         self.initial_snapshot = new_newest;
@@ -2767,10 +2779,12 @@ impl<A: App> PartFollowers<A> {
                 ) && replica.newest() > inbox.newest()
                 {
                     let core = replica.core();
-                    if inbox.saved_with_note(
+                    let rof = core.read_only_fence();
+                    if inbox.saved_with_fence(
                         replica.newest(),
                         core.at(),
                         core.incarnations().to_vec(),
+                        (rof.current_epoch(), rof.is_fenced()),
                     ) {
                         // A partition of a group learns of the snapshot, which lets its
                         // log go and which it can send a peer (D366).

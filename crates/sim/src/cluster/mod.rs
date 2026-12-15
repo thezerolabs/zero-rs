@@ -48,8 +48,9 @@ use zr_cluster::{
     Config, Counters, DEFAULT_INCARNATION_AUTO_WINDOW_MS, DecodeError, DiskDone, DiskOp,
     EncodeError, GroupArea, GroupRecord, IncarnationCause, JoinDecision, JoinError, Member,
     MemberAddress, MemberChange, MemberRole, Members, MembersInfo, MemoryAcks, MemoryStats,
-    Message, NO_NODE, OnLoss, Output, Replica, Role, TransferError, TransferStatus, Versions,
-    check_join, draw_stint, parse_incarnation_batch_body, retired_blob_notice, retired_notice,
+    Message, NO_NODE, OnLoss, Output, ReadOnlyFence, Replica, Role, TransferError, TransferStatus,
+    Versions, check_join, draw_stint, parse_incarnation_batch_body, retired_blob_notice,
+    retired_notice,
 };
 use zr_core::record::put_group_record;
 use zr_core::{
@@ -3370,6 +3371,16 @@ impl ClusterWorld {
                 match Replica::new_with_incarnations(cfg, boot, &boot_incs, now, &mut self.out) {
                     Ok(mut r) => {
                         r.set_wall(wall);
+                        for (first, frame_res) in
+                            store::batches_on(&self.nodes[i].disk, self.cfg.store)
+                        {
+                            if first > r.base().0
+                                && first <= r.head().0
+                                && let Ok(frame) = frame_res
+                            {
+                                r.note_boot_batch(first, &frame, &mut self.out);
+                            }
+                        }
                         let s = self.nodes[i].disk.stats();
                         let lied = s.lost_writes + s.misdirected_writes + s.failed_dir_syncs;
                         if r.counters().distrusted_logs > 0 {
@@ -5302,6 +5313,109 @@ impl ClusterWorld {
         self.nodes
             .get(i)
             .and_then(|n| n.replica.as_ref().map(Replica::local_replay_floor))
+    }
+
+    /// Returns replica `node`'s committed [`ReadOnlyFence`] state, if running.
+    pub fn replica_fence(&self, node: usize) -> Option<&ReadOnlyFence> {
+        self.nodes
+            .get(node)
+            .and_then(|n| n.replica.as_ref().map(Replica::read_only_fence))
+    }
+
+    /// Submits a cluster-wide read-only write fence at `fence_epoch` on replica
+    /// `node`.
+    pub fn fence_read_only(&mut self, node: usize, fence_epoch: u64) -> Result<Lsn, Refusal> {
+        self.apply_fence_op(node, true, fence_epoch)
+    }
+
+    /// Submits a cluster-wide unfence at strictly higher `new_epoch` on replica
+    /// `node`.
+    pub fn unfence_read_only(&mut self, node: usize, new_epoch: u64) -> Result<Lsn, Refusal> {
+        self.apply_fence_op(node, false, new_epoch)
+    }
+
+    fn apply_fence_op(&mut self, node: usize, fenced: bool, epoch: u64) -> Result<Lsn, Refusal> {
+        if node >= self.n || !self.reachable(node) {
+            return Err(Refusal::new(
+                RefusalCode::Stopped,
+                "the replica cannot be reached",
+            ));
+        }
+        let wall = self.wall_ms(node, self.now);
+        let head_before = match self.nodes[node].replica.as_mut() {
+            Some(r) => {
+                r.set_wall(wall);
+                r.head()
+            }
+            None => return Err(Refusal::new(RefusalCode::Stopped, "the replica is down")),
+        };
+        let out_before = self.out.len();
+        let res = if let Some(mut s) = self.served.take() {
+            let r = self.nodes[node].replica.as_mut().expect("checked above");
+            let r_res = if fenced {
+                s.fence_read_only(node, epoch, r, &mut self.out)
+            } else {
+                s.unfence_read_only(node, epoch, r, &mut self.out)
+            };
+            self.served = Some(s);
+            r_res
+        } else {
+            let r = self.nodes[node].replica.as_mut().expect("checked above");
+            if fenced {
+                r.submit_read_only_fence(epoch, &mut self.out)
+            } else {
+                r.submit_unfence(epoch, &mut self.out)
+            }
+        };
+        if let Ok(last) = res
+            && self.nodes[node]
+                .replica
+                .as_ref()
+                .is_some_and(|r| r.head() > head_before)
+        {
+            let hash = self.nodes[node]
+                .replica
+                .as_ref()
+                .and_then(|r| r.hash_at(last))
+                .unwrap_or(0);
+            let mut digest = 0u32;
+            let mut count = 1u32;
+            for o in &self.out[out_before..] {
+                if let Output::Disk(DiskOp::Append { first, frame }) = o
+                    && *first == head_before.0 + 1
+                {
+                    count = 0;
+                    for rec in batch_records(frame) {
+                        count += 1;
+                        digest = crc32c_append(digest, rec);
+                    }
+                    break;
+                }
+            }
+            let op = self.next_op;
+            self.next_op += 1;
+            let invoked = self.history.next();
+            self.history.writes.push(Write {
+                op,
+                node,
+                first: head_before.0 + 1,
+                last: last.0,
+                hash,
+                count,
+                digest,
+                invoked,
+                acked: None,
+                promise: Promise::Durable,
+                mem_acked: None,
+            });
+            if self.served.is_some() {
+                self.history.engine.insert((head_before.0 + 1, hash), op);
+            }
+            let w = self.history.writes.len() - 1;
+            self.history.pending[node].push(w);
+        }
+        self.handle(node, self.now);
+        res
     }
 
     // ----- Replicated blobs -----

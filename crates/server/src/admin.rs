@@ -45,7 +45,7 @@ use zr_runtime::{
     ActiveMembers, AddressUse, AdminCommand, AdminCommandStatus, AdminHandle, AdminOutcome,
     AdminQueueError, AreaMark, ChangeAccepted, DEFAULT_CHANGE_HOLD, ExpectedChange, GroupRecord,
     LearnerMove, MAX_CHANGE_HOLD, Member, MemberAddress, MemberChange, MemberRole, Members,
-    PartitionMembers, PartitionSlotState, PlacementSnapshot, Role, TransferStatus,
+    PartitionMembers, PartitionSlotState, PlacementSnapshot, ReadOnlyFence, Role, TransferStatus,
 };
 use zr_transport::pki_types::{CertificateDer, DnsName, ServerName, UnixTime};
 use zr_transport::rustls;
@@ -91,6 +91,8 @@ const MEMBER_FORGET: &str = "/admin/members/forget";
 const MEMBER_NEW_GROUP: &str = "/admin/members/new-group";
 const MEMBER_TRANSFER_LEADERSHIP: &str = "/admin/members/transfer-leadership";
 const VIEW_REBUILD: &str = "/admin/views/rebuild";
+const FENCE: &str = "/admin/fence";
+const UNFENCE: &str = "/admin/unfence";
 
 /// Maximum request body size accepted by membership administration POST routes.
 const MAX_MEMBER_BODY: usize = 16_384;
@@ -190,6 +192,12 @@ pub(crate) trait AdminRuntime: Send + Sync {
         None
     }
 
+    /// Returns the latest published per-partition [`ReadOnlyFence`] snapshots
+    /// without blocking an edge thread.
+    fn fence_snapshot(&self) -> Vec<(u32, ReadOnlyFence)> {
+        Vec::new()
+    }
+
     /// Submits a membership command to the runtime's administration worker
     /// without blocking, or returns `None` on a standalone runtime.
     fn submit_command(&self, _command: AdminCommand) -> Option<Result<u64, AdminQueueError>> {
@@ -240,6 +248,17 @@ impl AdminRuntime for RuntimeAdminBridge {
         self.handle.placement()
     }
 
+    fn fence_snapshot(&self) -> Vec<(u32, ReadOnlyFence)> {
+        let count = self.handle.partitions();
+        let mut out = Vec::with_capacity(count as usize);
+        for p in 0..count {
+            if let Some(f) = self.handle.read_only_fence(p) {
+                out.push((p, f));
+            }
+        }
+        out
+    }
+
     fn submit_command(&self, command: AdminCommand) -> Option<Result<u64, AdminQueueError>> {
         Some(self.handle.submit(command))
     }
@@ -249,15 +268,34 @@ impl AdminRuntime for RuntimeAdminBridge {
     }
 }
 
+type FenceStateFn = Box<dyn Fn() -> Vec<(u32, ReadOnlyFence)> + Send + Sync>;
+
 /// [`AdminRuntime`] backed by a non-blocking snapshot closure.
-pub(crate) struct FnAdminRuntime<F>(F);
+pub(crate) struct FnAdminRuntime<F> {
+    snapshot: F,
+    fence: Option<FenceStateFn>,
+}
 
 impl<F> FnAdminRuntime<F>
 where
     F: Fn() -> NodeSnapshot + Send + Sync,
 {
+    #[allow(dead_code)]
     pub(crate) fn new(snapshot: F) -> Self {
-        Self(snapshot)
+        Self {
+            snapshot,
+            fence: None,
+        }
+    }
+
+    pub(crate) fn with_fence(
+        snapshot: F,
+        fence: impl Fn() -> Vec<(u32, ReadOnlyFence)> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            snapshot,
+            fence: Some(Box::new(fence)),
+        }
     }
 }
 
@@ -266,7 +304,14 @@ where
     F: Fn() -> NodeSnapshot + Send + Sync,
 {
     fn node_snapshot(&self) -> NodeSnapshot {
-        (self.0)()
+        (self.snapshot)()
+    }
+
+    fn fence_snapshot(&self) -> Vec<(u32, ReadOnlyFence)> {
+        match &self.fence {
+            Some(f) => f(),
+            None => Vec::new(),
+        }
     }
 }
 
@@ -536,6 +581,41 @@ fn parse_node_label(label: &str) -> Option<u16> {
     (node != NO_NODE).then_some(node)
 }
 
+/// Formats `partitions` as the JSON payload returned by `GET /admin/fence`.
+fn format_fence_report(partitions: &[(u32, ReadOnlyFence)]) -> String {
+    let any_fenced = partitions.iter().any(|(_, f)| f.is_fenced());
+    let mut out = String::with_capacity(64 + partitions.len().saturating_mul(160));
+    let _ = write!(out, "{{\"fenced\":{any_fenced},\"partitions\":[");
+    for (i, (partition, fence)) in partitions.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let stats = fence.stats();
+        let _ = write!(
+            out,
+            "{{\"partition\":{},\"fenced\":{},\"current_epoch\":{},\"fenced_epoch\":",
+            partition,
+            fence.is_fenced(),
+            fence.current_epoch(),
+        );
+        match fence.fenced_epoch() {
+            Some(ep) => {
+                let _ = write!(out, "{ep}");
+            }
+            None => out.push_str("null"),
+        }
+        let _ = write!(
+            out,
+            ",\"blocked_client_commands\":{},\"blocked_namespace_mutations\":{},\"blocked_timer_commits\":{}}}",
+            stats.blocked_client_commands,
+            stats.blocked_namespace_mutations,
+            stats.blocked_timer_commits,
+        );
+    }
+    out.push_str("]}");
+    out
+}
+
 /// Formats `snapshot` as the JSON payload returned by `GET /admin/node`.
 fn format_node_report(mut snapshot: NodeSnapshot) -> String {
     snapshot.partitions.sort_by_key(|p| p.partition);
@@ -584,6 +664,8 @@ enum Route {
     MemberNewGroup,
     MemberTransferLeadership,
     ViewRebuild,
+    Fence,
+    Unfence,
 }
 
 fn parse_strict_u32(text: &str) -> Option<u32> {
@@ -623,6 +705,8 @@ impl Route {
             MEMBER_NEW_GROUP => Some(Route::MemberNewGroup),
             MEMBER_TRANSFER_LEADERSHIP => Some(Route::MemberTransferLeadership),
             VIEW_REBUILD => Some(Route::ViewRebuild),
+            FENCE => Some(Route::Fence),
+            UNFENCE => Some(Route::Unfence),
             _ => {
                 if let Some(rest) = path.strip_prefix(MEMBERS_PREFIX) {
                     parse_strict_u32(rest).map(Route::Members)
@@ -655,6 +739,7 @@ impl Route {
                 | Route::MemberNewGroup
                 | Route::MemberTransferLeadership
                 | Route::ViewRebuild
+                | Route::Unfence
         )
     }
 }
@@ -2501,6 +2586,40 @@ fn parse_member_command(route: Route, body: &[u8]) -> Result<AdminCommand, HttpR
                     .ok_or_else(|| bad_json("missing required field 'view' (or 'name')"))?,
             })
         }
+        Route::Fence | Route::Unfence => {
+            let mut partition: Option<Option<u32>> = None;
+            let mut epoch: Option<u64> = None;
+            cursor
+                .parse_object(|field, c| match field {
+                    "partition" => {
+                        if partition.is_some() {
+                            return Err("duplicate field 'partition'");
+                        }
+                        if c.try_parse_null() {
+                            partition = Some(None);
+                        } else {
+                            partition = Some(Some(c.parse_u32()?));
+                        }
+                        Ok(())
+                    }
+                    "epoch" => {
+                        if epoch.is_some() {
+                            return Err("duplicate field 'epoch'");
+                        }
+                        epoch = Some(c.parse_u64()?);
+                        Ok(())
+                    }
+                    _ => Err("unknown field in fence request"),
+                })
+                .map_err(bad_json)?;
+            let epoch = epoch.ok_or_else(|| bad_json("missing required field 'epoch'"))?;
+            let partition = partition.unwrap_or(None);
+            if route == Route::Fence {
+                Ok(AdminCommand::FenceReadOnly { partition, epoch })
+            } else {
+                Ok(AdminCommand::UnfenceReadOnly { partition, epoch })
+            }
+        }
         _ => Err(error_response(404, "notfound", "no such resource")),
     }
 }
@@ -2990,6 +3109,32 @@ fn format_command_status(id: u64, status: AdminCommandStatus) -> HttpResponse {
                     json_string(&mut out, &rebuilt.name);
                     let _ = write!(out, ",\"checkpoint\":{}}}", rebuilt.checkpoint.0);
                 }
+                AdminOutcome::FencedReadOnly { epoch, partitions } => {
+                    let _ = write!(
+                        out,
+                        "{{\"kind\":\"fenced_read_only\",\"epoch\":{epoch},\"partitions\":["
+                    );
+                    for (i, (p, lsn)) in partitions.iter().enumerate() {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        let _ = write!(out, "{{\"partition\":{p},\"lsn\":{}}}", lsn.0);
+                    }
+                    out.push_str("]}");
+                }
+                AdminOutcome::UnfencedReadOnly { epoch, partitions } => {
+                    let _ = write!(
+                        out,
+                        "{{\"kind\":\"unfenced_read_only\",\"epoch\":{epoch},\"partitions\":["
+                    );
+                    for (i, (p, lsn)) in partitions.iter().enumerate() {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        let _ = write!(out, "{{\"partition\":{p},\"lsn\":{}}}", lsn.0);
+                    }
+                    out.push_str("]}");
+                }
             }
             out.push('}');
             HttpResponse::json(200, out)
@@ -3228,6 +3373,19 @@ impl AdminBinding {
                     )
                     .header("cache-control", "no-store"));
                 }
+                if route == Route::Fence {
+                    if !head.query.is_empty() {
+                        return Err(error_response(
+                            400,
+                            "badrequest",
+                            "fence POST requests take no query parameters",
+                        )
+                        .header("cache-control", "no-store"));
+                    }
+                    if let Err(resp) = require_json_content_type(head) {
+                        return Err(resp.header("cache-control", "no-store"));
+                    }
+                }
                 if let Route::Token(kind) = route {
                     if !head.query.is_empty() {
                         return Err(error_response(
@@ -3245,7 +3403,17 @@ impl AdminBinding {
                 }
                 Ok(route)
             }
-            "GET" | "HEAD" => Ok(route),
+            "GET" | "HEAD" => {
+                if route == Route::Fence && !head.query.is_empty() {
+                    return Err(error_response(
+                        400,
+                        "badrequest",
+                        "this administration resource takes no query parameters",
+                    )
+                    .header("cache-control", "no-store"));
+                }
+                Ok(route)
+            }
             _ => Err(error_response(
                 405,
                 "methodnotallowed",
@@ -3284,6 +3452,7 @@ impl HttpBinding for AdminBinding {
             Some(Route::Token(TokenOpKind::Retire)) => Some(MAX_RETIRE_BODY),
             Some(Route::Token(TokenOpKind::Revoke)) => Some(MAX_REVOKE_BODY),
             Some(Route::Token(TokenOpKind::Unrevoke)) => Some(MAX_UNREVOKE_BODY),
+            Some(Route::Fence) => Some(MAX_MEMBER_BODY),
             Some(r) if r.is_member_post() => Some(MAX_MEMBER_BODY),
             _ => Some(0),
         }
@@ -3315,31 +3484,36 @@ impl HttpBinding for AdminBinding {
                     }
                 },
             },
-            ("POST", r) if r.is_member_post() => match parse_member_command(r, &request.body) {
-                Err(refused) => refused,
-                Ok(cmd) => match self.runtime.submit_command(cmd) {
-                    None => error_response(
-                        404,
-                        "notfound",
-                        "membership commands are only available on a replication group runtime",
-                    ),
-                    Some(Ok(number)) => {
-                        HttpResponse::json(202, format!("{{\"command\":{number}}}"))
-                    }
-                    Some(Err(AdminQueueError::Full)) => error_response(
-                        503,
-                        "unavailable",
-                        "too many membership administration commands wait already",
-                    ),
-                    Some(Err(AdminQueueError::Stopped)) => error_response(
-                        503,
-                        "unavailable",
-                        "the runtime administration thread has stopped",
-                    ),
-                },
-            },
+            ("POST", r) if r.is_member_post() || r == Route::Fence => {
+                match parse_member_command(r, &request.body) {
+                    Err(refused) => refused,
+                    Ok(cmd) => match self.runtime.submit_command(cmd) {
+                        None => error_response(
+                            404,
+                            "notfound",
+                            "membership commands are only available on a replication group runtime",
+                        ),
+                        Some(Ok(number)) => {
+                            HttpResponse::json(202, format!("{{\"command\":{number}}}"))
+                        }
+                        Some(Err(AdminQueueError::Full)) => error_response(
+                            503,
+                            "unavailable",
+                            "too many membership administration commands wait already",
+                        ),
+                        Some(Err(AdminQueueError::Stopped)) => error_response(
+                            503,
+                            "unavailable",
+                            "the runtime administration thread has stopped",
+                        ),
+                    },
+                }
+            }
             ("GET" | "HEAD", Route::Node) => {
                 HttpResponse::json(200, format_node_report(self.runtime.node_snapshot()))
+            }
+            ("GET" | "HEAD", Route::Fence) => {
+                HttpResponse::json(200, format_fence_report(&self.runtime.fence_snapshot()))
             }
             ("GET" | "HEAD", Route::Placement) => match self.runtime.placement() {
                 Some(snap) => HttpResponse::json(200, format_placement_snapshot(&snap)),

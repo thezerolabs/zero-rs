@@ -1594,6 +1594,7 @@ fn a_start_cuts_a_trailing_incarnation_entry_whose_view_is_above_its_log_view() 
         q_rec: 3,
         incarnation: 0,
         incarnation_at: 0,
+        read_only_fence: Default::default(),
     };
     let boot = Boot {
         superblock: Some(sb),
@@ -2873,6 +2874,7 @@ fn split_headerless_run_overwritten_by_incarnation_declares_cleanly() {
         q_rec: 3,
         incarnation: 0,
         incarnation_at: 0,
+        read_only_fence: Default::default(),
     };
     let boot = Boot {
         superblock: Some(sb),
@@ -3097,6 +3099,7 @@ fn anchored_boot_tolerates_headerless_or_faulty_incarnation_batch_before_intact_
         q_rec: 0,
         incarnation: 2,
         incarnation_at: 2_000,
+        read_only_fence: Default::default(),
     };
 
     // Sub-case A: batch 2 lost its header (faulty, headerless) before intact inc-2 at 4.
@@ -3434,6 +3437,7 @@ fn log_incarnation_preserves_superblock_incarnation_while_incarnation_batch_is_f
         q_rec: 3,
         incarnation: 1,
         incarnation_at: 6_602,
+        read_only_fence: Default::default(),
     };
     let boot = Boot {
         superblock: Some(sb),
@@ -3618,6 +3622,7 @@ fn truncation_with_faulty_committed_incarnation_repairs_instead_of_leaking_stale
             q_rec: 0,
             incarnation: 2,
             incarnation_at: 9_900,
+            read_only_fence: Default::default(),
         });
         st0.batches.clear();
         st0.batches.insert(1, Bytes::from(b1.clone()));
@@ -3641,6 +3646,7 @@ fn truncation_with_faulty_committed_incarnation_repairs_instead_of_leaking_stale
             q_rec: 0,
             incarnation: 1,
             incarnation_at: 6_602,
+            read_only_fence: Default::default(),
         });
         st.batches.clear();
         st.batches.insert(1, Bytes::from(b1.clone()));
@@ -3726,6 +3732,7 @@ fn truncation_with_faulty_committed_incarnation_repairs_instead_of_leaking_stale
             q_rec: 0,
             incarnation: 1,
             incarnation_at: 6_602,
+            read_only_fence: Default::default(),
         });
         st.batches.clear();
         st.batches.insert(1, Bytes::from(b1.clone()));
@@ -3748,6 +3755,7 @@ fn truncation_with_faulty_committed_incarnation_repairs_instead_of_leaking_stale
             q_rec: 0,
             incarnation: 2,
             incarnation_at: 9_900,
+            read_only_fence: Default::default(),
         });
         st0.batches.clear();
         st0.batches.insert(1, Bytes::from(b1));
@@ -3850,6 +3858,7 @@ fn not_whole_untrusted_replica_with_uncommitted_faulty_incarnation_still_sends_d
             q_rec: 0,
             incarnation: 0,
             incarnation_at: 0,
+            read_only_fence: Default::default(),
         });
         st0.batches.clear();
         st0.batches.insert(1, Bytes::from(b1.clone()));
@@ -3872,6 +3881,7 @@ fn not_whole_untrusted_replica_with_uncommitted_faulty_incarnation_still_sends_d
             q_rec: 0,
             incarnation: 0,
             incarnation_at: 0,
+            read_only_fence: Default::default(),
         });
         st1.batches.clear();
         st1.batches.insert(1, Bytes::from(b1));

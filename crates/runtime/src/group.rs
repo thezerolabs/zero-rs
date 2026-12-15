@@ -75,8 +75,9 @@ use zr_cluster::{
     Config as ReplicaConfig, DEFAULT_INCARNATION_AUTO_WINDOW_MS, DiskDone, DiskOp,
     FoundIncarnation, GroupArea, GroupRecord, JoinDecision, MAX_AREA_ADDRESSES, MAX_REPLICAS,
     Member as ClusterMember, MemberAddress, MemberChange, MemberRole, Members, MemoryAcks,
-    MemoryStats, Message, NO_NODE, OnLoss, OpenReader, Output, ReadPoint, Replica, Role,
-    StorePosition, TransferStatus, Versions, check_join, retired_notice, valid_address,
+    MemoryStats, Message, NO_NODE, OnLoss, OpenReader, Output, ReadOnlyFence, ReadOnlyFenceStats,
+    ReadPoint, Replica, Role, StorePosition, TransferStatus, Versions, check_join, retired_notice,
+    valid_address,
 };
 use zr_core::placement::{
     Address as PlacementAddress, Entry as PlacementEntry, Member as PlacementMember, NodeEntry,
@@ -147,8 +148,8 @@ use crate::runtime::{
     touch_local,
 };
 use crate::shared::{
-    AWAKE, EmbeddedShare, IN_POLL, PARKED, PartShared, PeerDrops, RuntimeWatermarkState, Shared,
-    ViewEntry, from_embedding, later, no_replica, shutting_down,
+    AWAKE, DEFAULT_FENCE_WAIT, EmbeddedShare, FenceSide, IN_POLL, PARKED, PartShared, PeerDrops,
+    RuntimeWatermarkState, Shared, ViewEntry, from_embedding, later, no_replica, shutting_down,
 };
 use crate::stats::{AtomicDiskStats, AtomicGroupStats, DiskCall, FollowerKind, GroupStats, bump};
 use crate::storage::Storage;
@@ -3696,6 +3697,7 @@ pub(crate) struct SnapshotNote {
     lsn: Lsn,
     time: Timestamp,
     incarnations: Vec<(u32, Lsn, u64)>,
+    read_only_fence: (u64, bool),
 }
 
 /// Latest `zr_cluster::Replica::note_time` status published by one partition of
@@ -4069,10 +4071,20 @@ impl<A: App> GroupInbox<A> {
         time: Timestamp,
         incarnations: Vec<(u32, Lsn, u64)>,
     ) -> bool {
+        self.saved_with_fence(lsn, time, incarnations, (0, false))
+    }
+
+    pub(crate) fn saved_with_fence(
+        &self,
+        lsn: Lsn,
+        time: Timestamp,
+        incarnations: Vec<(u32, Lsn, u64)>,
+        read_only_fence: (u64, bool),
+    ) -> bool {
         if lsn.0 <= self.newest.load(Ordering::Acquire) {
             return false;
         }
-        self.note_snapshot(lsn, time, incarnations);
+        self.note_snapshot(lsn, time, incarnations, read_only_fence);
         self.newest.fetch_max(lsn.0, Ordering::AcqRel) < lsn.0
     }
 
@@ -4080,23 +4092,41 @@ impl<A: App> GroupInbox<A> {
     /// queueing `note_time` unconditionally before advancing `newest` so the
     /// replica thread sees the note whenever it observes the new `newest` and
     /// does not note the same snapshot twice in one round.
+    #[allow(dead_code)]
     pub(crate) fn installed_with_note(
         &self,
         lsn: Lsn,
         time: Timestamp,
         incarnations: Vec<(u32, Lsn, u64)>,
     ) {
-        self.note_snapshot(lsn, time, incarnations);
+        self.installed_with_fence(lsn, time, incarnations, (0, false));
+    }
+
+    pub(crate) fn installed_with_fence(
+        &self,
+        lsn: Lsn,
+        time: Timestamp,
+        incarnations: Vec<(u32, Lsn, u64)>,
+        read_only_fence: (u64, bool),
+    ) {
+        self.note_snapshot(lsn, time, incarnations, read_only_fence);
         self.newest.fetch_max(lsn.0, Ordering::AcqRel);
     }
 
-    fn note_snapshot(&self, lsn: Lsn, time: Timestamp, incarnations: Vec<(u32, Lsn, u64)>) {
+    fn note_snapshot(
+        &self,
+        lsn: Lsn,
+        time: Timestamp,
+        incarnations: Vec<(u32, Lsn, u64)>,
+        read_only_fence: (u64, bool),
+    ) {
         let mut slot = lock(&self.pending_note);
         if slot.as_ref().is_none_or(|cur| lsn >= cur.lsn) {
             *slot = Some(SnapshotNote {
                 lsn,
                 time,
                 incarnations,
+                read_only_fence,
             });
             self.has_note.store(true, Ordering::Release);
         }
@@ -5433,7 +5463,7 @@ fn run_from(
 /// cannot join the fast tail (stopped store, open tail, non-empty park,
 /// gap/malformed batch, or oversized batch) so the caller runs it standalone.
 /// Returns `Ok(false)` when shutdown abandoned the disk thread mid-drain.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
 fn run_segment_append_group<A: App>(
     store: &mut SegmentStore,
     part: &PartShared<A>,
@@ -7255,6 +7285,8 @@ struct GroupPart<A: App, H: Hooks<A>> {
     /// Partition 0's side of the system records ([`crate::system`]);
     /// `None` on every other partition.
     system: Option<SystemSide>,
+    /// Per-partition read-only fence control write tracker.
+    fence: FenceSide,
     /// For an application with tables: the ends of the queues to the standby
     /// and the loader.
     tables: Option<PartitionTables<A>>,
@@ -7515,6 +7547,7 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
         let point = ReadPoint::new();
         point.set_first(base.next());
         point.set(replica.readable());
+        scan_boot_fence_records(&mut replica, &start.open, base, &mut out);
         let member = Member::new(start.engine_cfg, point.clone(), start.open.clone());
         if let Some(before) = before {
             let _ = touch_local(before, self.shared.cfg.huge_pages);
@@ -7619,6 +7652,7 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
             reported_stop: false,
             published: EngineStats::default(),
             system: (self.id == 0).then(SystemSide::default),
+            fence: FenceSide::default(),
             tables: go.tables.map(|t| *t),
             sink_lead: go.sink_lead,
             note_calls: 0,
@@ -7642,6 +7676,7 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
             resident: self.resident,
             erasure_gate: go.erasure_gate,
         };
+        part.publish_fence();
         part.publish_members(true);
         part
     }
@@ -7814,6 +7849,16 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
                     let _ = write.answer.try_send(Err(refusal.clone()));
                 }
             }
+            if me.fence.has_news() {
+                let refusal = cached_refusal
+                    .get_or_insert_with(|| {
+                        unheld_slot_refusal(self.id, retired.as_ref(), &self.gossip)
+                    })
+                    .clone();
+                for write in me.fence.take_writes() {
+                    let _ = write.answer.try_send(Err(refusal.clone()));
+                }
+            }
             let (mut refused, mut embedded) = (false, 0);
             while let Some(request) = self.rx.pop() {
                 embedded += usize::from(from_embedding(&request));
@@ -7837,6 +7882,7 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
             let waiting = !self.rx.is_empty()
                 || self.inbox.has_any()
                 || (self.id == 0 && shared.system.has_news())
+                || me.fence.has_news()
                 || me.resident.has_command();
             if !waiting && !shared.shutdown.load(Ordering::SeqCst) {
                 std::thread::park_timeout(shared.cfg.max_sleep);
@@ -7855,6 +7901,7 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
         if self.id == 0 {
             shared.system.close(&shutting_down());
         }
+        shared.parts[self.id as usize].fence.close(&shutting_down());
         let mut left = Vec::new();
         self.rx.close(|request| left.push(request));
         let had_left = !left.is_empty();
@@ -7895,10 +7942,12 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
         if had_left {
             guarded(|| shared.taken_from_queue(self.id, embedded));
         }
+        let stop_refusal = Refusal::new(RefusalCode::Stopped, reason);
         if self.id == 0 {
-            let refusal = Refusal::new(RefusalCode::Stopped, reason);
-            guarded(|| shared.system.close(&refusal));
+            let r = stop_refusal.clone();
+            guarded(|| shared.system.close(&r));
         }
+        guarded(|| me.fence.close(&stop_refusal));
         for edge in std::mem::take(&mut self.touched) {
             if let Some(port) = shared.edge(edge) {
                 guarded(|| port.wake());
@@ -8060,10 +8109,12 @@ fn part_thread_loop<A: App, H: Hooks<A>>(
                             inbox.set_phase(PHASE_FAILED);
                             guarded(|| disk.stop());
                             guarded(|| address_book.clear_partition(id, &*links));
+                            let stop_refusal = Refusal::new(RefusalCode::Stopped, reason);
                             if id == 0 {
-                                let refusal = Refusal::new(RefusalCode::Stopped, reason);
-                                guarded(|| shared.system.close(&refusal));
+                                let r = stop_refusal.clone();
+                                guarded(|| shared.system.close(&r));
                             }
+                            guarded(|| shared.parts[id as usize].fence.close(&stop_refusal));
                             shared.parts[id as usize]
                                 .sleeping
                                 .store(AWAKE, Ordering::SeqCst);
@@ -8202,6 +8253,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         // snapshot's time and incarnation list before the replica's first step.
         self.read_time();
         self.apply_notes();
+        self.publish_fence();
         self.sync_peer_versions();
         // What the replica asked for as it started.
         let mut failed = false;
@@ -8349,6 +8401,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     || (self.can_accept() && !self.rx.is_empty())
                     || self.inbox.has_any()
                     || (self.system.is_some() && shared.system.has_news())
+                    || me.fence.has_news()
                     || self.tables.as_ref().is_some_and(PartitionTables::has_news)
                     || me.resident.has_command();
                 if !waiting && !shared.shutdown.load(Ordering::SeqCst) && !wait.is_zero() {
@@ -8378,6 +8431,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 let waiting = (self.can_accept() && !self.rx.is_empty())
                     || self.inbox.has_any()
                     || (self.system.is_some() && shared.system.has_news())
+                    || me.fence.has_news()
                     || self.tables.as_ref().is_some_and(PartitionTables::has_news)
                     || me.resident.has_command();
                 if !waiting && !shared.shutdown.load(Ordering::SeqCst) && !base_wait.is_zero() {
@@ -8783,6 +8837,16 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 }
             }
         }
+        {
+            let refusal = no_replica();
+            self.fence.refuse_all(&refusal);
+            let slot = &self.shared.parts[self.id as usize].fence;
+            if slot.has_news() {
+                for write in slot.take_writes() {
+                    let _ = write.answer.try_send(Err(refusal.clone()));
+                }
+            }
+        }
         let shared = self.shared.clone();
         let me = &shared.parts[self.id as usize];
         // Mark `no_replica` before closing `rx` so any concurrent sender that
@@ -8937,6 +9001,12 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             self.replica.snapshot_saved(note.lsn);
             self.replica
                 .note_time(note.lsn, note.time, &note.incarnations);
+            self.replica.restore_read_only_fence(
+                note.read_only_fence.0,
+                note.read_only_fence.1,
+                &mut self.out,
+            );
+            self.publish_fence();
             self.note_calls += 1;
             changed = true;
         }
@@ -9071,13 +9141,14 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         }
         // The system records written meanwhile go into the batch too.
         let wrote = self.system.is_some() && self.take_system_writes();
+        let fence_wrote = self.take_fence_writes();
         let stamped = self.shared.pins.is_some() && self.maybe_stamp(now);
-        if taken > 0 || wrote || stamped || self.member.engine().is_some() {
+        if taken > 0 || wrote || fence_wrote || stamped || self.member.engine().is_some() {
             // The engine decides what it was given and what its timers
             // asked for, and its batch goes to the replica.
             self.after();
         }
-        worked |= taken > 0 || wrote || stamped;
+        worked |= taken > 0 || wrote || fence_wrote || stamped;
         if worked || self.tables.is_some() {
             // Before anything is handed out, so that whoever has an answer
             // reads counters that count its request.
@@ -9103,6 +9174,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         if self.system.is_some() {
             worked |= self.settle_system();
         }
+        worked |= self.settle_fence();
         worked
     }
 
@@ -9189,6 +9261,71 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             side.refuse_all(refusal);
             self.shared.system.close(refusal);
         }
+    }
+
+    fn publish_fence(&self) {
+        let rep = self.replica.read_only_fence();
+        let mut stats = rep.stats();
+        if let Some(eng) = self.member.engine() {
+            let es = eng.read_only_fence().stats();
+            stats = ReadOnlyFenceStats {
+                blocked_client_commands: stats
+                    .blocked_client_commands
+                    .saturating_add(es.blocked_client_commands),
+                blocked_namespace_mutations: stats
+                    .blocked_namespace_mutations
+                    .saturating_add(es.blocked_namespace_mutations),
+                blocked_timer_commits: stats
+                    .blocked_timer_commits
+                    .saturating_add(es.blocked_timer_commits),
+            };
+        }
+        let combined = ReadOnlyFence::from_parts(rep.current_epoch(), rep.is_fenced(), stats);
+        self.shared.parts[self.id as usize].fence.publish(&combined);
+    }
+
+    fn take_fence_writes(&mut self) -> bool {
+        let slot = &self.shared.parts[self.id as usize].fence;
+        if !slot.has_news() {
+            return false;
+        }
+        let view = self.replica.view();
+        for write in slot.take_writes() {
+            let res = if write.fenced {
+                self.member
+                    .fence_read_only(&mut self.replica, write.epoch, &mut self.out)
+            } else {
+                self.member
+                    .unfence_read_only(&mut self.replica, write.epoch, &mut self.out)
+            };
+            match res {
+                Ok(lsn) => self.fence.wait(view, lsn, write.answer),
+                Err(refusal) => {
+                    let _ = write.answer.try_send(Err(refusal));
+                }
+            }
+        }
+        self.publish_fence();
+        true
+    }
+
+    fn settle_fence(&mut self) -> bool {
+        if !self.fence.is_waiting() {
+            return false;
+        }
+        let replica = &self.replica;
+        let answered = self.fence.settle(replica.view(), replica.commit(), || {
+            Refusal::not_leader(replica.leader(), LEFT_VIEW)
+                .with_partition(replica.partition())
+                .with_route(Member::<A, Stamped<A>, H>::committed_route(replica))
+        });
+        self.publish_fence();
+        answered
+    }
+
+    fn refuse_fence(&mut self, refusal: &Refusal) {
+        self.fence.refuse_all(refusal);
+        self.shared.parts[self.id as usize].fence.close(refusal);
     }
 
     /// Counts what this turn took from the inbox: the messages, as the inbox
@@ -9354,6 +9491,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         );
         self.inbox
             .set_log_batches(self.replica.batches().count() as u64);
+        self.publish_fence();
         self.step_erasure_gate();
         if summary.gossip_dirty {
             self.gossip.note_partition(
@@ -9916,6 +10054,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     /// Publishes the engine's counters for other threads, while there is
     /// an engine, if they changed (D448).
     fn publish(&mut self) {
+        self.publish_fence();
         let Some(engine) = self.member.engine() else {
             return;
         };
@@ -10107,6 +10246,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         guarded(|| self.publish());
         let refusal = Refusal::new(RefusalCode::Stopped, reason.clone());
         guarded(|| self.refuse_system(&refusal));
+        guarded(|| self.refuse_fence(&refusal));
         for edge in std::mem::take(&mut self.touched) {
             if let Some(port) = shared.edge(edge) {
                 guarded(|| port.wake());
@@ -10129,6 +10269,9 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             // committed in the grace below.
             self.shared.system.close(&shutting_down());
         }
+        self.shared.parts[self.id as usize]
+            .fence
+            .close(&shutting_down());
         let mut left = Vec::new();
         self.rx.close(|request| left.push(request));
         // Each under a guard of its own: a request that cannot be answered
@@ -10191,6 +10334,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             self.settle_system();
             self.refuse_system(&shutting_down());
+            self.settle_fence();
+            self.refuse_fence(&shutting_down());
         }));
         self.publish();
         if let Some(lead) = &self.sink_lead {
@@ -10211,6 +10356,44 @@ fn seed(me: u16, partition: PartitionId) -> u64 {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as u64);
     now ^ (u64::from(me) << 48) ^ (u64::from(partition) << 16) ^ 0x5bd1_e995
+}
+
+fn scan_boot_fence_records(
+    replica: &mut Replica,
+    open: &OpenReader,
+    base: Lsn,
+    out: &mut Vec<Output>,
+) {
+    let readable = replica.readable();
+    if readable <= base {
+        return;
+    }
+    let Ok(mut reader) = (open)() else {
+        return;
+    };
+    let mut cursor = base.next();
+    while cursor <= readable {
+        let max =
+            usize::try_from((readable.0 - cursor.0).saturating_add(1).min(256)).unwrap_or(256);
+        let mut last_visited = Lsn::ZERO;
+        let mut visited_any = false;
+        let res = reader.read(cursor, max, &mut |lsn, payload| {
+            if lsn <= readable {
+                visited_any = true;
+                last_visited = lsn;
+                replica.note_boot_record(lsn, payload, out);
+            }
+            Ok(())
+        });
+        if visited_any && last_visited >= cursor {
+            cursor = last_visited.next();
+        } else {
+            match res {
+                Ok(next) if next > cursor => cursor = next,
+                _ => break,
+            }
+        }
+    }
 }
 
 /// What the builder hands over to start a runtime as a replica of a group.
@@ -10940,7 +11123,13 @@ fn attach_standby<A: App>(
         newest = standby.newest();
         if newest > Lsn::ZERO {
             let core = standby.core();
-            inbox.saved_with_note(newest, core.at(), core.incarnations().to_vec());
+            let rof = core.read_only_fence();
+            inbox.saved_with_fence(
+                newest,
+                core.at(),
+                core.incarnations().to_vec(),
+                (rof.current_epoch(), rof.is_fenced()),
+            );
         } else if base > Lsn::ZERO && !chosen_boundaries.is_empty() {
             inbox.reset_newest(Lsn::ZERO, true);
         }
@@ -10964,7 +11153,13 @@ fn attach_standby<A: App>(
             if chosen_boundaries.is_empty()
                 || core.check_snapshot_against(chosen_boundaries).is_ok()
             {
-                inbox.saved_with_note(lsn, core.at(), core.incarnations().to_vec());
+                let rof = core.read_only_fence();
+                inbox.saved_with_fence(
+                    lsn,
+                    core.at(),
+                    core.incarnations().to_vec(),
+                    (rof.current_epoch(), rof.is_fenced()),
+                );
                 newest = lsn;
             }
         }
@@ -13344,6 +13539,71 @@ impl<A: App> GroupControl<A> {
             AdminCommand::RebuildView { partition, name } => self
                 .rebuild_view(shared, partition, &name)
                 .map(AdminOutcome::RebuiltView),
+            AdminCommand::FenceReadOnly { partition, epoch } => self
+                .fence_control(shared, partition, true, epoch)
+                .map(|partitions| AdminOutcome::FencedReadOnly { epoch, partitions }),
+            AdminCommand::UnfenceReadOnly { partition, epoch } => self
+                .fence_control(shared, partition, false, epoch)
+                .map(|partitions| AdminOutcome::UnfencedReadOnly { epoch, partitions }),
+        }
+    }
+
+    fn fence_control(
+        &self,
+        shared: &Arc<Shared<A>>,
+        partition: Option<PartitionId>,
+        fenced: bool,
+        epoch: u64,
+    ) -> Result<Vec<(PartitionId, Lsn)>, MembershipError> {
+        if shared.shutdown.load(Ordering::SeqCst) {
+            return Err(MembershipError::ShuttingDown);
+        }
+        let targets: Vec<PartitionId> = match partition {
+            Some(p) => {
+                if p >= shared.cfg.partitions {
+                    return Err(MembershipError::UnknownPartition(p));
+                }
+                vec![p]
+            }
+            None => (0..shared.cfg.partitions).collect(),
+        };
+        let mut out = Vec::with_capacity(targets.len());
+        for p in targets {
+            match shared.submit_fence(p, fenced, epoch, DEFAULT_FENCE_WAIT) {
+                Ok(lsn) => out.push((p, lsn)),
+                Err(refusal) => return Err(self.map_fence_refusal(p, refusal)),
+            }
+        }
+        Ok(out)
+    }
+
+    fn map_fence_refusal(&self, partition: PartitionId, refusal: Refusal) -> MembershipError {
+        match refusal.code {
+            RefusalCode::ShuttingDown => MembershipError::ShuttingDown,
+            RefusalCode::Overloaded => MembershipError::Busy(refusal.detail),
+            RefusalCode::BadMessage => MembershipError::StaleFenceEpoch(refusal.detail),
+            RefusalCode::NotLeader => {
+                let leader_admin = self
+                    .published_node
+                    .members(partition)
+                    .and_then(|pm| pm.active().cloned())
+                    .and_then(|active| match refusal.leader {
+                        Some(node) => active
+                            .info
+                            .record
+                            .members
+                            .address_of(node, AddressUse::Admin)
+                            .map(str::to_string),
+                        None => active.leader_admin,
+                    });
+                MembershipError::Change {
+                    error: ChangeError::NotPrimary {
+                        leader: refusal.leader,
+                    },
+                    leader_admin,
+                }
+            }
+            _ => MembershipError::Failed(refusal.detail),
         }
     }
 }
@@ -14265,6 +14525,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                             let point = ReadPoint::new();
                             point.set_first(base.next());
                             point.set(replica.readable());
+                            scan_boot_fence_records(&mut replica, &open_for_part, base, &mut out);
                             let member =
                                 Member::new(engine_cfg, point.clone(), open_for_part.clone());
                             let (tx, rx) = mpsc::channel(request_queue);
@@ -14359,6 +14620,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                             reported_stop: false,
                             published: EngineStats::default(),
                             system: (partition == 0).then(SystemSide::default),
+                            fence: FenceSide::default(),
                             tables: tables.map(|t| *t),
                             sink_lead,
                             note_calls: 0,
@@ -14428,6 +14690,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 let point = ReadPoint::new();
                 point.set_first(base.next());
                 point.set(replica.readable());
+                scan_boot_fence_records(&mut replica, &open, base, &mut out);
                 let member = Member::new(engine_cfg, point.clone(), open.clone());
                 let (tx, rx) = mpsc::channel(cfg.request_queue);
                 let inbox = Arc::new(GroupInbox::new(group.inbox, group.inbox_bytes, tally));
@@ -14995,6 +15258,14 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         system: Arc::new(SystemShared::new(group.fresh_within())),
     });
     let admin_queue = Arc::new(AdminQueue::new());
+    {
+        let weak_shared = Arc::downgrade(&shared);
+        published_node.set_fence_reader(Arc::new(move |partition| {
+            weak_shared
+                .upgrade()
+                .and_then(|s| s.read_only_fence_state(partition))
+        }));
+    }
     let admin_handle = AdminHandle::new(published_node.clone(), admin_queue.clone());
     let mut runtime = Runtime {
         shared: shared.clone(),
@@ -15109,6 +15380,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                     reported_stop: false,
                     published: EngineStats::default(),
                     system: (id == 0).then(SystemSide::default),
+                    fence: FenceSide::default(),
                     tables: part_tables,
                     sink_lead,
                     note_calls: 0,
@@ -17015,6 +17287,7 @@ mod tests {
                 q_rec: 0,
                 incarnation: 0,
                 incarnation_at: 0,
+                read_only_fence: Default::default(),
             }),
             area: None,
             batches: Vec::new(),

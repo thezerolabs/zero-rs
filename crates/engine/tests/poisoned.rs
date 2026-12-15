@@ -298,6 +298,10 @@ const CALLS: &[(&str, &str)] = &[
     ("set_observer", "nothing"),
     ("envelope_at", "reads"),
     ("last_envelope", "reads"),
+    ("read_only_fence", "reads"),
+    ("sync_read_only_fence", "nothing"),
+    ("fence_read_only", "refused"),
+    ("unfence_read_only", "refused"),
 ];
 
 /// Makes every call a driver can make on `e`, in which the application has
@@ -381,6 +385,16 @@ fn every_later_call_is_refused<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)>
     let refusal = e.stamp().expect_err("a stamp record was taken");
     assert_eq!(refusal.code, RefusalCode::Stopped);
     assert_eq!(refusal.detail, POISONED);
+    let refusal = e
+        .fence_read_only(1)
+        .expect_err("a read-only fence record was taken");
+    assert_eq!(refusal.code, RefusalCode::Stopped);
+    assert_eq!(refusal.detail, POISONED);
+    let refusal = e
+        .unfence_read_only(1)
+        .expect_err("an unfence record was taken");
+    assert_eq!(refusal.code, RefusalCode::Stopped);
+    assert_eq!(refusal.detail, POISONED);
     // error
     assert!(matches!(e.close(), Err(LogError::Stopped)));
     assert!(matches!(e.reader(), Err(LogError::Stopped)));
@@ -414,6 +428,15 @@ fn every_later_call_is_refused<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)>
     e.set_wake(None);
     e.set_wake(Some(Arc::new(|| {})));
     let _ = (e.observer(), e.last_envelope(), e.envelope_at(Lsn(1)));
+    let fence_before = e.read_only_fence().clone();
+    let mut synced_fence = fence_before.clone();
+    synced_fence.fence_read_only(9).unwrap();
+    e.sync_read_only_fence(&synced_fence);
+    assert_eq!(
+        e.read_only_fence().current_epoch(),
+        fence_before.current_epoch()
+    );
+    assert_eq!(e.read_only_fence().is_fenced(), fence_before.is_fenced());
     e.set_observer(Some(Arc::new(BoundedObserverTap::new(4))));
     assert!(e.observer().is_none());
     e.set_observer(None);

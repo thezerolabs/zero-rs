@@ -856,7 +856,8 @@ impl ReplicaStore {
                     && next.exposed == cur.exposed
                     && next.q_rec == cur.q_rec
                     && next.incarnation == cur.incarnation
-                    && next.incarnation_at == cur.incarnation_at;
+                    && next.incarnation_at == cur.incarnation_at
+                    && next.read_only_fence == cur.read_only_fence;
                 let two_copy = self.superblock_generation() == 0 || next.recovering || !relied_eq;
                 Some((*next, None, two_copy))
             }
