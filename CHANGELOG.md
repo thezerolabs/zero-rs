@@ -36,6 +36,7 @@
 - `Client` reconnect replay, `NotCaughtUp` retries, and `GroupClient` `NotLeader` / `Moved` hop retries now treat `Kind::Command` messages carrying only carrier-side `idem_input` (`idem.is_none()`, which the native wire protocol never sends) as non-idempotent instead of resending them without a deduplication key (`zero-rs-client`, D-041-P2-18).
 - `Client::command_batch` now defers automatic incarnation-boundary resolution until all batch replies are collected (and preserves `Outbound` promise metadata if stashing partial replies on a mid-batch error), and `Pipeline::make_room` now counts open answers already moved into `inbox` by nested boundary fetches instead of blocking on the socket (`zero-rs-client`, D-041-P2-19).
 - `AffineClient::command_batch` now checks queue room across `stashed` and every target partition or ordinary connection before sending the first chunk and stashes any already-answered `Outbound` replies (preserving their request IDs and promise metadata) for `AffineClient::recv` when a later chunk fails (`zero-rs-client`, D-041-P2-20).
+- `ActiveMembers` and `GET /admin/members/{p}` now report `addresses`, `views_live`, `skipped_views`, and `sinks_live` from each partition's live follower state (excluding paused `SinkMode::LeaderOnly` sinks on non-leaders), and `zr-ctl move` Step 3 (`ViewsAndSinks`) now discovers and rebuilds `skipped_views` automatically, waits until `views_live` and `sinks_live` both hold (stopping instead of assuming live when liveness fields are missing without `--views` or `--yes` or when reads fail), and requires `held > 0` before marking a learner caught up on a non-empty partition (`zero-rs-runtime`, `zero-rs-server`, `zero-rs-client`, D-041-P2-21).
 
 #### Breaking API changes
 
@@ -52,6 +53,7 @@
   - `zero-rs-engine::CommittedDelta` gained `partition`.
   - `zero-rs-engine::ObserverEvent` gained `ResyncRequired`, and `zero-rs-engine::ObserverEvent::ObserverLagged` gained `partition`.
 - **`zero-rs-runtime`:**
+  - `zero-rs-runtime::ActiveMembers` gained `addresses`, `views_live`, `skipped_views`, and `sinks_live`.
   - `zero-rs-runtime::AdminCommand` gained `FenceReadOnly` and `UnfenceReadOnly`.
   - `zero-rs-runtime::AdminOutcome` gained `FencedReadOnly` and `UnfencedReadOnly`.
   - `zero-rs-runtime::ArchiveFollowerHealth` gained `Stalled`.

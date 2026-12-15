@@ -350,6 +350,18 @@ impl<A: App> PartShared<A> {
         table.map(|lag| lag.snapshot(now)).unwrap_or_default()
     }
 
+    /// Evaluates view and non-leader-only sink liveness for this partition.
+    pub(crate) fn views_and_sinks_state(
+        &self,
+        commit: Lsn,
+        healing: bool,
+    ) -> (bool, Vec<String>, bool) {
+        let table = lock(&self.follower_lag).clone();
+        table.map_or((true, Vec::new(), true), |lag| {
+            lag.views_and_sinks_state(commit, healing)
+        })
+    }
+
     fn snapshot_with(&self, hist: Histogram) -> PartitionStats {
         PartitionStats {
             engine: self.stats.load(),
@@ -1967,6 +1979,20 @@ impl<A: App> Shared<A> {
         self.parts
             .get(partition as usize)
             .map(|p| p.fence.snapshot())
+    }
+
+    /// Evaluates `(views_live, skipped_views, sinks_live)` for `partition`.
+    pub(crate) fn views_and_sinks_state(
+        &self,
+        partition: PartitionId,
+        commit: Lsn,
+        healing: bool,
+    ) -> (bool, Vec<String>, bool) {
+        self.parts
+            .get(partition as usize)
+            .map_or((true, Vec::new(), true), |p| {
+                p.views_and_sinks_state(commit, healing)
+            })
     }
 
     /// Submits a read-only fence (`fenced = true`) or unfence (`fenced = false`)

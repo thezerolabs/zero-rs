@@ -1388,7 +1388,7 @@ Source root: `crates/runtime/src/lib.rs` (383 public items).
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
 | `ARCHIVE_CAUSE` | const | — | constant |
-| `ActiveMembers` | struct | frozen | fixed value struct (10 pub fields) |
+| `ActiveMembers` | struct | frozen | fixed value struct (14 pub fields) |
 | `AdminCommand` | enum | frozen | fixed enum (10 variants) |
 | `AdminCommandStatus` | enum | frozen | fixed enum (5 variants) |
 | `AdminHandle` | struct | opaque | opaque struct (private fields) |

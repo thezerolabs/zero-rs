@@ -8647,6 +8647,10 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             commit: self.replica.commit().0,
             readable: self.replica.readable().0,
             held: self.replica.held().0,
+            addresses: self.published_node.own_addresses(),
+            views_live: true,
+            skipped_views: Vec::new(),
+            sinks_live: true,
         }
     }
 
@@ -11432,7 +11436,7 @@ fn attach_blob_pins<A: App>(
             .with_partition_rule(partition_rule);
         follower.set_limits(1024, 4096, pin_slack);
         let pin_at = follower.pinned_to();
-        part.push_other(FollowerKind::BlobPins, Box::new(follower), None);
+        part.push_other(FollowerKind::BlobPins, Box::new(follower), None, false);
         Ok((pin_at, skipped))
     } else {
         let mut follower = BlobPinFollower::new(
@@ -11448,7 +11452,7 @@ fn attach_blob_pins<A: App>(
         .with_partition_rule(partition_rule);
         follower.set_limits(1024, 4096, pin_slack);
         let pin_at = follower.pinned_to();
-        part.push_other(FollowerKind::BlobPins, Box::new(follower), None);
+        part.push_other(FollowerKind::BlobPins, Box::new(follower), None, false);
         Ok((pin_at, false))
     }
 }
@@ -11853,7 +11857,12 @@ impl<A: App> GroupControl<A> {
                     return Err(err);
                 }
             };
-            followers.push_other(FollowerKind::Sink, Box::new(follower), cap);
+            followers.push_other(
+                FollowerKind::Sink,
+                Box::new(follower),
+                cap,
+                mode == SinkMode::LeaderOnly,
+            );
         }
         followers.sink_lead = sink_lead.clone();
         let (start_pin, skipped) = match attach_blob_pins(
@@ -14320,6 +14329,10 @@ fn active_members_snapshot(
         commit: replica.commit().0,
         readable: replica.readable().0,
         held: replica.held().0,
+        addresses: Vec::new(),
+        views_live: true,
+        skipped_views: Vec::new(),
+        sinks_live: true,
     }
 }
 
@@ -15297,7 +15310,12 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 (lead, cfg.sink_poll)
             });
             let follower = open_sink(partition, sink, reader()?, first, newest, leader_only)?;
-            part.push_other(FollowerKind::Sink, Box::new(follower), cap);
+            part.push_other(
+                FollowerKind::Sink,
+                Box::new(follower),
+                cap,
+                mode == SinkMode::LeaderOnly,
+            );
         }
         part.sink_lead = sink_lead.clone();
         let existing_sync = if blob::tracks_sync(replicate_blobs) {
@@ -15652,6 +15670,12 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             weak_shared
                 .upgrade()
                 .and_then(|s| s.read_only_fence_state(partition))
+        }));
+        let weak_shared = Arc::downgrade(&shared);
+        published_node.set_follower_state_reader(Arc::new(move |partition, commit, healing| {
+            weak_shared.upgrade().map_or((true, Vec::new(), true), |s| {
+                s.views_and_sinks_state(partition, commit, healing)
+            })
         }));
     }
     let admin_handle = AdminHandle::new(published_node.clone(), admin_queue.clone());
@@ -17215,6 +17239,10 @@ mod tests {
                 commit: 10,
                 readable: 10,
                 held: 10,
+                addresses: Vec::new(),
+                views_live: true,
+                skipped_views: Vec::new(),
+                sinks_live: true,
             })),
         );
         node

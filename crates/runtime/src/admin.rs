@@ -204,6 +204,18 @@ pub struct ActiveMembers {
     pub readable: u64,
     /// Current durable held position on disk.
     pub held: u64,
+    /// This node's advertised addresses by use (peer, client, admin).
+    pub addresses: Vec<MemberAddress>,
+    /// Whether every registered view on this partition is active, unskipped,
+    /// and caught up to `commit` (and the replica is not still healing).
+    pub views_live: bool,
+    /// Names of registered views on this partition that are out of service or
+    /// whose checkpoint lies behind the start of the local log (`D380`).
+    pub skipped_views: Vec<String>,
+    /// Whether every registered non-leader-only sink on this partition is
+    /// active, uncut, unskipped, and caught up to `commit` (and the replica is
+    /// not still healing).
+    pub sinks_live: bool,
 }
 
 /// State of one partition slot on this node.
@@ -711,6 +723,9 @@ impl PublishedSlot {
     }
 }
 
+type FollowerStateReader =
+    Arc<dyn Fn(PartitionId, Lsn, bool) -> (bool, Vec<String>, bool) + Send + Sync>;
+
 /// Non-blocking published state for all partitions of a replication group node.
 pub(crate) struct PublishedNode {
     node: u16,
@@ -723,6 +738,8 @@ pub(crate) struct PublishedNode {
     placement_reader: OnceLock<Arc<dyn Fn() -> PlacementSnapshot + Send + Sync>>,
     /// Non-blocking reader for per-partition published [`ReadOnlyFence`] state.
     fence_reader: OnceLock<Arc<dyn Fn(PartitionId) -> Option<ReadOnlyFence> + Send + Sync>>,
+    /// Non-blocking reader for per-partition `(views_live, skipped_views, sinks_live)`.
+    follower_state_reader: OnceLock<FollowerStateReader>,
 }
 
 impl PublishedNode {
@@ -742,6 +759,7 @@ impl PublishedNode {
             own_addresses: Mutex::new(own_addresses),
             placement_reader: OnceLock::new(),
             fence_reader: OnceLock::new(),
+            follower_state_reader: OnceLock::new(),
         }
     }
 
@@ -765,6 +783,10 @@ impl PublishedNode {
 
     pub(crate) fn read_only_fence(&self, partition: PartitionId) -> Option<ReadOnlyFence> {
         self.fence_reader.get().and_then(|f| f(partition))
+    }
+
+    pub(crate) fn set_follower_state_reader(&self, reader: FollowerStateReader) {
+        let _ = self.follower_state_reader.set(reader);
     }
 
     pub(crate) fn node(&self) -> u16 {
@@ -891,6 +913,15 @@ impl PublishedNode {
             a.commit = slot.commit.load(Ordering::Acquire);
             a.readable = slot.readable.load(Ordering::Acquire);
             a.held = slot.held.load(Ordering::Acquire);
+            a.addresses = self.own_addresses();
+            if let Some(reader) = self.follower_state_reader.get() {
+                let healing = a.info.mark == zr_cluster::AreaMark::Healing;
+                let (views_live, skipped_views, sinks_live) =
+                    reader(partition, Lsn(a.commit), healing);
+                a.views_live = views_live;
+                a.skipped_views = skipped_views;
+                a.sinks_live = sinks_live;
+            }
         }
         Some(PartitionMembers {
             partition,

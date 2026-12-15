@@ -22,20 +22,20 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
-use std::net::{SocketAddr, TcpListener};
+use std::io::{self, Read as _, Write as _};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use zero_rs_client::{GroupClient, MAX_HOPS, Reply};
 use zr_core::placement::{Lists, Marks, plan, ring};
 use zr_core::{
-    IdemKey, Lsn, PartitionId, Partitioner, Projection, RefusalCode, RoutingSeed, StoreError,
-    Timestamp, ViewBatch, ViewStore,
+    Committed, IdemKey, Lsn, PartitionId, Partitioner, Projection, RefusalCode, RoutingSeed, Sink,
+    SinkError, SinkEvent, SinkMode, StoreError, Timestamp, ViewBatch, ViewStore,
 };
 use zr_runtime::{
     ActiveMembers, AddressUse, Call, DirStorage, GossipConfig, GroupConfig, Inbound, LinkConfig,
@@ -1205,7 +1205,10 @@ fn live_zr_ctl_rebuild_view_recovers_skipped_view_on_real_server() {
         let node_dir = root.sub(&format!("n{me}"));
         let rt = Runtime::builder(Ledger)
             .partitions(1)
-            .configure(|c| c.snapshot_every = 8)
+            .configure(|c| {
+                c.snapshot_every = 8;
+                c.sink_poll = Duration::from_millis(20);
+            })
             .storage(DirStorage::open(&node_dir).unwrap())
             .view(|_| {
                 Ok((
@@ -1378,6 +1381,519 @@ fn live_zr_ctl_rebuild_view_recovers_skipped_view_on_real_server() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(erin_bal, Some(99));
+
+    for srv in servers {
+        srv.shutdown();
+    }
+    for rt in runtimes {
+        rt.shutdown();
+    }
+}
+
+#[derive(Clone)]
+struct GatedAuditSink {
+    name: &'static str,
+    pos: Arc<Mutex<Lsn>>,
+    allow: Arc<AtomicBool>,
+    reseeds: Arc<AtomicU64>,
+}
+
+impl GatedAuditSink {
+    fn new(name: &'static str, allow: bool) -> Self {
+        Self {
+            name,
+            pos: Arc::new(Mutex::new(Lsn::ZERO)),
+            allow: Arc::new(AtomicBool::new(allow)),
+            reseeds: Arc::new(AtomicU64::new(0)),
+        }
+    }
+}
+
+impl Sink for GatedAuditSink {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn position(&mut self, _partition: PartitionId) -> Result<Lsn, SinkError> {
+        Ok(*self.pos.lock().unwrap())
+    }
+
+    fn event(&mut self, event: &SinkEvent) -> Result<(), SinkError> {
+        if let SinkEvent::ReseedRequired { snapshot, .. } = event {
+            self.reseeds.fetch_add(1, Ordering::Relaxed);
+            if !self.allow.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            *self.pos.lock().unwrap() = *snapshot;
+        }
+        Ok(())
+    }
+
+    fn deliver(&mut self, batch: &[Committed<'_>]) -> Result<(), SinkError> {
+        if !self.allow.load(Ordering::Acquire) {
+            return Err(SinkError("sink delivery gated in test".to_string()));
+        }
+        if let Some(last) = batch.last() {
+            *self.pos.lock().unwrap() = last.lsn;
+        }
+        Ok(())
+    }
+}
+
+fn http_get_admin_body(addr: SocketAddr, path: &str) -> String {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {TOKEN}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    let (_, body) = raw
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("malformed HTTP response for {path}: {raw}"));
+    assert!(
+        raw.starts_with("HTTP/1.1 200"),
+        "expected HTTP 200 for {path}, got: {raw}"
+    );
+    body.to_string()
+}
+
+/// Extracts top-level JSON object keys (depth == 1) from a well-formed JSON object string.
+fn top_level_json_keys(body: &str) -> BTreeSet<String> {
+    let bytes = body.trim().as_bytes();
+    assert_eq!(
+        bytes.first().copied(),
+        Some(b'{'),
+        "not a JSON object: {body}"
+    );
+    let mut keys = BTreeSet::new();
+    let mut i = 1usize;
+    let mut depth = 1i32;
+    let mut expecting_key = true;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let start = i + 1;
+                i += 1;
+                let mut key = String::new();
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                        if i < bytes.len() {
+                            key.push(bytes[i] as char);
+                        }
+                    } else if bytes[i] == b'"' {
+                        break;
+                    } else {
+                        key.push(bytes[i] as char);
+                    }
+                    i += 1;
+                }
+                let _ = start;
+                if depth == 1 && expecting_key {
+                    keys.insert(key);
+                    expecting_key = false;
+                }
+            }
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth -= 1,
+            b',' if depth == 1 => expecting_key = true,
+            _ => {}
+        }
+        i += 1;
+    }
+    keys
+}
+
+/// Scans CLI source text for every field read from `/admin/members/{p}` JSON
+/// objects (`<var>.(get|str_field|u16_field|u32_field|u64_field|bool_field)("...")`).
+fn extract_cli_members_fields(src: &str) -> BTreeSet<String> {
+    const VARS: &[&str] = &[
+        "snap",
+        "psnap",
+        "lsnap",
+        "msnap",
+        "fsnap",
+        "tsnap",
+        "init_snap",
+        "initial_snap",
+        "fresh_snap",
+        "ps2",
+        "ls",
+        "other",
+    ];
+    const METHODS: &[&str] = &[
+        "get(\"",
+        "str_field(\"",
+        "u16_field(\"",
+        "u32_field(\"",
+        "u64_field(\"",
+        "bool_field(\"",
+    ];
+    let mut out = BTreeSet::new();
+    for var in VARS {
+        let needle = format!("{var}.");
+        for (pos, _) in src.match_indices(&needle) {
+            if pos > 0 {
+                let prev = src.as_bytes()[pos - 1];
+                if prev.is_ascii_alphanumeric() || prev == b'_' {
+                    continue;
+                }
+            }
+            let rest = src[pos + needle.len()..].trim_start();
+            for m in METHODS {
+                if let Some(after) = rest.strip_prefix(m)
+                    && let Some(end) = after.find('"')
+                {
+                    out.insert(after[..end].to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn live_zr_ctl_move_rebuilds_skipped_view_waits_for_sinks_and_verifies_members_contract() {
+    let cluster_id = 8_185;
+    let root = Folder::new("move-views-sinks-185");
+    let token_file = root.write_token();
+
+    let audit_sinks: Vec<GatedAuditSink> = (0..4)
+        .map(|i| GatedAuditSink::new("audit", i != 3))
+        .collect();
+    let shared_leader_sink = GatedAuditSink::new("leader_audit", true);
+    let leader_sinks: Vec<GatedAuditSink> = (0..4)
+        .map(|i| {
+            if i < 3 {
+                shared_leader_sink.clone()
+            } else {
+                GatedAuditSink::new("leader_audit", true)
+            }
+        })
+        .collect();
+
+    let mut runtimes = Vec::with_capacity(4);
+    let mut servers = Vec::with_capacity(4);
+    let mut peer_addrs = Vec::with_capacity(4);
+    let mut native_addrs = Vec::with_capacity(4);
+    let mut admin_addrs = Vec::with_capacity(4);
+    let mut node_dirs = Vec::with_capacity(4);
+
+    for me in 0..4usize {
+        let me_u16 = me as u16;
+        let listener = bind_ephemeral();
+        let links = Arc::new(TcpLinks::listen(me_u16, listener, LinkConfig::default()).unwrap());
+        let peer_addr = links.local_addr();
+        let mut gcfg = GroupConfig::node(cluster_id, me_u16, SEED)
+            .with_peer_address(peer_addr.to_string())
+            .with_gossip_config(fast_gossip());
+        gcfg.tune = small_log_quick;
+        let dir = root.sub(&format!("n{me}"));
+        let audit = audit_sinks[me].clone();
+        let leader_audit = leader_sinks[me].clone();
+        let rt = Runtime::builder(Ledger)
+            .partitions(2)
+            .configure(|c| {
+                c.snapshot_every = 8;
+                c.sink_poll = Duration::from_millis(20);
+            })
+            .storage(DirStorage::open(&dir).unwrap())
+            .view(|_| {
+                Ok((
+                    Box::new(BalancesProjection) as Box<dyn Projection<Ledger>>,
+                    Box::new(MapViewStore::default()) as Box<dyn ViewStore>,
+                ))
+            })
+            .sink(move |_| Box::new(audit.clone()))
+            .sink(move |_| Box::new(leader_audit.clone()))
+            .sink_cap("leader_audit", 16 << 20)
+            .sink_mode("leader_audit", SinkMode::LeaderOnly)
+            .group(gcfg, links as Arc<dyn PeerLinks>)
+            .start()
+            .unwrap();
+        let srv = Server::builder(&rt)
+            .configure(|c| {
+                c.edges = 1;
+                c.max_connections = TEST_MAX_CONNECTIONS;
+            })
+            .listen(Protocol::Native, local_v4())
+            .tell_routing(0)
+            .listen_with_admin(Protocol::Http, local_v4())
+            .admin_token(admin_token())
+            .start()
+            .unwrap();
+        let native_addr = srv.addr(Protocol::Native).unwrap();
+        let admin_addr = srv.addr(Protocol::Http).unwrap();
+        if let Some(admin) = rt.admin() {
+            admin.set_listener_addresses(
+                Some(native_addr.to_string()),
+                Some(admin_addr.to_string()),
+            );
+        }
+        peer_addrs.push(peer_addr);
+        native_addrs.push(native_addr);
+        admin_addrs.push(admin_addr);
+        node_dirs.push(dir);
+        runtimes.push(rt);
+        servers.push(srv);
+    }
+
+    // Form partition 0 across nodes [0, 1, 2], leaving partition 1 Empty on all nodes
+    // and partition 0 Empty on target node 3.
+    let initial_members = Members::from_vec(
+        (0..3u16)
+            .map(|id| {
+                let idx = usize::from(id);
+                Member::new(
+                    id,
+                    0,
+                    vec![
+                        MemberAddress::new(AddressUse::Peer, peer_addrs[idx].to_string()).unwrap(),
+                        MemberAddress::new(AddressUse::Client, native_addrs[idx].to_string())
+                            .unwrap(),
+                        MemberAddress::new(AddressUse::Admin, admin_addrs[idx].to_string())
+                            .unwrap(),
+                    ],
+                )
+                .unwrap()
+            })
+            .collect(),
+    )
+    .unwrap();
+    for rt in runtimes.iter().take(3) {
+        rt.new_group(0, initial_members.clone()).unwrap();
+    }
+
+    let key_alice = key_for_partition(2, 0);
+    let deposit_p0 = |runtimes: &[Runtime<Ledger>], amount: u64| -> (usize, Lsn) {
+        let deadline = Instant::now() + SETTLE;
+        let mut at = 0usize;
+        loop {
+            assert!(Instant::now() < deadline, "deposit({key_alice}) timed out");
+            match answered(
+                runtimes[at]
+                    .handle()
+                    .command(key_alice.as_str(), LedgerCommand::Deposit(amount)),
+            ) {
+                Outcome::Accepted { position, .. } => return (at, position.lsn),
+                Outcome::Refused(r) => {
+                    at = r
+                        .leader
+                        .map(usize::from)
+                        .filter(|&l| l < 3 && l != at)
+                        .unwrap_or((at + 1) % 3);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                other => panic!("unexpected deposit outcome: {other:?}"),
+            }
+        }
+    };
+
+    // Commit 36 deposits on partition 0 so `[0, 1, 2]` snapshot and release batch 1,
+    // forcing learner node 3 to catch up via peer snapshot install (skipping `balances`
+    // and raising `SinkEvent::ReseedRequired` on `audit`).
+    let mut last_lsn = Lsn::ZERO;
+    let mut primary_idx = 0usize;
+    for i in 1..=36u64 {
+        let (p_idx, lsn) = deposit_p0(&runtimes, 10 + i);
+        primary_idx = p_idx;
+        last_lsn = lsn;
+    }
+    wait_for("nodes 0..3 snapshot and release batch 1", || {
+        (0..3).all(|idx| {
+            let rep = node_dirs[idx].join("p0000").join("replica");
+            log_released_past_one(&rep)
+                && runtimes[idx]
+                    .handle()
+                    .view("balances")
+                    .and_then(|v| v.checkpoint(0).ok())
+                    .is_some_and(|cp| cp >= last_lsn)
+                && *audit_sinks[idx].pos.lock().unwrap() >= last_lsn
+        })
+    });
+
+    let from_node = primary_idx as u16;
+    let staying_idx = (0..3).find(|&i| i != primary_idx).unwrap();
+    let admin_seed = admin_addrs[primary_idx].to_string();
+    let admin3 = admin_addrs[3].to_string();
+    let from_str = from_node.to_string();
+
+    // 1. Run `zr-ctl move 0 <from> 3 --stop-after catch-up` WITHOUT `--views`.
+    let (catchup_json, _) = ok_ctl(&[
+        "--addr",
+        &admin_seed,
+        "--token-file",
+        &token_file,
+        "--json",
+        "move",
+        "0",
+        &from_str,
+        "3",
+        "--at",
+        &admin3,
+        "--stop-after",
+        "catch-up",
+    ]);
+    assert!(
+        catchup_json.contains("\"stopped_after\":\"catch-up\""),
+        "{catchup_json}"
+    );
+
+    // Inspect real `GET /admin/members/0` on learner node 3: it must emit
+    // `"views_live":false`, `"skipped_views":["balances"]`, and `"sinks_live":false`
+    // (because `audit_sinks[3]` is still gated!).
+    let learner_snap_before = http_get_admin_body(admin_addrs[3], "/admin/members/0");
+    assert!(
+        learner_snap_before.contains("\"views_live\":false"),
+        "learner snapshot must report views_live:false before rebuild: {learner_snap_before}"
+    );
+    assert!(
+        learner_snap_before.contains("\"skipped_views\":[\"balances\"]"),
+        "learner snapshot must report skipped_views:[\"balances\"]: {learner_snap_before}"
+    );
+    assert!(
+        learner_snap_before.contains("\"sinks_live\":false"),
+        "learner snapshot must report sinks_live:false while non-leader-only sink is behind: {learner_snap_before}"
+    );
+
+    // 2. Resume `zr-ctl move` WITHOUT `--views` under a short timeout while
+    //    `audit_sinks[3]` remains gated: step 3 must discover and rebuild
+    //    `"balances"` automatically, yet refuse to advance past step 3 while
+    //    `"audit"` is still not caught up!
+    let blocked_out = run_ctl(&[
+        "--addr",
+        &admin_seed,
+        "--token-file",
+        &token_file,
+        "--timeout",
+        "400ms",
+        "move",
+        "0",
+        &from_str,
+        "3",
+        "--at",
+        &admin3,
+    ]);
+    assert_ne!(
+        blocked_out.status.code(),
+        Some(0),
+        "move must not advance past step 3 while non-leader-only sink is behind"
+    );
+    let blocked_err = String::from_utf8(blocked_out.stderr).unwrap();
+    assert!(
+        blocked_err.contains("views and sinks"),
+        "expected step 3 timeout naming views and sinks, got: {blocked_err}"
+    );
+
+    // Confirm `"balances"` was rebuilt even without `--views`, while `sinks_live` is still false.
+    let learner_snap_mid = http_get_admin_body(admin_addrs[3], "/admin/members/0");
+    assert!(
+        learner_snap_mid.contains("\"views_live\":true"),
+        "balances view should be live after automatic rebuild: {learner_snap_mid}"
+    );
+    assert!(
+        learner_snap_mid.contains("\"skipped_views\":[]"),
+        "skipped_views should be empty after automatic rebuild: {learner_snap_mid}"
+    );
+    assert!(
+        learner_snap_mid.contains("\"sinks_live\":false"),
+        "sinks_live must remain false until non-leader-only sink catches up: {learner_snap_mid}"
+    );
+
+    // 3. Ungate `audit_sinks[3]` (keeping `leader_sinks[3]` paused on the learner!)
+    //    and advance its reseeded position to the installed snapshot base so
+    //    `SinkFollower` catches up through `last_lsn`, then run `zr-ctl move --keep`
+    //    WITHOUT `--views` to completion!
+    let base3 = runtimes[3].installed_snapshot_lsn(0).unwrap_or(Lsn::ZERO);
+    assert!(
+        base3 > Lsn::ZERO,
+        "learner node 3 must have installed a peer snapshot"
+    );
+    *audit_sinks[3].pos.lock().unwrap() = base3;
+    audit_sinks[3].allow.store(true, Ordering::Release);
+
+    let (done_json, _) = ok_ctl(&[
+        "--addr",
+        &admin_seed,
+        "--token-file",
+        &token_file,
+        "--json",
+        "move",
+        "0",
+        &from_str,
+        "3",
+        "--at",
+        &admin3,
+        "--keep",
+    ]);
+    assert!(done_json.contains("\"stopped_after\":null"), "{done_json}");
+
+    // Verify `balances` view and `audit` sink on promoted node 3 are completely caught up
+    // and match `staying_idx`!
+    assert!(
+        runtimes[3].health().is_ok(),
+        "promoted node 3 health must be clean: {:?}",
+        runtimes[3].health()
+    );
+    let v_staying = runtimes[staying_idx].handle().view("balances").unwrap();
+    let v_new = runtimes[3].handle().view("balances").unwrap();
+    let lookup_key = format!("acct/{key_alice}");
+    assert_eq!(
+        v_new.get(0, lookup_key.as_bytes()).unwrap(),
+        v_staying.get(0, lookup_key.as_bytes()).unwrap(),
+    );
+    assert!(
+        v_new.get(0, lookup_key.as_bytes()).unwrap().is_some(),
+        "rebuilt balances view on node 3 must contain {lookup_key}"
+    );
+    assert!(*audit_sinks[3].pos.lock().unwrap() >= last_lsn);
+    assert!(audit_sinks[3].reseeds.load(Ordering::Relaxed) >= 1);
+
+    // 4. Contract check: every field read by `ops_cli.rs` and `members_cli.rs`
+    //    from `/admin/members/{p}` is emitted by the real `Server` across
+    //    `Active` (member + learner), `Retired` (kept on `from_node`), and
+    //    `Empty` (partition 1 on node 3).
+    let active_member_body = http_get_admin_body(admin_addrs[3], "/admin/members/0");
+    let retired_deadline = Instant::now() + Duration::from_secs(10);
+    let retired_body = loop {
+        let body = http_get_admin_body(admin_addrs[primary_idx], "/admin/members/0");
+        if body.contains("\"state\":\"retired\"") {
+            break body;
+        }
+        assert!(
+            Instant::now() < retired_deadline,
+            "removed node {primary_idx} did not transition to retired state: {body}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let empty_body = http_get_admin_body(admin_addrs[3], "/admin/members/1");
+
+    let mut server_keys = top_level_json_keys(&learner_snap_before);
+    server_keys.extend(top_level_json_keys(&active_member_body));
+    server_keys.extend(top_level_json_keys(&retired_body));
+    server_keys.extend(top_level_json_keys(&empty_body));
+
+    let mut cli_fields = extract_cli_members_fields(include_str!("../src/bin/ops_cli.rs"));
+    cli_fields.extend(extract_cli_members_fields(include_str!(
+        "../src/bin/members_cli.rs"
+    )));
+    assert!(
+        cli_fields.contains("views_live")
+            && cli_fields.contains("skipped_views")
+            && cli_fields.contains("sinks_live"),
+        "CLI field extractor must observe views_live, skipped_views, and sinks_live: {cli_fields:?}"
+    );
+    let missing: Vec<&String> = cli_fields
+        .iter()
+        .filter(|field| !server_keys.contains(*field))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "CLI reads /admin/members/{{p}} fields that the real Server never emits: {missing:?}\nserver_keys={server_keys:?}"
+    );
 
     for srv in servers {
         srv.shutdown();
