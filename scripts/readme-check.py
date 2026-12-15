@@ -81,6 +81,28 @@ def security_problems(root):
     return found
 
 
+def durable_row_problems(text):
+    found = []
+    for number, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            continue
+        cells = [c.strip() for c in stripped.strip("|").split("|")]
+        if len(cells) < 3 or not cells[1].startswith("disk,"):
+            continue
+        log_col = cells[1]
+        if "fsync" in log_col and "full flush" not in log_col:
+            need = ("--sync os", "not power-loss safe", "virtual disk", "write-back cache")
+        else:
+            need = ("F_FULLFSYNC", "fdatasync", "power-loss safe", "virtual disk", "write-back cache")
+        missing = [token for token in need if token not in log_col]
+        if missing:
+            found.append(
+                f"README.md:{number}: durable benchmark row omits {missing} in Log column"
+            )
+    return found
+
+
 def problems(root):
     version = workspace_version(root)
     major, minor = version.split(".")[:2]
@@ -104,6 +126,7 @@ def problems(root):
                 path = target[len(REPOSITORY) :].split("#")[0]
                 if not os.path.exists(os.path.join(root, path)):
                     found.append(f"README.md:{number}: the link {target} names no file here")
+    found.extend(durable_row_problems(text))
     found.extend(security_problems(root))
     return found
 
@@ -133,6 +156,14 @@ def self_test():
             "# Security\nIn scope: `zero-rs-alpha`.\n"
         )
         assert problems(tmp) == [], f"expected clean problems(), got {problems(tmp)}"
+        open(os.path.join(tmp, "README.md"), "w", encoding="utf-8").write(
+            'Version 0.4.0 is the current release.\nzero-rs = "0.4"\n'
+            "| one caller | disk, `fsync` | 1/s | 1 µs | 1 µs | 1/s | 1 µs | 1 µs |\n"
+        )
+        errs = problems(tmp)
+        assert any("durable benchmark row omits" in e for e in errs), (
+            f"expected durable row check failure, got {errs}"
+        )
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return 0

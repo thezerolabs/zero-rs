@@ -79,6 +79,7 @@
 - **The README's Status section lists releases newest first,** and its server-mode example asks for `0.4`, not `0.2`.
 - **A new gate step, `readme` (`scripts/readme-check.py`),** fails when the README names another release than the workspace's version, asks for another `major.minor` of `zero-rs`, has a relative link, or links to a file of the repository that is not there.
 - **`SECURITY.md` names every publishable workspace crate (`D-041-P2B2-2`):** added `zero-rs-state` and `zero-rs-archive` to `SECURITY.md`, and extended `scripts/readme-check.py` (with `--self-test` in `scripts/gate.sh`) to fail whenever any publishable workspace crate is missing from `SECURITY.md`.
+- **Durable benchmark figures state sync call, device, and cache power-loss semantics (`D-041-P2B2-3`):** every durable row in `README.md`, `docs/BENCHMARKS.md`, and `docs/SIZING.md` now labels its sync call (`F_FULLFSYNC`, `fsync`, or `fdatasync`), device (`Apple M1 internal SSD` vs `KVM virtual disk with write-back cache`), and whether the device cache is power-loss safe, checked in `scripts/readme-check.py`.
 
 ## 0.4.0 — 2026-12-15
 

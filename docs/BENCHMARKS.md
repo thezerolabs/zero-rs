@@ -10,7 +10,7 @@ says which of 0.3.0's figures were measured, and where the others will be.
 | | Mac | Linux server |
 |---|---|---|
 | Machine | Apple M1: 4 performance and 4 efficiency cores, 16 GB | AMD EPYC, 12 virtual CPUs of a KVM guest, 47 GiB |
-| System | macOS 26.6.2, internal SSD, APFS | Linux 6.8, ext4 on a virtual disk that reports a write-back cache |
+| System | macOS 26.6.2, Apple M1 internal SSD, APFS (`F_FULLFSYNC` flushes drive cache, power-loss safe; `fsync` leaves drive cache unflushed, not power-loss safe) | Linux 6.8, ext4 on a KVM virtual disk reporting a write-back cache (`fdatasync` / `fsync` host cache flush and power-loss semantics unknown) |
 | Build | Rust 1.100.1, the release profile: `opt-level = 3`, thin LTO, one codegen unit | Rust 1.100.0, the same profile |
 | Load | the sample ledger, 10 000 keys, 4 partitions, 5 s for each case | the same |
 | Background | other applications kept 0.6 to 1.2 cores busy on average, at most 6.0 for a moment; the load average was 2.8 to 6.3 | the rest of the machine kept 0.2 to 0.5 cores busy on average, at most 0.5, and the hypervisor reported no steal |
@@ -88,7 +88,7 @@ Read the tables in two categories:
 | | Shared Linux KVM build server (not reference hardware) |
 |---|---|
 | Machine | AMD EPYC (family 23, model 1), 12 virtual CPUs of a KVM guest, one thread a core, 8 MiB L3, 47 GiB (`48,174 MiB`), no swap |
-| System | Linux `6.8.0-151-generic`, `QEMU HARDDISK` 400G (`ROTA=0`), ext4 (`rw,relatime,discard,errors=remount-ro,commit=30`) |
+| System | Linux `6.8.0-151-generic`, `QEMU HARDDISK` 400G (`ROTA=0`, KVM virtual disk with write-back cache; `--sync full` uses `fdatasync` and `--sync os` uses `fsync`, host cache flush and power-loss durability unknown), ext4 (`rw,relatime,discard,errors=remount-ro,commit=30`) |
 | Limits | `ulimit -n 524288`, `RLIMIT_MEMLOCK = 6,166,320 KiB` (`lock_memory` refused) |
 | Build | Rust 1.100.0, release profile (`opt-level = 3`, thin LTO, one codegen unit) |
 | Commits | 0.3.0 tip `d7934849` (and `6c7ab3cd` for batch `01`), against 0.2.0 (`975ab37`) and an earlier 0.3.0 replication baseline (`d8022b2f`, before direct peer sends and reader wake coalescing) |
@@ -595,7 +595,8 @@ On the Mac, depths 8 to 32 at `eab2d4b`:
 
 ### A durable log on the Linux server
 
-`closed --dir DIR --sync full`, 16 rounds of five runs: 0.2.0, and the
+`closed --dir DIR --sync full` (`fdatasync` on the KVM virtual disk with a
+write-back cache; host cache flush and power-loss durability unknown), 16 rounds of five runs: 0.2.0, and the
 work since with rings set up as in 0.2.0 and no bell
 (`--direct-io off --ring plain --bell off`), by default, with
 `--direct-io on`, and with `--bell off`. Round 1 ran them in the order of
@@ -695,7 +696,8 @@ turns, no 0.2.0. Latency in µs:
 
 ### Shared full flushes on the Mac
 
-`closed --partitions 4 --dir DIR --sync full`, with `--shared-flush on`,
+`closed --partitions 4 --dir DIR --sync full` (`F_FULLFSYNC` on the Apple M1
+internal SSD, flushing the drive cache; power-loss safe), with `--shared-flush on`,
 with `--shared-flush off`, and 0.2.0, 4 × 64, commands/s. Eight rounds at
 `46f3cf3`:
 
@@ -728,7 +730,8 @@ Two rounds at `eab2d4b`:
 ### A group of three replicas
 
 `cluster --partitions 4 --threads T --depth D`, in memory and with
-`--dir DIR --sync full`, on the Linux server, two runs each. The three
+`--dir DIR --sync full` (`fdatasync` on the Linux server's KVM virtual disk with
+a write-back cache; host cache flush and power-loss durability unknown), on the Linux server, two runs each. The three
 replicas run in one process and talk over loopback TCP. Each row gives T
 callers with D commands on their way each, then one caller with one
 command at a time. Latency in µs.
@@ -820,10 +823,12 @@ as with one, since on macOS the first edge thread serves HTTP/3 (D119).
 
 ### A durable log flushed with `F_FULLFSYNC`
 
-`--sync full`, the default when the log is on disk. On macOS a plain
-`fsync` hands the data to the drive, which may keep it in its cache;
+`--sync full`, the default when the log is on disk, on the Apple M1 internal
+SSD. On macOS a plain
+`fsync` hands the data to the drive, which may keep it in its volatile cache
+(not power-loss safe);
 `F_FULLFSYNC` also makes the drive write its cache to the medium, so an
-acknowledged command survives a loss of power. One such flush takes about
+acknowledged command is power-loss safe. One such flush takes about
 4.3 ms on this machine (the median of the 1 × 1 case), and it is the
 floor of every latency in this table.
 
@@ -865,8 +870,9 @@ one full flush could serve every partition (D142).
 
 ### A durable log synced with `fsync`
 
-`--sync os`. The data reaches the drive but may still be in its cache: it
-survives a crash of the process or of the system, not a loss of power.
+`--sync os` (`fsync` on the Apple M1 internal SSD). The data reaches the drive
+but may remain in its volatile write cache: it survives a crash of the process
+or operating system, **not** a loss of power (not power-loss safe).
 
 Latency in µs.
 
@@ -923,9 +929,10 @@ one over the native protocol (2.1 against the second round's one edge), and
 ### A durable log synced with `fdatasync`
 
 `--sync full`, the default, is `fdatasync` on Linux (D28): it waits until
-the data, and what is needed to read it back, are on the disk, and tells the
-disk to write its cache to the medium. The disk here is a virtual one, so
-how durable a flush is depends on the host.
+the data, and what is needed to read it back, reach the device and asks the
+device to flush its cache. The device here is a KVM virtual disk reporting a
+write-back cache, whose host hypervisor flush policy is unknown (not verified
+power-loss safe).
 
 Latency in µs.
 
@@ -974,9 +981,11 @@ disk on Linux.
 
 ### A durable log synced with `fsync`
 
-`--sync os`, a plain `fsync`. On Linux it also tells the disk to write its
-cache, and it writes the file's metadata as well, so here it is as durable
-as `fdatasync` and costs about the same.
+`--sync os`, a plain `fsync` on the Linux server's KVM virtual disk (write-back
+cache; host hypervisor flush and power-loss semantics unknown, not verified
+power-loss safe). On Linux `fsync` issues the same virtual-disk cache flush as
+`fdatasync` plus file metadata, so on this guest it has the same host-dependent
+durability as `fdatasync` and costs about the same.
 
 Latency in µs.
 
@@ -995,9 +1004,12 @@ Allocations: 7.00 per command.
 - The engine alone answers a single command in 2.0 to 2.2 µs at the
   median on the Mac and 1.3 to 1.8 µs on the Linux server, and 1,727,616
   to 1,985,798 and 1,490,014 to 1,945,198 commands/s with 256 on their way.
-- With a durable log the disk sets the latency: about 4.3 ms for a full
-  flush on the Mac and 31 to 32 µs for an `fsync`, and about 190 µs for an
-  `fdatasync` on the Linux server's virtual disk. Group commit keeps the
+- With a durable log the device and sync call set both latency and power-loss
+  safety: about 4.3 ms for `F_FULLFSYNC` on the Mac's internal SSD (power-loss
+  safe) versus 31 to 32 µs for macOS `fsync` (drive cache unflushed, not
+  power-loss safe), and about 190 µs for `fdatasync` or `fsync` on the Linux
+  server's KVM virtual disk with a write-back cache (host flush and power-loss
+  semantics unknown). Group commit keeps the
   throughput: one flush acknowledges every command written before it, so
   of 1,000,000 commands a second the Mac's full flushes took 995,677/s.
 - On macOS the full flushes of the partitions wait for one another, so
