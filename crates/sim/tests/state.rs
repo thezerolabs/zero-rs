@@ -300,3 +300,185 @@ fn a_hook_that_keeps_state_runs_twice_in_the_oracle() {
     assert!(violations.is_empty(), "{violations:?}");
     assert_eq!(commands, 3 * ITEMS);
 }
+
+#[test]
+fn an_app_whose_state_depends_on_replay_fails_rule_diverged() {
+    use zr_core::{
+        App, ApplyCtx, CodecCtx, CodecError, DecodeOutcome, PartitionId, QueryCtx, SnapshotCtx,
+    };
+
+    struct ReplayOnlyStateApp;
+
+    impl App for ReplayOnlyStateApp {
+        type Command = u64;
+        type Query = ();
+        type Fact = u64;
+        type Reply = ();
+        type Answer = u64;
+        type Rejection = ();
+        type State = u64;
+
+        fn init(&self, _: PartitionId) -> u64 {
+            0
+        }
+
+        fn decide(
+            &self,
+            _: &u64,
+            cmd: &u64,
+            _: &DecideCtx<'_>,
+            facts: &mut Vec<u64>,
+        ) -> Result<(), ()> {
+            facts.push(*cmd);
+            Ok(())
+        }
+
+        fn apply(&self, state: &mut u64, fact: &u64, ctx: &mut ApplyCtx<'_>) {
+            if ctx.replay {
+                *state = state.wrapping_add(*fact);
+            }
+        }
+
+        fn query(&self, state: &u64, (): &(), _: &QueryCtx<'_>) -> u64 {
+            *state
+        }
+
+        fn encode_fact(&self, fact: &u64, _: &CodecCtx<'_>, out: &mut Vec<u8>) {
+            out.extend_from_slice(&fact.to_le_bytes());
+        }
+
+        fn decode_fact(
+            &self,
+            bytes: &[u8],
+            _: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<u64>, CodecError> {
+            let arr: [u8; 8] = bytes
+                .try_into()
+                .map_err(|_| CodecError::new("bad u64 fact"))?;
+            Ok(DecodeOutcome::Value(u64::from_le_bytes(arr)))
+        }
+
+        fn encode_reply(&self, (): &(), _: &CodecCtx<'_>, _: &mut Vec<u8>) {}
+
+        fn decode_reply(
+            &self,
+            _: &[u8],
+            _: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<()>, CodecError> {
+            Ok(DecodeOutcome::Value(()))
+        }
+
+        fn snapshot(&self, state: &u64, _: SnapshotCtx, out: &mut Vec<u8>) -> bool {
+            out.extend_from_slice(&state.to_le_bytes());
+            true
+        }
+
+        fn restore(&self, bytes: &[u8], _: SnapshotCtx) -> Result<u64, CodecError> {
+            let arr: [u8; 8] = bytes
+                .try_into()
+                .map_err(|_| CodecError::new("bad u64 snapshot"))?;
+            Ok(u64::from_le_bytes(arr))
+        }
+    }
+
+    let mut world = World::new(ReplayOnlyStateApp, cfg(1801)).expect("world starts");
+    world.command(b"acct", Some(IdemKey(1)), 5);
+    world.settle();
+    let err = world
+        .check()
+        .expect_err("replay-dependent App::State must fail check");
+    assert!(
+        world.violations().iter().any(|v| v.rule == Rule::Diverged),
+        "expected Rule::Diverged violation, got err={err:?}, violations={:?}",
+        world.violations()
+    );
+}
+
+#[test]
+fn an_app_with_tables_whose_table_write_depends_on_replay_fails_rule_diverged() {
+    use zr_core::{
+        App, ApplyCtx, CodecCtx, CodecError, DecodeOutcome, PartitionId, QueryCtx, SnapshotCtx,
+        TableId, TableSpec,
+    };
+
+    struct PrimaryOnlyTableApp([TableSpec; 1]);
+
+    impl App for PrimaryOnlyTableApp {
+        type Command = Vec<u8>;
+        type Query = ();
+        type Fact = Vec<u8>;
+        type Reply = ();
+        type Answer = ();
+        type Rejection = ();
+        type State = ();
+
+        fn init(&self, _: PartitionId) {}
+
+        fn tables(&self) -> &[TableSpec] {
+            &self.0
+        }
+
+        fn decide(
+            &self,
+            (): &(),
+            cmd: &Vec<u8>,
+            _: &DecideCtx<'_>,
+            facts: &mut Vec<Vec<u8>>,
+        ) -> Result<(), ()> {
+            facts.push(cmd.clone());
+            Ok(())
+        }
+
+        fn apply(&self, (): &mut (), fact: &Vec<u8>, ctx: &mut ApplyCtx<'_>) {
+            if !ctx.replay {
+                ctx.store.put(TableId(1), ctx.key, fact);
+            }
+        }
+
+        fn query(&self, (): &(), (): &(), _: &QueryCtx<'_>) {}
+
+        fn encode_fact(&self, fact: &Vec<u8>, _: &CodecCtx<'_>, out: &mut Vec<u8>) {
+            out.extend_from_slice(fact);
+        }
+
+        fn decode_fact(
+            &self,
+            bytes: &[u8],
+            _: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<Vec<u8>>, CodecError> {
+            Ok(DecodeOutcome::Value(bytes.to_vec()))
+        }
+
+        fn encode_reply(&self, (): &(), _: &CodecCtx<'_>, _: &mut Vec<u8>) {}
+
+        fn decode_reply(
+            &self,
+            _: &[u8],
+            _: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<()>, CodecError> {
+            Ok(DecodeOutcome::Value(()))
+        }
+
+        fn snapshot(&self, (): &(), _: SnapshotCtx, _: &mut Vec<u8>) -> bool {
+            true
+        }
+
+        fn restore(&self, _: &[u8], _: SnapshotCtx) -> Result<(), CodecError> {
+            Ok(())
+        }
+    }
+
+    let app = PrimaryOnlyTableApp([TableSpec::records(TableId(1), "items")]);
+    let mut world = World::new(app, cfg(1802)).expect("table world starts");
+    world.make_misses(false);
+    world.command(b"item-01", Some(IdemKey(1)), b"only-primary".to_vec());
+    world.settle();
+    let err = world
+        .check()
+        .expect_err("replay-dependent table write must fail check");
+    assert!(
+        world.violations().iter().any(|v| v.rule == Rule::Diverged),
+        "expected Rule::Diverged violation, got err={err:?}, violations={:?}",
+        world.violations()
+    );
+}

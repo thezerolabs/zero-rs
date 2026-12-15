@@ -283,6 +283,7 @@ const CALLS: &[(&str, &str)] = &[
     ("forget", "nothing"),
     ("table_get", "reads"),
     ("table_count", "reads"),
+    ("table_keys", "reads"),
     ("spent", "nothing"),
     ("tables_version", "reads"),
     ("incarnation", "reads"),
@@ -476,6 +477,7 @@ fn every_later_call_is_refused<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)>
     assert!(!e.forget());
     assert!(e.table_get(TableId(1), b"a").is_none());
     assert!(e.table_count(TableId(1), b"a", &mut [0; 1]).is_none());
+    assert!(e.table_keys().is_empty());
     // No call that returned made the engine whole again.
     assert!(e.is_poisoned());
     assert_eq!(e.stop_reason(), Some(POISONED));

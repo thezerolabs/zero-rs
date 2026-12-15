@@ -6540,6 +6540,16 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         }
     }
 
+    /// Every `(TableId, key)` currently known whole in the engine's table,
+    /// for the simulator's oracle.
+    #[doc(hidden)]
+    pub fn table_keys(&self) -> Vec<(TableId, Vec<u8>)> {
+        match self.tables.as_ref() {
+            Some(t) => t.table.resident_keys(),
+            None => Vec::new(),
+        }
+    }
+
     /// The next load to run, if any. The driver runs it against the newest
     /// version it holds ([`LoadJob::run`]), off the partition thread, and
     /// hands it back with [`Engine::loaded`].
