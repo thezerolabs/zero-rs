@@ -283,7 +283,7 @@ Source root: `crates/client/src/lib.rs` (27 public items).
 | `AffinePipeline` | struct | opaque | opaque struct (private fields) |
 | `BatchCmd` | struct | frozen | fixed value struct (4 pub fields) |
 | `Client` | struct | opaque | opaque struct (private fields) |
-| `ClientError` | enum | frozen | error enum (9 variants) |
+| `ClientError` | enum | frozen | error enum (10 variants) |
 | `ClientEvent` | enum | frozen | fixed enum (1 variant) |
 | `DEFAULT_ATTACH_BACKOFF` | const | — | constant |
 | `DEFAULT_CONNECT_TIMEOUT` | const | — | constant |

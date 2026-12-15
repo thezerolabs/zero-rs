@@ -811,7 +811,13 @@ fn send_with_call_with_wait_durable_boundaries_and_refusal_errors() {
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<ClientError>())
         .expect("NotCaughtUp carries ClientError");
-    assert_eq!(ce, &ClientError::NotCaughtUp { incarnation: 2 });
+    assert_eq!(
+        ce,
+        &ClientError::NotCaughtUp {
+            incarnation: 2,
+            retry_after_ms: 0,
+        }
+    );
     assert!(!ce.is_fatal());
 
     drop(client);
@@ -1041,9 +1047,179 @@ fn not_caught_up_returns_immediately_when_hint_exceeds_read_timeout() {
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<ClientError>())
         .expect("NotCaughtUp carries ClientError");
-    assert_eq!(ce, &ClientError::NotCaughtUp { incarnation: 1 });
+    assert_eq!(
+        ce,
+        &ClientError::NotCaughtUp {
+            incarnation: 1,
+            retry_after_ms: 5_000,
+        }
+    );
     assert_eq!(seen.load(Ordering::SeqCst), 1);
 
     drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn public_request_methods_report_documented_refusal_shapes_and_error_kinds() {
+    use std::io;
+    use zero_rs_client::AffineClient;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            accept_hello(&mut stream, CAPABILITIES | CAP_PROMISE);
+            while let Some(msg) = read_message(&mut stream) {
+                let refusal = match msg.kind {
+                    zero_rs_client::Kind::WaitDurable if msg.after_incarnation == Some(0) => {
+                        refusal_of(
+                            RefusalCode::PositionLost,
+                            0,
+                            Some(0),
+                            Some(Lsn(3)),
+                            "lost in closed incarnation",
+                        )
+                    }
+                    zero_rs_client::Kind::WaitDurable if msg.after_incarnation == Some(9) => {
+                        refusal_of(
+                            RefusalCode::NotCaughtUp,
+                            750,
+                            Some(2),
+                            None,
+                            "behind requested incarnation",
+                        )
+                    }
+                    zero_rs_client::Kind::WaitDurable => {
+                        refusal_of(RefusalCode::Overloaded, 250, None, None, "wait list full")
+                    }
+                    zero_rs_client::Kind::Boundaries => {
+                        refusal_of(RefusalCode::Forbidden, 0, None, None, "boundaries denied")
+                    }
+                    _ => refusal_of(RefusalCode::Overloaded, 125, None, None, "partition busy"),
+                };
+                write_promised(
+                    &mut stream,
+                    &Outbound::new(msg.request, Reply::Refused(refusal)),
+                );
+            }
+        }
+    });
+
+    // 1. Plain `Client`: `command`, `query`, `signal`, `subscribe`, and `call`
+    //    return `Ok(Reply::Refused)`, while `wait_durable*` and `boundaries*`
+    //    return `io::ErrorKind::Other` carrying a non-fatal `ClientError`.
+    let mut client = Client::connect(addr).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_millis(80)))
+        .unwrap();
+
+    for reply in [
+        client.command("put", "k", "v").unwrap(),
+        client.query("get", "k", "").unwrap(),
+        client.signal("ping", "k", "").unwrap(),
+        client.subscribe("k").unwrap().1,
+    ] {
+        let Reply::Refused(r) = reply else {
+            panic!("expected Ok(Reply::Refused), got {reply:?}");
+        };
+        assert_eq!(r.code, RefusalCode::Overloaded);
+        assert_eq!(r.retry_after_ms, 125);
+    }
+
+    let lost_err = client.wait_durable(0, Lsn(5)).unwrap_err();
+    assert_eq!(lost_err.kind(), io::ErrorKind::Other);
+    let lost_ce = lost_err
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<ClientError>())
+        .expect("PositionLost carries ClientError");
+    assert_eq!(
+        lost_ce,
+        &ClientError::PositionLost {
+            incarnation: 0,
+            boundary: Lsn(3),
+        }
+    );
+    assert!(!lost_ce.is_fatal());
+
+    let ncu_err = client.wait_durable(9, Lsn(1)).unwrap_err();
+    assert_eq!(ncu_err.kind(), io::ErrorKind::Other);
+    let ncu_ce = ncu_err
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<ClientError>())
+        .expect("NotCaughtUp carries ClientError");
+    assert_eq!(
+        ncu_ce,
+        &ClientError::NotCaughtUp {
+            incarnation: 2,
+            retry_after_ms: 750,
+        }
+    );
+    assert!(!ncu_ce.is_fatal());
+
+    let wd_err = client.wait_durable_on("k", 0, 2, Lsn(5)).unwrap_err();
+    assert_eq!(wd_err.kind(), io::ErrorKind::Other);
+    let wd_ce = wd_err
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<ClientError>())
+        .expect("wait_durable_on refusal must carry typed ClientError");
+    assert!(!wd_ce.is_fatal());
+    let ClientError::Refused(wd_ref) = wd_ce else {
+        panic!("expected ClientError::Refused, got {wd_ce:?}");
+    };
+    assert_eq!(wd_ref.code, RefusalCode::Overloaded);
+    assert_eq!(wd_ref.retry_after_ms, 250);
+
+    let b_err = client.boundaries(None).unwrap_err();
+    assert_eq!(b_err.kind(), io::ErrorKind::Other);
+    let b_ce = b_err
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<ClientError>())
+        .expect("boundaries refusal must carry typed ClientError");
+    assert!(!b_ce.is_fatal());
+    let ClientError::Refused(b_ref) = b_ce else {
+        panic!("expected ClientError::Refused, got {b_ce:?}");
+    };
+    assert_eq!(b_ref.code, RefusalCode::Forbidden);
+    drop(client);
+
+    // 2. `AffineClient`: identical contract across `command`, `query`,
+    //    `wait_durable_on`, and `boundaries_on`.
+    let mut affine = AffineClient::connect(addr).unwrap();
+    affine
+        .set_read_timeout(Some(Duration::from_millis(80)))
+        .unwrap();
+    let Reply::Refused(ar) = affine.command("put", "k", "v").unwrap() else {
+        panic!("expected Ok(Reply::Refused) from AffineClient::command");
+    };
+    assert_eq!(ar.code, RefusalCode::Overloaded);
+    assert_eq!(ar.retry_after_ms, 125);
+
+    let awd_err = affine.wait_durable_on("k", 0, 2, Lsn(5)).unwrap_err();
+    assert_eq!(awd_err.kind(), io::ErrorKind::Other);
+    match awd_err
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<ClientError>())
+    {
+        Some(ClientError::Refused(r)) => {
+            assert_eq!(r.code, RefusalCode::Overloaded);
+            assert_eq!(r.retry_after_ms, 250);
+        }
+        other => panic!("expected ClientError::Refused, got {other:?}"),
+    }
+
+    let ab_err = affine.boundaries_on("k", 0, None).unwrap_err();
+    assert_eq!(ab_err.kind(), io::ErrorKind::Other);
+    match ab_err
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<ClientError>())
+    {
+        Some(ClientError::Refused(r)) => assert_eq!(r.code, RefusalCode::Forbidden),
+        other => panic!("expected ClientError::Refused, got {other:?}"),
+    }
+    drop(affine);
+
     server.join().unwrap();
 }

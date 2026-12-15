@@ -64,11 +64,18 @@ pub enum ClientError {
         boundary: Lsn,
     },
     /// A position sent to the server belonged to an incarnation the server has
-    /// not yet applied. Nothing was carried out; callers may retry later.
+    /// not yet applied. Nothing was carried out; callers may retry after
+    /// `retry_after_ms`.
     NotCaughtUp {
         /// The server's current applied incarnation.
         incarnation: u32,
+        /// Server retry delay hint in milliseconds (`0` when unset).
+        retry_after_ms: u32,
     },
+    /// A server refusal returned by a typed position or boundary query
+    /// (`wait_durable`, `wait_durable_on`, `boundaries`, `boundaries_on`).
+    /// Nothing was carried out and the connection remains open.
+    Refused(zr_core::Refusal),
 }
 
 impl ClientError {
@@ -85,6 +92,7 @@ impl ClientError {
                 }
                 | ClientError::PositionLost { .. }
                 | ClientError::NotCaughtUp { .. }
+                | ClientError::Refused(_)
         )
     }
 }
@@ -140,10 +148,21 @@ impl fmt::Display for ClientError {
                 f,
                 "position in incarnation {incarnation} is above kept boundary {boundary}"
             ),
-            ClientError::NotCaughtUp { incarnation } => write!(
+            ClientError::NotCaughtUp {
+                incarnation,
+                retry_after_ms: 0,
+            } => write!(
                 f,
                 "server is at incarnation {incarnation} and has not reached the requested incarnation"
             ),
+            ClientError::NotCaughtUp {
+                incarnation,
+                retry_after_ms,
+            } => write!(
+                f,
+                "server is at incarnation {incarnation} and has not reached the requested incarnation (retry after {retry_after_ms} ms)"
+            ),
+            ClientError::Refused(refusal) => write!(f, "{refusal}"),
         }
     }
 }

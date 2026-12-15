@@ -1133,7 +1133,7 @@ impl AffineClient {
         let reply = self.call_inner(msg)?.reply;
         match reply {
             Reply::Durable { position, .. } => Ok(position),
-            Reply::Refused(r) => Err(io::Error::other(format!("{:?}: {}", r.code, r.detail))),
+            Reply::Refused(r) => Err(crate::wire_error(ClientError::Refused(r))),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "unexpected reply to wait_durable",
@@ -1164,7 +1164,7 @@ impl AffineClient {
         let reply = self.call_inner(msg)?.reply;
         match reply {
             Reply::Boundaries { boundaries } => Ok(boundaries),
-            Reply::Refused(r) => Err(io::Error::other(format!("{:?}: {}", r.code, r.detail))),
+            Reply::Refused(r) => Err(crate::wire_error(ClientError::Refused(r))),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "unexpected reply to boundaries",
