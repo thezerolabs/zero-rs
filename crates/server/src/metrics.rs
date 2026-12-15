@@ -146,6 +146,12 @@ impl HttpBinding for MetricsBinding {
         head.path_str() == "/metrics"
     }
 
+    /// `/metrics` takes no body, so a body sent to it is refused at its
+    /// head rather than kept while it arrives.
+    fn body_limit(&self, _head: &HttpRequest) -> Option<usize> {
+        Some(0)
+    }
+
     fn start(&self, request: HttpRequest, _conn: &ConnInfo) -> Step {
         let method = request.method_str();
         if method != "GET" && method != "HEAD" {

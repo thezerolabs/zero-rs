@@ -90,7 +90,8 @@ pub enum TlsProfile {
     /// A full handshake on this profile has no post-quantum protection. For
     /// reconnects that skip ML-KEM yet stay post-quantum safe, use the
     /// second configuration of [`fast_resumption_client_config`], which only
-    /// resumes sessions that began with an `X25519MLKEM768` handshake.
+    /// resumes, and is post-quantum safe when the handshake that began its
+    /// chain of tickets was an `X25519MLKEM768` one.
     Classical,
 }
 
@@ -1899,8 +1900,14 @@ pub fn client_config_with_resumption(
 /// sharing one certificate verifier, one client-credential resolver, and
 /// `session_store`.
 ///
-/// `initial_pq` negotiates `X25519MLKEM768` + 256-bit AEAD on a fresh
-/// handshake and stores stateless 256-bit PSK tickets in `session_store`.
+/// `initial_pq` offers `X25519MLKEM768` first, with 256-bit AEAD, on a
+/// fresh handshake and stores stateless 256-bit PSK tickets in
+/// `session_store`. Like [`TlsProfile::HybridPq256`], it keeps classical
+/// groups as a fallback: against a server that has no ML-KEM group, its
+/// handshake is classical, and so is every session resumed from its
+/// tickets. A client that needs post-quantum protection connects only to
+/// servers with `X25519MLKEM768`, as every zero-rs server profile but
+/// [`TlsProfile::Classical`] offers it.
 /// Reconnecting with `fast_resume` resumes over `X25519` + 256-bit PSK,
 /// skipping ML-KEM encapsulation and decapsulation during reconnect storms,
 /// and satisfies `rustls`'s `Arc::ptr_eq` verifier and credential identity

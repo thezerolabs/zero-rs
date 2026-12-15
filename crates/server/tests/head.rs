@@ -701,6 +701,32 @@ fn over_http2_a_request_that_expects_100_continue_where_no_body_is_taken_is_neve
     runtime.shutdown();
 }
 
+#[test]
+fn over_http1_a_body_sent_to_healthz_is_refused_at_its_head_and_not_kept() {
+    let (runtime, server, addr) = start();
+    let mut stream = connect(addr);
+    stream
+        .write_all(h1_head_of("POST", "/healthz", 1 << 20, "").as_bytes())
+        .unwrap();
+    stream.write_all(&[b'x'; 64 << 10]).unwrap();
+    // Refused before the rest arrives: the body is not kept to be answered
+    // 405 once it is whole.
+    let refused = h1_response(&mut BufReader::new(&stream));
+    assert_eq!(refused.status, 413, "{refused:?}");
+    drop(stream);
+
+    // A GET is answered as ever.
+    let mut stream = connect(addr);
+    stream
+        .write_all(b"GET /healthz HTTP/1.1\r\nhost: localhost\r\n\r\n")
+        .unwrap();
+    let answered = h1_response(&mut BufReader::new(&stream));
+    assert!(matches!(answered.status, 200 | 503), "{answered:?}");
+    drop(stream);
+    server.shutdown();
+    runtime.shutdown();
+}
+
 /// The plain binding's upload, whose body it reads.
 const BLOBS_PATH: &str = "/blobs";
 

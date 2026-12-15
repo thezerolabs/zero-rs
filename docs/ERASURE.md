@@ -49,7 +49,7 @@ it.
 | Non-self-destroying key rule ([Section 4](#4-non-self-destroying-key-rule)) | Erasure facts and co-recorded facts required to apply `q` are never sealed under the key they destroy; governed across partial-scope, all-scope, and unsealed modes. | Destroy scope key across all three deployment modes, then decode and apply record `q`; reject selecting the erased scope's key as `SelfDestroyingKey` or `DeploymentKeyMatchesScope`. |
 | Order of erasure & deadline ([Section 5](#5-order-of-an-erasure-low-water-mark-and-deadline)) | Commit `q` -> wait for `q <= durable_commit` -> tombstone `(key_id, q)` -> destroy at `min(low_water > q, commit_time + erase_deadline)`. Unreported member counts as `0` (holds key back until report or deadline). | Memory-acknowledgement restart between `q`'s commit and durability; primary change before destruction; absent member past `erase_deadline`; `GroupStats` mark reporting. |
 | Pending-erasure file ([Section 6](#6-unbounded-pending-erasure-list-beside-checkpoint)) | Self-framing CRC-32C-checked binary file (`pending_erasures.bin`) rewritten atomically beside each checkpoint, sorted by `(erased_at_lsn, placement_key)`, no entry-count cap. | Missing erasure fact at `q` stops the replica with a named error; restore with `>= 1,000,000` pending erasures completes; truncated or corrupted file fails closed. |
-| Kernel state at `q` ([Section 7](#7-kernel-state-convergence-at-q)) | Cancel timers for the placement key; keep idempotency entries and return `ReplyErased` (or wire code `12` `Internal` for older clients); release blob pins tagged with that placement key. | Cluster replay comparing one replica holding the key and one without it: saved partition and blob pins match byte for byte at `q` and after `q`. |
+| Kernel state at `q` ([Section 7](#7-kernel-state-convergence-at-q)) | Cancel timers for the placement key; keep idempotency entries and return `ReplyErased` (or wire code `12` `Internal` for older clients); release blob pins tagged with that placement key. | Cluster replay comparing one replica holding the key and one without it: saved partition and blob pins match byte for byte at `q` and after `q` (blob pins: between replicas that replayed the log, [Section 7](#7-kernel-state-convergence-at-q)). |
 | State-store convergence ([Section 8](#8-state-store-replica-convergence)) | A live member behind `q` whose replay would cross a destroyed key never replays across `q`; it installs a peer checkpoint at or past `q`. | Down member returning after `erase_deadline` behind `q` is installed from a peer snapshot and never replays across `q`. |
 
 ## 2. Sealed envelope v2 and canonical AAD
@@ -305,6 +305,12 @@ at `p < q1` registers `(k, q1)` and one at `q1 < p < q2` registers `(k, q2)`.
 The state compared for byte-for-byte replica convergence at and after `q` is the
 entire saved partition (application state, idempotency table, and durable
 timers) together with the partition's blob pin store.
+
+A snapshot does not carry the blob pin store. A replica that installed one
+(Section 8) keeps the pin entries its own store held, adds those of the facts
+after the snapshot, and so matches the replicas that replayed only in the
+saved partition, not in its pin store. Having run `keep_staged`, it removes
+no released blob (item 3 below, D626).
 
 When applying the record at `q` (on every replica alike — live, replayed with
 the key, or replayed without the key):

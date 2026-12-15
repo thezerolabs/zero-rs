@@ -18,11 +18,20 @@
 //!   up to it, or all the way for the peer's own origin on a link that
 //!   carries every scope the session syncs. The rest of a cursor is kept per
 //!   link and origin, told back to that peer only, and drops only that
-//!   peer's records at or below it, so one peer cannot stop the session
-//!   taking an origin's records from another, or from another scope. What a
-//!   peer says of its own cursors decides only what is sent to that peer,
-//!   both are cleared when a hello agrees another scope, and each peer's maps
-//!   hold at most [`DeltaSyncConfig::max_peer_cursors`] origins.
+//!   peer's records at or below it, so a cursor one peer sends cannot stop
+//!   the session taking an origin's records from another, or from another
+//!   scope. What a peer says of its own cursors decides only what is sent to
+//!   that peer, both are cleared when a hello agrees another scope, and each
+//!   peer's maps hold at most [`DeltaSyncConfig::max_peer_cursors`] origins.
+//! * **What a peer is trusted with:** Records are not signed. The session
+//!   takes a message's `from_node` as the peer's identity, so the driver
+//!   must give it only messages from a link it has authenticated as that
+//!   node. A peer can send records it says another origin wrote. Such a
+//!   record is committed as that origin's, at the sequence it claims, in the
+//!   scope the link carries, and that origin's own record of the same
+//!   sequence is then dropped as a duplicate, whatever its scope. Only
+//!   records of this node's own origin are refused from peers. Peers are to
+//!   be trusted with the records they relay.
 //! * **Many origins:** A message carries at most
 //!   [`MAX_DELTA_BATCH_CURSORS`] cursors. A session that holds more tells a
 //!   peer the cursors of the origins the peer has just sent first, then the

@@ -327,6 +327,13 @@ impl HttpBinding for HealthBinding {
         head.path_str() == "/healthz"
     }
 
+    /// `/healthz` takes no body. It is mounted on every listener with no
+    /// check of the caller, so a body sent to it is refused at its head
+    /// rather than kept while it arrives.
+    fn body_limit(&self, _head: &HttpRequest) -> Option<usize> {
+        Some(0)
+    }
+
     fn start(&self, request: HttpRequest, _conn: &ConnInfo) -> Step {
         let method = request.method_str();
         if method != "GET" && method != "HEAD" {
