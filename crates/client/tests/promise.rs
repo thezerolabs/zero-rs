@@ -1223,3 +1223,183 @@ fn public_request_methods_report_documented_refusal_shapes_and_error_kinds() {
 
     server.join().unwrap();
 }
+
+#[test]
+fn command_batch_and_pipeline_make_room_do_not_hang_across_nested_boundary_resolution() {
+    use zero_rs_client::{BatchCmd, FrameLimits};
+    use zr_wire::frame::{ClientFrame, Direction, FrameDecoder};
+
+    fn read_client_frame(stream: &mut TcpStream) -> Option<ClientFrame> {
+        let mut hdr = [0u8; 4];
+        match stream.read_exact(&mut hdr) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return None,
+            Err(e) => panic!("read frame header: {e}"),
+        }
+        let len = u32::from_le_bytes(hdr) as usize;
+        let mut raw = Vec::with_capacity(4 + len);
+        raw.extend_from_slice(&hdr);
+        raw.resize(4 + len, 0);
+        stream.read_exact(&mut raw[4..]).unwrap();
+        let mut dec = FrameDecoder::new(Direction::ToServer, FrameLimits::default());
+        let mut slice: &[u8] = &raw;
+        let frame = dec.decode(&mut slice).unwrap().expect("complete frame");
+        Some(ClientFrame::parse(frame).expect("parse client frame"))
+    }
+
+    // 1. `Client::command_batch` of 3 commands across an incarnation jump.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        accept_hello(&mut stream, CAPABILITIES | CAP_PROMISE);
+
+        // Kept Replicated answer in incarnation 0 at LSN 5 (durable 1).
+        let m0 = read_message(&mut stream).unwrap();
+        write_promised(&mut stream, &promised_accepted(m0.request, 5, 0, 1));
+
+        // Batch of 3 commands: answer all 3 in incarnation 1 BEFORE reading Boundaries!
+        let Some(ClientFrame::MessageBatch { messages, .. }) = read_client_frame(&mut stream)
+        else {
+            panic!("expected MessageBatch");
+        };
+        assert_eq!(messages.len(), 3);
+        write_promised(
+            &mut stream,
+            &promised_accepted(messages[0].request, 6, 1, 6),
+        );
+        write_promised(
+            &mut stream,
+            &promised_accepted(messages[1].request, 7, 1, 7),
+        );
+        write_promised(
+            &mut stream,
+            &promised_accepted(messages[2].request, 8, 1, 8),
+        );
+
+        let bmsg = read_message(&mut stream).expect("client must request Boundaries");
+        assert_eq!(bmsg.kind, Kind::Boundaries);
+        write_promised(
+            &mut stream,
+            &Outbound::new(
+                bmsg.request,
+                Reply::Boundaries {
+                    boundaries: vec![(0, Lsn(3))],
+                },
+            ),
+        );
+    });
+
+    let mut client = Client::connect(addr).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_millis(150)))
+        .unwrap();
+    let kept = client
+        .call_with(Message::command(0, "put", "k", "v0"), Promise::Replicated)
+        .unwrap();
+    assert_eq!(kept.reply.position().map(|p| p.lsn), Some(Lsn(5)));
+
+    let started = Instant::now();
+    let batch_replies = client
+        .command_batch(&[
+            BatchCmd::new("put", "k", "v1"),
+            BatchCmd::new("put", "k", "v2"),
+            BatchCmd::new("put", "k", "v3"),
+        ])
+        .expect("command_batch must return all 3 replies without timing out");
+    assert!(started.elapsed() < Duration::from_millis(120));
+    let lsns: Vec<Lsn> = batch_replies
+        .iter()
+        .map(|r| r.position().unwrap().lsn)
+        .collect();
+    assert_eq!(lsns, vec![Lsn(6), Lsn(7), Lsn(8)]);
+    let events = client.take_events();
+    assert_eq!(
+        events.len(),
+        1,
+        "kept answer above boundary must be reported Lost"
+    );
+    assert!(matches!(
+        events[0],
+        ClientEvent::Lost { incarnation: 0, .. }
+    ));
+    drop(client);
+    server.join().unwrap();
+
+    // 2. `Pipeline::make_room` when `resolve_boundaries` during `Pipeline::recv`
+    //    already moved the remaining in-flight reply into `client.inbox`.
+    let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let server2 = thread::spawn(move || {
+        let (mut stream, _) = listener2.accept().unwrap();
+        accept_hello(&mut stream, CAPABILITIES | CAP_PROMISE);
+
+        let m0 = read_message(&mut stream).unwrap();
+        write_promised(&mut stream, &promised_accepted(m0.request, 5, 0, 1));
+
+        let p1 = read_message(&mut stream).unwrap();
+        let p2 = read_message(&mut stream).unwrap();
+        // Send both replies in incarnation 1 before answering Boundaries!
+        write_promised(&mut stream, &promised_accepted(p1.request, 6, 1, 6));
+        write_promised(&mut stream, &promised_accepted(p2.request, 7, 1, 7));
+
+        let bmsg = read_message(&mut stream).expect("Boundaries request during p1 recv");
+        assert_eq!(bmsg.kind, Kind::Boundaries);
+        write_promised(
+            &mut stream,
+            &Outbound::new(
+                bmsg.request,
+                Reply::Boundaries {
+                    boundaries: vec![(0, Lsn(3))],
+                },
+            ),
+        );
+
+        let Some(ClientFrame::MessageBatch { messages, .. }) = read_client_frame(&mut stream)
+        else {
+            panic!("expected second batch after make_room");
+        };
+        assert_eq!(messages.len(), 2);
+        write_promised(
+            &mut stream,
+            &promised_accepted(messages[0].request, 8, 1, 8),
+        );
+        write_promised(
+            &mut stream,
+            &promised_accepted(messages[1].request, 9, 1, 9),
+        );
+    });
+
+    let mut client2 = Client::connect(addr2).unwrap();
+    client2
+        .set_read_timeout(Some(Duration::from_millis(150)))
+        .unwrap();
+    client2
+        .call_with(Message::command(0, "put", "k", "v0"), Promise::Replicated)
+        .unwrap();
+    {
+        let mut pipe = client2.pipeline(2);
+        let id1 = pipe.send(Message::command(0, "put", "k", "v1")).unwrap();
+        let id2 = pipe.send(Message::command(0, "put", "k", "v2")).unwrap();
+        let out1 = pipe.recv().unwrap();
+        assert_eq!(out1.request, id1);
+        // `p2` is now already in `client2.inbox`; `send_batch` of 2 messages
+        // calls `make_room(2)` (`most = 0`) and must count `p2` in `inbox`
+        // instead of hanging on the socket.
+        let mut next_two = [
+            Message::command(0, "put", "k", "v3"),
+            Message::command(0, "put", "k", "v4"),
+        ];
+        pipe.send_batch(&mut next_two)
+            .expect("Pipeline::make_room must count answers already moved into inbox");
+        let out2 = pipe.recv().unwrap();
+        assert_eq!(out2.request, id2);
+        let out3 = pipe.recv().unwrap();
+        let out4 = pipe.recv().unwrap();
+        assert_eq!(out3.request, next_two[0].request);
+        assert_eq!(out4.request, next_two[1].request);
+    }
+    assert_eq!(client2.take_events().len(), 1);
+    drop(client2);
+    server2.join().unwrap();
+}
