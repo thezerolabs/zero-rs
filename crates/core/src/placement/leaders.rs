@@ -243,6 +243,12 @@ impl Marks {
                 .get(node)
                 .is_none_or(|e| !e.draining() && e.caught_up())
     }
+
+    /// Whether `node` reports its archive full or stopped and should be ranked
+    /// after every eligible member that still has archive room.
+    fn is_archive_full(&self, node: NodeId) -> bool {
+        self.get(node).is_some_and(NodeEntry::archive_full)
+    }
 }
 
 /// The preferred leader of each partition, and what it cost to find them.
@@ -393,34 +399,11 @@ pub fn preferred_leaders(cluster: u64, lists: &Lists, marks: &Marks) -> Leaders 
         .collect();
     let k = eligible.len();
     let partitions = lists.lists.len();
-    let mut steps = 0u64;
-
-    // Each partition's eligible members, by their place in `eligible`, rising,
-    // and its present leader's place, if it is one of them.
-    let mut cands: Vec<Vec<u32>> = Vec::with_capacity(partitions);
-    let mut present: Vec<Option<u32>> = Vec::with_capacity(partitions);
-    let mut member_of: Vec<Vec<u32>> = vec![Vec::new(); k];
-    for (p, list) in lists.lists.iter().enumerate() {
-        steps += list.len() as u64;
-        let mut c: Vec<u32> = list
-            .iter()
-            .filter_map(|n| eligible.binary_search(n).ok().map(|i| i as u32))
-            .collect();
-        c.sort_unstable();
-        for &i in &c {
-            member_of[i as usize].push(p as u32);
-        }
-        present
-            .push(lists.leaders[p].and_then(|l| eligible.binary_search(&l).ok().map(|i| i as u32)));
-        cands.push(c);
-    }
-    let live: Vec<u32> = (0..partitions as u32)
-        .filter(|&p| !cands[p as usize].is_empty())
-        .collect();
-    if k == 0 || live.is_empty() {
+    if k == 0 {
+        let steps = lists.lists.iter().map(|l| l.len() as u64).sum();
         return Leaders {
             leaders: vec![None; partitions],
-            counts: vec![0; k],
+            counts: Vec::new(),
             eligible,
             cap: 0,
             floor: 0,
@@ -430,6 +413,155 @@ pub fn preferred_leaders(cluster: u64, lists: &Lists, marks: &Marks) -> Leaders 
             version: lists.version,
         };
     }
+
+    let (room_nodes, full_nodes): (Vec<NodeId>, Vec<NodeId>) = eligible
+        .iter()
+        .copied()
+        .partition(|&n| !marks.is_archive_full(n));
+    if full_nodes.is_empty() {
+        let tier = run_tier(cluster, lists, &eligible, None);
+        return Leaders {
+            leaders: tier.leaders,
+            counts: tier.counts,
+            eligible,
+            cap: tier.cap,
+            floor: tier.floor,
+            short: tier.short,
+            steps: tier.steps,
+            searches: tier.searches,
+            version: lists.version,
+        };
+    }
+
+    // Two-tier ranking: partitions that have at least one eligible member with
+    // archive room are assigned strictly among `room_nodes`; only partitions
+    // whose eligible members are all `archive_full` fall back to `full_nodes`.
+    let mut tier1_mask = vec![false; partitions];
+    let mut tier2_mask = vec![false; partitions];
+    let mut has_tier2 = false;
+    for (p, list) in lists.lists.iter().enumerate() {
+        if list.iter().any(|n| room_nodes.binary_search(n).is_ok()) {
+            tier1_mask[p] = true;
+        } else if list.iter().any(|n| full_nodes.binary_search(n).is_ok()) {
+            tier2_mask[p] = true;
+            has_tier2 = true;
+        }
+    }
+
+    let tier1 = run_tier(cluster, lists, &room_nodes, Some(&tier1_mask));
+    let tier2 = if has_tier2 {
+        run_tier(cluster, lists, &full_nodes, Some(&tier2_mask))
+    } else {
+        TierOutcome {
+            leaders: vec![None; partitions],
+            counts: vec![0; full_nodes.len()],
+            cap: 0,
+            floor: 0,
+            short: Vec::new(),
+            steps: 0,
+            searches: 0,
+        }
+    };
+
+    let mut leaders = vec![None; partitions];
+    for p in 0..partitions {
+        leaders[p] = tier1.leaders[p].or(tier2.leaders[p]);
+    }
+    let mut counts = vec![0u32; k];
+    for (idx, &node) in room_nodes.iter().enumerate() {
+        if let Ok(pos) = eligible.binary_search(&node) {
+            counts[pos] = tier1.counts[idx];
+        }
+    }
+    for (idx, &node) in full_nodes.iter().enumerate() {
+        if let Ok(pos) = eligible.binary_search(&node) {
+            counts[pos] = tier2.counts[idx];
+        }
+    }
+    let cap = tier1.cap.max(tier2.cap);
+    let floor = if has_tier2 && !room_nodes.is_empty() {
+        tier1.floor.min(tier2.floor)
+    } else if has_tier2 {
+        tier2.floor
+    } else {
+        0
+    };
+    let mut short = tier1.short;
+    if has_tier2 {
+        short.extend(tier2.short);
+    }
+    short.sort_unstable();
+    short.dedup();
+
+    Leaders {
+        leaders,
+        counts,
+        eligible,
+        cap,
+        floor,
+        short,
+        steps: tier1.steps + tier2.steps,
+        searches: tier1.searches + tier2.searches,
+        version: lists.version,
+    }
+}
+
+struct TierOutcome {
+    leaders: Vec<Option<NodeId>>,
+    counts: Vec<u32>,
+    cap: u32,
+    floor: u32,
+    short: Vec<NodeId>,
+    steps: u64,
+    searches: u64,
+}
+
+fn run_tier(
+    cluster: u64,
+    lists: &Lists,
+    tier_nodes: &[NodeId],
+    only: Option<&[bool]>,
+) -> TierOutcome {
+    let k = tier_nodes.len();
+    let partitions = lists.lists.len();
+    let mut steps = 0u64;
+    let mut cands: Vec<Vec<u32>> = Vec::with_capacity(partitions);
+    let mut present: Vec<Option<u32>> = Vec::with_capacity(partitions);
+    let mut member_of: Vec<Vec<u32>> = vec![Vec::new(); k];
+    for (p, list) in lists.lists.iter().enumerate() {
+        if only.is_some_and(|mask| !mask[p]) {
+            cands.push(Vec::new());
+            present.push(None);
+            continue;
+        }
+        steps += list.len() as u64;
+        let mut c: Vec<u32> = list
+            .iter()
+            .filter_map(|n| tier_nodes.binary_search(n).ok().map(|i| i as u32))
+            .collect();
+        c.sort_unstable();
+        for &i in &c {
+            member_of[i as usize].push(p as u32);
+        }
+        present.push(
+            lists.leaders[p].and_then(|l| tier_nodes.binary_search(&l).ok().map(|i| i as u32)),
+        );
+        cands.push(c);
+    }
+    let live: Vec<u32> = (0..partitions as u32)
+        .filter(|&p| !cands[p as usize].is_empty())
+        .collect();
+    if k == 0 || live.is_empty() {
+        return TierOutcome {
+            leaders: vec![None; partitions],
+            counts: vec![0; k],
+            cap: 0,
+            floor: 0,
+            short: Vec::new(),
+            steps,
+            searches: 0,
+        };
+    }
     let mut order = live;
     order.sort_by_key(|&p| (order_key(cluster, p), p));
     let base = (order.len() as u64).div_ceil(k as u64) as u32;
@@ -437,7 +569,7 @@ pub fn preferred_leaders(cluster: u64, lists: &Lists, marks: &Marks) -> Leaders 
 
     let mut run = Run {
         cluster,
-        eligible: &eligible,
+        eligible: tier_nodes,
         cands: &cands,
         member_of: &member_of,
         leader: Vec::new(),
@@ -460,19 +592,17 @@ pub fn preferred_leaders(cluster: u64, lists: &Lists, marks: &Marks) -> Leaders 
         searches,
         ..
     } = run;
-    Leaders {
+    TierOutcome {
         leaders: leader
             .iter()
-            .map(|l| l.map(|i| eligible[i as usize]))
+            .map(|l| l.map(|i| tier_nodes[i as usize]))
             .collect(),
-        short: short.into_iter().map(|i| eligible[i as usize]).collect(),
+        short: short.into_iter().map(|i| tier_nodes[i as usize]).collect(),
         counts: count,
         cap,
         floor,
         steps: steps + run_steps,
         searches,
-        version: lists.version,
-        eligible,
     }
 }
 

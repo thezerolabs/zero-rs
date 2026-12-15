@@ -1498,7 +1498,7 @@ Source root: `crates/runtime/src/lib.rs` (382 public items).
 | `NewGroupResult` | struct | frozen | fixed value struct (4 pub fields) |
 | `Next` | struct | opaque | opaque struct (private fields) |
 | `NodePartitionRole` | struct | frozen | fixed value struct (2 pub fields) |
-| `NodePlacementSnapshot` | struct | frozen | fixed value struct (7 pub fields) |
+| `NodePlacementSnapshot` | struct | frozen | fixed value struct (8 pub fields) |
 | `Notify` | trait | — | trait (1 required, 0 default) |
 | `NowAdmission` | enum | frozen | fixed enum (2 variants) |
 | `ObserverCatchUpDriver` | struct | opaque | opaque struct (private fields) |

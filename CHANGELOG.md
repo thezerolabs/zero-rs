@@ -27,6 +27,7 @@
 - Replication-group members whose local snapshot is missing or damaged below `Replica::base` now request and install a replacement snapshot from a peer even when no incarnation boundaries exist (`attach_standby`, `PartFollowers::restart`, `GroupPart::keep`, `DriverState::keep_replica`), multi-replica primaries that cannot build an engine from their standby within `Config::transfer_timeout_in_force()` give up leadership (`Replica::give_up_leadership`) so a healthy peer serves, and `docs/GUARANTEES.md` aligns with D541 (`zero-rs-cluster`, `zero-rs-runtime`, D-041-P2-9).
 - Online view rebuilds (`Runtime::rebuild_view`, `Runtime::rebuild_view_from`) now keep `FileViewStore` durable in place via `ViewStore::{is_durable, replace_all}` (writing a single crash-atomic generation on disk while preserving `FileViewStore::isolates_behind == false` at startup) instead of replacing it with a volatile `MemViewStore` (`zero-rs-core`, `zero-rs-store`, `zero-rs-runtime`, D-041-P2-10).
 - Single-member blob-replicating partitions whose saved pin checkpoint lies behind the log's first retained position or that carry a leftover `sync-<partition>.lsn` mark now promote staged blobs, clear the stale sync mark (`Wanted::clear_initial_sync`, `BlobStore::clear_sync_mark`), and boot `BlobStart::Whole` so `Health::blobs_whole` is immediately `true` and `MemberChange::Add` can grow `R = 1` partitions (`zero-rs-engine`, `zero-rs-runtime`, D-041-P2-11).
+- Placement node records now carry an `archive_full` capacity mark (`NodeEntry::{archive_full, with_archive_full}` in flags bit 2, `NodePlacementSnapshot::archive_full`, and `GET /admin/placement`), published by `GroupGossip` whenever a partition archive reaches 95% of `archive_local_max` or stops, and `preferred_leaders`, `plan_leader_transfers`, `plan_drain_transfers`, and `zr-ctl` now rank `archive_full` nodes after all eligible members with archive room (`zero-rs-core`, `zero-rs-cluster`, `zero-rs-runtime`, `zero-rs-server`, `zero-rs-client`, D-041-P2-12).
 
 #### Breaking API changes
 
@@ -47,6 +48,7 @@
   - `zero-rs-runtime::Builder::sink` now requires `Send` on its maker closure.
   - `zero-rs-runtime::Builder::view` now requires `Send` on its maker closure.
   - `zero-rs-runtime::MembershipError` gained `StaleFenceEpoch`.
+  - `zero-rs-runtime::NodePlacementSnapshot` gained `archive_full`.
   - `zero-rs-runtime::ObserverCatchUpDriver::delivered_through` and `zero-rs-runtime::ObserverCatchUpDriver::is_catching_up` are no longer `const fn`.
   - `zero-rs-runtime::ObserverDrainStats` gained `delivered_through_by_partition`, `resync_events`, and `skipped_records`, and no longer implements `Copy`.
   - `zero-rs-runtime::ObserverStepOutcome` gained `Resynced` and `SkippedRecord`, and gained `partition` on `zero-rs-runtime::ObserverStepOutcome::Delivered`, `zero-rs-runtime::ObserverStepOutcome::LagEntered` and `zero-rs-runtime::ObserverStepOutcome::CaughtUpBatch`.

@@ -3164,3 +3164,66 @@ fn a_relayed_entry_fills_gaps_in_the_address_book_and_overwrites_nothing() {
     routes.answered(2, Some(3), &addr(3, 7004));
     assert_eq!(routes.address(3), Some(addr(3, 7004).as_str()));
 }
+
+#[test]
+fn archive_full_nodes_roundtrip_and_rank_last_in_preferred_leaders() {
+    let base = NodeEntry::new(3, 2, 9, false, true, vec![1, 4]).unwrap();
+    assert!(!base.archive_full());
+    let full = base.with_archive_full(true);
+    assert!(full.archive_full());
+    assert!(!full.draining());
+    assert!(full.caught_up());
+    assert_eq!(full.unheard(), &[1, 4]);
+    let decoded = NodeEntry::decode(full.bytes()).unwrap();
+    assert_eq!(decoded, full);
+    assert!(decoded.archive_full());
+    assert_eq!(full.with_archive_full(false), base);
+
+    // 6 partitions across nodes [0, 1, 2], all currently led by node 0.
+    // Once node 0 marks `archive_full`, `preferred_leaders` must steer all 6
+    // partitions to nodes 1 and 2 (3 each) while keeping node 0 in `eligible`.
+    let mut lists = Lists::new(vec![vec![0, 1, 2]; 6]).unwrap();
+    lists.set_leaders(&[Some(0); 6]).unwrap();
+    let mut marks = Marks::new();
+    marks.insert(
+        NodeEntry::new(0, 2, 1, false, true, Vec::new())
+            .unwrap()
+            .with_archive_full(true),
+    );
+    let answer = preferred_leaders(CLUSTER, &lists, &marks);
+    assert_eq!(answer.eligible(), &[0, 1, 2]);
+    assert_eq!(
+        answer.count(0),
+        0,
+        "archive_full node 0 must not lead when peers have room"
+    );
+    assert_eq!(answer.count(1), 3);
+    assert_eq!(answer.count(2), 3);
+
+    // Fallback: when every eligible member of partition 0 is `archive_full`
+    // (`[0, 1]`), partition 0 still picks one of `[0, 1]` instead of `None`,
+    // while partition 1 (`[0, 1, 2]`) picks node 2 (the member with room).
+    let mixed = Lists::new(vec![vec![0, 1], vec![0, 1, 2]]).unwrap();
+    let mut both_full = Marks::new();
+    both_full.insert(
+        NodeEntry::new(0, 2, 1, false, true, Vec::new())
+            .unwrap()
+            .with_archive_full(true),
+    );
+    both_full.insert(
+        NodeEntry::new(1, 2, 1, false, true, Vec::new())
+            .unwrap()
+            .with_archive_full(true),
+    );
+    let fallback = preferred_leaders(CLUSTER, &mixed, &both_full);
+    assert!(
+        matches!(fallback.get(0), Some(0 | 1)),
+        "all-full partition must still pick an eligible member: {:?}",
+        fallback.get(0)
+    );
+    assert_eq!(
+        fallback.get(1),
+        Some(2),
+        "partition with a room member must pick node 2"
+    );
+}
