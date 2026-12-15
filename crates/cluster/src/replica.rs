@@ -6115,6 +6115,30 @@ impl Replica {
         self.leadership_transfer.map(|lt| lt.target)
     }
 
+    /// Steps an active primary in a multi-replica group down to `(view + 1,
+    /// Status::ViewChange)`, incrementing `step_downs` and emitting the normal
+    /// superblock and role-transition outputs without marking the disk stalled.
+    ///
+    /// Returns `false` on non-primaries, single-member groups, or stopped/idle
+    /// replicas.
+    pub fn give_up_leadership(&mut self, now: Nanos, out: &mut Vec<Output>) -> bool {
+        self.last_now = self.last_now.max(now);
+        if self.status != Status::Normal
+            || !self.is_primary()
+            || !self.has_peers()
+            || self.member_role != MemberRole::Member
+            || self.idle
+        {
+            return false;
+        }
+        self.leadership_transfer = None;
+        if self.raise(now, out) {
+            self.counters.step_downs += 1;
+            return true;
+        }
+        false
+    }
+
     /// Smallest view strictly above `self.view` whose primary is the member at
     /// position `target_pos`, or `None` if past [`LAST_VIEW`].
     fn next_view_for_pos(&self, target_pos: usize) -> Option<u64> {

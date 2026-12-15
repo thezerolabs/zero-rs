@@ -70,6 +70,8 @@ struct Net {
     cut: Mutex<Vec<bool>>,
     /// Whether `views` is kept.
     noting: AtomicBool,
+    /// Whether `SnapRequest` and `SnapChunk` messages are dropped in flight.
+    dropping_snaps: AtomicBool,
     /// The highest view each node has sent a message in, once noted.
     views: Mutex<Vec<u64>>,
 }
@@ -80,6 +82,7 @@ impl Net {
             nodes: Mutex::new((0..n).map(|_| Node::Waiting(VecDeque::new())).collect()),
             cut: Mutex::new(vec![false; n]),
             noting: AtomicBool::new(false),
+            dropping_snaps: AtomicBool::new(false),
             views: Mutex::new(vec![0; n]),
         })
     }
@@ -88,6 +91,10 @@ impl Net {
     /// [`Net::views`].
     fn note_views(&self) {
         self.noting.store(true, Ordering::SeqCst);
+    }
+
+    fn drop_snaps(&self, drop: bool) {
+        self.dropping_snaps.store(drop, Ordering::SeqCst);
     }
 
     /// The highest view each node has sent a message in since
@@ -142,12 +149,26 @@ impl PeerLinks for NetLinks {
 
     fn send(&self, to: u16, version: u16, message: Bytes) -> bool {
         // Noted even when the message is lost.
+        let decoded = if self.net.noting.load(Ordering::SeqCst)
+            || self.net.dropping_snaps.load(Ordering::SeqCst)
+        {
+            Message::decode_at(version, &message).ok()
+        } else {
+            None
+        };
         if self.net.noting.load(Ordering::SeqCst)
-            && let Ok(message) = Message::decode_at(version, &message)
+            && let Some(ref message) = decoded
         {
             let mut views = lock(&self.net.views);
             let view = &mut views[usize::from(self.me)];
             *view = (*view).max(message.view);
+        }
+        if self.net.dropping_snaps.load(Ordering::SeqCst)
+            && decoded.as_ref().is_some_and(|m| {
+                matches!(m.body, Body::SnapRequest { .. } | Body::InstallSnap { .. })
+            })
+        {
+            return false;
         }
         {
             let cut = lock(&self.net.cut);
@@ -4102,6 +4123,296 @@ fn corrupt_blob_on_group_replica_is_quarantined_and_repaired_without_stopping_bl
             .exists("joined.mark")
             .unwrap(),
         "joined.mark must be restored once background repair completes"
+    );
+
+    for node in nodes.into_iter().flatten() {
+        node.shutdown();
+    }
+}
+
+fn corrupt_all_snapshots(disk: &SimDisk) -> usize {
+    let names = snapshots(disk);
+    assert!(!names.is_empty(), "expected at least one snapshot on disk");
+    for name in &names {
+        assert!(
+            disk.corrupt("node/p0000/replica/snap", name, 12, 0xff),
+            "failed to corrupt snapshot {name}"
+        );
+    }
+    names.len()
+}
+
+#[test]
+fn a_backup_whose_installed_snapshot_is_corrupted_fetches_a_replacement_and_follows_again() {
+    fn fast_release(c: &mut ReplicaConfig) {
+        quick(c);
+        c.release_step = 4;
+    }
+    let disks: Vec<SimDisk> = (0..3).map(|_| disk()).collect();
+    let net = Net::new(3);
+    let config = |me: usize, new_group: bool| {
+        let mut cfg = GroupConfig::new(7, me as u16, 3, GROUP_SEED);
+        cfg.new_group = new_group;
+        cfg.tune = fast_release;
+        cfg
+    };
+    let mut nodes: Vec<Option<Runtime<Ledger>>> = (0..3)
+        .map(|me| Some(start(&disks[me], config(me, true), net.links(me as u16), often).unwrap()))
+        .collect();
+    let mut total = 0u64;
+    let mut primary = 0usize;
+    for i in 1..=60u64 {
+        total += i;
+        let (at, now) = deposit(&nodes, "gil", u128::from(i), i);
+        assert_eq!(now, total);
+        primary = at;
+    }
+
+    // Stop one backup and bring it back on a blank disk after the surviving
+    // quorum releases batch 1 behind snapshots, forcing a peer snapshot install.
+    let lost = (primary + 1) % 3;
+    nodes[lost].take().unwrap().shutdown();
+    for i in 61..=140u64 {
+        total += i;
+        assert_eq!(deposit(&nodes, "gil", u128::from(i), i).1, total);
+    }
+
+    let fresh = disk();
+    net.restart(lost);
+    nodes[lost] = Some(start(&fresh, config(lost, false), net.links(lost as u16), often).unwrap());
+    let mut next = 141u64;
+    let deadline = Instant::now() + PATIENCE;
+    while nodes[lost]
+        .as_ref()
+        .unwrap()
+        .installed_snapshot_lsn(0)
+        .unwrap_or(Lsn::ZERO)
+        == Lsn::ZERO
+        || batches(&fresh).is_empty()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "backup did not install initial peer snapshot"
+        );
+        total += next;
+        assert_eq!(deposit(&nodes, "gil", u128::from(next), next).1, total);
+        next += 1;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    wait_until("backup standby healthy after initial install", || {
+        let rt = nodes[lost].as_ref().unwrap();
+        rt.health().followers.is_empty() && !snapshots(&fresh).is_empty()
+    });
+
+    // Stop the backup, corrupt every snapshot on its disk (whose log starts
+    // past `base > 0` with no incarnation boundary), and restart it.
+    nodes[lost].take().unwrap().shutdown();
+    let sb = superblock(&fresh);
+    assert!(sb.base > Lsn::ZERO && !sb.recovering, "{sb:?}");
+    let corrupted = corrupt_all_snapshots(&fresh);
+    assert!(corrupted >= 1);
+
+    net.restart(lost);
+    nodes[lost] = Some(start(&fresh, config(lost, false), net.links(lost as u16), often).unwrap());
+
+    // Even with no incarnation boundaries, the restarted backup must request
+    // and install a fresh peer snapshot and resume following cleanly.
+    let repair_deadline = Instant::now() + Duration::from_secs(5);
+    while nodes[lost]
+        .as_ref()
+        .unwrap()
+        .installed_snapshot_lsn(0)
+        .unwrap_or(Lsn::ZERO)
+        == Lsn::ZERO
+    {
+        assert!(
+            Instant::now() < repair_deadline,
+            "restarted backup with corrupted snapshot below base never installed a peer snapshot"
+        );
+        total += next;
+        assert_eq!(deposit(&nodes, "gil", u128::from(next), next).1, total);
+        next += 1;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    total += next;
+    assert_eq!(deposit(&nodes, "gil", u128::from(next), next).1, total);
+    next += 1;
+    wait_until("restarted backup standby caught up after repair", || {
+        let health = nodes[lost].as_ref().unwrap().health();
+        health.followers.is_empty()
+            && !health.follower_lag.is_empty()
+            && health.follower_lag.iter().all(|s| s.records == 0)
+    });
+    assert_eq!(lead(&nodes, &net, lost, "gil"), total);
+    total += next;
+    let (at, now) = deposit(&nodes, "gil", u128::from(next), next);
+    assert_eq!((at, now), (lost, total));
+
+    for node in nodes.into_iter().flatten() {
+        node.shutdown();
+    }
+}
+
+#[test]
+fn a_primary_elected_with_a_corrupted_snapshot_below_base_steps_down_within_transfer_timeout() {
+    fn tuned(c: &mut ReplicaConfig) {
+        quick(c);
+        c.release_step = 4;
+        c.transfer_timeout = Some(500 * MS);
+    }
+    let disks: Vec<SimDisk> = (0..3).map(|_| disk()).collect();
+    let net = Net::new(3);
+    let config = |me: usize, new_group: bool| {
+        let mut cfg = GroupConfig::new(7, me as u16, 3, GROUP_SEED);
+        cfg.new_group = new_group;
+        cfg.tune = tuned;
+        cfg
+    };
+    let mut nodes: Vec<Option<Runtime<Ledger>>> = (0..3)
+        .map(|me| Some(start(&disks[me], config(me, true), net.links(me as u16), often).unwrap()))
+        .collect();
+    let mut total = 0u64;
+    let mut primary = 0usize;
+    for i in 1..=60u64 {
+        total += i;
+        let (at, now) = deposit(&nodes, "gil", u128::from(i), i);
+        assert_eq!(now, total);
+        primary = at;
+    }
+
+    let lost = (primary + 1) % 3;
+    nodes[lost].take().unwrap().shutdown();
+    for i in 61..=140u64 {
+        total += i;
+        assert_eq!(deposit(&nodes, "gil", u128::from(i), i).1, total);
+    }
+
+    let fresh = disk();
+    net.restart(lost);
+    nodes[lost] = Some(start(&fresh, config(lost, false), net.links(lost as u16), often).unwrap());
+    let mut next = 141u64;
+    let deadline = Instant::now() + PATIENCE;
+    while nodes[lost]
+        .as_ref()
+        .unwrap()
+        .installed_snapshot_lsn(0)
+        .unwrap_or(Lsn::ZERO)
+        == Lsn::ZERO
+        || batches(&fresh).is_empty()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "backup did not install initial peer snapshot"
+        );
+        total += next;
+        assert_eq!(deposit(&nodes, "gil", u128::from(next), next).1, total);
+        next += 1;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Restart `lost` with its snapshots below `base` corrupted while snapshot
+    // frames are blocked on the wire so it cannot rebuild its standby yet.
+    nodes[lost].take().unwrap().shutdown();
+    assert!(superblock(&fresh).base > Lsn::ZERO);
+    corrupt_all_snapshots(&fresh);
+    net.drop_snaps(true);
+
+    net.restart(lost);
+    nodes[lost] = Some(start(&fresh, config(lost, false), net.links(lost as u16), often).unwrap());
+
+    // Commit one more deposit and wait until `lost` catches up to the consensus
+    // log head before transferring leadership to `lost`.
+    total += next;
+    let (leader_now, got) = deposit(&nodes, "gil", u128::from(next), next);
+    assert_eq!(got, total);
+    next += 1;
+    assert_ne!(leader_now, lost);
+
+    wait_until("restarted lost catches up to consensus log head", || {
+        let want = nodes[leader_now]
+            .as_ref()
+            .and_then(|rt| rt.members(0).ok())
+            .and_then(|m| m.active().map(|a| a.commit))
+            .unwrap_or(0);
+        want > 0
+            && nodes[lost]
+                .as_ref()
+                .and_then(|rt| rt.members(0).ok())
+                .and_then(|m| m.active().map(|a| a.held >= want))
+                .unwrap_or(false)
+    });
+
+    // Wait until `lost` actually takes leadership in its new view (re-requesting
+    // transfer if an attempt expires under load), then verify that because it
+    // cannot build an engine while snapshot frames are blocked, it gives up
+    // leadership within `transfer_timeout` so a healthy peer serves.
+    let elect_deadline = Instant::now() + Duration::from_secs(15);
+    let mut last_xfer = Instant::now() - Duration::from_secs(1);
+    let elected_view = loop {
+        assert!(
+            Instant::now() < elect_deadline,
+            "lost did not become primary after transfer_leadership"
+        );
+        if let Ok(m) = nodes[lost].as_ref().unwrap().members(0)
+            && let Some(active) = m.active()
+            && active.consensus_role == zr_cluster::Role::Primary
+        {
+            break active.view;
+        }
+        if last_xfer.elapsed() >= Duration::from_millis(600) {
+            for (idx, rt) in nodes.iter().enumerate() {
+                if idx != lost
+                    && let Some(rt) = rt
+                    && rt.transfer_leadership(0, lost as u16).is_ok()
+                {
+                    last_xfer = Instant::now();
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+
+    let step_down_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        assert!(
+            Instant::now() < step_down_deadline,
+            "engine-less primary never stepped down within transfer_timeout"
+        );
+        if let Ok(m) = nodes[lost].as_ref().unwrap().members(0)
+            && let Some(active) = m.active()
+            && active.view > elected_view
+            && active.consensus_role != zr_cluster::Role::Primary
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    total += next;
+    let (served_by, got) = deposit_until(
+        &nodes,
+        "gil",
+        u128::from(next),
+        next,
+        Instant::now() + Duration::from_secs(15),
+    );
+    next += 1;
+    assert_ne!(served_by, lost);
+    assert_eq!(got, total);
+
+    // Once snapshot frames can travel again, `lost` installs a peer snapshot,
+    // catches up its standby, and serves when elected primary.
+    net.drop_snaps(false);
+    wait_until("lost installs peer snapshot once unblocked", || {
+        let rt = nodes[lost].as_ref().unwrap();
+        rt.installed_snapshot_lsn(0).unwrap_or(Lsn::ZERO) > Lsn::ZERO
+            && rt.health().followers.is_empty()
+    });
+    assert_eq!(lead(&nodes, &net, lost, "gil"), total);
+    total += next;
+    assert_eq!(
+        deposit(&nodes, "gil", u128::from(next), next),
+        (lost, total)
     );
 
     for node in nodes.into_iter().flatten() {

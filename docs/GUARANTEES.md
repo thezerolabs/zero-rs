@@ -1160,11 +1160,15 @@ commits an erasure record at position `q` naming a placement key through
   until the operator rebuilds it or removes it (D380).
 - **What a partition held as a single node is not carried into a group**
   (D359).
-- **A snapshot damaged on disk after the log was released behind it.** The
-  replica finds the damage and does not use the snapshot, but a log released
-  up to a snapshot installed from a peer keeps nothing before it, and the
-  replica does not ask a peer for another: its standby cannot start until it
-  is given one (D376).
+- **A snapshot damaged on disk after the log was released behind it, when no
+  peer holds a replacement.** When snapshots are enabled (`snapshot_every > 0`)
+  and at least one reachable peer holds an intact snapshot covering the log
+  base, the replica fetches a fresh snapshot from a peer (D541, D-041-P2-9) and
+  steps down within `transfer_timeout` if elected primary before its standby
+  can build an engine; when no peer can supply one (for example, in a
+  single-member group or when every peer's snapshot was also lost), its standby
+  cannot start until a peer with a snapshot joins or the node is rebuilt
+  (D376).
 - **An application without snapshots, or a runtime with `snapshot_every` 0,
   may not keep a primary once its log is long.** Each new primary then
   replays the whole log on the partition's thread before it serves, without
