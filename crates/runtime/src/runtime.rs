@@ -1564,6 +1564,44 @@ impl<A: App> Drop for WaitingParts<A> {
     }
 }
 
+/// Peeks the highest durably sealed checkpoint or snapshot position on disk
+/// (best-effort, ignoring unreadable or missing state so `Log::damage_at_open`
+/// precedence is preserved) to pass as a strict WAL recovery floor.
+fn peek_partition_log_floor(
+    storage: &mut dyn Storage,
+    partition: PartitionId,
+    durability: Durability,
+    disk_ctx: Option<&DiskOpenCtx>,
+) -> Lsn {
+    if durability != Durability::Strict {
+        return Lsn::ZERO;
+    }
+    if disk_ctx.is_some() {
+        let Ok(Some(state_dir)) = storage.state_dir(partition) else {
+            return Lsn::ZERO;
+        };
+        let Ok(listing) = zr_state::checkpoint::list_checkpoints(&*state_dir) else {
+            return Lsn::ZERO;
+        };
+        for &b in listing.seals.iter().rev() {
+            if let Ok((seal, _)) =
+                zr_state::checkpoint::read_seal(&*state_dir, b, zr_state::run::Reads::ThroughCache)
+            {
+                return Lsn(seal.position);
+            }
+        }
+        return Lsn::ZERO;
+    }
+    let Ok(Some(mut snaps)) = storage.snapshots(partition) else {
+        return Lsn::ZERO;
+    };
+    snaps
+        .latest_for(Lsn(1))
+        .ok()
+        .flatten()
+        .map_or(Lsn::ZERO, |(lsn, _)| lsn)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open_partition_state<A: App, H: Hooks<A>>(
     storage: &mut dyn Storage,
@@ -1578,7 +1616,8 @@ fn open_partition_state<A: App, H: Hooks<A>>(
     observer: Option<Arc<dyn WalObserver>>,
 ) -> Result<OpenedPart<A, H>, RuntimeError> {
     let failed = |error| RuntimeError::Partition { partition, error };
-    let mut log = storage.log(partition)?;
+    let log_floor = peek_partition_log_floor(storage, partition, engine_cfg.durability, disk_ctx);
+    let mut log = storage.log_at_least(partition, log_floor)?;
     // Taken before the engine has the log: a shutdown that leaves the
     // partition's thread running halts it.
     let halt = log.halt_handle();

@@ -303,6 +303,15 @@ pub trait Log: Send + 'static {
         None
     }
 
+    /// Notifies the log that its writer has drained all in-flight appends and
+    /// has no batch ready to begin before waiting.
+    ///
+    /// A log configured with more than one write in flight may use this idle
+    /// transition to record its durable high-water position asynchronously
+    /// without adding a sync to the active append path. The default does
+    /// nothing.
+    fn note_idle(&mut self) {}
+
     /// Closes the log in a shutdown in order, once its last append is
     /// durable: nothing more will be appended, and every later append fails
     /// with [`LogError::Stopped`]. A log may use it to open faster next

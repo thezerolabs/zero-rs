@@ -156,6 +156,10 @@ impl Log for Tap {
         self.inner.reader_factory()
     }
 
+    fn note_idle(&mut self) {
+        self.inner.note_idle();
+    }
+
     fn close(&mut self) -> Result<(), LogError> {
         self.inner.close()
     }

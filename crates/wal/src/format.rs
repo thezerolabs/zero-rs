@@ -521,6 +521,75 @@ pub(crate) const CLOSED_NAME: &str = "closed";
 const CLOSED_MAGIC: [u8; 8] = *b"ZRWALC\0\x01";
 pub(crate) const CLOSED_LEN: usize = 44;
 
+/// Two-slot ping-pong durable high-water mark written asynchronously when an
+/// overlapping (`c > 0`) append burst drains to idle (`Log::note_idle`).
+pub(crate) const IDLE_NAME: &str = "idle";
+const IDLE_MAGIC: [u8; 8] = *b"ZRWALI\0\x01";
+const IDLE_SEAL_KEY: [u8; 8] = *b"ZRI1seal";
+pub(crate) const IDLE_LEN: usize = 44;
+pub(crate) const IDLE_SLOT_MIN: usize = 64;
+
+/// Durable high-water mark stored in one unit-aligned slot of [`IDLE_NAME`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IdleMark {
+    /// Strictly increasing slot generation (`>= 1`).
+    pub generation: u64,
+    /// Active segment sequence number when the mark was written.
+    pub seq: u64,
+    /// Last durable record position at that idle transition.
+    pub last: Lsn,
+}
+
+impl IdleMark {
+    fn seal_tag(secret: LogSecret, header_32: &[u8]) -> u64 {
+        let mut key = [0u8; 16];
+        key[..8].copy_from_slice(&secret.0.to_le_bytes());
+        key[8..].copy_from_slice(&IDLE_SEAL_KEY);
+        siphash24(&key, header_32)
+    }
+
+    pub(crate) fn encode_into(&self, secret: LogSecret, slot: &mut [u8]) {
+        debug_assert!(slot.len() >= IDLE_SLOT_MIN);
+        slot.fill(0);
+        slot[..8].copy_from_slice(&IDLE_MAGIC);
+        slot[8..16].copy_from_slice(&self.generation.to_le_bytes());
+        slot[16..24].copy_from_slice(&self.seq.to_le_bytes());
+        slot[24..32].copy_from_slice(&self.last.0.to_le_bytes());
+        let tag = Self::seal_tag(secret, &slot[..32]);
+        slot[32..40].copy_from_slice(&tag.to_le_bytes());
+        let crc = crc32c(&slot[..40]);
+        slot[40..IDLE_LEN].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    pub(crate) fn decode(slot: &[u8], secret: Option<LogSecret>) -> Option<IdleMark> {
+        if slot.len() < IDLE_LEN || slot[..8] != IDLE_MAGIC {
+            return None;
+        }
+        if crc32c(&slot[..40]) != u32_at(slot, 40) {
+            return None;
+        }
+        if slot[IDLE_LEN..].iter().any(|&b| b != 0) {
+            return None;
+        }
+        let generation = u64_at(slot, 8);
+        let seq = u64_at(slot, 16);
+        let last_raw = u64_at(slot, 24);
+        if generation == 0 || seq == 0 || last_raw == 0 || last_raw == u64::MAX {
+            return None;
+        }
+        if let Some(secret) = secret
+            && u64_at(slot, 32) != Self::seal_tag(secret, &slot[..32])
+        {
+            return None;
+        }
+        Some(IdleMark {
+            generation,
+            seq,
+            last: Lsn(last_raw),
+        })
+    }
+}
+
 /// What a close in order found: where the log ended, and whether the
 /// segment after the last was prepared (D201). The same in both formats:
 /// what it says holds for either (D295).
