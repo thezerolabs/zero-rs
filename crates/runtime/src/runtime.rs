@@ -1069,7 +1069,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 // `SinkMode::LeaderOnly`. A sink behind `first` is offered
                 // `SinkEvent::ReseedRequired` before `Behind` is returned.
                 let follower = open_sink(partition, sink, reader()?, first, newest, None)?;
-                part.push_other(FollowerKind::Sink, Box::new(follower), cap);
+                part.push_other(FollowerKind::Sink, Box::new(follower), cap, false);
             }
             if let Some(pins) = &pins {
                 // Before the partition writes anything: a checkpoint the
@@ -1084,7 +1084,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 )
                 .map_err(failed)?
                 .with_partition_rule(rule);
-                part.push_other(FollowerKind::BlobPins, Box::new(follower), None);
+                part.push_other(FollowerKind::BlobPins, Box::new(follower), None, false);
             }
             if erase_key_store.is_some() {
                 let meta_dir = match &storage_root_path {

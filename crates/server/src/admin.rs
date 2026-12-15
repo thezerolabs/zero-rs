@@ -2790,9 +2790,22 @@ fn push_active_members(out: &mut String, active: &ActiveMembers) {
     push_opt_str(out, info.wait_reason);
     let _ = write!(
         out,
-        ",\"commit\":{},\"readable\":{},\"held\":{},\"record\":",
+        ",\"commit\":{},\"readable\":{},\"held\":{},\"addresses\":",
         active.commit, active.readable, active.held
     );
+    push_member_addresses(out, &active.addresses);
+    let _ = write!(
+        out,
+        ",\"views_live\":{},\"skipped_views\":[",
+        active.views_live
+    );
+    for (i, name) in active.skipped_views.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        json_string(out, name);
+    }
+    let _ = write!(out, "],\"sinks_live\":{},\"record\":", active.sinks_live);
     push_group_record(out, &info.record);
     out.push_str(",\"learner_move\":");
     match active.learner_move {
@@ -4293,6 +4306,13 @@ mod tests {
                 commit: 10,
                 readable: 10,
                 held: 10,
+                addresses: vec![
+                    MemberAddress::new(AddressUse::Peer, "127.0.0.1:7000").unwrap(),
+                    MemberAddress::new(AddressUse::Admin, "127.0.0.1:8000").unwrap(),
+                ],
+                views_live: false,
+                skipped_views: vec!["balances".to_string()],
+                sinks_live: true,
             })),
         };
         let formatted = format_partition_members(&snap);
@@ -4304,6 +4324,10 @@ mod tests {
         assert_eq!(parsed["settling"], false);
         assert_eq!(parsed["leader"], 0);
         assert_eq!(parsed["leader_admin"], "127.0.0.1:8000");
+        assert_eq!(parsed["views_live"], false);
+        assert_eq!(parsed["skipped_views"], serde_json::json!(["balances"]));
+        assert_eq!(parsed["sinks_live"], true);
+        assert_eq!(parsed["addresses"][0]["use"], "peer");
 
         // Verify settling / unanchored view serialization (`null` + `true`).
         let mut settling_snap = snap.clone();

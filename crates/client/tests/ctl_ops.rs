@@ -359,6 +359,14 @@ impl FleetState {
             } else {
                 p_clone.view.to_string()
             };
+            let peer = self
+                .peer_addrs
+                .get(&node)
+                .map_or("127.0.0.1:17000", String::as_str);
+            let admin = self
+                .admin_addrs
+                .get(&node)
+                .map_or("127.0.0.1:18000", String::as_str);
             let body = format!(
                 "{{\"partition\":{pid},\"cluster\":{},\"node\":{node},\"state\":\"active\",\
                  \"role\":\"member\",\"consensus_role\":\"{crole}\",\"stint\":{stint},\
@@ -366,6 +374,9 @@ impl FleetState {
                  \"settling\":{primary_settling},\"leader\":{},\
                  \"leader_admin\":{leader_admin},\"mark\":\"none\",\"survives\":{survives},\
                  \"wait_reason\":null,\"commit\":100,\"readable\":100,\"held\":100,\
+                 \"addresses\":[{{\"use\":\"peer\",\"address\":\"{peer}\"}},\
+                 {{\"use\":\"admin\",\"address\":\"{admin}\"}}],\
+                 \"views_live\":true,\"skipped_views\":[],\"sinks_live\":true,\
                  \"record\":{rec_json},\"learner_move\":null,\"pending\":null,\"open_entry\":{open_entry_json}}}",
                 self.cluster_id, p_clone.epoch, p_clone.view, p_clone.leader
             );
@@ -373,7 +384,14 @@ impl FleetState {
         }
         if let Some(l) = p_clone.learners.get(&node) {
             let caught_up = l.catch_up_polls_left == 0;
-            let views_live = l.needs_views.iter().all(|v| l.views_rebuilt.contains(v));
+            let skipped: Vec<String> = l
+                .needs_views
+                .iter()
+                .filter(|v| !l.views_rebuilt.contains(*v))
+                .map(|v| format!("\"{v}\""))
+                .collect();
+            let views_live = skipped.is_empty();
+            let skipped_json = skipped.join(",");
             let replace_json = match l.replace {
                 Some((rn, rs)) => format!("{{\"node\":{rn},\"stint\":{rs}}}"),
                 None => "null".to_string(),
@@ -389,12 +407,13 @@ impl FleetState {
             let body = format!(
                 "{{\"partition\":{pid},\"cluster\":{},\"node\":{node},\"state\":\"active\",\
                  \"role\":\"learner\",\"consensus_role\":\"backup\",\"stint\":{},\
-                 \"epoch\":{},\"durable_epoch\":{},\"view\":{},\"leader\":{},\
+                 \"epoch\":{},\"durable_epoch\":{},\"view\":{},\"durable_log_view\":null,\
+                 \"settling\":false,\"leader\":{},\
                  \"leader_admin\":{leader_admin},\"mark\":\"none\",\"survives\":{survives},\
                  \"wait_reason\":null,\"commit\":100,\"readable\":100,\"held\":{},\
-                 \"caught_up\":{caught_up},\"views_live\":{views_live},\
                  \"addresses\":[{{\"use\":\"peer\",\"address\":\"{peer}\"}},\
                  {{\"use\":\"admin\",\"address\":\"{admin}\"}}],\
+                 \"views_live\":{views_live},\"skipped_views\":[{skipped_json}],\"sinks_live\":true,\
                  \"record\":{rec_json},\
                  \"learner_move\":{{\"replace\":{replace_json},\"joined_at_ms\":1}},\
                  \"pending\":null,\"open_entry\":null}}",

@@ -1050,6 +1050,7 @@ fn guarded<R>(work: impl FnOnce() -> R) -> Result<R, String> {
 struct FollowerSlot {
     kind: FollowerKind,
     name: String,
+    leader_only: bool,
     active: AtomicBool,
     position: AtomicU64,
     last_progress: AtomicU64,
@@ -1058,11 +1059,19 @@ struct FollowerSlot {
 }
 
 impl FollowerSlot {
-    fn new(kind: FollowerKind, name: String, pos: Lsn, log_last: Lsn, now_stamp: u64) -> Self {
+    fn new(
+        kind: FollowerKind,
+        name: String,
+        leader_only: bool,
+        pos: Lsn,
+        log_last: Lsn,
+        now_stamp: u64,
+    ) -> Self {
         let behind = if log_last > pos { now_stamp } else { 0 };
         FollowerSlot {
             kind,
             name,
+            leader_only,
             active: AtomicBool::new(true),
             position: AtomicU64::new(pos.0),
             last_progress: AtomicU64::new(now_stamp),
@@ -1161,6 +1170,48 @@ impl FollowerLagTable {
         for slot in &self.slots {
             slot.deactivate();
         }
+    }
+
+    /// Evaluates view and non-leader-only sink liveness against `commit` and
+    /// whether the replica is currently healing (`healing`), returning
+    /// `(views_live, skipped_views, sinks_live)`.
+    pub(crate) fn views_and_sinks_state(
+        &self,
+        commit: Lsn,
+        healing: bool,
+    ) -> (bool, Vec<String>, bool) {
+        let first = self
+            .reader
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .first()
+            .unwrap_or(Lsn(1));
+        let mut views_live = true;
+        let mut skipped_views = Vec::new();
+        let mut sinks_live = true;
+        for slot in &self.slots {
+            let active = slot.active.load(Ordering::Relaxed);
+            let cut = slot.cut.load(Ordering::Relaxed);
+            let pos = Lsn(slot.position.load(Ordering::Acquire));
+            match slot.kind {
+                FollowerKind::View => {
+                    let skipped = !active || pos.next() < first;
+                    if skipped && !healing {
+                        skipped_views.push(slot.name.clone());
+                    }
+                    if healing || skipped || cut || pos < commit {
+                        views_live = false;
+                    }
+                }
+                FollowerKind::Sink if !slot.leader_only => {
+                    if healing || !active || cut || pos.next() < first || pos < commit {
+                        sinks_live = false;
+                    }
+                }
+                FollowerKind::Snapshot | FollowerKind::BlobPins | FollowerKind::Sink => {}
+            }
+        }
+        (views_live, skipped_views, sinks_live)
     }
 
     /// Reads lag for every active follower as of `now`.
@@ -1644,6 +1695,8 @@ pub(crate) struct PartFollowers<A: App> {
     pub(crate) others: Vec<Box<dyn Follower>>,
     /// Kind of each entry in `others`.
     kinds: Vec<FollowerKind>,
+    /// Whether each entry in `others` is a `SinkMode::LeaderOnly` sink.
+    leader_only: Vec<bool>,
     /// Optional lag byte cap for each entry in `others` (sinks only).
     caps: Vec<Option<u64>>,
     /// Health note recorded when an entry in `others` was cut at its cap.
@@ -1739,6 +1792,7 @@ impl<A: App> PartFollowers<A> {
             disk_standby: None,
             others: Vec::new(),
             kinds: Vec::new(),
+            leader_only: Vec::new(),
             caps: Vec::new(),
             cut_notes: Vec::new(),
             out_of_service: Vec::new(),
@@ -1779,9 +1833,11 @@ impl<A: App> PartFollowers<A> {
         kind: FollowerKind,
         follower: Box<dyn Follower>,
         cap: Option<u64>,
+        leader_only: bool,
     ) {
         self.others.push(follower);
         self.kinds.push(kind);
+        self.leader_only.push(leader_only);
         self.caps.push(cap);
         self.cut_notes.push(None);
         self.out_of_service.push(false);
@@ -1801,6 +1857,7 @@ impl<A: App> PartFollowers<A> {
         let at = self.others.len();
         self.others.push(follower);
         self.kinds.push(FollowerKind::View);
+        self.leader_only.push(false);
         self.caps.push(None);
         self.cut_notes.push(None);
         self.out_of_service.push(out_of_service);
@@ -1929,6 +1986,7 @@ impl<A: App> PartFollowers<A> {
             slots.push(FollowerSlot::new(
                 FollowerKind::Snapshot,
                 SNAPSHOTS.to_string(),
+                false,
                 replica.lag_from(),
                 log_last,
                 now_stamp,
@@ -1939,6 +1997,7 @@ impl<A: App> PartFollowers<A> {
             slots.push(FollowerSlot::new(
                 FollowerKind::Snapshot,
                 SNAPSHOTS.to_string(),
+                false,
                 ds.applied(),
                 log_last,
                 now_stamp,
@@ -1950,10 +2009,12 @@ impl<A: App> PartFollowers<A> {
         self.other_slots.clear();
         for (at, follower) in self.others.iter().enumerate() {
             let kind = self.kinds.get(at).copied().unwrap_or(FollowerKind::Sink);
+            let leader_only = self.leader_only.get(at).copied().unwrap_or(false);
             let index = slots.len();
             let slot = FollowerSlot::new(
                 kind,
                 follower.name().to_string(),
+                leader_only,
                 follower.lag_from(),
                 log_last,
                 now_stamp,

@@ -1666,9 +1666,7 @@ fn cmd_format(
             }
             Ok(reply) if reply.status == 200 => match parse_json(&reply.body) {
                 Ok(snap) => {
-                    let peer_cluster = snap
-                        .u64_field("cluster")
-                        .or_else(|| snap.u64_field("cluster_id"));
+                    let peer_cluster = snap.u64_field("cluster");
                     let state = snap.str_field("state");
                     let role = snap.str_field("role").unwrap_or("unknown");
                     match (peer_cluster, state) {
@@ -2370,13 +2368,38 @@ fn parse_learner_from_snap(snap: &JsonVal) -> Option<Learner> {
 }
 
 fn learner_is_caught_up(lsnap: &JsonVal, psnap: &JsonVal) -> bool {
-    if let Some(c) = lsnap.bool_field("caught_up") {
-        return c;
-    }
     let primary_commit = psnap.u64_field("commit").unwrap_or(0);
     let held = lsnap.u64_field("held").unwrap_or(0);
     let wait_none = lsnap.str_field("wait_reason").is_none();
-    wait_none && held.saturating_add(64) >= primary_commit
+    wait_none && (primary_commit == 0 || (held > 0 && held.saturating_add(64) >= primary_commit))
+}
+
+fn learner_views_and_sinks_live(
+    lsnap: &JsonVal,
+    params: &MoveParams,
+    rebuilt: &BTreeSet<String>,
+) -> Result<bool, String> {
+    let pending_views = !params.views.iter().all(|v| rebuilt.contains(v));
+    let views_live = lsnap.bool_field("views_live");
+    let sinks_live = lsnap.bool_field("sinks_live");
+    let skipped = lsnap.get("skipped_views").and_then(JsonVal::as_arr);
+    if views_live.is_none() || sinks_live.is_none() || skipped.is_none() {
+        if !params.yes && params.views.is_empty() {
+            return Err(format!(
+                "target node {} did not report view and sink liveness (views_live, skipped_views, \
+                 sinks_live) on /admin/members/{}; upgrade the node or pass --views / --yes",
+                params.to, params.partition
+            ));
+        }
+        let v_ok = views_live.unwrap_or(true);
+        let s_ok = sinks_live.unwrap_or(true);
+        let sk_ok = skipped.is_none_or(<[JsonVal]>::is_empty);
+        return Ok(v_ok && s_ok && sk_ok && !pending_views);
+    }
+    Ok(views_live == Some(true)
+        && sinks_live == Some(true)
+        && skipped.is_some_and(<[JsonVal]>::is_empty)
+        && !pending_views)
 }
 
 fn stop_reason_text(stop: &Stop, partition: u32, from: u16, to: u16) -> String {
@@ -2486,10 +2509,7 @@ fn durable_members_for_epoch(
             return false;
         }
         if let Some(ec) = expected_cluster
-            && snap
-                .u64_field("cluster")
-                .or_else(|| snap.u64_field("cluster_id"))
-                != Some(ec)
+            && snap.u64_field("cluster") != Some(ec)
         {
             return false;
         }
@@ -2549,10 +2569,7 @@ fn durable_view_members(
             return false;
         }
         if let Some(ec) = expected_cluster
-            && snap
-                .u64_field("cluster")
-                .or_else(|| snap.u64_field("cluster_id"))
-                != Some(ec)
+            && snap.u64_field("cluster") != Some(ec)
         {
             return false;
         }
@@ -2830,12 +2847,7 @@ fn execute_move(
             && let Some(learner) = parse_learner_from_snap(lsnap)
         {
             ms.caught_up = learner_is_caught_up(lsnap, &psnap);
-            let server_views_live = lsnap.bool_field("views_live");
-            let pending_views = !params.views.iter().all(|v| rebuilt.contains(v));
-            ms.views_live = match server_views_live {
-                Some(false) => false,
-                _ => !pending_views,
-            };
+            ms.views_live = learner_views_and_sinks_live(lsnap, params, rebuilt).unwrap_or(false);
             ms.learner = Some(learner);
         }
 
@@ -3276,16 +3288,21 @@ fn execute_move(
                     .filter(|v| !rebuilt_views.contains(v.as_str()))
                     .cloned()
                     .collect();
-                if to_rebuild.is_empty()
-                    && let Some(lsnap) = lsnap_opt.as_ref()
-                    && let Some(arr) = lsnap.get("skipped_views").and_then(JsonVal::as_arr)
-                {
-                    for item in arr {
-                        if let JsonVal::Str(v) = item
-                            && !rebuilt_views.contains(v.as_str())
-                        {
-                            to_rebuild.push(v.clone());
+                if let Some(lsnap) = lsnap_opt.as_ref() {
+                    if let Some(arr) = lsnap.get("skipped_views").and_then(JsonVal::as_arr) {
+                        for item in arr {
+                            if let JsonVal::Str(v) = item
+                                && !to_rebuild.contains(v)
+                            {
+                                to_rebuild.push(v.clone());
+                            }
                         }
+                    }
+                    if to_rebuild.is_empty()
+                        && let Err(why) =
+                            learner_views_and_sinks_live(lsnap, params, &rebuilt_views)
+                    {
+                        return Err((EXIT_REFUSED, why));
                     }
                 }
                 let mut views_now_live = false;
@@ -3295,13 +3312,20 @@ fn execute_move(
                     }
                     sleep_bounded(Duration::from_millis(25), deadline);
                     match client.get_members(ta, params.partition, deadline) {
-                        Ok(lsnap) if lsnap.bool_field("views_live") != Some(false) => {
-                            views_now_live = true;
+                        Ok(lsnap) => {
+                            views_now_live = match learner_views_and_sinks_live(
+                                &lsnap,
+                                params,
+                                &rebuilt_views,
+                            ) {
+                                Ok(live) => live,
+                                Err(why) => return Err((EXIT_REFUSED, why)),
+                            };
                         }
                         Err(err) if is_deadline_timeout(&err, deadline) => {
                             return Err((EXIT_REFUSED, views_timeout_msg));
                         }
-                        _ => {}
+                        Err(_) => {}
                     }
                     if !views_now_live {
                         if Instant::now() >= deadline {
@@ -3332,11 +3356,17 @@ fn execute_move(
                         rebuilt_views.insert(view_name);
                     }
                     views_now_live = match client.get_members(ta, params.partition, deadline) {
-                        Ok(ls) => ls.bool_field("views_live") != Some(false),
+                        Ok(ls) => match learner_views_and_sinks_live(&ls, params, &rebuilt_views) {
+                            Ok(live) => live,
+                            Err(why) => return Err((EXIT_REFUSED, why)),
+                        },
                         Err(err) if is_deadline_timeout(&err, deadline) => {
                             return Err((EXIT_REFUSED, views_timeout_msg));
                         }
-                        Err(_) => true,
+                        Err(_) => {
+                            last_timeout_msg = Some(views_timeout_msg);
+                            false
+                        }
                     };
                 }
                 if views_now_live {
