@@ -42,6 +42,7 @@ use super::back::{
     Identity, JournalMark, LogAnchor, Owed,
 };
 use super::backup;
+use super::block::check_max_entry_for_unit;
 use super::cache::RunCaches;
 use super::levels::{LevelPicker, LevelPolicy, MergePlan};
 use super::manifest::{
@@ -73,6 +74,7 @@ const JOURNAL_DIR: &str = "journal";
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RunBackSettings {
     pub max_key_bytes: usize,
+    pub max_value_bytes: usize,
     pub block_bytes: usize,
     pub run_bytes: u64,
     pub filter_bits: u32,
@@ -92,6 +94,7 @@ impl RunBackSettings {
     pub(crate) fn from_config(config: &DiskViewConfig) -> Self {
         Self {
             max_key_bytes: config.max_key_bytes,
+            max_value_bytes: config.max_value_bytes,
             block_bytes: config.block_bytes,
             run_bytes: config.run_bytes,
             filter_bits: config.filter_bits,
@@ -1068,6 +1071,7 @@ impl Back for RunBack {
                 // A journal with no manifest is damage, never an empty view.
                 return Err(BackError::Damage(open_damage(0, Lsn(0))));
             }
+            check_max_entry_for_unit(settings.max_key_bytes, settings.max_value_bytes, dir_unit)?;
 
             let mut manifest = Manifest::initial(
                 dir_unit as u32,
@@ -1126,6 +1130,11 @@ impl Back for RunBack {
             ))
             .into());
         }
+        check_max_entry_for_unit(
+            settings.max_key_bytes,
+            settings.max_value_bytes,
+            manifest_unit,
+        )?;
         if !manifest.identity.matches(&requested_id) {
             return Err(StoreError::Invalid(format!(
                 "the store was made as {:?} and is opened as {:?}",
@@ -2111,6 +2120,7 @@ mod tests {
     fn test_settings(l0_stop: usize) -> RunBackSettings {
         RunBackSettings {
             max_key_bytes: 4096,
+            max_value_bytes: 16 << 20,
             block_bytes: 4096,
             run_bytes: 16384,
             filter_bits: 10,

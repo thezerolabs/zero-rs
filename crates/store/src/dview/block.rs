@@ -44,6 +44,41 @@ pub const MAX_BLOCK_BYTES: usize = MAX_WRITE_UNIT;
 /// Maximum number of units a single block may span (bounded by `u16`).
 pub const MAX_SINGLE_BLOCK_UNITS: usize = u16::MAX as usize;
 
+/// Largest value length (in bytes) that fits alongside `max_key_bytes` inside
+/// a single-entry run data block on a store whose unit size is `unit_bytes`.
+#[inline]
+pub(crate) fn max_value_bytes_for_unit(max_key_bytes: usize, unit_bytes: usize) -> usize {
+    let max_used = MAX_SINGLE_BLOCK_UNITS
+        .saturating_mul(unit_bytes)
+        .min(u32::MAX as usize);
+    let overhead = BLOCK_HEADER_BYTES
+        .saturating_add(DATA_ENTRY_HEADER_BYTES)
+        .saturating_add(2)
+        .saturating_add(max_key_bytes);
+    max_used
+        .saturating_sub(overhead)
+        .min((DELETE_MARKER as usize) - 1)
+}
+
+/// Refuses `(max_key_bytes, max_value_bytes)` combinations that cannot fit in
+/// a single-entry run data block at `unit_bytes`.
+pub(crate) fn check_max_entry_for_unit(
+    max_key_bytes: usize,
+    max_value_bytes: usize,
+    unit_bytes: usize,
+) -> Result<(), StoreError> {
+    if DataBlockBuilder::single_entry_units(max_key_bytes, Some(max_value_bytes), unit_bytes)
+        .is_none()
+    {
+        let limit = max_value_bytes_for_unit(max_key_bytes, unit_bytes);
+        return Err(StoreError::Invalid(format!(
+            "max_value_bytes of {max_value_bytes} (with max_key_bytes of {max_key_bytes}) \
+             exceeds the single-block run limit of {limit} bytes for unit size {unit_bytes}"
+        )));
+    }
+    Ok(())
+}
+
 /// Reads a little-endian `u16` from `bytes[at..at + 2]`.
 #[inline]
 pub(crate) fn le_u16(bytes: &[u8], at: usize) -> u16 {

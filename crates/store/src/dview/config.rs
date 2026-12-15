@@ -3,7 +3,7 @@
 use zr_core::{PartitionId, StoreError};
 use zr_io::MIN_WRITE_UNIT;
 
-use super::block::MAX_BLOCK_BYTES;
+use super::block::{MAX_BLOCK_BYTES, check_max_entry_for_unit};
 use super::cache::{DEFAULT_CACHE_BYTES, DEFAULT_CACHE_META_SHARE, DEFAULT_OPEN_FILES};
 use super::filter::{DEFAULT_FILTER_BITS, MAX_FILTER_BITS};
 use super::levels::{DEFAULT_LEVEL_RATIO, DEFAULT_LEVEL0_RUNS};
@@ -23,7 +23,10 @@ pub struct DiskViewConfig {
     /// The longest key a batch may put or delete, in bytes. Default 4096; at
     /// most 65535 (`u16::MAX`).
     pub max_key_bytes: usize,
-    /// The longest value a batch may put, in bytes. Default 16 MiB.
+    /// The longest value a batch may put, in bytes. Default 16 MiB. Bounded at
+    /// open by the sorted-run format's single-block limit for the view's run
+    /// unit (`65535 * unit_bytes - 40 - max_key_bytes`, about 256 MiB on a
+    /// 4 KiB write unit).
     pub max_value_bytes: usize,
     /// The largest batch, measured as the payload of its journal record: 16
     /// bytes, plus 8 bytes and the key and value for each put, plus 4 bytes
@@ -166,6 +169,7 @@ impl DiskViewConfig {
                 u16::MAX
             )));
         }
+        check_max_entry_for_unit(self.max_key_bytes, self.max_value_bytes, MAX_BLOCK_BYTES)?;
         if self.max_batch_bytes > MAX_BATCH_BYTES {
             return Err(StoreError::Invalid(format!(
                 "max_batch_bytes of {} is over the limit of {MAX_BATCH_BYTES}",
