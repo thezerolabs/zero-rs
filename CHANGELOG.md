@@ -78,6 +78,7 @@
 - **The README's links work on crates.io and docs.rs:** they are absolute. Those sites resolve a relative link against `crates/zero-rs/`, so every link of the README published with 0.4.0 and earlier, `CHANGELOG.md` among them, was broken there. For those READMEs, `crates/zero-rs/` now holds a pointer at each path they link to; the pointers are not part of the published crate.
 - **The README's Status section lists releases newest first,** and its server-mode example asks for `0.4`, not `0.2`.
 - **A new gate step, `readme` (`scripts/readme-check.py`),** fails when the README names another release than the workspace's version, asks for another `major.minor` of `zero-rs`, has a relative link, or links to a file of the repository that is not there.
+- **`SECURITY.md` names every publishable workspace crate (`D-041-P2B2-2`):** added `zero-rs-state` and `zero-rs-archive` to `SECURITY.md`, and extended `scripts/readme-check.py` (with `--self-test` in `scripts/gate.sh`) to fail whenever any publishable workspace crate is missing from `SECURITY.md`.
 
 ## 0.4.0 — 2026-12-15
 

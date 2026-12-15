@@ -22,11 +22,13 @@ A report is most useful when it says:
 
 ## What is in scope
 
-The crates of this workspace that are published, as they are built and used by a program:
+Every crate of this workspace that is published (not marked `publish = false`), as built and used
+by a program:
 
-- the engine and its log, stores and blob store: `zero-rs-core`, `zero-rs-base`, `zero-rs-io`,
-  `zero-rs-wal`, `zero-rs-store`, `zero-rs-blob`, `zero-rs-cluster`, `zero-rs-engine`,
-  `zero-rs-runtime` and the facade `zero-rs`;
+- the engine and its log, state store, views, archive and blob store: `zero-rs-core`,
+  `zero-rs-base`, `zero-rs-io`, `zero-rs-wal`, `zero-rs-state`, `zero-rs-store`,
+  `zero-rs-archive`, `zero-rs-blob`, `zero-rs-cluster`, `zero-rs-engine`, `zero-rs-runtime` and
+  the facade `zero-rs`;
 - the gateway, the native protocol and the clients: `zero-rs-gateway`, `zero-rs-wire`,
   `zero-rs-client`;
 - server mode and the protocol carriers: `zero-rs-server`, `zero-rs-transport`, `zero-rs-http`,

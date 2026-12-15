@@ -20,9 +20,12 @@ Prints what it finds wrong and exits 1, or exits 0 when nothing is.
 """
 
 import argparse
+import glob
 import os
 import re
+import shutil
 import sys
+import tempfile
 
 REPOSITORY = "https://github.com/thezerolabs/zero-rs/blob/develop/"
 
@@ -36,6 +39,46 @@ def workspace_version(root):
     if not version:
         raise SystemExit("readme-check: [workspace.package] in Cargo.toml has no version")
     return version.group(1)
+
+
+def publishable_crates(root):
+    text = open(os.path.join(root, "Cargo.toml"), encoding="utf-8").read()
+    ws = re.search(r"^\[workspace\]\n(.*?)(?=^\[|\Z)", text, re.S | re.M)
+    if not ws:
+        raise SystemExit("readme-check: Cargo.toml has no [workspace]")
+    members_match = re.search(r"^members\s*=\s*\[(.*?)\]", ws.group(1), re.S | re.M)
+    if not members_match:
+        raise SystemExit("readme-check: [workspace] in Cargo.toml has no members")
+    patterns = re.findall(r'"([^"]+)"', members_match.group(1))
+    crates = []
+    for pat in patterns:
+        for member_dir in sorted(glob.glob(os.path.join(root, pat))):
+            manifest = os.path.join(member_dir, "Cargo.toml")
+            if not os.path.isfile(manifest):
+                continue
+            mtext = open(manifest, encoding="utf-8").read()
+            pkg = re.search(r"^\[package\]\n(.*?)(?=^\[|\Z)", mtext, re.S | re.M)
+            if not pkg:
+                continue
+            if re.search(r"^publish\s*=\s*false\b", pkg.group(1), re.M):
+                continue
+            name = re.search(r'^name\s*=\s*"([^"]+)"', pkg.group(1), re.M)
+            if name:
+                crates.append(name.group(1))
+    return sorted(set(crates))
+
+
+def security_problems(root):
+    sec_path = os.path.join(root, "SECURITY.md")
+    if not os.path.isfile(sec_path):
+        return ["SECURITY.md is missing"]
+    sec_text = open(sec_path, encoding="utf-8").read()
+    mentioned = set(re.findall(r"`([a-z0-9_-]+)`", sec_text))
+    found = []
+    for crate in publishable_crates(root):
+        if crate not in mentioned:
+            found.append(f"SECURITY.md does not name publishable workspace crate `{crate}`")
+    return found
 
 
 def problems(root):
@@ -61,13 +104,48 @@ def problems(root):
                 path = target[len(REPOSITORY) :].split("#")[0]
                 if not os.path.exists(os.path.join(root, path)):
                     found.append(f"README.md:{number}: the link {target} names no file here")
+    found.extend(security_problems(root))
     return found
+
+
+def self_test():
+    tmp = tempfile.mkdtemp(prefix="zr-readme-check-")
+    try:
+        os.makedirs(os.path.join(tmp, "crates", "alpha"))
+        os.makedirs(os.path.join(tmp, "crates", "unpub"))
+        open(os.path.join(tmp, "Cargo.toml"), "w", encoding="utf-8").write(
+            '[workspace]\nmembers = ["crates/*"]\n\n[workspace.package]\nversion = "0.4.0"\n'
+        )
+        open(os.path.join(tmp, "crates", "alpha", "Cargo.toml"), "w", encoding="utf-8").write(
+            '[package]\nname = "zero-rs-alpha"\nversion = "0.4.0"\n'
+        )
+        open(os.path.join(tmp, "crates", "unpub", "Cargo.toml"), "w", encoding="utf-8").write(
+            '[package]\nname = "zero-rs-unpub"\nversion = "0.4.0"\npublish = false\n'
+        )
+        open(os.path.join(tmp, "README.md"), "w", encoding="utf-8").write(
+            'Version 0.4.0 is the current release.\nzero-rs = "0.4"\n'
+        )
+        open(os.path.join(tmp, "SECURITY.md"), "w", encoding="utf-8").write("# Security\n")
+        errs = problems(tmp)
+        assert any("`zero-rs-alpha`" in e for e in errs), f"expected missing alpha error, got {errs}"
+        assert not any("`zero-rs-unpub`" in e for e in errs), f"unexpected unpub error: {errs}"
+        open(os.path.join(tmp, "SECURITY.md"), "w", encoding="utf-8").write(
+            "# Security\nIn scope: `zero-rs-alpha`.\n"
+        )
+        assert problems(tmp) == [], f"expected clean problems(), got {problems(tmp)}"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return 0
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", default=os.path.join(os.path.dirname(__file__), ".."))
-    found = problems(os.path.abspath(parser.parse_args().root))
+    parser.add_argument("--self-test", action="store_true")
+    args = parser.parse_args()
+    if args.self_test:
+        return self_test()
+    found = problems(os.path.abspath(args.root))
     for problem in found:
         print(f"error: {problem}")
     return 1 if found else 0

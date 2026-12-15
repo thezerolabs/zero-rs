@@ -117,7 +117,8 @@ step_readme() {
     echo "error: python3 is required for the readme step" >&2
     return 1
   }
-  python3 -B scripts/readme-check.py
+  python3 -B scripts/readme-check.py --self-test &&
+    python3 -B scripts/readme-check.py
 }
 
 step_api() {
