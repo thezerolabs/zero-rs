@@ -185,7 +185,7 @@ pub(crate) fn is_zero_run_name(name: &str) -> bool {
 }
 
 pub(crate) fn is_map_view_file(name: &str) -> bool {
-    if name == "view.open" {
+    if name == "view.open" || name == crate::view::UNSYNCED_MARK_NAME {
         return true;
     }
     let Some(rest) = name.strip_prefix("view-") else {

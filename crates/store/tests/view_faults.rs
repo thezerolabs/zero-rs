@@ -1731,23 +1731,29 @@ fn a_journal_created_at_open_waits_for_its_base_file_too() {
         assert!(!disk.durable_names(DIR).contains(&base));
     };
 
-    // Opening with no crash in between creates the journal. A first time,
-    // to learn which step renames it.
+    // Opening with no crash in between settles the in-doubt generation by
+    // writing base and journal anew at generation 2, syncing the base file's
+    // name before the journal gets its name.
+    let journal_2 = "view-00000000000000000002.journal".to_string();
     let first = disk(2);
     stop(&first);
     let counted = IoSteps::new();
     let store = FileViewStore::open(counted.wrap(first.dir(DIR)), compacting()).expect("open");
-    assert_eq!(store.generation(), 1);
+    assert_eq!(store.generation(), 2);
     let renames = renames_in(&counted.trace());
-    assert_eq!(renames.len(), 1, "opening renames the new journal only");
+    assert_eq!(
+        renames.len(),
+        2,
+        "in-doubt open renames the settled base and journal"
+    );
 
-    // And again, looking at the disk just before that rename.
+    // And again, looking at the disk just before that journal rename.
     let second = disk(2);
     stop(&second);
     let named = Named::default();
-    let steps = IoSteps::call_at(renames[0], note_journal(&second, &named));
+    let steps = IoSteps::call_at(renames[1], note_journal(&second, &named));
     let store = FileViewStore::open(steps.wrap(second.dir(DIR)), compacting()).expect("open");
-    assert_eq!(*named.lock().expect("lock"), vec![(1, true)]);
+    assert_eq!(*named.lock().expect("lock"), vec![(2, true)]);
 
     // The store holds the two batches that were committed, and they stay
     // through a crash.
@@ -1757,7 +1763,38 @@ fn a_journal_created_at_open_waits_for_its_base_file_too() {
     second.crash();
     let store = FileViewStore::open(second.dir(DIR), compacting()).expect("open");
     assert!(read_back(&store) == found);
-    assert!(second.durable_names(DIR).contains(&journal));
+    assert!(second.durable_names(DIR).contains(&journal_2));
+
+    // Without `view.unsynced` (for example a pre-mark directory stopped between
+    // steps 1 and 2), opening renames the missing journal only after syncing
+    // the base file.
+    let third = disk(2);
+    stop(&third);
+    third.dir(DIR).remove("view.unsynced").expect("remove mark");
+    let counted = IoSteps::new();
+    let store = FileViewStore::open(counted.wrap(third.dir(DIR)), compacting()).expect("open");
+    assert_eq!(store.generation(), 1);
+    let legacy_renames = renames_in(&counted.trace());
+    assert_eq!(
+        legacy_renames.len(),
+        1,
+        "opening without doubt mark renames the new journal only"
+    );
+    let fourth = disk(2);
+    stop(&fourth);
+    fourth
+        .dir(DIR)
+        .remove("view.unsynced")
+        .expect("remove mark");
+    let named = Named::default();
+    let steps = IoSteps::call_at(legacy_renames[0], note_journal(&fourth, &named));
+    let store = FileViewStore::open(steps.wrap(fourth.dir(DIR)), compacting()).expect("open");
+    assert_eq!(*named.lock().expect("lock"), vec![(1, true)]);
+    drop(store);
+    fourth.crash();
+    let store = FileViewStore::open(fourth.dir(DIR), compacting()).expect("open");
+    assert!(read_back(&store) == found);
+    assert!(fourth.durable_names(DIR).contains(&journal));
 }
 
 /// Settings under which a store compacts every few commits and copies only
@@ -2157,4 +2194,242 @@ fn damage_anywhere_in_a_base_file_of_parts_is_reported() {
     let mut grown = base.to_vec();
     grown.push(0);
     expect_corrupt(&template, &name, &grown, "a byte after the base file");
+}
+
+#[derive(Copy, Clone, Debug)]
+enum CompactionEndKind {
+    OneStep,
+    OverCommits,
+    Grouped,
+}
+
+fn drive_compaction_end_with_dir_sync_fault(
+    seed: u64,
+    mode: CompactionEndKind,
+    fail_at_step: Option<u64>,
+) -> Vec<u64> {
+    let clock = SimClock::new(0);
+    let disk = SimDisk::new(seed, clock.clone());
+    let quiet_cfg = ViewConfig {
+        compact_min_bytes: u64::MAX,
+        ..ViewConfig::default()
+    };
+    let mut acked = Model::default();
+
+    // Seed initial durable entries in generation 0 and close cleanly.
+    {
+        let mut store = FileViewStore::open(disk.dir(DIR), quiet_cfg.clone()).expect("open gen 0");
+        for i in 1..=4u64 {
+            let mut batch = ViewBatch::new();
+            batch.put(
+                format!("k/{i}"),
+                vec![(seed as u8).wrapping_add(i as u8); 128],
+            );
+            store.commit(&batch, Lsn(i)).expect("seed commit");
+            acked.apply(&batch, i);
+        }
+        store.close().expect("close gen 0");
+    }
+
+    let steps = match fail_at_step {
+        Some(step) => {
+            let disk_hook = disk.clone();
+            IoSteps::call_at(step, move || disk_hook.fail_next_dir_syncs_in(DIR, 1))
+        }
+        None => IoSteps::new(),
+    };
+    let open_steps: usize;
+    let end_steps: usize;
+
+    match mode {
+        CompactionEndKind::OneStep => {
+            let mut store =
+                FileViewStore::open(steps.wrap(disk.dir(DIR)), quiet_cfg.clone()).expect("open");
+            open_steps = steps.count() as usize;
+            let res = store.compact();
+            end_steps = steps.count() as usize;
+            if fail_at_step.is_some() {
+                assert!(
+                    matches!(res, Err(StoreError::Io(_))),
+                    "seed {seed} {mode:?} step {fail_at_step:?}: expected Io, got {res:?}"
+                );
+            } else {
+                res.expect("baseline compact");
+            }
+        }
+        CompactionEndKind::OverCommits => {
+            let spread_cfg = ViewConfig {
+                compact_min_bytes: 1,
+                compact_ratio: 0,
+                compact_step_bytes: 128,
+                ..ViewConfig::default()
+            };
+            let mut store =
+                FileViewStore::open(steps.wrap(disk.dir(DIR)), spread_cfg).expect("open spread");
+            open_steps = steps.count() as usize;
+            let mut cp = acked.checkpoint;
+            let mut saw_err = false;
+            for step in 0..16u64 {
+                cp += 1;
+                let mut batch = ViewBatch::new();
+                batch.put(format!("spread/{step}"), vec![0x5a; 48]);
+                match store.commit(&batch, Lsn(cp)) {
+                    Ok(()) => {
+                        acked.apply(&batch, cp);
+                        if store.generation() >= 1 && fail_at_step.is_none() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        assert!(matches!(e, StoreError::Io(_)), "expected Io, got {e}");
+                        saw_err = true;
+                        break;
+                    }
+                }
+            }
+            end_steps = steps.count() as usize;
+            if fail_at_step.is_some() {
+                assert!(saw_err, "seed {seed} {mode:?}: expected dir sync failure");
+            }
+        }
+        CompactionEndKind::Grouped => {
+            let grouped_cfg = ViewConfig {
+                compact_min_bytes: 1,
+                compact_ratio: 0,
+                compact_step_bytes: 256,
+                ..ViewConfig::default()
+            };
+            let mut store =
+                FileViewStore::open(steps.wrap(disk.dir(DIR)), grouped_cfg).expect("open grouped");
+            open_steps = steps.count() as usize;
+            let mut cp = acked.checkpoint;
+            let mut pending: Vec<(u64, ViewBatch)> = Vec::new();
+            let mut saw_err = false;
+            for step in 0..16u64 {
+                cp += 1;
+                let mut batch = ViewBatch::new();
+                batch.put(format!("grp/{step}"), vec![0x33; 48]);
+                let _ = store.submit(batch.clone(), Lsn(cp));
+                pending.push((cp, batch));
+                let mut broke = false;
+                for _ in 0..8 {
+                    clock.advance(1_000_000_000);
+                    match store.poll_durable() {
+                        Ok(done) => {
+                            while let Some((p_cp, _)) = pending.first() {
+                                if *p_cp <= done.0 {
+                                    let (p_cp, p_b) = pending.remove(0);
+                                    acked.apply(&p_b, p_cp);
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            assert!(matches!(e, StoreError::Io(_)), "expected Io, got {e}");
+                            saw_err = true;
+                            broke = true;
+                            break;
+                        }
+                    }
+                }
+                if broke || (store.generation() >= 1 && fail_at_step.is_none()) {
+                    break;
+                }
+            }
+            end_steps = steps.count() as usize;
+            if fail_at_step.is_some() {
+                assert!(
+                    saw_err,
+                    "seed {seed} {mode:?}: expected grouped dir sync failure"
+                );
+            }
+        }
+    }
+
+    let trace = steps.trace();
+    let dir_sync_steps: Vec<u64> = trace
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, kind)| {
+            (idx >= open_steps
+                && idx < end_steps
+                && matches!(kind, StepKind::DirSync | StepKind::BeginDirSync))
+            .then_some(idx as u64 + 1)
+        })
+        .collect();
+    if fail_at_step.is_none() {
+        return dir_sync_steps;
+    }
+
+    // Machine stays up: reopen without compacting, commit more batches, close cleanly,
+    // then crash the machine and reopen.
+    let mut reopened = FileViewStore::open(disk.dir(DIR), quiet_cfg.clone()).unwrap_or_else(|e| {
+        panic!("seed {seed} {mode:?} step {fail_at_step:?}: reopen before crash failed: {e}")
+    });
+    let current = read_back(&reopened);
+    assert!(
+        current.checkpoint >= acked.checkpoint,
+        "seed {seed} {mode:?}: checkpoint regressed below acknowledged"
+    );
+    for (k, v) in &acked.entries {
+        assert_eq!(
+            current.entries.get(k),
+            Some(v),
+            "seed {seed} {mode:?}: acknowledged key lost on pre-crash reopen"
+        );
+    }
+    let mut expected = current;
+    for extra in 1..=3u64 {
+        let cp = expected.checkpoint + 1;
+        let mut batch = ViewBatch::new();
+        batch.put(format!("post/{extra}"), vec![0xa5; 96]);
+        reopened
+            .commit(&batch, Lsn(cp))
+            .expect("commit after reopen");
+        expected.apply(&batch, cp);
+    }
+    reopened.close().expect("clean close before crash");
+
+    disk.crash();
+
+    let after_crash = FileViewStore::open(disk.dir(DIR), quiet_cfg).unwrap_or_else(|e| {
+        panic!("seed {seed} {mode:?} step {fail_at_step:?}: reopen after crash failed: {e}")
+    });
+    let found = read_back(&after_crash);
+    assert!(
+        found == expected,
+        "seed {seed} {mode:?} step {fail_at_step:?}: after crash found {}, expected {}",
+        found.describe(),
+        expected.describe()
+    );
+    after_crash.close().expect("final clean close");
+    let remaining = disk.dir(DIR).list().expect("list");
+    assert!(
+        !remaining
+            .iter()
+            .any(|n| n.contains("unsynced") || n.ends_with(".tmp")),
+        "seed {seed} {mode:?}: unexpected leftover files {remaining:?}"
+    );
+    dir_sync_steps
+}
+
+#[test]
+fn compaction_dir_sync_failure_reopen_commit_and_crash_preserves_every_batch() {
+    for mode in [
+        CompactionEndKind::OneStep,
+        CompactionEndKind::OverCommits,
+        CompactionEndKind::Grouped,
+    ] {
+        for seed in 0..16u64 {
+            let dir_sync_steps = drive_compaction_end_with_dir_sync_fault(seed, mode, None);
+            assert!(
+                dir_sync_steps.len() >= 2,
+                "seed {seed} {mode:?}: expected at least 2 compaction-end dir syncs, saw {dir_sync_steps:?}"
+            );
+            for step in dir_sync_steps {
+                drive_compaction_end_with_dir_sync_fault(seed, mode, Some(step));
+            }
+        }
+    }
 }

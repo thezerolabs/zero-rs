@@ -2094,17 +2094,16 @@ fn verify_disk_state(st_dir: &dyn Dir, prefix: &str) -> io::Result<DiskStateVeri
                         format!("invalid checkpoint intent settings: {e}"),
                     ));
                 }
-                if let Some(ref s) = ref_settings {
-                    if let Err(e) = intent.settings.compare(s) {
-                        findings.push(DirFinding::new(
-                            &ipath,
-                            0,
-                            format!("checkpoint intent settings differ from store: {e}"),
-                        ));
-                    }
-                } else {
-                    ref_settings = Some(intent.settings.clone());
+                if let Some(ref prev) = prev_intent_settings
+                    && let Err(e) = prev.compare_allowing_added_tables(&intent.settings)
+                {
+                    findings.push(DirFinding::new(
+                        &ipath,
+                        0,
+                        format!("checkpoint intent settings differ from store: {e}"),
+                    ));
                 }
+                prev_intent_settings = Some(intent.settings.clone());
                 if intent.position > 0 && intent.small.is_empty() {
                     findings.push(DirFinding::new(
                         &ipath,
@@ -2941,6 +2940,16 @@ fn backup_view_dir(
     let max_attempts = if live { 5 } else { 1 };
     for attempt in 0..max_attempts {
         let names = ro.list()?;
+        if names.iter().any(|n| n == "view.unsynced") {
+            if live && attempt + 1 < max_attempts {
+                std::thread::yield_now();
+                continue;
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{rel_prefix}: view directory has unsettled names (view.unsynced)"),
+            ));
+        }
         let mut bases = BTreeSet::new();
         let mut journals = BTreeSet::new();
         for name in &names {
@@ -3796,6 +3805,7 @@ fn collect_view_dirs(
         let ft = entry.file_type()?;
         if ft.is_file() {
             if name == "view.open"
+                || name == "view.unsynced"
                 || (name.starts_with("view-")
                     && (name.ends_with(".base")
                         || name.ends_with(".journal")

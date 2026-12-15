@@ -129,14 +129,20 @@ fn plan() -> Plan {
 /// The end of a run: nothing more is made to fail, a few more records are
 /// written and the view catches up with them, and then the machine crashes.
 fn finish(world: &mut World<Ledger>) -> Result<Checked, SimError> {
+    let faults = sound_faults(world.disk().faults());
+    world.disk().set_faults(faults);
     for dir in world.follower_dirs() {
         world.fail_next_syncs_in(&dir, 0);
         world.fail_next_writes_in(&dir, 0);
+        world.disk().fail_next_dir_syncs_in(&dir, 0);
     }
     world.fail_next_syncs(0);
     world.fail_next_writes(0);
     if !world.is_up() {
         world.restart()?;
+    }
+    if world.view(0).is_none() {
+        world.reopen_view(0)?;
     }
     for account in ACCOUNTS {
         world.command(account, None, Command::Deposit(1));
@@ -216,6 +222,11 @@ fn a_view_holds_what_its_projection_makes_of_the_log_whatever_the_disk_does() {
     let count = all.len() as u64;
     let runs = each(all, |seed| {
         let mut world = ok_world(seed, honest);
+        world.disk().set_faults(Faults {
+            dir_sync_fail: (1, 25),
+            crash_lose_dir: (1, 2),
+            ..world.disk().faults()
+        });
         let mut load = Load::new(Mix::all());
         let report = passed(drive(&mut world, &plan(), &mut load));
         let finished = finish(&mut world);
@@ -276,6 +287,11 @@ fn the_same_seed_gives_the_same_run_and_the_same_view() {
     each(seeds(31_000, 8), |seed| {
         let one = || {
             let mut world = ok_world(seed, honest);
+            world.disk().set_faults(Faults {
+                dir_sync_fail: (1, 25),
+                crash_lose_dir: (1, 2),
+                ..world.disk().faults()
+            });
             let mut load = Load::new(Mix::all());
             let report = passed(drive(&mut world, &plan(), &mut load));
             let mut entries = Vec::new();
