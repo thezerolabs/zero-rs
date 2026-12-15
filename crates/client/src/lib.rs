@@ -2245,7 +2245,7 @@ impl Client {
     /// Sends one message and waits for its matching outbound reply, retrying
     /// `NotCaughtUp` after the server's hint and turning `PositionLost` (and
     /// exhausted `NotCaughtUp`) into [`ClientError`] values inside `io::Error`.
-    fn call_outbound(&mut self, mut message: Message) -> io::Result<Outbound> {
+    pub(crate) fn call_outbound(&mut self, mut message: Message) -> io::Result<Outbound> {
         let started = Instant::now();
         let first = message.kind == Kind::Subscribe;
         let retryable = self.supports_promises()
@@ -2344,6 +2344,14 @@ impl Client {
     /// through `recv` when they arrive. The commands are sent as
     /// [`send_batch`](Client::send_batch) sends them.
     pub fn command_batch(&mut self, commands: &[BatchCmd<'_>]) -> io::Result<Vec<Reply>> {
+        self.command_batch_outbound(commands)
+            .map(|v| v.into_iter().map(|o| o.reply).collect())
+    }
+
+    pub(crate) fn command_batch_outbound(
+        &mut self,
+        commands: &[BatchCmd<'_>],
+    ) -> io::Result<Vec<Outbound>> {
         self.room_to_wait()?;
         let mut messages: Vec<Message> = commands.iter().map(BatchCmd::message).collect();
         self.send_batch(&mut messages)?;
@@ -2382,7 +2390,7 @@ impl Client {
         if self.promises.has_pending_boundaries() {
             self.resolve_boundaries();
         }
-        Ok(collected.into_iter().flatten().map(|o| o.reply).collect())
+        Ok(collected.into_iter().flatten().collect())
     }
 
     /// Sends a query and waits for its reply: `Answer` or a refusal.
@@ -2849,7 +2857,7 @@ impl Client {
 
     /// Checks that a call may wait for its reply. While it waits, what
     /// arrives for others has to go to the queue.
-    fn room_to_wait(&self) -> io::Result<()> {
+    pub(crate) fn room_to_wait(&self) -> io::Result<()> {
         if self.inbox.is_full() {
             return Err(self.queue_full());
         }

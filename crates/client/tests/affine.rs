@@ -1997,3 +1997,163 @@ fn tls_affine_client_attaches_and_routes_by_partition() {
     server.shutdown();
     runtime.shutdown();
 }
+
+#[test]
+fn command_batch_checks_room_up_front_and_stashes_completed_chunks_on_mid_batch_error() {
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .partitions(2)
+        .start()
+        .unwrap();
+    let handle = runtime.handle();
+    let server = Server::builder(&runtime)
+        .configure(|c| {
+            c.edges = 1;
+            c.attach_to_partitions = true;
+        })
+        .listen(Protocol::Native, local())
+        .tell_routing(0)
+        .start()
+        .unwrap();
+    let proxy = RecordingProxy::start(server.addr(Protocol::Native).unwrap());
+
+    let mut affine = AffineClient::connect(proxy.addr()).unwrap();
+    affine.set_read_timeout(Some(PATIENCE)).unwrap();
+    assert!(affine.is_affine());
+    assert_eq!(affine.warm().unwrap(), 2);
+
+    let key0 = key_for(&handle, 0);
+    let key1 = key_for(&handle, 1);
+    let sub_key1 = distinct_key_for(&handle, 1, 500);
+
+    // 1. Fill partition 1's attached connection inbox to `max_queued = 2` via
+    //    subscription pushes read during a synchronous call on partition 1.
+    affine.set_max_queued(2);
+    let (sub_id, sub_reply) = affine.subscribe(sub_key1.clone()).unwrap();
+    assert!(matches!(sub_reply, Reply::Subscribed { .. }));
+    assert!(matches!(
+        handle
+            .command(sub_key1.as_str(), Command::Deposit(1))
+            .wait(),
+        Outcome::Accepted { .. }
+    ));
+    assert!(matches!(
+        handle
+            .command(sub_key1.as_str(), Command::Deposit(1))
+            .wait(),
+        Outcome::Accepted { .. }
+    ));
+    until("pushes arrive on partition 1 connection", || {
+        // Trigger a query on partition 1 once pushes are on the wire so
+        // `conn1.inbox` buffers the two pushes (`len == 2 == max_queued`).
+        let _ = affine.query("balance", key1.clone(), "");
+        affine.waiting() >= 2
+    });
+
+    // An unkeyed two-partition `command_batch` must fail with `WouldBlock`
+    // BEFORE sending partition 0's chunk!
+    let err = affine
+        .command_batch(&[
+            BatchCmd::new("deposit", key0.as_str(), "10"),
+            BatchCmd::new("deposit", key1.as_str(), "20"),
+        ])
+        .expect_err("full queue on partition 1 must fail command_batch with WouldBlock");
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+    match affine.query("balance", key0.clone(), "").unwrap() {
+        Reply::Answer { body, .. } => assert_eq!(
+            number(&body),
+            0,
+            "partition 0 chunk must not execute when partition 1 lacks queue room"
+        ),
+        other => panic!("expected Answer, got {other:?}"),
+    }
+
+    while affine.waiting() > 0 {
+        let out = affine.recv().unwrap();
+        assert_eq!(out.request, sub_id);
+    }
+    affine.unsubscribe(sub_id, sub_key1.clone()).unwrap();
+    while affine.waiting() > 0 {
+        let _ = affine.recv().unwrap();
+    }
+
+    let ok_unkeyed = affine
+        .command_batch(&[
+            BatchCmd::new("deposit", key0.as_str(), "10"),
+            BatchCmd::new("deposit", key1.as_str(), "20"),
+        ])
+        .expect("retry after draining queue must succeed");
+    assert_eq!(ok_unkeyed.len(), 2);
+    match &ok_unkeyed[0] {
+        Reply::Accepted { body, .. } => assert_eq!(number(body), 10),
+        other => panic!("unexpected p0 reply: {other:?}"),
+    }
+    match &ok_unkeyed[1] {
+        Reply::Accepted { body, .. } => assert_eq!(number(body), 20),
+        other => panic!("unexpected p1 reply: {other:?}"),
+    }
+
+    // 2. Drop partition 1's attached connection so partition 0's chunk succeeds
+    //    and partition 1's chunk fails mid-batch: partition 0's replies must be
+    //    recoverable via `recv()` under their request IDs, and retrying the
+    //    keyed batch must carry nothing out twice.
+    affine.set_max_queued(64);
+    proxy.close_attached(1);
+    until("proxy closes partition 1 connection", || {
+        proxy.attached_conn_eof(1, 0)
+    });
+    thread::sleep(Duration::from_millis(20));
+
+    let mid_err = affine
+        .command_batch(&[
+            BatchCmd::new("deposit", key0.as_str(), "30").with_idem(IdemKey(183_001)),
+            BatchCmd::new("deposit", key0.as_str(), "40").with_idem(IdemKey(183_002)),
+            BatchCmd::new("deposit", key1.as_str(), "50").with_idem(IdemKey(183_003)),
+        ])
+        .expect_err("closed partition 1 connection must fail mid-batch");
+    assert_eq!(mid_err.kind(), io::ErrorKind::ConnectionAborted);
+
+    assert_eq!(
+        affine.waiting(),
+        2,
+        "completed partition 0 replies must remain stashed for recv()"
+    );
+    let r1 = affine.recv().unwrap();
+    let r2 = affine.recv().unwrap();
+    assert_eq!(r2.request, r1.request + 1);
+    match r1.reply {
+        Reply::Accepted { body, position } => {
+            assert_eq!(position.partition, 0);
+            assert_eq!(number(&body), 40);
+        }
+        other => panic!("expected first stashed p0 reply, got {other:?}"),
+    }
+    match r2.reply {
+        Reply::Accepted { body, position } => {
+            assert_eq!(position.partition, 0);
+            assert_eq!(number(&body), 80);
+        }
+        other => panic!("expected second stashed p0 reply, got {other:?}"),
+    }
+
+    let retried = affine
+        .command_batch(&[
+            BatchCmd::new("deposit", key0.as_str(), "30").with_idem(IdemKey(183_001)),
+            BatchCmd::new("deposit", key0.as_str(), "40").with_idem(IdemKey(183_002)),
+            BatchCmd::new("deposit", key1.as_str(), "50").with_idem(IdemKey(183_003)),
+        ])
+        .expect("keyed retry must re-attach partition 1 and deduplicate partition 0");
+    let nums: Vec<u64> = retried
+        .iter()
+        .map(|r| match r {
+            Reply::Accepted { body, .. } => number(body),
+            other => panic!("expected Accepted, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(nums, vec![40, 80, 70]);
+
+    drop(affine);
+    drop(proxy);
+    server.shutdown();
+    runtime.shutdown();
+}

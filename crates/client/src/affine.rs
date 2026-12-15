@@ -910,12 +910,21 @@ impl AffineClient {
     /// Commands larger than an attached connection's limits or belonging to a
     /// backed-off partition travel over the ordinary connection. Ordering
     /// between different partitions is not promised.
+    ///
+    /// Queue room is checked across `stashed` and every target connection
+    /// before the first chunk is sent, so [`io::ErrorKind::WouldBlock`] before
+    /// sending leaves no chunk sent. If a later chunk fails after earlier
+    /// chunks have been answered, the replies already received are kept with
+    /// their request ids and promise metadata for [`recv`](AffineClient::recv).
     pub fn command_batch(&mut self, commands: &[BatchCmd<'_>]) -> io::Result<Vec<Reply>> {
+        self.stashed_room_to_wait()?;
         if commands.is_empty() {
             return self.ordinary.command_batch(commands);
         }
         if !self.affine {
-            return self.command_batch_ordinary_all(commands);
+            return self
+                .command_batch_ordinary_all(commands)
+                .map(|v| v.into_iter().map(|o| o.reply).collect());
         }
 
         let messages: Vec<Message> = commands.iter().map(BatchCmd::message).collect();
@@ -940,8 +949,7 @@ impl AffineClient {
             }
         }
 
-        let mut replies: Vec<Option<Reply>> = vec![None; commands.len()];
-
+        let mut partition_plans: Vec<(PartitionId, Vec<Vec<usize>>)> = Vec::new();
         for (partition, indices) in by_partition {
             if !self.ensure_attached(partition) {
                 ordinary_indices.extend(indices);
@@ -962,41 +970,84 @@ impl AffineClient {
                 batch_max_req,
             );
             ordinary_indices.extend(overflow);
-            for chunk in chunks {
-                let batch_cmds: Vec<BatchCmd<'_>> = chunk.iter().map(|&i| commands[i]).collect();
-                let chunk_replies = self.run_partition_batch(partition, &batch_cmds)?;
-                for (orig_idx, reply) in chunk.into_iter().zip(chunk_replies) {
-                    replies[orig_idx] = Some(reply);
-                }
+            if !chunks.is_empty() {
+                conn.room_to_wait()?;
+                partition_plans.push((partition, chunks));
             }
         }
 
-        if !ordinary_indices.is_empty() {
+        let ordinary_plan = if !ordinary_indices.is_empty() {
             self.ensure_ordinary()?;
+            self.ordinary.room_to_wait()?;
             let limits = *self.ordinary.limits();
             let ord_promised = self.ordinary.supports_promises();
-            let (chunks, single_overflow) = split_batch_indices(
+            Some(split_batch_indices(
                 &messages,
                 &ordinary_indices,
                 &self.settings.credential,
                 &limits,
                 ord_promised,
                 batch_max_req,
-            );
+            ))
+        } else {
+            None
+        };
+
+        let mut answered: Vec<Option<Outbound>> = vec![None; commands.len()];
+        let stash_completed = |stashed: &mut Inbox, answered: Vec<Option<Outbound>>| {
+            let mut done: Vec<Outbound> = answered.into_iter().flatten().collect();
+            done.sort_by_key(|o| o.request);
+            for outbound in done {
+                stashed.push(outbound);
+            }
+        };
+
+        for (partition, chunks) in partition_plans {
             for chunk in chunks {
                 let batch_cmds: Vec<BatchCmd<'_>> = chunk.iter().map(|&i| commands[i]).collect();
-                let chunk_replies = self.command_batch_ordinary_all(&batch_cmds)?;
-                for (orig_idx, reply) in chunk.into_iter().zip(chunk_replies) {
-                    replies[orig_idx] = Some(reply);
+                match self.run_partition_batch(partition, &batch_cmds) {
+                    Ok(chunk_outbounds) => {
+                        for (orig_idx, outbound) in chunk.into_iter().zip(chunk_outbounds) {
+                            answered[orig_idx] = Some(outbound);
+                        }
+                    }
+                    Err(error) => {
+                        stash_completed(&mut self.stashed, answered);
+                        return Err(error);
+                    }
                 }
-            }
-            for orig_idx in single_overflow {
-                let reply = self.call_on_ordinary(messages[orig_idx].clone())?.reply;
-                replies[orig_idx] = Some(reply);
             }
         }
 
-        Ok(replies.into_iter().flatten().collect())
+        if let Some((chunks, single_overflow)) = ordinary_plan {
+            for chunk in chunks {
+                let batch_cmds: Vec<BatchCmd<'_>> = chunk.iter().map(|&i| commands[i]).collect();
+                match self.command_batch_ordinary_all(&batch_cmds) {
+                    Ok(chunk_outbounds) => {
+                        for (orig_idx, outbound) in chunk.into_iter().zip(chunk_outbounds) {
+                            answered[orig_idx] = Some(outbound);
+                        }
+                    }
+                    Err(error) => {
+                        stash_completed(&mut self.stashed, answered);
+                        return Err(error);
+                    }
+                }
+            }
+            for orig_idx in single_overflow {
+                match self.call_outbound_on_ordinary(messages[orig_idx].clone()) {
+                    Ok(outbound) => {
+                        answered[orig_idx] = Some(outbound);
+                    }
+                    Err(error) => {
+                        stash_completed(&mut self.stashed, answered);
+                        return Err(error);
+                    }
+                }
+            }
+        }
+
+        Ok(answered.into_iter().flatten().map(|o| o.reply).collect())
     }
 
     /// Subscribes to `key` on its partition's attached connection (or the
@@ -1328,6 +1379,25 @@ impl AffineClient {
             return Ok(outbound);
         }
         self.recv_wire()
+    }
+
+    fn stashed_room_to_wait(&self) -> io::Result<()> {
+        if !self.stashed.is_full() {
+            return Ok(());
+        }
+        if self.stashed.len() >= self.stashed.max() {
+            return Err(receive_first(format!(
+                "{} replies and pushes are waiting to be received and the most allowed is {}",
+                self.stashed.len(),
+                self.stashed.max()
+            )));
+        }
+        Err(receive_first(format!(
+            "replies and pushes of {} bytes are waiting to be received and the most allowed \
+             is {} bytes",
+            self.stashed.bytes(),
+            self.stashed.max_bytes()
+        )))
     }
 
     /// Fails with [`io::ErrorKind::WouldBlock`] when as many replies and
@@ -1783,6 +1853,13 @@ impl AffineClient {
     /// Executes a synchronous `call_promised` on the ordinary connection with
     /// idle-close refresh when safe.
     fn call_on_ordinary(&mut self, message: Message) -> io::Result<PromisedReply> {
+        self.call_outbound_on_ordinary(message)
+            .map(PromisedReply::from)
+    }
+
+    /// Executes a synchronous `call_outbound` on the ordinary connection with
+    /// idle-close refresh when safe.
+    fn call_outbound_on_ordinary(&mut self, message: Message) -> io::Result<Outbound> {
         self.ensure_ordinary()?;
         let kind = message.kind;
         let retry_msg = (self.ordinary.near_idle()
@@ -1793,7 +1870,7 @@ impl AffineClient {
         if kind != Kind::Unsubscribe {
             self.ordinary.set_next_request(self.next_request);
         }
-        match self.ordinary.call_promised(message) {
+        match self.ordinary.call_outbound(message) {
             Ok(res) => {
                 self.sync_ordinary_ids();
                 Ok(res)
@@ -1809,7 +1886,7 @@ impl AffineClient {
                     if kind != Kind::Unsubscribe {
                         self.ordinary.set_next_request(self.next_request);
                     }
-                    let res = self.ordinary.call_promised(retry);
+                    let res = self.ordinary.call_outbound(retry);
                     self.sync_ordinary_ids();
                     res
                 } else {
@@ -1836,25 +1913,29 @@ impl AffineClient {
         &mut self,
         partition: PartitionId,
         commands: &[BatchCmd<'_>],
-    ) -> io::Result<Vec<Reply>> {
+    ) -> io::Result<Vec<Outbound>> {
         let Some(Slot::Attached(conn)) = self.slots.get_mut(&partition) else {
             return self.command_batch_ordinary_all(commands);
         };
         conn.set_next_request(self.next_request);
         let attached = conn.attached_partition();
-        match conn.command_batch(commands) {
-            Ok(replies) => {
+        match conn.command_batch_outbound(commands) {
+            Ok(outbounds) => {
                 let next = conn.next_request();
                 let last = conn.last_request();
                 self.advance_ids(next, last);
                 if attached == Some(partition) {
-                    for reply in &replies {
-                        if reply.position().is_some_and(|p| p.partition != partition) {
+                    for out in &outbounds {
+                        if out
+                            .reply
+                            .position()
+                            .is_some_and(|p| p.partition != partition)
+                        {
                             self.misrouted += 1;
                         }
                     }
                 }
-                Ok(replies)
+                Ok(outbounds)
             }
             Err(error) => {
                 let (next, last, waiting) = self
@@ -1874,19 +1955,23 @@ impl AffineClient {
                     {
                         fresh.set_next_request(self.next_request);
                         let fresh_attached = fresh.attached_partition();
-                        let res = fresh.command_batch(commands);
+                        let res = fresh.command_batch_outbound(commands);
                         let next = fresh.next_request();
                         let last = fresh.last_request();
                         self.advance_ids(next, last);
-                        let replies = res?;
+                        let outbounds = res?;
                         if fresh_attached == Some(partition) {
-                            for reply in &replies {
-                                if reply.position().is_some_and(|p| p.partition != partition) {
+                            for out in &outbounds {
+                                if out
+                                    .reply
+                                    .position()
+                                    .is_some_and(|p| p.partition != partition)
+                                {
                                     self.misrouted += 1;
                                 }
                             }
                         }
-                        return Ok(replies);
+                        return Ok(outbounds);
                     }
                     return self.command_batch_ordinary_all(commands);
                 }
@@ -1896,13 +1981,16 @@ impl AffineClient {
     }
 
     /// Executes a command batch on the ordinary connection with idle refresh.
-    fn command_batch_ordinary_all(&mut self, commands: &[BatchCmd<'_>]) -> io::Result<Vec<Reply>> {
+    fn command_batch_ordinary_all(
+        &mut self,
+        commands: &[BatchCmd<'_>],
+    ) -> io::Result<Vec<Outbound>> {
         self.ensure_ordinary()?;
         self.ordinary.set_next_request(self.next_request);
-        match self.ordinary.command_batch(commands) {
-            Ok(replies) => {
+        match self.ordinary.command_batch_outbound(commands) {
+            Ok(outbounds) => {
                 self.sync_ordinary_ids();
-                Ok(replies)
+                Ok(outbounds)
             }
             Err(error)
                 if self.settings.reconnect.is_none()
@@ -1913,7 +2001,7 @@ impl AffineClient {
                 self.sync_ordinary_ids();
                 self.refresh_ordinary()?;
                 self.ordinary.set_next_request(self.next_request);
-                let res = self.ordinary.command_batch(commands);
+                let res = self.ordinary.command_batch_outbound(commands);
                 self.sync_ordinary_ids();
                 res
             }
