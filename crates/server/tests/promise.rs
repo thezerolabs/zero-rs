@@ -5,17 +5,21 @@
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use zero_rs_server::{Protocol, Server};
-use zr_core::{Lsn, Position, Promise, RefusalCode, RoutingSeed};
-use zr_gateway::{Kind, Message, Outbound, Reply, RequestId};
+use zr_auth::token::TokenId;
+use zr_auth::{Acl, Claims, Keys, Kinds, Names, TokenAuth, Who, issue};
+use zr_client::{Client, ClientError, ClientEvent as NativeClientEvent};
+use zr_core::{Lsn, Position, Promise, RefusalCode, RoutingSeed, Timestamp};
+use zr_gateway::{Checks, Kind, Message, Outbound, Reply, RequestId, Slot};
 use zr_io::{Dir, DirLock, Faults, File, IoBuf, Pending, SimClock, SimDisk};
 use zr_runtime::{
-    DirStorage, GroupConfig, Inbound, MemoryAcks, MemoryQuorum, Origin, Outcome, PeerLinks,
+    DirStorage, GroupConfig, Inbound, MemoryAcks, MemoryQuorum, OnLoss, Origin, Outcome, PeerLinks,
     ReplicaConfig, Runtime, RuntimeConfig,
 };
 use zr_testkit::Ledger;
@@ -294,6 +298,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 struct SyncGate {
     paused: Mutex<bool>,
+    cut: AtomicBool,
     cv: Condvar,
 }
 
@@ -301,6 +306,7 @@ impl SyncGate {
     fn new() -> Arc<SyncGate> {
         Arc::new(SyncGate {
             paused: Mutex::new(false),
+            cut: AtomicBool::new(false),
             cv: Condvar::new(),
         })
     }
@@ -314,10 +320,27 @@ impl SyncGate {
         self.cv.notify_all();
     }
 
-    fn wait(&self) {
+    fn cut(&self) {
+        self.cut.store(true, Ordering::SeqCst);
+        *lock(&self.paused) = false;
+        self.cv.notify_all();
+    }
+
+    fn check_cut(&self) -> io::Result<()> {
+        if self.cut.load(Ordering::SeqCst) {
+            return Err(io::Error::other("simulated power cut"));
+        }
+        Ok(())
+    }
+
+    fn wait(&self) -> io::Result<()> {
+        self.check_cut()?;
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut paused = lock(&self.paused);
         while *paused {
+            if self.cut.load(Ordering::SeqCst) {
+                return Err(io::Error::other("simulated power cut"));
+            }
             let now = Instant::now();
             if now >= deadline {
                 break;
@@ -327,6 +350,7 @@ impl SyncGate {
                 Err(poisoned) => poisoned.into_inner().0,
             };
         }
+        self.check_cut()
     }
 }
 
@@ -373,23 +397,27 @@ impl Dir for GateDir {
     }
 
     fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+        self.gate.check_cut()?;
         Ok(self.file(self.inner.create(name)?))
     }
 
     fn remove(&self, name: &str) -> io::Result<()> {
+        self.gate.check_cut()?;
         self.inner.remove(name)
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.gate.check_cut()?;
         self.inner.rename(from, to)
     }
 
     fn link_into(&self, name: &str, subdir: &str, to: &str) -> io::Result<()> {
+        self.gate.check_cut()?;
         self.inner.link_into(name, subdir, to)
     }
 
     fn sync(&self) -> io::Result<()> {
-        self.gate.wait();
+        self.gate.wait()?;
         self.inner.sync()
     }
 
@@ -436,20 +464,22 @@ impl File for GateFile {
     }
 
     fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.gate.check_cut()?;
         self.inner.write_at(offset, data)
     }
 
     fn sync(&mut self) -> io::Result<()> {
-        self.gate.wait();
+        self.gate.wait()?;
         self.inner.sync()
     }
 
     fn set_len(&mut self, len: u64) -> io::Result<()> {
+        self.gate.check_cut()?;
         self.inner.set_len(len)
     }
 
     fn begin_write_sync(&mut self, offset: u64, buf: IoBuf) -> io::Result<()> {
-        self.gate.wait();
+        self.gate.wait()?;
         self.inner.begin_write_sync(offset, buf)
     }
 
@@ -797,6 +827,388 @@ fn with_the_mode_on_a_replicated_answer_comes_back_over_the_wire_as_replicated_a
     drop(capable);
     server.shutdown();
     for node in nodes {
+        node.shutdown();
+    }
+}
+
+struct SwitchableProxy {
+    addr: SocketAddr,
+    upstream: Arc<Mutex<SocketAddr>>,
+    stop: Arc<AtomicBool>,
+    conns: Arc<Mutex<Vec<TcpStream>>>,
+}
+
+impl SwitchableProxy {
+    fn start(initial: SocketAddr) -> Self {
+        let listener = TcpListener::bind(local()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream = Arc::new(Mutex::new(initial));
+        let stop = Arc::new(AtomicBool::new(false));
+        let conns: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let up_c = upstream.clone();
+        let stop_c = stop.clone();
+        let conns_c = conns.clone();
+        std::thread::spawn(move || {
+            for incoming in listener.incoming() {
+                if stop_c.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(client_stream) = incoming else {
+                    break;
+                };
+                let target = *lock(&up_c);
+                let Ok(server_stream) = TcpStream::connect(target) else {
+                    continue;
+                };
+                let _ = client_stream.set_nodelay(true);
+                let _ = server_stream.set_nodelay(true);
+                if let (Ok(c_clone), Ok(s_clone)) =
+                    (client_stream.try_clone(), server_stream.try_clone())
+                {
+                    let mut list = lock(&conns_c);
+                    list.push(c_clone);
+                    list.push(s_clone);
+                }
+                if let (Ok(mut c_read), Ok(mut s_write)) =
+                    (client_stream.try_clone(), server_stream.try_clone())
+                {
+                    std::thread::spawn(move || {
+                        let _ = io::copy(&mut c_read, &mut s_write);
+                        let _ = s_write.shutdown(std::net::Shutdown::Both);
+                    });
+                }
+                let mut s_read = server_stream;
+                let mut c_write = client_stream;
+                std::thread::spawn(move || {
+                    let _ = io::copy(&mut s_read, &mut c_write);
+                    let _ = c_write.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        });
+
+        Self {
+            addr,
+            upstream,
+            stop,
+            conns,
+        }
+    }
+
+    fn switch_to(&self, next: SocketAddr) {
+        *lock(&self.upstream) = next;
+        for sock in lock(&self.conns).drain(..) {
+            let _ = sock.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+impl Drop for SwitchableProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(self.addr);
+        for sock in lock(&self.conns).drain(..) {
+            let _ = sock.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+#[test]
+fn promise_requests_and_automatic_loss_detection_work_behind_acl_and_refuse_when_uncovered() {
+    let now_ns = u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    )
+    .unwrap();
+    let keys = Keys::new(1, &[0x5Au8; 32]).unwrap();
+    let alice_token = issue(
+        &keys,
+        &Claims::new("alice", Timestamp(now_ns + 3_600_000_000_000))
+            .unwrap()
+            .with_id(TokenId::new([7u8; 16]))
+            .with_issued_at(Timestamp(now_ns)),
+    );
+
+    // 1. Server with an Acl that covers COMMAND | QUERY only must refuse
+    //    `wait_durable` and `boundaries` with `RefusalCode::Forbidden`.
+    {
+        let rt_restricted = Runtime::builder(Ledger)
+            .memory()
+            .partitions(1)
+            .start()
+            .unwrap();
+        let auth = TokenAuth::new(keys.clone()).failure_limit(None);
+        let acl_no_promise = Acl::new()
+            .allow(
+                Who::Authenticated,
+                Kinds::COMMAND | Kinds::QUERY,
+                Names::Any,
+            )
+            .unwrap();
+        let srv_restricted = Server::builder(&rt_restricted)
+            .checks(move |_| {
+                Checks::new()
+                    .with(Slot::Authenticate, Box::new(auth.clone()))
+                    .with(Slot::Authorize, Box::new(acl_no_promise.clone()))
+            })
+            .listen(Protocol::Native, local())
+            .start()
+            .unwrap();
+        let mut c = Client::connect(srv_restricted.addr(Protocol::Native).unwrap()).unwrap();
+        c.set_read_timeout(Some(PATIENCE)).unwrap();
+        c.set_credential(alice_token.clone());
+
+        let pos = match c.command("deposit", "alice", "10").unwrap() {
+            Reply::Accepted { position, .. } => position,
+            other => panic!("expected Accepted, got {other:?}"),
+        };
+        let wd_err = c
+            .wait_durable(0, pos.lsn)
+            .expect_err("wait_durable without rule must be refused");
+        match wd_err
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<ClientError>())
+        {
+            Some(ClientError::Refused(r)) => assert_eq!(r.code, RefusalCode::Forbidden),
+            other => {
+                panic!("expected Refused(Forbidden) for wait_durable, got {other:?} ({wd_err})")
+            }
+        }
+        let bd_err = c
+            .boundaries(None)
+            .expect_err("boundaries without rule must be refused");
+        match bd_err
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<ClientError>())
+        {
+            Some(ClientError::Refused(r)) => assert_eq!(r.code, RefusalCode::Forbidden),
+            other => panic!("expected Refused(Forbidden) for boundaries, got {other:?} ({bd_err})"),
+        }
+
+        drop(c);
+        srv_restricted.shutdown();
+        rt_restricted.shutdown();
+    }
+
+    // 2. Real 3-node memory-acks cluster behind `TokenAuth` +
+    //    `Acl::new().allow(Who::Authenticated, Kinds::ALL, Names::Any)`:
+    //    `wait_durable` and `boundaries` succeed, and after a simulated power
+    //    cut loses a memory-acknowledged `Replicated` write and opens
+    //    incarnation 1, `Client`'s automatic boundary fetch succeeds behind the
+    //    Acl and reports `ClientEvent::Lost`!
+    let gate = SyncGate::new();
+    let net1 = Net::new(3);
+    let disks: Vec<SimDisk> = (0..3)
+        .map(|i| {
+            let d = SimDisk::new(353 + i as u64, SimClock::new(0));
+            d.set_faults(Faults {
+                latency: (0, 0),
+                ..Faults::default()
+            });
+            d
+        })
+        .collect();
+    let nodes1: Vec<Runtime<Ledger>> = (0..3u16)
+        .map(|me| {
+            let mut gcfg = GroupConfig::new(353, me, 3, GROUP_SEED);
+            gcfg.new_group = true;
+            gcfg.tune = fast_tuning;
+            gcfg.memory_acks = MemoryAcks::On {
+                quorum: MemoryQuorum::All,
+                max_unsynced_bytes: 8 << 20,
+                max_unsynced_age: 5_000 * MS,
+            };
+            gcfg.on_loss = OnLoss::Operator;
+            gcfg.default_promise = Promise::Replicated;
+            Runtime::builder(Ledger)
+                .partitions(1)
+                .configure(|c: &mut RuntimeConfig| {
+                    c.snapshot_every = 16;
+                })
+                .storage(DirStorage::new(GateDir::over(
+                    disks[usize::from(me)].dir("node"),
+                    &gate,
+                )))
+                .group(gcfg, net1.links(me))
+                .start()
+                .expect("start phase 1 replica")
+        })
+        .collect();
+    let _resume = ResumeOnDrop(gate.clone());
+
+    let leader1 = warm_leader(&nodes1);
+    wait_until("all three replicas exposed and durably caught up", || {
+        let all_exposed = nodes1
+            .iter()
+            .all(|n| n.memory_stats(0).is_some_and(|s| s.exposed));
+        if !all_exposed {
+            let _ = nodes1[leader1]
+                .handle()
+                .command_with(
+                    Origin::key("alice"),
+                    None,
+                    Command::Deposit(1),
+                    Some(Promise::Replicated),
+                )
+                .wait_timeout(PATIENCE);
+        }
+        nodes1.iter().all(|n| {
+            n.memory_stats(0).is_some_and(|s| {
+                s.active
+                    && s.exposed
+                    && s.commit >= Lsn(1)
+                    && s.commit == s.commit_mem
+                    && s.unsynced_batches == 0
+            })
+        })
+    });
+    let durable_before_cut = nodes1[leader1].memory_stats(0).unwrap().commit;
+
+    let build_acl_server = |rt: &Runtime<Ledger>| -> Server {
+        let auth = TokenAuth::new(keys.clone()).failure_limit(None);
+        let acl_all = Acl::new()
+            .allow(Who::Authenticated, Kinds::ALL, Names::Any)
+            .unwrap();
+        Server::builder(rt)
+            .checks(move |_| {
+                Checks::new()
+                    .with(Slot::Authenticate, Box::new(auth.clone()))
+                    .with(Slot::Authorize, Box::new(acl_all.clone()))
+            })
+            .listen(Protocol::Native, local())
+            .start()
+            .unwrap()
+    };
+
+    let srv1 = build_acl_server(&nodes1[leader1]);
+    let proxy = SwitchableProxy::start(srv1.addr(Protocol::Native).unwrap());
+
+    let mut client = Client::connect(proxy.addr).unwrap();
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+    client.set_reconnect(Some(Duration::from_secs(5))).unwrap();
+    client.set_credential(alice_token);
+
+    wait_until(
+        "partition 0 standby system feed is fresh for TokenAuth",
+        || {
+            matches!(
+                client.query("balance", "alice", ""),
+                Ok(Reply::Answer { .. })
+            )
+        },
+    );
+
+    // Both `wait_durable` and `boundaries` succeed behind `Kinds::ALL`!
+    client.wait_durable(0, durable_before_cut).unwrap();
+    client
+        .wait_durable_on("alice", 0, 0, durable_before_cut)
+        .unwrap();
+    assert_eq!(client.boundaries(None).unwrap(), Vec::new());
+    assert_eq!(client.boundaries_on("alice", 0, None).unwrap(), Vec::new());
+
+    // Pause disk syncs and accept a memory-replicated write above `durable_before_cut`.
+    gate.pause();
+    let rep_ans = client
+        .call_with(
+            Message::command(0, "deposit", "alice", "50"),
+            Promise::Replicated,
+        )
+        .unwrap();
+    let lost_pos = match rep_ans.reply {
+        Reply::Accepted { position, .. } => position,
+        other => panic!("expected Accepted, got {other:?}"),
+    };
+    assert!(lost_pos.lsn > durable_before_cut);
+    assert_eq!(client.kept_answers(), 1);
+
+    // Simulate power cut across all three replicas before `lost_pos` reaches disk.
+    srv1.shutdown();
+    gate.cut();
+    for node in nodes1 {
+        node.shutdown();
+    }
+    for disk in &disks {
+        disk.crash();
+    }
+
+    // Restart all three replicas and waive the memory loss into incarnation 1.
+    let net2 = Net::new(3);
+    let nodes2: Vec<Runtime<Ledger>> = (0..3u16)
+        .map(|me| {
+            let mut gcfg = GroupConfig::new(353, me, 3, GROUP_SEED);
+            gcfg.new_group = false;
+            gcfg.tune = fast_tuning;
+            gcfg.memory_acks = MemoryAcks::On {
+                quorum: MemoryQuorum::All,
+                max_unsynced_bytes: 8 << 20,
+                max_unsynced_age: 5_000 * MS,
+            };
+            gcfg.on_loss = OnLoss::Operator;
+            gcfg.default_promise = Promise::Replicated;
+            Runtime::builder(Ledger)
+                .partitions(1)
+                .configure(|c: &mut RuntimeConfig| {
+                    c.snapshot_every = 16;
+                })
+                .storage(DirStorage::new(disks[usize::from(me)].dir("node")))
+                .group(gcfg, net2.links(me))
+                .start()
+                .expect("start phase 2 replica")
+        })
+        .collect();
+    wait_until("restarted replicas waive memory loss", || {
+        let mut all_done = true;
+        for n in &nodes2 {
+            let lost = n.memory_stats(0).is_some_and(|s| s.lost_memory);
+            if lost && n.accept_loss(0).is_err() {
+                all_done = false;
+            }
+        }
+        all_done
+    });
+    wait_until("incarnation 1 opens across group", || {
+        nodes2.iter().all(|n| {
+            n.memory_stats(0)
+                .is_some_and(|s| s.incarnation == 1 && !s.lost_memory)
+        })
+    });
+    let leader2 = warm_leader(&nodes2);
+
+    let srv2 = build_acl_server(&nodes2[leader2]);
+    proxy.switch_to(srv2.addr(Protocol::Native).unwrap());
+
+    // Deliver a query in incarnation 1: `Client` reconnects, receives the reply
+    // in incarnation 1, automatically sends `Kind::Boundaries` behind the Acl,
+    // and emits `ClientEvent::Lost` for `lost_pos`!
+    wait_until(
+        "restarted server standby system feed is fresh and query answers",
+        || {
+            matches!(
+                client.query("balance", "alice", ""),
+                Ok(Reply::Answer { .. })
+            )
+        },
+    );
+    assert_eq!(
+        client.kept_answers(),
+        0,
+        "kept Replicated answer must be resolved via Boundaries behind Acl"
+    );
+    assert_eq!(
+        client.take_events(),
+        vec![NativeClientEvent::Lost {
+            incarnation: 0,
+            boundary: durable_before_cut,
+            lsn: lost_pos.lsn,
+        }]
+    );
+
+    drop(client);
+    drop(proxy);
+    srv2.shutdown();
+    for node in nodes2 {
         node.shutdown();
     }
 }

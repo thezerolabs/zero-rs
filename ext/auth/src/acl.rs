@@ -95,8 +95,18 @@ impl Kinds {
     /// rule ever holds for this kind: a rule on it alone is refused with
     /// [`AclError::Unsubscribe`]. In a set with other kinds it does nothing.
     pub const UNSUBSCRIBE: Kinds = Kinds(1 << 4);
+    /// Durability wait requests ([`Kind::WaitDurable`]).
+    ///
+    /// These requests carry an empty message `name`, matched by [`Names::Any`],
+    /// `Names::exact("")`, or `Names::prefix("")`.
+    pub const WAIT_DURABLE: Kinds = Kinds(1 << 5);
+    /// Incarnation-boundary query requests ([`Kind::Boundaries`]).
+    ///
+    /// These requests carry an empty message `name`, matched by [`Names::Any`],
+    /// `Names::exact("")`, or `Names::prefix("")`.
+    pub const BOUNDARIES: Kinds = Kinds(1 << 6);
     /// Every kind.
-    pub const ALL: Kinds = Kinds(0b1_1111);
+    pub const ALL: Kinds = Kinds(0b111_1111);
 
     /// The set holding only `kind`.
     pub const fn of(kind: Kind) -> Kinds {
@@ -106,7 +116,8 @@ impl Kinds {
             Kind::Signal => Kinds::SIGNAL,
             Kind::Subscribe => Kinds::SUBSCRIBE,
             Kind::Unsubscribe => Kinds::UNSUBSCRIBE,
-            Kind::WaitDurable | Kind::Boundaries => Kinds(0),
+            Kind::WaitDurable => Kinds::WAIT_DURABLE,
+            Kind::Boundaries => Kinds::BOUNDARIES,
         }
     }
 
@@ -285,8 +296,10 @@ impl Rule {
 /// `App::admit`, with that principal as its caller, the empty one included,
 /// so a rule that lets [`Who::Anyone`] subscribe leaves the last word on
 /// each key to the application. A name is the
-/// message's `name`, compared as bytes. Subscriptions usually have an empty
-/// name, which [`Names::Any`] and an empty prefix cover. A request to store a
+/// message's `name`, compared as bytes. Subscriptions, durability waits
+/// ([`Kinds::WAIT_DURABLE`]), and incarnation-boundary queries
+/// ([`Kinds::BOUNDARIES`]) carry an empty name, which [`Names::Any`],
+/// `Names::exact("")`, and an empty prefix cover. A request to store a
 /// blob comes as a command named `zr.blob.store`, and a request to load one
 /// as a query named `zr.blob.load`, so a table allows them only if a rule
 /// covers those names.
@@ -475,29 +488,59 @@ impl Check for Acl {
 mod tests {
     use super::*;
 
-    const KINDS: [Kind; 5] = [
+    const KINDS: [Kind; 7] = [
         Kind::Command,
         Kind::Query,
         Kind::Signal,
         Kind::Subscribe,
         Kind::Unsubscribe,
+        Kind::WaitDurable,
+        Kind::Boundaries,
     ];
+
+    /// Exhaustive match ensuring every `Kind` variant appears in `KINDS`.
+    const fn kind_index(kind: Kind) -> usize {
+        match kind {
+            Kind::Command => 0,
+            Kind::Query => 1,
+            Kind::Signal => 2,
+            Kind::Subscribe => 3,
+            Kind::Unsubscribe => 4,
+            Kind::WaitDurable => 5,
+            Kind::Boundaries => 6,
+        }
+    }
 
     #[test]
     fn kind_sets_hold_exactly_what_was_put_in() {
-        for kind in KINDS {
+        for (idx, kind) in KINDS.into_iter().enumerate() {
+            assert_eq!(kind_index(kind), idx);
             let set = Kinds::of(kind);
             for other in KINDS {
                 assert_eq!(set.contains(other), other == kind);
             }
-            assert!(Kinds::ALL.contains(kind));
+            assert!(
+                Kinds::ALL.contains(kind),
+                "Kinds::ALL must contain {kind:?}"
+            );
         }
         let both = Kinds::COMMAND | Kinds::SUBSCRIBE;
         assert!(both.contains(Kind::Command));
         assert!(both.contains(Kind::Subscribe));
         assert!(!both.contains(Kind::Query));
+        let mut union = Kinds(0);
+        for kind in KINDS {
+            union = union | Kinds::of(kind);
+        }
+        assert_eq!(union, Kinds::ALL);
         assert_eq!(
-            Kinds::COMMAND | Kinds::QUERY | Kinds::SIGNAL | Kinds::SUBSCRIBE | Kinds::UNSUBSCRIBE,
+            Kinds::COMMAND
+                | Kinds::QUERY
+                | Kinds::SIGNAL
+                | Kinds::SUBSCRIBE
+                | Kinds::UNSUBSCRIBE
+                | Kinds::WAIT_DURABLE
+                | Kinds::BOUNDARIES,
             Kinds::ALL
         );
     }
