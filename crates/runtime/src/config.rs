@@ -573,6 +573,12 @@ pub struct RuntimeConfig {
     /// noted in [`Health::view_pin_notes`](crate::Health::view_pin_notes).
     /// No append is ever refused for a pin; the device is the bound.
     pub view_pin_bytes: u64,
+    /// Maximum WAL bytes per partition held for registered
+    /// [`ObserverCursorPin`](crate::ObserverCursorPin) cursors before log
+    /// release drops the observer clamp and alerts in
+    /// [`Health::view_pin_notes`](crate::Health::view_pin_notes). Default
+    /// [`DEFAULT_VIEW_PIN_BYTES`] (16 GiB); `0` pins nothing.
+    pub observer_pin_bytes: u64,
     /// Optional disk-backed table store configuration for single-node runtimes.
     ///
     /// When `None` (the default), applications with tables keep their state in
@@ -714,6 +720,7 @@ impl Default for RuntimeConfig {
             sink_poll: Duration::from_secs(1),
             disk_spin: Duration::ZERO,
             view_pin_bytes: DEFAULT_VIEW_PIN_BYTES,
+            observer_pin_bytes: DEFAULT_VIEW_PIN_BYTES,
             disk_state: None,
             view_pool_bytes: None,
             export_bytes: None,

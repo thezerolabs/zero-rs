@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,7 @@ use crate::edge::{EdgeShared, no_blobs, share_for};
 use crate::follow::FollowerLagTable;
 use crate::group::{GroupControl, GroupInbox};
 use crate::load::TablesShared;
+use crate::observer::{ObserverCursorPin, ObserverPinSlot};
 use crate::priority_admission::BlobEvictingWatermarkListener;
 use crate::request::{Request, Token};
 use crate::resident::{AtomicPathCounts, ResidentPortSlot, ResidentSlot, ResidentWaker};
@@ -106,6 +107,9 @@ pub(crate) struct PartShared<A: App> {
     /// Thread-safe factory producing independent [`zr_core::LogReader`] handles
     /// for off-thread consumers such as [`crate::ObserverCatchUpDriver`].
     pub(crate) log_reader: Mutex<Option<LogReaderFactory>>,
+    /// Active off-thread observer cursor pins clamping single-node WAL release
+    /// up to `RuntimeConfig::observer_pin_bytes`.
+    pub(crate) observer_pins: Mutex<Vec<Weak<ObserverPinSlot>>>,
     /// A shutdown gave up waiting for the thread that runs the partition's
     /// followers, and left it running: once the call it is held in
     /// returns, it does no more for the partition. It releases none of the
@@ -180,6 +184,7 @@ impl<A: App> PartShared<A> {
             left: AtomicBool::new(false),
             halt: OnceLock::new(),
             log_reader: Mutex::new(None),
+            observer_pins: Mutex::new(Vec::new()),
             followers_left: AtomicBool::new(false),
             resubmits: AtomicU64::new(0),
             resubmit_pause: AtomicU64::new(0),
@@ -292,6 +297,15 @@ impl<A: App> PartShared<A> {
     /// partition.
     pub(crate) fn set_log_reader(&self, factory: Option<LogReaderFactory>) {
         *lock(&self.log_reader) = factory;
+    }
+
+    /// Registers a new [`ObserverCursorPin`] initialized at `initial_cursor`.
+    pub(crate) fn register_observer_pin(&self, initial_cursor: u64) -> ObserverCursorPin {
+        let slot = ObserverPinSlot::new(initial_cursor);
+        let mut pins = lock(&self.observer_pins);
+        pins.retain(|w| w.strong_count() > 0);
+        pins.push(Arc::downgrade(&slot));
+        ObserverCursorPin::new(slot)
     }
 
     /// Returns a cloned [`LogReaderFactory`] for this partition, if registered.

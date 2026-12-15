@@ -11,18 +11,75 @@
 //! duplicates, and resumes live ring polling.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use zr_base::NamespaceId;
-use zr_core::{PartitionId, StoreError};
+use zr_core::{PartitionId, StateVersion, StoreError};
 pub use zr_engine::{
-    BoundedObserverTap, CatchUpBatch, CatchUpError, CommittedDelta, NoopDecryptor, ObserverCatchUp,
-    ObserverEvent, ObserverReceiver, ObserverSender, ObserverTapStats, PayloadDecryptor,
-    StateCatchUpReader, WalObserver, catch_up_all, observer_channel,
+    BoundedObserverTap, CatchUpBatch, CatchUpError, CommittedDelta, DecryptOutcome, NoopDecryptor,
+    ObserverCatchUp, ObserverEvent, ObserverReceiver, ObserverSender, ObserverTapStats,
+    PayloadDecryptor, StateCatchUpReader, WalObserver, catch_up_all, observer_channel,
 };
+
+static NEXT_OBSERVER_PIN_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) struct ObserverPinSlot {
+    id: u64,
+    cursor: AtomicU64,
+}
+
+impl ObserverPinSlot {
+    pub(crate) fn new(initial_cursor: u64) -> Arc<ObserverPinSlot> {
+        Arc::new(ObserverPinSlot {
+            id: NEXT_OBSERVER_PIN_ID.fetch_add(1, Ordering::Relaxed),
+            cursor: AtomicU64::new(initial_cursor),
+        })
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(crate) fn cursor(&self) -> u64 {
+        self.cursor.load(Ordering::Acquire)
+    }
+}
+
+/// Shared per-partition observer cursor handle that clamps single-node WAL
+/// release up to
+/// [`RuntimeConfig::observer_pin_bytes`](crate::RuntimeConfig::observer_pin_bytes).
+///
+/// Dropping every clone of an [`ObserverCursorPin`] unregisters the pin so an
+/// abandoned observer stops holding WAL segments.
+#[derive(Clone)]
+pub struct ObserverCursorPin {
+    pub(crate) slot: Arc<ObserverPinSlot>,
+}
+
+impl ObserverCursorPin {
+    pub(crate) fn new(slot: Arc<ObserverPinSlot>) -> ObserverCursorPin {
+        ObserverCursorPin { slot }
+    }
+
+    /// Returns the currently registered delivered cursor.
+    pub fn cursor(&self) -> u64 {
+        self.slot.cursor()
+    }
+
+    /// Updates the registered delivered cursor monotonically forward.
+    pub fn advance_to(&self, cursor: u64) {
+        self.slot.cursor.fetch_max(cursor, Ordering::AcqRel);
+    }
+
+    /// Sets the registered cursor directly (used when an initial lag notice
+    /// reports an earlier `missed_from_cursor` before any delta was delivered).
+    pub fn set_cursor(&self, cursor: u64) {
+        self.slot.cursor.store(cursor, Ordering::Release);
+    }
+}
 
 /// Default fixed ring capacity for [`ObserverConfig::ring_capacity`].
 pub const DEFAULT_OBSERVER_RING_CAPACITY: usize = 4096;
@@ -90,6 +147,34 @@ pub enum ObserverStepOutcome {
         /// `true` when additional catch-up pages remain for `partition`.
         remaining: bool,
     },
+    /// Missed WAL range for `partition` was already released; emitted
+    /// [`ObserverEvent::ResyncRequired`] downstream and advanced catch-up to
+    /// `resume_from_cursor`.
+    Resynced {
+        /// Partition that required a state resynchronization.
+        partition: PartitionId,
+        /// First missed cursor that was no longer retained in the WAL.
+        missed_from_cursor: u64,
+        /// Cursor from which WAL catch-up or live delivery resumes.
+        resume_from_cursor: u64,
+        /// Committed cursor of the attached [`StateVersion`], if any.
+        state_cursor: Option<u64>,
+        /// `true` when WAL records in `resume_from_cursor..=target_cursor`
+        /// remain queued for catch-up.
+        remaining: bool,
+    },
+    /// Skipped one undecryptable or unparseable WAL record at `cursor` on
+    /// `partition` so catch-up and live delivery do not wedge.
+    SkippedRecord {
+        /// Partition containing the skipped record.
+        partition: PartitionId,
+        /// Committed cursor of the skipped record.
+        cursor: u64,
+        /// Next cursor queued for catch-up.
+        next_cursor: u64,
+        /// `true` when additional catch-up records remain for `partition`.
+        remaining: bool,
+    },
 }
 
 /// Summary counters returned by [`ObserverCatchUpDriver::drain_until_idle`].
@@ -101,6 +186,11 @@ pub struct ObserverDrainStats {
     pub catch_up_deltas: u64,
     /// Number of [`ObserverEvent::ObserverLagged`] transitions handled.
     pub lag_events: u64,
+    /// Number of [`ObserverEvent::ResyncRequired`] transitions emitted when
+    /// missed ranges fell behind WAL retention.
+    pub resync_events: u64,
+    /// Number of undecryptable or unparseable catch-up records skipped.
+    pub skipped_records: u64,
     /// Highest committed cursor delivered downstream across all partitions.
     pub delivered_through: u64,
     /// Highest committed cursor delivered downstream per partition.
@@ -110,6 +200,7 @@ pub struct ObserverDrainStats {
 #[derive(Default)]
 struct PartitionDriverState {
     catch_up: Option<Box<dyn ObserverCatchUp + Send>>,
+    pin: Option<ObserverCursorPin>,
     delivered_through: u64,
     catching_up: Option<(u64, u64)>,
 }
@@ -127,6 +218,7 @@ pub struct ObserverCatchUpDriver {
     poll_turn: bool,
     downstream: Arc<dyn WalObserver>,
     cfg: ObserverConfig,
+    last_skip_error: Option<String>,
 }
 
 impl ObserverCatchUpDriver {
@@ -160,6 +252,7 @@ impl ObserverCatchUpDriver {
                 partition,
                 PartitionDriverState {
                     catch_up: Some(catch_up),
+                    pin: None,
                     delivered_through: 0,
                     catching_up: None,
                 },
@@ -172,7 +265,35 @@ impl ObserverCatchUpDriver {
             poll_turn: false,
             downstream,
             cfg,
+            last_skip_error: None,
         }
+    }
+
+    /// Attaches a per-partition [`ObserverCursorPin`] updated automatically as
+    /// `partition` advances through live delivery, catch-up, or state resync.
+    pub fn with_pin(mut self, partition: PartitionId, pin: ObserverCursorPin) -> Self {
+        let st = self.partitions.entry(partition).or_default();
+        if st.delivered_through > 0 {
+            pin.advance_to(st.delivered_through);
+        }
+        st.pin = Some(pin);
+        self
+    }
+
+    /// Returns the latest committed [`StateVersion`] exposed by `partition`'s
+    /// catch-up reader, if any, for range bootstrap on
+    /// [`ObserverEvent::ResyncRequired`].
+    pub fn state_version(&self, partition: PartitionId) -> Option<Arc<dyn StateVersion>> {
+        self.partitions
+            .get(&partition)
+            .and_then(|st| st.catch_up.as_ref())
+            .and_then(|c| c.state_version())
+    }
+
+    /// Diagnostic description of the most recent undecryptable or unparseable
+    /// record skipped by [`Self::step`], if any.
+    pub fn last_skip_error(&self) -> Option<&str> {
+        self.last_skip_error.as_deref()
     }
 
     /// Returns the highest committed cursor delivered to `downstream` across
@@ -246,6 +367,9 @@ impl ObserverCatchUpDriver {
                     let cursor = delta.cursor;
                     self.downstream.on_event(ObserverEvent::Delta(delta));
                     st.delivered_through = cursor;
+                    if let Some(pin) = &st.pin {
+                        pin.advance_to(cursor);
+                    }
                     return Ok(Some(ObserverStepOutcome::Delivered { partition, cursor }));
                 }
                 Some(ObserverEvent::ObserverLagged {
@@ -260,6 +384,14 @@ impl ObserverCatchUpDriver {
                         ))));
                     };
                     let committed = catch_up.committed_cursor();
+                    if st.delivered_through == 0
+                        && let Some(pin) = &st.pin
+                    {
+                        let want_floor = missed_from_cursor.saturating_sub(1);
+                        if want_floor < pin.cursor() {
+                            pin.set_cursor(want_floor);
+                        }
+                    }
                     self.downstream.on_event(ObserverEvent::ObserverLagged {
                         partition,
                         missed_from_cursor,
@@ -286,6 +418,7 @@ impl ObserverCatchUpDriver {
                         target_cursor: target,
                     }));
                 }
+                Some(ObserverEvent::ResyncRequired { .. }) => {}
             }
         }
     }
@@ -308,9 +441,70 @@ impl ObserverCatchUpDriver {
             let batch = catch_up.read_batch(next_cursor, Some(target_cursor), batch_size);
             let batch = match batch {
                 Ok(b) => b,
+                Err(CatchUpError::OutOfRange {
+                    requested,
+                    first_available,
+                }) => {
+                    let state_cursor = catch_up.state_position();
+                    let resume = match state_cursor {
+                        Some(sc) if sc.saturating_add(1) >= first_available => sc.saturating_add(1),
+                        _ => first_available,
+                    };
+                    self.downstream.on_event(ObserverEvent::ResyncRequired {
+                        partition,
+                        missed_from_cursor: requested,
+                        first_available_cursor: first_available,
+                        state_cursor,
+                    });
+                    st.delivered_through = st.delivered_through.max(resume.saturating_sub(1));
+                    if let Some(pin) = &st.pin {
+                        pin.advance_to(st.delivered_through);
+                    }
+                    let remaining = if resume <= target_cursor {
+                        st.catching_up = Some((resume, target_cursor));
+                        self.catch_up_queue.push_back(partition);
+                        true
+                    } else {
+                        st.catching_up = None;
+                        false
+                    };
+                    return Ok(Some(ObserverStepOutcome::Resynced {
+                        partition,
+                        missed_from_cursor: requested,
+                        resume_from_cursor: resume,
+                        state_cursor,
+                        remaining,
+                    }));
+                }
+                Err(
+                    err @ (CatchUpError::Decrypt(_)
+                    | CatchUpError::Decode(_)
+                    | CatchUpError::Envelope(_)),
+                ) => {
+                    self.last_skip_error = Some(err.to_string());
+                    let next = next_cursor.saturating_add(1);
+                    st.delivered_through = st.delivered_through.max(next_cursor);
+                    if let Some(pin) = &st.pin {
+                        pin.advance_to(st.delivered_through);
+                    }
+                    let remaining = if next <= target_cursor {
+                        st.catching_up = Some((next, target_cursor));
+                        self.catch_up_queue.push_back(partition);
+                        true
+                    } else {
+                        st.catching_up = None;
+                        false
+                    };
+                    return Ok(Some(ObserverStepOutcome::SkippedRecord {
+                        partition,
+                        cursor: next_cursor,
+                        next_cursor: next,
+                        remaining,
+                    }));
+                }
                 Err(err) => {
-                    // Keep `partition` queued so a transient catch-up failure
-                    // can be retried on a subsequent step.
+                    // Keep `partition` queued so a transient I/O or state
+                    // failure can be retried on a subsequent step.
                     self.catch_up_queue.push_front(partition);
                     return Err(err);
                 }
@@ -326,6 +520,12 @@ impl ObserverCatchUpDriver {
                 }
             }
             let next = batch.next_cursor;
+            if next > 0 {
+                st.delivered_through = st.delivered_through.max(next.saturating_sub(1));
+            }
+            if let Some(pin) = &st.pin {
+                pin.advance_to(st.delivered_through);
+            }
             let done = next > target_cursor || (batch.caught_up && delivered == 0);
             let remaining = if done {
                 st.catching_up = None;
@@ -389,6 +589,12 @@ impl ObserverCatchUpDriver {
                 ObserverStepOutcome::CaughtUpBatch { delivered, .. } => {
                     stats.catch_up_deltas = stats.catch_up_deltas.saturating_add(delivered as u64);
                 }
+                ObserverStepOutcome::Resynced { .. } => {
+                    stats.resync_events = stats.resync_events.saturating_add(1);
+                }
+                ObserverStepOutcome::SkippedRecord { .. } => {
+                    stats.skipped_records = stats.skipped_records.saturating_add(1);
+                }
             }
         }
         stats.delivered_through = self.delivered_through();
@@ -425,6 +631,12 @@ impl ObserverWorker {
                             thread::sleep(poll_interval);
                         } else {
                             thread::yield_now();
+                        }
+                    }
+                    Ok(ObserverStepOutcome::SkippedRecord { .. }) => {
+                        if let Some(msg) = driver.last_skip_error() {
+                            *err_bg.lock().unwrap_or_else(PoisonError::into_inner) =
+                                Some(msg.to_string());
                         }
                     }
                     Ok(_) => {}
@@ -559,6 +771,7 @@ mod tests {
                         .unwrap_or_else(PoisonError::into_inner)
                         .push((partition, missed_from_cursor, current_cursor));
                 }
+                ObserverEvent::ResyncRequired { .. } => {}
             }
         }
     }

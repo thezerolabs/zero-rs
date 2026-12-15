@@ -317,6 +317,14 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         self
     }
 
+    /// Sets the maximum WAL bytes per partition held for registered observer
+    /// cursors before log release drops the observer clamp and alerts in
+    /// [`Health::view_pin_notes`].
+    pub fn observer_pin_bytes(mut self, bytes: u64) -> Self {
+        self.cfg.observer_pin_bytes = bytes;
+        self
+    }
+
     /// Enables storage capacity watermark monitoring (`80%` cached-blob
     /// eviction / `90%` non-critical client write shedding).
     pub fn storage_watermark(mut self, cfg: RuntimeWatermarkConfig) -> Self {
@@ -4386,18 +4394,62 @@ impl<A: App> Handle<A> {
         factory()
     }
 
-    /// Constructs a [`StateCatchUpReader`] scoped to `partition`.
+    /// Returns the latest published [`zr_core::StateVersion`] for `partition`
+    /// when the application declares tables, or `None` otherwise.
+    ///
+    /// If the partition's WAL has already released records past the last
+    /// periodically published table version, nudges the follower thread to
+    /// publish a version covering the released prefix.
+    pub fn state_version(&self, partition: PartitionId) -> Option<Arc<dyn zr_core::StateVersion>> {
+        let part = self.shared.parts.get(partition as usize)?;
+        let tables = part.tables()?;
+        let cur = tables.newest();
+        let min_lsn = part
+            .log_reader()
+            .and_then(|f| f().ok())
+            .and_then(|r| r.first())
+            .map_or(Lsn::ZERO, |f| Lsn(f.0.saturating_sub(1)));
+        if cur.position() < min_lsn {
+            Some(tables.wait(min_lsn, Duration::from_millis(250)))
+        } else {
+            Some(cur)
+        }
+    }
+
+    /// Registers a per-partition [`crate::ObserverCursorPin`] clamping
+    /// single-node WAL release up to [`RuntimeConfig::observer_pin_bytes`].
+    pub fn register_observer_pin(
+        &self,
+        partition: PartitionId,
+    ) -> Result<crate::ObserverCursorPin, LogError> {
+        let reader = self.log_reader(partition)?;
+        let initial = reader.first().map_or(0, |f| f.0.saturating_sub(1));
+        let Some(part) = self.shared.parts.get(partition as usize) else {
+            return Err(LogError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("partition {partition} does not exist"),
+            )));
+        };
+        Ok(part.register_observer_pin(initial))
+    }
+
+    /// Constructs a [`StateCatchUpReader`] scoped to `partition`, wired to the
+    /// partition's latest [`zr_core::StateVersion`] when application tables are
+    /// present.
     pub fn observer_catch_up(
         &self,
         partition: PartitionId,
     ) -> Result<StateCatchUpReader, LogError> {
         let reader = self.log_reader(partition)?;
-        Ok(StateCatchUpReader::new(reader).with_partition(partition))
+        let handle = self.clone();
+        Ok(StateCatchUpReader::new(reader)
+            .with_partition(partition)
+            .with_state_version_fn(move || handle.state_version(partition)))
     }
 
     /// Constructs a multi-partition [`ObserverCatchUpDriver`] wiring a
-    /// per-partition [`StateCatchUpReader`] for every partition of this
-    /// runtime.
+    /// per-partition [`StateCatchUpReader`] and [`crate::ObserverCursorPin`]
+    /// for every partition of this runtime.
     pub fn observer_driver(
         &self,
         tap: Arc<BoundedObserverTap>,
@@ -4405,18 +4457,23 @@ impl<A: App> Handle<A> {
         cfg: ObserverConfig,
     ) -> Result<ObserverCatchUpDriver, LogError> {
         let mut catch_ups = Vec::with_capacity(self.partitions() as usize);
+        let mut pins = Vec::with_capacity(self.partitions() as usize);
         for partition in 0..self.partitions() {
             let reader = self
                 .observer_catch_up(partition)?
                 .with_default_namespace(cfg.default_namespace);
+            let pin = self.register_observer_pin(partition)?;
             catch_ups.push((
                 partition,
                 Box::new(reader) as Box<dyn ObserverCatchUp + Send>,
             ));
+            pins.push((partition, pin));
         }
-        Ok(ObserverCatchUpDriver::with_partitions(
-            tap, catch_ups, downstream, cfg,
-        ))
+        let mut driver = ObserverCatchUpDriver::with_partitions(tap, catch_ups, downstream, cfg);
+        for (partition, pin) in pins {
+            driver = driver.with_pin(partition, pin);
+        }
+        Ok(driver)
     }
 }
 

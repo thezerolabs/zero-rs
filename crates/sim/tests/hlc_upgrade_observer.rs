@@ -419,6 +419,7 @@ impl WalObserver for RecordingObserver {
                     .unwrap_or_else(PoisonError::into_inner)
                     .push((partition, missed_from_cursor, current_cursor));
             }
+            ObserverEvent::ResyncRequired { .. } => {}
         }
     }
 }

@@ -249,10 +249,10 @@ pub use ns_migration::{
 pub use observer::{
     BoundedObserverTap, CatchUpBatch, CatchUpError, CommittedDelta,
     DEFAULT_OBSERVER_CATCH_UP_BATCH, DEFAULT_OBSERVER_POLL_INTERVAL,
-    DEFAULT_OBSERVER_RING_CAPACITY, NoopDecryptor, ObserverCatchUp, ObserverCatchUpDriver,
-    ObserverConfig, ObserverDrainStats, ObserverEvent, ObserverReceiver, ObserverSender,
-    ObserverStepOutcome, ObserverTapStats, ObserverWorker, PayloadDecryptor, StateCatchUpReader,
-    WalObserver, catch_up_all, observer_channel,
+    DEFAULT_OBSERVER_RING_CAPACITY, DecryptOutcome, NoopDecryptor, ObserverCatchUp,
+    ObserverCatchUpDriver, ObserverConfig, ObserverCursorPin, ObserverDrainStats, ObserverEvent,
+    ObserverReceiver, ObserverSender, ObserverStepOutcome, ObserverTapStats, ObserverWorker,
+    PayloadDecryptor, StateCatchUpReader, WalObserver, catch_up_all, observer_channel,
 };
 pub use priority_admission::{
     AdmissionClass, AdmissionShedError, AdmissionShedReason, BACKGROUND_TENANT_PREFIX,

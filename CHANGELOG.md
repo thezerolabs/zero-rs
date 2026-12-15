@@ -23,6 +23,7 @@
 - Single-node WALs with `writes_in_flight > 1` now narrow the unclosed crash-cut window (D638) without adding syncs while writes are in flight: `Wal::note_idle` (`Log::note_idle`, driven by `Engine::wait` once `flying` drains) writes an asynchronous two-slot ping-pong high-water mark (`idle`, removed on `close`), `Wal::open_at_least`, `Wal::open_deferring_at_least`, and `Storage::log_at_least` accept a caller-known acknowledged floor (populated under strict durability from the latest intact snapshot or `DiskStore` checkpoint seal), and `Wal` refuses with `LogError::Corrupt` before wiping tail bytes whenever the recovered end lies below either floor (`zero-rs-core`, `zero-rs-wal`, `zero-rs-engine`, `zero-rs-runtime`, `zero-rs-sim`, D-041-P2-5).
 - Single-node and replication-group `BlobPinFollower`s and standby `Core`s now receive the active `PartitionRule` from the storage's `Partitioner` across startup, live `join`, and live `new_group`, so under `PartitionRule::prefix` blob pins are recorded under placement keys and `App::erases` releases and sweeps blobs exclusive to the erased placement key while keeping blobs still pinned under other placement keys (`zero-rs-runtime`, D-041-P2-6).
 - **Behaviour change:** due timers whose declared `App::apply_timers` plan exceeds `max_timers` (`TimerLimitError::Count`) are no longer discarded and recorded as fired with no facts (`timers_dropped`); both table and non-table `Engine`s now keep the timer due, back off for `timer_retry_ms` (`EngineStats::timer_retries` / `timers_stuck`) without head-of-line blocking later due timers, and fire it as soon as `timers.len()` drops below the full count or the retry delay elapses, while plans exceeding `max_timer_bytes` remain permanently dropped per D72 (`zero-rs-engine`, D-041-P2-7).
+- Registered WAL observers now clamp single-node WAL segment release up to `RuntimeConfig::observer_pin_bytes` (`Builder::observer_pin_bytes`, `Handle::register_observer_pin`, `ObserverCursorPin`, alerting under `"observer"` in `Health::view_pin_notes` if exceeded), wire `StateCatchUpReader::with_state_version_fn` to `Handle::state_version` (`TablesShared::newest`), emit `ObserverEvent::ResyncRequired` (`ObserverStepOutcome::Resynced`) and advance past `CatchUpError::OutOfRange` without wedging `ObserverCatchUpDriver` or `ObserverWorker`, skip `ZRE1` and `DecryptOutcome::Erased` facts via `PayloadDecryptor::decrypt_outcome`, and isolate and skip undecryptable or unparseable single catch-up records (`ObserverStepOutcome::SkippedRecord`) after delivering valid preceding records (`zero-rs-engine`, `zero-rs-runtime`, D-041-P2-8).
 
 #### Breaking API changes
 
@@ -35,7 +36,7 @@
   - `zero-rs-core::StoreError` gained `NotHeld`.
 - **`zero-rs-engine`:**
   - `zero-rs-engine::CommittedDelta` gained `partition`.
-  - `zero-rs-engine::ObserverEvent::ObserverLagged` gained `partition`.
+  - `zero-rs-engine::ObserverEvent` gained `ResyncRequired`, and `zero-rs-engine::ObserverEvent::ObserverLagged` gained `partition`.
 - **`zero-rs-runtime`:**
   - `zero-rs-runtime::AdminCommand` gained `FenceReadOnly` and `UnfenceReadOnly`.
   - `zero-rs-runtime::AdminOutcome` gained `FencedReadOnly` and `UnfencedReadOnly`.
@@ -44,9 +45,9 @@
   - `zero-rs-runtime::Builder::view` now requires `Send` on its maker closure.
   - `zero-rs-runtime::MembershipError` gained `StaleFenceEpoch`.
   - `zero-rs-runtime::ObserverCatchUpDriver::delivered_through` and `zero-rs-runtime::ObserverCatchUpDriver::is_catching_up` are no longer `const fn`.
-  - `zero-rs-runtime::ObserverDrainStats` gained `delivered_through_by_partition` and no longer implements `Copy`.
-  - `zero-rs-runtime::ObserverStepOutcome` gained `partition` on `zero-rs-runtime::ObserverStepOutcome::Delivered`, `zero-rs-runtime::ObserverStepOutcome::LagEntered` and `zero-rs-runtime::ObserverStepOutcome::CaughtUpBatch`.
-  - `zero-rs-runtime::RuntimeConfig` gained `storage_watermark` and `erase_deadline`.
+  - `zero-rs-runtime::ObserverDrainStats` gained `delivered_through_by_partition`, `resync_events`, and `skipped_records`, and no longer implements `Copy`.
+  - `zero-rs-runtime::ObserverStepOutcome` gained `Resynced` and `SkippedRecord`, and gained `partition` on `zero-rs-runtime::ObserverStepOutcome::Delivered`, `zero-rs-runtime::ObserverStepOutcome::LagEntered` and `zero-rs-runtime::ObserverStepOutcome::CaughtUpBatch`.
+  - `zero-rs-runtime::RuntimeConfig` gained `storage_watermark`, `erase_deadline`, and `observer_pin_bytes`.
 - **`zero-rs-wal`:**
   - `zero-rs-wal::SuperblockState` gained `read_only_fence`.
 

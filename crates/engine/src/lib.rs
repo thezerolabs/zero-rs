@@ -77,9 +77,9 @@ pub use load::{LoadJob, Residency};
 pub use member::{Member, MemberStats};
 pub use observer::{
     BoundedObserverTap, CatchUpBatch, CatchUpError, CausalCommand, CommandMeta, CommittedDelta,
-    NoopDecryptor, ObserverCatchUp, ObserverEvent, ObserverReceiver, ObserverSender,
-    ObserverTapStats, PayloadDecryptor, StateCatchUpReader, WalObserver, catch_up_all,
-    observer_channel,
+    DecryptOutcome, NoopDecryptor, ObserverCatchUp, ObserverEvent, ObserverReceiver,
+    ObserverSender, ObserverTapStats, PayloadDecryptor, StateCatchUpReader, WalObserver,
+    catch_up_all, observer_channel,
 };
 pub use part::Core;
 pub use pins::{

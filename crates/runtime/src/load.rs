@@ -519,9 +519,7 @@ impl<A: App> TablesShared<A> {
     /// Waits up to `timeout` for a version at `at` or later to be
     /// published, and returns the newest version then, whatever its
     /// position. While it waits, versions are published at most every
-    /// `publish_floor`. The wait of a reader at a position: only the tests
-    /// call it until the handle gives out readers.
-    #[cfg(test)]
+    /// `publish_floor`.
     pub(crate) fn wait(&self, at: Lsn, timeout: Duration) -> Arc<dyn StateVersion> {
         let deadline = Instant::now() + timeout;
         let mut slot = lock(&self.slot);

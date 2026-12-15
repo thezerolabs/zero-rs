@@ -167,6 +167,21 @@ pub enum ObserverEvent {
         /// reported.
         current_cursor: u64,
     },
+    /// Missed WAL records for `partition` starting at `missed_from_cursor`
+    /// were already released before catch-up could read them. The downstream
+    /// consumer should resynchronize its materialized state (for example via
+    /// the partition's [`StateVersion`] at `state_cursor`, when `Some`) before
+    /// applying subsequent deltas.
+    ResyncRequired {
+        /// Partition whose missed log range is no longer retained.
+        partition: PartitionId,
+        /// First cursor the observer needed that was already released.
+        missed_from_cursor: u64,
+        /// Earliest cursor still retained in the partition's WAL.
+        first_available_cursor: u64,
+        /// Committed cursor of the attached [`StateVersion`], when available.
+        state_cursor: Option<u64>,
+    },
 }
 
 /// Non-blocking observer of committed plaintext WAL deltas.
@@ -464,6 +479,7 @@ impl WalObserver for BoundedObserverTap {
                     inner.lagged_queue.push_back(partition);
                 }
             }
+            ObserverEvent::ResyncRequired { .. } => {}
         }
     }
 }
@@ -732,6 +748,16 @@ impl From<StoreError> for CatchUpError {
     }
 }
 
+/// Outcome returned by [`PayloadDecryptor::decrypt_outcome`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DecryptOutcome {
+    /// Decrypted plaintext bytes.
+    Plaintext(Vec<u8>),
+    /// Cryptographically erased fact or record (`ZRE1` marker or destroyed
+    /// scope key) to skip during catch-up without error.
+    Erased,
+}
+
 /// Optional decryption hook invoked by [`StateCatchUpReader`] when reading
 /// encrypted key-scoped payloads during catch-up.
 pub trait PayloadDecryptor: Send + Sync {
@@ -744,6 +770,24 @@ pub trait PayloadDecryptor: Send + Sync {
         key: &[u8],
         ciphertext: &[u8],
     ) -> Result<Vec<u8>, String>;
+
+    /// Decrypts `ciphertext` into [`DecryptOutcome::Plaintext`], or returns
+    /// [`DecryptOutcome::Erased`] when `ciphertext` begins with the `ZRE1`
+    /// in-place erasure magic (or when overridden by a key-store-aware
+    /// decryptor for a tombstoned scope key).
+    fn decrypt_outcome(
+        &self,
+        cursor: u64,
+        namespace_id: NamespaceId,
+        key: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<DecryptOutcome, String> {
+        if ciphertext.starts_with(b"ZRE1") {
+            return Ok(DecryptOutcome::Erased);
+        }
+        self.decrypt(cursor, namespace_id, key, ciphertext)
+            .map(DecryptOutcome::Plaintext)
+    }
 }
 
 impl<F> PayloadDecryptor for F
@@ -810,7 +854,20 @@ pub trait ObserverCatchUp {
     fn first_available_cursor(&self) -> Option<u64> {
         None
     }
+
+    /// Latest committed [`StateVersion`] snapshot available for range
+    /// bootstrap when catch-up falls behind log retention, if any.
+    fn state_version(&self) -> Option<Arc<dyn StateVersion>> {
+        None
+    }
+
+    /// Committed cursor of [`Self::state_version`], if any.
+    fn state_position(&self) -> Option<u64> {
+        self.state_version().map(|v| v.position().0)
+    }
 }
+
+type StateVersionProvider = dyn Fn() -> Option<Arc<dyn StateVersion>> + Send + Sync;
 
 /// Resumable catch-up reader backed by a committed [`LogReader`], optional
 /// `zr-state` [`StateVersion`] snapshot for range bootstrap, and optional
@@ -818,6 +875,7 @@ pub trait ObserverCatchUp {
 pub struct StateCatchUpReader {
     log_reader: Box<dyn LogReader>,
     state_version: Option<Arc<dyn StateVersion>>,
+    state_version_fn: Option<Arc<StateVersionProvider>>,
     decryptor: Option<Arc<dyn PayloadDecryptor>>,
     default_namespace: NamespaceId,
     partition: PartitionId,
@@ -832,6 +890,7 @@ impl StateCatchUpReader {
         StateCatchUpReader {
             log_reader,
             state_version: None,
+            state_version_fn: None,
             decryptor: None,
             default_namespace: NamespaceId::DEFAULT,
             partition: 0,
@@ -863,6 +922,25 @@ impl StateCatchUpReader {
         self
     }
 
+    /// Attaches a dynamic provider returning the partition's latest published
+    /// [`StateVersion`] when catch-up falls behind log retention.
+    pub fn with_state_version_fn<F>(mut self, provider: F) -> StateCatchUpReader
+    where
+        F: Fn() -> Option<Arc<dyn StateVersion>> + Send + Sync + 'static,
+    {
+        self.state_version_fn = Some(Arc::new(provider));
+        self
+    }
+
+    /// Returns the latest attached or dynamically provided [`StateVersion`], if
+    /// any.
+    pub fn latest_state_version(&self) -> Option<Arc<dyn StateVersion>> {
+        self.state_version_fn
+            .as_ref()
+            .and_then(|f| f())
+            .or_else(|| self.state_version.clone())
+    }
+
     /// Attaches a [`PayloadDecryptor`] invoked on committed facts and scanned
     /// state values during catch-up.
     pub fn with_decryptor(mut self, decryptor: Arc<dyn PayloadDecryptor>) -> StateCatchUpReader {
@@ -887,7 +965,7 @@ impl StateCatchUpReader {
 
     /// Returns the committed position of the attached [`StateVersion`], if any.
     pub fn state_position(&self) -> Option<Lsn> {
-        self.state_version.as_ref().map(|v| v.position())
+        self.latest_state_version().map(|v| v.position())
     }
 
     /// Scans up to `limit` key/value pairs from `table` in the attached
@@ -899,7 +977,7 @@ impl StateCatchUpReader {
         range: KeyRange<'_>,
         limit: usize,
     ) -> Result<(Vec<(Bytes, Bytes)>, bool), CatchUpError> {
-        let Some(version) = &self.state_version else {
+        let Some(version) = self.latest_state_version() else {
             return Err(CatchUpError::State(StoreError::NotFound));
         };
         let cursor = version.position().0;
@@ -912,8 +990,9 @@ impl StateCatchUpReader {
                 return;
             }
             let value = match decryptor {
-                Some(dec) => match dec.decrypt(cursor, ns, k, v) {
-                    Ok(plain) => Bytes::from(plain),
+                Some(dec) => match dec.decrypt_outcome(cursor, ns, k, v) {
+                    Ok(DecryptOutcome::Plaintext(plain)) => Bytes::from(plain),
+                    Ok(DecryptOutcome::Erased) => return,
                     Err(e) => {
                         decrypt_err = Some(e);
                         return;
@@ -968,7 +1047,7 @@ impl ObserverCatchUp for StateCatchUpReader {
         let want = ((limit_cursor - start) + 1).min(max_records as u64) as usize;
         let mut deltas = Vec::with_capacity(want.min(256));
         let mut last_seen = start.saturating_sub(1);
-        let mut visit_err: Option<CatchUpError> = None;
+        let mut visit_err: Option<(u64, CatchUpError)> = None;
         let default_ns = self.default_namespace;
         let partition = self.partition;
         let node_id = self.node_id;
@@ -983,7 +1062,7 @@ impl ObserverCatchUp for StateCatchUpReader {
                     Ok((env, rest)) => (Some(env), rest),
                     Err(e) => {
                         let detail = e.to_string();
-                        visit_err = Some(CatchUpError::Envelope(e));
+                        visit_err = Some((lsn.0, CatchUpError::Envelope(e)));
                         return Err(LogError::Corrupt { lsn, detail });
                     }
                 }
@@ -994,7 +1073,7 @@ impl ObserverCatchUp for StateCatchUpReader {
                 Ok(v) => v,
                 Err(e) => {
                     let detail = e.to_string();
-                    visit_err = Some(CatchUpError::Decode(e));
+                    visit_err = Some((lsn.0, CatchUpError::Decode(e)));
                     return Err(LogError::Corrupt { lsn, detail });
                 }
             };
@@ -1005,20 +1084,34 @@ impl ObserverCatchUp for StateCatchUpReader {
             );
             let schema_ver = envelope.map_or(ENVELOPE_SCHEMA_VER, |e| e.schema_ver);
             let mut facts = Vec::with_capacity(view.fact_count() as usize);
+            let mut saw_erased = false;
             for raw_fact in view.facts() {
-                let plain = match decryptor {
-                    Some(dec) => match dec.decrypt(lsn.0, namespace_id, view.key, raw_fact) {
-                        Ok(p) => Bytes::from(p),
+                match decryptor {
+                    Some(dec) => match dec.decrypt_outcome(lsn.0, namespace_id, view.key, raw_fact)
+                    {
+                        Ok(DecryptOutcome::Plaintext(p)) => facts.push(Bytes::from(p)),
+                        Ok(DecryptOutcome::Erased) => {
+                            saw_erased = true;
+                        }
                         Err(msg) => {
-                            visit_err = Some(CatchUpError::Decrypt(msg.clone()));
+                            visit_err = Some((lsn.0, CatchUpError::Decrypt(msg.clone())));
                             return Err(LogError::Corrupt { lsn, detail: msg });
                         }
                     },
-                    None => Bytes::copy_from_slice(raw_fact),
-                };
-                facts.push(plain);
+                    None => {
+                        if raw_fact.starts_with(b"ZRE1") {
+                            saw_erased = true;
+                        } else {
+                            facts.push(Bytes::copy_from_slice(raw_fact));
+                        }
+                    }
+                }
             }
-            let payload = if decryptor.is_some() {
+            if saw_erased && facts.is_empty() {
+                last_seen = lsn.0;
+                return Ok(());
+            }
+            let payload = if decryptor.is_some() || saw_erased {
                 if facts.len() == 1 {
                     facts[0].clone()
                 } else if facts.is_empty() {
@@ -1049,7 +1142,17 @@ impl ObserverCatchUp for StateCatchUpReader {
             Ok(())
         });
 
-        if let Some(err) = visit_err {
+        if let Some((err_lsn, err)) = visit_err {
+            if !deltas.is_empty() || last_seen >= start {
+                // Deliver valid records read ahead of `err_lsn` first; the next
+                // page starts directly at `err_lsn`.
+                return Ok(CatchUpBatch {
+                    deltas,
+                    next_cursor: err_lsn,
+                    committed_cursor,
+                    caught_up: false,
+                });
+            }
             return Err(err);
         }
         let next_lsn = match read_res {
@@ -1081,6 +1184,10 @@ impl ObserverCatchUp for StateCatchUpReader {
 
     fn first_available_cursor(&self) -> Option<u64> {
         self.log_reader.first().map(|l| l.0)
+    }
+
+    fn state_version(&self) -> Option<Arc<dyn StateVersion>> {
+        self.latest_state_version()
     }
 }
 
@@ -1276,6 +1383,7 @@ mod tests {
                     missed_from_cursor,
                     current_cursor,
                 } => lag = Some((partition, missed_from_cursor, current_cursor)),
+                ObserverEvent::ResyncRequired { .. } => {}
             }
         }
         assert_eq!(seen, vec![(3, 1), (3, 2), (3, 3), (3, 4)]);
