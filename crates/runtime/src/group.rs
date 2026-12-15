@@ -12140,7 +12140,20 @@ impl<A: App> GroupControl<A> {
         let blob_add = if self.replicate_blobs
             && let Some(ref bc) = self.blob_cfg
         {
-            let need_sync = blob_meta.member_role == MemberRole::Learner || skipped;
+            let single_member =
+                blob_meta.record.members.len() == 1 && blob_meta.member_role == MemberRole::Member;
+            if single_member {
+                if let Some(ref w) = self.wanted {
+                    w.clear_initial_sync(partition);
+                }
+                if !self.pin_stores.is_empty() {
+                    let _io = lock(&self.sync_io);
+                    let store_handle = &self.pin_stores[partition as usize % self.pin_stores.len()];
+                    let _ = lock(store_handle).clear_sync_mark(partition);
+                }
+            }
+            let need_sync =
+                !single_member && (blob_meta.member_role == MemberRole::Learner || skipped);
             let (start, initial_sync) = if need_sync {
                 let pins_list = if self.staging {
                     vec![(partition, start_pin.0)]
@@ -15181,7 +15194,18 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 let single_member =
                     meta.record.members.len() == 1 && meta.member_role == MemberRole::Member;
                 let needs_sync = if single_member {
-                    *skipped || existing_sync.is_some()
+                    if *skipped || existing_sync.is_some() {
+                        if let Some(w) = &wanted {
+                            w.clear_initial_sync(*partition);
+                        }
+                        if let Some(main_store) = blobs.as_mut() {
+                            let _io = lock(&sync_io);
+                            main_store
+                                .clear_sync_mark(*partition)
+                                .map_err(RuntimeError::Storage)?;
+                        }
+                    }
+                    false
                 } else {
                     meta.member_role == MemberRole::Learner
                         || need_full_sync

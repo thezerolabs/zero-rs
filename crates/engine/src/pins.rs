@@ -675,6 +675,17 @@ impl Wanted {
         }
     }
 
+    /// Clears any initial or pending sync target recorded for `partition` when
+    /// a sole voting member has no peers to synchronize against.
+    pub fn clear_initial_sync(&self, partition: PartitionId) {
+        let mut sync = self
+            .sync
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sync.required.remove(&partition);
+        sync.pending.remove(&partition);
+    }
+
     /// Records a new wholeness sync target raised after a live peer snapshot
     /// skipped records on `partition`.
     pub fn raise_sync(&self, partition: PartitionId, upto: Lsn) {
