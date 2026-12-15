@@ -3878,6 +3878,16 @@ impl TcpLinks {
             .map_or(0, |layer| layer.poller_wakes())
     }
 
+    /// Injects a synthetic panic on the `zr-rdma` completion poller thread to
+    /// verify unwind recovery and TCP hand-over in tests.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[doc(hidden)]
+    pub fn inject_rdma_poller_panic(&self) -> bool {
+        self.state
+            .rdma_layer()
+            .is_some_and(|layer| layer.inject_poller_panic())
+    }
+
     /// What the links have done.
     pub fn stats(&self) -> LinkStats {
         let s = &self.state;

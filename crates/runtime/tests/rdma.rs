@@ -1670,3 +1670,86 @@ fn completion_channel_wakes_quiet_event_poller_in_submillisecond_latency() {
         "completion channel must wake quiet receiving poller in < 1 ms (samples={samples:?}, median={median:?})"
     );
 }
+
+#[test]
+fn poller_panic_hands_all_three_rdma_lanes_back_to_tcp_and_rdma_stats_returns_promptly() {
+    use zero_rs_runtime::rdma::select::HANDOVER_BOUND;
+
+    let sysfs = TempSysfs::new(&["sim0"], &[]);
+    let fabric = Fabric::new(64);
+    let (l0, l1, addrs) = bind_pair();
+    let on = RdmaConfig {
+        mode: RdmaMode::On,
+        ..auto_rdma()
+    };
+    let a = TcpLinks::new(0, l0, addrs.clone(), cfg_with(on))
+        .unwrap()
+        .with_rdma_provider(hw_provider(&fabric, &sysfs));
+    let b = TcpLinks::new(1, l1, addrs, cfg_with(on))
+        .unwrap()
+        .with_rdma_provider(hw_provider(&fabric, &sysfs));
+    let ga = Collector::new();
+    let gb = Collector::new();
+    a.start(ga.clone()).unwrap();
+    b.start(gb.clone()).unwrap();
+
+    prove_pair(&a, &b, &ga, &gb);
+    wait_until("both sides on RDMA across pair", || {
+        a.stats().rdma_peers == 1 && b.stats().rdma_peers == 1
+    });
+
+    // Drive traffic over all three lanes so every lane on `a` is on `Transport::Rdma`.
+    let ver = Versions::RELEASED.highest();
+    let before = gb.count();
+    for (i, lane) in Lane::ALL.into_iter().enumerate() {
+        assert!(a.send(1, ver, make_msg(lane, 0, 0, 10 + i as u64, 48)));
+    }
+    wait_until("all three lanes delivered over RDMA", || {
+        gb.count() >= before + 3 && a.stats().rdma_sent >= 3
+    });
+
+    let rdma_sent_before_panic = a.stats().rdma_sent;
+    let panic_at = Instant::now();
+    assert!(a.inject_rdma_poller_panic());
+
+    wait_until("panicked poller drops rdma_peers to 0", || {
+        a.stats().rdma_peers == 0
+    });
+
+    // `rdma()` must return immediately (well under 1 s, never waiting 5 s RPC_TIMEOUT)
+    // and report the panic rather than forcing `PeerState::Tcp`.
+    let t_stats = Instant::now();
+    let snap = a.rdma();
+    let stats_elapsed = t_stats.elapsed();
+    assert!(
+        stats_elapsed < Duration::from_millis(250),
+        "rdma() took {stats_elapsed:?} after poller panic"
+    );
+    assert_eq!(snap.counters.panics, 1);
+    assert!(snap.unavailable.is_some(), "{snap:?}");
+    assert_eq!(snap.peers[0].state, PeerState::RequiredOnTcp);
+
+    // Send new messages on all three lanes and confirm they arrive over TCP within
+    // HANDOVER_BOUND + margin.
+    let count_before_tcp = gb.count();
+    for (i, lane) in Lane::ALL.into_iter().enumerate() {
+        assert!(a.send(1, ver, make_msg(lane, 0, 0, 100 + i as u64, 48)));
+    }
+    let deadline = panic_at + HANDOVER_BOUND + Duration::from_millis(400);
+    while Instant::now() < deadline && gb.count() < count_before_tcp + 3 {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        gb.count(),
+        count_before_tcp + 3,
+        "all three lanes must resume sending over TCP within HANDOVER_BOUND + margin"
+    );
+    assert_eq!(
+        a.stats().rdma_sent,
+        rdma_sent_before_panic,
+        "post-panic traffic must travel over TCP, not RDMA"
+    );
+
+    a.stop();
+    b.stop();
+}
