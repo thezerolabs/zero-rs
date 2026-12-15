@@ -39,9 +39,10 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use zr_archive::{
-    Archive, ArchiveConfig, ArchiveError, ArchiveHead, ArchiveHealth, ArchiveQuota, DamageKind,
-    Digest, GENESIS_DIGEST, MIN_SEGMENT_LEN, SecondCopy, SecondCopyKey, SegmentMeta, VerifyReport,
+    Archive, ArchiveError, ArchiveHead, ArchiveHealth, ArchiveQuota, DamageKind, Digest,
+    GENESIS_DIGEST, MIN_SEGMENT_LEN, SecondCopy, SecondCopyKey, SegmentMeta, VerifyReport,
 };
+pub use zr_archive::{ArchiveConfig, CutPolicy};
 use zr_cluster::{Body, Message};
 use zr_core::record::RecordView;
 use zr_core::{LogError, LogReader, Lsn, PartitionId, Refusal, Timestamp};
@@ -305,6 +306,13 @@ pub struct ArchiveFollowerStats {
     /// Peer fallback transitions triggered after a peer did not recognize the
     /// archive protocol tags.
     pub peer_unknown_tag_fallbacks: u64,
+    /// Total encoded bytes of closed local `.zra` segments currently retained
+    /// on local disk (`ArchiveQuota::local_bytes`).
+    pub local_bytes: u64,
+    /// Configured local byte bound (`archive_local_max`,
+    /// `ArchiveQuota::max_bytes`) against which degraded (`80%`) and primary
+    /// `Overloaded` (`95%`) thresholds are evaluated.
+    pub local_max_bytes: u64,
 }
 
 /// One damaged segment or unfilled gap span queued for peer or second-copy
@@ -505,9 +513,14 @@ impl PartitionArchive {
         &self.archive
     }
 
-    /// Returns the monotonic follower counters.
+    /// Returns the monotonic follower counters and live local quota figures.
     pub fn stats(&self) -> ArchiveFollowerStats {
-        self.stats
+        let quota = self.archive.quota();
+        ArchiveFollowerStats {
+            local_bytes: quota.local_bytes,
+            local_max_bytes: quota.max_bytes,
+            ..self.stats
+        }
     }
 
     /// Monotonically advances the durable majority commit point observed by

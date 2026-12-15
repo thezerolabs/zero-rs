@@ -2337,6 +2337,30 @@ impl<A: App> Runtime<A> {
             .map(|wm| wm.snapshot())
     }
 
+    /// Non-blocking snapshot of `(partition, stats, overloaded)` for every
+    /// partition with per-partition archiving configured.
+    #[doc(hidden)]
+    pub fn archive_metrics_snapshot(
+        &self,
+    ) -> Vec<(PartitionId, crate::archive::ArchiveFollowerStats, bool)> {
+        let Some(control) = self
+            .shared
+            .parts
+            .first()
+            .and_then(|part| part.group_control.get())
+        else {
+            return Vec::new();
+        };
+        let count = self.shared.parts.len() as PartitionId;
+        let mut out = Vec::new();
+        for p in 0..count {
+            if let Some(stats) = control.archive_stats(p) {
+                out.push((p, stats, control.archive_overloaded(p)));
+            }
+        }
+        out
+    }
+
     /// Command latency merged across every partition's histogram, read without
     /// locking or asking the partitions.
     pub fn latency(&self) -> Histogram {
@@ -4348,6 +4372,30 @@ impl<A: App> Handle<A> {
             .storage_watermark
             .as_ref()
             .map(|wm| wm.snapshot())
+    }
+
+    /// Non-blocking snapshot of `(partition, stats, overloaded)` for every
+    /// partition with per-partition archiving configured.
+    #[doc(hidden)]
+    pub fn archive_metrics_snapshot(
+        &self,
+    ) -> Vec<(PartitionId, crate::archive::ArchiveFollowerStats, bool)> {
+        let Some(control) = self
+            .shared
+            .parts
+            .first()
+            .and_then(|part| part.group_control.get())
+        else {
+            return Vec::new();
+        };
+        let count = self.shared.parts.len() as PartitionId;
+        let mut out = Vec::new();
+        for p in 0..count {
+            if let Some(stats) = control.archive_stats(p) {
+                out.push((p, stats, control.archive_overloaded(p)));
+            }
+        }
+        out
     }
 
     /// Acquires a release hold preventing log segments and replica batch files

@@ -6,14 +6,19 @@ immutable record archive implemented in `crates/archive/` (`zero-rs-archive`,
 [DECISIONS.md](DECISIONS.md).
 
 `crates/archive/` implements the immutable segment writer and reader, the
-atomic SHA-256-checked manifest, deterministic size- and record-timestamp-based
-segment cutting, local disk bound tracking (`ArchiveQuota` / `ArchiveHealth`),
-the `SecondCopy` abstraction with mandatory read-back digest verification prior
-to local eviction, gap-span tracking and peer segment repair, and `verify` /
-`head` / `restore` helpers over `zr_io::{Dir, File}`. Runtime follower wiring,
-the log-release pin on `log_floor`, peer protocol segment fetch/reply tags,
-scheduled 7-day scrub integration, and operator CLI subcommands follow the
-design recorded here.
+atomic SHA-256-checked two-tier manifest (`manifest.zrm` and `mpage-*.zrm`),
+deterministic size- and record-timestamp-based segment cutting, local disk
+bound tracking (`ArchiveQuota` / `ArchiveHealth`), the `SecondCopy` abstraction
+with mandatory read-back digest verification prior to local eviction, gap-span
+tracking and peer segment repair, and `verify` / `head` / `restore` helpers
+over `zr_io::{Dir, File}`. Runtime follower wiring (`PartitionArchive` in
+`crates/runtime/src/archive.rs`, configured with `GroupConfig::with_archive`),
+the log-release pin on `log_floor`, peer protocol segment fetch/reply tags
+(`Body::ARCHIVE_SEG_REQUEST_TAG` and `Body::ARCHIVE_SEG_REPLY_TAG`), scheduled
+7-day scrub integration, `GET /metrics` archive quota gauges
+(`zr_archive_local_bytes`, `zr_archive_local_max_bytes`,
+`zr_archive_overloaded`), and `zr-ctl archive` (`head`, `verify`, `compare`,
+`restore`) are all built and live (see [OPERATIONS.md](OPERATIONS.md)).
 
 ## 1. Numbers
 

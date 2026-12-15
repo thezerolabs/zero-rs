@@ -10,9 +10,12 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 use zr_base::{CachePadded, Histogram, Latency};
+use zr_core::PartitionId;
 use zr_gateway::{Budget, ConnInfo, GatewayStats, Refused, Reply};
 use zr_http::{HttpBinding, HttpRequest, HttpResponse, State, Step};
-use zr_runtime::{FollowerLag, PartitionStats, StorageWatermarkLevel, StorageWatermarkStats};
+use zr_runtime::{
+    ArchiveFollowerStats, FollowerLag, PartitionStats, StorageWatermarkLevel, StorageWatermarkStats,
+};
 
 use crate::admin::Certificates;
 use crate::stats::{EdgeBlock, EdgeCounts, Label};
@@ -22,11 +25,13 @@ pub(crate) const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8"
 
 type PartitionsFn = Box<dyn Fn() -> (Vec<PartitionStats>, Latency) + Send + Sync>;
 type WatermarkFn = Box<dyn Fn() -> Option<(StorageWatermarkStats, u64, u64)> + Send + Sync>;
+type ArchivesFn = Box<dyn Fn() -> Vec<(PartitionId, ArchiveFollowerStats, bool)> + Send + Sync>;
 
 /// Answers `GET /metrics`.
 pub(crate) struct MetricsBinding {
     partitions: PartitionsFn,
     watermark: WatermarkFn,
+    archives: ArchivesFn,
     edges: Arc<[CachePadded<EdgeBlock>]>,
     budget: Budget,
     /// The certificates in use, for when they and their lists end.
@@ -37,6 +42,7 @@ impl MetricsBinding {
     pub(crate) fn new(
         partitions: impl Fn() -> (Vec<PartitionStats>, Latency) + Send + Sync + 'static,
         watermark: impl Fn() -> Option<(StorageWatermarkStats, u64, u64)> + Send + Sync + 'static,
+        archives: impl Fn() -> Vec<(PartitionId, ArchiveFollowerStats, bool)> + Send + Sync + 'static,
         edges: Arc<[CachePadded<EdgeBlock>]>,
         budget: Budget,
         certificates: Arc<Certificates>,
@@ -44,6 +50,7 @@ impl MetricsBinding {
         MetricsBinding {
             partitions: Box::new(partitions),
             watermark: Box::new(watermark),
+            archives: Box::new(archives),
             edges,
             budget,
             certificates,
@@ -250,6 +257,82 @@ pub(crate) fn render_storage_watermark(
     );
 }
 
+/// Writes per-partition archive quota and counter families when
+/// `GroupConfig::with_archive` is enabled.
+pub(crate) fn render_archive(
+    out: &mut String,
+    archives: &[(PartitionId, ArchiveFollowerStats, bool)],
+) {
+    if archives.is_empty() {
+        return;
+    }
+    header(
+        out,
+        "zr_archive_local_bytes",
+        GAUGE,
+        "Bytes of closed local archive segments retained on disk.",
+    );
+    for &(partition, ref stats, _) in archives {
+        let _ = writeln!(
+            out,
+            "zr_archive_local_bytes{{partition=\"{partition}\"}} {}",
+            stats.local_bytes
+        );
+    }
+    header(
+        out,
+        "zr_archive_local_max_bytes",
+        GAUGE,
+        "Configured local byte bound (archive_local_max) for the partition archive.",
+    );
+    for &(partition, ref stats, _) in archives {
+        let _ = writeln!(
+            out,
+            "zr_archive_local_max_bytes{{partition=\"{partition}\"}} {}",
+            stats.local_max_bytes
+        );
+    }
+    header(
+        out,
+        "zr_archive_overloaded",
+        GAUGE,
+        "1 while this primary partition refuses commands with Overloaded cause archive, 0 otherwise.",
+    );
+    for &(partition, _, overloaded) in archives {
+        let _ = writeln!(
+            out,
+            "zr_archive_overloaded{{partition=\"{partition}\"}} {}",
+            u64::from(overloaded)
+        );
+    }
+    header(
+        out,
+        "zr_archive_segments_closed_total",
+        COUNTER,
+        "Closed archive segments durably committed to manifest.zrm.",
+    );
+    for &(partition, ref stats, _) in archives {
+        let _ = writeln!(
+            out,
+            "zr_archive_segments_closed_total{{partition=\"{partition}\"}} {}",
+            stats.segments_closed
+        );
+    }
+    header(
+        out,
+        "zr_archive_segments_evicted_total",
+        COUNTER,
+        "Remote-verified closed archive segments evicted from local disk.",
+    );
+    for &(partition, ref stats, _) in archives {
+        let _ = writeln!(
+            out,
+            "zr_archive_segments_evicted_total{{partition=\"{partition}\"}} {}",
+            stats.segments_evicted
+        );
+    }
+}
+
 impl HttpBinding for MetricsBinding {
     fn matches(&self, head: &HttpRequest) -> bool {
         head.path_str() == "/metrics"
@@ -294,6 +377,7 @@ impl HttpBinding for MetricsBinding {
         );
         render_tls(&mut text, &self.tls_times());
         render_storage_watermark(&mut text, (self.watermark)());
+        render_archive(&mut text, &(self.archives)());
         Step::Respond(
             HttpResponse::new(200)
                 .header("content-type", CONTENT_TYPE)
@@ -1280,5 +1364,46 @@ mod tests {
         );
         assert_eq!(sample(&text, &format!("zr_follower_slow{sink}")), 1);
         assert_eq!(sample(&text, &format!("zr_follower_cut{sink}")), 1);
+    }
+
+    #[test]
+    fn render_archive_emits_quota_and_segment_families_only_when_configured() {
+        let mut empty = String::new();
+        render_archive(&mut empty, &[]);
+        assert!(empty.is_empty());
+
+        let mut s0 = ArchiveFollowerStats::default();
+        s0.local_bytes = 9_600;
+        s0.local_max_bytes = 10_000;
+        s0.segments_closed = 4;
+        s0.segments_evicted = 1;
+        let mut s1 = ArchiveFollowerStats::default();
+        s1.local_bytes = 1_200;
+        s1.local_max_bytes = 10_000;
+        s1.segments_closed = 1;
+        let mut out = String::new();
+        render_archive(&mut out, &[(0, s0, true), (1, s1, false)]);
+        assert_eq!(
+            sample(&out, "zr_archive_local_bytes{partition=\"0\"}"),
+            9_600
+        );
+        assert_eq!(
+            sample(&out, "zr_archive_local_max_bytes{partition=\"0\"}"),
+            10_000
+        );
+        assert_eq!(sample(&out, "zr_archive_overloaded{partition=\"0\"}"), 1);
+        assert_eq!(
+            sample(&out, "zr_archive_segments_closed_total{partition=\"0\"}"),
+            4
+        );
+        assert_eq!(
+            sample(&out, "zr_archive_segments_evicted_total{partition=\"0\"}"),
+            1
+        );
+        assert_eq!(
+            sample(&out, "zr_archive_local_bytes{partition=\"1\"}"),
+            1_200
+        );
+        assert_eq!(sample(&out, "zr_archive_overloaded{partition=\"1\"}"), 0);
     }
 }

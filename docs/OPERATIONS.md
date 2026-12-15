@@ -354,6 +354,19 @@ Conditionally emitted by `render_storage_watermark` when
 | `zr_storage_watermark_evictions_total` | counter | none | passes | Cached-blob eviction passes triggered on `Warn`/`Shed` transitions that evicted at least one blob. | Normal under cache pressure; zero while `level >= 1` means no evictable cached blobs remain. |
 | `zr_storage_watermark_reclaimed_bytes_total` | counter | none | bytes | Cumulative bytes reclaimed on disk by watermark cached-blob eviction passes. | Compare against `zr_storage_watermark_used_bytes` to verify cache eviction effectiveness. |
 
+### Archive Prometheus families
+
+Conditionally emitted by `render_archive` when per-partition archiving
+(`GroupConfig::with_archive`) is enabled on the runtime.
+
+| Metric | Type | Labels | Unit | Meaning | Action when elevated |
+|---|---|---|---|---|---|
+| `zr_archive_local_bytes` | gauge | `partition` | bytes | Total encoded bytes of closed local `.zra` archive segments retained on disk (`ArchiveFollowerStats::local_bytes`). | Alert at `>= 80%` of `zr_archive_local_max_bytes` (`Degraded`); page before `95%` (`Full`). |
+| `zr_archive_local_max_bytes` | gauge | `partition` | bytes | Configured local byte bound (`archive_local_max`, `ArchiveFollowerStats::local_max_bytes`). | Reference denominator; raise on rolling restart or configure a `SecondCopy` for automatic eviction. |
+| `zr_archive_overloaded` | gauge | `partition` | boolean (`0`/`1`) | `1` while this primary partition refuses new commands with `RefusalCode::Overloaded` (`detail = "archive"`), `0` otherwise. | Follow [Partition archive full or refusing writes](#partition-archive-full-or-refusing-writes). |
+| `zr_archive_segments_closed_total` | counter | `partition` | segments | Closed archive segments durably committed to `manifest.zrm`. | Tracks archive segment cutting throughput. |
+| `zr_archive_segments_evicted_total` | counter | `partition` | segments | Remote-verified closed archive segments evicted locally after `SecondCopy` read-back verification. | Confirms second-copy offloading is reclaiming local archive disk space once usage reaches `80%`. |
+
 ### In-process stats structs
 
 Embedded callers access additional counters not emitted on `GET /metrics`:
@@ -578,7 +591,7 @@ Byte `0` is never a refusal code. Free bytes `18..=254` decode as `Unknown`
 
 | Code | Name | HTTP error | HTTP status | Extra HTTP headers | Since | Meaning | Client / operator action |
 |---:|---|---|---:|---|---|---|---|
-| `1` | `Overloaded` | `overloaded` | `503` | `retry-after`, `zr-retry-after-ms` | `0.2.0` | Queue, per-port/per-tenant share, memory budget, or staged-blob limit is full (or replica log reached `max_batches`). | Client: retry after `retry_after_ms` with jitter (keep same idempotency key for commands). Operator: check `zr_partition_queued`, `zr_partition_queue_refused_total`, `zr_memory_refused_total`, and blob staging bounds. |
+| `1` | `Overloaded` | `overloaded` | `503` | `retry-after`, `zr-retry-after-ms` | `0.2.0` | Queue, per-port/per-tenant share, memory budget, staged-blob limit, storage `Shed` watermark, or primary partition `archive` (`>= 95%` of `archive_local_max` or stopped archive follower, `detail = "archive"`) is full (or replica log reached `max_batches`). | Client: retry after `retry_after_ms` with jitter (keep same idempotency key for commands). Operator: check `zr_partition_queued`, `zr_partition_queue_refused_total`, `zr_memory_refused_total`, `zr_storage_watermark_level`, `zr_archive_local_bytes` / `zr_archive_local_max_bytes` / `zr_archive_overloaded`, and blob staging bounds; for `detail = "archive"`, follow [Partition archive full or refusing writes](#partition-archive-full-or-refusing-writes). |
 | `2` | `Stopped` | `stopped` | `503` | — | `0.2.0` | Partition halted after a storage error or panic. In-flight commands have unknown outcome. | Client: retry commands with the **same** idempotency key once recovered (or on new primary). Operator: follow [Partition halted after a failed write or sync](#partition-halted-after-a-failed-write-or-sync). |
 | `3` | `Unauthorized` | `unauthorized` | `401` | `www-authenticate: Bearer` | `0.2.0` | No valid credential presented (missing, expired, wrong audience, invalid signature, unknown/retired key id, or revoked token). | Client: refresh token or present valid client certificate. Operator: verify `rotate-token-keys`, clock skew, `TokenAuth::audience`, and revocations. |
 | `4` | `Forbidden` | `forbidden` | `403` | — | `0.2.0` | Authenticated caller lacks permission, or admin/origin rule disallowed the request (`Origin` header or missing `x-zr-admin`). | Client: do not retry unchanged. Operator: inspect ACL rules, `origin_policy`, or admin request headers. |
@@ -861,6 +874,58 @@ superblock open refused while `superblock.unsynced` exists (cannot write
      `zr_follower_lag_bytes` decreases as retention releases old segments.
 5. Re-evaluate disk sizing, alert thresholds, `snapshot_every`, `reuse_segments`,
    and per-sink `max_follower_lag_bytes`.
+
+### Partition archive full or refusing writes
+
+When a replication group runs with `GroupConfig::with_archive`, each replica
+archives durably committed records into `p<NNNN>/archive/seg-*.zra` and tracks
+closed local segment bytes against `ArchiveConfig::archive_local_max`
+([ARCHIVE.md](ARCHIVE.md)):
+
+- At **`>= 80%`** of `archive_local_max`, `Health::followers` reports
+  `(partition, "archive", "degraded: local archive at ...")` and `GET /healthz`
+  turns `"degraded"`. When a `SecondCopy` is configured with
+  `ArchiveFollowerConfig::auto_evict_below_degraded` (`true` by default), the
+  archive worker uploads, reads back, SHA-256 verifies, and locally evicts the
+  oldest closed segments until local bytes drop back below `80%`.
+- At **`>= 95%`** of `archive_local_max` (or if the archive follower latches
+  stopped after a disk write/sync error), `Health::followers` reports `"full: ..."`
+  (or `"stopped: ..."`), gossip marks the node `archive_full: true` in
+  `GET /admin/placement` so leader preference ranks it last (`D669`), and if
+  this replica is the partition's **primary**, `zr_archive_overloaded` reads `1`
+  and new commands are refused with `RefusalCode::Overloaded` (`HTTP 503`,
+  `detail = "archive"`). Neither threshold triggers an automatic step-down on
+  its own.
+
+**Never manually delete `p<NNNN>/archive/seg-*.zra`, `manifest.zrm`, or
+`mpage-*.zrm` files:** deleting a local `.zra` file that `manifest.zrm` still
+marks `local = true` creates archive damage.
+
+**Procedure:**
+
+1. Confirm archive quota or stop state via `GET /metrics`
+   (`zr_archive_local_bytes`, `zr_archive_local_max_bytes`,
+   `zr_archive_overloaded`, `zr_archive_segments_evicted_total`) and
+   `zr-ctl --json health` (`followers` entry for `"archive"`).
+2. **If a `SecondCopy` is configured** (`GroupConfig::with_archive_second_copy`),
+   check why remote upload/read-back verification or local eviction stalled
+   (remote storage credentials, connectivity, quota, or permissions). Once the
+   second copy accepts `put` + `get` verification again, automatic eviction
+   drains local closed segments below `80%` and clears `zr_archive_overloaded`.
+3. **If no `SecondCopy` is configured**, `archive_local_max` is a hard cap on
+   total retained history:
+   - Either configure a `SecondCopy` (`GroupConfig::with_archive_second_copy`)
+     and perform a rolling restart so older segments offload and evict below
+     `80%`, **or**
+   - Expand underlying disk capacity, raise `ArchiveConfig::archive_local_max`,
+     and perform a rolling restart.
+4. **If only this replica's archive is full or stopped** while peer voting
+   members still have archive headroom (`archive_full: false` in
+   `GET /admin/placement`), transfer leadership to an eligible peer
+   (`POST /admin/members/{p}/transfer` or `zr-ctl rebalance`) to restore write
+   availability immediately while expanding or repairing the affected node, and
+   run `zr-ctl archive verify <ARCHIVE_DIR>` before returning a stopped node to
+   service.
 
 ### Stalled storage device
 

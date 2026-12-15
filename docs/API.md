@@ -1400,7 +1400,7 @@ Source root: `crates/runtime/src/lib.rs` (383 public items).
 | `AdmissionShedReason` | enum | frozen | fixed enum (3 variants) |
 | `ArchiveFollowerConfig` | struct | non_exhaustive | `#[non_exhaustive]` struct (7 pub fields) |
 | `ArchiveFollowerHealth` | enum | frozen | fixed enum (5 variants) |
-| `ArchiveFollowerStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (11 pub fields) |
+| `ArchiveFollowerStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (13 pub fields) |
 | `ArchivePeerContext` | struct | frozen | fixed value struct (5 pub fields) |
 | `ArchiveRole` | enum | frozen | fixed enum (2 variants) |
 | `ArchiveScrubOutcome` | struct | frozen | fixed value struct (2 pub fields) |
