@@ -24,6 +24,7 @@ import glob
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -81,6 +82,101 @@ def security_problems(root):
     return found
 
 
+MONTHS_RE = (
+    r"(?:January|February|March|April|May|June|July|August|September|October|November|December)"
+)
+
+
+def previous_release_tag(root, current_version):
+    git_dir = os.path.join(root, ".git")
+    if not os.path.exists(git_dir):
+        return None
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", root, "tag", "--list", "v[0-9]*.[0-9]*.[0-9]*"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        return None
+
+    def parse_ver(tag):
+        m = re.match(r"^v(\d+)\.(\d+)\.(\d+)$", tag.strip())
+        return tuple(int(x) for x in m.groups()) if m else None
+
+    cur_tuple = parse_ver(f"v{current_version}")
+    candidates = []
+    for raw in out.splitlines():
+        vt = parse_ver(raw)
+        if vt is not None and (cur_tuple is None or vt <= cur_tuple):
+            candidates.append((vt, raw.strip()))
+    if not candidates:
+        return None
+    candidates.sort()
+    # If `v<current_version>` is already tagged, compare against the tag before it when present
+    # or itself when developing post-tag commits.
+    if cur_tuple is not None and candidates[-1][0] == cur_tuple and len(candidates) >= 2:
+        return candidates[-2][1]
+    return candidates[-1][1]
+
+
+def commit_is_strict_ancestor(root, older_commit, newer_ref):
+    try:
+        rc_anc = subprocess.call(
+            ["git", "-C", root, "merge-base", "--is-ancestor", older_commit, newer_ref],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if rc_anc != 0:
+            return False
+        older_sha = subprocess.check_output(
+            ["git", "-C", root, "rev-parse", "--verify", f"{older_commit}^{{commit}}"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        newer_sha = subprocess.check_output(
+            ["git", "-C", root, "rev-parse", "--verify", f"{newer_ref}^{{commit}}"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        return older_sha != newer_sha
+    except Exception:
+        return False
+
+
+def performance_section_problems(root, text, version, require_fresh_commit=False):
+    m = re.search(r"^## Performance\n(.*?)(?=^## |\Z)", text, re.S | re.M)
+    if not m:
+        return []
+    sec = m.group(1)
+    found = []
+    commits = re.findall(r"commit `([0-9a-f]{7,40})`", sec)
+    if not commits:
+        found.append(
+            "README.md: ## Performance does not name the measured commit (`commit `<sha>``)"
+        )
+    has_date = bool(
+        re.search(rf"\b\d{{1,2}}\s+{MONTHS_RE}\s+20\d{{2}}\b", sec)
+        or re.search(r"\b20\d{2}-\d{2}-\d{2}\b", sec)
+    )
+    if not has_date:
+        found.append("README.md: ## Performance does not name the measurement date")
+    if "clock" not in sec.lower():
+        found.append("README.md: ## Performance does not state the closed-loop clock placement")
+
+    if commits:
+        table_commit = commits[-1]
+        prev_tag = previous_release_tag(root, version)
+        if prev_tag and commit_is_strict_ancestor(root, table_commit, prev_tag):
+            disclosed = "not yet been measured on quiet reference hardware" in sec
+            if require_fresh_commit or not disclosed:
+                found.append(
+                    f"README.md: ## Performance table commit `{table_commit}` is older than "
+                    f"previous release tag `{prev_tag}` without a fresh post-tag benchmark run"
+                )
+    return found
+
+
 def durable_row_problems(text):
     found = []
     for number, line in enumerate(text.splitlines(), 1):
@@ -103,7 +199,7 @@ def durable_row_problems(text):
     return found
 
 
-def problems(root):
+def problems(root, require_fresh_bench=False):
     version = workspace_version(root)
     major, minor = version.split(".")[:2]
     wanted = f"{major}.{minor}"
@@ -127,6 +223,7 @@ def problems(root):
                 if not os.path.exists(os.path.join(root, path)):
                     found.append(f"README.md:{number}: the link {target} names no file here")
     found.extend(durable_row_problems(text))
+    found.extend(performance_section_problems(root, text, version, require_fresh_bench))
     found.extend(security_problems(root))
     return found
 
@@ -164,6 +261,35 @@ def self_test():
         assert any("durable benchmark row omits" in e for e in errs), (
             f"expected durable row check failure, got {errs}"
         )
+
+        # Verify ## Performance commit, date, clock, and previous-release-tag checks.
+        open(os.path.join(tmp, "README.md"), "w", encoding="utf-8").write(
+            'Version 0.4.0 is the current release.\nzero-rs = "0.4"\n\n## Performance\n\nNo attribution.\n'
+        )
+        errs = problems(tmp)
+        assert any("does not name the measured commit" in e for e in errs), f"got {errs}"
+        assert any("does not name the measurement date" in e for e in errs), f"got {errs}"
+        assert any("clock placement" in e for e in errs), f"got {errs}"
+
+        subprocess.check_call(["git", "-C", tmp, "init", "-q"])
+        subprocess.check_call(["git", "-C", tmp, "config", "user.email", "test@example.invalid"])
+        subprocess.check_call(["git", "-C", tmp, "config", "user.name", "Test"])
+        subprocess.check_call(["git", "-C", tmp, "add", "."])
+        subprocess.check_call(["git", "-C", tmp, "commit", "-q", "-m", "old bench"])
+        old_sha = subprocess.check_output(
+            ["git", "-C", tmp, "rev-parse", "--short=7", "HEAD"], text=True
+        ).strip()
+        open(os.path.join(tmp, "Cargo.toml"), "a", encoding="utf-8").write("\n")
+        subprocess.check_call(["git", "-C", tmp, "add", "Cargo.toml"])
+        subprocess.check_call(["git", "-C", tmp, "commit", "-q", "-m", "release 0.3.1"])
+        subprocess.check_call(["git", "-C", tmp, "tag", "v0.3.1"])
+
+        open(os.path.join(tmp, "README.md"), "w", encoding="utf-8").write(
+            f'Version 0.4.0 is the current release.\nzero-rs = "0.4"\n\n## Performance\n\n'
+            f"Measured on 30 November 2026 at commit `{old_sha}` with closed-loop clock notes.\n"
+        )
+        errs = problems(tmp)
+        assert any("older than previous release tag `v0.3.1`" in e for e in errs), f"got {errs}"
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return 0
@@ -173,10 +299,15 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", default=os.path.join(os.path.dirname(__file__), ".."))
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument(
+        "--require-fresh-bench",
+        action="store_true",
+        help="fail even when historical benchmark disclosure is present if table commit predates previous release tag",
+    )
     args = parser.parse_args()
     if args.self_test:
         return self_test()
-    found = problems(os.path.abspath(args.root))
+    found = problems(os.path.abspath(args.root), require_fresh_bench=args.require_fresh_bench)
     for problem in found:
         print(f"error: {problem}")
     return 1 if found else 0
