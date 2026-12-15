@@ -58,8 +58,9 @@ pub(crate) fn timer_bytes(timer: &Timer) -> usize {
 /// applied, so replaying the log rebuilds exactly this table.
 #[derive(Default)]
 pub(crate) struct Timers {
-    by_id: HashMap<u64, Timer>,
+    by_id: HashMap<u64, (Timer, u64)>,
     due: BTreeSet<(Timestamp, u64)>,
+    next_gen: u64,
 }
 
 impl Timers {
@@ -69,6 +70,11 @@ impl Timers {
 
     pub(crate) fn contains(&self, id: u64) -> bool {
         self.by_id.contains_key(&id)
+    }
+
+    /// Monotonic generation assigned to the live timer `id`, if present.
+    pub(crate) fn generation(&self, id: u64) -> Option<u64> {
+        self.by_id.get(&id).map(|(_, g)| *g)
     }
 
     /// When the earliest timer is due.
@@ -82,11 +88,11 @@ impl Timers {
         if *at > now {
             return None;
         }
-        self.by_id.get(id)
+        self.by_id.get(id).map(|(t, _)| t)
     }
 
     pub(crate) fn remove(&mut self, id: u64) -> Option<Timer> {
-        let timer = self.by_id.remove(&id)?;
+        let (timer, _) = self.by_id.remove(&id)?;
         self.due.remove(&(timer.due, id));
         Some(timer)
     }
@@ -104,7 +110,7 @@ impl Timers {
         let ids: Vec<u64> = self
             .by_id
             .iter()
-            .filter_map(|(&id, timer)| {
+            .filter_map(|(&id, (timer, _))| {
                 (rule.placement_key(&timer.key).ok() == Some(placement_key)).then_some(id)
             })
             .collect();
@@ -116,7 +122,9 @@ impl Timers {
 
     /// The timers in the order they fall due.
     pub(crate) fn in_order(&self) -> impl Iterator<Item = &Timer> {
-        self.due.iter().filter_map(|(_, id)| self.by_id.get(id))
+        self.due
+            .iter()
+            .filter_map(|(_, id)| self.by_id.get(id).map(|(t, _)| t))
     }
 
     /// Checks whether applying `plan` (after removing `fired`, if any) stays
@@ -220,8 +228,9 @@ impl Timers {
 impl TimerOps for Timers {
     fn set(&mut self, timer: Timer) {
         self.remove(timer.id);
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
         self.due.insert((timer.due, timer.id));
-        self.by_id.insert(timer.id, timer);
+        self.by_id.insert(timer.id, (timer, self.next_gen));
     }
 
     fn cancel(&mut self, id: u64) -> bool {
