@@ -626,6 +626,37 @@ impl NodeEntry {
         self.0.flags & 2 != 0
     }
 
+    /// Whether any partition archive on this node is full or stopped and the
+    /// node should be ranked last to lead.
+    pub fn archive_full(&self) -> bool {
+        self.0.flags & 4 != 0
+    }
+
+    /// Returns a copy of this node entry with the `archive_full` flag (bit 2)
+    /// set or cleared, preserving any trailing extension fields.
+    pub fn with_archive_full(&self, archive_full: bool) -> NodeEntry {
+        if self.archive_full() == archive_full {
+            return self.clone();
+        }
+        let flags_at = 3 + var_len(self.0.version) + var_len(self.0.counter);
+        let mut bytes = self.0.bytes.clone();
+        let flags = if archive_full {
+            self.0.flags | 4
+        } else {
+            self.0.flags & !4
+        };
+        bytes[flags_at] = flags;
+        NodeEntry(Arc::new(NodeInner {
+            hash: fnv1a64(&bytes),
+            bytes,
+            node: self.0.node,
+            version: self.0.version,
+            counter: self.0.counter,
+            flags,
+            unheard: self.0.unheard.clone(),
+        }))
+    }
+
     /// The nodes this node cannot hear, rising.
     pub fn unheard(&self) -> &[NodeId] {
         &self.0.unheard

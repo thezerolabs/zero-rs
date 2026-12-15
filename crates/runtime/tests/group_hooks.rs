@@ -448,6 +448,157 @@ fn archive_hook_backfills_corrupt_segment_from_peer_and_enforces_primary_only_ov
     }
 }
 
+#[test]
+fn full_archive_node_publishes_archive_full_mark_and_planner_ranks_it_last() {
+    fn fast_gossip() -> GossipConfig {
+        GossipConfig {
+            table_interval_ns: 25 * MS,
+            ..GossipConfig::default()
+        }
+    }
+
+    let net = Net::new(3);
+    let disks: Vec<SimDisk> = (0..3).map(|_| fast_disk()).collect();
+    let nodes: Vec<Runtime<Ledger>> = (0..3u16)
+        .map(|me| {
+            // Node 0 has a tiny archive budget (`256` bytes -> full at 95%);
+            // nodes 1 and 2 have plenty of archive room (`16 MiB`).
+            let max_bytes = if me == 0 { 256 } else { 16 * 1024 * 1024 };
+            let arch_cfg = ArchiveFollowerConfig::new(
+                ArchiveConfig::new(
+                    0,
+                    0,
+                    CutPolicy {
+                        max_segment_bytes: 200,
+                        max_segment_age_ns: 0,
+                    },
+                    max_bytes,
+                ),
+                ArchiveRole::Backup,
+            );
+            let dir = disks[usize::from(me)].dir("archive");
+            let mut gcfg = GroupConfig::new(43, me, 3, GROUP_SEED)
+                .with_archive_dirs(arch_cfg, move |_| Ok(dir.clone()))
+                .with_gossip_config(fast_gossip());
+            gcfg.new_group = true;
+            gcfg.tune = quick;
+            Runtime::builder(Ledger)
+                .partitions(1)
+                .storage(DirStorage::new(disks[usize::from(me)].dir("node")))
+                .group(gcfg, net.links(me))
+                .start()
+                .unwrap()
+        })
+        .collect();
+
+    // Ensure node 0 is primary, then fill node 0's archive to >= 95% while
+    // nodes 1 and 2 stay well below capacity.
+    let (initial_primary, _) = deposit(&nodes, "rank-acct", 1);
+    if initial_primary != 0 {
+        wait_for("transfer leadership to node 0", || {
+            nodes[initial_primary].transfer_leadership(0, 0).is_ok()
+        });
+        wait_for("node 0 becomes primary", || {
+            nodes[0]
+                .members(0)
+                .ok()
+                .and_then(|m| m.active().map(|a| a.consensus_role == Role::Primary))
+                .unwrap_or(false)
+        });
+    }
+
+    let mut next_amt = 2u64;
+    wait_for("node 0 archive becomes full while peers keep room", || {
+        if !nodes[0].archive_full_for_leader_pref(0) && !nodes[0].archive_overloaded(0) {
+            match answered(
+                nodes[0]
+                    .handle()
+                    .command("rank-acct", Command::Deposit(next_amt)),
+            ) {
+                Outcome::Accepted { .. } => {
+                    next_amt += 1;
+                }
+                Outcome::Refused(ref r) if r.code == RefusalCode::Overloaded => {}
+                other => panic!("unexpected outcome while filling node 0 archive: {other:?}"),
+            }
+        }
+        for rt in &nodes {
+            let _ = rt.archive_flush_segment(0);
+        }
+        nodes[0].archive_full_for_leader_pref(0)
+            && !nodes[1].archive_full_for_leader_pref(0)
+            && !nodes[2].archive_full_for_leader_pref(0)
+    });
+
+    // Wait (bounded to 3s so fail-first fails promptly) for placement gossip to
+    // publish `archive_full == true` on node 0 across every node's snapshot.
+    let gossip_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let converged = nodes.iter().all(|rt| {
+            let Some(snap) = rt.placement_snapshot() else {
+                return false;
+            };
+            let n0 = snap.nodes.iter().find(|n| n.node == 0);
+            let n1 = snap.nodes.iter().find(|n| n.node == 1);
+            let n2 = snap.nodes.iter().find(|n| n.node == 2);
+            n0.is_some_and(|n| n.archive_full)
+                && n1.is_some_and(|n| !n.archive_full)
+                && n2.is_some_and(|n| !n.archive_full)
+        });
+        if converged {
+            break;
+        }
+        assert!(
+            Instant::now() < gossip_deadline,
+            "placement gossip never published archive_full=true for node 0: {:?}",
+            nodes[0].placement_snapshot()
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // Build `Lists` + `Marks` from the converged placement snapshot and verify
+    // both `preferred_leaders` and `plan_leader_transfers` steer leadership off
+    // archive-full node 0 onto node 1 or 2.
+    let snap = nodes[1].placement_snapshot().unwrap();
+    let mut lists = Lists::new(vec![vec![0, 1, 2]]).unwrap();
+    lists.set_leader(0, Some(0)).unwrap();
+    let mut marks = Marks::new();
+    for n in &snap.nodes {
+        let entry = zr_core::placement::NodeEntry::new(
+            n.node,
+            n.version,
+            n.counter,
+            n.draining,
+            n.caught_up,
+            n.unheard.clone(),
+        )
+        .unwrap()
+        .with_archive_full(n.archive_full);
+        marks.insert(entry);
+    }
+    let preferred = zr_core::placement::preferred_leaders(43, &lists, &marks);
+    assert!(
+        matches!(preferred.get(0), Some(1 | 2)),
+        "preferred_leaders must rank archive-full node 0 last, got {:?}",
+        preferred.get(0)
+    );
+    let plan = plan_leader_transfers(43, &lists, &marks, &[Some(0)]);
+    assert_eq!(plan.len(), 1, "expected transfer off node 0, got {plan:?}");
+    let (part, target) = plan[0];
+    assert_eq!(part, 0);
+    assert_ne!(target, 0);
+
+    wait_for("transfer leadership off full-archive node 0", || {
+        nodes[0].transfer_leadership(0, target).is_ok()
+    });
+    let (new_leader, _) = deposit(&nodes, "rank-acct", 100);
+    assert_ne!(new_leader, 0);
+
+    for rt in nodes {
+        rt.shutdown();
+    }
+}
+
 fn quick_archive_snap(c: &mut ReplicaConfig) {
     c.heartbeat = 15 * MS;
     c.election_timeout = 220 * MS;

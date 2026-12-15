@@ -286,6 +286,8 @@ pub struct NodePlacementSnapshot {
     pub draining: bool,
     /// Whether the node's replicas report caught up.
     pub caught_up: bool,
+    /// Whether any partition archive on this node is full or stopped.
+    pub archive_full: bool,
     /// Peer node ids this node reports it cannot hear, in ascending order.
     pub unheard: Vec<NodeId>,
     /// Origin of this slot.
@@ -1442,6 +1444,7 @@ impl PlacementGossip {
                     counter: n.counter(),
                     draining: n.draining(),
                     caught_up: n.caught_up(),
+                    archive_full: n.archive_full(),
                     unheard: n.unheard().to_vec(),
                     source: slot.source(),
                 }

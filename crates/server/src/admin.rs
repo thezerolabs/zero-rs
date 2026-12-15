@@ -2939,8 +2939,8 @@ fn format_placement_snapshot(snap: &PlacementSnapshot) -> String {
         }
         let _ = write!(
             out,
-            "{{\"node\":{},\"version\":{},\"counter\":{},\"draining\":{},\"caught_up\":{},\"unheard\":[",
-            node.node, node.version, node.counter, node.draining, node.caught_up
+            "{{\"node\":{},\"version\":{},\"counter\":{},\"draining\":{},\"caught_up\":{},\"archive_full\":{},\"unheard\":[",
+            node.node, node.version, node.counter, node.draining, node.caught_up, node.archive_full
         );
         for (j, u) in node.unheard.iter().enumerate() {
             if j > 0 {

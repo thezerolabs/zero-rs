@@ -1438,6 +1438,7 @@ struct GroupGossip {
     inner: Mutex<PlacementGossip>,
     address_book: Arc<AddressBook>,
     published_node: Arc<PublishedNode>,
+    archives: Arc<[Mutex<Option<Arc<ArchivePublished>>>]>,
     static_replicas: u16,
     started_at: Nanos,
     digest_interval: Nanos,
@@ -1445,7 +1446,7 @@ struct GroupGossip {
     node_version: AtomicU64,
     node_counter: AtomicU64,
     next_digest_at: AtomicU64,
-    last_node_marks: Mutex<(bool, bool, Vec<u16>)>,
+    last_node_marks: Mutex<(bool, bool, bool, Vec<u16>)>,
     last_heard_fast: [AtomicU64; FAST_HEARD_SLOTS],
     last_heard_extra: Mutex<BTreeMap<u16, Nanos>>,
 }
@@ -1461,6 +1462,7 @@ impl GroupGossip {
         cfg: GossipConfig,
         address_book: Arc<AddressBook>,
         published_node: Arc<PublishedNode>,
+        archives: Arc<[Mutex<Option<Arc<ArchivePublished>>>]>,
         started: Nanos,
     ) -> Result<Arc<Self>, RuntimeError> {
         let table = PlacementTable::new(partitions)
@@ -1475,6 +1477,7 @@ impl GroupGossip {
             inner: Mutex::new(gossip),
             address_book,
             published_node,
+            archives,
             static_replicas,
             started_at: started,
             digest_interval,
@@ -1482,7 +1485,7 @@ impl GroupGossip {
             node_version: AtomicU64::new(1),
             node_counter: AtomicU64::new(0),
             next_digest_at: AtomicU64::new(started.saturating_add(digest_interval)),
-            last_node_marks: Mutex::new((false, true, Vec::new())),
+            last_node_marks: Mutex::new((false, true, false, Vec::new())),
             last_heard_fast: std::array::from_fn(|_| AtomicU64::new(0)),
             last_heard_extra: Mutex::new(BTreeMap::new()),
         }))
@@ -1518,6 +1521,14 @@ impl GroupGossip {
 
     fn set_draining(&self, draining: bool) {
         self.draining.store(draining, Ordering::Release);
+    }
+
+    fn is_archive_full(&self) -> bool {
+        self.archives.iter().any(|slot| {
+            lock(slot)
+                .as_ref()
+                .is_some_and(|p| p.full_for_leader_pref())
+        })
     }
 
     fn is_caught_up(&self) -> bool {
@@ -1678,6 +1689,7 @@ impl GroupGossip {
         let counter = self.node_counter.fetch_add(1, Ordering::Relaxed) + 1;
         let draining = self.draining.load(Ordering::Acquire);
         let caught_up = self.is_caught_up();
+        let archive_full = self.is_archive_full();
         let unheard_grace = self.digest_interval.saturating_mul(3);
         let check_unheard = now.saturating_sub(self.started_at) >= unheard_grace;
         let outbound = {
@@ -1708,9 +1720,13 @@ impl GroupGossip {
                 // peer: publish past it.
                 let offered = gossip.own_version_offered();
                 let held = self.node_version.load(Ordering::Relaxed);
-                if prev.0 != draining || prev.1 != caught_up || prev.2 != unheard || offered >= held
+                if prev.0 != draining
+                    || prev.1 != caught_up
+                    || prev.2 != archive_full
+                    || prev.3 != unheard
+                    || offered >= held
                 {
-                    *prev = (draining, caught_up, unheard.clone());
+                    *prev = (draining, caught_up, archive_full, unheard.clone());
                     let next = held.max(offered).saturating_add(1);
                     self.node_version.store(next, Ordering::Relaxed);
                     next
@@ -1721,6 +1737,7 @@ impl GroupGossip {
             let mut out = Vec::new();
             if let Ok(node_entry) =
                 NodeEntry::new(me, version, counter, draining, caught_up, unheard)
+                    .map(|e| e.with_archive_full(archive_full))
             {
                 let (_, push) = gossip.note_own_node(node_entry, true, &peers);
                 out.extend(push);
@@ -14444,6 +14461,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         group.gossip,
         address_book.clone(),
         published_node.clone(),
+        archives_published.clone(),
         clock.now(),
     )?;
     let view_exchange = PeerViewExchange::new(!views.is_empty());
@@ -16697,6 +16715,7 @@ mod tests {
             GossipConfig::default(),
             book,
             published,
+            Arc::from([]),
             started,
         )
         .unwrap();
@@ -16813,6 +16832,7 @@ mod tests {
             GossipConfig::default(),
             book,
             published,
+            Arc::from([]),
             started,
         )
         .unwrap();
@@ -17137,6 +17157,7 @@ mod tests {
             GossipConfig::default(),
             book,
             published,
+            Arc::from([]),
             started,
         )
         .unwrap();

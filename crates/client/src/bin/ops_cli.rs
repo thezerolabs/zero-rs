@@ -844,6 +844,7 @@ struct PlacementNode {
     counter: u64,
     draining: bool,
     caught_up: bool,
+    archive_full: bool,
     unheard: Vec<u16>,
     admin_addr: Option<String>,
 }
@@ -964,7 +965,7 @@ impl PlacementReport {
                 n.caught_up,
                 n.unheard.clone(),
             ) {
-                marks.insert(entry);
+                marks.insert(entry.with_archive_full(n.archive_full));
             }
         }
         Ok((lists, marks, fleet_set.into_iter().collect()))
@@ -1141,6 +1142,7 @@ fn parse_placement_report(raw: JsonVal) -> Result<PlacementReport, (i32, String)
                     counter: 0,
                     draining: false,
                     caught_up: true,
+                    archive_full: false,
                     unheard: Vec::new(),
                     admin_addr: None,
                 });
@@ -1153,6 +1155,7 @@ fn parse_placement_report(raw: JsonVal) -> Result<PlacementReport, (i32, String)
                 let counter = item.u64_field("counter").unwrap_or(0);
                 let draining = item.bool_field("draining").unwrap_or(false);
                 let caught_up = item.bool_field("caught_up").unwrap_or(true);
+                let archive_full = item.bool_field("archive_full").unwrap_or(false);
                 let mut unheard: Vec<u16> = item
                     .get("unheard")
                     .and_then(JsonVal::as_arr)
@@ -1178,6 +1181,7 @@ fn parse_placement_report(raw: JsonVal) -> Result<PlacementReport, (i32, String)
                     counter,
                     draining,
                     caught_up,
+                    archive_full,
                     unheard,
                     admin_addr,
                 });
@@ -1812,17 +1816,18 @@ fn plan_drain_targets(
         let _ = seeded.set_leader(p, cur);
     }
     let mut drain_marks = base_marks.clone();
-    let (version, counter, caught_up, unheard) = match drain_marks.get(drain_node) {
+    let (version, counter, caught_up, archive_full, unheard) = match drain_marks.get(drain_node) {
         Some(prev) => (
             prev.version().saturating_add(1),
             prev.counter().saturating_add(1),
             prev.caught_up(),
+            prev.archive_full(),
             prev.unheard().to_vec(),
         ),
-        None => (1, 1, true, Vec::new()),
+        None => (1, 1, true, false, Vec::new()),
     };
     if let Ok(entry) = NodeEntry::new(drain_node, version, counter, true, caught_up, unheard) {
-        drain_marks.insert(entry);
+        drain_marks.insert(entry.with_archive_full(archive_full));
     }
 
     let chosen = preferred_leaders(cluster_id, &seeded, &drain_marks);
@@ -1857,7 +1862,13 @@ fn plan_drain_targets(
                     .iter()
                     .copied()
                     .filter(|&m| m != drain_node)
-                    .min_by_key(|&m| (load.get(&m).copied().unwrap_or(0), m))
+                    .min_by_key(|&m| {
+                        (
+                            u8::from(drain_marks.get(m).is_some_and(NodeEntry::archive_full)),
+                            load.get(&m).copied().unwrap_or(0),
+                            m,
+                        )
+                    })
             })
             .ok_or_else(|| {
                 (
@@ -2423,11 +2434,15 @@ fn choose_transfer_target(
         && let Ok((mut lists, mut marks, _)) = report.build_lists_and_marks()
     {
         let _ = lists.set(partition, staying.clone());
-        let (ver, ctr) = marks.get(from).map_or((1, 1), |e| {
-            (e.version().saturating_add(1), e.counter().saturating_add(1))
+        let (ver, ctr, archive_full) = marks.get(from).map_or((1, 1, false), |e| {
+            (
+                e.version().saturating_add(1),
+                e.counter().saturating_add(1),
+                e.archive_full(),
+            )
         });
         if let Ok(draining) = NodeEntry::new(from, ver, ctr, true, true, Vec::new()) {
-            marks.insert(draining);
+            marks.insert(draining.with_archive_full(archive_full));
         }
         let chosen = preferred_leaders(cluster_id, &lists, &marks);
         if let Some(t) = chosen.get(partition)

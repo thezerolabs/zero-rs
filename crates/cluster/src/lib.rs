@@ -186,21 +186,22 @@ pub fn plan_drain_transfers(
     current_primaries: &[Option<u16>],
 ) -> Vec<(u32, u16)> {
     let mut drain_marks = marks.clone();
-    let (version, counter, caught_up, unheard) = match drain_marks.get(drain_node) {
+    let (version, counter, caught_up, archive_full, unheard) = match drain_marks.get(drain_node) {
         Some(prev) => (
             prev.version().saturating_add(1),
             prev.counter().saturating_add(1),
             prev.caught_up(),
+            prev.archive_full(),
             prev.unheard().to_vec(),
         ),
-        None => (1, 1, true, Vec::new()),
+        None => (1, 1, true, false, Vec::new()),
     };
     let Ok(entry) =
         zr_core::placement::NodeEntry::new(drain_node, version, counter, true, caught_up, unheard)
     else {
         return Vec::new();
     };
-    drain_marks.insert(entry);
+    drain_marks.insert(entry.with_archive_full(archive_full));
     plan_leader_transfers(cluster_id, lists, &drain_marks, current_primaries)
         .into_iter()
         .filter(|&(p, target)| {
