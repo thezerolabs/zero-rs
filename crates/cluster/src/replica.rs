@@ -1688,6 +1688,7 @@ impl Replica {
         now: Nanos,
         out: &mut Vec<Output>,
     ) -> Result<Replica, BootError> {
+        let has_durable_area = boot.area.is_some();
         let (record, stint, member_role, mark, area_dirty) = match boot.area.as_deref() {
             Some(bytes) => {
                 config.check_common().map_err(BootError)?;
@@ -1723,17 +1724,19 @@ impl Replica {
         let members = record.members.clone();
         let me_pos = match member_role {
             MemberRole::Member => {
-                if config.memory_acks.is_on() && members.len() < 2 {
-                    return Err(BootError(
-                        "memory acknowledgements require at least two voting members",
-                    ));
-                }
-                if let Some(rq) = config.restart_quorum
-                    && (rq < members.quorum() || rq > members.len())
-                {
-                    return Err(BootError(
-                        "restart_quorum must be between a majority and the group size",
-                    ));
+                if !(has_durable_area && record.epoch > 0) {
+                    if config.memory_acks.is_on() && members.len() < 2 {
+                        return Err(BootError(
+                            "memory acknowledgements require at least two voting members",
+                        ));
+                    }
+                    if let Some(rq) = config.restart_quorum
+                        && (rq < members.quorum() || rq > members.len())
+                    {
+                        return Err(BootError(
+                            "restart_quorum must be between a majority and the group size",
+                        ));
+                    }
                 }
                 let pos = members.position_of(config.replica, stint);
                 if pos.is_none() {
@@ -7917,7 +7920,10 @@ impl Replica {
         }
     }
 
-    fn effective_restart_quorum(&self) -> usize {
+    /// Effective voting-member `accept_loss` quorum in force for the current
+    /// membership (`restart_quorum` clamped into `[quorum, members.len()]`, or
+    /// `quorum` when unset).
+    pub fn effective_restart_quorum(&self) -> usize {
         let q = self.members.quorum();
         let n = self.members.len();
         self.cfg.restart_quorum.unwrap_or(q).clamp(q, n)

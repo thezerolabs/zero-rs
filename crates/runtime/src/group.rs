@@ -14800,6 +14800,38 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                  enabled"
             )));
         }
+        if let Some(area) = &boot_area
+            && area.role == MemberRole::Member
+            && area.record.epoch > 0
+        {
+            let q = area.record.members.quorum();
+            let n = area.record.members.len();
+            if let Some(rq) = rc.restart_quorum
+                && (rq < q || rq > n)
+            {
+                let eff = rq.clamp(q, n);
+                note(
+                    notes,
+                    "restart_quorum",
+                    format!(
+                        "partition {partition}: configured restart_quorum {rq} clamped to {eff} \
+                         for {n}-member epoch {}",
+                        area.record.epoch
+                    ),
+                );
+            }
+            if rc.memory_acks.is_on() && n < 2 {
+                note(
+                    notes,
+                    "memory_acks",
+                    format!(
+                        "partition {partition}: memory_acks inactive with {n} voting member in \
+                         epoch {}",
+                        area.record.epoch
+                    ),
+                );
+            }
+        }
         let group_pin_limit = (cfg.snapshot_every > 0).then(|| {
             u64::try_from(rc.max_batches)
                 .unwrap_or(u64::MAX)
