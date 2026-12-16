@@ -647,6 +647,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 notes: &mut notes,
                 storage_watermark,
                 erase_key_store,
+                observer_decryptor,
                 storage_root_path,
                 fleet_block,
                 fleet_hints_dir,
@@ -1915,7 +1916,9 @@ fn open_partition_state<A: App, H: Hooks<A>>(
         let mut engine: Engine<A, Stamped<A>, H> =
             Engine::from_core(engine_core, partition_hooks, log, engine_cfg).map_err(failed)?;
         engine.set_time(swept);
-        engine.set_observer_decryptor(observer_decryptor);
+        if observer_decryptor.is_some() {
+            engine.set_observer_decryptor(observer_decryptor);
+        }
         engine.set_observer(observer);
         if let Some(pins) = pins {
             pins.publish(partition, engine.assigned().next(), engine.now());
@@ -1983,7 +1986,9 @@ fn open_partition_state<A: App, H: Hooks<A>>(
     )
     .map_err(failed)?;
     engine.set_time(swept);
-    engine.set_observer_decryptor(observer_decryptor);
+    if observer_decryptor.is_some() {
+        engine.set_observer_decryptor(observer_decryptor);
+    }
     engine.set_observer(observer);
     if let Some(pins) = pins {
         pins.publish(partition, engine.assigned().next(), engine.now());
@@ -4703,6 +4708,11 @@ impl<A: App> Handle<A> {
             .with_state_version_fn(move || handle.state_version(partition));
         if let Some(ref dec) = self.shared.observer_decryptor {
             catch_up = catch_up.with_decryptor(Arc::clone(dec));
+        } else if self.shared.app.has_sealed_facts() {
+            catch_up = catch_up.with_decryptor(Arc::new(zr_engine::AppFactDecryptor::new(
+                self.shared.app.clone(),
+                partition,
+            )));
         }
         Ok(catch_up)
     }

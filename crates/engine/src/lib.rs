@@ -75,6 +75,8 @@ pub use idem_ttl::{
 #[doc(hidden)]
 pub use load::{LoadJob, Residency};
 pub use member::{Member, MemberStats};
+#[doc(hidden)]
+pub use observer::AppFactDecryptor;
 pub use observer::{
     BoundedObserverTap, CatchUpBatch, CatchUpError, CausalCommand, CommandMeta, CommittedDelta,
     DecryptOutcome, NoopDecryptor, ObserverCatchUp, ObserverEvent, ObserverReceiver,

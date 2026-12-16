@@ -744,3 +744,158 @@ fn live_and_catch_up_deliver_identical_deltas_across_decryptor_system_and_stamp_
         "live and caught-up delta streams over the same log range must match identically"
     );
 }
+
+#[test]
+fn sealed_runtime_observer_delivers_plaintext_facts_across_live_and_catch_up() {
+    use zr_core::Position;
+    use zr_core::record::RecordView;
+    use zr_seal::{Algorithm, KeyRing, Sealed};
+
+    #[derive(Default)]
+    struct PlaintextCollector {
+        by_key: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
+        deltas_seen: Mutex<usize>,
+    }
+
+    impl WalObserver for PlaintextCollector {
+        fn on_event(&self, event: ObserverEvent) {
+            if let ObserverEvent::Delta(d) = event {
+                assert_eq!(d.facts.len(), 1, "expected 1 fact per delta");
+                assert_eq!(
+                    d.payload, d.facts[0],
+                    "single-fact decrypted payload must equal plaintext fact bytes"
+                );
+                let ctx = CodecCtx::new(
+                    d.partition,
+                    &d.key,
+                    Position {
+                        partition: d.partition,
+                        lsn: Lsn(d.cursor),
+                    },
+                );
+                let decoded = TableKvApp::new()
+                    .decode_fact(&d.facts[0], &ctx)
+                    .expect("observer fact bytes must decode directly via inner unsealed App");
+                let DecodeOutcome::Value(fact) = decoded else {
+                    panic!("expected plaintext DecodeOutcome::Value");
+                };
+                self.by_key
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(d.key.to_vec(), fact.value);
+                *self
+                    .deltas_seen
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) += 1;
+            }
+        }
+    }
+
+    let ring = KeyRing::new(1, Algorithm::Aes256Gcm, &[0x42; 32]).unwrap();
+    let sealed_app = Sealed::seeded_by_os(TableKvApp::new(), ring).unwrap();
+    let tap = Arc::new(BoundedObserverTap::new(4));
+    let rt = Runtime::builder(sealed_app)
+        .partitions(2)
+        .memory()
+        .observer(tap.clone())
+        .start()
+        .unwrap();
+    let h = rt.handle();
+    let collector = Arc::new(PlaintextCollector::default());
+    let mut driver = h
+        .observer_driver(
+            tap.clone(),
+            collector.clone(),
+            ObserverConfig {
+                ring_capacity: 4,
+                catch_up_batch_size: 4,
+                ..ObserverConfig::default()
+            },
+        )
+        .unwrap();
+
+    let mut expected = BTreeMap::new();
+    // Commit 24 records across 2 partitions while the capacity-4 tap is not being drained,
+    // so the first 4 deltas stay in the live ring and the remaining 20 overflow into catch-up.
+    for i in 1..=24u64 {
+        let key = format!("sealed-key-{i:03}");
+        let plain = format!("plaintext-fact-payload-{i:03}").into_bytes();
+        expected.insert(key.clone().into_bytes(), plain.clone());
+        assert!(matches!(
+            h.command(key, PutCmd { value: plain }).wait(),
+            Outcome::Accepted { .. }
+        ));
+    }
+
+    // Verify raw WAL records on disk/memory actually store AEAD-sealed ciphertext, not plaintext!
+    let mut raw_checked = 0usize;
+    for part in 0..2u32 {
+        let mut reader = h.log_reader(part).unwrap();
+        let last = reader.last();
+        let mut from = Lsn(1);
+        while from <= last {
+            let next = reader
+                .read(from, 65_536, &mut |_lsn, raw_rec| {
+                    let view = RecordView::parse(raw_rec).expect("valid raw WAL record");
+                    if view.body.is_some()
+                        || view.system.is_some()
+                        || view.incarnation.is_some()
+                        || view.fact_count() == 0
+                    {
+                        return Ok(());
+                    }
+                    let expected_plain = expected
+                        .get(view.key)
+                        .expect("record key must exist in expected map");
+                    let raw_fact = view.facts().next().unwrap();
+                    assert_ne!(
+                        raw_fact,
+                        expected_plain.as_slice(),
+                        "WAL must store sealed ciphertext, not plaintext"
+                    );
+                    assert!(
+                        raw_fact.len() >= expected_plain.len() + zr_seal::envelope::OVERHEAD,
+                        "sealed WAL fact must carry v2 AEAD envelope overhead ({} vs {})",
+                        raw_fact.len(),
+                        expected_plain.len()
+                    );
+                    raw_checked += 1;
+                    Ok(())
+                })
+                .unwrap();
+            if next <= from {
+                break;
+            }
+            from = next;
+        }
+    }
+    assert_eq!(raw_checked, 24);
+
+    let stats1 = driver.drain_until_idle(128).unwrap();
+    assert!(
+        stats1.live_deltas > 0,
+        "expected live deltas from Sealed<App>, got {stats1:?}"
+    );
+    assert!(
+        stats1.catch_up_deltas > 0 && stats1.lag_events > 0,
+        "expected overflow catch-up deltas from Sealed<App>, got {stats1:?}"
+    );
+    assert_eq!(*collector.by_key.lock().unwrap(), expected);
+
+    // Commit 4 more records after catch-up completes to verify live resumption also delivers plaintext.
+    for i in 25..=28u64 {
+        let key = format!("sealed-key-{i:03}");
+        let plain = format!("plaintext-fact-payload-{i:03}").into_bytes();
+        expected.insert(key.clone().into_bytes(), plain.clone());
+        assert!(matches!(
+            h.command(key, PutCmd { value: plain }).wait(),
+            Outcome::Accepted { .. }
+        ));
+    }
+    let stats2 = driver.drain_until_idle(64).unwrap();
+    assert_eq!(stats2.live_deltas, 4);
+    assert_eq!(*collector.deltas_seen.lock().unwrap(), 28);
+    assert_eq!(*collector.by_key.lock().unwrap(), expected);
+
+    rt.shutdown();
+}

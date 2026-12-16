@@ -11257,6 +11257,8 @@ pub(crate) struct Start<'a, A: App, H: Hooks<A>> {
     pub(crate) storage_watermark: Option<Arc<RuntimeWatermarkState>>,
     /// Optional cryptographic erasure key store driven per partition.
     pub(crate) erase_key_store: Option<Arc<dyn zr_core::EraseKeyStore>>,
+    /// Optional explicit observer payload decryptor.
+    pub(crate) observer_decryptor: Option<Arc<dyn zr_engine::PayloadDecryptor>>,
     /// Filesystem root path backing `storage`, when known.
     pub(crate) storage_root_path: Option<PathBuf>,
     /// Validated `FleetBlock` opened at startup, when present.
@@ -15078,6 +15080,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         notes,
         storage_watermark,
         erase_key_store,
+        observer_decryptor,
         storage_root_path,
         fleet_block,
         fleet_hints_dir,
@@ -16444,7 +16447,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         release_hold: Arc::default(),
         storage_watermark,
         erase_key_store,
-        observer_decryptor: None,
+        observer_decryptor,
         cfg,
         system: Arc::new(SystemShared::new(group.fresh_within())),
     });
