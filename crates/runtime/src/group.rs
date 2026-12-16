@@ -103,7 +103,7 @@ use zr_store::segments::{
 use zr_wal::segments::{MIN_SEGMENT_UNITS, ReplicaSegment};
 use zr_wal::{
     CopyStatus, LogSecret, SUPERBLOCK_MARK_NAME, SUPERBLOCK_NAME, SUPERBLOCK_TWIN_NAME, StoreKind,
-    Superblock, read_superblock_segment_secret, verify_superblock,
+    Superblock, SuperblockWireVersions, read_superblock_segment_secret, verify_superblock,
 };
 
 use crate::admin::{
@@ -308,6 +308,9 @@ pub struct GroupConfig {
     transfer_hub: Option<Arc<DiskTransferHub>>,
     /// Timing and framing settings for node-wide [`PlacementGossip`].
     gossip: GossipConfig,
+    /// Peer wire protocol version range supported by VSR replicas for two-phase
+    /// superblock rolling upgrades (defaults to [`Versions::KNOWN`]).
+    wire_versions: Versions,
 }
 
 impl fmt::Debug for GroupConfig {
@@ -346,6 +349,7 @@ impl fmt::Debug for GroupConfig {
             .field("archive", &self.archive)
             .field("transfer_hub", &self.transfer_hub.is_some())
             .field("gossip", &self.gossip)
+            .field("wire_versions", &self.wire_versions)
             .finish()
     }
 }
@@ -424,6 +428,7 @@ impl GroupConfig {
             archive: None,
             transfer_hub: None,
             gossip: GossipConfig::default(),
+            wire_versions: Versions::KNOWN,
         }
     }
 
@@ -505,6 +510,20 @@ impl GroupConfig {
     pub fn with_max_moves(mut self, max_moves: usize) -> Self {
         self.max_moves = max_moves;
         self
+    }
+
+    /// Configures the peer wire protocol version range supported by this node's
+    /// VSR replicas for two-phase superblock rolling upgrades (defaults to
+    /// [`Versions::KNOWN`]).
+    pub fn with_wire_versions(mut self, versions: Versions) -> Self {
+        self.wire_versions = versions;
+        self
+    }
+
+    /// Configured peer wire protocol version range for two-phase superblock
+    /// rolling upgrades.
+    pub fn wire_versions(&self) -> Versions {
+        self.wire_versions
     }
 
     /// Applies this node's [`max_moves`](Self::max_moves) learner admission
@@ -3090,6 +3109,8 @@ struct StartPayload<A: App> {
     rc: ReplicaConfig,
     boot: Boot,
     boot_incarnations: Vec<FoundIncarnation>,
+    wire_versions: Versions,
+    stored_wire_versions: Option<SuperblockWireVersions>,
     started: Nanos,
     wall_ms: u64,
     default_promise: Promise,
@@ -5179,6 +5200,20 @@ impl ReplicaLogStore {
         }
     }
 
+    fn stored_wire_versions(&self) -> Option<SuperblockWireVersions> {
+        match self {
+            ReplicaLogStore::Batches(store) => store.stored_wire_versions(),
+            ReplicaLogStore::Segments { store, .. } => store.stored_wire_versions(),
+        }
+    }
+
+    fn set_wire_versions(&mut self, wv: SuperblockWireVersions) {
+        let _ = match self {
+            ReplicaLogStore::Batches(store) => store.set_wire_versions(wv),
+            ReplicaLogStore::Segments { store, .. } => store.set_wire_versions(wv),
+        };
+    }
+
     fn run(&mut self, op: DiskOp) -> DiskDone {
         match self {
             ReplicaLogStore::Batches(store) => store.run(op),
@@ -5303,6 +5338,7 @@ struct DiskOps {
 /// An operation on its way to the disk thread.
 struct Given {
     op: DiskOp,
+    wire_versions: Option<SuperblockWireVersions>,
     /// When the partition gave it.
     at: Instant,
     /// Whether it found the disk thread waiting for one.
@@ -5344,6 +5380,14 @@ impl DiskQueue {
     /// thread waiting for one, or `None` if it was not queued. The clock is
     /// read once, for the time the operation waits to be taken (DX22016).
     fn give(&self, op: DiskOp) -> Option<bool> {
+        self.give_with_wire_versions(op, None)
+    }
+
+    fn give_with_wire_versions(
+        &self,
+        op: DiskOp,
+        wire_versions: Option<SuperblockWireVersions>,
+    ) -> Option<bool> {
         let at = Instant::now();
         let mut ops = lock(&self.ops);
         if ops.overflow || ops.halted || ops.draining || ops.stop || ops.closed {
@@ -5356,6 +5400,7 @@ impl DiskQueue {
         } else {
             ops.queue.push_back(Given {
                 op,
+                wire_versions,
                 at,
                 woke: notify,
             });
@@ -6085,13 +6130,24 @@ fn run_segment_append_group<A: App>(
     if store.stopped() {
         return Err(initial);
     }
-    let Given { op, at, woke } = initial;
+    let Given {
+        op,
+        wire_versions,
+        at,
+        woke,
+    } = initial;
     let DiskOp::Append { first, frame } = op else {
-        return Err(Given { op, at, woke });
+        return Err(Given {
+            op,
+            wire_versions,
+            at,
+            woke,
+        });
     };
     if store.enqueue_append(first, frame.clone()).is_err() {
         return Err(Given {
             op: DiskOp::Append { first, frame },
+            wire_versions,
             at,
             woke,
         });
@@ -6122,6 +6178,7 @@ fn run_segment_append_group<A: App>(
             };
             let Given {
                 op: extra_op,
+                wire_versions: extra_wv,
                 at: extra_at,
                 woke: extra_woke,
             } = extra;
@@ -6144,6 +6201,7 @@ fn run_segment_append_group<A: App>(
                             can_retry_carry = false;
                             *carry = Some(Given {
                                 op: DiskOp::Append { first, frame },
+                                wire_versions: extra_wv,
                                 at: extra_at,
                                 woke: extra_woke,
                             });
@@ -6156,6 +6214,7 @@ fn run_segment_append_group<A: App>(
                     can_retry_carry = false;
                     *carry = Some(Given {
                         op: other,
+                        wire_versions: extra_wv,
                         at: extra_at,
                         woke: extra_woke,
                     });
@@ -6324,6 +6383,9 @@ fn disk_loop<A: App>(
                             if GroupArea::decode(area)
                                 .is_ok_and(|a| a.role != MemberRole::Learner)
                     );
+                    if let Some(wv) = given.wire_versions {
+                        active.set_wire_versions(wv);
+                    }
                     let report = run_from(active, &counts.disk, given.op, run_began, &part.stall);
                     if clear_learner_move
                         && report.0 == DiskDone::Done
@@ -6869,6 +6931,18 @@ pub trait MemberDiskSink {
     /// or `None` when the queue refused the operation (for example after
     /// overflow or shutdown).
     fn give(&mut self, op: DiskOp) -> Option<bool>;
+
+    /// Queues one [`DiskOp`] alongside optional staged `ZRWV` wire versions to
+    /// persist on a superblock write.
+    #[inline]
+    fn give_with_wire_versions(
+        &mut self,
+        op: DiskOp,
+        wire_versions: Option<SuperblockWireVersions>,
+    ) -> Option<bool> {
+        let _ = wire_versions;
+        self.give(op)
+    }
 }
 
 /// Side-effect callbacks invoked in exact shipped protocol order by
@@ -7079,6 +7153,32 @@ impl DriverState {
         self.sync_peer_versions_from(replica, &versions);
     }
 
+    /// Reads the peer links' negotiated protocol versions and optional hello
+    /// [`PeerWireCaps`], forwarding caps into two-phase rolling-upgrade
+    /// tracking and emitting any Phase 2 superblock [`Output::Disk`] into `out`.
+    fn sync_peer_versions_and_caps<L: PeerLinks + ?Sized>(
+        &mut self,
+        replica: &mut Replica,
+        links: &L,
+        out: &mut Vec<Output>,
+    ) {
+        self.sync_peer_versions(replica, links);
+        let me = replica.config().replica;
+        let mut nodes = [NO_NODE; MAX_REPLICAS as usize];
+        let mut count = 0usize;
+        for m in replica.member_list().iter() {
+            if m.node != me && count < nodes.len() {
+                nodes[count] = m.node;
+                count += 1;
+            }
+        }
+        for &node in &nodes[..count] {
+            if let Some(caps) = links.peer_wire_caps(node) {
+                let _ = replica.observe_peer_wire_caps_with_output(node, caps, out);
+            }
+        }
+    }
+
     /// Runs the pre-receive version and transfer-store hooks for one inbound
     /// peer message.
     fn prepare_peer_message(
@@ -7254,7 +7354,13 @@ impl DriverState {
                         }
                         _ => None,
                     };
-                    if let Some(woke) = disk.give(op) {
+                    let staged_wv =
+                        if matches!(op, DiskOp::Superblock(_) | DiskOp::SuperblockWithArea(_, _)) {
+                            replica.take_staged_wire_versions()
+                        } else {
+                            None
+                        };
+                    if let Some(woke) = disk.give_with_wire_versions(op, staged_wv) {
                         self.pending_disk_areas.push_back(area_epoch);
                         sink.on_disk_given(woke);
                     }
@@ -7723,6 +7829,15 @@ impl MemberDiskSink for DiskQueueSink<'_> {
     #[inline]
     fn give(&mut self, op: DiskOp) -> Option<bool> {
         self.0.give(op)
+    }
+
+    #[inline]
+    fn give_with_wire_versions(
+        &mut self,
+        op: DiskOp,
+        wire_versions: Option<SuperblockWireVersions>,
+    ) -> Option<bool> {
+        self.0.give_with_wire_versions(op, wire_versions)
     }
 }
 
@@ -8226,6 +8341,18 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
                 return None;
             }
         };
+        if let Err(e) =
+            replica.boot_rolling_upgrade(start.wire_versions, start.stored_wire_versions)
+        {
+            let _ = start.ready.send(Err(RuntimeError::Config(format!(
+                "partition {}: {e}",
+                self.id
+            ))));
+            return None;
+        }
+        if start.wire_versions != Versions::KNOWN || start.stored_wire_versions.is_some() {
+            self.links.set_local_wire_caps(Some(replica.wire_caps()));
+        }
         replica.set_wall(start.wall_ms);
         let base = replica.base();
         let committed_boundaries = replica.committed_boundaries();
@@ -9844,7 +9971,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     /// changes to [`Replica::set_peer_version`].
     fn sync_peer_versions(&mut self) {
         self.driver
-            .sync_peer_versions(&mut self.replica, &*self.links);
+            .sync_peer_versions_and_caps(&mut self.replica, &*self.links, &mut self.out);
     }
 
     fn sync_incarnations(&mut self) {
@@ -9891,8 +10018,13 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             worked |= tables.before_group(self.member.engine_mut());
         }
         while let Some((done, _)) = self.dones.pop_front() {
+            let prev_active_wv = self.replica.active_wire_ver();
             self.driver.note_disk_done(&done);
             self.replica.disk_done(now, done, &mut self.out);
+            if self.replica.active_wire_ver() != prev_active_wv {
+                self.links
+                    .set_local_wire_caps(Some(self.replica.wire_caps()));
+            }
             self.after();
             worked = true;
         }
@@ -12962,10 +13094,13 @@ impl<A: App> GroupControl<A> {
         let follower_inbox = self.follower_for(partition).clone();
         let (ready_tx, ready_rx) = std_mpsc::sync_channel(1);
         let (go_tx, go_rx) = std_mpsc::sync_channel(1);
+        let stored_wire_versions = store.stored_wire_versions();
         let payload = StartPayload {
             rc,
             boot,
             boot_incarnations,
+            wire_versions: self.group.wire_versions,
+            stored_wire_versions,
             started,
             wall_ms,
             default_promise: self.group.default_promise,
@@ -15853,6 +15988,8 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         let tick_every = (rc.heartbeat.min(rc.request_timeout) / 4).max(MIN_TICK);
         let started = clock.now();
         let wall_ms = clock.wall().max(swept).0 / 1_000_000;
+        let stored_wire_versions = store.stored_wire_versions();
+        let wire_versions = eff_group.wire_versions;
         let default_promise = group.default_promise;
         let open = store.opener(dirs.log.clone(), &tally);
         let engine_cfg = EngineConfig {
@@ -15897,6 +16034,14 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                             .map_err(|e| {
                                 RuntimeError::Config(format!("partition {partition}: {e}"))
                             })?;
+                            replica
+                                .boot_rolling_upgrade(wire_versions, stored_wire_versions)
+                                .map_err(|e| {
+                                    RuntimeError::Config(format!("partition {partition}: {e}"))
+                                })?;
+                            if wire_versions != Versions::KNOWN || stored_wire_versions.is_some() {
+                                links_for_part.set_local_wire_caps(Some(replica.wire_caps()));
+                            }
                             replica.set_wall(wall_ms);
                             let base = replica.base();
                             let committed_boundaries = replica.committed_boundaries();
@@ -16075,6 +16220,12 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 let mut replica =
                     Replica::new_with_incarnations(rc, boot, &boot_incarnations, started, &mut out)
                         .map_err(|e| RuntimeError::Config(format!("partition {partition}: {e}")))?;
+                replica
+                    .boot_rolling_upgrade(wire_versions, stored_wire_versions)
+                    .map_err(|e| RuntimeError::Config(format!("partition {partition}: {e}")))?;
+                if wire_versions != Versions::KNOWN || stored_wire_versions.is_some() {
+                    links.set_local_wire_caps(Some(replica.wire_caps()));
+                }
                 replica.set_wall(wall_ms);
                 let base = replica.base();
                 let committed_boundaries = replica.committed_boundaries();

@@ -1024,6 +1024,14 @@ impl PeerLinks for TlsLinks {
         self.links.peer_count()
     }
 
+    fn set_local_wire_caps(&self, caps: Option<zr_runtime::PeerWireCaps>) {
+        self.links.set_local_wire_caps(caps);
+    }
+
+    fn peer_wire_caps(&self, node: u16) -> Option<zr_runtime::PeerWireCaps> {
+        self.links.peer_wire_caps(node)
+    }
+
     fn stop(&self) {
         self.links.stop();
     }

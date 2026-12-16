@@ -2927,6 +2927,21 @@ impl SegmentStore {
         self.superblock.state()
     }
 
+    /// Explicitly persisted `ZRWV` wire-protocol version bounds in the
+    /// superblock, or `None` when none has been written yet.
+    pub fn stored_wire_versions(&self) -> Option<zr_wal::SuperblockWireVersions> {
+        self.superblock.stored_wire_versions()
+    }
+
+    /// Stages updated wire-protocol version bounds for the next superblock
+    /// write.
+    pub fn set_wire_versions(
+        &mut self,
+        versions: zr_wal::SuperblockWireVersions,
+    ) -> Result<(), LogError> {
+        self.superblock.set_wire_versions(versions)
+    }
+
     /// What only this kind of store counts.
     pub fn counters(&self) -> &SegmentCounters {
         &self.disk.counters

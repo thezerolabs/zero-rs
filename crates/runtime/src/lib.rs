@@ -297,6 +297,8 @@ pub use zr_blob::{
     DEFAULT_BLOB_EVICT_TARGET_PCT, DEFAULT_BLOB_SHED_PCT, DEFAULT_BLOB_WARN_PCT,
     EvictableBlobCache, WatermarkedBlobStore, on_disk_blob_bytes,
 };
+#[doc(hidden)]
+pub use zr_cluster::PeerWireCaps;
 pub use zr_cluster::{
     AddressUse, AreaMark, ChangeAccepted, ChangeError, ClusterWriteFence, Config as ReplicaConfig,
     DEFAULT_CHANGE_HOLD, DEFAULT_FROZEN_RETRY_AFTER_MS, DEFAULT_INCARNATION_AUTO_WINDOW_MS,
