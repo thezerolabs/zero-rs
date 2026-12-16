@@ -1135,6 +1135,7 @@ fn serve(s: &mut Server) -> (Vec<u8>, Tail) {
                 }
                 Kind::Unsubscribe => s.reply(request, Reply::Unsubscribed),
                 Kind::WaitDurable | Kind::Boundaries => unreachable!("not sent over HTTP"),
+                _ => unreachable!("not sent over HTTP"),
             }
         }
         for (request, data) in stored {

@@ -88,6 +88,7 @@ impl Backend for Port {
             },
             Kind::Unsubscribe => self.0.unsubscribe(conn, request, key),
             Kind::WaitDurable | Kind::Boundaries => Err(bad(CodecError::unsupported())),
+            _ => Err(bad(CodecError::unsupported())),
         }
     }
 

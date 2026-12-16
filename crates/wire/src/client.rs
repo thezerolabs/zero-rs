@@ -160,6 +160,7 @@ impl ClientEvent {
 /// Why the client side could not do what was asked, or why the connection
 /// is over.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ClientError {
     /// The request does not fit a frame the server accepts. Nothing was
     /// queued and the connection is as it was.

@@ -14,6 +14,7 @@ pub type RequestId = u64;
 /// What a message asks for.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
+#[non_exhaustive]
 pub enum Kind {
     /// Change state. The outcome is written to the log before it is
     /// acknowledged.
@@ -461,6 +462,7 @@ pub struct Promised {
 
 /// The outcome of a request, or one item of a subscription.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Reply {
     /// The command was accepted and its facts are durable.
     Accepted {

@@ -7,6 +7,7 @@ use zr_engine::EngineError;
 
 /// Why a runtime could not start.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum RuntimeError {
     /// A setting makes no sense.
     Config(String),

@@ -141,6 +141,7 @@ fn clone_store_error(err: &StoreError) -> StoreError {
         StoreError::Invalid(s) => StoreError::Invalid(s.clone()),
         StoreError::Full(s) => StoreError::Full(s.clone()),
         StoreError::NotHeld(p) => StoreError::NotHeld(*p),
+        other => StoreError::Invalid(other.to_string()),
     }
 }
 

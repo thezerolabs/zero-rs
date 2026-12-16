@@ -420,6 +420,7 @@ impl WalObserver for RecordingObserver {
                     .push((partition, missed_from_cursor, current_cursor));
             }
             ObserverEvent::ResyncRequired { .. } => {}
+            _ => {}
         }
     }
 }

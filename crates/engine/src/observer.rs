@@ -150,6 +150,7 @@ impl CommittedDelta {
     clippy::large_enum_variant,
     reason = "Delta is the hot-path variant; boxing would heap-allocate on every committed WAL record"
 )]
+#[non_exhaustive]
 pub enum ObserverEvent {
     /// A committed plaintext delta in ascending per-partition cursor order.
     Delta(CommittedDelta),

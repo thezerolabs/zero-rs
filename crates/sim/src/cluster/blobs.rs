@@ -2031,6 +2031,7 @@ fn store_refusal(error: StoreError) -> Refusal {
             RefusalCode::Unavailable,
             format!("partition {p} is not held on this node"),
         ),
+        other => Refusal::new(RefusalCode::Internal, other.to_string()),
     }
 }
 

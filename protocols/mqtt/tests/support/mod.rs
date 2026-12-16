@@ -192,6 +192,7 @@ impl Harness {
                     Kind::Unsubscribe => Reply::Unsubscribed,
                     Kind::WaitDurable | Kind::Boundaries => refused(RefusalCode::Unsupported),
                     Kind::Query => refused(RefusalCode::Unsupported),
+                    _ => refused(RefusalCode::Unsupported),
                 };
                 self.deliver(message.request, reply);
                 answered.push(message);

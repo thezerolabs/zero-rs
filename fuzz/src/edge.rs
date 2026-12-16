@@ -279,6 +279,7 @@ impl Waiting {
                         }
                         Kind::Unsubscribe => Reply::Unsubscribed,
                         Kind::WaitDurable | Kind::Boundaries => Reply::Refused(refusal(input)),
+                        _ => Reply::Refused(refusal(input)),
                     }
                 };
                 if kind == Kind::Unsubscribe {
@@ -1338,6 +1339,7 @@ pub fn write_answer(script: &mut Script, kind: Option<Kind>, body: &[u8]) {
         }
         Some(Kind::Signal | Kind::Unsubscribe) => {}
         Some(Kind::WaitDurable | Kind::Boundaries) => unreachable!("never sent here"),
+        Some(_) => unreachable!("never sent here"),
         None if body.is_empty() => {
             script.u64(0x1111);
         }

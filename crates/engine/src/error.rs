@@ -12,6 +12,7 @@ pub const POISONED: &str =
 /// An error that stops an engine from starting, or a follower from
 /// following.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum EngineError {
     /// The log failed.
     Log(LogError),

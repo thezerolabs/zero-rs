@@ -338,6 +338,7 @@ fn answer(h: &mut Harness, message: &Message, rng: &mut Rng) {
         Kind::Unsubscribe => Reply::Unsubscribed,
         Kind::WaitDurable | Kind::Boundaries => panic!("a {:?} from MQTT", message.kind),
         Kind::Query => panic!("a query from MQTT"),
+        _ => panic!("a {:?} from MQTT", message.kind),
     };
     let subscription = message.kind == Kind::Subscribe && matches!(reply, Reply::Subscribed { .. });
     h.deliver(message.request, reply);

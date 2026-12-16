@@ -585,6 +585,7 @@ impl std::error::Error for CodecError {}
 
 /// An error from a log backend.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum LogError {
     /// The operating system reported an error. After a failed write or sync
     /// the log refuses all further appends.
@@ -644,6 +645,7 @@ impl From<std::io::Error> for LogError {
 
 /// An error from a snapshot, view or blob store.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum StoreError {
     /// The operating system reported an error.
     Io(std::io::Error),

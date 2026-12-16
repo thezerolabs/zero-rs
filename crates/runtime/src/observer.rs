@@ -116,6 +116,7 @@ impl Default for ObserverConfig {
 
 /// Result of one non-blocking [`ObserverCatchUpDriver::step`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ObserverStepOutcome {
     /// No live events queued and no catch-up range in progress.
     Idle,
@@ -419,6 +420,7 @@ impl ObserverCatchUpDriver {
                     }));
                 }
                 Some(ObserverEvent::ResyncRequired { .. }) => {}
+                Some(other) => self.downstream.on_event(other),
             }
         }
     }
@@ -772,6 +774,7 @@ mod tests {
                         .push((partition, missed_from_cursor, current_cursor));
                 }
                 ObserverEvent::ResyncRequired { .. } => {}
+                _ => {}
             }
         }
     }

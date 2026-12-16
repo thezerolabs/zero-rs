@@ -1787,6 +1787,10 @@ impl WireCarrier {
                 self.release();
                 true
             }
+            _ => {
+                self.release();
+                true
+            }
         }
     }
 

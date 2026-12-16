@@ -104,6 +104,7 @@ pub fn write_message(script: &mut Script, message: &Message) {
             Kind::Subscribe => 3,
             Kind::Unsubscribe => 4,
             Kind::WaitDurable | Kind::Boundaries => unreachable!("never sent here"),
+            _ => unreachable!("never sent here"),
         })
         .u64(message.request)
         .piece(&message.name)
