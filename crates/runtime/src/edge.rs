@@ -593,6 +593,9 @@ pub struct Origin {
     pub principal: SmallBytes,
     /// The tenant. Empty when unknown.
     pub tenant: SmallBytes,
+    /// Optional server-assigned priority admission class overriding
+    /// tenant-prefix heuristics without altering `tenant`.
+    pub admission: Option<crate::AdmissionClass>,
 }
 
 impl Origin {
@@ -606,6 +609,7 @@ impl Origin {
             key: key.into(),
             principal: principal.into(),
             tenant: tenant.into(),
+            admission: None,
         }
     }
 
@@ -615,7 +619,15 @@ impl Origin {
             key: key.into(),
             principal: SmallBytes::new(),
             tenant: SmallBytes::new(),
+            admission: None,
         }
+    }
+
+    /// Sets an explicit server-side [`crate::AdmissionClass`] for partition
+    /// priority admission without altering `tenant`.
+    pub fn with_admission(mut self, class: crate::AdmissionClass) -> Origin {
+        self.admission = Some(class);
+        self
     }
 }
 
@@ -1208,6 +1220,7 @@ impl<A: App> EdgePort<A> {
             key,
             principal,
             tenant,
+            admission,
         } = from;
         let partition = self.shared.route_local(&key)?;
         let slot = self.admit(partition, &tenant)?;
@@ -1220,7 +1233,7 @@ impl<A: App> EdgePort<A> {
             key,
             principal,
             tenant,
-            meta: CommandMeta::with_causal(idem, promise, causal),
+            meta: CommandMeta::with_causal_and_admission(idem, promise, causal, admission),
             command,
         };
         self.send((conn, request), partition, slot, waiting, message)
@@ -1273,6 +1286,7 @@ impl<A: App> EdgePort<A> {
             key,
             principal,
             tenant,
+            admission,
         } = from;
         let partition = self.shared.route_local(&key)?;
         let slot = self.admit(partition, &tenant)?;
@@ -1282,7 +1296,7 @@ impl<A: App> EdgePort<A> {
             key,
             principal,
             tenant,
-            meta: QueryMeta::new(after, after_incarnation, promise),
+            meta: QueryMeta::new_with_admission(after, after_incarnation, promise, admission),
             query,
         };
         self.send((conn, request), partition, slot, waiting, message)
@@ -3595,6 +3609,7 @@ mod tests {
             key: key.into(),
             principal: SmallBytes::new(),
             tenant: tenant.into(),
+            admission: None,
         }
     }
 

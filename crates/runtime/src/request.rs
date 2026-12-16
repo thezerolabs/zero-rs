@@ -9,6 +9,7 @@ use zr_core::{App, IdemKey, Lsn, Mark, Nanos, Promise, Refusal, RefusalCode};
 use zr_engine::Outcome;
 use zr_wal::CausalEnvelope;
 
+use crate::priority_admission::AdmissionClass;
 use crate::slot::{Abandoned, SlotTx};
 use crate::stream::StreamTx;
 
@@ -190,23 +191,44 @@ enum CommandTag {
     IdemReplicated = 5,
 }
 
-/// Optional idempotency key, optional command promise, and optional boxed
-/// [`CausalEnvelope`], packed into the 15 padding bytes ahead of `idem: u128`
-/// to keep the exact same 32-byte size and alignment as `Option<IdemKey>`.
+#[inline]
+const fn pack_admission(admission: Option<AdmissionClass>) -> u8 {
+    match admission {
+        None => 0,
+        Some(AdmissionClass::Online) => 1,
+        Some(AdmissionClass::BackgroundCatchUp) => 2,
+    }
+}
+
+#[inline]
+const fn unpack_admission(packed: u8) -> Option<AdmissionClass> {
+    match packed {
+        1 => Some(AdmissionClass::Online),
+        2 => Some(AdmissionClass::BackgroundCatchUp),
+        _ => None,
+    }
+}
+
+/// Optional idempotency key, optional command promise, optional admission
+/// class, and optional boxed [`CausalEnvelope`], packed into the 15 padding
+/// bytes ahead of `idem: u128` to keep the exact same 32-byte size and
+/// alignment as `Option<IdemKey>`.
 #[derive(Clone)]
 #[repr(C)]
 pub(crate) struct CommandMeta {
     tag: CommandTag,
+    admission: u8,
     causal: Option<Box<CausalEnvelope>>,
     idem: u128,
 }
 
 impl CommandMeta {
     #[inline]
-    pub(crate) fn with_causal(
+    pub(crate) fn with_causal_and_admission(
         idem: Option<IdemKey>,
         promise: Option<Promise>,
         causal: Option<CausalEnvelope>,
+        admission: Option<AdmissionClass>,
     ) -> CommandMeta {
         let (has_idem, raw) = match idem {
             Some(key) => (true, key.0),
@@ -222,6 +244,7 @@ impl CommandMeta {
         };
         CommandMeta {
             tag,
+            admission: pack_admission(admission),
             causal: causal.map(Box::new),
             idem: raw,
         }
@@ -230,6 +253,11 @@ impl CommandMeta {
     #[inline]
     pub(crate) fn causal_namespace(&self) -> Option<NamespaceId> {
         self.causal.as_deref().map(|env| env.namespace_id)
+    }
+
+    #[inline]
+    pub(crate) fn admission(&self) -> Option<AdmissionClass> {
+        unpack_admission(self.admission)
     }
 
     #[inline]
@@ -277,14 +305,16 @@ pub(crate) struct QueryMeta {
     lsn: u64,
     incarnation: u32,
     tag: QueryTag,
+    admission: u8,
 }
 
 impl QueryMeta {
     #[inline]
-    pub(crate) fn new(
+    pub(crate) fn new_with_admission(
         after: Option<Lsn>,
         after_incarnation: Option<u32>,
         promise: Option<Promise>,
+        admission: Option<AdmissionClass>,
     ) -> QueryMeta {
         let tag = match (after.is_some(), after_incarnation.is_some(), promise) {
             (false, false, None) => QueryTag::NoneDefault,
@@ -304,7 +334,13 @@ impl QueryMeta {
             lsn: after.map_or(0, |l| l.0),
             incarnation: after_incarnation.unwrap_or(0),
             tag,
+            admission: pack_admission(admission),
         }
+    }
+
+    #[inline]
+    pub(crate) fn admission(&self) -> Option<AdmissionClass> {
+        unpack_admission(self.admission)
     }
 
     #[inline]

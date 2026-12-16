@@ -3067,6 +3067,7 @@ mod tests {
             key: b"big".as_slice().into(),
             principal: SmallBytes::new(),
             tenant: tenant.as_bytes().into(),
+            admission: None,
         };
         let put = Command::Put {
             item: b"big".to_vec(),

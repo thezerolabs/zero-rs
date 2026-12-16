@@ -957,6 +957,7 @@ fn decode(src: &Bytes, promised: bool) -> Result<Message, CodecError> {
         principal: Bytes::new(),
         tenant: Bytes::new(),
         early: false,
+        background_catch_up: false,
     })
 }
 
@@ -1465,10 +1466,16 @@ mod tests {
         m.principal = "admin".into();
         m.tenant = "t".into();
         m.early = true;
+        m.background_catch_up = true;
         let mut buf = Vec::new();
         encode_message(&m, &mut buf);
         let got = decode_message(&Bytes::from(buf)).unwrap();
-        assert!(got.principal.is_empty() && got.tenant.is_empty() && !got.early);
+        assert!(
+            got.principal.is_empty()
+                && got.tenant.is_empty()
+                && !got.early
+                && !got.background_catch_up
+        );
     }
 
     #[test]

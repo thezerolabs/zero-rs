@@ -233,6 +233,11 @@ pub struct Message {
     /// True if the message arrived as TLS or QUIC early data, which an
     /// attacker can replay.
     pub early: bool,
+    /// True when a server-side check slot classified this request or session as
+    /// background catch-up traffic for partition priority admission, without
+    /// altering `tenant`. Cleared by the gateway before running check slots and
+    /// never decoded from the wire.
+    pub background_catch_up: bool,
 }
 
 impl Message {
@@ -253,6 +258,7 @@ impl Message {
             principal: Bytes::new(),
             tenant: Bytes::new(),
             early: false,
+            background_catch_up: false,
         }
     }
 
@@ -340,6 +346,13 @@ impl Message {
     /// Sets the idempotency key.
     pub fn with_idem(mut self, idem: IdemKey) -> Message {
         self.idem = Some(idem);
+        self
+    }
+
+    /// Marks whether a server-side check classified this message as background
+    /// catch-up traffic.
+    pub fn with_background_catch_up(mut self, catch_up: bool) -> Message {
+        self.background_catch_up = catch_up;
         self
     }
 
