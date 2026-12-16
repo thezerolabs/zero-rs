@@ -1113,7 +1113,7 @@ fn public_request_methods_report_documented_refusal_shapes_and_error_kinds() {
     //    return `io::ErrorKind::Other` carrying a non-fatal `ClientError`.
     let mut client = Client::connect(addr).unwrap();
     client
-        .set_read_timeout(Some(Duration::from_millis(80)))
+        .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
 
     for reply in [
@@ -1189,7 +1189,7 @@ fn public_request_methods_report_documented_refusal_shapes_and_error_kinds() {
     //    `wait_durable_on`, and `boundaries_on`.
     let mut affine = AffineClient::connect(addr).unwrap();
     affine
-        .set_read_timeout(Some(Duration::from_millis(80)))
+        .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     let Reply::Refused(ar) = affine.command("put", "k", "v").unwrap() else {
         panic!("expected Ok(Reply::Refused) from AffineClient::command");

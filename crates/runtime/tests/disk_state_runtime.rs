@@ -1206,8 +1206,13 @@ fn run_files(root: &Arc<dyn zr_io::Dir>, partition: PartitionId) -> BTreeSet<u64
 }
 
 fn settled(rt: &Runtime<Shelf>, partition: PartitionId) -> bool {
-    rt.disk_store_health(partition)
-        .is_some_and(|h| h.sealed_frontier > 0 && h.frozen_tables == 0 && h.runs_owed == 0)
+    rt.health()
+        .follower_lag
+        .iter()
+        .all(|f| f.partition != partition || f.records == 0)
+        && rt
+            .disk_store_health(partition)
+            .is_some_and(|h| h.sealed_frontier > 0 && h.frozen_tables == 0 && h.runs_owed == 0)
 }
 
 /// Reads every key back through each partition's reader view and through queries, and
@@ -1309,6 +1314,12 @@ fn partitions_sharing_the_cache_read_their_own_blocks() {
                 last = lsn;
             }
         }
+        let _ = rt
+            .handle()
+            .reader(partition)
+            .expect("reader")
+            .wait(last, WAIT_TIMEOUT)
+            .expect("view");
         wait_until("the partition flushes, merges and settles", || {
             settled(&rt, partition)
         });
