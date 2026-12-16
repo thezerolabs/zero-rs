@@ -85,10 +85,13 @@ const DEFAULT_FANOUT_ITEMS: usize = 20;
 /// Warm-up items per tier in the `subscribers` socket run.
 const FANOUT_WARMUP_ITEMS: usize = 3;
 
+/// Default simultaneous due timers armed at `t_0` in `timer-storm`.
+pub const DEFAULT_STORM_TIMERS: usize = 50_000;
+
 /// Usage text printed for `zr-bench scoped --help`.
 pub const USAGE: &str = "\
 usage: zr-bench scoped [OPTIONS]
-  --case NAME        all | partition | publish | catchup | archive | erasure | admit | subscribers | observer | drr
+  --case NAME        all | partition | publish | catchup | archive | erasure | admit | subscribers | observer | drr | timer-storm
                      (default all)
   --seconds N        measured duration per timed case in seconds (default 1.0, 0.05..=60.0)
   --partitions N     partition count for partition-rule comparison (default 4, 1..=64)
@@ -117,6 +120,8 @@ pub enum ScopedCase {
     Observer,
     /// `Runtime` 50-quiet-tenant vs 1-noisy-flood `p50`/`p99` with DRR off vs DRR on.
     Drr,
+    /// `Runtime` live OLTP command `p50`/`p99` during a 50,000-timer simultaneous `t_0` storm.
+    TimerStorm,
 }
 
 impl ScopedCase {
@@ -132,8 +137,9 @@ impl ScopedCase {
             "subscribers" => Ok(ScopedCase::Subscribers),
             "observer" => Ok(ScopedCase::Observer),
             "drr" => Ok(ScopedCase::Drr),
+            "timer-storm" => Ok(ScopedCase::TimerStorm),
             other => Err(format!(
-                "unknown --case {other:?}; expected all|partition|publish|catchup|archive|erasure|admit|subscribers|observer|drr"
+                "unknown --case {other:?}; expected all|partition|publish|catchup|archive|erasure|admit|subscribers|observer|drr|timer-storm"
             )),
         }
     }
@@ -273,6 +279,7 @@ where
             );
             println!("{}", bench_observer(duration));
             println!("{}", bench_drr(duration));
+            println!("{}", bench_timer_storm(DEFAULT_STORM_TIMERS));
         }
         ScopedCase::Partition => println!("{}", bench_partition(duration, opts.partitions)),
         ScopedCase::Publish => println!("{}", bench_publish(duration, alloc)),
@@ -288,6 +295,7 @@ where
         }
         ScopedCase::Observer => println!("{}", bench_observer(duration)),
         ScopedCase::Drr => println!("{}", bench_drr(duration)),
+        ScopedCase::TimerStorm => println!("{}", bench_timer_storm(DEFAULT_STORM_TIMERS)),
     }
     0
 }
@@ -2631,6 +2639,350 @@ pub fn bench_drr(duration: Duration) -> DrrReport {
     DrrReport { rows }
 }
 
+// ---------------------------------------------------------------------------
+// Case 10: Runtime OLTP latency during a 50,000-timer simultaneous t_0 storm
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+enum StormBenchCmd {
+    ProbeNow,
+    ArmBatch {
+        first_id: u64,
+        count: u32,
+        due: Timestamp,
+    },
+    TimerFired(u64),
+    OltpWrite(u64),
+}
+
+#[derive(Clone, Debug)]
+enum StormBenchFact {
+    Noop,
+    ArmedBatch {
+        first_id: u64,
+        count: u32,
+        due: Timestamp,
+    },
+    TimerFired(u64),
+    OltpWrite(u64),
+}
+
+struct StormBenchState {
+    fire_counts: Vec<u8>,
+    fired_total: u64,
+    duplicate_fires: u64,
+    oltp_total: u64,
+}
+
+#[derive(Clone)]
+struct StormBenchApp {
+    total_timers: usize,
+}
+
+impl App for StormBenchApp {
+    type State = StormBenchState;
+    type Command = StormBenchCmd;
+    type Fact = StormBenchFact;
+    type Reply = u64;
+    type Query = ();
+    type Answer = (u64, u64, u64);
+    type Rejection = ();
+
+    fn init(&self, _: PartitionId) -> StormBenchState {
+        StormBenchState {
+            fire_counts: vec![0u8; self.total_timers],
+            fired_total: 0,
+            duplicate_fires: 0,
+            oltp_total: 0,
+        }
+    }
+
+    fn decide(
+        &self,
+        _state: &StormBenchState,
+        cmd: &StormBenchCmd,
+        ctx: &DecideCtx<'_>,
+        facts: &mut Vec<StormBenchFact>,
+    ) -> Result<u64, ()> {
+        match *cmd {
+            StormBenchCmd::ProbeNow => {
+                facts.push(StormBenchFact::Noop);
+                Ok(ctx.now.0)
+            }
+            StormBenchCmd::ArmBatch {
+                first_id,
+                count,
+                due,
+            } => {
+                facts.push(StormBenchFact::ArmedBatch {
+                    first_id,
+                    count,
+                    due,
+                });
+                Ok(u64::from(count))
+            }
+            StormBenchCmd::TimerFired(id) => {
+                facts.push(StormBenchFact::TimerFired(id));
+                Ok(id)
+            }
+            StormBenchCmd::OltpWrite(seq) => {
+                facts.push(StormBenchFact::OltpWrite(seq));
+                Ok(seq)
+            }
+        }
+    }
+
+    fn apply(&self, state: &mut StormBenchState, fact: &StormBenchFact, ctx: &mut ApplyCtx<'_>) {
+        match *fact {
+            StormBenchFact::Noop => {}
+            StormBenchFact::ArmedBatch {
+                first_id,
+                count,
+                due,
+            } => {
+                for off in 0..u64::from(count) {
+                    let id = first_id + off;
+                    ctx.timers
+                        .set(Timer::new(id, due, ctx.key.to_vec(), Vec::new()));
+                }
+            }
+            StormBenchFact::TimerFired(id) => {
+                if let Some(slot) = state.fire_counts.get_mut(id as usize) {
+                    *slot = slot.saturating_add(1);
+                    if *slot > 1 {
+                        state.duplicate_fires += 1;
+                    }
+                }
+                state.fired_total += 1;
+            }
+            StormBenchFact::OltpWrite(_) => {
+                state.oltp_total += 1;
+            }
+        }
+    }
+
+    fn on_timer(&self, _state: &StormBenchState, timer: &Timer) -> Option<StormBenchCmd> {
+        Some(StormBenchCmd::TimerFired(timer.id))
+    }
+
+    fn query(&self, state: &StormBenchState, (): &(), _ctx: &QueryCtx<'_>) -> (u64, u64, u64) {
+        (state.fired_total, state.duplicate_fires, state.oltp_total)
+    }
+
+    fn encode_fact(&self, fact: &StormBenchFact, _: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        match *fact {
+            StormBenchFact::Noop => out.push(0),
+            StormBenchFact::ArmedBatch {
+                first_id,
+                count,
+                due,
+            } => {
+                out.push(1);
+                out.extend_from_slice(&first_id.to_le_bytes());
+                out.extend_from_slice(&count.to_le_bytes());
+                out.extend_from_slice(&due.0.to_le_bytes());
+            }
+            StormBenchFact::TimerFired(id) => {
+                out.push(2);
+                out.extend_from_slice(&id.to_le_bytes());
+            }
+            StormBenchFact::OltpWrite(seq) => {
+                out.push(3);
+                out.extend_from_slice(&seq.to_le_bytes());
+            }
+        }
+    }
+
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<StormBenchFact>, CodecError> {
+        let (&tag, rest) = bytes
+            .split_first()
+            .ok_or_else(|| CodecError::new("empty storm fact"))?;
+        match tag {
+            0 => Ok(DecodeOutcome::Value(StormBenchFact::Noop)),
+            1 if rest.len() == 20 => {
+                let first_id = u64::from_le_bytes(rest[0..8].try_into().unwrap());
+                let count = u32::from_le_bytes(rest[8..12].try_into().unwrap());
+                let due = Timestamp(u64::from_le_bytes(rest[12..20].try_into().unwrap()));
+                Ok(DecodeOutcome::Value(StormBenchFact::ArmedBatch {
+                    first_id,
+                    count,
+                    due,
+                }))
+            }
+            2 if rest.len() == 8 => Ok(DecodeOutcome::Value(StormBenchFact::TimerFired(
+                u64::from_le_bytes(rest.try_into().unwrap()),
+            ))),
+            3 if rest.len() == 8 => Ok(DecodeOutcome::Value(StormBenchFact::OltpWrite(
+                u64::from_le_bytes(rest.try_into().unwrap()),
+            ))),
+            _ => Err(CodecError::new("bad storm fact")),
+        }
+    }
+
+    fn encode_reply(&self, reply: &u64, _: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        out.extend_from_slice(&reply.to_le_bytes());
+    }
+
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        _: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<u64>, CodecError> {
+        let raw: [u8; 8] = bytes
+            .try_into()
+            .map_err(|_| CodecError::new("bad storm reply"))?;
+        Ok(DecodeOutcome::Value(u64::from_le_bytes(raw)))
+    }
+}
+
+/// Summary report for `zr-bench scoped --case timer-storm`.
+pub struct TimerStormReport {
+    /// Total simultaneous timers armed at identical `t_0`.
+    pub total_timers: usize,
+    /// Total timers fired across budgeted 200 µs partition ticks.
+    pub fired_timers: u64,
+    /// Number of duplicate timer firings observed (must be `0`).
+    pub duplicate_fires: u64,
+    /// Wall-clock duration from `t_0` until all `total_timers` fired.
+    pub storm_elapsed: Duration,
+    /// Live OLTP commands committed on the same partition during the storm.
+    pub oltp_ops: u64,
+    /// Wall-clock latency histogram of live OLTP commands during the storm.
+    pub oltp_latency: Histogram,
+}
+
+impl TimerStormReport {
+    /// Fired timers per second during the storm drain window.
+    pub fn timers_per_sec(&self) -> f64 {
+        self.fired_timers as f64 / self.storm_elapsed.as_secs_f64().max(1e-9)
+    }
+}
+
+impl fmt::Display for TimerStormReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "[10] timer-storm: Runtime live OLTP latency during {} simultaneous t_0 timers (200 us/tick budget)",
+            self.total_timers
+        )?;
+        writeln!(
+            f,
+            "  storm {:>7.2} ms ({:>8.0} timers/s, {}/{} fired, {} dup)  oltp p50 {:>6.2} us  p99 {:>7.2} us  max {:>8.2} us  ({} oltp ops)",
+            self.storm_elapsed.as_secs_f64() * 1_000.0,
+            self.timers_per_sec(),
+            self.fired_timers,
+            self.total_timers,
+            self.duplicate_fires,
+            us(self.oltp_latency.quantile(0.5)),
+            us(self.oltp_latency.quantile(0.99)),
+            us(self.oltp_latency.max()),
+            self.oltp_ops,
+        )
+    }
+}
+
+/// Arms `total_timers` durable timers all due at identical `t_0` on a single
+/// `Runtime` partition (200 µs/tick monotonic timer budget) and measures real
+/// wall-clock live OLTP command latency (`p50`/`p99`/`max`) while all timers fire.
+pub fn bench_timer_storm(total_timers: usize) -> TimerStormReport {
+    let total_timers = total_timers.max(64);
+    let rt = Runtime::builder(StormBenchApp { total_timers })
+        .partitions(1)
+        .memory()
+        .configure(|c| {
+            c.engine.max_timers = total_timers + 4_096;
+        })
+        .start()
+        .expect("start timer-storm runtime");
+    let handle = rt.handle();
+
+    let now_wall_ns = match handle.command("storm-key", StormBenchCmd::ProbeNow).wait() {
+        Outcome::Accepted { reply, .. } => reply,
+        other => panic!("unexpected ProbeNow outcome: {other:?}"),
+    };
+    // Set t_0 120 ms ahead so all batches finish arming before t_0 arrives.
+    let lead = Duration::from_millis(120);
+    let arm_started = Instant::now();
+    let t0 = Timestamp(now_wall_ns.saturating_add(lead.as_nanos() as u64));
+
+    let mut armed = 0usize;
+    while armed < total_timers {
+        let batch = (total_timers - armed).min(500);
+        let out = handle
+            .command(
+                "storm-key",
+                StormBenchCmd::ArmBatch {
+                    first_id: armed as u64,
+                    count: batch as u32,
+                    due: t0,
+                },
+            )
+            .wait();
+        assert!(matches!(out, Outcome::Accepted { .. }));
+        armed += batch;
+    }
+
+    if let Some(rem) = lead.checked_sub(arm_started.elapsed()) {
+        thread::sleep(rem);
+    }
+
+    let storm_start = Instant::now();
+    let mut oltp_hist = Histogram::new();
+    let mut oltp_ops = 0u64;
+    let mut fired_timers;
+    let mut duplicate_fires;
+
+    loop {
+        for _ in 0..8 {
+            oltp_ops += 1;
+            let t_cmd = Instant::now();
+            let out = handle
+                .command("oltp-live", StormBenchCmd::OltpWrite(oltp_ops))
+                .wait();
+            let dt_ns = t_cmd.elapsed().as_nanos() as u64;
+            assert!(matches!(out, Outcome::Accepted { .. }));
+            oltp_hist.record(dt_ns);
+        }
+        match handle.query("storm-key", ()).wait() {
+            Outcome::Answer {
+                answer: (fired, dups, _),
+                ..
+            } => {
+                fired_timers = fired;
+                duplicate_fires = dups;
+                if fired_timers as usize >= total_timers {
+                    break;
+                }
+            }
+            other => panic!("unexpected storm query outcome: {other:?}"),
+        }
+        assert!(
+            storm_start.elapsed() < Duration::from_secs(30),
+            "timed out draining {} timers (fired={fired_timers})",
+            total_timers
+        );
+    }
+    let storm_elapsed = storm_start.elapsed();
+    assert_eq!(fired_timers as usize, total_timers);
+    assert_eq!(duplicate_fires, 0);
+
+    drop(handle);
+    rt.shutdown();
+
+    TimerStormReport {
+        total_timers,
+        fired_timers,
+        duplicate_fires,
+        storm_elapsed,
+        oltp_ops,
+        oltp_latency: oltp_hist,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2733,5 +3085,10 @@ mod tests {
                 .all(|r| r.quiet_accepted >= 50 && r.quiet_refused == 0)
         );
         assert!(drr.rows[1].noisy_refused > 0);
+
+        let storm = bench_timer_storm(2_000);
+        assert_eq!(storm.fired_timers, 2_000);
+        assert_eq!(storm.duplicate_fires, 0);
+        assert!(storm.oltp_ops > 0);
     }
 }
