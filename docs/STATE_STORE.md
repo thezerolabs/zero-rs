@@ -159,10 +159,14 @@ node-local `device` record file (never shared in seals):
   100k–400k reads/s, **E**), checkpoints, restarts, catch-ups, and view-change
   standby catch-up (path 9).
 
-All targets and estimates are validated by comparative benchmarks against
-`redb` (a copy-on-write B+ tree) on the same hardware at state sizes 1×, 10×,
-and 100× the cache, covering log sync p99 under merges, cold reads/scans, merge
-CPU budget, and cold-vs-warm `apply`.
+Correctness of `DiskStore` point reads, absent-key lookups, ordered range
+scans, and crash/reopen recovery is currently checked by seeded differential
+tests against the in-tree `RefStore` oracle (`crates/state/tests/state_store_diff.rs`).
+Comparative differential testing and dedicated-hardware benchmarks against
+`redb` (a copy-on-write B+ tree) at state sizes 1×, 10×, and 100× the cache
+(covering log sync p99 under merges, cold reads/scans, merge CPU budget, and
+cold-vs-warm `apply`) have not yet been run and are tracked as uninstrumented
+follow-up work in issue #517 (see [BENCHMARKS.md](BENCHMARKS.md)).
 
 ## 2. Storage structure and on-disk layout
 

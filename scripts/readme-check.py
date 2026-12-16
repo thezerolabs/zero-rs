@@ -320,6 +320,24 @@ def durable_row_problems(text):
     return found
 
 
+def state_store_problems(root):
+    st_path = os.path.join(root, "docs", "STATE_STORE.md")
+    if not os.path.isfile(st_path):
+        return []
+    st_text = open(st_path, encoding="utf-8").read()
+    found = []
+    if re.search(r"validated by comparative benchmarks against\s+`?redb`?", st_text):
+        lock_path = os.path.join(root, "Cargo.lock")
+        has_redb = os.path.isfile(lock_path) and 'name = "redb"' in open(
+            lock_path, encoding="utf-8"
+        ).read()
+        if not has_redb:
+            found.append(
+                "docs/STATE_STORE.md claims comparative benchmarks against `redb` without `redb` in Cargo.lock"
+            )
+    return found
+
+
 def problems(root, require_fresh_bench=False):
     version = workspace_version(root)
     major, minor = version.split(".")[:2]
@@ -349,6 +367,7 @@ def problems(root, require_fresh_bench=False):
     found.extend(architecture_problems(root))
     found.extend(formats_problems(root))
     found.extend(guarantees_problems(root))
+    found.extend(state_store_problems(root))
     return found
 
 
@@ -431,6 +450,14 @@ def self_test():
             "- **R4 (adoption).** Defined.\n- **R8 (views).** Defined.\n"
         )
         assert guarantees_problems(tmp) == [], f"expected clean guarantees_problems, got {guarantees_problems(tmp)}"
+        open(os.path.join(tmp, "docs", "STATE_STORE.md"), "w", encoding="utf-8").write(
+            "All targets and estimates are validated by comparative benchmarks against `redb`.\n"
+        )
+        assert any("redb" in e for e in state_store_problems(tmp)), f"got {state_store_problems(tmp)}"
+        open(os.path.join(tmp, "docs", "STATE_STORE.md"), "w", encoding="utf-8").write(
+            "Comparative benchmarks against `redb` have not yet been run (#517).\n"
+        )
+        assert state_store_problems(tmp) == []
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return 0

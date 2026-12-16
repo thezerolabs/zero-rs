@@ -446,7 +446,7 @@ instruments before reference 0.3.0 speed or scaling claims can be made:
   snapshots-on vs snapshots-off RSS, RSA-2048 handshakes, keyed-hash
   micro-benchmark (`hash64` vs `siphash13`/`siphash24_128`), `log_writes_in_flight > 1`
   and single-node segment reuse flags, 10×-cache partition-state restart and
-  `redb` comparison, 100-kill failover / promotion / quorum-read / 100k–1M-batch
+  `redb` comparison (#517), 100-kill failover / promotion / quorum-read / 100k–1M-batch
   seek harnesses, 100 B / 1 KiB `--idem on`, and 30-minute soak runs.
 
 ### Reproducing
