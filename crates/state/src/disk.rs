@@ -3817,12 +3817,18 @@ impl DiskStore {
             false
         };
 
+        let align = file.write_unit().max(self.dir.write_unit()).max(1);
         let mut off = 0usize;
+        let mut last_good_end = 0usize;
         let mut replayed_any = false;
         while off < bytes.len() {
+            while off < bytes.len() && bytes[off] == 0 {
+                off += 1;
+            }
+            if off >= bytes.len() {
+                break;
+            }
             if off + JNL_HEADER_LEN > bytes.len() {
-                file.set_len(off as u64)?;
-                file.sync()?;
                 break;
             }
             let magic_ok = bytes[off..off + 4] == JNL_BATCH_MAGIC;
@@ -3838,8 +3844,6 @@ impl DiskStore {
                         reason: format!("corrupt standalone journal header at offset {off}"),
                     });
                 }
-                file.set_len(off as u64)?;
-                file.sync()?;
                 break;
             }
             let lsn = u64::from_le_bytes(bytes[off + 4..off + 12].try_into().expect("8 bytes"));
@@ -3852,8 +3856,6 @@ impl DiskStore {
             let frame_end = match (off + JNL_HEADER_LEN).checked_add(body_len) {
                 Some(end) if end <= bytes.len() => end,
                 _ => {
-                    file.set_len(off as u64)?;
-                    file.sync()?;
                     break;
                 }
             };
@@ -3867,8 +3869,6 @@ impl DiskStore {
                         reason: format!("corrupt standalone journal batch body at LSN {lsn}"),
                     });
                 }
-                file.set_len(off as u64)?;
-                file.sync()?;
                 break;
             }
 
@@ -3995,12 +3995,26 @@ impl DiskStore {
                 replayed_any = true;
             }
             off = frame_end;
+            last_good_end = frame_end;
         }
 
+        let safe_len = last_good_end.div_ceil(align).saturating_mul(align);
+        let tail_clean =
+            bytes.len() == safe_len && bytes[last_good_end..safe_len].iter().all(|&b| b == 0);
+        if !tail_clean {
+            file.set_len(last_good_end as u64)?;
+            if safe_len > last_good_end {
+                let zeros = vec![0u8; safe_len - last_good_end];
+                file.write_at(last_good_end as u64, &zeros)?;
+            }
+            file.sync()?;
+        } else if replayed_any {
+            file.sync()?;
+        }
         if replayed_any {
             self.rebuild_newest_version();
         }
-        self.journal_file = Some((file, off as u64));
+        self.journal_file = Some((file, safe_len as u64));
         Ok(())
     }
 
@@ -4404,11 +4418,18 @@ impl StateStore for DiskStore {
                 self.journal_file = Some(opened);
             }
 
-            let frame_len = self.journal_frame_buf.len() as u64;
-            let write_res = {
+            let (write_res, padded_len) = {
                 let (file, offset) = self.journal_file.as_mut().expect("opened above");
-                let at = *offset;
-                match file.write_at(at, &self.journal_frame_buf) {
+                let align = file.write_unit().max(self.dir.write_unit()).max(1);
+                let rem = self.journal_frame_buf.len() % align;
+                if rem != 0 {
+                    self.journal_frame_buf
+                        .resize(self.journal_frame_buf.len() + (align - rem), 0);
+                }
+                let frame_len = self.journal_frame_buf.len() as u64;
+                let align_u64 = align as u64;
+                let at = (*offset).div_ceil(align_u64).saturating_mul(align_u64);
+                let res = match file.write_at(at, &self.journal_frame_buf) {
                     Ok(()) => match file.sync() {
                         Ok(()) => {
                             *offset = at + frame_len;
@@ -4422,16 +4443,18 @@ impl StateStore for DiskStore {
                     },
                     Err(write_err) => {
                         let _ = file.set_len(at);
+                        let _ = file.sync();
                         Err(write_err)
                     }
-                }
+                };
+                (res, frame_len)
             };
             if let Err(e) = write_res {
                 self.journal_file = None;
                 restore_rollback(self, rollback);
                 return Err(self.latch_fatal(StoreError::Io(e)));
             }
-            self.write_totals.record_store_write(frame_len);
+            self.write_totals.record_store_write(padded_len);
         }
         let _ = self.publish();
         Ok(())

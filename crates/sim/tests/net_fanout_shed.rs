@@ -21,7 +21,10 @@ use zr_base::alloc::Counting;
 use zr_base::{Entropy, SimRng};
 use zr_core::RefusalCode;
 use zr_io::ktls::{TlsBufferSlab, TlsDataPath, TlsSlabConfig, probe_ktls_support};
-use zr_io::uring_buf_ring::{BufRingConfig, ProvidedBufPool, probe_multishot_recv_support};
+use zr_io::uring_buf_ring::{
+    BufRingConfig, MultishotRecvSupport, ProvidedBufPool, UringRecvRing,
+    probe_multishot_recv_support,
+};
 use zr_io::{Clock, SimClock};
 use zr_runtime::{IngressCapConfig, IngressGate, IngressOverloaded, OwnedIngressPermit};
 use zr_server::{
@@ -406,6 +409,10 @@ fn ktls_probe_and_uring_buf_pool_idle_zero_memory_parity() {
         assert_eq!(ktls_probe.data_path, TlsDataPath::SlabPooledFallback);
         assert!(!ktls_probe.is_ktls_available());
         assert!(!uring_probe.is_supported());
+        let Err(err) = UringRecvRing::new(BufRingConfig::new(0, 16, 4096), 16) else {
+            panic!("non-Linux UringRecvRing::new must return Unsupported");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
     }
     #[cfg(target_os = "linux")]
     {
@@ -414,7 +421,20 @@ fn ktls_probe_and_uring_buf_pool_idle_zero_memory_parity() {
         } else {
             assert_eq!(ktls_probe.data_path, TlsDataPath::SlabPooledFallback);
         }
-        let _ = uring_probe.is_supported();
+        match uring_probe {
+            MultishotRecvSupport::Supported => {
+                let ring = UringRecvRing::new(BufRingConfig::new(0, 16, 4096), 16)
+                    .expect("Supported multishot probe must allow UringRecvRing::new");
+                assert_eq!(ring.pool().idle_conn_bytes(), 0);
+            }
+            MultishotRecvSupport::Unsupported { reason } => {
+                assert!(!reason.is_empty());
+                let Err(err) = UringRecvRing::new(BufRingConfig::new(0, 16, 4096), 16) else {
+                    panic!("Unsupported multishot probe must reject UringRecvRing::new");
+                };
+                assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+            }
+        }
     }
 
     // ProvidedBufPool retains 0 bytes per idle connection across lease/reclaim cycles.
@@ -455,4 +475,196 @@ fn ktls_probe_and_uring_buf_pool_idle_zero_memory_parity() {
     assert_eq!(st.misses, 1);
     assert_eq!(st.reuses, 500);
     assert_eq!(st.active_slabs, 1);
+}
+
+#[test]
+fn seeded_fanout_and_ingress_shedder_fault_injection_sweep() {
+    #[derive(Clone, Copy)]
+    enum SinkFault {
+        None,
+        WouldBlock,
+        BrokenPipe,
+        ConnectionReset,
+        TruncatedCap(usize),
+    }
+
+    struct FaultyBufWriter {
+        buf: [u8; 128],
+        len: usize,
+        fault: SinkFault,
+    }
+
+    impl FaultyBufWriter {
+        const fn new(fault: SinkFault) -> Self {
+            Self {
+                buf: [0u8; 128],
+                len: 0,
+                fault,
+            }
+        }
+
+        fn written(&self) -> &[u8] {
+            &self.buf[..self.len]
+        }
+    }
+
+    impl io::Write for FaultyBufWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            match self.fault {
+                SinkFault::WouldBlock => {
+                    return Err(io::Error::new(io::ErrorKind::WouldBlock, "slow subscriber"));
+                }
+                SinkFault::BrokenPipe => {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "peer closed"));
+                }
+                SinkFault::ConnectionReset => {
+                    return Err(io::Error::new(io::ErrorKind::ConnectionReset, "peer reset"));
+                }
+                SinkFault::TruncatedCap(cap) => {
+                    if self.len + data.len() > cap {
+                        let room = cap.saturating_sub(self.len);
+                        self.buf[self.len..self.len + room].copy_from_slice(&data[..room]);
+                        self.len += room;
+                        return Err(io::Error::new(io::ErrorKind::WriteZero, "socket full"));
+                    }
+                }
+                SinkFault::None => {}
+            }
+            let end = self.len + data.len();
+            self.buf[self.len..end].copy_from_slice(data);
+            self.len = end;
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct FaultyXorEncryptor {
+        key: u8,
+        fail: bool,
+    }
+
+    impl ScratchEncryptor for FaultyXorEncryptor {
+        fn encrypt_into(&mut self, plaintext: &[u8], scratch: &mut Vec<u8>) -> io::Result<usize> {
+            // Partially write garbage before failing to verify subsequent healthy
+            // recipients reusing the same slab scratch buffer never observe stale bytes!
+            scratch.extend_from_slice(b"CORRUPT-PARTIAL-RECORD");
+            if self.fail {
+                return Err(io::Error::other("simulated TLS session fault"));
+            }
+            scratch.clear();
+            scratch.push(self.key);
+            for &b in plaintext {
+                scratch.push(b ^ self.key);
+            }
+            Ok(scratch.len())
+        }
+    }
+
+    let payload = r#"{"topic":"orders.book","seq":222,"bid":10125,"ask":10130}"#;
+    let frame = SharedFrame::encode_ws_text(payload);
+
+    for seed in [0x222_153_1u64, 0x222_153_2, 0x222_153_3] {
+        let rng = SimRng::new(seed);
+        const N: usize = 1_000;
+
+        let mut ktls_faulted = vec![false; N];
+        let mut ktls_sinks: Vec<KtlsDirectSink<FaultyBufWriter>> = (0..N)
+            .map(|i| {
+                let roll = rng.next_u64().unwrap() % 20;
+                let fault = match roll {
+                    0 => SinkFault::WouldBlock,
+                    1 => SinkFault::BrokenPipe,
+                    2 => SinkFault::ConnectionReset,
+                    3 => SinkFault::TruncatedCap(frame.len() / 2),
+                    _ => SinkFault::None,
+                };
+                ktls_faulted[i] = !matches!(fault, SinkFault::None);
+                KtlsDirectSink::new(FaultyBufWriter::new(fault))
+            })
+            .collect();
+
+        let ktls_rep = fanout_shared_frame(&frame, &mut ktls_sinks);
+        let expected_ktls_failed = ktls_faulted.iter().filter(|&&f| f).count();
+        assert_eq!(ktls_rep.failed, expected_ktls_failed);
+        assert_eq!(ktls_rep.delivered, N - expected_ktls_failed);
+        for (i, sink) in ktls_sinks.iter().enumerate() {
+            if !ktls_faulted[i] {
+                assert_eq!(decode_single_ws_text(sink.inner().written()), payload);
+            }
+        }
+
+        let slab = TlsBufferSlab::new(TlsSlabConfig::new(4096, 2));
+        let mut scratch = slab.checkout();
+        let mut tls_faulted = vec![false; N];
+        let mut tls_sinks: Vec<ScratchTlsRecipient<FaultyXorEncryptor, FaultyBufWriter>> = (0..N)
+            .map(|i| {
+                let roll = rng.next_u64().unwrap() % 20;
+                let enc_fail = roll == 4;
+                let fault = match roll {
+                    0 => SinkFault::WouldBlock,
+                    1 => SinkFault::BrokenPipe,
+                    2 => SinkFault::TruncatedCap(8),
+                    _ => SinkFault::None,
+                };
+                tls_faulted[i] = enc_fail || !matches!(fault, SinkFault::None);
+                ScratchTlsRecipient::new(
+                    FaultyXorEncryptor {
+                        key: ((i % 251) + 1) as u8,
+                        fail: enc_fail,
+                    },
+                    FaultyBufWriter::new(fault),
+                )
+            })
+            .collect();
+
+        let tls_rep = fanout_shared_frame_with_scratch(&frame, &mut tls_sinks, scratch.buf_mut());
+        let expected_tls_failed = tls_faulted.iter().filter(|&&f| f).count();
+        assert_eq!(tls_rep.failed, expected_tls_failed);
+        assert_eq!(tls_rep.delivered, N - expected_tls_failed);
+        for (i, rec) in tls_sinks.iter().enumerate() {
+            if !tls_faulted[i] {
+                let plain = decrypt_xor_record(rec.writer().written());
+                assert_eq!(decode_single_ws_text(&plain), payload);
+            }
+        }
+        drop(scratch);
+        assert_eq!(slab.stats().idle_conn_bytes, 0);
+
+        // Seeded ingress shedder fault sweep (#154): out-of-order drops + panicking
+        // handlers must never leak permits or exceed MAX_DEPTH.
+        const CAP: usize = 24;
+        let shedder = EdgeIngressShedder::new(IngressCapConfig::new(CAP, 150));
+        let mut active: Vec<OwnedIngressPermit> = Vec::new();
+        for _step in 0..800 {
+            let op = rng.next_u64().unwrap() % 10;
+            if op < 7 {
+                if let Ok(permit) = shedder.admit_owned() {
+                    assert!(shedder.gate().depth() <= CAP);
+                    if (rng.next_u64().unwrap() % 9) == 0 {
+                        // Simulate abrupt handler panic while holding permit.
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                            let _held = permit;
+                            panic!("simulated handler fault");
+                        }));
+                    } else {
+                        active.push(permit);
+                    }
+                }
+            } else if !active.is_empty() {
+                let idx = (rng.next_u64().unwrap() as usize) % active.len();
+                let _dropped = active.swap_remove(idx);
+            }
+        }
+        drop(active);
+        let st = shedder.stats();
+        assert_eq!(
+            st.depth, 0,
+            "seed {seed}: permit leaked across handler faults"
+        );
+        assert!(st.high_water <= CAP);
+        assert_eq!(st.completed_total, st.admitted_total);
+    }
 }

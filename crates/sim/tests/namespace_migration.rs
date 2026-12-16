@@ -2762,3 +2762,301 @@ fn namespace_ownership_and_read_only_fence_survive_crashes_during_and_after_migr
         );
     }
 }
+
+#[test]
+fn seeded_vsr_fence_and_namespace_migration_under_network_and_disk_faults() {
+    use zr_io::Faults;
+    use zr_runtime::migrate_namespace;
+
+    // 1. 3-replica VSR ClusterWorld enforcing `fence_read_only` / `unfence_read_only`
+    //    under seeded network packet loss, duplication, and reordering (`NetFaults`).
+    for seed in [0x222_158_1u64, 0x222_158_2] {
+        let mut cluster_cfg = ClusterConfig::new(seed, 3);
+        cluster_cfg.net = NetFaults {
+            latency: (50_000, 1_500_000),
+            drop: (1, 12),
+            duplicate: (1, 16),
+            hold: (1, 10),
+            max_hold: 10 * MS,
+        };
+        let mut world = ClusterWorld::served(cluster_cfg);
+        for _ in 0..400 {
+            if world.primary().is_some() {
+                break;
+            }
+            world.advance(10 * MS);
+        }
+        let acct = Caller::key(b"fault-acct/1");
+
+        let mut pre_done = false;
+        for _attempt in 0..10 {
+            if let Some(p) = world.primary() {
+                let pre_tok = world
+                    .submit_command(p, &acct, Some(IdemKey(1)), LedgerCommand::Deposit(250))
+                    .unwrap();
+                for _ in 0..200 {
+                    if let Some(Outcome::Accepted { .. }) = world.take_outcome(pre_tok) {
+                        pre_done = true;
+                        break;
+                    }
+                    world.advance(10 * MS);
+                }
+                if pre_done {
+                    break;
+                }
+            }
+            world.advance(20 * MS);
+        }
+        assert!(
+            pre_done,
+            "seed {seed}: pre-fence deposit must commit under NetFaults"
+        );
+
+        // Fence read-only at epoch 9 while packets drop/duplicate/reorder.
+        let mut fenced_ok = false;
+        for _ in 0..20 {
+            if let Some(p) = world.primary()
+                && world.fence_read_only(p, 9).is_ok()
+            {
+                for _ in 0..200 {
+                    world.advance(10 * MS);
+                    let fenced_count = (0..3)
+                        .filter(|&i| {
+                            world.replica_fence(i).and_then(|f| f.fenced_epoch()) == Some(9)
+                        })
+                        .count();
+                    if fenced_count >= 2 {
+                        fenced_ok = true;
+                        break;
+                    }
+                }
+                if fenced_ok {
+                    break;
+                }
+            }
+            world.advance(20 * MS);
+        }
+        assert!(
+            fenced_ok,
+            "seed {seed}: quorum must enforce read-only fence epoch 9 under NetFaults"
+        );
+
+        // Crash and restart a replica while fenced under NetFaults; fence must hold!
+        let cur_primary = world.primary().unwrap_or(0);
+        let victim = (cur_primary + 1) % 3;
+        world.crash(victim);
+        world.advance(50 * MS);
+        world.restart(victim);
+        for _ in 0..200 {
+            world.advance(15 * MS);
+            if world.replica_fence(victim).and_then(|f| f.fenced_epoch()) == Some(9) {
+                break;
+            }
+        }
+        assert_eq!(
+            world.replica_fence(victim).and_then(|f| f.fenced_epoch()),
+            Some(9),
+            "seed {seed}: restarted replica must recover fence epoch 9 under NetFaults"
+        );
+
+        // Unfence at epoch 10 and verify a post-unfence command commits cleanly.
+        let mut unfenced_ok = false;
+        for _ in 0..20 {
+            if let Some(p) = world.primary()
+                && world.unfence_read_only(p, 10).is_ok()
+            {
+                for _ in 0..200 {
+                    world.advance(10 * MS);
+                    let open_count = (0..3)
+                        .filter(|&i| {
+                            world
+                                .replica_fence(i)
+                                .is_some_and(|f| !f.is_fenced() && f.current_epoch() == 10)
+                        })
+                        .count();
+                    if open_count >= 2 {
+                        unfenced_ok = true;
+                        break;
+                    }
+                }
+                if unfenced_ok {
+                    break;
+                }
+            }
+            world.advance(20 * MS);
+        }
+        assert!(
+            unfenced_ok,
+            "seed {seed}: quorum must unfence at epoch 10 under NetFaults"
+        );
+
+        let mut post_committed = false;
+        for _attempt in 0..10 {
+            if let Some(p) = world.primary() {
+                let tok = world
+                    .submit_command(p, &acct, Some(IdemKey(100)), LedgerCommand::Deposit(50))
+                    .unwrap();
+                for _ in 0..200 {
+                    if let Some(Outcome::Accepted { .. }) = world.take_outcome(tok) {
+                        post_committed = true;
+                        break;
+                    }
+                    world.advance(10 * MS);
+                }
+                if post_committed {
+                    break;
+                }
+            }
+            world.advance(20 * MS);
+        }
+        assert!(post_committed);
+        let net_stats = world.report().net;
+        assert!(
+            net_stats.dropped > 0 || net_stats.duplicated > 0 || net_stats.held > 0,
+            "seed {seed}: expected injected network faults"
+        );
+        world
+            .settle(SETTLE)
+            .expect("cluster converges cleanly after NetFaults sweep");
+    }
+
+    // 2. Seeded `SimDisk` write/sync/read fault sweep across `NamespacePartition`
+    //    migrations: at most one partition is ever `Active` and zero data is lost.
+    let tables = partition_tables();
+    let disk_cfg = sim_disk_config(&tables, 64 << 20, 100_000);
+    for seed in [0x222_158_3u64, 0x222_158_4] {
+        let clock = Arc::new(SimClock::new(0));
+        let src_disk = SimDisk::new(seed, (*clock).clone());
+        let dst_disk = SimDisk::new(seed ^ 0x7777, (*clock).clone());
+        let ns_cfg = |node_id: u64| NamespacePartitionConfig {
+            data_table: DATA_TABLE,
+            index_table: INDEX_TABLE,
+            timer_wheel: TimerWheelConfig::default(),
+            idem: TtlIdemConfig::default(),
+            hlc_node_id: node_id,
+            initial_epoch: 1,
+        };
+        let open_clean = |d: &SimDisk, node_id: u64| {
+            d.set_faults(Faults {
+                latency: (0, 0),
+                ..Faults::default()
+            });
+            let s = DiskStore::open(
+                d.dir("part"),
+                d.dir("dev"),
+                &tables,
+                disk_cfg.clone(),
+                clock.clone(),
+                1,
+            )
+            .unwrap();
+            NamespacePartition::new(ns_cfg(node_id), s)
+        };
+
+        let mut src = open_clean(&src_disk, 1);
+        let mut dst = open_clean(&dst_disk, 2);
+        let scope = KeyScopeId::new(1);
+        for idx in 1..=8u128 {
+            let ns = NamespaceId::new(idx);
+            src.put_data(
+                ns,
+                scope,
+                b"acct",
+                format!("bal-{idx}").as_bytes(),
+                None,
+                b"",
+                1_000,
+            )
+            .unwrap();
+        }
+
+        let faults = Faults {
+            write_fail: (1, 10),
+            sync_fail: (1, 12),
+            crash_tear: (1, 2),
+            crash_keep: (1, 2),
+            latency: (0, 0),
+            ..Faults::default()
+        };
+        let opts = NamespaceMigrationOptions {
+            target_hint: Some("dst-cell:7070".into()),
+            now_ms: 1_500,
+            source_sealer: None,
+            source_dir: None,
+            target_sealer: None,
+            target_seal_settings: None,
+            target_dir: None,
+            target_run_boundary: 1,
+        };
+
+        for idx in 1..=8u128 {
+            let ns = NamespaceId::new(idx);
+            let mut migrated = false;
+            for _attempt in 0..64 {
+                src_disk.set_faults(faults.clone());
+                dst_disk.set_faults(faults.clone());
+                match migrate_namespace(&mut src, &mut dst, ns, &opts) {
+                    Ok(_) => {
+                        migrated = true;
+                        break;
+                    }
+                    Err(_) => {
+                        drop(src);
+                        drop(dst);
+                        src_disk.crash();
+                        dst_disk.crash();
+                        src = open_clean(&src_disk, 1);
+                        dst = open_clean(&dst_disk, 2);
+                        let src_state = src.fence().namespace_state(ns);
+                        let dst_state = dst.fence().namespace_state(ns);
+                        let src_has_data = src_state != NamespaceLifecycleState::Dropped
+                            && src.get_data(ns, scope, b"acct").unwrap().is_some();
+                        let dst_has_data = dst_state != NamespaceLifecycleState::Dropped
+                            && dst.get_data(ns, scope, b"acct").unwrap().is_some();
+                        assert!(
+                            src_has_data || dst_has_data,
+                            "seed {seed} ns {idx}: namespace data lost from both partitions after crash!"
+                        );
+                        let src_active_owner =
+                            src_has_data && src_state == NamespaceLifecycleState::Active;
+                        let dst_active_owner =
+                            dst_has_data && dst_state == NamespaceLifecycleState::Active;
+                        assert!(
+                            !(src_active_owner && dst_active_owner),
+                            "seed {seed} ns {idx}: split-brain dual Active owners after faulted migration!"
+                        );
+                        // Reconcile partial progress cleanly once `dst` holds the authoritative copy.
+                        if dst_has_data
+                            && (dst_active_owner || src_state == NamespaceLifecycleState::Dropped)
+                        {
+                            if src_state != NamespaceLifecycleState::Dropped {
+                                src.drop_namespace(ns, opts.target_hint.clone()).unwrap();
+                            }
+                            if matches!(dst_state, NamespaceLifecycleState::Frozen { .. }) {
+                                dst.unfreeze_namespace_durable(ns).unwrap();
+                            }
+                            migrated = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            assert!(
+                migrated,
+                "seed {seed} ns {idx}: migration did not converge within 64 faulted attempts"
+            );
+            assert_eq!(
+                src.fence().namespace_state(ns),
+                NamespaceLifecycleState::Dropped
+            );
+            assert_eq!(
+                dst.fence().namespace_state(ns),
+                NamespaceLifecycleState::Active
+            );
+            assert_eq!(
+                dst.get_data(ns, scope, b"acct").unwrap().as_deref(),
+                Some(format!("bal-{idx}").as_bytes())
+            );
+        }
+    }
+}

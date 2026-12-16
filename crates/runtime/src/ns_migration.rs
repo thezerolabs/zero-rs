@@ -1682,11 +1682,21 @@ pub fn cutover_namespace_migration<Src: StateStore, Dst: StateStore>(
     delta.extend_from_slice(extra_wal_delta);
     delta.extend(source.wal_delta_after(namespace_id, snapshot.header.cutover_lsn));
 
+    let target_pos_before = target.store.position();
     let import_report = match target.import_namespace(namespace_id, snapshot, &delta, opts.now_ms) {
         Ok(rep) => rep,
         Err(err) => {
-            if froze_here {
-                let _ = source.unfreeze_namespace(namespace_id);
+            let store_fault = matches!(
+                err,
+                PartitionMigrationError::Migration(NamespaceMigrationError::Store(_))
+                    | PartitionMigrationError::Store(_)
+            );
+            if target.store.position() == target_pos_before && !store_fault {
+                if froze_here {
+                    let _ = source.unfreeze_namespace(namespace_id);
+                }
+            } else {
+                let _ = target.freeze_namespace(namespace_id, None);
             }
             return Err(err);
         }
@@ -1727,19 +1737,42 @@ pub fn migrate_namespace<Src: StateStore, Dst: StateStore>(
     namespace_id: NamespaceId,
     opts: &NamespaceMigrationOptions<'_>,
 ) -> Result<NamespaceMigrationReport, PartitionMigrationError> {
-    let freeze_lsn = source.freeze_namespace_durable(namespace_id, opts.target_hint.clone())?;
+    let (freeze_lsn, froze_here) = match source.fence().namespace_state(namespace_id) {
+        NamespaceLifecycleState::Frozen { freeze_lsn, .. } => (freeze_lsn, false),
+        NamespaceLifecycleState::Active => (
+            source.freeze_namespace_durable(namespace_id, opts.target_hint.clone())?,
+            true,
+        ),
+        NamespaceLifecycleState::Dropped => {
+            return Err(NamespaceFenceError::AlreadyDropped { namespace_id }.into());
+        }
+    };
     let snapshot = match source.export_namespace(namespace_id, opts.now_ms, opts.source_sealer) {
         Ok(snap) => snap,
         Err(err) => {
-            let _ = source.unfreeze_namespace(namespace_id);
+            if froze_here {
+                let _ = source.unfreeze_namespace(namespace_id);
+            }
             return Err(err);
         }
     };
 
+    let target_pos_before = target.store.position();
     let import_report = match target.import_namespace(namespace_id, &snapshot, &[], opts.now_ms) {
         Ok(rep) => rep,
         Err(err) => {
-            let _ = source.unfreeze_namespace(namespace_id);
+            let store_fault = matches!(
+                err,
+                PartitionMigrationError::Migration(NamespaceMigrationError::Store(_))
+                    | PartitionMigrationError::Store(_)
+            );
+            if target.store.position() == target_pos_before && !store_fault {
+                if froze_here {
+                    let _ = source.unfreeze_namespace(namespace_id);
+                }
+            } else {
+                let _ = target.freeze_namespace(namespace_id, None);
+            }
             return Err(err);
         }
     };
@@ -1870,7 +1903,12 @@ fn complete_post_import<Src: StateStore, Dst: StateStore>(
         ) {
             Ok(names) => target_sealed_runs = names,
             Err(err) => {
-                let _ = target.freeze_namespace(namespace_id, None);
+                if !matches!(
+                    source.fence().namespace_state(namespace_id),
+                    NamespaceLifecycleState::Dropped
+                ) {
+                    let _ = target.freeze_namespace(namespace_id, None);
+                }
                 return Err(PartitionMigrationError::PostImport(Box::new(
                     PostImportFailure {
                         namespace_id,
@@ -1900,7 +1938,12 @@ fn complete_post_import<Src: StateStore, Dst: StateStore>(
                 done
             }
             Err(err) => {
-                let _ = target.freeze_namespace(namespace_id, None);
+                if !matches!(
+                    source.fence().namespace_state(namespace_id),
+                    NamespaceLifecycleState::Dropped
+                ) {
+                    let _ = target.freeze_namespace(namespace_id, None);
+                }
                 return Err(PartitionMigrationError::PostImport(Box::new(
                     PostImportFailure {
                         namespace_id,
