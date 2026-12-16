@@ -1012,6 +1012,167 @@ impl Tree {
         };
         !matches!(flow, Flow::More)
     }
+
+    /// Returns a lazy streaming iterator over `(key, value)` pairs within
+    /// `(start, end)` in ascending (`!reverse`) or descending (`reverse`) order.
+    pub(crate) fn iter_range(
+        &self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        reverse: bool,
+    ) -> TreeIter<'_> {
+        let start_owned = start.map(<[u8]>::to_vec);
+        let end_owned = end.map(<[u8]>::to_vec);
+        let mut stack = Vec::new();
+        if let Some(root) = self.root.as_deref() {
+            stack = Vec::with_capacity(8);
+            push_iter_node(&mut stack, root, &start_owned, &end_owned, reverse);
+        }
+        TreeIter {
+            stack,
+            start: start_owned,
+            end: end_owned,
+            reverse,
+            done: false,
+        }
+    }
+}
+
+enum IterFrame<'a> {
+    InnerFwd { inner: &'a Inner, next: usize },
+    InnerRev { inner: &'a Inner, rem: usize },
+    LeafFwd { leaf: &'a Leaf, next: usize },
+    LeafRev { leaf: &'a Leaf, rem: usize },
+}
+
+fn bound_as_slice(bound: &Bound<Vec<u8>>) -> Bound<&[u8]> {
+    match bound {
+        Bound::Included(v) => Bound::Included(v.as_slice()),
+        Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
+        Bound::Unbounded => Bound::Unbounded,
+    }
+}
+
+fn push_iter_node<'a>(
+    stack: &mut Vec<IterFrame<'a>>,
+    node: &'a Node,
+    start: &Bound<Vec<u8>>,
+    end: &Bound<Vec<u8>>,
+    reverse: bool,
+) {
+    match (node, reverse) {
+        (Node::Inner(inner), false) => {
+            let first = match start {
+                Bound::Included(s) | Bound::Excluded(s) => inner.child(s),
+                Bound::Unbounded => 0,
+            };
+            stack.push(IterFrame::InnerFwd { inner, next: first });
+        }
+        (Node::Inner(inner), true) => {
+            let last = match end {
+                Bound::Included(e) => inner.rank(e, true),
+                Bound::Excluded(e) => inner.rank(e, false),
+                Bound::Unbounded => inner.len - 1,
+            };
+            stack.push(IterFrame::InnerRev {
+                inner,
+                rem: last + 1,
+            });
+        }
+        (Node::Leaf(leaf), false) => {
+            let first = match start {
+                Bound::Included(s) => leaf.rank(s, false),
+                Bound::Excluded(s) => leaf.rank(s, true),
+                Bound::Unbounded => 0,
+            };
+            stack.push(IterFrame::LeafFwd { leaf, next: first });
+        }
+        (Node::Leaf(leaf), true) => {
+            let stop = match end {
+                Bound::Included(e) => leaf.rank(e, true),
+                Bound::Excluded(e) => leaf.rank(e, false),
+                Bound::Unbounded => leaf.len(),
+            };
+            stack.push(IterFrame::LeafRev { leaf, rem: stop });
+        }
+    }
+}
+
+/// Lazy forward or reverse range iterator over [`Tree`].
+pub(crate) struct TreeIter<'a> {
+    stack: Vec<IterFrame<'a>>,
+    start: Bound<Vec<u8>>,
+    end: Bound<Vec<u8>>,
+    reverse: bool,
+    done: bool,
+}
+
+impl<'a> Iterator for TreeIter<'a> {
+    type Item = (&'a [u8], &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        while let Some(top) = self.stack.last_mut() {
+            match top {
+                IterFrame::LeafFwd { leaf, next } => {
+                    if *next >= leaf.len() {
+                        self.stack.pop();
+                        continue;
+                    }
+                    let i = *next;
+                    *next += 1;
+                    let k = leaf.key(i);
+                    if !below_end(k, bound_as_slice(&self.end)) {
+                        self.done = true;
+                        self.stack.clear();
+                        return None;
+                    }
+                    return Some((k, leaf.val(i)));
+                }
+                IterFrame::LeafRev { leaf, rem } => {
+                    if *rem == 0 {
+                        self.stack.pop();
+                        continue;
+                    }
+                    *rem -= 1;
+                    let i = *rem;
+                    let k = leaf.key(i);
+                    if !above_start(k, bound_as_slice(&self.start)) {
+                        self.done = true;
+                        self.stack.clear();
+                        return None;
+                    }
+                    return Some((k, leaf.val(i)));
+                }
+                IterFrame::InnerFwd { inner, next } => {
+                    if *next >= inner.len {
+                        self.stack.pop();
+                        continue;
+                    }
+                    let i = *next;
+                    *next += 1;
+                    if let Some(kid) = inner.kids[i].as_deref() {
+                        push_iter_node(&mut self.stack, kid, &self.start, &self.end, self.reverse);
+                    }
+                }
+                IterFrame::InnerRev { inner, rem } => {
+                    if *rem == 0 {
+                        self.stack.pop();
+                        continue;
+                    }
+                    *rem -= 1;
+                    let i = *rem;
+                    if let Some(kid) = inner.kids[i].as_deref() {
+                        push_iter_node(&mut self.stack, kid, &self.start, &self.end, self.reverse);
+                    }
+                }
+            }
+        }
+        self.done = true;
+        None
+    }
 }
 
 fn above_start(key: &[u8], start: Bound<&[u8]>) -> bool {
