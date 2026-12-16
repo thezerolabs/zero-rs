@@ -32,10 +32,13 @@ use zr_engine::{
 use zr_io::Dir;
 use zr_state::DiskStore;
 use zr_state::damage::RepairDisposition;
+use zr_state::levels::PlannedPiece;
+use zr_state::listing::Piece;
 use zr_state::merge::{
     BackgroundStep, RATE_WINDOW_NS, RateWindowSample, ThreadTimeSplit, effective_device_rate,
 };
 use zr_state::reader::default_export_bytes;
+use zr_state::run::RunError;
 use zr_store::MemViewStore;
 
 use crate::admin::MembershipError;
@@ -1474,6 +1477,7 @@ pub(crate) struct DiskStandby<A: App> {
     had_sticky_note: bool,
     last_free_refresh_ns: u64,
     stalled_piece_free: Option<u64>,
+    dispatched_pieces: BTreeMap<Piece, PlannedPiece>,
     device: Option<Arc<SharedDeviceState>>,
 }
 
@@ -1528,8 +1532,25 @@ impl<A: App> DiskStandby<A> {
             had_sticky_note: false,
             last_free_refresh_ns: start_ns,
             stalled_piece_free: None,
+            dispatched_pieces: BTreeMap::new(),
             device: None,
         }
+    }
+
+    fn pieces_busy(&self) -> bool {
+        !self.dispatched_pieces.is_empty() || self.store.pending_piece_count() > 0
+    }
+
+    fn dispatch_merge_pieces(&mut self, link: &DiskTablesLink) -> Result<bool, StoreError> {
+        let pieces = self.store.take_dispatchable_pieces()?;
+        if pieces.is_empty() {
+            return Ok(false);
+        }
+        for p in &pieces {
+            self.dispatched_pieces.insert(p.id, p.clone());
+        }
+        link.device.enqueue_merge_pieces(self.partition, pieces);
+        Ok(true)
     }
 
     fn refresh_disk_space_guard(
@@ -1714,7 +1735,7 @@ impl<A: App> DiskStandby<A> {
         link.device.publish_partition_state(
             self.partition,
             self.store.frozen_count() > 0,
-            self.store.pending_piece_count() > 0,
+            self.pieces_busy(),
             self.window_log_bytes,
             self.window_log_since_ns,
         );
@@ -1747,9 +1768,11 @@ impl<A: App> DiskStandby<A> {
                 Ok(BackgroundStep::Completed { .. }) => {
                     link.device.set_bg_active(false);
                     self.window_bg_occurred = true;
-                    // Update the shared pool with `min(B, L)`, not raw lifted `B`.
+                    // Update the shared pool and merge pool with `min(B, L)`, not raw lifted `B`.
                     let eff = effective_device_rate(&canonical);
                     let _ = link.view_pool.update_device_rate(eff);
+                    drop(canonical);
+                    link.device.sync_merge_pool_rate(eff);
                 }
                 Ok(BackgroundStep::Abandoned { .. }) => {
                     link.device.set_bg_active(false);
@@ -1800,6 +1823,7 @@ impl<A: App> DiskStandby<A> {
             let eff = effective_device_rate(&canonical);
             let _ = link.view_pool.update_device_rate(eff);
             drop(canonical);
+            link.device.sync_merge_pool_rate(eff);
             let _ = self.window_io_ns;
             self.last_window_ns = now_ns;
             self.window_bytes_moved = 0;
@@ -1813,7 +1837,7 @@ impl<A: App> DiskStandby<A> {
             link.device.publish_partition_state(
                 self.partition,
                 self.store.frozen_count() > 0,
-                self.store.pending_piece_count() > 0,
+                self.pieces_busy(),
                 0,
                 now_ns,
             );
@@ -2280,6 +2304,13 @@ impl<A: App> PartFollowers<A> {
             || self.erasure_gate.is_some()
     }
 
+    fn has_completed_disk_pieces(&self) -> bool {
+        self.tables
+            .as_ref()
+            .and_then(|t| t.disk_link())
+            .is_some_and(|link| link.has_completed_pieces())
+    }
+
     /// One bounded round of catching subscriptions up: takes the parts the
     /// partition has handed over, hands their items to the subscribers, and
     /// reports the parts that are over. Returns whether anything happened.
@@ -2727,6 +2758,8 @@ impl<A: App> PartFollowers<A> {
                 let _ = disk_link.take_damage();
                 let _ = disk_link.take_damage_dropped();
                 let _ = disk_link.take_scrub_notices();
+                let _ = disk_link.take_completed_pieces();
+                ds.dispatched_pieces.clear();
                 already_stopped = true;
                 ds.sync_view_pool(&disk_link, tables, now_ns);
                 progress |= tables.housekeep();
@@ -2836,61 +2869,161 @@ impl<A: App> PartFollowers<A> {
                             if ds.device.is_none() {
                                 ds.device = Some(Arc::clone(&disk_link.device));
                             }
-                            let will_flush = ds.store.frozen_count() > 0;
-                            let will_piece = ds.store.pending_piece_count() > 0;
-                            let uses_read_back = !ds.store.health().read_back_through_cache;
-                            if will_flush || will_piece {
-                                disk_link.device.begin_partition_store_step(
-                                    ds.partition,
-                                    will_flush,
-                                    will_piece,
-                                    uses_read_back,
-                                );
-                            }
-                            let t0 = shared.clock.now();
-                            let w0 = ds.store.store_bytes_written();
-                            let step_res = ds.store.step();
-                            let t1 = shared.clock.now();
-                            let w1 = ds.store.store_bytes_written();
-                            if will_flush || will_piece {
-                                let did_work = matches!(step_res, Ok(true));
-                                disk_link.device.end_partition_store_step(
-                                    ds.partition,
-                                    ds.store.frozen_count() > 0,
-                                    ds.store.pending_piece_count() > 0,
-                                    did_work && will_flush,
-                                    did_work && will_piece,
-                                    did_work && uses_read_back,
-                                );
-                            }
-                            ds.window_io_ns = ds.window_io_ns.saturating_add(t1.saturating_sub(t0));
-                            ds.window_bytes_moved =
-                                ds.window_bytes_moved.saturating_add(w1.saturating_sub(w0));
-                            match step_res {
-                                Ok(did_work) => {
-                                    if did_work {
+                            for (piece_id, piece_res) in disk_link.take_completed_pieces() {
+                                let planned = ds.dispatched_pieces.remove(&piece_id);
+                                let merge_id =
+                                    planned.as_ref().and_then(|p| p.merge_seq().map(|(m, _)| m));
+                                match piece_res {
+                                    Ok(output) => {
+                                        let written = output.stats.bytes_written;
+                                        ds.store.record_piece_written(written);
+                                        ds.window_bytes_moved =
+                                            ds.window_bytes_moved.saturating_add(written);
+                                        match ds.store.apply_piece_output(output) {
+                                            Ok(_) => {
+                                                let merge_lowest = merge_id.map(|mid| {
+                                                    (
+                                                        mid,
+                                                        ds.store
+                                                            .levels()
+                                                            .lowest_uninstalled_seq(mid),
+                                                    )
+                                                });
+                                                disk_link.device.update_merge_partition_state(
+                                                    ds.partition,
+                                                    merge_lowest,
+                                                    ds.store.levels().held_bytes(),
+                                                );
+                                                ds.refresh_disk_space_guard(
+                                                    &disk_link, tables, now_ns, true,
+                                                );
+                                                progress = true;
+                                                made_clean_progress = true;
+                                                ds.dirty_version = true;
+                                            }
+                                            Err(err) => {
+                                                stop_reason =
+                                                    Some(format!("disk state store failed: {err}"));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Err(RunError::Full(err)) => {
+                                        if let Some(p) = planned {
+                                            ds.store.requeue_piece_on_full(p);
+                                        }
+                                        let merge_lowest = merge_id.map(|mid| {
+                                            (mid, ds.store.levels().lowest_uninstalled_seq(mid))
+                                        });
+                                        disk_link.device.update_merge_partition_state(
+                                            ds.partition,
+                                            merge_lowest,
+                                            ds.store.levels().held_bytes(),
+                                        );
+                                        transient_fail = true;
+                                        ds.store.set_merges_stalled(true);
+                                        ds.stalled_piece_free = ds.store.disk_free_bytes();
                                         ds.refresh_disk_space_guard(
                                             &disk_link, tables, now_ns, true,
                                         );
-                                        progress = true;
-                                        made_clean_progress = true;
-                                        ds.dirty_version = true;
+                                        if !ds.had_sticky_note {
+                                            ds.had_transient_note = true;
+                                            note_update = Some(Some(err.to_string()));
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let store_err = ds.store.fail_piece_error(err);
+                                        stop_reason =
+                                            Some(format!("disk state store failed: {store_err}"));
+                                        break;
                                     }
                                 }
-                                Err(StoreError::Full(msg)) => {
-                                    transient_fail = true;
-                                    if !will_flush && will_piece {
+                            }
+                            if stop_reason.is_none() {
+                                let will_flush = ds.store.frozen_count() > 0;
+                                let will_piece = false;
+                                let uses_read_back = !ds.store.health().read_back_through_cache;
+                                let _flush_hold =
+                                    will_flush.then(|| disk_link.device.hold_merge_flush());
+                                if will_flush {
+                                    disk_link.device.begin_partition_store_step(
+                                        ds.partition,
+                                        true,
+                                        will_piece,
+                                        uses_read_back,
+                                    );
+                                }
+                                let t0 = shared.clock.now();
+                                let w0 = ds.store.store_bytes_written();
+                                let step_res = ds.store.step();
+                                let t1 = shared.clock.now();
+                                let w1 = ds.store.store_bytes_written();
+                                if will_flush {
+                                    let did_work = matches!(step_res, Ok(true));
+                                    disk_link.device.end_partition_store_step(
+                                        ds.partition,
+                                        ds.store.frozen_count() > 0,
+                                        ds.pieces_busy(),
+                                        did_work && will_flush,
+                                        false,
+                                        did_work && uses_read_back,
+                                    );
+                                }
+                                ds.window_io_ns =
+                                    ds.window_io_ns.saturating_add(t1.saturating_sub(t0));
+                                ds.window_bytes_moved =
+                                    ds.window_bytes_moved.saturating_add(w1.saturating_sub(w0));
+                                match step_res {
+                                    Ok(did_work) => {
+                                        if did_work {
+                                            ds.refresh_disk_space_guard(
+                                                &disk_link, tables, now_ns, true,
+                                            );
+                                            progress = true;
+                                            made_clean_progress = true;
+                                            ds.dirty_version = true;
+                                        }
+                                    }
+                                    Err(StoreError::Full(msg)) => {
+                                        transient_fail = true;
+                                        ds.refresh_disk_space_guard(
+                                            &disk_link, tables, now_ns, true,
+                                        );
+                                        if !ds.had_sticky_note {
+                                            ds.had_transient_note = true;
+                                            note_update = Some(Some(msg));
+                                        }
+                                    }
+                                    Err(err) => {
+                                        stop_reason =
+                                            Some(format!("disk state store failed: {err}"));
+                                    }
+                                }
+                            }
+                            if stop_reason.is_none() && !ds.store.merges_stalled() {
+                                match ds.dispatch_merge_pieces(&disk_link) {
+                                    Ok(dispatched) => {
+                                        if dispatched {
+                                            progress = true;
+                                            made_clean_progress = true;
+                                        }
+                                    }
+                                    Err(StoreError::Full(msg)) => {
+                                        transient_fail = true;
                                         ds.store.set_merges_stalled(true);
                                         ds.stalled_piece_free = ds.store.disk_free_bytes();
+                                        ds.refresh_disk_space_guard(
+                                            &disk_link, tables, now_ns, true,
+                                        );
+                                        if !ds.had_sticky_note {
+                                            ds.had_transient_note = true;
+                                            note_update = Some(Some(msg));
+                                        }
                                     }
-                                    ds.refresh_disk_space_guard(&disk_link, tables, now_ns, true);
-                                    if !ds.had_sticky_note {
-                                        ds.had_transient_note = true;
-                                        note_update = Some(Some(msg));
+                                    Err(err) => {
+                                        stop_reason =
+                                            Some(format!("disk state store failed: {err}"));
                                     }
-                                }
-                                Err(err) => {
-                                    stop_reason = Some(format!("disk state store failed: {err}"));
                                 }
                             }
                         }
@@ -2962,7 +3095,10 @@ impl<A: App> PartFollowers<A> {
                             None
                         }
                     });
-                    if ds.store.has_step_work() {
+                    if ds.store.has_step_work()
+                        || disk_link.has_completed_pieces()
+                        || (!ds.store.merges_stalled() && ds.store.pending_piece_count() > 0)
+                    {
                         progress |= !transient_fail && !waits;
                     }
                 } else {
@@ -4168,6 +4304,9 @@ impl<A: App> FollowerInbox<A> {
                             .catch_up
                             .follower
                             .set(std::thread::current());
+                        if let Some(link) = part.tables.as_ref().and_then(|t| t.disk_link()) {
+                            link.set_follower_thread(std::thread::current());
+                        }
                         parts.push(*part);
                         let _ = reply.send(Ok(()));
                     }
@@ -4258,6 +4397,9 @@ fn run_inner<A: App>(
             .catch_up
             .follower
             .set(std::thread::current());
+        if let Some(link) = part.tables.as_ref().and_then(|t| t.disk_link()) {
+            link.set_follower_thread(std::thread::current());
+        }
     }
     let mut deadline = None;
     let mut was_stopping = false;
@@ -4380,6 +4522,7 @@ fn run_inner<A: App>(
             fence(Ordering::SeqCst);
             if inbox.as_deref().is_some_and(FollowerInbox::has_pending)
                 || shared.workers_stop.load(Ordering::SeqCst)
+                || parts.iter().any(PartFollowers::has_completed_disk_pieces)
             {
                 continue;
             }

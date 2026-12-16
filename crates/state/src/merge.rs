@@ -2137,6 +2137,7 @@ pub struct MergePoolConfig {
 struct PartitionEntry {
     dir: Arc<dyn Dir>,
     settings: Settings,
+    cache: Option<Arc<BlockCache>>,
 }
 
 struct PoolInner {
@@ -2231,6 +2232,8 @@ struct WorkerContext {
     started: Arc<AtomicUsize>,
     reads: Reads,
     adopt_existing: bool,
+    on_piece_complete:
+        Option<Arc<dyn Fn(PartitionId, Piece, Result<PieceOutput, RunError>) + Send + Sync>>,
 }
 
 fn worker_body(ctx: WorkerContext, done_flag: Arc<AtomicBool>) {
@@ -2272,10 +2275,10 @@ fn worker_body(ctx: WorkerContext, done_flag: Arc<AtomicBool>) {
                 if st.busy < st.scheduler.threads()
                     && let Some((part, piece)) = st.scheduler.pop_next(now)
                 {
-                    let Some((dir, settings)) = st
+                    let Some((dir, settings, part_cache)) = st
                         .partitions
                         .get(&part)
-                        .map(|e| (e.dir.clone(), e.settings.clone()))
+                        .map(|e| (e.dir.clone(), e.settings.clone(), e.cache.clone()))
                     else {
                         st.scheduler.discard_inflight(part, piece.id);
                         if !st.scheduler.has_work() && st.busy == 0 {
@@ -2287,7 +2290,7 @@ fn worker_body(ctx: WorkerContext, done_flag: Arc<AtomicBool>) {
                     if st.busy > st.peak_busy {
                         st.peak_busy = st.busy;
                     }
-                    break (part, piece, dir, settings);
+                    break (part, piece, dir, settings, part_cache);
                 }
                 if !st.scheduler.queued.is_empty()
                     && let Some(rem_ns) = st.scheduler.active_view_hold_remaining(now)
@@ -2305,7 +2308,7 @@ fn worker_body(ctx: WorkerContext, done_flag: Arc<AtomicBool>) {
         };
 
         // Lock is NOT held across any read, write, sync, or piece execution.
-        let (part, piece, dir, settings) = job;
+        let (part, piece, dir, settings, part_cache) = job;
         let pid = piece.id;
         let piece_start_ns = ctx.clock.now();
         let sched_before = read_thread_schedstat();
@@ -2339,7 +2342,7 @@ fn worker_body(ctx: WorkerContext, done_flag: Arc<AtomicBool>) {
         let opts = MergeOptions {
             drop_tombstones: None,
             counters: Some(&ctx.counters),
-            cache: ctx.cache.as_deref(),
+            cache: part_cache.as_deref().or(ctx.cache.as_deref()),
             pacer: Some((&ctx.pacer, &*ctx.clock)),
             sleep: Some(&pace_sleep),
             adopt_existing: ctx.adopt_existing,
@@ -2360,31 +2363,45 @@ fn worker_body(ctx: WorkerContext, done_flag: Arc<AtomicBool>) {
         let on_core_ns = raw_core_ns.min(rem_after_dev);
         let computing_ns = rem_after_dev.saturating_sub(on_core_ns);
 
-        // Invoke completion callback outside the lock, then release slot and wake
-        // waiting workers.
-        (ctx.on_complete)(part, res);
-
-        let mut st = ctx.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let now = ctx.clock.now();
-        st.account(now);
-        st.record_piece_split(ThreadTimeSplit {
-            on_device_ns,
-            on_core_ns,
-            on_pace_ns,
-            on_bounds_ns: 0,
-            computing_ns,
-        });
-        st.busy = st.busy.saturating_sub(1);
-        st.pieces_completed += 1;
-        st.scheduler.mark_finished(part, pid);
-        let held = st.scheduler.total_held_bytes();
-        if held > st.held_peak {
-            st.held_peak = held;
+        let piece_ok = res.is_ok();
+        {
+            let mut st = ctx.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let now = ctx.clock.now();
+            st.account(now);
+            st.record_piece_split(ThreadTimeSplit {
+                on_device_ns,
+                on_core_ns,
+                on_pace_ns,
+                on_bounds_ns: 0,
+                computing_ns,
+            });
+            st.busy = st.busy.saturating_sub(1);
+            st.pieces_completed += 1;
+            if piece_ok {
+                st.scheduler.mark_finished(part, pid);
+            } else {
+                st.scheduler.discard_inflight(part, pid);
+            }
+            let held = st.scheduler.total_held_bytes();
+            if held > st.held_peak {
+                st.held_peak = held;
+            }
         }
+        // Invoke completion callback outside `inner` after `mark_finished` and
+        // `pieces_completed` are recorded so callbacks calling
+        // `update_partition_state` or waking followers never race ahead of
+        // worker slot accounting.
+        if let Some(ref on_piece) = ctx.on_piece_complete {
+            (on_piece)(part, pid, res);
+        } else {
+            (ctx.on_complete)(part, res);
+        }
+        let st = ctx.inner.lock().unwrap_or_else(|e| e.into_inner());
         ctx.wake.notify_all();
         if !st.scheduler.has_work() && st.busy == 0 {
             ctx.idle.notify_all();
         }
+        drop(st);
     }
 }
 
@@ -2408,14 +2425,37 @@ impl MergePool {
     /// Thread affinity and priority setup errors are counted in [`DeviceStats`] and never cause
     /// startup to fail.
     pub fn start(config: MergePoolConfig, on_complete: CompleteFn) -> io::Result<MergePool> {
-        Self::start_with_spawn(config, on_complete, |name, task| {
+        Self::start_with_spawn(config, on_complete, None, None, |name, task| {
             zr_io::thread::spawn(name, None, task)
         })
+    }
+
+    /// Spawns a merge pool sharing `counters` (if provided) and reporting the
+    /// exact [`Piece`] identifier alongside every completed or failed piece.
+    pub fn start_with_piece_callback(
+        config: MergePoolConfig,
+        counters: Option<Arc<DeviceCounters>>,
+        on_piece_complete: Arc<
+            dyn Fn(PartitionId, Piece, Result<PieceOutput, RunError>) + Send + Sync,
+        >,
+    ) -> io::Result<MergePool> {
+        let noop: CompleteFn = Arc::new(|_, _| {});
+        Self::start_with_spawn(
+            config,
+            noop,
+            counters,
+            Some(on_piece_complete),
+            |name, task| zr_io::thread::spawn(name, None, task),
+        )
     }
 
     fn start_with_spawn<F>(
         config: MergePoolConfig,
         on_complete: CompleteFn,
+        shared_counters: Option<Arc<DeviceCounters>>,
+        on_piece_complete: Option<
+            Arc<dyn Fn(PartitionId, Piece, Result<PieceOutput, RunError>) + Send + Sync>,
+        >,
         mut spawn_fn: F,
     ) -> io::Result<MergePool>
     where
@@ -2447,7 +2487,7 @@ impl MergePool {
         }));
         let wake = Arc::new(Condvar::new());
         let idle = Arc::new(Condvar::new());
-        let counters = Arc::new(DeviceCounters::default());
+        let counters = shared_counters.unwrap_or_else(|| Arc::new(DeviceCounters::default()));
         let pacer = Arc::new(Mutex::new(Pacer::new(config.write_rate_bps)));
         let started = Arc::new(AtomicUsize::new(0));
         let expected_cores = config.shared_cores.or_else(zr_io::thread::unpinned_kept_on);
@@ -2468,6 +2508,7 @@ impl MergePool {
             started: started.clone(),
             reads: config.reads,
             adopt_existing: config.adopt_existing,
+            on_piece_complete,
         };
 
         let _guard = expected_cores
@@ -2521,8 +2562,27 @@ impl MergePool {
 
     /// Registers a partition's directory and settings with the pool.
     pub fn register_partition(&self, id: PartitionId, dir: Arc<dyn Dir>, settings: Settings) {
+        self.register_partition_with_cache(id, dir, settings, None);
+    }
+
+    /// Registers a partition's directory, settings, and store-scoped
+    /// [`BlockCache`] handle with the pool.
+    pub fn register_partition_with_cache(
+        &self,
+        id: PartitionId,
+        dir: Arc<dyn Dir>,
+        settings: Settings,
+        cache: Option<Arc<BlockCache>>,
+    ) {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        st.partitions.insert(id, PartitionEntry { dir, settings });
+        st.partitions.insert(
+            id,
+            PartitionEntry {
+                dir,
+                settings,
+                cache,
+            },
+        );
     }
 
     /// Enqueues planned pieces for `partition` and wakes idle workers.
@@ -2814,11 +2874,12 @@ impl MergePool {
     }
 
     /// Stops all worker threads and joins them.
-    pub fn shutdown(mut self) {
-        self.stop_and_join();
+    pub fn shutdown(self) {
+        self.stop();
     }
 
-    fn stop_and_join(&mut self) {
+    /// Stops all worker threads and joins them without consuming `self`.
+    pub fn stop(&self) {
         {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             st.stopped = true;
@@ -2836,7 +2897,7 @@ impl MergePool {
 
 impl Drop for MergePool {
     fn drop(&mut self) {
-        self.stop_and_join();
+        self.stop();
     }
 }
 
@@ -2901,19 +2962,20 @@ mod tests {
             adopt_existing: false,
             executor: None,
         };
-        let res = MergePool::start_with_spawn(cfg, Arc::new(|_, _| {}), |name, task| {
-            let idx = count;
-            count += 1;
-            if idx == 2 {
-                failed.store(true, AtomOrd::SeqCst);
-                return Err(io::Error::other("injected spawn error"));
-            }
-            let exited = exited.clone();
-            zr_io::thread::spawn(name, None, move || {
-                task();
-                exited.fetch_add(1, AtomOrd::SeqCst);
-            })
-        });
+        let res =
+            MergePool::start_with_spawn(cfg, Arc::new(|_, _| {}), None, None, |name, task| {
+                let idx = count;
+                count += 1;
+                if idx == 2 {
+                    failed.store(true, AtomOrd::SeqCst);
+                    return Err(io::Error::other("injected spawn error"));
+                }
+                let exited = exited.clone();
+                zr_io::thread::spawn(name, None, move || {
+                    task();
+                    exited.fetch_add(1, AtomOrd::SeqCst);
+                })
+            });
         assert!(res.is_err());
         assert!(failed.load(AtomOrd::SeqCst));
         assert_eq!(

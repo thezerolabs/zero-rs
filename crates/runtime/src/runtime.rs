@@ -1034,19 +1034,41 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 let Some(residency) = residency else {
                     return bad("an application with tables is missing residency metadata");
                 };
-                let dev_state = device_state
-                    .get_or_insert_with(|| {
-                        SharedDeviceState::with_scrubber(
+                let dev_state = match &device_state {
+                    Some(existing) => Arc::clone(existing),
+                    None => {
+                        let Some(dctx) = disk_ctx.as_ref() else {
+                            return bad("missing disk open context for disk_state");
+                        };
+                        let created = SharedDeviceState::with_scrubber(
                             *opened_disk.store.rate_monitor().record(),
                             cfg.scrub_rate,
                             cfg.scrub_interval,
                             opened_disk.store.reads(),
                             Arc::clone(opened_disk.store.counters()),
-                        )
-                    })
-                    .clone();
+                        );
+                        created
+                            .start_merge_pool(
+                                dctx.base.explicit_merge_threads,
+                                kept,
+                                opened_disk.store.settings().piece_bytes,
+                                opened_disk.store.reads(),
+                                Arc::clone(&dctx.counters),
+                                dctx.base.adopt_existing,
+                            )
+                            .map_err(RuntimeError::Thread)?;
+                        device_state = Some(Arc::clone(&created));
+                        created
+                    }
+                };
                 let _ =
                     dev_state.seed_from(opened_disk.store.rate_monitor_mut().record_mut(), &pool);
+                dev_state.register_merge_partition(
+                    partition,
+                    opened_disk.store.dir().clone(),
+                    opened_disk.store.settings().clone(),
+                    Arc::clone(opened_disk.store.cache()),
+                );
                 let head_disk = opened_disk.store.disk_version();
                 let cp_disk = (!opened_disk.store.levels().kept_seals().is_empty())
                     .then(|| opened_disk.store.checkpoint_version());
@@ -1838,6 +1860,7 @@ fn open_partition_state<A: App, H: Hooks<A>>(
         dcfg.settings.snapshot_every = dctx.effective_snapshot_every;
         dcfg.stated_device_rate = dctx.stated_device_rate;
         dcfg.in_group = false;
+        dcfg.run_merges_in_step = false;
         let mut disk_store = DiskStore::open_with_shared_tracked(
             state_dir.clone(),
             dctx.device_dir.clone(),
@@ -2763,6 +2786,13 @@ impl<A: App> Runtime<A> {
         disk_store_scrub_stats_of(&self.shared)
     }
 
+    /// Point-in-time statistics for the shared per-device [`zr_state::merge::MergePool`]
+    /// driving background compactions across all `disk_state` partitions, or `None`
+    /// when `disk_state` is disabled.
+    pub fn disk_store_merge_pool_stats(&self) -> Option<zr_state::merge::DeviceStats> {
+        disk_store_merge_pool_stats_of(&self.shared)
+    }
+
     /// Shared device-wide reader view pool handle when `disk_state` is active.
     pub fn view_pool(&self) -> Option<Arc<ViewPool>> {
         view_pool_of(&self.shared)
@@ -2981,6 +3011,15 @@ impl<A: App> Runtime<A> {
             if let Some(handle) = join_by(handle, deadline) {
                 leave(&self.shared, handle);
             }
+        }
+        if let Some(dev) = self
+            .shared
+            .parts
+            .iter()
+            .filter_map(|part| part.tables())
+            .find_map(|tables| Some(Arc::clone(&tables.disk.as_ref()?.device)))
+        {
+            dev.shutdown_merge_pool();
         }
         // Last, so that a replica winding down could still reach its group.
         if let Some(links) = &self.links {
@@ -3344,6 +3383,16 @@ fn disk_store_scrub_stats_of<A: App>(shared: &Shared<A>) -> Option<zr_state::scr
         .iter()
         .filter_map(|part| part.tables())
         .find_map(|tables| tables.disk.as_ref()?.device.state_scrub_stats())
+}
+
+fn disk_store_merge_pool_stats_of<A: App>(
+    shared: &Shared<A>,
+) -> Option<zr_state::merge::DeviceStats> {
+    shared
+        .parts
+        .iter()
+        .filter_map(|part| part.tables())
+        .find_map(|tables| tables.disk.as_ref()?.device.merge_pool_stats())
 }
 
 fn view_pool_of<A: App>(shared: &Shared<A>) -> Option<Arc<ViewPool>> {
@@ -4629,6 +4678,13 @@ impl<A: App> Handle<A> {
     /// or `scrub_rate == 0`.
     pub fn disk_store_scrub_stats(&self) -> Option<zr_state::scrub::ScrubStats> {
         disk_store_scrub_stats_of(&self.shared)
+    }
+
+    /// Point-in-time statistics for the shared per-device [`zr_state::merge::MergePool`]
+    /// driving background compactions across all `disk_state` partitions, or `None`
+    /// when `disk_state` is disabled.
+    pub fn disk_store_merge_pool_stats(&self) -> Option<zr_state::merge::DeviceStats> {
+        disk_store_merge_pool_stats_of(&self.shared)
     }
 
     /// Shared device-wide reader view pool handle when `disk_state` is active.
