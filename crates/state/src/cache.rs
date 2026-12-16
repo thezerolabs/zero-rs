@@ -31,11 +31,12 @@
 //! shards: the clocks are the node's, not a shard's, and a part asked in one shard is kept
 //! while another shard holds a part not asked.
 
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use zr_base::CachePadded;
 
@@ -44,6 +45,55 @@ use crate::format::FileId;
 
 /// The least size the cache asks for: 1 GiB.
 pub const DEFAULT_LEAST: u64 = 1 << 30;
+
+thread_local! {
+    static FORBID_STORE_LOCKS: Cell<u32> = const { Cell::new(0) };
+    static STORE_LOCK_ACQUISITIONS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// RAII thread-local guard asserting that the current thread acquires zero
+/// `zero-rs-state` cache or metadata `Mutex`es while held.
+#[doc(hidden)]
+pub struct NoStoreLockGuard {
+    _priv: (),
+}
+
+impl Drop for NoStoreLockGuard {
+    fn drop(&mut self) {
+        FORBID_STORE_LOCKS.with(|depth| {
+            depth.set(depth.get().saturating_sub(1));
+        });
+    }
+}
+
+/// Enters a thread-local scope that panics if any `BlockCache` shard `Mutex` or
+/// `RunMetaCache` `Mutex` is acquired on the current thread.
+#[doc(hidden)]
+pub fn forbid_store_locks() -> NoStoreLockGuard {
+    FORBID_STORE_LOCKS.with(|depth| {
+        depth.set(depth.get().saturating_add(1));
+    });
+    NoStoreLockGuard { _priv: () }
+}
+
+/// Returns the cumulative number of `BlockCache` shard and `RunMetaCache`
+/// `Mutex` acquisitions performed on the current thread.
+#[doc(hidden)]
+pub fn store_lock_acquisitions() -> u64 {
+    STORE_LOCK_ACQUISITIONS.with(Cell::get)
+}
+
+#[inline]
+pub(crate) fn note_store_lock_acquisition() {
+    STORE_LOCK_ACQUISITIONS.with(|n| n.set(n.get().saturating_add(1)));
+    FORBID_STORE_LOCKS.with(|depth| {
+        assert_eq!(
+            depth.get(),
+            0,
+            "partition direct read acquired a state-store Mutex inside a lock-free scope"
+        );
+    });
+}
 
 /// The size the cache asks for, given the filter and index bytes the live files' footers
 /// declare: the larger of 1 GiB and twice those bytes, so that they fit the pinned half.
@@ -211,7 +261,7 @@ struct Entry {
     key: Key,
     bytes: Arc<[u8]>,
     home: Home,
-    asked: bool,
+    asked: Arc<AtomicBool>,
 }
 
 struct Slot {
@@ -302,7 +352,7 @@ impl Shard {
             key: key.0,
             bytes,
             home,
-            asked: true,
+            asked: Arc::new(AtomicBool::new(true)),
         });
         let generation = slot.generation;
         self.map.insert(key, index);
@@ -361,8 +411,7 @@ impl Shard {
             .entry
             .as_mut()
             .expect("a live entry");
-        if clock != Clock::Borrowed && entry.asked && !force {
-            entry.asked = false;
+        if clock != Clock::Borrowed && !force && entry.asked.swap(false, Ordering::Relaxed) {
             let tick = ticks.fetch_add(1, Ordering::Relaxed);
             self.rings[clock as usize]
                 .queue
@@ -377,6 +426,7 @@ impl Shard {
 struct Part {
     shard: Mutex<Shard>,
     fronts: CachePadded<[AtomicU64; 3]>,
+    direct_stats: CachePadded<[AtomicU64; 2]>,
 }
 
 /// The block cache. See the module's documentation.
@@ -484,6 +534,29 @@ impl BlockCache {
         self.shards.lock(self.shards.at(key)).map.contains_key(&key)
     }
 
+    /// Captures a weak handle to the cached block bytes and shared `asked` clock flag for
+    /// `(file, slot)` so published [`crate::disk::DiskVersion`] snapshots can probe resident
+    /// filter parts without acquiring any shard [`Mutex`].
+    pub(crate) fn weak_entry(
+        &self,
+        file: FileId,
+        slot: u32,
+    ) -> Option<(Weak<[u8]>, Arc<AtomicBool>)> {
+        let key = self.key(file, slot);
+        let mut shard = self.shards.lock(self.shards.at(key));
+        let entry = shard.lookup(key)?;
+        Some((Arc::downgrade(&entry.bytes), Arc::clone(&entry.asked)))
+    }
+
+    /// Records a lock-free direct-read filter-part hit or miss without taking any shard lock.
+    #[inline]
+    pub(crate) fn note_direct_part_probe(&self, file: FileId, slot: u32, hit: bool) {
+        let key = self.key(file, slot);
+        let at = self.shards.at(key);
+        let idx = usize::from(!hit);
+        self.shards.parts[at].direct_stats[idx].fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Enters a new file's filter parts and index blocks, from its writer's buffers, marked as
     /// asked, for this handle's store. Returns how many were admitted.
     pub fn install(
@@ -542,6 +615,7 @@ impl Shards {
                         AtomicU64::new(u64::MAX),
                         AtomicU64::new(u64::MAX),
                     ]),
+                    direct_stats: CachePadded([AtomicU64::new(0), AtomicU64::new(0)]),
                 })
                 .collect(),
             limit: AtomicU64::new(limit),
@@ -572,6 +646,7 @@ impl Shards {
     }
 
     fn lock(&self, at: usize) -> MutexGuard<'_, Shard> {
+        note_store_lock_acquisition();
         self.parts[at]
             .shard
             .lock()
@@ -606,7 +681,7 @@ impl Shards {
     fn get(&self, class: Class, key: Hashed) -> Option<Arc<[u8]>> {
         let mut shard = self.lock(self.at(key));
         let found = shard.lookup(key).map(|e| {
-            e.asked = true;
+            e.asked.store(true, Ordering::Relaxed);
             e.bytes.clone()
         });
         let s = &mut shard.stats;
@@ -622,7 +697,7 @@ impl Shards {
     fn insert(&self, class: Class, key: Hashed, bytes: Arc<[u8]>) -> bool {
         let at = self.at(key);
         if let Some(e) = self.lock(at).lookup(key) {
-            e.asked = true;
+            e.asked.store(true, Ordering::Relaxed);
             return true;
         }
         let size = bytes.len() as u64;
@@ -637,7 +712,7 @@ impl Shards {
         };
         if let Some(e) = shard.lookup(key) {
             // Another thread admitted it meanwhile.
-            e.asked = true;
+            e.asked.store(true, Ordering::Relaxed);
             drop(shard);
             self.release(home, size);
             return true;
@@ -775,8 +850,10 @@ impl Shards {
         };
         for at in 0..self.parts.len() {
             let s = self.lock(at).stats;
-            out.part_hits += s.part_hits;
-            out.part_reads += s.part_reads;
+            let dh = self.parts[at].direct_stats[0].load(Ordering::Relaxed);
+            let dr = self.parts[at].direct_stats[1].load(Ordering::Relaxed);
+            out.part_hits += s.part_hits + dh;
+            out.part_reads += s.part_reads + dr;
             out.data_hits += s.data_hits;
             out.data_reads += s.data_reads;
             out.parts_evicted += s.parts_evicted;

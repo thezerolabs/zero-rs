@@ -2810,12 +2810,20 @@ impl<A: App> PartFollowers<A> {
                 }
 
                 if stop_reason.is_none() {
-                    if let Err(err) = ds.store.step_prefetch(now_ns)
-                        && !ds.had_sticky_note
-                        && note_update.is_none()
-                    {
-                        ds.had_transient_note = true;
-                        note_update = Some(Some(format!("pinned cache read-ahead warning: {err}")));
+                    match ds.store.step_prefetch(now_ns) {
+                        Ok(zr_state::disk::PrefetchStep::Loaded { blocks_loaded, .. })
+                            if blocks_loaded > 0 =>
+                        {
+                            ds.dirty_version = true;
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            if !ds.had_sticky_note && note_update.is_none() {
+                                ds.had_transient_note = true;
+                                note_update =
+                                    Some(Some(format!("pinned cache read-ahead warning: {err}")));
+                            }
+                        }
                     }
                     ds.store.set_reader_pins(tables.collect_disk_pins());
                     ds.refresh_disk_space_guard(&disk_link, tables, now_ns, false);
