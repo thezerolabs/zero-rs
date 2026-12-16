@@ -131,6 +131,38 @@ impl<S: StateStore> EngineTtlIdem<S> {
         )
     }
 
+    /// Remembers a batch of `(namespace_id, idem_key, routing_key, scope, lsn, reply)`
+    /// entries at `now` using the configured default TTL.
+    pub fn remember_batch<'a, I>(&mut self, now: Timestamp, entries: I) -> Result<usize, StoreError>
+    where
+        I: IntoIterator<
+            Item = (
+                NamespaceId,
+                IdemKey,
+                &'a [u8],
+                Option<&'a [u8]>,
+                Lsn,
+                &'a [u8],
+            ),
+        >,
+    {
+        let now_ms = timestamp_to_ms(now);
+        self.inner.record_batch(
+            &mut self.store,
+            now_ms,
+            entries
+                .into_iter()
+                .map(|(ns, idem_key, routing_key, scope, lsn, reply)| {
+                    (
+                        ns,
+                        derive_idem_key_32(idem_key, routing_key, scope),
+                        lsn,
+                        reply,
+                    )
+                }),
+        )
+    }
+
     /// Reclaims up to `max_entries` expired spillover entries at `now`.
     pub fn expire_batch(
         &mut self,

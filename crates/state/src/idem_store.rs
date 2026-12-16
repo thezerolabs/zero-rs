@@ -726,53 +726,72 @@ impl TtlIdempotencyStore {
         // RAM entry can never later resurrect a stale longer-TTL spillover copy.
         let _ = self.delete_shadowed_spilled_entry(store, namespace_id, &key_32)?;
 
-        // Rotate the next slot in the hot RAM ring.
+        // Rotate the next slot in the hot RAM ring and persist both the new RAM
+        // backing record and any rotated spillover/deletion in one atomic batch.
         let cursor = self.ring_cursor;
-        if self.ring[cursor].occupied {
+        let mut old_val_buf = Vec::new();
+        let rotated = if self.ring[cursor].occupied {
             let old_ns = self.ring[cursor].namespace_id;
             let old_key = self.ring[cursor].key;
             let old_exp = self.ring[cursor].expires_at_ms;
             let old_lsn = self.ring[cursor].lsn;
-
             if old_exp > now_ms {
-                // Unexpired entry rotates out of RAM -> spill durably into `zr-state`.
-                // Clone reply bytes only for the spill write, keeping the slot's
-                // buffer reusable; the Bloom count transfers from RAM to spillover
-                // (or releases the duplicate RAM count when replacing an existing spill).
-                let old_reply = self.ring[cursor].reply.clone();
-                let replaced =
-                    self.spill_to_store(store, old_ns, &old_key, old_exp, old_lsn, &old_reply)?;
-                if replaced {
-                    self.bloom.remove(old_ns, &old_key);
-                }
-                if let Ok((pos, _)) = self.find_ram_probe(old_ns, &old_key) {
-                    self.delete_ram_hash_at(pos);
-                }
-                self.ram_reply_bytes = self
-                    .ram_reply_bytes
-                    .saturating_sub(self.ring[cursor].reply.len());
-                self.ring[cursor].occupied = false;
-                self.ram_live -= 1;
+                encode_value_into(old_exp, old_lsn, &self.ring[cursor].reply, &mut old_val_buf)?;
+            }
+            Some((old_ns, old_key, old_exp))
+        } else {
+            None
+        };
+        if let Some((old_ns, old_key, old_exp)) = rotated
+            && old_exp <= now_ms
+        {
+            let _ = self.delete_shadowed_spilled_entry(store, old_ns, &old_key)?;
+        }
+
+        encode_value_into(expires_at_ms, lsn, reply, &mut self.scratch_val)?;
+        let new_ram_key = encode_idem_ram_key(namespace_id, &key_32);
+        let next_lsn = Lsn(store.position().0.saturating_add(1));
+        let Some(writer) = store.record_durable(next_lsn) else {
+            return Err(StoreError::Invalid(
+                "state store refused RAM-ring idempotency persistence write".into(),
+            ));
+        };
+        if let Some((old_ns, old_key, old_exp)) = rotated {
+            writer.delete(self.config.table, &encode_idem_ram_key(old_ns, &old_key));
+            if old_exp > now_ms {
+                writer.put(
+                    self.config.table,
+                    &encode_idem_key(old_ns, &old_key),
+                    &old_val_buf,
+                );
+                writer.put(
+                    self.config.table,
+                    &encode_idem_exp_key(old_exp, &old_key, old_ns),
+                    &[],
+                );
+            }
+        }
+        writer.put(self.config.table, &new_ram_key, &self.scratch_val);
+        store.commit_durable()?;
+
+        if let Some((old_ns, old_key, old_exp)) = rotated {
+            if let Ok((pos, _)) = self.find_ram_probe(old_ns, &old_key) {
+                self.delete_ram_hash_at(pos);
+            }
+            self.ram_reply_bytes = self
+                .ram_reply_bytes
+                .saturating_sub(self.ring[cursor].reply.len());
+            self.ring[cursor].occupied = false;
+            self.ram_live -= 1;
+            if old_exp > now_ms {
+                self.spilled_count += 1;
+                self.stats.spilled_total += 1;
             } else {
-                // Already expired: drop from RAM, decrement Bloom, remove persisted
-                // `idem_ram:` backing key, and clean up any shadowed spillover entry.
-                if let Ok((pos, _)) = self.find_ram_probe(old_ns, &old_key) {
-                    self.delete_ram_hash_at(pos);
-                }
-                self.ram_reply_bytes = self
-                    .ram_reply_bytes
-                    .saturating_sub(self.ring[cursor].reply.len());
-                self.ring[cursor].occupied = false;
-                self.ram_live -= 1;
                 self.bloom.remove(old_ns, &old_key);
                 self.stats.ram_expirations += 1;
-                self.delete_ram_slot_from_store(store, old_ns, &old_key)?;
-                let _ = self.delete_shadowed_spilled_entry(store, old_ns, &old_key)?;
             }
         }
 
-        // Persist the new RAM ring entry to `store` and insert into `ring[cursor]`.
-        self.persist_ram_slot_to_store(store, namespace_id, &key_32, expires_at_ms, lsn, reply)?;
         let empty_pos = match self.find_ram_probe(namespace_id, &key_32) {
             Err(pos) => pos,
             Ok((pos, _)) => pos,
@@ -791,6 +810,187 @@ impl TtlIdempotencyStore {
 
         self.ring_cursor = (cursor + 1) % self.config.ram_capacity;
         Ok(())
+    }
+
+    /// Records a batch of `(namespace_id, key_32, lsn, reply)` entries at
+    /// `now_ms` using the configured default TTL, coalescing consecutive unseen
+    /// keys into single durable `zr-state` records of up to `ram_capacity`
+    /// entries while preserving exact [`Self::record_with_ttl`] semantics for
+    /// duplicates and overwrites.
+    pub fn record_batch<'a, S, I>(
+        &mut self,
+        store: &mut S,
+        now_ms: u64,
+        entries: I,
+    ) -> Result<usize, StoreError>
+    where
+        S: StateStore,
+        I: IntoIterator<Item = (NamespaceId, [u8; 32], Lsn, &'a [u8])>,
+    {
+        let ttl_ms = self.config.ttl_ms;
+        if ttl_ms == 0 {
+            return Ok(entries.into_iter().count());
+        }
+        let ram_cap = self.config.ram_capacity;
+        if ram_cap == 0 {
+            let mut total = 0usize;
+            for (ns, key_32, lsn, reply) in entries {
+                self.record_with_ttl(store, ns, key_32, lsn, reply, now_ms, ttl_ms)?;
+                total += 1;
+            }
+            return Ok(total);
+        }
+
+        let expires_at_ms = now_ms.saturating_add(ttl_ms);
+        let chunk_limit = ram_cap.min(2_048);
+        let mut staged: Vec<(NamespaceId, [u8; 32], Lsn, &'a [u8])> =
+            Vec::with_capacity(chunk_limit);
+        let mut old_val_buf = Vec::new();
+        let mut total = 0usize;
+
+        let flush_staged = |this: &mut Self,
+                            store: &mut S,
+                            staged: &mut Vec<(NamespaceId, [u8; 32], Lsn, &'a [u8])>,
+                            old_val_buf: &mut Vec<u8>|
+         -> Result<(), StoreError> {
+            if staged.is_empty() {
+                return Ok(());
+            }
+            // If any about-to-expire slot could have a shadowed spilled copy,
+            // clean those up before opening the coalesced durable batch.
+            for j in 0..staged.len() {
+                let slot_idx = (this.ring_cursor + j) % ram_cap;
+                if this.ring[slot_idx].occupied && this.ring[slot_idx].expires_at_ms <= now_ms {
+                    let old_ns = this.ring[slot_idx].namespace_id;
+                    let old_key = this.ring[slot_idx].key;
+                    let _ = this.delete_shadowed_spilled_entry(store, old_ns, &old_key)?;
+                }
+            }
+
+            let next_lsn = Lsn(store.position().0.saturating_add(1));
+            {
+                let Some(writer) = store.record_durable(next_lsn) else {
+                    return Err(StoreError::Invalid(
+                        "state store refused batched idempotency write".into(),
+                    ));
+                };
+                for (j, &(ns, ref key_32, lsn, reply)) in staged.iter().enumerate() {
+                    let slot_idx = (this.ring_cursor + j) % ram_cap;
+                    if this.ring[slot_idx].occupied {
+                        let old_ns = this.ring[slot_idx].namespace_id;
+                        let old_key = this.ring[slot_idx].key;
+                        let old_exp = this.ring[slot_idx].expires_at_ms;
+                        let old_lsn = this.ring[slot_idx].lsn;
+                        writer.delete(this.config.table, &encode_idem_ram_key(old_ns, &old_key));
+                        if old_exp > now_ms {
+                            encode_value_into(
+                                old_exp,
+                                old_lsn,
+                                &this.ring[slot_idx].reply,
+                                old_val_buf,
+                            )?;
+                            writer.put(
+                                this.config.table,
+                                &encode_idem_key(old_ns, &old_key),
+                                old_val_buf,
+                            );
+                            writer.put(
+                                this.config.table,
+                                &encode_idem_exp_key(old_exp, &old_key, old_ns),
+                                &[],
+                            );
+                        }
+                    }
+                    encode_value_into(expires_at_ms, lsn, reply, &mut this.scratch_val)?;
+                    writer.put(
+                        this.config.table,
+                        &encode_idem_ram_key(ns, key_32),
+                        &this.scratch_val,
+                    );
+                }
+            }
+            store.commit_durable()?;
+
+            for &(ns, key_32, lsn, reply) in staged.iter() {
+                let cursor = this.ring_cursor;
+                if this.ring[cursor].occupied {
+                    let old_ns = this.ring[cursor].namespace_id;
+                    let old_key = this.ring[cursor].key;
+                    let old_exp = this.ring[cursor].expires_at_ms;
+                    if let Ok((pos, _)) = this.find_ram_probe(old_ns, &old_key) {
+                        this.delete_ram_hash_at(pos);
+                    }
+                    this.ram_reply_bytes = this
+                        .ram_reply_bytes
+                        .saturating_sub(this.ring[cursor].reply.len());
+                    this.ring[cursor].occupied = false;
+                    this.ram_live -= 1;
+                    if old_exp > now_ms {
+                        this.spilled_count += 1;
+                        this.stats.spilled_total += 1;
+                    } else {
+                        this.bloom.remove(old_ns, &old_key);
+                        this.stats.ram_expirations += 1;
+                    }
+                }
+                let empty_pos = match this.find_ram_probe(ns, &key_32) {
+                    Err(pos) => pos,
+                    Ok((pos, _)) => pos,
+                };
+                let slot = &mut this.ring[cursor];
+                slot.occupied = true;
+                slot.namespace_id = ns;
+                slot.key = key_32;
+                slot.expires_at_ms = expires_at_ms;
+                slot.lsn = lsn;
+                write_reusable_reply(&mut slot.reply, reply);
+                this.index_table[empty_pos] = cursor as u32;
+                this.ram_live += 1;
+                this.ram_reply_bytes = this.ram_reply_bytes.saturating_add(slot.reply.len());
+                this.bloom.insert(ns, &key_32);
+                this.ring_cursor = (cursor + 1) % ram_cap;
+            }
+            staged.clear();
+            Ok(())
+        };
+
+        let mut staged_hashes: std::collections::HashSet<(NamespaceId, [u8; 32])> =
+            std::collections::HashSet::with_capacity(chunk_limit);
+        for (ns, key_32, lsn, reply) in entries {
+            let collides_in_staged = staged_hashes.contains(&(ns, key_32));
+            let existing_in_store = !collides_in_staged
+                && self.bloom.may_contain(ns, &key_32)
+                && (self.find_ram_probe(ns, &key_32).is_ok()
+                    || (self.ram_overflow_count > 0 && {
+                        let ram_k = encode_idem_ram_key(ns, &key_32);
+                        self.scratch_val.clear();
+                        store
+                            .version()
+                            .get(self.config.table, &ram_k, &mut self.scratch_val)?
+                    })
+                    || (self.spilled_count > 0 && {
+                        let idem_k = encode_idem_key(ns, &key_32);
+                        self.scratch_val.clear();
+                        store
+                            .version()
+                            .get(self.config.table, &idem_k, &mut self.scratch_val)?
+                    }));
+            if collides_in_staged || existing_in_store {
+                flush_staged(self, store, &mut staged, &mut old_val_buf)?;
+                staged_hashes.clear();
+                self.record_with_ttl(store, ns, key_32, lsn, reply, now_ms, ttl_ms)?;
+            } else {
+                staged_hashes.insert((ns, key_32));
+                staged.push((ns, key_32, lsn, reply));
+                if staged.len() >= chunk_limit {
+                    flush_staged(self, store, &mut staged, &mut old_val_buf)?;
+                    staged_hashes.clear();
+                }
+            }
+            total += 1;
+        }
+        flush_staged(self, store, &mut staged, &mut old_val_buf)?;
+        Ok(total)
     }
 
     /// Looks up `(namespace_id, key_32)` at `now_ms`.
@@ -1282,7 +1482,7 @@ impl TtlIdempotencyStore {
         let idem_key = encode_idem_key(namespace_id, key_32);
         let mut replaced = false;
         let mut old_exp: Option<u64> = None;
-        if self.spilled_count > 0 {
+        if self.spilled_count > 0 && self.bloom.may_contain(namespace_id, key_32) {
             self.scratch_val.clear();
             if store
                 .version()
@@ -1367,6 +1567,9 @@ impl TtlIdempotencyStore {
         namespace_id: NamespaceId,
         key_32: &[u8; 32],
     ) -> Result<bool, StoreError> {
+        if !self.bloom.may_contain(namespace_id, key_32) {
+            return Ok(false);
+        }
         let ram_key = encode_idem_ram_key(namespace_id, key_32);
         self.scratch_val.clear();
         if !store

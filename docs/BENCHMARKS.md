@@ -465,6 +465,13 @@ load `8.49 → 25.81`, range `6.36–27.91`).
 | `100 MiB` | `1 -> 2` (`1` view change) | **`1,054.27 ms`** (`423.82 -> 321.51 MiB`, `VmHWM 423.12 MiB`) | **`864.85 ms`** (`424.23 -> 321.91 MiB`, `VmHWM 423.50 MiB`) |
 | `500 MiB` | `1 -> 2` (`1` view change) | **`1,562.20 ms`** (`2,024.12 -> 1,521.87 MiB`, `VmHWM 2,023.62 MiB`) | **`1,875.79 ms`** (`2,024.18 -> 1,521.88 MiB`, `VmHWM 2,023.75 MiB`) |
 
+**`EngineTtlIdem<DiskStore>` process resident memory across `1,000,000` (CI) and `10,000,000` unique keys (`crates/sim/tests/sched_timers_idem.rs`, `StdDir` `SyncMode::Os` on the 12-vCPU Linux KVM host, `/proc/self/status` `VmRSS`/`VmHWM` including `DiskStore` memtables, `BlockCache`, and `10`-bit/key per-run filters):**
+
+| run | configuration | spilled / on-disk `.run` footprint | `estimated_ram_bytes` | Bloom O(1) negative reject rate | process `VmRSS` (`0` -> `20%` -> `100%`) | peak process `VmHWM` |
+|---|---|---|---|---|---|---|
+| `1,000,000` keys (CI, `test` `opt-level = 1`) | `ram_cap = 2,048`, `4 MiB` CountingBloom (`4 × 1,048,576`), `8 MiB` `table_bytes`, `4 MiB` `BlockCache` | `997,952` spilled across `95` `.run` files (`878.36 MiB` on disk) | `4.23 MiB` | `843 / 1,000` (`84.3%`) | `~5.8 MiB` -> `78.23 MiB` (`200k`) -> **`108.56 MiB`** (`1M`) | **`111.60 MiB`** (`12.7%` of on-disk) |
+| `10,000,000` keys (`#[ignore]`, `--release`) | `ram_cap = 4,096`, `64 MiB` CountingBloom (`4 × 16,777,216`), `16 MiB` `table_bytes`, `16 MiB` `BlockCache` | `9,995,904` spilled across `733` `.run` files (`13,814.19 MiB` = `13.49 GiB` on disk) | `64.47 MiB` | `956 / 1,000` (`95.6%`) | `5.80 MiB` -> `238.72 MiB` (`2M`) -> **`517.72 MiB`** (`10M`) | **`536.89 MiB`** (`~54 B/key`, `< 3.9%` of on-disk) |
+
 **Single-host fleet smoke (`node --placement ring:3` + `drive`, in memory, NO SCALE CLAIM):**
 
 Running 3, 6, and 9 nodes plus `drive` simultaneously on one 12-vCPU shared KVM
