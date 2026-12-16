@@ -2215,3 +2215,223 @@ fn snapshot_integrity_tamper_rollback_and_withheld_drop_compaction() {
     assert_eq!(rep.output_bytes, 0);
     assert_eq!(rep.bytes_reclaimed, sealed_img.bytes.len() as u64);
 }
+
+#[test]
+fn namespace_partition_disk_store_crash_before_checkpoint_preserves_writes_and_fires_timers_once() {
+    use zr_io::Faults;
+
+    let clock = Arc::new(SimClock::new(0));
+    let disk = SimDisk::new(34901, (*clock).clone());
+    disk.set_faults(Faults {
+        sync_fail: (0, 1),
+        write_fail: (0, 1),
+        latency: (0, 0),
+        ..Faults::default()
+    });
+    let tables = partition_tables();
+    // Large `table_bytes` and `snapshot_every` ensure ZERO periodic checkpoint seals
+    // or L0 run flushes occur before `disk.crash()`.
+    let disk_cfg = sim_disk_config(&tables, 64 << 20, 100_000);
+    let ns_cfg = NamespacePartitionConfig {
+        data_table: DATA_TABLE,
+        index_table: INDEX_TABLE,
+        timer_wheel: TimerWheelConfig::default(),
+        idem: TtlIdemConfig {
+            ram_capacity: 2,
+            ..TtlIdemConfig::default()
+        },
+        hlc_node_id: 1,
+        initial_epoch: 1,
+    };
+
+    let store = DiskStore::open(
+        disk.dir("part"),
+        disk.dir("dev"),
+        &tables,
+        disk_cfg.clone(),
+        clock.clone(),
+        1,
+    )
+    .expect("open initial DiskStore");
+    let mut part = NamespacePartition::new(ns_cfg, store);
+
+    let ns = NamespaceId::new(42);
+    let scope = KeyScopeId::new(1);
+    let idem_a = [0x11u8; 32];
+    let idem_b = [0x22u8; 32];
+    let idem_c = [0x33u8; 32];
+
+    let out_a = part
+        .put_data(
+            ns,
+            scope,
+            b"acct-a",
+            b"bal-100",
+            Some(idem_a),
+            b"ack-a",
+            1_000,
+        )
+        .expect("put_data acct-a");
+    let out_b = part
+        .put_data(
+            ns,
+            scope,
+            b"acct-b",
+            b"bal-200",
+            Some(idem_b),
+            b"ack-b",
+            1_001,
+        )
+        .expect("put_data acct-b");
+    let out_c = part
+        .put_data(
+            ns,
+            scope,
+            b"acct-c",
+            b"bal-300",
+            Some(idem_c),
+            b"ack-c",
+            1_002,
+        )
+        .expect("put_data acct-c (forces idem_a spillover)");
+    assert!(!out_a.duplicate && !out_b.duplicate && !out_c.duplicate);
+    part.delete_data(ns, scope, b"acct-b", None, b"del-b", 1_003)
+        .expect("delete_data acct-b");
+    part.put_index(ns, b"by-owner:alice", b"acct-a", None, b"idx-ok", 1_004)
+        .expect("put_index");
+
+    // Schedule two due timers (100, 101) and one future timer (102).
+    part.schedule_timer(
+        TimerRecord::new(1_500, 100, ns, b"k-100".to_vec(), b"due-100".to_vec()),
+        1_005,
+    )
+    .expect("schedule timer 100");
+    part.schedule_timer(
+        TimerRecord::new(1_600, 101, ns, b"k-101".to_vec(), b"due-101".to_vec()),
+        1_005,
+    )
+    .expect("schedule timer 101");
+    part.schedule_timer(
+        TimerRecord::new(5_000, 102, ns, b"k-102".to_vec(), b"future-102".to_vec()),
+        1_005,
+    )
+    .expect("schedule timer 102");
+
+    // Fire due timers 100 and 101 at now_ms = 2_000.
+    let mut fired_before_crash = Vec::new();
+    let drain_rep = part
+        .tick_timers(
+            2_000,
+            || 0,
+            TimerBudgetConfig::default(),
+            |rec| {
+                fired_before_crash.push(rec.timer_id);
+            },
+        )
+        .expect("tick_timers before crash");
+    assert_eq!(drain_rep.fired, 2);
+    assert_eq!(fired_before_crash, vec![100, 101]);
+
+    let pre_crash_lsn = part.current_lsn();
+    assert_eq!(
+        part.store().checkpoint_manager().newest_sealed(),
+        None,
+        "test must crash before any DiskStore checkpoint seal exists"
+    );
+
+    // Simulate abrupt power cut without calling `freeze_boundary` or `step()`.
+    drop(part);
+    disk.crash();
+
+    // Reopen DiskStore and NamespacePartition after crash.
+    let reopened_store = DiskStore::open(
+        disk.dir("part"),
+        disk.dir("dev"),
+        &tables,
+        disk_cfg,
+        clock,
+        2,
+    )
+    .expect("reopen DiskStore after uncheckpointed crash");
+    let mut reopened = NamespacePartition::new(ns_cfg, reopened_store);
+
+    assert!(
+        reopened.current_lsn() >= pre_crash_lsn,
+        "recovered LSN {} must not regress below pre-crash LSN {}",
+        reopened.current_lsn(),
+        pre_crash_lsn
+    );
+    assert_eq!(
+        reopened.get_data(ns, scope, b"acct-a").unwrap(),
+        Some(b"bal-100".to_vec())
+    );
+    assert_eq!(reopened.get_data(ns, scope, b"acct-b").unwrap(), None);
+    assert_eq!(
+        reopened.get_data(ns, scope, b"acct-c").unwrap(),
+        Some(b"bal-300".to_vec())
+    );
+    assert_eq!(
+        reopened.scan_index(ns, b"by-owner:").unwrap().len(),
+        1,
+        "acknowledged secondary index write must survive uncheckpointed crash"
+    );
+
+    // Idempotency keys (both spilled and RAM-ring) must suppress duplicates after crash.
+    let dup_a = reopened
+        .put_data(
+            ns,
+            scope,
+            b"acct-a",
+            b"wrong",
+            Some(idem_a),
+            b"wrong",
+            2_010,
+        )
+        .unwrap();
+    assert!(dup_a.duplicate && dup_a.reply == b"ack-a");
+    let dup_c = reopened
+        .put_data(
+            ns,
+            scope,
+            b"acct-c",
+            b"wrong",
+            Some(idem_c),
+            b"wrong",
+            2_010,
+        )
+        .unwrap();
+    assert!(dup_c.duplicate && dup_c.reply == b"ack-c");
+
+    // Re-ticking at now_ms = 2_000 MUST NOT re-fire timers 100 or 101 (strictly exactly-once).
+    let mut refired = Vec::new();
+    let drain_after = reopened
+        .tick_timers(
+            2_000,
+            || 0,
+            TimerBudgetConfig::default(),
+            |rec| {
+                refired.push(rec.timer_id);
+            },
+        )
+        .expect("tick_timers at 2_000 after crash");
+    assert_eq!(drain_after.fired, 0);
+    assert!(
+        refired.is_empty(),
+        "already-fired timers re-fired after crash: {refired:?}"
+    );
+
+    // Advancing past 5_000 fires remaining future timer 102 once.
+    let mut fired_future = Vec::new();
+    let drain_future = reopened
+        .tick_timers(
+            5_500,
+            || 0,
+            TimerBudgetConfig::default(),
+            |rec| {
+                fired_future.push(rec.timer_id);
+            },
+        )
+        .expect("tick_timers at 5_500 after crash");
+    assert_eq!(drain_future.fired, 1);
+    assert_eq!(fired_future, vec![102]);
+}

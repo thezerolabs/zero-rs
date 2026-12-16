@@ -78,6 +78,14 @@ pub const DEFAULT_CACHE_SHARDS: usize = 16;
 /// Header magic for opaque [`StateStore::checkpoint`] descriptor payloads emitted by [`DiskStore`].
 const DESCRIPTOR_MAGIC: &[u8; 8] = b"ZRDSKCP1";
 
+const STANDALONE_JOURNAL_NAME: &str = "standalone.jnl";
+const JNL_BATCH_MAGIC: [u8; 4] = *b"ZRDJ";
+const JNL_HEADER_LEN: usize = 28;
+const JNL_OP_PUT: u8 = 1;
+const JNL_OP_DELETE: u8 = 2;
+const JNL_OP_DELETE_RANGE: u8 = 3;
+const JNL_OP_ADD: u8 = 4;
+
 /// Encodes `(table, key)` into the store's unified key space (2-byte big-endian table id prefix).
 pub fn encode_key(table: TableId, key: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(2 + key.len());
@@ -2023,6 +2031,12 @@ pub struct DiskStore {
     full_piece_refusals: u64,
     stopped: Option<String>,
     named_staged: BTreeMap<(TableId, Vec<u8>), Option<Vec<u8>>>,
+    journaling_record: bool,
+    journal_rollback: Option<(Lsn, MemTable, bool, bool)>,
+    journal_op_count: u32,
+    journal_body_buf: Vec<u8>,
+    journal_frame_buf: Vec<u8>,
+    journal_file: Option<(Box<dyn zr_io::File>, u64)>,
     newest: Arc<DiskVersion>,
 }
 
@@ -2277,7 +2291,7 @@ impl DiskStore {
 
         let initial_free_bytes = device_dir.free_bytes().or_else(|| dir.free_bytes());
 
-        Ok(DiskStore {
+        let mut store = DiskStore {
             dir,
             device_dir,
             specs,
@@ -2334,8 +2348,18 @@ impl DiskStore {
             full_piece_refusals: 0,
             stopped: None,
             named_staged: BTreeMap::new(),
+            journaling_record: false,
+            journal_rollback: None,
+            journal_op_count: 0,
+            journal_body_buf: Vec::new(),
+            journal_frame_buf: Vec::new(),
+            journal_file: None,
             newest,
-        })
+        };
+        store
+            .replay_standalone_journal()
+            .map_err(DiskOpenError::Ladder)?;
+        Ok(store)
     }
 
     fn lanes_of(&self, table: TableId) -> usize {
@@ -2785,6 +2809,7 @@ impl DiskStore {
 
         let new_frontier = self.levels.sealed_frontier();
         self.record_retired_range(prev_frontier, new_frontier);
+        self.maybe_compact_standalone_journal();
         let _ = self.refresh_disk_free_bytes();
 
         Ok(Some(FlushStepOutcome {
@@ -2939,6 +2964,7 @@ impl DiskStore {
 
         let new_frontier = self.levels.sealed_frontier();
         self.record_retired_range(prev_frontier, new_frontier);
+        self.maybe_compact_standalone_journal();
         let _ = self.refresh_disk_free_bytes();
 
         Ok(PieceStepOutcome {
@@ -3599,6 +3625,16 @@ impl DiskStore {
         self.boundary_bytes.clear();
         self.pending_pieces.clear();
         self.named_staged.clear();
+        self.journaling_record = false;
+        self.journal_rollback = None;
+        self.journal_op_count = 0;
+        self.journal_body_buf.clear();
+        if let Some((mut file, _)) = self.journal_file.take() {
+            let _ = file.set_len(0).and_then(|()| file.sync());
+        } else if self.dir.exists(STANDALONE_JOURNAL_NAME).unwrap_or(false) {
+            let _ = self.dir.remove(STANDALONE_JOURNAL_NAME);
+            let _ = self.dir.sync();
+        }
         self.stopped = None;
         self.damage_tracker = recovered.damage_tracker;
         self.recovery_step = recovered.step;
@@ -3722,6 +3758,250 @@ impl DiskStore {
         }
         self.meta_cache.remove_many(ids);
         self.remove_direct_runs(ids);
+    }
+
+    fn maybe_compact_standalone_journal(&mut self) {
+        let Some((_, off)) = self.journal_file.as_ref() else {
+            return;
+        };
+        if *off == 0 || !self.frozen.is_empty() || !self.active.is_empty() {
+            return;
+        }
+        let sealed_pos = self
+            .levels
+            .kept_seals()
+            .last()
+            .map_or(0, |seal| seal.position);
+        if sealed_pos >= self.position.0
+            && let Some((file, offset)) = self.journal_file.as_mut()
+            && file.set_len(0).and_then(|()| file.sync()).is_ok()
+        {
+            *offset = 0;
+        }
+    }
+
+    fn replay_standalone_journal(&mut self) -> Result<(), LadderError> {
+        if !self.dir.exists(STANDALONE_JOURNAL_NAME)? {
+            return Ok(());
+        }
+        let mut file = self.dir.open(STANDALONE_JOURNAL_NAME)?;
+        let len = usize::try_from(file.len()?).map_err(|_| {
+            LadderError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "standalone journal exceeds addressable memory",
+            ))
+        })?;
+        let mut bytes = vec![0u8; len];
+        let mut read_off = 0usize;
+        while read_off < len {
+            let n = file.read_at(read_off as u64, &mut bytes[read_off..])?;
+            if n == 0 {
+                break;
+            }
+            read_off += n;
+        }
+        bytes.truncate(read_off);
+
+        let has_valid_header_after = |from: usize| -> bool {
+            let mut p = from;
+            while p + JNL_HEADER_LEN <= bytes.len() {
+                if bytes[p..p + 4] == JNL_BATCH_MAGIC {
+                    let stored_hcrc =
+                        u32::from_le_bytes(bytes[p + 24..p + 28].try_into().expect("4 bytes"));
+                    if stored_hcrc == zr_base::crc32c(&bytes[p..p + 24]) {
+                        return true;
+                    }
+                }
+                p += 1;
+            }
+            false
+        };
+
+        let mut off = 0usize;
+        let mut replayed_any = false;
+        while off < bytes.len() {
+            if off + JNL_HEADER_LEN > bytes.len() {
+                file.set_len(off as u64)?;
+                file.sync()?;
+                break;
+            }
+            let magic_ok = bytes[off..off + 4] == JNL_BATCH_MAGIC;
+            let stored_hcrc =
+                u32::from_le_bytes(bytes[off + 24..off + 28].try_into().expect("4 bytes"));
+            let hcrc_ok = magic_ok && stored_hcrc == zr_base::crc32c(&bytes[off..off + 24]);
+            if !hcrc_ok {
+                if has_valid_header_after(off + 1) {
+                    return Err(LadderError::Unrecoverable {
+                        boundary: 0,
+                        file: None,
+                        block: 0,
+                        reason: format!("corrupt standalone journal header at offset {off}"),
+                    });
+                }
+                file.set_len(off as u64)?;
+                file.sync()?;
+                break;
+            }
+            let lsn = u64::from_le_bytes(bytes[off + 4..off + 12].try_into().expect("8 bytes"));
+            let op_count =
+                u32::from_le_bytes(bytes[off + 12..off + 16].try_into().expect("4 bytes"));
+            let body_len =
+                u32::from_le_bytes(bytes[off + 16..off + 20].try_into().expect("4 bytes")) as usize;
+            let body_crc =
+                u32::from_le_bytes(bytes[off + 20..off + 24].try_into().expect("4 bytes"));
+            let frame_end = match (off + JNL_HEADER_LEN).checked_add(body_len) {
+                Some(end) if end <= bytes.len() => end,
+                _ => {
+                    file.set_len(off as u64)?;
+                    file.sync()?;
+                    break;
+                }
+            };
+            let body = &bytes[off + JNL_HEADER_LEN..frame_end];
+            if zr_base::crc32c(body) != body_crc {
+                if has_valid_header_after(off + JNL_HEADER_LEN) {
+                    return Err(LadderError::Unrecoverable {
+                        boundary: 0,
+                        file: None,
+                        block: 0,
+                        reason: format!("corrupt standalone journal batch body at LSN {lsn}"),
+                    });
+                }
+                file.set_len(off as u64)?;
+                file.sync()?;
+                break;
+            }
+
+            if lsn > self.position.0 {
+                let Some(writer) = self.record(Lsn(lsn)) else {
+                    return Err(LadderError::Unrecoverable {
+                        boundary: 0,
+                        file: None,
+                        block: 0,
+                        reason: format!("standalone journal could not replay LSN {lsn}"),
+                    });
+                };
+                let mut boff = 0usize;
+                let malformed = || LadderError::Unrecoverable {
+                    boundary: 0,
+                    file: None,
+                    block: 0,
+                    reason: format!("malformed standalone journal operation at LSN {lsn}"),
+                };
+                for _ in 0..op_count {
+                    if boff + 3 > body.len() {
+                        return Err(malformed());
+                    }
+                    let op = body[boff];
+                    let table = TableId(u16::from_le_bytes([body[boff + 1], body[boff + 2]]));
+                    boff += 3;
+                    match op {
+                        JNL_OP_PUT => {
+                            if boff + 4 > body.len() {
+                                return Err(malformed());
+                            }
+                            let klen = u32::from_le_bytes(
+                                body[boff..boff + 4].try_into().expect("4 bytes"),
+                            ) as usize;
+                            boff += 4;
+                            if boff + klen + 4 > body.len() {
+                                return Err(malformed());
+                            }
+                            let key = &body[boff..boff + klen];
+                            boff += klen;
+                            let vlen = u32::from_le_bytes(
+                                body[boff..boff + 4].try_into().expect("4 bytes"),
+                            ) as usize;
+                            boff += 4;
+                            if boff + vlen > body.len() {
+                                return Err(malformed());
+                            }
+                            let val = &body[boff..boff + vlen];
+                            boff += vlen;
+                            writer.put(table, key, val);
+                        }
+                        JNL_OP_DELETE => {
+                            if boff + 4 > body.len() {
+                                return Err(malformed());
+                            }
+                            let klen = u32::from_le_bytes(
+                                body[boff..boff + 4].try_into().expect("4 bytes"),
+                            ) as usize;
+                            boff += 4;
+                            if boff + klen > body.len() {
+                                return Err(malformed());
+                            }
+                            let key = &body[boff..boff + klen];
+                            boff += klen;
+                            writer.delete(table, key);
+                        }
+                        JNL_OP_DELETE_RANGE => {
+                            if boff + 4 > body.len() {
+                                return Err(malformed());
+                            }
+                            let flen = u32::from_le_bytes(
+                                body[boff..boff + 4].try_into().expect("4 bytes"),
+                            ) as usize;
+                            boff += 4;
+                            if boff + flen + 4 > body.len() {
+                                return Err(malformed());
+                            }
+                            let from = &body[boff..boff + flen];
+                            boff += flen;
+                            let tlen = u32::from_le_bytes(
+                                body[boff..boff + 4].try_into().expect("4 bytes"),
+                            ) as usize;
+                            boff += 4;
+                            if boff + tlen > body.len() {
+                                return Err(malformed());
+                            }
+                            let to = &body[boff..boff + tlen];
+                            boff += tlen;
+                            writer.delete_range(table, from, to);
+                        }
+                        JNL_OP_ADD => {
+                            if boff + 8 > body.len() {
+                                return Err(malformed());
+                            }
+                            let lane_count = u32::from_le_bytes(
+                                body[boff..boff + 4].try_into().expect("4 bytes"),
+                            ) as usize;
+                            let klen = u32::from_le_bytes(
+                                body[boff + 4..boff + 8].try_into().expect("4 bytes"),
+                            ) as usize;
+                            boff += 8;
+                            let lanes_bytes = lane_count.checked_mul(16).ok_or_else(malformed)?;
+                            if boff + klen + lanes_bytes > body.len() {
+                                return Err(malformed());
+                            }
+                            let key = &body[boff..boff + klen];
+                            boff += klen;
+                            let mut lanes = Vec::with_capacity(lane_count);
+                            for _ in 0..lane_count {
+                                lanes.push(i128::from_le_bytes(
+                                    body[boff..boff + 16].try_into().expect("16 bytes"),
+                                ));
+                                boff += 16;
+                            }
+                            writer.add(table, key, &lanes);
+                        }
+                        _ => return Err(malformed()),
+                    }
+                }
+                if boff != body.len() {
+                    return Err(malformed());
+                }
+                let _ = self.end_record(Vec::new());
+                replayed_any = true;
+            }
+            off = frame_end;
+        }
+
+        if replayed_any {
+            self.rebuild_newest_version();
+        }
+        self.journal_file = Some((file, off as u64));
+        Ok(())
     }
 
     fn pinned_excluding_incoming(&self) -> BTreeSet<FileId> {
@@ -3892,6 +4172,18 @@ impl Drop for DiskStore {
 
 impl StateWrite for DiskStore {
     fn put(&mut self, table: TableId, key: &[u8], value: &[u8]) {
+        if self.journaling_record {
+            self.journal_op_count = self.journal_op_count.saturating_add(1);
+            self.journal_body_buf.push(JNL_OP_PUT);
+            self.journal_body_buf
+                .extend_from_slice(&table.0.to_le_bytes());
+            self.journal_body_buf
+                .extend_from_slice(&(key.len() as u32).to_le_bytes());
+            self.journal_body_buf.extend_from_slice(key);
+            self.journal_body_buf
+                .extend_from_slice(&(value.len() as u32).to_le_bytes());
+            self.journal_body_buf.extend_from_slice(value);
+        }
         self.active.note_position(self.position.0);
         encode_key_into(table, key, &mut self.key_scratch);
         self.active
@@ -3900,6 +4192,15 @@ impl StateWrite for DiskStore {
     }
 
     fn delete(&mut self, table: TableId, key: &[u8]) {
+        if self.journaling_record {
+            self.journal_op_count = self.journal_op_count.saturating_add(1);
+            self.journal_body_buf.push(JNL_OP_DELETE);
+            self.journal_body_buf
+                .extend_from_slice(&table.0.to_le_bytes());
+            self.journal_body_buf
+                .extend_from_slice(&(key.len() as u32).to_le_bytes());
+            self.journal_body_buf.extend_from_slice(key);
+        }
         self.active.note_position(self.position.0);
         encode_key_into(table, key, &mut self.key_scratch);
         self.active.delete(&self.key_scratch);
@@ -3909,6 +4210,18 @@ impl StateWrite for DiskStore {
     fn delete_range(&mut self, table: TableId, from: &[u8], to: &[u8]) {
         if from >= to {
             return;
+        }
+        if self.journaling_record {
+            self.journal_op_count = self.journal_op_count.saturating_add(1);
+            self.journal_body_buf.push(JNL_OP_DELETE_RANGE);
+            self.journal_body_buf
+                .extend_from_slice(&table.0.to_le_bytes());
+            self.journal_body_buf
+                .extend_from_slice(&(from.len() as u32).to_le_bytes());
+            self.journal_body_buf.extend_from_slice(from);
+            self.journal_body_buf
+                .extend_from_slice(&(to.len() as u32).to_le_bytes());
+            self.journal_body_buf.extend_from_slice(to);
         }
         self.active.note_position(self.position.0);
         self.active
@@ -3920,6 +4233,20 @@ impl StateWrite for DiskStore {
         let width = self.lanes_of(table);
         if width == 0 {
             return;
+        }
+        if self.journaling_record {
+            self.journal_op_count = self.journal_op_count.saturating_add(1);
+            self.journal_body_buf.push(JNL_OP_ADD);
+            self.journal_body_buf
+                .extend_from_slice(&table.0.to_le_bytes());
+            self.journal_body_buf
+                .extend_from_slice(&(lanes.len() as u32).to_le_bytes());
+            self.journal_body_buf
+                .extend_from_slice(&(key.len() as u32).to_le_bytes());
+            self.journal_body_buf.extend_from_slice(key);
+            for lane in lanes {
+                self.journal_body_buf.extend_from_slice(&lane.to_le_bytes());
+            }
         }
         self.active.note_position(self.position.0);
         encode_key_into(table, key, &mut self.key_scratch);
@@ -3966,11 +4293,148 @@ impl StateStore for DiskStore {
         if self.stopped.is_some() || lsn <= self.position {
             return None;
         }
+        self.journaling_record = false;
+        self.journal_rollback = None;
         self.maybe_auto_freeze();
         self.position = lsn;
         self.record_open = true;
         self.changed = true;
         Some(self)
+    }
+
+    fn record_durable(&mut self, lsn: Lsn) -> Option<&mut dyn StateWrite> {
+        if self.stopped.is_some() || lsn <= self.position {
+            return None;
+        }
+        self.maybe_auto_freeze();
+        self.journal_rollback = Some((
+            self.position,
+            self.active.clone(),
+            self.changed,
+            self.boundary_requested,
+        ));
+        self.position = lsn;
+        self.record_open = true;
+        self.changed = true;
+        self.journaling_record = true;
+        self.journal_op_count = 0;
+        self.journal_body_buf.clear();
+        Some(self)
+    }
+
+    fn commit_durable(&mut self) -> Result<(), StoreError> {
+        self.check_stopped()?;
+        let was_journaling = self.journaling_record;
+        self.journaling_record = false;
+        let rollback = self.journal_rollback.take();
+        let restore_rollback = |this: &mut Self, rb: Option<(Lsn, MemTable, bool, bool)>| {
+            if let Some((pos, active, changed, boundary_req)) = rb {
+                this.position = pos;
+                this.active = active;
+                this.changed = changed;
+                this.boundary_requested = boundary_req;
+                this.record_open = false;
+            }
+        };
+        if was_journaling {
+            let body_len = match u32::try_from(self.journal_body_buf.len()) {
+                Ok(n) => n,
+                Err(_) => {
+                    restore_rollback(self, rollback);
+                    return Err(StoreError::Invalid(
+                        "standalone journal batch exceeds 4 GiB".into(),
+                    ));
+                }
+            };
+            let body_crc = zr_base::crc32c(&self.journal_body_buf);
+            self.journal_frame_buf.clear();
+            self.journal_frame_buf
+                .reserve(JNL_HEADER_LEN + self.journal_body_buf.len());
+            self.journal_frame_buf.extend_from_slice(&JNL_BATCH_MAGIC);
+            self.journal_frame_buf
+                .extend_from_slice(&self.position.0.to_le_bytes());
+            self.journal_frame_buf
+                .extend_from_slice(&self.journal_op_count.to_le_bytes());
+            self.journal_frame_buf
+                .extend_from_slice(&body_len.to_le_bytes());
+            self.journal_frame_buf
+                .extend_from_slice(&body_crc.to_le_bytes());
+            let hcrc = zr_base::crc32c(&self.journal_frame_buf[..24]);
+            self.journal_frame_buf
+                .extend_from_slice(&hcrc.to_le_bytes());
+            self.journal_frame_buf
+                .extend_from_slice(&self.journal_body_buf);
+            self.journal_body_buf.clear();
+            self.journal_op_count = 0;
+
+            if self.journal_file.is_none() {
+                let opened = match self.dir.exists(STANDALONE_JOURNAL_NAME) {
+                    Ok(true) => match self.dir.open(STANDALONE_JOURNAL_NAME) {
+                        Ok(f) => match f.len() {
+                            Ok(len) => (f, len),
+                            Err(e) => {
+                                restore_rollback(self, rollback);
+                                return Err(self.latch_fatal(StoreError::Io(e)));
+                            }
+                        },
+                        Err(e) => {
+                            restore_rollback(self, rollback);
+                            return Err(self.latch_fatal(StoreError::Io(e)));
+                        }
+                    },
+                    Ok(false) => match self.dir.create(STANDALONE_JOURNAL_NAME) {
+                        Ok(f) => {
+                            if let Err(e) = self.dir.sync() {
+                                drop(f);
+                                restore_rollback(self, rollback);
+                                return Err(self.latch_fatal(StoreError::Io(e)));
+                            }
+                            (f, 0)
+                        }
+                        Err(e) => {
+                            restore_rollback(self, rollback);
+                            return Err(self.latch_fatal(StoreError::Io(e)));
+                        }
+                    },
+                    Err(e) => {
+                        restore_rollback(self, rollback);
+                        return Err(self.latch_fatal(StoreError::Io(e)));
+                    }
+                };
+                self.journal_file = Some(opened);
+            }
+
+            let frame_len = self.journal_frame_buf.len() as u64;
+            let write_res = {
+                let (file, offset) = self.journal_file.as_mut().expect("opened above");
+                let at = *offset;
+                match file.write_at(at, &self.journal_frame_buf) {
+                    Ok(()) => match file.sync() {
+                        Ok(()) => {
+                            *offset = at + frame_len;
+                            Ok(())
+                        }
+                        Err(sync_err) => {
+                            let _ = file.set_len(at);
+                            let _ = file.sync();
+                            Err(sync_err)
+                        }
+                    },
+                    Err(write_err) => {
+                        let _ = file.set_len(at);
+                        Err(write_err)
+                    }
+                }
+            };
+            if let Err(e) = write_res {
+                self.journal_file = None;
+                restore_rollback(self, rollback);
+                return Err(self.latch_fatal(StoreError::Io(e)));
+            }
+            self.write_totals.record_store_write(frame_len);
+        }
+        let _ = self.publish();
+        Ok(())
     }
 
     fn publish(&mut self) -> Option<Arc<dyn StateVersion>> {

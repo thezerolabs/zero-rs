@@ -251,6 +251,33 @@ impl Default for TimerBudgetConfig {
 }
 
 /// Summary returned by [`DiskTimerWheel::drain_due`].
+fn next_fire_sub_batch_cap(
+    remaining_timers: usize,
+    elapsed_us: u64,
+    max_us_per_tick: u64,
+    fired_so_far: usize,
+    max_observed_fire_us: u64,
+    zero_cost_cap: usize,
+) -> Option<usize> {
+    if remaining_timers == 0 || elapsed_us >= max_us_per_tick {
+        return None;
+    }
+    let remaining_us = max_us_per_tick - elapsed_us;
+    if fired_so_far > 0 && max_observed_fire_us > 0 && remaining_us < max_observed_fire_us {
+        return None;
+    }
+    let by_cpu = if fired_so_far == 0 {
+        1
+    } else if max_observed_fire_us == 0 {
+        zero_cost_cap
+    } else {
+        let safe = remaining_us / max_observed_fire_us.saturating_mul(2);
+        usize::try_from(safe).unwrap_or(usize::MAX).max(1)
+    };
+    Some(by_cpu.min(remaining_timers).max(1))
+}
+
+/// Summary returned by [`DiskTimerWheel::drain_due`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DrainReport {
     /// Number of due timers fired during this tick.
@@ -425,7 +452,7 @@ impl DiskTimerWheel {
         }
 
         let next_lsn = Lsn(store.position().0.saturating_add(1));
-        let Some(writer) = store.record(next_lsn) else {
+        let Some(writer) = store.record_durable(next_lsn) else {
             return Err(StoreError::Invalid(
                 "state store refused timer schedule record".into(),
             ));
@@ -441,7 +468,7 @@ impl DiskTimerWheel {
                 &rec.fire_at_ms.to_be_bytes(),
             );
         }
-        store.publish();
+        store.commit_durable()?;
 
         for (old_ms, old_id) in stale_keys {
             self.prefetch.remove(&(old_ms, old_id));
@@ -528,14 +555,14 @@ impl DiskTimerWheel {
                 "state store LSN overflow during timer cancel".into(),
             ));
         };
-        let Some(writer) = store.record(next_lsn) else {
+        let Some(writer) = store.record_durable(next_lsn) else {
             return Err(StoreError::Invalid(
                 "state store refused timer cancel record".into(),
             ));
         };
         writer.delete(table, &encode_timer_key(fire_at_ms, timer_id));
         writer.delete(table, &id_key);
-        store.publish();
+        store.commit_durable()?;
 
         self.prefetch.remove(&(fire_at_ms, timer_id));
         Ok(true)
@@ -560,14 +587,14 @@ impl DiskTimerWheel {
         let fire_at_ms = u64::from_be_bytes(ms_bytes);
 
         let next_lsn = Lsn(store.position().0.saturating_add(1));
-        let Some(writer) = store.record(next_lsn) else {
+        let Some(writer) = store.record_durable(next_lsn) else {
             return Err(StoreError::Invalid(
                 "state store refused timer cancel record".into(),
             ));
         };
         writer.delete(table, &encode_timer_key(fire_at_ms, timer_id));
         writer.delete(table, &id_key);
-        store.publish();
+        store.commit_durable()?;
 
         self.prefetch.remove(&(fire_at_ms, timer_id));
         Ok(true)
@@ -695,6 +722,8 @@ impl DiskTimerWheel {
         };
         let mut fired = 0usize;
         let mut budget_exhausted = false;
+        let mut max_observed_fire_us = 0u64;
+        let mut zero_cost_cap = 8usize;
 
         loop {
             if self.prefetch.is_empty()
@@ -713,39 +742,43 @@ impl DiskTimerWheel {
             if fire_at_ms > now_ms {
                 break;
             }
-            if fired >= budget.max_timers_per_tick {
-                budget_exhausted = true;
-                break;
-            }
+            let remaining_timers = budget.max_timers_per_tick.saturating_sub(fired);
             let elapsed = clock_us_fn().saturating_sub(start_us);
-            if elapsed >= budget.max_us_per_tick {
+            let Some(sub_batch_cap) = next_fire_sub_batch_cap(
+                remaining_timers,
+                elapsed,
+                budget.max_us_per_tick,
+                fired,
+                max_observed_fire_us,
+                zero_cost_cap,
+            ) else {
                 budget_exhausted = true;
                 break;
-            }
+            };
 
-            // Acquire the durable deletion record BEFORE popping or firing any
-            // timer so a store refusal never delivers a timer without deleting it.
+            // Acquire and durably commit the sub-batch deletion record BEFORE
+            // invoking `on_fire` so a store refusal, I/O error, or pre-checkpoint
+            // power cut never re-fires an already-delivered timer.
             let Some(next_lsn) = store.position().0.checked_add(1).map(Lsn) else {
                 return Err(StoreError::Invalid(
                     "state store LSN overflow during timer fire deletion".into(),
                 ));
             };
-            let Some(writer) = store.record(next_lsn) else {
+            let Some(writer) = store.record_durable(next_lsn) else {
                 return Err(StoreError::Invalid(
                     "state store refused timer fire deletion record".into(),
                 ));
             };
             let table = self.config.table;
-            let mut batch_fired = false;
+            let mut batch_popped: Vec<((u64, u64), TimerRecord)> =
+                Vec::with_capacity(sub_batch_cap.min(64));
             while let Some((&(due_ms, _), _)) = self.prefetch.first_key_value() {
-                if due_ms > now_ms {
+                if due_ms > now_ms || batch_popped.len() >= sub_batch_cap {
                     break;
                 }
-                if fired >= budget.max_timers_per_tick {
-                    budget_exhausted = true;
-                    break;
-                }
-                if batch_fired && clock_us_fn().saturating_sub(start_us) >= budget.max_us_per_tick {
+                if !batch_popped.is_empty()
+                    && clock_us_fn().saturating_sub(start_us) >= budget.max_us_per_tick
+                {
                     budget_exhausted = true;
                     break;
                 }
@@ -754,11 +787,24 @@ impl DiskTimerWheel {
                 };
                 writer.delete(table, &encode_timer_key(due_ms, timer_id));
                 writer.delete(table, &encode_timer_id_key(timer_id));
-                on_fire(&record);
-                fired += 1;
-                batch_fired = true;
+                batch_popped.push(((due_ms, timer_id), record));
             }
-            store.publish();
+            if let Err(err) = store.commit_durable() {
+                for (k, rec) in batch_popped {
+                    self.prefetch.insert(k, rec);
+                }
+                return Err(err);
+            }
+            for (_, record) in &batch_popped {
+                let t0 = clock_us_fn();
+                on_fire(record);
+                let t1 = clock_us_fn();
+                max_observed_fire_us = max_observed_fire_us.max(t1.saturating_sub(t0));
+                fired += 1;
+            }
+            if max_observed_fire_us == 0 && batch_popped.len() >= sub_batch_cap {
+                zero_cost_cap = zero_cost_cap.saturating_mul(4).min(256);
+            }
             if budget_exhausted {
                 break;
             }
@@ -809,6 +855,8 @@ impl DiskTimerWheel {
         };
         let mut fired = 0usize;
         let mut budget_exhausted = false;
+        let mut max_observed_fire_us = 0u64;
+        let mut zero_cost_cap = 8usize;
         let due_end = (now_ms, u64::MAX);
         if self.filtered_skip_cursor.is_some_and(|c| c > due_end) {
             self.filtered_skip_cursor = None;
@@ -902,29 +950,45 @@ impl DiskTimerWheel {
                     break;
                 };
 
-                // Acquire the durable deletion record BEFORE popping or firing any
-                // timer so a store refusal never delivers a timer without deleting it.
+                let remaining_timers = budget.max_timers_per_tick.saturating_sub(fired);
+                let elapsed = clock_us_fn().saturating_sub(start_us);
+                let Some(sub_batch_cap) = next_fire_sub_batch_cap(
+                    remaining_timers,
+                    elapsed,
+                    budget.max_us_per_tick,
+                    fired,
+                    max_observed_fire_us,
+                    zero_cost_cap,
+                ) else {
+                    budget_exhausted = true;
+                    break;
+                };
+
+                // Acquire and durably commit the sub-batch deletion record BEFORE
+                // invoking `on_fire` so a store refusal, I/O error, or pre-checkpoint
+                // power cut never re-fires an already-delivered timer.
                 let Some(next_lsn) = store.position().0.checked_add(1).map(Lsn) else {
                     return Err(StoreError::Invalid(
                         "state store LSN overflow during timer fire deletion".into(),
                     ));
                 };
-                let Some(writer) = store.record(next_lsn) else {
+                let Some(writer) = store.record_durable(next_lsn) else {
                     return Err(StoreError::Invalid(
                         "state store refused timer fire deletion record".into(),
                     ));
                 };
                 let table = self.config.table;
+                let mut batch_popped: Vec<((u64, u64), TimerRecord)> =
+                    Vec::with_capacity(sub_batch_cap.min(64));
 
                 if let Some(record) = self.prefetch.remove(&first_key) {
                     writer.delete(table, &encode_timer_key(first_key.0, first_key.1));
                     writer.delete(table, &encode_timer_id_key(first_key.1));
-                    on_fire(&record);
-                    fired += 1;
+                    batch_popped.push((first_key, record));
                     resume_after = Some(first_key);
                 }
 
-                loop {
+                while batch_popped.len() < sub_batch_cap {
                     let next_entry = match resume_after {
                         Some(prev) if prev >= seg_hi => None,
                         Some(prev) => self
@@ -951,21 +1015,31 @@ impl DiskTimerWheel {
                         resume_after = Some(key);
                         continue;
                     }
-                    if fired >= budget.max_timers_per_tick {
-                        budget_exhausted = true;
-                        break;
-                    }
                     let Some(record) = self.prefetch.remove(&key) else {
                         break;
                     };
                     writer.delete(table, &encode_timer_key(key.0, key.1));
                     writer.delete(table, &encode_timer_id_key(key.1));
-                    on_fire(&record);
-                    fired += 1;
+                    batch_popped.push((key, record));
                     resume_after = Some(key);
                 }
 
-                store.publish();
+                if let Err(err) = store.commit_durable() {
+                    for (k, rec) in batch_popped {
+                        self.prefetch.insert(k, rec);
+                    }
+                    return Err(err);
+                }
+                for (_, record) in &batch_popped {
+                    let t0 = clock_us_fn();
+                    on_fire(record);
+                    let t1 = clock_us_fn();
+                    max_observed_fire_us = max_observed_fire_us.max(t1.saturating_sub(t0));
+                    fired += 1;
+                }
+                if max_observed_fire_us == 0 && batch_popped.len() >= sub_batch_cap {
+                    zero_cost_cap = zero_cost_cap.saturating_mul(4).min(256);
+                }
                 if budget_exhausted {
                     break;
                 }
@@ -1063,43 +1137,47 @@ impl DiskTimerWheel {
 
                     let mut fired_in_page = 0usize;
                     let mut last_fired_key: Option<(u64, u64)> = None;
-                    if !page_candidates.is_empty() {
-                        if clock_us_fn().saturating_sub(start_us) >= budget.max_us_per_tick {
+                    while fired_in_page < page_candidates.len() {
+                        let remaining_timers = budget.max_timers_per_tick.saturating_sub(fired);
+                        let elapsed = clock_us_fn().saturating_sub(start_us);
+                        let Some(sub_batch_cap) = next_fire_sub_batch_cap(
+                            remaining_timers.min(page_candidates.len() - fired_in_page),
+                            elapsed,
+                            budget.max_us_per_tick,
+                            fired,
+                            max_observed_fire_us,
+                            zero_cost_cap,
+                        ) else {
                             budget_exhausted = true;
-                        } else {
-                            let Some(next_lsn) = store.position().0.checked_add(1).map(Lsn) else {
-                                return Err(StoreError::Invalid(
-                                    "state store LSN overflow during timer fire deletion".into(),
-                                ));
-                            };
-                            let Some(writer) = store.record(next_lsn) else {
-                                return Err(StoreError::Invalid(
-                                    "state store refused timer fire deletion record".into(),
-                                ));
-                            };
-                            let mut batch_fired = false;
-                            for rec in &page_candidates {
-                                if fired >= budget.max_timers_per_tick {
-                                    budget_exhausted = true;
-                                    break;
-                                }
-                                if batch_fired
-                                    && clock_us_fn().saturating_sub(start_us)
-                                        >= budget.max_us_per_tick
-                                {
-                                    budget_exhausted = true;
-                                    break;
-                                }
-                                writer
-                                    .delete(table, &encode_timer_key(rec.fire_at_ms, rec.timer_id));
-                                writer.delete(table, &encode_timer_id_key(rec.timer_id));
-                                on_fire(rec);
-                                fired += 1;
-                                fired_in_page += 1;
-                                last_fired_key = Some((rec.fire_at_ms, rec.timer_id));
-                                batch_fired = true;
-                            }
-                            store.publish();
+                            break;
+                        };
+                        let Some(next_lsn) = store.position().0.checked_add(1).map(Lsn) else {
+                            return Err(StoreError::Invalid(
+                                "state store LSN overflow during timer fire deletion".into(),
+                            ));
+                        };
+                        let Some(writer) = store.record_durable(next_lsn) else {
+                            return Err(StoreError::Invalid(
+                                "state store refused timer fire deletion record".into(),
+                            ));
+                        };
+                        let slice = &page_candidates[fired_in_page..fired_in_page + sub_batch_cap];
+                        for rec in slice {
+                            writer.delete(table, &encode_timer_key(rec.fire_at_ms, rec.timer_id));
+                            writer.delete(table, &encode_timer_id_key(rec.timer_id));
+                        }
+                        store.commit_durable()?;
+                        for rec in slice {
+                            let t0 = clock_us_fn();
+                            on_fire(rec);
+                            let t1 = clock_us_fn();
+                            max_observed_fire_us = max_observed_fire_us.max(t1.saturating_sub(t0));
+                            fired += 1;
+                            fired_in_page += 1;
+                            last_fired_key = Some((rec.fire_at_ms, rec.timer_id));
+                        }
+                        if max_observed_fire_us == 0 && slice.len() >= sub_batch_cap {
+                            zero_cost_cap = zero_cost_cap.saturating_mul(4).min(256);
                         }
                     }
 
@@ -1151,7 +1229,7 @@ impl DiskTimerWheel {
         if !timers.is_empty() {
             let table = self.config.table;
             let next_lsn = Lsn(store.position().0.saturating_add(1));
-            let Some(writer) = store.record(next_lsn) else {
+            let Some(writer) = store.record_durable(next_lsn) else {
                 return Err(StoreError::Invalid(
                     "state store refused namespace timer purge record".into(),
                 ));
@@ -1160,7 +1238,7 @@ impl DiskTimerWheel {
                 writer.delete(table, &encode_timer_key(rec.fire_at_ms, rec.timer_id));
                 writer.delete(table, &encode_timer_id_key(rec.timer_id));
             }
-            store.publish();
+            store.commit_durable()?;
         }
         self.prefetch
             .retain(|_, rec| rec.namespace_id != namespace_id);
