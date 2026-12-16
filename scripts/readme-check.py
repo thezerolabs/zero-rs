@@ -364,7 +364,11 @@ def state_store_problems(root):
             found.append(
                 "docs/STATE_STORE.md claims comparative benchmarks against `redb` without `redb` in Cargo.lock"
             )
-    for row_prefix in ("| **1. In-memory command**", "| **3. Replica apply and replay**"):
+    for row_prefix in (
+        "| **1. In-memory command**",
+        "| **3. Replica apply and replay**",
+        "| **7. Restart (state 10× cache)**",
+    ):
         row = next(
             (ln for ln in st_text.splitlines() if ln.strip().startswith(row_prefix)),
             None,
