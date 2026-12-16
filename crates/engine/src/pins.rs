@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use zr_base::CachePadded;
-use zr_core::record::RecordView;
 use zr_core::{
     App, BlobPin, BlobRef, BlobStore, CodecCtx, CodecError, DecodeOutcome, LogError, LogReader,
     Lsn, PartitionId, PartitionRule, Position, Timestamp,
@@ -1004,8 +1003,8 @@ impl<A: App> BlobPinFollower<A> {
             if blobs.len() >= max_blobs || !erased_keys.is_empty() {
                 return Ok(());
             }
-            let view =
-                RecordView::parse(payload).map_err(|error| EngineError::Record { lsn, error })?;
+            let (_, view) = crate::observer::parse_log_record(payload)
+                .map_err(|error| EngineError::Record { lsn, error })?;
             let start = blobs.len();
             let mut rec_pk: Option<&[u8]> = None;
             let codec_ctx = CodecCtx::new(partition, view.key, Position { partition, lsn });

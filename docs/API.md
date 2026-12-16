@@ -9,7 +9,7 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Metric | Count |
 |---|---:|
 | Published crates | 32 |
-| Externally visible public items | 3074 |
+| Externally visible public items | 3076 |
 | Public `enum` types | 377 |
 | Public `struct` types with public fields | 639 |
 | Decisions — `non_exhaustive` (enums & public-field structs) | 180 |
@@ -2954,7 +2954,7 @@ Source root: `crates/transport/src/lib.rs` (58 public items).
 
 ## `zero-rs-wal`
 
-Source root: `crates/wal/src/lib.rs` (155 public items).
+Source root: `crates/wal/src/lib.rs` (157 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -3076,6 +3076,7 @@ Source root: `crates/wal/src/lib.rs` (155 public items).
 | `list_segments` | fn | — | function |
 | `mark_superblock_recovering` | fn | — | function |
 | `merge_delta_cursor` | fn | — | function |
+| `parse_enveloped_record_view` | fn | — | function |
 | `read_segment_header` | fn | — | function |
 | `read_superblock_segment_secret` | fn | — | function |
 | `read_superblock_wire_versions` | fn | — | function |
@@ -3110,6 +3111,7 @@ Source root: `crates/wal/src/lib.rs` (155 public items).
 | `segments::replica_frame_batch` | fn | — | function |
 | `segments::scan_segment` | fn | — | function |
 | `stream_archived_segments` | fn | — | function |
+| `unwrap_enveloped_record` | fn | — | function |
 | `usage_percent` | fn | — | function |
 | `verify_superblock` | fn | — | function |
 | `verify_wal` | fn | — | function |

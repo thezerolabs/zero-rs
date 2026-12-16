@@ -8028,7 +8028,26 @@ impl Replica {
 
     fn last_record_timestamp(frame: &[u8]) -> Option<Timestamp> {
         let last = batch_records(frame).last()?;
-        RecordView::parse(last).ok().map(|v| v.at)
+        let inner = if last.len() >= 108 && &last[..4] == b"ZREN" {
+            let total_len = u32::from_le_bytes([last[8], last[9], last[10], last[11]]) as usize;
+            if (total_len == 108 || total_len == 116) && total_len <= last.len() {
+                let expected = u32::from_le_bytes([
+                    last[total_len - 4],
+                    last[total_len - 3],
+                    last[total_len - 2],
+                    last[total_len - 1],
+                ]);
+                if zr_base::crc32c(&last[..total_len - 4]) != expected {
+                    return None;
+                }
+                &last[total_len..]
+            } else {
+                return None;
+            }
+        } else {
+            last
+        };
+        RecordView::parse(inner).ok().map(|v| v.at)
     }
 
     fn read_boundary_time_done(

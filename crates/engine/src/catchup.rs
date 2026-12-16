@@ -22,7 +22,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
-use zr_core::record::RecordView;
 use zr_core::{
     App, CodecCtx, CodecError, DecodeOutcome, Fact, LogError, LogReader, Lsn, Mark, PartitionId,
     PartitionRule, Place, PlacementKeyError, Position, Publish, PublishBuf, Refusal,
@@ -948,8 +947,8 @@ impl<T> CatchUpFollower<T> {
         let mut last = None;
         let mut mismatches = 0u64;
         let result = read_records(reader.reader.as_mut(), lo, max, |lsn, payload| {
-            let view =
-                RecordView::parse(payload).map_err(|error| EngineError::Record { lsn, error })?;
+            let (_, view) = crate::observer::parse_log_record(payload)
+                .map_err(|error| EngineError::Record { lsn, error })?;
             let key_pk = rule.placement_key(view.key);
             if let Ok(rec_pk) = key_pk
                 && let Some(ks) = by_placement.get(rec_pk)

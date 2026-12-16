@@ -80,9 +80,10 @@ fn parse_hex_u128(bytes: &[u8]) -> Option<u128> {
 #[inline]
 pub(crate) fn request_namespace<A: App>(request: &Request<A>) -> NamespaceId {
     match request {
-        Request::Command { tenant, .. } | Request::Query { tenant, .. } => {
-            namespace_for_tenant(tenant)
-        }
+        Request::Command { tenant, meta, .. } => meta
+            .causal_namespace()
+            .unwrap_or_else(|| namespace_for_tenant(tenant)),
+        Request::Query { tenant, .. } => namespace_for_tenant(tenant),
         Request::Subscribe {
             caller: Some(caller),
             ..

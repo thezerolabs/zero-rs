@@ -44,7 +44,6 @@ use zr_archive::{
 };
 pub use zr_archive::{ArchiveConfig, CutPolicy};
 use zr_cluster::{Body, Message};
-use zr_core::record::RecordView;
 use zr_core::{LogError, LogReader, Lsn, PartitionId, Refusal, Timestamp};
 use zr_io::Dir;
 
@@ -582,7 +581,7 @@ impl PartitionArchive {
 
     /// Polls up to `max_records` durable records from `reader`, never advancing
     /// past `durable_commit`, and appends them into the archive using each
-    /// record's [`RecordView::at`] timestamp.
+    /// record's [`zr_core::record::RecordView::at`] timestamp.
     ///
     /// If the partition log has already released records ahead of the archive
     /// (`reader.first() > expected_next_lsn` or [`LogError::OutOfRange`]), the
@@ -645,7 +644,7 @@ impl PartitionArchive {
             if lsn > limit {
                 return Ok(());
             }
-            let view = match RecordView::parse(payload) {
+            let (_, view) = match zr_wal::parse_enveloped_record_view(payload) {
                 Ok(v) => v,
                 Err(err) => {
                     first_err = Some(ArchiveError::Corrupt(format!(

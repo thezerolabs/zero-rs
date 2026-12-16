@@ -325,7 +325,8 @@ pub use delta_stream::{
 pub use envelope::{
     CausalEnvelope, ENVELOPE_HEADER_LEN, ENVELOPE_MAGIC, ENVELOPE_MAX_LEN, ENVELOPE_MIN_LEN,
     ENVELOPE_SCHEMA_VER, EnvelopeDecodeError, MAX_ENVELOPE_SCHEMA_VER, decode_enveloped_record,
-    encode_enveloped_record, has_envelope_magic,
+    encode_enveloped_record, has_envelope_magic, parse_enveloped_record_view,
+    unwrap_enveloped_record,
 };
 pub use format::LogSecret;
 pub use reader::{BatchInfo, WalReader};

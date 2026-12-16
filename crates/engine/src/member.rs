@@ -666,10 +666,38 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
         command: A::Command,
         promise: Promise,
     ) {
+        self.command_with_meta(token, caller, idem, command, None, promise);
+    }
+
+    /// Decides a [`crate::CausalCommand`] on the primary engine, persisting its
+    /// [`zr_wal::CausalEnvelope`] alongside the committed record.
+    pub fn command_causal(
+        &mut self,
+        token: T,
+        caller: &Caller<'_>,
+        idem: Option<IdemKey>,
+        causal: crate::CausalCommand<A::Command>,
+        promise: Promise,
+    ) {
+        let meta = causal.meta();
+        self.command_with_meta(token, caller, idem, causal.command, Some(meta), promise);
+    }
+
+    /// Decides a command on the primary engine under `promise` with optional
+    /// [`crate::CommandMeta`].
+    pub fn command_with_meta(
+        &mut self,
+        token: T,
+        caller: &Caller<'_>,
+        idem: Option<IdemKey>,
+        command: A::Command,
+        meta: Option<crate::CommandMeta>,
+        promise: Promise,
+    ) {
         match self.seat.as_mut() {
             Some(seat) => seat
                 .engine
-                .command_with(token, caller, idem, command, promise),
+                .command_with_meta(token, caller, idem, command, meta, promise),
             None => self.refuse(token),
         }
     }

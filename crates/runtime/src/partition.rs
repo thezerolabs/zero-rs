@@ -1319,13 +1319,14 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                         return;
                     }
                 }
-                let (idem, promise) = meta.unpack();
+                let (idem, promise, causal) = meta.unpack();
                 let promise = resolve_command_promise(promise, Promise::Durable);
                 let stamped = Stamped::command(to, at);
                 self.mark(&stamped);
                 let caller = Caller::new(&key, &principal, &tenant);
+                let cmd_meta = causal.map(|env| zr_engine::CommandMeta::new(*env));
                 self.engine
-                    .command_with(stamped, &caller, idem, command, promise);
+                    .command_with_meta(stamped, &caller, idem, command, cmd_meta, promise);
             }
             Request::Query {
                 to,

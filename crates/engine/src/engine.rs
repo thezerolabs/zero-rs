@@ -23,7 +23,7 @@ use zr_core::{
     StateVersion, SubscriptionEnd, TableId, TableSpec, Timer, TimerPlan, Timestamp, limits,
 };
 use zr_state::TimerBudgetConfig;
-use zr_wal::CausalEnvelope;
+use zr_wal::{CausalEnvelope, decode_enveloped_record, has_envelope_magic};
 
 use crate::catchup::{
     CHECK_BIT, CatchUp, CaughtUp, EndAt, Job, Jobs, MAX_PASSES, Part, SPLICE_MAX,
@@ -1567,7 +1567,15 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         core.set_partition_rule(cfg.partition_rule);
         core.set_idem_legacy_max_records(cfg.effective_idem_legacy_max_records());
         let mut failed = None;
+        let mut last_envelope = None;
+        let mut envelopes: Option<Box<EnvelopeHistory>> = None;
         let replayed = log.replay(core.applied.next(), &mut |lsn, payload| {
+            if has_envelope_magic(payload)
+                && let Ok((env, _)) = decode_enveloped_record(payload)
+            {
+                last_envelope = Some(env);
+                envelopes.get_or_insert_with(Box::default).insert(lsn, env);
+            }
             core.apply_record(lsn, payload).map_err(|e| {
                 let detail = e.to_string();
                 failed = Some(e);
@@ -1646,8 +1654,8 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             observer_node_id: None,
             observer_building: Vec::new(),
             observer_pending: VecDeque::new(),
-            last_envelope: None,
-            envelopes: None,
+            last_envelope,
+            envelopes,
             system_out: VecDeque::new(),
             subs: Subs::with_rule(cfg.partition_rule),
             mem_subs: Subs::with_rule(cfg.partition_rule),
@@ -1784,9 +1792,31 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     }
 
     /// Looks up the [`CausalEnvelope`] attached to the command committed at
-    /// `lsn`, if retained in the bounded envelope history.
+    /// `lsn` from the bounded in-memory history or, when `lsn` has aged out of
+    /// memory or preceded a restored snapshot, from the retained write-ahead log.
     pub fn envelope_at(&self, lsn: Lsn) -> Option<CausalEnvelope> {
-        self.envelopes.as_deref().and_then(|hist| hist.get(lsn))
+        if let Some(env) = self.envelopes.as_deref().and_then(|hist| hist.get(lsn)) {
+            return Some(env);
+        }
+        if lsn == Lsn::ZERO || lsn > self.durable {
+            return None;
+        }
+        let mut reader = self.log.reader().ok()?;
+        let mut found = None;
+        let _ = reader.read(lsn, self.hard.saturating_add(64), &mut |got_lsn, raw| {
+            if got_lsn == lsn
+                && has_envelope_magic(raw)
+                && let Ok((env, _)) = decode_enveloped_record(raw)
+            {
+                found = Some(env);
+            }
+            if got_lsn >= lsn {
+                Err(LogError::Stopped)
+            } else {
+                Ok(())
+            }
+        });
+        found
     }
 
     /// The `(floor, chain_hash, has_chain)` recorded when this engine opened,
@@ -2254,9 +2284,11 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         self.command_with_meta(token, caller, idem, command, None, promise);
     }
 
-    /// Decides a [`CausalCommand`], attaching its [`CausalEnvelope`] metadata
-    /// so committed deltas and [`Engine::envelope_at`] preserve causal context
-    /// without altering legacy `0.2.0`/`0.3.0` WAL records.
+    /// Decides a [`CausalCommand`], persisting its [`CausalEnvelope`] prefix in
+    /// the write-ahead log record so committed deltas, catch-up readers, and
+    /// [`Engine::envelope_at`] preserve causal context across restarts and past
+    /// the in-memory cache window while keeping un-enveloped [`Engine::command`]
+    /// records byte-identical to legacy `0.2.0`/`0.3.1` WAL records.
     pub fn command_causal(
         &mut self,
         token: T,
@@ -2553,7 +2585,8 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 .encode_reply(&reply, &codec_ctx, &mut self.reply);
             self.buf_trim.note_reply(self.reply.len());
         }
-        let written = self.write_record(caller.key, place, None, caller.tenant);
+        let envelope = meta.as_deref().map(|m| m.envelope);
+        let written = self.write_record(caller.key, place, None, caller.tenant, envelope.as_ref());
         if self.reply.capacity() > ENCODED_KEEP {
             // The room of one rare large reply is not kept for every command
             // after it, written or refused; the bound's room is, so that the
@@ -2608,7 +2641,6 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         );
         self.publish(caller.key, position);
         self.apply_subscription_ends(lsn);
-        let envelope = meta.as_deref().map(|m| m.envelope);
         if let Some(env) = envelope {
             self.last_envelope = Some(env);
             self.envelopes
@@ -4853,6 +4885,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         idem: Option<IdemPlace>,
         timer: Option<u64>,
         tenant: &[u8],
+        envelope: Option<&CausalEnvelope>,
     ) -> Result<Lsn, (Cause, Refusal)> {
         if self.assigned.0 >= u64::MAX - 1 {
             // No record takes the last position there is, and the log ends
@@ -4885,7 +4918,9 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         }
         // Check a strict lower bound on the framed record size before copying
         // the key or reply or encoding any fact.
+        let env_len = envelope.map_or(0, CausalEnvelope::encoded_len);
         let min_head = BARE_RECORD
+            .saturating_add(env_len)
             .saturating_add(if idem.is_some() { 16 } else { 0 })
             .saturating_add(if idem.is_some() && self.cfg.idem_scope {
                 self.scope.len().saturating_add(1)
@@ -4920,6 +4955,9 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         let (facts, app, encoded) = (&self.facts, &self.core.app, &mut self.encoded);
         let mut used = min_head - 4;
         self.building.push_with(|out| {
+            if let Some(env) = envelope {
+                env.encode(out);
+            }
             let mut writer = match scoped {
                 Some(_) if idem_scope => {
                     RecordWriter::begin_scoped(out, now, scoped, timer, key, reply)
@@ -5682,10 +5720,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 .is_some_and(|p| p.lsn <= self.durable)
             {
                 if let Some(pending) = self.observer_pending.pop_front() {
-                    if !is_observable_record_bytes(
-                        &pending.record_bytes,
-                        pending.envelope.is_some(),
-                    ) {
+                    if !is_observable_record_bytes(&pending.record_bytes) {
                         continue;
                     }
                     if observer.try_drop_if_full(partition, pending.lsn.0) {
@@ -5806,7 +5841,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         // The key the record is written with, which the after-commit hook
         // and the subscribers are shown.
         let mut key = key;
-        let lsn = match self.write_record(key, None, Some(id), b"") {
+        let lsn = match self.write_record(key, None, Some(id), b"", None) {
             Ok(lsn) => lsn,
             Err((Cause::TimerCount, _)) => {
                 // `max_timers` is currently full: keep the timer due without
@@ -5832,10 +5867,10 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 // once the timer's record is durable, and a restart finds it
                 // fired (D610).
                 self.facts.clear();
-                let bare = match self.write_record(key, None, Some(id), b"") {
+                let bare = match self.write_record(key, None, Some(id), b"", None) {
                     Err((Cause::Record, _)) => {
                         key = b"";
-                        self.write_record(key, None, Some(id), b"")
+                        self.write_record(key, None, Some(id), b"", None)
                     }
                     written => written,
                 };

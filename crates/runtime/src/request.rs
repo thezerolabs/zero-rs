@@ -4,9 +4,10 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use zr_base::SmallBytes;
+use zr_base::{NamespaceId, SmallBytes};
 use zr_core::{App, IdemKey, Lsn, Mark, Nanos, Promise, Refusal, RefusalCode};
 use zr_engine::Outcome;
+use zr_wal::CausalEnvelope;
 
 use crate::slot::{Abandoned, SlotTx};
 use crate::stream::StreamTx;
@@ -189,18 +190,24 @@ enum CommandTag {
     IdemReplicated = 5,
 }
 
-/// Optional idempotency key and optional command promise, packed to keep the
-/// same size, alignment, and leading tag position as `Option<IdemKey>`.
-#[derive(Copy, Clone)]
+/// Optional idempotency key, optional command promise, and optional boxed
+/// [`CausalEnvelope`], packed into the 15 padding bytes ahead of `idem: u128`
+/// to keep the exact same 32-byte size and alignment as `Option<IdemKey>`.
+#[derive(Clone)]
 #[repr(C)]
 pub(crate) struct CommandMeta {
     tag: CommandTag,
+    causal: Option<Box<CausalEnvelope>>,
     idem: u128,
 }
 
 impl CommandMeta {
     #[inline]
-    pub(crate) fn new(idem: Option<IdemKey>, promise: Option<Promise>) -> CommandMeta {
+    pub(crate) fn with_causal(
+        idem: Option<IdemKey>,
+        promise: Option<Promise>,
+        causal: Option<CausalEnvelope>,
+    ) -> CommandMeta {
         let (has_idem, raw) = match idem {
             Some(key) => (true, key.0),
             None => (false, 0),
@@ -213,19 +220,35 @@ impl CommandMeta {
             (true, Some(Promise::Durable)) => CommandTag::IdemDurable,
             (true, Some(Promise::Replicated)) => CommandTag::IdemReplicated,
         };
-        CommandMeta { tag, idem: raw }
+        CommandMeta {
+            tag,
+            causal: causal.map(Box::new),
+            idem: raw,
+        }
     }
 
     #[inline]
-    pub(crate) fn unpack(self) -> (Option<IdemKey>, Option<Promise>) {
-        match self.tag {
+    pub(crate) fn causal_namespace(&self) -> Option<NamespaceId> {
+        self.causal.as_deref().map(|env| env.namespace_id)
+    }
+
+    #[inline]
+    pub(crate) fn unpack(
+        self,
+    ) -> (
+        Option<IdemKey>,
+        Option<Promise>,
+        Option<Box<CausalEnvelope>>,
+    ) {
+        let (idem, promise) = match self.tag {
             CommandTag::NoIdemDefault => (None, None),
             CommandTag::NoIdemDurable => (None, Some(Promise::Durable)),
             CommandTag::NoIdemReplicated => (None, Some(Promise::Replicated)),
             CommandTag::IdemDefault => (Some(IdemKey(self.idem)), None),
             CommandTag::IdemDurable => (Some(IdemKey(self.idem)), Some(Promise::Durable)),
             CommandTag::IdemReplicated => (Some(IdemKey(self.idem)), Some(Promise::Replicated)),
-        }
+        };
+        (idem, promise, self.causal)
     }
 }
 

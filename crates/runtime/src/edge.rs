@@ -1166,6 +1166,42 @@ impl<A: App> EdgePort<A> {
         command: A::Command,
         promise: Option<Promise>,
     ) -> Result<(), Refusal> {
+        self.command_inner(conn, request, from, idem, command, None, promise)
+    }
+
+    /// Offers a [`zr_engine::CausalCommand`], persisting its
+    /// [`zr_wal::CausalEnvelope`] alongside the committed WAL record.
+    pub fn command_causal(
+        &mut self,
+        conn: u64,
+        request: u64,
+        from: Origin,
+        idem: Option<IdemKey>,
+        causal: zr_engine::CausalCommand<A::Command>,
+        promise: Option<Promise>,
+    ) -> Result<(), Refusal> {
+        self.command_inner(
+            conn,
+            request,
+            from,
+            idem,
+            causal.command,
+            Some(causal.envelope),
+            promise,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn command_inner(
+        &mut self,
+        conn: u64,
+        request: u64,
+        from: Origin,
+        idem: Option<IdemKey>,
+        command: A::Command,
+        causal: Option<zr_wal::CausalEnvelope>,
+        promise: Option<Promise>,
+    ) -> Result<(), Refusal> {
         self.room()?;
         let to = self.token(conn, request);
         let Origin {
@@ -1184,7 +1220,7 @@ impl<A: App> EdgePort<A> {
             key,
             principal,
             tenant,
-            meta: CommandMeta::new(idem, promise),
+            meta: CommandMeta::with_causal(idem, promise, causal),
             command,
         };
         self.send((conn, request), partition, slot, waiting, message)
