@@ -850,6 +850,17 @@ impl BoundedIdempotencySet {
     fn held_at(&self, origin_node: NodeId, origin_seq: u64) -> Option<HlcTimestamp> {
         self.by_origin_seq.get(&(origin_node, origin_seq)).copied()
     }
+
+    /// Removes all tracked entries of `origin` at or above `min_seq` when an
+    /// authenticated origin peer reports a rollback below its prior tail.
+    fn purge_origin_from(&mut self, origin: NodeId, min_seq: u64) {
+        self.by_origin_seq
+            .retain(|&(o, s), _| !(o == origin && s >= min_seq));
+        self.by_key
+            .retain(|_, &mut (o, s, _)| !(o == origin && s >= min_seq));
+        self.order
+            .retain(|&(_, (o, s))| !(o == origin && s >= min_seq));
+    }
 }
 
 /// Configuration for a [`DeltaSyncSession`].
@@ -1180,6 +1191,7 @@ pub struct DeltaSyncPeer {
     node_id: NodeId,
     local_epoch: u64,
     remote_epoch: Option<u64>,
+    last_remote_hello_hlc: HlcTimestamp,
     hello_sent: bool,
     handshake_complete: bool,
     peer_acknowledged_hello: bool,
@@ -1221,6 +1233,7 @@ impl DeltaSyncPeer {
             node_id,
             local_epoch,
             remote_epoch: None,
+            last_remote_hello_hlc: HlcTimestamp::ZERO,
             hello_sent: false,
             handshake_complete: false,
             peer_acknowledged_hello: false,
@@ -1466,6 +1479,22 @@ impl DeltaSyncSession {
     /// committed from peers).
     pub fn local_records(&self) -> &[DeltaRecord] {
         &self.local_records
+    }
+
+    /// Returns the highest local `origin_seq` allocated or restored for
+    /// `local_node`.
+    pub const fn local_origin_seq(&self) -> u64 {
+        self.local_origin_seq
+    }
+
+    /// Restores a persisted local `origin_seq` high-water mark on startup (for
+    /// example when records were previously pruned via
+    /// [`DeltaSyncSession::prune_local_records_up_to`]), ensuring subsequent
+    /// local mutations allocate strictly higher sequence numbers.
+    pub fn restore_local_origin_seq(&mut self, seq: u64) {
+        if seq > self.local_origin_seq {
+            self.local_origin_seq = seq;
+        }
     }
 
     /// Returns the state of a specific remote peer, if known.
@@ -2273,6 +2302,7 @@ impl DeltaSyncSession {
         // Check epoch ordering against previously observed remote epochs.
         let (
             prev_remote_epoch,
+            last_remote_hello_hlc,
             was_complete,
             was_refused,
             hello_already_sent,
@@ -2282,6 +2312,7 @@ impl DeltaSyncSession {
             let peer = &self.peers[&peer_id];
             (
                 peer.remote_epoch,
+                peer.last_remote_hello_hlc,
                 peer.handshake_complete,
                 peer.refusal.is_some(),
                 peer.hello_sent,
@@ -2290,7 +2321,16 @@ impl DeltaSyncSession {
             )
         };
 
-        if let Some(prev) = prev_remote_epoch {
+        // A restarted remote `DeltaSyncSession` resets its `epoch_counter` back
+        // to `1` with a strictly newer HLC timestamp than its prior `Hello`.
+        let peer_restarted = session_epoch == 1
+            && peer_hlc > last_remote_hello_hlc
+            && prev_remote_epoch
+                .is_some_and(|prev| session_epoch < prev || was_complete || was_refused);
+
+        if let Some(prev) = prev_remote_epoch
+            && !peer_restarted
+        {
             if session_epoch < prev {
                 self.stats.stale_epoch_dropped = self.stats.stale_epoch_dropped.saturating_add(1);
                 return;
@@ -2358,10 +2398,14 @@ impl DeltaSyncSession {
             return;
         };
 
+        // Reconcile any rollback of `peer_id`'s own origin reported in its new
+        // `Hello` before building our reply `Hello` / `PullRequest` cursors.
+        self.reconcile_peer_own_origin_rollback(peer_id, &peer_cursors, effective_filter);
+
         // Determine whether to allocate a fresh local epoch and send a Hello
         // reply (passive accept, reconnect after refusal, or peer-initiated
         // reconnect while we still held an older active handshake).
-        let reset_session = was_complete || was_refused;
+        let reset_session = was_complete || was_refused || peer_restarted;
         let need_reply_hello = reset_session || !hello_already_sent;
         let local_epoch = if reset_session {
             self.alloc_epoch()
@@ -2376,6 +2420,9 @@ impl DeltaSyncSession {
                 peer.reset_volatile_for_reconnect(local_epoch);
             }
             peer.remote_epoch = Some(session_epoch);
+            if peer_hlc > peer.last_remote_hello_hlc {
+                peer.last_remote_hello_hlc = peer_hlc;
+            }
             peer.peer_caps = Some(peer_caps);
             peer.negotiated_wire_ver = Some(negotiated_ver);
             peer.effective_filter = Some(effective_filter);
@@ -2386,18 +2433,36 @@ impl DeltaSyncSession {
             peer.local_caught_up = false;
             peer.remote_caught_up = false;
             peer.sent_caught_up_marker = false;
-            if peer.cursors_filter != Some(effective_filter) {
-                // What the peer said it holds, and what its waves said they
-                // covered, hold for the scope they were said under only.
+            let full_cursor_snapshot = peer_cursors.len() < MAX_DELTA_BATCH_CURSORS;
+            if peer.cursors_filter != Some(effective_filter) || full_cursor_snapshot {
+                // Replace the peer's cursor table on a new session epoch when
+                // the `Hello` carries the complete cursor set (or a new scope)
+                // so a rolled-back receiver has missing records re-sent.
                 self.peer_cursors_kept -= peer.peer_durable_cursors.len() + peer.covered.len();
                 peer.peer_durable_cursors.clear();
                 peer.covered.clear();
                 peer.cursors_filter = Some(effective_filter);
-            }
-            for cursor in peer_cursors.into_values() {
-                let map = &mut peer.peer_durable_cursors;
-                if !merge_peer_cursor(map, cursor, limits, &mut self.peer_cursors_kept) {
-                    bump(&mut self.stats.peer_cursors_dropped);
+                peer.cursors_told_to = None;
+                for cursor in peer_cursors.into_values() {
+                    let map = &mut peer.peer_durable_cursors;
+                    if !merge_peer_cursor(map, cursor, limits, &mut self.peer_cursors_kept) {
+                        bump(&mut self.stats.peer_cursors_dropped);
+                    }
+                }
+            } else {
+                self.peer_cursors_kept -= peer.covered.len();
+                peer.covered.clear();
+                for cursor in peer_cursors.into_values() {
+                    if let Some(existing) = peer.peer_durable_cursors.get_mut(&cursor.origin_node)
+                        && existing.origin_seq > cursor.origin_seq
+                    {
+                        *existing = cursor;
+                        continue;
+                    }
+                    let map = &mut peer.peer_durable_cursors;
+                    if !merge_peer_cursor(map, cursor, limits, &mut self.peer_cursors_kept) {
+                        bump(&mut self.stats.peer_cursors_dropped);
+                    }
                 }
             }
             if need_reply_hello {
@@ -2422,6 +2487,62 @@ impl DeltaSyncSession {
 
         // Kick off bidirectional pull immediately upon completing handshake.
         self.emit_pull_request(peer_id, now_us, out);
+    }
+
+    /// Reconciles local durable cursors and deduplication state for `peer_id`'s
+    /// own origin when `peer_id` reconnects in a new session epoch after a
+    /// rollback to an earlier record set.
+    fn reconcile_peer_own_origin_rollback(
+        &mut self,
+        peer_id: NodeId,
+        peer_cursors: &BTreeMap<NodeId, DeltaCursor>,
+        effective_filter: DeltaScopeFilter,
+    ) {
+        if peer_id == self.config.local_node || effective_filter != self.config.scope_filter {
+            return;
+        }
+        if peer_cursors.len() >= MAX_DELTA_BATCH_CURSORS && !peer_cursors.contains_key(&peer_id) {
+            return;
+        }
+        let Some(held_cur) = self.durable_cursors.get(&peer_id).copied() else {
+            return;
+        };
+        match peer_cursors.get(&peer_id).copied() {
+            None => {
+                self.durable_cursors.remove(&peer_id);
+                self.scoped_cursors.remove(&peer_id);
+                self.dedup.purge_origin_from(peer_id, 1);
+                self.local_records
+                    .retain(|r| r.envelope.origin_node != peer_id);
+            }
+            Some(c)
+                if c.origin_seq < held_cur.origin_seq
+                    || (c.origin_seq == held_cur.origin_seq && c.hlc_ts != held_cur.hlc_ts)
+                    || self
+                        .dedup
+                        .held_at(peer_id, c.origin_seq)
+                        .is_some_and(|t| t != c.hlc_ts) =>
+            {
+                let after = c.origin_seq.saturating_add(1);
+                self.dedup.purge_origin_from(peer_id, after);
+                self.local_records.retain(|r| {
+                    !(r.envelope.origin_node == peer_id && r.envelope.origin_seq >= after)
+                });
+                if self.dedup.held_at(peer_id, c.origin_seq) == Some(c.hlc_ts) {
+                    self.durable_cursors.insert(peer_id, c);
+                    self.scoped_cursors.remove(&peer_id);
+                } else {
+                    self.dedup.purge_origin_from(peer_id, c.origin_seq);
+                    self.local_records.retain(|r| {
+                        !(r.envelope.origin_node == peer_id
+                            && r.envelope.origin_seq >= c.origin_seq)
+                    });
+                    self.durable_cursors.remove(&peer_id);
+                    self.scoped_cursors.remove(&peer_id);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn reject_peer(
@@ -2841,6 +2962,35 @@ impl DeltaSyncSession {
             let origin = record.envelope.origin_node;
             let seq = record.envelope.origin_seq;
             let idem = record.envelope.idempotency_key;
+
+            if peer_id == origin
+                && origin != self.config.local_node
+                && seq > 0
+                && self
+                    .dedup
+                    .held_at(origin, seq)
+                    .is_some_and(|prev_hlc| prev_hlc != record.envelope.hlc_ts)
+            {
+                // Authenticated origin peer rolled back below `seq` and emitted
+                // a replacement mutation at `seq`: purge abandoned tail `>= seq`
+                // and rewind `durable_cursors[origin]` to `seq - 1`.
+                self.dedup.purge_origin_from(origin, seq);
+                self.local_records.retain(|r| {
+                    !(r.envelope.origin_node == origin && r.envelope.origin_seq >= seq)
+                });
+                let prev_seq = seq - 1;
+                if prev_seq == 0 {
+                    self.durable_cursors.remove(&origin);
+                    self.scoped_cursors.remove(&origin);
+                } else if let Some(prev_hlc) = self.dedup.held_at(origin, prev_seq) {
+                    self.durable_cursors
+                        .insert(origin, DeltaCursor::new(origin, prev_seq, prev_hlc));
+                    self.scoped_cursors.remove(&origin);
+                } else {
+                    self.durable_cursors.remove(&origin);
+                    self.scoped_cursors.remove(&origin);
+                }
+            }
 
             let held = match self.scoped_cursors.get(&origin) {
                 Some(scoped) if !scoped.scope.matches_record(&record) => scoped.below,
@@ -5794,5 +5944,130 @@ mod tests {
             committed_pruned[0].contains(&a5),
             "missing record A#5 must be delivered after explicit cursor restore + reconnect"
         );
+    }
+
+    #[test]
+    fn rolled_back_writer_delivers_new_mutations_and_rolled_back_receiver_gets_missing_records() {
+        let ns = NamespaceId::new(12);
+        let ks = KeyScopeId::new(3);
+        let filter = DeltaScopeFilter::scoped(ns, ks);
+        let node_a = NodeId::new(1);
+        let node_b = NodeId::new(2);
+
+        let mut sess_a = session_of(node_a, filter);
+        let mut sess_b = session_of(node_b, filter);
+        let mut a_orig = Vec::new();
+        for i in 1..=5u8 {
+            a_orig.push(sess_a.emit_local_mutation(
+                ns,
+                ks,
+                format!("ka-{i}").into_bytes(),
+                vec![i],
+                false,
+                [i; 32],
+                T0 + u64::from(i) * 10,
+            ));
+        }
+        let mut b_orig = Vec::new();
+        for i in 1..=5u8 {
+            b_orig.push(sess_b.emit_local_mutation(
+                ns,
+                ks,
+                format!("kb-{i}").into_bytes(),
+                vec![100 + i],
+                false,
+                [0x80 + i; 32],
+                T0 + u64::from(i) * 10,
+            ));
+        }
+
+        // Initial bidirectional sync: both nodes hold A#1..=5 and B#1..=5.
+        let _ = carry(&mut [&mut sess_a, &mut sess_b], &[(0, 1)], T0 + 100, 50);
+        assert!(sess_a.peer(node_b).unwrap().is_synced());
+        assert!(sess_b.peer(node_a).unwrap().is_synced());
+        assert_eq!(sess_b.durable_cursors()[&node_a].origin_seq, 5);
+        assert_eq!(sess_a.durable_cursors()[&node_b].origin_seq, 5);
+
+        // (a) & (b): Roll `node_a` back to an older backup holding only
+        // `A#1..=2` and `B#1..=2`, emit a brand-new offline mutation on `node_a`
+        // (which reuses `seq = 3` with a new timestamp/key), and reconnect to
+        // the live `sess_b` (without even calling `on_disconnect` on `sess_b`!).
+        let mut rolled_a = session_of(node_a, filter);
+        for rec in &a_orig[..2] {
+            rolled_a.restore_committed_record(rec.clone(), T0 + 200);
+        }
+        for rec in &b_orig[..2] {
+            rolled_a.restore_committed_record(rec.clone(), T0 + 200);
+        }
+        assert_eq!(rolled_a.local_origin_seq(), 2);
+        let new_a3 = rolled_a.emit_local_mutation(
+            ns,
+            ks,
+            b"ka-post-rollback".to_vec(),
+            b"fresh-after-rollback".to_vec(),
+            false,
+            [0xEE; 32],
+            T0 + 300,
+        );
+        assert_eq!(new_a3.envelope.origin_seq, 3);
+
+        let after_reconnect = carry(&mut [&mut rolled_a, &mut sess_b], &[(0, 1)], T0 + 400, 60);
+        // (b) Rolled-back receiver `rolled_a` must have received missing `B#3..=5`.
+        for missing_b in &b_orig[2..] {
+            assert!(
+                after_reconnect[0].contains(missing_b),
+                "rolled-back receiver did not re-receive missing record {:?}: {:?}",
+                missing_b.envelope.origin_seq,
+                after_reconnect[0]
+            );
+        }
+        assert_eq!(rolled_a.durable_cursors()[&node_b].origin_seq, 5);
+
+        // (a1) Live `sess_b` must have committed `rolled_a`'s new offline mutation `new_a3`!
+        assert!(
+            after_reconnect[1].contains(&new_a3),
+            "peer did not commit rolled-back node's new offline mutation: {:?}",
+            after_reconnect[1]
+        );
+        // (a2) Emit another mutation after reconnect (`seq = 4`, still below old `5`) and
+        //      verify it is also delivered to `sess_b`.
+        let new_a4 = rolled_a.emit_local_mutation(
+            ns,
+            ks,
+            b"ka-post-reconnect".to_vec(),
+            b"second-fresh".to_vec(),
+            false,
+            [0xEF; 32],
+            T0 + 500,
+        );
+        assert_eq!(new_a4.envelope.origin_seq, 4);
+        let after_second = carry(&mut [&mut rolled_a, &mut sess_b], &[(0, 1)], T0 + 510, 50);
+        assert!(
+            after_second[1].contains(&new_a4),
+            "peer did not commit rolled-back node's post-reconnect mutation: {:?}",
+            after_second[1]
+        );
+        assert!(rolled_a.peer(node_b).unwrap().is_synced());
+        assert!(sess_b.peer(node_a).unwrap().is_synced());
+
+        // Also verify `restore_local_origin_seq` preserves sequence monotonicity across
+        // full `prune_local_records_up_to` + restart.
+        let saved_seq = rolled_a.local_origin_seq();
+        let mut prune_map = BTreeMap::new();
+        prune_map.insert(node_a, new_a4.cursor());
+        assert!(rolled_a.prune_local_records_up_to(&prune_map) >= 1);
+        assert_eq!(rolled_a.local_origin_seq(), saved_seq);
+        let mut restarted_pruned = session_of(node_a, filter);
+        restarted_pruned.restore_local_origin_seq(saved_seq);
+        let a5_after_prune = restarted_pruned.emit_local_mutation(
+            ns,
+            ks,
+            b"ka-after-prune".to_vec(),
+            b"v5".to_vec(),
+            false,
+            [0xF0; 32],
+            T0 + 600,
+        );
+        assert_eq!(a5_after_prune.envelope.origin_seq, saved_seq + 1);
     }
 }
