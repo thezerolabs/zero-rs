@@ -895,14 +895,14 @@ impl TtlIdempotencyStore {
         // Lazy expiration in spillover: delete both primary and expiry index keys.
         let exp_key = encode_idem_exp_key(expires_at_ms, &key_32, namespace_id);
         let next_lsn = Lsn(store.position().0.saturating_add(1));
-        let Some(writer) = store.record(next_lsn) else {
+        let Some(writer) = store.record_durable(next_lsn) else {
             return Err(StoreError::Invalid(
                 "state store refused lazy idempotency expiry deletion".into(),
             ));
         };
         writer.delete(self.config.table, &idem_key);
         writer.delete(self.config.table, &exp_key);
-        store.publish();
+        store.commit_durable()?;
 
         self.bloom.remove(namespace_id, &key_32);
         self.spilled_count = self.spilled_count.saturating_sub(1);
@@ -1017,7 +1017,7 @@ impl TtlIdempotencyStore {
         drop(version);
 
         let next_lsn = Lsn(store.position().0.saturating_add(1));
-        let Some(writer) = store.record(next_lsn) else {
+        let Some(writer) = store.record_durable(next_lsn) else {
             return Err(StoreError::Invalid(
                 "state store refused batch idempotency expiration".into(),
             ));
@@ -1028,7 +1028,7 @@ impl TtlIdempotencyStore {
         for pk in &delete_primary {
             writer.delete(self.config.table, pk);
         }
-        store.publish();
+        store.commit_durable()?;
 
         let reclaimed = to_reclaim.len();
         for &(_, ref key_32, ns) in &to_reclaim {
@@ -1234,7 +1234,7 @@ impl TtlIdempotencyStore {
         let overflow_removed = ram_keys.len().saturating_sub(removed_ram);
         if !primary_keys.is_empty() || !ram_keys.is_empty() || !exp_entries.is_empty() {
             let next_lsn = Lsn(store.position().0.saturating_add(1));
-            let Some(writer) = store.record(next_lsn) else {
+            let Some(writer) = store.record_durable(next_lsn) else {
                 return Err(StoreError::Invalid(
                     "state store refused namespace idempotency purge".into(),
                 ));
@@ -1251,7 +1251,7 @@ impl TtlIdempotencyStore {
                     &encode_idem_exp_key(exp_ms, key_32, namespace_id),
                 );
             }
-            store.publish();
+            store.commit_durable()?;
 
             for (_, key_32) in &exp_entries {
                 self.bloom.remove(namespace_id, key_32);
@@ -1297,7 +1297,7 @@ impl TtlIdempotencyStore {
         let exp_key = encode_idem_exp_key(expires_at_ms, key_32, namespace_id);
         let ram_key = encode_idem_ram_key(namespace_id, key_32);
         let next_lsn = Lsn(store.position().0.saturating_add(1));
-        let Some(writer) = store.record(next_lsn) else {
+        let Some(writer) = store.record_durable(next_lsn) else {
             return Err(StoreError::Invalid(
                 "state store refused idempotency spillover write".into(),
             ));
@@ -1313,7 +1313,7 @@ impl TtlIdempotencyStore {
         writer.delete(self.config.table, &ram_key);
         writer.put(self.config.table, &idem_key, &self.scratch_val);
         writer.put(self.config.table, &exp_key, &[]);
-        store.publish();
+        store.commit_durable()?;
         if !replaced {
             self.spilled_count += 1;
         }
@@ -1333,13 +1333,13 @@ impl TtlIdempotencyStore {
         encode_value_into(expires_at_ms, lsn, reply, &mut self.scratch_val)?;
         let ram_key = encode_idem_ram_key(namespace_id, key_32);
         let next_lsn = Lsn(store.position().0.saturating_add(1));
-        let Some(writer) = store.record(next_lsn) else {
+        let Some(writer) = store.record_durable(next_lsn) else {
             return Err(StoreError::Invalid(
                 "state store refused RAM-ring idempotency persistence write".into(),
             ));
         };
         writer.put(self.config.table, &ram_key, &self.scratch_val);
-        store.publish();
+        store.commit_durable()?;
         Ok(())
     }
 
@@ -1351,13 +1351,13 @@ impl TtlIdempotencyStore {
     ) -> Result<(), StoreError> {
         let ram_key = encode_idem_ram_key(namespace_id, key_32);
         let next_lsn = Lsn(store.position().0.saturating_add(1));
-        let Some(writer) = store.record(next_lsn) else {
+        let Some(writer) = store.record_durable(next_lsn) else {
             return Err(StoreError::Invalid(
                 "state store refused RAM-ring idempotency deletion".into(),
             ));
         };
         writer.delete(self.config.table, &ram_key);
-        store.publish();
+        store.commit_durable()?;
         Ok(())
     }
 
@@ -1400,7 +1400,7 @@ impl TtlIdempotencyStore {
         }
         let old_exp = decode_value_expiry(&self.scratch_val);
         let next_lsn = Lsn(store.position().0.saturating_add(1));
-        let Some(writer) = store.record(next_lsn) else {
+        let Some(writer) = store.record_durable(next_lsn) else {
             return Err(StoreError::Invalid(
                 "state store refused shadowed idempotency spillover deletion".into(),
             ));
@@ -1412,7 +1412,7 @@ impl TtlIdempotencyStore {
                 &encode_idem_exp_key(prev_exp, key_32, namespace_id),
             );
         }
-        store.publish();
+        store.commit_durable()?;
         self.spilled_count = self.spilled_count.saturating_sub(1);
         self.bloom.remove(namespace_id, key_32);
         Ok(true)

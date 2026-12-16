@@ -539,12 +539,12 @@ impl<S: StateStore> NamespacePartition<S> {
         let hlc_ts = self.hlc.tick(now_ms.saturating_mul(1_000));
         let full_key = encode_ns_data_key(namespace_id, key_scope, key);
         let tomb_key = encode_ns_data_tombstone_key(namespace_id, key_scope, key);
-        let Some(writer) = self.store.record(Lsn(lsn)) else {
+        let Some(writer) = self.store.record_durable(Lsn(lsn)) else {
             return Err(StoreError::Invalid("state store refused put_data record".into()).into());
         };
         writer.delete(self.config.data_table, &tomb_key);
         writer.put(self.config.data_table, &full_key, value);
-        self.store.publish();
+        self.store.commit_durable()?;
 
         if let Some(key_32) = idempotency_key {
             self.idem.record(
@@ -613,14 +613,14 @@ impl<S: StateStore> NamespacePartition<S> {
         let hlc_ts = self.hlc.tick(now_ms.saturating_mul(1_000));
         let full_key = encode_ns_data_key(namespace_id, key_scope, key);
         let tomb_key = encode_ns_data_tombstone_key(namespace_id, key_scope, key);
-        let Some(writer) = self.store.record(Lsn(lsn)) else {
+        let Some(writer) = self.store.record_durable(Lsn(lsn)) else {
             return Err(
                 StoreError::Invalid("state store refused delete_data record".into()).into(),
             );
         };
         writer.delete(self.config.data_table, &full_key);
         writer.put(self.config.data_table, &tomb_key, &[]);
-        self.store.publish();
+        self.store.commit_durable()?;
 
         if let Some(key_32) = idempotency_key {
             self.idem.record(
@@ -683,11 +683,11 @@ impl<S: StateStore> NamespacePartition<S> {
         let lsn = self.alloc_lsn();
         let hlc_ts = self.hlc.tick(now_ms.saturating_mul(1_000));
         let full_key = encode_ns_index_key(namespace_id, suffix);
-        let Some(writer) = self.store.record(Lsn(lsn)) else {
+        let Some(writer) = self.store.record_durable(Lsn(lsn)) else {
             return Err(StoreError::Invalid("state store refused put_index record".into()).into());
         };
         writer.put(self.config.index_table, &full_key, value);
-        self.store.publish();
+        self.store.commit_durable()?;
 
         if let Some(key_32) = idempotency_key {
             self.idem.record(
@@ -735,13 +735,13 @@ impl<S: StateStore> NamespacePartition<S> {
         let lsn = self.alloc_lsn();
         let hlc_ts = self.hlc.tick(now_ms.saturating_mul(1_000));
         let full_key = encode_ns_index_key(namespace_id, suffix);
-        let Some(writer) = self.store.record(Lsn(lsn)) else {
+        let Some(writer) = self.store.record_durable(Lsn(lsn)) else {
             return Err(
                 StoreError::Invalid("state store refused delete_index record".into()).into(),
             );
         };
         writer.delete(self.config.index_table, &full_key);
-        self.store.publish();
+        self.store.commit_durable()?;
 
         self.wal_tail.push(WalDeltaEntry {
             lsn,

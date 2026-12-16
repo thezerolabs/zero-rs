@@ -1119,7 +1119,7 @@ pub fn import_namespace_snapshot<S: StateStore>(
 
     if header.record_count > 0 || header.index_count > 0 || !encoded_timers.is_empty() {
         let next_lsn = Lsn(target_store.position().0.saturating_add(1));
-        let Some(writer) = target_store.record(next_lsn) else {
+        let Some(writer) = target_store.record_durable(next_lsn) else {
             return Err(StoreError::Invalid(
                 "target state store refused namespace snapshot import record".into(),
             )
@@ -1178,7 +1178,7 @@ pub fn import_namespace_snapshot<S: StateStore>(
             writer.put(timer_table, t_key, val);
             writer.put(timer_table, id_key, fire_ms_bytes);
         }
-        target_store.publish();
+        target_store.commit_durable()?;
     }
 
     // Refresh the target timer wheel prefetch map so imported timers become visible.
@@ -1222,7 +1222,7 @@ pub fn import_namespace_snapshot<S: StateStore>(
                 value,
             } => {
                 let next_lsn = Lsn(target_store.position().0.saturating_add(1));
-                let Some(writer) = target_store.record(next_lsn) else {
+                let Some(writer) = target_store.record_durable(next_lsn) else {
                     return Err(StoreError::Invalid(
                         "target state store refused WAL delta PutData".into(),
                     )
@@ -1237,7 +1237,7 @@ pub fn import_namespace_snapshot<S: StateStore>(
                     &encode_ns_data_key(namespace_id, *key_scope, key),
                     value,
                 );
-                target_store.publish();
+                target_store.commit_durable()?;
             }
             WalDeltaOp::DeleteData {
                 table,
@@ -1245,7 +1245,7 @@ pub fn import_namespace_snapshot<S: StateStore>(
                 key,
             } => {
                 let next_lsn = Lsn(target_store.position().0.saturating_add(1));
-                let Some(writer) = target_store.record(next_lsn) else {
+                let Some(writer) = target_store.record_durable(next_lsn) else {
                     return Err(StoreError::Invalid(
                         "target state store refused WAL delta DeleteData".into(),
                     )
@@ -1257,29 +1257,29 @@ pub fn import_namespace_snapshot<S: StateStore>(
                     &encode_ns_data_tombstone_key(namespace_id, *key_scope, key),
                     &[],
                 );
-                target_store.publish();
+                target_store.commit_durable()?;
             }
             WalDeltaOp::PutIndex { table, key, value } => {
                 let next_lsn = Lsn(target_store.position().0.saturating_add(1));
-                let Some(writer) = target_store.record(next_lsn) else {
+                let Some(writer) = target_store.record_durable(next_lsn) else {
                     return Err(StoreError::Invalid(
                         "target state store refused WAL delta PutIndex".into(),
                     )
                     .into());
                 };
                 writer.put(*table, key, value);
-                target_store.publish();
+                target_store.commit_durable()?;
             }
             WalDeltaOp::DeleteIndex { table, key } => {
                 let next_lsn = Lsn(target_store.position().0.saturating_add(1));
-                let Some(writer) = target_store.record(next_lsn) else {
+                let Some(writer) = target_store.record_durable(next_lsn) else {
                     return Err(StoreError::Invalid(
                         "target state store refused WAL delta DeleteIndex".into(),
                     )
                     .into());
                 };
                 writer.delete(*table, key);
-                target_store.publish();
+                target_store.commit_durable()?;
             }
             WalDeltaOp::ScheduleTimer(record) => {
                 if let Err(owner) =
@@ -1586,7 +1586,7 @@ pub fn drop_namespace<S: StateStore>(
 
     if data_table.is_some() || index_table.is_some() {
         let next_lsn = Lsn(store.position().0.saturating_add(1));
-        let Some(writer) = store.record(next_lsn) else {
+        let Some(writer) = store.record_durable(next_lsn) else {
             return Err(StoreError::Invalid(
                 "state store refused namespace drop range deletion".into(),
             ));
@@ -1610,7 +1610,7 @@ pub fn drop_namespace<S: StateStore>(
                 index_ranges_deleted += 1;
             }
         }
-        store.publish();
+        store.commit_durable()?;
     }
 
     let timers_purged = wheel.purge_namespace(store, namespace_id)?;

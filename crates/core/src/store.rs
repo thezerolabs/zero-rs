@@ -1149,6 +1149,24 @@ pub trait StateStore: Send + 'static {
     /// restart at any point.
     fn record(&mut self, lsn: Lsn) -> Option<&mut dyn StateWrite>;
 
+    /// Opens a record at `lsn` whose writes will be committed durably via
+    /// [`StateStore::commit_durable`] without relying on an external log.
+    ///
+    /// Defaults to [`StateStore::record`].
+    fn record_durable(&mut self, lsn: Lsn) -> Option<&mut dyn StateWrite> {
+        self.record(lsn)
+    }
+
+    /// Durably commits and publishes all writes performed through
+    /// [`StateStore::record_durable`] so they survive an immediate power cut
+    /// before the next periodic checkpoint boundary.
+    ///
+    /// Defaults to calling [`StateStore::publish`] and returning `Ok(())`.
+    fn commit_durable(&mut self) -> Result<(), StoreError> {
+        let _ = self.publish();
+        Ok(())
+    }
+
     /// Publishes a version at its position if anything changed since the
     /// last one, and returns it. When to call it is the caller's to say.
     fn publish(&mut self) -> Option<Arc<dyn StateVersion>>;
