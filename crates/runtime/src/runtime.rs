@@ -104,6 +104,7 @@ pub struct Builder<A: App, H: Hooks<A> = ()> {
     erase_key_store: Option<Arc<dyn EraseKeyStore>>,
     wal_archive_callback: Option<crate::storage::WalArchiveCallbackMaker>,
     disk_timer_wheel: Option<zr_state::TimerWheelConfig>,
+    ttl_idempotency: Option<zr_engine::TtlIdemConfig>,
     group: Option<GroupSetup<H>>,
 }
 
@@ -220,6 +221,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             erase_key_store: self.erase_key_store,
             wal_archive_callback: self.wal_archive_callback,
             disk_timer_wheel: self.disk_timer_wheel,
+            ttl_idempotency: self.ttl_idempotency,
             group: self.group.map(|g| GroupSetup {
                 cfg: g.cfg,
                 links: g.links,
@@ -433,6 +435,15 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         self
     }
 
+    /// Backs every partition's idempotency table with a `zr-state`
+    /// [`zr_engine::TtlIdempotencyStore`], keeping only `config.ram_capacity`
+    /// recent entries and the partitioned counting Bloom filter in RAM while
+    /// spilling older unexpired entries to disk and expiring past `config.ttl_ms`.
+    pub fn ttl_idempotency(mut self, config: zr_engine::TtlIdemConfig) -> Self {
+        self.ttl_idempotency = Some(config);
+        self
+    }
+
     /// Opens every partition, replays what has to be replayed, and starts
     /// the threads.
     pub fn start(self) -> Result<Runtime<A>, RuntimeError> {
@@ -463,6 +474,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             erase_key_store,
             wal_archive_callback,
             disk_timer_wheel,
+            ttl_idempotency,
             group,
         } = self;
         let bad = |why: &str| Err(RuntimeError::Config(why.to_string()));
@@ -718,6 +730,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 fleet_block,
                 fleet_hints_dir,
                 disk_timer_wheel,
+                ttl_idempotency,
                 aux_root_dir,
             })?;
             let watch = crate::watch::spawn(
@@ -869,6 +882,14 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                         tw_cfg,
                     )
                 });
+                let idem_factory_for_part = ttl_idempotency.map(|idem_cfg| {
+                    build_idem_store_factory(
+                        aux_root_dir.clone(),
+                        clock.clone(),
+                        partition,
+                        idem_cfg,
+                    )
+                });
                 let handle = lease
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -896,6 +917,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                                 observer_for_part,
                                 observer_decryptor_for_part,
                                 timer_factory_for_part,
+                                idem_factory_for_part,
                             )?;
                             let touch_note = touch_local(before, huge_pages);
                             Ok((engine, rx, meta, touch_note))
@@ -994,6 +1016,14 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                             clock.clone(),
                             partition,
                             tw_cfg,
+                        )
+                    }),
+                    ttl_idempotency.map(|idem_cfg| {
+                        build_idem_store_factory(
+                            aux_root_dir.clone(),
+                            clock.clone(),
+                            partition,
+                            idem_cfg,
                         )
                     }),
                 )?;
@@ -1182,8 +1212,16 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                             tw_cfg,
                         )
                     });
+                    let standby_idem_factory = ttl_idempotency.map(|idem_cfg| {
+                        build_idem_store_factory(
+                            aux_root_dir.clone(),
+                            clock.clone(),
+                            partition,
+                            idem_cfg,
+                        )
+                    });
                     let mut core = match &snapshot {
-                        Some((lsn, bytes)) => Core::restore_with_timer_factory(
+                        Some((lsn, bytes)) => Core::restore_with_aux_factories(
                             app.clone(),
                             partition,
                             cfg.engine.idem_entries,
@@ -1191,6 +1229,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                             *lsn,
                             bytes,
                             standby_timer_factory,
+                            standby_idem_factory,
                         )
                         .map_err(failed)?,
                         None => {
@@ -1202,6 +1241,9 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                             );
                             if let Some(factory) = standby_timer_factory {
                                 let _ = c.set_disk_timer_wheel_factory(factory);
+                            }
+                            if let Some(factory) = standby_idem_factory {
+                                let _ = c.set_ttl_idempotency_factory(factory);
                             }
                             c
                         }
@@ -1460,6 +1502,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             erase_key_store,
             observer_decryptor,
             disk_timer_wheel,
+            ttl_idempotency,
             aux_root_dir,
             cfg,
             system: Arc::new(SystemShared::new(0)),
@@ -1913,6 +1956,63 @@ pub(crate) fn build_timer_store_factory(
     })
 }
 
+pub(crate) fn build_idem_store_factory(
+    root_dir: Option<Arc<dyn Dir>>,
+    clock: Arc<dyn Clock>,
+    partition: PartitionId,
+    config: zr_engine::TtlIdemConfig,
+) -> zr_engine::IdemStoreFactory {
+    static NEXT_IDEM_AUX_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    Arc::new(move || {
+        let spec = zr_engine::idem_table_spec(config.table);
+        let Some(ref root) = root_dir else {
+            return Ok((
+                Box::new(zr_state::MemStore::new(&[spec])) as Box<dyn zr_core::StateStore>,
+                config,
+            ));
+        };
+        let seq = NEXT_IDEM_AUX_SEQ.fetch_add(1, Ordering::Relaxed);
+        let aux_root = root.subdir("aux").map_err(StoreError::Io)?;
+        let part_dir = aux_root
+            .subdir(&format!("p{partition:04}-idem-{seq}"))
+            .map_err(StoreError::Io)?;
+        if let Ok(existing) = part_dir.list() {
+            for name in existing {
+                let _ = part_dir.remove(&name);
+            }
+        }
+        let dev_dir = aux_root.subdir("dev").map_err(StoreError::Io)?;
+        let tables = [spec];
+        let settings = zr_state::disk::settings_for_tables(
+            &tables,
+            zr_state::Settings {
+                block_size: 16 * 1024,
+                table_bytes: 4 << 20,
+                snapshot_every: u64::MAX / 2,
+                tier_ratio: 6,
+                ..zr_state::Settings::default()
+            },
+        );
+        let dcfg = zr_state::DiskStoreConfig {
+            settings,
+            stated_device_rate: Some(4_000_000_000),
+            device_measure: zr_state::merge::DeviceMeasureMode::Never,
+            block_cache_bytes: Some(8 << 20),
+            cache_account_bytes: 8 << 20,
+            cache_shards: 8,
+            log_reserve_bytes: 0,
+            read_back_through_cache: true,
+            run_merges_in_step: true,
+            ..zr_state::DiskStoreConfig::default()
+        };
+        let wall_ms = clock.now() / 1_000_000;
+        let store =
+            zr_state::DiskStore::open(part_dir, dev_dir, &tables, dcfg, clock.clone(), wall_ms)
+                .map_err(|e| StoreError::Invalid(e.to_string()))?;
+        Ok((Box::new(store) as Box<dyn zr_core::StateStore>, config))
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open_partition_state<A: App, H: Hooks<A>>(
     storage: &mut dyn Storage,
@@ -1927,6 +2027,7 @@ fn open_partition_state<A: App, H: Hooks<A>>(
     observer: Option<Arc<dyn WalObserver>>,
     observer_decryptor: Option<Arc<dyn crate::PayloadDecryptor>>,
     timer_factory: Option<zr_engine::TimerStoreFactory>,
+    idem_factory: Option<zr_engine::IdemStoreFactory>,
 ) -> Result<OpenedPart<A, H>, RuntimeError> {
     let failed = |error| RuntimeError::Partition { partition, error };
     let log_floor = peek_partition_log_floor(storage, partition, engine_cfg.durability, disk_ctx);
@@ -2010,7 +2111,7 @@ fn open_partition_state<A: App, H: Hooks<A>>(
                     "disk checkpoint at {cp_lsn} is missing kernel state"
                 ))));
             }
-            Core::restore_with_timer_factory(
+            Core::restore_with_aux_factories(
                 app.clone(),
                 partition,
                 engine_cfg.idem_entries,
@@ -2018,6 +2119,7 @@ fn open_partition_state<A: App, H: Hooks<A>>(
                 cp_lsn,
                 small,
                 timer_factory.clone(),
+                idem_factory.clone(),
             )
             .map_err(failed)?
         } else {
@@ -2029,6 +2131,9 @@ fn open_partition_state<A: App, H: Hooks<A>>(
             );
             if let Some(ref factory) = timer_factory {
                 let _ = c.set_disk_timer_wheel_factory(Arc::clone(factory));
+            }
+            if let Some(ref factory) = idem_factory {
+                let _ = c.set_ttl_idempotency_factory(Arc::clone(factory));
             }
             c
         };
@@ -2091,7 +2196,7 @@ fn open_partition_state<A: App, H: Hooks<A>>(
                     "application does not support kernel snapshots".to_string(),
                 )));
             }
-            Core::restore_with_timer_factory(
+            Core::restore_with_aux_factories(
                 app,
                 partition,
                 engine_cfg.idem_entries,
@@ -2099,6 +2204,7 @@ fn open_partition_state<A: App, H: Hooks<A>>(
                 standby_core.applied(),
                 &small_buf,
                 timer_factory,
+                idem_factory,
             )
             .map_err(failed)?
         } else {
@@ -2110,6 +2216,9 @@ fn open_partition_state<A: App, H: Hooks<A>>(
             );
             if let Some(factory) = timer_factory {
                 let _ = c.set_disk_timer_wheel_factory(factory);
+            }
+            if let Some(factory) = idem_factory {
+                let _ = c.set_ttl_idempotency_factory(factory);
             }
             c
         };
@@ -2179,16 +2288,18 @@ fn open_partition_state<A: App, H: Hooks<A>>(
             )
         })
         .filter(|(dir, _)| dir.exists());
-    let mut engine: Engine<A, Stamped<A>, H> = if let Some(factory) = timer_factory {
+    let mut engine: Engine<A, Stamped<A>, H> = if timer_factory.is_some() || idem_factory.is_some()
+    {
         let mut core = match snapshot.as_ref() {
-            Some((lsn, bytes)) => Core::restore_with_timer_factory(
+            Some((lsn, bytes)) => Core::restore_with_aux_factories(
                 app,
                 partition,
                 engine_cfg.idem_entries,
                 engine_cfg.idem_bytes,
                 *lsn,
                 bytes,
-                Some(factory),
+                timer_factory,
+                idem_factory,
             )
             .map_err(failed)?,
             None => {
@@ -2198,7 +2309,12 @@ fn open_partition_state<A: App, H: Hooks<A>>(
                     engine_cfg.idem_entries,
                     engine_cfg.idem_bytes,
                 );
-                let _ = c.set_disk_timer_wheel_factory(factory);
+                if let Some(factory) = timer_factory {
+                    let _ = c.set_disk_timer_wheel_factory(factory);
+                }
+                if let Some(factory) = idem_factory {
+                    let _ = c.set_ttl_idempotency_factory(factory);
+                }
                 c
             }
         };
@@ -2328,6 +2444,7 @@ impl<A: App> Runtime<A> {
             erase_key_store: None,
             wal_archive_callback: None,
             disk_timer_wheel: None,
+            ttl_idempotency: None,
             group: None,
         }
     }

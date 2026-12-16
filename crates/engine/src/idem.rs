@@ -2,9 +2,228 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::BuildHasher;
+use std::sync::Arc;
 
+use zr_base::NamespaceId;
 use zr_core::record::put_var;
-use zr_core::{IdemKey, Lsn, hash64};
+use zr_core::{IdemKey, KeyRange, Lsn, StateStore, StoreError, Timestamp, hash64};
+
+use crate::idem_ttl::{
+    EngineTtlIdem, TtlIdemConfig, TtlIdemStats, derive_idem_key_32, timestamp_to_ms,
+};
+use crate::timers::WalBackedStateStore;
+
+/// Factory creating a fresh `(Box<dyn StateStore>, TtlIdemConfig)` when a
+/// partition [`Core`](crate::Core) is duplicated, emptied, or restored.
+pub type IdemStoreFactory =
+    Arc<dyn Fn() -> Result<(Box<dyn StateStore>, TtlIdemConfig), StoreError> + Send + Sync>;
+
+const DISK_IDEM_STAGE_MAX: usize = 2_048;
+
+struct StagedIdem {
+    key_32: [u8; 32],
+    lsn: Lsn,
+    at: Timestamp,
+    expires_at_ms: u64,
+    reply: Box<[u8]>,
+}
+
+struct DiskTtlIdem {
+    inner: EngineTtlIdem<WalBackedStateStore>,
+    staged: Vec<StagedIdem>,
+    staged_index: HashMap<[u8; 32], usize>,
+    scoped_count: usize,
+    legacy_count: usize,
+    min_lsn: Option<Lsn>,
+    flushes: u64,
+    factory: Option<IdemStoreFactory>,
+}
+
+impl DiskTtlIdem {
+    fn new(
+        store: Box<dyn StateStore>,
+        config: TtlIdemConfig,
+        factory: Option<IdemStoreFactory>,
+    ) -> Self {
+        let inner = EngineTtlIdem::new(WalBackedStateStore(store), config);
+        let recovered = inner.ram_len() + (inner.spilled_count() as usize);
+        Self {
+            inner,
+            staged: Vec::new(),
+            staged_index: HashMap::new(),
+            scoped_count: recovered,
+            legacy_count: recovered,
+            min_lsn: (recovered > 0).then_some(Lsn(1)),
+            flushes: 0,
+            factory,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.staged
+            .len()
+            .saturating_add(self.inner.ram_len())
+            .saturating_add(self.inner.spilled_count() as usize)
+    }
+
+    fn flush_staged(&mut self) {
+        if self.staged.is_empty() {
+            return;
+        }
+        let last_at = self.staged.last().map_or(Timestamp(0), |s| s.at);
+        let _ = self.inner.remember_key32_batch(
+            last_at,
+            self.staged
+                .iter()
+                .map(|s| (NamespaceId::DEFAULT, s.key_32, s.lsn, &s.reply[..])),
+        );
+        self.staged.clear();
+        self.staged_index.clear();
+        self.flushes = self.flushes.saturating_add(1);
+        if self.flushes.is_multiple_of(16) {
+            let _ = self.inner.expire_batch(last_at, 256);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert(
+        &mut self,
+        key: IdemKey,
+        routing: &[u8],
+        scope: Option<&[u8]>,
+        lsn: Lsn,
+        reply: &[u8],
+        at: Timestamp,
+        max_bytes: usize,
+    ) {
+        if self.inner.config().ttl_ms == 0 {
+            return;
+        }
+        if routing.len() + scope.map_or(0, <[u8]>::len) + reply.len() > max_bytes {
+            return;
+        }
+        if scope.is_some() {
+            self.scoped_count = self.scoped_count.saturating_add(1);
+        } else {
+            self.legacy_count = self.legacy_count.saturating_add(1);
+        }
+        self.min_lsn = Some(self.min_lsn.map_or(lsn, |m| m.min(lsn)));
+        let key_32 = derive_idem_key_32(key, routing, scope);
+        let now_ms = timestamp_to_ms(at);
+        let expires_at_ms = now_ms.saturating_add(self.inner.config().ttl_ms);
+        if let Some(&idx) = self.staged_index.get(&key_32) {
+            self.staged[idx] = StagedIdem {
+                key_32,
+                lsn,
+                at,
+                expires_at_ms,
+                reply: reply.into(),
+            };
+            return;
+        }
+        let idx = self.staged.len();
+        self.staged.push(StagedIdem {
+            key_32,
+            lsn,
+            at,
+            expires_at_ms,
+            reply: reply.into(),
+        });
+        self.staged_index.insert(key_32, idx);
+        if self.staged.len() >= DISK_IDEM_STAGE_MAX {
+            self.flush_staged();
+        }
+    }
+
+    fn probe_key32(
+        &mut self,
+        key_32: [u8; 32],
+        now: Timestamp,
+        now_ms: u64,
+    ) -> Option<(Lsn, Box<[u8]>)> {
+        if let Some(&idx) = self.staged_index.get(&key_32) {
+            let entry = &self.staged[idx];
+            if now_ms < entry.expires_at_ms {
+                return Some((entry.lsn, entry.reply.clone()));
+            }
+            self.flush_staged();
+            return None;
+        }
+        self.inner
+            .lookup_key32(NamespaceId::DEFAULT, key_32, now)
+            .ok()
+            .flatten()
+            .map(|hit| (hit.lsn, hit.reply.into_boxed_slice()))
+    }
+
+    fn lookup(
+        &mut self,
+        key: IdemKey,
+        routing: &[u8],
+        caller: Option<&[u8]>,
+        applied: Lsn,
+        now: Timestamp,
+        legacy_max_records: Option<u64>,
+    ) -> Option<(Lsn, Box<[u8]>)> {
+        let now_ms = timestamp_to_ms(now);
+        if let Some(scope) = caller
+            && self.scoped_count > 0
+        {
+            let key_32 = derive_idem_key_32(key, routing, Some(scope));
+            if let Some(found) = self.probe_key32(key_32, now, now_ms) {
+                return Some(found);
+            }
+        }
+        if self.legacy_count > 0 {
+            let key_32 = derive_idem_key_32(key, routing, None);
+            if let Some((lsn, reply)) = self.probe_key32(key_32, now, now_ms)
+                && legacy_max_records.is_none_or(|max| !legacy_expired(lsn, applied, max))
+            {
+                return Some((lsn, reply));
+            }
+        }
+        None
+    }
+
+    fn copy_entries_into(&self, dst: &mut DiskTtlIdem, now: Timestamp) {
+        let table = self.inner.config().table;
+        let version = self.inner.store().version();
+        let mut batch: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(1_024);
+        let flush_chunk = |dst: &mut DiskTtlIdem, batch: &mut Vec<(Vec<u8>, Vec<u8>)>| {
+            if batch.is_empty() {
+                return;
+            }
+            let next_lsn = Lsn(dst.inner.store().position().0.saturating_add(1));
+            if let Some(w) = dst.inner.store_mut().record_durable(next_lsn) {
+                for (k, v) in batch.iter() {
+                    w.put(table, k, v);
+                }
+            }
+            let _ = dst.inner.store_mut().commit_durable();
+            batch.clear();
+        };
+        let _ = version.range(table, KeyRange::all(), usize::MAX, &mut |k, v| {
+            batch.push((k.to_vec(), v.to_vec()));
+            if batch.len() >= 1_024 {
+                flush_chunk(dst, &mut batch);
+            }
+        });
+        flush_chunk(dst, &mut batch);
+        let _ = dst.inner.recover(now);
+        if !self.staged.is_empty() {
+            let last_at = self.staged.last().map_or(now, |s| s.at);
+            let _ = dst.inner.remember_key32_batch(
+                last_at,
+                self.staged
+                    .iter()
+                    .map(|s| (NamespaceId::DEFAULT, s.key_32, s.lsn, &s.reply[..])),
+            );
+        }
+        dst.scoped_count = self.scoped_count;
+        dst.legacy_count = self.legacy_count;
+        dst.min_lsn = self.min_lsn;
+    }
+}
 
 /// An idempotency key together with the hash of the routing key it was used
 /// with and the hash of the scope of the callers it answers, or
@@ -217,6 +436,7 @@ pub(crate) struct IdemTable {
     last_lsn: Lsn,
     max_entries: usize,
     max_bytes: usize,
+    ttl_disk: Option<Box<DiskTtlIdem>>,
     /// What files a routing key and a scope: `hash64`, or a hash the tests
     /// of this module choose, so that they can put many routing keys and
     /// scopes at one place.
@@ -264,6 +484,7 @@ impl IdemTable {
             last_lsn: Lsn::ZERO,
             max_entries,
             max_bytes,
+            ttl_disk: None,
             #[cfg(test)]
             hash: hash64,
             #[cfg(test)]
@@ -526,19 +747,131 @@ impl IdemTable {
         }
     }
 
+    pub(crate) fn set_ttl_store(
+        &mut self,
+        store: Box<dyn StateStore>,
+        config: TtlIdemConfig,
+        factory: Option<IdemStoreFactory>,
+        at: Timestamp,
+    ) {
+        let mut dt = DiskTtlIdem::new(store, config, factory);
+        if !self.map.is_empty() || !self.waiting.is_empty() {
+            let existing: Vec<(IdemKey, Option<Vec<u8>>, Vec<u8>, Lsn, Vec<u8>)> = self
+                .entries()
+                .map(|(k, e)| {
+                    (
+                        k,
+                        e.scope().map(<[u8]>::to_vec),
+                        e.routing().to_vec(),
+                        e.lsn,
+                        e.reply.to_vec(),
+                    )
+                })
+                .collect();
+            self.map.clear();
+            self.map.shrink_to_fit();
+            self.waiting.clear();
+            self.waiting.shrink_to_fit();
+            self.lines.clear();
+            self.lines.shrink_to_fit();
+            self.names.clear();
+            self.names.shrink_to_fit();
+            self.order.clear();
+            self.order.shrink_to_fit();
+            self.legacy_order.clear();
+            self.legacy_order.shrink_to_fit();
+            self.bytes = 0;
+            self.legacy = 0;
+            for (k, scope, routing, lsn, reply) in existing {
+                dt.insert(
+                    k,
+                    &routing,
+                    scope.as_deref(),
+                    lsn,
+                    &reply,
+                    at,
+                    self.max_bytes,
+                );
+            }
+            dt.flush_staged();
+        }
+        self.ttl_disk = Some(Box::new(dt));
+    }
+
+    pub(crate) fn ttl_factory(&self) -> Option<IdemStoreFactory> {
+        self.ttl_disk.as_ref().and_then(|d| d.factory.clone())
+    }
+
+    pub(crate) fn ttl_ram_len(&self) -> Option<usize> {
+        self.ttl_disk
+            .as_ref()
+            .map(|d| d.inner.ram_len().saturating_add(d.staged.len()))
+    }
+
+    pub(crate) fn ttl_spilled_count(&self) -> Option<u64> {
+        self.ttl_disk.as_ref().map(|d| d.inner.spilled_count())
+    }
+
+    pub(crate) fn ttl_stats(&self) -> Option<TtlIdemStats> {
+        self.ttl_disk.as_ref().map(|d| d.inner.stats())
+    }
+
+    pub(crate) fn flush_pending(&mut self) {
+        if let Some(d) = self.ttl_disk.as_mut() {
+            d.flush_staged();
+        }
+    }
+
+    pub(crate) fn clone_ttl_into(&self, dst: &mut IdemTable, now: Timestamp) {
+        if let (Some(src_d), Some(dst_d)) = (self.ttl_disk.as_ref(), dst.ttl_disk.as_mut()) {
+            src_d.copy_entries_into(dst_d, now);
+        }
+    }
+
+    pub(crate) fn has_ttl_disk(&self) -> bool {
+        self.ttl_disk.is_some()
+    }
+
+    pub(crate) fn lookup_ttl_owned(
+        &mut self,
+        place: Place,
+        routing: &[u8],
+        caller: Option<&[u8]>,
+        applied: Lsn,
+        now: Timestamp,
+    ) -> Option<(Lsn, Box<[u8]>)> {
+        let legacy_max = self.legacy_max_records;
+        self.ttl_disk
+            .as_mut()?
+            .lookup(place.key, routing, caller, applied, now, legacy_max)
+    }
+
     pub(crate) fn len(&self) -> usize {
+        match &self.ttl_disk {
+            Some(d) => d.len(),
+            None => self.map.len() + self.waiting.len(),
+        }
+    }
+
+    pub(crate) fn snapshot_len(&self) -> usize {
         self.map.len() + self.waiting.len()
     }
 
     /// How many of the entries answer the callers of one scope only.
     pub(crate) fn scoped(&self) -> usize {
-        self.len() - self.legacy
+        match &self.ttl_disk {
+            Some(d) => d.scoped_count,
+            None => self.len() - self.legacy,
+        }
     }
 
     /// The lowest `lsn` among all currently remembered entries, or `None` when
     /// the table is empty. Runs in O(1) amortized time when entries were
     /// inserted in non-decreasing `lsn` order.
     pub(crate) fn oldest_lsn(&self) -> Option<Lsn> {
+        if let Some(d) = &self.ttl_disk {
+            return (d.len() > 0).then_some(d.min_lsn.unwrap_or(Lsn(1)));
+        }
         if self.len() == 0 {
             return None;
         }
@@ -557,6 +890,7 @@ impl IdemTable {
     /// Remembers the command sent with idempotency key `key` and routing key
     /// `routing` by callers of `scope`, or with `None` for any caller,
     /// recorded at `lsn`, and its reply: as [`IdemTable::insert_at`] does.
+    #[cfg(test)]
     pub(crate) fn insert(
         &mut self,
         key: IdemKey,
@@ -574,6 +908,22 @@ impl IdemTable {
     /// the same command only: of the same key, routing key and scope.
     /// `place` is the one [`IdemTable::place`] gives for the key, the routing
     /// key and `scope`, or for a `scope` of `None` with any caller's scope.
+    pub(crate) fn insert_at_with_time(
+        &mut self,
+        place: Place,
+        routing: &[u8],
+        scope: Option<&[u8]>,
+        lsn: Lsn,
+        reply: &[u8],
+        at: Timestamp,
+    ) {
+        if let Some(d) = self.ttl_disk.as_mut() {
+            d.insert(place.key, routing, scope, lsn, reply, at, self.max_bytes);
+            return;
+        }
+        self.insert_at(place, routing, scope, lsn, reply);
+    }
+
     pub(crate) fn insert_at(
         &mut self,
         place: Place,

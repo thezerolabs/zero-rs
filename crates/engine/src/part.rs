@@ -21,7 +21,7 @@ use zr_state::MemStore;
 
 use crate::erasure::PendingErasures;
 use crate::error::EngineError;
-use crate::idem::{IdemTable, Place};
+use crate::idem::{IdemStoreFactory, IdemTable, Place};
 use crate::system::{SystemApplied, SystemTable};
 use crate::timers::{TimerLimitError, TimerLimits, TimerStoreFactory, Timers, timer_bytes};
 
@@ -313,6 +313,12 @@ impl<A: App> Core<A> {
         {
             core.timers.set_disk_wheel(store, cfg, Some(factory));
         }
+        if let Some(factory) = self.idem.ttl_factory()
+            && let Ok((store, cfg)) = factory()
+        {
+            core.idem
+                .set_ttl_store(store, cfg, Some(factory), Timestamp(0));
+        }
         core
     }
 
@@ -327,6 +333,7 @@ impl<A: App> Core<A> {
             bytes,
             None,
             self.timers.disk_factory(),
+            self.idem.ttl_factory(),
         )?;
         core.set_partition_rule(self.partition_rule);
         core.set_idem_legacy_max_records(self.idem.legacy_max_records());
@@ -556,6 +563,57 @@ impl<A: App> Core<A> {
         self.idem.len()
     }
 
+    /// Live entries held in the bounded hot RAM ring when backed by a
+    /// [`crate::TtlIdempotencyStore`], or `None` when using the default
+    /// in-RAM [`IdemTable`].
+    pub fn ttl_idem_ram_len(&self) -> Option<usize> {
+        self.idem.ttl_ram_len()
+    }
+
+    /// Spilled idempotency records tracked in `zr-state` when backed by a
+    /// [`crate::TtlIdempotencyStore`], or `None` when using the default
+    /// in-RAM [`IdemTable`].
+    pub fn ttl_idem_spilled_count(&self) -> Option<u64> {
+        self.idem.ttl_spilled_count()
+    }
+
+    /// Cumulative lookup, Bloom, spillover, and expiration statistics when
+    /// backed by a [`crate::TtlIdempotencyStore`].
+    pub fn ttl_idem_stats(&self) -> Option<crate::TtlIdemStats> {
+        self.idem.ttl_stats()
+    }
+
+    /// Attaches a `zr-state`-backed [`crate::TtlIdempotencyStore`] to this
+    /// partition core so only `config.ram_capacity` hot entries and the
+    /// partitioned counting Bloom filter remain in RAM while older unexpired
+    /// keys spill to `store` and expire at `config.ttl_ms`.
+    pub fn set_ttl_idempotency<S: StateStore>(&mut self, store: S, config: crate::TtlIdemConfig) {
+        self.idem
+            .set_ttl_store(Box::new(store), config, None, self.at);
+    }
+
+    /// Builder variant of [`Core::set_ttl_idempotency`].
+    pub fn with_ttl_idempotency<S: StateStore>(
+        mut self,
+        store: S,
+        config: crate::TtlIdemConfig,
+    ) -> Core<A> {
+        self.set_ttl_idempotency(store, config);
+        self
+    }
+
+    /// Attaches a factory opening a `zr-state`-backed [`crate::TtlIdempotencyStore`]
+    /// on this partition core and on any duplicate/restored core derived from it.
+    #[doc(hidden)]
+    pub fn set_ttl_idempotency_factory(
+        &mut self,
+        factory: IdemStoreFactory,
+    ) -> Result<(), zr_core::StoreError> {
+        let (store, cfg) = factory()?;
+        self.idem.set_ttl_store(store, cfg, Some(factory), self.at);
+        Ok(())
+    }
+
     /// The number of timers set.
     pub fn timers(&self) -> usize {
         self.timers.len()
@@ -602,10 +660,11 @@ impl<A: App> Core<A> {
         Ok(())
     }
 
-    /// Flushes any staged auxiliary disk-backed timer mutations to the backing
-    /// state store.
+    /// Flushes any staged auxiliary disk-backed timer or TTL idempotency
+    /// mutations to the backing state stores.
     pub fn flush_auxiliary_stores(&mut self) {
         self.timers.flush_pending();
+        self.idem.flush_pending();
     }
 
     /// The timer set under `id`, if there is one. For the simulator's
@@ -1080,7 +1139,8 @@ impl<A: App> Core<A> {
         }
         self.idem.evict_legacy(lsn);
         if let Some((place, scope)) = idem {
-            self.idem.insert_at(place, key, scope, lsn, reply);
+            self.idem
+                .insert_at_with_time(place, key, scope, lsn, reply, at);
         }
         if !erased_keys.is_empty() {
             self.last_erasure_lsn = self.last_erasure_lsn.max(lsn);
@@ -1508,7 +1568,7 @@ impl<A: App> Core<A> {
         out.copy_within(..len, HEADER);
         out[..HEADER].copy_from_slice(&header);
 
-        put_var(out, self.idem.len() as u64);
+        put_var(out, self.idem.snapshot_len() as u64);
         for (key, entry) in self.idem.entries() {
             out.extend_from_slice(&key.0.to_le_bytes());
             if scoped {
@@ -1598,6 +1658,7 @@ impl<A: App> Core<A> {
             bytes,
             None,
             None,
+            None,
         )
     }
 
@@ -1613,6 +1674,32 @@ impl<A: App> Core<A> {
         bytes: &[u8],
         timer_factory: Option<TimerStoreFactory>,
     ) -> Result<Core<A>, EngineError> {
+        Core::restore_with_aux_factories(
+            app,
+            partition,
+            idem_entries,
+            idem_bytes,
+            lsn,
+            bytes,
+            timer_factory,
+            None,
+        )
+    }
+
+    /// Restores a snapshot while streaming durable timers and TTL idempotency
+    /// entries directly into auxiliary `zr-state` stores opened from factories.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_with_aux_factories(
+        app: Arc<A>,
+        partition: PartitionId,
+        idem_entries: usize,
+        idem_bytes: usize,
+        lsn: Lsn,
+        bytes: &[u8],
+        timer_factory: Option<TimerStoreFactory>,
+        idem_factory: Option<IdemStoreFactory>,
+    ) -> Result<Core<A>, EngineError> {
         Core::restore_with(
             app,
             partition,
@@ -1622,6 +1709,7 @@ impl<A: App> Core<A> {
             bytes,
             None,
             timer_factory,
+            idem_factory,
         )
     }
 
@@ -1635,6 +1723,7 @@ impl<A: App> Core<A> {
     pub fn restore_replacing(&mut self, lsn: Lsn, bytes: &[u8]) -> Result<Core<A>, EngineError> {
         let max_records = self.idem.legacy_max_records();
         let timer_factory = self.timers.disk_factory();
+        let idem_factory = self.idem.ttl_factory();
         let existing = (!self.poisoned && lsn > self.applied && self.store.is_some())
             .then_some(&mut self.store);
         let mut core = Core::restore_with(
@@ -1646,6 +1735,7 @@ impl<A: App> Core<A> {
             bytes,
             existing,
             timer_factory,
+            idem_factory,
         )?;
         core.set_partition_rule(self.partition_rule);
         core.set_idem_legacy_max_records(max_records);
@@ -1663,6 +1753,7 @@ impl<A: App> Core<A> {
         bytes: &[u8],
         existing: Option<&mut Option<Mutex<Box<dyn StateStore>>>>,
         timer_factory: Option<TimerStoreFactory>,
+        idem_factory: Option<IdemStoreFactory>,
     ) -> Result<Core<A>, EngineError> {
         let bad = |why: &str| EngineError::Snapshot(why.to_string());
         if bytes.len() < HEADER + 4 {
@@ -1718,6 +1809,11 @@ impl<A: App> Core<A> {
         })?;
 
         let mut idem = IdemTable::new(idem_entries, idem_bytes);
+        if let Some(factory) = idem_factory
+            && let Ok((store, cfg)) = factory()
+        {
+            idem.set_ttl_store(store, cfg, Some(factory), Timestamp(at));
+        }
         for _ in 0..cur.var().map_err(bad)? {
             let key = cur.u128().ok_or_else(truncated)?;
             // Version 2 knew no scopes: what it remembers answers any caller.
@@ -1733,8 +1829,10 @@ impl<A: App> Core<A> {
             let routing = cur.bytes().map_err(bad)?;
             let recorded = cur.u64().ok_or_else(truncated)?;
             let reply = cur.bytes().map_err(bad)?;
-            idem.insert(IdemKey(key), routing, scope, Lsn(recorded), reply);
+            let place = idem.place(IdemKey(key), routing, scope);
+            idem.insert_at_with_time(place, routing, scope, Lsn(recorded), reply, Timestamp(at));
         }
+        idem.flush_pending();
         let mut timers = Timers::default();
         if let Some(factory) = timer_factory
             && let Ok((store, cfg)) = factory()
@@ -1957,7 +2055,7 @@ impl<A: App> Core<A> {
         if !self.write_snapshot(&mut bytes, false) {
             return Ok(None);
         }
-        let mut copy = Core::restore_with_timer_factory(
+        let mut copy = Core::restore_with_aux_factories(
             self.app.clone(),
             self.partition,
             self.idem_entries,
@@ -1965,7 +2063,9 @@ impl<A: App> Core<A> {
             self.applied,
             &bytes,
             self.timers.disk_factory(),
+            self.idem.ttl_factory(),
         )?;
+        self.idem.clone_ttl_into(&mut copy.idem, self.at);
         copy.set_partition_rule(self.partition_rule);
         copy.set_idem_legacy_max_records(self.idem.legacy_max_records());
         copy.sync_read_only_fence(&self.read_only_fence);
