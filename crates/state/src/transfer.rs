@@ -5025,12 +5025,30 @@ impl TransferReceiver {
     /// Re-verifies every file named by the seal (held and staged), promotes staged
     /// runs from `incoming/` into the live partition directory, writes the intent,
     /// and commits atomically by saving and reading back the seal.
+    ///
+    /// When a [`crate::disk::DiskStore`] is already open on `live_dir`, install via
+    /// [`crate::disk::DiskStore::install_received`] (or
+    /// `PartitionTransferDriver::install_received`) rather than calling this method
+    /// directly so the open store protects active reader/export pins and reloads its
+    /// in-memory levels, kept seals, and published version to the installed checkpoint.
     pub fn install(
         &mut self,
         clock: &dyn Clock,
         cleanup: InstallCleanup,
     ) -> Result<InstallOutcome, ReceiverError> {
         self.install_with_commit_gate(clock, cleanup, || Ok(()))
+    }
+
+    /// Like [`TransferReceiver::install`], protecting `extra_keep_runs` (for example
+    /// live reader view and export pins on an open [`crate::disk::DiskStore`]) from
+    /// [`InstallCleanup::PruneSuperseded`] unlinking.
+    pub fn install_protecting(
+        &mut self,
+        clock: &dyn Clock,
+        cleanup: InstallCleanup,
+        extra_keep_runs: &BTreeSet<FileId>,
+    ) -> Result<InstallOutcome, ReceiverError> {
+        self.install_with_commit_gate_and_keep(clock, cleanup, extra_keep_runs, || Ok(()))
     }
 
     /// Like [`TransferReceiver::install`], invoking `before_seal` immediately
@@ -5040,6 +5058,17 @@ impl TransferReceiver {
         &mut self,
         clock: &dyn Clock,
         cleanup: InstallCleanup,
+        before_seal: impl FnOnce() -> io::Result<()>,
+    ) -> Result<InstallOutcome, ReceiverError> {
+        let empty = BTreeSet::new();
+        self.install_with_commit_gate_and_keep(clock, cleanup, &empty, before_seal)
+    }
+
+    pub(crate) fn install_with_commit_gate_and_keep(
+        &mut self,
+        clock: &dyn Clock,
+        cleanup: InstallCleanup,
+        extra_keep_runs: &BTreeSet<FileId>,
         before_seal: impl FnOnce() -> io::Result<()>,
     ) -> Result<InstallOutcome, ReceiverError> {
         self.check_not_halted()?;
@@ -5190,6 +5219,7 @@ impl TransferReceiver {
         if cleanup == InstallCleanup::PruneSuperseded {
             let live_names = self.handle_io(self.live_dir.list())?;
             let mut keep_runs: BTreeSet<FileId> = seal.files.iter().map(|f| f.id).collect();
+            keep_runs.extend(extra_keep_runs.iter().copied());
             let mut keep_boundaries: BTreeSet<u64> = BTreeSet::new();
             keep_boundaries.insert(seal.boundary);
             if let Some(ref reg) = self.cfg.pin_registry {

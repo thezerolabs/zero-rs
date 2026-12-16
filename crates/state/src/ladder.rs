@@ -192,12 +192,27 @@ pub fn recover(
     configured: &Settings,
     opts: RecoveryOptions<'_>,
 ) -> Result<RecoveredStore, LadderError> {
+    recover_up_to_boundary(dir, configured, opts, None).map(|(rec, _)| rec)
+}
+
+pub(crate) fn recover_up_to_boundary(
+    dir: &dyn Dir,
+    configured: &Settings,
+    opts: RecoveryOptions<'_>,
+    max_boundary: Option<u64>,
+) -> Result<(RecoveredStore, u64), LadderError> {
     configured
         .validate()
         .map_err(LadderError::SettingsMismatch)?;
     rule::check_version(configured.rule_version).map_err(LadderError::SettingsMismatch)?;
 
     let listing = checkpoint::list_checkpoints(dir)?;
+    let highest_on_disk = listing
+        .seals
+        .last()
+        .copied()
+        .unwrap_or(0)
+        .max(listing.intents.last().copied().unwrap_or(0));
 
     // First verify that NO intact seal or intent file disagrees with `configured` settings before
     // we touch any temporary file, repair any run, or drop down the ladder.
@@ -211,7 +226,9 @@ pub fn recover(
                 .compare_allowing_added_tables(configured)
                 .map_err(LadderError::SettingsMismatch)?;
         }
-        decoded_seals.push((boundary, res));
+        if max_boundary.is_none_or(|cap| boundary <= cap) {
+            decoded_seals.push((boundary, res));
+        }
     }
     let mut decoded_intents: BTreeMap<u64, Result<Intent, CheckpointError>> = BTreeMap::new();
     for &boundary in &listing.intents {
@@ -241,16 +258,19 @@ pub fn recover(
 
     if decoded_seals.is_empty() {
         let levels = Levels::new(configured.clone()).map_err(LadderError::SettingsMismatch)?;
-        return Ok(RecoveredStore {
-            step: RecoveryStep::Empty,
-            levels,
-            checkpoint: None,
-            kept_seals: Vec::new(),
-            repaired_files: Vec::new(),
-            fallback_reason: None,
-            damage_tracker,
-            stale_temps_removed,
-        });
+        return Ok((
+            RecoveredStore {
+                step: RecoveryStep::Empty,
+                levels,
+                checkpoint: None,
+                kept_seals: Vec::new(),
+                repaired_files: Vec::new(),
+                fallback_reason: None,
+                damage_tracker,
+                stale_temps_removed,
+            },
+            highest_on_disk,
+        ));
     }
 
     let bs = configured.block_size as usize;
@@ -501,24 +521,27 @@ pub fn recover(
             (false, false) => RecoveryStep::FallbackRepaired,
         };
 
-        return Ok(RecoveredStore {
-            step,
-            levels,
-            checkpoint: Some(RecoveredCheckpoint {
-                seal,
-                seal_hash,
-                intent,
-                footers,
-                layouts,
-                ranges,
-                declared_part_bytes,
-            }),
-            kept_seals,
-            repaired_files,
-            fallback_reason,
-            damage_tracker,
-            stale_temps_removed,
-        });
+        return Ok((
+            RecoveredStore {
+                step,
+                levels,
+                checkpoint: Some(RecoveredCheckpoint {
+                    seal,
+                    seal_hash,
+                    intent,
+                    footers,
+                    layouts,
+                    ranges,
+                    declared_part_bytes,
+                }),
+                kept_seals,
+                repaired_files,
+                fallback_reason,
+                damage_tracker,
+                stale_temps_removed,
+            },
+            highest_on_disk,
+        ));
     }
 
     // No sealed checkpoint could be recovered locally: step 4 (group) or step 5 (single node).

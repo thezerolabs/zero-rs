@@ -1514,12 +1514,11 @@ impl PartitionTransferDriver {
                 .receiver
                 .as_mut()
                 .ok_or(TransferDriverError::NoActiveReceiver)?;
-            recv.install(clock, cleanup)
+            store.install_received(recv, clock, cleanup)
         };
         match res {
             Ok(outcome) => {
                 self.receiver = None;
-                store.refresh_incoming_pins();
                 let _ = self
                     .cl5
                     .record_local_seal(outcome.boundary, outcome.seal_hash);

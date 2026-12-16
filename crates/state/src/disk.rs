@@ -3092,6 +3092,102 @@ impl DiskStore {
         self.incoming_pinned = load_incoming_pins(&*self.dir, self.config.reads());
     }
 
+    /// Installs a verified incoming checkpoint from `receiver` into this open store,
+    /// protecting all active reader-view, export, and sender pins from
+    /// [`crate::transfer::InstallCleanup::PruneSuperseded`] deletion and reloading this
+    /// store's in-memory [`Levels`], kept seals, metadata cache, block-cache sizing,
+    /// prefetcher, and published [`DiskVersion`] to the newly installed checkpoint.
+    pub fn install_received(
+        &mut self,
+        receiver: &mut crate::transfer::TransferReceiver,
+        clock: &dyn Clock,
+        cleanup: crate::transfer::InstallCleanup,
+    ) -> Result<crate::transfer::InstallOutcome, crate::transfer::ReceiverError> {
+        let protected = self.pinned_excluding_incoming();
+        let outcome = receiver.install_protecting(clock, cleanup, &protected)?;
+        self.reload_installed_checkpoint(&outcome)?;
+        Ok(outcome)
+    }
+
+    fn reload_installed_checkpoint(
+        &mut self,
+        outcome: &crate::transfer::InstallOutcome,
+    ) -> Result<(), crate::transfer::ReceiverError> {
+        let reads = self.config.reads();
+        let (recovered, highest_on_disk) = ladder::recover_up_to_boundary(
+            &*self.dir,
+            &self.settings,
+            RecoveryOptions {
+                reads,
+                in_group: self.config.in_group,
+                read_only: false,
+                counters: Some(&self.counters),
+            },
+            Some(outcome.boundary),
+        )
+        .map_err(|err| {
+            let msg = format!(
+                "installed checkpoint at boundary {} failed live store reload: {err}",
+                outcome.boundary
+            );
+            self.mark_stopped(msg.clone());
+            crate::transfer::ReceiverError::FatalIo(io::Error::other(msg))
+        })?;
+
+        if !outcome.removed_runs.is_empty() {
+            self.forget_runs(&outcome.removed_runs);
+        }
+
+        let (position, last_boundary, recovered_small) = match recovered.checkpoint {
+            Some(mut cp) => {
+                for sf in &cp.seal.files {
+                    if let Some(footer) = cp.footers.remove(&sf.id)
+                        && let (Some(layout), Some(ranges)) =
+                            (cp.layouts.remove(&sf.id), cp.ranges.remove(&sf.id))
+                    {
+                        self.meta_cache.insert_parts(footer, layout, ranges);
+                    }
+                }
+                (Lsn(cp.seal.position), cp.seal.boundary, cp.intent.small)
+            }
+            None => (Lsn(0), 0, Vec::new()),
+        };
+
+        let reclaim_held = self.checkpoints.is_reclaim_held();
+        let mut checkpoints = CheckpointManager::new();
+        checkpoints.set_reclaim_held_flag(reclaim_held);
+        checkpoints.seed_kept_seals(&recovered.kept_seals);
+
+        self.checkpoints = checkpoints;
+        self.levels = recovered.levels;
+        self.position = position;
+        self.recovered_position = position;
+        self.recovered_small = recovered_small;
+        self.last_checkpoint_bucket = position
+            .0
+            .checked_div(self.settings.snapshot_every)
+            .unwrap_or(0);
+        self.next_boundary = highest_on_disk.max(last_boundary).saturating_add(1);
+        self.changed = false;
+        self.boundary_requested = false;
+        self.pending_small.clear();
+        self.record_open = false;
+        self.active = MemTable::default();
+        self.frozen.clear();
+        self.boundary_bytes.clear();
+        self.pending_pieces.clear();
+        self.named_staged.clear();
+        self.stopped = None;
+        self.damage_tracker = recovered.damage_tracker;
+        self.recovery_step = recovered.step;
+        self.repaired_on_open = recovered.repaired_files;
+        self.incoming_pinned = load_incoming_pins(&*self.dir, reads);
+        let _ = self.update_cache_from_footers();
+        self.rebuild_newest_version();
+        self.schedule_prefetch_for_installed();
+        Ok(())
+    }
+
     /// Opens a pinned, resumable [`TransferSender`] over the sealed checkpoint at
     /// `boundary`, using this store's directory, read mode, clock, and pin registry.
     pub fn open_transfer_sender(
@@ -3199,11 +3295,16 @@ impl DiskStore {
         self.meta_cache.remove_many(ids);
     }
 
-    fn all_pinned(&self) -> BTreeSet<FileId> {
+    fn pinned_excluding_incoming(&self) -> BTreeSet<FileId> {
         let mut combined = self.extra_pinned.clone();
         combined.extend(self.reader_pinned.iter().copied());
-        combined.extend(self.incoming_pinned.iter().copied());
         self.transfer_pins.extend_pinned(&mut combined);
+        combined
+    }
+
+    fn all_pinned(&self) -> BTreeSet<FileId> {
+        let mut combined = self.pinned_excluding_incoming();
+        combined.extend(self.incoming_pinned.iter().copied());
         combined
     }
 
