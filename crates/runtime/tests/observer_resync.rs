@@ -900,3 +900,288 @@ fn sealed_runtime_observer_delivers_plaintext_facts_across_live_and_catch_up() {
 
     rt.shutdown();
 }
+
+#[test]
+fn sealed_runtime_observer_stalls_past_tap_and_log_trimming_resyncs_from_state_and_recovers_decrypted()
+ {
+    use zr_core::Position;
+    use zr_core::record::RecordView;
+    use zr_seal::{Algorithm, KeyRing, KeyRingPayloadDecryptor, Sealed};
+
+    struct SealedBootstrappingDownstream<A: App> {
+        handle: zero_rs_runtime::Handle<A>,
+        materialized: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
+        bootstrapped_at: Mutex<Option<u64>>,
+        cursors: Mutex<Vec<u64>>,
+        resyncs: Mutex<Vec<(u64, u64, Option<u64>)>>,
+    }
+
+    impl<A: App> WalObserver for SealedBootstrappingDownstream<A> {
+        fn on_event(&self, event: ObserverEvent) {
+            match event {
+                ObserverEvent::Delta(d) => {
+                    let ctx = CodecCtx::new(
+                        d.partition,
+                        &d.key,
+                        Position {
+                            partition: d.partition,
+                            lsn: Lsn(d.cursor),
+                        },
+                    );
+                    let decoded = TableKvApp::new()
+                        .decode_fact(&d.facts[0], &ctx)
+                        .expect("delta fact must already be decrypted plaintext");
+                    let DecodeOutcome::Value(fact) = decoded else {
+                        panic!("expected plaintext DecodeOutcome::Value");
+                    };
+                    let boot_at = *self
+                        .bootstrapped_at
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if boot_at.is_none_or(|sc| d.cursor > sc) {
+                        self.materialized
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(d.key.to_vec(), fact.value);
+                    }
+                    self.cursors
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(d.cursor);
+                }
+                ObserverEvent::ResyncRequired {
+                    partition,
+                    missed_from_cursor,
+                    first_available_cursor,
+                    state_cursor,
+                } => {
+                    self.resyncs
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push((missed_from_cursor, first_available_cursor, state_cursor));
+                    if let Some(version) = self.handle.state_version(partition) {
+                        let pos = version.position().0;
+                        let mut map = BTreeMap::new();
+                        version
+                            .range(KV_TABLE, KeyRange::all(), usize::MAX, &mut |k, v| {
+                                map.insert(k.to_vec(), v.to_vec());
+                            })
+                            .expect("bootstrap state_version scan on Sealed<TableKvApp>");
+                        *self
+                            .materialized
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) = map;
+                        *self
+                            .bootstrapped_at
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) = Some(pos);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let disk = SimDisk::new(27701, SimClock::new(0));
+    disk.set_faults(Faults {
+        latency: (0, 0),
+        ..Faults::default()
+    });
+    let ring = KeyRing::new(1, Algorithm::Aes256Gcm, &[0x7A; 32]).unwrap();
+    let decryptor_ring = KeyRing::new(1, Algorithm::Aes256Gcm, &[0x7A; 32]).unwrap();
+    let decryptor = Arc::new(KeyRingPayloadDecryptor::for_partition(decryptor_ring, 0));
+    let sealed_app = Sealed::seeded_by_os(TableKvApp::new(), ring).unwrap();
+
+    let tap = Arc::new(BoundedObserverTap::new(2));
+    let rt = Runtime::builder(sealed_app)
+        .partitions(1)
+        .observer(tap.clone())
+        .observer_decryptor(decryptor)
+        .observer_pin_bytes(16_384)
+        .storage(DirStorage::new(disk.dir("sealed-node")).segment_size(4096))
+        .configure(|c| {
+            c.snapshot_every = 4;
+        })
+        .start()
+        .unwrap();
+    let h = rt.handle();
+
+    let downstream = Arc::new(SealedBootstrappingDownstream {
+        handle: h.clone(),
+        materialized: Mutex::new(BTreeMap::new()),
+        bootstrapped_at: Mutex::new(None),
+        cursors: Mutex::new(Vec::new()),
+        resyncs: Mutex::new(Vec::new()),
+    });
+
+    // Register per-partition catch-up reader + pin BEFORE stalling, without spawning
+    // the worker yet, so the tap overflows AND WAL segment release trims past cursor 3.
+    let driver = rt
+        .observer_driver(
+            tap.clone(),
+            downstream.clone(),
+            ObserverConfig {
+                ring_capacity: 2,
+                catch_up_batch_size: 8,
+                poll_interval: Duration::from_millis(2),
+                ..ObserverConfig::default()
+            },
+        )
+        .unwrap();
+
+    let mut expected = BTreeMap::new();
+    for i in 1..=40u64 {
+        let key = format!("sk-{i:03}");
+        let value = vec![(i & 0xff) as u8; 512];
+        expected.insert(key.clone().into_bytes(), value.clone());
+        assert!(matches!(
+            h.command(key, PutCmd { value }).wait(),
+            Outcome::Accepted { .. }
+        ));
+    }
+
+    let release_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < release_deadline {
+        if rt
+            .log_reader(0)
+            .unwrap()
+            .first()
+            .is_some_and(|first| first.0 > 3)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let first_retained = rt.log_reader(0).unwrap().first().unwrap();
+    assert!(
+        first_retained.0 > 3,
+        "WAL must trim past missed_from_cursor=3 once observer_pin_bytes is exceeded (first={first_retained})"
+    );
+
+    // Confirm retained WAL records on disk are AEAD-sealed ciphertext.
+    let mut raw_reader = rt.log_reader(0).unwrap();
+    let mut saw_sealed_record = false;
+    let _ = raw_reader
+        .read(first_retained, 65_536, &mut |_lsn, raw_rec| {
+            let view = RecordView::parse(raw_rec).unwrap();
+            if view.fact_count() > 0 {
+                let raw_fact = view.facts().next().unwrap();
+                let plain = expected.get(view.key).unwrap();
+                assert_ne!(raw_fact, plain.as_slice());
+                saw_sealed_record = true;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert!(saw_sealed_record);
+
+    // Spawn worker to recover across StateVersion bootstrap + KeyRingPayloadDecryptor WAL tail replay.
+    let worker = ObserverWorker::spawn("obs-277-sealed", driver).unwrap();
+    let catchup_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < catchup_deadline {
+        if !downstream.resyncs.lock().unwrap().is_empty()
+            && *downstream.materialized.lock().unwrap() == expected
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !downstream.resyncs.lock().unwrap().is_empty(),
+        "expected ResyncRequired after WAL trimming"
+    );
+    assert_eq!(*downstream.materialized.lock().unwrap(), expected);
+
+    // Commit live updates (including an overwrite of a trimmed key) and verify decrypted live delivery
+    // with strictly increasing cursors (no duplicate delivery).
+    for (key, value) in [
+        ("sk-002", b"overwritten-2".to_vec()),
+        ("sk-041", b"live-41".to_vec()),
+        ("sk-042", b"live-42".to_vec()),
+    ] {
+        expected.insert(key.as_bytes().to_vec(), value.clone());
+        assert!(matches!(
+            h.command(key, PutCmd { value }).wait(),
+            Outcome::Accepted { .. }
+        ));
+    }
+    let live_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < live_deadline {
+        if *downstream.materialized.lock().unwrap() == expected {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(*downstream.materialized.lock().unwrap(), expected);
+
+    let cursors = downstream.cursors.lock().unwrap().clone();
+    for pair in cursors.windows(2) {
+        assert!(
+            pair[0] < pair[1],
+            "delivered cursors must be strictly increasing without duplicates: {cursors:?}"
+        );
+    }
+
+    worker.shutdown();
+    rt.shutdown();
+
+    // Also exercise Builder::observer_worker as an owned product ObserverWorker path.
+    #[derive(Default)]
+    struct OwnedWorkerCollector(Mutex<BTreeMap<Vec<u8>, Vec<u8>>>);
+    impl WalObserver for OwnedWorkerCollector {
+        fn on_event(&self, event: ObserverEvent) {
+            if let ObserverEvent::Delta(d) = event {
+                let ctx = CodecCtx::new(
+                    d.partition,
+                    &d.key,
+                    Position {
+                        partition: d.partition,
+                        lsn: Lsn(d.cursor),
+                    },
+                );
+                let DecodeOutcome::Value(fact) =
+                    TableKvApp::new().decode_fact(&d.facts[0], &ctx).unwrap()
+                else {
+                    panic!("expected plaintext fact");
+                };
+                self.0.lock().unwrap().insert(d.key.to_vec(), fact.value);
+            }
+        }
+    }
+
+    let owned_collector = Arc::new(OwnedWorkerCollector::default());
+    let ring2 = KeyRing::new(1, Algorithm::Aes256Gcm, &[0x5B; 32]).unwrap();
+    let rt2 = Runtime::builder(Sealed::seeded_by_os(TableKvApp::new(), ring2).unwrap())
+        .partitions(2)
+        .memory()
+        .observer_worker(
+            owned_collector.clone(),
+            ObserverConfig {
+                ring_capacity: 2,
+                catch_up_batch_size: 4,
+                poll_interval: Duration::from_millis(2),
+                ..ObserverConfig::default()
+            },
+        )
+        .start()
+        .unwrap();
+    let mut expected2 = BTreeMap::new();
+    for i in 1..=16u64 {
+        let key = format!("ow-{i:02}");
+        let value = format!("val-{i:02}").into_bytes();
+        expected2.insert(key.clone().into_bytes(), value.clone());
+        assert!(matches!(
+            rt2.handle().command(key, PutCmd { value }).wait(),
+            Outcome::Accepted { .. }
+        ));
+    }
+    let ow_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < ow_deadline {
+        if *owned_collector.0.lock().unwrap() == expected2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(*owned_collector.0.lock().unwrap(), expected2);
+    rt2.shutdown();
+}

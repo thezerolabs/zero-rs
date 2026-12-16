@@ -45,7 +45,8 @@ use crate::held::{Lease, Thread};
 use crate::links::{KeyPlacement, PeerLinks};
 use crate::load::{self, PartitionTables, SharedDeviceState, TablesConfig};
 use crate::observer::{
-    BoundedObserverTap, ObserverCatchUp, ObserverCatchUpDriver, ObserverConfig, StateCatchUpReader,
+    BoundedObserverTap, ObserverCatchUp, ObserverCatchUpDriver, ObserverConfig, ObserverWorker,
+    StateCatchUpReader,
 };
 use crate::partition::Partition;
 use crate::priority_admission::{BlobEvictingWatermarkListener, PriorityAdmissionConfig};
@@ -93,6 +94,11 @@ pub struct Builder<A: App, H: Hooks<A> = ()> {
     clock: Arc<dyn Clock>,
     observer: Option<Arc<dyn WalObserver>>,
     observer_decryptor: Option<Arc<dyn crate::PayloadDecryptor>>,
+    observer_worker: Option<(
+        Arc<BoundedObserverTap>,
+        Arc<dyn WalObserver>,
+        ObserverConfig,
+    )>,
     disk_usage_source: Option<Arc<dyn zr_wal::DiskUsageSource>>,
     blob_cache_evictors: Vec<Arc<dyn zr_blob::BlobCacheEvictor>>,
     erase_key_store: Option<Arc<dyn EraseKeyStore>>,
@@ -206,6 +212,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             clock: self.clock,
             observer: self.observer,
             observer_decryptor: self.observer_decryptor,
+            observer_worker: self.observer_worker,
             disk_usage_source: self.disk_usage_source,
             blob_cache_evictors: self.blob_cache_evictors,
             erase_key_store: self.erase_key_store,
@@ -316,6 +323,22 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
     /// become durable on each partition engine.
     pub fn observer(mut self, observer: Arc<dyn WalObserver>) -> Self {
         self.observer = Some(observer);
+        self.observer_worker = None;
+        self
+    }
+
+    /// Attaches a bounded live [`BoundedObserverTap`] paired with an owned
+    /// background [`ObserverWorker`] that drains live deltas and automatically
+    /// catches up lagged partitions (including [`zr_core::StateVersion`]
+    /// bootstrap fallback after WAL segment trimming).
+    pub fn observer_worker(
+        mut self,
+        downstream: Arc<dyn WalObserver>,
+        cfg: ObserverConfig,
+    ) -> Self {
+        let tap = Arc::new(BoundedObserverTap::new(cfg.ring_capacity.max(1)));
+        self.observer = Some(Arc::clone(&tap) as Arc<dyn WalObserver>);
+        self.observer_worker = Some((tap, downstream, cfg));
         self
     }
 
@@ -409,6 +432,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             clock,
             observer,
             observer_decryptor,
+            observer_worker,
             disk_usage_source,
             blob_cache_evictors,
             erase_key_store,
@@ -599,6 +623,9 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         };
         if group.is_some() && cfg.disk_state.is_some() {
             return bad("disk_state is not yet supported in a replication group");
+        }
+        if group.is_some() && observer_worker.is_some() {
+            return bad("observer_worker is supported on single-node runtimes only");
         }
         let storage_root_path = storage.filesystem_path().map(Path::to_path_buf);
         let storage_watermark = build_runtime_watermark(
@@ -1355,6 +1382,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             admin_queue: None,
             admin_handle: None,
             admin_thread: None,
+            observer_worker: None,
             down: false,
         };
         note_refused(&runtime, &notes);
@@ -1464,6 +1492,15 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         )
         .map_err(thread)?;
         runtime.workers.push(watch);
+        if let Some((tap, downstream, obs_cfg)) = observer_worker {
+            let worker = runtime
+                .spawn_observer_worker("zr-observer", tap, downstream, obs_cfg)
+                .map_err(|error| RuntimeError::Log {
+                    partition: 0,
+                    error,
+                })?;
+            runtime.observer_worker = Some(worker);
+        }
         // Last, so that every thread's stack is there to be touched.
         note_refused(&runtime, &settle_memory(&shared.cfg));
         Ok(runtime)
@@ -2064,6 +2101,8 @@ pub struct Runtime<A: App> {
     pub(crate) admin_handle: Option<AdminHandle>,
     /// Dedicated `zr-rt-admin` thread executing queued membership commands.
     pub(crate) admin_thread: Option<Thread>,
+    /// Optional owned background [`ObserverWorker`] configured via [`Builder::observer_worker`].
+    pub(crate) observer_worker: Option<ObserverWorker>,
     pub(crate) down: bool,
 }
 
@@ -2081,6 +2120,7 @@ impl<A: App> Runtime<A> {
             clock: Arc::new(SystemClock::new()),
             observer: None,
             observer_decryptor: None,
+            observer_worker: None,
             disk_usage_source: None,
             blob_cache_evictors: Vec::new(),
             erase_key_store: None,
@@ -2093,6 +2133,52 @@ impl<A: App> Runtime<A> {
         Handle {
             shared: self.shared.clone(),
         }
+    }
+
+    /// Opens an independent [`LogReader`] over `partition`'s write-ahead log
+    /// ([`Handle::log_reader`]).
+    pub fn log_reader(&self, partition: PartitionId) -> Result<Box<dyn LogReader>, LogError> {
+        self.handle().log_reader(partition)
+    }
+
+    /// Returns the newest published [`zr_core::StateVersion`] of `partition`
+    /// when application tables are configured ([`Handle::state_version`]).
+    pub fn state_version(&self, partition: PartitionId) -> Option<Arc<dyn zr_core::StateVersion>> {
+        self.handle().state_version(partition)
+    }
+
+    /// Constructs a [`StateCatchUpReader`] scoped to `partition`
+    /// ([`Handle::observer_catch_up`]).
+    pub fn observer_catch_up(
+        &self,
+        partition: PartitionId,
+    ) -> Result<StateCatchUpReader, LogError> {
+        self.handle().observer_catch_up(partition)
+    }
+
+    /// Constructs a multi-partition [`ObserverCatchUpDriver`] across all
+    /// partitions of this runtime ([`Handle::observer_driver`]).
+    pub fn observer_driver(
+        &self,
+        tap: Arc<BoundedObserverTap>,
+        downstream: Arc<dyn WalObserver>,
+        cfg: ObserverConfig,
+    ) -> Result<ObserverCatchUpDriver, LogError> {
+        self.handle().observer_driver(tap, downstream, cfg)
+    }
+
+    /// Spawns a background [`ObserverWorker`] wired to every partition's
+    /// [`LogReader`], [`zr_core::StateVersion`], and [`crate::ObserverCursorPin`]
+    /// ([`Handle::spawn_observer_worker`]).
+    pub fn spawn_observer_worker(
+        &self,
+        name: &str,
+        tap: Arc<BoundedObserverTap>,
+        downstream: Arc<dyn WalObserver>,
+        cfg: ObserverConfig,
+    ) -> Result<ObserverWorker, LogError> {
+        self.handle()
+            .spawn_observer_worker(name, tap, downstream, cfg)
     }
 
     /// Non-blocking administration handle for a replication group runtime, or
@@ -2786,6 +2872,9 @@ impl<A: App> Runtime<A> {
             part.wake();
         }
         let mut left = Vec::new();
+        if let Some(worker) = self.observer_worker.take() {
+            worker.shutdown();
+        }
         if let Some(admin) = self.admin_thread.take() {
             admin.thread().unpark();
             left.extend(join_by(admin, partitions_by));
@@ -4744,6 +4833,19 @@ impl<A: App> Handle<A> {
             driver = driver.with_pin(partition, pin);
         }
         Ok(driver)
+    }
+
+    /// Spawns a background [`ObserverWorker`] wired to every partition's
+    /// [`LogReader`], [`zr_core::StateVersion`], and [`crate::ObserverCursorPin`].
+    pub fn spawn_observer_worker(
+        &self,
+        name: &str,
+        tap: Arc<BoundedObserverTap>,
+        downstream: Arc<dyn WalObserver>,
+        cfg: ObserverConfig,
+    ) -> Result<ObserverWorker, LogError> {
+        let driver = self.observer_driver(tap, downstream, cfg)?;
+        ObserverWorker::spawn(name, driver).map_err(LogError::Io)
     }
 }
 

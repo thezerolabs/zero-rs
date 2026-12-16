@@ -9,13 +9,13 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Metric | Count |
 |---|---:|
 | Published crates | 32 |
-| Externally visible public items | 3073 |
+| Externally visible public items | 3074 |
 | Public `enum` types | 377 |
 | Public `struct` types with public fields | 639 |
 | Decisions — `non_exhaustive` (enums & public-field structs) | 180 |
 | Decisions — `private-constructor` (public-field structs) | 6 |
 | Decisions — `frozen` (enums & public-field structs) | 830 |
-| Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 440 |
+| Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 441 |
 
 ## Stability Rules
 
@@ -193,12 +193,13 @@ Source root: `ext/auth/src/lib.rs` (39 public items).
 
 ## `zero-rs-base`
 
-Source root: `crates/base/src/lib.rs` (39 public items).
+Source root: `crates/base/src/lib.rs` (42 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
 | `AtomicHistogram` | struct | opaque | opaque struct (private fields) |
 | `CachePadded` | struct | frozen | newtype/tuple value (1 pub field) |
+| `DecryptOutcome` | enum | frozen | fixed enum (2 variants) |
 | `DrrConfig` | struct | frozen | config/options struct (3 pub fields); construct via `Default`/`new` |
 | `DrrPushError` | enum | frozen | error enum (2 variants) |
 | `DrrScheduler` | struct | opaque | opaque struct (private fields) |
@@ -212,7 +213,9 @@ Source root: `crates/base/src/lib.rs` (39 public items).
 | `IdParseError` | struct | unit | unit struct |
 | `Latency` | struct | frozen | fixed value struct (5 pub fields) |
 | `NamespaceTagged` | type | — | type alias |
+| `NoopDecryptor` | struct | unit | unit struct |
 | `OsEntropy` | struct | unit | unit struct |
+| `PayloadDecryptor` | trait | — | trait (1 required, 1 default) |
 | `Rng` | struct | opaque | opaque struct (private fields) |
 | `SimRng` | struct | opaque | opaque struct (private fields) |
 | `Slab` | struct | opaque | opaque struct (private fields) |
@@ -654,7 +657,7 @@ Source root: `crates/core/src/lib.rs` (181 public items).
 
 ## `zero-rs-engine`
 
-Source root: `crates/engine/src/lib.rs` (72 public items).
+Source root: `crates/engine/src/lib.rs` (69 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -673,7 +676,6 @@ Source root: `crates/engine/src/lib.rs` (72 public items).
 | `CommittedDelta` | struct | frozen | fixed value struct (9 pub fields) |
 | `Core` | struct | opaque | opaque struct (private fields) |
 | `DEFAULT_SPILL_THRESHOLD_BYTES` | const | — | constant |
-| `DecryptOutcome` | enum | frozen | fixed enum (2 variants) |
 | `Delivery` | enum | frozen | fixed enum (3 variants) |
 | `Durability` | enum | frozen | fixed enum (2 variants) |
 | `Engine` | struct | opaque | opaque struct (private fields) |
@@ -688,7 +690,6 @@ Source root: `crates/engine/src/lib.rs` (72 public items).
 | `Member` | struct | opaque | opaque struct (private fields) |
 | `MemberStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (7 pub fields) |
 | `MissingBlob` | struct | frozen | fixed value struct (3 pub fields) |
-| `NoopDecryptor` | struct | unit | unit struct |
 | `ObserverCatchUp` | trait | — | trait (2 required, 3 default) |
 | `ObserverEvent` | enum | non_exhaustive | `#[non_exhaustive]` enum (3 variants) |
 | `ObserverReceiver` | struct | opaque | opaque struct (private fields) |
@@ -697,7 +698,6 @@ Source root: `crates/engine/src/lib.rs` (72 public items).
 | `Outcome` | enum | non_exhaustive | `#[non_exhaustive]` enum (13 variants) |
 | `PENDING_ERASURES_FILE` | const | — | constant |
 | `POISONED` | const | — | constant |
-| `PayloadDecryptor` | trait | — | trait (1 required, 1 default) |
 | `PendingErasures` | struct | opaque | opaque struct (private fields) |
 | `RECENT_MISSING` | const | — | constant |
 | `Replica` | struct | opaque | opaque struct (private fields) |
@@ -1778,7 +1778,7 @@ Source root: `crates/runtime/src/lib.rs` (388 public items).
 
 ## `zero-rs-seal`
 
-Source root: `ext/seal/src/lib.rs` (79 public items).
+Source root: `ext/seal/src/lib.rs` (80 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -1799,6 +1799,7 @@ Source root: `ext/seal/src/lib.rs` (79 public items).
 | `KeyRef` | struct | opaque | opaque struct (private fields) |
 | `KeyRing` | struct | opaque | opaque struct (private fields) |
 | `KeyRingEraseStore` | struct | opaque | opaque struct (private fields) |
+| `KeyRingPayloadDecryptor` | struct | opaque | opaque struct (private fields) |
 | `KeyState` | enum | non_exhaustive | `#[non_exhaustive]` enum (3 variants) |
 | `KeyStore` | trait | — | trait (2 required, 1 default) |
 | `Kind` | enum | frozen | fixed enum (3 variants) |

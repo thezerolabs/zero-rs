@@ -50,6 +50,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod decryptor;
 pub mod envelope;
 pub mod keys;
 pub mod multi_scope;
@@ -58,6 +59,7 @@ pub mod scope;
 pub mod sealed;
 pub mod sink;
 
+pub use decryptor::KeyRingPayloadDecryptor;
 pub use envelope::{
     AadContext, ContextError, Header, Kind, OpenError, OpenV2Error, SealError, SealV2Error,
 };
