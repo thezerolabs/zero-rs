@@ -124,6 +124,7 @@ fn default_runtime_config_leaves_disk_state_disabled() {
     assert!(cfg.view_pool_bytes.is_none());
     assert!(cfg.export_bytes.is_none());
     assert!(cfg.disk_log_max_batches.is_none());
+    assert!(cfg.max_state_memory_bytes.is_none());
 }
 
 #[test]
@@ -2138,4 +2139,95 @@ fn background_state_scrub_repairs_corrupted_cold_last_level_run_from_parity_and_
     }
 
     rt.shutdown();
+}
+
+#[test]
+fn startup_refuses_when_summed_tables_memory_exceeds_max_state_memory_bytes_before_opening_partitions()
+ {
+    // 1. In-memory tables application with 2 partitions (~1.2 GiB summed defaults) capped at 1 GiB
+    // fails with `RuntimeError::Config` before locking or opening any storage file or partition.
+    let (sim_disk, _clock) = fast_sim_disk(3180);
+    let root = sim_disk.dir("root");
+    let res = Runtime::builder(Shelf::new())
+        .partitions(2)
+        .max_state_memory_bytes(1 << 30)
+        .storage(DirStorage::new(root.clone()))
+        .start();
+    match res {
+        Err(RuntimeError::Config(msg)) => {
+            assert!(
+                msg.contains("max_state_memory_bytes"),
+                "expected max_state_memory_bytes in error, got: {msg}"
+            );
+        }
+        Ok(rt) => {
+            rt.shutdown();
+            panic!("expected RuntimeError::Config when summed defaults exceed limit");
+        }
+        Err(other) => panic!("expected RuntimeError::Config, got {other:?}"),
+    }
+    assert_eq!(
+        sim_disk.used(),
+        0,
+        "no files may be written before memory check"
+    );
+    assert!(!root.exists("p0000").unwrap());
+    assert!(!root.exists("partitions").unwrap());
+
+    // 2. Disk-backed tables application with 1 partition + default 1 GiB BlockCache (~1.8 GiB sum)
+    // also refuses at 1 GiB before opening any partition, and starts once the limit accommodates
+    // `estimated_state_memory_bytes`.
+    let res_disk = Runtime::builder(Shelf::new())
+        .partitions(1)
+        .max_state_memory_bytes(1 << 30)
+        .configure(|cfg| {
+            cfg.disk_state = Some(DiskStoreConfig {
+                stated_device_rate: Some(1_000_000_000),
+                device_measure: DeviceMeasureMode::Never,
+                ..DiskStoreConfig::default()
+            });
+        })
+        .storage(DirStorage::new(root.clone()))
+        .start();
+    assert!(matches!(res_disk, Err(RuntimeError::Config(_))));
+    assert_eq!(sim_disk.used(), 0);
+    assert!(!root.exists("p0000").unwrap());
+
+    let mut small_cfg = RuntimeConfig::default();
+    tune_fast_tables(&mut small_cfg, 8, 4 * 1024);
+    small_cfg.readers.view_bytes = 64 * 1024;
+    small_cfg.engine.parked_commands_bytes = 64 * 1024;
+    small_cfg.disk_state = Some(small_disk_config(4 * 1024, 8, 64 * 1024));
+    let exact_need = small_cfg.estimated_state_memory_bytes();
+
+    let rt_ok = Runtime::builder(Shelf::new())
+        .partitions(1)
+        .max_state_memory_bytes(exact_need)
+        .configure(|cfg| {
+            tune_fast_tables(cfg, 8, 4 * 1024);
+            cfg.readers.view_bytes = 64 * 1024;
+            cfg.engine.parked_commands_bytes = 64 * 1024;
+            cfg.disk_state = Some(small_disk_config(4 * 1024, 8, 64 * 1024));
+        })
+        .storage(DirStorage::new(root))
+        .start()
+        .expect("runtime starts when summed memory fits max_state_memory_bytes");
+    rt_ok.shutdown();
+
+    // 3. `docs/STATE_STORE.md` must not name nonexistent configuration keys.
+    let doc = include_str!("../../../docs/STATE_STORE.md");
+    for absent in [
+        "`state_memory`",
+        "`operand_slots`",
+        "`named_bytes`",
+        "`quick_format`",
+        "`parked_bytes`",
+        "`parked_max`",
+        "`load_wait_max`",
+    ] {
+        assert!(
+            !doc.contains(absent),
+            "docs/STATE_STORE.md still references nonexistent setting {absent}"
+        );
+    }
 }

@@ -317,11 +317,20 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         self
     }
 
-    /// Sets the maximum WAL bytes per partition held for registered observer
-    /// cursors before log release drops the observer clamp and alerts in
-    /// [`Health::view_pin_notes`].
+    /// Sets [`RuntimeConfig::observer_pin_bytes`]: the maximum WAL bytes per
+    /// partition held for registered observer cursors before log release drops
+    /// the observer clamp and alerts in [`Health::view_pin_notes`].
     pub fn observer_pin_bytes(mut self, bytes: u64) -> Self {
         self.cfg.observer_pin_bytes = bytes;
+        self
+    }
+
+    /// Sets [`RuntimeConfig::max_state_memory_bytes`]: the node-wide memory
+    /// ceiling in bytes verified against the summed per-partition and node-pool
+    /// reservations of an application with tables before any partition is
+    /// opened.
+    pub fn max_state_memory_bytes(mut self, bytes: u64) -> Self {
+        self.cfg.max_state_memory_bytes = Some(bytes);
         self
     }
 
