@@ -286,6 +286,10 @@ pub struct DiskTimerWheel {
     /// Whether disk scan reached `(prefetched_horizon_ms, u64::MAX)` without
     /// hitting `max_prefetch_entries`.
     disk_exhausted_to_horizon: bool,
+    /// Persisted circular skip cursor for `drain_due_filtered` so frozen due
+    /// timers exceeding one tick's CPU budget never starve active timers behind
+    /// them across subsequent ticks.
+    filtered_skip_cursor: Option<(u64, u64)>,
     /// Reusable scratch buffer for encoding/lookup values.
     scratch_val: Vec<u8>,
 }
@@ -303,6 +307,7 @@ impl DiskTimerWheel {
             prefetched_through: None,
             prefetched_horizon_ms: 0,
             disk_exhausted_to_horizon: false,
+            filtered_skip_cursor: None,
             scratch_val: Vec::with_capacity(128),
         }
     }
@@ -339,6 +344,7 @@ impl DiskTimerWheel {
         self.prefetched_through = None;
         self.prefetched_horizon_ms = 0;
         self.disk_exhausted_to_horizon = false;
+        self.filtered_skip_cursor = None;
     }
 
     /// Durably schedules (or replaces, if `record.timer_id` already exists) a
@@ -803,275 +809,326 @@ impl DiskTimerWheel {
         };
         let mut fired = 0usize;
         let mut budget_exhausted = false;
-        let mut need_disk_stream = false;
-        let mut resume_after: Option<(u64, u64)> = None;
-
-        // Phase 1: Drain due fireable timers from the RAM prefetch window,
-        // checking the CPU budget BEFORE skipping any frozen-namespace timer.
-        loop {
-            let mut first_fireable: Option<(u64, u64)> = None;
-            loop {
-                let next_entry = match resume_after {
-                    Some(prev) if prev >= (now_ms, u64::MAX) => None,
-                    Some(prev) => self
-                        .prefetch
-                        .range((Bound::Excluded(prev), Bound::Included((now_ms, u64::MAX))))
-                        .next()
-                        .map(|(&k, r)| (k, r.namespace_id)),
-                    None => self
-                        .prefetch
-                        .range(..=(now_ms, u64::MAX))
-                        .next()
-                        .map(|(&k, r)| (k, r.namespace_id)),
-                };
-
-                let Some((key, ns)) = next_entry else {
-                    break;
-                };
-
-                if clock_us_fn().saturating_sub(start_us) >= budget.max_us_per_tick {
-                    budget_exhausted = true;
-                    break;
-                }
-                if !can_fire(ns) {
-                    resume_after = Some(key);
-                    continue;
-                }
-                if fired >= budget.max_timers_per_tick {
-                    budget_exhausted = true;
-                    break;
-                }
-                first_fireable = Some(key);
-                break;
-            }
-
-            if budget_exhausted {
-                break;
-            }
-
-            let Some(first_key) = first_fireable else {
-                let has_unscanned_to_horizon =
-                    !self.disk_exhausted_to_horizon || horizon > self.prefetched_horizon_ms;
-                let has_unscanned_to_now =
-                    !self.disk_exhausted_to_horizon || now_ms > self.prefetched_horizon_ms;
-
-                if self.prefetch.len() < self.config.max_prefetch_entries {
-                    if has_unscanned_to_horizon {
-                        if clock_us_fn().saturating_sub(start_us) >= budget.max_us_per_tick {
-                            budget_exhausted = true;
-                            break;
-                        }
-                        let more = self.refill_prefetch(store, now_ms)?;
-                        refilled += more;
-                        if more > 0 {
-                            continue;
-                        }
-                    }
-                } else if has_unscanned_to_now
-                    && self
-                        .prefetched_through
-                        .is_none_or(|hwm| hwm < (now_ms, u64::MAX))
-                {
-                    need_disk_stream = true;
-                }
-                break;
-            };
-
-            // Acquire the durable deletion record BEFORE popping or firing any
-            // timer so a store refusal never delivers a timer without deleting it.
-            let Some(next_lsn) = store.position().0.checked_add(1).map(Lsn) else {
-                return Err(StoreError::Invalid(
-                    "state store LSN overflow during timer fire deletion".into(),
-                ));
-            };
-            let Some(writer) = store.record(next_lsn) else {
-                return Err(StoreError::Invalid(
-                    "state store refused timer fire deletion record".into(),
-                ));
-            };
-            let table = self.config.table;
-
-            if let Some(record) = self.prefetch.remove(&first_key) {
-                writer.delete(table, &encode_timer_key(first_key.0, first_key.1));
-                writer.delete(table, &encode_timer_id_key(first_key.1));
-                on_fire(&record);
-                fired += 1;
-            }
-
-            loop {
-                let next_entry = match resume_after {
-                    Some(prev) if prev >= (now_ms, u64::MAX) => None,
-                    Some(prev) => self
-                        .prefetch
-                        .range((Bound::Excluded(prev), Bound::Included((now_ms, u64::MAX))))
-                        .next()
-                        .map(|(&k, r)| (k, r.namespace_id)),
-                    None => self
-                        .prefetch
-                        .range(..=(now_ms, u64::MAX))
-                        .next()
-                        .map(|(&k, r)| (k, r.namespace_id)),
-                };
-
-                let Some((key, ns)) = next_entry else {
-                    break;
-                };
-
-                if clock_us_fn().saturating_sub(start_us) >= budget.max_us_per_tick {
-                    budget_exhausted = true;
-                    break;
-                }
-                if !can_fire(ns) {
-                    resume_after = Some(key);
-                    continue;
-                }
-                if fired >= budget.max_timers_per_tick {
-                    budget_exhausted = true;
-                    break;
-                }
-                let Some(record) = self.prefetch.remove(&key) else {
-                    break;
-                };
-                writer.delete(table, &encode_timer_key(key.0, key.1));
-                writer.delete(table, &encode_timer_id_key(key.1));
-                on_fire(&record);
-                fired += 1;
-            }
-
-            store.publish();
-            if budget_exhausted {
-                break;
-            }
+        let due_end = (now_ms, u64::MAX);
+        if self.filtered_skip_cursor.is_some_and(|c| c > due_end) {
+            self.filtered_skip_cursor = None;
         }
+        let initial_cursor = self.filtered_skip_cursor;
 
-        // Phase 2: When `prefetch` is saturated with skipped frozen timers,
-        // stream directly from `store` past `prefetched_through` in bounded
-        // pages while strictly honoring the CPU and timer budgets so active
-        // namespaces behind frozen namespaces on disk are never starved.
-        if need_disk_stream && !budget_exhausted {
-            const DISK_STREAM_PAGE: usize = 64;
-            let table = self.config.table;
-            let mut disk_cursor = self.prefetched_through;
-            let hi_key_buf = encode_timer_key(now_ms, u64::MAX);
-            let mut page_candidates: Vec<TimerRecord> = Vec::with_capacity(DISK_STREAM_PAGE);
-
-            loop {
-                if clock_us_fn().saturating_sub(start_us) >= budget.max_us_per_tick {
-                    budget_exhausted = true;
+        // Run up to two disjoint passes (`(initial_cursor, due_end]` followed,
+        // when `initial_cursor` was `Some(c)` and budget remains, by
+        // `[(0, 0), c]`) while persisting the progress cursor across ticks.
+        let mut pass = 0u8;
+        while pass < 2 {
+            let (seg_lo, seg_hi) = if pass == 0 {
+                (initial_cursor, due_end)
+            } else {
+                let Some(wrap_hi) = initial_cursor else {
                     break;
-                }
-
-                let lo_key_buf;
-                let lo_bound = match disk_cursor {
-                    Some((last_ms, last_id)) => {
-                        if (last_ms, last_id) >= (now_ms, u64::MAX) {
-                            break;
-                        }
-                        lo_key_buf = encode_timer_key(last_ms, last_id);
-                        Bound::Excluded(lo_key_buf.as_slice())
-                    }
-                    None => {
-                        lo_key_buf = encode_timer_key(0, 0);
-                        Bound::Included(lo_key_buf.as_slice())
-                    }
                 };
-                let hi_bound = Bound::Included(hi_key_buf.as_slice());
+                (None, wrap_hi.min(due_end))
+            };
+            let mut resume_after = seg_lo;
+            let mut need_disk_stream = false;
 
-                page_candidates.clear();
-                let mut last_scanned: Option<(u64, u64)> = None;
-                let mut decode_err: Option<StoreError> = None;
-                let mut page_budget_hit = false;
+            // Phase 1: Drain due fireable timers from the RAM prefetch window,
+            // checking the CPU budget BEFORE skipping any frozen-namespace timer.
+            loop {
+                let mut first_fireable: Option<(u64, u64)> = None;
+                loop {
+                    let next_entry = match resume_after {
+                        Some(prev) if prev >= seg_hi => None,
+                        Some(prev) => self
+                            .prefetch
+                            .range((Bound::Excluded(prev), Bound::Included(seg_hi)))
+                            .next()
+                            .map(|(&k, r)| (k, r.namespace_id)),
+                        None => self
+                            .prefetch
+                            .range(..=seg_hi)
+                            .next()
+                            .map(|(&k, r)| (k, r.namespace_id)),
+                    };
 
-                let version = store.version();
-                let done = version.range(
-                    table,
-                    KeyRange::new(lo_bound, hi_bound),
-                    DISK_STREAM_PAGE,
-                    &mut |k, v| {
-                        if decode_err.is_some() || page_budget_hit {
-                            return;
-                        }
-                        let Some((fire_at_ms, timer_id)) = decode_timer_key(k) else {
-                            return;
-                        };
-                        if clock_us_fn().saturating_sub(start_us) >= budget.max_us_per_tick {
-                            page_budget_hit = true;
-                            return;
-                        }
-                        let Some(ns) = decode_timer_namespace(v) else {
-                            decode_err = Some(StoreError::Corrupt(
-                                "truncated or unsupported durable timer value header".into(),
-                            ));
-                            return;
-                        };
-                        last_scanned = Some((fire_at_ms, timer_id));
-                        if !can_fire(ns) {
-                            return;
-                        }
-                        if fired.saturating_add(page_candidates.len()) >= budget.max_timers_per_tick
-                        {
-                            page_budget_hit = true;
-                            return;
-                        }
-                        match TimerRecord::decode(fire_at_ms, timer_id, v) {
-                            Ok(rec) => page_candidates.push(rec),
-                            Err(err) => decode_err = Some(err),
-                        }
-                    },
-                )?;
-                drop(version);
+                    let Some((key, ns)) = next_entry else {
+                        break;
+                    };
 
-                if let Some(err) = decode_err {
-                    return Err(err);
-                }
-
-                if !page_candidates.is_empty() {
                     if clock_us_fn().saturating_sub(start_us) >= budget.max_us_per_tick {
                         budget_exhausted = true;
                         break;
                     }
-                    let Some(next_lsn) = store.position().0.checked_add(1).map(Lsn) else {
-                        return Err(StoreError::Invalid(
-                            "state store LSN overflow during timer fire deletion".into(),
-                        ));
-                    };
-                    let Some(writer) = store.record(next_lsn) else {
-                        return Err(StoreError::Invalid(
-                            "state store refused timer fire deletion record".into(),
-                        ));
-                    };
-                    let mut batch_fired = false;
-                    for rec in &page_candidates {
-                        if fired >= budget.max_timers_per_tick {
-                            budget_exhausted = true;
-                            break;
-                        }
-                        if batch_fired
-                            && clock_us_fn().saturating_sub(start_us) >= budget.max_us_per_tick
-                        {
-                            budget_exhausted = true;
-                            break;
-                        }
-                        writer.delete(table, &encode_timer_key(rec.fire_at_ms, rec.timer_id));
-                        writer.delete(table, &encode_timer_id_key(rec.timer_id));
-                        on_fire(rec);
-                        fired += 1;
-                        batch_fired = true;
+                    if !can_fire(ns) {
+                        resume_after = Some(key);
+                        continue;
                     }
-                    store.publish();
-                }
-
-                if page_budget_hit {
-                    budget_exhausted = true;
-                }
-                if budget_exhausted || done {
+                    if fired >= budget.max_timers_per_tick {
+                        budget_exhausted = true;
+                        break;
+                    }
+                    first_fireable = Some(key);
                     break;
                 }
-                match last_scanned {
-                    Some(last) => disk_cursor = Some(last),
-                    None => break,
+
+                if budget_exhausted {
+                    break;
+                }
+
+                let Some(first_key) = first_fireable else {
+                    let has_unscanned_to_horizon =
+                        !self.disk_exhausted_to_horizon || horizon > self.prefetched_horizon_ms;
+                    let has_unscanned_to_now =
+                        !self.disk_exhausted_to_horizon || now_ms > self.prefetched_horizon_ms;
+
+                    if self.prefetch.len() < self.config.max_prefetch_entries {
+                        if has_unscanned_to_horizon
+                            && self.prefetched_through.is_none_or(|hwm| hwm < seg_hi)
+                        {
+                            if clock_us_fn().saturating_sub(start_us) >= budget.max_us_per_tick {
+                                budget_exhausted = true;
+                                break;
+                            }
+                            let more = self.refill_prefetch(store, now_ms)?;
+                            refilled += more;
+                            if more > 0 {
+                                continue;
+                            }
+                        }
+                    } else if has_unscanned_to_now
+                        && self.prefetched_through.is_none_or(|hwm| hwm < seg_hi)
+                    {
+                        need_disk_stream = true;
+                    }
+                    break;
+                };
+
+                // Acquire the durable deletion record BEFORE popping or firing any
+                // timer so a store refusal never delivers a timer without deleting it.
+                let Some(next_lsn) = store.position().0.checked_add(1).map(Lsn) else {
+                    return Err(StoreError::Invalid(
+                        "state store LSN overflow during timer fire deletion".into(),
+                    ));
+                };
+                let Some(writer) = store.record(next_lsn) else {
+                    return Err(StoreError::Invalid(
+                        "state store refused timer fire deletion record".into(),
+                    ));
+                };
+                let table = self.config.table;
+
+                if let Some(record) = self.prefetch.remove(&first_key) {
+                    writer.delete(table, &encode_timer_key(first_key.0, first_key.1));
+                    writer.delete(table, &encode_timer_id_key(first_key.1));
+                    on_fire(&record);
+                    fired += 1;
+                    resume_after = Some(first_key);
+                }
+
+                loop {
+                    let next_entry = match resume_after {
+                        Some(prev) if prev >= seg_hi => None,
+                        Some(prev) => self
+                            .prefetch
+                            .range((Bound::Excluded(prev), Bound::Included(seg_hi)))
+                            .next()
+                            .map(|(&k, r)| (k, r.namespace_id)),
+                        None => self
+                            .prefetch
+                            .range(..=seg_hi)
+                            .next()
+                            .map(|(&k, r)| (k, r.namespace_id)),
+                    };
+
+                    let Some((key, ns)) = next_entry else {
+                        break;
+                    };
+
+                    if clock_us_fn().saturating_sub(start_us) >= budget.max_us_per_tick {
+                        budget_exhausted = true;
+                        break;
+                    }
+                    if !can_fire(ns) {
+                        resume_after = Some(key);
+                        continue;
+                    }
+                    if fired >= budget.max_timers_per_tick {
+                        budget_exhausted = true;
+                        break;
+                    }
+                    let Some(record) = self.prefetch.remove(&key) else {
+                        break;
+                    };
+                    writer.delete(table, &encode_timer_key(key.0, key.1));
+                    writer.delete(table, &encode_timer_id_key(key.1));
+                    on_fire(&record);
+                    fired += 1;
+                    resume_after = Some(key);
+                }
+
+                store.publish();
+                if budget_exhausted {
+                    break;
                 }
             }
+
+            // Phase 2: When `prefetch` is saturated with skipped frozen timers,
+            // stream directly from `store` past `prefetched_through` in bounded
+            // pages while strictly honoring the CPU and timer budgets so active
+            // namespaces behind frozen namespaces on disk are never starved.
+            if need_disk_stream && !budget_exhausted {
+                const DISK_STREAM_PAGE: usize = 64;
+                let table = self.config.table;
+                let mut disk_cursor = match (self.prefetched_through, resume_after) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                let hi_key_buf = encode_timer_key(seg_hi.0, seg_hi.1);
+                let mut page_candidates: Vec<TimerRecord> = Vec::with_capacity(DISK_STREAM_PAGE);
+
+                loop {
+                    if clock_us_fn().saturating_sub(start_us) >= budget.max_us_per_tick {
+                        budget_exhausted = true;
+                        break;
+                    }
+
+                    let lo_key_buf;
+                    let lo_bound = match disk_cursor {
+                        Some((last_ms, last_id)) => {
+                            if (last_ms, last_id) >= seg_hi {
+                                break;
+                            }
+                            lo_key_buf = encode_timer_key(last_ms, last_id);
+                            Bound::Excluded(lo_key_buf.as_slice())
+                        }
+                        None => {
+                            lo_key_buf = encode_timer_key(0, 0);
+                            Bound::Included(lo_key_buf.as_slice())
+                        }
+                    };
+                    let hi_bound = Bound::Included(hi_key_buf.as_slice());
+
+                    page_candidates.clear();
+                    let mut last_scanned: Option<(u64, u64)> = None;
+                    let mut last_frozen_prefix: Option<(u64, u64)> = None;
+                    let mut decode_err: Option<StoreError> = None;
+                    let mut page_budget_hit = false;
+
+                    let version = store.version();
+                    let done = version.range(
+                        table,
+                        KeyRange::new(lo_bound, hi_bound),
+                        DISK_STREAM_PAGE,
+                        &mut |k, v| {
+                            if decode_err.is_some() || page_budget_hit {
+                                return;
+                            }
+                            let Some((fire_at_ms, timer_id)) = decode_timer_key(k) else {
+                                return;
+                            };
+                            if clock_us_fn().saturating_sub(start_us) >= budget.max_us_per_tick {
+                                page_budget_hit = true;
+                                return;
+                            }
+                            let Some(ns) = decode_timer_namespace(v) else {
+                                decode_err = Some(StoreError::Corrupt(
+                                    "truncated or unsupported durable timer value header".into(),
+                                ));
+                                return;
+                            };
+                            if !can_fire(ns) {
+                                last_scanned = Some((fire_at_ms, timer_id));
+                                if page_candidates.is_empty() {
+                                    last_frozen_prefix = Some((fire_at_ms, timer_id));
+                                }
+                                return;
+                            }
+                            if fired.saturating_add(page_candidates.len())
+                                >= budget.max_timers_per_tick
+                            {
+                                page_budget_hit = true;
+                                return;
+                            }
+                            last_scanned = Some((fire_at_ms, timer_id));
+                            match TimerRecord::decode(fire_at_ms, timer_id, v) {
+                                Ok(rec) => page_candidates.push(rec),
+                                Err(err) => decode_err = Some(err),
+                            }
+                        },
+                    )?;
+                    drop(version);
+
+                    if let Some(err) = decode_err {
+                        return Err(err);
+                    }
+
+                    let mut fired_in_page = 0usize;
+                    let mut last_fired_key: Option<(u64, u64)> = None;
+                    if !page_candidates.is_empty() {
+                        if clock_us_fn().saturating_sub(start_us) >= budget.max_us_per_tick {
+                            budget_exhausted = true;
+                        } else {
+                            let Some(next_lsn) = store.position().0.checked_add(1).map(Lsn) else {
+                                return Err(StoreError::Invalid(
+                                    "state store LSN overflow during timer fire deletion".into(),
+                                ));
+                            };
+                            let Some(writer) = store.record(next_lsn) else {
+                                return Err(StoreError::Invalid(
+                                    "state store refused timer fire deletion record".into(),
+                                ));
+                            };
+                            let mut batch_fired = false;
+                            for rec in &page_candidates {
+                                if fired >= budget.max_timers_per_tick {
+                                    budget_exhausted = true;
+                                    break;
+                                }
+                                if batch_fired
+                                    && clock_us_fn().saturating_sub(start_us)
+                                        >= budget.max_us_per_tick
+                                {
+                                    budget_exhausted = true;
+                                    break;
+                                }
+                                writer
+                                    .delete(table, &encode_timer_key(rec.fire_at_ms, rec.timer_id));
+                                writer.delete(table, &encode_timer_id_key(rec.timer_id));
+                                on_fire(rec);
+                                fired += 1;
+                                fired_in_page += 1;
+                                last_fired_key = Some((rec.fire_at_ms, rec.timer_id));
+                                batch_fired = true;
+                            }
+                            store.publish();
+                        }
+                    }
+
+                    if fired_in_page == page_candidates.len() {
+                        if let Some(last) = last_scanned {
+                            disk_cursor = Some(last);
+                        }
+                    } else if let Some(k) = last_fired_key {
+                        disk_cursor = Some(k);
+                    } else if let Some(k) = last_frozen_prefix {
+                        disk_cursor = Some(k);
+                    }
+                    resume_after = disk_cursor;
+
+                    if page_budget_hit {
+                        budget_exhausted = true;
+                    }
+                    if budget_exhausted || done || last_scanned.is_none() {
+                        break;
+                    }
+                }
+            }
+
+            if budget_exhausted {
+                self.filtered_skip_cursor = resume_after;
+                break;
+            }
+            self.filtered_skip_cursor = None;
+            pass += 1;
         }
 
         let elapsed_us = clock_us_fn().saturating_sub(start_us);
@@ -1777,5 +1834,75 @@ mod tests {
         assert!(wheel.cancel_for_namespace(&mut store, ns_a, 42).unwrap());
         assert_eq!(wheel.lookup_owner(&store, 42).unwrap(), None);
         assert_eq!(wheel.disk_count(&store).unwrap(), 0);
+    }
+
+    #[test]
+    fn drain_due_filtered_persists_skip_cursor_across_ticks_for_10k_frozen_timers() {
+        let ns_frozen = NamespaceId::new(1);
+        let ns_active = NamespaceId::new(2);
+
+        for max_prefetch_entries in [DEFAULT_MAX_PREFETCH_ENTRIES, 64] {
+            let mut store = MemStore::new(&[timer_table_spec(TIMER_TABLE_ID)]);
+            let mut wheel = DiskTimerWheel::new(TimerWheelConfig {
+                max_prefetch_entries,
+                ..TimerWheelConfig::default()
+            });
+
+            let mut batch: Vec<TimerRecord> = (0..10_000u64)
+                .map(|id| TimerRecord::new(1_000, id, ns_frozen, vec![], vec![]))
+                .collect();
+            batch.push(TimerRecord::new(1_000, 10_000, ns_active, vec![], vec![]));
+            wheel.schedule_batch(&mut store, 1_000, batch).unwrap();
+
+            let clock_us = Cell::new(0u64);
+            let mut fired = Vec::new();
+            let mut ticks = 0usize;
+            while fired.is_empty() && ticks < 100 {
+                ticks += 1;
+                let _ = wheel
+                    .drain_due_filtered(
+                        &mut store,
+                        1_000,
+                        || clock_us.get(),
+                        TimerBudgetConfig::default(),
+                        |ns| {
+                            clock_us.set(clock_us.get() + 1);
+                            ns == ns_active
+                        },
+                        |rec| fired.push(rec.timer_id),
+                    )
+                    .unwrap();
+            }
+            assert_eq!(
+                fired,
+                vec![10_000],
+                "active timer behind 10,000 frozen timers must fire (prefetch={max_prefetch_entries}, ticks={ticks})"
+            );
+            assert!(
+                (50..=55).contains(&ticks),
+                "expected ~51 ticks at 200 skips/tick, got {ticks} (prefetch={max_prefetch_entries})"
+            );
+            assert_eq!(wheel.disk_count(&store).unwrap(), 10_000);
+
+            // Unfreeze mid-cursor and verify all 10,000 previously skipped timers fire cleanly.
+            let mut unfrozen_fired = 0usize;
+            for _ in 0..32 {
+                let rep = wheel
+                    .drain_due_filtered(
+                        &mut store,
+                        1_000,
+                        || 0,
+                        TimerBudgetConfig::default(),
+                        |_| true,
+                        |_| unfrozen_fired += 1,
+                    )
+                    .unwrap();
+                if !rep.budget_exhausted && unfrozen_fired == 10_000 {
+                    break;
+                }
+            }
+            assert_eq!(unfrozen_fired, 10_000);
+            assert_eq!(wheel.disk_count(&store).unwrap(), 0);
+        }
     }
 }
