@@ -29,6 +29,17 @@ makes `RdmaMode::Auto` the default again must name a recorded run of
 InfiniBand or RoCE card, as well as on SoftRoCE (issue #160). Until such a
 run exists, the default stays `RdmaMode::Off`.
 
+## Fuzz targets
+
+Every fuzz target in `fuzz/fuzz_targets/` is seed-checked by `./scripts/gate.sh
+fuzz` (`scripts/fuzz.sh check`) and named in `docs/DECISIONS.md`. Before a
+release claims in `README.md` that all fuzz targets are verified past `N`
+inputs (for example, `1,000,000`), `scripts/fuzz.sh run all <seconds> <N>` must
+pass at the release candidate commit and a per-target table recording inputs,
+elapsed seconds, and commit SHA for every target must be logged in
+`docs/DECISIONS.md`. `scripts/readme-check.py` enforces both the target count
+and the recorded-table requirement.
+
 ## The README
 
 README.md is the `zero-rs` crate's README on crates.io and docs.rs as well

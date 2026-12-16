@@ -87,7 +87,8 @@ What each release brought, newest first:
   - **Operations and verification:** live TLS/CRL and token key rotation,
     `/healthz`, `/metrics`, `/admin/*`, `zr-ctl` live and offline tools, WAL
     and blob scrubbing, automated API compatibility checks, 39 fuzz targets
-    (each verified past 1M inputs), Miri checks, `cargo-deny`, and deterministic
+    (seed-checked on every gate and fuzzed nightly; 12 initial targets recorded
+    past 1M inputs in D471), Miri checks, `cargo-deny`, and deterministic
     fault-injection simulators.
 - **Core engine and server mode (0.2.0):** the partitioned engine, write-ahead
   log, snapshot/view/blob stores, runtime, gateway, HTTP/1.1, HTTP/2, HTTP/3
