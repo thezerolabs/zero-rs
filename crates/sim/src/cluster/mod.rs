@@ -48,9 +48,9 @@ use zr_cluster::{
     Config, Counters, DEFAULT_INCARNATION_AUTO_WINDOW_MS, DecodeError, DiskDone, DiskOp,
     EncodeError, GroupArea, GroupRecord, IncarnationCause, JoinDecision, JoinError, Member,
     MemberAddress, MemberChange, MemberRole, Members, MembersInfo, MemoryAcks, MemoryStats,
-    Message, NO_NODE, OnLoss, Output, ReadOnlyFence, Replica, Role, TransferError, TransferStatus,
-    Versions, check_join, draw_stint, parse_incarnation_batch_body, retired_blob_notice,
-    retired_notice,
+    Message, NO_NODE, OnLoss, Output, PeerWireCaps, ReadOnlyFence, Replica, Role, TransferError,
+    TransferStatus, Versions, WireVersionRefusal, check_join, draw_stint,
+    parse_incarnation_batch_body, retired_blob_notice, retired_notice,
 };
 use zr_core::record::put_group_record;
 use zr_core::{
@@ -914,6 +914,8 @@ struct Node {
     had_lost_memory: Option<(u32, u32, u64)>,
     /// Additional per-node wall-clock offset in milliseconds.
     wall_offset_ms: u64,
+    /// Last startup wire-version refusal on this slot (`LocalTooOld`), if any.
+    wire_version_refusal: Option<WireVersionRefusal>,
 }
 
 /// DoViewChange facts observed for one sender in `(collector, epoch, view)`,
@@ -1195,6 +1197,7 @@ impl ClusterWorld {
                     incarnation_changes_seen: 0,
                     had_lost_memory: None,
                     wall_offset_ms: 0,
+                    wire_version_refusal: None,
                     disk,
                 }
             })
@@ -1555,6 +1558,33 @@ impl ClusterWorld {
         self.nodes[i].on_loss_override = Some(on_loss);
     }
 
+    /// Returns the last startup wire-version refusal observed on replica `i`
+    /// (such as [`WireVersionRefusal::LocalTooOld`] on a downgrade attempt), if
+    /// its most recent boot was refused.
+    pub fn wire_version_refusal(&self, i: usize) -> Option<WireVersionRefusal> {
+        self.nodes[i].wire_version_refusal
+    }
+
+    /// Requests advancing replica `i`'s persisted `min_supported_ver` up to
+    /// `new_min` (`<= active_wire_ver`), scheduling a durable two-copy
+    /// superblock write when an update is planned.
+    pub fn advance_min_supported_ver(
+        &mut self,
+        i: usize,
+        new_min: u16,
+    ) -> Result<bool, WireVersionRefusal> {
+        let t = self.now;
+        let Some(r) = self.nodes[i].replica.as_mut() else {
+            return Ok(false);
+        };
+        let action = r.advance_min_supported_ver_with_output(new_min, &mut self.out)?;
+        let planned = action.is_some();
+        if !self.out.is_empty() {
+            self.handle(i, t);
+        }
+        Ok(planned)
+    }
+
     /// Returns replica `i`'s live [`MemoryStats`] at its local clock, if up.
     pub fn memory_stats(&self, i: usize) -> Option<MemoryStats> {
         let now = self.local(i, self.now);
@@ -1701,6 +1731,36 @@ impl ClusterWorld {
             if let Some(r) = self.nodes[i].replica.as_mut() {
                 r.set_wall(wall);
                 r.tick(now, &mut self.out);
+            }
+            let in_phase1 = self.nodes[i].replica.as_ref().is_some_and(|r| {
+                matches!(
+                    r.rolling_upgrade().phase(),
+                    zr_cluster::UpgradePhase::Phase1Mixed { .. }
+                ) && r.pending_superblock_wire_versions().is_none()
+            });
+            if in_phase1 {
+                let ours = self.nodes[i].versions;
+                for peer in 0..self.n {
+                    if peer == i
+                        || !self.reachable(peer)
+                        || self.nodes[peer].wire_version_refusal.is_some()
+                    {
+                        continue;
+                    }
+                    let theirs = self.nodes[peer].versions;
+                    if ours.shared(theirs).is_none() {
+                        continue;
+                    }
+                    let peer_id = self.nodes[peer].node_id;
+                    let Some(peer_caps) = self.nodes[peer].replica.as_ref().map(Replica::wire_caps)
+                    else {
+                        continue;
+                    };
+                    if let Some(r) = self.nodes[i].replica.as_mut() {
+                        let _ =
+                            r.observe_peer_wire_caps_with_output(peer_id, peer_caps, &mut self.out);
+                    }
+                }
             }
             self.handle(i, end);
             if self.nodes[i].pending_hand_out.is_some() {
@@ -1915,31 +1975,114 @@ impl ClusterWorld {
     /// ranges, as from their hellos, so the link then writes at it. `None`
     /// if the connection was refused at its hello, which is counted when it
     /// happens, once, and not for each message the link then does not send.
+    fn enqueue_superblock_outputs(&mut self, slot: usize, t: Nanos, outs: Vec<Output>) {
+        for o in outs {
+            if let Output::Disk(op) = o {
+                let staged_wv =
+                    if matches!(op, DiskOp::Superblock(_) | DiskOp::SuperblockWithArea(_, _)) {
+                        self.nodes[slot]
+                            .replica
+                            .as_mut()
+                            .and_then(Replica::take_staged_wire_versions)
+                    } else {
+                        None
+                    };
+                if let Some(s) = self.nodes[slot].store.as_mut() {
+                    if !s.stopped() {
+                        self.history.given(slot, None);
+                    }
+                    s.give_with_wire_versions(op, staged_wv, t);
+                }
+                self.held(slot);
+            }
+        }
+    }
+
     fn connect(&mut self, i: usize, to: usize) -> Option<u16> {
         match self.nodes[i].links[to].conn {
             Conn::At(version) => Some(version),
             Conn::Refused => None,
             Conn::None => {
-                let (ours, theirs) = (self.nodes[i].versions, self.nodes[to].versions);
-                let link = &mut self.nodes[i].links[to];
-                if let Some(version) = ours.shared(theirs) {
-                    link.conn = Conn::At(version);
-                    link.spoken = version;
-                    let peer_id = self.nodes[to].node_id;
-                    if let Some(r) = self.nodes[i].replica.as_mut() {
-                        r.set_peer_version(peer_id, version);
-                    }
-                    return Some(version);
+                if self.nodes[to].wire_version_refusal.is_some() {
+                    return None;
                 }
-                link.conn = Conn::Refused;
-                self.report.versions_refused += 1;
-                self.note(|| {
-                    format!(
-                        "replica {i}: its link to {to} was refused at its hello: \
-                         it speaks {ours}, and {to} {theirs}"
-                    )
-                });
-                None
+                let (ours, theirs) = (self.nodes[i].versions, self.nodes[to].versions);
+                let Some(shared_ver) = ours.shared(theirs) else {
+                    self.nodes[i].links[to].conn = Conn::Refused;
+                    self.report.versions_refused += 1;
+                    self.note(|| {
+                        format!(
+                            "replica {i}: its link to {to} was refused at its hello: \
+                             it speaks {ours}, and {to} {theirs}"
+                        )
+                    });
+                    return None;
+                };
+                let (i_id, to_id) = (self.nodes[i].node_id, self.nodes[to].node_id);
+                let i_caps = self.nodes[i].replica.as_ref().map_or_else(
+                    || {
+                        let active = Versions::RELEASED
+                            .lowest()
+                            .clamp(ours.lowest(), ours.highest());
+                        PeerWireCaps::new(ours.lowest(), ours.highest(), active)
+                            .expect("valid Versions range")
+                    },
+                    Replica::wire_caps,
+                );
+                let to_caps = self.nodes[to].replica.as_ref().map_or_else(
+                    || {
+                        let active = Versions::RELEASED
+                            .lowest()
+                            .clamp(theirs.lowest(), theirs.highest());
+                        PeerWireCaps::new(theirs.lowest(), theirs.highest(), active)
+                            .expect("valid Versions range")
+                    },
+                    Replica::wire_caps,
+                );
+                let mut i_out = Vec::new();
+                let negotiated = if let Some(r) = self.nodes[i].replica.as_mut() {
+                    match r.observe_peer_wire_caps_with_output(to_id, to_caps, &mut i_out) {
+                        Ok((ver, _)) => ver,
+                        Err(refusal) => {
+                            self.nodes[i].links[to].conn = Conn::Refused;
+                            self.report.versions_refused += 1;
+                            self.note(|| {
+                                format!(
+                                    "replica {i}: its link to {to} was refused by wire caps: {refusal}"
+                                )
+                            });
+                            return None;
+                        }
+                    }
+                } else {
+                    shared_ver
+                };
+                let mut to_out = Vec::new();
+                if let Some(r_to) = self.nodes[to].replica.as_mut()
+                    && let Err(refusal) =
+                        r_to.observe_peer_wire_caps_with_output(i_id, i_caps, &mut to_out)
+                {
+                    self.nodes[i].links[to].conn = Conn::Refused;
+                    self.report.versions_refused += 1;
+                    self.note(|| {
+                        format!("replica {i}: peer {to} refused its hello by wire caps: {refusal}")
+                    });
+                    return None;
+                }
+                let version = negotiated.clamp(ours.lowest().max(theirs.lowest()), shared_ver);
+                self.nodes[i].links[to].conn = Conn::At(version);
+                self.nodes[i].links[to].spoken = version;
+                if let Some(r) = self.nodes[i].replica.as_mut() {
+                    r.set_peer_version(to_id, shared_ver);
+                }
+                let t = self.now;
+                if !i_out.is_empty() {
+                    self.enqueue_superblock_outputs(i, t, i_out);
+                }
+                if !to_out.is_empty() {
+                    self.enqueue_superblock_outputs(to, t, to_out);
+                }
+                Some(version)
             }
         }
     }
@@ -2170,8 +2313,24 @@ impl ClusterWorld {
         let now = self.local(i, t);
         let wall = self.wall_ms(i, t);
         if let Some(r) = self.nodes[i].replica.as_mut() {
+            let prev_active = r.active_wire_ver();
             r.set_wall(wall);
             r.disk_done(now, done, &mut self.out);
+            let next_active = r.active_wire_ver();
+            if next_active != prev_active {
+                for link in &mut self.nodes[i].links {
+                    if matches!(link.conn, Conn::At(_)) {
+                        link.conn = Conn::None;
+                        link.spoken = next_active;
+                    }
+                }
+                for peer in 0..self.nodes.len() {
+                    if peer != i && matches!(self.nodes[peer].links[i].conn, Conn::At(_)) {
+                        self.nodes[peer].links[i].conn = Conn::None;
+                        self.nodes[peer].links[i].spoken = next_active;
+                    }
+                }
+            }
             self.handle(i, t);
         }
         if self.nodes[i].pending_hand_out.is_some() {
@@ -2834,6 +2993,15 @@ impl ClusterWorld {
                     } else {
                         None
                     };
+                    let staged_wv =
+                        if matches!(op, DiskOp::Superblock(_) | DiskOp::SuperblockWithArea(_, _)) {
+                            self.nodes[i]
+                                .replica
+                                .as_mut()
+                                .and_then(Replica::take_staged_wire_versions)
+                        } else {
+                            None
+                        };
                     if let Some(s) = self.nodes[i].store.as_mut() {
                         // A store that has stopped takes nothing more, and
                         // answers nothing more.
@@ -2847,7 +3015,7 @@ impl ClusterWorld {
                             };
                             self.history.given(i, write);
                         }
-                        s.give(op, t);
+                        s.give_with_wire_versions(op, staged_wv, t);
                         if !stopped && let Some(target) = r4_target {
                             self.nodes[i].r4_write_in_flight = target;
                         }
@@ -3303,6 +3471,7 @@ impl ClusterWorld {
             return;
         }
         self.take_down(i);
+        self.nodes[i].wire_version_refusal = None;
         // Every start passes here, those after a fault included: a process
         // started again is the build it was upgraded to.
         if let Some(versions) = self.nodes[i].next_versions.take() {
@@ -3394,8 +3563,22 @@ impl ClusterWorld {
                 let wall = self.wall_ms(i, self.now);
                 let found = boot.batches.len();
                 let boot_incs = store.boot_incarnations().to_vec();
+                let stored_wv = store.stored_wire_versions();
+                let local_versions = self.nodes[i].versions;
                 match Replica::new_with_incarnations(cfg, boot, &boot_incs, now, &mut self.out) {
                     Ok(mut r) => {
+                        if let Err(refusal) = r.boot_rolling_upgrade(local_versions, stored_wv) {
+                            self.out.clear();
+                            add_stored(&mut self.nodes[i].stored, &store.counters());
+                            self.nodes[i].wire_version_refusal = Some(refusal);
+                            self.report.failed_starts += 1;
+                            self.note(|| {
+                                format!(
+                                    "replica {i}: start refused by persisted wire versions: {refusal}"
+                                )
+                            });
+                            return;
+                        }
                         r.set_wall(wall);
                         for (first, frame_res) in
                             store::batches_on(&self.nodes[i].disk, self.cfg.store)

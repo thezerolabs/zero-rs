@@ -1321,6 +1321,14 @@ impl Superblock {
         SuperblockWireVersions::decode_from_carried(&self.inner.carried).unwrap_or_default()
     }
 
+    /// Returns the explicitly persisted `ZRWV` wire-protocol version bounds
+    /// stored in the superblock's carried area (`bytes 2048..2060`), or `None`
+    /// when this superblock has not yet recorded a `ZRWV` entry (such as a
+    /// newly formatted superblock or a pre-`0.4.1` directory).
+    pub fn stored_wire_versions(&self) -> Option<SuperblockWireVersions> {
+        SuperblockWireVersions::decode_from_carried(&self.inner.carried)
+    }
+
     /// Stages updated wire-protocol version bounds for the next superblock
     /// write, which then writes both copies durably in turn.
     ///

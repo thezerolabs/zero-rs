@@ -23,7 +23,7 @@ use zr_store::segments::{
 };
 use zr_wal::batch::decode_replica_batch_header_mark;
 use zr_wal::segments::replica_frame_batch;
-use zr_wal::{LogSecret, StoreKind, Superblock, SuperblockState};
+use zr_wal::{LogSecret, StoreKind, Superblock, SuperblockState, SuperblockWireVersions};
 
 use super::SIM_CLUSTER;
 
@@ -76,11 +76,11 @@ fn segment_env_options() -> io::Result<(usize, bool)> {
 
 fn enqueue_contiguous_appends(
     store: &mut SegmentStore,
-    queue: &mut VecDeque<DiskOp>,
+    queue: &mut VecDeque<(DiskOp, Option<SuperblockWireVersions>)>,
     steps: &mut Vec<Step>,
 ) {
-    while matches!(queue.front(), Some(DiskOp::Append { .. })) {
-        let Some(DiskOp::Append { first, frame }) = queue.pop_front() else {
+    while matches!(queue.front(), Some((DiskOp::Append { .. }, _))) {
+        let Some((DiskOp::Append { first, frame }, wv)) = queue.pop_front() else {
             break;
         };
         if store.enqueue_append(first, frame.clone()).is_ok() {
@@ -88,7 +88,7 @@ fn enqueue_contiguous_appends(
                 decode_replica_batch_header_mark(&frame).map_or(u64::MAX, |(h, _)| h.last().0);
             steps.push(Step::Writes { first, last });
         } else {
-            queue.push_front(DiskOp::Append { first, frame });
+            queue.push_front((DiskOp::Append { first, frame }, wv));
             break;
         }
     }
@@ -183,7 +183,7 @@ pub struct ReplicaStore {
     disk: SimDisk,
     rng: Rng,
     latency: (Nanos, Nanos),
-    queue: VecDeque<DiskOp>,
+    queue: VecDeque<(DiskOp, Option<SuperblockWireVersions>)>,
     /// When the operation under way takes its next step, or gives its
     /// answer.
     due: Option<Nanos>,
@@ -441,10 +441,21 @@ impl ReplicaStore {
     /// Takes an operation at time `now`. It starts at once if nothing else
     /// is under way.
     pub fn give(&mut self, op: DiskOp, now: Nanos) {
+        self.give_with_wire_versions(op, None, now);
+    }
+
+    /// Takes an operation (and optional staged `ZRWV` wire versions for a
+    /// superblock write) at time `now`.
+    pub fn give_with_wire_versions(
+        &mut self,
+        op: DiskOp,
+        wv: Option<SuperblockWireVersions>,
+        now: Nanos,
+    ) {
         if self.failed_told {
             return;
         }
-        self.queue.push_back(op);
+        self.queue.push_back((op, wv));
         if self.due.is_none() {
             self.start_next(now);
         }
@@ -548,6 +559,24 @@ impl ReplicaStore {
         }
     }
 
+    /// Persisted `ZRWV` wire version bounds found in the superblock at boot
+    /// (or updated by subsequent superblock writes), if any.
+    pub fn stored_wire_versions(&self) -> Option<SuperblockWireVersions> {
+        match &self.inner {
+            Inner::Batches { store, .. } => store.stored_wire_versions(),
+            Inner::Segments { store, .. } => store.stored_wire_versions(),
+        }
+    }
+
+    /// Stages `wv` so the next superblock write persists it in both copies of
+    /// the superblock.
+    pub fn set_wire_versions(&mut self, wv: SuperblockWireVersions) {
+        let _ = match &mut self.inner {
+            Inner::Batches { store, .. } => store.set_wire_versions(wv),
+            Inner::Segments { store, .. } => store.set_wire_versions(wv),
+        };
+    }
+
     /// Every superblock state currently durable, in flight, or queued on this
     /// store, used to verify the exposure ordering rule before any memory
     /// acknowledgement.
@@ -557,7 +586,7 @@ impl ReplicaStore {
         if let Some((in_flight, _, _)) = &self.sb_writing {
             states.push(*in_flight);
         }
-        for op in &self.queue {
+        for (op, _) in &self.queue {
             match op {
                 DiskOp::Superblock(state) | DiskOp::SuperblockWithArea(state, _) => {
                     states.push(*state);
@@ -795,7 +824,7 @@ impl ReplicaStore {
         if (std::mem::take(&mut self.grant_tidy) || self.queue.is_empty()) && self.start_tidy(now) {
             return;
         }
-        let Some(op) = self.queue.pop_front() else {
+        let Some((op, staged_wv)) = self.queue.pop_front() else {
             return;
         };
         let op = if !self.stopped()
@@ -841,6 +870,9 @@ impl ReplicaStore {
         } else {
             op
         };
+        if let Some(wv) = staged_wv {
+            self.set_wire_versions(wv);
+        }
         self.appending = matches!(op, DiskOp::Append { .. });
         self.writing_over = matches!(op, DiskOp::Overwrite { .. });
         self.sb_writing = match &op {
@@ -858,7 +890,10 @@ impl ReplicaStore {
                     && next.incarnation == cur.incarnation
                     && next.incarnation_at == cur.incarnation_at
                     && next.read_only_fence == cur.read_only_fence;
-                let two_copy = self.superblock_generation() == 0 || next.recovering || !relied_eq;
+                let two_copy = self.superblock_generation() == 0
+                    || next.recovering
+                    || !relied_eq
+                    || staged_wv.is_some();
                 Some((*next, None, two_copy))
             }
             DiskOp::SuperblockWithArea(next, area) => Some((*next, Some(Arc::clone(area)), true)),

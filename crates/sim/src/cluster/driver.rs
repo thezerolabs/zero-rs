@@ -378,6 +378,14 @@ struct SimDiskSink<'a> {
 
 impl MemberDiskSink for SimDiskSink<'_> {
     fn give(&mut self, op: DiskOp) -> Option<bool> {
+        self.give_with_wire_versions(op, None)
+    }
+
+    fn give_with_wire_versions(
+        &mut self,
+        op: DiskOp,
+        wire_versions: Option<zr_wal::SuperblockWireVersions>,
+    ) -> Option<bool> {
         if *self.overflowed || self.store.stopped() {
             return None;
         }
@@ -393,7 +401,8 @@ impl MemberDiskSink for SimDiskSink<'_> {
         };
         self.in_flight.push_back(write_first);
         *self.disk_ops += 1;
-        self.store.give(op, self.now);
+        self.store
+            .give_with_wire_versions(op, wire_versions, self.now);
         Some(false)
     }
 }

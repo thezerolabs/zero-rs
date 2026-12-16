@@ -380,11 +380,30 @@ fn vsr_three_node_rolling_upgrade_under_live_writes_leader_changes_and_crash_res
         world.restart(i);
     }
 
-    // Also verify on ClusterWorld links that a peer speaking only `old` is
-    // refused by peers requiring `new` while the upgraded quorum keeps writing.
+    // Downgrading replica 2 to `old` once its superblock persists `(new, new)`
+    // refuses startup cleanly with `LocalTooOld` while the upgraded quorum
+    // keeps committing.
     world.kill(2);
     world.set_versions(2, v_old_only);
     world.restart(2);
+    assert!(world.replica(2).is_none());
+    assert_eq!(
+        world.wire_version_refusal(2),
+        Some(WireVersionRefusal::LocalTooOld {
+            required: new,
+            local_max: old,
+        })
+    );
+    commit_batches(&mut world, 3);
+
+    // A stale peer whose own disk is still at `(old, old)` boots `old`, and its
+    // links are refused by peers requiring `new` while the upgraded quorum
+    // keeps writing.
+    let mut sb2 = Superblock::open_with_area(world.disk(2).dir(CLUSTER_META_DIR)).unwrap();
+    sb2.write_wire_versions(initial_sb_vers).unwrap();
+    drop(sb2);
+    world.restart(2);
+    assert!(world.replica(2).is_some());
     commit_batches(&mut world, 3);
     world.advance(1_000 * MS);
     commit_batches(&mut world, 3);
@@ -392,6 +411,208 @@ fn vsr_three_node_rolling_upgrade_under_live_writes_leader_changes_and_crash_res
         world.report().versions_refused > 0,
         "stale v{old} peer must be refused once group requires v{new}"
     );
+}
+
+#[test]
+fn vsr_two_phase_superblock_rolling_upgrade_driven_end_to_end_with_mid_plan_crash_and_downgrade_refusal()
+ {
+    let old = Versions::RELEASED.highest();
+    let new = Versions::rehearse();
+    let v_old_only = Versions::new(old, old).unwrap();
+    let v_mixed = Versions::new(old, new).unwrap();
+
+    let mut cfg = ClusterConfig::new(272, 3);
+    cfg.net = NetFaults::none();
+    cfg.snapshot_every = u64::MAX;
+    cfg.versions = |_| Versions::RELEASED;
+    let mut world = ClusterWorld::new(cfg);
+    world.settle(SETTLE).unwrap();
+
+    let stored_wv = |world: &ClusterWorld, node: usize| -> Option<SuperblockWireVersions> {
+        let dir = world.disk(node).dir(CLUSTER_META_DIR);
+        let mut best: Option<(u64, Option<SuperblockWireVersions>)> = None;
+        for (copy_idx, name) in ["superblock", "superblock.1"].into_iter().enumerate() {
+            let Ok(file) = dir.open(name) else {
+                continue;
+            };
+            let Ok(len) = file.len() else {
+                continue;
+            };
+            if len < 4096 {
+                continue;
+            }
+            let mut buf = vec![0u8; len as usize];
+            if file.read_at(0, &mut buf).ok() != Some(buf.len()) {
+                continue;
+            }
+            if &buf[..8] != b"ZRSUP\0\0\x04" {
+                continue;
+            }
+            let generation = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+            if (generation % 2) as usize != copy_idx {
+                continue;
+            }
+            let stored_crc = u32::from_le_bytes(buf[4092..4096].try_into().unwrap());
+            let crc = zr_base::crc::crc32c_append(zr_base::crc::crc32c(&buf[..4092]), &buf[4096..]);
+            if crc != stored_crc {
+                continue;
+            }
+            let wv = SuperblockWireVersions::decode_from_carried(&buf[2048..2060]);
+            if best.is_none_or(|(g, _)| generation > g) {
+                best = Some((generation, wv));
+            }
+        }
+        best.and_then(|(_, wv)| wv)
+    };
+
+    // Pre-ZRWV directories boot seeded with the released wire version `(old, old)`
+    // rather than `(1, 1)`.
+    for i in 0..3usize {
+        assert_eq!(stored_wv(&world, i), None);
+        let r = world.replica(i).expect("replica up");
+        assert_eq!(r.min_supported_ver(), old);
+        assert_eq!(r.active_wire_ver(), old);
+    }
+    let _ = commit_batches(&mut world, 4);
+
+    // Phase 1: upgrade replicas 0 and 1 to `old..=new` while replica 2 stays on
+    // `old..=old`. Mixed binaries interoperate in Phase 1 speaking `old`, and
+    // neither upgraded replica persists Phase 2 before replica 2 confirms.
+    for node in [0usize, 1] {
+        world.kill(node);
+        let _ = commit_batches(&mut world, 3);
+        world.set_versions(node, v_mixed);
+        world.restart(node);
+        let _ = commit_batches(&mut world, 4);
+        let r = world.replica(node).expect("upgraded replica up");
+        assert_eq!(
+            r.rolling_upgrade().phase(),
+            UpgradePhase::Phase1Mixed { target_ver: new }
+        );
+        assert_eq!(r.active_wire_ver(), old);
+        assert_eq!(
+            stored_wv(&world, node),
+            None,
+            "Phase 2 must not persist while replica 2 is still on v{old}"
+        );
+    }
+    assert_eq!(
+        world.report().sent_at.get(&new).copied().unwrap_or(0),
+        0,
+        "Phase 1 must emit v{old} exclusively even between upgraded pairs"
+    );
+
+    // Upgrade replica 2 to `old..=new`. On the next tick, replica 2 exchanges
+    // `PeerWireCaps` with replicas 0 and 1, planning Phase 2 on every replica
+    // before the two-copy superblock write finishes on disk.
+    world.kill(2);
+    let _ = commit_batches(&mut world, 2);
+    world.set_versions(2, v_mixed);
+    world.restart(2);
+    world.advance(1);
+
+    let phase2_wv = SuperblockWireVersions::new(old, new).unwrap();
+    assert_eq!(
+        world
+            .replica(0)
+            .expect("replica 0 up")
+            .pending_superblock_wire_versions(),
+        Some(phase2_wv),
+        "replica 0 must plan Phase 2 as soon as all 3 members confirm v{new}"
+    );
+    assert_eq!(
+        stored_wv(&world, 0),
+        None,
+        "superblock write on replica 0 is still in flight before disk steps complete"
+    );
+
+    // Crash replica 0 between planning Phase 2 and finishing its superblock
+    // write, while replicas 1 and 2 complete Phase 2 persistence.
+    world.crash(0);
+    assert_eq!(
+        stored_wv(&world, 0),
+        None,
+        "mid-write crash must leave replica 0 without persisted Phase 2 ZRWV"
+    );
+    let _ = commit_batches(&mut world, 4);
+    for peer in [1usize, 2] {
+        assert_eq!(
+            stored_wv(&world, peer),
+            Some(phase2_wv),
+            "replica {peer} must persist Phase 2 ZRWV"
+        );
+        assert_eq!(
+            read_superblock_wire_versions(&*world.disk(peer).dir(CLUSTER_META_DIR)).unwrap(),
+            Some(phase2_wv)
+        );
+        assert_eq!(world.replica(peer).unwrap().active_wire_ver(), new);
+    }
+
+    // Restarting replica 0 from its pre-Phase-2 superblock boots back into
+    // `Phase1Mixed` (`(old, old)`), re-observes peers once links reconnect,
+    // plans Phase 2 again, and persists `(old, new)` to both superblock copies.
+    world.restart(0);
+    assert_eq!(
+        world
+            .replica(0)
+            .expect("replica 0 restarted")
+            .rolling_upgrade()
+            .phase(),
+        UpgradePhase::Phase1Mixed { target_ver: new },
+        "restarted replica 0 must boot into Phase1Mixed before re-observing peers"
+    );
+    let committed = commit_batches(&mut world, 5);
+    world.settle(SETTLE).unwrap();
+
+    for i in 0..3usize {
+        assert_eq!(
+            stored_wv(&world, i),
+            Some(phase2_wv),
+            "all 3 real superblocks must persist Phase 2 `(old, new)`"
+        );
+        let r = world.replica(i).expect("replica up");
+        assert_eq!(r.active_wire_ver(), new);
+        assert_eq!(r.rolling_upgrade().phase(), UpgradePhase::Steady);
+    }
+    let report = world.check().unwrap_or_else(|f| panic!("{f}"));
+    assert_eq!(report.versions_refused, 0);
+    assert!(report.sent_at.get(&old).is_some_and(|&n| n > 0));
+    assert!(report.sent_at.get(&new).is_some_and(|&n| n > 0));
+    assert!(committed.0 >= 18);
+
+    // Downgrade attempt: restarting replica 2 with an older binary `old..=old`
+    // (`local_max < persisted.active_wire_ver`) must refuse to start.
+    world.kill(2);
+    world.set_versions(2, v_old_only);
+    world.restart(2);
+    assert!(
+        world.replica(2).is_none(),
+        "binary older than persisted active_wire_ver must refuse to start"
+    );
+    assert_eq!(
+        world.wire_version_refusal(2),
+        Some(WireVersionRefusal::LocalTooOld {
+            required: new,
+            local_max: old,
+        })
+    );
+    let after_downgrade_refusal = commit_batches(&mut world, 3);
+    assert!(after_downgrade_refusal > committed);
+
+    // Advancing `min_supported_ver` on the live upgraded replicas persists
+    // `(new, new)` through real superblock DiskOps without manual disk edits.
+    for node in [0usize, 1] {
+        assert!(world.advance_min_supported_ver(node, new).unwrap());
+    }
+    world.advance(50 * MS);
+    let floor_wv = SuperblockWireVersions::new(new, new).unwrap();
+    for node in [0usize, 1] {
+        assert_eq!(
+            read_superblock_wire_versions(&*world.disk(node).dir(CLUSTER_META_DIR)).unwrap(),
+            Some(floor_wv)
+        );
+        assert_eq!(world.replica(node).unwrap().min_supported_ver(), new);
+    }
 }
 
 #[derive(Default)]

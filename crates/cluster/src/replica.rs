@@ -533,13 +533,14 @@ enum Pending {
         hash: u64,
         view: u64,
     },
-    Superblock(SuperblockState),
+    Superblock(SuperblockState, Option<SuperblockWireVersions>),
     /// A two-copy superblock write carrying an updated group area.
     SuperblockWithArea {
         state: SuperblockState,
         role: MemberRole,
         record: GroupRecord,
         record_bytes: Bytes,
+        wire_versions: Option<SuperblockWireVersions>,
     },
     /// The removal of released batches.
     Release,
@@ -1635,6 +1636,10 @@ pub struct Replica {
     /// Two-phase rolling upgrade state tracking peer wire capabilities and
     /// superblock wire version activation.
     rolling_upgrade: RollingUpgradeState,
+    /// Pending `SuperblockWireVersions` attached to the most recently emitted
+    /// `DiskOp::Superblock` / `DiskOp::SuperblockWithArea`, consumed by the
+    /// storage driver via [`Replica::take_staged_wire_versions`].
+    staged_wire_versions: Option<SuperblockWireVersions>,
     /// Committed cluster-wide monotonic epoch-gated read-only write fence.
     read_only_fence: ReadOnlyFence,
     /// Uncommitted `(fenced, epoch)` transitions present in this replica's log
@@ -1897,13 +1902,16 @@ impl Replica {
         };
         let durable_record = record.clone();
         let durable_notice_bytes = notice_bytes.clone();
+        let default_released_wv =
+            SuperblockWireVersions::new(Versions::RELEASED.lowest(), Versions::RELEASED.highest())
+                .unwrap_or(SuperblockWireVersions::DEFAULT);
         let rolling_upgrade = RollingUpgradeState::new(
             config.replica,
             Versions::KNOWN.highest(),
-            SuperblockWireVersions::DEFAULT,
+            default_released_wv,
             members.iter().map(|m| m.node),
         )
-        .expect("default wire versions fit KNOWN");
+        .expect("released wire versions fit KNOWN");
         let mut r = Replica {
             record,
             durable_record,
@@ -2053,6 +2061,7 @@ impl Replica {
             noted: None,
             base_incarnation: (0, 0),
             rolling_upgrade,
+            staged_wire_versions: None,
             read_only_fence: init_fence,
             pending_fences: BTreeMap::new(),
             disk_stalled: false,
@@ -3074,6 +3083,10 @@ impl Replica {
             record: record.clone(),
         }
         .to_arc();
+        let wire_versions = self.rolling_upgrade.pending_superblock();
+        if wire_versions.is_some() {
+            self.staged_wire_versions = wire_versions;
+        }
         self.sb = state;
         self.area_dirty = false;
         self.issue(
@@ -3083,6 +3096,7 @@ impl Replica {
                 role,
                 record,
                 record_bytes,
+                wire_versions,
             },
             out,
         )
@@ -4682,6 +4696,13 @@ impl Replica {
     }
 
     fn reset_tables_for_members(&mut self, now: Nanos) {
+        if self
+            .rolling_upgrade
+            .set_active_members(self.members.iter().map(|m| m.node))
+            .is_some()
+        {
+            self.sb_deferred = true;
+        }
         let n = self.members.len();
         self.acks = vec![0; n];
         self.acks_mem = vec![0; n];
@@ -5023,7 +5044,12 @@ impl Replica {
                 };
                 self.read_boundary_time_done(seq, first, hash, view, bytes);
             }
-            Pending::Superblock(state) => {
+            Pending::Superblock(state, wire_versions) => {
+                if matches!(done, DiskDone::Done)
+                    && let Some(wv) = wire_versions
+                {
+                    self.rolling_upgrade.confirm_superblock_persisted(wv);
+                }
                 let prev = self.sb_durable;
                 self.sb_durable = state;
                 self.on_superblock_durable(now, prev, state);
@@ -5033,7 +5059,13 @@ impl Replica {
                 role,
                 record,
                 record_bytes,
+                wire_versions,
             } => {
+                if matches!(done, DiskDone::Done)
+                    && let Some(wv) = wire_versions
+                {
+                    self.rolling_upgrade.confirm_superblock_persisted(wv);
+                }
                 let prev = self.sb_durable;
                 self.sb_durable = state;
                 self.on_superblock_durable(now, prev, state);
@@ -7219,6 +7251,44 @@ impl Replica {
         Ok(())
     }
 
+    /// Initializes the replica's two-phase rolling upgrade state at boot from
+    /// `local_versions` and any `stored` `ZRWV` record read from the superblock.
+    ///
+    /// Pre-`ZRWV` directories (`stored == None`) are seeded with the released
+    /// wire version clamped into `local_versions` (rather than `(1, 1)`), while
+    /// a persisted `active_wire_ver > local_versions.highest()` fails boot with
+    /// [`WireVersionRefusal::LocalTooOld`] to block downgrades after Phase 2
+    /// activation.
+    pub fn boot_rolling_upgrade(
+        &mut self,
+        local_versions: Versions,
+        stored: Option<SuperblockWireVersions>,
+    ) -> Result<(), WireVersionRefusal> {
+        let persisted = stored.unwrap_or_else(|| {
+            let base = Versions::RELEASED
+                .lowest()
+                .clamp(local_versions.lowest(), local_versions.highest());
+            SuperblockWireVersions::new(base, base).unwrap_or(SuperblockWireVersions::DEFAULT)
+        });
+        if local_versions.highest() < persisted.min_supported_ver {
+            return Err(WireVersionRefusal::LocalTooOld {
+                required: persisted.min_supported_ver,
+                local_max: local_versions.highest(),
+            });
+        }
+        self.init_rolling_upgrade(local_versions.highest(), persisted)
+    }
+
+    /// Pending `SuperblockWireVersions` planned for persistence, if any.
+    pub fn pending_superblock_wire_versions(&self) -> Option<SuperblockWireVersions> {
+        self.rolling_upgrade.pending_superblock()
+    }
+
+    /// Consumes the `SuperblockWireVersions` staged for the most recently
+    /// emitted [`DiskOp::Superblock`] or [`DiskOp::SuperblockWithArea`], if any.
+    pub fn take_staged_wire_versions(&mut self) -> Option<SuperblockWireVersions> {
+        self.staged_wire_versions.take()
+    }
     /// Returns a read-only view of this replica's rolling-upgrade state.
     pub fn rolling_upgrade(&self) -> &RollingUpgradeState {
         &self.rolling_upgrade
@@ -7299,19 +7369,36 @@ impl Replica {
     /// Records `caps` advertised by `peer`, refusing peers below
     /// `min_supported_ver` with [`WireVersionRefusal::PeerTooOld`].
     ///
-    /// Also synchronizes [`Replica::set_peer_version`] with the negotiated link
-    /// version and returns `Ok(Some(SuperblockUpgradeAction))` once all active
-    /// replicas in the VSR group confirm a higher wire version for Phase 2
-    /// activation.
+    /// Keeps the link-hello version ([`Replica::set_peer_version`], which gates
+    /// replicated-memory acknowledgements on v2+) separate from the rolling
+    /// upgrade caps, and returns `Ok(Some(SuperblockUpgradeAction))` once all
+    /// active replicas in the VSR group confirm a higher wire version for
+    /// Phase 2 activation.
     pub fn observe_peer_wire_caps(
         &mut self,
         peer: u16,
         caps: PeerWireCaps,
     ) -> Result<Option<SuperblockUpgradeAction>, WireVersionRefusal> {
+        let _ = self.rolling_upgrade.check_peer(caps)?;
+        self.rolling_upgrade.record_peer_caps(peer, caps)
+    }
+
+    /// Records `caps` advertised by `peer`, returning the negotiated outbound
+    /// wire version and any newly planned [`SuperblockUpgradeAction`], and
+    /// immediately scheduling a superblock [`DiskOp`] into `out` when Phase 2
+    /// activation is planned.
+    pub fn observe_peer_wire_caps_with_output(
+        &mut self,
+        peer: u16,
+        caps: PeerWireCaps,
+        out: &mut Vec<Output>,
+    ) -> Result<(u16, Option<SuperblockUpgradeAction>), WireVersionRefusal> {
         let negotiated = self.rolling_upgrade.check_peer(caps)?;
         let action = self.rolling_upgrade.record_peer_caps(peer, caps)?;
-        self.set_peer_version(peer, negotiated);
-        Ok(action)
+        if action.is_some() && !self.write_superblock(out) {
+            self.sb_deferred = true;
+        }
+        Ok((negotiated, action))
     }
 
     /// Confirms that `persisted` wire version bounds have been durably written
@@ -7328,6 +7415,21 @@ impl Replica {
         new_min: u16,
     ) -> Result<Option<SuperblockUpgradeAction>, WireVersionRefusal> {
         self.rolling_upgrade.advance_min_supported(new_min)
+    }
+
+    /// Requests advancing the persisted `min_supported_ver` up to
+    /// [`Replica::active_wire_ver`] and immediately schedules a superblock
+    /// [`DiskOp`] into `out` when an update is planned.
+    pub fn advance_min_supported_ver_with_output(
+        &mut self,
+        new_min: u16,
+        out: &mut Vec<Output>,
+    ) -> Result<Option<SuperblockUpgradeAction>, WireVersionRefusal> {
+        let action = self.rolling_upgrade.advance_min_supported(new_min)?;
+        if action.is_some() && !self.write_superblock(out) {
+            self.sb_deferred = true;
+        }
+        Ok(action)
     }
 
     /// Returns a live snapshot of this replica's unsynced replicated-memory
@@ -8385,7 +8487,10 @@ impl Replica {
                     read_only_fence: self.superblock_read_only_fence(),
                     ..SuperblockState::default()
                 };
-                if state != self.sb || self.area_dirty {
+                if state != self.sb
+                    || self.area_dirty
+                    || self.rolling_upgrade.pending_superblock().is_some()
+                {
                     if self.disk_stalled || !self.room() {
                         self.sb_deferred = true;
                         return false;
@@ -8397,8 +8502,16 @@ impl Replica {
                         let role = self.member_role;
                         self.write_superblock_with_area(state, rec, raw, mark, role, out);
                     } else {
+                        let wv = self.rolling_upgrade.pending_superblock();
+                        if wv.is_some() {
+                            self.staged_wire_versions = wv;
+                        }
                         self.sb = state;
-                        self.issue(DiskOp::Superblock(state), Pending::Superblock(state), out);
+                        self.issue(
+                            DiskOp::Superblock(state),
+                            Pending::Superblock(state, wv),
+                            out,
+                        );
                     }
                 }
                 return true;
@@ -8450,8 +8563,16 @@ impl Replica {
             let role = self.member_role;
             self.write_superblock_with_area(state, rec, raw, mark, role, out);
         } else {
+            let wv = self.rolling_upgrade.pending_superblock();
+            if wv.is_some() {
+                self.staged_wire_versions = wv;
+            }
             self.sb = state;
-            self.issue(DiskOp::Superblock(state), Pending::Superblock(state), out);
+            self.issue(
+                DiskOp::Superblock(state),
+                Pending::Superblock(state, wv),
+                out,
+            );
         }
         true
     }
@@ -9171,7 +9292,7 @@ impl Replica {
         self.ops.iter().any(|(_, op)| {
             matches!(
                 op,
-                Pending::Superblock(_) | Pending::SuperblockWithArea { .. }
+                Pending::Superblock(_, _) | Pending::SuperblockWithArea { .. }
             )
         })
     }
@@ -9190,7 +9311,7 @@ impl Replica {
             return false;
         }
         for (_, op) in &self.ops {
-            if let Pending::Superblock(s) | Pending::SuperblockWithArea { state: s, .. } = op
+            if let Pending::Superblock(s, _) | Pending::SuperblockWithArea { state: s, .. } = op
                 && !Self::state_exposes(s, q)
             {
                 return false;

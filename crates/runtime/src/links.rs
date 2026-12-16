@@ -128,7 +128,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use zr_cluster::Versions;
+use zr_cluster::{PEER_WIRE_CAPS_LEN, PeerWireCaps, Versions};
 use zr_core::{PartitionRule, PlacementKeyError, RoutingSeed};
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -335,6 +335,22 @@ pub trait PeerLinks: Send + Sync + 'static {
     #[doc(hidden)]
     fn peer_count(&self) -> usize {
         0
+    }
+
+    /// Publishes this node's local [`PeerWireCaps`] for announcement in field 5
+    /// of subsequent link hellos (`None` omits field 5). Does nothing by
+    /// default.
+    #[doc(hidden)]
+    fn set_local_wire_caps(&self, caps: Option<PeerWireCaps>) {
+        let _ = caps;
+    }
+
+    /// Returns the last [`PeerWireCaps`] announced in a verified link hello by
+    /// replica `node`, if any.
+    #[doc(hidden)]
+    fn peer_wire_caps(&self, node: u16) -> Option<PeerWireCaps> {
+        let _ = node;
+        None
     }
 
     /// Stops carrying messages. The link threads end soon after.
@@ -1051,11 +1067,22 @@ const FIELD_PARTITION_RULE: u8 = 4;
 const MAX_PARTITION_RULE_LEN: usize = 3;
 /// The longest partition rule field in a hello, identifier and length included.
 const MAX_HELLO_PARTITION_RULE: usize = 2 + MAX_PARTITION_RULE_LEN;
+/// The identifier of the hello field carrying two-phase rolling upgrade
+/// [`PeerWireCaps`] (`6` bytes: `min_supported_ver`, `max_supported_ver`,
+/// `active_wire_ver`, each `u16` little-endian). Omitted when unset.
+const FIELD_WIRE_CAPS: u8 = 5;
+/// The bytes of a wire-capabilities field's value.
+const WIRE_CAPS_LEN: usize = PEER_WIRE_CAPS_LEN;
+/// The bytes of a wire-capabilities field in a hello, identifier and length included.
+const HELLO_WIRE_CAPS: usize = 2 + WIRE_CAPS_LEN;
 /// A hello with only its key placement field, its length included.
 const HELLO_BYTES: usize = 4 + NODE_HEAD + HELLO_FIXED + HELLO_PLACEMENT;
 /// The longest hello this node writes, its length included.
-const MAX_HELLO_BYTES: usize =
-    HELLO_BYTES + (2 + MAX_ADDRESS_LEN) + HELLO_KEEP_ALIVE + MAX_HELLO_PARTITION_RULE;
+const MAX_HELLO_BYTES: usize = HELLO_BYTES
+    + (2 + MAX_ADDRESS_LEN)
+    + HELLO_KEEP_ALIVE
+    + MAX_HELLO_PARTITION_RULE
+    + HELLO_WIRE_CAPS;
 
 /// Whether `host` is a non-empty sequence of RFC 1123 dot-separated labels
 /// (covering IPv4 dotted quads and DNS hostnames, with at most one optional
@@ -1134,6 +1161,8 @@ struct Hello {
     /// The dialler's keep-alive period in milliseconds (field 3; `>= 1`,
     /// absent in answers and when disabled).
     keep_alive_ms: Option<u64>,
+    /// Optional two-phase rolling-upgrade wire capabilities (field 5).
+    wire_caps: Option<PeerWireCaps>,
 }
 
 impl Hello {
@@ -1192,6 +1221,14 @@ impl Hello {
                 }
             }
         }
+        if let Some(caps) = self.wire_caps {
+            out[at] = FIELD_WIRE_CAPS;
+            out[at + 1] = WIRE_CAPS_LEN as u8;
+            out[at + 2..at + 4].copy_from_slice(&caps.min_supported_ver.to_le_bytes());
+            out[at + 4..at + 6].copy_from_slice(&caps.max_supported_ver.to_le_bytes());
+            out[at + 6..at + 8].copy_from_slice(&caps.active_wire_ver.to_le_bytes());
+            at += HELLO_WIRE_CAPS;
+        }
         let len = (at - 4) as u32 | NODE_FRAME;
         out[..4].copy_from_slice(&len.to_le_bytes());
         let crc = zr_base::crc32c(&out[4 + NODE_HEAD..at]);
@@ -1223,6 +1260,7 @@ impl Hello {
         let mut placement = None;
         let mut keep_alive_ms = None;
         let mut rule = None;
+        let mut wire_caps = None;
         while let [id, len, more @ ..] = fields {
             let (value, tail) = more.split_at_checked(usize::from(*len))?;
             match *id {
@@ -1269,6 +1307,12 @@ impl Hello {
                     let (&tag, payload) = value.split_first()?;
                     rule = Some(PartitionRule::from_wire_parts(tag, payload)?);
                 }
+                FIELD_WIRE_CAPS => {
+                    if wire_caps.is_some() || value.len() != WIRE_CAPS_LEN {
+                        return None;
+                    }
+                    wire_caps = Some(PeerWireCaps::decode(value)?);
+                }
                 _ => {}
             }
             fields = tail;
@@ -1294,6 +1338,7 @@ impl Hello {
             address,
             placement,
             keep_alive_ms,
+            wire_caps,
         })
     }
 }
@@ -3043,6 +3088,11 @@ struct State {
     said_address: RwLock<Option<String>>,
     /// Bumped whenever `said_address` changes.
     said_gen: AtomicU64,
+    /// Optional local two-phase rolling-upgrade wire capabilities announced in
+    /// field 5 of hellos.
+    local_wire_caps: RwLock<Option<PeerWireCaps>>,
+    /// Verified peer wire capabilities received in field 5 of peer hellos.
+    peer_wire_caps: RwLock<HashMap<u16, PeerWireCaps>>,
     /// Bumped whenever `clear_record` or `rollback_entry` removes a peer entry
     /// so still-open inbound readers can restore a peer's way-back address
     /// without locking on the steady-state hot path.
@@ -3102,6 +3152,19 @@ impl State {
 
     fn said_address(&self) -> Option<String> {
         read_lock(&self.said_address).clone()
+    }
+
+    fn local_wire_caps(&self) -> Option<PeerWireCaps> {
+        *read_lock(&self.local_wire_caps)
+    }
+
+    fn set_peer_wire_caps(&self, peer: u16, caps: Option<PeerWireCaps>) {
+        let mut map = write_lock(&self.peer_wire_caps);
+        if let Some(caps) = caps {
+            map.insert(peer, caps);
+        } else {
+            map.remove(&peer);
+        }
     }
 
     fn set_version(&self, to: u16, id: u64, slot: &AtomicU16, version: u16) {
@@ -3563,11 +3626,12 @@ impl Node {
             address: state.said_address(),
             placement: self.placement,
             keep_alive_ms: self.cfg.keep_alive_ms(),
+            wire_caps: state.local_wire_caps(),
         }
     }
 
     /// The hello this node sends in answer to node `to`'s opening hello.
-    fn answer_hello(&self, to: u16) -> Hello {
+    fn answer_hello(&self, to: u16, state: &State) -> Hello {
         Hello {
             cluster_id: self.cfg.cluster_id,
             node: self.me,
@@ -3576,6 +3640,7 @@ impl Node {
             address: None,
             placement: self.placement,
             keep_alive_ms: None,
+            wire_caps: state.local_wire_caps(),
         }
     }
 
@@ -3584,7 +3649,12 @@ impl Node {
     /// meant for another node than this node is refused before anything else
     /// of the node is looked at, so that a connection that reached the wrong
     /// node proves nothing there.
-    fn judge(&self, theirs: &Hello, expected: Option<u16>) -> Result<u16, LinkRefusal> {
+    fn judge(
+        &self,
+        theirs: &Hello,
+        expected: Option<u16>,
+        local_caps: Option<PeerWireCaps>,
+    ) -> Result<u16, LinkRefusal> {
         if theirs.cluster_id != self.cfg.cluster_id {
             return Err(LinkRefusal::OtherCluster {
                 ours: self.cfg.cluster_id,
@@ -3614,13 +3684,50 @@ impl Node {
                 theirs: theirs.placement,
             });
         }
-        self.cfg
-            .versions
-            .shared(theirs.versions)
-            .ok_or(LinkRefusal::NoSharedVersion {
-                ours: self.cfg.versions,
-                theirs: theirs.versions,
-            })
+        let shared =
+            self.cfg
+                .versions
+                .shared(theirs.versions)
+                .ok_or(LinkRefusal::NoSharedVersion {
+                    ours: self.cfg.versions,
+                    theirs: theirs.versions,
+                })?;
+        if let Some(ours_caps) = local_caps {
+            let theirs_caps = theirs.wire_caps.unwrap_or_else(|| {
+                let active = Versions::RELEASED
+                    .lowest()
+                    .clamp(theirs.versions.lowest(), theirs.versions.highest());
+                PeerWireCaps::new(theirs.versions.lowest(), theirs.versions.highest(), active)
+                    .expect("valid hello versions")
+            });
+            if theirs_caps.max_supported_ver < ours_caps.min_supported_ver
+                || theirs_caps.min_supported_ver > ours_caps.max_supported_ver
+            {
+                return Err(LinkRefusal::NoSharedVersion {
+                    ours: self.cfg.versions,
+                    theirs: theirs.versions,
+                });
+            }
+            let low = self
+                .cfg
+                .versions
+                .lowest()
+                .max(theirs.versions.lowest())
+                .max(ours_caps.min_supported_ver)
+                .max(theirs_caps.min_supported_ver);
+            let high = shared
+                .min(ours_caps.max_supported_ver)
+                .min(theirs_caps.max_supported_ver);
+            if low > high {
+                return Err(LinkRefusal::NoSharedVersion {
+                    ours: self.cfg.versions,
+                    theirs: theirs.versions,
+                });
+            }
+            let desired = ours_caps.active_wire_ver.max(theirs_caps.active_wire_ver);
+            return Ok(desired.clamp(low, high));
+        }
+        Ok(shared)
     }
 }
 
@@ -4596,6 +4703,18 @@ impl PeerLinks for TcpLinks {
             .count()
     }
 
+    fn set_local_wire_caps(&self, caps: Option<PeerWireCaps>) {
+        let mut guard = write_lock(&self.state.local_wire_caps);
+        if *guard != caps {
+            *guard = caps;
+            self.state.said_gen.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    fn peer_wire_caps(&self, node: u16) -> Option<PeerWireCaps> {
+        read_lock(&self.state.peer_wire_caps).get(&node).copied()
+    }
+
     fn stop(&self) {
         self.state.stop.store(true, Ordering::SeqCst);
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -4749,6 +4868,7 @@ struct ReadConn {
     version: u16,
     said_address: Option<String>,
     keep_alive_ms: Option<u64>,
+    wire_caps: Option<PeerWireCaps>,
     setup_deadline: Instant,
 }
 
@@ -4828,8 +4948,8 @@ fn take(state: &Arc<State>, tcp: TcpStream, inbound: &dyn Inbound, node: &Node, 
             return;
         }
     };
-    let verdict = node.judge(&hello, proved);
-    let (answer_buf, answer_len) = node.answer_hello(hello.node).encode();
+    let verdict = node.judge(&hello, proved, state.local_wire_caps());
+    let (answer_buf, answer_len) = node.answer_hello(hello.node, state).encode();
     let answered = write_all_bounded(&mut *stream, &answer_buf[..answer_len], &stopping, deadline);
     let version = match (verdict, answered) {
         (Err(why), _) => {
@@ -4855,6 +4975,7 @@ fn take(state: &Arc<State>, tcp: TcpStream, inbound: &dyn Inbound, node: &Node, 
     };
     let conn = if let Some(peer) = proved {
         let proof_seq = slot.prove(peer);
+        state.set_peer_wire_caps(peer, hello.wire_caps);
         if let Some(addr) = hello.address.clone() {
             install_said(state, &mut slot, peer, addr, true, proof_seq);
         } else {
@@ -4866,6 +4987,7 @@ fn take(state: &Arc<State>, tcp: TcpStream, inbound: &dyn Inbound, node: &Node, 
             version,
             said_address: hello.address,
             keep_alive_ms: hello.keep_alive_ms,
+            wire_caps: hello.wire_caps,
             setup_deadline: deadline,
         }
     } else {
@@ -4877,6 +4999,7 @@ fn take(state: &Arc<State>, tcp: TcpStream, inbound: &dyn Inbound, node: &Node, 
             version,
             said_address: hello.address,
             keep_alive_ms: hello.keep_alive_ms,
+            wire_caps: hello.wire_caps,
             setup_deadline: deadline,
         }
     };
@@ -5526,6 +5649,7 @@ fn read<S: LinkStream + ?Sized>(
         None
     };
     let hello_said = conn.said_address;
+    let hello_wire_caps = conn.wire_caps;
     let mut last_cleared_gen = state.peers_cleared_gen.load(Ordering::Acquire);
     let initial_cap = if verified {
         PROVEN_READ_BUF
@@ -5628,6 +5752,7 @@ fn read<S: LinkStream + ?Sized>(
         }
         if !verified {
             verified = true;
+            state.set_peer_wire_caps(conn.peer, hello_wire_caps);
             // Capture the clear generation before checking or installing the
             // route so a concurrent `clear_record` that removes `conn.peer`
             // right after this check bumps the counter past `last_cleared_gen`.
@@ -6780,7 +6905,10 @@ fn open(
             )));
         }
     };
-    let version = node.judge(&theirs, Some(to)).map_err(refused)?;
+    let version = node
+        .judge(&theirs, Some(to), state.local_wire_caps())
+        .map_err(refused)?;
+    state.set_peer_wire_caps(to, theirs.wire_caps);
     if let Some(sock) = &socket {
         sock.set_nonblocking(true)?;
     }
@@ -7287,6 +7415,7 @@ mod tests {
             address: None,
             placement: KeyPlacement::default(),
             keep_alive_ms: None,
+            wire_caps: None,
         }
     }
 
@@ -7308,6 +7437,7 @@ mod tests {
                 rule: PartitionRule::WholeKey,
             },
             keep_alive_ms: None,
+            wire_caps: None,
         };
         let bytes = said.bytes();
         // Its length, 36, with bit 31 set; kind 1, version 1 of the kind;
@@ -7559,13 +7689,14 @@ mod tests {
             assert_eq!(raw.len(), HELLO_BYTES + MAX_HELLO_PARTITION_RULE);
             assert_eq!(Hello::read(&raw[4..]), None);
         }
-        // Maximum hello (field 1 + field 2 + field 3 + field 4) fits MAX_HELLO_BYTES.
+        // Maximum hello (field 1 + field 2 + field 3 + field 4 + field 5) fits MAX_HELLO_BYTES.
         let max_addr = format!("{}.{}:7071", "a".repeat(61), "b".repeat(61));
         assert_eq!(max_addr.len(), MAX_ADDRESS_LEN);
         let max_hello = Hello {
             address: Some(max_addr),
             placement: said.placement.with_rule(prefix).unwrap(),
             keep_alive_ms: Some(5_000),
+            wire_caps: Some(PeerWireCaps::new(1, 3, 2).unwrap()),
             ..said.clone()
         };
         let max_encoded = max_hello.bytes();
@@ -8958,6 +9089,7 @@ mod tests {
             version: AT,
             said_address: None,
             keep_alive_ms: None,
+            wire_caps: None,
             setup_deadline: Instant::now() + SETUP_TIMEOUT,
         };
         read(&state, &mut reader, None, &mut slot, conn, &inbound, &node);
@@ -8986,6 +9118,7 @@ mod tests {
             version: AT,
             said_address: None,
             keep_alive_ms: None,
+            wire_caps: None,
             setup_deadline: Instant::now() + SETUP_TIMEOUT,
         };
         read(
@@ -9016,6 +9149,7 @@ mod tests {
             version: AT,
             said_address: None,
             keep_alive_ms: None,
+            wire_caps: None,
             setup_deadline: Instant::now() + SETUP_TIMEOUT,
         };
         read(
@@ -9047,6 +9181,7 @@ mod tests {
             version: AT,
             said_address: None,
             keep_alive_ms: None,
+            wire_caps: None,
             setup_deadline: Instant::now() + SETUP_TIMEOUT,
         };
         read(
