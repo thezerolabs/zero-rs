@@ -44,7 +44,9 @@ use crate::catchup::deliver;
 use crate::config::RuntimeConfig;
 use crate::error::RuntimeError;
 use crate::group::{self, StandbyStart};
-use crate::load::{CHECKPOINTS, DiskTablesLink, FollowerTables, SharedDeviceState};
+use crate::load::{
+    CHECKPOINTS, DiskTablesLink, FollowerTables, SharedDeviceState, StateScrubNotice,
+};
 use crate::partition::panic_text;
 use crate::request::Stamped;
 use crate::scrub::Paced;
@@ -1726,9 +1728,12 @@ impl<A: App> DiskStandby<A> {
                 &mut canonical,
                 self.store.rate_monitor_mut().record_mut(),
             );
-            let step = self
-                .store
-                .step_background_measure(wall_now_ms(), activity, None, None);
+            let step = {
+                let mut scrub_guard = link.device.lock_scrubber();
+                let scrubber = scrub_guard.as_mut().map(|s| &mut s.scrubber);
+                self.store
+                    .step_background_measure(wall_now_ms(), activity, scrubber, None)
+            };
             SharedDeviceState::reconcile(
                 &mut canonical,
                 self.store.rate_monitor_mut().record_mut(),
@@ -2668,9 +2673,11 @@ impl<A: App> PartFollowers<A> {
             ds.store.mark_stopped(reason.clone());
         }
         if let Some(link) = self.tables.as_ref().and_then(FollowerTables::disk_link) {
-            if self.partition == 0 {
+            if link.device.is_measure_driver(self.partition) {
                 link.device.set_bg_active(false);
             }
+            link.clear_scrub_pins();
+            link.device.remove_partition(self.partition);
             link.set_stopped(reason.clone());
         }
         if let Some(halt) = part.halt.get() {
@@ -2719,10 +2726,32 @@ impl<A: App> PartFollowers<A> {
                 // so `handle_damage` never mutates files after fail-stop.
                 let _ = disk_link.take_damage();
                 let _ = disk_link.take_damage_dropped();
+                let _ = disk_link.take_scrub_notices();
                 already_stopped = true;
                 ds.sync_view_pool(&disk_link, tables, now_ns);
                 progress |= tables.housekeep();
             } else {
+                for notice in disk_link.take_scrub_notices() {
+                    match notice {
+                        StateScrubNotice::Repaired {
+                            file,
+                            blocks,
+                            bytes_written,
+                        } => {
+                            ds.store.record_scrub_repair(file, &blocks, bytes_written);
+                            progress = true;
+                            made_clean_progress = true;
+                            if ds.had_sticky_note && ds.store.damage_tracker().marks().is_empty() {
+                                ds.had_sticky_note = false;
+                                note_update = Some(None);
+                            }
+                        }
+                        StateScrubNotice::Fatal(reason) => {
+                            stop_reason = Some(reason);
+                            break;
+                        }
+                    }
+                }
                 let dropped = disk_link.take_damage_dropped();
                 if dropped > 0 && !ds.had_sticky_note {
                     ds.had_transient_note = true;
@@ -2936,6 +2965,18 @@ impl<A: App> PartFollowers<A> {
             // When stopping fatally, `latch_disk_stop` publishes `stopped` health
             // strictly after `mark_stopped`, `link.set_stopped`, and `halt.halt()`.
             if stop_reason.is_none() {
+                if made_clean_progress || sealed_new {
+                    let oldest_kept = ds
+                        .store
+                        .levels()
+                        .kept_seals()
+                        .first()
+                        .map_or(0, |s| s.boundary);
+                    disk_link.update_scrub_target(
+                        ds.store.scrub_target(u64::from(ds.partition)),
+                        oldest_kept,
+                    );
+                }
                 disk_link.set_guard_counters(
                     ds.store.full_flush_refusals(),
                     ds.store.full_piece_refusals(),
@@ -3700,6 +3741,21 @@ impl<A: App> PartFollowers<A> {
             return;
         }
         let now = Instant::now();
+        if let Some(link) = self
+            .tables
+            .as_ref()
+            .and_then(FollowerTables::disk_link)
+            .cloned()
+            && link.device.is_measure_driver(self.partition)
+        {
+            let _reclaim_guard = shared.release_hold.try_enter();
+            if _reclaim_guard.is_some()
+                && link.device.step_state_scrub(now)
+                && let Some(ds) = &mut self.disk_standby
+            {
+                ds.window_scrub_active = true;
+            }
+        }
         let is_due = self.scrub.as_ref().is_some_and(|scrub| scrub.due() <= now);
         if is_due && let Some(ds) = &mut self.disk_standby {
             ds.window_scrub_active = true;
@@ -3716,7 +3772,19 @@ impl<A: App> PartFollowers<A> {
 
     /// When the scrub's next step is due, if it has one.
     fn scrub_due(&self) -> Option<Instant> {
-        self.scrub.as_ref().map(Paced::due)
+        let log_due = self.scrub.as_ref().map(Paced::due);
+        let state_due = self
+            .tables
+            .as_ref()
+            .and_then(FollowerTables::disk_link)
+            .filter(|link| link.device.is_measure_driver(self.partition))
+            .and_then(|link| link.device.state_scrub_due());
+        match (log_due, state_due) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     /// The round panicked where no follower's own guard caught it. The

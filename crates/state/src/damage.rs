@@ -667,6 +667,12 @@ impl DamageTracker {
         Ok(removed)
     }
 
+    /// Removes all marks for `file` in memory after an external scrubber has cleared `.damage`
+    /// marks on disk.
+    pub fn clear_in_memory(&mut self, file: FileId) {
+        self.marks.retain(|&(f, _), _| f != file);
+    }
+
     /// Whether `file` has any standing damage mark.
     pub fn is_file_damaged(&self, file: FileId) -> bool {
         self.marks.keys().any(|&(f, _)| f == file)

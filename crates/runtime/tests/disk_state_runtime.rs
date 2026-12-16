@@ -2002,3 +2002,140 @@ fn size_limited_device_refuses_flushes_and_merge_pieces_at_log_reserve_while_wal
 
     rt.shutdown();
 }
+
+#[test]
+fn background_state_scrub_repairs_corrupted_cold_last_level_run_from_parity_and_counts_passes() {
+    use zr_state::format::Parity;
+    use zr_state::run::Reads;
+    use zr_state::scrub::{read_damage_marks, verify_run};
+
+    let (sim_disk, clock) = fast_sim_disk(3360);
+    let rt = Runtime::builder(Shelf::new())
+        .partitions(1)
+        .clock(Arc::new(clock))
+        .configure(|cfg| {
+            tune_fast_tables(cfg, 8, 4 * 1024);
+            cfg.scrub_interval = Duration::from_millis(40);
+            cfg.scrub_rate = 1 << 30;
+            let mut dcfg = small_disk_config(4 * 1024, 8, 8 * 1024);
+            dcfg.settings.tier_ratio = 2;
+            cfg.disk_state = Some(dcfg);
+        })
+        .storage(DirStorage::new(sim_disk.dir("root")))
+        .start()
+        .expect("runtime starts");
+
+    // Seed two overlapping 8-record checkpoints (`i % 8`) so the two L0 runs cannot be
+    // trivial-moved and instead merge into a new cold last-level (`job >= 1`) run file.
+    let mut cold_items = std::collections::BTreeMap::new();
+    for i in 0..16u64 {
+        let key = format!("cold-last-level-{:04}", i % 8).into_bytes();
+        let val = patterned_bytes(336 + i, 512);
+        let _ = send_cmd(
+            &rt,
+            &key,
+            Command::Put {
+                item: key.clone(),
+                value: val.clone(),
+            },
+        );
+        cold_items.insert(key, val);
+    }
+
+    let state_dir = sim_disk.dir("root/p0000/state");
+    let mut cold_id = None;
+    wait_until("two L0 runs merge into a cold last-level run file", || {
+        if !rt
+            .disk_store_health(0)
+            .is_some_and(|h| h.sealed_frontier >= 2 && h.frozen_tables == 0 && h.runs_owed == 0)
+        {
+            return false;
+        }
+        cold_id = state_dir
+            .list()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|name| FileId::parse_file_name(&name))
+            .find(|id| id.job() > 0);
+        cold_id.is_some()
+    });
+    let cold_id = cold_id.expect("merged last-level run file exists");
+    let cold_name = cold_id.file_name();
+
+    let read_whole = |name: &str| -> Vec<u8> {
+        let f = state_dir.open(name).expect("open cold run");
+        let len = usize::try_from(f.len().unwrap()).unwrap();
+        let mut buf = vec![0u8; len];
+        let n = f.read_at(0, &mut buf).unwrap();
+        assert_eq!(n, len);
+        buf
+    };
+
+    let orig_bytes = read_whole(&cold_name);
+    let (pre_marks, _) = verify_run(
+        &*state_dir,
+        cold_id,
+        4096,
+        Parity::OneInSixteen,
+        None,
+        Reads::Direct,
+    );
+    assert!(pre_marks.is_empty(), "cold run must start clean");
+
+    let stats_before = rt
+        .disk_store_scrub_stats()
+        .expect("state scrub stats available when scrub_rate > 0");
+
+    // Flip 1 byte in data block slot 0 of the cold last-level run file; issue NO commands or reads.
+    assert!(sim_disk.corrupt("root/p0000/state", &cold_name, 64, 0xFF));
+    let (rot_marks, _) = verify_run(
+        &*state_dir,
+        cold_id,
+        4096,
+        Parity::OneInSixteen,
+        None,
+        Reads::Direct,
+    );
+    assert_eq!(rot_marks.len(), 1);
+    assert_eq!(rot_marks[0].block, 0);
+
+    wait_until(
+        "background state scrub completes a pass and repairs the cold run from parity",
+        || {
+            rt.disk_store_scrub_stats().is_some_and(|s| {
+                s.passes_completed > stats_before.passes_completed
+                    && s.runs_repaired > stats_before.runs_repaired
+                    && s.blocks_repaired > stats_before.blocks_repaired
+            })
+        },
+    );
+
+    let (post_marks, _) = verify_run(
+        &*state_dir,
+        cold_id,
+        4096,
+        Parity::OneInSixteen,
+        None,
+        Reads::Direct,
+    );
+    assert!(
+        post_marks.is_empty(),
+        "cold run must verify clean after background parity repair: {post_marks:?}"
+    );
+    assert_eq!(
+        read_whole(&cold_name),
+        orig_bytes,
+        "parity repair must restore exact original run bytes"
+    );
+    assert!(
+        read_damage_marks(&*state_dir).unwrap().is_empty(),
+        "no standing .damage marks should remain after parity repair"
+    );
+    assert!(rt.disk_store_health(0).unwrap().stopped.is_none());
+
+    for (k, expected) in &cold_items {
+        assert_eq!(query_item(&rt, k), Some(expected.clone()));
+    }
+
+    rt.shutdown();
+}
