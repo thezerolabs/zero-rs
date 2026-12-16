@@ -244,8 +244,10 @@ pub use links::{
 };
 pub use ns_migration::{
     NamespaceMigrationOptions, NamespaceMigrationReport, NamespacePartition,
-    NamespacePartitionConfig, PartitionMigrationError, WriteOutcome, begin_namespace_migration,
-    cutover_namespace_migration, migrate_namespace, wal_delta_from_envelope,
+    NamespacePartitionConfig, PartitionMigrationError, PostImportFailure, PostImportStage,
+    WriteOutcome, begin_namespace_migration, cutover_namespace_migration,
+    finish_post_import_migration, migrate_namespace, rollback_post_import_migration,
+    wal_delta_from_envelope,
 };
 pub use observer::{
     BoundedObserverTap, CatchUpBatch, CatchUpError, CommittedDelta,

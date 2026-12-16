@@ -9,10 +9,10 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Metric | Count |
 |---|---:|
 | Published crates | 32 |
-| Externally visible public items | 3069 |
-| Public `enum` types | 376 |
-| Public `struct` types with public fields | 638 |
-| Decisions — `non_exhaustive` (enums & public-field structs) | 162 |
+| Externally visible public items | 3073 |
+| Public `enum` types | 377 |
+| Public `struct` types with public fields | 639 |
+| Decisions — `non_exhaustive` (enums & public-field structs) | 164 |
 | Decisions — `private-constructor` (public-field structs) | 6 |
 | Decisions — `frozen` (enums & public-field structs) | 846 |
 | Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 440 |
@@ -1383,7 +1383,7 @@ Source root: `protocols/mqtt/src/lib.rs` (24 public items).
 
 ## `zero-rs-runtime`
 
-Source root: `crates/runtime/src/lib.rs` (384 public items).
+Source root: `crates/runtime/src/lib.rs` (388 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -1515,7 +1515,7 @@ Source root: `crates/runtime/src/lib.rs` (384 public items).
 | `PartitionBlobCounters` | struct | frozen | stats/report struct (4 pub fields); read via field access |
 | `PartitionDrr` | struct | opaque | opaque struct (private fields) |
 | `PartitionMembers` | struct | frozen | fixed value struct (4 pub fields) |
-| `PartitionMigrationError` | enum | frozen | error enum (8 variants) |
+| `PartitionMigrationError` | enum | frozen | error enum (9 variants) |
 | `PartitionPlacementSnapshot` | struct | frozen | fixed value struct (9 pub fields) |
 | `PartitionSlotState` | enum | frozen | fixed enum (3 variants) |
 | `PartitionStats` | struct | frozen | stats/report struct (13 pub fields); read via field access |
@@ -1529,6 +1529,8 @@ Source root: `crates/runtime/src/lib.rs` (384 public items).
 | `PlacementGossip` | struct | opaque | opaque struct (private fields) |
 | `PlacementSnapshot` | struct | frozen | fixed value struct (7 pub fields) |
 | `PollMode` | enum | frozen | fixed enum (2 variants) |
+| `PostImportFailure` | struct | non_exhaustive | `#[non_exhaustive]` struct (8 pub fields) |
+| `PostImportStage` | enum | non_exhaustive | `#[non_exhaustive]` enum (3 variants) |
 | `PriorityAdmissionConfig` | struct | frozen | config/options struct (5 pub fields); construct via `Default`/`new` |
 | `PriorityAdmissionController` | struct | opaque | opaque struct (private fields) |
 | `PriorityAdmissionStats` | struct | frozen | stats/report struct (13 pub fields); read via field access |
@@ -1606,6 +1608,7 @@ Source root: `crates/runtime/src/lib.rs` (384 public items).
 | `draw_routing_seed` | fn | — | function |
 | `draw_run_nonce` | fn | — | function |
 | `draw_run_nonce_from` | fn | — | function |
+| `finish_post_import_migration` | fn | — | function |
 | `fleet::FLEET_BLOCK_MAGIC` | const | — | constant |
 | `fleet::FLEET_BLOCK_NAME` | const | — | constant |
 | `fleet::FLEET_BLOCK_TWIN_NAME` | const | — | constant |
@@ -1735,6 +1738,7 @@ Source root: `crates/runtime/src/lib.rs` (384 public items).
 | `rdma::session::POLL_BATCH` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
 | `rdma::session::TcpCloseHook` | type | — | type alias; `cfg(all(target_os = "linux", target_env = "gnu"))` |
 | `rdma::timeout_worst_case_ns` | fn | — | function; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `rollback_post_import_migration` | fn | — | function |
 | `stamp_now` | fn | — | function; `cfg(feature = "latency-breakdown")` |
 | `transfer::DEFAULT_DEVICE_RATE_BPS` | const | — | constant |
 | `transfer::DEFAULT_LINK_RATE_BPS` | const | — | constant |
