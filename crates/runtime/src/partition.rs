@@ -18,7 +18,7 @@ use zr_engine::{Caller, Engine, EngineStats, Outcome};
 
 #[cfg(feature = "latency-breakdown")]
 use crate::breakdown::stamp_now;
-use crate::config::Profile;
+use crate::config::{Profile, RuntimeConfig};
 use crate::drr::{PartitionDrr, request_namespace};
 use crate::edge::{EdgeEvent, EdgeRelease};
 use crate::load::PartitionTables;
@@ -46,9 +46,9 @@ struct MountedResident {
 /// The subscribes of one token that the fair queue or priority admission
 /// holds, and the unsubscribes and drops of that token that came after the
 /// first of them, in the order they came.
-struct StagedSubscribe<A: App> {
-    subscribes: u32,
-    ends: Vec<Request<A>>,
+pub(crate) struct StagedSubscribe<A: App> {
+    pub(crate) subscribes: u32,
+    pub(crate) ends: Vec<Request<A>>,
 }
 
 /// How long the thread sleeps at a time while a write is on its way to the
@@ -146,7 +146,7 @@ pub(crate) fn resolve_read_point(promise: Option<Promise>) -> Promise {
 /// and WAL-sync stalls from advancing controller ticks, wait-tick metrics,
 /// capped budget totals, or fractional small-budget credit.
 #[inline]
-fn begin_priority_admission_tick<T>(
+pub(crate) fn begin_priority_admission_tick<T>(
     pa: &mut PriorityAdmissionController<T>,
     intake_burst: usize,
     can_accept: bool,
@@ -159,6 +159,33 @@ fn begin_priority_admission_tick<T>(
         .tick_budget
         .min(u32::try_from(intake_burst).unwrap_or(u32::MAX));
     Some(pa.begin_tick_with_budget(tick_budget))
+}
+
+pub(crate) type StagingQueues<A> = (
+    Option<PartitionDrr<Request<A>>>,
+    Option<PriorityAdmissionController<Request<A>>>,
+);
+
+/// Builds the optional per-partition DRR fair queue or priority admission
+/// controller configured on `cfg`.
+pub(crate) fn build_staging_queues<A: App>(cfg: &RuntimeConfig) -> StagingQueues<A> {
+    match (cfg.priority_admission, cfg.drr) {
+        (Some(pa_cfg), Some(drr_cfg)) => (
+            None,
+            Some(PriorityAdmissionController::with_drr(
+                pa_cfg, drr_cfg, drr_cfg,
+            )),
+        ),
+        (Some(pa_cfg), None) => (None, Some(PriorityAdmissionController::new(pa_cfg))),
+        (None, Some(drr_cfg)) => {
+            let cap = drr_cfg
+                .max_namespaces
+                .saturating_mul(drr_cfg.per_namespace_cap)
+                .min(cfg.request_queue.max(drr_cfg.per_namespace_cap));
+            (Some(PartitionDrr::with_item_capacity(drr_cfg, cap)), None)
+        }
+        (None, None) => (None, None),
+    }
 }
 
 /// What a panic said, for whoever is told of it.
@@ -191,23 +218,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         shared.parts[id as usize]
             .fence
             .publish(engine.read_only_fence());
-        let (drr, priority_admission) = match (shared.cfg.priority_admission, shared.cfg.drr) {
-            (Some(pa_cfg), Some(drr_cfg)) => (
-                None,
-                Some(PriorityAdmissionController::with_drr(
-                    pa_cfg, drr_cfg, drr_cfg,
-                )),
-            ),
-            (Some(pa_cfg), None) => (None, Some(PriorityAdmissionController::new(pa_cfg))),
-            (None, Some(cfg)) => {
-                let cap = cfg
-                    .max_namespaces
-                    .saturating_mul(cfg.per_namespace_cap)
-                    .min(shared.cfg.request_queue.max(cfg.per_namespace_cap));
-                (Some(PartitionDrr::with_item_capacity(cfg, cap)), None)
-            }
-            (None, None) => (None, None),
-        };
+        let (drr, priority_admission) = build_staging_queues(&shared.cfg);
         Partition {
             id,
             shared,
