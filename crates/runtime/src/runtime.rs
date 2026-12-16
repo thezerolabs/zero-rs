@@ -102,8 +102,7 @@ pub struct Builder<A: App, H: Hooks<A> = ()> {
     disk_usage_source: Option<Arc<dyn zr_wal::DiskUsageSource>>,
     blob_cache_evictors: Vec<Arc<dyn zr_blob::BlobCacheEvictor>>,
     erase_key_store: Option<Arc<dyn EraseKeyStore>>,
-    wal_archive_callback:
-        Option<Box<dyn FnMut(PartitionId) -> Option<Arc<dyn zr_wal::WalArchiveCallback>> + Send>>,
+    wal_archive_callback: Option<crate::storage::WalArchiveCallbackMaker>,
     group: Option<GroupSetup<H>>,
 }
 

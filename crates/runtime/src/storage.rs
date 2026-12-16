@@ -15,7 +15,7 @@ use zr_wal::{
 
 use crate::error::RuntimeError;
 
-type WalArchiveCallbackMaker =
+pub(crate) type WalArchiveCallbackMaker =
     Box<dyn FnMut(PartitionId) -> Option<Arc<dyn WalArchiveCallback>> + Send>;
 
 /// Per-partition inputs for [`DirStorage::restore_from_worm_archive`] and
