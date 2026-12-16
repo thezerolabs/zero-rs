@@ -68,7 +68,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use zr_archive::{SecondCopy, SegmentMeta};
-use zr_base::{crc32c, mpsc};
+use zr_base::{TaggedCommand, crc32c, mpsc};
 use zr_cluster::{
     AddressUse, AreaMark, BlobConfig as ClusterBlobConfig, BlobCopier, BlobMembers, BlobMessage,
     BlobOutput, BlobStart, BlobWholeQuestion, Body, Boot, Bounded, ChangeAccepted, ChangeError,
@@ -129,6 +129,7 @@ use crate::transfer::{DiskTransferHub, PartitionTransferHandle};
 
 use crate::catchup::deliver as deliver_item;
 use crate::config::{Profile, RuntimeConfig};
+use crate::drr::{PartitionDrr, request_namespace};
 use crate::edge::{EdgeEvent, EdgeRelease};
 use crate::error::RuntimeError;
 use crate::follow::{
@@ -140,7 +141,11 @@ use crate::links::{Inbound, KeyPlacement, PeerLinks};
 use crate::load::{
     self, FollowerTables, LoaderInbox, LoaderPart, PartitionTables, TablesConfig, TablesShared,
 };
-use crate::partition::{guarded, resolve_command_promise, resolve_read_point};
+use crate::partition::{
+    StagedSubscribe, begin_priority_admission_tick, build_staging_queues, guarded,
+    resolve_command_promise, resolve_read_point,
+};
+use crate::priority_admission::{PriorityAdmissionController, request_admission_class};
 use crate::request::{Request, Stamped, Token};
 use crate::resident::{
     DoneSignal, IDLE_POLL_EVERY, PollMode, Resident, ResidentClose, ResidentExit,
@@ -7896,6 +7901,15 @@ struct GroupPart<A: App, H: Hooks<A>> {
     /// its subscription ended (D358).
     catch_up: Option<CatchUpFollower<Stamped<A>>>,
     rx: mpsc::Receiver<Request<A>>,
+    /// Optional per-namespace Deficit Round-Robin scheduler sitting between
+    /// `rx` and `member`.
+    drr: Option<PartitionDrr<Request<A>>>,
+    /// Optional priority admission controller separating live online traffic
+    /// from capped background catch-up work (`<= background_ceiling_pct`).
+    priority_admission: Option<PriorityAdmissionController<Request<A>>>,
+    /// Subscribes currently held in `drr` or `priority_admission`, by token,
+    /// paired with any unsubscribes or drops that arrived after them.
+    staged_subscribes: HashMap<Token<A>, StagedSubscribe<A>>,
     links: Arc<dyn PeerLinks>,
     disk: Arc<DiskQueue>,
     out: Vec<Output>,
@@ -8285,6 +8299,7 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
             pins.set_active(self.id, true);
         }
         let next_placement_check_at = started.saturating_add(self.gossip.digest_interval());
+        let (drr, priority_admission) = build_staging_queues(&self.shared.cfg);
         let mut part = GroupPart {
             id: self.id,
             shared: self.shared,
@@ -8296,6 +8311,9 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
             open,
             catch_up: None,
             rx: self.rx,
+            drr,
+            priority_admission,
+            staged_subscribes: HashMap::new(),
             links: self.links,
             disk: self.disk,
             out,
@@ -9066,7 +9084,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     continue;
                 };
                 let waiting = !res_clear
-                    || (self.can_accept() && !self.rx.is_empty())
+                    || self.has_intake_work()
                     || self.inbox.has_any()
                     || (self.system.is_some() && shared.system.has_news())
                     || me.fence.has_news()
@@ -9097,7 +9115,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 // sees what was handed to it, or whoever handed it sees that it
                 // sleeps and unparks it.
                 fence(Ordering::SeqCst);
-                let waiting = (self.can_accept() && !self.rx.is_empty())
+                let waiting = self.has_intake_work()
                     || self.inbox.has_any()
                     || (self.system.is_some() && shared.system.has_news())
                     || me.fence.has_news()
@@ -9541,6 +9559,13 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         // observes the closed queue gets `NotLeader` with no leader.
         me.leads.store(false, Ordering::Release);
         me.no_replica.store(true, Ordering::SeqCst);
+        let mut staged_left = Vec::new();
+        self.drain_staged_requests(&mut staged_left);
+        for request in staged_left {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                self.refuse(request, no_replica());
+            }));
+        }
         let mut left = Vec::new();
         self.rx.close(|request| left.push(request));
         let had_left = !left.is_empty();
@@ -9615,12 +9640,20 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 tables.drain_stopped();
             }
             let (mut refused, mut embedded) = (false, 0);
+            let mut staged_left = Vec::new();
+            self.drain_staged_requests(&mut staged_left);
+            for request in staged_left {
+                self.refuse(request, Refusal::new(RefusalCode::Stopped, reason.clone()));
+                refused = true;
+            }
+            let mut pulled = false;
             while let Some(request) = self.rx.pop() {
                 embedded += usize::from(from_embedding(&request));
                 self.refuse(request, Refusal::new(RefusalCode::Stopped, reason.clone()));
                 refused = true;
+                pulled = true;
             }
-            if refused {
+            if pulled {
                 // The embedding program's places come back, and its drops
                 // that wait come in to be refused too.
                 shared.taken_from_queue(self.id, embedded);
@@ -9632,7 +9665,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             me.sleeping.store(PARKED, Ordering::SeqCst);
             // Pairs with the fence in `PartShared::wake`, as in `run`.
             fence(Ordering::SeqCst);
-            if self.rx.is_empty() && !shared.shutdown.load(Ordering::SeqCst) {
+            if !self.has_queued_requests() && !shared.shutdown.load(Ordering::SeqCst) {
                 std::thread::park_timeout(shared.cfg.max_sleep);
             }
             me.sleeping.store(AWAKE, Ordering::SeqCst);
@@ -9673,6 +9706,86 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     /// member then refuses them at once.
     fn can_accept(&self) -> bool {
         self.member.engine().is_none_or(|e| e.can_accept())
+    }
+
+    fn has_queued_requests(&self) -> bool {
+        !self.rx.is_empty()
+            || self.drr.as_ref().is_some_and(|d| !d.is_empty())
+            || self
+                .priority_admission
+                .as_ref()
+                .is_some_and(|pa| !pa.is_empty())
+    }
+
+    fn has_intake_work(&self) -> bool {
+        (self.can_accept() && self.has_queued_requests())
+            || ((self.drr.is_some() || self.priority_admission.is_some()) && !self.rx.is_empty())
+    }
+
+    fn drain_staged_requests(&mut self, left: &mut Vec<Request<A>>) {
+        if let Some(drr) = &mut self.drr {
+            drr.drain_all(|tagged| left.push(tagged.item));
+        }
+        if let Some(pa) = &mut self.priority_admission {
+            pa.drain_all(|request| left.push(request));
+        }
+        for (_, staged) in self.staged_subscribes.drain() {
+            left.extend(staged.ends);
+        }
+    }
+
+    fn take_end(
+        &mut self,
+        request: Request<A>,
+        now: Nanos,
+    ) -> Option<(Request<A>, Option<Token<A>>)> {
+        match &request {
+            Request::Unsubscribe { to, .. } | Request::Drop { to, .. } => {
+                match self.staged_subscribes.get_mut(to) {
+                    Some(staged) => staged.ends.push(request),
+                    None => self.offer_end(request, now),
+                }
+                None
+            }
+            Request::Subscribe { to, .. } => {
+                let to = to.clone();
+                Some((request, Some(to)))
+            }
+            _ => Some((request, None)),
+        }
+    }
+
+    fn staged(&mut self, token: Option<Token<A>>) {
+        if let Some(token) = token {
+            self.staged_subscribes
+                .entry(token)
+                .or_insert_with(|| StagedSubscribe {
+                    subscribes: 0,
+                    ends: Vec::new(),
+                })
+                .subscribes += 1;
+        }
+    }
+
+    fn unstage(&mut self, request: &Request<A>) -> Vec<Request<A>> {
+        let Request::Subscribe { to, .. } = request else {
+            return Vec::new();
+        };
+        let Some(staged) = self.staged_subscribes.get_mut(to) else {
+            return Vec::new();
+        };
+        staged.subscribes -= 1;
+        if staged.subscribes > 0 {
+            return Vec::new();
+        }
+        self.staged_subscribes
+            .remove(to)
+            .map(|staged| staged.ends)
+            .unwrap_or_default()
+    }
+
+    fn offer_end(&mut self, request: Request<A>, now: Nanos) {
+        self.offer(request, now);
     }
 
     /// Gives the member the time, noting first how many requests had been
@@ -9838,20 +9951,131 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         // for drift need not cover the work above (D382).
         let mut now = self.now();
         let (mut taken, mut embedded) = (0, 0);
-        while taken < self.shared.cfg.intake_burst && self.can_accept() {
-            let Some(request) = self.rx.pop() else { break };
-            if self.shared.parts[self.id as usize].taken() > self.sent_by_time {
-                self.read_time();
-                now = self.now();
+        if self.priority_admission.is_some() {
+            let pull_limit = self.shared.cfg.intake_burst.saturating_mul(4).max(64);
+            let mut pulled = 0usize;
+            while pulled < pull_limit {
+                let Some(request) = self.rx.pop() else { break };
+                pulled += 1;
+                embedded += usize::from(from_embedding(&request));
+                let Some((request, subscribe)) = self.take_end(request, now) else {
+                    continue;
+                };
+                let ns = request_namespace(&request);
+                let class = request_admission_class(&request);
+                let admit_res = self
+                    .priority_admission
+                    .as_mut()
+                    .expect("priority_admission checked Some")
+                    .admit_tagged(class, ns, request);
+                match admit_res {
+                    Ok(()) => self.staged(subscribe),
+                    Err(err) => {
+                        let refusal = err.to_refusal(self.shared.cfg.engine.retry_after_ms);
+                        self.refuse(err.into_item(), refusal);
+                        worked = true;
+                    }
+                }
             }
-            embedded += usize::from(from_embedding(&request));
-            self.offer(request, now);
-            taken += 1;
-        }
-        if taken > 0 {
-            // The places of the embedding program's requests come back, once
-            // for the turn.
-            self.shared.taken_from_queue(self.id, embedded);
+            if pulled > 0 {
+                self.shared.taken_from_queue(self.id, embedded);
+            }
+            let can_accept = self.can_accept();
+            if let Some(mut cursor) = begin_priority_admission_tick(
+                self.priority_admission
+                    .as_mut()
+                    .expect("priority_admission checked Some"),
+                self.shared.cfg.intake_burst,
+                can_accept,
+            ) {
+                while taken < self.shared.cfg.intake_burst && self.can_accept() {
+                    let Some((request, _class)) = self
+                        .priority_admission
+                        .as_mut()
+                        .expect("priority_admission checked Some")
+                        .next_for_tick(&mut cursor)
+                    else {
+                        break;
+                    };
+                    let ends = self.unstage(&request);
+                    if self.shared.parts[self.id as usize].taken() > self.sent_by_time {
+                        self.read_time();
+                        now = self.now();
+                    }
+                    self.offer(request, now);
+                    taken += 1;
+                    for end in ends {
+                        self.offer_end(end, now);
+                    }
+                }
+                let _report = self
+                    .priority_admission
+                    .as_mut()
+                    .expect("priority_admission checked Some")
+                    .finish_tick(cursor);
+            }
+            worked |= pulled > 0 || taken > 0;
+        } else if self.drr.is_some() {
+            let pull_limit = self.shared.cfg.intake_burst.saturating_mul(4).max(64);
+            let mut pulled = 0usize;
+            while pulled < pull_limit {
+                let Some(request) = self.rx.pop() else { break };
+                pulled += 1;
+                embedded += usize::from(from_embedding(&request));
+                let Some((request, subscribe)) = self.take_end(request, now) else {
+                    continue;
+                };
+                let ns = request_namespace(&request);
+                let push_res = self
+                    .drr
+                    .as_mut()
+                    .expect("drr checked Some")
+                    .push(TaggedCommand::new(ns, request));
+                match push_res {
+                    Ok(()) => self.staged(subscribe),
+                    Err(err) => {
+                        let refusal = Refusal::overloaded(self.shared.cfg.engine.retry_after_ms);
+                        self.refuse(err.into_item(), refusal);
+                        worked = true;
+                    }
+                }
+            }
+            if pulled > 0 {
+                self.shared.taken_from_queue(self.id, embedded);
+            }
+            while taken < self.shared.cfg.intake_burst && self.can_accept() {
+                let Some(tagged) = self.drr.as_mut().expect("drr checked Some").pop() else {
+                    break;
+                };
+                let request = tagged.item;
+                let ends = self.unstage(&request);
+                if self.shared.parts[self.id as usize].taken() > self.sent_by_time {
+                    self.read_time();
+                    now = self.now();
+                }
+                self.offer(request, now);
+                taken += 1;
+                for end in ends {
+                    self.offer_end(end, now);
+                }
+            }
+            worked |= pulled > 0 || taken > 0;
+        } else {
+            while taken < self.shared.cfg.intake_burst && self.can_accept() {
+                let Some(request) = self.rx.pop() else { break };
+                if self.shared.parts[self.id as usize].taken() > self.sent_by_time {
+                    self.read_time();
+                    now = self.now();
+                }
+                embedded += usize::from(from_embedding(&request));
+                self.offer(request, now);
+                taken += 1;
+            }
+            if taken > 0 {
+                // The places of the embedding program's requests come back, once
+                // for the turn.
+                self.shared.taken_from_queue(self.id, embedded);
+            }
         }
         // The system records written meanwhile go into the batch too.
         let wrote = self.system.is_some() && self.take_system_writes();
@@ -11070,6 +11294,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         // From here on senders are told at the door that the partition
         // stopped, and whoever is in the queue is told so here.
         let mut left = Vec::new();
+        self.drain_staged_requests(&mut left);
         self.rx.close(|request| left.push(request));
         for request in left {
             let refusal = Refusal::new(RefusalCode::Stopped, reason.clone());
@@ -11105,6 +11330,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             .fence
             .close(&shutting_down());
         let mut left = Vec::new();
+        self.drain_staged_requests(&mut left);
         self.rx.close(|request| left.push(request));
         // Each under a guard of its own: a request that cannot be answered
         // does not take the answers of the rest with it. What failed is
@@ -15726,6 +15952,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                         let last_committed_boundaries = replica.committed_boundaries();
                         let next_placement_check_at =
                             started.saturating_add(gossip_digest_interval);
+                        let (drr, priority_admission) = build_staging_queues(&shared.cfg);
                         let part = GroupPart {
                             id: partition,
                             shared,
@@ -15737,6 +15964,9 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                             open: open_for_part,
                             catch_up: None,
                             rx,
+                            drr,
+                            priority_admission,
+                            staged_subscribes: HashMap::new(),
                             links: links_for_part,
                             disk,
                             out,
@@ -16551,6 +16781,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 }
                 let last_commit = u.replica.commit();
                 let last_committed_boundaries = u.replica.committed_boundaries();
+                let (drr, priority_admission) = build_staging_queues(&shared.cfg);
                 let part = GroupPart {
                     id,
                     shared: shared.clone(),
@@ -16562,6 +16793,9 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                     open: u.open,
                     catch_up: None,
                     rx: u.rx,
+                    drr,
+                    priority_admission,
+                    staged_subscribes: HashMap::new(),
                     links: links.clone(),
                     disk,
                     out: u.out,
