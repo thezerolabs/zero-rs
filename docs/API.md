@@ -9,10 +9,10 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Metric | Count |
 |---|---:|
 | Published crates | 32 |
-| Externally visible public items | 3067 |
+| Externally visible public items | 3068 |
 | Public `enum` types | 376 |
-| Public `struct` types with public fields | 637 |
-| Decisions — `non_exhaustive` (enums & public-field structs) | 161 |
+| Public `struct` types with public fields | 638 |
+| Decisions — `non_exhaustive` (enums & public-field structs) | 162 |
 | Decisions — `private-constructor` (public-field structs) | 6 |
 | Decisions — `frozen` (enums & public-field structs) | 846 |
 | Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 440 |
@@ -412,7 +412,7 @@ Source root: `crates/cluster/src/lib.rs` (149 public items).
 | `MembersInfo` | struct | frozen | fixed value struct (11 pub fields) |
 | `MemoryAcks` | enum | frozen | fixed enum (2 variants) |
 | `MemoryQuorum` | enum | frozen | fixed enum (2 variants) |
-| `MemoryStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (13 pub fields) |
+| `MemoryStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (16 pub fields) |
 | `Message` | struct | non_exhaustive | `#[non_exhaustive]` struct (7 pub fields) |
 | `MovedOrFrozen` | struct | frozen | fixed value struct (3 pub fields) |
 | `NO_NODE` | const | — | constant |
@@ -1383,17 +1383,18 @@ Source root: `protocols/mqtt/src/lib.rs` (24 public items).
 
 ## `zero-rs-runtime`
 
-Source root: `crates/runtime/src/lib.rs` (383 public items).
+Source root: `crates/runtime/src/lib.rs` (384 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
 | `ARCHIVE_CAUSE` | const | — | constant |
+| `AcceptLossResult` | struct | non_exhaustive | `#[non_exhaustive]` struct (5 pub fields) |
 | `ActiveMembers` | struct | frozen | fixed value struct (14 pub fields) |
-| `AdminCommand` | enum | frozen | fixed enum (10 variants) |
+| `AdminCommand` | enum | frozen | fixed enum (11 variants) |
 | `AdminCommandStatus` | enum | frozen | fixed enum (5 variants) |
 | `AdminHandle` | struct | opaque | opaque struct (private fields) |
 | `AdminNodeSnapshot` | struct | frozen | fixed value struct (3 pub fields) |
-| `AdminOutcome` | enum | frozen | fixed enum (10 variants) |
+| `AdminOutcome` | enum | frozen | fixed enum (11 variants) |
 | `AdminQueueError` | enum | frozen | error enum (2 variants) |
 | `AdmissionClass` | enum | frozen | fixed enum (2 variants) |
 | `AdmissionShedError` | struct | frozen | fixed value struct (3 pub fields) |
@@ -1459,11 +1460,11 @@ Source root: `crates/runtime/src/lib.rs` (383 public items).
 | `GossipOutbound` | struct | frozen | fixed value struct (2 pub fields) |
 | `GossipStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (22 pub fields) |
 | `GroupConfig` | struct | private-constructor | constructor-built (23 pub fields, 5 private fields) |
-| `GroupStats` | struct | frozen | stats/report struct (2 pub fields); read via field access |
+| `GroupStats` | struct | frozen | stats/report struct (5 pub fields); read via field access |
 | `GroupTimeNote` | struct | frozen | fixed value struct (4 pub fields) |
 | `HandOffs` | struct | frozen | fixed value struct (15 pub fields) |
 | `Handle` | struct | opaque | opaque struct (private fields) |
-| `Health` | struct | non_exhaustive | `#[non_exhaustive]` struct (42 pub fields) |
+| `Health` | struct | non_exhaustive | `#[non_exhaustive]` struct (46 pub fields) |
 | `IDLE_POLL_EVERY` | const | — | constant |
 | `Inbound` | trait | — | trait (1 required, 4 default) |
 | `IngressCapConfig` | struct | frozen | config/options struct (2 pub fields); construct via `Default`/`new` |

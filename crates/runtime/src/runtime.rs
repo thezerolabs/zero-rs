@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use zr_base::{CachePadded, DrrConfig, Histogram, Latency, SmallBytes, mpsc};
-use zr_cluster::{MemoryStats, ReadOnlyFence};
+use zr_cluster::{IncarnationChange, MemoryStats, ReadOnlyFence};
 use zr_core::{
     App, BlobRef, BlobStore, CodecError, EraseKeyStore, Hooks, IdemDeriver, IdemKey, LogAnchor,
     LogError, LogHalt, LogReader, LogReaderFactory, Lsn, OpenCut, PartitionId, PartitionRule,
@@ -3262,6 +3262,19 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
         .iter()
         .flat_map(|part| part.follower_lag_snapshot(now))
         .collect();
+    let mut incarnation_changes = 0u64;
+    let mut incarnation_changes_auto = 0u64;
+    let mut incarnation_changes_operator = 0u64;
+    let mut last_incarnation_changes = Vec::new();
+    for part in shared.parts.iter() {
+        if let Some(inbox) = part.group.get() {
+            let (tot, auto, op, recent) = inbox.incarnation_health();
+            incarnation_changes = incarnation_changes.saturating_add(tot);
+            incarnation_changes_auto = incarnation_changes_auto.saturating_add(auto);
+            incarnation_changes_operator = incarnation_changes_operator.saturating_add(op);
+            last_incarnation_changes.extend(recent);
+        }
+    }
     Health {
         partitions: shared.parts.len() as u32,
         stopped,
@@ -3322,6 +3335,10 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
             .storage_watermark
             .as_ref()
             .map_or(0, |wm| wm.reclaimed_bytes_total()),
+        incarnation_changes,
+        incarnation_changes_auto,
+        incarnation_changes_operator,
+        last_incarnation_changes,
     }
 }
 
@@ -3599,6 +3616,19 @@ pub struct Health {
     /// Cumulative on-disk bytes reclaimed by storage watermark cached-blob
     /// eviction passes.
     pub storage_watermark_reclaimed_bytes: u64,
+    /// Cumulative incarnation changes decided by group replicas on this node
+    /// as view-change collector since start. Does not affect [`Health::is_ok`].
+    pub incarnation_changes: u64,
+    /// Cumulative incarnation changes decided automatically on this node since
+    /// start. Does not affect [`Health::is_ok`].
+    pub incarnation_changes_auto: u64,
+    /// Cumulative incarnation changes decided under the operator's `accept_loss`
+    /// quorum on this node since start. Does not affect [`Health::is_ok`].
+    pub incarnation_changes_operator: u64,
+    /// Latest incarnation changes decided on this node since start (oldest
+    /// first, up to 16 per partition), recording cause, boundary, and view.
+    /// Does not affect [`Health::is_ok`].
+    pub last_incarnation_changes: Vec<IncarnationChange>,
 }
 
 impl Health {

@@ -21,7 +21,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -34,13 +34,15 @@ use bytes::Bytes;
 use zero_rs_client::{GroupClient, MAX_HOPS, Reply};
 use zr_core::placement::{Lists, Marks, plan, ring};
 use zr_core::{
-    Committed, IdemKey, Lsn, PartitionId, Partitioner, Projection, RefusalCode, RoutingSeed, Sink,
-    SinkError, SinkEvent, SinkMode, StoreError, Timestamp, ViewBatch, ViewStore,
+    Committed, IdemKey, Lsn, Nanos, PartitionId, Partitioner, Projection, Promise, RefusalCode,
+    RoutingSeed, Sink, SinkError, SinkEvent, SinkMode, StoreError, Timestamp, ViewBatch, ViewStore,
 };
+use zr_io::{Clock, Dir, DirLock, Faults, File, IoBuf, Pending, SimClock, SimDisk};
 use zr_runtime::{
-    ActiveMembers, AddressUse, Call, DirStorage, GossipConfig, GroupConfig, Inbound, LinkConfig,
-    Member, MemberAddress, MemberRole, Members, MembershipError, Outcome, PartitionSlotState,
-    PeerLinks, ReplicaConfig, Role, Runtime, TcpLinks, TransferError,
+    ActiveMembers, AddressUse, Call, DirStorage, GossipConfig, GroupConfig, Inbound,
+    IncarnationCause, LinkConfig, Member, MemberAddress, MemberRole, Members, MembershipError,
+    MemoryAcks, MemoryQuorum, OnLoss, Origin, Outcome, PartitionSlotState, PeerLinks,
+    ReplicaConfig, Role, Runtime, RuntimeConfig, TcpLinks, TransferError,
 };
 use zr_server::{AdminToken, Protocol, Server};
 use zr_testkit::ledger::{Answer, Balance, Command as LedgerCommand, Fact, Ledger, Query};
@@ -1899,6 +1901,633 @@ fn live_zr_ctl_move_rebuilds_skipped_view_waits_for_sinks_and_verifies_members_c
         srv.shutdown();
     }
     for rt in runtimes {
+        rt.shutdown();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: Automatic and operator incarnation changes surface in `Health`,
+// `GroupStats`, `/healthz`, `/metrics`, `zr-ctl health`, `zr-ctl stats`, and
+// `zr-ctl accept-loss` (`POST /admin/accept-loss`).
+// ---------------------------------------------------------------------------
+
+struct StepWallClock {
+    started: Instant,
+    wall_ns: AtomicU64,
+}
+
+impl StepWallClock {
+    fn new(wall_ns: u64) -> Arc<Self> {
+        Arc::new(Self {
+            started: Instant::now(),
+            wall_ns: AtomicU64::new(wall_ns),
+        })
+    }
+
+    fn set_wall_ns(&self, wall_ns: u64) {
+        self.wall_ns.store(wall_ns, Ordering::Release);
+    }
+}
+
+impl Clock for StepWallClock {
+    fn now(&self) -> Nanos {
+        self.started.elapsed().as_nanos().min(u64::MAX as u128) as u64
+    }
+
+    fn wall(&self) -> Timestamp {
+        Timestamp(self.wall_ns.load(Ordering::Acquire))
+    }
+}
+
+struct CutGate {
+    cut: AtomicBool,
+}
+
+impl CutGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            cut: AtomicBool::new(false),
+        })
+    }
+
+    fn cut(&self) {
+        self.cut.store(true, Ordering::Release);
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if self.cut.load(Ordering::Acquire) {
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "simulated power cut",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct CutGateDir {
+    inner: Arc<dyn Dir>,
+    gate: Arc<CutGate>,
+}
+
+impl CutGateDir {
+    fn over(inner: Arc<dyn Dir>, gate: &Arc<CutGate>) -> Arc<dyn Dir> {
+        Arc::new(Self {
+            inner,
+            gate: gate.clone(),
+        })
+    }
+
+    fn file(&self, inner: Box<dyn File>) -> Box<dyn File> {
+        Box::new(CutGateFile {
+            inner,
+            gate: self.gate.clone(),
+        })
+    }
+}
+
+impl Dir for CutGateDir {
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.inner.list()
+    }
+
+    fn exists(&self, name: &str) -> io::Result<bool> {
+        self.inner.exists(name)
+    }
+
+    fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+        Ok(self.file(self.inner.open(name)?))
+    }
+
+    fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+        self.gate.check()?;
+        Ok(self.file(self.inner.create(name)?))
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.gate.check()?;
+        self.inner.remove(name)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.gate.check()?;
+        self.inner.rename(from, to)
+    }
+
+    fn link_into(&self, name: &str, subdir: &str, to: &str) -> io::Result<()> {
+        self.gate.check()?;
+        self.inner.link_into(name, subdir, to)
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        self.gate.check()?;
+        self.inner.sync()
+    }
+
+    fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+        Ok(CutGateDir::over(self.inner.subdir(name)?, &self.gate))
+    }
+
+    fn open_subdir(&self, name: &str) -> io::Result<Option<Arc<dyn Dir>>> {
+        Ok(self
+            .inner
+            .open_subdir(name)?
+            .map(|dir| CutGateDir::over(dir, &self.gate)))
+    }
+
+    fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+        self.inner.begin_prepare(name, len)
+    }
+
+    fn lock(&self, name: &str) -> io::Result<Option<DirLock>> {
+        self.inner.lock(name)
+    }
+
+    fn lock_anywhere(&self, name: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+        self.inner.lock_anywhere(name)
+    }
+
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
+}
+
+struct CutGateFile {
+    inner: Box<dyn File>,
+    gate: Arc<CutGate>,
+}
+
+impl File for CutGateFile {
+    fn len(&self) -> io::Result<u64> {
+        self.inner.len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read_at(offset, buf)
+    }
+
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.gate.check()?;
+        self.inner.write_at(offset, data)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.gate.check()?;
+        self.inner.sync()
+    }
+
+    fn set_len(&mut self, len: u64) -> io::Result<()> {
+        self.gate.check()?;
+        self.inner.set_len(len)
+    }
+
+    fn begin_write_sync(&mut self, offset: u64, buf: IoBuf) -> io::Result<()> {
+        self.gate.check()?;
+        self.inner.begin_write_sync(offset, buf)
+    }
+
+    fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
+        self.inner.poll_write_sync()
+    }
+
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
+}
+
+enum MemNetSlot {
+    Waiting(VecDeque<(u16, Bytes)>),
+    Running(Arc<dyn Inbound>),
+    Stopped,
+}
+
+struct MemNet {
+    slots: Mutex<Vec<MemNetSlot>>,
+}
+
+impl MemNet {
+    fn new(n: usize) -> Arc<Self> {
+        Arc::new(Self {
+            slots: Mutex::new(
+                (0..n)
+                    .map(|_| MemNetSlot::Waiting(VecDeque::new()))
+                    .collect(),
+            ),
+        })
+    }
+
+    fn links(self: &Arc<Self>, me: u16) -> Arc<dyn PeerLinks> {
+        Arc::new(MemNetLinks {
+            me,
+            net: self.clone(),
+        })
+    }
+}
+
+struct MemNetLinks {
+    me: u16,
+    net: Arc<MemNet>,
+}
+
+impl PeerLinks for MemNetLinks {
+    fn start(&self, inbound: Arc<dyn Inbound>) -> io::Result<()> {
+        let waiting = {
+            let mut slots = self.net.slots.lock().unwrap_or_else(|e| e.into_inner());
+            let slot = &mut slots[usize::from(self.me)];
+            let MemNetSlot::Waiting(waiting) =
+                std::mem::replace(slot, MemNetSlot::Running(inbound.clone()))
+            else {
+                return Err(io::Error::other("started twice"));
+            };
+            waiting
+        };
+        for (version, message) in waiting {
+            inbound.deliver(version, message);
+        }
+        Ok(())
+    }
+
+    fn cluster(&self, _cluster_id: u64) -> Result<(), u64> {
+        Ok(())
+    }
+
+    fn send(&self, to: u16, version: u16, message: Bytes) -> bool {
+        let inbound = {
+            let mut slots = self.net.slots.lock().unwrap_or_else(|e| e.into_inner());
+            match slots.get_mut(usize::from(to)) {
+                Some(MemNetSlot::Running(inbound)) => inbound.clone(),
+                Some(MemNetSlot::Waiting(waiting)) if waiting.len() < 4096 => {
+                    waiting.push_back((version, message));
+                    return true;
+                }
+                _ => return false,
+            }
+        };
+        inbound.deliver(version, message);
+        true
+    }
+
+    fn stop(&self) {
+        let mut slots = self.net.slots.lock().unwrap_or_else(|e| e.into_inner());
+        slots[usize::from(self.me)] = MemNetSlot::Stopped;
+    }
+}
+
+fn fast_incarnation_tuning(c: &mut ReplicaConfig) {
+    c.heartbeat = 20 * MS;
+    c.election_timeout = 200 * MS;
+    c.request_timeout = 40 * MS;
+}
+
+fn warm_memory_exposure(nodes: &[Runtime<Ledger>], want_incarnation: u32) {
+    let deposit_once = |nodes: &[Runtime<Ledger>]| -> Option<usize> {
+        for (idx, rt) in nodes.iter().enumerate() {
+            if let Ok(Outcome::Accepted { .. }) = rt
+                .handle()
+                .command_with(
+                    Origin::key("alice"),
+                    None,
+                    LedgerCommand::Deposit(1),
+                    Some(Promise::Replicated),
+                )
+                .wait_timeout(Duration::from_secs(2))
+            {
+                return Some(idx);
+            }
+        }
+        None
+    };
+
+    wait_for("leader elected and memory exposure durably armed", || {
+        let all_exposed = nodes.iter().all(|n| {
+            n.memory_stats(0).is_some_and(|s| {
+                s.active && s.incarnation == want_incarnation && s.exposed && s.q_rec == 3
+            })
+        });
+        if !all_exposed {
+            let _ = deposit_once(nodes);
+        }
+        nodes.iter().all(|n| {
+            n.memory_stats(0).is_some_and(|s| {
+                s.active
+                    && s.incarnation == want_incarnation
+                    && s.exposed
+                    && s.q_rec == 3
+                    && s.commit >= Lsn(1)
+                    && s.commit == s.commit_mem
+                    && s.unsynced_batches == 0
+            })
+        })
+    });
+}
+
+#[test]
+fn incarnation_changes_and_accept_loss_surface_in_health_stats_and_zr_ctl() {
+    let folder = Folder::new("incarnation-accept-loss");
+    let token_file = folder.write_token();
+    let t1 = 1_700_000_000_000_000_000u64;
+    let clock = StepWallClock::new(t1);
+    let disks: Vec<SimDisk> = (0..3)
+        .map(|i| {
+            let d = SimDisk::new(900 + i, SimClock::new(0));
+            d.set_faults(Faults {
+                latency: (0, 0),
+                ..Faults::default()
+            });
+            d
+        })
+        .collect();
+
+    let start_server = |rt: &Runtime<Ledger>| -> (Server, String) {
+        let srv = Server::builder(rt)
+            .listen_with_admin(Protocol::Http, local_v4())
+            .configure(|c| {
+                c.edges = 1;
+                c.max_connections = TEST_MAX_CONNECTIONS;
+                c.metrics_listeners.push(0);
+            })
+            .admin_token(admin_token())
+            .start()
+            .unwrap();
+        let addr = srv.addr(Protocol::Http).unwrap().to_string();
+        (srv, addr)
+    };
+
+    // Phase 1: Form 3-node `MemoryAcks::On` group, arm superblock exposure, and
+    // simulate a whole-group power cut before clean shutdown can clear exposure.
+    let cut1 = CutGate::new();
+    let net1 = MemNet::new(3);
+    let nodes1: Vec<Runtime<Ledger>> = (0..3u16)
+        .map(|me| {
+            let mut gcfg = GroupConfig::new(88, me, 3, SEED);
+            gcfg.new_group = true;
+            gcfg.tune = fast_incarnation_tuning;
+            gcfg.memory_acks = MemoryAcks::with_defaults(MemoryQuorum::All);
+            gcfg.on_loss = OnLoss::Automatic;
+            gcfg.incarnation_auto_window_ms = 60_000;
+            Runtime::builder(Ledger)
+                .partitions(1)
+                .clock(clock.clone())
+                .configure(|c: &mut RuntimeConfig| {
+                    c.shutdown_grace = Duration::from_millis(80);
+                })
+                .storage(DirStorage::new(CutGateDir::over(
+                    disks[usize::from(me)].dir("node"),
+                    &cut1,
+                )))
+                .group(gcfg, net1.links(me))
+                .start()
+                .unwrap()
+        })
+        .collect();
+
+    warm_memory_exposure(&nodes1, 0);
+    cut1.cut();
+    for rt in nodes1 {
+        rt.shutdown();
+    }
+    for disk in &disks {
+        disk.crash();
+    }
+
+    // Phase 2: Advance wall clock past `incarnation_auto_window_ms` (120 s > 60 s)
+    // and restart all 3 nodes so an automatic incarnation change (incarnation 1)
+    // is decided.
+    clock.set_wall_ns(t1 + 120_000_000_000);
+    let cut2 = CutGate::new();
+    let net2 = MemNet::new(3);
+    let nodes2: Vec<Runtime<Ledger>> = (0..3u16)
+        .map(|me| {
+            let mut gcfg = GroupConfig::new(88, me, 3, SEED);
+            gcfg.new_group = false;
+            gcfg.tune = fast_incarnation_tuning;
+            gcfg.memory_acks = MemoryAcks::with_defaults(MemoryQuorum::All);
+            gcfg.on_loss = OnLoss::Automatic;
+            gcfg.incarnation_auto_window_ms = 60_000;
+            Runtime::builder(Ledger)
+                .partitions(1)
+                .clock(clock.clone())
+                .configure(|c: &mut RuntimeConfig| {
+                    c.shutdown_grace = Duration::from_millis(80);
+                })
+                .storage(DirStorage::new(CutGateDir::over(
+                    disks[usize::from(me)].dir("node"),
+                    &cut2,
+                )))
+                .group(gcfg, net2.links(me))
+                .start()
+                .unwrap()
+        })
+        .collect();
+    let mut servers2 = Vec::with_capacity(3);
+    let mut admins2 = Vec::with_capacity(3);
+    for rt in &nodes2 {
+        let (srv, addr) = start_server(rt);
+        servers2.push(srv);
+        admins2.push(addr);
+    }
+
+    wait_for(
+        "automatic incarnation 1 committed across all 3 nodes",
+        || {
+            nodes2.iter().all(|n| {
+                n.memory_stats(0)
+                    .is_some_and(|s| s.incarnation == 1 && !s.lost_memory)
+            }) && nodes2.iter().any(|n| n.health().incarnation_changes == 1)
+        },
+    );
+
+    let auto_idx = nodes2
+        .iter()
+        .position(|n| n.health().incarnation_changes == 1)
+        .expect("collector node recorded automatic incarnation 1");
+    let h_auto = nodes2[auto_idx].health();
+    assert_eq!(h_auto.incarnation_changes, 1);
+    assert_eq!(h_auto.incarnation_changes_auto, 1);
+    assert_eq!(h_auto.incarnation_changes_operator, 0);
+    assert_eq!(h_auto.last_incarnation_changes.len(), 1);
+    assert_eq!(h_auto.last_incarnation_changes[0].incarnation, 1);
+    assert_eq!(
+        h_auto.last_incarnation_changes[0].cause,
+        IncarnationCause::Automatic
+    );
+
+    let gs_auto = nodes2[auto_idx]
+        .handle()
+        .stats_snapshot(0)
+        .unwrap()
+        .group
+        .expect("group stats present");
+    assert_eq!(gs_auto.incarnation_changes, 1);
+    assert_eq!(gs_auto.incarnation_changes_auto, 1);
+    assert_eq!(gs_auto.incarnation_changes_operator, 0);
+
+    let (health_text_auto, _) = ok_ctl(&["--addr", &admins2[auto_idx], "health"]);
+    assert!(
+        health_text_auto.contains("incarnation changes decided: 1 (automatic: 1, operator: 0)"),
+        "expected summary in zr-ctl health:\n{health_text_auto}"
+    );
+    assert!(
+        health_text_auto.contains("entered incarnation 1")
+            && health_text_auto.contains("cause: automatic")
+            && health_text_auto.contains("may be lost"),
+        "expected detail line in zr-ctl health:\n{health_text_auto}"
+    );
+
+    let (health_json_auto, _) = ok_ctl(&["--addr", &admins2[auto_idx], "--json", "health"]);
+    assert!(
+        health_json_auto.contains("\"incarnation_changes\":1")
+            && health_json_auto.contains("\"incarnation_changes_auto\":1")
+            && health_json_auto.contains("\"incarnation_changes_operator\":0")
+            && health_json_auto.contains("\"cause\":\"automatic\""),
+        "unexpected zr-ctl --json health:\n{health_json_auto}"
+    );
+
+    let has_stat_row = |text: &str, name: &str, val: &str| {
+        text.lines()
+            .any(|l| l.split_whitespace().collect::<Vec<_>>() == [name, val])
+    };
+    let (stats_text_auto, _) = ok_ctl(&["--addr", &admins2[auto_idx], "stats"]);
+    assert!(
+        has_stat_row(&stats_text_auto, "incarnation_changes", "1")
+            && has_stat_row(&stats_text_auto, "incarnation_changes_auto", "1")
+            && has_stat_row(&stats_text_auto, "incarnation_changes_operator", "0"),
+        "expected incarnation counters in zr-ctl stats:\n{stats_text_auto}"
+    );
+
+    // Re-expose in incarnation 1 and simulate a second whole-group power cut
+    // only 10 s later (inside `incarnation_auto_window_ms = 60_000`).
+    warm_memory_exposure(&nodes2, 1);
+    cut2.cut();
+    for srv in servers2 {
+        srv.shutdown();
+    }
+    for rt in nodes2 {
+        rt.shutdown();
+    }
+    for disk in &disks {
+        disk.crash();
+    }
+
+    // Phase 3: Restart all 3 nodes inside `incarnation_auto_window_ms` so the
+    // group waits for an operator `accept-loss` quorum, then waive via
+    // `zr-ctl accept-loss 0` (`POST /admin/accept-loss`).
+    clock.set_wall_ns(t1 + 130_000_000_000);
+    let net3 = MemNet::new(3);
+    let nodes3: Vec<Runtime<Ledger>> = (0..3u16)
+        .map(|me| {
+            let mut gcfg = GroupConfig::new(88, me, 3, SEED);
+            gcfg.new_group = false;
+            gcfg.tune = fast_incarnation_tuning;
+            gcfg.memory_acks = MemoryAcks::with_defaults(MemoryQuorum::All);
+            gcfg.on_loss = OnLoss::Automatic;
+            gcfg.incarnation_auto_window_ms = 60_000;
+            Runtime::builder(Ledger)
+                .partitions(1)
+                .clock(clock.clone())
+                .configure(|c: &mut RuntimeConfig| {
+                    c.shutdown_grace = Duration::from_millis(80);
+                })
+                .storage(DirStorage::new(disks[usize::from(me)].dir("node")))
+                .group(gcfg, net3.links(me))
+                .start()
+                .unwrap()
+        })
+        .collect();
+    let mut servers3 = Vec::with_capacity(3);
+    let mut admins3 = Vec::with_capacity(3);
+    for rt in &nodes3 {
+        let (srv, addr) = start_server(rt);
+        servers3.push(srv);
+        admins3.push(addr);
+    }
+
+    // Wait past `4 * election_timeout` (`4 * 200 ms = 800 ms`) while confirming
+    // automatic recovery stayed blocked inside the 60 s window.
+    std::thread::sleep(Duration::from_millis(1_100));
+    assert!(
+        nodes3
+            .iter()
+            .all(|n| n.memory_stats(0).is_some_and(|s| s.incarnation == 1)),
+        "second automatic incarnation must remain blocked inside incarnation_auto_window_ms"
+    );
+
+    let (accept_out, _) = ok_ctl(&[
+        "--addr",
+        &admins3[0],
+        "--peer-admin",
+        &admins3[1],
+        "--token-file",
+        &token_file,
+        "accept-loss",
+        "0",
+    ]);
+    assert!(
+        accept_out.contains("accept-loss: partition 0 waived on 2 node(s)")
+            && accept_out.contains("durable_head=")
+            && accept_out.contains("may be lost"),
+        "unexpected zr-ctl accept-loss output:\n{accept_out}"
+    );
+
+    wait_for(
+        "operator incarnation 2 committed across all 3 nodes",
+        || {
+            nodes3.iter().all(|n| {
+                n.memory_stats(0)
+                    .is_some_and(|s| s.incarnation == 2 && !s.lost_memory)
+            }) && nodes3
+                .iter()
+                .any(|n| n.health().incarnation_changes_operator == 1)
+        },
+    );
+
+    let op_idx = nodes3
+        .iter()
+        .position(|n| n.health().incarnation_changes_operator == 1)
+        .expect("collector node recorded operator incarnation 2");
+    let h_op = nodes3[op_idx].health();
+    assert_eq!(h_op.incarnation_changes, 1);
+    assert_eq!(h_op.incarnation_changes_auto, 0);
+    assert_eq!(h_op.incarnation_changes_operator, 1);
+    assert_eq!(h_op.last_incarnation_changes.len(), 1);
+    assert_eq!(h_op.last_incarnation_changes[0].incarnation, 2);
+    assert_eq!(
+        h_op.last_incarnation_changes[0].cause,
+        IncarnationCause::Operator
+    );
+
+    let gs_op = nodes3[op_idx]
+        .handle()
+        .stats_snapshot(0)
+        .unwrap()
+        .group
+        .expect("group stats present");
+    assert_eq!(gs_op.incarnation_changes, 1);
+    assert_eq!(gs_op.incarnation_changes_auto, 0);
+    assert_eq!(gs_op.incarnation_changes_operator, 1);
+
+    let (health_text_op, _) = ok_ctl(&["--addr", &admins3[op_idx], "health"]);
+    assert!(
+        health_text_op.contains("incarnation changes decided: 1 (automatic: 0, operator: 1)")
+            && health_text_op.contains("entered incarnation 2")
+            && health_text_op.contains("cause: operator")
+            && health_text_op.contains("may be lost"),
+        "expected operator incarnation in zr-ctl health:\n{health_text_op}"
+    );
+
+    let (stats_text_op, _) = ok_ctl(&["--addr", &admins3[op_idx], "stats"]);
+    assert!(
+        has_stat_row(&stats_text_op, "incarnation_changes", "1")
+            && has_stat_row(&stats_text_op, "incarnation_changes_auto", "0")
+            && has_stat_row(&stats_text_op, "incarnation_changes_operator", "1"),
+        "expected operator incarnation counters in zr-ctl stats:\n{stats_text_op}"
+    );
+
+    for srv in servers3 {
+        srv.shutdown();
+    }
+    for rt in nodes3 {
         rt.shutdown();
     }
 }

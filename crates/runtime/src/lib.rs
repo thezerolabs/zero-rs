@@ -195,10 +195,10 @@ pub mod view_tools;
 mod watch;
 
 pub use admin::{
-    ActiveMembers, AdminCommand, AdminCommandStatus, AdminHandle, AdminNodeSnapshot, AdminOutcome,
-    AdminQueueError, ExpectedChange, ForgetResult, JoinResult, KEPT_ADMIN_OUTCOMES, LearnerMove,
-    LearnerMoveInfo, MAX_ADMIN_QUEUE, MembershipError, NewGroupResult, NodePartitionRole,
-    PartitionMembers, PartitionSlotState, RebuildViewResult,
+    AcceptLossResult, ActiveMembers, AdminCommand, AdminCommandStatus, AdminHandle,
+    AdminNodeSnapshot, AdminOutcome, AdminQueueError, ExpectedChange, ForgetResult, JoinResult,
+    KEPT_ADMIN_OUTCOMES, LearnerMove, LearnerMoveInfo, MAX_ADMIN_QUEUE, MembershipError,
+    NewGroupResult, NodePartitionRole, PartitionMembers, PartitionSlotState, RebuildViewResult,
 };
 pub use archive::{
     ARCHIVE_CAUSE, ArchiveConfig, ArchiveFollowerConfig, ArchiveFollowerHealth,

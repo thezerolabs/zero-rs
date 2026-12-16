@@ -585,6 +585,28 @@ const PARTITION: &[Family<PartitionStats>] = &[
         help: "Microseconds the partition's log paused before it made a refused submission again.",
         value: |p| u64::try_from(p.resubmit_pause.as_micros()).unwrap_or(u64::MAX),
     },
+    Family {
+        name: "zr_partition_incarnation_changes_total",
+        kind: COUNTER,
+        help: "Incarnation changes decided by this partition's replica as view-change collector.",
+        value: |p| p.group.as_ref().map_or(0, |g| g.incarnation_changes),
+    },
+    Family {
+        name: "zr_partition_incarnation_changes_auto_total",
+        kind: COUNTER,
+        help: "Incarnation changes decided automatically by this partition's replica.",
+        value: |p| p.group.as_ref().map_or(0, |g| g.incarnation_changes_auto),
+    },
+    Family {
+        name: "zr_partition_incarnation_changes_operator_total",
+        kind: COUNTER,
+        help: "Incarnation changes decided under the operator accept_loss quorum by this partition's replica.",
+        value: |p| {
+            p.group
+                .as_ref()
+                .map_or(0, |g| g.incarnation_changes_operator)
+        },
+    },
 ];
 
 /// A reason the gateway refuses, as `zr_gateway_refused_total` labels it,
@@ -961,7 +983,7 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use zr_core::Lsn;
-    use zr_runtime::EngineStats;
+    use zr_runtime::{EngineStats, GroupStats};
 
     /// The value of the one sample with this name and these labels.
     fn sample(text: &str, series: &str) -> u64 {
@@ -1020,7 +1042,12 @@ mod tests {
             queued: base as usize + 20,
             queue_capacity: base as usize + 21,
             queue_refused: base + 22,
-            group: None,
+            group: Some(Box::new(GroupStats {
+                incarnation_changes: base + 42,
+                incarnation_changes_auto: base + 43,
+                incarnation_changes_operator: base + 44,
+                ..GroupStats::default()
+            })),
             scrub_passes: base + 25,
             scrub_bytes: base + 26,
             scrub_damage: base + 27,
@@ -1134,6 +1161,9 @@ mod tests {
             ("zr_partition_stalls_total", 28),
             ("zr_partition_resubmits_total", 29),
             ("zr_partition_resubmit_pause_microseconds_total", 30),
+            ("zr_partition_incarnation_changes_total", 42),
+            ("zr_partition_incarnation_changes_auto_total", 43),
+            ("zr_partition_incarnation_changes_operator_total", 44),
         ];
         assert_eq!(expected.len() + 1, PARTITION.len());
         for (name, value) in expected {

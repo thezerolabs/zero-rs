@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use zr_base::Latency;
 use zr_gateway::{ConnInfo, Reply};
 use zr_http::{HttpBinding, HttpRequest, HttpResponse, State, Step};
-use zr_runtime::{Health, StorageWatermarkLevel};
+use zr_runtime::{Health, IncarnationCause, StorageWatermarkLevel};
 use zr_web::error::json_string;
 
 /// What one edge thread says of itself. The edge writes it when it changes,
@@ -320,6 +320,38 @@ pub(crate) fn health_json(health: &Health, server: &ServerHealth) -> String {
         out.push_str(&health.storage_watermark_reclaimed_bytes.to_string());
         out.push('}');
     }
+    out.push_str(",\"incarnation_changes\":");
+    out.push_str(&health.incarnation_changes.to_string());
+    out.push_str(",\"incarnation_changes_auto\":");
+    out.push_str(&health.incarnation_changes_auto.to_string());
+    out.push_str(",\"incarnation_changes_operator\":");
+    out.push_str(&health.incarnation_changes_operator.to_string());
+    out.push_str(",\"last_incarnation_changes\":[");
+    for (i, change) in health.last_incarnation_changes.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let cause = match change.cause {
+            IncarnationCause::Automatic => "automatic",
+            IncarnationCause::Operator => "operator",
+        };
+        out.push_str("{\"partition\":");
+        out.push_str(&change.partition.to_string());
+        out.push_str(",\"view\":");
+        out.push_str(&change.view.to_string());
+        out.push_str(",\"incarnation\":");
+        out.push_str(&change.incarnation.to_string());
+        out.push_str(",\"boundary\":");
+        out.push_str(&change.boundary.0.to_string());
+        out.push_str(",\"boundary_hash\":");
+        out.push_str(&change.boundary_hash.to_string());
+        out.push_str(",\"decided_at\":");
+        out.push_str(&change.decided_at.to_string());
+        out.push_str(",\"cause\":\"");
+        out.push_str(cause);
+        out.push_str("\"}");
+    }
+    out.push(']');
     out.push_str(",\"edges\":");
     out.push_str(&server.edges.to_string());
     out.push_str(",\"udp\":[");
@@ -440,7 +472,9 @@ mod tests {
         assert!(body.starts_with("{\"status\":\"ok\","), "{body}");
         assert!(
             body.contains(
-                ",\"blobs\":0},\"log_cut\":[],\"storage_not_local\":null,\"peers_refused\":2,\"edges\":1,"
+                ",\"blobs\":0},\"log_cut\":[],\"storage_not_local\":null,\"peers_refused\":2,\
+                 \"incarnation_changes\":0,\"incarnation_changes_auto\":0,\
+                 \"incarnation_changes_operator\":0,\"last_incarnation_changes\":[],\"edges\":1,"
             ),
             "{body}"
         );
@@ -548,7 +582,9 @@ mod tests {
         assert!(body.starts_with("{\"status\":\"ok\","), "{body}");
         assert!(
             body.contains(
-                ",\"scrub\":{\"log\":[],\"blobs\":0},\"log_cut\":[],\"storage_not_local\":\"fuse\",\"peers_refused\":0,\"edges\":1,"
+                ",\"scrub\":{\"log\":[],\"blobs\":0},\"log_cut\":[],\"storage_not_local\":\"fuse\",\
+                 \"peers_refused\":0,\"incarnation_changes\":0,\"incarnation_changes_auto\":0,\
+                 \"incarnation_changes_operator\":0,\"last_incarnation_changes\":[],\"edges\":1,"
             ),
             "{body}"
         );
@@ -565,7 +601,10 @@ mod tests {
             "{\"status\":\"ok\",\"partitions\":2,\"stopped\":[],\"stalled\":[],\"left_running\":0,\
              \"followers\":[],\"follower_lag\":[],\
              \"missing_blobs\":0,\"sweep_error\":null,\"watch_error\":null,\"blob_workers\":[],\
-             \"scrub\":{\"log\":[],\"blobs\":0},\"log_cut\":[],\"storage_not_local\":null,\"peers_refused\":0,\"edges\":3,\"udp\":[],\"dead_edges\":[]}"
+             \"scrub\":{\"log\":[],\"blobs\":0},\"log_cut\":[],\"storage_not_local\":null,\
+             \"peers_refused\":0,\"incarnation_changes\":0,\"incarnation_changes_auto\":0,\
+             \"incarnation_changes_operator\":0,\"last_incarnation_changes\":[],\
+             \"edges\":3,\"udp\":[],\"dead_edges\":[]}"
         );
     }
 
@@ -585,7 +624,10 @@ mod tests {
             "{\"status\":\"stopped\",\"partitions\":2,\"stopped\":[],\"stalled\":[],\"left_running\":0,\
              \"followers\":[],\"follower_lag\":[],\
              \"missing_blobs\":0,\"sweep_error\":null,\"watch_error\":null,\"blob_workers\":[],\
-             \"scrub\":{\"log\":[],\"blobs\":0},\"log_cut\":[],\"storage_not_local\":null,\"peers_refused\":0,\"edges\":2,\"udp\":[],\
+             \"scrub\":{\"log\":[],\"blobs\":0},\"log_cut\":[],\"storage_not_local\":null,\
+             \"peers_refused\":0,\"incarnation_changes\":0,\"incarnation_changes_auto\":0,\
+             \"incarnation_changes_operator\":0,\"last_incarnation_changes\":[],\
+             \"edges\":2,\"udp\":[],\
              \"dead_edges\":[{\"edge\":1,\"reason\":\"the edge panicked: \\\"oops\\\"\"}]}"
         );
         // A UDP socket whose reads fail does not stop a server, and neither

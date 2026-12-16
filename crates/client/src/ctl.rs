@@ -1272,6 +1272,33 @@ fn describe(report: &Json, status: &str, out: &mut String) {
             one_line(kind)
         );
     }
+    let inc_total = number_at(report, "incarnation_changes");
+    if inc_total != "?" && inc_total != "0" {
+        let inc_auto = number_at(report, "incarnation_changes_auto");
+        let inc_op = number_at(report, "incarnation_changes_operator");
+        let _ = writeln!(
+            out,
+            "  incarnation changes decided: {inc_total} (automatic: {inc_auto}, operator: {inc_op})"
+        );
+    }
+    for change in report
+        .get("last_incarnation_changes")
+        .and_then(Json::as_array)
+        .unwrap_or_default()
+    {
+        let _ = writeln!(
+            out,
+            "  partition {} entered incarnation {} in view {} at boundary {} \
+             (positions above {} may be lost; cause: {}, decided_at_ms: {})",
+            number_at(change, "partition"),
+            number_at(change, "incarnation"),
+            number_at(change, "view"),
+            number_at(change, "boundary"),
+            number_at(change, "boundary"),
+            text_at(change, "cause"),
+            number_at(change, "decided_at"),
+        );
+    }
 }
 
 /// The number in field `key` of a report's item, as written, or `?`.
