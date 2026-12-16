@@ -30,12 +30,15 @@ pub struct EngineTtlIdem<S: StateStore> {
 }
 
 impl<S: StateStore> EngineTtlIdem<S> {
-    /// Creates a new engine TTL idempotency store over `store`.
+    /// Creates a new engine TTL idempotency store over `store`, automatically
+    /// recovering any persisted idempotency entries and Bloom counts when
+    /// `store` already holds state (`position > 0`).
     pub fn new(store: S, config: TtlIdemConfig) -> Self {
-        Self {
-            store,
-            inner: TtlIdempotencyStore::new(config),
+        let mut inner = TtlIdempotencyStore::new(config);
+        if store.position().0 > 0 {
+            let _ = inner.recover(&store, 0);
         }
+        Self { store, inner }
     }
 
     /// Rebuilds the in-RAM counting Bloom filter from persisted `zr-state`

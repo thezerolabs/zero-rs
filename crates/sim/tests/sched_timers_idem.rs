@@ -642,8 +642,24 @@ fn ttl_idempotency_bounded_ram_spillover_hits_and_clean_expiration() {
     )
     .expect("reopen DiskStore after crash");
     let mut recovered = EngineTtlIdem::new(reopened, idem_cfg);
-    let live_spilled = recovered.recover(inside_ttl).expect("recover idem bloom");
-    assert_eq!(live_spilled as u64, TOTAL_KEYS - RAM_CAP as u64);
+    let live_recovered = recovered.recover(inside_ttl).expect("recover idem bloom");
+    assert_eq!(live_recovered as u64, TOTAL_KEYS);
+
+    // Both spilled and newest RAM-ring duplicates survive crash/restart inside TTL.
+    let newest_idx = TOTAL_KEYS - 1;
+    let newest_ns = NamespaceId::new((newest_idx % 10) as u128 + 1);
+    let newest_hit = recovered
+        .lookup(
+            newest_ns,
+            IdemKey(u128::from(newest_idx + 1)),
+            b"order-key",
+            Some(b"scope-a"),
+            inside_ttl,
+        )
+        .unwrap()
+        .expect("newest RAM-ring key must also survive crash inside TTL");
+    assert!(!newest_hit.from_spillover);
+    assert_eq!(&newest_hit.reply[..8], &newest_idx.to_be_bytes());
 
     // Spilled duplicate is still returned accurately after crash/restart.
     let hit = recovered

@@ -42,6 +42,15 @@ pub const IDEM_EXP_END: &[u8] = b"idem_exp;";
 /// Fixed byte length of an expiry index key: `9 + 8 + 32 + 16 = 65` bytes.
 pub const IDEM_EXP_KEY_LEN: usize = 65;
 
+/// Key prefix for persisted hot-RAM-ring idempotency entries: `idem_ram:`.
+const IDEM_RAM_PREFIX: &[u8] = b"idem_ram:";
+
+/// Exclusive upper bound immediately following [`IDEM_RAM_PREFIX`].
+const IDEM_RAM_END: &[u8] = b"idem_ram;";
+
+/// Fixed byte length of a persisted RAM-ring key: `9 + 16 + 32 = 57` bytes.
+const IDEM_RAM_KEY_LEN: usize = 57;
+
 /// Default idempotency TTL: 24 hours (`86_400_000` ms).
 pub const DEFAULT_IDEM_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
 
@@ -146,6 +155,26 @@ pub fn decode_idem_exp_key(key: &[u8]) -> Option<(u64, [u8; 32], NamespaceId)> {
     k32.copy_from_slice(&key[17..49]);
     let ns = NamespaceId::from_slice(&key[49..65])?;
     Some((u64::from_be_bytes(exp), k32, ns))
+}
+
+#[inline]
+fn encode_idem_ram_key(namespace_id: NamespaceId, key_32: &[u8; 32]) -> [u8; IDEM_RAM_KEY_LEN] {
+    let mut out = [0u8; IDEM_RAM_KEY_LEN];
+    out[..9].copy_from_slice(IDEM_RAM_PREFIX);
+    out[9..25].copy_from_slice(&namespace_id.to_be_bytes());
+    out[25..57].copy_from_slice(key_32);
+    out
+}
+
+#[inline]
+fn decode_idem_ram_key(key: &[u8]) -> Option<(NamespaceId, [u8; 32])> {
+    if key.len() != IDEM_RAM_KEY_LEN || &key[..9] != IDEM_RAM_PREFIX {
+        return None;
+    }
+    let ns = NamespaceId::from_slice(&key[9..25])?;
+    let mut k32 = [0u8; 32];
+    k32.copy_from_slice(&key[25..57]);
+    Some((ns, k32))
 }
 
 fn encode_value_into(
@@ -434,6 +463,9 @@ pub struct TtlIdempotencyStore {
     ram_reply_bytes: usize,
     /// Number of expiry index keys currently live in `zr-state` spillover.
     spilled_count: u64,
+    /// Number of persisted `idem_ram:` entries left outside `ring` on recovery
+    /// (for example when reopened with a smaller `ram_capacity` or already expired).
+    ram_overflow_count: u64,
     stats: TtlIdemStats,
     /// Reusable scratch buffer for encoding and decoding `zr-state` values.
     scratch_val: Vec<u8>,
@@ -465,18 +497,21 @@ impl TtlIdempotencyStore {
             ram_live: 0,
             ram_reply_bytes: 0,
             spilled_count: 0,
+            ram_overflow_count: 0,
             stats: TtlIdemStats::default(),
             scratch_val: Vec::with_capacity(256),
         }
     }
 
-    /// Rebuilds the in-RAM counting Bloom filter and `spilled_count` by
-    /// scanning persisted `idem_exp:` index keys in `store` (used after crash or
-    /// restart). Returns the number of unexpired entries discovered on disk.
+    /// Rebuilds the hot RAM ring, in-RAM counting Bloom filter, and
+    /// `spilled_count` by scanning persisted `idem_exp:` spillover keys and
+    /// `idem_ram:` hot-ring keys in `store` (used after crash or restart).
+    /// Returns the total number of unexpired entries discovered in `store`.
     pub fn recover<S: StateStore>(&mut self, store: &S, now_ms: u64) -> Result<usize, StoreError> {
         self.clear_ram();
         self.bloom.clear();
         self.spilled_count = 0;
+        self.ram_overflow_count = 0;
 
         let version = store.version();
         let mut unexpired = 0usize;
@@ -490,6 +525,59 @@ impl TtlIdempotencyStore {
                 }
             }
         })?;
+
+        type PersistedRamRow = (NamespaceId, [u8; 32], u64, Lsn, Vec<u8>);
+        let mut persisted_ram: Vec<PersistedRamRow> = Vec::new();
+        let mut decode_err: Option<StoreError> = None;
+        let ram_range = KeyRange::between(IDEM_RAM_PREFIX, IDEM_RAM_END);
+        let _ = version.range(self.config.table, ram_range, usize::MAX, &mut |k, v| {
+            if decode_err.is_some() {
+                return;
+            }
+            if let Some((ns, key_32)) = decode_idem_ram_key(k) {
+                match decode_value(v) {
+                    Ok((expires_at_ms, lsn, reply)) => {
+                        persisted_ram.push((ns, key_32, expires_at_ms, lsn, reply));
+                    }
+                    Err(err) => decode_err = Some(err),
+                }
+            }
+        })?;
+        if let Some(err) = decode_err {
+            return Err(err);
+        }
+        persisted_ram.sort_by_key(|(_, _, _, lsn, _)| lsn.0);
+
+        for (ns, key_32, expires_at_ms, lsn, reply) in persisted_ram {
+            if expires_at_ms > now_ms {
+                unexpired += 1;
+                if self.config.ram_capacity > 0 && self.ram_live < self.config.ram_capacity {
+                    let cursor = self.ring_cursor;
+                    let empty_pos = match self.find_ram_probe(ns, &key_32) {
+                        Err(pos) => pos,
+                        Ok((pos, _)) => pos,
+                    };
+                    let slot = &mut self.ring[cursor];
+                    slot.occupied = true;
+                    slot.namespace_id = ns;
+                    slot.key = key_32;
+                    slot.expires_at_ms = expires_at_ms;
+                    slot.lsn = lsn;
+                    write_reusable_reply(&mut slot.reply, &reply);
+                    self.index_table[empty_pos] = cursor as u32;
+                    self.ram_live += 1;
+                    self.ram_reply_bytes = self.ram_reply_bytes.saturating_add(slot.reply.len());
+                    self.bloom.insert(ns, &key_32);
+                    self.ring_cursor = (cursor + 1) % self.config.ram_capacity;
+                } else {
+                    self.bloom.insert(ns, &key_32);
+                    self.ram_overflow_count += 1;
+                }
+            } else {
+                self.bloom.insert(ns, &key_32);
+                self.ram_overflow_count += 1;
+            }
+        }
         Ok(unexpired)
     }
 
@@ -596,6 +684,9 @@ impl TtlIdempotencyStore {
 
         // If RAM capacity is 0, write directly to `zr-state` spillover.
         if self.config.ram_capacity == 0 {
+            if self.ram_overflow_count > 0 {
+                let _ = self.delete_overflow_ram_entry(store, namespace_id, &key_32)?;
+            }
             let replaced =
                 self.spill_to_store(store, namespace_id, &key_32, expires_at_ms, lsn, reply)?;
             if !replaced {
@@ -610,6 +701,14 @@ impl TtlIdempotencyStore {
             if expires_at_ms < old_exp && self.spilled_count > 0 {
                 let _ = self.delete_shadowed_spilled_entry(store, namespace_id, &key_32)?;
             }
+            self.persist_ram_slot_to_store(
+                store,
+                namespace_id,
+                &key_32,
+                expires_at_ms,
+                lsn,
+                reply,
+            )?;
             let slot = &mut self.ring[slot_idx as usize];
             self.ram_reply_bytes = self.ram_reply_bytes.saturating_sub(slot.reply.len());
             slot.expires_at_ms = expires_at_ms;
@@ -617,6 +716,10 @@ impl TtlIdempotencyStore {
             write_reusable_reply(&mut slot.reply, reply);
             self.ram_reply_bytes = self.ram_reply_bytes.saturating_add(slot.reply.len());
             return Ok(());
+        }
+
+        if self.ram_overflow_count > 0 {
+            let _ = self.delete_overflow_ram_entry(store, namespace_id, &key_32)?;
         }
 
         // Delete any older shadowed spillover entry for this key so a shorter-TTL
@@ -651,8 +754,8 @@ impl TtlIdempotencyStore {
                 self.ring[cursor].occupied = false;
                 self.ram_live -= 1;
             } else {
-                // Already expired: drop from RAM, decrement Bloom, and clean up
-                // any shadowed spillover entry so it can never resurrect.
+                // Already expired: drop from RAM, decrement Bloom, remove persisted
+                // `idem_ram:` backing key, and clean up any shadowed spillover entry.
                 if let Ok((pos, _)) = self.find_ram_probe(old_ns, &old_key) {
                     self.delete_ram_hash_at(pos);
                 }
@@ -663,11 +766,13 @@ impl TtlIdempotencyStore {
                 self.ram_live -= 1;
                 self.bloom.remove(old_ns, &old_key);
                 self.stats.ram_expirations += 1;
+                self.delete_ram_slot_from_store(store, old_ns, &old_key)?;
                 let _ = self.delete_shadowed_spilled_entry(store, old_ns, &old_key)?;
             }
         }
 
-        // Insert new entry into `ring[cursor]`.
+        // Persist the new RAM ring entry to `store` and insert into `ring[cursor]`.
+        self.persist_ram_slot_to_store(store, namespace_id, &key_32, expires_at_ms, lsn, reply)?;
         let empty_pos = match self.find_ram_probe(namespace_id, &key_32) {
             Err(pos) => pos,
             Ok((pos, _)) => pos,
@@ -729,8 +834,35 @@ impl TtlIdempotencyStore {
             self.ram_live -= 1;
             self.bloom.remove(namespace_id, &key_32);
             self.stats.lazy_expirations += 1;
+            self.delete_ram_slot_from_store(store, namespace_id, &key_32)?;
             let _ = self.delete_shadowed_spilled_entry(store, namespace_id, &key_32)?;
             return Ok(None);
+        }
+
+        if self.ram_overflow_count > 0 {
+            let ram_key = encode_idem_ram_key(namespace_id, &key_32);
+            self.scratch_val.clear();
+            if store
+                .version()
+                .get(self.config.table, &ram_key, &mut self.scratch_val)?
+            {
+                let (expires_at_ms, lsn, reply) = decode_value(&self.scratch_val)?;
+                if expires_at_ms > now_ms {
+                    self.stats.ram_hits += 1;
+                    return Ok(Some(IdemHit {
+                        lsn,
+                        expires_at_ms,
+                        reply,
+                        from_spillover: false,
+                    }));
+                }
+                self.delete_ram_slot_from_store(store, namespace_id, &key_32)?;
+                self.ram_overflow_count = self.ram_overflow_count.saturating_sub(1);
+                self.bloom.remove(namespace_id, &key_32);
+                self.stats.lazy_expirations += 1;
+                let _ = self.delete_shadowed_spilled_entry(store, namespace_id, &key_32)?;
+                return Ok(None);
+            }
         }
 
         // 2. Spillover lookup in `zr-state` (only if anything has spilled).
@@ -800,6 +932,19 @@ impl TtlIdempotencyStore {
                 reply: slot.reply.clone(),
                 from_spillover: false,
             }));
+        }
+        if self.ram_overflow_count > 0 {
+            let ram_key = encode_idem_ram_key(namespace_id, &key_32);
+            let mut buf = Vec::new();
+            if store.version().get(self.config.table, &ram_key, &mut buf)? {
+                let (expires_at_ms, lsn, reply) = decode_value(&buf)?;
+                return Ok((expires_at_ms > now_ms).then_some(IdemHit {
+                    lsn,
+                    expires_at_ms,
+                    reply,
+                    from_spillover: false,
+                }));
+            }
         }
         if self.spilled_count == 0 {
             return Ok(None);
@@ -1035,7 +1180,10 @@ impl TtlIdempotencyStore {
 
         let lo = encode_idem_key(namespace_id, &[0u8; 32]);
         let hi = encode_idem_key(namespace_id, &[0xFFu8; 32]);
+        let ram_lo = encode_idem_ram_key(namespace_id, &[0u8; 32]);
+        let ram_hi = encode_idem_ram_key(namespace_id, &[0xFFu8; 32]);
         let mut primary_keys: Vec<[u8; IDEM_KEY_LEN]> = Vec::new();
+        let mut ram_keys: Vec<([u8; IDEM_RAM_KEY_LEN], [u8; 32])> = Vec::new();
         let mut exp_entries: Vec<(u64, [u8; 32])> = Vec::new();
         let version = store.version();
         let _ = version.range(
@@ -1055,6 +1203,21 @@ impl TtlIdempotencyStore {
         )?;
         let _ = version.range(
             self.config.table,
+            KeyRange::new(
+                Bound::Included(ram_lo.as_slice()),
+                Bound::Included(ram_hi.as_slice()),
+            ),
+            usize::MAX,
+            &mut |k, _| {
+                if let Some((ns, key_32)) = decode_idem_ram_key(k)
+                    && ns == namespace_id
+                {
+                    ram_keys.push((encode_idem_ram_key(ns, &key_32), key_32));
+                }
+            },
+        )?;
+        let _ = version.range(
+            self.config.table,
             KeyRange::between(IDEM_EXP_PREFIX, IDEM_EXP_END),
             usize::MAX,
             &mut |k, _| {
@@ -1068,7 +1231,8 @@ impl TtlIdempotencyStore {
         drop(version);
 
         let removed_spilled = primary_keys.len();
-        if !primary_keys.is_empty() || !exp_entries.is_empty() {
+        let overflow_removed = ram_keys.len().saturating_sub(removed_ram);
+        if !primary_keys.is_empty() || !ram_keys.is_empty() || !exp_entries.is_empty() {
             let next_lsn = Lsn(store.position().0.saturating_add(1));
             let Some(writer) = store.record(next_lsn) else {
                 return Err(StoreError::Invalid(
@@ -1077,6 +1241,9 @@ impl TtlIdempotencyStore {
             };
             for pk in &primary_keys {
                 writer.delete(self.config.table, pk);
+            }
+            for (rk, _) in &ram_keys {
+                writer.delete(self.config.table, rk);
             }
             for &(exp_ms, ref key_32) in &exp_entries {
                 writer.delete(
@@ -1090,9 +1257,17 @@ impl TtlIdempotencyStore {
                 self.bloom.remove(namespace_id, key_32);
             }
             self.spilled_count = self.spilled_count.saturating_sub(exp_entries.len() as u64);
+            if overflow_removed > 0 {
+                for (_, key_32) in ram_keys.iter().take(overflow_removed) {
+                    self.bloom.remove(namespace_id, key_32);
+                }
+                self.ram_overflow_count = self
+                    .ram_overflow_count
+                    .saturating_sub(overflow_removed as u64);
+            }
         }
 
-        Ok(removed_ram + removed_spilled)
+        Ok(removed_ram + removed_spilled + overflow_removed)
     }
 
     fn spill_to_store<S: StateStore>(
@@ -1120,6 +1295,7 @@ impl TtlIdempotencyStore {
 
         encode_value_into(expires_at_ms, lsn, reply, &mut self.scratch_val)?;
         let exp_key = encode_idem_exp_key(expires_at_ms, key_32, namespace_id);
+        let ram_key = encode_idem_ram_key(namespace_id, key_32);
         let next_lsn = Lsn(store.position().0.saturating_add(1));
         let Some(writer) = store.record(next_lsn) else {
             return Err(StoreError::Invalid(
@@ -1134,6 +1310,7 @@ impl TtlIdempotencyStore {
                 &encode_idem_exp_key(prev_exp, key_32, namespace_id),
             );
         }
+        writer.delete(self.config.table, &ram_key);
         writer.put(self.config.table, &idem_key, &self.scratch_val);
         writer.put(self.config.table, &exp_key, &[]);
         store.publish();
@@ -1142,6 +1319,66 @@ impl TtlIdempotencyStore {
         }
         self.stats.spilled_total += 1;
         Ok(replaced)
+    }
+
+    fn persist_ram_slot_to_store<S: StateStore>(
+        &mut self,
+        store: &mut S,
+        namespace_id: NamespaceId,
+        key_32: &[u8; 32],
+        expires_at_ms: u64,
+        lsn: Lsn,
+        reply: &[u8],
+    ) -> Result<(), StoreError> {
+        encode_value_into(expires_at_ms, lsn, reply, &mut self.scratch_val)?;
+        let ram_key = encode_idem_ram_key(namespace_id, key_32);
+        let next_lsn = Lsn(store.position().0.saturating_add(1));
+        let Some(writer) = store.record(next_lsn) else {
+            return Err(StoreError::Invalid(
+                "state store refused RAM-ring idempotency persistence write".into(),
+            ));
+        };
+        writer.put(self.config.table, &ram_key, &self.scratch_val);
+        store.publish();
+        Ok(())
+    }
+
+    fn delete_ram_slot_from_store<S: StateStore>(
+        &mut self,
+        store: &mut S,
+        namespace_id: NamespaceId,
+        key_32: &[u8; 32],
+    ) -> Result<(), StoreError> {
+        let ram_key = encode_idem_ram_key(namespace_id, key_32);
+        let next_lsn = Lsn(store.position().0.saturating_add(1));
+        let Some(writer) = store.record(next_lsn) else {
+            return Err(StoreError::Invalid(
+                "state store refused RAM-ring idempotency deletion".into(),
+            ));
+        };
+        writer.delete(self.config.table, &ram_key);
+        store.publish();
+        Ok(())
+    }
+
+    fn delete_overflow_ram_entry<S: StateStore>(
+        &mut self,
+        store: &mut S,
+        namespace_id: NamespaceId,
+        key_32: &[u8; 32],
+    ) -> Result<bool, StoreError> {
+        let ram_key = encode_idem_ram_key(namespace_id, key_32);
+        self.scratch_val.clear();
+        if !store
+            .version()
+            .get(self.config.table, &ram_key, &mut self.scratch_val)?
+        {
+            return Ok(false);
+        }
+        self.delete_ram_slot_from_store(store, namespace_id, key_32)?;
+        self.ram_overflow_count = self.ram_overflow_count.saturating_sub(1);
+        self.bloom.remove(namespace_id, key_32);
+        Ok(true)
     }
 
     fn delete_shadowed_spilled_entry<S: StateStore>(
@@ -1370,16 +1607,18 @@ mod tests {
         }
         assert_eq!(idem.spilled_count(), 4);
 
-        // Simulate restart with fresh store instance over the same `zr-state`.
+        // Simulate restart with fresh store instance over the same `zr-state`:
+        // both spilled entries (`0..4`) and unspilled RAM-ring entries (`4..6`)
+        // are recovered durably.
         let mut restarted = TtlIdempotencyStore::new(cfg);
         let live = restarted.recover(&store, 200).unwrap();
-        assert_eq!(live, 4);
-        for i in 0..4u64 {
+        assert_eq!(live, 6);
+        for i in 0..6u64 {
             let hit = restarted
                 .get(&mut store, ns, key_n(i), 200)
                 .unwrap()
                 .unwrap();
-            assert!(hit.from_spillover);
+            assert_eq!(hit.from_spillover, i < 4);
             assert_eq!(hit.reply, b"ok");
         }
     }

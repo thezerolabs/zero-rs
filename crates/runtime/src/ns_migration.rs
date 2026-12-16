@@ -224,13 +224,19 @@ pub struct NamespacePartition<S: StateStore> {
 }
 
 impl<S: StateStore> NamespacePartition<S> {
-    /// Creates a new partition coordinator owning `store`.
+    /// Creates a new partition coordinator owning `store`, automatically
+    /// recovering any persisted TTL idempotency records and Bloom counts when
+    /// `store` already holds committed state (`position > 0`).
     pub fn new(config: NamespacePartitionConfig, store: S) -> Self {
         let initial_lsn = store.position().0;
+        let mut idem = TtlIdempotencyStore::new(config.idem);
+        if initial_lsn > 0 {
+            let _ = idem.recover(&store, 0);
+        }
         Self {
             fence: ClusterWriteFence::with_epoch(config.initial_epoch),
             timers: DiskTimerWheel::new(config.timer_wheel),
-            idem: TtlIdempotencyStore::new(config.idem),
+            idem,
             dropped: DroppedNamespaces::new(),
             hlc: HlcClock::new(config.hlc_node_id),
             max_clock_drift_us: DEFAULT_DELTA_MAX_CLOCK_DRIFT_US,
@@ -329,6 +335,12 @@ impl<S: StateStore> NamespacePartition<S> {
     #[inline]
     pub fn parts_mut(&mut self) -> (&mut S, &mut DiskTimerWheel, &mut TtlIdempotencyStore) {
         (&mut self.store, &mut self.timers, &mut self.idem)
+    }
+
+    /// Consumes this partition coordinator and returns the underlying [`StateStore`].
+    #[inline]
+    pub fn into_store(self) -> S {
+        self.store
     }
 
     /// Read-only access to the partition's [`DroppedNamespaces`] compaction filter.
@@ -1841,5 +1853,182 @@ mod tests {
         let in_bound = near.export_namespace(ns, NOW_MS + 1_000, None).unwrap();
         let mut dst = make_partition(3);
         dst.import_namespace(ns, &in_bound, &[], NOW_MS).unwrap();
+    }
+
+    #[test]
+    fn namespace_partition_restart_preserves_fewer_than_ram_capacity_idempotency_entries() {
+        let store = MemStore::new(&[
+            TableSpec::records(DATA_TABLE, "data").filter_bits(10),
+            TableSpec::records(IDX_TABLE, "idx").filter_bits(10),
+            timer_table_spec(TIMER_TABLE_ID),
+            idem_table_spec(IDEM_TABLE_ID),
+        ]);
+        let cfg = NamespacePartitionConfig {
+            data_table: DATA_TABLE,
+            index_table: IDX_TABLE,
+            timer_wheel: TimerWheelConfig::default(),
+            idem: TtlIdemConfig {
+                table: IDEM_TABLE_ID,
+                ram_capacity: 8,
+                ttl_ms: 10_000,
+                bloom_partitions: 4,
+                bloom_slice_counters: 128,
+            },
+            initial_epoch: 1,
+            hlc_node_id: 1,
+        };
+
+        let ns = NamespaceId::new(42);
+        let scope = KeyScopeId::new(1);
+        let mut part = NamespacePartition::new(cfg, store);
+        let mut recorded = Vec::new();
+        for i in 0..3u8 {
+            let mut idem_key = [0u8; 32];
+            idem_key[0] = i + 1;
+            let reply = format!("reply-{i}").into_bytes();
+            let out = part
+                .put_data(
+                    ns,
+                    scope,
+                    format!("k-{i}").as_bytes(),
+                    b"v1",
+                    Some(idem_key),
+                    &reply,
+                    1_000,
+                )
+                .unwrap();
+            assert!(!out.duplicate);
+            recorded.push((idem_key, out.lsn, reply));
+        }
+
+        // Rebuild `NamespacePartition` over the same persisted store without calling `recover` manually.
+        let persisted = part.into_store();
+        let mut restarted = NamespacePartition::new(cfg, persisted);
+
+        for (i, (idem_key, orig_lsn, expected_reply)) in recorded.iter().enumerate() {
+            let (store_ref, _, idem_ref) = restarted.parts_mut();
+            let hit = idem_ref
+                .get(store_ref, ns, *idem_key, 1_500)
+                .unwrap()
+                .expect("unspilled entry must survive restart");
+            assert_eq!(hit.lsn, Lsn(*orig_lsn));
+            assert_eq!(&hit.reply, expected_reply);
+
+            let retry = restarted
+                .put_data(
+                    ns,
+                    scope,
+                    format!("k-{i}").as_bytes(),
+                    b"overwritten-if-reexecuted",
+                    Some(*idem_key),
+                    b"wrong-reply",
+                    1_500,
+                )
+                .unwrap();
+            assert!(retry.duplicate);
+            assert_eq!(retry.lsn, *orig_lsn);
+            assert_eq!(&retry.reply, expected_reply);
+            assert_eq!(
+                restarted
+                    .get_data(ns, scope, format!("k-{i}").as_bytes())
+                    .unwrap()
+                    .as_deref(),
+                Some(b"v1".as_slice())
+            );
+        }
+    }
+
+    #[test]
+    fn namespace_partition_rerecorded_spilled_key_after_restart_survives_next_spill_eviction_until_ttl()
+     {
+        let store = MemStore::new(&[
+            TableSpec::records(DATA_TABLE, "data").filter_bits(10),
+            TableSpec::records(IDX_TABLE, "idx").filter_bits(10),
+            timer_table_spec(TIMER_TABLE_ID),
+            idem_table_spec(IDEM_TABLE_ID),
+        ]);
+        let cfg = NamespacePartitionConfig {
+            data_table: DATA_TABLE,
+            index_table: IDX_TABLE,
+            timer_wheel: TimerWheelConfig::default(),
+            idem: TtlIdemConfig {
+                table: IDEM_TABLE_ID,
+                ram_capacity: 2,
+                ttl_ms: 1_000,
+                bloom_partitions: 4,
+                bloom_slice_counters: 128,
+            },
+            initial_epoch: 1,
+            hlc_node_id: 1,
+        };
+
+        let ns = NamespaceId::new(7);
+        let scope = KeyScopeId::new(3);
+        let mut part = NamespacePartition::new(cfg, store);
+        let k_spilled = [0x11u8; 32];
+        let k2 = [0x22u8; 32];
+        let k3 = [0x33u8; 32];
+
+        // Record `k_spilled`, then `k2` and `k3` (`ram_capacity == 2`), forcing `k_spilled` into spillover.
+        part.put_data(ns, scope, b"a", b"v0", Some(k_spilled), b"old-reply", 100)
+            .unwrap();
+        part.put_data(ns, scope, b"b", b"v0", Some(k2), b"r2", 110)
+            .unwrap();
+        part.put_data(ns, scope, b"c", b"v0", Some(k3), b"r3", 120)
+            .unwrap();
+        assert_eq!(part.idem().spilled_count(), 1);
+
+        // Restart over the persisted store.
+        let persisted = part.into_store();
+        let mut restarted = NamespacePartition::new(cfg, persisted);
+
+        // After `k_spilled`'s initial TTL (100 + 1_000 = 1_100), re-record `k_spilled` at t = 1_500
+        // (expires at 2_500), then insert two new keys so another spill occurs AND `k_spilled` itself
+        // is evicted from the RAM ring into spillover.
+        let rerecorded = restarted
+            .put_data(
+                ns,
+                scope,
+                b"a",
+                b"v-new",
+                Some(k_spilled),
+                b"new-reply",
+                1_500,
+            )
+            .unwrap();
+        assert!(!rerecorded.duplicate);
+        restarted
+            .put_data(ns, scope, b"d", b"v1", Some([0x44u8; 32]), b"r4", 1_510)
+            .unwrap();
+        restarted
+            .put_data(ns, scope, b"e", b"v1", Some([0x55u8; 32]), b"r5", 1_520)
+            .unwrap();
+
+        // `k_spilled` was evicted from RAM to spillover, and `get()` must still return the new entry
+        // until its new TTL (`2_500`).
+        {
+            let (store_ref, _, idem_ref) = restarted.parts_mut();
+            let hit = idem_ref
+                .get(store_ref, ns, k_spilled, 2_400)
+                .unwrap()
+                .expect("re-recorded key must stay visible after post-restart eviction until TTL");
+            assert!(hit.from_spillover);
+            assert_eq!(hit.lsn, Lsn(rerecorded.lsn));
+            assert_eq!(hit.reply, b"new-reply");
+        }
+        let dup = restarted
+            .put_data(ns, scope, b"a", b"v-bad", Some(k_spilled), b"bad", 2_450)
+            .unwrap();
+        assert!(dup.duplicate);
+        assert_eq!(dup.reply, b"new-reply");
+
+        // Past `2_500`, `get()` expires cleanly to `None`.
+        let (store_ref, _, idem_ref) = restarted.parts_mut();
+        assert!(
+            idem_ref
+                .get(store_ref, ns, k_spilled, 2_600)
+                .unwrap()
+                .is_none()
+        );
     }
 }
