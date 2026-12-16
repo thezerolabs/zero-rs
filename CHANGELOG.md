@@ -79,6 +79,7 @@
 - Evolving subsystem error, protocol, and event enums (`zero-rs-client::ClientError`, `zero-rs-cluster::BlobDone`, `zero-rs-core::{LogError, StoreError}`, `zero-rs-engine::{EngineError, ObserverEvent}`, `zero-rs-gateway::{Kind, Reply}`, `zero-rs-runtime::{AdminCommand, AdminOutcome, ArchiveFollowerHealth, MembershipError, ObserverStepOutcome, PartitionMigrationError, RuntimeError}`, and `zero-rs-wire::ClientError`) now carry `#[non_exhaustive]`, and `scripts/api-check.py` fails whenever an enum marked `frozen` in `docs/API.md` gains variants relative to the baseline release (`zero-rs-client`, `zero-rs-cluster`, `zero-rs-core`, `zero-rs-engine`, `zero-rs-gateway`, `zero-rs-runtime`, `zero-rs-wire`, D-041-P2B4-2).
 - `docs/STATE_STORE.md` §1.3 now states that differential correctness testing currently runs against the in-tree `RefStore` oracle (`crates/state/tests/state_store_diff.rs`) while comparative `redb` differential testing and `1x`/`10x`/`100x`-cache hardware benchmarks remain uninstrumented follow-up work tracked in `#517`, enforced by `scripts/readme-check.py` (D-041-P2B4-3).
 - `scripts/fuzz.sh run` now exits non-zero whenever any target executes zero inputs or fewer `stat::number_of_executed_units` than a requested `<inputs>` floor (verified by a self-test in `scripts/fuzz.sh check`), `docs/DECISIONS.md` catalogues all 39 fuzz targets, `README.md` narrows its fuzzing summary to the recorded D471 corpus and gate/nightly coverage, and `docs/RELEASING.md` plus `scripts/readme-check.py` enforce target inventory and recorded-floor accuracy (D-041-P2B4-4).
+- `zero-rs-seal` now provides `KeyRingPayloadDecryptor` implementing `PayloadDecryptor` (moved to `zero-rs-base` and re-exported from `zero-rs-engine` and `zero-rs-runtime`) over a `KeyRing` with envelope v2 AAD verification, cryptographic erasure handling, and v1 fallback, while `Runtime` and `Handle` expose `{Runtime, Handle}::spawn_observer_worker`, `Runtime::{log_reader, state_version, observer_catch_up, observer_driver}`, and `Builder::observer_worker` for owned background catch-up and `StateVersion` resync (`zero-rs-base`, `zero-rs-engine`, `zero-rs-runtime`, `zero-rs-seal`, D-041-P2B4-5).
 
 #### Breaking API changes
 
@@ -97,6 +98,7 @@
 - **`zero-rs-engine`:**
   - `zero-rs-engine::CommittedDelta` gained `partition`.
   - `zero-rs-engine::EngineError` is now `#[non_exhaustive]`.
+  - `zero-rs-engine::NoopDecryptor` and `zero-rs-engine::PayloadDecryptor` moved to `zero-rs-base` and remain re-exported from `zero-rs-engine`.
   - `zero-rs-engine::ObserverEvent` is now `#[non_exhaustive]`, gained `ResyncRequired`, and `zero-rs-engine::ObserverEvent::ObserverLagged` gained `partition`.
 - **`zero-rs-gateway`:**
   - `zero-rs-gateway::Kind` and `zero-rs-gateway::Reply` are now `#[non_exhaustive]`.

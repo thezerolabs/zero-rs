@@ -15244,6 +15244,7 @@ impl<A: App> Runtime<A> {
         self.partitions.len()
             + self.workers.len()
             + usize::from(self.admin_thread.is_some())
+            + usize::from(self.observer_worker.is_some())
             + extra
     }
 }
@@ -16706,6 +16707,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         admin_queue: Some(admin_queue.clone()),
         admin_handle: Some(admin_handle),
         admin_thread: None,
+        observer_worker: None,
         down: false,
     };
     let thread = RuntimeError::Thread;

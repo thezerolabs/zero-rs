@@ -12,6 +12,7 @@
 pub mod alloc;
 pub mod chain;
 pub mod crc;
+pub mod decrypt;
 pub mod drr;
 pub mod entropy;
 pub mod hist;
@@ -31,6 +32,7 @@ pub mod wipe;
 
 pub use chain::batch_chain_hash;
 pub use crc::crc32c;
+pub use decrypt::{DecryptOutcome, NoopDecryptor, PayloadDecryptor};
 pub use drr::{
     DrrConfig, DrrPushError, DrrScheduler, DrrTableFull, NamespaceTagged, TaggedCommand,
     tagged_channel,
