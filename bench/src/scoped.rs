@@ -33,8 +33,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use zr_archive::{ArchiveConfig, CutPolicy, MemSecondCopy};
-use zr_base::Histogram;
 use zr_base::alloc::Counting;
+use zr_base::{DrrConfig, Histogram};
 use zr_client::{Client, Reply};
 use zr_core::{
     Admit, App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, Log, LogError, LogReader,
@@ -47,7 +47,8 @@ use zr_engine::{
 };
 use zr_io::{Dir, StdDir, StdOptions, SyncMode};
 use zr_runtime::{
-    ArchiveFollowerConfig, ArchiveRole, DirStorage, ObserverConfig, PartitionArchive, Runtime,
+    ArchiveFollowerConfig, ArchiveRole, DirStorage, ObserverConfig, Origin, PartitionArchive,
+    Runtime,
 };
 use zr_seal::{Algorithm, KeyRing, Sealed};
 use zr_server::{Protocol, Server};
@@ -87,7 +88,7 @@ const FANOUT_WARMUP_ITEMS: usize = 3;
 /// Usage text printed for `zr-bench scoped --help`.
 pub const USAGE: &str = "\
 usage: zr-bench scoped [OPTIONS]
-  --case NAME        all | partition | publish | catchup | archive | erasure | admit | subscribers | observer
+  --case NAME        all | partition | publish | catchup | archive | erasure | admit | subscribers | observer | drr
                      (default all)
   --seconds N        measured duration per timed case in seconds (default 1.0, 0.05..=60.0)
   --partitions N     partition count for partition-rule comparison (default 4, 1..=64)
@@ -114,6 +115,8 @@ pub enum ScopedCase {
     Subscribers,
     /// Single-node `Runtime` commit latency (`p50`/`p99`) with no, active, and stalled `WalObserver`.
     Observer,
+    /// `Runtime` 50-quiet-tenant vs 1-noisy-flood `p50`/`p99` with DRR off vs DRR on.
+    Drr,
 }
 
 impl ScopedCase {
@@ -128,8 +131,9 @@ impl ScopedCase {
             "admit" => Ok(ScopedCase::Admit),
             "subscribers" => Ok(ScopedCase::Subscribers),
             "observer" => Ok(ScopedCase::Observer),
+            "drr" => Ok(ScopedCase::Drr),
             other => Err(format!(
-                "unknown --case {other:?}; expected all|partition|publish|catchup|archive|erasure|admit|subscribers|observer"
+                "unknown --case {other:?}; expected all|partition|publish|catchup|archive|erasure|admit|subscribers|observer|drr"
             )),
         }
     }
@@ -268,6 +272,7 @@ where
                 bench_subscribers(DEFAULT_SUBSCRIBER_TIERS, DEFAULT_FANOUT_ITEMS)
             );
             println!("{}", bench_observer(duration));
+            println!("{}", bench_drr(duration));
         }
         ScopedCase::Partition => println!("{}", bench_partition(duration, opts.partitions)),
         ScopedCase::Publish => println!("{}", bench_publish(duration, alloc)),
@@ -282,6 +287,7 @@ where
             );
         }
         ScopedCase::Observer => println!("{}", bench_observer(duration)),
+        ScopedCase::Drr => println!("{}", bench_drr(duration)),
     }
     0
 }
@@ -2330,6 +2336,301 @@ pub fn bench_observer(duration: Duration) -> ObserverReport {
     ObserverReport { rows }
 }
 
+// ---------------------------------------------------------------------------
+// Case 9: Runtime DRR fairness under noisy flood + 50 quiet tenants
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct DrrBenchApp;
+
+impl App for DrrBenchApp {
+    type State = u64;
+    type Command = u64;
+    type Fact = u64;
+    type Reply = u32;
+    type Query = ();
+    type Answer = u64;
+    type Rejection = ();
+
+    fn init(&self, _: PartitionId) -> u64 {
+        0
+    }
+
+    fn decide(
+        &self,
+        _state: &u64,
+        cmd: &u64,
+        _ctx: &DecideCtx<'_>,
+        facts: &mut Vec<u64>,
+    ) -> Result<u32, ()> {
+        // ~18-22 us of deterministic payload validation work in release (~45-55k cmd/s
+        // single-partition service ceiling) so a 100k cmd/s rate-limited flood (2x service
+        // capacity) builds a real FIFO backlog without saturating the MPSC ring.
+        let mut block = [0xA5u8; 4096];
+        block[..8].copy_from_slice(&cmd.to_le_bytes());
+        let mut acc = 0u32;
+        for round in 0..20u8 {
+            block[8] = round;
+            acc ^= zr_base::crc32c(black_box(&block));
+        }
+        facts.push(u64::from(acc));
+        Ok(acc)
+    }
+
+    fn apply(&self, state: &mut u64, fact: &u64, _ctx: &mut ApplyCtx<'_>) {
+        *state = state.wrapping_add(*fact);
+    }
+
+    fn query(&self, state: &u64, (): &(), _ctx: &QueryCtx<'_>) -> u64 {
+        *state
+    }
+
+    fn encode_fact(&self, fact: &u64, _: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        out.extend_from_slice(&fact.to_le_bytes());
+    }
+
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        _: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<u64>, CodecError> {
+        let raw: [u8; 8] = bytes
+            .try_into()
+            .map_err(|_| CodecError::new("bad drr fact"))?;
+        Ok(DecodeOutcome::Value(u64::from_le_bytes(raw)))
+    }
+
+    fn encode_reply(&self, reply: &u32, _: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        out.extend_from_slice(&reply.to_le_bytes());
+    }
+
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        _: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<u32>, CodecError> {
+        let raw: [u8; 4] = bytes
+            .try_into()
+            .map_err(|_| CodecError::new("bad drr reply"))?;
+        Ok(DecodeOutcome::Value(u32::from_le_bytes(raw)))
+    }
+}
+
+/// One row (`drr: off` or `drr: on`) of [`DrrReport`].
+pub struct DrrRow {
+    /// Mode label (`drr=off (fifo)` or `drr=on (q=2,cap=32)`).
+    pub mode: &'static str,
+    /// Measured wall-clock duration.
+    pub elapsed: Duration,
+    /// Accepted flood commands from the noisy tenant.
+    pub noisy_accepted: u64,
+    /// Flood commands refused with backpressure (`Overloaded`).
+    pub noisy_refused: u64,
+    /// Accepted commands across the 50 quiet tenants.
+    pub quiet_accepted: u64,
+    /// Refused commands across the 50 quiet tenants (expected `0`).
+    pub quiet_refused: u64,
+    /// Wall-clock latency histogram across all 50 quiet tenants.
+    pub quiet_latency: Histogram,
+    /// Worst per-tenant p99 across the 50 quiet tenants (nanoseconds).
+    pub worst_tenant_p99_ns: u64,
+}
+
+impl DrrRow {
+    /// Noisy flood accepted rate (`cmd/s`).
+    pub fn noisy_accepted_per_sec(&self) -> f64 {
+        self.noisy_accepted as f64 / self.elapsed.as_secs_f64().max(1e-9)
+    }
+
+    /// Noisy flood attempted rate (`cmd/s`, accepted + shed).
+    pub fn noisy_attempted_per_sec(&self) -> f64 {
+        (self.noisy_accepted + self.noisy_refused) as f64 / self.elapsed.as_secs_f64().max(1e-9)
+    }
+}
+
+/// Summary report for `zr-bench scoped --case drr`.
+pub struct DrrReport {
+    /// Measured modes (`drr=off`, `drr=on`).
+    pub rows: Vec<DrrRow>,
+}
+
+impl fmt::Display for DrrReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "[9] drr: Runtime 50-quiet-tenant latency under 1-tenant flood (1 partition)"
+        )?;
+        for r in &self.rows {
+            writeln!(
+                f,
+                "  {:20} quiet p50 {:>7.2} us  p99 {:>8.2} us  worst-ns-p99 {:>8.2} us  max {:>8.2} us  (quiet {}/{} ok/refused; flood {:>7.0}/s attempt, {:>7.0}/s ok, {} shed)",
+                r.mode,
+                us(r.quiet_latency.quantile(0.5)),
+                us(r.quiet_latency.quantile(0.99)),
+                us(r.worst_tenant_p99_ns),
+                us(r.quiet_latency.max()),
+                r.quiet_accepted,
+                r.quiet_refused,
+                r.noisy_attempted_per_sec(),
+                r.noisy_accepted_per_sec(),
+                r.noisy_refused,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn measure_drr_mode(enable_drr: bool, duration: Duration) -> DrrRow {
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicBool;
+
+    const QUIET_TENANTS: usize = 50;
+    const FLOOD_WORKERS: usize = 2;
+    const FLOOD_DEPTH: usize = 1_024;
+
+    let mut builder = Runtime::builder(DrrBenchApp).partitions(1).memory();
+    let mode = if enable_drr {
+        builder = builder.drr(DrrConfig {
+            default_quantum: 2,
+            max_namespaces: 128,
+            per_namespace_cap: 32,
+        });
+        "drr=on (q=2,cap=32)"
+    } else {
+        "drr=off (fifo)"
+    };
+    let rt = builder.start().expect("start DRR bench runtime");
+    let handle = rt.handle();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut flood_handles = Vec::with_capacity(FLOOD_WORKERS);
+    for w in 0..FLOOD_WORKERS {
+        let h = handle.clone();
+        let stop_bg = Arc::clone(&stop);
+        flood_handles.push(thread::spawn(move || -> (u64, u64) {
+            let mut inflight = VecDeque::with_capacity(FLOOD_DEPTH);
+            let mut seq = (w as u64) << 32;
+            let mut accepted = 0u64;
+            let mut refused = 0u64;
+            // Rate-limit each of the 2 flooder workers to 50,000 cmd/s (20 us/cmd =>
+            // 100,000 cmd/s combined flood rate on the partition).
+            let interval = Duration::from_micros(20);
+            let mut next_due = Instant::now();
+            while !stop_bg.load(Ordering::Relaxed) {
+                let now = Instant::now();
+                while next_due <= now && inflight.len() < FLOOD_DEPTH {
+                    seq += 1;
+                    inflight.push_back(h.command_from(
+                        Origin::new("noisy-acct", "flooder", "tenant-noisy"),
+                        None,
+                        seq,
+                    ));
+                    next_due += interval;
+                }
+                if inflight.len() >= FLOOD_DEPTH || Instant::now() < next_due {
+                    if let Some(call) = inflight.pop_front() {
+                        match call.wait() {
+                            Outcome::Accepted { .. } => accepted += 1,
+                            Outcome::Refused(_) | Outcome::Rejected { .. } => refused += 1,
+                            _ => {}
+                        }
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+            }
+            while let Some(call) = inflight.pop_front() {
+                match call.wait() {
+                    Outcome::Accepted { .. } => accepted += 1,
+                    Outcome::Refused(_) | Outcome::Rejected { .. } => refused += 1,
+                    _ => {}
+                }
+            }
+            (accepted, refused)
+        }));
+    }
+
+    // Give flooder threads 25 ms to saturate the partition intake queue before sampling quiet tenants.
+    thread::sleep(Duration::from_millis(25));
+
+    let quiet_names: Vec<(String, String)> = (0..QUIET_TENANTS)
+        .map(|i| (format!("quiet-acct-{i:02}"), format!("tenant-quiet-{i:02}")))
+        .collect();
+    let mut per_tenant_hists: Vec<Histogram> =
+        (0..QUIET_TENANTS).map(|_| Histogram::new()).collect();
+    let mut quiet_hist = Histogram::new();
+    let mut quiet_accepted = 0u64;
+    let mut quiet_refused = 0u64;
+
+    let start = Instant::now();
+    let mut step = 0usize;
+    while start.elapsed() < duration || step < QUIET_TENANTS * 2 {
+        let idx = step % QUIET_TENANTS;
+        let (ref key, ref tenant) = quiet_names[idx];
+        let t0 = Instant::now();
+        let out = handle
+            .command_from(
+                Origin::new(key.as_str(), "quiet", tenant.as_str()),
+                None,
+                step as u64,
+            )
+            .wait();
+        let dt_ns = t0.elapsed().as_nanos() as u64;
+        match out {
+            Outcome::Accepted { .. } => {
+                quiet_accepted += 1;
+                quiet_hist.record(dt_ns);
+                per_tenant_hists[idx].record(dt_ns);
+            }
+            _ => {
+                quiet_refused += 1;
+            }
+        }
+        step += 1;
+        thread::sleep(Duration::from_micros(250));
+    }
+    let elapsed = start.elapsed();
+
+    stop.store(true, Ordering::Relaxed);
+    let mut noisy_accepted = 0u64;
+    let mut noisy_refused = 0u64;
+    for fh in flood_handles {
+        let (ok, shed) = fh.join().expect("join DRR flooder");
+        noisy_accepted += ok;
+        noisy_refused += shed;
+    }
+    drop(handle);
+    rt.shutdown();
+
+    let worst_tenant_p99_ns = per_tenant_hists
+        .iter()
+        .map(|h| h.quantile(0.99))
+        .max()
+        .unwrap_or(0);
+
+    DrrRow {
+        mode,
+        elapsed,
+        noisy_accepted,
+        noisy_refused,
+        quiet_accepted,
+        quiet_refused,
+        quiet_latency: quiet_hist,
+        worst_tenant_p99_ns,
+    }
+}
+
+/// Measures single-partition `Runtime` latency across 50 quiet tenants under a
+/// noisy flood with `drr` disabled (FIFO) vs enabled (`DrrConfig`).
+pub fn bench_drr(duration: Duration) -> DrrReport {
+    let per_mode = (duration / 2).max(Duration::from_millis(30));
+    let rows = vec![
+        measure_drr_mode(false, per_mode),
+        measure_drr_mode(true, per_mode),
+    ];
+    DrrReport { rows }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2423,5 +2724,14 @@ mod tests {
         );
         assert!(obs.rows[2].dropped >= 64);
         assert!(obs.rows[5].dropped >= 64);
+
+        let drr = bench_drr(Duration::from_millis(80));
+        assert_eq!(drr.rows.len(), 2);
+        assert!(
+            drr.rows
+                .iter()
+                .all(|r| r.quiet_accepted >= 50 && r.quiet_refused == 0)
+        );
+        assert!(drr.rows[1].noisy_refused > 0);
     }
 }
