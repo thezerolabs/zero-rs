@@ -439,6 +439,17 @@ load `8.49 → 25.81`, range `6.36–27.91`).
 | run 1 | `29.48 ms` (`1,695,917 timers/s`, `50,000/50,000` fired, `0` dup) | `458.75 µs` / `2.23 ms` / `2.23 ms` (`48` ops) |
 | run 2 | `29.78 ms` (`1,679,171 timers/s`, `50,000/50,000` fired, `0` dup) | `434.18 µs` / `1.31 ms` / `1.31 ms` (`64` ops) |
 
+**In-memory table store write cost and Path 1 / Path 3 measurements (`ZR_TABLES_TIMING=1 ZR_TABLES_ROUNDS=5 --release`, 5-round medians on the 12-vCPU Linux KVM host; target gap tracked in `#519`):**
+
+| workload | measured median (5-round range) | `STATE_STORE.md` target / estimate | status |
+|---|---|---|---|
+| `zero-rs-state` `store_write_cost` (`1M` new keys into `1M` records, publish every `1,000`) | `5,335 ns/write` (`4,972`–`5,523 ns`; `~1,741 ns` publish; `1,505 ns` read; `1,234 ns` at `62.5k` records; `2,049 ns` unpublished) | `<= 400 ns/write` (`T`) | **missed** (`#519`) |
+| `zero-rs-state` `store_write_cost` (`1M` overwrites in `1M` records, publish every `1,000`) | `4,534 ns/write` (`4,204`–`4,765 ns`; `~1,571 ns` publish) | `<= 400 ns/write` (`T`) | **missed** (`#519`) |
+| `zero-rs-engine` `path_1_the_engine_alone_with_the_stores_five_operations` (`256` in flight, 1 thread) | no table: `2,287,131/s` (`437 ns/cmd`); 5 store ops: `641,053/s` (`583,822`–`652,122/s`, `1,560 ns/cmd`, store `+1,123 ns`); rebuild window: `497,656/s` (`0.775×`) | `1.0–1.3 M/s` (`E`) | **missed** (`#519`) |
+| `zero-rs-engine` `path_1` 1-at-a-time store latency delta (`200,000` cmds/arm/round) | `p50 +1.24 µs` (`1.18`–`1.28 µs`), `p99 +4.55 µs` (`3.37`–`4.71 µs`), `p99.9 +20.54 µs` (`17.50`–`55.79 µs`) | `p50 +0.3–1.0 µs` (`E`), `p99 +<= 2 µs` (`T`), `p99.9 +<= 10 µs` (`T`) | **missed** (`#519`) |
+| `zero-rs-runtime` `path_1_with_the_stores_five_operations` (cross-thread `Handle`, `256` in flight) | no table: `533,773/s` (`399,648`–`665,039/s`; 1-at-a-time `p50 5.78 µs`, `p99 365.67 µs`); 5 store ops: `234,596/s` (`161,211`–`267,927/s`; 1-at-a-time `p50 16.26 µs`, `p99 497.37 µs`; store delta `p50 +9.95 µs`, `p99 +81.84 µs`) | — (cross-thread `Handle` baseline) | measured |
+| `zero-rs-engine` `path_3_records_of_three_writes_a_second` (`1M` records × 3 writes, publish every `1,000`) | `98,535 records/s` (`98,009`–`101,917 records/s`; `~10,149 ns/record`, `~3,383 ns/write`) | `0.5–0.8 M records/s` (`E`), `<= 400 ns/write` (`T`) | **missed** (`#519`) |
+
 **Single-host fleet smoke (`node --placement ring:3` + `drive`, in memory, NO SCALE CLAIM):**
 
 Running 3, 6, and 9 nodes plus `drive` simultaneously on one 12-vCPU shared KVM

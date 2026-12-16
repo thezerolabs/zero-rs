@@ -364,6 +364,15 @@ def state_store_problems(root):
             found.append(
                 "docs/STATE_STORE.md claims comparative benchmarks against `redb` without `redb` in Cargo.lock"
             )
+    for row_prefix in ("| **1. In-memory command**", "| **3. Replica apply and replay**"):
+        row = next(
+            (ln for ln in st_text.splitlines() if ln.strip().startswith(row_prefix)),
+            None,
+        )
+        if row is not None and "BENCHMARKS.md" not in row:
+            found.append(
+                f"docs/STATE_STORE.md row `{row_prefix}` must cite measured figures in `BENCHMARKS.md`"
+            )
     return found
 
 
