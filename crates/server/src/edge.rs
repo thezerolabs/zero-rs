@@ -4480,10 +4480,12 @@ impl<A: App> Edge<A> {
                 } else {
                     (false, true)
                 };
-                let carrier = Box::new(
-                    WireCarrier::new(self.shared.config.wire.clone())
-                        .with_partitions(self.shared.partitions),
-                );
+                let mut raw = WireCarrier::new(self.shared.config.wire.clone())
+                    .with_partitions(self.shared.partitions);
+                if let Some(cluster_id) = self.shared.cluster_id {
+                    raw = raw.with_cluster_id(cluster_id);
+                }
+                let carrier = Box::new(raw);
                 if let Some(Entry::Shm(shm)) = self.conns.get_mut(id) {
                     shm.phase = ShmPhase::Running {
                         link: Box::new(link),
@@ -5820,13 +5822,22 @@ fn make_carrier(
         Choice::Native => {
             let mut carrier =
                 WireCarrier::new(shared.config.wire.clone()).with_partitions(shared.partitions);
+            if let Some(cluster_id) = shared.cluster_id {
+                carrier = carrier.with_cluster_id(cluster_id);
+            }
             if shared.config.tell_routing.contains(&listener) {
                 carrier = carrier.with_routing_hash(shared.routing_hash);
                 carrier = match carrier.with_partition_rule(shared.partition_rule) {
                     Ok(with_rule) => with_rule,
-                    Err(_) => WireCarrier::new(shared.config.wire.clone())
-                        .with_partitions(shared.partitions)
-                        .with_routing_hash(shared.routing_hash),
+                    Err(_) => {
+                        let mut fallback = WireCarrier::new(shared.config.wire.clone())
+                            .with_partitions(shared.partitions)
+                            .with_routing_hash(shared.routing_hash);
+                        if let Some(cluster_id) = shared.cluster_id {
+                            fallback = fallback.with_cluster_id(cluster_id);
+                        }
+                        fallback
+                    }
                 };
             }
             (Box::new(carrier), Label::Zr1)
@@ -6148,6 +6159,7 @@ pub mod edge_turn {
                 inboxes: vec![CachePadded::new(Inbox::default())].into(),
                 changes: Mutex::new(0),
                 partitions: handle.partitions(),
+                cluster_id: runtime.cluster_id(),
                 routing_hash: handle.routing_hash(),
                 partition_rule: handle.partition_rule(),
                 docks: None,

@@ -59,7 +59,14 @@ impl Conn {
         };
         ClientHello::parse(&body).expect("the client's hello");
         let mut out = Vec::new();
-        frame::put_server_hello(&mut out, &ServerHello::new()).unwrap();
+        frame::put_server_hello(
+            &mut out,
+            &ServerHello {
+                cluster_id: Some(1),
+                ..ServerHello::new()
+            },
+        )
+        .unwrap();
         conn.write(&out);
         conn
     }
@@ -281,6 +288,7 @@ impl ScriptNode {
     ) -> ScriptNode {
         let server = ServerHello {
             capabilities,
+            cluster_id: Some(1),
             ..ServerHello::new()
         };
         ScriptNode::start_with_hello(server, hint_only_not_leader, answer)

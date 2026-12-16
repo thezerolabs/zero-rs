@@ -222,6 +222,7 @@ impl MockFleet {
             capabilities: frame::CAPABILITIES,
             partitions: Some(u64::from(partitions)),
             routing: Some(RoutingHash::Hash64),
+            cluster_id: Some(7),
             ..ServerHello::new()
         };
 
@@ -603,6 +604,7 @@ fn stale_lower_rank_not_leader_refusal_never_regresses_fresher_route_and_own_rep
         capabilities: frame::CAPABILITIES,
         partitions: Some(8),
         routing: Some(RoutingHash::Hash64),
+        cluster_id: Some(7),
         ..ServerHello::new()
     };
     let partitioner = Partitioner::with_routing_hash(8, RoutingHash::Hash64);
@@ -781,6 +783,7 @@ fn combined_moved_and_not_leader_loop_stops_at_max_hops_and_returns_last_refusal
     let hello = ServerHello {
         capabilities: frame::CAPABILITIES,
         partitions: Some(8),
+        cluster_id: Some(7),
         ..ServerHello::new()
     };
 
@@ -860,6 +863,7 @@ fn non_idempotent_command_is_never_retried_after_transport_drop_while_safe_calls
         capabilities: frame::CAPABILITIES,
         partitions: Some(8),
         routing: Some(RoutingHash::Hash64),
+        cluster_id: Some(7),
         ..ServerHello::new()
     };
     let partitioner = Partitioner::with_routing_hash(8, RoutingHash::Hash64);
@@ -1354,6 +1358,7 @@ mod tls_redirects {
         let hello = ServerHello {
             capabilities: frame::CAPABILITIES,
             partitions: Some(8),
+            cluster_id: Some(7),
             ..ServerHello::new()
         };
 
@@ -1427,6 +1432,7 @@ mod tls_redirects {
         let hello = ServerHello {
             capabilities: frame::CAPABILITIES,
             partitions: Some(8),
+            cluster_id: Some(7),
             ..ServerHello::new()
         };
 
@@ -1631,4 +1637,86 @@ mod tls_redirects {
         let _ = TcpStream::connect(plain_addr);
         plain_thread.join().unwrap();
     }
+}
+
+#[test]
+fn unpinned_group_client_never_dials_learned_redirect_and_rejects_unformatted_after_pin() {
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let target_hits_ref = Arc::clone(&target_hits);
+    let unformatted_hello = ServerHello {
+        capabilities: frame::CAPABILITIES,
+        partitions: Some(4),
+        cluster_id: None,
+        ..ServerHello::new()
+    };
+    let learned_target = CustomNode::start(unformatted_hello, move |_| {
+        target_hits_ref.fetch_add(1, Ordering::AcqRel);
+        Some(Reply::Answer {
+            position: Position {
+                partition: 1,
+                lsn: Lsn(1),
+            },
+            body: Bytes::from_static(b"must-not-be-dialed"),
+        })
+    });
+    let learned_addr = learned_target.addr;
+
+    // Unformatted seed (`cluster_id: None`) returns a NotLeader redirect naming
+    // `learned_addr`: because no `cluster_id` is pinned yet, `learned_addr` is
+    // never dialed.
+    let unformatted_seed = CustomNode::start(unformatted_hello, move |_| {
+        let route = RefusalRoute::default()
+            .with_address(learned_addr.to_string())
+            .with_epoch(1)
+            .with_view(1)
+            .with_members(vec![(2, learned_addr.to_string())])
+            .with_own(false);
+        Some(Reply::Refused(
+            Refusal::not_leader(Some(2), "unformatted redirect")
+                .with_partition(1)
+                .with_route(route),
+        ))
+    });
+    let mut unpinned = GroupClient::new(vec![unformatted_seed.addr]);
+    unpinned.set_read_timeout(Some(PATIENCE)).unwrap();
+    let reply = unpinned.query("get", "k", "").unwrap();
+    assert!(matches!(
+        reply,
+        Reply::Refused(Refusal {
+            code: RefusalCode::NotLeader,
+            ..
+        })
+    ));
+    assert_eq!(unpinned.hops(), 0);
+    assert_eq!(target_hits.load(Ordering::Acquire), 0);
+
+    // Once pinned to `cluster_id = 77`, a learned target that reports
+    // `cluster_id: None` fails closed before any message is sent.
+    let formatted_seed = CustomNode::start(
+        ServerHello {
+            cluster_id: Some(77),
+            ..unformatted_hello
+        },
+        move |_| {
+            let route = RefusalRoute::default()
+                .with_address(learned_addr.to_string())
+                .with_epoch(1)
+                .with_view(1)
+                .with_members(vec![(2, learned_addr.to_string())])
+                .with_own(false);
+            Some(Reply::Refused(
+                Refusal::not_leader(Some(2), "redirect to unformatted")
+                    .with_partition(1)
+                    .with_route(route),
+            ))
+        },
+    );
+    let mut pinned = GroupClient::new(vec![formatted_seed.addr]);
+    pinned.set_read_timeout(Some(PATIENCE)).unwrap();
+    let err = pinned
+        .query("get", "k", "")
+        .expect_err("unformatted learned target must fail after cluster_id is pinned");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    assert!(err.to_string().contains("77") && err.to_string().contains("none"));
+    assert_eq!(target_hits.load(Ordering::Acquire), 0);
 }

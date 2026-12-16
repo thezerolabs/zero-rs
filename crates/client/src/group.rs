@@ -799,6 +799,18 @@ pub struct GroupClient {
     /// Replies received on an attached connection whose position named another
     /// partition.
     misrouted: u64,
+    /// Fleet `cluster_id` pinned explicitly via [`GroupClient::with_cluster`]
+    /// or learned from the first server hello carrying one.
+    pinned_cluster: Option<u64>,
+    /// Whether `pinned_cluster` was pinned explicitly via
+    /// [`GroupClient::with_cluster`].
+    cluster_explicit: bool,
+    /// Observed `ServerHello::cluster_id` per configured seed index (`None`
+    /// until that seed has completed a hello).
+    seed_clusters: Vec<Option<Option<u64>>>,
+    /// Permanent fatal error latched when two configured seed nodes disagree on
+    /// `cluster_id` (or when an invalid zero `with_cluster(0)` pin was given).
+    seed_cluster_mismatch: Option<String>,
 }
 
 impl GroupClient {
@@ -816,6 +828,7 @@ impl GroupClient {
         // random, as the standard library seeds its hash maps.
         let key_base = RandomState::new().hash_one(SystemTime::now());
         let seed_strings: Vec<String> = nodes.iter().map(SocketAddr::to_string).collect();
+        let seed_count = nodes.len();
         GroupClient {
             clients: nodes.iter().map(|_| None).collect(),
             learned: HashMap::new(),
@@ -854,6 +867,10 @@ impl GroupClient {
             attach_backoff_max: MAX_ATTACH_BACKOFF,
             key_rewrite: None,
             misrouted: 0,
+            pinned_cluster: None,
+            cluster_explicit: false,
+            seed_clusters: vec![None; seed_count],
+            seed_cluster_mismatch: None,
         }
     }
 
@@ -897,6 +914,30 @@ impl GroupClient {
             suffix,
         });
         Ok(group)
+    }
+
+    /// Pins this client to the formatted fleet identified by `cluster_id`.
+    ///
+    /// Every seed, learned redirect, and partition-attached connection must
+    /// advertise `Some(cluster_id)` in its `ServerHello`; any connection
+    /// advertising a different `cluster_id` (or none) fails closed before any
+    /// request is sent on it. Passing `0` latches an invalid-pin error so all
+    /// calls fail immediately.
+    pub fn with_cluster(mut self, cluster_id: u64) -> GroupClient {
+        if cluster_id == 0 {
+            self.seed_cluster_mismatch = Some("cluster_id pin must be non-zero".to_string());
+        } else {
+            self.pinned_cluster = Some(cluster_id);
+            self.cluster_explicit = true;
+        }
+        self
+    }
+
+    /// The fleet `cluster_id` currently pinned on this client (either set up
+    /// front with [`GroupClient::with_cluster`] or learned from the first
+    /// server hello carrying one), if any.
+    pub fn cluster_id(&self) -> Option<u64> {
+        self.pinned_cluster
     }
 
     /// Sets how long to wait for a connection to a node. Over TLS that
@@ -1245,6 +1286,7 @@ impl GroupClient {
 
     /// The connection to node `node`, made if there is none.
     pub fn client(&mut self, node: usize) -> io::Result<&mut Client> {
+        self.check_seed_cluster()?;
         if node >= self.nodes.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1255,7 +1297,7 @@ impl GroupClient {
             let addr = self.nodes[node];
             let mut client = self.connect(node)?;
             client.set_read_timeout(self.read_timeout)?;
-            self.observe_hello(addr, &client);
+            self.observe_hello(HopTarget::Node(node), addr, &client)?;
             self.clients[node] = Some(client);
         }
         match self.clients[node].as_mut() {
@@ -1311,6 +1353,7 @@ impl GroupClient {
     /// Same as [`GroupClient::call`], evaluating and stamping routing
     /// exception cache entries against monotonic instant `now`.
     pub fn call_at(&mut self, message: Message, now: Instant) -> io::Result<Reply> {
+        self.check_seed_cluster()?;
         let pinned = std::mem::take(&mut self.pin_next);
         let routing_key = is_key_bearing(message.kind).then(|| message.key.clone());
         let mut known_partition = self.lookup_partition(routing_key.as_deref(), now);
@@ -1428,10 +1471,78 @@ impl GroupClient {
         self.partitioner.map(|p| p.partition_of(&effective))
     }
 
-    fn observe_hello(&mut self, addr: SocketAddr, client: &Client) {
+    fn check_seed_cluster(&self) -> io::Result<()> {
+        if let Some(msg) = &self.seed_cluster_mismatch {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, msg.clone()));
+        }
+        Ok(())
+    }
+
+    fn poison_mixed_seeds(&mut self, msg: String) {
+        self.seed_cluster_mismatch = Some(msg);
+        for slot in &mut self.clients {
+            *slot = None;
+        }
+        self.learned.clear();
+        self.attached.clear();
+    }
+
+    fn observe_hello(
+        &mut self,
+        target: HopTarget,
+        addr: SocketAddr,
+        client: &Client,
+    ) -> io::Result<()> {
+        self.check_seed_cluster()?;
+        let observed_cluster = client.server_hello().and_then(|h| h.cluster_id);
+        if let HopTarget::Node(seed_idx) = target
+            && seed_idx < self.seed_clusters.len()
+        {
+            for (other_idx, prev) in self.seed_clusters.iter().enumerate() {
+                if other_idx != seed_idx
+                    && let Some(prev_cid) = *prev
+                    && prev_cid != observed_cluster
+                {
+                    let fmt_cid = |cid: Option<u64>| {
+                        cid.map_or_else(|| "none".to_string(), |v| v.to_string())
+                    };
+                    let msg = format!(
+                        "configured seed nodes belong to different fleets: seed {} ({}) reported \
+                         cluster_id {}, seed {} ({}) reported cluster_id {}",
+                        other_idx,
+                        self.nodes[other_idx],
+                        fmt_cid(prev_cid),
+                        seed_idx,
+                        self.nodes[seed_idx],
+                        fmt_cid(observed_cluster),
+                    );
+                    self.poison_mixed_seeds(msg.clone());
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
+                }
+            }
+            self.seed_clusters[seed_idx] = Some(observed_cluster);
+        }
+
+        if let Some(expected) = self.pinned_cluster {
+            if observed_cluster != Some(expected) {
+                return Err(crate::cluster_mismatch_error(
+                    Some(addr),
+                    expected,
+                    observed_cluster,
+                ));
+            }
+        } else if let Some(cid) = observed_cluster {
+            self.pinned_cluster = Some(cid);
+        } else if matches!(target, HopTarget::Learned { .. }) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("learned server at {addr} reported no cluster_id before fleet pinning"),
+            ));
+        }
+
         self.record_addr_affine(addr, client.supports_affine());
         let Some(hello) = client.server_hello() else {
-            return;
+            return Ok(());
         };
         if !self.rule_explicit
             && let Some(rule) = hello.partition_rule
@@ -1463,6 +1574,7 @@ impl GroupClient {
         {
             self.partitioner = Some(partitioner);
         }
+        Ok(())
     }
 
     fn current_target(&self) -> HopTarget {
@@ -1527,7 +1639,7 @@ impl GroupClient {
         out
     }
 
-    fn allows_learned_addr(&self, node: Option<NodeId>) -> bool {
+    fn allows_route_addr(&self, node: Option<NodeId>) -> bool {
         #[cfg(feature = "tls")]
         {
             match &self.tls {
@@ -1540,6 +1652,30 @@ impl GroupClient {
             let _ = node;
             true
         }
+    }
+
+    fn allows_learned_addr(&self, node: Option<NodeId>) -> bool {
+        self.pinned_cluster.is_some() && self.allows_route_addr(node)
+    }
+
+    /// Checks whether `addr` may be stored in [`Routes`] (routable, not barred,
+    /// and permitted under TLS naming rules), even before `cluster_id` has been
+    /// pinned; actual dialing still goes through [`Self::target_from_addr`],
+    /// which requires [`Self::allows_learned_addr`].
+    fn route_addr_allowed(&self, addr: SocketAddr, node: Option<NodeId>) -> bool {
+        if !is_routable_redirect(addr) {
+            return false;
+        }
+        if self.nodes.contains(&addr) {
+            return true;
+        }
+        if self.barred.contains(&addr) {
+            return false;
+        }
+        let node = node
+            .filter(|&n| n != u16::MAX)
+            .or_else(|| self.addr_to_node.get(&addr).copied());
+        self.allows_route_addr(node)
     }
 
     /// Resolves a routable `SocketAddr` into a [`HopTarget`], honoring seed
@@ -1628,7 +1764,7 @@ impl GroupClient {
             let addr = m
                 .address(USE_CLIENT)
                 .and_then(parse_routable_addr)
-                .filter(|&a| self.target_from_addr(a, Some(m.node())).is_some())
+                .filter(|&a| self.route_addr_allowed(a, Some(m.node())))
                 .and_then(|a| Address::new(USE_CLIENT, &a.to_string()).ok())
                 .or_else(|| Address::new(USE_PEER, PLACEHOLDER_ADDR).ok())?;
             members.push(Member::new(m.node(), m.stint(), vec![addr]).ok()?);
@@ -1676,7 +1812,7 @@ impl GroupClient {
                         .flatten()
                 })
                 .or_else(|| self.routes.address(node).and_then(parse_routable_addr))
-                .filter(|&a| self.target_from_addr(a, Some(node)).is_some());
+                .filter(|&a| self.route_addr_allowed(a, Some(node)));
             let address = match client_addr {
                 Some(a) => Address::new(USE_CLIENT, &a.to_string()).ok()?,
                 None => Address::new(USE_PEER, PLACEHOLDER_ADDR).ok()?,
@@ -1695,7 +1831,7 @@ impl GroupClient {
                         .flatten()
                         .filter(|&a| is_routable_redirect(a))
                 })
-                .filter(|&a| self.target_from_addr(a, Some(l)).is_some());
+                .filter(|&a| self.route_addr_allowed(a, Some(l)));
             if let Some(a) = fallback_addr
                 && let Ok(address) = Address::new(USE_CLIENT, &a.to_string())
                 && let Ok(member) = Member::new(l, 0, vec![address])
@@ -1982,7 +2118,7 @@ impl GroupClient {
             self.learned.remove(&addr);
             let mut client = self.connect_learned(addr, node)?;
             client.set_read_timeout(self.read_timeout)?;
-            self.observe_hello(addr, &client);
+            self.observe_hello(HopTarget::Learned { addr, node }, addr, &client)?;
             if self.learned.len() >= MAX_LEARNED
                 && let Some(&evict) = self.learned.keys().next()
             {
@@ -2291,7 +2427,7 @@ impl GroupClient {
         }
         let mut conn = self.dial_target(target)?;
         conn.set_read_timeout(self.read_timeout)?;
-        self.observe_hello(addr, &conn);
+        self.observe_hello(target, addr, &conn)?;
         if !conn.supports_affine() {
             self.install_ordinary_if_absent(target, conn);
             return Ok(AttachReady::UseOrdinary);
@@ -2621,6 +2757,7 @@ impl GroupClient {
     /// Stores a blob over an ordinary node connection (never over an attached
     /// connection) and waits for the reply: `BlobStored` or a refusal.
     pub fn store_blob(&mut self, bytes: &[u8]) -> io::Result<Reply> {
+        self.check_seed_cluster()?;
         let _ = std::mem::take(&mut self.pin_next);
         let target = self.current_target();
         if self.affine {
@@ -2660,6 +2797,7 @@ impl GroupClient {
     /// Loads a stored blob over an ordinary node connection (never over an
     /// attached connection) and waits for the reply: `Blob` or a refusal.
     pub fn load_blob(&mut self, blob: &BlobRef) -> io::Result<Reply> {
+        self.check_seed_cluster()?;
         let _ = std::mem::take(&mut self.pin_next);
         let target = self.current_target();
         if self.affine {

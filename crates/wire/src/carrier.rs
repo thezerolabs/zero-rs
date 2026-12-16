@@ -260,12 +260,14 @@ pub struct WireCarrier {
     version: u8,
     /// The client sent a hello.
     hello: bool,
-    /// What the hello tells of how keys are placed: the number of
-    /// partitions, and the placement and partition rule where the listener
-    /// tells them.
+    /// What the hello tells of how keys are placed and which formatted fleet
+    /// the server belongs to: the number of partitions, the placement and
+    /// partition rule where the listener tells them, and the non-zero
+    /// `cluster_id` once formatted.
     partitions: Option<u32>,
     routing_hash: Option<RoutingHash>,
     partition_rule: Option<PartitionRule>,
+    cluster_id: Option<u64>,
     /// No frame has arrived since the preface: the next may be a hello.
     first_frame: bool,
     /// The frame that what is queued next may be gathered into.
@@ -363,6 +365,7 @@ impl WireCarrier {
             partitions: None,
             routing_hash: None,
             partition_rule: None,
+            cluster_id: None,
             first_frame: true,
             joinable: None,
             config,
@@ -426,6 +429,14 @@ impl WireCarrier {
         rule.validate()?;
         self.partition_rule = Some(rule);
         Ok(self)
+    }
+
+    /// Tells the client, in the hello, the non-zero `cluster_id` of the
+    /// formatted replication fleet this server belongs to. Passing `0` leaves
+    /// `cluster_id` unset (unformatted).
+    pub fn with_cluster_id(mut self, cluster_id: u64) -> WireCarrier {
+        self.cluster_id = (cluster_id != 0).then_some(cluster_id);
+        self
     }
 
     /// How many requests are with the gateway and have not been answered.
@@ -1209,10 +1220,11 @@ impl WireCarrier {
             routing: self.routing_hash,
             idle_timeout_ms: Some(self.config.idle_timeout / MILLISECOND),
             partition_rule: self.partition_rule,
+            cluster_id: self.cluster_id,
             capabilities: named,
             ..ServerHello::new()
         };
-        // Eight fields of at most 12 bytes each, a placement of at most 19,
+        // Nine fields of at most 12 bytes each, a placement of at most 19,
         // and a partition rule of at most 5 fit the largest hello.
         let _ = frame::put_server_hello(&mut self.out, &ours);
     }

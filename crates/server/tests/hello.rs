@@ -95,9 +95,10 @@ fn every_native_client_is_told_the_partitions_and_the_idle_timeout_and_not_how_k
             told.partitions,
             told.routing,
             told.idle_timeout_ms,
-            told.partition_rule
+            told.partition_rule,
+            told.cluster_id,
         ),
-        (Some(4), None, Some(45_000), None)
+        (Some(4), None, Some(45_000), None, None)
     );
     assert_eq!(told.effective_partition_rule(), PartitionRule::WholeKey);
     server.shutdown();
@@ -251,4 +252,36 @@ fn a_listener_that_tells_routing_carries_the_prefix_partition_rule() {
     }
     server.shutdown();
     runtime.shutdown();
+}
+
+#[test]
+fn a_group_runtime_server_announces_cluster_id_on_every_native_listener() {
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use zr_runtime::{GroupConfig, LinkConfig, TcpLinks};
+
+    let seed = RoutingSeed::from_bytes(SEED);
+    let peer_listener = TcpListener::bind(local()).unwrap();
+    let peer_addr = peer_listener.local_addr().unwrap();
+    let links = TcpLinks::new(0, peer_listener, vec![peer_addr], LinkConfig::default()).unwrap();
+    let mut group_cfg = GroupConfig::new(4242, 0, 1, seed);
+    group_cfg.new_group = true;
+    let rt = Runtime::builder(Ledger)
+        .partitions(2)
+        .memory()
+        .group(group_cfg, Arc::new(links))
+        .start()
+        .unwrap();
+    assert_eq!(rt.cluster_id(), Some(4242));
+    let server = Server::builder(&rt)
+        .listen(Protocol::Native, local())
+        .listen(Protocol::Https, local())
+        .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
+        .start()
+        .unwrap();
+    let addrs = server.addrs();
+    assert_eq!(hello(addrs[0].1).cluster_id, Some(4242));
+    assert_eq!(hello_tls(addrs[1].1).cluster_id, Some(4242));
+    server.shutdown();
+    rt.shutdown();
 }

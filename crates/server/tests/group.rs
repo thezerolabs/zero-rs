@@ -448,3 +448,194 @@ fn a_group_client_follows_the_hint_in_one_hop_and_finds_the_next_primary() {
         node.stop();
     }
 }
+
+fn single_node_fleet(cluster_id: u64, hold_only_p0: bool) -> (Node, SocketAddr) {
+    let peer_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let peer_addr = peer_listener.local_addr().unwrap();
+    let links = TcpLinks::new(0, peer_listener, vec![peer_addr], LinkConfig::default()).unwrap();
+    let group_cfg = if hold_only_p0 {
+        let mut cfg = GroupConfig::node(cluster_id, 0, GROUP_SEED);
+        cfg.tune = quick;
+        cfg
+    } else {
+        let mut cfg = GroupConfig::new(cluster_id, 0, 1, GROUP_SEED);
+        cfg.new_group = true;
+        cfg.tune = quick;
+        cfg
+    };
+    let runtime = Runtime::builder(Ledger)
+        .partitions(2)
+        .memory()
+        .group(group_cfg, Arc::new(links))
+        .start()
+        .unwrap();
+    if hold_only_p0 {
+        let member = zr_runtime::Member::new(
+            0,
+            0,
+            vec![zr_runtime::MemberAddress {
+                use_kind: zr_runtime::AddressUse::Peer,
+                address: peer_addr.to_string(),
+            }],
+        )
+        .unwrap();
+        let members = zr_runtime::Members::from_vec(vec![member]).unwrap();
+        runtime.new_group(0, members).unwrap();
+    }
+    let server = Server::builder(&runtime)
+        .configure(|c| {
+            c.edges = 1;
+            c.attach_to_partitions = true;
+        })
+        .listen(Protocol::Native, "127.0.0.1:0".parse().unwrap())
+        .tell_routing(0)
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Native).unwrap();
+    (Node { server, runtime }, addr)
+}
+
+#[test]
+fn two_single_node_fleets_enforce_cluster_id_pinning_in_group_and_affine_clients() {
+    use zr_client::AffineClient;
+    use zr_core::placement::{Address, Entry, Member, USE_CLIENT};
+
+    // Start two live single-node fleets of different cluster_ids (101 and 202).
+    // Fleet A holds only partition 0 so a request for partition 1 returns an
+    // unheld `NotLeader` refusal.
+    let (fleet_a, addr_a) = single_node_fleet(101, true);
+    let (fleet_b, addr_b) = single_node_fleet(202, false);
+
+    let handle_a = fleet_a.runtime.handle();
+    let key_p0 = (0u64..)
+        .map(|i| format!("fleet-pin-k-{i}"))
+        .find(|k| handle_a.partition_of(k.as_bytes()) == 0)
+        .unwrap();
+    let key_p1 = (0u64..)
+        .map(|i| format!("fleet-pin-k-{i}"))
+        .find(|k| handle_a.partition_of(k.as_bytes()) == 1)
+        .unwrap();
+    drop(handle_a);
+
+    // Wait for Fleet A's partition 0 and Fleet B's partitions 0 & 1 to settle.
+    {
+        let mut ready_a = GroupClient::new(vec![addr_a]).with_cluster(101);
+        ready_a.set_read_timeout(Some(PATIENCE)).unwrap();
+        let _ = until_taken(&mut ready_a, |g| g.query("balance", key_p0.clone(), ""));
+        assert_eq!(ready_a.cluster_id(), Some(101));
+
+        let mut ready_b = GroupClient::new(vec![addr_b]).with_cluster(202);
+        ready_b.set_read_timeout(Some(PATIENCE)).unwrap();
+        let _ = until_taken(&mut ready_b, |g| g.query("balance", key_p1.clone(), ""));
+        assert_eq!(ready_b.cluster_id(), Some(202));
+    }
+
+    // 1. A GroupClient seeded with both fleets fails naming both cluster_ids
+    //    (101 and 202) once both seeds report their hellos, and latches the
+    //    failure for all subsequent calls (including calls back to seed 0).
+    let mut mixed = GroupClient::new(vec![addr_a, addr_b]);
+    mixed.set_read_timeout(Some(PATIENCE)).unwrap();
+    let _ = mixed.query("balance", key_p0.clone(), "").unwrap();
+    assert_eq!(mixed.cluster_id(), Some(101));
+    mixed.set_node(1);
+    let err = mixed
+        .command("deposit", key_p1.clone(), "50")
+        .expect_err("contacting seed 1 (202) after seed 0 (101) must fail");
+    let text = err.to_string();
+    assert!(
+        text.contains("101") && text.contains("202"),
+        "mixed-seed error must name both cluster_ids 101 and 202: {text}"
+    );
+    mixed.set_node(0);
+    let err_again = mixed
+        .query("balance", key_p0.clone(), "")
+        .expect_err("all subsequent calls on mixed-seed GroupClient must fail immediately");
+    assert!(
+        err_again.to_string().contains("101") && err_again.to_string().contains("202"),
+        "latched error must continue naming both cluster_ids: {err_again}"
+    );
+
+    // 2. A NotLeader that names the other fleet's address is not followed:
+    //    GroupClient seeded only with Fleet A rejects Fleet B's hello before
+    //    sending any command, bars `addr_b`, and leaves Fleet B untouched.
+    let planted = Entry::new(
+        1,
+        0,
+        1,
+        Some(1),
+        Some(1),
+        vec![
+            Member::new(
+                1,
+                0,
+                vec![Address::new(USE_CLIENT, &addr_b.to_string()).unwrap()],
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let mut client_a = GroupClient::new(vec![addr_a]);
+    client_a.set_read_timeout(Some(PATIENCE)).unwrap();
+    // Before `cluster_id` is pinned, pre-seeding a learned address outside
+    // `nodes` is ignored (`allows_learned_addr == false`).
+    client_a.update_route(&planted, false);
+    assert_eq!(client_a.cluster_id(), None);
+    let _ = client_a.query("balance", key_p0.clone(), "").unwrap();
+    assert_eq!(client_a.cluster_id(), Some(101));
+
+    // Now that `cluster_id = 101` is pinned, record the relayed route naming
+    // Fleet B (`addr_b`) for unheld partition 1.
+    client_a.update_route(&planted, false);
+    let redirect_err = client_a
+        .command("deposit", key_p1.clone(), "999")
+        .expect_err("cross-fleet NotLeader target must fail hello cluster_id check");
+    assert_eq!(redirect_err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(
+        redirect_err.to_string().contains("101") && redirect_err.to_string().contains("202"),
+        "mismatch error must name expected 101 and actual 202: {redirect_err}"
+    );
+    // Subsequent call for partition 1 does not even dial barred `addr_b` (0 hops).
+    let hops_before = client_a.hops();
+    let refused = client_a.command("deposit", key_p1.clone(), "999").unwrap();
+    assert!(
+        matches!(refused, Reply::Refused(ref r) if r.code == RefusalCode::NotLeader),
+        "barred cross-fleet address must not be retried as a hop target: {refused:?}"
+    );
+    assert_eq!(client_a.hops(), hops_before);
+
+    // Verify Fleet B never executed either `deposit 50` or `deposit 999`.
+    let mut verify_b = GroupClient::new(vec![addr_b]).with_cluster(202);
+    verify_b.set_read_timeout(Some(PATIENCE)).unwrap();
+    let bal_b = verify_b.query("balance", key_p1.clone(), "").unwrap();
+    assert_eq!(balance(&bal_b), Some(0));
+
+    // 3. Explicit `with_cluster(101)` refuses Fleet B (`202`) on GroupClient,
+    //    AffineClient, and Client without executing commands.
+    let mut pinned_wrong = GroupClient::new(vec![addr_b]).with_cluster(101);
+    pinned_wrong.set_read_timeout(Some(PATIENCE)).unwrap();
+    let wrong_err = pinned_wrong
+        .command("deposit", key_p1.clone(), "77")
+        .expect_err("GroupClient::with_cluster(101) must refuse fleet 202");
+    assert_eq!(wrong_err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(wrong_err.to_string().contains("101") && wrong_err.to_string().contains("202"));
+
+    let affine_err = AffineClient::connect_timeout(&addr_b, PATIENCE)
+        .unwrap()
+        .with_cluster(101)
+        .expect_err("AffineClient::with_cluster(101) must refuse fleet 202");
+    assert_eq!(affine_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+    let single_err = Client::connect_timeout(&addr_b, PATIENCE)
+        .unwrap()
+        .with_cluster(101)
+        .expect_err("Client::with_cluster(101) must refuse fleet 202");
+    assert_eq!(single_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+    let bal_b_after = verify_b.query("balance", key_p1.clone(), "").unwrap();
+    assert_eq!(balance(&bal_b_after), Some(0));
+
+    drop(verify_b);
+    drop(client_a);
+    fleet_a.stop();
+    fleet_b.stop();
+}
