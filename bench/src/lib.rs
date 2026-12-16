@@ -61,6 +61,7 @@ mod options;
 pub mod rdma_pingpong;
 pub mod scoped;
 pub mod snapshot_memory;
+pub mod state_restart;
 pub mod store_write;
 pub mod view;
 

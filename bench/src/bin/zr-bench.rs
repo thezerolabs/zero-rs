@@ -57,6 +57,9 @@
 //!          [--seconds 1.0] [--partitions 4]
 //! zr-bench archive-manifest [--checkpoints 1000,100000,500000,1000000]
 //!          [--sample-closes 128] [--dir PATH]
+//! zr-bench state-restart [--ratio 10] [--cache-mib 16] [--table-mib 16]
+//!          [--value-bytes 1024] [--snapshot-every 100000]
+//!          [--tail-records 0] [--sync os|full] [--dir PATH]
 //! ```
 //!
 //! `--duration` is another name for `--seconds`. A run or an option that
@@ -373,6 +376,11 @@ fn main() {
         }
         Some("archive-manifest") => {
             std::process::exit(zero_rs_bench::archive_manifest::run_cli(
+                std::env::args().skip(2),
+            ));
+        }
+        Some("state-restart") => {
+            std::process::exit(zero_rs_bench::state_restart::run_cli(
                 std::env::args().skip(2),
             ));
         }

@@ -450,6 +450,13 @@ load `8.49 → 25.81`, range `6.36–27.91`).
 | `zero-rs-runtime` `path_1_with_the_stores_five_operations` (cross-thread `Handle`, `256` in flight) | no table: `533,773/s` (`399,648`–`665,039/s`; 1-at-a-time `p50 5.78 µs`, `p99 365.67 µs`); 5 store ops: `234,596/s` (`161,211`–`267,927/s`; 1-at-a-time `p50 16.26 µs`, `p99 497.37 µs`; store delta `p50 +9.95 µs`, `p99 +81.84 µs`) | — (cross-thread `Handle` baseline) | measured |
 | `zero-rs-engine` `path_3_records_of_three_writes_a_second` (`1M` records × 3 writes, publish every `1,000`) | `98,535 records/s` (`98,009`–`101,917 records/s`; `~10,149 ns/record`, `~3,383 ns/write`) | `0.5–0.8 M records/s` (`E`), `<= 400 ns/write` (`T`) | **missed** (`#519`) |
 
+**`state-restart --ratio 10 --cache-mib 16 --table-mib 16 --value-bytes 1024 --snapshot-every 100000 --sync os` (`disk_state` cold-cache restart at >= `10×` `BlockCache`, 2 runs on the 12-vCPU Linux KVM host; reference-NVMe `--sync full` run tracked in `#520`):**
+
+| workload | state / on-disk footprint | run 1 (`open_and_replay` / `restart_to_serving`, `VmRSS` / `VmHWM`) | run 2 (`open_and_replay` / `restart_to_serving`, `VmRSS` / `VmHWM`) | `STATE_STORE.md` target |
+|---|---|---|---|---|
+| `--tail-records 0` (checkpointed seal, `0` post-checkpoint WAL records) | `160.00 MiB` (`10.00×` `16 MiB` cache; `163,840 × 1 KiB` items across `11` `.run` files = `185.88 MiB`) | `108.09 ms` / **`121.61 ms`** (`151.12` / `168.68 MiB`) | `106.37 ms` / **`116.27 ms`** (`152.63` / `169.12 MiB`) | `< 2,000 ms` (`T`) — **met** |
+| `--tail-records 99999` (worst-case uncheckpointed WAL tail at default `snapshot_every = 100,000`) | `195.31 MiB` checkpointed (`12.21×` `16 MiB` cache; `200,000 × 1 KiB` items + `99,999` WAL tail records across `20` `.run` files = `336.81 MiB`) | `623.27 ms` / **`629.11 ms`** (`182.73` / `182.79 MiB`) | `641.73 ms` / **`649.03 ms`** (`184.15` / `184.23 MiB`) | `< 2,000 ms` (`T`) — **met** |
+
 **Single-host fleet smoke (`node --placement ring:3` + `drive`, in memory, NO SCALE CLAIM):**
 
 Running 3, 6, and 9 nodes plus `drive` simultaneously on one 12-vCPU shared KVM
@@ -473,15 +480,16 @@ instruments before reference 0.3.0 speed or scaling claims can be made:
   `--affine on`, dedicated NVMe drives for `--direct-io on`, `store-write
   iopoll`/`passthrough` (`/dev/ngXnY`), and ext4 + XFS segment runs (`>10,000`
   batches per loop), real RDMA NICs, separate physical machines for 3/6/9-node
-  fleet scaling (`scripts/machines.sh`), and dedicated hosts for `1,000,000`
-  and `10,000,000` held connections.
+  fleet scaling (`scripts/machines.sh`), dedicated hosts for `1,000,000`
+  and `10,000,000` held connections, and dedicated NVMe `--sync full`
+  runs of `state-restart --ratio 10` (#520).
 - **Uninstrumented or blocked in `zr-bench`:** `--link shm` FD-budget
   adjustment (`max_connections` lowered below `100,000`/edge),
   `cluster --memory-acks on`, per-command CPU reporting in `cluster` (`times`
   currently prints `0`), `connections --buffer-pool` and blocks-in-use counter,
   snapshots-on vs snapshots-off RSS, RSA-2048 handshakes, keyed-hash
   micro-benchmark (`hash64` vs `siphash13`/`siphash24_128`), `log_writes_in_flight > 1`
-  and single-node segment reuse flags, 10×-cache partition-state restart and
+  and single-node segment reuse flags,
   `redb` comparison (#517), 100-kill failover / promotion / quorum-read / 100k–1M-batch
   seek harnesses, 100 B / 1 KiB `--idem on`, and 30-minute soak runs.
 
@@ -506,6 +514,8 @@ target/release/zr-bench scoped --case all --seconds 1.0 --partitions 4
 target/release/zr-bench scoped --case observer --seconds 3.0
 target/release/zr-bench scoped --case drr --seconds 2.0
 target/release/zr-bench scoped --case timer-storm
+target/release/zr-bench state-restart --ratio 10 --sync os --dir DIR
+target/release/zr-bench state-restart --ratio 10 --tail-records 99999 --sync os --dir DIR
 CONNECTIONS_BIN=target/release/zr-bench scripts/connections.sh 100000 plain
 CONNECTIONS_BIN=target/release/zr-bench scripts/connections.sh 20000 http1
 CONNECTIONS_BIN=target/release/zr-bench scripts/connections.sh 20000 tls
