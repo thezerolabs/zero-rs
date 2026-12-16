@@ -4862,11 +4862,15 @@ impl<A: App> StandbyStart<A> {
         };
         if core.applied() > Lsn::ZERO
             && let Some(ref snap_path) = self.snapshots_path
-            && snap_path.join(zr_engine::PENDING_ERASURES_FILE).exists()
+            && snap_path.exists()
             && let Err(err) =
                 core.load_pending_erasures(snap_path, zr_engine::DEFAULT_SPILL_THRESHOLD_BYTES)
         {
-            if matches!(err, EngineError::Snapshot(_)) && can_recover_from_peer {
+            if matches!(
+                err,
+                EngineError::Snapshot(_) | EngineError::Store(StoreError::Corrupt(_))
+            ) && can_recover_from_peer
+            {
                 before.clear();
                 core = empty_core();
             } else {
@@ -4888,7 +4892,7 @@ impl<A: App> StandbyStart<A> {
             && snap_path.exists()
         {
             standby = standby
-                .with_lazy_pending_dir(snap_path.clone(), zr_engine::DEFAULT_SPILL_THRESHOLD_BYTES);
+                .with_pending_dir(snap_path.clone(), zr_engine::DEFAULT_SPILL_THRESHOLD_BYTES);
         }
         // The snapshot kept before the one restored lets the log go up to it
         // at once. Without it, a log that was full when the replica stopped

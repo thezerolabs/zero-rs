@@ -484,9 +484,15 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             other => RuntimeError::Config(other.to_string()),
         };
         let mut fleet_block = match storage_root_dir.as_deref() {
-            Some(dir) => match crate::fleet::open_fleet_block(dir).map_err(map_fleet_err)? {
-                crate::fleet::FleetOpen::Unformatted => None,
-                crate::fleet::FleetOpen::Formatted { block, .. } => {
+            Some(dir) => match crate::fleet::open_fleet_block(dir) {
+                Err(err) => {
+                    if group.is_some() {
+                        return Err(map_fleet_err(err));
+                    }
+                    None
+                }
+                Ok(crate::fleet::FleetOpen::Unformatted) => None,
+                Ok(crate::fleet::FleetOpen::Formatted { block, .. }) => {
                     let Some(ref setup) = group else {
                         return Err(RuntimeError::Config(format!(
                             "data directory is formatted for fleet cluster {} (node {}), cannot \
@@ -1071,7 +1077,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                         && let Some(ref root) = storage_root_path
                     {
                         let snap_path = root.join(format!("p{partition:04}")).join("snap");
-                        if snap_path.join(zr_engine::PENDING_ERASURES_FILE).exists() {
+                        if snap_path.exists() {
                             core.load_pending_erasures(
                                 &snap_path,
                                 zr_engine::DEFAULT_SPILL_THRESHOLD_BYTES,
@@ -1083,7 +1089,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                     if let Some(ref root) = storage_root_path {
                         let snap_path = root.join(format!("p{partition:04}")).join("snap");
                         if snap_path.exists() {
-                            standby = standby.with_lazy_pending_dir(
+                            standby = standby.with_pending_dir(
                                 snap_path,
                                 zr_engine::DEFAULT_SPILL_THRESHOLD_BYTES,
                             );
@@ -1941,12 +1947,22 @@ fn open_partition_state<A: App, H: Hooks<A>>(
     }
     let damage = kept.map(|damage| damage.damage().clone());
     let partition_hooks = make_hooks();
-    let mut engine: Engine<A, Stamped<A>, H> = Engine::open(
+    let pending_dir = storage
+        .filesystem_path()
+        .map(|root| {
+            (
+                root.join(format!("p{partition:04}")).join("snap"),
+                zr_engine::DEFAULT_SPILL_THRESHOLD_BYTES,
+            )
+        })
+        .filter(|(dir, _)| dir.exists());
+    let mut engine: Engine<A, Stamped<A>, H> = Engine::open_with_pending_dir(
         app,
         partition_hooks,
         log,
         snapshot.as_ref().map(|(lsn, bytes)| (*lsn, &bytes[..])),
         engine_cfg,
+        pending_dir,
     )
     .map_err(failed)?;
     engine.set_time(swept);

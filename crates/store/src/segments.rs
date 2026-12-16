@@ -6610,6 +6610,15 @@ impl SegmentStore {
                     return Ok(None);
                 }
                 dir.rename(RECEIVED_SNAPSHOT, &FileSnapshotStore::file_name(Lsn(*lsn)))?;
+                for companion in [
+                    "pending_erasures.bin",
+                    "pending_erasures.bin.staged",
+                    "pending_erasures.bin.tmp",
+                ] {
+                    if dir.exists(companion)? {
+                        dir.remove(companion)?;
+                    }
+                }
                 dir.sync()?;
                 self.stats.installed += 1;
                 Ok(Some(DiskDone::Done))

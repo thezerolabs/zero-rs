@@ -1439,8 +1439,23 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         snapshot: Option<(Lsn, &[u8])>,
         cfg: EngineConfig,
     ) -> Result<Engine<A, T, H>, EngineError> {
+        Engine::open_with_pending_dir(app, hooks, log, snapshot, cfg, None)
+    }
+
+    /// Like [`Engine::open`], additionally loading any companion
+    /// `pending_erasures.bin` from `pending_dir` for a restored `snapshot` and
+    /// attaching `pending_dir` as the bounded-memory spill directory before
+    /// replaying WAL records after the snapshot.
+    pub fn open_with_pending_dir(
+        app: Arc<A>,
+        hooks: H,
+        log: Box<dyn Log>,
+        snapshot: Option<(Lsn, &[u8])>,
+        cfg: EngineConfig,
+        pending_dir: Option<(std::path::PathBuf, usize)>,
+    ) -> Result<Engine<A, T, H>, EngineError> {
         fits(&*log, false)?;
-        let core = match snapshot {
+        let mut core = match snapshot {
             Some((lsn, bytes)) => Core::restore(
                 app,
                 cfg.partition,
@@ -1451,6 +1466,13 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             )?,
             None => Core::new(app, cfg.partition, cfg.idem_entries, cfg.idem_bytes),
         };
+        if let Some((dir, spill_threshold_bytes)) = pending_dir {
+            if snapshot.is_some() && dir.exists() {
+                core.load_pending_erasures(&dir, spill_threshold_bytes)?;
+            } else if dir.exists() {
+                core.set_pending_dir(dir, spill_threshold_bytes);
+            }
+        }
         Engine::from_core(core, hooks, log, cfg)
     }
 

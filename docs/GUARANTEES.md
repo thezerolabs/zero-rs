@@ -1281,9 +1281,10 @@ commits an erasure record at position `q` naming a placement key through
 - **Replica recovery behind `q`.** A live group member that falls behind an
   erasure whose key was tombstoned or destroyed returns via peer snapshot or
   checkpoint install at or past `q` rather than replaying across the destroyed
-  key. Offline archive restores skip erased pre-`q` facts and verify that
-  record `q` names every pending placement key, persisting pending expectations
-  in `pending_erasures.bin` beside the checkpoint with no entry-count cap.
+  key. Single-node replay and offline archive restores skip erased pre-`q`
+  facts and verify that record `q` names every pending placement key,
+  persisting pending expectations in `pending_erasures.bin` beside each
+  partition checkpoint with no entry-count cap.
 
 ## What is not promised
 
