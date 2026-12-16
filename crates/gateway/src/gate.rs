@@ -1060,6 +1060,7 @@ impl<B: Backend> Gateway<B> {
         // the connection has shown it holds the subscription.
         message.principal = Bytes::new();
         message.tenant = Bytes::new();
+        message.background_catch_up = false;
         // What the checks know of the credential a subscription is made
         // under, if it runs out.
         let mut grant = None;
@@ -1212,6 +1213,7 @@ impl<B: Backend> Gateway<B> {
         ask.after = None;
         ask.principal = Bytes::new();
         ask.tenant = Bytes::new();
+        ask.background_catch_up = false;
         let ctx = CheckCtx {
             conn: &state.info,
             now: self.now,
@@ -1271,6 +1273,7 @@ impl<B: Backend> Gateway<B> {
         // Only a check may say who sent the message.
         message.principal = Bytes::new();
         message.tenant = Bytes::new();
+        message.background_catch_up = false;
         let ctx = CheckCtx {
             conn: &state.info,
             now: self.now,
@@ -1643,5 +1646,50 @@ mod tests {
         assert_eq!(err.partition, Some(2));
         assert_eq!(gate.stats().backend, 1);
         assert_eq!(gate.budget.used(), 0);
+    }
+
+    #[test]
+    fn gateway_clears_client_background_catch_up_and_preserves_check_assigned_flag() {
+        struct SpokeTagCheck;
+        impl Check for SpokeTagCheck {
+            fn name(&self) -> &'static str {
+                "spoke-tag"
+            }
+
+            fn check(&mut self, message: &mut Message, _ctx: &CheckCtx<'_>) -> Verdict {
+                assert!(
+                    !message.background_catch_up,
+                    "gateway must clear untrusted background_catch_up before running checks"
+                );
+                message.tenant = Bytes::from_static(b"acme");
+                if &message.credential[..] == b"spoke-sync" {
+                    message.principal = Bytes::from_static(b"spoke-1");
+                    message.background_catch_up = true;
+                } else {
+                    message.principal = Bytes::from_static(b"user-1");
+                }
+                Verdict::Pass
+            }
+        }
+
+        let mut checks = Checks::new();
+        checks.add(Slot::Authenticate, Box::new(SpokeTagCheck));
+        let mut gate = Gateway::new(DefaultBackend::default(), checks, Limits::default());
+        let mut conn = ConnState::new(ConnInfo::memory(11));
+
+        let mut spoke = Message::command(1, "deposit", "acct", "1").with_credential("spoke-sync");
+        spoke.background_catch_up = true;
+        gate.conn(&mut conn).submit(spoke).unwrap();
+
+        let mut user = Message::command(2, "deposit", "acct", "1").with_credential("live-user");
+        user.background_catch_up = true;
+        gate.conn(&mut conn).submit(user).unwrap();
+
+        let routed = &gate.backend().routed;
+        assert_eq!(routed.len(), 2);
+        assert_eq!(&routed[0].1.tenant[..], b"acme");
+        assert!(routed[0].1.background_catch_up);
+        assert_eq!(&routed[1].1.tenant[..], b"acme");
+        assert!(!routed[1].1.background_catch_up);
     }
 }

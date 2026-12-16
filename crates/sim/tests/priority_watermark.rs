@@ -471,6 +471,106 @@ fn runtime_partition_priority_admission_serves_online_and_capped_background_clea
 }
 
 #[test]
+fn ordinary_tenant_catch_up_traffic_is_capped_via_server_side_admission_without_tenant_prefix() {
+    use zr_core::RefusalCode;
+    use zr_io::Faults;
+    use zr_runtime::DirStorage;
+
+    // Add 3ms per WAL sync so the partition thread holds appends briefly while a burst of
+    // ordinary-tenant (`"acme"`, no `bg:` or `catchup:` prefix) catch-up commands and live
+    // online commands arrive together.
+    let clock = SimClock::new(0);
+    let disk = SimDisk::new(28001, clock.clone());
+    disk.set_faults(Faults {
+        sync_fail: (0, 1),
+        write_fail: (0, 1),
+        latency: (3_000_000, 3_000_000),
+        ..Faults::default()
+    });
+    let stop_clock = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_clock);
+    let tick_clock = clock.clone();
+    let clock_thread = std::thread::spawn(move || {
+        while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_micros(250));
+            tick_clock.advance(500_000);
+        }
+    });
+    let pa_cfg = PriorityAdmissionConfig {
+        background_ceiling_pct: 30,
+        tick_budget: 10,
+        max_online_queue: 256,
+        max_background_queue: 4,
+        strict_cap: true,
+    };
+    let runtime = Runtime::builder(Ledger)
+        .partitions(1)
+        .priority_admission(pa_cfg)
+        .storage(DirStorage::new(disk.dir("node")))
+        .start()
+        .expect("runtime with strict priority admission starts cleanly");
+    let handle = runtime.handle();
+
+    // Prime the partition with 1 append in flight, then enqueue 64 server-tagged catch-up
+    // commands and 24 online commands all under the exact same ordinary tenant `"acme"`.
+    let warmup = handle.command_from(
+        Origin::new("live-warmup", "live-user", "acme"),
+        None,
+        Command::Deposit(1),
+    );
+    let mut bg_calls = Vec::new();
+    for i in 0..64u64 {
+        bg_calls.push(
+            handle.command_from(
+                Origin::new(format!("spoke-acct-{}", i % 8), "spoke-session", "acme")
+                    .with_admission(AdmissionClass::BackgroundCatchUp),
+                None,
+                Command::Deposit(1),
+            ),
+        );
+    }
+    let mut online_calls = Vec::new();
+    for i in 0..24u64 {
+        online_calls.push(handle.command_from(
+            Origin::new(format!("live-acct-{i}"), "live-user", "acme"),
+            None,
+            Command::Deposit(10),
+        ));
+    }
+    assert!(matches!(warmup.wait(), Outcome::Accepted { .. }));
+
+    let mut online_accepted = 0usize;
+    for call in online_calls {
+        match call.wait() {
+            Outcome::Accepted { .. } => online_accepted += 1,
+            other => {
+                panic!("online request for ordinary tenant `acme` must not be shed: {other:?}")
+            }
+        }
+    }
+    assert_eq!(online_accepted, 24);
+
+    let mut bg_accepted = 0usize;
+    let mut bg_shed = 0usize;
+    for call in bg_calls {
+        match call.wait() {
+            Outcome::Accepted { .. } => bg_accepted += 1,
+            Outcome::Refused(r) if r.code == RefusalCode::Overloaded => bg_shed += 1,
+            other => panic!("unexpected background outcome: {other:?}"),
+        }
+    }
+    assert!(
+        bg_shed > 0,
+        "ordinary-tenant catch-up burst must be capped/shed at max_background_queue=4 (accepted={bg_accepted}, shed={bg_shed})"
+    );
+
+    drop(handle);
+    runtime.shutdown();
+    stop_clock.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = clock_thread.join();
+}
+
+#[test]
 fn storage_watermark_80_evicts_cached_blobs_and_90_sheds_non_critical_across_power_loss() {
     const TOTAL_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB total capacity (10% headroom = ~410 KiB)
     const WAL_SEGMENT_SIZE: u64 = 64 * 1024; // 64 KiB WAL segments

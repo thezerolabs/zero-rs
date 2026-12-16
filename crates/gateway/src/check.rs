@@ -800,7 +800,11 @@ impl Checks {
             conn: ctx.conn.id,
             now: ctx.now,
             wall: ctx.wall,
-            outcome: Ok((message.principal.clone(), message.tenant.clone())),
+            outcome: Ok((
+                message.principal.clone(),
+                message.tenant.clone(),
+                message.background_catch_up,
+            )),
             grant: grant_of(&self.checks[..covers]),
             covers,
             head: true,
@@ -862,7 +866,11 @@ impl Checks {
             None => {
                 let (outcome, grant) = match run_all(&mut self.checks[..lead], message, ctx) {
                     Verdict::Pass => (
-                        Ok((message.principal.clone(), message.tenant.clone())),
+                        Ok((
+                            message.principal.clone(),
+                            message.tenant.clone(),
+                            message.background_catch_up,
+                        )),
                         grant_of(&self.checks[..lead]),
                     ),
                     Verdict::Refuse(refusal) => (Err(refusal), None),
@@ -880,9 +888,10 @@ impl Checks {
             }
         };
         match outcome {
-            Ok((principal, tenant)) => {
+            Ok((principal, tenant, background_catch_up)) => {
                 message.principal = principal;
                 message.tenant = tenant;
+                message.background_catch_up = background_catch_up;
                 run_all(&mut self.checks[covers..], message, ctx)
             }
             Err(refusal) => Verdict::Refuse(refusal),

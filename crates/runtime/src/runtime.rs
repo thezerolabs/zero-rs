@@ -4086,6 +4086,7 @@ impl<A: App> Handle<A> {
             key,
             principal,
             tenant,
+            admission,
         } = from;
         let partition = match self.shared.route_local(&key) {
             Ok(partition) => partition,
@@ -4096,7 +4097,7 @@ impl<A: App> Handle<A> {
             key,
             principal,
             tenant,
-            meta: CommandMeta::with_causal(idem, promise, causal),
+            meta: CommandMeta::with_causal_and_admission(idem, promise, causal, admission),
             command,
         })
     }
@@ -4180,13 +4181,14 @@ impl<A: App> Handle<A> {
             key,
             principal,
             tenant,
+            admission,
         } = from;
         self.request(partition, |to| Request::Query {
             to,
             key,
             principal,
             tenant,
-            meta: QueryMeta::new(after, after_incarnation, promise),
+            meta: QueryMeta::new_with_admission(after, after_incarnation, promise, admission),
             query,
         })
     }

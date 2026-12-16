@@ -184,6 +184,7 @@ impl<A: App> Backend for EdgeBackend<A> {
             promise,
             principal,
             tenant,
+            background_catch_up,
             ..
         } = message;
         #[cfg(feature = "latency-breakdown")]
@@ -200,7 +201,10 @@ impl<A: App> Backend for EdgeBackend<A> {
                     .decode_command(name, &payload)
                     .map_err(codec_refusal)?;
                 let target = is_resident.then(|| port.partition_of(&key));
-                let origin = Origin::new(key, principal, tenant);
+                let mut origin = Origin::new(key, principal, tenant);
+                if background_catch_up {
+                    origin = origin.with_admission(zr_runtime::AdmissionClass::BackgroundCatchUp);
+                }
                 #[cfg(feature = "latency-breakdown")]
                 arm_stamps(port, conn, request, current_read_at);
                 port.command_with(conn, request, origin, idem, command, promise)
@@ -212,7 +216,10 @@ impl<A: App> Backend for EdgeBackend<A> {
                     .decode_query(name, &payload)
                     .map_err(codec_refusal)?;
                 let target = is_resident.then(|| port.partition_of(&key));
-                let origin = Origin::new(key, principal, tenant);
+                let mut origin = Origin::new(key, principal, tenant);
+                if background_catch_up {
+                    origin = origin.with_admission(zr_runtime::AdmissionClass::BackgroundCatchUp);
+                }
                 #[cfg(feature = "latency-breakdown")]
                 arm_stamps(port, conn, request, current_read_at);
                 port.query_with(

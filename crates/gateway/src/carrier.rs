@@ -414,7 +414,7 @@ pub(crate) struct Decided {
     pub(crate) conn: u64,
     pub(crate) now: Nanos,
     pub(crate) wall: Timestamp,
-    pub(crate) outcome: Result<(Bytes, Bytes), Refusal>,
+    pub(crate) outcome: Result<(Bytes, Bytes, bool), Refusal>,
     /// What those checks know of the credential, kept for the batch's
     /// subscribes: see [`Check::grant`](crate::Check::grant).
     pub(crate) grant: Option<Grant>,

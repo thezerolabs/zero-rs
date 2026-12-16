@@ -768,7 +768,7 @@ Source root: `crates/gateway/src/lib.rs` (87 public items).
 | `Limits` | struct | frozen | config/options struct (7 pub fields); construct via `Default`/`new` |
 | `Lineup` | struct | non_exhaustive | `#[non_exhaustive]` struct (3 pub fields) |
 | `MAX_KEY_PREFIX` | const | — | constant |
-| `Message` | struct | non_exhaustive | `#[non_exhaustive]` struct (14 pub fields) |
+| `Message` | struct | non_exhaustive | `#[non_exhaustive]` struct (15 pub fields) |
 | `Outbound` | struct | frozen | fixed value struct (3 pub fields) |
 | `Pace` | struct | opaque | opaque struct (private fields) |
 | `Read` | enum | frozen | fixed enum (3 variants) |
@@ -1509,7 +1509,7 @@ Source root: `crates/runtime/src/lib.rs` (388 public items).
 | `ObserverDrainStats` | struct | frozen | stats/report struct (7 pub fields); read via field access |
 | `ObserverStepOutcome` | enum | non_exhaustive | `#[non_exhaustive]` enum (6 variants) |
 | `ObserverWorker` | struct | opaque | opaque struct (private fields) |
-| `Origin` | struct | non_exhaustive | `#[non_exhaustive]` struct (3 pub fields) |
+| `Origin` | struct | non_exhaustive | `#[non_exhaustive]` struct (4 pub fields) |
 | `OwnedIngressPermit` | struct | opaque | opaque struct (private fields) |
 | `PartitionArchive` | struct | opaque | opaque struct (private fields) |
 | `PartitionBlobCounters` | struct | frozen | stats/report struct (4 pub fields); read via field access |

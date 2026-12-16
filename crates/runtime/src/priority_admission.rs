@@ -961,12 +961,19 @@ pub fn classify_tenant_bytes(tenant: &[u8]) -> AdmissionClass {
 
 /// Zero-allocation classification of an inbound partition [`Request`] into
 /// [`AdmissionClass::Online`] or [`AdmissionClass::BackgroundCatchUp`].
+///
+/// Server-assigned [`Origin::admission`](crate::Origin::admission) takes
+/// precedence over [`classify_tenant_bytes`] so catch-up sessions keep their
+/// real tenant identity without relying on client-chosen prefixes.
 #[inline]
 pub(crate) fn request_admission_class<A: App>(request: &Request<A>) -> AdmissionClass {
     match request {
-        Request::Command { tenant, .. } | Request::Query { tenant, .. } => {
-            classify_tenant_bytes(tenant)
-        }
+        Request::Command { tenant, meta, .. } => meta
+            .admission()
+            .unwrap_or_else(|| classify_tenant_bytes(tenant)),
+        Request::Query { tenant, meta, .. } => meta
+            .admission()
+            .unwrap_or_else(|| classify_tenant_bytes(tenant)),
         Request::Subscribe { caller, after, .. } => {
             if after.is_some() {
                 return AdmissionClass::BackgroundCatchUp;
