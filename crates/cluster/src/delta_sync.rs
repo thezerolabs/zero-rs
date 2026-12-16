@@ -723,13 +723,44 @@ fn decode_cursor_map(
     Ok(map)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DedupOutcome {
+    Fresh,
+    Duplicate,
+    Supersedes { prev_origin: NodeId, prev_seq: u64 },
+}
+
+/// Returns `true` when `incoming` outranks `prev` as the canonical winner for a
+/// shared non-zero 256-bit `idempotency_key`.
+///
+/// Within the same origin's monotonic sequence space, the earliest `origin_seq`
+/// wins. Across distinct origins (for example a client retry at another node),
+/// the highest `hlc_ts` wins (matching Last-Write-Wins apply monotonicity so
+/// earlier arrivals can advance forward without rolling back state), breaking
+/// exact `hlc_ts` ties by lowest `(origin_node, origin_seq)`.
+fn canonical_key_wins(
+    prev: (NodeId, u64, HlcTimestamp),
+    incoming: (NodeId, u64, HlcTimestamp),
+) -> bool {
+    let (p_origin, p_seq, p_hlc) = prev;
+    let (origin, seq, hlc) = incoming;
+    if (origin, seq) == (p_origin, p_seq) {
+        return false;
+    }
+    if origin == p_origin {
+        return seq < p_seq;
+    }
+    (hlc, std::cmp::Reverse(origin), std::cmp::Reverse(seq))
+        > (p_hlc, std::cmp::Reverse(p_origin), std::cmp::Reverse(p_seq))
+}
+
 /// Bounded deterministic deduplication index tracking both 256-bit caller
 /// `idempotency_key`s (`[u8; 32]`) and `(origin_node, origin_seq)` pairs with
 /// FIFO eviction.
 #[derive(Clone, Debug)]
 struct BoundedIdempotencySet {
     capacity: usize,
-    by_key: BTreeSet<[u8; 32]>,
+    by_key: BTreeMap<[u8; 32], (NodeId, u64, HlcTimestamp)>,
     /// The records in the set, with their timestamps.
     by_origin_seq: BTreeMap<(NodeId, u64), HlcTimestamp>,
     order: VecDeque<([u8; 32], (NodeId, u64))>,
@@ -739,34 +770,49 @@ impl BoundedIdempotencySet {
     fn new(capacity: usize) -> BoundedIdempotencySet {
         BoundedIdempotencySet {
             capacity: capacity.max(1),
-            by_key: BTreeSet::new(),
+            by_key: BTreeMap::new(),
             by_origin_seq: BTreeMap::new(),
             order: VecDeque::new(),
         }
     }
 
-    fn contains(&self, idempotency_key: [u8; 32], origin_node: NodeId, origin_seq: u64) -> bool {
+    fn check_outcome(
+        &self,
+        idempotency_key: [u8; 32],
+        origin_node: NodeId,
+        origin_seq: u64,
+        hlc_ts: HlcTimestamp,
+    ) -> DedupOutcome {
         if origin_seq > 0 && self.by_origin_seq.contains_key(&(origin_node, origin_seq)) {
-            return true;
+            return DedupOutcome::Duplicate;
         }
-        if idempotency_key != [0u8; 32] && self.by_key.contains(&idempotency_key) {
-            return true;
+        if idempotency_key != [0u8; 32]
+            && let Some(&prev) = self.by_key.get(&idempotency_key)
+        {
+            if canonical_key_wins(prev, (origin_node, origin_seq, hlc_ts)) {
+                return DedupOutcome::Supersedes {
+                    prev_origin: prev.0,
+                    prev_seq: prev.1,
+                };
+            }
+            return DedupOutcome::Duplicate;
         }
-        false
+        DedupOutcome::Fresh
     }
 
     /// Inserts `(idempotency_key, (origin_node, origin_seq))` of a record
-    /// stamped `hlc_ts`, returning `false` if either identifier was already
-    /// present.
+    /// stamped `hlc_ts`, returning whether it is fresh, a suppressed duplicate,
+    /// or supersedes an earlier lower-ranked copy of the same key.
     fn insert(
         &mut self,
         idempotency_key: [u8; 32],
         origin_node: NodeId,
         origin_seq: u64,
         hlc_ts: HlcTimestamp,
-    ) -> bool {
-        if self.contains(idempotency_key, origin_node, origin_seq) {
-            return false;
+    ) -> DedupOutcome {
+        let outcome = self.check_outcome(idempotency_key, origin_node, origin_seq, hlc_ts);
+        if matches!(outcome, DedupOutcome::Duplicate) {
+            return DedupOutcome::Duplicate;
         }
         if self.order.len() >= self.capacity
             && let Some((old_key, old_origin_seq)) = self.order.pop_front()
@@ -774,7 +820,12 @@ impl BoundedIdempotencySet {
             if old_origin_seq.1 > 0 {
                 self.by_origin_seq.remove(&old_origin_seq);
             }
-            if old_key != [0u8; 32] {
+            if old_key != [0u8; 32]
+                && self
+                    .by_key
+                    .get(&old_key)
+                    .is_some_and(|&(o, s, _)| (o, s) == old_origin_seq)
+            {
                 self.by_key.remove(&old_key);
             }
         }
@@ -782,11 +833,12 @@ impl BoundedIdempotencySet {
             self.by_origin_seq.insert((origin_node, origin_seq), hlc_ts);
         }
         if idempotency_key != [0u8; 32] {
-            self.by_key.insert(idempotency_key);
+            self.by_key
+                .insert(idempotency_key, (origin_node, origin_seq, hlc_ts));
         }
         self.order
             .push_back((idempotency_key, (origin_node, origin_seq)));
-        true
+        outcome
     }
 
     fn len(&self) -> usize {
@@ -1797,8 +1849,19 @@ impl DeltaSyncSession {
         let origin = record.envelope.origin_node;
         let seq = record.envelope.origin_seq;
         let idem = record.envelope.idempotency_key;
-        if !self.dedup.insert(idem, origin, seq, record.envelope.hlc_ts) {
-            return false;
+        match self.dedup.insert(idem, origin, seq, record.envelope.hlc_ts) {
+            DedupOutcome::Duplicate => return false,
+            DedupOutcome::Supersedes {
+                prev_origin,
+                prev_seq,
+            } => {
+                self.local_records.retain(|r| {
+                    !(r.envelope.origin_node == prev_origin
+                        && r.envelope.origin_seq == prev_seq
+                        && r.envelope.idempotency_key == idem)
+                });
+            }
+            DedupOutcome::Fresh => {}
         }
         // Only a record of the local log, or one the application appends,
         // sets the sequence of the next local record; a peer's never comes
@@ -2758,10 +2821,15 @@ impl DeltaSyncSession {
                     self.stats.duplicates_suppressed.saturating_add(1);
                 continue;
             }
-            if self.dedup.contains(idem, origin, seq) {
-                // Taken before, by its sequence or by its key. Only the
-                // record the session holds at this sequence moves the cursor:
-                // another under a key the session holds does not.
+            if matches!(
+                self.dedup
+                    .check_outcome(idem, origin, seq, record.envelope.hlc_ts),
+                DedupOutcome::Duplicate
+            ) {
+                // Taken before, by its sequence or by an equal-or-higher-ranked
+                // copy of its key. Only the record the session holds at this
+                // sequence moves the cursor: another under a key the session
+                // holds does not.
                 self.stats.duplicates_suppressed =
                     self.stats.duplicates_suppressed.saturating_add(1);
                 if let Some(hlc_ts) = self.dedup.held_at(origin, seq) {
@@ -5485,5 +5553,103 @@ mod tests {
         let config = DeltaSyncConfig::new(NodeId::new(1), make_caps(1, 3, 3), filter)
             .with_max_peer_cursors_total(0);
         assert_eq!(config.max_peer_cursors_total, 1);
+    }
+
+    #[test]
+    fn cross_origin_same_idempotency_key_converges_deterministically_across_arrival_orders() {
+        let ns = NamespaceId::new(9);
+        let ks = KeyScopeId::new(1);
+        let filter = DeltaScopeFilter::scoped(ns, ks);
+        let origin_a = NodeId::new(10);
+        let origin_b = NodeId::new(20);
+        let origin_c = NodeId::new(30);
+        let sender = NodeId::new(99);
+
+        let shared_idem = [0xAB; 32];
+        let mut rec_a = record_of(origin_a, 5, ns, ks, T0 + 100);
+        rec_a.envelope.idempotency_key = shared_idem;
+        rec_a.key = b"acct/42".to_vec();
+        rec_a.payload = b"from-a".to_vec();
+
+        let mut rec_b = record_of(origin_b, 3, ns, ks, T0 + 200);
+        rec_b.envelope.idempotency_key = shared_idem;
+        rec_b.key = b"acct/42".to_vec();
+        rec_b.payload = b"from-b".to_vec();
+
+        // Intervening write from C whose HLC timestamp (T0 + 150) falls strictly
+        // between A#5 (T0 + 100) and B#3 (T0 + 200).
+        let mut rec_c = record_of(origin_c, 1, ns, ks, T0 + 150);
+        rec_c.envelope.idempotency_key = [0xCD; 32];
+        rec_c.key = b"acct/42".to_vec();
+        rec_c.payload = b"from-c".to_vec();
+
+        type LwwState = BTreeMap<Vec<u8>, ((HlcTimestamp, u64, NodeId), Vec<u8>)>;
+        let apply_lww = |state: &mut LwwState, outs: &[DeltaSyncOutput]| {
+            for out in outs {
+                if let DeltaSyncOutput::CommitDelta(r) = out {
+                    let rank = (
+                        r.envelope.hlc_ts,
+                        r.envelope.origin_seq,
+                        r.envelope.origin_node,
+                    );
+                    match state.get_mut(&r.key) {
+                        Some((cur_rank, cur_val)) if rank > *cur_rank => {
+                            *cur_rank = rank;
+                            *cur_val = r.payload.clone();
+                        }
+                        None => {
+                            state.insert(r.key.clone(), (rank, r.payload.clone()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        };
+
+        // Node X receives A#5 first, then B#3, then C#1.
+        let mut node_x = session_of(NodeId::new(1), filter);
+        let link_x = open_link(&mut node_x, sender, filter, T0);
+        let mut lww_x = LwwState::new();
+        let out_x1 = node_x.on_message(
+            batch_of(sender, link_x, 1, vec![rec_a.clone()], Vec::new(), true),
+            T0 + 210,
+        );
+        apply_lww(&mut lww_x, &out_x1);
+        let out_x2 = node_x.on_message(
+            batch_of(sender, link_x, 2, vec![rec_b.clone()], Vec::new(), true),
+            T0 + 211,
+        );
+        apply_lww(&mut lww_x, &out_x2);
+        let out_x3 = node_x.on_message(
+            batch_of(sender, link_x, 3, vec![rec_c.clone()], Vec::new(), false),
+            T0 + 212,
+        );
+        apply_lww(&mut lww_x, &out_x3);
+
+        // Node Y receives B#3 first, then A#5, then C#1.
+        let mut node_y = session_of(NodeId::new(2), filter);
+        let link_y = open_link(&mut node_y, sender, filter, T0);
+        let mut lww_y = LwwState::new();
+        let out_y1 = node_y.on_message(
+            batch_of(sender, link_y, 1, vec![rec_b.clone()], Vec::new(), true),
+            T0 + 210,
+        );
+        apply_lww(&mut lww_y, &out_y1);
+        let out_y2 = node_y.on_message(
+            batch_of(sender, link_y, 2, vec![rec_a.clone()], Vec::new(), true),
+            T0 + 211,
+        );
+        apply_lww(&mut lww_y, &out_y2);
+        let out_y3 = node_y.on_message(
+            batch_of(sender, link_y, 3, vec![rec_c.clone()], Vec::new(), false),
+            T0 + 212,
+        );
+        apply_lww(&mut lww_y, &out_y3);
+
+        // Both nodes end with identical record sets (`{B#3, C#1}`) and identical LWW state (`from-b`).
+        assert_eq!(node_x.local_records(), node_y.local_records());
+        assert_eq!(node_x.local_records(), &[rec_b.clone(), rec_c.clone()]);
+        assert_eq!(lww_x, lww_y);
+        assert_eq!(lww_x[&b"acct/42".to_vec()].1, b"from-b".to_vec());
     }
 }
