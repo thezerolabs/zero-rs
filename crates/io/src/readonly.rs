@@ -159,6 +159,10 @@ impl Dir for ReadOnlyDir {
         Err(read_only_error())
     }
 
+    fn rename_from_subdir(&self, _subdir: &str, _from: &str, _to: &str) -> io::Result<()> {
+        Err(read_only_error())
+    }
+
     fn sync(&self) -> io::Result<()> {
         Err(read_only_error())
     }

@@ -994,7 +994,7 @@ Source root: `crates/io/src/lib.rs` (334 public items).
 | `AlignedBuf` | struct | opaque | opaque struct (private fields) |
 | `AlignedPool` | struct | opaque | opaque struct (private fields) |
 | `Clock` | trait | — | trait (2 required, 0 default) |
-| `Dir` | trait | — | trait (12 required, 9 default) |
+| `Dir` | trait | — | trait (12 required, 10 default) |
 | `DirLock` | struct | opaque | opaque struct (private fields) |
 | `Doorbell` | struct | opaque | opaque struct (private fields) |
 | `Faults` | struct | frozen | fixed value struct (27 pub fields) |
@@ -2521,7 +2521,7 @@ Source root: `crates/state/src/lib.rs` (555 public items).
 | `transfer::ReceiverConfig` | struct | frozen | config/options struct (7 pub fields); construct via `Default`/`new` |
 | `transfer::ReceiverError` | enum | frozen | error enum (13 variants) |
 | `transfer::RoomError` | struct | frozen | fixed value struct (2 pub fields) |
-| `transfer::RoomReservation` | trait | — | trait (4 required, 0 default) |
+| `transfer::RoomReservation` | trait | — | trait (4 required, 1 default) |
 | `transfer::RoundDecision` | enum | frozen | fixed enum (2 variants) |
 | `transfer::RoundTracker` | struct | opaque | opaque struct (private fields) |
 | `transfer::SHARED_DEVICE_FAST_THRESHOLD_BPS` | const | — | constant |

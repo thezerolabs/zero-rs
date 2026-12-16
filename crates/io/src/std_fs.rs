@@ -999,6 +999,13 @@ impl Dir for StdDir {
         fs::hard_link(self.path.join(name), self.path.join(subdir).join(to))
     }
 
+    fn rename_from_subdir(&self, subdir: &str, from: &str, to: &str) -> io::Result<()> {
+        check_name(subdir)?;
+        check_name(from)?;
+        check_name(to)?;
+        fs::rename(self.path.join(subdir).join(from), self.path.join(to))
+    }
+
     fn sync(&self) -> io::Result<()> {
         sync_dir(&self.path, self.opts.sync)
     }

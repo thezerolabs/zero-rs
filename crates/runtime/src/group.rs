@@ -5624,6 +5624,10 @@ impl Dir for CountedDir {
         self.inner.link_into(name, subdir, to)
     }
 
+    fn rename_from_subdir(&self, subdir: &str, from: &str, to: &str) -> io::Result<()> {
+        self.inner.rename_from_subdir(subdir, from, to)
+    }
+
     fn sync(&self) -> io::Result<()> {
         let began = Instant::now();
         let synced = self.inner.sync();
@@ -5764,6 +5768,10 @@ impl Dir for ListedDir {
 
     fn link_into(&self, name: &str, subdir: &str, to: &str) -> io::Result<()> {
         self.inner.link_into(name, subdir, to)
+    }
+
+    fn rename_from_subdir(&self, subdir: &str, from: &str, to: &str) -> io::Result<()> {
+        self.inner.rename_from_subdir(subdir, from, to)
     }
 
     fn sync(&self) -> io::Result<()> {

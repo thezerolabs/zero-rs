@@ -387,6 +387,9 @@ impl Dir for CountingFaultDir {
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         self.inner.rename(from, to)
     }
+    fn rename_from_subdir(&self, subdir: &str, from: &str, to: &str) -> io::Result<()> {
+        self.inner.rename_from_subdir(subdir, from, to)
+    }
     fn sync(&self) -> io::Result<()> {
         self.inner.sync()
     }
@@ -3261,4 +3264,245 @@ fn sweep_hold_controller_anchors_round_tx_across_mid_round_changes_and_dips() {
         SweepHoldDecision::Inactive
     );
     assert_eq!(auto_ctrl.round_tx_ns(), Some(10 * SEC_NS));
+}
+
+struct NoCrossRenameDir {
+    inner: Arc<dyn Dir>,
+}
+
+impl NoCrossRenameDir {
+    fn wrap(inner: Arc<dyn Dir>) -> Arc<dyn Dir> {
+        Arc::new(NoCrossRenameDir { inner })
+    }
+}
+
+impl Dir for NoCrossRenameDir {
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.inner.list()
+    }
+    fn exists(&self, name: &str) -> io::Result<bool> {
+        self.inner.exists(name)
+    }
+    fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+        self.inner.open(name)
+    }
+    fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+        self.inner.create(name)
+    }
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.inner.remove(name)
+    }
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.inner.rename(from, to)
+    }
+    fn sync(&self) -> io::Result<()> {
+        self.inner.sync()
+    }
+    fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+        Ok(NoCrossRenameDir::wrap(self.inner.subdir(name)?))
+    }
+    fn open_subdir(&self, name: &str) -> io::Result<Option<Arc<dyn Dir>>> {
+        Ok(self.inner.open_subdir(name)?.map(NoCrossRenameDir::wrap))
+    }
+    fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+        self.inner.begin_prepare(name, len)
+    }
+    fn lock(&self, name: &str) -> io::Result<Option<DirLock>> {
+        self.inner.lock(name)
+    }
+    fn lock_anywhere(&self, name: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+        self.inner.lock_anywhere(name)
+    }
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
+}
+
+#[test]
+fn capped_dir_and_ledger_install_past_half_disk_consume_written_bytes_and_reserve_install_room() {
+    let tables = sample_tables();
+    let clock = Arc::new(SimClock::new(SEC_NS));
+    let src_disk = SimDisk::new(3410, (*clock).clone());
+    let mut cfg = test_config(&tables, 64 * 1024, 500);
+    cfg.settings.tier_ratio = 6; // Keep three distinct L0 runs unmerged.
+    let mut src = DiskStore::open(
+        src_disk.dir("part"),
+        src_disk.dir("dev"),
+        &tables,
+        cfg.clone(),
+        clock.clone(),
+        1_000,
+    )
+    .unwrap();
+    let mut oracle = MemStore::new(&tables);
+    let mut lsn = 1u64;
+    let _ = populate_phase(&mut src, &mut oracle, &mut lsn, 0, b"c0");
+    let _ = populate_phase(&mut src, &mut oracle, &mut lsn, 1, b"c1");
+    let b3 = populate_phase(&mut src, &mut oracle, &mut lsn, 2, b"c2");
+
+    let mut sender = src
+        .open_transfer_sender(b3, SenderConfig::default())
+        .unwrap();
+    assert!(sender.seal().files.len() >= 3);
+    let run_bytes: u64 = sender.seal().files.iter().map(|f| f.len).sum();
+    let max_run_len: u64 = sender.seal().files.iter().map(|f| f.len).max().unwrap_or(0);
+    let meta_bytes = sender.layout().runs_start();
+    let stream_total = sender.total();
+
+    // Pick `n_bytes` so `run_bytes` is a little over `N / 2` (`2 * run_bytes > N`),
+    // while `stream_total` plus progress-note overhead fits comfortably inside `N`.
+    let n_bytes = (run_bytes * 9 / 5).max(stream_total + 4096);
+    assert!(
+        run_bytes > n_bytes / 2 && run_bytes * 2 > n_bytes,
+        "run_bytes={run_bytes}, n_bytes={n_bytes}, stream_total={stream_total}"
+    );
+
+    // (a) Rename-capable Dir (`SimDir`) capped at `N` bytes + ledger capped at `N` bytes:
+    //     promotes by cross-directory rename without `StorageFull`, and consumes written bytes.
+    let dst_disk = SimDisk::new(3411, (*clock).clone());
+    let p0_dir = dst_disk.dir("p0");
+    let p1_dir = dst_disk.dir("p1");
+    dst_disk.set_room(Some(n_bytes));
+    let ledger = Arc::new(DiskRoomLedger::new(n_bytes, 0));
+
+    let mut recv1 = TransferReceiver::begin(
+        p0_dir.clone(),
+        src.settings().clone(),
+        stream_total,
+        ReceiverConfig {
+            expected_seal_hash: Some(sender.seal_hash()),
+            ..ReceiverConfig::default()
+        },
+        Some(ledger.clone()),
+    )
+    .unwrap();
+    assert_eq!(recv1.reserved_bytes(), stream_total);
+    transfer_all(&mut sender, &mut recv1, 8192, &clock);
+    assert!(recv1.is_ready_to_install());
+    // Rename-capable `Dir` needs 0 extra stream bytes during install.
+    assert_eq!(recv1.reserved_bytes(), 0);
+    assert_eq!(ledger.available(), n_bytes - stream_total);
+
+    // A second stream cannot reserve bytes the first stream has already written!
+    let remaining_after_s1 = n_bytes - stream_total;
+    assert!(matches!(
+        TransferReceiver::begin(
+            p1_dir.clone(),
+            src.settings().clone(),
+            remaining_after_s1 + 1,
+            ReceiverConfig::default(),
+            Some(ledger.clone()),
+        ),
+        Err(ReceiverError::InsufficientDiskRoom(_))
+    ));
+
+    let used_before_install = dst_disk.used();
+    let installed = recv1
+        .install_with_commit_gate(&*clock, InstallCleanup::PruneSuperseded, || {
+            // Runs and intent are already moved into `live_dir` with zero extra stream bytes.
+            assert!(dst_disk.used() <= used_before_install + 512);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(installed.boundary, b3);
+    assert_eq!(recv1.reserved_bytes(), 0);
+    assert_eq!(ledger.total_reserved(), 0);
+    assert_eq!(ledger.available(), remaining_after_s1);
+
+    // Even after `install()` returns, the installed bytes remain consumed on disk.
+    assert!(matches!(
+        TransferReceiver::begin(
+            p1_dir,
+            src.settings().clone(),
+            remaining_after_s1 + 1,
+            ReceiverConfig::default(),
+            Some(ledger.clone()),
+        ),
+        Err(ReceiverError::InsufficientDiskRoom(_))
+    ));
+
+    let reopened = DiskStore::open(
+        p0_dir,
+        dst_disk.dir("dev"),
+        &tables,
+        cfg.clone(),
+        clock.clone(),
+        2_000,
+    )
+    .unwrap();
+    assert_store_parity(&reopened, &oracle, &src);
+    sender.finish();
+
+    // (b) Dir without `rename_from_subdir` (`NoCrossRenameDir`): `reserved_bytes()` covers
+    //     the copy budget `install()` still needs until `incoming/` is cleared and `install` returns.
+    let mut sender_fb = src
+        .open_transfer_sender(b3, SenderConfig::default())
+        .unwrap();
+    let expected_copy_budget = max_run_len.max(meta_bytes);
+    let n_fallback = stream_total + expected_copy_budget + 4096;
+    assert!(
+        stream_total + run_bytes > n_fallback,
+        "unlinking each staged run after copy must keep peak below full double-copy"
+    );
+
+    let fb_disk = SimDisk::new(3412, (*clock).clone());
+    let fb_p0 = NoCrossRenameDir::wrap(fb_disk.dir("p0"));
+    let fb_p1 = NoCrossRenameDir::wrap(fb_disk.dir("p1"));
+    fb_disk.set_room(Some(n_fallback));
+    let fb_ledger = Arc::new(DiskRoomLedger::new(n_fallback, 0));
+
+    let mut recv_fb = TransferReceiver::begin(
+        fb_p0.clone(),
+        src.settings().clone(),
+        stream_total,
+        ReceiverConfig::default(),
+        Some(fb_ledger.clone()),
+    )
+    .unwrap();
+    transfer_all(&mut sender_fb, &mut recv_fb, 8192, &clock);
+    assert!(recv_fb.is_ready_to_install());
+    assert_eq!(recv_fb.reserved_bytes(), expected_copy_budget);
+    assert_eq!(
+        fb_ledger.available(),
+        n_fallback - stream_total - expected_copy_budget
+    );
+
+    // Second stream cannot touch either written bytes or the bytes reserved for `install()`.
+    let avail_fb = fb_ledger.available();
+    assert!(matches!(
+        TransferReceiver::begin(
+            fb_p1,
+            src.settings().clone(),
+            avail_fb + 1,
+            ReceiverConfig::default(),
+            Some(fb_ledger.clone()),
+        ),
+        Err(ReceiverError::InsufficientDiskRoom(_))
+    ));
+
+    let fb_used_before = fb_disk.used();
+    let held_during_install = recv_fb.reserved_bytes();
+    recv_fb
+        .install_with_commit_gate(&*clock, InstallCleanup::PruneSuperseded, || {
+            // Reservation is still held right up to the seal commit and covers extra disk bytes.
+            assert_eq!(fb_ledger.total_reserved(), held_during_install);
+            assert!(fb_disk.used().saturating_sub(fb_used_before) <= held_during_install + 512);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(recv_fb.reserved_bytes(), 0);
+    assert_eq!(fb_ledger.total_reserved(), 0);
+    assert_eq!(fb_ledger.available(), n_fallback - stream_total);
+
+    let reopened_fb = DiskStore::open(
+        fb_disk.dir("p0"),
+        fb_disk.dir("dev"),
+        &tables,
+        cfg,
+        clock,
+        3_000,
+    )
+    .unwrap();
+    assert_store_parity(&reopened_fb, &oracle, &src);
+    sender_fb.finish();
 }
