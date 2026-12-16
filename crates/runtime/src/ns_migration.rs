@@ -21,11 +21,12 @@
 //!   migrations (`freeze_namespace` -> export snapshot + final WAL delta ->
 //!   `import_namespace` on target -> `drop_namespace` on source -> compact).
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
 use std::ops::Bound;
 
-use zr_base::{HlcClock, HlcDriftError, KeyScopeId, NamespaceId};
+use zr_base::{HlcClock, HlcDriftError, HlcTimestamp, KeyScopeId, NamespaceId};
 use zr_cluster::{
     ClusterWriteFence, DEFAULT_DELTA_MAX_CLOCK_DRIFT_US, FenceEpochError, FencedReadOnly,
     MovedOrFrozen, NamespaceFenceError, NamespaceLifecycleState, WriteFenceRefusal,
@@ -98,6 +99,24 @@ pub enum PartitionMigrationError {
     /// than [`NamespacePartition::with_max_clock_drift_us`] allows. Nothing
     /// was imported, and the partition's clock did not move.
     ClockDrift(HlcDriftError),
+    /// Cutover cannot guarantee completeness of the post-export WAL delta
+    /// because `source` either restarted since exporting `snapshot`
+    /// (`retained_after_lsn == None`) or truncated its buffered `wal_tail`
+    /// past `cutover_lsn` (`retained_after_lsn == Some(upto_lsn)`).
+    ///
+    /// Nothing was imported onto `target`, and `source` keeps ownership of
+    /// `namespace_id`; callers must start a fresh [`begin_namespace_migration`]
+    /// export (or run [`migrate_namespace`]).
+    WalTailGap {
+        /// Namespace whose two-phase cutover was refused.
+        namespace_id: NamespaceId,
+        /// Snapshot `cutover_lsn` whose post-export delta had to be covered from `cutover_lsn + 1`.
+        cutover_lsn: u64,
+        /// Highest LSN truncated from `source`'s `wal_tail` (`Some(lsn)` with `lsn > cutover_lsn`),
+        /// or `None` when `source` has no record of exporting `snapshot` in its current run
+        /// (for example after a process restart).
+        retained_after_lsn: Option<u64>,
+    },
 }
 
 impl PartitionMigrationError {
@@ -111,7 +130,8 @@ impl PartitionMigrationError {
             | PartitionMigrationError::Migration(_)
             | PartitionMigrationError::Store(_)
             | PartitionMigrationError::Io(_)
-            | PartitionMigrationError::ClockDrift(_) => None,
+            | PartitionMigrationError::ClockDrift(_)
+            | PartitionMigrationError::WalTailGap { .. } => None,
         }
     }
 }
@@ -128,6 +148,22 @@ impl fmt::Display for PartitionMigrationError {
             PartitionMigrationError::ClockDrift(e) => {
                 write!(f, "{e} (NamespacePartition::with_max_clock_drift_us)")
             }
+            PartitionMigrationError::WalTailGap {
+                namespace_id,
+                cutover_lsn,
+                retained_after_lsn: Some(truncated_lsn),
+            } => write!(
+                f,
+                "cutover WAL tail gap for namespace {namespace_id}: snapshot cutover_lsn={cutover_lsn}, but wal_tail was truncated through lsn={truncated_lsn}"
+            ),
+            PartitionMigrationError::WalTailGap {
+                namespace_id,
+                cutover_lsn,
+                retained_after_lsn: None,
+            } => write!(
+                f,
+                "cutover WAL tail gap for namespace {namespace_id}: source has no in-memory WAL history from snapshot cutover_lsn={cutover_lsn} (source restarted or did not export this snapshot)"
+            ),
         }
     }
 }
@@ -220,7 +256,9 @@ pub struct NamespacePartition<S: StateStore> {
     hlc: HlcClock,
     max_clock_drift_us: u64,
     logical_lsn: u64,
+    wal_tail_truncated_lsn: u64,
     wal_tail: Vec<WalDeltaEntry>,
+    exported_snapshots: BTreeSet<(NamespaceId, u64, HlcTimestamp)>,
     sealed_runs: Vec<(String, SealedRunImage)>,
 }
 
@@ -242,7 +280,9 @@ impl<S: StateStore> NamespacePartition<S> {
             hlc: HlcClock::new(config.hlc_node_id),
             max_clock_drift_us: DEFAULT_DELTA_MAX_CLOCK_DRIFT_US,
             logical_lsn: initial_lsn,
+            wal_tail_truncated_lsn: initial_lsn,
             wal_tail: Vec::new(),
+            exported_snapshots: BTreeSet::new(),
             sealed_runs: Vec::new(),
             config,
             store,
@@ -871,9 +911,20 @@ impl<S: StateStore> NamespacePartition<S> {
             .collect()
     }
 
-    /// Truncates buffered WAL delta tail entries with `lsn <= upto_lsn`.
+    /// Highest LSN through which [`Self::truncate_wal_tail_up_to`] has trimmed
+    /// `wal_tail` (or the initial store position on open).
+    ///
+    /// `wal_tail` retains every post-open mutation strictly above this LSN.
+    #[inline]
+    pub const fn wal_tail_truncated_lsn(&self) -> u64 {
+        self.wal_tail_truncated_lsn
+    }
+
+    /// Truncates buffered WAL delta tail entries with `lsn <= upto_lsn` and
+    /// advances [`Self::wal_tail_truncated_lsn`].
     pub fn truncate_wal_tail_up_to(&mut self, upto_lsn: u64) {
         self.wal_tail.retain(|e| e.lsn > upto_lsn);
+        self.wal_tail_truncated_lsn = self.wal_tail_truncated_lsn.max(upto_lsn);
     }
 
     /// Exports a filtered per-[`NamespaceId`] snapshot from this partition
@@ -928,13 +979,14 @@ impl<S: StateStore> NamespacePartition<S> {
             cutover_lsn,
             hlc_ts,
         };
-        Ok(export_namespace_snapshot(
+        let snapshot =
+            export_namespace_snapshot(namespace_id, &self.store, &self.timers, &self.idem, &cfg)?;
+        self.exported_snapshots.insert((
             namespace_id,
-            &self.store,
-            &self.timers,
-            &self.idem,
-            &cfg,
-        )?)
+            snapshot.header.cutover_lsn,
+            snapshot.header.hlc_ts,
+        ));
+        Ok(snapshot)
     }
 
     /// Imports a validated per-[`NamespaceId`] snapshot and replays its final
@@ -1009,6 +1061,8 @@ impl<S: StateStore> NamespacePartition<S> {
         )?;
         self.logical_lsn = self.logical_lsn.max(self.store.position().0);
         self.wal_tail.retain(|e| e.namespace_id != namespace_id);
+        self.exported_snapshots
+            .retain(|&(ns, _, _)| ns != namespace_id);
         Ok(report)
     }
 
@@ -1173,8 +1227,12 @@ pub fn begin_namespace_migration<Src: StateStore>(
 /// imported key scopes on `target`, drops `namespace_id` on `source`, and
 /// physically reclaims dropped sealed run files on `source`.
 ///
-/// If importing onto `target` fails and this call initiated the freeze,
-/// `source` is cleanly rolled back via [`NamespacePartition::unfreeze_namespace`].
+/// If `source` restarted since exporting `snapshot` or truncated its in-memory
+/// `wal_tail` past `snapshot.header.cutover_lsn`, cutover refuses with
+/// [`PartitionMigrationError::WalTailGap`] before freezing or importing
+/// anything so post-export writes are never silently lost. If importing onto
+/// `target` fails and this call initiated the freeze, `source` is cleanly
+/// rolled back via [`NamespacePartition::unfreeze_namespace`].
 pub fn cutover_namespace_migration<Src: StateStore, Dst: StateStore>(
     source: &mut NamespacePartition<Src>,
     target: &mut NamespacePartition<Dst>,
@@ -1183,6 +1241,38 @@ pub fn cutover_namespace_migration<Src: StateStore, Dst: StateStore>(
     extra_wal_delta: &[WalDeltaEntry],
     opts: &NamespaceMigrationOptions<'_>,
 ) -> Result<NamespaceMigrationReport, PartitionMigrationError> {
+    if matches!(
+        source.fence().namespace_state(namespace_id),
+        NamespaceLifecycleState::Dropped
+    ) {
+        return Err(NamespaceFenceError::AlreadyDropped { namespace_id }.into());
+    }
+    if snapshot.header.namespace_id != namespace_id {
+        return Err(NamespaceMigrationError::NamespaceMismatch {
+            expected: namespace_id,
+            found: snapshot.header.namespace_id,
+        }
+        .into());
+    }
+    if !source.exported_snapshots.contains(&(
+        namespace_id,
+        snapshot.header.cutover_lsn,
+        snapshot.header.hlc_ts,
+    )) {
+        return Err(PartitionMigrationError::WalTailGap {
+            namespace_id,
+            cutover_lsn: snapshot.header.cutover_lsn,
+            retained_after_lsn: None,
+        });
+    }
+    if source.wal_tail_truncated_lsn > snapshot.header.cutover_lsn {
+        return Err(PartitionMigrationError::WalTailGap {
+            namespace_id,
+            cutover_lsn: snapshot.header.cutover_lsn,
+            retained_after_lsn: Some(source.wal_tail_truncated_lsn),
+        });
+    }
+
     let (freeze_lsn, froze_here) = match source.fence().namespace_state(namespace_id) {
         NamespaceLifecycleState::Frozen { freeze_lsn, .. } => (freeze_lsn, false),
         NamespaceLifecycleState::Active => {
@@ -2166,6 +2256,177 @@ mod tests {
         assert_eq!(
             dst.get_data(ns, scope, b"k-keep").unwrap().as_deref(),
             Some(b"val-keep".as_slice())
+        );
+    }
+
+    #[test]
+    fn cutover_refuses_when_wal_tail_is_truncated_past_cutover_lsn_and_preserves_writes() {
+        let ns = NamespaceId::new(275_1);
+        let scope = KeyScopeId::new(1);
+
+        // Truncating up to `cutover_lsn` keeps `(cutover_lsn + 1)..` intact and succeeds.
+        let mut src_ok = make_partition(1);
+        let mut dst_ok = make_partition(2);
+        src_ok
+            .put_data(ns, scope, b"k-init", b"v0", None, b"", 1_000)
+            .unwrap();
+        let snap_ok = begin_namespace_migration(&mut src_ok, ns, 1_010, None).unwrap();
+        src_ok
+            .put_data(ns, scope, b"k-live", b"v1", None, b"", 1_020)
+            .unwrap();
+        src_ok.truncate_wal_tail_up_to(snap_ok.header.cutover_lsn);
+        assert_eq!(src_ok.wal_tail_truncated_lsn(), snap_ok.header.cutover_lsn);
+        let opts = NamespaceMigrationOptions {
+            target_hint: Some("dst".into()),
+            now_ms: 1_030,
+            source_sealer: None,
+            source_dir: None,
+            target_sealer: None,
+            target_seal_settings: None,
+            target_dir: None,
+            target_run_boundary: 1,
+        };
+        cutover_namespace_migration(&mut src_ok, &mut dst_ok, ns, &snap_ok, &[], &opts).unwrap();
+        assert_eq!(
+            dst_ok.get_data(ns, scope, b"k-live").unwrap().as_deref(),
+            Some(b"v1".as_slice())
+        );
+
+        // Truncating past `cutover_lsn` drops post-export delta entries and MUST refuse cutover.
+        let mut src = make_partition(1);
+        let mut dst = make_partition(2);
+        src.put_data(ns, scope, b"k-init", b"v0", None, b"", 1_000)
+            .unwrap();
+        let snap = begin_namespace_migration(&mut src, ns, 1_010, None).unwrap();
+        let post_write = src
+            .put_data(
+                ns,
+                scope,
+                b"k-after-export",
+                b"must-not-lose",
+                None,
+                b"",
+                1_020,
+            )
+            .unwrap();
+        assert!(post_write.lsn > snap.header.cutover_lsn);
+
+        src.truncate_wal_tail_up_to(post_write.lsn);
+        let err = cutover_namespace_migration(&mut src, &mut dst, ns, &snap, &[], &opts)
+            .expect_err("truncation past cutover_lsn must fail cutover");
+        assert!(
+            matches!(
+                err,
+                PartitionMigrationError::WalTailGap {
+                    namespace_id,
+                    cutover_lsn,
+                    retained_after_lsn: Some(truncated_lsn),
+                } if namespace_id == ns
+                    && cutover_lsn == snap.header.cutover_lsn
+                    && truncated_lsn == post_write.lsn
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            src.fence().namespace_state(ns),
+            NamespaceLifecycleState::Active,
+            "source must remain Active and retain all writes"
+        );
+        assert_eq!(
+            src.get_data(ns, scope, b"k-after-export")
+                .unwrap()
+                .as_deref(),
+            Some(b"must-not-lose".as_slice())
+        );
+        assert_eq!(dst.get_data(ns, scope, b"k-init").unwrap(), None);
+
+        // Re-running a fresh export + cutover moves every write cleanly.
+        let fresh_snap = begin_namespace_migration(&mut src, ns, 1_040, None).unwrap();
+        cutover_namespace_migration(&mut src, &mut dst, ns, &fresh_snap, &[], &opts).unwrap();
+        assert_eq!(
+            dst.get_data(ns, scope, b"k-after-export")
+                .unwrap()
+                .as_deref(),
+            Some(b"must-not-lose".as_slice())
+        );
+    }
+
+    #[test]
+    fn cutover_refuses_when_source_restarted_after_export_and_preserves_writes() {
+        let ns = NamespaceId::new(275_2);
+        let scope = KeyScopeId::new(1);
+        let mut src = make_partition(1);
+        let cfg = src.config();
+        let mut dst = make_partition(2);
+
+        src.put_data(ns, scope, b"k-init", b"v0", None, b"", 1_000)
+            .unwrap();
+        let snap = begin_namespace_migration(&mut src, ns, 1_010, None).unwrap();
+        src.put_data(ns, scope, b"k-between", b"v-between", None, b"", 1_020)
+            .unwrap();
+
+        // Simulate a source restart over the persisted store (`wal_tail` is emptied).
+        let mut restarted_src = NamespacePartition::new(cfg, src.into_store());
+        restarted_src
+            .put_data(ns, scope, b"k-after-restart", b"v-after", None, b"", 1_030)
+            .unwrap();
+
+        let opts = NamespaceMigrationOptions {
+            target_hint: Some("dst".into()),
+            now_ms: 1_040,
+            source_sealer: None,
+            source_dir: None,
+            target_sealer: None,
+            target_seal_settings: None,
+            target_dir: None,
+            target_run_boundary: 1,
+        };
+        let err = cutover_namespace_migration(&mut restarted_src, &mut dst, ns, &snap, &[], &opts)
+            .expect_err("source restart between begin and cutover must fail cutover");
+        assert!(
+            matches!(
+                err,
+                PartitionMigrationError::WalTailGap {
+                    namespace_id,
+                    cutover_lsn,
+                    retained_after_lsn: None,
+                } if namespace_id == ns && cutover_lsn == snap.header.cutover_lsn
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            restarted_src.fence().namespace_state(ns),
+            NamespaceLifecycleState::Active
+        );
+        assert_eq!(
+            restarted_src
+                .get_data(ns, scope, b"k-between")
+                .unwrap()
+                .as_deref(),
+            Some(b"v-between".as_slice())
+        );
+        assert_eq!(
+            restarted_src
+                .get_data(ns, scope, b"k-after-restart")
+                .unwrap()
+                .as_deref(),
+            Some(b"v-after".as_slice())
+        );
+        assert_eq!(dst.get_data(ns, scope, b"k-init").unwrap(), None);
+
+        // A fresh export from the restarted source followed by cutover succeeds without data loss.
+        let fresh_snap = begin_namespace_migration(&mut restarted_src, ns, 1_050, None).unwrap();
+        cutover_namespace_migration(&mut restarted_src, &mut dst, ns, &fresh_snap, &[], &opts)
+            .unwrap();
+        assert_eq!(
+            dst.get_data(ns, scope, b"k-between").unwrap().as_deref(),
+            Some(b"v-between".as_slice())
+        );
+        assert_eq!(
+            dst.get_data(ns, scope, b"k-after-restart")
+                .unwrap()
+                .as_deref(),
+            Some(b"v-after".as_slice())
         );
     }
 }

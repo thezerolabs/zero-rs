@@ -1515,7 +1515,7 @@ Source root: `crates/runtime/src/lib.rs` (384 public items).
 | `PartitionBlobCounters` | struct | frozen | stats/report struct (4 pub fields); read via field access |
 | `PartitionDrr` | struct | opaque | opaque struct (private fields) |
 | `PartitionMembers` | struct | frozen | fixed value struct (4 pub fields) |
-| `PartitionMigrationError` | enum | frozen | error enum (7 variants) |
+| `PartitionMigrationError` | enum | frozen | error enum (8 variants) |
 | `PartitionPlacementSnapshot` | struct | frozen | fixed value struct (9 pub fields) |
 | `PartitionSlotState` | enum | frozen | fixed enum (3 variants) |
 | `PartitionStats` | struct | frozen | stats/report struct (13 pub fields); read via field access |
