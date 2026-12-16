@@ -1,6 +1,11 @@
 //! Block-addressed batch store seam placing `zr_wal::segments` format-4 segment
 //! bytes directly at logical block addresses on a whole device or backing file.
 //!
+//! `BlockStore` (`ZRBLK` / `ZRSTAB`) and [`NvmeBlockDevice`] are standalone
+//! library building blocks for embedders and `zr-bench store-write`; `Runtime`
+//! and `Server` replica directories currently select `StoreKind::BatchFiles`
+//! and `StoreKind::Segments` rather than raw block devices.
+//!
 //! # On-disk layout
 //!
 //! All addresses count logical write units of `unit_bytes` (a power of two from
