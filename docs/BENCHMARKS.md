@@ -425,6 +425,13 @@ load `8.49 → 25.81`, range `6.36–27.91`).
 | `disk/active` (`SyncMode::Os` virtual SSD, active worker) | `838/s`, `901.12 µs` / `5.64 ms` (`0` dropped) | `994/s`, `770.05 µs` / `4.72 ms` (`0` dropped) |
 | `disk/stalled` (`SyncMode::Os` virtual SSD, stalled tap) | `888/s`, `835.58 µs` / `5.24 ms` (`492` dropped) | `959/s`, `835.58 µs` / `4.85 ms` (`528` dropped) |
 
+**`scoped --case drr --seconds 2.0` (50 quiet tenants sharing 1 `Runtime` partition under a 102.5k cmd/s rate-limited 1-tenant flood, 2 runs on the Linux KVM host):**
+
+| mode | run 1 (quiet p50 / p99 / worst-tenant p99; flood) | run 2 (quiet p50 / p99 / worst-tenant p99; flood) |
+|---|---|---|
+| `drr=off (fifo)` | `94.21 µs` / `5.24 ms` / `8.55 ms` (`1,238/0` quiet ok/refused; `102,561/s` flood ok, `0` shed) | `75.78 µs` / `7.21 ms` / `73.25 ms` (`1,087/0` quiet ok/refused; `102,518/s` flood ok, `0` shed) |
+| `drr=on (q=2,cap=32)` | `58.37 µs` / `5.11 ms` / `6.02 ms` (`1,646/0` quiet ok/refused; `80,921/s` flood ok, `21,610` shed) | `120.83 µs` / `5.37 ms` / `9.65 ms` (`1,213/0` quiet ok/refused; `69,144/s` flood ok, `33,492` shed) |
+
 **Single-host fleet smoke (`node --placement ring:3` + `drive`, in memory, NO SCALE CLAIM):**
 
 Running 3, 6, and 9 nodes plus `drive` simultaneously on one 12-vCPU shared KVM
@@ -479,6 +486,7 @@ target/release/zr-bench blob --matrix --path DIR
 target/release/zr-bench view --store map --log disk --dir DIR
 target/release/zr-bench scoped --case all --seconds 1.0 --partitions 4
 target/release/zr-bench scoped --case observer --seconds 3.0
+target/release/zr-bench scoped --case drr --seconds 2.0
 CONNECTIONS_BIN=target/release/zr-bench scripts/connections.sh 100000 plain
 CONNECTIONS_BIN=target/release/zr-bench scripts/connections.sh 20000 http1
 CONNECTIONS_BIN=target/release/zr-bench scripts/connections.sh 20000 tls

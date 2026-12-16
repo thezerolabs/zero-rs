@@ -332,6 +332,258 @@ fn runtime_partition_drr_integration_serves_multi_tenant_commands() {
 }
 
 #[test]
+fn runtime_drr_bounds_50_quiet_tenants_p99_under_noisy_flood_and_fails_without_drr() {
+    use std::collections::VecDeque;
+    use std::hint::black_box;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+    use zr_base::Histogram;
+    use zr_core::{
+        App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, PartitionId, QueryCtx,
+    };
+
+    #[derive(Clone)]
+    struct DrrProbeApp;
+
+    impl App for DrrProbeApp {
+        type State = u64;
+        type Command = u64;
+        type Fact = u64;
+        type Reply = u64;
+        type Query = ();
+        type Answer = u64;
+        type Rejection = ();
+
+        fn init(&self, _: PartitionId) -> u64 {
+            0
+        }
+
+        fn decide(
+            &self,
+            state: &u64,
+            cmd: &u64,
+            _ctx: &DecideCtx<'_>,
+            facts: &mut Vec<u64>,
+        ) -> Result<u64, ()> {
+            // Deterministic per-command CPU cost so queued flood bursts produce
+            // measurable head-of-line queuing delay when DRR is disabled.
+            let mut buf = [0x3Cu8; 4096];
+            buf[..8].copy_from_slice(&cmd.to_le_bytes());
+            let mut h = 0u32;
+            for r in 0..48u8 {
+                buf[8] = r;
+                h ^= zr_base::crc32c(black_box(&buf));
+            }
+            black_box(h);
+            let next_seq = state.saturating_add(1);
+            facts.push(next_seq);
+            Ok(next_seq)
+        }
+
+        fn apply(&self, state: &mut u64, fact: &u64, _ctx: &mut ApplyCtx<'_>) {
+            *state = *fact;
+        }
+
+        fn query(&self, state: &u64, (): &(), _ctx: &QueryCtx<'_>) -> u64 {
+            *state
+        }
+
+        fn encode_fact(&self, fact: &u64, _: &CodecCtx<'_>, out: &mut Vec<u8>) {
+            out.extend_from_slice(&fact.to_le_bytes());
+        }
+
+        fn decode_fact(
+            &self,
+            bytes: &[u8],
+            _: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<u64>, CodecError> {
+            let raw: [u8; 8] = bytes
+                .try_into()
+                .map_err(|_| CodecError::new("bad drr probe fact"))?;
+            Ok(DecodeOutcome::Value(u64::from_le_bytes(raw)))
+        }
+
+        fn encode_reply(&self, reply: &u64, _: &CodecCtx<'_>, out: &mut Vec<u8>) {
+            out.extend_from_slice(&reply.to_le_bytes());
+        }
+
+        fn decode_reply(
+            &self,
+            bytes: &[u8],
+            _: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<u64>, CodecError> {
+            let raw: [u8; 8] = bytes
+                .try_into()
+                .map_err(|_| CodecError::new("bad drr probe reply"))?;
+            Ok(DecodeOutcome::Value(u64::from_le_bytes(raw)))
+        }
+    }
+
+    #[derive(Debug)]
+    struct DrrProbeSummary {
+        quiet_accepted: u64,
+        quiet_refused: u64,
+        noisy_accepted: u64,
+        noisy_refused: u64,
+        quiet_p50_ns: u64,
+        quiet_p99_ns: u64,
+        max_commits_ahead: u64,
+    }
+
+    let run_probe = |drr: Option<DrrConfig>| -> DrrProbeSummary {
+        const QUIET_TENANTS: usize = 50;
+        const FLOOD_DEPTH: usize = 1_024;
+
+        let mut builder = Runtime::builder(DrrProbeApp).partitions(1).memory();
+        if let Some(cfg) = drr {
+            builder = builder.drr(cfg);
+        }
+        let rt = builder.start().expect("start DRR probe runtime");
+        let handle = rt.handle();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let latest_decided_seq = Arc::new(AtomicU64::new(0));
+        let mut flooders = Vec::new();
+        for w in 0..2u64 {
+            let h = handle.clone();
+            let stop_bg = Arc::clone(&stop);
+            let latest_bg = Arc::clone(&latest_decided_seq);
+            flooders.push(std::thread::spawn(move || -> (u64, u64) {
+                let mut inflight = VecDeque::with_capacity(FLOOD_DEPTH);
+                let mut seq = w << 32;
+                let mut ok = 0u64;
+                let mut shed = 0u64;
+                // Rate-limit each of the 2 flooder workers to 50,000 cmd/s
+                // (100,000 cmd/s total flood rate on the single partition).
+                let interval = Duration::from_micros(20);
+                let mut next_due = Instant::now();
+                while !stop_bg.load(Ordering::Relaxed) {
+                    let now = Instant::now();
+                    while next_due <= now && inflight.len() < FLOOD_DEPTH {
+                        seq += 1;
+                        inflight.push_back(h.command_from(
+                            Origin::new("noisy-acct", "u-noisy", "tenant-noisy"),
+                            None,
+                            seq,
+                        ));
+                        next_due += interval;
+                    }
+                    if inflight.len() >= FLOOD_DEPTH || Instant::now() < next_due {
+                        if let Some(c) = inflight.pop_front() {
+                            match c.wait() {
+                                Outcome::Accepted { reply, .. } => {
+                                    ok += 1;
+                                    latest_bg.fetch_max(reply, Ordering::Relaxed);
+                                }
+                                _ => shed += 1,
+                            }
+                        } else {
+                            std::thread::yield_now();
+                        }
+                    }
+                }
+                while let Some(c) = inflight.pop_front() {
+                    match c.wait() {
+                        Outcome::Accepted { reply, .. } => {
+                            ok += 1;
+                            latest_bg.fetch_max(reply, Ordering::Relaxed);
+                        }
+                        _ => shed += 1,
+                    }
+                }
+                (ok, shed)
+            }));
+        }
+
+        // Let the noisy flood fill the FIFO backlog first.
+        std::thread::sleep(Duration::from_millis(35));
+
+        let mut quiet_hist = Histogram::new();
+        let mut quiet_accepted = 0u64;
+        let mut quiet_refused = 0u64;
+        let mut max_commits_ahead = 0u64;
+        for round in 0..3usize {
+            for t in 0..QUIET_TENANTS {
+                let key = format!("quiet-k-{t:02}");
+                let tenant = format!("tenant-quiet-{t:02}");
+                let seen_before = latest_decided_seq.load(Ordering::Relaxed);
+                let t0 = Instant::now();
+                let out = handle
+                    .command_from(
+                        Origin::new(key, "u-quiet", tenant),
+                        None,
+                        (round * QUIET_TENANTS + t) as u64,
+                    )
+                    .wait();
+                let dt_ns = t0.elapsed().as_nanos() as u64;
+                match out {
+                    Outcome::Accepted { reply, .. } => {
+                        quiet_accepted += 1;
+                        quiet_hist.record(dt_ns);
+                        latest_decided_seq.fetch_max(reply, Ordering::Relaxed);
+                        if seen_before > 0 {
+                            max_commits_ahead =
+                                max_commits_ahead.max(reply.saturating_sub(seen_before));
+                        }
+                    }
+                    _ => quiet_refused += 1,
+                }
+                std::thread::sleep(Duration::from_micros(250));
+            }
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        let mut noisy_accepted = 0u64;
+        let mut noisy_refused = 0u64;
+        for f in flooders {
+            let (ok, shed) = f.join().expect("join flooder");
+            noisy_accepted += ok;
+            noisy_refused += shed;
+        }
+        drop(handle);
+        rt.shutdown();
+
+        DrrProbeSummary {
+            quiet_accepted,
+            quiet_refused,
+            noisy_accepted,
+            noisy_refused,
+            quiet_p50_ns: quiet_hist.quantile(0.5),
+            quiet_p99_ns: quiet_hist.quantile(0.99),
+            max_commits_ahead,
+        }
+    };
+
+    let without_drr = run_probe(None);
+    let with_drr = run_probe(Some(DrrConfig {
+        default_quantum: 2,
+        max_namespaces: 128,
+        per_namespace_cap: 16,
+    }));
+
+    // Define the exact DRR fairness invariant and prove that `drr: None` FAILS it
+    // while `drr: Some(...)` PASSES it on the same Runtime workload.
+    let meets_drr_isolation = |s: &DrrProbeSummary, fifo_p99_ns: u64| -> bool {
+        s.quiet_accepted == 150
+            && s.quiet_refused == 0
+            && s.noisy_accepted > 0
+            && s.noisy_refused > 0
+            && s.max_commits_ahead < 256
+            && s.quiet_p50_ns <= s.quiet_p99_ns
+            && s.quiet_p99_ns * 2 < fifo_p99_ns
+    };
+
+    assert!(
+        !meets_drr_isolation(&without_drr, without_drr.quiet_p99_ns),
+        "fairness predicate MUST fail when drr is None: {without_drr:?}"
+    );
+    assert!(
+        meets_drr_isolation(&with_drr, without_drr.quiet_p99_ns),
+        "Runtime DRR failed to isolate 50 quiet tenants p99 from 100k/s noisy flood: with_drr={with_drr:?} without_drr={without_drr:?}"
+    );
+}
+
+#[test]
 fn durable_timer_storm_50k_at_t0_budgeted_200us_oltp_low_latency_and_crash_once() {
     const TOTAL_TIMERS: u64 = 50_000;
     const T0_MS: u64 = 500_000; // 500s > 60s prefetch horizon from t = 0
