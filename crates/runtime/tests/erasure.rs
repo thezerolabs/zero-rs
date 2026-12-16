@@ -1631,3 +1631,270 @@ fn prefix_rule_blob_erasure_removes_erased_tenant_blobs_and_keeps_shared_and_oth
         }
     }
 }
+
+#[test]
+fn single_node_checkpoint_between_p_and_q_persists_pending_erasures_and_enforces_rule_3_across_restart()
+ {
+    use std::sync::Condvar;
+    use zero_rs_runtime::RuntimeError;
+    use zr_engine::{EngineError, PENDING_ERASURES_FILE, validate_pending_erasures_file};
+
+    struct GatedSealedApp {
+        inner: SealedTenantApp,
+        allow_decode: Option<Arc<(Mutex<bool>, Condvar)>>,
+        max_snapshot_lsn: Option<Lsn>,
+        omit_erases: bool,
+    }
+
+    impl App for GatedSealedApp {
+        type State = State;
+        type Command = Cmd;
+        type Fact = Fact;
+        type Reply = u64;
+        type Query = ();
+        type Answer = Option<u64>;
+        type Rejection = &'static str;
+
+        fn init(&self, partition: PartitionId) -> State {
+            self.inner.init(partition)
+        }
+
+        fn decide(
+            &self,
+            state: &State,
+            cmd: &Cmd,
+            ctx: &DecideCtx<'_>,
+            facts: &mut Vec<Fact>,
+        ) -> Result<u64, &'static str> {
+            self.inner.decide(state, cmd, ctx, facts)
+        }
+
+        fn apply(&self, state: &mut State, fact: &Fact, ctx: &mut ApplyCtx<'_>) {
+            self.inner.apply(state, fact, ctx)
+        }
+
+        fn query(&self, state: &State, q: &(), ctx: &QueryCtx<'_>) -> Option<u64> {
+            self.inner.query(state, q, ctx)
+        }
+
+        fn erases<'a>(&self, fact: &'a Fact) -> Option<&'a [u8]> {
+            if self.omit_erases {
+                None
+            } else {
+                self.inner.erases(fact)
+            }
+        }
+
+        fn encode_fact(&self, fact: &Fact, ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+            self.inner.encode_fact(fact, ctx, out)
+        }
+
+        fn decode_fact(
+            &self,
+            bytes: &[u8],
+            ctx: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<Fact>, CodecError> {
+            if let Some(gate) = &self.allow_decode {
+                let (m, cv) = &**gate;
+                let mut ready = lock(m);
+                while !*ready {
+                    ready = cv
+                        .wait(ready)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+            }
+            self.inner.decode_fact(bytes, ctx)
+        }
+
+        fn encode_reply(&self, reply: &u64, ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+            self.inner.encode_reply(reply, ctx, out)
+        }
+
+        fn decode_reply(
+            &self,
+            bytes: &[u8],
+            ctx: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<u64>, CodecError> {
+            self.inner.decode_reply(bytes, ctx)
+        }
+
+        fn snapshot(&self, state: &State, ctx: SnapshotCtx, out: &mut Vec<u8>) -> bool {
+            if self
+                .max_snapshot_lsn
+                .is_some_and(|max| ctx.position.lsn > max)
+            {
+                return false;
+            }
+            self.inner.snapshot(state, ctx, out)
+        }
+
+        fn restore(&self, bytes: &[u8], ctx: SnapshotCtx) -> Result<State, CodecError> {
+            self.inner.restore(bytes, ctx)
+        }
+    }
+
+    let root = TempDir::new("pending-erasures-restart");
+    let node_dir = root.path().join("node");
+    let tomb_file = root.path().join("tombstones.bin");
+    let clock_base = SharedClockBase::new(1_700_000_000_000_000_000);
+
+    let (ring, _store) = build_node_key_store(&tomb_file);
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let app = GatedSealedApp {
+        inner: SealedTenantApp::new(ring.clone(), 0, Arc::new(AtomicU64::new(0))),
+        allow_decode: Some(gate.clone()),
+        max_snapshot_lsn: Some(Lsn(2)),
+        omit_erases: false,
+    };
+    let rt = Runtime::builder(app)
+        .partitions(1)
+        .partition_rule(PartitionRule::prefix(b':', 1).unwrap())
+        .clock(clock_base.boot_clock())
+        .dir(&node_dir)
+        .configure(|c| {
+            c.snapshot_every = 2;
+            c.snapshot_on_shutdown = false;
+        })
+        .start()
+        .expect("start single-node runtime");
+
+    // Commit p = Lsn(1) (tenant-a), Lsn(2) (tenant-b, checkpoint point), and q = Lsn(3) (erase tenant-a)
+    // while the snapshot standby is held behind Lsn(1).
+    let p_pos = match rt
+        .handle()
+        .command_once("tenant-a:k1", IdemKey(1), Cmd::Put { value: 77 })
+        .wait()
+    {
+        Outcome::Accepted { position, .. } => position,
+        other => panic!("expected Accepted at p, got {other:?}"),
+    };
+    assert_eq!(p_pos.lsn, Lsn(1));
+    match rt
+        .handle()
+        .command_once("tenant-b:k1", IdemKey(2), Cmd::Put { value: 88 })
+        .wait()
+    {
+        Outcome::Accepted { position, .. } => assert_eq!(position.lsn, Lsn(2)),
+        other => panic!("expected Accepted at Lsn(2), got {other:?}"),
+    }
+    let q_pos = match rt
+        .handle()
+        .command_once(
+            "__control__:erase-a",
+            IdemKey(3),
+            Cmd::EraseScope {
+                pk: TENANT_A.to_vec(),
+            },
+        )
+        .wait()
+    {
+        Outcome::Accepted { position, .. } => position,
+        other => panic!("expected Accepted at q, got {other:?}"),
+    };
+    assert_eq!(q_pos.lsn, Lsn(3));
+
+    // Tombstone and wipe TENANT_A_KEY_ID at durable q while the standby is still behind q
+    // so `open_with_context` decodes pre-q facts as `DecodeOutcome::Erased { by: q }`.
+    ring.write()
+        .unwrap()
+        .tombstone(TENANT_A_KEY_ID, q_pos)
+        .expect("tombstone tenant-a key at q");
+
+    // Release standby replay: it decodes Lsn(1) as Erased { by: q }, records (Lsn(3), "tenant-a"),
+    // and checkpoints at Lsn(2) (`snapshot_every == 2`), writing `pending_erasures.bin` beside it.
+    {
+        let (m, cv) = &*gate;
+        *lock(m) = true;
+        cv.notify_all();
+    }
+
+    let snap_dir = node_dir.join("p0000").join("snap");
+    let pending_path = snap_dir.join(PENDING_ERASURES_FILE);
+    wait_until(
+        "standby writes checkpoint Lsn(2) and pending_erasures.bin",
+        || {
+            pending_path.exists()
+                && fs::read_dir(&snap_dir).ok().is_some_and(|mut it| {
+                    it.any(|e| {
+                        e.ok()
+                            .is_some_and(|e| e.file_name().to_string_lossy().ends_with(".snap"))
+                    })
+                })
+        },
+    );
+    rt.shutdown();
+
+    assert!(
+        pending_path.exists(),
+        "pending_erasures.bin must exist beside the checkpoint"
+    );
+    assert_eq!(
+        validate_pending_erasures_file(&pending_path, Lsn(2)).unwrap(),
+        1,
+        "pending_erasures.bin at checkpoint Lsn(2) must record 1 pending erasure for q = Lsn(3)"
+    );
+
+    // 1. Restart and replay a record at q = Lsn(3) that does NOT name `tenant-a`:
+    // the partition MUST stop with the named missing-erasure error!
+    let bad_app = GatedSealedApp {
+        inner: SealedTenantApp::new(ring.clone(), 0, Arc::new(AtomicU64::new(0))),
+        allow_decode: None,
+        max_snapshot_lsn: None,
+        omit_erases: true,
+    };
+    let res = Runtime::builder(bad_app)
+        .partitions(1)
+        .partition_rule(PartitionRule::prefix(b':', 1).unwrap())
+        .clock(clock_base.boot_clock())
+        .dir(&node_dir)
+        .configure(|c| {
+            c.snapshot_every = 2;
+            c.snapshot_on_shutdown = false;
+        })
+        .start();
+    let Err(err) = res else {
+        panic!("restart with missing erasure fact at q must fail startup");
+    };
+    match err {
+        RuntimeError::Partition {
+            partition: 0,
+            error: EngineError::Record { lsn: Lsn(3), error },
+        } => {
+            let msg = error.to_string();
+            assert!(
+                msg.contains("missing erasure fact at partition 0 lsn 3"),
+                "expected named missing-erasure error, got: {msg}"
+            );
+        }
+        other => panic!("expected Partition(Record {{ lsn: 3, .. }}), got {other:?}"),
+    }
+
+    // 2. Restart with the genuine erasure fact naming `tenant-a` at q = Lsn(3):
+    // Rule 3 passes and the partition serves cleanly.
+    let good_app = GatedSealedApp {
+        inner: SealedTenantApp::new(ring.clone(), 0, Arc::new(AtomicU64::new(0))),
+        allow_decode: None,
+        max_snapshot_lsn: None,
+        omit_erases: false,
+    };
+    let rt2 = Runtime::builder(good_app)
+        .partitions(1)
+        .partition_rule(PartitionRule::prefix(b':', 1).unwrap())
+        .clock(clock_base.boot_clock())
+        .dir(&node_dir)
+        .configure(|c| {
+            c.snapshot_every = 2;
+            c.snapshot_on_shutdown = false;
+        })
+        .start()
+        .expect("restart with matching erasure fact at q succeeds");
+    match rt2.handle().query("tenant-a:k1", ()).wait() {
+        Outcome::Answer { answer, .. } => assert_eq!(answer, None),
+        other => panic!("expected Answer(None), got {other:?}"),
+    }
+    match rt2.handle().query("tenant-b:k1", ()).wait() {
+        Outcome::Answer { answer, .. } => assert_eq!(answer, Some(88)),
+        other => panic!("expected Answer(Some(88)), got {other:?}"),
+    }
+    rt2.shutdown();
+}

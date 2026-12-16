@@ -208,6 +208,7 @@ impl StateVersion for EmptyVersion {
 /// - `nothing`: finds the engine stopped, and has nothing to do or to give.
 const CALLS: &[(&str, &str)] = &[
     ("open", "made"),
+    ("open_with_pending_dir", "made"),
     ("from_core", "made"),
     ("state", "reads"),
     ("core", "reads"),

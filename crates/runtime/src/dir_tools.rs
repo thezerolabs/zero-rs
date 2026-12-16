@@ -1761,6 +1761,37 @@ fn backup_single_partition(
                 ));
             }
             files.push(entry);
+            let pending_rel = format!("{pname}/snap/{}", zr_engine::PENDING_ERASURES_FILE);
+            if let Ok((pfile, _)) = open_file_under_no_symlinks(src, &pending_rel) {
+                let pentry = copy_open_file_hashed(pfile, dst, &pending_rel, buf)?;
+                let dst_pending = dst
+                    .root
+                    .join(pname)
+                    .join("snap")
+                    .join(zr_engine::PENDING_ERASURES_FILE);
+                match zr_engine::validate_pending_erasures_file(&dst_pending, lsn) {
+                    Ok(_) => files.push(pentry),
+                    Err(_) if live => {
+                        let _ = std::fs::remove_file(&dst_pending);
+                    }
+                    Err(e) => {
+                        let p_ro = zr_engine::PendingErasures::open_companion(
+                            &dst.root.join(pname).join("snap"),
+                            lsn,
+                            zr_engine::DEFAULT_SPILL_THRESHOLD_BYTES,
+                        );
+                        if p_ro.is_ok() {
+                            files.push(pentry);
+                        } else {
+                            let _ = std::fs::remove_file(&dst_pending);
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("copied {pending_rel} failed verification: {e}"),
+                            ));
+                        }
+                    }
+                }
+            }
             snap_lsn = lsn;
         }
     }
@@ -2592,6 +2623,38 @@ fn backup_replica_partition(
                 ));
             }
             files.push(entry);
+            let pending_rel = format!("{pname}/replica/snap/{}", zr_engine::PENDING_ERASURES_FILE);
+            if let Ok((pfile, _)) = open_file_under_no_symlinks(src, &pending_rel) {
+                let pentry = copy_open_file_hashed(pfile, dst, &pending_rel, buf)?;
+                let dst_pending = dst
+                    .root
+                    .join(pname)
+                    .join("replica")
+                    .join("snap")
+                    .join(zr_engine::PENDING_ERASURES_FILE);
+                match zr_engine::validate_pending_erasures_file(&dst_pending, lsn) {
+                    Ok(_) => files.push(pentry),
+                    Err(_) if live => {
+                        let _ = std::fs::remove_file(&dst_pending);
+                    }
+                    Err(e) => {
+                        let p_ro = zr_engine::PendingErasures::open_companion(
+                            &dst.root.join(pname).join("replica").join("snap"),
+                            lsn,
+                            zr_engine::DEFAULT_SPILL_THRESHOLD_BYTES,
+                        );
+                        if p_ro.is_ok() {
+                            files.push(pentry);
+                        } else {
+                            let _ = std::fs::remove_file(&dst_pending);
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("copied {pending_rel} failed verification: {e}"),
+                            ));
+                        }
+                    }
+                }
+            }
             snap_lsn = lsn;
         }
     }

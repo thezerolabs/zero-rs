@@ -137,6 +137,14 @@ pub fn validate_pending_erasures_file(
     path: &Path,
     expected_checkpoint_lsn: Lsn,
 ) -> Result<u64, EngineError> {
+    validate_pending_erasures_file_inner(path, expected_checkpoint_lsn, false)
+}
+
+fn validate_pending_erasures_file_inner(
+    path: &Path,
+    expected_checkpoint_lsn: Lsn,
+    allow_newer_checkpoint: bool,
+) -> Result<u64, EngineError> {
     let file = File::open(path).map_err(io_err)?;
     let file_len = file.metadata().map_err(io_err)?.len();
     if file_len < PENDING_MIN_FILE_LEN {
@@ -161,7 +169,12 @@ pub fn validate_pending_erasures_file(
     if crc32c(&hdr[0..20]) != stored_hdr_crc {
         return Err(corrupt("header checksum mismatch"));
     }
-    if checkpoint_lsn != expected_checkpoint_lsn {
+    let lsn_matches = if allow_newer_checkpoint {
+        checkpoint_lsn >= expected_checkpoint_lsn
+    } else {
+        checkpoint_lsn == expected_checkpoint_lsn
+    };
+    if !lsn_matches {
         return Err(corrupt(format!(
             "checkpoint lsn {} does not match expected {}",
             checkpoint_lsn.0, expected_checkpoint_lsn.0
@@ -438,7 +451,7 @@ impl PendingErasures {
         }
         let mut pending = PendingErasures::with_spill_dir(dir.to_path_buf(), spill_threshold_bytes);
         if final_path.exists() {
-            let count = validate_pending_erasures_file(&final_path, checkpoint_lsn)?;
+            let count = validate_pending_erasures_file_inner(&final_path, checkpoint_lsn, true)?;
             if count > 0 {
                 let cursor = RunCursor::open_validated(final_path, false)?;
                 pending.runs.push(cursor);
