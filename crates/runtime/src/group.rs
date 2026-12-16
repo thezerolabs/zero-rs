@@ -1538,6 +1538,17 @@ fn peer_version<L: PeerLinks + ?Sized>(links: &L, peer: u16) -> u16 {
 const FAST_HEARD_SLOTS: usize = 64;
 /// Maximum unheard peers included in one gossip [`NodeEntry`].
 const MAX_GOSSIP_UNHEARD: usize = 256;
+/// High-bit namespace for `GroupPart` placement-correction `Replica::read` IDs,
+/// disjoint from `Member`'s ascending `1..` client query read IDs.
+const PLACEMENT_READ_ID_BASE: u64 = 1 << 63;
+
+#[derive(Copy, Clone, Debug)]
+struct PendingPlacementCorrection {
+    read_id: u64,
+    epoch: u32,
+    view: u64,
+    target_hash: u64,
+}
 
 /// Thread-safe runtime coordinator driving one node-wide [`PlacementGossip`]
 /// instance over [`PeerLinks`].
@@ -1549,6 +1560,7 @@ struct GroupGossip {
     static_replicas: u16,
     started_at: Nanos,
     digest_interval: Nanos,
+    slot_dirty: Box<[AtomicBool]>,
     draining: AtomicBool,
     node_version: AtomicU64,
     node_counter: AtomicU64,
@@ -1580,6 +1592,10 @@ impl GroupGossip {
             let _ = gossip.note_own_node(node_entry, false, &[]);
         }
         let digest_interval = cfg.table_interval_ns.max(MIN_TICK);
+        let slot_dirty: Box<[AtomicBool]> = (0..partitions)
+            .map(|_| AtomicBool::new(false))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Ok(Arc::new(Self {
             inner: Mutex::new(gossip),
             address_book,
@@ -1588,6 +1604,7 @@ impl GroupGossip {
             static_replicas,
             started_at: started,
             digest_interval,
+            slot_dirty,
             draining: AtomicBool::new(false),
             node_version: AtomicU64::new(1),
             node_counter: AtomicU64::new(0),
@@ -1714,13 +1731,28 @@ impl GroupGossip {
         let _ = gossip.note_own_partition(entry, &[]);
     }
 
+    fn digest_interval(&self) -> Nanos {
+        self.digest_interval
+    }
+
+    fn has_slot_dirty(&self, partition: PartitionId) -> bool {
+        self.slot_dirty
+            .get(partition as usize)
+            .is_some_and(|f| f.load(Ordering::Acquire))
+    }
+
+    fn take_slot_dirty(&self, partition: PartitionId) -> bool {
+        self.slot_dirty
+            .get(partition as usize)
+            .is_some_and(|f| f.swap(false, Ordering::AcqRel))
+    }
+
     fn note_partition(
         &self,
         partition: PartitionId,
         record: &GroupRecord,
         view: u64,
         leader: Option<u16>,
-        is_primary: bool,
         links: &dyn PeerLinks,
     ) {
         let Some(entry) = record_to_placement_entry(
@@ -1736,17 +1768,75 @@ impl GroupGossip {
         let outbound = {
             let mut gossip = lock(&self.inner);
             let peers = self.known_peers_locked(&gossip);
-            let mut out = match gossip.note_own_partition(entry.clone(), &peers) {
+            match gossip.note_own_partition(entry, &peers) {
                 Ok((_, msgs)) => msgs,
                 Err(_) => Vec::new(),
-            };
-            if is_primary
-                && gossip.disagrees_with_own(&entry)
-                && let Ok((_, more)) = gossip.correct_own_partition(entry, &peers)
-            {
-                out.extend(more);
             }
-            out
+        };
+        Self::send_outbound(links, outbound);
+    }
+
+    fn disagreeing_slot_hash(
+        &self,
+        partition: PartitionId,
+        record: &GroupRecord,
+        view: u64,
+        leader: Option<u16>,
+    ) -> Option<u64> {
+        let entry = record_to_placement_entry(
+            partition,
+            record,
+            view,
+            leader,
+            &self.address_book,
+            &self.published_node,
+        )?;
+        let gossip = lock(&self.inner);
+        if !gossip.disagrees_with_own(&entry) {
+            return None;
+        }
+        gossip
+            .table()
+            .get(partition)
+            .map(|slot| slot.entry().hash())
+    }
+
+    fn confirm_partition_correction(
+        &self,
+        partition: PartitionId,
+        record: &GroupRecord,
+        view: u64,
+        leader: Option<u16>,
+        target_hash: u64,
+        links: &dyn PeerLinks,
+    ) {
+        let Some(entry) = record_to_placement_entry(
+            partition,
+            record,
+            view,
+            leader,
+            &self.address_book,
+            &self.published_node,
+        ) else {
+            return;
+        };
+        let outbound = {
+            let mut gossip = lock(&self.inner);
+            if !gossip
+                .table()
+                .get(partition)
+                .is_some_and(|slot| slot.entry().hash() == target_hash)
+            {
+                return;
+            }
+            if !gossip.disagrees_with_own(&entry) {
+                return;
+            }
+            let peers = self.known_peers_locked(&gossip);
+            match gossip.correct_own_partition(entry, &peers) {
+                Ok((_, msgs)) => msgs,
+                Err(_) => Vec::new(),
+            }
         };
         Self::send_outbound(links, outbound);
     }
@@ -1759,13 +1849,19 @@ impl GroupGossip {
         }
     }
 
-    fn handle_inbound(&self, msg: &Message, now: Nanos, links: &dyn PeerLinks) {
-        let outbound = {
+    fn handle_inbound(&self, msg: &Message, now: Nanos, links: &dyn PeerLinks) -> Vec<PartitionId> {
+        let outcome = {
             let mut gossip = lock(&self.inner);
             let peers = self.known_peers_locked(&gossip);
-            gossip.handle_peer_message(msg, now, &peers).outbound
+            gossip.handle_peer_message(msg, now, &peers)
         };
-        Self::send_outbound(links, outbound);
+        for &p in &outcome.adopted_partitions {
+            if let Some(flag) = self.slot_dirty.get(p as usize) {
+                flag.store(true, Ordering::Release);
+            }
+        }
+        Self::send_outbound(links, outcome.outbound);
+        outcome.adopted_partitions
     }
 
     fn broadcast_initial(&self, links: &dyn PeerLinks) {
@@ -6107,7 +6203,14 @@ impl<A: App> GroupInbound<A> {
             Body::GossipPush { .. } | Body::GossipDigest { .. } | Body::GossipDiff { .. }
         ) {
             if let Some(links) = self.links.upgrade() {
-                self.gossip.handle_inbound(&message, now, &*links);
+                let adopted = self.gossip.handle_inbound(&message, now, &*links);
+                for p in adopted {
+                    if let Some(part) = self.shared.parts.get(p as usize)
+                        && let Some(inbox) = part.group.get()
+                    {
+                        let _ = part.wake_noting(|| inbox.counts.found_asleep());
+                    }
+                }
             }
             return None;
         }
@@ -6570,6 +6673,8 @@ struct AfterSummary {
     publish_force: bool,
     gossip_dirty: bool,
     archive_meta_dirty: bool,
+    placement_read_ready: Option<u64>,
+    placement_read_failed: Option<u64>,
 }
 
 type SendQueue = Vec<(u16, u16, Bytes)>;
@@ -6789,6 +6894,8 @@ impl DriverState {
             publish_force: out.iter().any(|o| matches!(o, Output::HandOut { .. })),
             gossip_dirty: false,
             archive_meta_dirty: false,
+            placement_read_ready: None,
+            placement_read_failed: None,
         };
         member.after(replica, out, &mut |first, recs| {
             sink.on_written(first, recs);
@@ -6914,7 +7021,17 @@ impl DriverState {
                         sink.on_retired(area);
                     }
                 }
-                Output::ReadReady { .. } | Output::ReadFailed { .. } | Output::HandOut { .. } => {}
+                Output::ReadReady { id, .. } => {
+                    if id >= PLACEMENT_READ_ID_BASE {
+                        summary.placement_read_ready = Some(id);
+                    }
+                }
+                Output::ReadFailed { id, .. } => {
+                    if id >= PLACEMENT_READ_ID_BASE {
+                        summary.placement_read_failed = Some(id);
+                    }
+                }
+                Output::HandOut { .. } => {}
             }
         }
         self.flush_sends(links, sink);
@@ -7601,6 +7718,20 @@ struct GroupPart<A: App, H: Hooks<A>> {
     /// Optional per-partition cryptographic erasure gate driven on commit,
     /// `keep`, and periodic ticks.
     erasure_gate: Option<crate::erasure::RuntimeErasureGate>,
+    /// Next internal read ID for level-triggered primary placement corrections.
+    next_placement_read_id: u64,
+    /// In-flight linearizable `Replica::read` confirming primary status before
+    /// raising this partition's placement correction count.
+    correction_read: Option<PendingPlacementCorrection>,
+    /// Timestamp when the last placement-correction read was started (at most
+    /// once per `table_interval`).
+    last_correction_start: Option<Nanos>,
+    /// Next periodic `table_interval` deadline for level-triggered disagreement
+    /// evaluation.
+    next_placement_check_at: Nanos,
+    /// Set at startup and after own-entry writes so `turn` evaluates placement
+    /// disagreement immediately without recursing inside `after()`.
+    placement_eval_due: bool,
 }
 
 /// Why [`GroupPart::serve`] left the active-replica loop.
@@ -7880,12 +8011,12 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
             &initial_record,
             replica.view(),
             replica.leader(),
-            replica.role() == Role::Primary,
             &*self.links,
         );
         if let Some(pins) = &self.shared.pins {
             pins.set_active(self.id, true);
         }
+        let next_placement_check_at = started.saturating_add(self.gossip.digest_interval());
         let mut part = GroupPart {
             id: self.id,
             shared: self.shared,
@@ -7938,6 +8069,11 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
             gossip: self.gossip,
             resident: self.resident,
             erasure_gate: go.erasure_gate,
+            next_placement_read_id: PLACEMENT_READ_ID_BASE,
+            correction_read: None,
+            last_correction_start: None,
+            next_placement_check_at,
+            placement_eval_due: true,
         };
         part.publish_fence();
         part.publish_members(true);
@@ -8667,6 +8803,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     || (self.system.is_some() && shared.system.has_news())
                     || me.fence.has_news()
                     || self.tables.as_ref().is_some_and(PartitionTables::has_news)
+                    || self.gossip.has_slot_dirty(self.id)
                     || me.resident.has_command();
                 if !waiting && !shared.shutdown.load(Ordering::SeqCst) && !wait.is_zero() {
                     me.sleeps.in_poll.fetch_add(1, Ordering::Relaxed);
@@ -8697,6 +8834,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     || (self.system.is_some() && shared.system.has_news())
                     || me.fence.has_news()
                     || self.tables.as_ref().is_some_and(PartitionTables::has_news)
+                    || self.gossip.has_slot_dirty(self.id)
                     || me.resident.has_command();
                 if !waiting && !shared.shutdown.load(Ordering::SeqCst) && !base_wait.is_zero() {
                     me.sleeps.parked.fetch_add(1, Ordering::Relaxed);
@@ -9237,7 +9375,12 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     /// next try at building an engine, or the next look at subscriptions
     /// catching up.
     fn until_due(&self) -> Duration {
-        let mut wait = Duration::from_nanos(self.next_tick.saturating_sub(self.now()));
+        let now_mono = self.now();
+        let mut wait = Duration::from_nanos(
+            self.next_tick
+                .min(self.next_placement_check_at)
+                .saturating_sub(now_mono),
+        );
         if let Some(at) = self.member.engine().and_then(|e| e.next_timer()) {
             let now = self.shared.clock.wall();
             wait = wait.min(Duration::from_nanos(at.0.saturating_sub(now.0)));
@@ -9478,7 +9621,72 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             worked |= self.settle_system();
         }
         worked |= self.settle_fence();
+        let slot_changed = self.gossip.take_slot_dirty(self.id);
+        let timer_due = now >= self.next_placement_check_at;
+        if timer_due {
+            self.next_placement_check_at = now.saturating_add(self.gossip.digest_interval());
+        }
+        if self.placement_eval_due || slot_changed || timer_due {
+            self.placement_eval_due = false;
+            if self.maybe_start_placement_correction(now) {
+                worked = true;
+            }
+        }
         worked
+    }
+
+    fn is_normal_primary_for_correction(&self) -> bool {
+        self.replica.role() == Role::Primary
+            && self.replica.member_role() == MemberRole::Member
+            && self.replica.leader() == Some(self.replica.config().replica)
+            && !self.replica.is_crossing()
+            && !self.replica.is_healing()
+            && self.replica.is_anchored()
+            && self.replica.members().open_entry.is_none()
+    }
+
+    fn is_confirmed_normal_primary_at(&self, epoch: u32, view: u64) -> bool {
+        self.is_normal_primary_for_correction()
+            && self.replica.epoch() == epoch
+            && self.replica.view() == view
+    }
+
+    fn maybe_start_placement_correction(&mut self, now: Nanos) -> bool {
+        if self.correction_read.is_some() || !self.is_normal_primary_for_correction() {
+            return false;
+        }
+        let interval = self.gossip.digest_interval();
+        if self
+            .last_correction_start
+            .is_some_and(|prev| now < prev.saturating_add(interval))
+        {
+            return false;
+        }
+        let Some(target_hash) = self.gossip.disagreeing_slot_hash(
+            self.id,
+            self.replica.group_record(),
+            self.replica.view(),
+            self.replica.leader(),
+        ) else {
+            return false;
+        };
+        let read_id = self.next_placement_read_id;
+        self.next_placement_read_id = self.next_placement_read_id.saturating_add(1);
+        self.last_correction_start = Some(now);
+        let epoch = self.replica.epoch();
+        let view = self.replica.view();
+        if self.replica.read(now, read_id, &mut self.out).is_ok() {
+            self.correction_read = Some(PendingPlacementCorrection {
+                read_id,
+                epoch,
+                view,
+                target_hash,
+            });
+            self.after();
+            true
+        } else {
+            false
+        }
     }
 
     /// On an idle primary while staged-blob sweeping is active, appends one
@@ -9806,15 +10014,40 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             .set_log_batches(self.replica.batches().count() as u64);
         self.publish_fence();
         self.step_erasure_gate();
+        if let Some(failed_id) = summary.placement_read_failed
+            && self.correction_read.is_some_and(|c| c.read_id == failed_id)
+        {
+            self.correction_read = None;
+        }
+        if let Some(c) = self.correction_read
+            && !self.is_confirmed_normal_primary_at(c.epoch, c.view)
+        {
+            self.correction_read = None;
+        }
         if summary.gossip_dirty {
             self.gossip.note_partition(
                 self.id,
                 self.replica.group_record(),
                 self.replica.view(),
                 self.replica.leader(),
-                self.replica.role() == Role::Primary,
                 &*self.links,
             );
+            self.placement_eval_due = true;
+        }
+        if let Some(ready_id) = summary.placement_read_ready
+            && let Some(c) = self.correction_read.filter(|c| c.read_id == ready_id)
+        {
+            self.correction_read = None;
+            if self.is_confirmed_normal_primary_at(c.epoch, c.view) {
+                self.gossip.confirm_partition_correction(
+                    self.id,
+                    self.replica.group_record(),
+                    self.replica.view(),
+                    self.replica.leader(),
+                    c.target_hash,
+                    &*self.links,
+                );
+            }
         }
         if summary.archive_meta_dirty
             && let Some(ref arch) = self.archive
@@ -15170,6 +15403,8 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                         }
                         let last_commit = replica.commit();
                         let last_committed_boundaries = replica.committed_boundaries();
+                        let next_placement_check_at =
+                            started.saturating_add(gossip.digest_interval());
                         let part = GroupPart {
                             id: partition,
                             shared,
@@ -15224,6 +15459,11 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                             gossip,
                             resident: ResidentHost::new(),
                             erasure_gate,
+                            next_placement_read_id: PLACEMENT_READ_ID_BASE,
+                            correction_read: None,
+                            last_correction_start: None,
+                            next_placement_check_at,
+                            placement_eval_due: true,
                         };
                         part.run();
                     })
@@ -16018,6 +16258,11 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                     gossip: gossip.clone(),
                     resident: ResidentHost::new(),
                     erasure_gate,
+                    next_placement_read_id: PLACEMENT_READ_ID_BASE,
+                    correction_read: None,
+                    last_correction_start: None,
+                    next_placement_check_at: u.started.saturating_add(gossip.digest_interval()),
+                    placement_eval_due: true,
                 };
                 let core = shared.cfg.pin_from.map(|first| first + partition);
                 let handle = lock(&runtime.lease)
