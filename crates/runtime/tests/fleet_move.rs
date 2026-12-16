@@ -2163,3 +2163,300 @@ fn moved_partition_view_rebuilds_on_target_and_source_forgets_cleanly() {
         rt.shutdown();
     }
 }
+
+struct CuttableLinks {
+    inner: TcpLinks,
+    inbound: Mutex<Option<Arc<dyn Inbound>>>,
+    cut_consensus: AtomicBool,
+}
+
+impl CuttableLinks {
+    fn new(me: u16, listener: TcpListener, peers: Vec<SocketAddr>) -> io::Result<Arc<Self>> {
+        let inner = TcpLinks::new(me, listener, peers, LinkConfig::default())?;
+        Ok(Arc::new(Self {
+            inner,
+            inbound: Mutex::new(None),
+            cut_consensus: AtomicBool::new(false),
+        }))
+    }
+
+    fn set_cut_consensus(&self, cut: bool) {
+        self.cut_consensus.store(cut, Ordering::SeqCst);
+    }
+
+    fn inject_inbound(&self, msg: &Message) {
+        let mut bytes = Vec::new();
+        msg.encode_at(WIRE_V2, &mut bytes).unwrap();
+        if let Some(inb) = self
+            .inbound
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            inb.deliver(WIRE_V2, Bytes::from(bytes));
+        }
+    }
+}
+
+impl PeerLinks for CuttableLinks {
+    fn start(&self, inbound: Arc<dyn Inbound>) -> io::Result<()> {
+        *self.inbound.lock().unwrap_or_else(|e| e.into_inner()) = Some(inbound.clone());
+        self.inner.start(inbound)
+    }
+
+    fn cluster(&self, cluster_id: u64) -> Result<(), u64> {
+        self.inner.cluster(cluster_id)
+    }
+
+    fn send(&self, to: u16, version: u16, message: Bytes) -> bool {
+        if self.cut_consensus.load(Ordering::SeqCst)
+            && let Ok(msg) = Message::decode_at(version, &message)
+            && !matches!(
+                msg.body,
+                Body::GossipPush { .. } | Body::GossipDigest { .. } | Body::GossipDiff { .. }
+            )
+        {
+            return true;
+        }
+        self.inner.send(to, version, message)
+    }
+
+    fn send_batch(&self, to: u16, messages: &[(u16, Bytes)]) -> usize {
+        if self.cut_consensus.load(Ordering::SeqCst) {
+            for (v, b) in messages {
+                let _ = self.send(to, *v, b.clone());
+            }
+            return messages.len();
+        }
+        self.inner.send_batch(to, messages)
+    }
+
+    fn set_spin(&self, spin: Duration) {
+        self.inner.set_spin(spin);
+    }
+
+    fn bound_failure_detection(&self, within: Duration) {
+        self.inner.bound_failure_detection(within);
+    }
+
+    fn versions(&self, into: &mut [u16]) {
+        self.inner.versions(into);
+    }
+
+    fn version(&self, peer: u16) -> u16 {
+        PeerLinks::version(&self.inner, peer)
+    }
+
+    fn peer(&self, node: u16, address: Option<&str>) {
+        self.inner.peer(node, address);
+    }
+
+    fn stop(&self) {
+        self.inner.stop();
+    }
+}
+
+#[test]
+fn primary_correction_is_level_triggered_and_read_confirmed_and_isolated_primary_raises_nothing() {
+    use zero_rs_runtime::gossip::PlacementGossip;
+    use zr_cluster::QueryMode;
+    use zr_core::placement::Table as PlacementTable;
+
+    const CLUSTER: u64 = 8801;
+    const TABLE_INTERVAL_MS: u64 = 100;
+
+    fn heartbeat_reads_quick(c: &mut ReplicaConfig) {
+        c.heartbeat = 20 * MS;
+        c.election_timeout = 500 * MS;
+        c.request_timeout = 40 * MS;
+        c.query_mode = QueryMode::Quorum;
+    }
+
+    let listeners: Vec<TcpListener> = (0..3)
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let addrs: Vec<SocketAddr> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+    let mut links_vec: Vec<Arc<CuttableLinks>> = Vec::with_capacity(3);
+    let mut runtimes: Vec<Runtime<Ledger>> = Vec::with_capacity(3);
+
+    let gossip_cfg = GossipConfig {
+        table_interval_ns: TABLE_INTERVAL_MS * MS,
+        ..GossipConfig::default()
+    };
+
+    for (me, listener) in listeners.into_iter().enumerate() {
+        let me_u16 = me as u16;
+        let links = CuttableLinks::new(me_u16, listener, addrs.clone()).unwrap();
+        let mut gcfg = GroupConfig::new(CLUSTER, me_u16, 3, SEED).with_gossip_config(gossip_cfg);
+        gcfg.new_group = true;
+        gcfg.tune = heartbeat_reads_quick;
+        let rt = Runtime::builder(Ledger)
+            .partitions(1)
+            .memory()
+            .group(gcfg, links.clone())
+            .start()
+            .unwrap();
+        links_vec.push(links);
+        runtimes.push(rt);
+    }
+
+    // Wait for a stable primary in normal status and execute one write so all
+    // three replicas settle on epoch 0 and publish their initial own entry.
+    let deadline = Instant::now() + SETTLE;
+    let primary_idx = loop {
+        assert!(
+            Instant::now() < deadline,
+            "3-node group did not elect a primary"
+        );
+        let mut found = None;
+        for (i, rt) in runtimes.iter().enumerate() {
+            let call = rt
+                .handle()
+                .command(b"acct/corr".as_slice(), Command::Deposit(10));
+            if matches!(call.wait_timeout(PATIENCE), Ok(Outcome::Accepted { .. })) {
+                found = Some(i);
+                break;
+            }
+        }
+        if let Some(p) = found {
+            break p;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let primary_node = primary_idx as u16;
+
+    // Wait for all 3 nodes' placement tables to hold epoch 0, count 0, primary == Some(primary_node).
+    wait_for("initial placement table convergence", || {
+        runtimes.iter().all(|rt| {
+            rt.admin()
+                .and_then(|a| a.placement())
+                .and_then(|s| s.entries.into_iter().find(|e| e.partition == 0))
+                .is_some_and(|e| e.epoch == 0 && e.count == 0 && e.primary == Some(primary_node))
+        })
+    });
+    let stable_view = runtimes[primary_idx]
+        .members(0)
+        .unwrap()
+        .active()
+        .unwrap()
+        .view;
+
+    let make_push = |from: u16, to: u16, entry: PlacementEntry| -> Message {
+        let mut pg = PlacementGossip::new(
+            from,
+            CLUSTER,
+            SEED,
+            PlacementTable::new(1).unwrap(),
+            gossip_cfg,
+        )
+        .unwrap();
+        let (_, mut msgs) = pg.note_own_partition(entry, &[to]).unwrap();
+        msgs.remove(0).message
+    };
+
+    // 1. Push a disagreeing higher-ranked entry (`epoch = 99, count = 0`, wrong
+    //    member/primary) into a backup while the primary stays in `stable_view`
+    //    with no role or membership change. Assert convergence across all 3
+    //    nodes to `count = 1, epoch = 0, primary = Some(primary_node)` within
+    //    `3 * table_interval` + one read round.
+    let backup_idx = (primary_idx + 1) % 3;
+    let other_backup = ((primary_idx + 2) % 3) as u16;
+    let planted_wrong = PlacementEntry::new(
+        0,
+        0,
+        99,
+        Some(7),
+        Some(other_backup),
+        vec![
+            PlacementMember::new(
+                other_backup,
+                0,
+                vec![PlacementAddress::new(USE_CLIENT, "127.0.0.1:19999").unwrap()],
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let push_msg = make_push(other_backup, backup_idx as u16, planted_wrong);
+    let planted_at = Instant::now();
+    links_vec[backup_idx].inject_inbound(&push_msg);
+
+    // Bound: 3 * table_interval (300 ms) + 1 read round (~40 ms) + small OS
+    // scheduling slack on shared CI cores.
+    let bound = Duration::from_millis(3 * TABLE_INTERVAL_MS + 250);
+    let conv_deadline = planted_at + bound;
+    loop {
+        let all_corrected = runtimes.iter().all(|rt| {
+            rt.admin()
+                .and_then(|a| a.placement())
+                .and_then(|s| s.entries.into_iter().find(|e| e.partition == 0))
+                .is_some_and(|e| e.count == 1 && e.epoch == 0 && e.primary == Some(primary_node))
+        });
+        if all_corrected {
+            break;
+        }
+        assert!(
+            Instant::now() < conv_deadline,
+            "fleet failed to correct planted entry within {:?}: {:?}",
+            bound,
+            runtimes
+                .iter()
+                .map(|rt| rt.admin().unwrap().placement().unwrap().entries)
+                .collect::<Vec<_>>()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let after_view = runtimes[primary_idx]
+        .members(0)
+        .unwrap()
+        .active()
+        .unwrap()
+        .view;
+    assert_eq!(after_view, stable_view);
+
+    // 2. Partition the primary from all consensus messages (so `Replica::read`
+    //    cannot gather a heartbeat quorum), inject a higher-ranked disagreeing
+    //    entry (`count = 2, epoch = 50`) directly into the isolated primary,
+    //    and verify that after `3 * table_interval` it has NOT raised `count`.
+    for l in &links_vec {
+        l.set_cut_consensus(true);
+    }
+    let planted_isolated = PlacementEntry::new(
+        0,
+        2,
+        50,
+        Some(3),
+        Some(other_backup),
+        vec![
+            PlacementMember::new(
+                other_backup,
+                0,
+                vec![PlacementAddress::new(USE_CLIENT, "127.0.0.1:19998").unwrap()],
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let push_isolated = make_push(backup_idx as u16, primary_node, planted_isolated);
+    links_vec[primary_idx].inject_inbound(&push_isolated);
+
+    std::thread::sleep(Duration::from_millis(3 * TABLE_INTERVAL_MS + 120));
+    let isolated_entry = runtimes[primary_idx]
+        .admin()
+        .unwrap()
+        .placement()
+        .unwrap()
+        .entries
+        .into_iter()
+        .find(|e| e.partition == 0)
+        .unwrap();
+    assert_eq!(
+        (isolated_entry.count, isolated_entry.epoch),
+        (2, 50),
+        "primary whose Replica::read cannot confirm quorum must never raise count: {isolated_entry:?}"
+    );
+
+    for rt in runtimes {
+        rt.shutdown();
+    }
+}
