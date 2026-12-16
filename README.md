@@ -81,7 +81,8 @@ What each release brought, newest first:
     (`CAP_AFFINE`), same-host shared-memory (`SHM`) ring-pair links, optional
     Linux RDMA peer links with TLS 1.3 sealing and automatic TCP fallback
     (off unless the operator opts in, until they have run on a card; D591),
-    Linux NVMe `io_uring` pass-through block store, write-unit padding,
+    standalone Linux NVMe `io_uring` pass-through block store seam
+    (`zero-rs-store::block`), write-unit padding,
     pipelined log writes, buffer give-back and per-edge buffer pools,
     minimum-rate back-pressure across all protocol bindings, and zero
     allocations per command once warm.
