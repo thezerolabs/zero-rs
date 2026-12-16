@@ -317,6 +317,11 @@ pub struct DiskTimerWheel {
     /// timers exceeding one tick's CPU budget never starve active timers behind
     /// them across subsequent ticks.
     filtered_skip_cursor: Option<(u64, u64)>,
+    /// Inclusive lower bound on `timer_id` values ever persisted in `store`
+    /// (`u64::MAX` when empty; `0` when attached to a pre-populated store).
+    min_seen_id: u64,
+    /// Inclusive upper bound on `timer_id` values ever persisted in `store`.
+    max_seen_id: u64,
     /// Reusable scratch buffer for encoding/lookup values.
     scratch_val: Vec<u8>,
 }
@@ -335,6 +340,8 @@ impl DiskTimerWheel {
             prefetched_horizon_ms: 0,
             disk_exhausted_to_horizon: false,
             filtered_skip_cursor: None,
+            min_seen_id: u64::MAX,
+            max_seen_id: 0,
             scratch_val: Vec::with_capacity(128),
         }
     }
@@ -372,6 +379,8 @@ impl DiskTimerWheel {
         self.prefetched_horizon_ms = 0;
         self.disk_exhausted_to_horizon = false;
         self.filtered_skip_cursor = None;
+        self.min_seen_id = 0;
+        self.max_seen_id = u64::MAX;
     }
 
     /// Durably schedules (or replaces, if `record.timer_id` already exists) a
@@ -405,6 +414,10 @@ impl DiskTimerWheel {
         I: IntoIterator<Item = TimerRecord>,
     {
         if !self.initialized {
+            if store.position().0 > 0 {
+                self.min_seen_id = 0;
+                self.max_seen_id = u64::MAX;
+            }
             let _ = self.refill_prefetch(store, now_ms)?;
         }
 
@@ -431,13 +444,20 @@ impl DiskTimerWheel {
         let version = store.version();
         let mut stale_keys: Vec<(u64, u64)> = Vec::new();
         for rec in &batch {
-            let id_key = encode_timer_id_key(rec.timer_id);
-            self.scratch_val.clear();
-            if version.get(table, &id_key, &mut self.scratch_val)? && self.scratch_val.len() == 8 {
-                let mut old_ms_bytes = [0u8; 8];
-                old_ms_bytes.copy_from_slice(&self.scratch_val);
-                let old_ms = u64::from_be_bytes(old_ms_bytes);
-                stale_keys.push((old_ms, rec.timer_id));
+            if self.min_seen_id <= self.max_seen_id
+                && rec.timer_id >= self.min_seen_id
+                && rec.timer_id <= self.max_seen_id
+            {
+                let id_key = encode_timer_id_key(rec.timer_id);
+                self.scratch_val.clear();
+                if version.get(table, &id_key, &mut self.scratch_val)?
+                    && self.scratch_val.len() == 8
+                {
+                    let mut old_ms_bytes = [0u8; 8];
+                    old_ms_bytes.copy_from_slice(&self.scratch_val);
+                    let old_ms = u64::from_be_bytes(old_ms_bytes);
+                    stale_keys.push((old_ms, rec.timer_id));
+                }
             }
         }
         drop(version);
@@ -476,6 +496,8 @@ impl DiskTimerWheel {
 
         let horizon = now_ms.saturating_add(self.config.prefetch_window_ms);
         for rec in batch {
+            self.min_seen_id = self.min_seen_id.min(rec.timer_id);
+            self.max_seen_id = self.max_seen_id.max(rec.timer_id);
             self.maybe_cache_in_prefetch(rec, horizon);
         }
         Ok(())
@@ -598,6 +620,62 @@ impl DiskTimerWheel {
 
         self.prefetch.remove(&(fire_at_ms, timer_id));
         Ok(true)
+    }
+
+    /// Cancels a slice of `timer_ids` in a single atomic `store` record and
+    /// removes them from the RAM prefetch cache, returning how many existed.
+    #[doc(hidden)]
+    pub fn cancel_batch<S: StateStore>(
+        &mut self,
+        store: &mut S,
+        timer_ids: &[u64],
+    ) -> Result<usize, StoreError> {
+        if timer_ids.is_empty() {
+            return Ok(0);
+        }
+        let table = self.config.table;
+        let version = store.version();
+        let mut found: Vec<(u64, u64)> = Vec::with_capacity(timer_ids.len());
+        for &timer_id in timer_ids {
+            let id_key = encode_timer_id_key(timer_id);
+            self.scratch_val.clear();
+            if version.get(table, &id_key, &mut self.scratch_val)? && self.scratch_val.len() == 8 {
+                let mut ms_bytes = [0u8; 8];
+                ms_bytes.copy_from_slice(&self.scratch_val);
+                found.push((u64::from_be_bytes(ms_bytes), timer_id));
+            }
+        }
+        drop(version);
+        if found.is_empty() {
+            return Ok(0);
+        }
+        let next_lsn = Lsn(store.position().0.saturating_add(1));
+        let Some(writer) = store.record_durable(next_lsn) else {
+            return Err(StoreError::Invalid(
+                "state store refused timer batch cancel record".into(),
+            ));
+        };
+        for &(fire_at_ms, timer_id) in &found {
+            writer.delete(table, &encode_timer_key(fire_at_ms, timer_id));
+            writer.delete(table, &encode_timer_id_key(timer_id));
+        }
+        store.commit_durable()?;
+        for (fire_at_ms, timer_id) in &found {
+            self.prefetch.remove(&(*fire_at_ms, *timer_id));
+        }
+        Ok(found.len())
+    }
+
+    /// Borrows all [`TimerRecord`]s currently held in the bounded RAM prefetch window.
+    #[doc(hidden)]
+    pub fn prefetched_records(&self) -> impl Iterator<Item = &TimerRecord> {
+        self.prefetch.values()
+    }
+
+    /// Removes `(fire_at_ms, timer_id)` from the in-RAM prefetch cache if present.
+    #[doc(hidden)]
+    pub fn remove_prefetched(&mut self, fire_at_ms: u64, timer_id: u64) -> Option<TimerRecord> {
+        self.prefetch.remove(&(fire_at_ms, timer_id))
     }
 
     /// Incrementally refills the RAM prefetch map from `store` up to

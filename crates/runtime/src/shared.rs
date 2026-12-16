@@ -969,6 +969,11 @@ pub(crate) struct Shared<A: App> {
     /// Optional fact decryptor shared between live partition observers and
     /// [`Handle::observer_catch_up`](crate::Handle::observer_catch_up).
     pub(crate) observer_decryptor: Option<Arc<dyn zr_engine::PayloadDecryptor>>,
+    /// Optional disk-backed durable timer wheel configuration applied to every
+    /// partition core and engine.
+    pub(crate) disk_timer_wheel: Option<zr_state::TimerWheelConfig>,
+    /// Root directory handle used to open auxiliary spill stores, when available.
+    pub(crate) aux_root_dir: Option<Arc<dyn zr_io::Dir>>,
 }
 
 /// Gate that pauses log release across all follower threads while one or more

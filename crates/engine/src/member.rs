@@ -282,6 +282,31 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
         out: &mut Vec<Output>,
         written: &mut dyn FnMut(Lsn, &Records),
     ) {
+        let mut no_clock: Option<&mut dyn FnMut() -> u64> = None;
+        self.after_inner(replica, out, written, &mut no_clock);
+    }
+
+    /// Like [`Member::after`], sampling `clock_us_fn` to enforce
+    /// [`EngineConfig::timer_budget`] whenever due timers fire on a replicated
+    /// primary.
+    pub fn after_with_timer_clock(
+        &mut self,
+        replica: &mut Replica,
+        out: &mut Vec<Output>,
+        written: &mut dyn FnMut(Lsn, &Records),
+        mut clock_us_fn: impl FnMut() -> u64,
+    ) {
+        let mut clock: Option<&mut dyn FnMut() -> u64> = Some(&mut clock_us_fn);
+        self.after_inner(replica, out, written, &mut clock);
+    }
+
+    fn after_inner(
+        &mut self,
+        replica: &mut Replica,
+        out: &mut Vec<Output>,
+        written: &mut dyn FnMut(Lsn, &Records),
+        clock_us_fn: &mut Option<&mut dyn FnMut() -> u64>,
+    ) {
         let key = RouteKey {
             role: replica.role(),
             member_role: replica.member_role(),
@@ -330,7 +355,14 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
         let mut appended = false;
         if let Some(seat) = self.seat.as_mut() {
             seat.feed.settle_at(replica, replica.commit_mem());
-            seat.engine.tick();
+            match clock_us_fn.as_mut() {
+                Some(clock) => {
+                    seat.engine.tick_with_timer_clock(|| (**clock)());
+                }
+                None => {
+                    seat.engine.tick();
+                }
+            }
             let before = out.len();
             seat.feed.submit(replica, out, written);
             appended = out.len() > before;
@@ -342,7 +374,14 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Member<A, T, H> {
                 if replica.commit_mem() > before_mem
                     && seat.feed.settle_at(replica, replica.commit_mem())
                 {
-                    seat.engine.tick();
+                    match clock_us_fn.as_mut() {
+                        Some(clock) => {
+                            seat.engine.tick_with_timer_clock(|| (**clock)());
+                        }
+                        None => {
+                            seat.engine.tick();
+                        }
+                    }
                     let before2 = out.len();
                     seat.feed.submit(replica, out, written);
                     appended |= out.len() > before2;

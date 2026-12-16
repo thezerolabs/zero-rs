@@ -23,7 +23,7 @@ use crate::erasure::PendingErasures;
 use crate::error::EngineError;
 use crate::idem::{IdemTable, Place};
 use crate::system::{SystemApplied, SystemTable};
-use crate::timers::{TimerLimitError, TimerLimits, Timers, timer_bytes};
+use crate::timers::{TimerLimitError, TimerLimits, TimerStoreFactory, Timers, timer_bytes};
 
 /// The snapshot's first bytes, which end with its version. Version 2 holds
 /// the routing key of each remembered command, where version 1 held its
@@ -299,7 +299,7 @@ impl<A: App> Core<A> {
     /// An empty partition like this one: the same application, the same
     /// partition and the same bounds.
     pub(crate) fn emptied(&self) -> Core<A> {
-        Core::new(
+        let mut core = Core::new(
             self.app.clone(),
             self.partition,
             self.idem_entries,
@@ -307,18 +307,26 @@ impl<A: App> Core<A> {
         )
         .with_partition_rule(self.partition_rule)
         .with_idem_legacy_max_records(self.idem.legacy_max_records())
-        .with_stop_on_erased_fact(self.stop_on_erased_fact)
+        .with_stop_on_erased_fact(self.stop_on_erased_fact);
+        if let Some(factory) = self.timers.disk_factory()
+            && let Ok((store, cfg)) = factory()
+        {
+            core.timers.set_disk_wheel(store, cfg, Some(factory));
+        }
+        core
     }
 
     /// A partition like this one, rebuilt from a snapshot taken at `lsn`.
     pub(crate) fn restored(&self, lsn: Lsn, bytes: &[u8]) -> Result<Core<A>, EngineError> {
-        let mut core = Core::restore(
+        let mut core = Core::restore_with(
             self.app.clone(),
             self.partition,
             self.idem_entries,
             self.idem_bytes,
             lsn,
             bytes,
+            None,
+            self.timers.disk_factory(),
         )?;
         core.set_partition_rule(self.partition_rule);
         core.set_idem_legacy_max_records(self.idem.legacy_max_records());
@@ -553,11 +561,58 @@ impl<A: App> Core<A> {
         self.timers.len()
     }
 
+    /// Number of durable timers currently cached in the bounded RAM prefetch
+    /// window (or total in-RAM timers when no [`zr_state::DiskTimerWheel`] is
+    /// configured).
+    pub fn timer_prefetched_len(&self) -> usize {
+        self.timers.prefetched_len()
+    }
+
+    /// Attaches a `zr-state`-backed [`zr_state::DiskTimerWheel`] to this
+    /// partition core so only timers within `config.prefetch_window_ms` (bounded
+    /// by `config.max_prefetch_entries`) remain in RAM while long-horizon timers
+    /// spill to `store`.
+    pub fn set_disk_timer_wheel<S: StateStore>(
+        &mut self,
+        store: S,
+        config: zr_state::TimerWheelConfig,
+    ) {
+        self.timers.set_disk_wheel(Box::new(store), config, None);
+    }
+
+    /// Builder variant of [`Core::set_disk_timer_wheel`].
+    pub fn with_disk_timer_wheel<S: StateStore>(
+        mut self,
+        store: S,
+        config: zr_state::TimerWheelConfig,
+    ) -> Core<A> {
+        self.set_disk_timer_wheel(store, config);
+        self
+    }
+
+    /// Attaches a factory opening a `zr-state`-backed [`zr_state::DiskTimerWheel`]
+    /// on this partition core and on any duplicate/restored core derived from it.
+    #[doc(hidden)]
+    pub fn set_disk_timer_wheel_factory(
+        &mut self,
+        factory: TimerStoreFactory,
+    ) -> Result<(), zr_core::StoreError> {
+        let (store, cfg) = factory()?;
+        self.timers.set_disk_wheel(store, cfg, Some(factory));
+        Ok(())
+    }
+
+    /// Flushes any staged auxiliary disk-backed timer mutations to the backing
+    /// state store.
+    pub fn flush_auxiliary_stores(&mut self) {
+        self.timers.flush_pending();
+    }
+
     /// The timer set under `id`, if there is one. For the simulator's
     /// oracle, which runs a timer's record again.
     #[doc(hidden)]
     pub fn timer(&self, id: u64) -> Option<&Timer> {
-        self.timers.in_order().find(|t| t.id == id)
+        self.timers.get(id)
     }
 
     /// The entries of the system records applied.
@@ -874,7 +929,7 @@ impl<A: App> Core<A> {
                 None => {
                     if let Some(id) = timer {
                         // The timer fired. Its facts may set it again.
-                        self.timers.remove(id);
+                        self.timers.remove_id(id);
                         self.stamps.remove(id);
                     }
                     for fact in facts {
@@ -925,7 +980,7 @@ impl<A: App> Core<A> {
                         }
                     }
                     if let Some(id) = timer {
-                        self.timers.remove(id);
+                        self.timers.remove_id(id);
                         self.stamps.remove(id);
                     }
                     if !staged.is_empty() {
@@ -957,7 +1012,7 @@ impl<A: App> Core<A> {
                     }
                     None => {
                         if let Some(id) = timer {
-                            self.timers.remove(id);
+                            self.timers.remove_id(id);
                             self.stamps.remove(id);
                         }
                     }
@@ -1051,7 +1106,7 @@ impl<A: App> Core<A> {
         for op in held.drain(..) {
             match op {
                 TimerOp::Fired(id) => {
-                    self.timers.remove(id);
+                    self.timers.remove_id(id);
                     self.stamps.remove(id);
                 }
                 TimerOp::Set(timer) => {
@@ -1474,14 +1529,14 @@ impl<A: App> Core<A> {
             out.extend_from_slice(&entry.reply);
         }
         put_var(out, self.timers.len() as u64);
-        for timer in self.timers.in_order() {
+        self.timers.visit_all_in_order(|timer| {
             out.extend_from_slice(&timer.id.to_le_bytes());
             out.extend_from_slice(&timer.due.0.to_le_bytes());
             put_var(out, timer.key.len() as u64);
             out.extend_from_slice(&timer.key);
             put_var(out, timer.payload.len() as u64);
             out.extend_from_slice(&timer.payload);
-        }
+        });
         if system > 0 || has_incarnations || has_erased_replies {
             put_var(out, system as u64);
             for (kind, key, end) in self.system.in_force(self.at) {
@@ -1534,7 +1589,40 @@ impl<A: App> Core<A> {
         lsn: Lsn,
         bytes: &[u8],
     ) -> Result<Core<A>, EngineError> {
-        Core::restore_with(app, partition, idem_entries, idem_bytes, lsn, bytes, None)
+        Core::restore_with(
+            app,
+            partition,
+            idem_entries,
+            idem_bytes,
+            lsn,
+            bytes,
+            None,
+            None,
+        )
+    }
+
+    /// Restores a snapshot while streaming durable timers directly into a
+    /// disk-backed [`zr_state::DiskTimerWheel`] opened from `timer_factory`.
+    #[doc(hidden)]
+    pub fn restore_with_timer_factory(
+        app: Arc<A>,
+        partition: PartitionId,
+        idem_entries: usize,
+        idem_bytes: usize,
+        lsn: Lsn,
+        bytes: &[u8],
+        timer_factory: Option<TimerStoreFactory>,
+    ) -> Result<Core<A>, EngineError> {
+        Core::restore_with(
+            app,
+            partition,
+            idem_entries,
+            idem_bytes,
+            lsn,
+            bytes,
+            None,
+            timer_factory,
+        )
     }
 
     /// Restores a snapshot taken at `lsn`, reusing this copy's store of
@@ -1546,6 +1634,7 @@ impl<A: App> Core<A> {
     #[doc(hidden)]
     pub fn restore_replacing(&mut self, lsn: Lsn, bytes: &[u8]) -> Result<Core<A>, EngineError> {
         let max_records = self.idem.legacy_max_records();
+        let timer_factory = self.timers.disk_factory();
         let existing = (!self.poisoned && lsn > self.applied && self.store.is_some())
             .then_some(&mut self.store);
         let mut core = Core::restore_with(
@@ -1556,6 +1645,7 @@ impl<A: App> Core<A> {
             lsn,
             bytes,
             existing,
+            timer_factory,
         )?;
         core.set_partition_rule(self.partition_rule);
         core.set_idem_legacy_max_records(max_records);
@@ -1563,6 +1653,7 @@ impl<A: App> Core<A> {
         Ok(core)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn restore_with(
         app: Arc<A>,
         partition: PartitionId,
@@ -1571,6 +1662,7 @@ impl<A: App> Core<A> {
         lsn: Lsn,
         bytes: &[u8],
         existing: Option<&mut Option<Mutex<Box<dyn StateStore>>>>,
+        timer_factory: Option<TimerStoreFactory>,
     ) -> Result<Core<A>, EngineError> {
         let bad = |why: &str| EngineError::Snapshot(why.to_string());
         if bytes.len() < HEADER + 4 {
@@ -1644,6 +1736,11 @@ impl<A: App> Core<A> {
             idem.insert(IdemKey(key), routing, scope, Lsn(recorded), reply);
         }
         let mut timers = Timers::default();
+        if let Some(factory) = timer_factory
+            && let Ok((store, cfg)) = factory()
+        {
+            timers.set_disk_wheel(store, cfg, Some(factory));
+        }
         for _ in 0..cur.var().map_err(bad)? {
             let id = cur.u64().ok_or_else(truncated)?;
             let due = cur.u64().ok_or_else(truncated)?;
@@ -1651,6 +1748,7 @@ impl<A: App> Core<A> {
             let payload = cur.bytes().map_err(bad)?.to_vec();
             timers.set(Timer::new(id, Timestamp(due), key, payload));
         }
+        timers.flush_pending();
         // Versions 4 and 5: the system's entries, before the incarnation list
         // (version 5) and the tables' section, which runs to the end.
         let mut system = SystemTable::default();
@@ -1859,13 +1957,14 @@ impl<A: App> Core<A> {
         if !self.write_snapshot(&mut bytes, false) {
             return Ok(None);
         }
-        let mut copy = Core::restore(
+        let mut copy = Core::restore_with_timer_factory(
             self.app.clone(),
             self.partition,
             self.idem_entries,
             self.idem_bytes,
             self.applied,
             &bytes,
+            self.timers.disk_factory(),
         )?;
         copy.set_partition_rule(self.partition_rule);
         copy.set_idem_legacy_max_records(self.idem.legacy_max_records());
