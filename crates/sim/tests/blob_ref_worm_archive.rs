@@ -1002,3 +1002,160 @@ fn runtime_worm_archive_callback_destroys_data_dir_restores_pitr_and_snapshot_an
         snap_rt.shutdown();
     }
 }
+
+#[test]
+fn seeded_blob_ref_and_worm_archive_disk_fault_and_crash_sweep() {
+    use zr_io::Faults;
+    use zr_wal::{ArchiveReplaySpec, restore_wal_dir_from_archive};
+
+    for seed in [0x222_155_1u64, 0x222_155_2] {
+        let rng = SimRng::new(seed);
+        let clock = SimClock::new(0);
+        let disk = SimDisk::new(seed, clock.clone());
+        let ns = NamespaceId::generate(&rng).unwrap();
+        let scope = KeyScopeId::generate(&rng).unwrap();
+
+        let faults = Faults {
+            write_fail: (1, 10),
+            sync_fail: (1, 14),
+            read_fail: (1, 16),
+            crash_tear: (1, 2),
+            crash_keep: (1, 2),
+            latency: (0, 0),
+            ..Faults::default()
+        };
+        disk.set_faults(faults.clone());
+
+        // 1. ContentAddressedBlobStore under seeded disk write/sync/read faults + crashes.
+        let mut store = ContentAddressedBlobStore::open(disk.dir("faulty_blobs"));
+        let mut committed_blobs: Vec<(BlobRef, Vec<u8>)> = Vec::new();
+        let mut blob_faults = 0usize;
+        for idx in 0..24usize {
+            let mut payload = vec![0u8; 4_000 + (idx % 5) * 3_500];
+            rng.fill_bytes(&mut payload).unwrap();
+            let bref = loop {
+                match store.put_bytes(ns, scope, 1, &payload) {
+                    Ok(r) => break r,
+                    Err(_) => {
+                        blob_faults += 1;
+                        if (rng.next_u64().unwrap() % 3) == 0 {
+                            disk.crash();
+                            disk.set_faults(faults.clone());
+                            store = ContentAddressedBlobStore::open(disk.dir("faulty_blobs"));
+                        }
+                    }
+                }
+            };
+            committed_blobs.push((bref, payload));
+            if idx % 6 == 5 {
+                disk.crash();
+                disk.set_faults(faults.clone());
+                store = ContentAddressedBlobStore::open(disk.dir("faulty_blobs"));
+            }
+        }
+        assert!(
+            blob_faults > 0,
+            "seed {seed}: expected injected blob I/O faults"
+        );
+        disk.crash();
+        disk.set_faults(Faults {
+            latency: (0, 0),
+            ..Faults::default()
+        });
+        let clean_store = ContentAddressedBlobStore::open(disk.dir("faulty_blobs"));
+        for (bref, expected) in &committed_blobs {
+            assert_eq!(&clean_store.get_verified(bref).unwrap(), expected);
+        }
+
+        // 2. WAL segment rotation -> WormArchiveSink under seeded disk faults + crash -> PITR restore.
+        let worm_disk = SimDisk::new(seed ^ 0x99, clock.clone());
+        let worm_archive = Arc::new(WormArchiveSink::open_dir(worm_disk.dir("worm")));
+        let wal_cfg = WalConfig {
+            segment_size: 4096,
+            ..WalConfig::default()
+        };
+        let wal_faults = Faults {
+            write_fail: (1, 16),
+            sync_fail: (1, 20),
+            crash_tear: (1, 2),
+            crash_keep: (1, 2),
+            latency: (0, 0),
+            ..Faults::default()
+        };
+        disk.set_faults(wal_faults.clone());
+        let open_wal = || {
+            disk.set_faults(Faults {
+                latency: (0, 0),
+                ..Faults::default()
+            });
+            let w = Wal::open(disk.dir("fwal"), wal_cfg.clone())
+                .expect("open WAL after fault/crash")
+                .with_archive_callback(worm_archive.clone());
+            disk.set_faults(wal_faults.clone());
+            w
+        };
+        let mut wal = open_wal();
+        let mut durable_records: BTreeMap<Lsn, Vec<u8>> = BTreeMap::new();
+        for seq in 0..40u32 {
+            let mut rec = vec![(seq & 0xff) as u8; 700];
+            rec[..4].copy_from_slice(&seq.to_le_bytes());
+            loop {
+                match append_durable(&mut wal, &clock, &[&rec]) {
+                    Ok(lsn) => {
+                        durable_records.insert(lsn, rec);
+                        break;
+                    }
+                    Err(_) => {
+                        drop(wal);
+                        disk.crash();
+                        wal = open_wal();
+                        // Reconcile any record that had already reached disk before a post-write crash.
+                        disk.set_faults(Faults {
+                            latency: (0, 0),
+                            ..Faults::default()
+                        });
+                        let mut seen = BTreeMap::new();
+                        wal.replay(Lsn(1), &mut |l, bytes| {
+                            seen.insert(l, bytes.to_vec());
+                            Ok(())
+                        })
+                        .unwrap();
+                        let already_persisted = seen.values().any(|b| b == &rec);
+                        durable_records = seen;
+                        disk.set_faults(wal_faults.clone());
+                        if already_persisted {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        disk.set_faults(Faults {
+            latency: (0, 0),
+            ..Faults::default()
+        });
+        wal.close().unwrap();
+
+        let restored_disk = SimDisk::new(seed ^ 0xAA55, clock.clone());
+        let segments = worm_archive.all_segments().unwrap();
+        assert!(segments.len() >= 4);
+        let last_lsn = *durable_records.keys().next_back().unwrap();
+        let restored_through = restore_wal_dir_from_archive(
+            restored_disk.dir("restored_wal"),
+            &worm_archive,
+            &ArchiveReplaySpec::default(),
+            4096,
+        )
+        .unwrap();
+        assert_eq!(restored_through, Some(last_lsn));
+        let mut restored_wal = Wal::open(restored_disk.dir("restored_wal"), wal_cfg).unwrap();
+        let mut replayed = BTreeMap::new();
+        restored_wal
+            .replay(Lsn(1), &mut |l, b| {
+                replayed.insert(l, b.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(replayed, durable_records);
+    }
+}

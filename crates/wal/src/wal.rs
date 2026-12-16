@@ -397,9 +397,9 @@ struct InFlight {
     /// A batch that opens the next segment and waits until it is prepared.
     /// Present only while this entry is the sole item in `Wal::in_flight`.
     rolling: Option<Rolling>,
-    /// Sealed previous segment awaiting durability of the next segment's first
-    /// write before delivery to `Wal::archive_callback`.
-    pending_archive: Option<SealedWalSegment>,
+    /// Sealed historical and previous segments awaiting durability of the next
+    /// segment's first write before delivery to `Wal::archive_callback`.
+    pending_archive: Vec<SealedWalSegment>,
     /// The chain hash of the last batch once this append is durable.
     chain: u64,
 }
@@ -2865,9 +2865,36 @@ impl Wal {
     /// Intended for a final archival cut before clean shutdown or failover; any
     /// subsequent append rolls onto the next segment.
     pub fn archive_active_segment(&self) -> Result<Option<SealedWalSegment>, LogError> {
-        let Some(sealed) = self.seal_active_segment()? else {
+        if self.stopped || self.halted() {
+            return Err(LogError::Stopped);
+        }
+        if !self.in_flight.is_empty() {
+            return Err(LogError::Busy);
+        }
+        let mut last_closed = None;
+        if let Some(callback) = &self.archive_callback {
+            for closed_seg in self.build_unarchived_closed_segments()? {
+                let seq = closed_seg.segment_seq;
+                let last = Lsn(closed_seg.last_lsn);
+                callback
+                    .on_segment_sealed(closed_seg)
+                    .map_err(|err| LogError::Io(io::Error::other(err)))?;
+                self.shared.archived_seq.fetch_max(seq, Ordering::Release);
+                last_closed = Some((seq, last));
+            }
+        }
+        let Some(sealed) = self.build_sealed_active()? else {
+            if let Some((seq, last)) = last_closed {
+                write_archived_mark(&*self.shared.dir, ArchivedMark { seq, last })
+                    .map_err(LogError::Io)?;
+            }
             return Ok(None);
         };
+        if let Some(callback) = &self.archive_callback {
+            callback
+                .on_segment_sealed(sealed.clone())
+                .map_err(|err| LogError::Io(io::Error::other(err)))?;
+        }
         if self.shared.archived_seq.load(Ordering::Acquire) < sealed.segment_seq {
             write_archived_mark(
                 &*self.shared.dir,
@@ -2881,12 +2908,90 @@ impl Wal {
                 .archived_seq
                 .fetch_max(sealed.segment_seq, Ordering::Release);
         }
-        if let Some(callback) = &self.archive_callback {
-            callback
-                .on_segment_sealed(sealed.clone())
-                .map_err(|err| LogError::Io(io::Error::other(err)))?;
-        }
         Ok(Some(sealed))
+    }
+
+    fn build_sealed_closed(
+        &self,
+        info: SegInfo,
+        until: Lsn,
+    ) -> Result<Option<SealedWalSegment>, LogError> {
+        if until <= info.first {
+            return Ok(None);
+        }
+        let name = segment_name(info.seq);
+        let seal = Seal::of_segment(info.format, info.kind, self.secret, info.seq);
+        let mut reader = SegReader::new(self.shared.dir.open(&name)?, seal);
+        let mut offset = SEG_HEADER as u64;
+        let mut next = info.first;
+        let mut chain = info.prev_chain_hash;
+        while next < until {
+            let batch = reader
+                .skim(offset, info.size)?
+                .map_err(|why| LogError::Corrupt {
+                    lsn: next,
+                    detail: format!("{why}, in segment {} before position {until}", info.seq),
+                })?;
+            if let Some(why) = batch.out_of_place(info.format, next, chain) {
+                return Err(LogError::Corrupt {
+                    lsn: next,
+                    detail: why,
+                });
+            }
+            offset = batch.end;
+            next = Lsn(next.0 + batch.count as u64);
+            chain = batch.hash;
+        }
+        if next != until {
+            return Err(corrupt(
+                until,
+                format!(
+                    "segment {} runs past position {until}, where segment {} starts",
+                    info.seq,
+                    info.seq + 1
+                ),
+            ));
+        }
+        if offset <= SEG_HEADER as u64 {
+            return Ok(None);
+        }
+        let len = usize::try_from(offset).map_err(|_| {
+            LogError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "closed segment length exceeds addressable memory",
+            ))
+        })?;
+        let file = self.shared.dir.open(&name)?;
+        let mut raw = vec![0u8; len];
+        let got = read_full(&*file, 0, &mut raw)?;
+        if got < len {
+            return Err(LogError::Io(io::Error::from(io::ErrorKind::UnexpectedEof)));
+        }
+        let sealed =
+            SealedWalSegment::seal(info.seq, info.first.0, until.0 - 1, &raw).map_err(|err| {
+                LogError::Corrupt {
+                    lsn: info.first,
+                    detail: err.to_string(),
+                }
+            })?;
+        Ok(Some(sealed))
+    }
+
+    fn build_unarchived_closed_segments(&self) -> Result<Vec<SealedWalSegment>, LogError> {
+        let archived_through = self.shared.archived_seq.load(Ordering::Acquire);
+        let infos = self.shared.segments().clone();
+        let mut out = Vec::new();
+        for pair in infos.windows(2) {
+            let info = pair[0];
+            let next_info = pair[1];
+            if info.seq > archived_through
+                && info.seq < self.active.seq
+                && let Some(sealed) = self.build_sealed_closed(info, next_info.first)?
+            {
+                out.push(sealed);
+            }
+        }
+        Ok(out)
     }
 
     fn build_sealed_active(&self) -> Result<Option<SealedWalSegment>, LogError> {
@@ -3068,13 +3173,15 @@ impl Wal {
         if k_changed {
             self.first_pending = true;
         }
-        let pending_archive = if self.archive_callback.is_some()
-            && self.shared.archived_seq.load(Ordering::Acquire) < self.active.seq
-        {
-            self.build_sealed_active()?
-        } else {
-            None
-        };
+        let mut pending_archive = Vec::new();
+        if self.archive_callback.is_some() {
+            pending_archive = self.build_unarchived_closed_segments()?;
+            if self.shared.archived_seq.load(Ordering::Acquire) < self.active.seq
+                && let Some(active_sealed) = self.build_sealed_active()?
+            {
+                pending_archive.push(active_sealed);
+            }
+        }
         if let Some(front) = self.in_flight.front_mut() {
             front.pending_archive = pending_archive;
         }
@@ -3259,7 +3366,7 @@ impl Wal {
                 empty: true,
                 header_or_first: false,
                 rolling: None,
-                pending_archive: None,
+                pending_archive: Vec::new(),
                 chain: self.head_chain,
             });
             return Ok(());
@@ -3365,7 +3472,7 @@ impl Wal {
                     kind: roll_kind,
                     retried: false,
                 }),
-                pending_archive: None,
+                pending_archive: Vec::new(),
                 chain,
             });
             self.head_offset = end + pad;
@@ -3431,7 +3538,7 @@ impl Wal {
             empty: false,
             header_or_first,
             rolling: None,
-            pending_archive: None,
+            pending_archive: Vec::new(),
             chain,
         });
         self.head_offset = end + pad;
@@ -3511,19 +3618,21 @@ impl Log for Wal {
                 self.last = flight.last;
                 self.shared.durable.store(self.last.0, Ordering::Release);
                 self.poll_spare();
-                if let Some(sealed) = flight.pending_archive.take()
+                if !flight.pending_archive.is_empty()
                     && let Some(callback) = &self.archive_callback
                 {
-                    let sealed_seq = sealed.segment_seq;
-                    if let Err(err) = callback.on_segment_sealed(sealed) {
-                        self.stopped = true;
-                        self.shared.halted.store(true, Ordering::Release);
-                        self.in_flight.clear();
-                        return Some(Err(LogError::Io(io::Error::other(err))));
+                    for sealed in flight.pending_archive.drain(..) {
+                        let sealed_seq = sealed.segment_seq;
+                        if let Err(err) = callback.on_segment_sealed(sealed) {
+                            self.stopped = true;
+                            self.shared.halted.store(true, Ordering::Release);
+                            self.in_flight.clear();
+                            return Some(Err(LogError::Io(io::Error::other(err))));
+                        }
+                        self.shared
+                            .archived_seq
+                            .fetch_max(sealed_seq, Ordering::Release);
                     }
-                    self.shared
-                        .archived_seq
-                        .fetch_max(sealed_seq, Ordering::Release);
                 }
                 Some(Ok(self.last))
             }
@@ -3598,6 +3707,17 @@ impl Log for Wal {
     }
 
     fn release_before(&mut self, lsn: Lsn) -> Result<(), LogError> {
+        if let Some(callback) = &self.archive_callback
+            && self.shared.archived_seq.load(Ordering::Acquire) + 1 < self.active.seq
+        {
+            for closed_seg in self.build_unarchived_closed_segments()? {
+                let seq = closed_seg.segment_seq;
+                callback
+                    .on_segment_sealed(closed_seg)
+                    .map_err(|err| LogError::Io(io::Error::other(err)))?;
+                self.shared.archived_seq.fetch_max(seq, Ordering::Release);
+            }
+        }
         self.shared.release_before(lsn)
     }
 
