@@ -58,6 +58,7 @@ pub mod link;
 mod load;
 pub mod node;
 mod options;
+pub mod promotion;
 pub mod rdma_pingpong;
 pub mod scoped;
 pub mod snapshot_memory;

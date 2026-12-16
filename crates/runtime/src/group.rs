@@ -4166,6 +4166,9 @@ pub(crate) struct GroupInbox<A: App> {
     /// Whether this partition's follower thread runs an active snapshot standby
     /// backed by a snapshot directory.
     has_standby: AtomicBool,
+    /// True while the follower thread is actively duplicating a caught-up
+    /// standby `Core` for primary promotion.
+    duplicating_core: AtomicBool,
 }
 
 /// Snapshot metadata forwarded from open, durable save, or peer install to
@@ -4259,6 +4262,7 @@ impl<A: App> GroupInbox<A> {
             standby_applied: AtomicU64::new(0),
             erasure_snapshot_at: AtomicU64::new(0),
             has_standby: AtomicBool::new(false),
+            duplicating_core: AtomicBool::new(false),
         }
     }
 
@@ -4348,6 +4352,7 @@ impl<A: App> GroupInbox<A> {
         self.standby_applied.store(0, Ordering::Release);
         self.erasure_snapshot_at.store(0, Ordering::Release);
         self.has_standby.store(false, Ordering::Release);
+        self.duplicating_core.store(false, Ordering::Release);
         {
             *lock(&self.pending_note) = None;
             self.has_note.store(false, Ordering::Release);
@@ -4406,6 +4411,13 @@ impl<A: App> GroupInbox<A> {
 
     pub(crate) fn has_standby(&self) -> bool {
         self.has_standby.load(Ordering::Acquire)
+    }
+
+    fn is_duplicating_or_ready_to_copy(&self, at: Lsn) -> bool {
+        self.duplicating_core.load(Ordering::Acquire)
+            || (self.has_standby()
+                && self.standby_applied() >= at
+                && lock(&self.copying).asked == Some(at))
     }
 
     fn clear_erasure_snapshot_up_to(&self, installed_lsn: Lsn) {
@@ -9937,7 +9949,13 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         self.keep(now);
         if let Some((since, prev_pos)) = self.want_core_wait {
             let pos = self.local_standby_pos();
-            if pos > prev_pos {
+            let copying_ready = self
+                .retry_at
+                .is_none()
+                .then(|| self.member.wants_core(&self.replica))
+                .flatten()
+                .is_some_and(|at| self.inbox.is_duplicating_or_ready_to_copy(at));
+            if pos > prev_pos || copying_ready {
                 self.want_core_wait = Some((now, pos));
             } else if now.saturating_sub(since) >= self.replica.config().transfer_timeout_in_force()
                 && self.replica.give_up_leadership(now, &mut self.out)
@@ -17043,6 +17061,14 @@ pub(crate) fn answer_copy<A: App>(
                 return moved;
             }
             if applied == at {
+                struct DuplicatingGuard<'a, A: App>(&'a GroupInbox<A>);
+                impl<A: App> Drop for DuplicatingGuard<'_, A> {
+                    fn drop(&mut self) {
+                        self.0.duplicating_core.store(false, Ordering::Release);
+                    }
+                }
+                inbox.duplicating_core.store(true, Ordering::Release);
+                let _dup_guard = DuplicatingGuard(inbox);
                 match standby.core().duplicate() {
                     Ok(Some(core)) => {
                         // Duplicating published the standby's store at `at`
