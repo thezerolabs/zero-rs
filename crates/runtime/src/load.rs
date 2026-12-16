@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{
-    Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, mpsc as std_mpsc,
+    Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, Weak, mpsc as std_mpsc,
 };
 use std::thread::Thread;
 use std::time::{Duration, Instant};
@@ -40,10 +40,16 @@ use zr_core::{
 };
 use zr_engine::{Core, Engine, EngineConfig, EngineStats, LoadJob, Member, Replica, Residency};
 use zr_io::{Clock, Dir};
+use zr_state::checkpoint::{parse_intent_file_name, parse_seal_file_name};
 use zr_state::damage::{LoaderPool, RangeDamage};
 use zr_state::disk::{DiskStoreHealth, DiskVersion, SharedCacheTracker};
-use zr_state::listing::DeviceRecord;
-use zr_state::merge::{DeviceActivity, effective_device_rate};
+use zr_state::listing::{DamageCheck, DeviceRecord};
+use zr_state::merge::{DeviceActivity, DeviceCounters, effective_device_rate};
+use zr_state::run::Reads;
+use zr_state::scrub::{
+    CheckpointScrubOutcome, PartitionScrubTarget, RunScrubOutcome, ScrubItemOutcome, ScrubMode,
+    ScrubStats, ScrubStep, Scrubber,
+};
 use zr_state::{
     DiskSnapshot, ExportAwareDir, FileId, ReaderSettings, Readers, TablesVersion, ViewPool,
 };
@@ -115,10 +121,29 @@ struct PartitionDeviceSlot {
 struct DeviceActivityTable {
     partitions: BTreeMap<PartitionId, PartitionDeviceSlot>,
     followers: BTreeMap<PartitionId, Thread>,
+    links: BTreeMap<PartitionId, Weak<DiskTablesLink>>,
     latched_flush: bool,
     latched_piece: bool,
     latched_read_back: bool,
     latched_stream: bool,
+}
+
+pub(crate) enum StateScrubNotice {
+    Repaired {
+        file: FileId,
+        blocks: Vec<u32>,
+        bytes_written: u64,
+    },
+    Fatal(String),
+}
+
+pub(crate) struct DeviceStateScrub {
+    pub(crate) scrubber: Scrubber,
+    start_instant: Instant,
+    interval: Duration,
+    due: Instant,
+    began: Option<Instant>,
+    active_pass: bool,
 }
 
 pub(crate) struct SharedDeviceState {
@@ -126,16 +151,269 @@ pub(crate) struct SharedDeviceState {
     active_streams: AtomicUsize,
     activity: Mutex<DeviceActivityTable>,
     canonical: Mutex<DeviceRecord>,
+    state_scrub: Mutex<Option<DeviceStateScrub>>,
 }
 
 impl SharedDeviceState {
+    #[cfg(test)]
     pub(crate) fn new(initial: DeviceRecord) -> Arc<SharedDeviceState> {
         Arc::new(SharedDeviceState {
             bg_active: AtomicBool::new(false),
             active_streams: AtomicUsize::new(0),
             activity: Mutex::new(DeviceActivityTable::default()),
             canonical: Mutex::new(initial),
+            state_scrub: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn with_scrubber(
+        initial: DeviceRecord,
+        scrub_rate: u64,
+        scrub_interval: Duration,
+        reads: Reads,
+        counters: Arc<DeviceCounters>,
+    ) -> Arc<SharedDeviceState> {
+        let state_scrub = (scrub_rate > 0).then(|| {
+            let now = Instant::now();
+            let interval = scrub_interval.max(Duration::from_millis(1));
+            DeviceStateScrub {
+                scrubber: Scrubber::new(
+                    scrub_rate,
+                    reads,
+                    ScrubMode::VerifyAndRepair,
+                    true,
+                    Some(counters),
+                ),
+                start_instant: now,
+                interval,
+                due: now.checked_add(interval).unwrap_or(now),
+                began: None,
+                active_pass: false,
+            }
+        });
+        Arc::new(SharedDeviceState {
+            bg_active: AtomicBool::new(false),
+            active_streams: AtomicUsize::new(0),
+            activity: Mutex::new(DeviceActivityTable::default()),
+            canonical: Mutex::new(initial),
+            state_scrub: Mutex::new(state_scrub),
+        })
+    }
+
+    pub(crate) fn lock_scrubber(&self) -> MutexGuard<'_, Option<DeviceStateScrub>> {
+        lock(&self.state_scrub)
+    }
+
+    pub(crate) fn register_link(&self, partition: PartitionId, link: &Arc<DiskTablesLink>) {
+        let mut tbl = lock(&self.activity);
+        tbl.links.insert(partition, Arc::downgrade(link));
+    }
+
+    pub(crate) fn state_scrub_due(&self) -> Option<Instant> {
+        if self.is_bg_active() {
+            return None;
+        }
+        lock(&self.state_scrub).as_ref().map(|s| s.due)
+    }
+
+    pub(crate) fn state_scrub_stats(&self) -> Option<ScrubStats> {
+        lock(&self.state_scrub).as_ref().map(|s| s.scrubber.stats())
+    }
+
+    pub(crate) fn step_state_scrub(&self, now: Instant) -> bool {
+        if self.is_bg_active() {
+            return false;
+        }
+        let links: Vec<(PartitionId, Arc<DiskTablesLink>, Option<Thread>)> = {
+            let tbl = lock(&self.activity);
+            tbl.links
+                .iter()
+                .filter_map(|(&pid, weak)| {
+                    let arc = weak.upgrade()?;
+                    let th = tbl.followers.get(&pid).cloned();
+                    Some((pid, arc, th))
+                })
+                .collect()
+        };
+
+        enum PendingDelivery {
+            Notice(PartitionId, StateScrubNotice),
+            Damage(PartitionId, Vec<RangeDamage>),
+        }
+
+        let mut deliveries: Vec<PendingDelivery> = Vec::new();
+        let mut clear_all_pins = false;
+        let mut did_step = false;
+
+        {
+            let mut guard = lock(&self.state_scrub);
+            let Some(s) = guard.as_mut() else {
+                return false;
+            };
+            if now < s.due {
+                return false;
+            }
+            if !s.active_pass {
+                let mut targets = Vec::with_capacity(links.len());
+                let mut total_items = 0usize;
+                for (_, link, _) in &links {
+                    if let Some(target) = link.snapshot_and_pin_scrub_target() {
+                        total_items = total_items
+                            .saturating_add(target.runs.len())
+                            .saturating_add(target.intents.len())
+                            .saturating_add(target.seals.len());
+                        targets.push(target);
+                    }
+                }
+                if total_items == 0 {
+                    for (_, link, _) in &links {
+                        link.clear_scrub_pins();
+                    }
+                    s.due = now.checked_add(s.interval).unwrap_or(now);
+                    return false;
+                }
+                s.scrubber.start_pass(targets);
+                s.began = Some(now);
+                s.active_pass = true;
+            }
+
+            let mono_ns = u64::try_from(now.saturating_duration_since(s.start_instant).as_nanos())
+                .unwrap_or(u64::MAX);
+
+            for _ in 0..8 {
+                match s.scrubber.step(mono_ns) {
+                    Ok(ScrubStep::Paused) => {
+                        s.due = now.checked_add(Duration::from_millis(20)).unwrap_or(now);
+                        break;
+                    }
+                    Ok(ScrubStep::Wait(wait_ns)) => {
+                        s.due = now
+                            .checked_add(Duration::from_nanos(wait_ns.max(1)))
+                            .unwrap_or(now);
+                        break;
+                    }
+                    Ok(ScrubStep::Checked(item)) => {
+                        did_step = true;
+                        s.due = now;
+                        match item {
+                            ScrubItemOutcome::Run { partition, outcome } => {
+                                let pid = PartitionId::try_from(partition).unwrap_or(0);
+                                match outcome {
+                                    RunScrubOutcome::Clean { .. } => {}
+                                    RunScrubOutcome::Repaired {
+                                        id,
+                                        blocks,
+                                        bytes_written,
+                                        ..
+                                    } => {
+                                        deliveries.push(PendingDelivery::Notice(
+                                            pid,
+                                            StateScrubNotice::Repaired {
+                                                file: id,
+                                                blocks,
+                                                bytes_written,
+                                            },
+                                        ));
+                                    }
+                                    RunScrubOutcome::Damaged {
+                                        id, marks, reason, ..
+                                    } => {
+                                        let ranges = if marks.is_empty() {
+                                            vec![RangeDamage {
+                                                file: id,
+                                                slot: 0,
+                                                check: DamageCheck::Read,
+                                                reason,
+                                            }]
+                                        } else {
+                                            marks
+                                                .into_iter()
+                                                .map(|m| RangeDamage {
+                                                    file: id,
+                                                    slot: m.block,
+                                                    check: m.check,
+                                                    reason: reason.clone(),
+                                                })
+                                                .collect()
+                                        };
+                                        deliveries.push(PendingDelivery::Damage(pid, ranges));
+                                    }
+                                }
+                            }
+                            ScrubItemOutcome::Checkpoint { partition, outcome } => {
+                                let pid = PartitionId::try_from(partition).unwrap_or(0);
+                                if let CheckpointScrubOutcome::Damaged {
+                                    name, kind, reason, ..
+                                } = outcome
+                                {
+                                    deliveries.push(PendingDelivery::Notice(
+                                        pid,
+                                        StateScrubNotice::Fatal(format!(
+                                            "state scrub found damaged checkpoint {name} ({kind:?}): {reason}"
+                                        )),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    Ok(ScrubStep::PassComplete(_)) => {
+                        did_step = true;
+                        clear_all_pins = true;
+                        s.active_pass = false;
+                        let began = s.began.take().unwrap_or(now);
+                        let next = began.checked_add(s.interval).unwrap_or(now);
+                        s.due = now.max(next);
+                        break;
+                    }
+                    Err(err) => {
+                        clear_all_pins = true;
+                        s.active_pass = false;
+                        let began = s.began.take().unwrap_or(now);
+                        let next = began.checked_add(s.interval).unwrap_or(now);
+                        s.due = now.max(next);
+                        if let Some(&(pid, _, _)) = links.first() {
+                            deliveries.push(PendingDelivery::Notice(
+                                pid,
+                                StateScrubNotice::Fatal(format!("state scrub I/O error: {err}")),
+                            ));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        if clear_all_pins {
+            for (_, link, _) in &links {
+                link.clear_scrub_pins();
+            }
+        }
+        for delivery in deliveries {
+            match delivery {
+                PendingDelivery::Notice(pid, notice) => {
+                    if let Some((_, link, th)) = links.iter().find(|(p, _, _)| *p == pid) {
+                        if let StateScrubNotice::Fatal(ref msg) = notice
+                            && link.is_evicted_checkpoint_notice(msg)
+                        {
+                            continue;
+                        }
+                        link.push_scrub_notice(notice);
+                        if let Some(t) = th {
+                            t.unpark();
+                        }
+                    }
+                }
+                PendingDelivery::Damage(pid, ranges) => {
+                    if let Some((_, link, th)) = links.iter().find(|(p, _, _)| *p == pid) {
+                        link.push_damage(ranges);
+                        if let Some(t) = th {
+                            t.unpark();
+                        }
+                    }
+                }
+            }
+        }
+        did_step
     }
 
     pub(crate) fn is_bg_active(&self) -> bool {
@@ -269,6 +547,7 @@ impl SharedDeviceState {
         let mut tbl = lock(&self.activity);
         tbl.partitions.remove(&partition);
         tbl.followers.remove(&partition);
+        tbl.links.remove(&partition);
     }
 
     #[allow(dead_code)]
@@ -432,6 +711,9 @@ pub(crate) struct DiskTablesLink {
     full_flush_refusals: AtomicU64,
     full_piece_refusals: AtomicU64,
     merges_stalled: AtomicBool,
+    scrub_target: Mutex<Option<(PartitionScrubTarget, u64)>>,
+    scrub_pins: Mutex<Option<Arc<Mutex<BTreeSet<FileId>>>>>,
+    scrub_notices: Mutex<Vec<StateScrubNotice>>,
     stopped: OnceLock<String>,
     loader_read_bytes: AtomicU64,
 }
@@ -458,6 +740,9 @@ impl DiskTablesLink {
             full_flush_refusals: AtomicU64::new(0),
             full_piece_refusals: AtomicU64::new(0),
             merges_stalled: AtomicBool::new(false),
+            scrub_target: Mutex::new(None),
+            scrub_pins: Mutex::new(None),
+            scrub_notices: Mutex::new(Vec::new()),
             stopped: OnceLock::new(),
             loader_read_bytes: AtomicU64::new(0),
         })
@@ -564,6 +849,61 @@ impl DiskTablesLink {
 
     pub(crate) fn health(&self) -> Option<DiskStoreHealth> {
         lock(&self.health).clone()
+    }
+
+    pub(crate) fn set_scrub_pins_handle(&self, pins: Arc<Mutex<BTreeSet<FileId>>>) {
+        *lock(&self.scrub_pins) = Some(pins);
+    }
+
+    pub(crate) fn update_scrub_target(&self, target: PartitionScrubTarget, oldest_kept: u64) {
+        *lock(&self.scrub_target) = Some((target, oldest_kept));
+    }
+
+    fn snapshot_and_pin_scrub_target(&self) -> Option<PartitionScrubTarget> {
+        if self.stopped.get().is_some() {
+            return None;
+        }
+        let target = lock(&self.scrub_target).as_ref().map(|(t, _)| t.clone())?;
+        if let Some(pins_arc) = lock(&self.scrub_pins).clone() {
+            let mut pins = lock(&pins_arc);
+            pins.clear();
+            for sf in &target.runs {
+                pins.insert(sf.id);
+            }
+        }
+        Some(target)
+    }
+
+    pub(crate) fn clear_scrub_pins(&self) {
+        if let Some(pins_arc) = lock(&self.scrub_pins).clone() {
+            lock(&pins_arc).clear();
+        }
+    }
+
+    fn is_evicted_checkpoint_notice(&self, msg: &str) -> bool {
+        let Some((target, oldest_kept)) = lock(&self.scrub_target).clone() else {
+            return false;
+        };
+        for word in msg.split_whitespace() {
+            if let Some(b) = parse_seal_file_name(word).or_else(|| parse_intent_file_name(word))
+                && b < oldest_kept
+                && !target.dir.exists(word).unwrap_or(true)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn push_scrub_notice(&self, notice: StateScrubNotice) {
+        let mut q = lock(&self.scrub_notices);
+        if q.len() < MAX_QUEUED_DAMAGE {
+            q.push(notice);
+        }
+    }
+
+    pub(crate) fn take_scrub_notices(&self) -> Vec<StateScrubNotice> {
+        std::mem::take(&mut *lock(&self.scrub_notices))
     }
 
     pub(crate) fn set_stopped(&self, reason: String) {
@@ -2309,9 +2649,10 @@ pub(crate) fn link_disk<A: App>(
         view_dir.clone(),
         view_pool,
         cache_tracker,
-        device,
+        device.clone(),
         initial_health,
     );
+    device.register_link(partition, &disk_link);
     let head_dyn: Arc<dyn StateVersion> = head_ver.clone();
     let mut link = link_parts_with_readers(
         residency,

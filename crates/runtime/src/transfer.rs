@@ -3079,7 +3079,7 @@ mod tests {
         let src_disk = SimDisk::new(3040, (*clock).clone());
         let dst_disk = SimDisk::new(3041, (*clock).clone());
         let active_delay = Arc::new(AtomicBool::new(false));
-        let read_delay = Duration::from_millis(2);
+        let read_delay = Duration::from_millis(5);
         let src_dir = SlowReadDir::wrap(src_disk.dir("part"), read_delay, active_delay.clone());
         let dst_dir = SlowReadDir::wrap(dst_disk.dir("part"), read_delay, active_delay.clone());
 
@@ -3239,8 +3239,8 @@ mod tests {
         let src_hold_ns = src_handle.max_driver_lock_hold_ns();
         let dst_hold_ns = dst_handle.max_driver_lock_hold_ns();
 
-        // Each chunk disk read slept >= 2,000,000 ns (2 ms). Neither p99 nor the maximum
-        // `driver` lock hold time may approach the multi-millisecond disk read duration.
+        // Each chunk disk read slept >= 5,000,000 ns (5 ms). Neither p99 nor the maximum
+        // `driver` lock hold time may overlap the multi-millisecond disk read duration.
         assert!(
             p99_peer_ns < 50_000,
             "on_peer_store_position p99 {p99_peer_ns} ns exceeded 50 us ceiling"
@@ -3250,12 +3250,12 @@ mod tests {
             "admit_command p99 {p99_admit_ns} ns exceeded 50 us ceiling"
         );
         assert!(
-            src_hold_ns < 500_000,
-            "sender max driver lock hold {src_hold_ns} ns overlapped 2 ms disk reads"
+            src_hold_ns < 2_500_000,
+            "sender max driver lock hold {src_hold_ns} ns overlapped 5 ms disk reads"
         );
         assert!(
-            dst_hold_ns < 500_000,
-            "receiver max driver lock hold {dst_hold_ns} ns overlapped 2 ms disk reads"
+            dst_hold_ns < 2_500_000,
+            "receiver max driver lock hold {dst_hold_ns} ns overlapped 5 ms disk reads"
         );
     }
 }

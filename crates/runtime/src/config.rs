@@ -455,20 +455,23 @@ pub struct RuntimeConfig {
     /// Requests that name no tenant are not counted. `None`, the default,
     /// sets no limit.
     pub tenant_in_flight: Option<std::num::NonZeroUsize>,
-    /// How often the scrub reads back what each partition's log and the
-    /// blob store hold at rest, to find damage while a snapshot can still
-    /// cover it. A pass reads every sealed segment of a log, or every blob
-    /// kept for good, and the next pass begins this long after it began, or
-    /// as soon as it ends if it took longer. One hour by default.
+    /// How often the scrub reads back what each partition's log, the blob
+    /// store, and (when `disk_state` is configured) the per-device table state
+    /// store hold at rest, to find damage while a snapshot or parity block can
+    /// still cover it. A pass reads every sealed segment of a log, every blob
+    /// kept for good, and every live or kept run file and checkpoint on the
+    /// state-store device, and the next pass begins this long after it began,
+    /// or as soon as it ends if it took longer. One hour by default.
     ///
     /// A log that has no scrubber, as the log of a replica of a group, and
     /// a blob store that has none, are not read back.
     pub scrub_interval: Duration,
-    /// The most bytes a second the scrub reads, for the partitions' logs
-    /// and the blob store together. Each of them reads an even share: with
-    /// the default of 32 MiB a second, four partitions and a blob store
-    /// read 6.4 MiB a second each. A pass of a log or a blob store takes
-    /// its size divided by its share. 0 turns the scrub off.
+    /// The most bytes a second the scrub reads: shared evenly across the
+    /// partitions' logs and the blob store (for example, with the default of
+    /// 32 MiB a second, four partitions and a blob store read 6.4 MiB a second
+    /// each), and when `disk_state` is configured also applied as the
+    /// per-device rate limit of the state-store [`zr_state::scrub::Scrubber`]
+    /// across all partitions on the store device. 0 turns the scrub off.
     pub scrub_rate: u64,
     /// The bytes one step of the scrub reads before it gives its thread
     /// back: at most this, and one batch of the log or one 64 KiB chunk of

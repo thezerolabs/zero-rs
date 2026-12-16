@@ -1887,6 +1887,7 @@ pub struct DiskStore {
     extra_pinned: BTreeSet<FileId>,
     reader_pinned: BTreeSet<FileId>,
     incoming_pinned: BTreeSet<FileId>,
+    scrub_pinned: Arc<std::sync::Mutex<BTreeSet<FileId>>>,
     transfer_pins: Arc<TransferPinRegistry>,
     views_made_exports: u64,
     views_revoked_for_budget: u64,
@@ -2185,6 +2186,7 @@ impl DiskStore {
             extra_pinned: BTreeSet::new(),
             reader_pinned: BTreeSet::new(),
             incoming_pinned,
+            scrub_pinned: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             transfer_pins,
             views_made_exports: 0,
             views_revoked_for_budget: 0,
@@ -2947,6 +2949,107 @@ impl DiskStore {
         Ok(disp)
     }
 
+    /// Read mode (`Direct` or `ThroughCache`) configured for this store.
+    pub fn reads(&self) -> Reads {
+        self.config.reads()
+    }
+
+    /// Shared pin set protecting run files queued in an active device-wide scrub pass from
+    /// checkpoint reclamation.
+    pub fn scrub_pins(&self) -> Arc<std::sync::Mutex<BTreeSet<FileId>>> {
+        Arc::clone(&self.scrub_pinned)
+    }
+
+    /// Builds a [`crate::scrub::PartitionScrubTarget`] snapshot of all live and kept run files
+    /// (with their expected `footer_hash`es) and retained checkpoint intent/seal files.
+    pub fn scrub_target(&self, partition: u64) -> crate::scrub::PartitionScrubTarget {
+        let mut by_id: BTreeMap<FileId, crate::listing::SealedFile> = BTreeMap::new();
+        for seal in self.levels.kept_seals() {
+            for sf in &seal.files {
+                by_id.insert(sf.id, *sf);
+            }
+        }
+        let installed = self.levels.installed();
+        for level in &installed.levels {
+            for slot in level {
+                match slot {
+                    crate::levels::LevelSlot::Run(g) => {
+                        for f in &g.files {
+                            by_id.entry(f.id).or_insert(crate::listing::SealedFile {
+                                id: f.id,
+                                level: f.written_level,
+                                len: f.len,
+                                footer_hash: f.footer_hash,
+                            });
+                        }
+                    }
+                    crate::levels::LevelSlot::Merging(m) => {
+                        for g in &m.inputs {
+                            for f in &g.files {
+                                by_id.entry(f.id).or_insert(crate::listing::SealedFile {
+                                    id: f.id,
+                                    level: f.written_level,
+                                    len: f.len,
+                                    footer_hash: f.footer_hash,
+                                });
+                            }
+                        }
+                        for f in &m.outputs {
+                            by_id.entry(f.id).or_insert(crate::listing::SealedFile {
+                                id: f.id,
+                                level: f.written_level,
+                                len: f.len,
+                                footer_hash: f.footer_hash,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let runs: Vec<crate::listing::SealedFile> = by_id
+            .into_values()
+            .filter(|sf| self.dir.exists(&sf.id.file_name()).unwrap_or(false))
+            .collect();
+        let oldest_kept = self.levels.kept_seals().first().map_or(0, |s| s.boundary);
+        let seals: Vec<String> = self
+            .levels
+            .kept_seals()
+            .iter()
+            .map(|s| crate::checkpoint::seal_file_name(s.boundary))
+            .filter(|name| self.dir.exists(name).unwrap_or(false))
+            .collect();
+        let mut intents: Vec<(u64, String)> = self
+            .dir
+            .list()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|name| {
+                let b = crate::checkpoint::parse_intent_file_name(&name)?;
+                (b >= oldest_kept).then_some((b, name))
+            })
+            .collect();
+        intents.sort_by_key(|(b, _)| *b);
+        crate::scrub::PartitionScrubTarget {
+            partition,
+            dir: Arc::clone(&self.dir),
+            settings: (*self.settings).clone(),
+            runs,
+            intents: intents.into_iter().map(|(_, n)| n).collect(),
+            seals,
+        }
+    }
+
+    /// Accounts for a background [`crate::scrub::Scrubber`] parity repair on `file`, refreshing
+    /// cached blocks/metadata and clearing any in-memory damage marks for `file`.
+    pub fn record_scrub_repair(&mut self, file: FileId, blocks: &[u32], bytes_written: u64) {
+        self.write_totals.record_store_write(bytes_written);
+        for &slot in blocks {
+            self.cache.remove(file, slot..slot.saturating_add(1));
+        }
+        self.meta_cache.remove_many(&[file]);
+        self.damage_tracker.clear_in_memory(file);
+    }
+
     fn find_footer_hash(&self, id: FileId) -> Option<[u8; 32]> {
         for seal in self.levels.kept_seals().iter().rev() {
             if let Some(sf) = seal.files.iter().find(|f| f.id == id) {
@@ -3422,6 +3525,9 @@ impl DiskStore {
     fn pinned_excluding_incoming(&self) -> BTreeSet<FileId> {
         let mut combined = self.extra_pinned.clone();
         combined.extend(self.reader_pinned.iter().copied());
+        if let Ok(guard) = self.scrub_pinned.lock() {
+            combined.extend(guard.iter().copied());
+        }
         self.transfer_pins.extend_pinned(&mut combined);
         combined
     }

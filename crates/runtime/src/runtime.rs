@@ -954,7 +954,13 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 };
                 let dev_state = device_state
                     .get_or_insert_with(|| {
-                        SharedDeviceState::new(*opened_disk.store.rate_monitor().record())
+                        SharedDeviceState::with_scrubber(
+                            *opened_disk.store.rate_monitor().record(),
+                            cfg.scrub_rate,
+                            cfg.scrub_interval,
+                            opened_disk.store.reads(),
+                            Arc::clone(opened_disk.store.counters()),
+                        )
                     })
                     .clone();
                 let _ =
@@ -991,6 +997,19 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 opened_disk
                     .store
                     .set_reader_pins(link.follower.collect_disk_pins());
+                if let Some(dlink) = link.follower.disk_link() {
+                    let oldest_kept = opened_disk
+                        .store
+                        .levels()
+                        .kept_seals()
+                        .first()
+                        .map_or(0, |s| s.boundary);
+                    dlink.set_scrub_pins_handle(opened_disk.store.scrub_pins());
+                    dlink.update_scrub_target(
+                        opened_disk.store.scrub_target(u64::from(partition)),
+                        oldest_kept,
+                    );
+                }
                 let newest_cp = opened_disk
                     .store
                     .levels()
@@ -2557,6 +2576,13 @@ impl<A: App> Runtime<A> {
         disk_store_full_guard_of(&self.shared, partition)
     }
 
+    /// Cumulative device-wide background [`zr_state::scrub::Scrubber`] statistics
+    /// across all `disk_state` partitions, or `None` when `disk_state` is disabled
+    /// or `scrub_rate == 0`.
+    pub fn disk_store_scrub_stats(&self) -> Option<zr_state::scrub::ScrubStats> {
+        disk_store_scrub_stats_of(&self.shared)
+    }
+
     /// Shared device-wide reader view pool handle when `disk_state` is active.
     pub fn view_pool(&self) -> Option<Arc<ViewPool>> {
         view_pool_of(&self.shared)
@@ -3127,6 +3153,14 @@ fn disk_store_full_guard_of<A: App>(
 ) -> Option<(u64, u64, bool)> {
     let tables = shared.parts.get(partition as usize)?.tables()?;
     Some(tables.disk.as_ref()?.full_refusals())
+}
+
+fn disk_store_scrub_stats_of<A: App>(shared: &Shared<A>) -> Option<zr_state::scrub::ScrubStats> {
+    shared
+        .parts
+        .iter()
+        .filter_map(|part| part.tables())
+        .find_map(|tables| tables.disk.as_ref()?.device.state_scrub_stats())
 }
 
 fn view_pool_of<A: App>(shared: &Shared<A>) -> Option<Arc<ViewPool>> {
@@ -4378,6 +4412,13 @@ impl<A: App> Handle<A> {
     /// whether inline merge pieces are currently paused on `partition`.
     pub fn disk_store_full_guard(&self, partition: PartitionId) -> Option<(u64, u64, bool)> {
         disk_store_full_guard_of(&self.shared, partition)
+    }
+
+    /// Cumulative device-wide background [`zr_state::scrub::Scrubber`] statistics
+    /// across all `disk_state` partitions, or `None` when `disk_state` is disabled
+    /// or `scrub_rate == 0`.
+    pub fn disk_store_scrub_stats(&self) -> Option<zr_state::scrub::ScrubStats> {
+        disk_store_scrub_stats_of(&self.shared)
     }
 
     /// Shared device-wide reader view pool handle when `disk_state` is active.
