@@ -414,6 +414,17 @@ load `8.49 → 25.81`, range `6.36–27.91`).
 | `[7]` fan-out 1 / 100 / 1k / 10k subs (part µs/item) | `0.4` / `7.3` / `62.8` / `3,810.8` | `0.4` / `9.0` / `66.4` / `645.4` |
 | `[7]` fan-out 1 / 100 / 1k / 10k subs (socket p50) | `319.5 µs` / `3.01 ms` / `5.11 ms` / `9.44 ms` | `393.2 µs` / `2.95 ms` / `2.82 ms` / `9.96 ms` |
 
+**`scoped --case observer --seconds 3.0` (`WalObserver` hot-path commit latency, 1 partition, 2 runs on the Linux KVM host):**
+
+| mode | run 1 (`cmd/s`, p50 / p99) | run 2 (`cmd/s`, p50 / p99) |
+|---|---|---|
+| `mem/none` (no observer) | `38,338/s`, `4.99` / `327.68 µs` (`0` dropped) | `54,878/s`, `4.61` / `204.80 µs` (`0` dropped) |
+| `mem/active` (worker draining 4,096-slot tap) | `32,072/s`, `5.50` / `352.25 µs` (`0` dropped) | `38,147/s`, `5.63` / `319.49 µs` (`0` dropped) |
+| `mem/stalled` (unpolled 16-slot tap, `try_drop_if_full`) | `55,022/s`, `4.86` / `172.03 µs` (`27,633` dropped) | `65,318/s`, `4.86` / `167.94 µs` (`32,711` dropped) |
+| `disk/none` (`SyncMode::Os` virtual SSD, no observer) | `1,585/s`, `483.33 µs` / `3.01 ms` (`0` dropped) | `1,246/s`, `638.98 µs` / `3.34 ms` (`0` dropped) |
+| `disk/active` (`SyncMode::Os` virtual SSD, active worker) | `838/s`, `901.12 µs` / `5.64 ms` (`0` dropped) | `994/s`, `770.05 µs` / `4.72 ms` (`0` dropped) |
+| `disk/stalled` (`SyncMode::Os` virtual SSD, stalled tap) | `888/s`, `835.58 µs` / `5.24 ms` (`492` dropped) | `959/s`, `835.58 µs` / `4.85 ms` (`528` dropped) |
+
 **Single-host fleet smoke (`node --placement ring:3` + `drive`, in memory, NO SCALE CLAIM):**
 
 Running 3, 6, and 9 nodes plus `drive` simultaneously on one 12-vCPU shared KVM
@@ -467,6 +478,7 @@ target/release/zr-bench rdma-pingpong --seal-cpu
 target/release/zr-bench blob --matrix --path DIR
 target/release/zr-bench view --store map --log disk --dir DIR
 target/release/zr-bench scoped --case all --seconds 1.0 --partitions 4
+target/release/zr-bench scoped --case observer --seconds 3.0
 CONNECTIONS_BIN=target/release/zr-bench scripts/connections.sh 100000 plain
 CONNECTIONS_BIN=target/release/zr-bench scripts/connections.sh 20000 http1
 CONNECTIONS_BIN=target/release/zr-bench scripts/connections.sh 20000 tls

@@ -860,3 +860,432 @@ fn four_partition_runtime_observer_recovers_uneven_load_and_overflows_without_ga
     }
     rt.shutdown();
 }
+
+#[test]
+fn runtime_stalled_observer_commit_p99_log_trimming_and_seeded_disk_faults() {
+    use std::time::{Duration, Instant};
+    use zr_base::Histogram;
+    use zr_core::{ApplyCtx, CodecError, DecideCtx, PartitionId, QueryCtx, SnapshotCtx};
+    use zr_runtime::{DirStorage, Handle, ObserverStepOutcome, Origin, Runtime};
+    use zr_seal::{Algorithm, KeyRing, Sealed};
+
+    const OBS_TABLE: TableId = TableId(1);
+
+    #[derive(Clone)]
+    struct KvObsApp {
+        specs: Vec<TableSpec>,
+    }
+
+    impl KvObsApp {
+        fn new() -> Self {
+            Self {
+                specs: vec![TableSpec::records(OBS_TABLE, "obs_kv").read_by_apply()],
+            }
+        }
+    }
+
+    impl App for KvObsApp {
+        type State = BTreeMap<Vec<u8>, Vec<u8>>;
+        type Command = Vec<u8>;
+        type Fact = Vec<u8>;
+        type Reply = usize;
+        type Query = ();
+        type Answer = Option<Vec<u8>>;
+        type Rejection = &'static str;
+
+        fn tables(&self) -> &[TableSpec] {
+            &self.specs
+        }
+
+        fn init(&self, _: PartitionId) -> Self::State {
+            BTreeMap::new()
+        }
+
+        fn decide(
+            &self,
+            _: &Self::State,
+            cmd: &Self::Command,
+            _: &DecideCtx<'_>,
+            facts: &mut Vec<Self::Fact>,
+        ) -> Result<Self::Reply, Self::Rejection> {
+            facts.push(cmd.clone());
+            Ok(cmd.len())
+        }
+
+        fn apply(&self, state: &mut Self::State, fact: &Self::Fact, ctx: &mut ApplyCtx<'_>) {
+            state.insert(ctx.key.to_vec(), fact.clone());
+            ctx.store.put(OBS_TABLE, ctx.key, fact);
+        }
+
+        fn query(&self, state: &Self::State, (): &(), ctx: &QueryCtx<'_>) -> Self::Answer {
+            state.get(ctx.key).cloned()
+        }
+
+        fn encode_fact(&self, fact: &Self::Fact, _: &CodecCtx<'_>, out: &mut Vec<u8>) {
+            out.extend_from_slice(fact);
+        }
+
+        fn decode_fact(
+            &self,
+            bytes: &[u8],
+            _: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<Self::Fact>, CodecError> {
+            Ok(DecodeOutcome::Value(bytes.to_vec()))
+        }
+
+        fn encode_reply(&self, reply: &usize, _: &CodecCtx<'_>, out: &mut Vec<u8>) {
+            out.extend_from_slice(&(*reply as u64).to_le_bytes());
+        }
+
+        fn decode_reply(
+            &self,
+            bytes: &[u8],
+            _: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<usize>, CodecError> {
+            let raw: [u8; 8] = bytes
+                .try_into()
+                .map_err(|_| CodecError::new("bad reply len"))?;
+            Ok(DecodeOutcome::Value(u64::from_le_bytes(raw) as usize))
+        }
+
+        fn snapshot(&self, state: &Self::State, _: SnapshotCtx, out: &mut Vec<u8>) -> bool {
+            out.extend_from_slice(&(state.len() as u32).to_le_bytes());
+            for (k, v) in state {
+                out.extend_from_slice(&(k.len() as u32).to_le_bytes());
+                out.extend_from_slice(k);
+                out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                out.extend_from_slice(v);
+            }
+            true
+        }
+
+        fn restore(&self, bytes: &[u8], _: SnapshotCtx) -> Result<Self::State, CodecError> {
+            if bytes.len() < 4 {
+                return Err(CodecError::new("short snapshot"));
+            }
+            let count = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+            let mut pos = 4usize;
+            let mut map = BTreeMap::new();
+            for _ in 0..count {
+                let klen = u32::from_le_bytes(
+                    bytes
+                        .get(pos..pos + 4)
+                        .ok_or_else(|| CodecError::new("short klen"))?
+                        .try_into()
+                        .unwrap(),
+                ) as usize;
+                pos += 4;
+                let k = bytes
+                    .get(pos..pos + klen)
+                    .ok_or_else(|| CodecError::new("short k"))?
+                    .to_vec();
+                pos += klen;
+                let vlen = u32::from_le_bytes(
+                    bytes
+                        .get(pos..pos + 4)
+                        .ok_or_else(|| CodecError::new("short vlen"))?
+                        .try_into()
+                        .unwrap(),
+                ) as usize;
+                pos += 4;
+                let v = bytes
+                    .get(pos..pos + vlen)
+                    .ok_or_else(|| CodecError::new("short v"))?
+                    .to_vec();
+                pos += vlen;
+                map.insert(k, v);
+            }
+            Ok(map)
+        }
+    }
+
+    // 1. Measure real wall-clock Runtime commit p99 with no observer vs a stalled
+    //    BoundedObserverTap(4) whose ring overflows on every commit after the 4th.
+    let measure_runtime_p99 = |with_stalled: bool| -> (Histogram, u64) {
+        let disk = SimDisk::new(
+            if with_stalled { 214_102 } else { 214_101 },
+            SimClock::new(0),
+        );
+        disk.set_faults(Faults {
+            latency: (0, 0),
+            ..Faults::default()
+        });
+        let tap = Arc::new(BoundedObserverTap::new(4));
+        let mut builder = Runtime::builder(Ledger)
+            .partitions(1)
+            .storage(DirStorage::new(disk.dir("rt-p99")));
+        if with_stalled {
+            builder = builder.observer(Arc::clone(&tap) as Arc<dyn WalObserver>);
+        }
+        let rt = builder.start().unwrap();
+        let h = rt.handle();
+        for i in 0..64u64 {
+            assert!(matches!(
+                h.command(if i % 2 == 0 { "a" } else { "b" }, Command::Deposit(1))
+                    .wait(),
+                Outcome::Accepted { .. }
+            ));
+        }
+        let mut hist = Histogram::new();
+        for i in 0..800u64 {
+            let acct = match i % 4 {
+                0 => "a",
+                1 => "b",
+                2 => "c",
+                _ => "d",
+            };
+            let t0 = Instant::now();
+            let out = h.command(acct, Command::Deposit(1)).wait();
+            let dt = t0.elapsed().as_nanos() as u64;
+            assert!(matches!(out, Outcome::Accepted { .. }));
+            hist.record(dt);
+        }
+        let dropped = tap.stats().dropped;
+        drop(h);
+        rt.shutdown();
+        (hist, dropped)
+    };
+
+    let (base_hist, base_dropped) = measure_runtime_p99(false);
+    let (stall_hist, stall_dropped) = measure_runtime_p99(true);
+    assert_eq!(base_dropped, 0);
+    assert!(
+        stall_dropped >= 860,
+        "stalled 4-slot tap must drop excess events on the hot path, dropped={stall_dropped}"
+    );
+    let base_p99_us = base_hist.quantile(0.99) / 1_000;
+    let stall_p99_us = stall_hist.quantile(0.99) / 1_000;
+    // Allow generous scheduling slack for shared CI guests while still failing
+    // any blocking/stall regression on the partition commit hot path.
+    assert!(
+        stall_p99_us <= base_p99_us.saturating_mul(4).saturating_add(5_000),
+        "stalled observer degraded Runtime commit p99: base_p99={base_p99_us}us stalled_p99={stall_p99_us}us"
+    );
+
+    // 2. Seeded fault-injection + WAL segment trimming + Sealed AEAD + persisted
+    //    CausalEnvelope catch-up/resync across multiple seeds.
+    struct ResyncingDownstream {
+        handle: Handle<Sealed<KvObsApp>>,
+        materialized: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
+        observed_ns: Mutex<BTreeMap<u64, NamespaceId>>,
+        bootstrapped_at: Mutex<Option<u64>>,
+        resyncs: Mutex<Vec<(u64, u64, Option<u64>)>>,
+    }
+
+    impl WalObserver for ResyncingDownstream {
+        fn on_event(&self, event: ObserverEvent) {
+            match event {
+                ObserverEvent::Delta(d) => {
+                    let boot = *self
+                        .bootstrapped_at
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if boot.is_none_or(|sc| d.cursor > sc)
+                        && let Some(val) = d.facts.first()
+                    {
+                        self.materialized
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(d.key.to_vec(), val.to_vec());
+                    }
+                    self.observed_ns
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(d.cursor, d.namespace_id);
+                }
+                ObserverEvent::ObserverLagged { .. } => {}
+                ObserverEvent::ResyncRequired {
+                    partition,
+                    missed_from_cursor,
+                    first_available_cursor,
+                    state_cursor,
+                } => {
+                    self.resyncs
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push((missed_from_cursor, first_available_cursor, state_cursor));
+                    let version = self
+                        .handle
+                        .state_version(partition)
+                        .expect("partition state_version available");
+                    let pos = version.position().0;
+                    // Retry transient simulated disk read faults during StateVersion bootstrap.
+                    let mut snap = BTreeMap::new();
+                    let mut ok = false;
+                    for _ in 0..32 {
+                        snap.clear();
+                        let res =
+                            version.range(OBS_TABLE, KeyRange::all(), usize::MAX, &mut |k, v| {
+                                snap.insert(k.to_vec(), v.to_vec());
+                            });
+                        if res.is_ok() {
+                            ok = true;
+                            break;
+                        }
+                    }
+                    assert!(
+                        ok,
+                        "StateVersion range scan must succeed across transient read faults"
+                    );
+                    *self
+                        .materialized
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = snap;
+                    *self
+                        .bootstrapped_at
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(pos);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for seed in [214_201u64, 214_202] {
+        let disk = SimDisk::new(seed, SimClock::new(0));
+        disk.set_faults(Faults {
+            latency: (0, 0),
+            ..Faults::default()
+        });
+        let ring = KeyRing::new(1, Algorithm::Aes256Gcm, &[0x42; 32]).unwrap();
+        let sealed_app = Sealed::seeded_by_os(KvObsApp::new(), ring).unwrap();
+        let tap = Arc::new(BoundedObserverTap::new(2));
+        let rt = Runtime::builder(sealed_app)
+            .partitions(1)
+            .observer(Arc::clone(&tap) as Arc<dyn WalObserver>)
+            .observer_pin_bytes(16_384)
+            .storage(DirStorage::new(disk.dir("sealed-trim")).segment_size(4096))
+            .configure(|c| {
+                c.snapshot_every = 4;
+            })
+            .start()
+            .unwrap();
+        let h = rt.handle();
+        let downstream = Arc::new(ResyncingDownstream {
+            handle: h.clone(),
+            materialized: Mutex::new(BTreeMap::new()),
+            observed_ns: Mutex::new(BTreeMap::new()),
+            bootstrapped_at: Mutex::new(None),
+            resyncs: Mutex::new(Vec::new()),
+        });
+        let mut driver = rt
+            .observer_driver(
+                Arc::clone(&tap),
+                Arc::clone(&downstream) as Arc<dyn WalObserver>,
+                ObserverConfig {
+                    ring_capacity: 2,
+                    catch_up_batch_size: 5,
+                    ..ObserverConfig::default()
+                },
+            )
+            .unwrap();
+
+        // Commit 36 causal commands across distinct namespaces while observer is stalled,
+        // forcing WAL segment rotation + trimming past `missed_from_cursor = 3`.
+        let mut expected = BTreeMap::new();
+        let mut expected_ns_by_lsn = BTreeMap::new();
+        let mut hlc = HlcClock::new(7);
+        for seq in 1..=36u64 {
+            let ns = NamespaceId::new(500 + u128::from(seq % 5));
+            let mut idem = [0u8; 32];
+            idem[..8].copy_from_slice(&seq.to_be_bytes());
+            let env = CausalEnvelope::new(
+                ns,
+                hlc.tick(1_700_000_000_000 + seq * 10),
+                NodeId::new(7),
+                seq,
+                idem,
+                (seq > 1).then_some(seq - 1),
+            );
+            let key = format!("k-{seq:03}");
+            let mut val = vec![(seq & 0xff) as u8; 480];
+            val[..8].copy_from_slice(&seq.to_le_bytes());
+            expected.insert(key.clone().into_bytes(), val.clone());
+            match h
+                .command_causal(
+                    Origin::new(key.as_str(), "u1", "t1"),
+                    None,
+                    CausalCommand::new(env, val),
+                    None,
+                )
+                .wait()
+            {
+                Outcome::Accepted { position, .. } => {
+                    expected_ns_by_lsn.insert(position.lsn.0, ns);
+                }
+                other => panic!("expected Accepted, got {other:?}"),
+            }
+        }
+
+        // Wait until WAL trimming advances `first` past cursor 3.
+        let trim_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < trim_deadline {
+            if rt
+                .log_reader(0)
+                .unwrap()
+                .first()
+                .is_some_and(|first| first.0 > 3)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let first_retained = rt.log_reader(0).unwrap().first().unwrap();
+        assert!(
+            first_retained.0 > 3,
+            "seed {seed}: expected WAL trimming past cursor 3, first={first_retained}"
+        );
+
+        // Inject seeded disk read faults while `ObserverCatchUpDriver` recovers across
+        // trimmed segments (`StateVersion` resync) + post-snapshot WAL catch-up.
+        disk.set_faults(Faults {
+            read_fail: (1, 10),
+            latency: (0, 0),
+            ..Faults::default()
+        });
+        let mut transient_faults_seen = 0usize;
+        for _ in 0..512 {
+            match driver.step() {
+                Ok(ObserverStepOutcome::Idle) if !driver.is_catching_up() => break,
+                Ok(_) => {}
+                Err(_) => {
+                    transient_faults_seen += 1;
+                }
+            }
+        }
+        disk.set_faults(Faults {
+            latency: (0, 0),
+            ..Faults::default()
+        });
+        let _ = driver.drain_until_idle(256).unwrap();
+
+        assert!(
+            transient_faults_seen > 0 || !downstream.resyncs.lock().unwrap().is_empty(),
+            "seed {seed}: resync must trigger under trimmed WAL"
+        );
+        assert!(
+            !downstream.resyncs.lock().unwrap().is_empty(),
+            "seed {seed}: expected ResyncRequired after WAL trimming"
+        );
+        assert_eq!(
+            *downstream.materialized.lock().unwrap(),
+            expected,
+            "seed {seed}: StateVersion resync + decrypted catch-up missed state"
+        );
+
+        // Verify caught-up post-resync deltas carry their persisted CausalEnvelope NamespaceId
+        // (without any preset `with_default_namespace` override).
+        let obs_ns = downstream.observed_ns.lock().unwrap().clone();
+        for (cursor, got_ns) in &obs_ns {
+            if let Some(exp_ns) = expected_ns_by_lsn.get(cursor) {
+                assert_eq!(
+                    got_ns, exp_ns,
+                    "seed {seed}: cursor {cursor} namespace mismatch"
+                );
+            }
+        }
+
+        drop(h);
+        rt.shutdown();
+    }
+}
