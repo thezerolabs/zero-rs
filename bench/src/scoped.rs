@@ -41,9 +41,14 @@ use zr_core::{
     Lsn, Mark, PartitionId, PartitionRule, Position, Publish, QueryCtx, Records, Refusal,
     RefusalCode, StateRead, Timer, Timestamp,
 };
-use zr_engine::{Caller, CatchUpFollower, CaughtUp, Delivery, Engine, EngineConfig, Outcome};
+use zr_engine::{
+    BoundedObserverTap, Caller, CatchUpFollower, CaughtUp, Delivery, Engine, EngineConfig,
+    ObserverEvent, Outcome, WalObserver,
+};
 use zr_io::{Dir, StdDir, StdOptions, SyncMode};
-use zr_runtime::{ArchiveFollowerConfig, ArchiveRole, DirStorage, PartitionArchive, Runtime};
+use zr_runtime::{
+    ArchiveFollowerConfig, ArchiveRole, DirStorage, ObserverConfig, PartitionArchive, Runtime,
+};
 use zr_seal::{Algorithm, KeyRing, Sealed};
 use zr_server::{Protocol, Server};
 use zr_testkit::ledger::Command as LedgerCommand;
@@ -82,7 +87,7 @@ const FANOUT_WARMUP_ITEMS: usize = 3;
 /// Usage text printed for `zr-bench scoped --help`.
 pub const USAGE: &str = "\
 usage: zr-bench scoped [OPTIONS]
-  --case NAME        all | partition | publish | catchup | archive | erasure | admit | subscribers
+  --case NAME        all | partition | publish | catchup | archive | erasure | admit | subscribers | observer
                      (default all)
   --seconds N        measured duration per timed case in seconds (default 1.0, 0.05..=60.0)
   --partitions N     partition count for partition-rule comparison (default 4, 1..=64)
@@ -91,7 +96,7 @@ usage: zr-bench scoped [OPTIONS]
 /// Which scoped-kernel benchmark case(s) to execute.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ScopedCase {
-    /// Run all seven scoped-kernel benchmark cases in sequence.
+    /// Run all scoped-kernel benchmark cases in sequence.
     All,
     /// `PartitionRule::WholeKey` vs. `PartitionRule::Prefix` command latency.
     Partition,
@@ -107,6 +112,8 @@ pub enum ScopedCase {
     Admit,
     /// Topic fan-out across 1 / 100 / 1,000 / 10,000 subscribers.
     Subscribers,
+    /// Single-node `Runtime` commit latency (`p50`/`p99`) with no, active, and stalled `WalObserver`.
+    Observer,
 }
 
 impl ScopedCase {
@@ -120,8 +127,9 @@ impl ScopedCase {
             "erasure" => Ok(ScopedCase::Erasure),
             "admit" => Ok(ScopedCase::Admit),
             "subscribers" => Ok(ScopedCase::Subscribers),
+            "observer" => Ok(ScopedCase::Observer),
             other => Err(format!(
-                "unknown --case {other:?}; expected all|partition|publish|catchup|archive|erasure|admit|subscribers"
+                "unknown --case {other:?}; expected all|partition|publish|catchup|archive|erasure|admit|subscribers|observer"
             )),
         }
     }
@@ -259,6 +267,7 @@ where
                 "{}",
                 bench_subscribers(DEFAULT_SUBSCRIBER_TIERS, DEFAULT_FANOUT_ITEMS)
             );
+            println!("{}", bench_observer(duration));
         }
         ScopedCase::Partition => println!("{}", bench_partition(duration, opts.partitions)),
         ScopedCase::Publish => println!("{}", bench_publish(duration, alloc)),
@@ -272,6 +281,7 @@ where
                 bench_subscribers(DEFAULT_SUBSCRIBER_TIERS, DEFAULT_FANOUT_ITEMS)
             );
         }
+        ScopedCase::Observer => println!("{}", bench_observer(duration)),
     }
     0
 }
@@ -2124,6 +2134,202 @@ pub fn bench_subscribers(tiers: &[usize], measured_items: usize) -> SubscriberRe
     SubscriberReport { rows }
 }
 
+// ---------------------------------------------------------------------------
+// Case 8: Runtime commit p99 with no, active, and stalled WalObserver
+// ---------------------------------------------------------------------------
+
+/// One row of [`ObserverReport`].
+pub struct ObserverRow {
+    /// Mode label (`none`, `active`, or `stalled`).
+    pub mode: &'static str,
+    /// Total committed commands during the measured window.
+    pub ops: u64,
+    /// Total events dropped due to a full observer ring.
+    pub dropped: u64,
+    /// Measured wall-clock duration.
+    pub elapsed: Duration,
+    /// End-to-end `Runtime` command commit latency histogram (nanoseconds).
+    pub latency: Histogram,
+}
+
+impl ObserverRow {
+    /// Committed commands per second.
+    pub fn ops_per_sec(&self) -> f64 {
+        self.ops as f64 / self.elapsed.as_secs_f64().max(1e-9)
+    }
+}
+
+/// Summary report for `zr-bench scoped --case observer`.
+pub struct ObserverReport {
+    /// Measured modes (`none`, `active`, `stalled`).
+    pub rows: Vec<ObserverRow>,
+}
+
+impl fmt::Display for ObserverReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "[8] observer: Runtime commit latency across WalObserver modes (1 partition)"
+        )?;
+        for r in &self.rows {
+            writeln!(
+                f,
+                "  {:14} {:>9.0} cmd/s  p50 {:>7.2} us  p99 {:>7.2} us  max {:>8.2} us  ({} ops, {} dropped)",
+                r.mode,
+                r.ops_per_sec(),
+                us(r.latency.quantile(0.5)),
+                us(r.latency.quantile(0.99)),
+                us(r.latency.max()),
+                r.ops,
+                r.dropped,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+struct CountingDownstream(AtomicU64);
+
+impl WalObserver for CountingDownstream {
+    fn on_event(&self, event: ObserverEvent) {
+        if matches!(event, ObserverEvent::Delta(_)) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn measure_observer_mode(
+    storage_kind: &'static str,
+    obs_mode: &'static str,
+    duration: Duration,
+) -> ObserverRow {
+    let label = match (storage_kind, obs_mode) {
+        ("mem", "none") => "mem/none",
+        ("mem", "active") => "mem/active",
+        ("mem", "stalled") => "mem/stalled",
+        ("disk", "none") => "disk/none",
+        ("disk", "active") => "disk/active",
+        ("disk", "stalled") => "disk/stalled",
+        _ => panic!("unknown observer bench mode {storage_kind}/{obs_mode}"),
+    };
+    let _temp = (storage_kind == "disk").then(|| TempDir::new(&format!("obs-{obs_mode}")));
+    let storage = if let Some(temp) = &_temp {
+        let std_dir = StdDir::open(
+            temp.path(),
+            StdOptions {
+                sync: SyncMode::Os,
+                ..StdOptions::default()
+            },
+        )
+        .expect("open observer bench dir");
+        DirStorage::new(std_dir as Arc<dyn Dir>)
+    } else {
+        DirStorage::memory()
+    };
+
+    let (rt, stalled_tap, worker) = match obs_mode {
+        "none" => {
+            let rt = Runtime::builder(Ledger)
+                .partitions(1)
+                .storage(storage)
+                .start()
+                .expect("start observer=none runtime");
+            (rt, None, None)
+        }
+        "active" => {
+            let tap = Arc::new(BoundedObserverTap::new(4_096));
+            let rt = Runtime::builder(Ledger)
+                .partitions(1)
+                .observer(Arc::clone(&tap) as Arc<dyn WalObserver>)
+                .storage(storage)
+                .start()
+                .expect("start observer=active runtime");
+            let sink = Arc::new(CountingDownstream(AtomicU64::new(0)));
+            let worker = rt
+                .spawn_observer_worker(
+                    "bench-obs-active",
+                    tap,
+                    sink,
+                    ObserverConfig {
+                        ring_capacity: 4_096,
+                        catch_up_batch_size: 128,
+                        poll_interval: Duration::from_micros(50),
+                        ..ObserverConfig::default()
+                    },
+                )
+                .expect("spawn active observer worker");
+            (rt, None, Some(worker))
+        }
+        "stalled" => {
+            let tap = Arc::new(BoundedObserverTap::new(16));
+            let rt = Runtime::builder(Ledger)
+                .partitions(1)
+                .observer(Arc::clone(&tap) as Arc<dyn WalObserver>)
+                .storage(storage)
+                .start()
+                .expect("start observer=stalled runtime");
+            (rt, Some(tap), None)
+        }
+        other => panic!("unknown observer mode {other}"),
+    };
+
+    let handle = rt.handle();
+    let keys = ["acct-0", "acct-1", "acct-2", "acct-3"];
+
+    // Warm up partition thread and filled/active tap state before timing.
+    for i in 0..64usize {
+        let out = handle
+            .command(keys[i % keys.len()], LedgerCommand::Deposit(1))
+            .wait();
+        assert!(matches!(out, Outcome::Accepted { .. }));
+    }
+
+    let mut hist = Histogram::new();
+    let mut ops = 0u64;
+    let start = Instant::now();
+    while start.elapsed() < duration || ops < 64 {
+        let key = keys[(ops as usize) % keys.len()];
+        let t0 = Instant::now();
+        let out = handle.command(key, LedgerCommand::Deposit(1)).wait();
+        let dt_ns = t0.elapsed().as_nanos() as u64;
+        assert!(matches!(out, Outcome::Accepted { .. }));
+        hist.record(dt_ns);
+        ops += 1;
+    }
+    let elapsed = start.elapsed();
+    let dropped = stalled_tap.as_ref().map_or(0, |t| t.stats().dropped);
+
+    if let Some(w) = worker {
+        w.shutdown();
+    }
+    drop(handle);
+    rt.shutdown();
+
+    ObserverRow {
+        mode: label,
+        ops,
+        dropped,
+        elapsed,
+        latency: hist,
+    }
+}
+
+/// Measures single-node `Runtime` commit latency (`p50`/`p99`) with no observer,
+/// an actively drained observer worker, and an unpolled stalled observer tap
+/// across both in-memory WAL (`mem/*`) and OS-synced disk WAL (`disk/*`).
+pub fn bench_observer(duration: Duration) -> ObserverReport {
+    let per_mode = (duration / 6).max(Duration::from_millis(15));
+    let rows = vec![
+        measure_observer_mode("mem", "none", per_mode),
+        measure_observer_mode("mem", "active", per_mode),
+        measure_observer_mode("mem", "stalled", per_mode),
+        measure_observer_mode("disk", "none", per_mode),
+        measure_observer_mode("disk", "active", per_mode),
+        measure_observer_mode("disk", "stalled", per_mode),
+    ];
+    ObserverReport { rows }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2207,5 +2413,15 @@ mod tests {
             assert!(row.partition_ns_per_item > 0.0);
             assert_eq!(row.socket_latency.count(), (row.subscribers * 4) as u64);
         }
+
+        let obs = bench_observer(short);
+        assert_eq!(obs.rows.len(), 6);
+        assert!(
+            obs.rows
+                .iter()
+                .all(|r| r.ops >= 64 && r.ops_per_sec() > 0.0)
+        );
+        assert!(obs.rows[2].dropped >= 64);
+        assert!(obs.rows[5].dropped >= 64);
     }
 }
