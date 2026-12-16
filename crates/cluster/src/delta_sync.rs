@@ -1360,6 +1360,7 @@ pub struct DeltaSyncSession {
     /// on a link narrower than the session's scope, so that it holds for
     /// that link's scope only. A subset of `durable_cursors`' origins.
     scoped_cursors: BTreeMap<NodeId, ScopedCursor>,
+    restored_cursors_explicit: bool,
     stats: DeltaSyncStats,
 }
 
@@ -1400,6 +1401,7 @@ impl DeltaSyncSession {
             peers: BTreeMap::new(),
             peer_cursors_kept: 0,
             scoped_cursors: BTreeMap::new(),
+            restored_cursors_explicit: false,
             stats: DeltaSyncStats::default(),
         }
     }
@@ -1505,6 +1507,39 @@ impl DeltaSyncSession {
         let ahead = self.clock_refusal(now_us, record.envelope.hlc_ts).is_some();
         if self.record_internal(record, Taken::Restored, !ahead) && ahead {
             bump(&mut self.stats.clock_drift_refused);
+        }
+    }
+
+    /// Restores persisted per-origin [`DeltaCursor`] entries saved alongside
+    /// committed delta batches on startup.
+    ///
+    /// Once called, subsequent [`DeltaSyncSession::restore_committed_record`]
+    /// calls advance `durable_cursors` only for `local_node`, preserving the
+    /// exact persisted remote-origin high-water frontier even when earlier
+    /// contiguous prefix records were pruned before restart.
+    pub fn restore_durable_cursors<I>(&mut self, cursors: I, now_us: u64)
+    where
+        I: IntoIterator<Item = DeltaCursor>,
+    {
+        self.restored_cursors_explicit = true;
+        for cursor in cursors {
+            if cursor.origin_seq == 0 {
+                continue;
+            }
+            let ahead = self.clock_refusal(now_us, cursor.hlc_ts).is_some();
+            if ahead {
+                bump(&mut self.stats.clock_drift_refused);
+            } else if cursor.hlc_ts > self.hlc.last() {
+                let _ = self
+                    .hlc
+                    .observe_unbounded(cursor.hlc_ts.physical_us, cursor.hlc_ts);
+            }
+            if cursor.origin_node == self.config.local_node
+                && cursor.origin_seq > self.local_origin_seq
+            {
+                self.local_origin_seq = cursor.origin_seq;
+            }
+            self.hold(cursor);
         }
     }
 
@@ -1884,6 +1919,7 @@ impl DeltaSyncSession {
         match taken {
             Taken::Appended => self.hold(record.cursor()),
             Taken::Restored if origin == self.config.local_node => self.hold(record.cursor()),
+            Taken::Restored if self.restored_cursors_explicit => {}
             Taken::Restored | Taken::From(_) => self.hold_next(record.cursor()),
         }
         let received_from = match taken {
@@ -5651,5 +5687,112 @@ mod tests {
         assert_eq!(node_x.local_records(), &[rec_b.clone(), rec_c.clone()]);
         assert_eq!(lww_x, lww_y);
         assert_eq!(lww_x[&b"acct/42".to_vec()].1, b"from-b".to_vec());
+    }
+
+    #[test]
+    fn restart_mid_out_of_order_two_chunk_wave_preserves_gap_and_delivers_missing_record() {
+        let ns = NamespaceId::new(11);
+        let ks = KeyScopeId::new(2);
+        let filter = DeltaScopeFilter::scoped(ns, ks);
+        let origin_a = NodeId::new(10);
+        let relay_id = NodeId::new(20);
+        let recv_id = NodeId::new(30);
+
+        let relay_cfg =
+            DeltaSyncConfig::new(relay_id, make_caps(1, 3, 3), filter).with_max_batch_records(2);
+        let recv_cfg =
+            DeltaSyncConfig::new(recv_id, make_caps(1, 3, 3), filter).with_max_batch_records(2);
+
+        // Relay holds A#1, then A#10 (chunk 0), followed by A#5 (chunk 1),
+        // plus A#2..=A#4, A#6..=A#9 so the full set 1..=10 eventually closes.
+        let mut relay = DeltaSyncSession::new(relay_cfg.clone());
+        let a1 = record_of(origin_a, 1, ns, ks, T0 + 1);
+        let a10 = record_of(origin_a, 10, ns, ks, T0 + 10);
+        let a5 = record_of(origin_a, 5, ns, ks, T0 + 5);
+        assert!(relay.append_local_record(a1.clone(), T0 + 20));
+        assert!(relay.append_local_record(a10.clone(), T0 + 20));
+        assert!(relay.append_local_record(a5.clone(), T0 + 20));
+
+        // Deliver handshake + ONLY chunk 0 (`batch_seq == 1`, holding `[A#1, A#10]`)
+        // to `recv`, dropping chunk 1 (`[A#5]`) before `recv` restarts.
+        let mut recv = DeltaSyncSession::new(recv_cfg.clone());
+        let mut to_relay: VecDeque<DeltaSyncMsg> = recv
+            .connect_peer(relay_id, T0 + 30)
+            .into_iter()
+            .filter_map(|o| match o {
+                DeltaSyncOutput::Send { msg, .. } => Some(msg),
+                _ => None,
+            })
+            .collect();
+        let mut committed_chunk0 = Vec::new();
+        while let Some(m) = to_relay.pop_front() {
+            for out in relay.on_message(m, T0 + 31) {
+                if let DeltaSyncOutput::Send { msg, .. } = out {
+                    if matches!(&msg, DeltaSyncMsg::DeltaBatch { batch_seq, .. } if *batch_seq > 1)
+                    {
+                        // Crash happens before chunk 1 (`batch_seq == 2`) lands!
+                        continue;
+                    }
+                    for r_out in recv.on_message(msg, T0 + 32) {
+                        match r_out {
+                            DeltaSyncOutput::Send { msg: reply, .. } => {
+                                if matches!(reply, DeltaSyncMsg::PullRequest { .. }) {
+                                    to_relay.push_back(reply);
+                                }
+                            }
+                            DeltaSyncOutput::CommitDelta(rec) => committed_chunk0.push(rec),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(committed_chunk0, vec![a1.clone(), a10.clone()]);
+        assert_eq!(
+            recv.durable_cursors()[&origin_a].origin_seq,
+            1,
+            "chunk 0 must stop durable_cursors[A] at 1, below missing A#5"
+        );
+        let saved_cursors: Vec<DeltaCursor> = recv.durable_cursors().values().copied().collect();
+
+        // (a) Rebuild receiver solely via `restore_committed_record` (`[A#1, A#10]`):
+        //     `durable_cursors[A]` must stay at 1 (not 10!), and reconnecting must deliver A#5.
+        let mut rebuilt = DeltaSyncSession::new(recv_cfg.clone());
+        for rec in &committed_chunk0 {
+            rebuilt.restore_committed_record(rec.clone(), T0 + 40);
+        }
+        assert_eq!(
+            rebuilt.durable_cursors()[&origin_a].origin_seq,
+            1,
+            "restore_committed_record must not advance durable_cursors[A] to 10 from relayed A#10"
+        );
+        let mut relay_b = DeltaSyncSession::new(relay_cfg);
+        assert!(relay_b.append_local_record(a1, T0 + 20));
+        assert!(relay_b.append_local_record(a10.clone(), T0 + 20));
+        assert!(relay_b.append_local_record(a5.clone(), T0 + 20));
+
+        let committed_after = carry(&mut [&mut rebuilt, &mut relay], &[(0, 1)], T0 + 50, 50);
+        assert!(
+            committed_after[0].contains(&a5),
+            "missing record A#5 must be delivered after rebuild + reconnect: {:?}",
+            committed_after[0]
+        );
+
+        // (b) Rebuild receiver after pruning A#1 using `restore_durable_cursors` + `A#10`:
+        //     `durable_cursors[A]` stays at 1 and A#5 is still delivered on reconnect.
+        let mut rebuilt_pruned = DeltaSyncSession::new(recv_cfg);
+        rebuilt_pruned.restore_durable_cursors(saved_cursors, T0 + 40);
+        rebuilt_pruned.restore_committed_record(a10, T0 + 40);
+        assert_eq!(rebuilt_pruned.durable_cursors()[&origin_a].origin_seq, 1);
+        let committed_pruned = carry(
+            &mut [&mut rebuilt_pruned, &mut relay_b],
+            &[(0, 1)],
+            T0 + 60,
+            50,
+        );
+        assert!(
+            committed_pruned[0].contains(&a5),
+            "missing record A#5 must be delivered after explicit cursor restore + reconnect"
+        );
     }
 }
