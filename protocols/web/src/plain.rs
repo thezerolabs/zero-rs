@@ -1018,6 +1018,41 @@ impl WsSession for PlainSession {
     }
 
     fn on_outbound(&mut self, outbound: Outbound, out: &mut Vec<WsAction>) {
+        if outbound.promised.is_none()
+            && let Reply::Push {
+                ref topic,
+                place,
+                ref body,
+            } = outbound.reply
+        {
+            let effective_place = if !self.reads_marks && place.fact().as_index().is_some() {
+                zr_core::Place::whole(place.position())
+            } else {
+                place
+            };
+            let req = outbound.request;
+            let reads_marks = self.reads_marks;
+            if crate::shared_frame::try_emit_shared_push(
+                req,
+                reads_marks,
+                effective_place,
+                topic,
+                body,
+                |scratch| {
+                    let pushed = Outbound::new(
+                        req,
+                        Reply::Push {
+                            topic: topic.clone(),
+                            place: effective_place,
+                            body: body.clone(),
+                        },
+                    );
+                    codec::encode_outbound_hint_only(&pushed, scratch);
+                },
+            ) {
+                return;
+            }
+        }
         // WebSocket subprotocols zr.v1..zr.v3 do not negotiate CAP_REPLY_ERASED,
         // so downgrade ReplyErased to Internal (code 12) matching wire clients
         // without the capability.

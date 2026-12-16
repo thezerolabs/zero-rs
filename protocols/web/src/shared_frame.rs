@@ -16,10 +16,14 @@
 //!   thread-local scratch buffer across all recipients, retaining zero
 //!   per-connection outbound crypto buffers while idle.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io;
 use std::ops::Deref;
 use std::sync::Arc;
+
+use bytes::Bytes;
+use zr_core::Place;
+use zr_gateway::RequestId;
 
 use crate::ws::Opcode;
 
@@ -391,6 +395,176 @@ pub fn fanout_shared_frame_tls_fallback<E: ScratchEncryptor, W: io::Write>(
         let mut scratch = cell.borrow_mut();
         fanout_shared_frame_with_scratch(frame, recipients, &mut scratch)
     })
+}
+
+/// Number of recent broadcast WebSocket push frames memoized per edge thread.
+const PUSH_MEMO_SLOTS: usize = 8;
+
+/// Maximum encoded WebSocket frame byte length retained in the per-thread
+/// broadcast memo ring so single oversized pushes do not stay pinned once
+/// delivered.
+const PUSH_MEMO_MAX_FRAME_BYTES: usize = 256 * 1024;
+
+/// Maximum idle capacity retained by the per-thread push scratch buffers.
+const PUSH_SCRATCH_KEEP_BYTES: usize = 64 * 1024;
+
+#[derive(Clone)]
+struct PushMemoEntry {
+    request: RequestId,
+    reads_marks: bool,
+    place: Place,
+    topic: Bytes,
+    body: Bytes,
+    frame: SharedFrame,
+}
+
+impl PushMemoEntry {
+    #[inline]
+    fn matches(
+        &self,
+        request: RequestId,
+        reads_marks: bool,
+        place: Place,
+        topic: &Bytes,
+        body: &Bytes,
+    ) -> bool {
+        self.request == request
+            && self.reads_marks == reads_marks
+            && self.place == place
+            && bytes_fast_eq(&self.topic, topic)
+            && bytes_fast_eq(&self.body, body)
+    }
+}
+
+#[inline]
+fn bytes_fast_eq(a: &Bytes, b: &Bytes) -> bool {
+    a.len() == b.len() && (a.as_ptr() == b.as_ptr() || a == b)
+}
+
+#[derive(Default)]
+struct PushFanoutMemo {
+    entries: [Option<PushMemoEntry>; PUSH_MEMO_SLOTS],
+    cursor: usize,
+    payload_scratch: Vec<u8>,
+    frame_scratch: Vec<u8>,
+    encodes: u64,
+    reuses: u64,
+}
+
+thread_local! {
+    static SHARED_PUSH_ARMED: Cell<bool> = const { Cell::new(false) };
+    static TAKEN_SHARED_PUSH: RefCell<Option<SharedFrame>> = const { RefCell::new(None) };
+    static PUSH_FANOUT_MEMO: RefCell<PushFanoutMemo> = RefCell::new(PushFanoutMemo::default());
+}
+
+struct SharedPushArmGuard(bool);
+
+impl Drop for SharedPushArmGuard {
+    fn drop(&mut self) {
+        SHARED_PUSH_ARMED.with(|c| c.set(self.0));
+    }
+}
+
+/// Runs `f` with the thread-local WebSocket `SharedFrame` push hand-off armed,
+/// returning `(result, Some(frame))` when `PlainSession` emitted an
+/// encode-once [`SharedFrame`].
+pub(crate) fn with_shared_push_slot<R>(f: impl FnOnce() -> R) -> (R, Option<SharedFrame>) {
+    let prev = SHARED_PUSH_ARMED.with(|c| {
+        let old = c.get();
+        c.set(true);
+        old
+    });
+    TAKEN_SHARED_PUSH.with(|slot| *slot.borrow_mut() = None);
+    let _guard = SharedPushArmGuard(prev);
+    let res = f();
+    let taken = TAKEN_SHARED_PUSH.with(|slot| slot.borrow_mut().take());
+    (res, taken)
+}
+
+/// Memoizes or reuses an encode-once [`SharedFrame`] for a WebSocket
+/// `Reply::Push` when called inside [`with_shared_push_slot`].
+pub(crate) fn try_emit_shared_push(
+    request: RequestId,
+    reads_marks: bool,
+    place: Place,
+    topic: &Bytes,
+    body: &Bytes,
+    encode_payload: impl FnOnce(&mut Vec<u8>),
+) -> bool {
+    if !SHARED_PUSH_ARMED.with(Cell::get) {
+        return false;
+    }
+    let frame = PUSH_FANOUT_MEMO.with(|cell| {
+        let mut memo = cell.borrow_mut();
+        for entry in memo.entries.iter().flatten() {
+            if entry.matches(request, reads_marks, place, topic, body) {
+                let cloned = entry.frame.clone();
+                memo.reuses = memo.reuses.saturating_add(1);
+                return cloned;
+            }
+        }
+        memo.encodes = memo.encodes.saturating_add(1);
+        let PushFanoutMemo {
+            entries,
+            cursor,
+            payload_scratch,
+            frame_scratch,
+            ..
+        } = &mut *memo;
+        payload_scratch.clear();
+        encode_payload(payload_scratch);
+        let built = SharedFrame::encode_ws_frame_with_scratch(
+            Opcode::Binary,
+            payload_scratch,
+            frame_scratch,
+        );
+        payload_scratch.clear();
+        if payload_scratch.capacity() > PUSH_SCRATCH_KEEP_BYTES {
+            payload_scratch.shrink_to(PUSH_SCRATCH_KEEP_BYTES);
+        }
+        frame_scratch.clear();
+        if frame_scratch.capacity() > PUSH_SCRATCH_KEEP_BYTES {
+            frame_scratch.shrink_to(PUSH_SCRATCH_KEEP_BYTES);
+        }
+        if built.len() <= PUSH_MEMO_MAX_FRAME_BYTES {
+            let slot = *cursor % PUSH_MEMO_SLOTS;
+            *cursor = cursor.wrapping_add(1);
+            entries[slot] = Some(PushMemoEntry {
+                request,
+                reads_marks,
+                place,
+                topic: topic.clone(),
+                body: body.clone(),
+                frame: built.clone(),
+            });
+        }
+        built
+    });
+    TAKEN_SHARED_PUSH.with(|slot| *slot.borrow_mut() = Some(frame));
+    true
+}
+
+/// Returns `(encodes, reuses)` for the calling thread's encode-once WebSocket
+/// `SharedFrame` push fan-out cache.
+#[doc(hidden)]
+pub fn shared_push_fanout_stats() -> (u64, u64) {
+    PUSH_FANOUT_MEMO.with(|cell| {
+        let memo = cell.borrow();
+        (memo.encodes, memo.reuses)
+    })
+}
+
+/// Resets the calling thread's encode-once WebSocket `SharedFrame` push
+/// fan-out cache and counters.
+#[doc(hidden)]
+pub fn reset_shared_push_fanout_stats() {
+    PUSH_FANOUT_MEMO.with(|cell| {
+        let mut memo = cell.borrow_mut();
+        memo.entries = Default::default();
+        memo.cursor = 0;
+        memo.encodes = 0;
+        memo.reuses = 0;
+    });
 }
 
 #[cfg(test)]
