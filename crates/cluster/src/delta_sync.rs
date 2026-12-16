@@ -1172,6 +1172,70 @@ pub struct DeltaSyncStats {
     pub own_origin_refused: u64,
 }
 
+/// Worst-case framing overhead of a [`DeltaBatch`] header, scope filter,
+/// [`MAX_DELTA_BATCH_CURSORS`] high-water cursors, record count, v3 extension
+/// slot, and trailing batch CRC-32C.
+const MAX_BATCH_ENVELOPE_OVERHEAD_BYTES: usize = zr_wal::DELTA_BATCH_HEADER_LEN
+    + NamespaceId::ENCODED_LEN
+    + KeyScopeId::ENCODED_LEN
+    + 2
+    + MAX_DELTA_BATCH_CURSORS * DeltaCursor::ENCODED_LEN
+    + 4
+    + 2
+    + 4;
+
+fn record_encoded_bytes(rec: &DeltaRecord, wire_ver: u16) -> Option<usize> {
+    let base = rec
+        .envelope
+        .encoded_len()
+        .checked_add(KeyScopeId::ENCODED_LEN)?
+        .checked_add(4)?
+        .checked_add(rec.key.len())?
+        .checked_add(4)?
+        .checked_add(rec.payload.len())?;
+    match wire_ver {
+        DELTA_WIRE_VER_MIN => base.checked_add(1),
+        _ if wire_ver < DELTA_WIRE_VER_CURRENT => base.checked_add(6),
+        _ => base.checked_add(10),
+    }
+}
+
+fn record_fits_any_delta_batch(rec: &DeltaRecord) -> bool {
+    record_encoded_bytes(rec, DELTA_WIRE_VER_CURRENT)
+        .and_then(|n| n.checked_add(MAX_BATCH_ENVELOPE_OVERHEAD_BYTES))
+        .is_some_and(|total| total <= MAX_DELTA_BATCH_BYTES)
+}
+
+fn chunk_records_by_count_and_bytes(
+    records: Vec<DeltaRecord>,
+    max_records: usize,
+    wire_ver: u16,
+) -> Vec<Vec<DeltaRecord>> {
+    let max_record_budget = MAX_DELTA_BATCH_BYTES.saturating_sub(MAX_BATCH_ENVELOPE_OVERHEAD_BYTES);
+    let mut chunks: Vec<Vec<DeltaRecord>> = Vec::new();
+    let mut cur: Vec<DeltaRecord> = Vec::new();
+    let mut cur_bytes: usize = 0;
+
+    for rec in records {
+        let rec_bytes = record_encoded_bytes(&rec, wire_ver).unwrap_or(usize::MAX);
+        if !cur.is_empty()
+            && (cur.len() >= max_records
+                || cur_bytes
+                    .checked_add(rec_bytes)
+                    .is_none_or(|next| next > max_record_budget))
+        {
+            chunks.push(std::mem::take(&mut cur));
+            cur_bytes = 0;
+        }
+        cur_bytes = cur_bytes.saturating_add(rec_bytes);
+        cur.push(rec);
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    chunks
+}
+
 #[derive(Clone, Debug)]
 struct QueuedBatch {
     batch: DeltaBatch,
@@ -1583,14 +1647,66 @@ impl DeltaSyncSession {
     /// the session sends every record it keeps to its peers, which refuse a
     /// batch that holds one stamped that far ahead.
     ///
-    /// Returns `false` if the record was suppressed as a duplicate or refused
-    /// for its timestamp.
+    /// Returns `false` if the record was suppressed as a duplicate, exceeded
+    /// the single-batch frame size budget, or was refused for its timestamp.
     pub fn append_local_record(&mut self, record: DeltaRecord, now_us: u64) -> bool {
+        if !record_fits_any_delta_batch(&record) {
+            return false;
+        }
         if self.clock_refusal(now_us, record.envelope.hlc_ts).is_some() {
             bump(&mut self.stats.clock_drift_refused);
             return false;
         }
         self.record_internal(record, Taken::Appended, true)
+    }
+
+    /// Like [`DeltaSyncSession::emit_local_mutation`], returning `None` without
+    /// advancing `local_origin_seq` or the local HLC if `(key, payload)` exceeds
+    /// the single-batch wire frame budget.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_emit_local_mutation(
+        &mut self,
+        namespace_id: NamespaceId,
+        key_scope: KeyScopeId,
+        key: Vec<u8>,
+        payload: Vec<u8>,
+        tombstone: bool,
+        idempotency_key: [u8; 32],
+        now_us: u64,
+    ) -> Option<DeltaRecord> {
+        let probe_env = CausalEnvelope::new(
+            namespace_id,
+            HlcTimestamp::ZERO,
+            self.config.local_node,
+            self.local_origin_seq.saturating_add(1),
+            idempotency_key,
+            Some(self.local_origin_seq.max(1)),
+        );
+        let probe = DeltaRecord {
+            envelope: probe_env,
+            key_scope,
+            key: Vec::new(),
+            payload: Vec::new(),
+            tombstone,
+            wire_ver: DELTA_WIRE_VER_CURRENT,
+        };
+        let base_bytes = record_encoded_bytes(&probe, DELTA_WIRE_VER_CURRENT)?;
+        let total = base_bytes
+            .checked_add(key.len())?
+            .checked_add(payload.len())?
+            .checked_add(MAX_BATCH_ENVELOPE_OVERHEAD_BYTES)?;
+        if total > MAX_DELTA_BATCH_BYTES {
+            return None;
+        }
+        Some(self.emit_local_mutation(
+            namespace_id,
+            key_scope,
+            key,
+            payload,
+            tombstone,
+            idempotency_key,
+            now_us,
+        ))
     }
 
     /// Convenience helper that allocates the next local `origin_seq`, ticks
@@ -3261,20 +3377,16 @@ impl DeltaSyncSession {
 
         if pending_raw.is_empty() {
             if !already_sent_marker {
-                let batch_seq = {
-                    let peer = self.peers.get_mut(&peer_id).expect("peer checked above");
-                    peer.sent_caught_up_marker = true;
-                    peer.alloc_send_batch_seq()
-                };
                 let batch = DeltaBatch {
                     wire_ver,
-                    batch_seq,
+                    batch_seq: 0,
                     filter,
                     high_water_cursors: Vec::new(),
                     records: Vec::new(),
                     has_more: false,
                 };
                 if let Some(peer) = self.peers.get_mut(&peer_id) {
+                    peer.sent_caught_up_marker = true;
                     peer.pending_queue.push_back(QueuedBatch { batch });
                 }
                 self.flush_pending_outbound(peer_id, now_us, out);
@@ -3328,10 +3440,9 @@ impl DeltaSyncSession {
             let parts = cursor_parts(pre_compact_hw.into_values().collect());
             let last = parts.len() - 1;
             for (i, high_water_cursors) in parts.into_iter().enumerate() {
-                let batch_seq = peer.alloc_send_batch_seq();
                 let batch = DeltaBatch {
                     wire_ver,
-                    batch_seq,
+                    batch_seq: 0,
                     filter,
                     high_water_cursors,
                     records: Vec::new(),
@@ -3344,7 +3455,7 @@ impl DeltaSyncSession {
         }
 
         let chunks: Vec<Vec<DeltaRecord>> =
-            prepared.chunks(chunk_size).map(|c| c.to_vec()).collect();
+            chunk_records_by_count_and_bytes(prepared, chunk_size, wire_ver);
         let num_chunks = chunks.len();
 
         // Suffix minimum sequence per origin across chunks `(i + 1)..num_chunks`
@@ -3400,10 +3511,9 @@ impl DeltaSyncSession {
                     .take(MAX_DELTA_BATCH_CURSORS)
                     .collect()
             };
-            let batch_seq = peer.alloc_send_batch_seq();
             let batch = DeltaBatch {
                 wire_ver,
-                batch_seq,
+                batch_seq: 0,
                 filter,
                 high_water_cursors,
                 records: chunk,
@@ -3413,10 +3523,9 @@ impl DeltaSyncSession {
         }
         let last = closing_rest.len().saturating_sub(1);
         for (i, high_water_cursors) in closing_rest.into_iter().enumerate() {
-            let batch_seq = peer.alloc_send_batch_seq();
             let batch = DeltaBatch {
                 wire_ver,
-                batch_seq,
+                batch_seq: 0,
                 filter,
                 high_water_cursors,
                 records: Vec::new(),
@@ -3436,45 +3545,65 @@ impl DeltaSyncSession {
     ) {
         let max_in_flight = self.config.max_in_flight.max(1);
         loop {
-            let next_queued = {
+            let (candidate_seq, next_queued) = {
                 let Some(peer) = self.peers.get_mut(&peer_id) else {
                     return;
                 };
                 if !peer.is_handshaked() || peer.in_flight.len() >= max_in_flight {
                     return;
                 }
-                peer.pending_queue.pop_front()
+                (peer.next_send_batch_seq, peer.pending_queue.pop_front())
             };
-            let Some(queued) = next_queued else {
+            let Some(mut queued) = next_queued else {
                 return;
             };
 
             let wire_ver = queued.batch.wire_ver;
-            let batch_seq = queued.batch.batch_seq;
+            queued.batch.batch_seq = candidate_seq;
             let mut framed = Vec::new();
             if let Err(err) = encode_delta_batch(wire_ver, &queued.batch, &mut framed) {
+                let detail = err.to_string();
+                if let Some(peer) = self.peers.get_mut(&peer_id) {
+                    peer.handshake_complete = false;
+                    peer.negotiated_wire_ver = None;
+                    peer.effective_filter = None;
+                    peer.pending_queue.clear();
+                    peer.in_flight.clear();
+                    peer.reorder_buffer.clear();
+                    peer.refusal = Some((RefusalCode::Internal, detail.clone()));
+                }
                 self.stats.refusals_sent = self.stats.refusals_sent.saturating_add(1);
                 out.push(DeltaSyncOutput::PeerRefused {
                     peer: peer_id,
                     code: RefusalCode::Internal,
-                    detail: err.to_string(),
+                    detail: detail.clone(),
+                });
+                out.push(DeltaSyncOutput::Send {
+                    to: peer_id,
+                    msg: DeltaSyncMsg::Refusal {
+                        from_node: self.config.local_node,
+                        code: RefusalCode::Internal,
+                        detail,
+                    },
                 });
                 return;
             }
 
-            let local_epoch = {
+            let (batch_seq, local_epoch) = {
                 let peer = self.peers.get_mut(&peer_id).expect("peer checked above");
+                let allocated = peer.alloc_send_batch_seq();
+                debug_assert_eq!(allocated, candidate_seq);
                 peer.in_flight.insert(
-                    batch_seq,
+                    allocated,
                     InFlightBatch {
-                        batch_seq,
+                        batch_seq: allocated,
                         wire_ver,
                         framed_batch: framed.clone(),
                         sent_at_us: now_us,
                     },
                 );
                 peer.batches_sent = peer.batches_sent.saturating_add(1);
-                peer.local_epoch
+                (allocated, peer.local_epoch)
             };
 
             self.stats.batches_sent = self.stats.batches_sent.saturating_add(1);
@@ -6069,5 +6198,73 @@ mod tests {
             T0 + 600,
         );
         assert_eq!(a5_after_prune.envelope.origin_seq, saved_seq + 1);
+    }
+
+    #[test]
+    fn wave_exceeding_64_mib_per_128_records_splits_cleanly_and_oversize_record_is_refused() {
+        let ns = NamespaceId::new(14);
+        let ks = KeyScopeId::new(4);
+        let filter = DeltaScopeFilter::scoped(ns, ks);
+        let node_a = NodeId::new(1);
+        let node_b = NodeId::new(2);
+
+        let mut sender = session_of(node_a, filter);
+        let mut receiver = session_of(node_b, filter);
+
+        // 1. Single oversize record (>= 64 MiB) is refused at append time without
+        //    entering `local_records` or advancing `local_origin_seq`.
+        let mut oversize = record_of(node_a, 1, ns, ks, T0 + 1);
+        oversize.payload = vec![0x55; MAX_DELTA_BATCH_BYTES];
+        assert!(
+            !sender.append_local_record(oversize, T0 + 1),
+            "single 64 MiB record must be refused at append time"
+        );
+        assert!(
+            sender
+                .try_emit_local_mutation(
+                    ns,
+                    ks,
+                    b"oversize".to_vec(),
+                    vec![0x55; MAX_DELTA_BATCH_BYTES],
+                    false,
+                    [0x99; 32],
+                    T0 + 1,
+                )
+                .is_none(),
+            "try_emit_local_mutation must refuse single 64 MiB payload"
+        );
+        assert!(sender.local_records().is_empty());
+        assert_eq!(sender.local_origin_seq(), 0);
+
+        // 2. 128 records of 600 KiB each (75 MiB total > 64 MiB in one default
+        //    128-record window) split across multiple batches, deliver all 128
+        //    records without refusal, and finish synced.
+        let payload_600k = vec![0x42; 600 * 1024];
+        for i in 0..128u32 {
+            let mut idem = [0u8; 32];
+            idem[..4].copy_from_slice(&(i + 1).to_le_bytes());
+            let _ = sender.emit_local_mutation(
+                ns,
+                ks,
+                format!("large-{i:03}").into_bytes(),
+                payload_600k.clone(),
+                false,
+                idem,
+                T0 + 10 + u64::from(i),
+            );
+        }
+        assert_eq!(sender.local_records().len(), 128);
+
+        let committed = carry(&mut [&mut sender, &mut receiver], &[(0, 1)], T0 + 500, 40);
+        assert_eq!(committed[1].len(), 128);
+        assert!(
+            sender.stats().batches_sent >= 2,
+            "expected >= 2 framed batches for 75 MiB wave, got {}",
+            sender.stats().batches_sent
+        );
+        assert_eq!(sender.stats().refusals_sent, 0);
+        assert_eq!(receiver.stats().refusals_sent, 0);
+        assert!(sender.peer(node_b).unwrap().is_synced());
+        assert!(receiver.peer(node_a).unwrap().is_synced());
     }
 }
