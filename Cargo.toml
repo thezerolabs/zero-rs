@@ -93,6 +93,9 @@ opt-level = 1
 [profile.test.package.zero-rs-store]
 opt-level = 1
 
+[profile.test.package.zero-rs-state]
+opt-level = 1
+
 [profile.test.package.zero-rs-blob]
 opt-level = 1
 

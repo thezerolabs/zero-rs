@@ -2135,3 +2135,259 @@ fn seeded_drr_timer_wheel_and_idempotency_fault_injection_sweeps() {
         }
     }
 }
+
+fn read_linux_proc_status_bytes(field: &str) -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kb = status.lines().find_map(|line| {
+        let rest = line.strip_prefix(field)?.strip_prefix(':')?;
+        rest.split_whitespace().next()?.parse::<u64>().ok()
+    })?;
+    Some(kb * 1024)
+}
+
+fn count_on_disk_run_bytes(root: &std::path::Path) -> (u64, u64) {
+    fn walk(dir: &std::path::Path, out: &mut (u64, u64)) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                walk(&path, out);
+            } else if path.extension().and_then(|s| s.to_str()) == Some("run") {
+                out.0 += 1;
+                out.1 += meta.len();
+            }
+        }
+    }
+    let mut out = (0, 0);
+    walk(root, &mut out);
+    out
+}
+
+fn run_high_cardinality_ttl_idem_rss_case(
+    label: &str,
+    total_keys: u64,
+    ram_cap: usize,
+    bloom_slice_counters: usize,
+    table_bytes: u64,
+    cache_bytes: u64,
+) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use zr_io::{StdDir, StdOptions, SyncMode};
+    use zr_state::merge::DeviceMeasureMode;
+
+    const TTL_MS: u64 = 86_400_000;
+    const START_MS: u64 = 1_000_000;
+    const BATCH_SIZE: u64 = 2_048;
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("zr-idem-{label}-{}-{nanos}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create temp dir for high-cardinality idem test");
+
+    let std_opts = StdOptions {
+        sync: SyncMode::Os,
+        ..StdOptions::default()
+    };
+    let part_dir = StdDir::open(root.join("part"), std_opts).expect("open part StdDir");
+    let dev_dir = StdDir::open(root.join("dev"), std_opts).expect("open dev StdDir");
+
+    let tables = vec![idem_table_spec(IDEM_TABLE_ID)];
+    let settings = settings_for_tables(
+        &tables,
+        Settings {
+            block_size: 16 * 1024,
+            table_bytes,
+            snapshot_every: total_keys + 1_000_000,
+            tier_ratio: 6,
+            ..Settings::default()
+        },
+    );
+    let disk_cfg = DiskStoreConfig {
+        settings,
+        stated_device_rate: Some(4 * GB),
+        device_measure: DeviceMeasureMode::Never,
+        block_cache_bytes: Some(cache_bytes),
+        cache_account_bytes: cache_bytes,
+        cache_shards: 16,
+        log_reserve_bytes: 0,
+        read_back_through_cache: true,
+        ..DiskStoreConfig::default()
+    };
+
+    let rss_before_open = read_linux_proc_status_bytes("VmRSS");
+    let clock = SimClock::new(1_700_000_000_000_000_000);
+    let store = DiskStore::open(
+        part_dir,
+        dev_dir,
+        &tables,
+        disk_cfg,
+        Arc::new(clock),
+        START_MS,
+    )
+    .expect("open DiskStore on StdDir");
+
+    let idem_cfg = TtlIdemConfig {
+        table: IDEM_TABLE_ID,
+        ram_capacity: ram_cap,
+        ttl_ms: TTL_MS,
+        bloom_partitions: 4,
+        bloom_slice_counters,
+    };
+    let mut idem = EngineTtlIdem::new(store, idem_cfg);
+    let t_start = Timestamp(START_MS * 1_000_000);
+    let rss_at_0 = read_linux_proc_status_bytes("VmRSS");
+    let mut rss_at_steady: Option<u64> = None;
+    let steady_mark = (total_keys / 5).max(BATCH_SIZE);
+
+    let mut replies_buf: Vec<[u8; 16]> = vec![[0u8; 16]; BATCH_SIZE as usize];
+    let mut base = 0u64;
+    while base < total_keys {
+        let count = (total_keys - base).min(BATCH_SIZE) as usize;
+        for (offset, slot) in replies_buf.iter_mut().take(count).enumerate() {
+            let k = base + offset as u64;
+            slot[..8].copy_from_slice(&k.to_be_bytes());
+            slot[8..16].copy_from_slice(&(k ^ 0xA5A5_5A5A_F0F0_0F0F).to_be_bytes());
+        }
+        let batch_iter = (0..count).map(|offset| {
+            let k = base + offset as u64;
+            let ns = NamespaceId::new((k % 16) as u128 + 1);
+            (
+                ns,
+                IdemKey(u128::from(k) + 1),
+                &b"ord"[..],
+                Some(&b"s"[..]),
+                Lsn(k + 1),
+                &replies_buf[offset][..],
+            )
+        });
+        idem.remember_batch(t_start, batch_iter)
+            .expect("remember_batch succeeds");
+        base += count as u64;
+
+        while idem.store_mut().frozen_count() > 0 {
+            let _ = idem.store_mut().flush_next().expect("flush frozen table");
+        }
+        if (base / BATCH_SIZE).is_multiple_of(16) {
+            drain_disk_steps(idem.store_mut());
+        }
+        if rss_at_steady.is_none() && base >= steady_mark {
+            drain_disk_steps(idem.store_mut());
+            rss_at_steady = read_linux_proc_status_bytes("VmRSS");
+        }
+    }
+
+    while idem.store_mut().frozen_count() > 0 {
+        let _ = idem.store_mut().flush_next().expect("final flush");
+    }
+    drain_disk_steps(idem.store_mut());
+
+    let rss_after_all = read_linux_proc_status_bytes("VmRSS");
+    let hwm_after_all = read_linux_proc_status_bytes("VmHWM");
+    let (run_files, run_bytes) = count_on_disk_run_bytes(&root);
+    let est_ram = idem.estimated_ram_bytes();
+
+    assert_eq!(idem.ram_len(), ram_cap);
+    assert_eq!(idem.spilled_count(), total_keys - ram_cap as u64);
+    assert!(
+        run_files > 0 && run_bytes > table_bytes,
+        "{label}: expected spilled keys flushed to on-disk .run files, got files={run_files} bytes={run_bytes}"
+    );
+
+    // Verify duplicate hits across oldest spilled key, midpoint spilled key, and newest RAM key.
+    let inside_ttl = Timestamp((START_MS + TTL_MS - 1_000) * 1_000_000);
+    for probe in [0u64, total_keys / 2, total_keys - 1] {
+        let ns = NamespaceId::new((probe % 16) as u128 + 1);
+        let hit = idem
+            .lookup(
+                ns,
+                IdemKey(u128::from(probe) + 1),
+                b"ord",
+                Some(b"s"),
+                inside_ttl,
+            )
+            .expect("lookup probe")
+            .unwrap_or_else(|| panic!("{label}: missing duplicate hit for key {probe}"));
+        assert_eq!(&hit.reply[..8], &probe.to_be_bytes());
+        assert_eq!(hit.from_spillover, probe < total_keys - ram_cap as u64);
+    }
+
+    // Verify O(1) negative Bloom lookups on unseen keys.
+    let neg_before = idem.stats().bloom_negatives;
+    for u in 0..1_000u64 {
+        let unseen = idem
+            .lookup(
+                NamespaceId::new(99),
+                IdemKey(u128::from(total_keys + 1_000_000 + u)),
+                b"ord",
+                Some(b"s"),
+                inside_ttl,
+            )
+            .expect("unseen lookup");
+        assert!(unseen.is_none());
+    }
+    let neg_delta = idem.stats().bloom_negatives - neg_before;
+    println!(
+        "idem-rss[{label}]: keys={total_keys} ram_cap={ram_cap} spilled={} est_idem_ram_mib={:.2} runs={run_files} ({:.2} MiB on disk) rss_before_mib={:.2} rss_0_mib={:.2} rss_20pct_mib={:.2} rss_end_mib={:.2} hwm_mib={:.2} bloom_neg_1k={neg_delta}",
+        idem.spilled_count(),
+        est_ram as f64 / (1024.0 * 1024.0),
+        run_bytes as f64 / (1024.0 * 1024.0),
+        rss_before_open.unwrap_or(0) as f64 / (1024.0 * 1024.0),
+        rss_at_0.unwrap_or(0) as f64 / (1024.0 * 1024.0),
+        rss_at_steady.unwrap_or(0) as f64 / (1024.0 * 1024.0),
+        rss_after_all.unwrap_or(0) as f64 / (1024.0 * 1024.0),
+        hwm_after_all.unwrap_or(0) as f64 / (1024.0 * 1024.0),
+    );
+
+    assert!(
+        neg_delta >= 750,
+        "{label}: expected Bloom filter to reject >=75% of unseen keys in O(1), rejected {neg_delta}/1000"
+    );
+
+    if let (Some(r_steady), Some(r_end)) = (rss_at_steady, rss_after_all) {
+        let rss_growth = r_end.saturating_sub(r_steady);
+        // Even including DiskStore active/frozen memtables, BlockCache, and 10-bit/key
+        // run filters, RSS growth across the remaining 80% of spilled keys must stay
+        // far smaller than the on-disk `.run` dataset!
+        let max_allowed_growth = (run_bytes / 2).max(96 << 20);
+        assert!(
+            rss_growth <= max_allowed_growth,
+            "{label}: process VmRSS grew excessively with spilled keys: 20%={r_steady} end={r_end} growth={rss_growth} vs run_bytes={run_bytes}"
+        );
+    }
+
+    drop(idem);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn ttl_idempotency_1m_keys_ci_bounded_process_rss_including_disk_store() {
+    run_high_cardinality_ttl_idem_rss_case(
+        "1m-ci",
+        1_000_000,
+        2_048,
+        1_048_576, // 4 * 1 MiB = 4 MiB counting Bloom filter
+        8 << 20,   // 8 MiB table_bytes
+        4 << 20,   // 4 MiB BlockCache
+    );
+}
+
+#[test]
+#[ignore = "10M-key RSS benchmark run in --release and recorded in docs/BENCHMARKS.md (#217)"]
+fn ttl_idempotency_10m_keys_recorded_process_rss_including_disk_store() {
+    run_high_cardinality_ttl_idem_rss_case(
+        "10m-rss",
+        10_000_000,
+        4_096,
+        16_777_216, // 4 * 16 MiB = 64 MiB counting Bloom filter (~4.1% theoretical FP at 10M keys)
+        16 << 20,   // 16 MiB table_bytes
+        16 << 20,   // 16 MiB BlockCache
+    );
+}
