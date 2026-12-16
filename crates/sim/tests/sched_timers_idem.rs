@@ -690,22 +690,19 @@ fn durable_timer_storm_50k_at_t0_budgeted_200us_oltp_low_latency_and_crash_once(
         let oltp_key = format!("oltp-{oltp_writes:06}");
         let oltp_val = oltp_writes.to_be_bytes();
         let next_lsn = Lsn(store.position().0 + 1);
-        store.record(next_lsn).expect("record live OLTP write").put(
-            OLTP_TABLE,
-            oltp_key.as_bytes(),
-            &oltp_val,
-        );
-        store.publish();
+        store
+            .record_durable(next_lsn)
+            .expect("record live OLTP write")
+            .put(OLTP_TABLE, oltp_key.as_bytes(), &oltp_val);
+        store.commit_durable().expect("commit live OLTP write");
         oltp_writes += 1;
 
         // Keep background flushes moving smoothly.
         let _ = store.step().expect("step disk store");
 
-        // 4. Mid-storm simulated crash & restart once ~25,000 timers have fired!
+        // 4. Mid-storm simulated UNCHECKPOINTED crash & restart once ~25,000 timers
+        //    have fired (no pre-crash `freeze_boundary`!).
         if !crashed_once && fired_total >= TOTAL_TIMERS / 2 {
-            // Seal durable checkpoint of everything committed up to the crash.
-            store.freeze_boundary(true, Vec::new());
-            drain_disk_steps(&mut store);
             drop(store);
             drop(wheel);
 
@@ -1246,4 +1243,410 @@ fn prefix_index_sorted_merge_tombstones_encryption_and_zero_entry_allocs() {
         allocs, 0,
         "steady-state PrefixScan across memtable + 3 sealed runs (1 encrypted) allocated {allocs} times; expected 0"
     );
+}
+
+#[test]
+fn runtime_50k_timer_storm_real_clock_oltp_p99_and_seeded_crash_sweep() {
+    use std::time::{Duration, Instant};
+    use zr_base::{Entropy, Histogram, SimRng};
+    use zr_core::{
+        App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, PartitionId, QueryCtx, Timer,
+    };
+    use zr_io::Faults;
+    use zr_runtime::DirStorage;
+
+    // Part A: Run a 50,000-timer simultaneous `t_0` storm through a real `Runtime`
+    // partition budgeted by real monotonic clock time (`200 us/tick`) while
+    // measuring wall-clock live OLTP command latency (`p50`/`p99`) on the same partition.
+    #[derive(Clone, Debug)]
+    enum RtStormCmd {
+        ProbeNow,
+        ArmBatch {
+            first_id: u64,
+            count: u32,
+            due: Timestamp,
+        },
+        Fired(u64),
+        Oltp(u64),
+    }
+
+    #[derive(Clone, Debug)]
+    enum RtStormFact {
+        Noop,
+        Armed {
+            first_id: u64,
+            count: u32,
+            due: Timestamp,
+        },
+        Fired(u64),
+        Oltp(u64),
+    }
+
+    struct RtStormState {
+        counts: Vec<u8>,
+        fired: u64,
+        dups: u64,
+        oltp: u64,
+    }
+
+    #[derive(Clone)]
+    struct RtStormApp(usize);
+
+    impl App for RtStormApp {
+        type State = RtStormState;
+        type Command = RtStormCmd;
+        type Fact = RtStormFact;
+        type Reply = u64;
+        type Query = ();
+        type Answer = (u64, u64, u64);
+        type Rejection = ();
+
+        fn init(&self, _: PartitionId) -> RtStormState {
+            RtStormState {
+                counts: vec![0u8; self.0],
+                fired: 0,
+                dups: 0,
+                oltp: 0,
+            }
+        }
+
+        fn decide(
+            &self,
+            _: &RtStormState,
+            cmd: &RtStormCmd,
+            ctx: &DecideCtx<'_>,
+            facts: &mut Vec<RtStormFact>,
+        ) -> Result<u64, ()> {
+            match *cmd {
+                RtStormCmd::ProbeNow => {
+                    facts.push(RtStormFact::Noop);
+                    Ok(ctx.now.0)
+                }
+                RtStormCmd::ArmBatch {
+                    first_id,
+                    count,
+                    due,
+                } => {
+                    facts.push(RtStormFact::Armed {
+                        first_id,
+                        count,
+                        due,
+                    });
+                    Ok(u64::from(count))
+                }
+                RtStormCmd::Fired(id) => {
+                    facts.push(RtStormFact::Fired(id));
+                    Ok(id)
+                }
+                RtStormCmd::Oltp(seq) => {
+                    facts.push(RtStormFact::Oltp(seq));
+                    Ok(seq)
+                }
+            }
+        }
+
+        fn apply(&self, st: &mut RtStormState, fact: &RtStormFact, ctx: &mut ApplyCtx<'_>) {
+            match *fact {
+                RtStormFact::Noop => {}
+                RtStormFact::Armed {
+                    first_id,
+                    count,
+                    due,
+                } => {
+                    for off in 0..u64::from(count) {
+                        ctx.timers.set(Timer::new(
+                            first_id + off,
+                            due,
+                            ctx.key.to_vec(),
+                            Vec::new(),
+                        ));
+                    }
+                }
+                RtStormFact::Fired(id) => {
+                    let slot = &mut st.counts[id as usize];
+                    *slot = slot.saturating_add(1);
+                    if *slot > 1 {
+                        st.dups += 1;
+                    }
+                    st.fired += 1;
+                }
+                RtStormFact::Oltp(_) => {
+                    st.oltp += 1;
+                }
+            }
+        }
+
+        fn on_timer(&self, _: &RtStormState, timer: &Timer) -> Option<RtStormCmd> {
+            Some(RtStormCmd::Fired(timer.id))
+        }
+
+        fn query(&self, st: &RtStormState, (): &(), _: &QueryCtx<'_>) -> (u64, u64, u64) {
+            (st.fired, st.dups, st.oltp)
+        }
+
+        fn encode_fact(&self, fact: &RtStormFact, _: &CodecCtx<'_>, out: &mut Vec<u8>) {
+            match *fact {
+                RtStormFact::Noop => out.push(0),
+                RtStormFact::Armed {
+                    first_id,
+                    count,
+                    due,
+                } => {
+                    out.push(1);
+                    out.extend_from_slice(&first_id.to_le_bytes());
+                    out.extend_from_slice(&count.to_le_bytes());
+                    out.extend_from_slice(&due.0.to_le_bytes());
+                }
+                RtStormFact::Fired(id) => {
+                    out.push(2);
+                    out.extend_from_slice(&id.to_le_bytes());
+                }
+                RtStormFact::Oltp(seq) => {
+                    out.push(3);
+                    out.extend_from_slice(&seq.to_le_bytes());
+                }
+            }
+        }
+
+        fn decode_fact(
+            &self,
+            bytes: &[u8],
+            _: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<RtStormFact>, CodecError> {
+            let (&tag, rest) = bytes
+                .split_first()
+                .ok_or_else(|| CodecError::new("empty storm fact"))?;
+            match tag {
+                0 => Ok(DecodeOutcome::Value(RtStormFact::Noop)),
+                1 if rest.len() == 20 => Ok(DecodeOutcome::Value(RtStormFact::Armed {
+                    first_id: u64::from_le_bytes(rest[0..8].try_into().unwrap()),
+                    count: u32::from_le_bytes(rest[8..12].try_into().unwrap()),
+                    due: Timestamp(u64::from_le_bytes(rest[12..20].try_into().unwrap())),
+                })),
+                2 if rest.len() == 8 => Ok(DecodeOutcome::Value(RtStormFact::Fired(
+                    u64::from_le_bytes(rest.try_into().unwrap()),
+                ))),
+                3 if rest.len() == 8 => Ok(DecodeOutcome::Value(RtStormFact::Oltp(
+                    u64::from_le_bytes(rest.try_into().unwrap()),
+                ))),
+                _ => Err(CodecError::new("bad storm fact")),
+            }
+        }
+
+        fn encode_reply(&self, reply: &u64, _: &CodecCtx<'_>, out: &mut Vec<u8>) {
+            out.extend_from_slice(&reply.to_le_bytes());
+        }
+
+        fn decode_reply(
+            &self,
+            bytes: &[u8],
+            _: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<u64>, CodecError> {
+            let raw: [u8; 8] = bytes
+                .try_into()
+                .map_err(|_| CodecError::new("bad storm reply"))?;
+            Ok(DecodeOutcome::Value(u64::from_le_bytes(raw)))
+        }
+    }
+
+    const RT_STORM_TIMERS: usize = 50_000;
+    let rt_disk = SimDisk::new(216_000, SimClock::new(0));
+    rt_disk.set_faults(Faults {
+        latency: (0, 0),
+        ..Faults::default()
+    });
+    let rt = Runtime::builder(RtStormApp(RT_STORM_TIMERS))
+        .partitions(1)
+        .storage(DirStorage::new(rt_disk.dir("rt-storm")))
+        .configure(|c| {
+            c.engine.max_timers = RT_STORM_TIMERS + 4_096;
+        })
+        .start()
+        .expect("start Runtime 50k timer storm");
+    let handle = rt.handle();
+    let base_ns = match handle.command("storm", RtStormCmd::ProbeNow).wait() {
+        Outcome::Accepted { reply, .. } => reply,
+        other => panic!("unexpected ProbeNow: {other:?}"),
+    };
+    let arm_start = Instant::now();
+    let lead = Duration::from_millis(250);
+    let t0 = Timestamp(base_ns + lead.as_nanos() as u64);
+    for first in (0..RT_STORM_TIMERS).step_by(500) {
+        let out = handle
+            .command(
+                "storm",
+                RtStormCmd::ArmBatch {
+                    first_id: first as u64,
+                    count: 500,
+                    due: t0,
+                },
+            )
+            .wait();
+        assert!(matches!(out, Outcome::Accepted { .. }));
+    }
+    if let Some(rem) = lead.checked_sub(arm_start.elapsed()) {
+        std::thread::sleep(rem);
+    }
+
+    let mut oltp_hist = Histogram::new();
+    let mut oltp_seq = 0u64;
+    let storm_deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        for _ in 0..4 {
+            oltp_seq += 1;
+            let t_cmd = Instant::now();
+            let out = handle
+                .command("oltp-hot", RtStormCmd::Oltp(oltp_seq))
+                .wait();
+            let dt_ns = t_cmd.elapsed().as_nanos() as u64;
+            assert!(matches!(out, Outcome::Accepted { .. }));
+            oltp_hist.record(dt_ns);
+        }
+        if let Outcome::Answer {
+            answer: (fired, dups, _),
+            ..
+        } = handle.query("storm", ()).wait()
+        {
+            assert_eq!(dups, 0, "Runtime timer storm fired duplicate timers");
+            if fired as usize == RT_STORM_TIMERS {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < storm_deadline,
+            "timed out waiting for 50k Runtime timer storm"
+        );
+    }
+    assert!(oltp_seq >= 8);
+    assert!(
+        oltp_hist.quantile(0.99) < 250_000_000,
+        "live OLTP p99 stalled excessively during 50k timer storm: {} us",
+        oltp_hist.quantile(0.99) / 1_000
+    );
+    drop(handle);
+    rt.shutdown();
+
+    // Part B: Seeded crash-point + SimDisk fault-injection sweep using a REAL
+    // monotonic clock (`Instant`) with uncheckpointed random crash points.
+    const SWEEP_TIMERS: u64 = 1_200;
+    const DUE_MS: u64 = 200_000;
+    let tables = vec![
+        TableSpec::records(TableId(1), "oltp").filter_bits(10),
+        timer_table_spec(TIMER_TABLE_ID),
+    ];
+    let cfg = sim_disk_config(&tables, 64 << 20, 100_000);
+    let wheel_cfg = TimerWheelConfig {
+        table: TIMER_TABLE_ID,
+        prefetch_window_ms: DEFAULT_PREFETCH_WINDOW_MS,
+        max_prefetch_entries: 128,
+    };
+
+    for seed in [216_101u64, 216_102, 216_103] {
+        let rng = SimRng::new(seed);
+        let crash_a = 150 + (rng.next_u64().unwrap() % 300);
+        let crash_b = 650 + (rng.next_u64().unwrap() % 350);
+
+        let clock = SimClock::new(1_700_000_000_000_000_000);
+        let disk = SimDisk::new(seed, clock.clone());
+        disk.set_faults(Faults {
+            crash_keep: (1, 2),
+            crash_tear: (1, 3),
+            latency: (0, 0),
+            ..Faults::default()
+        });
+        let mut store = DiskStore::open(
+            disk.dir("p"),
+            disk.dir("d"),
+            &tables,
+            cfg.clone(),
+            Arc::new(clock.clone()),
+            0,
+        )
+        .unwrap();
+        let mut wheel = DiskTimerWheel::new(wheel_cfg);
+
+        let batch = (0..SWEEP_TIMERS).map(|id| {
+            let ns = NamespaceId::new((id % 6) as u128 + 1);
+            TimerRecord::new(DUE_MS, id, ns, b"k".to_vec(), id.to_be_bytes().to_vec())
+        });
+        wheel.schedule_batch(&mut store, 0, batch).unwrap();
+
+        let mut fire_counts = vec![0u32; SWEEP_TIMERS as usize];
+        let mut fired_total = 0u64;
+        let mut did_crash_a = false;
+        let mut did_crash_b = false;
+
+        loop {
+            let tick_origin = Instant::now();
+            let rep = wheel
+                .drain_due(
+                    &mut store,
+                    DUE_MS,
+                    || tick_origin.elapsed().as_micros() as u64,
+                    TimerBudgetConfig {
+                        max_us_per_tick: DEFAULT_TIMER_BUDGET_US,
+                        max_timers_per_tick: 64,
+                    },
+                    |rec| {
+                        fire_counts[rec.timer_id as usize] += 1;
+                        fired_total += 1;
+                    },
+                )
+                .unwrap();
+
+            let trigger_crash = (!did_crash_a && fired_total >= crash_a)
+                || (!did_crash_b && fired_total >= crash_b);
+            if trigger_crash {
+                if !did_crash_a {
+                    did_crash_a = true;
+                } else {
+                    did_crash_b = true;
+                }
+                // Abrupt uncheckpointed crash (`newest_sealed() == None`).
+                assert!(store.checkpoint_manager().newest_sealed().is_none());
+                drop(store);
+                drop(wheel);
+                disk.crash();
+
+                // Inject transient read faults during recovery + refill, retrying open if hit.
+                disk.set_faults(Faults {
+                    read_fail: (1, 24),
+                    crash_keep: (1, 2),
+                    crash_tear: (1, 3),
+                    latency: (0, 0),
+                    ..Faults::default()
+                });
+                store = loop {
+                    if let Ok(s) = DiskStore::open(
+                        disk.dir("p"),
+                        disk.dir("d"),
+                        &tables,
+                        cfg.clone(),
+                        Arc::new(clock.clone()),
+                        DUE_MS,
+                    ) {
+                        break s;
+                    }
+                };
+                disk.set_faults(Faults {
+                    crash_keep: (1, 2),
+                    crash_tear: (1, 3),
+                    latency: (0, 0),
+                    ..Faults::default()
+                });
+                wheel = DiskTimerWheel::new(wheel_cfg);
+                continue;
+            }
+
+            if !rep.budget_exhausted && rep.fired == 0 {
+                break;
+            }
+        }
+
+        assert!(did_crash_a && did_crash_b);
+        assert_eq!(fired_total, SWEEP_TIMERS);
+        for (id, &c) in fire_counts.iter().enumerate() {
+            assert_eq!(c, 1, "seed {seed}: timer {id} fired {c} times");
+        }
+    }
 }
