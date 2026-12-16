@@ -215,6 +215,42 @@ impl PrefixMemTable {
     pub fn covers_range_delete(&self, internal_key: &[u8]) -> bool {
         erase::covers(&self.ranges, internal_key)
     }
+
+    /// Overlays this memtable's range deletions, puts, and point tombstones for
+    /// `(table, user_prefix)` onto `index_map` (call in oldest-to-newest order).
+    pub(crate) fn overlay_index_prefix(
+        &self,
+        table: TableId,
+        user_prefix: &[u8],
+        index_map: &mut BTreeMap<(TableId, Vec<u8>), Vec<u8>>,
+    ) {
+        if !self.ranges.is_empty() {
+            index_map
+                .retain(|(t, k), _| *t != table || !self.covers_range_delete(&encode_key(*t, k)));
+        }
+        let lo = encode_key(table, user_prefix);
+        let mut hi_buf = Vec::new();
+        let iter = if PrefixKey::exclusive_upper_bound(&lo, &mut hi_buf) {
+            self.entries
+                .range((Bound::Included(lo), Bound::Excluded(hi_buf)))
+        } else {
+            self.entries.range((Bound::Included(lo), Bound::Unbounded))
+        };
+        for (ikey, entry) in iter {
+            if ikey.len() < 2 {
+                continue;
+            }
+            let raw_user_key = ikey[2..].to_vec();
+            match entry {
+                PrefixMemEntry::Put(v) => {
+                    index_map.insert((table, raw_user_key), v.clone());
+                }
+                PrefixMemEntry::Delete => {
+                    index_map.remove(&(table, raw_user_key));
+                }
+            }
+        }
+    }
 }
 
 /// [`Blocks`] adapter that reads raw blocks from `inner` and invokes an

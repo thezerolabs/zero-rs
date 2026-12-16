@@ -31,7 +31,7 @@ use crate::format::{FileId, FormatError, Settings, table_of};
 use crate::idem_store::{
     IDEM_KEY_PREFIX, IdemRecord, TtlIdempotencyStore, decode_idem_exp_key, decode_idem_key,
 };
-use crate::prefix_index::{IDX_KEY_PREFIX, PrefixKey, PrefixMemTable, PrefixScan, PrefixScratch};
+use crate::prefix_index::{IDX_KEY_PREFIX, PrefixKey, PrefixMemTable};
 use crate::run::{Blocks, BuiltRun, Run, RunBuilder, RunError, RunSpec};
 use crate::sealed_block::{
     BlockScope, BlockSealer, SealedCompactionOptions, SealedCompactionOutcome, SealedRun,
@@ -47,6 +47,12 @@ pub const NS_DATA_PREFIX: &[u8] = b"ns:";
 
 /// Fixed prefix byte length of a namespace data key: `3 ("ns:") + 16 (ns) + 16 (scope)`.
 pub const NS_DATA_HEADER_LEN: usize = 3 + NamespaceId::ENCODED_LEN + KeyScopeId::ENCODED_LEN;
+
+/// Key prefix for durable post-seal data deletions (`ns_del:`) shadowing older sealed runs.
+pub(crate) const NS_DATA_TOMBSTONE_PREFIX: &[u8] = b"ns_del:";
+
+/// Fixed prefix byte length of a namespace data tombstone key: `7 ("ns_del:") + 16 (ns) + 16 (scope)`.
+const NS_DATA_TOMBSTONE_HEADER_LEN: usize = 7 + NamespaceId::ENCODED_LEN + KeyScopeId::ENCODED_LEN;
 
 /// Fixed prefix byte length of a namespace secondary index key: `4 ("idx:") + 16 (ns)`.
 pub const NS_INDEX_HEADER_LEN: usize = IDX_KEY_PREFIX.len() + NamespaceId::ENCODED_LEN;
@@ -102,6 +108,42 @@ pub const fn ns_data_scope_prefix(namespace_id: NamespaceId, key_scope: KeyScope
         b'n', b's', b':', ns[0], ns[1], ns[2], ns[3], ns[4], ns[5], ns[6], ns[7], ns[8], ns[9],
         ns[10], ns[11], ns[12], ns[13], ns[14], ns[15], sc[0], sc[1], sc[2], sc[3], sc[4], sc[5],
         sc[6], sc[7], sc[8], sc[9], sc[10], sc[11], sc[12], sc[13], sc[14], sc[15],
+    ]
+}
+
+/// Encodes `(namespace_id, key_scope, user_key)` into the post-seal deletion
+/// tombstone key `ns_del:<namespace_id: 16 BE><key_scope: 16 BE><user_key>`.
+pub fn encode_ns_data_tombstone_key(
+    namespace_id: NamespaceId,
+    key_scope: KeyScopeId,
+    user_key: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(NS_DATA_TOMBSTONE_HEADER_LEN + user_key.len());
+    out.extend_from_slice(NS_DATA_TOMBSTONE_PREFIX);
+    out.extend_from_slice(&namespace_id.to_be_bytes());
+    out.extend_from_slice(&key_scope.to_be_bytes());
+    out.extend_from_slice(user_key);
+    out
+}
+
+#[inline]
+pub(crate) fn decode_ns_data_tombstone_key(
+    bytes: &[u8],
+) -> Option<(NamespaceId, KeyScopeId, &[u8])> {
+    if bytes.len() < NS_DATA_TOMBSTONE_HEADER_LEN || &bytes[..7] != NS_DATA_TOMBSTONE_PREFIX {
+        return None;
+    }
+    let ns = NamespaceId::from_slice(&bytes[7..23])?;
+    let scope = KeyScopeId::from_slice(&bytes[23..39])?;
+    Some((ns, scope, &bytes[39..]))
+}
+
+#[inline]
+const fn ns_data_tombstone_prefix(namespace_id: NamespaceId) -> [u8; 23] {
+    let ns = namespace_id.to_be_bytes();
+    [
+        b'n', b's', b'_', b'd', b'e', b'l', b':', ns[0], ns[1], ns[2], ns[3], ns[4], ns[5], ns[6],
+        ns[7], ns[8], ns[9], ns[10], ns[11], ns[12], ns[13], ns[14], ns[15],
     ]
 }
 
@@ -705,9 +747,30 @@ pub fn export_namespace_snapshot<S: StateStore>(
         }
     }
 
-    // 2. Overlay live key-scope data stored directly in `store` under `ns:<ns><scope><key>`.
+    // 2. Overlay post-seal deletion tombstones (`ns_del:`) and live key-scope
+    //    data (`ns:`) stored directly in `store`.
     let version = store.version();
     if let Some(data_table) = cfg.data_table {
+        let tomb_lo = ns_data_tombstone_prefix(namespace_id);
+        let mut tomb_hi_buf = Vec::new();
+        let tomb_hi_bound = if PrefixKey::exclusive_upper_bound(&tomb_lo, &mut tomb_hi_buf) {
+            Bound::Excluded(tomb_hi_buf.as_slice())
+        } else {
+            Bound::Unbounded
+        };
+        let _ = version.range(
+            data_table,
+            KeyRange::new(Bound::Included(tomb_lo.as_slice()), tomb_hi_bound),
+            usize::MAX,
+            &mut |k, _| {
+                if let Some((kns, key_scope, user_key)) = decode_ns_data_tombstone_key(k)
+                    && kns == namespace_id
+                {
+                    data_map.remove(&(key_scope, data_table, user_key.to_vec()));
+                }
+            },
+        )?;
+
         let lo = ns_data_prefix(namespace_id);
         let mut hi_buf = Vec::new();
         let hi_bound = if PrefixKey::exclusive_upper_bound(&lo, &mut hi_buf) {
@@ -733,7 +796,8 @@ pub fn export_namespace_snapshot<S: StateStore>(
     }
 
     // 3. Collect secondary index entries (`idx:<ns><suffix>`) from `store` and
-    //    optional `PrefixMemTable` layers.
+    //    optional `PrefixMemTable` layers (applying memtable tombstones in
+    //    oldest-to-newest order so newer memtable deletions remove older store rows).
     if let Some(index_table) = cfg.index_table {
         let idx_lo = ns_index_prefix(namespace_id);
         let mut idx_hi_buf = Vec::new();
@@ -753,18 +817,8 @@ pub fn export_namespace_snapshot<S: StateStore>(
             },
         )?;
 
-        if !cfg.index_memtables.is_empty() {
-            let mut scan = PrefixScan::new();
-            for &mem in cfg.index_memtables {
-                scan.push_memtable(mem);
-            }
-            let mut scratch = PrefixScratch::new();
-            let mut cursor = scan.cursor(index_table, PrefixKey::new(&idx_lo), &mut scratch)?;
-            while let Some((k, v)) = cursor.next_entry()? {
-                if decode_ns_index_key(k).is_some_and(|(kns, _)| kns == namespace_id) {
-                    index_map.insert((index_table, k.to_vec()), v.to_vec());
-                }
-            }
+        for &mem in cfg.index_memtables.iter().rev() {
+            mem.overlay_index_prefix(index_table, &idx_lo, &mut index_map);
         }
     }
     drop(version);
@@ -1083,10 +1137,18 @@ pub fn import_namespace_snapshot<S: StateStore>(
                     ..
                 } => {
                     let full_key = encode_ns_data_key(namespace_id, *key_scope, key);
+                    let tomb_key = encode_ns_data_tombstone_key(namespace_id, *key_scope, key);
                     match *op {
-                        Op::Put => writer.put(*table, &full_key, value),
-                        Op::Delete => writer.delete(*table, &full_key),
+                        Op::Put => {
+                            writer.delete(*table, &tomb_key);
+                            writer.put(*table, &full_key, value);
+                        }
+                        Op::Delete => {
+                            writer.delete(*table, &full_key);
+                            writer.put(*table, &tomb_key, &[]);
+                        }
                         Op::Add => {
+                            writer.delete(*table, &tomb_key);
                             if !value.is_empty() && value.len().is_multiple_of(16) {
                                 let (chunks, _) = value.as_chunks::<16>();
                                 let lanes: Vec<i128> =
@@ -1166,6 +1228,10 @@ pub fn import_namespace_snapshot<S: StateStore>(
                     )
                     .into());
                 };
+                writer.delete(
+                    *table,
+                    &encode_ns_data_tombstone_key(namespace_id, *key_scope, key),
+                );
                 writer.put(
                     *table,
                     &encode_ns_data_key(namespace_id, *key_scope, key),
@@ -1186,6 +1252,11 @@ pub fn import_namespace_snapshot<S: StateStore>(
                     .into());
                 };
                 writer.delete(*table, &encode_ns_data_key(namespace_id, *key_scope, key));
+                writer.put(
+                    *table,
+                    &encode_ns_data_tombstone_key(namespace_id, *key_scope, key),
+                    &[],
+                );
                 target_store.publish();
             }
             WalDeltaOp::PutIndex { table, key, value } => {
@@ -1390,6 +1461,9 @@ impl DroppedNamespaces {
         if let Some((ns, _, _)) = decode_ns_data_key(user_key) {
             return self.is_dropped(ns);
         }
+        if let Some((ns, _, _)) = decode_ns_data_tombstone_key(user_key) {
+            return self.is_dropped(ns);
+        }
         if let Some((ns, _)) = decode_ns_index_key(user_key) {
             return self.is_dropped(ns);
         }
@@ -1418,6 +1492,7 @@ impl DroppedNamespaces {
         let su = &start[2..];
         let eu = &end[2..];
         self.user_range_within_dropped(su, eu, NS_DATA_PREFIX)
+            || self.user_range_within_dropped(su, eu, NS_DATA_TOMBSTONE_PREFIX)
             || self.user_range_within_dropped(su, eu, IDX_KEY_PREFIX)
             || self.user_range_within_dropped(su, eu, IDEM_KEY_PREFIX)
     }
@@ -1522,6 +1597,10 @@ pub fn drop_namespace<S: StateStore>(
             if PrefixKey::exclusive_upper_bound(&lo, &mut hi_buf) {
                 writer.delete_range(dt, &lo, &hi_buf);
                 data_ranges_deleted += 1;
+            }
+            let tomb_lo = ns_data_tombstone_prefix(namespace_id);
+            if PrefixKey::exclusive_upper_bound(&tomb_lo, &mut hi_buf) {
+                writer.delete_range(dt, &tomb_lo, &hi_buf);
             }
         }
         if let Some(it) = index_table {

@@ -79,10 +79,10 @@ pub use ns_migration::{
     SealedNamespaceCompactionReport, SealedReclaimReport, WalDeltaEntry, WalDeltaOp,
     compact_dropping_namespaces, compact_sealed_runs_dropping_namespaces, compute_snapshot_digest,
     decode_ns_data_key, decode_ns_index_key, decode_ns_internal_key, drop_namespace,
-    encode_ns_data_key, encode_ns_index_key, encode_ns_internal_key, export_namespace_snapshot,
-    export_namespace_snapshot_stream, import_namespace_snapshot, ns_data_prefix,
-    ns_data_scope_prefix, ns_index_prefix, reclaim_dropped_sealed_runs, seal_namespace_key_scopes,
-    verify_namespace_snapshot,
+    encode_ns_data_key, encode_ns_data_tombstone_key, encode_ns_index_key, encode_ns_internal_key,
+    export_namespace_snapshot, export_namespace_snapshot_stream, import_namespace_snapshot,
+    ns_data_prefix, ns_data_scope_prefix, ns_index_prefix, reclaim_dropped_sealed_runs,
+    seal_namespace_key_scopes, verify_namespace_snapshot,
 };
 pub use prefix_index::{
     DecryptingBlocks, IDX_KEY_PREFIX, PrefixCursor, PrefixKey, PrefixMemEntry, PrefixMemTable,
