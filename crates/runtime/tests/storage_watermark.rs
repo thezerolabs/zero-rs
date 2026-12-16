@@ -566,3 +566,122 @@ fn filesystem_watermark_derivation_and_missing_source_config_refusal() {
     rt.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn runtime_file_blob_store_uploads_fill_past_90_pct_refuse_with_overloaded_before_enospc_and_store_keeps_running()
+ {
+    const TOTAL_BYTES: u64 = 4 << 20; // 4 MiB simulated disk quota
+    const BLOB_BYTES: usize = 128 << 10; // 128 KiB per upload
+    const SEGMENT_BYTES: u64 = 128 << 10;
+
+    let clock = SimClock::new(1_700_000_000_000_000_000);
+    let disk = SimDisk::new(0x0350_0001, clock);
+    disk.set_faults(Faults {
+        latency: (0, 0),
+        ..Faults::default()
+    });
+    disk.set_room(Some(TOTAL_BYTES));
+
+    let blob_store = FileBlobStore::new(disk.dir("blobs")).expect("open FileBlobStore");
+    let mut storage = DirStorage::new(disk.dir("data"));
+    storage.segment_size = SEGMENT_BYTES;
+    storage.keep_snapshots = 2;
+
+    let rt = Runtime::builder(Ledger)
+        .partitions(1)
+        .storage(storage)
+        .blobs(blob_store)
+        .configure(|c| {
+            c.snapshot_every = 8;
+            c.scrub_rate = 0;
+        })
+        .storage_watermark(
+            RuntimeWatermarkConfig::new()
+                .with_total_bytes(TOTAL_BYTES)
+                .with_poll_interval(Duration::from_millis(5)),
+        )
+        .disk_usage_source(Arc::new(SimDiskUsage::new(disk.clone(), TOTAL_BYTES)))
+        .start()
+        .expect("start runtime with FileBlobStore and storage watermark");
+
+    let handle = rt.handle();
+    assert!(matches!(
+        handle.command("acct-blob", Command::Deposit(42)).wait(),
+        Outcome::Accepted {
+            reply: Balance(42),
+            ..
+        }
+    ));
+
+    // Fill the simulated disk past the 90% shedding threshold purely via product
+    // `Handle::store_blob` (`FileBlobStore`) uploads — with zero artificial ballast.
+    let mut uploaded = Vec::new();
+    let mut shed_refusal = None;
+    for idx in 0..40u32 {
+        let mut body = vec![0xa5u8; BLOB_BYTES];
+        body[..4].copy_from_slice(&idx.to_be_bytes());
+        match handle.store_blob(Bytes::from(body.clone())).wait() {
+            Ok(blob_ref) => {
+                uploaded.push((blob_ref, body));
+                if usage_percent(disk.used(), TOTAL_BYTES) >= 90 {
+                    // Let `zr-watch` observe the post-upload disk usage >= 90%.
+                    wait_for("zr-watch enters 90% Shed after blob uploads", || {
+                        rt.health()
+                            .storage_watermark
+                            .is_some_and(|wm| wm.level == StorageWatermarkLevel::Shed)
+                    });
+                }
+            }
+            Err(refusal) => {
+                shed_refusal = Some(refusal);
+                break;
+            }
+        }
+    }
+
+    let refusal = shed_refusal.expect("uploads past 90% must be refused before ENOSPC");
+    assert_eq!(refusal.code, RefusalCode::Overloaded);
+    assert!(
+        refusal.detail.contains("shedding watermark"),
+        "expected shedding watermark refusal, got {:?}",
+        refusal.detail
+    );
+    assert!(
+        !uploaded.is_empty(),
+        "must accept uploads below 90% before shedding"
+    );
+    assert!(
+        disk.used() < TOTAL_BYTES,
+        "uploads must shed before exhausting disk room ({} / {})",
+        disk.used(),
+        TOTAL_BYTES
+    );
+
+    // Neither the runtime nor FileBlobStore has stopped (`ENOSPC` was prevented);
+    // every previously stored blob and partition state remains readable.
+    let health = rt.health();
+    assert!(
+        health.stopped.is_empty(),
+        "no partition may stop: {health:?}"
+    );
+    assert!(
+        health.blob_workers.is_empty(),
+        "FileBlobStore workers must keep running without error: {health:?}"
+    );
+    for (blob_ref, expected) in &uploaded {
+        let got = handle
+            .load_blob(*blob_ref)
+            .wait()
+            .expect("earlier FileBlobStore upload remains readable while shedding");
+        assert_eq!(got.as_ref(), expected.as_slice());
+    }
+    assert!(matches!(
+        handle.query("acct-blob", Query::Balance).wait(),
+        Outcome::Answer {
+            answer: Answer(42),
+            ..
+        }
+    ));
+
+    rt.shutdown();
+}

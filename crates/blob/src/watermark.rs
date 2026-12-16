@@ -7,6 +7,12 @@
 //! critical blobs intact. Once utilization reaches the `90%` shedding
 //! watermark, [`WatermarkedBlobStore`] sheds non-critical blob writes with
 //! [`BlobWatermarkError::Shed`] while keeping critical pinned blob writes alive.
+//!
+//! [`EvictableBlobCache`] plugs directly into `zero-rs-runtime`'s
+//! `Builder::blob_cache_evictor` alongside `FileBlobStore` upload shedding;
+//! [`WatermarkedBlobStore`] is a standalone wrapper around
+//! [`ContentAddressedBlobStore`] for embedders using [`crate::off_wal`]
+//! outside `Runtime`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
