@@ -38,8 +38,9 @@ use zr_state::ns_migration::{
     DropNamespaceReport, DroppedNamespaces, NamespaceExportConfig, NamespaceImportReport,
     NamespaceMigrationError, NamespaceSnapshot, NamespaceSnapshotHeader, SealedReclaimReport,
     WalDeltaEntry, WalDeltaOp, decode_ns_index_key, drop_namespace, encode_ns_data_key,
-    encode_ns_index_key, export_namespace_snapshot, import_namespace_snapshot, ns_index_prefix,
-    reclaim_dropped_sealed_runs, seal_namespace_key_scopes,
+    encode_ns_data_tombstone_key, encode_ns_index_key, export_namespace_snapshot,
+    import_namespace_snapshot, ns_index_prefix, reclaim_dropped_sealed_runs,
+    seal_namespace_key_scopes,
 };
 use zr_state::prefix_index::PrefixKey;
 use zr_state::sealed_block::{
@@ -435,9 +436,11 @@ impl<S: StateStore> NamespacePartition<S> {
         let lsn = self.alloc_lsn();
         let hlc_ts = self.hlc.tick(now_ms.saturating_mul(1_000));
         let full_key = encode_ns_data_key(namespace_id, key_scope, key);
+        let tomb_key = encode_ns_data_tombstone_key(namespace_id, key_scope, key);
         let Some(writer) = self.store.record(Lsn(lsn)) else {
             return Err(StoreError::Invalid("state store refused put_data record".into()).into());
         };
+        writer.delete(self.config.data_table, &tomb_key);
         writer.put(self.config.data_table, &full_key, value);
         self.store.publish();
 
@@ -507,12 +510,14 @@ impl<S: StateStore> NamespacePartition<S> {
         let lsn = self.alloc_lsn();
         let hlc_ts = self.hlc.tick(now_ms.saturating_mul(1_000));
         let full_key = encode_ns_data_key(namespace_id, key_scope, key);
+        let tomb_key = encode_ns_data_tombstone_key(namespace_id, key_scope, key);
         let Some(writer) = self.store.record(Lsn(lsn)) else {
             return Err(
                 StoreError::Invalid("state store refused delete_data record".into()).into(),
             );
         };
         writer.delete(self.config.data_table, &full_key);
+        writer.put(self.config.data_table, &tomb_key, &[]);
         self.store.publish();
 
         if let Some(key_32) = idempotency_key {
@@ -2029,6 +2034,138 @@ mod tests {
                 .get(store_ref, ns, k_spilled, 2_600)
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn export_and_repeated_migration_omit_keys_deleted_after_sealing() {
+        use zr_state::prefix_index::PrefixMemTable;
+
+        let sealer = TestSealer;
+        let settings = Settings {
+            block_size: 4096,
+            tables: vec![TableSettings::records(DATA_TABLE.0)],
+            ..Settings::default()
+        };
+        let ns = NamespaceId::new(343);
+        let scope = KeyScopeId::new(5);
+
+        // 1. Direct `put -> seal -> delete -> export`: deleted key yields zero chunks.
+        let mut p1 = make_partition(1);
+        p1.put_data(ns, scope, b"keep", b"v-keep", None, b"", 1_000)
+            .unwrap();
+        p1.put_data(ns, scope, b"deleted", b"v-gone", None, b"", 1_010)
+            .unwrap();
+        p1.put_index(ns, b"email:gone", b"deleted", None, b"", 1_015)
+            .unwrap();
+        p1.put_index(ns, b"email:keep", b"keep", None, b"", 1_016)
+            .unwrap();
+        let sealed_names = p1
+            .seal_namespace_runs(ns, &settings, &sealer, None, 1)
+            .unwrap();
+        assert_eq!(sealed_names.len(), 1);
+
+        p1.delete_data(ns, scope, b"deleted", None, b"", 1_020)
+            .unwrap();
+        assert_eq!(p1.get_data(ns, scope, b"deleted").unwrap(), None);
+
+        let snap = p1.export_namespace(ns, 1_030, Some(&sealer)).unwrap();
+        let exported_keys: Vec<(&[u8], &[u8])> = snap
+            .chunks
+            .iter()
+            .filter_map(|c| match c {
+                NamespaceSnapshotChunk::KeyScopeData { key, value, .. } => {
+                    Some((key.as_slice(), value.as_slice()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(exported_keys, vec![(&b"keep"[..], &b"v-keep"[..])]);
+
+        // Also verify `index_memtables` Delete overlay removes an older store index row.
+        let mut mem_idx = PrefixMemTable::new();
+        mem_idx.delete(IDX_TABLE, &encode_ns_index_key(ns, b"email:gone"));
+        let (store_ref, timers_ref, idem_ref) = p1.parts_mut();
+        let mem_snap = export_namespace_snapshot(
+            ns,
+            store_ref,
+            timers_ref,
+            idem_ref,
+            &NamespaceExportConfig {
+                data_table: Some(DATA_TABLE),
+                index_table: Some(IDX_TABLE),
+                sealed_runs: &[],
+                sealer: Some(&sealer),
+                index_memtables: &[&mem_idx],
+                now_ms: 1_040,
+                cutover_lsn: 100,
+                hlc_ts: zr_base::HlcTimestamp::new(1_040_000, 0, 1),
+            },
+        )
+        .unwrap();
+        let idx_keys: Vec<&[u8]> = mem_snap
+            .chunks
+            .iter()
+            .filter_map(|c| match c {
+                NamespaceSnapshotChunk::SecondaryIndexEntry { key, .. } => Some(key.as_slice()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            idx_keys,
+            vec![encode_ns_index_key(ns, b"email:keep").as_slice()]
+        );
+
+        // 2. `migrate_namespace` with target sealing, delete on target, and a second migration.
+        let mut src = make_partition(10);
+        let mut mid = make_partition(20);
+        let mut dst = make_partition(30);
+        src.put_data(ns, scope, b"k-keep", b"val-keep", None, b"", 2_000)
+            .unwrap();
+        src.put_data(ns, scope, b"k-erase", b"val-erase", None, b"", 2_010)
+            .unwrap();
+
+        let opts1 = NamespaceMigrationOptions {
+            target_hint: Some("mid".into()),
+            now_ms: 2_100,
+            source_sealer: Some(&sealer),
+            source_dir: None,
+            target_sealer: Some(&sealer),
+            target_seal_settings: Some(&settings),
+            target_dir: None,
+            target_run_boundary: 1,
+        };
+        let rep1 = migrate_namespace(&mut src, &mut mid, ns, &opts1).unwrap();
+        assert_eq!(rep1.target_sealed_runs.len(), 1);
+        assert_eq!(
+            mid.get_data(ns, scope, b"k-erase").unwrap().as_deref(),
+            Some(b"val-erase".as_slice())
+        );
+
+        // Delete `k-erase` on `mid` after `mid` sealed its imported runs, then migrate `mid -> dst`.
+        mid.delete_data(ns, scope, b"k-erase", None, b"", 2_200)
+            .unwrap();
+        assert_eq!(mid.get_data(ns, scope, b"k-erase").unwrap(), None);
+
+        let opts2 = NamespaceMigrationOptions {
+            target_hint: Some("dst".into()),
+            now_ms: 2_300,
+            source_sealer: Some(&sealer),
+            source_dir: None,
+            target_sealer: Some(&sealer),
+            target_seal_settings: Some(&settings),
+            target_dir: None,
+            target_run_boundary: 2,
+        };
+        let _rep2 = migrate_namespace(&mut mid, &mut dst, ns, &opts2).unwrap();
+        assert_eq!(
+            dst.get_data(ns, scope, b"k-erase").unwrap(),
+            None,
+            "key deleted after target sealing must not reappear on subsequent migration"
+        );
+        assert_eq!(
+            dst.get_data(ns, scope, b"k-keep").unwrap().as_deref(),
+            Some(b"val-keep".as_slice())
         );
     }
 }

@@ -9,7 +9,7 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Metric | Count |
 |---|---:|
 | Published crates | 32 |
-| Externally visible public items | 3068 |
+| Externally visible public items | 3069 |
 | Public `enum` types | 376 |
 | Public `struct` types with public fields | 638 |
 | Decisions — `non_exhaustive` (enums & public-field structs) | 162 |
@@ -2005,7 +2005,7 @@ Source root: `protocols/smtp/src/lib.rs` (6 public items).
 
 ## `zero-rs-state`
 
-Source root: `crates/state/src/lib.rs` (555 public items).
+Source root: `crates/state/src/lib.rs` (556 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -2212,6 +2212,7 @@ Source root: `crates/state/src/lib.rs` (555 public items).
 | `encode_idem_exp_key` | fn | — | function |
 | `encode_idem_key` | fn | — | function |
 | `encode_ns_data_key` | fn | — | function |
+| `encode_ns_data_tombstone_key` | fn | — | function |
 | `encode_ns_index_key` | fn | — | function |
 | `encode_ns_internal_key` | fn | — | function |
 | `encode_timer_id_key` | fn | — | function |
