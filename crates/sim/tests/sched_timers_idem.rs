@@ -1471,6 +1471,11 @@ fn runtime_50k_timer_storm_real_clock_oltp_p99_and_seeded_crash_sweep() {
     let rt = Runtime::builder(RtStormApp(RT_STORM_TIMERS))
         .partitions(1)
         .storage(DirStorage::new(rt_disk.dir("rt-storm")))
+        .disk_timer_wheel(TimerWheelConfig {
+            table: TIMER_TABLE_ID,
+            prefetch_window_ms: 60_000,
+            max_prefetch_entries: 4_096,
+        })
         .configure(|c| {
             c.engine.max_timers = RT_STORM_TIMERS + 4_096;
         })

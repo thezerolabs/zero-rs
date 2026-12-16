@@ -103,6 +103,7 @@ pub struct Builder<A: App, H: Hooks<A> = ()> {
     blob_cache_evictors: Vec<Arc<dyn zr_blob::BlobCacheEvictor>>,
     erase_key_store: Option<Arc<dyn EraseKeyStore>>,
     wal_archive_callback: Option<crate::storage::WalArchiveCallbackMaker>,
+    disk_timer_wheel: Option<zr_state::TimerWheelConfig>,
     group: Option<GroupSetup<H>>,
 }
 
@@ -218,6 +219,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             blob_cache_evictors: self.blob_cache_evictors,
             erase_key_store: self.erase_key_store,
             wal_archive_callback: self.wal_archive_callback,
+            disk_timer_wheel: self.disk_timer_wheel,
             group: self.group.map(|g| GroupSetup {
                 cfg: g.cfg,
                 links: g.links,
@@ -421,6 +423,16 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         self
     }
 
+    /// Backs every partition's durable timers with a `zr-state`
+    /// [`zr_state::DiskTimerWheel`], keeping only timers within
+    /// `config.prefetch_window_ms` (default `60_000` ms = 60 seconds, bounded
+    /// by `config.max_prefetch_entries`) hot in RAM while spilling long-horizon
+    /// timers to disk.
+    pub fn disk_timer_wheel(mut self, config: zr_state::TimerWheelConfig) -> Self {
+        self.disk_timer_wheel = Some(config);
+        self
+    }
+
     /// Opens every partition, replays what has to be replayed, and starts
     /// the threads.
     pub fn start(self) -> Result<Runtime<A>, RuntimeError> {
@@ -450,6 +462,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             blob_cache_evictors,
             erase_key_store,
             wal_archive_callback,
+            disk_timer_wheel,
             group,
         } = self;
         let bad = |why: &str| Err(RuntimeError::Config(why.to_string()));
@@ -652,6 +665,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 .set_wal_archive_callback(make)
                 .map_err(RuntimeError::Config)?;
         }
+        let aux_root_dir = storage.root_dir();
         let storage_root_path = storage.filesystem_path().map(Path::to_path_buf);
         let storage_watermark = build_runtime_watermark(
             &cfg,
@@ -703,6 +717,8 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 storage_root_path,
                 fleet_block,
                 fleet_hints_dir,
+                disk_timer_wheel,
+                aux_root_dir,
             })?;
             let watch = crate::watch::spawn(
                 &runtime
@@ -845,6 +861,14 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 let bell = cfg.bell;
                 let huge_pages = cfg.huge_pages;
                 let mut moved_storage = storage;
+                let timer_factory_for_part = disk_timer_wheel.map(|tw_cfg| {
+                    build_timer_store_factory(
+                        aux_root_dir.clone(),
+                        clock.clone(),
+                        partition,
+                        tw_cfg,
+                    )
+                });
                 let handle = lease
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -871,6 +895,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                                 disk_for_part.as_ref(),
                                 observer_for_part,
                                 observer_decryptor_for_part,
+                                timer_factory_for_part,
                             )?;
                             let touch_note = touch_local(before, huge_pages);
                             Ok((engine, rx, meta, touch_note))
@@ -963,6 +988,14 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                     disk_ctx.as_ref(),
                     observer.clone(),
                     observer_decryptor.clone(),
+                    disk_timer_wheel.map(|tw_cfg| {
+                        build_timer_store_factory(
+                            aux_root_dir.clone(),
+                            clock.clone(),
+                            partition,
+                            tw_cfg,
+                        )
+                    }),
                 )?;
                 unspawned.push((engine, rx));
                 (meta, None)
@@ -1141,22 +1174,37 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                     // The copy that snapshots are taken from starts from what is
                     // on disk, never from the live partition: a copy of the live
                     // partition would claim a snapshot that does not exist.
+                    let standby_timer_factory = disk_timer_wheel.map(|tw_cfg| {
+                        build_timer_store_factory(
+                            aux_root_dir.clone(),
+                            clock.clone(),
+                            partition,
+                            tw_cfg,
+                        )
+                    });
                     let mut core = match &snapshot {
-                        Some((lsn, bytes)) => Core::restore(
+                        Some((lsn, bytes)) => Core::restore_with_timer_factory(
                             app.clone(),
                             partition,
                             cfg.engine.idem_entries,
                             cfg.engine.idem_bytes,
                             *lsn,
                             bytes,
+                            standby_timer_factory,
                         )
                         .map_err(failed)?,
-                        None => Core::new(
-                            app.clone(),
-                            partition,
-                            cfg.engine.idem_entries,
-                            cfg.engine.idem_bytes,
-                        ),
+                        None => {
+                            let mut c = Core::new(
+                                app.clone(),
+                                partition,
+                                cfg.engine.idem_entries,
+                                cfg.engine.idem_bytes,
+                            );
+                            if let Some(factory) = standby_timer_factory {
+                                let _ = c.set_disk_timer_wheel_factory(factory);
+                            }
+                            c
+                        }
                     };
                     core.set_partition_rule(rule);
                     core.set_idem_legacy_max_records(
@@ -1411,6 +1459,8 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             storage_watermark,
             erase_key_store,
             observer_decryptor,
+            disk_timer_wheel,
+            aux_root_dir,
             cfg,
             system: Arc::new(SystemShared::new(0)),
         });
@@ -1806,6 +1856,63 @@ fn peek_partition_log_floor(
         .map_or(Lsn::ZERO, |(lsn, _)| lsn)
 }
 
+pub(crate) fn build_timer_store_factory(
+    root_dir: Option<Arc<dyn Dir>>,
+    clock: Arc<dyn Clock>,
+    partition: PartitionId,
+    config: zr_state::TimerWheelConfig,
+) -> zr_engine::TimerStoreFactory {
+    static NEXT_AUX_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    Arc::new(move || {
+        let spec = zr_state::timer_table_spec(config.table);
+        let Some(ref root) = root_dir else {
+            return Ok((
+                Box::new(zr_state::MemStore::new(&[spec])) as Box<dyn zr_core::StateStore>,
+                config,
+            ));
+        };
+        let seq = NEXT_AUX_SEQ.fetch_add(1, Ordering::Relaxed);
+        let aux_root = root.subdir("aux").map_err(StoreError::Io)?;
+        let part_dir = aux_root
+            .subdir(&format!("p{partition:04}-timers-{seq}"))
+            .map_err(StoreError::Io)?;
+        if let Ok(existing) = part_dir.list() {
+            for name in existing {
+                let _ = part_dir.remove(&name);
+            }
+        }
+        let dev_dir = aux_root.subdir("dev").map_err(StoreError::Io)?;
+        let tables = [spec];
+        let settings = zr_state::disk::settings_for_tables(
+            &tables,
+            zr_state::Settings {
+                block_size: 16 * 1024,
+                table_bytes: 2 << 20,
+                snapshot_every: u64::MAX / 2,
+                tier_ratio: 6,
+                ..zr_state::Settings::default()
+            },
+        );
+        let dcfg = zr_state::DiskStoreConfig {
+            settings,
+            stated_device_rate: Some(4_000_000_000),
+            device_measure: zr_state::merge::DeviceMeasureMode::Never,
+            block_cache_bytes: Some(8 << 20),
+            cache_account_bytes: 8 << 20,
+            cache_shards: 8,
+            log_reserve_bytes: 0,
+            read_back_through_cache: true,
+            run_merges_in_step: true,
+            ..zr_state::DiskStoreConfig::default()
+        };
+        let wall_ms = clock.now() / 1_000_000;
+        let store =
+            zr_state::DiskStore::open(part_dir, dev_dir, &tables, dcfg, clock.clone(), wall_ms)
+                .map_err(|e| StoreError::Invalid(e.to_string()))?;
+        Ok((Box::new(store) as Box<dyn zr_core::StateStore>, config))
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open_partition_state<A: App, H: Hooks<A>>(
     storage: &mut dyn Storage,
@@ -1819,6 +1926,7 @@ fn open_partition_state<A: App, H: Hooks<A>>(
     disk_ctx: Option<&DiskOpenCtx>,
     observer: Option<Arc<dyn WalObserver>>,
     observer_decryptor: Option<Arc<dyn crate::PayloadDecryptor>>,
+    timer_factory: Option<zr_engine::TimerStoreFactory>,
 ) -> Result<OpenedPart<A, H>, RuntimeError> {
     let failed = |error| RuntimeError::Partition { partition, error };
     let log_floor = peek_partition_log_floor(storage, partition, engine_cfg.durability, disk_ctx);
@@ -1902,22 +2010,27 @@ fn open_partition_state<A: App, H: Hooks<A>>(
                     "disk checkpoint at {cp_lsn} is missing kernel state"
                 ))));
             }
-            Core::restore(
+            Core::restore_with_timer_factory(
                 app.clone(),
                 partition,
                 engine_cfg.idem_entries,
                 engine_cfg.idem_bytes,
                 cp_lsn,
                 small,
+                timer_factory.clone(),
             )
             .map_err(failed)?
         } else {
-            Core::new(
+            let mut c = Core::new(
                 app.clone(),
                 partition,
                 engine_cfg.idem_entries,
                 engine_cfg.idem_bytes,
-            )
+            );
+            if let Some(ref factory) = timer_factory {
+                let _ = c.set_disk_timer_wheel_factory(Arc::clone(factory));
+            }
+            c
         };
         let legacy_max = engine_cfg.effective_idem_legacy_max_records();
         standby_core.set_partition_rule(engine_cfg.partition_rule);
@@ -1978,22 +2091,27 @@ fn open_partition_state<A: App, H: Hooks<A>>(
                     "application does not support kernel snapshots".to_string(),
                 )));
             }
-            Core::restore(
+            Core::restore_with_timer_factory(
                 app,
                 partition,
                 engine_cfg.idem_entries,
                 engine_cfg.idem_bytes,
                 standby_core.applied(),
                 &small_buf,
+                timer_factory,
             )
             .map_err(failed)?
         } else {
-            Core::new(
+            let mut c = Core::new(
                 app,
                 partition,
                 engine_cfg.idem_entries,
                 engine_cfg.idem_bytes,
-            )
+            );
+            if let Some(factory) = timer_factory {
+                let _ = c.set_disk_timer_wheel_factory(factory);
+            }
+            c
         };
         engine_core.set_idem_legacy_max_records(legacy_max);
         let damage = kept.map(|damage| damage.damage().clone());
@@ -2061,15 +2179,51 @@ fn open_partition_state<A: App, H: Hooks<A>>(
             )
         })
         .filter(|(dir, _)| dir.exists());
-    let mut engine: Engine<A, Stamped<A>, H> = Engine::open_with_pending_dir(
-        app,
-        partition_hooks,
-        log,
-        snapshot.as_ref().map(|(lsn, bytes)| (*lsn, &bytes[..])),
-        engine_cfg,
-        pending_dir,
-    )
-    .map_err(failed)?;
+    let mut engine: Engine<A, Stamped<A>, H> = if let Some(factory) = timer_factory {
+        let mut core = match snapshot.as_ref() {
+            Some((lsn, bytes)) => Core::restore_with_timer_factory(
+                app,
+                partition,
+                engine_cfg.idem_entries,
+                engine_cfg.idem_bytes,
+                *lsn,
+                bytes,
+                Some(factory),
+            )
+            .map_err(failed)?,
+            None => {
+                let mut c = Core::new(
+                    app,
+                    partition,
+                    engine_cfg.idem_entries,
+                    engine_cfg.idem_bytes,
+                );
+                let _ = c.set_disk_timer_wheel_factory(factory);
+                c
+            }
+        };
+        core.set_partition_rule(engine_cfg.partition_rule);
+        core.set_idem_legacy_max_records(engine_cfg.effective_idem_legacy_max_records());
+        if let Some((dir, spill_threshold_bytes)) = pending_dir {
+            if snapshot.is_some() && dir.exists() {
+                core.load_pending_erasures(&dir, spill_threshold_bytes)
+                    .map_err(failed)?;
+            } else if dir.exists() {
+                core.set_pending_dir(dir, spill_threshold_bytes);
+            }
+        }
+        Engine::from_core(core, partition_hooks, log, engine_cfg).map_err(failed)?
+    } else {
+        Engine::open_with_pending_dir(
+            app,
+            partition_hooks,
+            log,
+            snapshot.as_ref().map(|(lsn, bytes)| (*lsn, &bytes[..])),
+            engine_cfg,
+            pending_dir,
+        )
+        .map_err(failed)?
+    };
     engine.set_time(swept);
     if observer_decryptor.is_some() {
         engine.set_observer_decryptor(observer_decryptor);
@@ -2173,6 +2327,7 @@ impl<A: App> Runtime<A> {
             blob_cache_evictors: Vec::new(),
             erase_key_store: None,
             wal_archive_callback: None,
+            disk_timer_wheel: None,
             group: None,
         }
     }

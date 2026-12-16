@@ -4814,6 +4814,7 @@ pub(crate) struct StandbyStart<A: App> {
     keep: usize,
     open: OpenReader,
     point: ReadPoint,
+    timer_factory: Option<zr_engine::TimerStoreFactory>,
 }
 
 impl<A: App> StandbyStart<A> {
@@ -4866,6 +4867,9 @@ impl<A: App> StandbyStart<A> {
             c.set_partition_rule(self.partition_rule);
             c.set_idem_legacy_max_records(self.idem_legacy_max_records);
             c.set_stop_on_erased_fact(self.stop_on_erased_fact);
+            if let Some(ref factory) = self.timer_factory {
+                let _ = c.set_disk_timer_wheel_factory(Arc::clone(factory));
+            }
             c
         };
         let can_recover_from_peer = self.point.first() > Lsn(1);
@@ -4873,13 +4877,14 @@ impl<A: App> StandbyStart<A> {
             Some((lsn, bytes)) => {
                 let restored = match current {
                     Some(standby) => standby.restore_core(lsn, &bytes),
-                    None => Core::restore(
+                    None => Core::restore_with_timer_factory(
                         self.app.clone(),
                         self.partition,
                         self.idem_entries,
                         self.idem_bytes,
                         lsn,
                         &bytes,
+                        self.timer_factory.clone(),
                     ),
                 };
                 match restored {
@@ -6977,6 +6982,13 @@ pub trait MemberStepSink {
     #[inline]
     fn on_sends_flushed(&mut self, _sent: u64, _unsent: u64) {}
 
+    /// Optional monotonic clock sample in microseconds used to enforce
+    /// [`EngineConfig::timer_budget`] on a replicated primary.
+    #[inline]
+    fn timer_clock_us(&self) -> Option<u64> {
+        None
+    }
+
     /// Called on `Output::Installed { lsn }`.
     #[inline]
     fn on_installed(&mut self, _lsn: Lsn) {}
@@ -7282,9 +7294,29 @@ impl DriverState {
             placement_read_ready: None,
             placement_read_failed: None,
         };
-        member.after(replica, out, &mut |first, recs| {
-            sink.on_written(first, recs);
-        });
+        if sink.timer_clock_us().is_some() {
+            let clock_sink = &*sink;
+            let mut on_written = Vec::new();
+            member.after_with_timer_clock(
+                replica,
+                out,
+                &mut |first, recs| {
+                    let mut copy = Records::new();
+                    for rec in recs.iter() {
+                        copy.push(rec);
+                    }
+                    on_written.push((first, copy));
+                },
+                || clock_sink.timer_clock_us().unwrap_or(0),
+            );
+            for (first, recs) in &on_written {
+                sink.on_written(*first, recs);
+            }
+        } else {
+            member.after(replica, out, &mut |first, recs| {
+                sink.on_written(first, recs);
+            });
+        }
         // The version each peer's link speaks, read once a round, at its
         // first message: each message is encoded at its link's version.
         let mut versions = [0u16; MAX_REPLICAS as usize];
@@ -7856,6 +7888,11 @@ struct PartStepSink<'a, A: App> {
 }
 
 impl<A: App> MemberStepSink for PartStepSink<'_, A> {
+    #[inline]
+    fn timer_clock_us(&self) -> Option<u64> {
+        Some(self.shared.clock.now() / 1_000)
+    }
+
     #[inline]
     fn wants_blob_sync(&self) -> bool {
         self.shared
@@ -10817,14 +10854,24 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     return;
                 }
                 let cfg = &self.shared.cfg.engine;
-                Core::new(
+                let mut c = Core::new(
                     self.shared.app.clone(),
                     self.id,
                     cfg.idem_entries,
                     cfg.idem_bytes,
                 )
                 .with_partition_rule(self.shared.placement.rule())
-                .with_idem_legacy_max_records(cfg.effective_idem_legacy_max_records())
+                .with_idem_legacy_max_records(cfg.effective_idem_legacy_max_records());
+                if let Some(tw_cfg) = self.shared.disk_timer_wheel {
+                    let factory = crate::runtime::build_timer_store_factory(
+                        self.shared.aux_root_dir.clone(),
+                        self.shared.clock.clone(),
+                        self.id,
+                        tw_cfg,
+                    );
+                    let _ = c.set_disk_timer_wheel_factory(factory);
+                }
+                c
             }
             CopyOutcome::Failed(why) => {
                 panic!("the engine could not be built from its standby: {why}");
@@ -11642,6 +11689,10 @@ pub(crate) struct Start<'a, A: App, H: Hooks<A>> {
     pub(crate) fleet_block: Option<FleetBlock>,
     /// Root directory handle used to load and flush `fleet.hints` when formatted.
     pub(crate) fleet_hints_dir: Option<Arc<dyn Dir>>,
+    /// Optional disk-backed durable timer wheel configuration.
+    pub(crate) disk_timer_wheel: Option<zr_state::TimerWheelConfig>,
+    /// Root directory handle for auxiliary spill stores.
+    pub(crate) aux_root_dir: Option<Arc<dyn Dir>>,
 }
 
 /// Partition-owned state opened on the starting thread when `local_memory` is
@@ -12309,6 +12360,7 @@ fn attach_standby<A: App>(
     chosen_boundaries: &[(u32, Lsn, u64)],
     inbox: &GroupInbox<A>,
     part: &mut PartFollowers<A>,
+    timer_factory: Option<zr_engine::TimerStoreFactory>,
 ) -> Result<Lsn, RuntimeError> {
     let failed = |error| RuntimeError::Partition { partition, error };
     if !chosen_boundaries.is_empty() {
@@ -12346,6 +12398,7 @@ fn attach_standby<A: App>(
             keep: dirs.keep_snapshots,
             open: open.clone(),
             point: point.clone(),
+            timer_factory: timer_factory.clone(),
         };
         let mut standby = begin.start().map_err(failed)?;
         if !chosen_boundaries.is_empty()
@@ -12382,13 +12435,14 @@ fn attach_standby<A: App>(
         if let Some((lsn, bytes)) = snap_store.latest()?
             && lsn >= base
         {
-            let core = Core::restore(
+            let core = Core::restore_with_timer_factory(
                 app.clone(),
                 partition,
                 cfg.engine.idem_entries,
                 cfg.engine.idem_bytes,
                 lsn,
                 &bytes,
+                timer_factory,
             )
             .map_err(failed)?
             .with_partition_rule(partition_rule);
@@ -12728,6 +12782,14 @@ impl<A: App> GroupControl<A> {
             chosen_boundaries,
             inbox,
             &mut followers,
+            shared.disk_timer_wheel.map(|tw_cfg| {
+                crate::runtime::build_timer_store_factory(
+                    shared.aux_root_dir.clone(),
+                    shared.clock.clone(),
+                    partition,
+                    tw_cfg,
+                )
+            }),
         )?;
         if let Some(ref mut gate) = erasure_gate {
             let boot_up_to = point.get();
@@ -15465,6 +15527,8 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         storage_root_path,
         fleet_block,
         fleet_hints_dir,
+        disk_timer_wheel,
+        aux_root_dir,
     } = s;
     for addr in &group.addresses {
         if !valid_address(&addr.address) {
@@ -16364,6 +16428,14 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             &committed_boundaries,
             &inbox,
             &mut part,
+            disk_timer_wheel.map(|tw_cfg| {
+                crate::runtime::build_timer_store_factory(
+                    aux_root_dir.clone(),
+                    clock.clone(),
+                    partition,
+                    tw_cfg,
+                )
+            }),
         )?;
         if let Some(ref mut gate) = erasure_gate {
             let boot_up_to = blob_meta.commit.min(point.get());
@@ -16849,6 +16921,8 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         storage_watermark,
         erase_key_store,
         observer_decryptor,
+        disk_timer_wheel,
+        aux_root_dir,
         cfg,
         system: Arc::new(SystemShared::new(group.fresh_within())),
     });

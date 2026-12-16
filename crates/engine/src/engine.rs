@@ -2236,6 +2236,47 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         s
     }
 
+    /// Number of durable timers currently cached in the bounded RAM prefetch
+    /// window (or total in-RAM timers when no [`zr_state::DiskTimerWheel`] is
+    /// configured).
+    pub fn timer_prefetched_len(&self) -> usize {
+        self.core.timer_prefetched_len()
+    }
+
+    /// Attaches a `zr-state`-backed [`zr_state::DiskTimerWheel`] to this
+    /// engine's partition core so only timers within
+    /// `config.prefetch_window_ms` (bounded by `config.max_prefetch_entries`)
+    /// remain in RAM while long-horizon timers spill to `store`.
+    pub fn set_disk_timer_wheel<S: zr_core::StateStore>(
+        &mut self,
+        store: S,
+        config: zr_state::TimerWheelConfig,
+    ) {
+        self.check();
+        self.core.set_disk_timer_wheel(store, config);
+        self.core.timers.prepare_due(self.now);
+    }
+
+    /// Attaches a factory opening a `zr-state`-backed [`zr_state::DiskTimerWheel`]
+    /// on this engine's core and on any duplicate/restored core derived from it.
+    #[doc(hidden)]
+    pub fn set_disk_timer_wheel_factory(
+        &mut self,
+        factory: crate::TimerStoreFactory,
+    ) -> Result<(), zr_core::StoreError> {
+        self.check();
+        self.core.set_disk_timer_wheel_factory(factory)?;
+        self.core.timers.prepare_due(self.now);
+        Ok(())
+    }
+
+    /// Flushes any staged auxiliary disk-backed timer mutations to the backing
+    /// state store.
+    pub fn flush_auxiliary_stores(&mut self) {
+        self.check();
+        self.core.flush_auxiliary_stores();
+    }
+
     // ---- input
 
     /// Gives the engine the time. Time never goes backwards: an earlier time
@@ -2245,6 +2286,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         self.gather.clock_behind(now < self.now);
         if now > self.now {
             self.now = now;
+            self.core.timers.prepare_due(self.now);
         }
     }
 
@@ -5772,6 +5814,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         clock_us_fn: &mut Option<&mut dyn FnMut() -> u64>,
         timer_start_us: &mut Option<u64>,
     ) -> usize {
+        self.core.timers.prepare_due(self.now);
         if self.core.read_only_fence.is_fenced() {
             if self.due_timer().is_some() {
                 let _ = self.core.read_only_fence.check_timer_commit();
@@ -5785,6 +5828,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             && !self.waits_state()
             && !self.core.is_poisoned()
         {
+            self.core.timers.prepare_due(self.now);
             let Some(timer) = self.due_timer().cloned() else {
                 break;
             };
@@ -5830,6 +5874,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             }
             fired += 1;
         }
+        self.core.timers.prepare_due(self.now);
         fired
     }
 

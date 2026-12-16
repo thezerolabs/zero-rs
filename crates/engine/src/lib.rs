@@ -88,6 +88,8 @@ pub use pins::{
     BlobPinFollower, BlobPins, MissingBlob, RECENT_MISSING, SharedBlobStore, WantOutcome, Wanted,
 };
 pub use system::{SYSTEM_ENTRIES_MAX, SystemApplied, SystemTable};
+#[doc(hidden)]
+pub use timers::TimerStoreFactory;
 pub use zr_state::{
     DEFAULT_MAX_PREFETCH_ENTRIES, DEFAULT_PREFETCH_WINDOW_MS, DEFAULT_TIMER_BUDGET_US,
     DiskTimerWheel, DrainReport, TIMER_TABLE_ID, TimerBudgetConfig, TimerRecord, TimerWheelConfig,
