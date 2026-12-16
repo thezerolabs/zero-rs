@@ -121,6 +121,7 @@ use crate::blob::{
     self, BlobControlEvent, BlobShared, GroupBlobs, GroupBlobsInit, PartitionBlobCounters,
     PartitionBlobHub, PartitionBlobOutputs, PartitionWholeReport,
 };
+use crate::fleet::{FleetBlock, FleetHintStats, FleetMember, load_fleet_hints};
 use crate::gossip::{
     GossipConfig, GossipOutbound, GossipStats, PlacementGossip, PlacementSnapshot,
 };
@@ -1166,6 +1167,13 @@ struct AddressBookState {
     seq: u64,
     configured_self_peer: Option<String>,
     partitions: Vec<PartitionPeers>,
+    /// Peer addresses learned from the node's `FleetBlock` formation table
+    /// (used for feeder link selection on empty nodes and fallback lookup,
+    /// never opened eagerly on their own).
+    fleet_peers: HashMap<u16, String>,
+    /// Single selected feeder peer link maintained while this node holds zero
+    /// partitions (`D551`).
+    feeder: Option<(u16, String)>,
     /// Last address published by this book to `PeerLinks::peer`, per node.
     /// Nodes never published here are never cleared, preserving fixed
     /// `TcpLinks::bind` peer tables when records carry no peer addresses.
@@ -1190,6 +1198,8 @@ impl AddressBook {
                 seq: 0,
                 configured_self_peer,
                 partitions: (0..partitions).map(|_| PartitionPeers::default()).collect(),
+                fleet_peers: HashMap::new(),
+                feeder: None,
                 published: HashMap::new(),
             }),
         }
@@ -1200,6 +1210,46 @@ impl AddressBook {
         if st.configured_self_peer.is_none() && valid_address(addr) {
             st.configured_self_peer = Some(addr.to_string());
         }
+    }
+
+    fn seed_fleet_peer(&self, node: u16, addr: &str) {
+        if node == NO_NODE || !valid_address(addr) {
+            return;
+        }
+        let mut st = lock(&self.state);
+        if node == self.me {
+            if st.configured_self_peer.is_none() {
+                st.configured_self_peer = Some(addr.to_string());
+            }
+        } else {
+            st.fleet_peers
+                .entry(node)
+                .or_insert_with(|| addr.to_string());
+        }
+    }
+
+    fn fleet_candidates(&self) -> Vec<(u16, String)> {
+        let st = lock(&self.state);
+        st.fleet_peers
+            .iter()
+            .filter(|&(&node, _)| node != self.me && node != NO_NODE)
+            .map(|(&node, addr)| (node, addr.clone()))
+            .collect()
+    }
+
+    fn set_feeder(&self, feeder: Option<(u16, String)>, links: &dyn PeerLinks) {
+        let next = feeder.filter(|(node, addr)| {
+            *node != self.me && *node != NO_NODE && valid_address(addr.as_str())
+        });
+        let diffs = {
+            let mut st = lock(&self.state);
+            if st.feeder == next {
+                return;
+            }
+            st.feeder = next;
+            Self::compute_diffs(self.me, &mut st)
+        };
+        Self::apply_diffs(diffs, links);
     }
 
     fn remote_peer_count(&self) -> usize {
@@ -1387,6 +1437,12 @@ impl AddressBook {
                 desired.entry(node).or_insert(((0, 0), addr.clone()));
             }
         }
+        if let Some((node, ref addr)) = st.feeder
+            && node != me
+            && node != NO_NODE
+        {
+            desired.entry(node).or_insert(((0, 0), addr.clone()));
+        }
         if let Some(addr) = &st.configured_self_peer {
             desired.entry(me).or_insert(((0, 0), addr.clone()));
         }
@@ -1433,7 +1489,7 @@ impl AddressBook {
                 return Some(addr.clone());
             }
         }
-        None
+        st.fleet_peers.get(&node).cloned()
     }
 
     fn known_peers(&self) -> Vec<u16> {
@@ -1443,6 +1499,12 @@ impl AddressBook {
             if node != self.me && node != NO_NODE {
                 peers.insert(node);
             }
+        }
+        if let Some((node, _)) = st.feeder
+            && node != self.me
+            && node != NO_NODE
+        {
+            peers.insert(node);
         }
         for slot in &st.partitions {
             for &node in slot.active.keys().chain(slot.proposed.keys()) {
@@ -1550,6 +1612,31 @@ struct PendingPlacementCorrection {
     target_hash: u64,
 }
 
+/// Maximum inbound empty-node feeder subscribers retained in `GroupGossip`.
+const MAX_FEEDER_SUBSCRIBERS: usize = 64;
+
+fn fleet_member_to_cluster_member(fm: &FleetMember) -> Result<ClusterMember, RuntimeError> {
+    let mut addrs = Vec::with_capacity(3);
+    addrs.push(
+        MemberAddress::new(AddressUse::Peer, &fm.peer_addr)
+            .map_err(|e| RuntimeError::Config(format!("fleet member {}: {e}", fm.node_id)))?,
+    );
+    if let Some(ref client) = fm.client_addr {
+        addrs.push(
+            MemberAddress::new(AddressUse::Client, client)
+                .map_err(|e| RuntimeError::Config(format!("fleet member {}: {e}", fm.node_id)))?,
+        );
+    }
+    if let Some(ref admin) = fm.admin_addr {
+        addrs.push(
+            MemberAddress::new(AddressUse::Admin, admin)
+                .map_err(|e| RuntimeError::Config(format!("fleet member {}: {e}", fm.node_id)))?,
+        );
+    }
+    ClusterMember::new(fm.node_id, 0, addrs)
+        .map_err(|e| RuntimeError::Config(format!("fleet member {}: {e}", fm.node_id)))
+}
+
 /// Thread-safe runtime coordinator driving one node-wide [`PlacementGossip`]
 /// instance over [`PeerLinks`].
 struct GroupGossip {
@@ -1557,6 +1644,8 @@ struct GroupGossip {
     address_book: Arc<AddressBook>,
     published_node: Arc<PublishedNode>,
     archives: Arc<[Mutex<Option<Arc<ArchivePublished>>>]>,
+    hints_dir: Option<Arc<dyn Dir>>,
+    hint_stats: FleetHintStats,
     static_replicas: u16,
     started_at: Nanos,
     digest_interval: Nanos,
@@ -1568,9 +1657,11 @@ struct GroupGossip {
     last_node_marks: Mutex<(bool, bool, bool, Vec<u16>)>,
     last_heard_fast: [AtomicU64; FAST_HEARD_SLOTS],
     last_heard_extra: Mutex<BTreeMap<u16, Nanos>>,
+    feeder_subscribers: Mutex<BTreeMap<u16, Nanos>>,
 }
 
 impl GroupGossip {
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn new(
         me: u16,
@@ -1584,11 +1675,79 @@ impl GroupGossip {
         archives: Arc<[Mutex<Option<Arc<ArchivePublished>>>]>,
         started: Nanos,
     ) -> Result<Arc<Self>, RuntimeError> {
-        let table = PlacementTable::new(partitions)
-            .map_err(|why| RuntimeError::Config(format!("placement table: {why}")))?;
-        let mut gossip = PlacementGossip::new(me, cluster_id, routing_seed, table, cfg)
-            .map_err(|why| RuntimeError::Config(format!("placement gossip: {why}")))?;
-        if let Ok(node_entry) = NodeEntry::new(me, 1, 0, false, true, Vec::new()) {
+        Self::open(
+            me,
+            cluster_id,
+            partitions,
+            routing_seed,
+            static_replicas,
+            cfg,
+            address_book,
+            published_node,
+            archives,
+            started,
+            None,
+            Vec::new(),
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open(
+        me: u16,
+        cluster_id: u64,
+        partitions: u32,
+        routing_seed: RoutingSeed,
+        static_replicas: u16,
+        cfg: GossipConfig,
+        address_book: Arc<AddressBook>,
+        published_node: Arc<PublishedNode>,
+        archives: Arc<[Mutex<Option<Arc<ArchivePublished>>>]>,
+        started: Nanos,
+        fleet_block: Option<&FleetBlock>,
+        own_entries: Vec<PlacementEntry>,
+        hints_dir: Option<Arc<dyn Dir>>,
+    ) -> Result<Arc<Self>, RuntimeError> {
+        let hint_stats = FleetHintStats::new();
+        let mut gossip = if let Some(fleet) = fleet_block {
+            PlacementGossip::from_fleet(
+                me,
+                fleet,
+                own_entries,
+                hints_dir.as_deref(),
+                Some(&hint_stats),
+                cfg,
+            )
+            .map_err(|why| RuntimeError::Config(format!("placement gossip: {why}")))?
+        } else {
+            let mut table = PlacementTable::new(partitions)
+                .map_err(|why| RuntimeError::Config(format!("placement table: {why}")))?;
+            if let Some(hint_table) = hints_dir
+                .as_deref()
+                .and_then(|dir| load_fleet_hints(dir, cluster_id, partitions, Some(&hint_stats)))
+            {
+                for p in 0..partitions {
+                    if let Some(slot) = hint_table.get(p) {
+                        let _ = table.merge(slot.entry().clone(), zr_core::placement::Source::Hint);
+                    }
+                }
+                for node_slot in hint_table.nodes() {
+                    let _ = table
+                        .merge_node(node_slot.entry().clone(), zr_core::placement::Source::Hint);
+                }
+            }
+            let mut pg = PlacementGossip::new(me, cluster_id, routing_seed, table, cfg)
+                .map_err(|why| RuntimeError::Config(format!("placement gossip: {why}")))?;
+            for entry in own_entries {
+                let _ = pg.note_own_partition(entry, &[]);
+            }
+            pg
+        };
+        let boot_node_version = gossip
+            .table()
+            .node(me)
+            .map_or(1, |slot| slot.entry().version().saturating_add(1).max(1));
+        if let Ok(node_entry) = NodeEntry::new(me, boot_node_version, 0, false, true, Vec::new()) {
             let _ = gossip.note_own_node(node_entry, false, &[]);
         }
         let digest_interval = cfg.table_interval_ns.max(MIN_TICK);
@@ -1601,17 +1760,20 @@ impl GroupGossip {
             address_book,
             published_node,
             archives,
+            hints_dir,
+            hint_stats,
             static_replicas,
             started_at: started,
             digest_interval,
             slot_dirty,
             draining: AtomicBool::new(false),
-            node_version: AtomicU64::new(1),
+            node_version: AtomicU64::new(boot_node_version),
             node_counter: AtomicU64::new(0),
             next_digest_at: AtomicU64::new(started.saturating_add(digest_interval)),
             last_node_marks: Mutex::new((false, true, false, Vec::new())),
             last_heard_fast: std::array::from_fn(|_| AtomicU64::new(0)),
             last_heard_extra: Mutex::new(BTreeMap::new()),
+            feeder_subscribers: Mutex::new(BTreeMap::new()),
         }))
     }
 
@@ -1693,7 +1855,65 @@ impl GroupGossip {
                 peers.insert(node);
             }
         }
+        for &node in lock(&self.feeder_subscribers).keys() {
+            if node != me && node != NO_NODE {
+                peers.insert(node);
+            }
+        }
         peers.into_iter().collect()
+    }
+
+    /// Selects and maintains a single feeder link via [`PlacementGossip::pick_feeder`]
+    /// when this node holds zero partitions, or clears the standalone feeder link
+    /// as soon as this node holds any partition (`D551`).
+    fn refresh_feeder(&self, links: &dyn PeerLinks) {
+        let selected = {
+            let gossip = lock(&self.inner);
+            if !gossip.held_partitions().is_empty() {
+                None
+            } else {
+                let me = gossip.node_id();
+                let mut cand_addrs: BTreeMap<u16, String> =
+                    self.address_book.fleet_candidates().into_iter().collect();
+                for p in 0..gossip.partitions() {
+                    if let Some(slot) = gossip.table().get(p) {
+                        for m in slot.entry().members() {
+                            if m.node() != me
+                                && m.node() != NO_NODE
+                                && let Some(peer_addr) = m.address(USE_PEER)
+                                && valid_address(peer_addr)
+                            {
+                                cand_addrs.insert(m.node(), peer_addr.to_owned());
+                            }
+                        }
+                    }
+                }
+                let candidates: Vec<u16> = cand_addrs.keys().copied().collect();
+                gossip
+                    .pick_feeder(&candidates)
+                    .and_then(|node| cand_addrs.remove(&node).map(|addr| (node, addr)))
+            }
+        };
+        self.address_book.set_feeder(selected, links);
+    }
+
+    fn flush_hints_if_due(&self, now: Nanos) {
+        let Some(ref dir) = self.hints_dir else {
+            return;
+        };
+        let _ = lock(&self.inner).flush_hints(&**dir, now);
+    }
+
+    fn flush_hints_now(&self, now: Nanos) {
+        let Some(ref dir) = self.hints_dir else {
+            return;
+        };
+        let _ = lock(&self.inner).flush_hints_now(&**dir, now);
+    }
+
+    #[allow(dead_code)]
+    fn hint_stats(&self) -> &FleetHintStats {
+        &self.hint_stats
     }
 
     fn send_outbound(links: &dyn PeerLinks, outbound: Vec<GossipOutbound>) {
@@ -1710,6 +1930,7 @@ impl GroupGossip {
         }
     }
 
+    #[cfg(test)]
     fn seed_partition(
         &self,
         partition: PartitionId,
@@ -1773,6 +1994,7 @@ impl GroupGossip {
                 Err(_) => Vec::new(),
             }
         };
+        self.refresh_feeder(links);
         Self::send_outbound(links, outbound);
     }
 
@@ -1841,24 +2063,45 @@ impl GroupGossip {
         Self::send_outbound(links, outbound);
     }
 
-    fn note_partition_dropped(&self, partition: PartitionId) {
-        let mut gossip = lock(&self.inner);
-        let mut held = gossip.held_partitions().clone();
-        if held.remove(&partition) {
-            gossip.set_held_partitions(held);
+    fn note_partition_dropped(&self, partition: PartitionId, links: &dyn PeerLinks) {
+        {
+            let mut gossip = lock(&self.inner);
+            let mut held = gossip.held_partitions().clone();
+            if held.remove(&partition) {
+                gossip.set_held_partitions(held);
+            }
         }
+        self.refresh_feeder(links);
     }
 
     fn handle_inbound(&self, msg: &Message, now: Nanos, links: &dyn PeerLinks) -> Vec<PartitionId> {
-        let outcome = {
+        let is_digest = matches!(msg.body, Body::GossipDigest { .. });
+        let (outcome, is_empty) = {
             let mut gossip = lock(&self.inner);
+            let me = gossip.node_id();
+            if is_digest
+                && msg.cluster_id == gossip.cluster_id()
+                && msg.from != me
+                && msg.from != NO_NODE
+            {
+                let ttl = self.digest_interval.saturating_mul(3);
+                let mut subs = lock(&self.feeder_subscribers);
+                subs.retain(|_, ts| now.saturating_sub(*ts) < ttl);
+                if subs.contains_key(&msg.from) || subs.len() < MAX_FEEDER_SUBSCRIBERS {
+                    subs.insert(msg.from, now);
+                }
+            }
             let peers = self.known_peers_locked(&gossip);
-            gossip.handle_peer_message(msg, now, &peers)
+            let outcome = gossip.handle_peer_message(msg, now, &peers);
+            (outcome, gossip.held_partitions().is_empty())
         };
         for &p in &outcome.adopted_partitions {
             if let Some(flag) = self.slot_dirty.get(p as usize) {
                 flag.store(true, Ordering::Release);
             }
+        }
+        if is_empty && !outcome.adopted_partitions.is_empty() {
+            self.refresh_feeder(links);
         }
         Self::send_outbound(links, outcome.outbound);
         outcome.adopted_partitions
@@ -1894,6 +2137,11 @@ impl GroupGossip {
         let caught_up = self.is_caught_up();
         let archive_full = self.is_archive_full();
         let unheard_grace = self.digest_interval.saturating_mul(3);
+        {
+            let mut subs = lock(&self.feeder_subscribers);
+            subs.retain(|_, ts| now.saturating_sub(*ts) < unheard_grace);
+        }
+        self.refresh_feeder(links);
         let check_unheard = now.saturating_sub(self.started_at) >= unheard_grace;
         let outbound = {
             let mut gossip = lock(&self.inner);
@@ -8523,7 +8771,7 @@ fn part_thread_loop<A: App, H: Hooks<A>>(
                     };
                     shell.inbox.set_retired(retired.is_some());
                     shell.address_book.clear_partition(shell.id, &*shell.links);
-                    shell.gossip.note_partition_dropped(shell.id);
+                    shell.gossip.note_partition_dropped(shell.id, &*shell.links);
                     if let Some(area) = retired.as_ref() {
                         shell.published_node.set_slot(
                             shell.id,
@@ -10991,6 +11239,10 @@ pub(crate) struct Start<'a, A: App, H: Hooks<A>> {
     pub(crate) erase_key_store: Option<Arc<dyn zr_core::EraseKeyStore>>,
     /// Filesystem root path backing `storage`, when known.
     pub(crate) storage_root_path: Option<PathBuf>,
+    /// Validated `FleetBlock` opened at startup, when present.
+    pub(crate) fleet_block: Option<FleetBlock>,
+    /// Root directory handle used to load and flush `fleet.hints` when formatted.
+    pub(crate) fleet_hints_dir: Option<Arc<dyn Dir>>,
 }
 
 /// Partition-owned state opened on the starting thread when `local_memory` is
@@ -13909,6 +14161,21 @@ impl<A: App> GroupControl<A> {
         self.view_exchange.notify_shutdown();
     }
 
+    pub(crate) fn gossip_tick_ns(&self) -> Nanos {
+        self.gossip.digest_interval()
+    }
+
+    pub(crate) fn tick_gossip(&self, now: Nanos) {
+        if let Some(links) = self.links.upgrade() {
+            self.gossip.maybe_tick_digest(now, &*links);
+        }
+        self.gossip.flush_hints_if_due(now);
+    }
+
+    pub(crate) fn flush_hints_on_shutdown(&self, now: Nanos) {
+        self.gossip.flush_hints_now(now);
+    }
+
     pub(crate) fn refusal_for_unheld(&self, partition: PartitionId) -> Refusal {
         self.gossip.refusal_for_unheld(partition)
     }
@@ -14792,6 +15059,8 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         storage_watermark,
         erase_key_store,
         storage_root_path,
+        fleet_block,
+        fleet_hints_dir,
     } = s;
     for addr in &group.addresses {
         if !valid_address(&addr.address) {
@@ -14891,6 +15160,18 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             address_book.seed_self_peer_if_unset(peer);
         }
         published_node.seed_own_addresses(&me_entry.addresses);
+    }
+    if let Some(ref block) = fleet_block {
+        for part_members in &block.formation {
+            for fm in part_members {
+                address_book.seed_fleet_peer(fm.node_id, &fm.peer_addr);
+                if fm.node_id == group.me
+                    && let Ok(cm) = fleet_member_to_cluster_member(fm)
+                {
+                    published_node.seed_own_addresses(&cm.addresses);
+                }
+            }
+        }
     }
     let blob_cfg = if let Some(store) = blobs.as_ref().filter(|_| replicate_blobs) {
         let timeout_ns = u64::try_from(group.blob_copy_timeout.as_nanos()).unwrap_or(u64::MAX);
@@ -15032,23 +15313,9 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         .collect::<Vec<_>>()
         .into();
     let mut views_start = OpenedViewsStart::default();
-    let gossip = GroupGossip::new(
-        group.me,
-        group.cluster_id,
-        cfg.partitions,
-        group.routing_seed,
-        group.replicas,
-        group.gossip,
-        address_book.clone(),
-        published_node.clone(),
-        archives_published.clone(),
-        clock.now(),
-    )?;
+    let gossip_digest_interval = group.gossip.table_interval_ns.max(MIN_TICK);
+    let mut own_boot_entries: Vec<(PartitionId, GroupRecord, u64, Option<u16>)> = Vec::new();
     let view_exchange = PeerViewExchange::new(!views.is_empty());
-    {
-        let gossip_for_admin = gossip.clone();
-        published_node.set_placement_reader(Arc::new(move || gossip_for_admin.snapshot()));
-    }
     for partition in 0..cfg.partitions {
         if !initial_active[partition as usize] {
             if let Some(ref p) = pins {
@@ -15066,6 +15333,18 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         }
         let failed = |error| RuntimeError::Partition { partition, error };
         let dirs = storage.replica(partition)?;
+        let fleet_healing_members = fleet_block
+            .as_ref()
+            .filter(|fb| fb.is_formation_member(partition, group.me))
+            .and_then(|fb| fb.formation_members(partition))
+            .map(|members| {
+                members
+                    .iter()
+                    .map(fleet_member_to_cluster_member)
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?;
+        let mut part_group_override: Option<GroupConfig> = None;
         if discover_only {
             let io_err = |e: io::Error| RuntimeError::Log {
                 partition,
@@ -15096,67 +15375,81 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                         continue;
                     }
                     Ok(has_snaps) if has_log || has_snaps => {
-                        any_has_data = true;
-                        let (tx, _rx) = make_empty_slot(cfg.request_queue);
-                        slot_inits.push(SlotInit::Failed {
-                            tx,
-                            reason: format!(
-                                "partition {partition} holds data without a superblock; cannot \
-                                 start without a formation list"
-                            ),
-                        });
-                        continue;
+                        if let Some(ref fm) = fleet_healing_members {
+                            part_group_override =
+                                Some(group.clone().with_formation_members(fm.clone()));
+                        } else {
+                            any_has_data = true;
+                            let (tx, _rx) = make_empty_slot(cfg.request_queue);
+                            slot_inits.push(SlotInit::Failed {
+                                tx,
+                                reason: format!(
+                                    "partition {partition} holds data without a superblock; cannot \
+                                     start without a formation list"
+                                ),
+                            });
+                            continue;
+                        }
                     }
                     Ok(_) => {}
                 }
-                let _ = clear_superblock_files(&*dirs.meta);
-                let _ = remove_learner_move(&*dirs.meta);
-                if let Some(ref p) = pins {
-                    p.set_active(partition, false);
+                if part_group_override.is_none() {
+                    let _ = clear_superblock_files(&*dirs.meta);
+                    let _ = remove_learner_move(&*dirs.meta);
+                    if let Some(ref p) = pins {
+                        p.set_active(partition, false);
+                    }
+                    let (tx, rx) = make_empty_slot(cfg.request_queue);
+                    let spawn = make_spawn_fn(hooks(partition), clone_hooks);
+                    slot_inits.push(SlotInit::Empty {
+                        tx,
+                        rx,
+                        retired: None,
+                        spawn,
+                    });
+                    continue;
                 }
-                let (tx, rx) = make_empty_slot(cfg.request_queue);
-                let spawn = make_spawn_fn(hooks(partition), clone_hooks);
-                slot_inits.push(SlotInit::Empty {
-                    tx,
-                    rx,
-                    retired: None,
-                    spawn,
-                });
-                continue;
-            }
-            let sb_report = verify_superblock(&*dirs.meta).map_err(io_err)?;
-            let isolate_reason = match sb_report.active {
-                None => {
-                    let detail = sb_report
-                        .findings
-                        .first()
-                        .map(|f| f.detail.as_str())
-                        .unwrap_or("no whole superblock copy");
-                    Some(format!(
-                        "partition {partition} has no whole superblock copy ({detail}); cannot \
-                         discover membership without a formation list"
-                    ))
+            } else {
+                let sb_report = verify_superblock(&*dirs.meta).map_err(io_err)?;
+                let isolate_reason = match sb_report.active {
+                    None => {
+                        let detail = sb_report
+                            .findings
+                            .first()
+                            .map(|f| f.detail.as_str())
+                            .unwrap_or("no whole superblock copy");
+                        Some(format!(
+                            "partition {partition} has no whole superblock copy ({detail}); cannot \
+                             discover membership without a formation list"
+                        ))
+                    }
+                    Some((slot, _, _, _))
+                        if matches!(
+                            sb_report.copies[slot],
+                            CopyStatus::Whole { area_len: 0, .. }
+                        ) =>
+                    {
+                        Some(format!(
+                            "partition {partition} superblock carries no group area; cannot discover \
+                             membership without a formation list"
+                        ))
+                    }
+                    Some(_) => None,
+                };
+                if let Some(reason) = isolate_reason {
+                    if let Some(ref fm) = fleet_healing_members {
+                        part_group_override =
+                            Some(group.clone().with_formation_members(fm.clone()));
+                    } else {
+                        any_has_data = true;
+                        let (tx, _rx) = make_empty_slot(cfg.request_queue);
+                        slot_inits.push(SlotInit::Failed { tx, reason });
+                        continue;
+                    }
                 }
-                Some((slot, _, _, _))
-                    if matches!(
-                        sb_report.copies[slot],
-                        CopyStatus::Whole { area_len: 0, .. }
-                    ) =>
-                {
-                    Some(format!(
-                        "partition {partition} superblock carries no group area; cannot discover \
-                         membership without a formation list"
-                    ))
-                }
-                Some(_) => None,
-            };
-            if let Some(reason) = isolate_reason {
-                any_has_data = true;
-                let (tx, _rx) = make_empty_slot(cfg.request_queue);
-                slot_inits.push(SlotInit::Failed { tx, reason });
-                continue;
             }
         }
+        let eff_group = part_group_override.as_ref().unwrap_or(&group);
         // The store is handed directories that count its disk work, from
         // here on. The store itself runs on the unpinned disk thread, while
         // the readers of the log and the standby run on other threads, so
@@ -15164,10 +15457,10 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         let tally = Arc::new(AtomicDiskStats::default());
         let active_boot = match boot_partition_store(
             partition,
-            &group,
+            eff_group,
             &dirs,
             cfg.snapshot_every,
-            group.new_group,
+            eff_group.new_group,
             &tally,
         )? {
             BootedStore::Active(active) => *active,
@@ -15212,7 +15505,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             learner_move,
             boot_area,
         } = active_boot;
-        if discover_only && boot_area.is_none() {
+        if discover_only && boot_area.is_none() && eff_group.formation_members.is_none() {
             any_has_data = true;
             let (tx, _rx) = make_empty_slot(cfg.request_queue);
             slot_inits.push(SlotInit::Failed {
@@ -15232,8 +15525,13 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 }
                 published_node.seed_own_addresses(&me_entry.addresses);
             }
+        } else if let Some(ref fm) = eff_group.formation_members
+            && let Ok(members) = Members::from_vec(fm.clone())
+        {
+            let record = GroupRecord::formation(members);
+            address_book.seed_from_record(partition, &record);
         }
-        let rc = group.replica_config(
+        let rc = eff_group.replica_config(
             partition,
             seed(group.me, partition),
             relaxed_durability,
@@ -15404,7 +15702,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                         let last_commit = replica.commit();
                         let last_committed_boundaries = replica.committed_boundaries();
                         let next_placement_check_at =
-                            started.saturating_add(gossip.digest_interval());
+                            started.saturating_add(gossip_digest_interval);
                         let part = GroupPart {
                             id: partition,
                             shared,
@@ -15544,12 +15842,12 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                     })),
                 )
             };
-        gossip.seed_partition(
+        own_boot_entries.push((
             partition,
-            &blob_meta.record,
+            blob_meta.record.clone(),
             blob_meta.view,
             blob_meta.leader,
-        );
+        ));
         let initial_archive_role = if blob_meta.consensus_role == Role::Primary {
             ArchiveRole::Primary
         } else {
@@ -15821,6 +16119,31 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
     if sinks.is_empty() || any_active_started {
         check_sink_caps(&cfg.max_follower_lag_bytes, &seen_sinks)?;
         check_sink_modes(&cfg.sink_modes, &seen_sinks)?;
+    }
+    let seeded_own_entries: Vec<PlacementEntry> = own_boot_entries
+        .iter()
+        .filter_map(|(p, record, view, leader)| {
+            record_to_placement_entry(*p, record, *view, *leader, &address_book, &published_node)
+        })
+        .collect();
+    let gossip = GroupGossip::open(
+        group.me,
+        group.cluster_id,
+        cfg.partitions,
+        group.routing_seed,
+        group.replicas,
+        group.gossip,
+        address_book.clone(),
+        published_node.clone(),
+        archives_published.clone(),
+        clock.now(),
+        fleet_block.as_ref(),
+        seeded_own_entries,
+        fleet_hints_dir,
+    )?;
+    {
+        let gossip_for_admin = gossip.clone();
+        published_node.set_placement_reader(Arc::new(move || gossip_for_admin.snapshot()));
     }
 
     struct ActiveLaunch<A: App, H: Hooks<A>> {
@@ -16362,6 +16685,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
             .map_err(thread)?;
         runtime.workers.push(arch_thread);
     }
+    gossip.refresh_feeder(&*links);
     address_book.sync_links(&*links);
     if !view_cells.is_empty() {
         let shared_for_views = shared.clone();

@@ -1561,7 +1561,7 @@ Source root: `crates/runtime/src/lib.rs` (384 public items).
 | `ServeOutcome` | enum | frozen | fixed enum (4 variants) |
 | `Sleeps` | struct | frozen | fixed value struct (5 pub fields) |
 | `StepLatency` | struct | frozen | fixed value struct (6 pub fields); `cfg(feature = "latency-breakdown")` |
-| `Storage` | trait | — | trait (5 required, 11 default) |
+| `Storage` | trait | — | trait (5 required, 12 default) |
 | `Subscription` | struct | opaque | opaque struct (private fields) |
 | `SweepHoldEvalParams` | struct | frozen | fixed value struct (6 pub fields) |
 | `SweepHoldSink` | trait | — | trait (1 required, 0 default) |

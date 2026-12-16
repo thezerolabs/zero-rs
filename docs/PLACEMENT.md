@@ -28,7 +28,7 @@ number of nodes in the fleet.
 | Question | Decision |
 |---|---|
 | Naming a node, replica, and fleet ([Section 1](#1-naming-nodes-replicas-and-fleets)) | Node by `u16` (`0..=65_534`), replica by `(partition, node, stint)`, fleet by `cluster_id` (also sent in server hello). `P` and routing seed are fixed at format. |
-| Where membership lives and startup ([Section 2](#2-membership-and-startup-superblocks-and-the-fleet-block)) | In each partition's own log and superblock pair. A node runs only the partitions its superblocks mark as member or learner. A binary, checksummed fleet block holds `cluster_id`, node number, `P`, routing seed, and formation lists; `table.hint` caches the table across restarts. Nothing editable by an operator decides what a node holds. |
+| Where membership lives and startup ([Section 2](#2-membership-and-startup-superblocks-and-the-fleet-block)) | In each partition's own log and superblock pair. A node runs only the partitions its superblocks mark as member or learner. A binary, checksummed fleet block holds `cluster_id`, node number, `P`, routing seed, and formation lists; `fleet.hints` caches the table across restarts. Nothing editable by an operator decides what a node holds. |
 | Peer links ([Section 3](#3-links-and-placement-table-exchange)) | One shared link between each pair of nodes that share at least one partition, plus one feeder link for an empty node. Placement entries ride in CRC-protected node-level frames, pushed on change and repaired by bounded digests. |
 | Non-holder responses ([Section 4](#4-non-holder-responses-table-ranking-and-correction)) | Only `NotLeader` (code 13), extended with a length-prefixed TLV field block carrying leader address, partition, epoch, view, members, own-record marker, and correction count. Built once per entry change; zero lookup and zero lock on the held-partition request path. |
 | Wire protocol compatibility ([Section 5](#5-wire-protocol-notleader-and-server-hello)) | Three per-connection forms of code 13: code 2 `Stopped` without opt-in, hint-only code 13 for `PING zr1 reads 13` / WebSocket `zr.v2`, and TLV field block for `CAP_NOT_LEADER`. Server hello adds `cluster_id` once formatted. |
@@ -98,10 +98,10 @@ and operators never edit it by hand.
 
 ### The table hint file
 
-Every node writes its current placement table to `table.hint` at the root of
+Every node writes its current placement table to `fleet.hints` at the root of
 its data directory when the table has changed, at most once every 10
 `table_interval`s. It is a single checksummed file replaced by atomic rename. A
-missing or damaged `table.hint` is ignored. It is strictly a hint and never
+missing or damaged `fleet.hints` is ignored. It is strictly a hint and never
 decides what a node holds.
 
 ### Startup sequence
@@ -129,7 +129,7 @@ When a node starts, it runs these steps in order:
      lists it for that partition.
    - *Mismatched `cluster_id`:* refuse startup.
 4. **Seed the placement table.** Populate each slot first from step 3's own
-   records, then from `table.hint` (below own records), then from the fleet
+   records, then from `fleet.hints` (below own records), then from the fleet
    block's formation placement (lowest rank).
 
 If a node loses its entire disk (fleet block and all superblocks), treat it as
@@ -175,7 +175,7 @@ A node holding no replicas (newly enrolled or drained via `rebalance
 replica:
 
 - `zr-ctl enroll` copies the live table from an existing fleet node (via its
-  administration listener) into the new node's `table.hint`.
+  administration listener) into the new node's `fleet.hints`.
 - While empty, the node maintains one **feeder link** to a replica-holding node
   chosen by lowest rendezvous rank of `(cluster_id, self_node, candidate)`,
   preventing all empty nodes from piling onto a single feeder.
@@ -294,7 +294,7 @@ strictly on trusted networks.
     10 KB for `P = 4,096`, where `digest_len` is 644 bytes — roughly 40 entries
     at ~250 bytes each, estimated). If truncated, the answer records the cut
     point and the requester resumes there on its next digest.
-  - An empty node with `enroll`'s table or a warm `table.hint` catches up in
+  - An empty node with `enroll`'s table or a warm `fleet.hints` catches up in
     one `table_interval` when missing entries fit one answer; starting completely
     blank at `P = 4,096` takes roughly 100 intervals (estimated).
 
@@ -348,7 +348,7 @@ Entries are ranked by the total order:
 - **Strictly rising.** A holder writes only when its entry outranks its slot.
   When its own `(epoch, view)` is at least the slot's, it writes
   `max(own_count, slot_count)` — including on its first write after a restart,
-  inheriting any count restored from `table.hint`.
+  inheriting any count restored from `fleet.hints`.
 - **Correction count.** Starts at `0`. Without it, a bogus entry with an
   inflated epoch could never be displaced. Only `p`'s primary raises `count`,
   driven by a **level-triggered** check whenever its slot disagrees with its
@@ -372,7 +372,7 @@ Entries are ranked by the total order:
     future legitimate updates outrank the corrected entry with no extra read.
   - *Upper limit (`u64::MAX`):* an entry at `u64::MAX` cannot be raised further.
     It is passed on, counted as a defect in health, and cleared only by
-    stopping every node, removing every `table.hint`, and restarting.
+    stopping every node, removing every `fleet.hints`, and restarting.
 
 **Convergence bound.** Once `p`'s primary stays in normal status in one view
 and all sharing-graph and feeder links are up (`t0`), every node holds the
@@ -402,7 +402,7 @@ received node-level frames. The placement thread merges updates, pre-encodes
 each new entry's wire refusal bytes (both code 13 TLV fields and code 2 detail
 text), swaps the partition's atomic slot (`ArcSwap`), increments the table
 version, notifies held partition threads on slot changes, drives digest timers
-and `table.hint` writes, and copies snapshots of lists and marks for leader
+and `fleet.hints` writes, and copies snapshots of lists and marks for leader
 spread calculation.
 
 **The table is never read for a partition the node holds.** A refusal for an

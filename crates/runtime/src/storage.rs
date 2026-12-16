@@ -110,6 +110,15 @@ pub trait Storage: Send + 'static {
         None
     }
 
+    /// Root directory handle backing this storage, when known. Used to read and
+    /// validate [`crate::FleetBlock`] metadata at startup and persist throttled
+    /// `fleet.hints` placement snapshots.
+    ///
+    /// The default returns `None`.
+    fn root_dir(&self) -> Option<Arc<dyn Dir>> {
+        None
+    }
+
     /// Checks that this storage was made for `partitions` partitions, and
     /// records the number if the storage is new.
     ///
@@ -523,6 +532,15 @@ impl DirStorage {
     pub fn routing_seed(mut self, seed: RoutingSeed) -> DirStorage {
         self.new_seed = NewSeed::Fixed(seed);
         self
+    }
+
+    /// Formats the two-copy [`crate::FleetBlock`] pair (`fleet.block` and
+    /// `fleet.block.1`) at the root of this storage directory.
+    pub fn format_fleet(
+        &self,
+        block: &crate::fleet::FleetBlock,
+    ) -> Result<(), crate::fleet::FleetError> {
+        crate::fleet::format_fleet_block(&*self.root, block)
     }
 
     /// The number of partitions, routing seed, and partition rule the
@@ -1283,6 +1301,10 @@ impl Storage for DirStorage {
 
     fn filesystem_path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    fn root_dir(&self) -> Option<Arc<dyn Dir>> {
+        Some(self.root.clone())
     }
 
     /// Refuses a directory that keeps a routing seed: its keys are placed
