@@ -254,6 +254,7 @@ def normalize_type_str(s: str) -> str:
     s = " ".join(s.split())
     s = s.replace(", )", ")").replace(", >", ">").replace(" ,", ",")
     s = re.sub(r"\bcrate::(?:[a-zA-Z_][a-zA-Z0-9_]*::)+", "", s)
+    s = re.sub(r"\b(?:self|super)::(?:super::)*", "", s)
     return s
 
 
@@ -413,6 +414,14 @@ class ImplMember:
 
 
 @dataclass
+class TraitImpl:
+    trait_leaf: str
+    norm_trait: str
+    raw_trait: str
+    cfg: Optional[str] = None
+
+
+@dataclass
 class Item:
     crate: str
     mod_path: Tuple[str, ...]
@@ -421,6 +430,11 @@ class Item:
     non_exhaustive: bool = False
     doc_hidden: bool = False
     cfg: Optional[str] = None
+    derives: List[str] = field(default_factory=list)
+    generics: str = ""
+    where_clause: str = ""
+    supertraits: str = ""
+    is_unsafe: bool = False
     struct_kind: str = ""  # named, tuple, unit
     fields: List[StructField] = field(default_factory=list)
     variants: List[EnumVariant] = field(default_factory=list)
@@ -451,6 +465,7 @@ class ParsedMod:
     inline_mods: Dict[str, "ParsedMod"] = field(default_factory=dict)
     impl_methods: Dict[str, List[Tuple[str, str, bool, Optional[str]]]] = field(default_factory=dict)
     impl_consts: Dict[str, List[Tuple[str, str, bool, Optional[str]]]] = field(default_factory=dict)
+    impl_traits: Dict[str, List[Tuple[str, str, str, bool, Optional[str]]]] = field(default_factory=dict)
 
 
 @dataclass
@@ -464,9 +479,10 @@ class CrateApi:
     # External re-exports: exported path -> target path string (e.g. ("ClientError",) -> "zr_wire::ClientError")
     ext_reexports: Dict[Tuple[str, ...], str]
     ext_globs: List[str]
-    # Inherent pub methods & pub consts keyed by canonical exported path
+    # Inherent pub methods, pub consts & trait impls keyed by canonical exported path
     methods: Dict[Tuple[str, ...], Dict[str, List[ImplMember]]]
     consts: Dict[Tuple[str, ...], Dict[str, List[ImplMember]]]
+    trait_impls: Dict[Tuple[str, ...], List[TraitImpl]] = field(default_factory=dict)
 
 
 def parse_attrs(toks: List[Tok], i: int) -> Tuple[int, List[str]]:
@@ -486,18 +502,27 @@ def parse_attrs(toks: List[Tok], i: int) -> Tuple[int, List[str]]:
     return i, attrs
 
 
-def analyze_attrs(attrs: List[str]) -> Tuple[bool, bool, bool, Optional[str], Optional[str]]:
+def analyze_attrs(
+    attrs: List[str],
+) -> Tuple[bool, bool, bool, Optional[str], Optional[str], List[str]]:
     is_test = False
     non_ex = False
     doc_hidden = False
     cfgs: List[str] = []
     path_attr: Optional[str] = None
+    derives: Set[str] = set()
     for a in attrs:
         compact = a.replace(" ", "")
         if compact == "non_exhaustive":
             non_ex = True
         elif compact == "doc(hidden)" or "doc(hidden" in compact:
             doc_hidden = True
+        elif compact.startswith("derive(") and compact.endswith(")"):
+            inner_d = compact[7:-1]
+            for d_item in inner_d.split(","):
+                leaf = d_item.split("::")[-1].strip()
+                if leaf:
+                    derives.add(leaf)
         elif compact.startswith("cfg(") and compact.endswith(")"):
             inner = compact[4:-1]
             has_test = bool(re.search(r"(?<![A-Za-z0-9_])test(?![A-Za-z0-9_])", inner))
@@ -510,7 +535,14 @@ def analyze_attrs(attrs: List[str]) -> Tuple[bool, bool, bool, Optional[str], Op
             m = re.search(r'"([^"]+)"', a)
             if m:
                 path_attr = m.group(1)
-    return is_test, non_ex, doc_hidden, ("; ".join(cfgs) if cfgs else None), path_attr
+    return (
+        is_test,
+        non_ex,
+        doc_hidden,
+        ("; ".join(cfgs) if cfgs else None),
+        path_attr,
+        sorted(derives),
+    )
 
 
 def parse_visibility(toks: List[Tok], i: int) -> Tuple[int, str]:
@@ -574,7 +606,7 @@ def parse_struct_body(toks: List[Tok], i: int, end: int, is_tuple: bool) -> List
         i, attrs = parse_attrs(toks, i)
         if i >= end:
             break
-        is_test, _, doc_hidden, cfg, _ = analyze_attrs(attrs)
+        is_test, _, doc_hidden, cfg, _, _ = analyze_attrs(attrs)
         i, vis = parse_visibility(toks, i)
         if is_tuple:
             t_start = i
@@ -669,7 +701,7 @@ def parse_enum_variants(toks: List[Tok], i: int, end: int) -> List[EnumVariant]:
         i, attrs = parse_attrs(toks, i)
         if i >= end:
             break
-        is_test, non_ex, _, cfg, _ = analyze_attrs(attrs)
+        is_test, non_ex, _, cfg, _, _ = analyze_attrs(attrs)
         if i >= end or toks[i].kind != "IDENT":
             i += 1
             continue
@@ -750,7 +782,7 @@ def parse_trait_body(toks: List[Tok], i: int, end: int) -> Tuple[List[TraitMetho
         i, attrs = parse_attrs(toks, i)
         if i >= end:
             break
-        is_test, _, _, _, _ = analyze_attrs(attrs)
+        is_test, _, _, _, _, _ = analyze_attrs(attrs)
         if i >= end:
             break
         if is_fn_start(toks, i, end):
@@ -775,6 +807,111 @@ def parse_trait_body(toks: List[Tok], i: int, end: int) -> Tuple[List[TraitMetho
     return methods, assocs
 
 
+def _extract_impl_type_params(gen_toks: List[Tok]) -> Set[str]:
+    if not gen_toks or gen_toks[0].val != "<":
+        return set()
+    inner = gen_toks[1:-1] if gen_toks[-1].val == ">" else gen_toks[1:]
+    names: Set[str] = set()
+    for part in split_top_level(inner, ","):
+        if not part:
+            continue
+        if part[0].kind == "LIFETIME" or part[0].val == "const":
+            continue
+        if part[0].kind == "IDENT":
+            names.add(part[0].val)
+    return names
+
+
+def _parse_trait_impl_header(
+    hdr_toks: List[Tok], impl_type_params: Set[str], is_unsafe_impl: bool
+) -> Optional[Tuple[str, str, str, str]]:
+    """Parse `<Trait> for <Target> [where ...]` into `(target_name, trait_leaf, norm_trait, raw_trait)`."""
+    depth = 0
+    for_idx: Optional[int] = None
+    where_idx: int = len(hdr_toks)
+    for idx_h, ht in enumerate(hdr_toks):
+        if ht.val in ("<", "(", "["):
+            depth += 1
+        elif ht.val in (">", ")", "]"):
+            depth = max(0, depth - 1)
+        elif ht.val == ">>":
+            depth = max(0, depth - 2)
+        elif depth == 0 and ht.val == "where":
+            where_idx = idx_h
+            break
+        elif (
+            depth == 0
+            and for_idx is None
+            and ht.val == "for"
+            and (idx_h + 1 >= len(hdr_toks) or hdr_toks[idx_h + 1].val != "<")
+        ):
+            for_idx = idx_h
+    if for_idx is None:
+        return None
+    trait_toks = hdr_toks[:for_idx]
+    target_toks = hdr_toks[for_idx + 1 : where_idx]
+    if not trait_toks or not target_toks:
+        return None
+    # Skip negative trait impls (`impl !Send for ...`)
+    if any(t.val == "!" for t in trait_toks[:2]):
+        return None
+
+    # Parse target receiver prefix (`&`, `&mut`) and principal type identifier
+    ti = 0
+    ref_prefix = ""
+    while ti < len(target_toks):
+        tv = target_toks[ti].val
+        if tv == "&":
+            ti += 1
+            if ti < len(target_toks) and target_toks[ti].kind == "LIFETIME":
+                ti += 1
+            if ti < len(target_toks) and target_toks[ti].val == "mut":
+                ref_prefix += "&mut "
+                ti += 1
+            else:
+                ref_prefix += "&"
+        else:
+            break
+    if ti >= len(target_toks) or target_toks[ti].kind != "IDENT" or target_toks[ti].val == "dyn":
+        return None
+    # Walk leading path segments `mod_a::mod_b::TypeName` before `<`
+    path_idents: List[str] = []
+    while ti < len(target_toks) and target_toks[ti].kind == "IDENT":
+        path_idents.append(target_toks[ti].val)
+        if ti + 1 < len(target_toks) and target_toks[ti + 1].val == "::":
+            ti += 2
+        else:
+            ti += 1
+            break
+    if not path_idents:
+        return None
+    target_name = path_idents[-1]
+    # Skip blanket impls `impl<F> Trait for F`
+    if len(path_idents) == 1 and ti >= len(target_toks) and target_name in impl_type_params:
+        return None
+
+    # Normalize trait path to `<TraitLeaf>[<NormalizedArgs>]`
+    tr_i = 0
+    trait_idents: List[str] = []
+    while tr_i < len(trait_toks) and trait_toks[tr_i].kind == "IDENT":
+        trait_idents.append(trait_toks[tr_i].val)
+        if tr_i + 1 < len(trait_toks) and trait_toks[tr_i + 1].val == "::":
+            tr_i += 2
+        else:
+            tr_i += 1
+            break
+    if not trait_idents:
+        return None
+    trait_leaf = trait_idents[-1]
+    trait_rest = normalize_type_str(toks_to_str(trait_toks[tr_i:]))
+    unsafe_prefix = "unsafe " if is_unsafe_impl else ""
+    norm_trait = f"{unsafe_prefix}{ref_prefix}{trait_leaf}{trait_rest}".strip()
+    raw_trait = f"{unsafe_prefix}{toks_to_str(trait_toks)}".strip()
+    if ref_prefix:
+        raw_trait = f"{raw_trait} (for {ref_prefix.strip()} Self)"
+    return target_name, trait_leaf, norm_trait, raw_trait
+
+
 def parse_module_tokens(
     crate: str, mod_path: Tuple[str, ...], file_rel: str, toks: List[Tok], start: int, end: int
 ) -> ParsedMod:
@@ -784,7 +921,7 @@ def parse_module_tokens(
         i, attrs = parse_attrs(toks, i)
         if i >= end:
             break
-        is_test, non_ex, doc_hidden, cfg, path_attr = analyze_attrs(attrs)
+        is_test, non_ex, doc_hidden, cfg, path_attr, derives = analyze_attrs(attrs)
         i, vis = parse_visibility(toks, i)
         if i >= end:
             break
@@ -853,27 +990,40 @@ def parse_module_tokens(
         if v == "struct" and i + 1 < end and toks[i + 1].kind == "IDENT":
             name = toks[i + 1].val
             i += 2
+            gen_start = i
             i = skip_generics(toks, i)
-            while i < end and toks[i].val not in ("{", "(", ";"):
-                i += 1
+            generics = normalize_type_str(toks_to_str(toks[gen_start:i]))
             skind = "unit"
             fields: List[StructField] = []
-            if i < end and toks[i].val == "{":
-                close = find_matching(toks, i, "{", "}")
-                skind = "named"
-                fields = parse_struct_body(toks, i + 1, close, is_tuple=False)
-                i = close + 1
-            elif i < end and toks[i].val == "(":
+            where_clause = ""
+            if i < end and toks[i].val == "(":
                 close = find_matching(toks, i, "(", ")")
                 skind = "tuple"
                 fields = parse_struct_body(toks, i + 1, close, is_tuple=True)
                 i = close + 1
+                w_start = i
                 while i < end and toks[i].val != ";":
                     i += 1
+                where_clause = normalize_type_str(toks_to_str(toks[w_start:i]))
                 if i < end and toks[i].val == ";":
                     i += 1
-            elif i < end and toks[i].val == ";":
-                i += 1
+            else:
+                w_start = i
+                while i < end and toks[i].val not in ("{", ";"):
+                    if toks[i].val == "(":
+                        i = find_matching(toks, i, "(", ")") + 1
+                    elif toks[i].val == "[":
+                        i = find_matching(toks, i, "[", "]") + 1
+                    else:
+                        i += 1
+                where_clause = normalize_type_str(toks_to_str(toks[w_start:i]))
+                if i < end and toks[i].val == "{":
+                    close = find_matching(toks, i, "{", "}")
+                    skind = "named"
+                    fields = parse_struct_body(toks, i + 1, close, is_tuple=False)
+                    i = close + 1
+                elif i < end and toks[i].val == ";":
+                    i += 1
             if vis == "pub" and not is_test:
                 pm.items[name] = Item(
                     crate=crate,
@@ -883,6 +1033,9 @@ def parse_module_tokens(
                     non_exhaustive=non_ex,
                     doc_hidden=doc_hidden,
                     cfg=cfg,
+                    derives=derives,
+                    generics=generics,
+                    where_clause=where_clause,
                     struct_kind=skind,
                     fields=fields,
                     file_rel=file_rel,
@@ -892,9 +1045,18 @@ def parse_module_tokens(
         if v == "enum" and i + 1 < end and toks[i + 1].kind == "IDENT":
             name = toks[i + 1].val
             i += 2
+            gen_start = i
             i = skip_generics(toks, i)
+            generics = normalize_type_str(toks_to_str(toks[gen_start:i]))
+            w_start = i
             while i < end and toks[i].val != "{":
-                i += 1
+                if toks[i].val == "(":
+                    i = find_matching(toks, i, "(", ")") + 1
+                elif toks[i].val == "[":
+                    i = find_matching(toks, i, "[", "]") + 1
+                else:
+                    i += 1
+            where_clause = normalize_type_str(toks_to_str(toks[w_start:i]))
             variants: List[EnumVariant] = []
             if i < end and toks[i].val == "{":
                 close = find_matching(toks, i, "{", "}")
@@ -909,19 +1071,49 @@ def parse_module_tokens(
                     non_exhaustive=non_ex,
                     doc_hidden=doc_hidden,
                     cfg=cfg,
+                    derives=derives,
+                    generics=generics,
+                    where_clause=where_clause,
                     variants=variants,
                     file_rel=file_rel,
                 )
             continue
 
         if v == "trait" or (v == "unsafe" and i + 1 < end and toks[i + 1].val == "trait"):
-            if v == "unsafe":
+            is_unsafe_trait = v == "unsafe"
+            if is_unsafe_trait:
                 i += 1
             name = toks[i + 1].val if i + 1 < end else ""
             i += 2
+            gen_start = i
             i = skip_generics(toks, i)
+            generics = normalize_type_str(toks_to_str(toks[gen_start:i]))
+            hdr_start = i
             while i < end and toks[i].val != "{":
-                i += 1
+                if toks[i].val == "(":
+                    i = find_matching(toks, i, "(", ")") + 1
+                elif toks[i].val == "[":
+                    i = find_matching(toks, i, "[", "]") + 1
+                else:
+                    i += 1
+            tr_hdr = toks[hdr_start:i]
+            tr_depth = 0
+            tr_where_idx = len(tr_hdr)
+            for idx_t, tt in enumerate(tr_hdr):
+                if tt.val in ("<", "(", "["):
+                    tr_depth += 1
+                elif tt.val in (">", ")", "]"):
+                    tr_depth = max(0, tr_depth - 1)
+                elif tt.val == ">>":
+                    tr_depth = max(0, tr_depth - 2)
+                elif tr_depth == 0 and tt.val == "where":
+                    tr_where_idx = idx_t
+                    break
+            sup_toks = tr_hdr[:tr_where_idx]
+            if sup_toks and sup_toks[0].val == ":":
+                sup_toks = sup_toks[1:]
+            supertraits = normalize_type_str(toks_to_str(sup_toks))
+            where_clause = normalize_type_str(toks_to_str(tr_hdr[tr_where_idx:]))
             methods: List[TraitMethod] = []
             assocs: List[str] = []
             if i < end and toks[i].val == "{":
@@ -937,6 +1129,10 @@ def parse_module_tokens(
                     non_exhaustive=non_ex,
                     doc_hidden=doc_hidden,
                     cfg=cfg,
+                    generics=generics,
+                    where_clause=where_clause,
+                    supertraits=supertraits,
+                    is_unsafe=is_unsafe_trait,
                     trait_methods=methods,
                     trait_assoc=assocs,
                     file_rel=file_rel,
@@ -944,10 +1140,13 @@ def parse_module_tokens(
             continue
 
         if v == "impl" or (v == "unsafe" and i + 1 < end and toks[i + 1].val == "impl"):
-            if v == "unsafe":
+            is_unsafe_impl = v == "unsafe"
+            if is_unsafe_impl:
                 i += 1
             i += 1
+            impl_gen_start = i
             i = skip_generics(toks, i)
+            impl_type_params = _extract_impl_type_params(toks[impl_gen_start:i])
             hdr_start = i
             while i < end and toks[i].val != "{":
                 if toks[i].val == "(":
@@ -958,7 +1157,7 @@ def parse_module_tokens(
             is_trait_impl = False
             depth = 0
             target_name = ""
-            for ht in hdr_toks:
+            for idx_h, ht in enumerate(hdr_toks):
                 if ht.val in ("<", "(", "["):
                     depth += 1
                 elif ht.val in (">", ")", "]"):
@@ -967,11 +1166,22 @@ def parse_module_tokens(
                     depth = max(0, depth - 2)
                 elif depth == 0 and ht.val == "where":
                     break
-                elif depth == 0 and ht.val == "for":
+                elif (
+                    depth == 0
+                    and ht.val == "for"
+                    and (idx_h + 1 >= len(hdr_toks) or hdr_toks[idx_h + 1].val != "<")
+                ):
                     is_trait_impl = True
                     break
                 elif depth == 0 and ht.kind == "IDENT":
                     target_name = ht.val
+            if is_trait_impl and not is_test:
+                parsed_ti = _parse_trait_impl_header(hdr_toks, impl_type_params, is_unsafe_impl)
+                if parsed_ti is not None:
+                    ti_target, ti_leaf, ti_norm, ti_raw = parsed_ti
+                    pm.impl_traits.setdefault(ti_target, []).append(
+                        (ti_leaf, ti_norm, ti_raw, doc_hidden, cfg)
+                    )
             if i < end and toks[i].val == "{":
                 close = find_matching(toks, i, "{", "}")
                 if not is_trait_impl and not is_test and target_name:
@@ -980,7 +1190,7 @@ def parse_module_tokens(
                         j, mattrs = parse_attrs(toks, j)
                         if j >= close:
                             break
-                        m_test, _, m_dh, m_cfg, _ = analyze_attrs(mattrs)
+                        m_test, _, m_dh, m_cfg, _, _ = analyze_attrs(mattrs)
                         j, mvis = parse_visibility(toks, j)
                         if j >= close:
                             break
@@ -1531,6 +1741,31 @@ def load_crate(prov: SourceProvider, crate_dir: str, crate_name: str) -> CrateAp
                 out[p] = found
         return out
 
+    def collect_trait_impls() -> Dict[Tuple[str, ...], List[TraitImpl]]:
+        out: Dict[Tuple[str, ...], List[TraitImpl]] = {}
+        for p, it in exported.items():
+            if it.kind not in ("struct", "enum"):
+                continue
+            unique = type_name_counts.get(it.name, 0) <= 1
+            seen_map: Dict[Tuple[str, Optional[str]], TraitImpl] = {}
+            for mp, pm in mods.items():
+                if not unique:
+                    if mp != it.mod_path:
+                        if mp[: len(it.mod_path)] != it.mod_path:
+                            continue
+                        if it.name in pm.items:
+                            continue
+                for tleaf, tnorm, traw, tdh, tcfg in pm.impl_traits.get(it.name, []):
+                    if tdh:
+                        continue
+                    eff_cfg = combine_cfgs(mod_cfgs.get(mp), tcfg)
+                    key = (tnorm, eff_cfg)
+                    if key not in seen_map:
+                        seen_map[key] = TraitImpl(tleaf, tnorm, traw, eff_cfg)
+            if seen_map:
+                out[p] = sorted(seen_map.values(), key=lambda x: (x.norm_trait, x.cfg or ""))
+        return out
+
     return CrateApi(
         crate_dir=crate_dir,
         name=crate_name,
@@ -1541,6 +1776,7 @@ def load_crate(prov: SourceProvider, crate_dir: str, crate_name: str) -> CrateAp
         ext_globs=sorted(ext_globs),
         methods=collect_impl_members(is_const=False),
         consts=collect_impl_members(is_const=True),
+        trait_impls=collect_trait_impls(),
     )
 
 
@@ -1569,6 +1805,12 @@ def workspace_to_json_obj(ws: Dict[str, CrateApi]) -> Dict[str, Any]:
                 row["non_exhaustive"] = True
             if it.cfg:
                 row["cfg"] = it.cfg
+            if it.derives:
+                row["derives"] = list(it.derives)
+            if it.generics:
+                row["generics"] = it.generics
+            if it.where_clause:
+                row["where_clause"] = it.where_clause
             if it.kind == "struct":
                 row["struct_kind"] = it.struct_kind
                 if it.fields:
@@ -1593,6 +1835,10 @@ def workspace_to_json_obj(ws: Dict[str, CrateApi]) -> Dict[str, Any]:
                         for v in it.variants
                     ]
             elif it.kind == "trait":
+                if it.is_unsafe:
+                    row["is_unsafe"] = True
+                if it.supertraits:
+                    row["supertraits"] = it.supertraits
                 if it.trait_methods:
                     row["trait_methods"] = [
                         {
@@ -1654,6 +1900,18 @@ def workspace_to_json_obj(ws: Dict[str, CrateApi]) -> Dict[str, Any]:
             }
             for p, cmap in sorted(capi.consts.items())
         }
+        trait_impls_obj = {
+            "::".join(p): [
+                {
+                    "leaf": ti.trait_leaf,
+                    "norm": ti.norm_trait,
+                    **({"raw": ti.raw_trait} if ti.raw_trait != ti.norm_trait else {}),
+                    **({"cfg": ti.cfg} if ti.cfg else {}),
+                }
+                for ti in tilist
+            ]
+            for p, tilist in sorted(capi.trait_impls.items())
+        }
         c_row: Dict[str, Any] = {
             "crate_dir": capi.crate_dir,
             "items": items_obj,
@@ -1669,8 +1927,10 @@ def workspace_to_json_obj(ws: Dict[str, CrateApi]) -> Dict[str, Any]:
             c_row["methods"] = methods_obj
         if consts_obj:
             c_row["consts"] = consts_obj
+        if trait_impls_obj:
+            c_row["trait_impls"] = trait_impls_obj
         crates_obj[cname] = c_row
-    return {"schema_version": 1, "crates": crates_obj}
+    return {"schema_version": 2, "crates": crates_obj}
 
 
 def workspace_from_json_obj(obj: Dict[str, Any]) -> Dict[str, CrateApi]:
@@ -1687,6 +1947,11 @@ def workspace_from_json_obj(obj: Dict[str, Any]) -> Dict[str, CrateApi]:
                 name=itd["name"],
                 non_exhaustive=itd.get("non_exhaustive", False),
                 cfg=itd.get("cfg"),
+                derives=list(itd.get("derives", [])),
+                generics=itd.get("generics", ""),
+                where_clause=itd.get("where_clause", ""),
+                supertraits=itd.get("supertraits", ""),
+                is_unsafe=itd.get("is_unsafe", False),
                 struct_kind=itd.get("struct_kind", ""),
                 fields=[
                     StructField(f["name"], f["ty"], f["pub"], False, f.get("cfg"))
@@ -1726,6 +1991,13 @@ def workspace_from_json_obj(obj: Dict[str, Any]) -> Dict[str, CrateApi]:
                 cn: [ImplMember(cn, c["sig"], c.get("raw_sig", c["sig"]), c.get("cfg")) for c in cl]
                 for cn, cl in cmap.items()
             }
+        trait_impls: Dict[Tuple[str, ...], List[TraitImpl]] = {}
+        for pk, til in cd.get("trait_impls", {}).items():
+            pt = tuple(pk.split("::"))
+            trait_impls[pt] = [
+                TraitImpl(ti["leaf"], ti["norm"], ti.get("raw", ti["norm"]), ti.get("cfg"))
+                for ti in til
+            ]
         ws[cname] = CrateApi(
             crate_dir=cd["crate_dir"],
             name=cname,
@@ -1736,6 +2008,7 @@ def workspace_from_json_obj(obj: Dict[str, Any]) -> Dict[str, CrateApi]:
             ext_globs=list(cd.get("ext_globs", [])),
             methods=methods,
             consts=consts,
+            trait_impls=trait_impls,
         )
     return ws
 
@@ -1829,6 +2102,24 @@ def compare_apis(old_ws: Dict[str, CrateApi], new_ws: Dict[str, CrateApi]) -> Li
                     BreakItem(fq, "changed-kind", f"`{fq}` changed kind {oit.kind} -> {nit.kind}")
                 )
                 continue
+
+            if oit.kind in ("struct", "enum", "trait"):
+                if normalize_type_str(oit.generics) != normalize_type_str(nit.generics):
+                    breaks.append(
+                        BreakItem(
+                            fq,
+                            "changed-generics",
+                            f"changed generics on `{fq}`: `{oit.generics or '(none)'}` -> `{nit.generics or '(none)'}`",
+                        )
+                    )
+                if normalize_type_str(oit.where_clause) != normalize_type_str(nit.where_clause):
+                    breaks.append(
+                        BreakItem(
+                            fq,
+                            "changed-where-clause",
+                            f"changed where-clause on `{fq}`: `{oit.where_clause or '(none)'}` -> `{nit.where_clause or '(none)'}`",
+                        )
+                    )
 
             if oit.kind == "enum":
                 ov = {v.name: v for v in oit.variants}
@@ -1930,6 +2221,22 @@ def compare_apis(old_ws: Dict[str, CrateApi], new_ws: Dict[str, CrateApi]) -> Li
                         )
 
             elif oit.kind == "trait":
+                if oit.is_unsafe != nit.is_unsafe:
+                    breaks.append(
+                        BreakItem(
+                            fq,
+                            "changed-trait-safety",
+                            f"changed trait safety on `{fq}`: unsafe={oit.is_unsafe} -> unsafe={nit.is_unsafe}",
+                        )
+                    )
+                if normalize_type_str(oit.supertraits) != normalize_type_str(nit.supertraits):
+                    breaks.append(
+                        BreakItem(
+                            fq,
+                            "changed-supertraits",
+                            f"changed supertraits on `{fq}`: `{oit.supertraits or '(none)'}` -> `{nit.supertraits or '(none)'}`",
+                        )
+                    )
                 om = {m.name: m for m in oit.trait_methods}
                 nm = {m.name: m for m in nit.trait_methods}
                 for mn, m in om.items():
@@ -2061,6 +2368,61 @@ def compare_apis(old_ws: Dict[str, CrateApi], new_ws: Dict[str, CrateApi]) -> Li
                                     f"inherent const `{fq}::{cn}` gained `#[{', '.join(cfgs)}]` gate",
                                 )
                             )
+
+                # Derives and explicit trait impls
+                old_tis = old_c.trait_impls.get(path, [])
+                new_tis = new_c.trait_impls.get(new_canon, []) if new_canon is not None else []
+                new_derives_set = set(nit.derives)
+                new_uncond_ti_norms = {ti.norm_trait for ti in new_tis if ti.cfg is None}
+                new_all_ti_norms = {ti.norm_trait for ti in new_tis}
+                new_uncond_ti_leaves = {
+                    ti.trait_leaf
+                    for ti in new_tis
+                    if ti.cfg is None and ti.norm_trait == ti.trait_leaf
+                }
+                new_all_ti_leaves = {
+                    ti.trait_leaf for ti in new_tis if ti.norm_trait == ti.trait_leaf
+                }
+
+                for d in oit.derives:
+                    if d in new_derives_set:
+                        continue
+                    if d in new_uncond_ti_leaves or (oit.cfg is not None and d in new_all_ti_leaves):
+                        continue
+                    breaks.append(
+                        BreakItem(
+                            fq,
+                            "removed-derive",
+                            f"removed derived `{d}` implementation from `{fq}`",
+                        )
+                    )
+
+                old_by_norm: Dict[str, List[TraitImpl]] = {}
+                for ti in old_tis:
+                    old_by_norm.setdefault(ti.norm_trait, []).append(ti)
+                for tnorm, otis in sorted(old_by_norm.items()):
+                    covered_by_derive = (
+                        tnorm == otis[0].trait_leaf and otis[0].trait_leaf in new_derives_set
+                    )
+                    if covered_by_derive:
+                        continue
+                    if tnorm not in new_all_ti_norms:
+                        breaks.append(
+                            BreakItem(
+                                fq,
+                                "removed-trait-impl",
+                                f"removed trait impl `{otis[0].raw_trait}` from `{fq}`",
+                            )
+                        )
+                    elif any(t.cfg is None for t in otis) and tnorm not in new_uncond_ti_norms:
+                        cfgs = sorted({t.cfg for t in new_tis if t.norm_trait == tnorm and t.cfg})
+                        breaks.append(
+                            BreakItem(
+                                fq,
+                                "added-cfg-gate",
+                                f"trait impl `{otis[0].raw_trait}` for `{fq}` gained `#[{', '.join(cfgs)}]` gate",
+                            )
+                        )
 
     return breaks
 
@@ -2327,6 +2689,7 @@ def run_self_test() -> int:
         v1_lib = """
 mod a {
     mod b {
+        #[derive(Clone, Debug, PartialEq)]
         pub struct TwoHop {
             pub v: u32,
         }
@@ -2354,6 +2717,12 @@ pub struct Config {
 pub struct Opaque {
     pub tag: u32,
     secret: u64,
+}
+
+impl std::fmt::Display for Opaque {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.tag)
+    }
 }
 
 pub trait Runner {
@@ -2451,12 +2820,20 @@ pub fn helper(a: u32) -> u32 {
         v2_lib = """
 mod a {
     mod b {
+        #[derive(Debug)]
         pub struct TwoHop {
             pub v: u32,
+        }
+
+        impl PartialEq for TwoHop {
+            fn eq(&self, other: &Self) -> bool {
+                self.v == other.v
+            }
         }
     }
     pub use b::TwoHop;
 }
+
 pub use a::TwoHop;
 
 pub enum ExtErr { Local }
@@ -2477,12 +2854,12 @@ pub struct Config {
     pub extra: u64,
 }
 
-pub struct Opaque {
+pub struct Opaque<T> {
     pub tag: u32,
-    secret: u64,
+    secret: T,
 }
 
-pub trait Runner {
+pub unsafe trait Runner: Send {
     fn run(&self, x: u64) -> bool;
 }
 
@@ -2498,6 +2875,17 @@ impl Config {
         new_ws = load_workspace(WorktreeProvider(tmp))
         breaks = compare_apis(rt_ws, new_ws)
         sym_kinds = {(b.symbol, b.kind) for b in breaks}
+        assert ("zero-rs-alpha::TwoHop", "removed-derive") in sym_kinds, sym_kinds
+        twohop_derive_breaks = [
+            b for b in breaks if b.symbol == "zero-rs-alpha::TwoHop" and b.kind == "removed-derive"
+        ]
+        assert len(twohop_derive_breaks) == 1 and "Clone" in twohop_derive_breaks[0].detail, (
+            twohop_derive_breaks
+        )
+        assert ("zero-rs-alpha::Opaque", "removed-trait-impl") in sym_kinds, sym_kinds
+        assert ("zero-rs-alpha::Opaque", "changed-generics") in sym_kinds, sym_kinds
+        assert ("zero-rs-alpha::Runner", "changed-trait-safety") in sym_kinds, sym_kinds
+        assert ("zero-rs-alpha::Runner", "changed-supertraits") in sym_kinds, sym_kinds
         assert ("zero-rs-alpha::Color::Blue", "removed-variant") in sym_kinds, sym_kinds
         assert ("zero-rs-alpha::Config", "added-field-constructible") in sym_kinds, sym_kinds
         assert ("zero-rs-alpha::Config", "added-non-exhaustive") in sym_kinds, sym_kinds
@@ -2514,7 +2902,8 @@ impl Config {
 
         cl_ok = (
             "# Changelog\n\n## Unreleased\n\n"
-            "- Updated `zero-rs-alpha::Color::Blue`, `zero-rs-alpha::Config`, "
+            "- Updated `zero-rs-alpha::TwoHop`, `zero-rs-alpha::Opaque`, `zero-rs-alpha::Runner`, "
+            "`zero-rs-alpha::Color::Blue`, `zero-rs-alpha::Config`, "
             "`zero-rs-alpha::Runner::run`, `zero-rs-alpha::Config::reset`, "
             "`zero-rs-alpha::Config::from_split_mod`, `zero-rs-alpha::Config::MAX`, "
             "`zero-rs-alpha::ExtErr`, and `zero-rs-alpha::helper`.\n"
@@ -2528,7 +2917,7 @@ impl Config {
         )
         assert toml_fb == {"package": {"name": "zero-rs-client"}}, toml_fb
 
-    print("api-check: self-test passed (8 negative/edge checks + 4 positive checks)")
+    print("api-check: self-test passed (13 negative/edge checks + 5 positive checks)")
     return 0
 
 
