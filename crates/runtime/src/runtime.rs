@@ -102,6 +102,8 @@ pub struct Builder<A: App, H: Hooks<A> = ()> {
     disk_usage_source: Option<Arc<dyn zr_wal::DiskUsageSource>>,
     blob_cache_evictors: Vec<Arc<dyn zr_blob::BlobCacheEvictor>>,
     erase_key_store: Option<Arc<dyn EraseKeyStore>>,
+    wal_archive_callback:
+        Option<Box<dyn FnMut(PartitionId) -> Option<Arc<dyn zr_wal::WalArchiveCallback>> + Send>>,
     group: Option<GroupSetup<H>>,
 }
 
@@ -216,6 +218,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             disk_usage_source: self.disk_usage_source,
             blob_cache_evictors: self.blob_cache_evictors,
             erase_key_store: self.erase_key_store,
+            wal_archive_callback: self.wal_archive_callback,
             group: self.group.map(|g| GroupSetup {
                 cfg: g.cfg,
                 links: g.links,
@@ -408,6 +411,17 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         self
     }
 
+    /// Registers a per-partition [`zr_wal::WalArchiveCallback`] factory attached
+    /// to each single-node partition WAL before it opens, shipping immutable
+    /// [`zr_wal::SealedWalSegment`]s upon segment rotation and clean shutdown.
+    pub fn wal_archive_callback(
+        mut self,
+        make: impl FnMut(PartitionId) -> Option<Arc<dyn zr_wal::WalArchiveCallback>> + Send + 'static,
+    ) -> Self {
+        self.wal_archive_callback = Some(Box::new(make));
+        self
+    }
+
     /// Opens every partition, replays what has to be replayed, and starts
     /// the threads.
     pub fn start(self) -> Result<Runtime<A>, RuntimeError> {
@@ -436,6 +450,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             disk_usage_source,
             blob_cache_evictors,
             erase_key_store,
+            wal_archive_callback,
             group,
         } = self;
         let bad = |why: &str| Err(RuntimeError::Config(why.to_string()));
@@ -626,6 +641,17 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         }
         if group.is_some() && observer_worker.is_some() {
             return bad("observer_worker is supported on single-node runtimes only");
+        }
+        if let Some(make) = wal_archive_callback {
+            if group.is_some() {
+                return bad(
+                    "wal_archive_callback applies to single-node WAL storage; replicated groups \
+                     use GroupConfig::archive",
+                );
+            }
+            storage
+                .set_wal_archive_callback(make)
+                .map_err(RuntimeError::Config)?;
         }
         let storage_root_path = storage.filesystem_path().map(Path::to_path_buf);
         let storage_watermark = build_runtime_watermark(
@@ -2124,6 +2150,7 @@ impl<A: App> Runtime<A> {
             disk_usage_source: None,
             blob_cache_evictors: Vec::new(),
             erase_key_store: None,
+            wal_archive_callback: None,
             group: None,
         }
     }

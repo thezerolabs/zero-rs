@@ -46,8 +46,10 @@ use zr_core::Lsn;
 use zr_io::{Dir, File};
 
 use crate::format::{
-    Format, LogSecret, Peek, SEG_HEADER, Seal, SegHeader, check_body, peek_frame, records_of,
+    ArchivedMark, FRAME_HEADER, Format, LogSecret, Peek, SEG_HEADER, Seal, SegHeader, SegKind,
+    check_body, encode_frame, peek_frame, records_of, segment_name,
 };
+use crate::wal::{padding, unit_of, wait as wait_pending, write_archived_mark};
 
 /// Magic bytes and format version (`1`) of a sealed WAL segment envelope.
 const ENVELOPE_MAGIC: [u8; 8] = *b"ZRWS\0\0\0\x01";
@@ -1413,6 +1415,177 @@ where
     }
 
     Ok(last_emitted)
+}
+
+/// Restores a standalone WAL directory from verified archived segments in
+/// `sink` according to `spec`, writing intact segment files (and truncating the
+/// final segment cleanly at `spec.target_lsn` when specified) so
+/// [`crate::Wal::open`] recovers the exact point-in-time log state.
+///
+/// When `sink` holds no segments and `spec.start_lsn > Lsn(1)` (for example,
+/// restoring from a base snapshot at `spec.start_lsn.0 - 1` with zero
+/// post-snapshot WAL segments), writes a clean initial header-only segment
+/// anchored at `spec.start_lsn` of size `empty_segment_size`.
+pub fn restore_wal_dir_from_archive(
+    log_dir: Arc<dyn Dir>,
+    sink: &WormArchiveSink,
+    spec: &ArchiveReplaySpec,
+    empty_segment_size: u64,
+) -> Result<Option<Lsn>, ArchiveStreamError> {
+    if !log_dir.list()?.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "target WAL directory is not empty",
+        )
+        .into());
+    }
+    if empty_segment_size < (SEG_HEADER + FRAME_HEADER) as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty_segment_size is smaller than a WAL segment header plus one frame header",
+        )
+        .into());
+    }
+
+    let seqs = sink.list_sequences()?;
+    if seqs.is_empty() {
+        if let Some(target) = spec.target_lsn {
+            if target == Lsn::ZERO {
+                return Ok(None);
+            }
+            if spec.start_lsn != target.next() {
+                return Err(ArchiveReplayError::LsnDiscontinuity {
+                    segment_seq: 0,
+                    expected: target.0,
+                    actual: spec.start_lsn.0.saturating_sub(1),
+                }
+                .into());
+            }
+        }
+        if spec.start_lsn > Lsn(1) {
+            let seg_name = segment_name(1);
+            wait_pending(log_dir.begin_prepare(&seg_name, empty_segment_size))?;
+            let mut file = log_dir.open(&seg_name)?;
+            let mut head = Vec::with_capacity(SEG_HEADER);
+            SegHeader {
+                format: Format::WRITTEN,
+                seq: 1,
+                first: spec.start_lsn,
+                size: empty_segment_size,
+                cluster_id: spec.expected_cluster_id.unwrap_or(0),
+                prev_chain_hash: spec.expected_prev_chain_hash.unwrap_or(0),
+                secret: spec.expected_secret.unwrap_or_else(|| LogSecret::new(1)),
+                kind: SegKind::Fresh,
+            }
+            .encode(&mut head);
+            file.write_at(0, &head)?;
+            file.sync()?;
+            drop(file);
+            log_dir.sync()?;
+            return Ok(Some(Lsn(spec.start_lsn.0 - 1)));
+        }
+        return Ok(None);
+    }
+
+    let Some(last_lsn) = sink.stream_replay(spec, |_, _, _, _| Ok(()))? else {
+        return Ok(None);
+    };
+
+    let mut last_archived: Option<ArchivedMark> = None;
+    for seq in seqs {
+        let segment = sink.get(seq)?;
+        if let Some(target) = spec.target_lsn
+            && segment.first_lsn > target.0
+        {
+            break;
+        }
+        let parsed = segment.verify_and_parse()?;
+        let seg_hdr = parsed.seg_hdr;
+        let raw = parsed.payload;
+        let seg_name = segment_name(segment.segment_seq);
+        wait_pending(log_dir.begin_prepare(&seg_name, seg_hdr.size))?;
+        let mut file = log_dir.open(&seg_name)?;
+
+        if let Some(target) = spec.target_lsn
+            && target.0 < segment.last_lsn
+        {
+            let align = unit_of(&*file)?;
+            let secret = if seg_hdr.format.keyed() {
+                seg_hdr.secret
+            } else {
+                LogSecret::new(1)
+            };
+            let mut buf = Vec::with_capacity(raw.len());
+            SegHeader {
+                format: Format::WRITTEN,
+                seq: seg_hdr.seq,
+                first: seg_hdr.first,
+                size: seg_hdr.size,
+                cluster_id: seg_hdr.cluster_id,
+                prev_chain_hash: seg_hdr.prev_chain_hash,
+                secret,
+                kind: SegKind::Fresh,
+            }
+            .encode(&mut buf);
+            let dst_seal = Seal::of_segment(Format::WRITTEN, SegKind::Fresh, secret, seg_hdr.seq);
+            let src_seal =
+                Seal::of_segment(seg_hdr.format, seg_hdr.kind, seg_hdr.secret, seg_hdr.seq);
+            let src_hdr_len = seg_hdr.format.frame_header();
+            let mut chain = seg_hdr.prev_chain_hash;
+            let mut off = SEG_HEADER;
+            while off < raw.len() {
+                let hdr_end = off + src_hdr_len;
+                let Peek::Header(hdr) = peek_frame(&raw[off..hdr_end], src_seal) else {
+                    unreachable!("archived segment batches were verified before restore");
+                };
+                let body_end = hdr_end + hdr.body_len as usize;
+                let frame_end = body_end + hdr.pad as usize;
+                if hdr.first > target {
+                    break;
+                }
+                let mut records = zr_core::Records::new();
+                let mut batch_first = None;
+                records_of::<ArchiveStreamError>(
+                    &raw[hdr_end..body_end],
+                    hdr.first,
+                    |lsn, payload| {
+                        if lsn <= target {
+                            batch_first.get_or_insert(lsn);
+                            records.push(payload);
+                        }
+                        Ok(true)
+                    },
+                )?;
+                if let Some(first) = batch_first {
+                    let body_len: usize = records.iter().map(|r| 4 + r.len()).sum();
+                    let unpadded_end = buf.len() as u64 + FRAME_HEADER as u64 + body_len as u64;
+                    let pad = padding(unpadded_end, align, seg_hdr.size) as usize;
+                    chain = encode_frame(&mut buf, dst_seal, first, hdr.view, chain, &records, pad);
+                }
+                off = frame_end;
+            }
+            file.write_at(0, &buf)?;
+            file.sync()?;
+            last_archived = Some(ArchivedMark {
+                seq: seg_hdr.seq,
+                last: target,
+            });
+            break;
+        } else {
+            file.write_at(0, raw)?;
+            file.sync()?;
+            last_archived = Some(ArchivedMark {
+                seq: segment.segment_seq,
+                last: Lsn(segment.last_lsn),
+            });
+        }
+    }
+
+    if let Some(mark) = last_archived {
+        write_archived_mark(&*log_dir, mark)?;
+    }
+    log_dir.sync()?;
+    Ok(Some(last_lsn))
 }
 
 struct ParsedEnvelope<'a> {

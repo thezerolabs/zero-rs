@@ -9,10 +9,10 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Metric | Count |
 |---|---:|
 | Published crates | 32 |
-| Externally visible public items | 3076 |
+| Externally visible public items | 3080 |
 | Public `enum` types | 377 |
-| Public `struct` types with public fields | 639 |
-| Decisions — `non_exhaustive` (enums & public-field structs) | 180 |
+| Public `struct` types with public fields | 641 |
+| Decisions — `non_exhaustive` (enums & public-field structs) | 182 |
 | Decisions — `private-constructor` (public-field structs) | 6 |
 | Decisions — `frozen` (enums & public-field structs) | 830 |
 | Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 441 |
@@ -1522,6 +1522,7 @@ Source root: `crates/runtime/src/lib.rs` (388 public items).
 | `PartitionTransferDriver` | struct | opaque | opaque struct (private fields) |
 | `PartitionTransferHandle` | struct | opaque | opaque struct (private fields) |
 | `PartitionWake` | struct | opaque | opaque struct (private fields) |
+| `PartitionWormRestore` | struct | non_exhaustive | `#[non_exhaustive]` struct (3 pub fields) |
 | `PathCounts` | struct | frozen | fixed value struct (4 pub fields) |
 | `PeerFetchOutcome` | enum | frozen | fixed enum (5 variants) |
 | `PeerFetchTarget` | struct | frozen | fixed value struct (4 pub fields) |
@@ -1563,7 +1564,7 @@ Source root: `crates/runtime/src/lib.rs` (388 public items).
 | `ServeOutcome` | enum | frozen | fixed enum (4 variants) |
 | `Sleeps` | struct | frozen | fixed value struct (5 pub fields) |
 | `StepLatency` | struct | frozen | fixed value struct (6 pub fields); `cfg(feature = "latency-breakdown")` |
-| `Storage` | trait | — | trait (5 required, 12 default) |
+| `Storage` | trait | — | trait (5 required, 13 default) |
 | `Subscription` | struct | opaque | opaque struct (private fields) |
 | `SweepHoldEvalParams` | struct | frozen | fixed value struct (6 pub fields) |
 | `SweepHoldSink` | trait | — | trait (1 required, 0 default) |
@@ -1581,6 +1582,7 @@ Source root: `crates/runtime/src/lib.rs` (388 public items).
 | `TransferStreamOffer` | struct | frozen | fixed value struct (6 pub fields) |
 | `Unanswered` | enum | non_exhaustive | `#[non_exhaustive]` enum (2 variants) |
 | `View` | struct | opaque | opaque struct (private fields) |
+| `WormRestoreReport` | struct | non_exhaustive | `#[non_exhaustive]` struct (2 pub fields) |
 | `WriteCriticality` | enum | frozen | fixed enum (2 variants) |
 | `WriteOutcome` | struct | frozen | fixed value struct (3 pub fields) |
 | `archive_overloaded_refusal` | fn | — | function |
@@ -1738,6 +1740,7 @@ Source root: `crates/runtime/src/lib.rs` (388 public items).
 | `rdma::session::POLL_BATCH` | const | — | constant; `cfg(all(target_os = "linux", target_env = "gnu"))` |
 | `rdma::session::TcpCloseHook` | type | — | type alias; `cfg(all(target_os = "linux", target_env = "gnu"))` |
 | `rdma::timeout_worst_case_ns` | fn | — | function; `cfg(all(target_os = "linux", target_env = "gnu"))` |
+| `restore_dir_from_worm_archive` | fn | — | function |
 | `rollback_post_import_migration` | fn | — | function |
 | `stamp_now` | fn | — | function; `cfg(feature = "latency-breakdown")` |
 | `transfer::DEFAULT_DEVICE_RATE_BPS` | const | — | constant |
@@ -3083,6 +3086,7 @@ Source root: `crates/wal/src/lib.rs` (157 public items).
 | `replay_archived_segments` | fn | — | function |
 | `replay_archived_segments_up_to` | fn | — | function |
 | `replay_archived_segments_with_spec` | fn | — | function |
+| `restore_wal_dir_from_archive` | fn | — | function |
 | `scan_copied_segment` | fn | — | function |
 | `segments::Anchor` | struct | frozen | fixed value struct (3 pub fields) |
 | `segments::Classed` | struct | frozen | fixed value struct (9 pub fields) |

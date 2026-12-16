@@ -276,8 +276,9 @@ pub use stats::{
     PartitionStats, Times,
 };
 pub use storage::{
-    DirStorage, MAX_RUN_BOOK, ReplicaDirs, RunAt, RunBook, RunEntry, Storage, draw_routing_seed,
-    draw_run_nonce, draw_run_nonce_from,
+    DirStorage, MAX_RUN_BOOK, PartitionWormRestore, ReplicaDirs, RunAt, RunBook, RunEntry, Storage,
+    WormRestoreReport, draw_routing_seed, draw_run_nonce, draw_run_nonce_from,
+    restore_dir_from_worm_archive,
 };
 pub use stream::{Next, Subscription, TimedOut};
 pub use system::{System, SystemEvent, SystemFeed};
@@ -323,10 +324,14 @@ pub use zr_io::thread::CoreSet;
 pub use zr_state::ReaderSettings;
 pub use zr_wal::CausalEnvelope;
 pub use zr_wal::{
+    ArchiveHookError, ArchiveReplayError, ArchiveReplaySpec, ArchiveStreamError, ArchivedRecord,
     CallbackWatermarkListener, DEFAULT_HYSTERESIS_PCT, DEFAULT_SHED_WATERMARK_PCT,
-    DEFAULT_WARN_WATERMARK_PCT, DEFAULT_WATERMARK_RETRY_AFTER_MS, DiskSpaceSample, DiskUsageSource,
-    ManualDiskUsage, PathDiskUsage, SimDiskUsage, StorageWatermarkConfig, StorageWatermarkEvent,
-    StorageWatermarkLevel, StorageWatermarkListener, StorageWatermarkMonitor,
-    StorageWatermarkStats, WatermarkConfigError, WatermarkDecision, WatermarkShedError,
-    WatermarkedWal, WatermarkedWalError, WritePriority, usage_percent,
+    DEFAULT_WARN_WATERMARK_PCT, DEFAULT_WATERMARK_RETRY_AFTER_MS, DirWormArchive, DiskSpaceSample,
+    DiskUsageSource, ManualDiskUsage, MemWormArchive, PathDiskUsage, SealedWalSegment,
+    SimDiskUsage, StorageWatermarkConfig, StorageWatermarkEvent, StorageWatermarkLevel,
+    StorageWatermarkListener, StorageWatermarkMonitor, StorageWatermarkStats, WalArchiveCallback,
+    WatermarkConfigError, WatermarkDecision, WatermarkShedError, WatermarkedWal,
+    WatermarkedWalError, WormArchiveSink, WritePriority, replay_archived_segments,
+    replay_archived_segments_up_to, replay_archived_segments_with_spec,
+    restore_wal_dir_from_archive, stream_archived_segments, usage_percent,
 };

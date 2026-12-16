@@ -8,9 +8,77 @@ use std::time::SystemTime;
 use zr_core::{Log, Lsn, PartitionId, PartitionRule, RoutingSeed, SnapshotStore, StoreError};
 use zr_io::{Dir, DirLock, Faults, SimClock, SimDisk, StdDir, StdOptions};
 use zr_store::FileSnapshotStore;
-use zr_wal::{LogSecret, Wal, WalConfig};
+use zr_wal::{
+    ArchiveReplaySpec, LogSecret, Wal, WalArchiveCallback, WalConfig, WormArchiveSink,
+    restore_wal_dir_from_archive,
+};
 
 use crate::error::RuntimeError;
+
+type WalArchiveCallbackMaker =
+    Box<dyn FnMut(PartitionId) -> Option<Arc<dyn WalArchiveCallback>> + Send>;
+
+/// Per-partition inputs for [`DirStorage::restore_from_worm_archive`] and
+/// [`restore_dir_from_worm_archive`].
+#[non_exhaustive]
+pub struct PartitionWormRestore<'a> {
+    /// Verified WORM archive sink holding sealed WAL segments for this partition.
+    pub archive: &'a WormArchiveSink,
+    /// Optional base snapshot `(lsn, bytes)` saved to `p<NNNN>/snap` before
+    /// replaying post-snapshot WAL records. Required when archived WAL segments
+    /// begin above `Lsn(1)` after log retention trimming.
+    pub snapshot: Option<(Lsn, &'a [u8])>,
+    /// Optional inclusive point-in-time recovery target LSN for this partition.
+    pub target_lsn: Option<Lsn>,
+}
+
+impl<'a> PartitionWormRestore<'a> {
+    /// Creates a restore specification from `archive` with no base snapshot and
+    /// no PITR ceiling (replaying to the end of `archive`).
+    pub fn new(archive: &'a WormArchiveSink) -> Self {
+        Self {
+            archive,
+            snapshot: None,
+            target_lsn: None,
+        }
+    }
+
+    /// Attaches a base snapshot `(lsn, bytes)` written to `p<NNNN>/snap` before
+    /// WAL recovery.
+    pub fn with_snapshot(mut self, lsn: Lsn, bytes: &'a [u8]) -> Self {
+        self.snapshot = Some((lsn, bytes));
+        self
+    }
+
+    /// Sets an inclusive point-in-time recovery target LSN for this partition.
+    pub fn with_target_lsn(mut self, target_lsn: Lsn) -> Self {
+        self.target_lsn = Some(target_lsn);
+        self
+    }
+}
+
+/// Summary returned after seeding a fresh data directory from WORM archives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WormRestoreReport {
+    /// Number of partitions restored and recorded in `partitions`.
+    pub partitions: u32,
+    /// Highest recovered LSN per partition (`Lsn::ZERO` when empty).
+    pub partition_lsns: Vec<Lsn>,
+}
+
+/// Seeds a fresh filesystem data directory at `path` from verified per-partition
+/// [`WormArchiveSink`] streams (and optional base snapshots) so a single-node
+/// [`crate::Runtime`] can open `path` directly into the recovered state.
+pub fn restore_dir_from_worm_archive(
+    path: impl AsRef<Path>,
+    partitions: &[PartitionWormRestore<'_>],
+    routing_seed: RoutingSeed,
+    partition_rule: PartitionRule,
+) -> Result<WormRestoreReport, RuntimeError> {
+    let storage = DirStorage::open(path).map_err(|e| RuntimeError::Storage(StoreError::Io(e)))?;
+    storage.restore_from_worm_archive(partitions, routing_seed, partition_rule)
+}
 
 /// Maximum number of runs kept in a single-node run book.
 pub const MAX_RUN_BOOK: usize = 256;
@@ -321,6 +389,18 @@ pub trait Storage: Send + 'static {
                 .to_string(),
         )
     }
+
+    /// Registers a per-partition [`WalArchiveCallback`] factory invoked before
+    /// each single-node partition WAL is opened.
+    ///
+    /// The default refuses: a storage that does not use [`zr_wal::Wal`] cannot
+    /// attach a WAL segment archive callback.
+    fn set_wal_archive_callback(
+        &mut self,
+        _make: Box<dyn FnMut(PartitionId) -> Option<Arc<dyn WalArchiveCallback>> + Send>,
+    ) -> Result<(), String> {
+        Err("this storage does not support WAL segment archive callbacks".to_string())
+    }
 }
 
 /// Where a partition keeps what it holds as a replica of a group
@@ -392,6 +472,8 @@ pub struct DirStorage {
     /// Filesystem root path when opened via [`DirStorage::open`] or
     /// [`DirStorage::open_with`], used to query available free device bytes.
     path: Option<PathBuf>,
+    /// Optional per-partition WAL segment archive callback factory.
+    archive_callback: Option<WalArchiveCallbackMaker>,
 }
 
 /// The routing seed a storage gives a directory it makes.
@@ -471,6 +553,7 @@ impl DirStorage {
             fresh: false,
             partitions: None,
             path: None,
+            archive_callback: None,
         }
     }
 
@@ -532,6 +615,152 @@ impl DirStorage {
     pub fn routing_seed(mut self, seed: RoutingSeed) -> DirStorage {
         self.new_seed = NewSeed::Fixed(seed);
         self
+    }
+
+    /// Registers a per-partition [`WalArchiveCallback`] factory attached to each
+    /// single-node partition [`Wal`] as it is opened, sealing rotated segments
+    /// and the final active segment on clean shutdown.
+    pub fn wal_archive_callback(
+        mut self,
+        make: impl FnMut(PartitionId) -> Option<Arc<dyn WalArchiveCallback>> + Send + 'static,
+    ) -> DirStorage {
+        self.archive_callback = Some(Box::new(make));
+        self
+    }
+
+    /// Seeds this fresh storage directory from verified per-partition WORM
+    /// archive streams (plus optional base snapshots and PITR target LSNs) so a
+    /// single-node [`crate::Runtime`] can open it directly into the recovered
+    /// state.
+    pub fn restore_from_worm_archive(
+        &self,
+        partitions: &[PartitionWormRestore<'_>],
+        routing_seed: RoutingSeed,
+        partition_rule: PartitionRule,
+    ) -> Result<WormRestoreReport, RuntimeError> {
+        if partitions.is_empty() {
+            return Err(RuntimeError::Config(
+                "restore_from_worm_archive requires at least one partition".to_string(),
+            ));
+        }
+        let count = u32::try_from(partitions.len())
+            .map_err(|_| RuntimeError::Config("partition count exceeds u32::MAX".to_string()))?;
+        partition_rule
+            .validate()
+            .map_err(|e| RuntimeError::Config(e.to_string()))?;
+        if self.read_partitions()?.is_some() {
+            return Err(RuntimeError::Storage(StoreError::Invalid(
+                "cannot restore WORM archive into an already-initialized data directory"
+                    .to_string(),
+            )));
+        }
+        self.check_absent_partitions_is_fresh(count, None)?;
+
+        let mut partition_lsns = Vec::with_capacity(partitions.len());
+        for (idx, spec_in) in partitions.iter().enumerate() {
+            let pid = idx as PartitionId;
+            let seqs = spec_in
+                .archive
+                .list_sequences()
+                .map_err(|e| RuntimeError::Log {
+                    partition: pid,
+                    error: zr_core::LogError::Io(std::io::Error::other(e)),
+                })?;
+            let first_archived_lsn = match seqs.first().copied() {
+                Some(first_seq) => {
+                    let seg = spec_in
+                        .archive
+                        .get(first_seq)
+                        .map_err(|e| RuntimeError::Log {
+                            partition: pid,
+                            error: zr_core::LogError::Io(std::io::Error::other(e)),
+                        })?;
+                    Some(Lsn(seg.first_lsn))
+                }
+                None => None,
+            };
+
+            let start_lsn = if let Some((snap_lsn, snap_bytes)) = spec_in.snapshot {
+                if snap_lsn == Lsn::ZERO {
+                    return Err(RuntimeError::Config(format!(
+                        "partition {pid} base snapshot LSN must be >= 1"
+                    )));
+                }
+                if let Some(target) = spec_in.target_lsn
+                    && target < snap_lsn
+                {
+                    return Err(RuntimeError::Config(format!(
+                        "partition {pid} target_lsn {target} precedes base snapshot at {snap_lsn}"
+                    )));
+                }
+                if let Some(first_lsn) = first_archived_lsn
+                    && first_lsn > snap_lsn.next()
+                {
+                    return Err(RuntimeError::Log {
+                        partition: pid,
+                        error: zr_core::LogError::Corrupt {
+                            lsn: snap_lsn.next(),
+                            detail: format!(
+                                "archived WAL segments start at {first_lsn}, leaving a gap after snapshot at {snap_lsn}"
+                            ),
+                        },
+                    });
+                }
+                let snap_dir = self
+                    .partition_dir(pid)
+                    .and_then(|dir| made_in(&*dir, "snap"))
+                    .map_err(|e| RuntimeError::Storage(StoreError::Io(e)))?;
+                let mut snap_store = FileSnapshotStore::open(snap_dir, self.keep_snapshots)?;
+                snap_store.save(snap_lsn, snap_bytes)?;
+                first_archived_lsn.unwrap_or_else(|| snap_lsn.next())
+            } else {
+                Lsn(1)
+            };
+
+            let mut replay_spec = ArchiveReplaySpec::standalone().with_start_lsn(start_lsn);
+            if let Some(target) = spec_in.target_lsn {
+                replay_spec = replay_spec.with_target_lsn(target);
+            }
+
+            let log_dir = self
+                .partition_dir(pid)
+                .and_then(|dir| made_in(&*dir, "log"))
+                .map_err(|e| RuntimeError::Storage(StoreError::Io(e)))?;
+            let restored = restore_wal_dir_from_archive(
+                log_dir,
+                spec_in.archive,
+                &replay_spec,
+                self.segment_size,
+            )
+            .map_err(|e| RuntimeError::Log {
+                partition: pid,
+                error: zr_core::LogError::Corrupt {
+                    lsn: start_lsn,
+                    detail: e.to_string(),
+                },
+            })?;
+            let high_lsn = restored.unwrap_or(Lsn::ZERO);
+            if let Some((snap_lsn, _)) = spec_in.snapshot
+                && high_lsn < snap_lsn
+            {
+                return Err(RuntimeError::Log {
+                    partition: pid,
+                    error: zr_core::LogError::Corrupt {
+                        lsn: high_lsn.next(),
+                        detail: format!(
+                            "restored WAL ends at {high_lsn}, below base snapshot at {snap_lsn}"
+                        ),
+                    },
+                });
+            }
+            partition_lsns.push(high_lsn);
+        }
+
+        self.record_partitions(count, routing_seed, partition_rule)?;
+        Ok(WormRestoreReport {
+            partitions: count,
+            partition_lsns,
+        })
     }
 
     /// Formats the two-copy [`crate::FleetBlock`] pair (`fleet.block` and
@@ -1389,7 +1618,7 @@ impl Storage for DirStorage {
         let dir = dir.map_err(|e| RuntimeError::Storage(StoreError::Io(e)))?;
         // Damage in the segment before the last is kept, for the start to
         // weigh against the snapshot it reads.
-        let wal = Wal::open_deferring_at_least(
+        let mut wal = Wal::open_deferring_at_least(
             dir,
             WalConfig {
                 segment_size: self.segment_size,
@@ -1403,6 +1632,9 @@ impl Storage for DirStorage {
             partition,
             error: e,
         })?;
+        if let Some(make) = &mut self.archive_callback {
+            wal.set_archive_callback(make(partition));
+        }
         Ok(Box::new(wal))
     }
 
@@ -1455,6 +1687,14 @@ impl Storage for DirStorage {
         let dir = base.writes_in_flight(k).map_err(|e| e.to_string())?;
         self.log_root = Some(dir);
         self.writes_in_flight = k;
+        Ok(())
+    }
+
+    fn set_wal_archive_callback(
+        &mut self,
+        make: Box<dyn FnMut(PartitionId) -> Option<Arc<dyn WalArchiveCallback>> + Send>,
+    ) -> Result<(), String> {
+        self.archive_callback = Some(make);
         Ok(())
     }
 
