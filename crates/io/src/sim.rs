@@ -3144,6 +3144,10 @@ impl Dir for SimDir {
         Ok(())
     }
 
+    fn free_bytes(&self) -> Option<u64> {
+        self.disk.room()
+    }
+
     fn sync(&self) -> io::Result<()> {
         let mut d = self.disk.lock();
         d.stall();

@@ -1444,6 +1444,10 @@ impl AdmissionController {
         }
     }
 
+    pub(crate) fn record_external_refusal(&mut self, device_held: bool) {
+        self.count_refusal(device_held);
+    }
+
     /// Total commands refused for runs owed.
     pub fn refused_total(&self) -> u64 {
         self.refused_total
@@ -1902,6 +1906,9 @@ pub struct DiskStore {
     recovered_small: Vec<u8>,
     repaired_on_open: Vec<(FileId, Vec<u32>)>,
     disk_free_bytes: Option<u64>,
+    disk_free_manual: bool,
+    full_flush_refusals: u64,
+    full_piece_refusals: u64,
     stopped: Option<String>,
     named_staged: BTreeMap<(TableId, Vec<u8>), Option<Vec<u8>>>,
     newest: Arc<DiskVersion>,
@@ -2057,7 +2064,8 @@ impl DiskStore {
         let start_ns = clock.now();
         let mut rate_monitor = DeviceRateMonitor::new(loaded_device, start_ns);
         rate_monitor.set_explicit_merge_threads(config.explicit_merge_threads);
-        let bg_measure = BackgroundMeasure::new(config.measure_config, config.device_measure);
+        let mut bg_measure = BackgroundMeasure::new(config.measure_config, config.device_measure);
+        bg_measure.set_log_reserve_bytes(config.log_reserve_bytes);
 
         let mut checkpoints = CheckpointManager::new();
         checkpoints.seed_kept_seals(&recovered.kept_seals);
@@ -2148,6 +2156,8 @@ impl DiskStore {
             nvme_percentage_used: None,
         };
 
+        let initial_free_bytes = device_dir.free_bytes().or_else(|| dir.free_bytes());
+
         Ok(DiskStore {
             dir,
             device_dir,
@@ -2193,7 +2203,10 @@ impl DiskStore {
             recovered_position: position,
             recovered_small,
             repaired_on_open: recovered.repaired_files,
-            disk_free_bytes: None,
+            disk_free_bytes: initial_free_bytes,
+            disk_free_manual: false,
+            full_flush_refusals: 0,
+            full_piece_refusals: 0,
             stopped: None,
             named_staged: BTreeMap::new(),
             newest,
@@ -2224,14 +2237,78 @@ impl DiskStore {
     }
 
     /// Sets simulated/measured free bytes remaining on the store device for `log_reserve` gating
-    /// (`None` disables the pre-write software free-space check).
+    /// (`None` disables the pre-write software free-space check unless the underlying [`Dir`]
+    /// reports device free space).
     pub fn set_disk_free_bytes(&mut self, free: Option<u64>) {
         self.disk_free_bytes = free;
+        self.disk_free_manual = free.is_some();
+    }
+
+    /// Current cached/observed free bytes remaining on the store device, if known.
+    pub fn disk_free_bytes(&self) -> Option<u64> {
+        self.disk_free_bytes
+    }
+
+    /// Refreshes `disk_free_bytes` from the store device directory when [`Dir::free_bytes`]
+    /// reports a live figure, preserving any explicit [`Self::set_disk_free_bytes`] override on
+    /// directories without free-space reporting.
+    pub fn refresh_disk_free_bytes(&mut self) -> Option<u64> {
+        if let Some(obs) = self
+            .device_dir
+            .free_bytes()
+            .or_else(|| self.dir.free_bytes())
+        {
+            self.disk_free_bytes = Some(obs);
+            self.disk_free_manual = false;
+        } else if !self.disk_free_manual {
+            self.disk_free_bytes = None;
+        }
+        self.disk_free_bytes
     }
 
     /// Pauses or resumes executing merge pieces during [`StateStore::step`] (flushes continue).
     pub fn set_merges_stalled(&mut self, stalled: bool) {
         self.merges_stalled = stalled;
+    }
+
+    /// Whether inline merge piece execution is currently paused.
+    pub fn merges_stalled(&self) -> bool {
+        self.merges_stalled
+    }
+
+    /// Cumulative flush steps refused with [`StoreError::Full`] to protect `log_reserve_bytes`.
+    pub fn full_flush_refusals(&self) -> u64 {
+        self.full_flush_refusals
+    }
+
+    /// Cumulative merge pieces refused with [`StoreError::Full`] to protect `log_reserve_bytes`.
+    pub fn full_piece_refusals(&self) -> u64 {
+        self.full_piece_refusals
+    }
+
+    /// Estimated write bytes needed by the next unblocked pending merge piece, if any.
+    pub fn next_piece_required_bytes(&self) -> Option<u64> {
+        self.pending_pieces
+            .iter()
+            .find(|p| !self.sweep_hold.blocks(p))
+            .map(|piece| self.settings.piece_bytes.min(piece.estimated_bytes))
+    }
+
+    /// Sweeps any superseded checkpoint files and run files that are no longer pinned (when
+    /// checkpoint reclamation is not currently held) and refreshes observed free space.
+    pub fn reclaim_unpinned(&mut self) -> io::Result<Vec<FileId>> {
+        if self.is_stopped() || self.checkpoints.is_reclaim_held() {
+            return Ok(Vec::new());
+        }
+        let pinned = self.all_pinned();
+        let removed = self
+            .checkpoints
+            .sweep_unheld(&*self.dir, &self.levels, &pinned)?;
+        if !removed.is_empty() {
+            self.forget_runs(&removed);
+        }
+        let _ = self.refresh_disk_free_bytes();
+        Ok(removed)
     }
 
     /// Sets or clears the last-level sweep key-range hold applied to inline merges executed by
@@ -2417,6 +2494,16 @@ impl DiskStore {
         let reads = self.config.reads();
         let (flushed_meta, adopted, built_footer, built_layout, built_ranges, built_pinned) =
             if ft.table.is_empty() {
+                if ft.is_checkpoint {
+                    let _ = self.refresh_disk_free_bytes();
+                    if !self.has_room_for(4096) {
+                        self.full_flush_refusals = self.full_flush_refusals.saturating_add(1);
+                        return Err(StoreError::Full(format!(
+                            "checkpoint flush would consume log_reserve ({})",
+                            self.config.log_reserve_bytes
+                        )));
+                    }
+                }
                 (None, false, None, None, Vec::new(), Vec::new())
             } else {
                 let id = FileId::new(ft.boundary, 0, 0).map_err(fmt_err_to_store)?;
@@ -2473,21 +2560,40 @@ impl DiskStore {
                     )
                 } else {
                     let write_len = built.image.len() as u64;
+                    let _ = self.refresh_disk_free_bytes();
                     if !self.has_room_for(write_len) {
+                        self.full_flush_refusals = self.full_flush_refusals.saturating_add(1);
                         return Err(StoreError::Full(format!(
                             "flush of {write_len} bytes would consume log_reserve ({})",
                             self.config.log_reserve_bytes
                         )));
                     }
                     let mut writer = RunWriter::new(self.dir.clone(), reads);
-                    writer.write(&built).map_err(run_err_to_store)?;
+                    if let Err(err) = writer.write(&built) {
+                        let mapped = run_err_to_store(err);
+                        if matches!(mapped, StoreError::Full(_)) {
+                            self.full_flush_refusals = self.full_flush_refusals.saturating_add(1);
+                        }
+                        return Err(mapped);
+                    }
                     for checked in writer.finish() {
-                        checked.outcome.map_err(run_err_to_store)?;
+                        if let Err(err) = checked.outcome {
+                            let mapped = run_err_to_store(err);
+                            if matches!(mapped, StoreError::Full(_)) {
+                                self.full_flush_refusals =
+                                    self.full_flush_refusals.saturating_add(1);
+                            }
+                            return Err(mapped);
+                        }
                     }
                     self.counters.add_written(write_len);
                     self.write_totals.record_store_write(write_len);
-                    if let Some(free) = self.disk_free_bytes.as_mut() {
+                    if self.disk_free_manual
+                        && let Some(free) = self.disk_free_bytes.as_mut()
+                    {
                         *free = free.saturating_sub(write_len);
+                    } else {
+                        let _ = self.refresh_disk_free_bytes();
                     }
                     let meta = FileMeta::from_built(&built, ranges.clone());
                     (
@@ -2552,6 +2658,7 @@ impl DiskStore {
 
         let new_frontier = self.levels.sealed_frontier();
         self.record_retired_range(prev_frontier, new_frontier);
+        let _ = self.refresh_disk_free_bytes();
 
         Ok(Some(FlushStepOutcome {
             boundary: ft.boundary,
@@ -2581,7 +2688,10 @@ impl DiskStore {
         let Some(piece) = self.pending_pieces.get(idx) else {
             return Ok(None);
         };
-        if !self.has_room_for(self.settings.piece_bytes.min(piece.estimated_bytes)) {
+        let piece_need = self.settings.piece_bytes.min(piece.estimated_bytes);
+        let _ = self.refresh_disk_free_bytes();
+        if !self.has_room_for(piece_need) {
+            self.full_piece_refusals = self.full_piece_refusals.saturating_add(1);
             return Err(StoreError::Full(format!(
                 "merge piece would consume log_reserve ({})",
                 self.config.log_reserve_bytes
@@ -2608,6 +2718,7 @@ impl DiskStore {
         ) {
             Ok(out) => out,
             Err(RunError::Full(err)) => {
+                self.full_piece_refusals = self.full_piece_refusals.saturating_add(1);
                 self.pending_pieces.insert(idx, piece);
                 return Err(StoreError::Full(err.to_string()));
             }
@@ -2623,8 +2734,12 @@ impl DiskStore {
     /// shared [`merge::MergePool`]).
     pub fn record_piece_written(&mut self, bytes: u64) {
         self.write_totals.record_store_write(bytes);
-        if let Some(free) = self.disk_free_bytes.as_mut() {
+        if self.disk_free_manual
+            && let Some(free) = self.disk_free_bytes.as_mut()
+        {
             *free = free.saturating_sub(bytes);
+        } else {
+            let _ = self.refresh_disk_free_bytes();
         }
     }
 
@@ -2694,6 +2809,7 @@ impl DiskStore {
 
         let new_frontier = self.levels.sealed_frontier();
         self.record_retired_range(prev_frontier, new_frontier);
+        let _ = self.refresh_disk_free_bytes();
 
         Ok(PieceStepOutcome {
             held: res.held,
@@ -2785,7 +2901,8 @@ impl DiskStore {
         self.bg_measure.step(env, &mut self.rate_monitor, scrubber)
     }
 
-    /// Evaluates command admission against this store's runs owed and optional f-th best backup.
+    /// Evaluates command admission against `log_reserve_bytes`, this store's runs owed, and
+    /// optional f-th best backup.
     pub fn admit_command(
         &mut self,
         now_ns: Nanos,
@@ -2794,6 +2911,13 @@ impl DiskStore {
         cmd_bytes: u64,
         device_held: bool,
     ) -> AdmissionDecision {
+        if !self.has_room_for(cmd_bytes.max(1)) {
+            self.admission.record_external_refusal(device_held);
+            return AdmissionDecision::Overloaded {
+                runs_owed: self.levels.runs_owed(),
+                during_hold: device_held,
+            };
+        }
         self.admission.decide(
             now_ns,
             self.levels.runs_owed(),

@@ -5628,6 +5628,10 @@ impl Dir for CountedDir {
         self.inner.rename_from_subdir(subdir, from, to)
     }
 
+    fn free_bytes(&self) -> Option<u64> {
+        self.inner.free_bytes()
+    }
+
     fn sync(&self) -> io::Result<()> {
         let began = Instant::now();
         let synced = self.inner.sync();
@@ -5772,6 +5776,10 @@ impl Dir for ListedDir {
 
     fn rename_from_subdir(&self, subdir: &str, from: &str, to: &str) -> io::Result<()> {
         self.inner.rename_from_subdir(subdir, from, to)
+    }
+
+    fn free_bytes(&self) -> Option<u64> {
+        self.inner.free_bytes()
     }
 
     fn sync(&self) -> io::Result<()> {

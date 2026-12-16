@@ -119,6 +119,10 @@ impl Dir for ExportAwareDir {
         self.primary.rename_from_subdir(subdir, from, to)
     }
 
+    fn free_bytes(&self) -> Option<u64> {
+        self.primary.free_bytes()
+    }
+
     fn sync(&self) -> io::Result<()> {
         self.primary.sync()
     }

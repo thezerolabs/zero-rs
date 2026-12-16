@@ -163,6 +163,13 @@ impl Dir for ReadOnlyDir {
         Err(read_only_error())
     }
 
+    fn free_bytes(&self) -> Option<u64> {
+        match &self.backing {
+            Backing::Path { path, .. } => crate::system::free_bytes(path).ok(),
+            Backing::Wrapped(inner) => inner.free_bytes(),
+        }
+    }
+
     fn sync(&self) -> io::Result<()> {
         Err(read_only_error())
     }

@@ -429,6 +429,9 @@ pub(crate) struct DiskTablesLink {
     damage: Mutex<Vec<RangeDamage>>,
     damage_dropped: AtomicU64,
     health: Mutex<Option<DiskStoreHealth>>,
+    full_flush_refusals: AtomicU64,
+    full_piece_refusals: AtomicU64,
+    merges_stalled: AtomicBool,
     stopped: OnceLock<String>,
     loader_read_bytes: AtomicU64,
 }
@@ -452,6 +455,9 @@ impl DiskTablesLink {
             damage: Mutex::new(Vec::new()),
             damage_dropped: AtomicU64::new(0),
             health: Mutex::new(Some(initial_health)),
+            full_flush_refusals: AtomicU64::new(0),
+            full_piece_refusals: AtomicU64::new(0),
+            merges_stalled: AtomicBool::new(false),
             stopped: OnceLock::new(),
             loader_read_bytes: AtomicU64::new(0),
         })
@@ -533,6 +539,27 @@ impl DiskTablesLink {
 
     pub(crate) fn set_health(&self, health: DiskStoreHealth) {
         *lock(&self.health) = Some(health);
+    }
+
+    pub(crate) fn set_guard_counters(
+        &self,
+        full_flushes: u64,
+        full_pieces: u64,
+        merges_stalled: bool,
+    ) {
+        self.full_flush_refusals
+            .store(full_flushes, Ordering::Relaxed);
+        self.full_piece_refusals
+            .store(full_pieces, Ordering::Relaxed);
+        self.merges_stalled.store(merges_stalled, Ordering::Relaxed);
+    }
+
+    pub(crate) fn full_refusals(&self) -> (u64, u64, bool) {
+        (
+            self.full_flush_refusals.load(Ordering::Relaxed),
+            self.full_piece_refusals.load(Ordering::Relaxed),
+            self.merges_stalled.load(Ordering::Relaxed),
+        )
     }
 
     pub(crate) fn health(&self) -> Option<DiskStoreHealth> {
