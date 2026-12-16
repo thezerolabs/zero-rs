@@ -15,6 +15,7 @@ latency-breakdown = ["zr-runtime/latency-breakdown", "zr-server/latency-breakdow
 zr-core.workspace = true
 zr-base.workspace = true
 zr-io.workspace = true
+zr-cluster.workspace = true
 zr-runtime.workspace = true
 zr-blob.workspace = true
 zr-server.workspace = true

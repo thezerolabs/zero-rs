@@ -457,6 +457,14 @@ load `8.49 → 25.81`, range `6.36–27.91`).
 | `--tail-records 0` (checkpointed seal, `0` post-checkpoint WAL records) | `160.00 MiB` (`10.00×` `16 MiB` cache; `163,840 × 1 KiB` items across `11` `.run` files = `185.88 MiB`) | `108.09 ms` / **`121.61 ms`** (`151.12` / `168.68 MiB`) | `106.37 ms` / **`116.27 ms`** (`152.63` / `169.12 MiB`) | `< 2,000 ms` (`T`) — **met** |
 | `--tail-records 99999` (worst-case uncheckpointed WAL tail at default `snapshot_every = 100,000`) | `195.31 MiB` checkpointed (`12.21×` `16 MiB` cache; `200,000 × 1 KiB` items + `99,999` WAL tail records across `20` `.run` files = `336.81 MiB`) | `623.27 ms` / **`629.11 ms`** (`182.73` / `182.79 MiB`) | `641.73 ms` / **`649.03 ms`** (`184.15` / `184.23 MiB`) | `< 2,000 ms` (`T`) — **met** |
 
+**`promotion --state-mib 1|100|500 --sync os` (3-node VSR `Runtime` standby promotion over loopback TCP at default `heartbeat = 50 ms` / `election_timeout = 500 ms`, 2 runs on the 12-vCPU Linux KVM host; multi-host / NVMe `--sync full` run tracked in `#520`):**
+
+| state size | view transition | run 1 (`time_to_first_answer`, `VmRSS` before -> after, peak `VmHWM`) | run 2 (`time_to_first_answer`, `VmRSS` before -> after, peak `VmHWM`) |
+|---|---|---|---|
+| `1 MiB` | `1 -> 2` (`1` view change) | **`669.67 ms`** (`28.26 -> 26.12 MiB`, `VmHWM 27.88 MiB`) | **`527.17 ms`** (`28.35 -> 25.96 MiB`, `VmHWM 27.75 MiB`) |
+| `100 MiB` | `1 -> 2` (`1` view change) | **`1,054.27 ms`** (`423.82 -> 321.51 MiB`, `VmHWM 423.12 MiB`) | **`864.85 ms`** (`424.23 -> 321.91 MiB`, `VmHWM 423.50 MiB`) |
+| `500 MiB` | `1 -> 2` (`1` view change) | **`1,562.20 ms`** (`2,024.12 -> 1,521.87 MiB`, `VmHWM 2,023.62 MiB`) | **`1,875.79 ms`** (`2,024.18 -> 1,521.88 MiB`, `VmHWM 2,023.75 MiB`) |
+
 **Single-host fleet smoke (`node --placement ring:3` + `drive`, in memory, NO SCALE CLAIM):**
 
 Running 3, 6, and 9 nodes plus `drive` simultaneously on one 12-vCPU shared KVM
@@ -482,7 +490,7 @@ instruments before reference 0.3.0 speed or scaling claims can be made:
   batches per loop), real RDMA NICs, separate physical machines for 3/6/9-node
   fleet scaling (`scripts/machines.sh`), dedicated hosts for `1,000,000`
   and `10,000,000` held connections, and dedicated NVMe `--sync full`
-  runs of `state-restart --ratio 10` (#520).
+  runs of `state-restart --ratio 10` and `promotion --state-mib 1|100|500` (#520).
 - **Uninstrumented or blocked in `zr-bench`:** `--link shm` FD-budget
   adjustment (`max_connections` lowered below `100,000`/edge),
   `cluster --memory-acks on`, per-command CPU reporting in `cluster` (`times`
@@ -490,7 +498,7 @@ instruments before reference 0.3.0 speed or scaling claims can be made:
   snapshots-on vs snapshots-off RSS, RSA-2048 handshakes, keyed-hash
   micro-benchmark (`hash64` vs `siphash13`/`siphash24_128`), `log_writes_in_flight > 1`
   and single-node segment reuse flags,
-  `redb` comparison (#517), 100-kill failover / promotion / quorum-read / 100k–1M-batch
+  `redb` comparison (#517), 100-kill failover / quorum-read / 100k–1M-batch
   seek harnesses, 100 B / 1 KiB `--idem on`, and 30-minute soak runs.
 
 ### Reproducing
@@ -516,6 +524,9 @@ target/release/zr-bench scoped --case drr --seconds 2.0
 target/release/zr-bench scoped --case timer-storm
 target/release/zr-bench state-restart --ratio 10 --sync os --dir DIR
 target/release/zr-bench state-restart --ratio 10 --tail-records 99999 --sync os --dir DIR
+target/release/zr-bench promotion --state-mib 1 --sync os --dir DIR
+target/release/zr-bench promotion --state-mib 100 --sync os --dir DIR
+target/release/zr-bench promotion --state-mib 500 --sync os --dir DIR
 CONNECTIONS_BIN=target/release/zr-bench scripts/connections.sh 100000 plain
 CONNECTIONS_BIN=target/release/zr-bench scripts/connections.sh 20000 http1
 CONNECTIONS_BIN=target/release/zr-bench scripts/connections.sh 20000 tls

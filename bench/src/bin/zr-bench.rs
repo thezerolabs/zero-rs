@@ -60,6 +60,7 @@
 //! zr-bench state-restart [--ratio 10] [--cache-mib 16] [--table-mib 16]
 //!          [--value-bytes 1024] [--snapshot-every 100000]
 //!          [--tail-records 0] [--sync os|full] [--dir PATH]
+//! zr-bench promotion [--state-mib 1|100|500] [--sync os|full] [--dir PATH]
 //! ```
 //!
 //! `--duration` is another name for `--seconds`. A run or an option that
@@ -383,6 +384,9 @@ fn main() {
             std::process::exit(zero_rs_bench::state_restart::run_cli(
                 std::env::args().skip(2),
             ));
+        }
+        Some("promotion") => {
+            std::process::exit(zero_rs_bench::promotion::run_cli(std::env::args().skip(2)));
         }
         _ => {}
     }
