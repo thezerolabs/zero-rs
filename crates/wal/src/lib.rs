@@ -310,7 +310,8 @@ pub use archive_hook::{
     ArchiveHookError, ArchiveReplayError, ArchiveReplaySpec, ArchiveStreamError, ArchivedRecord,
     DirWormArchive, MemWormArchive, SEALED_ENVELOPE_HEADER_LEN, SEALED_ENVELOPE_TRAILER_LEN,
     SealedWalSegment, WalArchiveCallback, WormArchiveSink, replay_archived_segments,
-    replay_archived_segments_up_to, replay_archived_segments_with_spec, stream_archived_segments,
+    replay_archived_segments_up_to, replay_archived_segments_with_spec,
+    restore_wal_dir_from_archive, stream_archived_segments,
 };
 pub use batch::{BatchError, BatchHeader, BatchMark, check_batch, encode_batch};
 pub use delta_stream::{

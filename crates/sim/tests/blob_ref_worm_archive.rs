@@ -758,3 +758,247 @@ fn callback_failure_halts_wal_rotation_cleanly() {
         Err(LogError::Stopped)
     ));
 }
+
+#[test]
+fn runtime_worm_archive_callback_destroys_data_dir_restores_pitr_and_snapshot_and_resumes_archiving()
+ {
+    use zr_core::{PartitionRule, RoutingSeed};
+    use zr_io::Faults;
+    use zr_runtime::{
+        DirStorage, Outcome, PartitionWormRestore, Runtime, Storage, WormArchiveSink,
+    };
+    use zr_testkit::ledger::{Answer, Command, Ledger, Query};
+
+    let no_faults = Faults {
+        sync_fail: (0, 1),
+        write_fail: (0, 1),
+        latency: (0, 0),
+        ..Faults::default()
+    };
+
+    let primary_disk = SimDisk::new(30901, SimClock::new(0));
+    primary_disk.set_faults(no_faults.clone());
+    let worm_disk = SimDisk::new(30902, SimClock::new(0));
+    worm_disk.set_faults(no_faults.clone());
+
+    let sink0 = Arc::new(WormArchiveSink::open_dir(worm_disk.dir("worm-p0")));
+    let sink1 = Arc::new(WormArchiveSink::open_dir(worm_disk.dir("worm-p1")));
+    let sinks = [Arc::clone(&sink0), Arc::clone(&sink1)];
+
+    let seed = RoutingSeed::from_bytes([0x42; 16]);
+    let primary_storage = DirStorage::new(primary_disk.dir("primary"))
+        .segment_size(4096)
+        .routing_seed(seed);
+
+    let s0 = Arc::clone(&sink0);
+    let s1 = Arc::clone(&sink1);
+    let runtime = Runtime::builder(Ledger)
+        .partitions(2)
+        .configure(|cfg| {
+            // Take periodic snapshots so we can also exercise snapshot + post-snapshot
+            // WORM segment recovery after earlier segments are trimmed.
+            cfg.snapshot_every = 20;
+        })
+        .storage(primary_storage)
+        .wal_archive_callback(move |pid| match pid {
+            0 => Some(Arc::clone(&s0) as Arc<dyn WalArchiveCallback>),
+            1 => Some(Arc::clone(&s1) as Arc<dyn WalArchiveCallback>),
+            _ => None,
+        })
+        .start()
+        .expect("start primary runtime with WORM archive callback");
+
+    let handle = runtime.handle();
+    let mut expected_balances: BTreeMap<String, u64> = BTreeMap::new();
+    let mut midpoint_balances: BTreeMap<String, u64> = BTreeMap::new();
+    let mut midpoint_lsns = [Lsn::ZERO; 2];
+
+    for i in 0..120u64 {
+        let acct = format!("acct-{:02}", i % 16);
+        let amount = (i % 11) + 1;
+        let pid = handle.partition_of(acct.as_bytes()) as usize;
+        match handle
+            .command(acct.as_str(), Command::Deposit(amount))
+            .wait()
+        {
+            Outcome::Accepted { position, .. } => {
+                *expected_balances.entry(acct).or_insert(0) += amount;
+                if i < 60 {
+                    midpoint_lsns[pid] = position.lsn;
+                }
+            }
+            other => panic!("unexpected primary deposit outcome: {other:?}"),
+        }
+        if i == 59 {
+            midpoint_balances = expected_balances.clone();
+        }
+    }
+
+    // Grab partition 0's latest snapshot before destroying the primary data dir
+    // so we can also test snapshot + post-snapshot archive recovery.
+    drop(handle);
+    runtime.shutdown();
+
+    let mut snap_probe = DirStorage::new(primary_disk.dir("primary"));
+    let p0_snap = snap_probe
+        .snapshots(0)
+        .expect("open p0 snapshots")
+        .and_then(|mut store| store.latest().expect("read p0 latest snapshot"));
+    drop(snap_probe);
+
+    // Both partitions rolled multiple segments and sealed their final active
+    // segment during `runtime.shutdown()`.
+    assert!(
+        sinks[0].list_sequences().unwrap().len() >= 2,
+        "expected >= 2 archived segments for partition 0"
+    );
+    assert!(
+        sinks[1].list_sequences().unwrap().len() >= 2,
+        "expected >= 2 archived segments for partition 1"
+    );
+
+    // Destroy the primary data directory completely.
+    primary_disk.wipe("primary");
+    assert!(primary_disk.durable_names("primary").is_empty());
+
+    // 1. Full disaster-recovery restore into a fresh data directory, re-attaching
+    //    the SAME WORM archive sinks and continuing to commit new commands.
+    let dr_disk = SimDisk::new(30903, SimClock::new(0));
+    dr_disk.set_faults(no_faults.clone());
+    let dr_storage = DirStorage::new(dr_disk.dir("restored")).segment_size(4096);
+    let report = dr_storage
+        .restore_from_worm_archive(
+            &[
+                PartitionWormRestore::new(&sink0),
+                PartitionWormRestore::new(&sink1),
+            ],
+            seed,
+            PartitionRule::WholeKey,
+        )
+        .expect("restore fresh data dir from WORM archives");
+    assert_eq!(report.partitions, 2);
+    assert!(report.partition_lsns[0] > Lsn::ZERO);
+    assert!(report.partition_lsns[1] > Lsn::ZERO);
+
+    let s0_dr = Arc::clone(&sink0);
+    let s1_dr = Arc::clone(&sink1);
+    let recovered = Runtime::builder(Ledger)
+        .partitions(2)
+        .storage(dr_storage)
+        .wal_archive_callback(move |pid| match pid {
+            0 => Some(Arc::clone(&s0_dr) as Arc<dyn WalArchiveCallback>),
+            1 => Some(Arc::clone(&s1_dr) as Arc<dyn WalArchiveCallback>),
+            _ => None,
+        })
+        .start()
+        .expect("start recovered runtime on restored data dir");
+    let rec_handle = recovered.handle();
+    for (acct, &expected) in &expected_balances {
+        match rec_handle.query(acct.as_str(), Query::Balance).wait() {
+            Outcome::Answer {
+                answer: Answer(got),
+                ..
+            } => assert_eq!(got, expected, "account {acct}"),
+            other => panic!("unexpected query outcome on recovered runtime: {other:?}"),
+        }
+    }
+
+    // Appending post-recovery commands must roll cleanly onto `last_seq + 1` in
+    // the existing WORM sinks without triggering WormOverwriteRejected.
+    for i in 0..24u64 {
+        let acct = format!("acct-{:02}", i % 16);
+        assert!(matches!(
+            rec_handle
+                .command(acct.as_str(), Command::Deposit(5))
+                .wait(),
+            Outcome::Accepted { .. }
+        ));
+    }
+    drop(rec_handle);
+    recovered.shutdown();
+
+    // 2. Point-in-time recovery (PITR) to `midpoint_lsns` into a second fresh data dir.
+    let pitr_disk = SimDisk::new(30904, SimClock::new(0));
+    pitr_disk.set_faults(no_faults.clone());
+    let pitr_storage = DirStorage::new(pitr_disk.dir("pitr")).segment_size(4096);
+    pitr_storage
+        .restore_from_worm_archive(
+            &[
+                PartitionWormRestore::new(&sink0).with_target_lsn(midpoint_lsns[0]),
+                PartitionWormRestore::new(&sink1).with_target_lsn(midpoint_lsns[1]),
+            ],
+            seed,
+            PartitionRule::WholeKey,
+        )
+        .expect("restore PITR data dir from WORM archives");
+    let pitr_rt = Runtime::builder(Ledger)
+        .partitions(2)
+        .storage(pitr_storage)
+        .start()
+        .expect("start PITR runtime");
+    let pitr_handle = pitr_rt.handle();
+    for i in 0..16u64 {
+        let acct = format!("acct-{i:02}");
+        let want = midpoint_balances.get(&acct).copied().unwrap_or(0);
+        match pitr_handle.query(acct.as_str(), Query::Balance).wait() {
+            Outcome::Answer {
+                answer: Answer(got),
+                ..
+            } => {
+                assert_eq!(got, want, "PITR balance mismatch for {acct}");
+            }
+            other => panic!("unexpected PITR query outcome: {other:?}"),
+        }
+    }
+    drop(pitr_handle);
+    pitr_rt.shutdown();
+
+    // 3. Base snapshot + post-snapshot WORM segments (simulating retention purge of
+    //    archived segments strictly below `snap_lsn`).
+    if let Some((snap_lsn, snap_bytes)) = p0_snap {
+        let trimmed_p0 = WormArchiveSink::in_memory();
+        for seg in sink0.all_segments().unwrap() {
+            if seg.last_lsn >= snap_lsn.0 {
+                trimmed_p0.on_segment_sealed(seg).unwrap();
+            }
+        }
+        let snap_disk = SimDisk::new(30905, SimClock::new(0));
+        snap_disk.set_faults(no_faults);
+        let snap_storage = DirStorage::new(snap_disk.dir("snap-restored")).segment_size(4096);
+        snap_storage
+            .restore_from_worm_archive(
+                &[
+                    PartitionWormRestore::new(&trimmed_p0).with_snapshot(snap_lsn, &snap_bytes),
+                    PartitionWormRestore::new(&sink1),
+                ],
+                seed,
+                PartitionRule::WholeKey,
+            )
+            .expect("restore from base snapshot + post-snapshot WORM segments");
+        let snap_rt = Runtime::builder(Ledger)
+            .partitions(2)
+            .storage(snap_storage)
+            .start()
+            .expect("start snapshot-restored runtime");
+        let snap_handle = snap_rt.handle();
+        for (acct, &base_bal) in &expected_balances {
+            // Note: `sink0` and `sink1` also received the 24 post-recovery deposits (+5 each for
+            // accounts 0..16 once, and 0..8 twice). Verify every account matches `recovered`!
+            let extra = {
+                let idx: u64 = acct["acct-".len()..].parse().unwrap();
+                if idx < 8 { 10 } else { 5 }
+            };
+            match snap_handle.query(acct.as_str(), Query::Balance).wait() {
+                Outcome::Answer {
+                    answer: Answer(got),
+                    ..
+                } => {
+                    assert_eq!(got, base_bal + extra, "snapshot-restored account {acct}");
+                }
+                other => panic!("unexpected snapshot-restored query outcome: {other:?}"),
+            }
+        }
+        drop(snap_handle);
+        snap_rt.shutdown();
+    }
+}

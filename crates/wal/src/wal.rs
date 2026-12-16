@@ -353,13 +353,13 @@ const _: () = assert!(zr_io::MAX_WRITE_UNIT as u64 - 1 <= MAX_PAD);
 /// (D501). A unit a batch header cannot say the padding of fails, with the
 /// error `zr_io::checked_write_unit` names it by: the log never goes on
 /// without padding.
-fn unit_of(file: &dyn File) -> io::Result<u64> {
+pub(crate) fn unit_of(file: &dyn File) -> io::Result<u64> {
     Ok(zr_io::checked_write_unit(file)? as u64)
 }
 
 /// The zero bytes that take a batch ending at `end` to the next multiple of
 /// `align`, but not past `size`, the end of its segment.
-fn padding(end: u64, align: u64, size: u64) -> u64 {
+pub(crate) fn padding(end: u64, align: u64, size: u64) -> u64 {
     if align <= 1 {
         return 0;
     }
@@ -557,7 +557,7 @@ fn corrupt(lsn: Lsn, detail: impl Into<String>) -> LogError {
 
 /// Waits for work on another thread. The simulated disk answers at once; a
 /// real one takes as long as writing a segment of zeros.
-fn wait(mut pending: Box<dyn Pending>) -> io::Result<()> {
+pub(crate) fn wait(mut pending: Box<dyn Pending>) -> io::Result<()> {
     loop {
         if let Some(result) = pending.poll() {
             return result;
@@ -962,7 +962,7 @@ fn read_archived_mark(dir: &dyn Dir) -> Result<ArchivedMark, LogError> {
 
 /// Persists `mark` atomically via `archived.tmp` -> `sync` -> `rename` ->
 /// `dir.sync()` so an interrupted write never leaves a torn `archived` file.
-fn write_archived_mark(dir: &dyn Dir, mark: ArchivedMark) -> io::Result<()> {
+pub(crate) fn write_archived_mark(dir: &dyn Dir, mark: ArchivedMark) -> io::Result<()> {
     if dir.exists(ARCHIVED_TMP_NAME)? {
         dir.remove(ARCHIVED_TMP_NAME)?;
     }
@@ -3629,6 +3629,14 @@ impl Log for Wal {
         }
         self.finish_idle();
         self.idle.file = None;
+        if self.archive_callback.is_some()
+            && self.shared.archived_seq.load(Ordering::Acquire) < self.active.seq
+            && let Err(e) = self.archive_active_segment()
+        {
+            self.stopped = true;
+            self.shared.halted.store(true, Ordering::Release);
+            return Err(e);
+        }
         self.closed = true;
         self.poll_spare();
         let closed = Closed {
