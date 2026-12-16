@@ -80,4 +80,20 @@ impl Stream {
             Stream::Tls(tls) => tls.finish(),
         }
     }
+
+    #[cfg(feature = "tls")]
+    pub(crate) fn tls_resumed(&self) -> Option<bool> {
+        match self {
+            Stream::Plain(_) => None,
+            Stream::Tls(tls) => Some(tls.is_resumed()),
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    pub(crate) fn tls_negotiated_kx_group(&self) -> Option<rustls::NamedGroup> {
+        match self {
+            Stream::Plain(_) => None,
+            Stream::Tls(tls) => tls.negotiated_kx_group(),
+        }
+    }
 }

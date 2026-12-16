@@ -1291,16 +1291,35 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                     .zip(clients.as_ref())
                     .map(|(auth, clients)| clients.verifier(auth)),
             };
-            let session_cache_size = config.tls.as_ref().map_or(
-                TlsSettings::DEFAULT_SESSION_CACHE_SIZE,
-                TlsSettings::session_cache_size,
-            );
-            let built = zr_transport::server_config_from_with_session_cache(
+            let (session_cache_size, profile, stateless_tickets, ticket_lifetime_secs) =
+                match config.tls.as_ref() {
+                    Some(t) => (
+                        t.session_cache_size(),
+                        t.profile(),
+                        t.stateless_tickets(),
+                        t.ticket_lifetime_secs(),
+                    ),
+                    None => (
+                        TlsSettings::DEFAULT_SESSION_CACHE_SIZE,
+                        zr_transport::TlsProfile::HybridPq,
+                        true,
+                        zr_transport::DEFAULT_TICKET_LIFETIME_SECS,
+                    ),
+                };
+            let resumption = zr_transport::TlsSessionResumptionConfig {
+                stateless_tickets,
+                server_cache_size: session_cache_size,
+                ticket_lifetime_secs,
+                early_data: early && (stateless_tickets || session_cache_size > 0),
+                ..zr_transport::TlsSessionResumptionConfig::default()
+            };
+            let built = zr_transport::server_config_from_with_resumption(
                 certs.clone(),
                 verifier,
                 alpn,
-                early,
-                session_cache_size,
+                profile,
+                &resumption,
+                &zr_base::OsEntropy,
             )
             .map_err(|e| ServerError::Tls(e.to_string()))?;
             made.push((key, built.clone()));

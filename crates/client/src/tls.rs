@@ -22,16 +22,22 @@
 //! `aws-lc-rs`'s otherwise (D208), and TLS 1.3 and 1.2. The certificate checks
 //! are those of rustls, and nothing here turns them off (DX11404).
 
+use std::collections::HashMap;
+use std::fmt;
 use std::io::{self, Read as _, Write as _};
-use std::net::TcpStream;
-use std::sync::Arc;
+use std::net::{SocketAddr, TcpStream};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use rustls::client::{ClientSessionMemoryCache, ClientSessionStore, Resumption};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use rustls::{ClientConfig, ClientConnection, RootCertStore};
+use rustls::{ClientConfig, ClientConnection, HandshakeKind, NamedGroup, RootCertStore};
 
 use crate::is_timeout;
+
+/// Default number of TLS 1.3 session tickets cached per [`TlsSessionCache`].
+const DEFAULT_CLIENT_SESSION_CACHE_SIZE: usize = 256;
 
 /// The most of the caller's bytes one write takes: what fits in one TLS
 /// record. A write is reported when its record has left, so this is also the
@@ -44,14 +50,254 @@ const RECORD: usize = 16 * 1024;
 /// has messages of its own that carry nothing for the caller.
 const IDLE_READS: usize = 64;
 
+/// Session store wrapper around [`ClientSessionMemoryCache`] that tracks which
+/// [`ServerName`]s currently hold at least one TLS 1.3 ticket so reconnecting
+/// clients can switch to their X25519-only `fast_resume` configuration (skipping
+/// ML-KEM encapsulation) and immediately fall back to `initial_pq` on miss.
+#[derive(Debug)]
+pub(crate) struct TrackingSessionStore {
+    inner: Arc<ClientSessionMemoryCache>,
+    tls13_tickets: Mutex<HashMap<ServerName<'static>, usize>>,
+}
+
+impl TrackingSessionStore {
+    pub(crate) fn new(capacity: usize) -> Arc<TrackingSessionStore> {
+        Arc::new(TrackingSessionStore {
+            inner: Arc::new(ClientSessionMemoryCache::new(capacity.max(1))),
+            tls13_tickets: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub(crate) fn has_tls13_ticket(&self, server_name: &ServerName<'static>) -> bool {
+        self.tls13_tickets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(server_name)
+            .copied()
+            .unwrap_or(0)
+            > 0
+    }
+
+    pub(crate) fn clear_tickets_for(&self, server_name: &ServerName<'static>) {
+        self.tls13_tickets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(server_name);
+        while self.inner.take_tls13_ticket(server_name).is_some() {}
+    }
+}
+
+impl rustls::client::ClientSessionStore for TrackingSessionStore {
+    fn set_kx_hint(&self, server_name: ServerName<'static>, group: NamedGroup) {
+        self.inner.set_kx_hint(server_name, group);
+    }
+
+    fn kx_hint(&self, server_name: &ServerName<'_>) -> Option<NamedGroup> {
+        self.inner.kx_hint(server_name)
+    }
+
+    fn set_tls12_session(
+        &self,
+        server_name: ServerName<'static>,
+        value: rustls::client::Tls12ClientSessionValue,
+    ) {
+        self.inner.set_tls12_session(server_name, value);
+    }
+
+    fn tls12_session(
+        &self,
+        server_name: &ServerName<'_>,
+    ) -> Option<rustls::client::Tls12ClientSessionValue> {
+        self.inner.tls12_session(server_name)
+    }
+
+    fn remove_tls12_session(&self, server_name: &ServerName<'static>) {
+        self.inner.remove_tls12_session(server_name);
+    }
+
+    fn insert_tls13_ticket(
+        &self,
+        server_name: ServerName<'static>,
+        value: rustls::client::Tls13ClientSessionValue,
+    ) {
+        self.inner.insert_tls13_ticket(server_name.clone(), value);
+        let mut counts = self.tls13_tickets.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = counts.entry(server_name).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+
+    fn take_tls13_ticket(
+        &self,
+        server_name: &ServerName<'static>,
+    ) -> Option<rustls::client::Tls13ClientSessionValue> {
+        let taken = self.inner.take_tls13_ticket(server_name);
+        let mut counts = self.tls13_tickets.lock().unwrap_or_else(|e| e.into_inner());
+        match taken {
+            Some(_) => {
+                if let Some(c) = counts.get_mut(server_name) {
+                    *c = c.saturating_sub(1);
+                    if *c == 0 {
+                        counts.remove(server_name);
+                    }
+                }
+            }
+            None => {
+                counts.remove(server_name);
+            }
+        }
+        taken
+    }
+}
+
+/// Reusable client-side TLS 1.3 PSK session cache and paired `(initial_pq,
+/// fast_resume)` configuration cache across [`crate::Client`] connections.
+///
+/// The initial handshake to an endpoint offers hybrid post-quantum
+/// `X25519MLKEM768` first (with classical fallback) and caches 256-bit PSK
+/// session tickets sent by the server. Subsequent reconnects sharing the same
+/// [`TlsSessionCache`] resume with 256-bit PSK + classical `X25519` (skipping
+/// `X25519MLKEM768`), automatically falling back to a fresh `X25519MLKEM768`
+/// handshake without completing a classical full handshake if the server rejects
+/// the ticket (for example after ticket expiry or server restart).
+#[derive(Clone)]
+pub struct TlsSessionCache {
+    store: Arc<TrackingSessionStore>,
+    configs: Arc<Mutex<Vec<(Vec<u8>, Vec<u8>, Arc<Settings>)>>>,
+}
+
+impl Default for TlsSessionCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for TlsSessionCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TlsSessionCache").finish_non_exhaustive()
+    }
+}
+
+impl TlsSessionCache {
+    /// Creates a new [`TlsSessionCache`] with default capacity (`256` endpoints).
+    #[must_use]
+    pub fn new() -> TlsSessionCache {
+        Self::with_capacity(DEFAULT_CLIENT_SESSION_CACHE_SIZE)
+    }
+
+    /// Creates a new [`TlsSessionCache`] retaining up to `capacity` endpoints.
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> TlsSessionCache {
+        TlsSessionCache {
+            store: TrackingSessionStore::new(capacity),
+            configs: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    pub(crate) fn settings_for(
+        &self,
+        roots: RootCertStore,
+        alpn: &[u8],
+    ) -> io::Result<Arc<Settings>> {
+        let fp = roots_fingerprint(&roots);
+        {
+            let guard = self.configs.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, _, existing)) =
+                guard.iter().find(|(r_fp, a, _)| *r_fp == fp && a == alpn)
+            {
+                return Ok(Arc::clone(existing));
+            }
+        }
+        let built = build_settings(roots, alpn, None, Some(self.clone()))?;
+        let mut guard = self.configs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, _, existing)) = guard.iter().find(|(r_fp, a, _)| *r_fp == fp && a == alpn) {
+            return Ok(Arc::clone(existing));
+        }
+        if guard.len() >= 16 {
+            guard.remove(0);
+        }
+        guard.push((fp, alpn.to_vec(), Arc::clone(&built)));
+        Ok(built)
+    }
+}
+
+fn roots_fingerprint(roots: &RootCertStore) -> Vec<u8> {
+    let mut out = Vec::new();
+    for anchor in &roots.roots {
+        out.extend_from_slice(&(anchor.subject.len() as u32).to_le_bytes());
+        out.extend_from_slice(anchor.subject.as_ref());
+        out.extend_from_slice(&(anchor.subject_public_key_info.len() as u32).to_le_bytes());
+        out.extend_from_slice(anchor.subject_public_key_info.as_ref());
+    }
+    out
+}
+
+/// Paired TLS client configurations (`initial` hybrid PQ + optional
+/// `fast_resume` classical PSK resumption) sharing one certificate verifier and
+/// session store.
+pub(crate) struct Settings {
+    initial: Arc<ClientConfig>,
+    fast_resume: Option<Arc<ClientConfig>>,
+    cache: Option<TlsSessionCache>,
+}
+
+impl Settings {
+    pub(crate) fn cache(&self) -> Option<TlsSessionCache> {
+        self.cache.clone()
+    }
+
+    fn can_fast_resume(&self, name: &ServerName<'static>) -> bool {
+        self.fast_resume.is_some()
+            && self
+                .cache
+                .as_ref()
+                .is_some_and(|c| c.store.has_tls13_ticket(name))
+    }
+
+    fn clear_tickets_for(&self, name: &ServerName<'static>) {
+        if let Some(c) = &self.cache {
+            c.store.clear_tickets_for(name);
+        }
+    }
+}
+
+fn pq_provider() -> CryptoProvider {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![
+        rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+        rustls::crypto::aws_lc_rs::kx_group::X25519,
+        rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
+        rustls::crypto::aws_lc_rs::kx_group::SECP384R1,
+    ];
+    provider
+}
+
+fn classical_resume_provider() -> CryptoProvider {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![
+        rustls::crypto::aws_lc_rs::kx_group::X25519,
+        rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
+        rustls::crypto::aws_lc_rs::kx_group::SECP384R1,
+    ];
+    provider
+}
+
 /// The settings for connections that trust `roots` and ask for the protocol
 /// `alpn`.
 ///
 /// No client certificate is offered, and no early data is sent: what goes
 /// out before the handshake ends can be sent again by someone else, and a
 /// client's first bytes carry its credential (DX11403).
-pub(crate) fn settings(roots: RootCertStore, alpn: &[u8]) -> io::Result<Arc<ClientConfig>> {
-    settings_as(roots, alpn, None)
+pub(crate) fn settings(roots: RootCertStore, alpn: &[u8]) -> io::Result<Arc<Settings>> {
+    settings_with_cache(roots, alpn, TlsSessionCache::new())
+}
+
+/// Builds or reuses paired TLS settings backed by `cache`.
+pub(crate) fn settings_with_cache(
+    roots: RootCertStore,
+    alpn: &[u8],
+    cache: TlsSessionCache,
+) -> io::Result<Arc<Settings>> {
+    cache.settings_for(roots, alpn)
 }
 
 /// A client's own certificate chain and its key, which it presents when the
@@ -64,11 +310,68 @@ pub(crate) fn settings_as(
     roots: RootCertStore,
     alpn: &[u8],
     identity: Option<Identity>,
-) -> io::Result<Arc<ClientConfig>> {
-    let provider = CryptoProvider::get_default()
-        .cloned()
-        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
-    let builder = ClientConfig::builder_with_provider(provider)
+) -> io::Result<Arc<Settings>> {
+    let cache = identity.is_none().then(TlsSessionCache::new);
+    build_settings(roots, alpn, identity, cache)
+}
+
+fn build_settings(
+    roots: RootCertStore,
+    alpn: &[u8],
+    identity: Option<Identity>,
+    cache: Option<TlsSessionCache>,
+) -> io::Result<Arc<Settings>> {
+    let custom_default = CryptoProvider::get_default().cloned();
+    let initial_provider = custom_default
+        .clone()
+        .unwrap_or_else(|| Arc::new(pq_provider()));
+
+    if let (false, None, None, Some(session_cache)) = (
+        roots.is_empty(),
+        identity.as_ref(),
+        custom_default.as_ref(),
+        &cache,
+    ) {
+        let roots_arc = Arc::new(roots);
+        let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> =
+            rustls::client::WebPkiServerVerifier::builder_with_provider(
+                roots_arc,
+                Arc::clone(&initial_provider),
+            )
+            .build()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+
+        let store_dyn: Arc<dyn rustls::client::ClientSessionStore> =
+            Arc::clone(&session_cache.store) as _;
+
+        let mut initial = ClientConfig::builder_with_provider(initial_provider)
+            .with_safe_default_protocol_versions()
+            .map_err(tls_error)?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::clone(&verifier))
+            .with_no_client_auth();
+        initial.alpn_protocols = vec![alpn.to_vec()];
+        initial.resumption = Resumption::store(Arc::clone(&store_dyn));
+
+        let shared_creds = Arc::clone(&initial.client_auth_cert_resolver);
+        let fast_provider = Arc::new(classical_resume_provider());
+        let mut fast = ClientConfig::builder_with_provider(fast_provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(tls_error)?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_client_cert_resolver(shared_creds);
+        fast.alpn_protocols = vec![alpn.to_vec()];
+        fast.resumption = Resumption::store(store_dyn);
+
+        return Ok(Arc::new(Settings {
+            initial: Arc::new(initial),
+            fast_resume: Some(Arc::new(fast)),
+            cache,
+        }));
+    }
+
+    let builder = ClientConfig::builder_with_provider(initial_provider)
         .with_safe_default_protocol_versions()
         .map_err(tls_error)?
         .with_root_certificates(roots);
@@ -77,13 +380,25 @@ pub(crate) fn settings_as(
             let mut cfg = builder
                 .with_client_auth_cert(chain, key)
                 .map_err(tls_error)?;
-            cfg.resumption = rustls::client::Resumption::disabled();
+            cfg.resumption = Resumption::disabled();
             cfg
         }
-        None => builder.with_no_client_auth(),
+        None => {
+            let mut cfg = builder.with_no_client_auth();
+            if let Some(ref session_cache) = cache {
+                let store_dyn: Arc<dyn rustls::client::ClientSessionStore> =
+                    Arc::clone(&session_cache.store) as _;
+                cfg.resumption = Resumption::store(store_dyn);
+            }
+            cfg
+        }
     };
     config.alpn_protocols = vec![alpn.to_vec()];
-    Ok(Arc::new(config))
+    Ok(Arc::new(Settings {
+        initial: Arc::new(config),
+        fast_resume: None,
+        cache,
+    }))
 }
 
 /// The name a server's certificate is checked against: a DNS name or an IP
@@ -118,22 +433,92 @@ pub(crate) struct TlsStream {
     closed: bool,
 }
 
+/// Sentinel error returned internally when a `fast_resume` attempt sees the
+/// server decline PSK resumption (`HandshakeKind::Full` /
+/// `FullWithHelloRetryRequest`), triggering an immediate reconnect on
+/// `initial` (`X25519MLKEM768`) per D599.
+#[derive(Debug)]
+struct FastResumeDeclined;
+
+impl fmt::Display for FastResumeDeclined {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("server declined TLS 1.3 PSK resumption on fast-resume configuration")
+    }
+}
+
+impl std::error::Error for FastResumeDeclined {}
+
 impl TlsStream {
-    /// Runs the TLS handshake on `socket`, until `deadline` at the latest.
-    ///
-    /// The server has to present a certificate that chains to one of the
-    /// roots in `settings` and is valid for `name`, and has to choose the
-    /// protocol that `settings` asks for. Until all of that holds, nothing
-    /// of the caller's is sent, because there is no stream to send it on:
-    /// a failure is an error here.
+    /// Runs the TLS handshake on `socket`, attempting X25519-only PSK
+    /// `fast_resume` first whenever a TLS 1.3 ticket is cached for `name` and
+    /// falling back to a fresh TCP connection on `initial` (`X25519MLKEM768`)
+    /// if the server does not resume (when `peer_addr` is known).
     pub(crate) fn connect(
         socket: TcpStream,
         name: ServerName<'static>,
-        settings: Arc<ClientConfig>,
+        settings: Arc<Settings>,
         deadline: Option<Instant>,
     ) -> io::Result<TlsStream> {
-        let asked = settings.alpn_protocols.first().cloned();
-        let conn = ClientConnection::new(settings, name).map_err(tls_error)?;
+        let peer_addr = socket.peer_addr().ok();
+        Self::connect_with_fallback(socket, peer_addr, name, settings, deadline)
+    }
+
+    pub(crate) fn connect_with_fallback(
+        socket: TcpStream,
+        peer_addr: Option<SocketAddr>,
+        name: ServerName<'static>,
+        settings: Arc<Settings>,
+        deadline: Option<Instant>,
+    ) -> io::Result<TlsStream> {
+        if peer_addr.is_some()
+            && settings.can_fast_resume(&name)
+            && let Some(fast_cfg) = settings.fast_resume.as_ref()
+        {
+            match Self::connect_one(socket, name.clone(), Arc::clone(fast_cfg), deadline, true) {
+                Ok(stream) => return Ok(stream),
+                Err(err)
+                    if err
+                        .get_ref()
+                        .is_some_and(|inner| inner.is::<FastResumeDeclined>()) =>
+                {
+                    settings.clear_tickets_for(&name);
+                    let addr = peer_addr.expect("checked Some");
+                    let fresh = match deadline {
+                        Some(dl) => {
+                            let rem = dl.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "timed out during the TLS handshake",
+                                ));
+                            }
+                            TcpStream::connect_timeout(&addr, rem)?
+                        }
+                        None => TcpStream::connect(addr)?,
+                    };
+                    return Self::connect_one(
+                        fresh,
+                        name,
+                        Arc::clone(&settings.initial),
+                        deadline,
+                        false,
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Self::connect_one(socket, name, Arc::clone(&settings.initial), deadline, false)
+    }
+
+    fn connect_one(
+        socket: TcpStream,
+        name: ServerName<'static>,
+        cfg: Arc<ClientConfig>,
+        deadline: Option<Instant>,
+        require_resumed: bool,
+    ) -> io::Result<TlsStream> {
+        let asked = cfg.alpn_protocols.first().cloned();
+        let conn = ClientConnection::new(cfg, name).map_err(tls_error)?;
         let mut stream = TlsStream {
             conn,
             socket,
@@ -142,7 +527,7 @@ impl TlsStream {
             closing: false,
             closed: false,
         };
-        stream.handshake(deadline)?;
+        stream.handshake(deadline, require_resumed)?;
         // A server that knows nothing of ALPN finishes the handshake without
         // choosing a protocol, and rustls lets that pass. Whatever such a
         // server speaks, it has not said it is the protocol asked for
@@ -152,6 +537,16 @@ impl TlsStream {
             return Err(tls_error(rustls::Error::NoApplicationProtocol));
         }
         Ok(stream)
+    }
+
+    /// Whether this TLS connection resumed a cached session.
+    pub(crate) fn is_resumed(&self) -> bool {
+        self.conn.handshake_kind() == Some(HandshakeKind::Resumed)
+    }
+
+    /// Key-exchange group negotiated during this handshake, if any.
+    pub(crate) fn negotiated_kx_group(&self) -> Option<NamedGroup> {
+        self.conn.negotiated_key_exchange_group().map(|g| g.name())
     }
 
     /// The socket underneath, for its settings.
@@ -262,7 +657,7 @@ impl TlsStream {
 
     /// Runs the handshake to its end, with the socket's timeouts set to what
     /// is left until `deadline`.
-    fn handshake(&mut self, deadline: Option<Instant>) -> io::Result<()> {
+    fn handshake(&mut self, deadline: Option<Instant>, require_resumed: bool) -> io::Result<()> {
         self.set_nonblocking(false)?;
         // The handshake's messages are small and wait for one another.
         self.socket.set_nodelay(true)?;
@@ -302,7 +697,18 @@ impl TlsStream {
                         "the connection ended during the TLS handshake",
                     ));
                 }
-                Ok(_) => self.process()?,
+                Ok(_) => {
+                    self.process()?;
+                    if require_resumed
+                        && let Some(kind) = self.conn.handshake_kind()
+                        && kind != HandshakeKind::Resumed
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionRefused,
+                            FastResumeDeclined,
+                        ));
+                    }
+                }
                 Err(error) if retry(&error) => {}
                 Err(error) => return Err(error),
             }

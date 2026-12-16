@@ -17,8 +17,9 @@ use zr_transport::pki_types::pem::PemObject;
 use zr_transport::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer};
 use zr_transport::shm::{ShmConfig, ShmRawServerConfig};
 use zr_transport::{
-    BLOCK_SIZE, CertTable, ClientAuth, ClientCerts, Crls, DEFAULT_SESSION_CACHE_SIZE, LinkLimits,
-    MAX_BLOCKS, MAX_SESSION_CACHE_SIZE, PeerUidRule, QuicConfig, ShmWakeMode,
+    BLOCK_SIZE, CertTable, ClientAuth, ClientCerts, Crls, DEFAULT_SESSION_CACHE_SIZE,
+    DEFAULT_TICKET_LIFETIME_SECS, LinkLimits, MAX_BLOCKS, MAX_SESSION_CACHE_SIZE, PeerUidRule,
+    QuicConfig, ShmWakeMode, TlsProfile,
 };
 use zr_web::{PlainConfig, WebLimits};
 use zr_wire::WireConfig;
@@ -98,6 +99,16 @@ pub struct TlsSettings {
     /// Maximum number of TLS sessions retained in memory per server TLS
     /// configuration (`0` disables session caching).
     session_cache_size: usize,
+    /// Cryptographic key-exchange and cipher-suite profile for TLS 1.3
+    /// listeners (defaults to [`TlsProfile::HybridPq`]).
+    profile: TlsProfile,
+    /// Whether stateless 256-bit `Aes256GcmTicketer` TLS 1.3 tickets are
+    /// enabled (`None` follows `session_cache_size > 0`, `Some(flag)` sets
+    /// explicitly).
+    stateless_tickets: Option<bool>,
+    /// Lifetime in seconds advertised and enforced by stateless TLS 1.3
+    /// session tickets.
+    ticket_lifetime_secs: u32,
 }
 
 /// The authorities that issue the certificates of clients, and their
@@ -167,6 +178,9 @@ impl TlsSettings {
             clients: Clients::default(),
             admin: Clients::default(),
             session_cache_size: Self::DEFAULT_SESSION_CACHE_SIZE,
+            profile: TlsProfile::HybridPq,
+            stateless_tickets: None,
+            ticket_lifetime_secs: DEFAULT_TICKET_LIFETIME_SECS,
         }
     }
 
@@ -191,6 +205,44 @@ impl TlsSettings {
     /// server TLS configuration (`0` when disabled).
     pub fn session_cache_size(&self) -> usize {
         self.session_cache_size
+    }
+
+    /// Selects the TLS 1.3 key-exchange and cipher-suite [`TlsProfile`] for
+    /// server listeners (defaults to [`TlsProfile::HybridPq`]).
+    pub fn with_profile(mut self, profile: TlsProfile) -> TlsSettings {
+        self.profile = profile;
+        self
+    }
+
+    /// Returns the configured [`TlsProfile`].
+    pub fn profile(&self) -> TlsProfile {
+        self.profile
+    }
+
+    /// Enables or disables 256-bit stateless `Aes256GcmTicketer` TLS 1.3
+    /// session resumption tickets (enabled by default whenever
+    /// `session_cache_size > 0` and no client certificate is requested).
+    pub fn with_stateless_tickets(mut self, enabled: bool) -> TlsSettings {
+        self.stateless_tickets = Some(enabled);
+        self
+    }
+
+    /// Whether 256-bit stateless TLS 1.3 session tickets are enabled.
+    pub fn stateless_tickets(&self) -> bool {
+        self.stateless_tickets
+            .unwrap_or(self.session_cache_size > 0)
+    }
+
+    /// Sets the lifetime in seconds of stateless TLS 1.3 session tickets
+    /// (default `7,200` seconds; rolling keys every half lifetime).
+    pub fn with_ticket_lifetime_secs(mut self, secs: u32) -> TlsSettings {
+        self.ticket_lifetime_secs = secs;
+        self
+    }
+
+    /// Configured stateless TLS 1.3 session ticket lifetime in seconds.
+    pub fn ticket_lifetime_secs(&self) -> u32 {
+        self.ticket_lifetime_secs
     }
 
     /// Presents `cert_chain` and `key` instead to a client that asks for
@@ -523,6 +575,9 @@ impl Clone for TlsSettings {
             clients: self.clients.clone(),
             admin: self.admin.clone(),
             session_cache_size: self.session_cache_size,
+            profile: self.profile,
+            stateless_tickets: self.stateless_tickets,
+            ticket_lifetime_secs: self.ticket_lifetime_secs,
         }
     }
 }
@@ -538,6 +593,9 @@ impl fmt::Debug for TlsSettings {
             .field("allow_stale_crls", &self.clients.allow_stale)
             .field("admin_roots", &self.admin.roots.len())
             .field("session_cache_size", &self.session_cache_size)
+            .field("profile", &self.profile)
+            .field("stateless_tickets", &self.stateless_tickets())
+            .field("ticket_lifetime_secs", &self.ticket_lifetime_secs)
             .field("from_files", &self.has_files())
             .finish_non_exhaustive()
     }

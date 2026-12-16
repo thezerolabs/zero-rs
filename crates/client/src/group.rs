@@ -658,7 +658,7 @@ fn parse_fleet_node_suffix(name: &str) -> Option<&str> {
 #[cfg(feature = "tls")]
 struct Tls {
     /// The roots and the protocol, shared by every connection.
-    settings: Arc<rustls::ClientConfig>,
+    settings: Arc<crate::tls::Settings>,
     /// The name each configured seed node's certificate is checked against.
     names: Vec<rustls::pki_types::ServerName<'static>>,
     /// Shared fleet DNS suffix (`n<node>.<suffix>`) when every seed name
