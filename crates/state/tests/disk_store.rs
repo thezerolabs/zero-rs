@@ -2678,3 +2678,287 @@ fn adding_a_table_across_restarts_preserves_old_data_seals_new_table_and_refuses
         "expected SettingsMismatch when removing T2, got {err:?}"
     );
 }
+
+#[test]
+fn full_default_background_run_completes_on_1_to_2_gbps_simulated_device() {
+    use std::sync::Mutex;
+    use zero_rs_state::merge::{
+        BackgroundMeasure, BackgroundStepEnv, DeviceRateMonitor, load_or_recover_device_record,
+    };
+    use zr_io::{Dir, DirLock, File, IoBuf, Pending, Ready};
+
+    struct SparseRingState {
+        present: bool,
+        len: u64,
+        window: Vec<u8>,
+    }
+
+    struct SparseRingFile {
+        state: Arc<Mutex<SparseRingState>>,
+        unit: usize,
+    }
+
+    impl File for SparseRingFile {
+        fn len(&self) -> std::io::Result<u64> {
+            Ok(self.state.lock().unwrap().len)
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            let g = self.state.lock().unwrap();
+            if offset >= g.len {
+                return Ok(0);
+            }
+            let avail = usize::try_from(g.len - offset)
+                .unwrap_or(usize::MAX)
+                .min(buf.len());
+            let win_len = g.window.len();
+            let start = (offset as usize) % win_len;
+            if start + avail <= win_len {
+                buf[..avail].copy_from_slice(&g.window[start..start + avail]);
+            } else {
+                let first = win_len - start;
+                buf[..first].copy_from_slice(&g.window[start..]);
+                buf[first..avail].copy_from_slice(&g.window[..avail - first]);
+            }
+            Ok(avail)
+        }
+
+        fn read_direct(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.read_at(offset, buf)
+        }
+
+        fn direct_read_align(&self) -> std::io::Result<usize> {
+            Ok(self.unit)
+        }
+
+        fn write_at(&mut self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+            let mut g = self.state.lock().unwrap();
+            let end = offset.saturating_add(data.len() as u64);
+            g.len = g.len.max(end);
+            let win_len = g.window.len();
+            let start = (offset as usize) % win_len;
+            if start + data.len() <= win_len {
+                g.window[start..start + data.len()].copy_from_slice(data);
+            } else {
+                for (i, &b) in data.iter().enumerate() {
+                    g.window[((offset + i as u64) as usize) % win_len] = b;
+                }
+            }
+            Ok(())
+        }
+
+        fn sync(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn set_len(&mut self, len: u64) -> std::io::Result<()> {
+            self.state.lock().unwrap().len = len;
+            Ok(())
+        }
+
+        fn begin_write_sync(&mut self, offset: u64, buf: IoBuf) -> std::io::Result<()> {
+            self.write_at(offset, &buf)
+        }
+
+        fn poll_write_sync(&mut self) -> Option<(IoBuf, std::io::Result<()>)> {
+            None
+        }
+
+        fn write_unit(&self) -> usize {
+            self.unit
+        }
+    }
+
+    struct RingModelDir {
+        inner: Arc<dyn Dir>,
+        ring: Arc<Mutex<SparseRingState>>,
+    }
+
+    impl Dir for RingModelDir {
+        fn list(&self) -> std::io::Result<Vec<String>> {
+            let mut names = self.inner.list()?;
+            if self.ring.lock().unwrap().present && !names.iter().any(|n| n == MEASURE_TEMP_NAME) {
+                names.push(MEASURE_TEMP_NAME.to_string());
+            }
+            Ok(names)
+        }
+
+        fn exists(&self, name: &str) -> std::io::Result<bool> {
+            if name == MEASURE_TEMP_NAME {
+                return Ok(self.ring.lock().unwrap().present);
+            }
+            self.inner.exists(name)
+        }
+
+        fn open(&self, name: &str) -> std::io::Result<Box<dyn File>> {
+            if name == MEASURE_TEMP_NAME {
+                if !self.ring.lock().unwrap().present {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "measure.tmp missing",
+                    ));
+                }
+                return Ok(Box::new(SparseRingFile {
+                    state: Arc::clone(&self.ring),
+                    unit: self.inner.write_unit(),
+                }));
+            }
+            self.inner.open(name)
+        }
+
+        fn create(&self, name: &str) -> std::io::Result<Box<dyn File>> {
+            if name == MEASURE_TEMP_NAME {
+                let mut g = self.ring.lock().unwrap();
+                if g.present {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "measure.tmp exists",
+                    ));
+                }
+                g.present = true;
+                g.len = 0;
+                drop(g);
+                return Ok(Box::new(SparseRingFile {
+                    state: Arc::clone(&self.ring),
+                    unit: self.inner.write_unit(),
+                }));
+            }
+            self.inner.create(name)
+        }
+
+        fn remove(&self, name: &str) -> std::io::Result<()> {
+            if name == MEASURE_TEMP_NAME {
+                let mut g = self.ring.lock().unwrap();
+                if !g.present {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "measure.tmp missing",
+                    ));
+                }
+                g.present = false;
+                g.len = 0;
+                return Ok(());
+            }
+            self.inner.remove(name)
+        }
+
+        fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
+            self.inner.rename(from, to)
+        }
+
+        fn sync(&self) -> std::io::Result<()> {
+            self.inner.sync()
+        }
+
+        fn subdir(&self, name: &str) -> std::io::Result<Arc<dyn Dir>> {
+            self.inner.subdir(name)
+        }
+
+        fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+            if name == MEASURE_TEMP_NAME {
+                let mut g = self.ring.lock().unwrap();
+                g.present = true;
+                g.len = len;
+                return Box::new(Ready(Some(Ok(()))));
+            }
+            self.inner.begin_prepare(name, len)
+        }
+
+        fn lock(&self, name: &str) -> std::io::Result<Option<DirLock>> {
+            self.inner.lock(name)
+        }
+
+        fn lock_anywhere(&self, name: &str) -> std::io::Result<(Option<DirLock>, Option<String>)> {
+            self.inner.lock_anywhere(name)
+        }
+
+        fn write_unit(&self) -> usize {
+            self.inner.write_unit()
+        }
+    }
+
+    let clock = SimClock::new(0);
+    let disk = SimDisk::new(71, clock.clone());
+    let dir = RingModelDir {
+        inner: disk.dir("dev"),
+        ring: Arc::new(Mutex::new(SparseRingState {
+            present: false,
+            len: 0,
+            window: vec![0u8; 4 << 20],
+        })),
+    };
+
+    let cfg = MeasureConfig::full_default(Reads::Direct);
+    assert!(cfg.max_background_bytes.is_none());
+    let mut bg = BackgroundMeasure::new(cfg, DeviceMeasureMode::Background);
+    assert!(
+        bg.cap_bytes() > 128 << 30,
+        "full_default cap must exceed 128 GiB, got {}",
+        bg.cap_bytes()
+    );
+
+    let loaded =
+        load_or_recover_device_record(&dir, None, 1_700_000_000_000, Reads::Direct).unwrap();
+    assert!(loaded.record.provisional);
+    let mut monitor = DeviceRateMonitor::new(loaded, 0);
+
+    assert_eq!(
+        bg.step(
+            BackgroundStepEnv {
+                dir: &dir,
+                clock: &clock,
+                wall_ms: 1_700_000_000_000,
+                activity: DeviceActivity::default(),
+                on_io_bytes: None,
+            },
+            &mut monitor,
+            None,
+        )
+        .unwrap(),
+        BackgroundStep::WaitingForQuiet
+    );
+    clock.advance(QUIET_BEFORE_BG_RUN_NS);
+
+    let target_bps = 1_100_000_000u64; // 1.1 GB/s (within 1–2 GB/s range)
+    let hook = advance_for_rate(&clock, target_bps);
+    let mut completed = None;
+    for _ in 0..300_000 {
+        let step = bg
+            .step(
+                BackgroundStepEnv {
+                    dir: &dir,
+                    clock: &clock,
+                    wall_ms: 1_700_000_660_000,
+                    activity: DeviceActivity::default(),
+                    on_io_bytes: Some(&hook),
+                },
+                &mut monitor,
+                None,
+            )
+            .unwrap();
+        match step {
+            BackgroundStep::Running { .. } => {}
+            BackgroundStep::Completed {
+                measured_rate_bps,
+                bytes_written_total,
+            } => {
+                completed = Some((measured_rate_bps, bytes_written_total));
+                break;
+            }
+            other => panic!("unexpected step {other:?}"),
+        }
+    }
+
+    let (measured, total_written) =
+        completed.expect("MeasureConfig::full_default at 1.1 GB/s must reach Completed");
+    assert!(
+        total_written > 128 << 30,
+        "10-min 1.1 GB/s run writes ~220 GB (> 128 GiB old cap), got {total_written}"
+    );
+    assert!(
+        (1_000_000_000..=1_200_000_000).contains(&measured),
+        "expected ~1.1 GB/s measured B, got {measured}"
+    );
+    assert!(!monitor.record().provisional);
+    assert_eq!(monitor.record().rate, measured);
+}
