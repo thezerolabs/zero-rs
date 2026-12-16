@@ -2460,3 +2460,284 @@ fn primary_correction_is_level_triggered_and_read_confirmed_and_isolated_primary
         rt.shutdown();
     }
 }
+
+#[test]
+fn formatted_runtime_reads_fleet_block_persists_and_reloads_hints_and_empty_node_serves_formation_and_picks_feeder()
+ {
+    use zero_rs_runtime::fleet::{FLEET_HINTS_NAME, decode_fleet_hints};
+    use zr_core::placement::Source;
+
+    let cluster_id = 7_926;
+    let partitions = 2u32;
+    let root = TempDir::new("fleet-e2e-206");
+
+    // Bind 3 holder listeners (nodes 0..2) plus 1 empty node listener (node 3).
+    let holder_listeners: Vec<TcpListener> = (0..3).map(|_| bind_ephemeral()).collect();
+    let holder_addrs: Vec<SocketAddr> = holder_listeners
+        .iter()
+        .map(|l| l.local_addr().unwrap())
+        .collect();
+    let empty_listener_initial = bind_ephemeral();
+    let empty_addr_initial = empty_listener_initial.local_addr().unwrap();
+
+    let fleet_members: Vec<FleetMember> = (0..3u16)
+        .map(|n| {
+            FleetMember::new(
+                n,
+                holder_addrs[usize::from(n)].to_string(),
+                Some(client_addr(n)),
+                None,
+            )
+            .unwrap()
+        })
+        .collect();
+    let formation = FleetBlock::formation_from_ring(&fleet_members, partitions, REPLICAS).unwrap();
+
+    // Format nodes 0..=3 via `DirStorage::format_fleet` (`fleet.block` + `fleet.block.1`).
+    let dirs: Vec<PathBuf> = (0..4).map(|n| root.sub(&format!("n{n}"))).collect();
+    for n in 0..4u16 {
+        let storage = DirStorage::open(&dirs[usize::from(n)]).unwrap();
+        let block = FleetBlock {
+            generation: 1,
+            cluster_id,
+            node_id: n,
+            partitions,
+            routing_seed: SEED,
+            partition_rule: PartitionRule::WholeKey,
+            formatted_at_ms: 1_700_000_206_000,
+            formation: formation.clone(),
+        };
+        storage.format_fleet(&block).unwrap();
+    }
+
+    // 1. Validate startup checks against `fleet.block` BEFORE any `partitions` file is created:
+    //    wrong `cluster_id`, wrong `node_id`, wrong `partitions`, and wrong `routing_seed`
+    //    must all fail startup without creating `partitions`.
+    let make_dummy_links = |me: u16| -> Arc<dyn PeerLinks> {
+        let l = bind_ephemeral();
+        Arc::new(TcpLinks::listen(me, l, LinkConfig::default()).unwrap())
+    };
+    let wrong_cluster = Runtime::builder(Ledger)
+        .partitions(partitions)
+        .storage(DirStorage::open(&dirs[3]).unwrap())
+        .group(
+            GroupConfig::node(cluster_id + 1, 3, SEED),
+            make_dummy_links(3),
+        )
+        .start();
+    assert!(
+        matches!(wrong_cluster, Err(ref e) if e.to_string().contains("cluster_id")),
+        "expected cluster_id mismatch refusal, got {}",
+        wrong_cluster
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default()
+    );
+    let wrong_node = Runtime::builder(Ledger)
+        .partitions(partitions)
+        .storage(DirStorage::open(&dirs[3]).unwrap())
+        .group(GroupConfig::node(cluster_id, 2, SEED), make_dummy_links(2))
+        .start();
+    assert!(
+        matches!(wrong_node, Err(ref e) if e.to_string().contains("node_id")),
+        "expected node_id mismatch refusal, got {}",
+        wrong_node.err().map(|e| e.to_string()).unwrap_or_default()
+    );
+    let wrong_parts = Runtime::builder(Ledger)
+        .partitions(partitions + 2)
+        .storage(DirStorage::open(&dirs[3]).unwrap())
+        .group(GroupConfig::node(cluster_id, 3, SEED), make_dummy_links(3))
+        .start();
+    assert!(
+        matches!(wrong_parts, Err(ref e) if e.to_string().contains("partitions")),
+        "expected partitions mismatch refusal, got {}",
+        wrong_parts.err().map(|e| e.to_string()).unwrap_or_default()
+    );
+    let wrong_seed = Runtime::builder(Ledger)
+        .partitions(partitions)
+        .storage(DirStorage::open(&dirs[3]).unwrap())
+        .group(
+            GroupConfig::node(cluster_id, 3, RoutingSeed::from_bytes([99; 16])),
+            make_dummy_links(3),
+        )
+        .start();
+    assert!(
+        matches!(wrong_seed, Err(ref e) if e.to_string().contains("routing_seed")),
+        "expected routing_seed mismatch refusal, got {}",
+        wrong_seed.err().map(|e| e.to_string()).unwrap_or_default()
+    );
+    assert!(
+        !dirs[3].join("partitions").exists(),
+        "failed fleet.block validation must never create `partitions`"
+    );
+
+    // 2. Start empty node 3 BEFORE starting nodes 0..2 so zero gossip has occurred,
+    //    and verify that empty node 3 answers unheld requests with formation routes!
+    let fast_gossip = GossipConfig {
+        table_interval_ns: 40 * MS,
+        hint_flush_interval_ns: 80 * MS,
+        ..GossipConfig::default()
+    };
+    let empty_links_1 =
+        Arc::new(TcpLinks::listen(3, empty_listener_initial, LinkConfig::default()).unwrap());
+    let empty_cfg_1 = GroupConfig::node(cluster_id, 3, SEED)
+        .with_peer_address(empty_addr_initial.to_string())
+        .with_client_address(client_addr(3))
+        .with_gossip_config(fast_gossip);
+    let empty_rt_1 = Runtime::builder(Ledger)
+        .partitions(partitions)
+        .storage(DirStorage::open(&dirs[3]).unwrap())
+        .group(empty_cfg_1, empty_links_1.clone() as Arc<dyn PeerLinks>)
+        .start()
+        .unwrap();
+
+    let key_p0 = key_for_partition(partitions, 0);
+    match empty_rt_1
+        .handle()
+        .query(key_p0.as_str(), Query::Balance)
+        .wait()
+    {
+        Outcome::Refused(refusal) => {
+            assert_eq!(refusal.code, RefusalCode::NotLeader, "{refusal:?}");
+            assert_eq!(refusal.partition, Some(0));
+            let route = refusal
+                .route
+                .expect("empty node must serve formation RefusalRoute before any gossip");
+            assert_eq!(route.epoch, Some(0));
+            assert!(!route.own);
+            let mut got_members = route.members.clone();
+            got_members.sort_by_key(|(id, _)| *id);
+            assert_eq!(
+                got_members,
+                vec![
+                    (0, client_addr(0)),
+                    (1, client_addr(1)),
+                    (2, client_addr(2)),
+                ]
+            );
+        }
+        other => panic!("expected formation NotLeader refusal from empty node, got {other:?}"),
+    }
+    let snap_before_gossip = empty_rt_1.placement_snapshot().unwrap();
+    assert!(
+        snap_before_gossip
+            .entries
+            .iter()
+            .all(|e| e.source == Source::Formation && e.primary.is_none()),
+        "{snap_before_gossip:?}"
+    );
+
+    // 3. Boot holder nodes 0..2 and form partitions 0..2. Do NOT manually wire any
+    //    `links.peer` on empty node 3: `GroupGossip::refresh_feeder` + `pick_feeder`
+    //    must open the single feeder link automatically, learn elected primaries via
+    //    gossip, and flush `fleet.hints` onto disk!
+    let observer = Arc::new(WireObserver::default());
+    let mut holders: Vec<FleetNode> = holder_listeners
+        .into_iter()
+        .enumerate()
+        .map(|(i, listener)| {
+            FleetNode::start(
+                cluster_id,
+                i as u16,
+                partitions,
+                dirs[i].clone(),
+                listener,
+                observer.clone(),
+            )
+        })
+        .collect();
+    for (p_idx, ring_members) in formation.iter().enumerate() {
+        let p = p_idx as PartitionId;
+        let members = Members::from_vec(
+            ring_members
+                .iter()
+                .map(|fm| full_member(fm.node_id, 0, holder_addrs[usize::from(fm.node_id)]))
+                .collect(),
+        )
+        .unwrap();
+        for fm in ring_members {
+            holders[usize::from(fm.node_id)]
+                .runtime
+                .new_group(p, members.clone())
+                .unwrap();
+        }
+    }
+    let (p0_primary_idx, _) = find_primary(&holders, 0);
+    let p0_primary_id = holders[p0_primary_idx].id;
+
+    wait_for(
+        "empty node 3 learns elected primaries over its single feeder link and writes fleet.hints",
+        || {
+            assert!(
+                empty_links_1.peer_count() <= 1,
+                "empty node must maintain at most one feeder link, got {}",
+                empty_links_1.peer_count()
+            );
+            let learned = empty_rt_1.placement_snapshot().is_some_and(|snap| {
+                snap.entries
+                    .iter()
+                    .all(|e| e.primary.is_some() && e.source == Source::Sent)
+            });
+            learned && dirs[3].join(FLEET_HINTS_NAME).exists()
+        },
+    );
+
+    let raw_hints = std::fs::read(dirs[3].join(FLEET_HINTS_NAME)).unwrap();
+    let (hint_cluster, hint_table) = decode_fleet_hints(&raw_hints).unwrap();
+    assert_eq!(hint_cluster, cluster_id);
+    assert_eq!(
+        hint_table.get(0).unwrap().entry().leader(),
+        Some(p0_primary_id)
+    );
+
+    // 4. Shut down empty node 3 AND all holders 0..2, then restart empty node 3
+    //    completely isolated (with zero live peers reachable!). It must reload
+    //    `fleet.hints` at startup (`Source::Hint`) and immediately answer `NotLeader`
+    //    naming the persisted primary!
+    empty_rt_1.shutdown();
+    for h in holders.drain(..) {
+        h.shutdown();
+    }
+
+    let isolated_listener = bind_ephemeral();
+    let isolated_addr = isolated_listener.local_addr().unwrap();
+    let empty_links_2 =
+        Arc::new(TcpLinks::listen(3, isolated_listener, LinkConfig::default()).unwrap());
+    let empty_cfg_2 = GroupConfig::node(cluster_id, 3, SEED)
+        .with_peer_address(isolated_addr.to_string())
+        .with_client_address(client_addr(3));
+    let empty_rt_2 = Runtime::builder(Ledger)
+        .partitions(partitions)
+        .storage(DirStorage::open(&dirs[3]).unwrap())
+        .group(empty_cfg_2, empty_links_2 as Arc<dyn PeerLinks>)
+        .start()
+        .unwrap();
+
+    let reloaded_snap = empty_rt_2.placement_snapshot().unwrap();
+    let p0_reloaded = reloaded_snap
+        .entries
+        .iter()
+        .find(|e| e.partition == 0)
+        .unwrap();
+    assert_eq!(p0_reloaded.source, Source::Hint, "{p0_reloaded:?}");
+    assert_eq!(p0_reloaded.primary, Some(p0_primary_id));
+
+    match empty_rt_2
+        .handle()
+        .query(key_p0.as_str(), Query::Balance)
+        .wait()
+    {
+        Outcome::Refused(refusal) => {
+            assert_eq!(refusal.code, RefusalCode::NotLeader);
+            assert_eq!(refusal.leader, Some(p0_primary_id));
+            let route = refusal.route.expect("reloaded hint route");
+            assert_eq!(
+                route.address.as_deref(),
+                Some(client_addr(p0_primary_id).as_str())
+            );
+        }
+        other => panic!("expected reloaded Hint NotLeader refusal, got {other:?}"),
+    }
+
+    empty_rt_2.shutdown();
+}

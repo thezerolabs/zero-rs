@@ -464,6 +464,48 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         // Before anything of the storage is read: no other runtime has it,
         // nor any thread one left running at its shutdown.
         let lease = Arc::new(Mutex::new(Lease::new(storage.lock()?)));
+        let storage_root_dir = storage.root_dir();
+        let map_fleet_err = |err: crate::fleet::FleetError| match err {
+            crate::fleet::FleetError::Io { source, .. } => {
+                RuntimeError::Storage(StoreError::Io(source))
+            }
+            crate::fleet::FleetError::Corrupt { file, detail } => RuntimeError::Storage(
+                StoreError::Corrupt(format!("corrupt fleet file {file}: {detail}")),
+            ),
+            other => RuntimeError::Config(other.to_string()),
+        };
+        let mut fleet_block = match storage_root_dir.as_deref() {
+            Some(dir) => match crate::fleet::open_fleet_block(dir).map_err(map_fleet_err)? {
+                crate::fleet::FleetOpen::Unformatted => None,
+                crate::fleet::FleetOpen::Formatted { block, .. } => {
+                    let Some(ref setup) = group else {
+                        return Err(RuntimeError::Config(format!(
+                            "data directory is formatted for fleet cluster {} (node {}), cannot \
+                             start without GroupConfig",
+                            block.cluster_id, block.node_id
+                        )));
+                    };
+                    block
+                        .validate_config(
+                            setup.cfg.me,
+                            Some(setup.cfg.cluster_id),
+                            Some(cfg.partitions),
+                        )
+                        .map_err(|e| RuntimeError::Config(e.to_string()))?;
+                    let check_seed =
+                        if block.routing_seed.is_none() && !setup.cfg.routing_seed.is_none() {
+                            None
+                        } else {
+                            Some(setup.cfg.routing_seed)
+                        };
+                    block
+                        .validate_routing(check_seed, Some(cfg.partition_rule))
+                        .map_err(|e| RuntimeError::Config(e.to_string()))?;
+                    Some(block)
+                }
+            },
+            None => None,
+        };
         // A replica places keys with its group's seed, which its storage
         // must keep; a runtime on its own, with the seed its storage keeps.
         // Both check and record the partition rule beside the partition count.
@@ -472,6 +514,22 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             group.as_ref().map(|g| g.cfg.routing_seed),
             cfg.partition_rule,
         )?;
+        if let (Some(dir), Some(block)) = (storage_root_dir.as_deref(), fleet_block.as_mut())
+            && block.routing_seed.is_none()
+            && !seed.is_none()
+        {
+            block.routing_seed = seed;
+            block.partition_rule = rule;
+            block.generation = block.generation.saturating_add(1);
+            crate::fleet::write_fleet_block(dir, block).map_err(map_fleet_err)?;
+        }
+        let fleet_hints_dir = match (&fleet_block, storage_root_dir) {
+            (Some(_), Some(dir)) => Some(dir),
+            (None, Some(dir)) if dir.exists(crate::fleet::FLEET_HINTS_NAME).unwrap_or(false) => {
+                Some(dir)
+            }
+            _ => None,
+        };
         cfg.partition_rule = rule;
         let placement = Partitioner::new(cfg.partitions, seed)
             .with_rule(rule)
@@ -564,6 +622,8 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 storage_watermark,
                 erase_key_store,
                 storage_root_path,
+                fleet_block,
+                fleet_hints_dir,
             })?;
             let watch = crate::watch::spawn(
                 &runtime

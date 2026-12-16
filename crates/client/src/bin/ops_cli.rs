@@ -14,14 +14,15 @@ use std::fs;
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use zero_rs_client::ctl::{NO_NODE, verify_node_number};
 use zr_core::placement::{
     Change, JoinAnswer, Learner, Lists, MAX_PARTITIONS, Marks, MemberState, Move, MoveStep,
     NodeEntry, NodeId, Plan, PlanStop, Step, Stop, Wait, join as check_learner_join,
-    plan as plan_rebalance, preferred_leaders,
+    plan as plan_rebalance, preferred_leaders, ring as placement_ring,
 };
+use zr_core::{PartitionRule, RoutingSeed};
 use zr_io::{Dir, StdDir, StdOptions, check_write_unit};
 
 use crate::members_cli::{
@@ -65,6 +66,14 @@ const SUPERBLOCK_AREA_LEN_AT: usize = 80;
 const STORE_BATCH_FILES: u8 = 0;
 const STORE_SEGMENTS: u8 = 1;
 
+const FLEET_BLOCK_NAME: &str = "fleet.block";
+const FLEET_BLOCK_TWIN_NAME: &str = "fleet.block.1";
+const FLEET_BLOCK_TEMP_NAME: &str = "fleet.block.tmp";
+const FLEET_BLOCK_MAGIC: [u8; 8] = *b"ZRFLTB01";
+const FLEET_BLOCK_VERSION: u32 = 1;
+const MAX_FLEET_BLOCK_BYTES: usize = 64 * 1024 * 1024;
+const MIN_FLEET_BLOCK_BYTES: usize = 70;
+
 /// Returns whether `raw_args` invokes one of the operational commands handled
 /// by this module (`format`, `drain`, `placement`, `move`, `rebalance`,
 /// `rebuild-view`, `accept-loss`).
@@ -106,6 +115,8 @@ fn find_subcommand(raw_args: &[OsString]) -> Option<&str> {
                     | "--views"
                     | "--partition"
                     | "--partitions"
+                    | "--replicas"
+                    | "--routing-seed"
                     | "--timeout"
                     | "--hold"
                     | "--at"
@@ -219,6 +230,8 @@ struct OpsArgs {
     cluster_id: Option<u64>,
     partition_opt: Option<u32>,
     partitions_opt: Option<u32>,
+    replicas_opt: Option<usize>,
+    routing_seed: Option<RoutingSeed>,
     node_opt: Option<u16>,
     node_addrs: Vec<(u16, String)>,
     members: Vec<MemberEntry>,
@@ -384,10 +397,39 @@ fn parse_ops_cli(raw_args: &[OsString]) -> Result<OpsArgs, String> {
                     let n: u32 = v
                         .parse()
                         .map_err(|_| format!("invalid --partitions {v:?}"))?;
-                    if n == 0 {
-                        return Err("--partitions must be at least 1".to_string());
+                    if n == 0 || n > MAX_CLI_PARTITIONS {
+                        return Err(format!("--partitions must be in 1..={MAX_CLI_PARTITIONS}"));
                     }
                     parsed.partitions_opt = Some(n);
+                }
+                "--replicas" => {
+                    let v = take_val(name, inline, &mut iter)?;
+                    let r: usize = v.parse().map_err(|_| format!("invalid --replicas {v:?}"))?;
+                    if r == 0 || r > MAX_REPLICAS || r.is_multiple_of(2) {
+                        return Err(format!(
+                            "--replicas must be an odd number in 1..={MAX_REPLICAS}"
+                        ));
+                    }
+                    parsed.replicas_opt = Some(r);
+                }
+                "--routing-seed" => {
+                    let v = take_val(name, inline, &mut iter)?;
+                    let trimmed = v.trim();
+                    if trimmed.len() != 32 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(
+                            "--routing-seed must be 32 non-zero hex digits (16 bytes)".to_string()
+                        );
+                    }
+                    let mut bytes = [0u8; 16];
+                    for (idx, slot) in bytes.iter_mut().enumerate() {
+                        *slot = u8::from_str_radix(&trimmed[2 * idx..2 * idx + 2], 16)
+                            .map_err(|_| format!("invalid --routing-seed {v:?}"))?;
+                    }
+                    let seed = RoutingSeed::from_bytes(bytes);
+                    if seed.is_none() {
+                        return Err("--routing-seed must not be all zeros".to_string());
+                    }
+                    parsed.routing_seed = Some(seed);
                 }
                 "--node" => {
                     let v = take_val(name, inline, &mut iter)?;
@@ -610,9 +652,9 @@ pub(crate) fn run(raw_args: &[OsString], out: &mut dyn Write, err: &mut dyn Writ
 fn print_help(subcommand: &str, out: &mut dyn Write) {
     let line = match subcommand {
         "format" => {
-            "usage: zr-ctl format --dir <path> --cluster-id <id> --partition <p> --node <id> \
-             --members <spec> [--peer-admin <addr>...] [--store <batches|segments>] \
-             [--confirm-unreachable] [--json]"
+            "usage: zr-ctl format --dir <path> --cluster-id <id> (--partition <p> | --partitions <P> [--replicas <R>]) \
+             --node <id> --members <spec> [--routing-seed <32-hex>] [--peer-admin <addr>...] \
+             [--store <batches|segments>] [--confirm-unreachable] [--json]"
         }
         "drain" => {
             "usage: zr-ctl --addr <admin> drain <node> [--partitions <n>] [--timeout <dur>] [--json]"
@@ -1464,44 +1506,431 @@ fn check_unformatted_on_disk(root: &Path, partition: u32) -> Result<(), (i32, St
     Ok(())
 }
 
-fn write_formatted_partition(
-    root_path: &Path,
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CliFleetMember {
+    node_id: u16,
+    peer_addr: String,
+    client_addr: Option<String>,
+    admin_addr: Option<String>,
+}
+
+impl CliFleetMember {
+    fn from_member_entry(m: &MemberEntry) -> Result<Self, String> {
+        if m.node == NO_NODE {
+            return Err("node number 65535 is reserved".to_string());
+        }
+        if m.addresses.len() > MAX_AREA_ADDRESSES {
+            return Err(format!(
+                "member {} lists too many addresses (max {MAX_AREA_ADDRESSES})",
+                m.node
+            ));
+        }
+        let mut seen_uses = BTreeSet::new();
+        for a in &m.addresses {
+            if !seen_uses.insert(a.use_kind.as_str()) {
+                return Err(format!(
+                    "member {} lists duplicate {} address",
+                    m.node, a.use_kind
+                ));
+            }
+            if !matches!(a.use_kind.as_str(), "peer" | "client" | "admin") {
+                return Err(format!("unknown address use {:?}", a.use_kind));
+            }
+            if !valid_member_address(&a.address) {
+                return Err(format!(
+                    "member {} has invalid {} address {:?}",
+                    m.node, a.use_kind, a.address
+                ));
+            }
+        }
+        let Some(peer) = m.addr("peer") else {
+            return Err(format!("member {} is missing its peer address", m.node));
+        };
+        Ok(Self {
+            node_id: m.node,
+            peer_addr: peer.to_string(),
+            client_addr: m.addr("client").map(str::to_string),
+            admin_addr: m.addr("admin").map(str::to_string),
+        })
+    }
+
+    fn to_member_entry(&self) -> MemberEntry {
+        let mut addresses = vec![MemberAddr {
+            use_kind: "peer".to_string(),
+            address: self.peer_addr.clone(),
+        }];
+        if let Some(ref c) = self.client_addr {
+            addresses.push(MemberAddr {
+                use_kind: "client".to_string(),
+                address: c.clone(),
+            });
+        }
+        if let Some(ref a) = self.admin_addr {
+            addresses.push(MemberAddr {
+                use_kind: "admin".to_string(),
+                address: a.clone(),
+            });
+        }
+        MemberEntry {
+            node: self.node_id,
+            stint: 0,
+            addresses,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CliFleetBlock {
+    generation: u64,
+    cluster_id: u64,
+    node_id: u16,
+    partitions: u32,
+    routing_seed: RoutingSeed,
+    partition_rule: PartitionRule,
+    formatted_at_ms: u64,
+    formation: Vec<Vec<CliFleetMember>>,
+}
+
+fn cli_now_wall_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn cli_put_str(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(&(s.len() as u16).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn cli_put_opt_str(out: &mut Vec<u8>, s: Option<&str>) {
+    match s {
+        Some(t) => cli_put_str(out, t),
+        None => out.extend_from_slice(&0u16.to_le_bytes()),
+    }
+}
+
+impl CliFleetBlock {
+    fn encode(&self) -> Result<Vec<u8>, String> {
+        if self.generation == 0 {
+            return Err("fleet block generation must be at least 1".to_string());
+        }
+        if self.node_id == NO_NODE {
+            return Err("node number 65535 is reserved".to_string());
+        }
+        if self.partitions == 0 || self.partitions > MAX_CLI_PARTITIONS {
+            return Err(format!(
+                "partitions must be in 1..={MAX_CLI_PARTITIONS} (got {})",
+                self.partitions
+            ));
+        }
+        if self.formation.len() != self.partitions as usize {
+            return Err("fleet block formation length must equal partitions".to_string());
+        }
+        let (rule_buf, rule_len) = self
+            .partition_rule
+            .to_wire_bytes()
+            .map_err(|_| "invalid partition_rule".to_string())?;
+        let mut body = Vec::new();
+        for members in &self.formation {
+            if members.is_empty() || members.len() > MAX_REPLICAS {
+                return Err("each partition must have 1..=15 formation members".to_string());
+            }
+            body.push(members.len() as u8);
+            for m in members {
+                body.extend_from_slice(&m.node_id.to_le_bytes());
+                cli_put_str(&mut body, &m.peer_addr);
+                cli_put_opt_str(&mut body, m.client_addr.as_deref());
+                cli_put_opt_str(&mut body, m.admin_addr.as_deref());
+            }
+        }
+        let body_len = u32::try_from(body.len())
+            .map_err(|_| "fleet block body exceeds u32 length".to_string())?;
+        let total_len = 65usize
+            .checked_add(rule_len)
+            .and_then(|n| n.checked_add(4))
+            .and_then(|n| n.checked_add(body.len()))
+            .ok_or_else(|| "fleet block length overflow".to_string())?;
+        if total_len > MAX_FLEET_BLOCK_BYTES {
+            return Err("fleet block exceeds MAX_FLEET_BLOCK_BYTES".to_string());
+        }
+        let mut out = Vec::with_capacity(total_len);
+        out.extend_from_slice(&FLEET_BLOCK_MAGIC);
+        out.extend_from_slice(&FLEET_BLOCK_VERSION.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&self.generation.to_le_bytes());
+        out.extend_from_slice(&self.cluster_id.to_le_bytes());
+        out.extend_from_slice(&self.node_id.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&self.partitions.to_le_bytes());
+        out.extend_from_slice(&self.routing_seed.to_bytes());
+        out.extend_from_slice(&self.formatted_at_ms.to_le_bytes());
+        out.push(rule_len as u8);
+        out.extend_from_slice(&rule_buf[..rule_len]);
+        out.extend_from_slice(&body_len.to_le_bytes());
+        out.extend_from_slice(&body);
+        let crc = crc32c_append(crc32c(&out[..12]), &out[16..]);
+        out[12..16].copy_from_slice(&crc.to_le_bytes());
+        Ok(out)
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() > MAX_FLEET_BLOCK_BYTES || bytes.len() < MIN_FLEET_BLOCK_BYTES {
+            return Err(format!("invalid fleet block length {}", bytes.len()));
+        }
+        if bytes[..8] != FLEET_BLOCK_MAGIC {
+            return Err("invalid fleet block magic".to_string());
+        }
+        let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        let stored_crc = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        let actual_crc = crc32c_append(crc32c(&bytes[..12]), &bytes[16..]);
+        if actual_crc != stored_crc {
+            return Err("fleet block checksum mismatch".to_string());
+        }
+        if version != FLEET_BLOCK_VERSION {
+            return Err(format!("unsupported fleet block version {version}"));
+        }
+        let mut g8 = [0u8; 8];
+        g8.copy_from_slice(&bytes[16..24]);
+        let generation = u64::from_le_bytes(g8);
+        if generation == 0 {
+            return Err("fleet block generation is 0".to_string());
+        }
+        g8.copy_from_slice(&bytes[24..32]);
+        let cluster_id = u64::from_le_bytes(g8);
+        let node_id = u16::from_le_bytes([bytes[32], bytes[33]]);
+        let reserved = u16::from_le_bytes([bytes[34], bytes[35]]);
+        if node_id == NO_NODE || reserved != 0 {
+            return Err("invalid fleet block node_id or reserved field".to_string());
+        }
+        let partitions = u32::from_le_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]);
+        if partitions == 0 || partitions > MAX_CLI_PARTITIONS {
+            return Err(format!("invalid fleet block partitions {partitions}"));
+        }
+        let mut sb = [0u8; 16];
+        sb.copy_from_slice(&bytes[40..56]);
+        let routing_seed = RoutingSeed::from_bytes(sb);
+        g8.copy_from_slice(&bytes[56..64]);
+        let formatted_at_ms = u64::from_le_bytes(g8);
+
+        let mut pos = 64usize;
+        let take = |pos: &mut usize, n: usize| -> Result<&[u8], String> {
+            let end = pos
+                .checked_add(n)
+                .filter(|&e| e <= bytes.len())
+                .ok_or_else(|| "truncated fleet block".to_string())?;
+            let s = &bytes[*pos..end];
+            *pos = end;
+            Ok(s)
+        };
+        let rule_len = usize::from(take(&mut pos, 1)?[0]);
+        if rule_len == 0 || rule_len > 3 {
+            return Err("invalid fleet block partition_rule length".to_string());
+        }
+        let rule_slice = take(&mut pos, rule_len)?;
+        let partition_rule = PartitionRule::from_wire_parts(rule_slice[0], &rule_slice[1..])
+            .ok_or_else(|| "invalid fleet block partition_rule".to_string())?;
+        let bl = take(&mut pos, 4)?;
+        let body_len = u32::from_le_bytes([bl[0], bl[1], bl[2], bl[3]]) as usize;
+        if body_len != bytes.len().saturating_sub(pos) {
+            return Err("fleet block body_len mismatch".to_string());
+        }
+        let take_u16 = |pos: &mut usize| -> Result<u16, String> {
+            let s = take(pos, 2)?;
+            Ok(u16::from_le_bytes([s[0], s[1]]))
+        };
+        let take_str = |pos: &mut usize, req: bool| -> Result<Option<String>, String> {
+            let len = usize::from(take_u16(pos)?);
+            if len == 0 {
+                return if req {
+                    Err("empty required peer_addr in fleet block".to_string())
+                } else {
+                    Ok(None)
+                };
+            }
+            if len > MAX_ADDRESS_LEN {
+                return Err("address in fleet block exceeds 128 bytes".to_string());
+            }
+            let raw = take(pos, len)?;
+            let text = std::str::from_utf8(raw)
+                .map_err(|_| "non-UTF-8 address in fleet block".to_string())?;
+            Ok(Some(text.to_string()))
+        };
+        let mut formation = Vec::with_capacity(partitions as usize);
+        for _ in 0..partitions {
+            let count = usize::from(take(&mut pos, 1)?[0]);
+            if count == 0 || count > MAX_REPLICAS {
+                return Err("invalid member count in fleet block".to_string());
+            }
+            let mut members = Vec::with_capacity(count);
+            for _ in 0..count {
+                let mnode = take_u16(&mut pos)?;
+                if mnode == NO_NODE
+                    || members
+                        .iter()
+                        .any(|prev: &CliFleetMember| prev.node_id == mnode)
+                {
+                    return Err("invalid or duplicate member in fleet block".to_string());
+                }
+                let peer_addr = take_str(&mut pos, true)?.expect("required");
+                let client_addr = take_str(&mut pos, false)?;
+                let admin_addr = take_str(&mut pos, false)?;
+                members.push(CliFleetMember {
+                    node_id: mnode,
+                    peer_addr,
+                    client_addr,
+                    admin_addr,
+                });
+            }
+            formation.push(members);
+        }
+        if pos != bytes.len() {
+            return Err("trailing bytes in fleet block".to_string());
+        }
+        Ok(Self {
+            generation,
+            cluster_id,
+            node_id,
+            partitions,
+            routing_seed,
+            partition_rule,
+            formatted_at_ms,
+            formation,
+        })
+    }
+}
+
+type CliResult<T> = Result<T, (i32, String)>;
+type CliFleetCopy = Option<(CliFleetBlock, Vec<u8>)>;
+type CliFleetPairState = (Option<CliFleetBlock>, Option<u64>, Option<u64>);
+
+fn read_cli_fleet_copy(dir: &dyn Dir, name: &str) -> CliResult<CliFleetCopy> {
+    let io_err = |what: &str, e: std::io::Error| (EXIT_REFUSED, format!("{what} ({name}): {e}"));
+    let file = match dir.open(name) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_err("open fleet block", e)),
+    };
+    let len = file.len().map_err(|e| io_err("stat fleet block", e))?;
+    if len > MAX_FLEET_BLOCK_BYTES as u64 {
+        return Err((
+            EXIT_REFUSED,
+            format!("corrupt fleet file {name}: exceeds size limit"),
+        ));
+    }
+    let mut buf = vec![0u8; len as usize];
+    let mut off = 0usize;
+    while off < buf.len() {
+        let n = file
+            .read_at(off as u64, &mut buf[off..])
+            .map_err(|e| io_err("read fleet block", e))?;
+        if n == 0 {
+            return Err((
+                EXIT_REFUSED,
+                format!("corrupt fleet file {name}: unexpected EOF"),
+            ));
+        }
+        off += n;
+    }
+    let block = CliFleetBlock::decode(&buf)
+        .map_err(|why| (EXIT_REFUSED, format!("corrupt fleet file {name}: {why}")))?;
+    Ok(Some((block, buf)))
+}
+
+fn write_cli_fleet_copy_atomic(
+    dir: &dyn Dir,
+    target_name: &str,
+    bytes: &[u8],
+) -> Result<(), (i32, String)> {
+    let io_err =
+        |what: &str, e: std::io::Error| (EXIT_REFUSED, format!("{what} ({target_name}): {e}"));
+    match dir.remove(FLEET_BLOCK_TEMP_NAME) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_err("remove temp fleet block", e)),
+    }
+    let mut file = dir
+        .create(FLEET_BLOCK_TEMP_NAME)
+        .map_err(|e| io_err("create temp fleet block", e))?;
+    file.write_at(0, bytes)
+        .map_err(|e| io_err("write temp fleet block", e))?;
+    file.sync()
+        .map_err(|e| io_err("sync temp fleet block", e))?;
+    drop(file);
+    dir.rename(FLEET_BLOCK_TEMP_NAME, target_name)
+        .map_err(|e| io_err("rename fleet block", e))?;
+    dir.sync().map_err(|e| io_err("sync root dir", e))
+}
+
+/// Reads any existing fleet block pair in `dir` (reporting `(active_block, copy0_gen, copy1_gen)`),
+/// refusing if existing copies are corrupt or disagree at the same generation.
+fn inspect_cli_fleet_pair(dir: &dyn Dir) -> CliResult<CliFleetPairState> {
+    let c0 = read_cli_fleet_copy(dir, FLEET_BLOCK_NAME);
+    let c1 = read_cli_fleet_copy(dir, FLEET_BLOCK_TWIN_NAME);
+    match (c0, c1) {
+        (Ok(None), Ok(None)) => Ok((None, None, None)),
+        (Err(e0), Err(_)) => Err(e0),
+        (Err(e0), Ok(None)) => Err(e0),
+        (Ok(None), Err(e1)) => Err(e1),
+        (Ok(Some((b0, _))), Ok(None) | Err(_)) => {
+            let g0 = b0.generation;
+            Ok((Some(b0), Some(g0), None))
+        }
+        (Ok(None) | Err(_), Ok(Some((b1, _)))) => {
+            let g1 = b1.generation;
+            Ok((Some(b1), None, Some(g1)))
+        }
+        (Ok(Some((b0, raw0))), Ok(Some((b1, raw1)))) => {
+            let g0 = b0.generation;
+            let g1 = b1.generation;
+            if g0 > g1 {
+                Ok((Some(b0), Some(g0), Some(g1)))
+            } else if g1 > g0 {
+                Ok((Some(b1), Some(g0), Some(g1)))
+            } else if raw0 != raw1 {
+                Err((
+                    EXIT_REFUSED,
+                    format!(
+                        "corrupt fleet files {FLEET_BLOCK_NAME}, {FLEET_BLOCK_TWIN_NAME}: \
+                         conflicting payloads at generation {g0}"
+                    ),
+                ))
+            } else {
+                Ok((Some(b0), Some(g0), Some(g1)))
+            }
+        }
+    }
+}
+
+fn persist_cli_fleet_pair(
+    dir: &dyn Dir,
+    block: &CliFleetBlock,
+    g0: Option<u64>,
+    g1: Option<u64>,
+) -> Result<(), (i32, String)> {
+    let bytes = block.encode().map_err(|e| (EXIT_REFUSED, e))?;
+    let copy1_first = match (g0, g1) {
+        (Some(_), None) => true,
+        (Some(a), Some(b)) if a > b => true,
+        _ => false,
+    };
+    let order = if copy1_first {
+        [FLEET_BLOCK_TWIN_NAME, FLEET_BLOCK_NAME]
+    } else {
+        [FLEET_BLOCK_NAME, FLEET_BLOCK_TWIN_NAME]
+    };
+    write_cli_fleet_copy_atomic(dir, order[0], &bytes)?;
+    write_cli_fleet_copy_atomic(dir, order[1], &bytes)?;
+    Ok(())
+}
+
+fn write_partition_superblock_in_locked_root(
+    root: &StdDir,
     cluster_id: u64,
     partition: u32,
     store_kind: u8,
     area: &[u8],
 ) -> Result<(), (i32, String)> {
     let io_err = |what: &str, e: std::io::Error| (EXIT_REFUSED, format!("{what}: {e}"));
-    let root =
-        StdDir::open(root_path, StdOptions::default()).map_err(|e| io_err("open --dir", e))?;
-    let _lock = root
-        .lock("lock")
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::WouldBlock {
-                (
-                    EXIT_REFUSED,
-                    format!(
-                        "refusing to format {}: directory is locked by a running process ({e})",
-                        root_path.display()
-                    ),
-                )
-            } else {
-                io_err("lock --dir", e)
-            }
-        })?
-        .ok_or_else(|| {
-            (
-                EXIT_REFUSED,
-                format!(
-                    "refusing to format {}: directory does not support exclusive locking",
-                    root_path.display()
-                ),
-            )
-        })?;
-
-    // Re-check under the exclusive directory lock before writing anything.
-    check_unformatted_on_disk(root_path, partition)?;
-
     let part_name = format!("p{partition:04}");
     let part_dir = root
         .subdir(&part_name)
@@ -1598,6 +2027,331 @@ fn write_formatted_partition(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn write_formatted_partition(
+    root_path: &Path,
+    cluster_id: u64,
+    node: u16,
+    partition: u32,
+    total_partitions_opt: Option<u32>,
+    routing_seed_opt: Option<RoutingSeed>,
+    fleet_members: Vec<CliFleetMember>,
+    store_kind: u8,
+    area: &[u8],
+) -> Result<(), (i32, String)> {
+    let io_err = |what: &str, e: std::io::Error| (EXIT_REFUSED, format!("{what}: {e}"));
+    let root =
+        StdDir::open(root_path, StdOptions::default()).map_err(|e| io_err("open --dir", e))?;
+    let _lock = root
+        .lock("lock")
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                (
+                    EXIT_REFUSED,
+                    format!(
+                        "refusing to format {}: directory is locked by a running process ({e})",
+                        root_path.display()
+                    ),
+                )
+            } else {
+                io_err("lock --dir", e)
+            }
+        })?
+        .ok_or_else(|| {
+            (
+                EXIT_REFUSED,
+                format!(
+                    "refusing to format {}: directory does not support exclusive locking",
+                    root_path.display()
+                ),
+            )
+        })?;
+
+    // Re-check under the exclusive directory lock before writing anything.
+    check_unformatted_on_disk(root_path, partition)?;
+
+    let (existing, g0, g1) = inspect_cli_fleet_pair(&*root)?;
+    let next_block = match existing {
+        Some(mut cur) => {
+            if cur.cluster_id != cluster_id {
+                return Err((
+                    EXIT_REFUSED,
+                    format!(
+                        "refusing to format {}: fleet block belongs to cluster {}, not {cluster_id}",
+                        root_path.display(),
+                        cur.cluster_id
+                    ),
+                ));
+            }
+            if cur.node_id != node {
+                return Err((
+                    EXIT_REFUSED,
+                    format!(
+                        "refusing to format {}: fleet block belongs to node {}, not {node}",
+                        root_path.display(),
+                        cur.node_id
+                    ),
+                ));
+            }
+            if let Some(given_seed) = routing_seed_opt {
+                if !cur.routing_seed.is_none() && cur.routing_seed != given_seed {
+                    return Err((
+                        EXIT_REFUSED,
+                        format!(
+                            "refusing to format {}: fleet block routing seed (fingerprint {:016x}) \
+                             disagrees with --routing-seed (fingerprint {:016x})",
+                            root_path.display(),
+                            cur.routing_seed.fingerprint(),
+                            given_seed.fingerprint()
+                        ),
+                    ));
+                }
+                cur.routing_seed = given_seed;
+            }
+            if let Some(total) = total_partitions_opt
+                && total < cur.partitions
+            {
+                return Err((
+                    EXIT_REFUSED,
+                    format!(
+                        "refusing to format {}: fleet block already declares {} partitions \
+                         (cannot shrink to {total})",
+                        root_path.display(),
+                        cur.partitions
+                    ),
+                ));
+            }
+            let target_total = total_partitions_opt
+                .unwrap_or_else(|| cur.partitions.max(partition.saturating_add(1)));
+            if partition >= target_total {
+                return Err((
+                    EXIT_USAGE,
+                    format!(
+                        "--partition {partition} is out of range for --partitions {target_total}"
+                    ),
+                ));
+            }
+            if total_partitions_opt.is_none() && partition > cur.partitions {
+                return Err((
+                    EXIT_USAGE,
+                    format!(
+                        "cannot format partition {partition} after {} partitions without --partitions",
+                        cur.partitions
+                    ),
+                ));
+            }
+            while cur.formation.len() < target_total as usize {
+                cur.formation.push(fleet_members.clone());
+            }
+            cur.partitions = target_total;
+            cur.formation[partition as usize] = fleet_members;
+            cur.generation = g0.unwrap_or(0).max(g1.unwrap_or(0)).saturating_add(1);
+            cur
+        }
+        None => {
+            if let Some(total) = total_partitions_opt
+                && partition >= total
+            {
+                return Err((
+                    EXIT_USAGE,
+                    format!("--partition {partition} is out of range for --partitions {total}"),
+                ));
+            }
+            let target_total = total_partitions_opt.unwrap_or(partition.saturating_add(1));
+            CliFleetBlock {
+                generation: 1,
+                cluster_id,
+                node_id: node,
+                partitions: target_total,
+                routing_seed: routing_seed_opt.unwrap_or(RoutingSeed::NONE),
+                partition_rule: PartitionRule::WholeKey,
+                formatted_at_ms: cli_now_wall_ms(),
+                formation: vec![fleet_members; target_total as usize],
+            }
+        }
+    };
+    persist_cli_fleet_pair(&*root, &next_block, g0, g1)?;
+    write_partition_superblock_in_locked_root(&root, cluster_id, partition, store_kind, area)
+}
+
+fn write_formatted_fleet_node(
+    root_path: &Path,
+    block: &CliFleetBlock,
+    store_kind: u8,
+    local_areas: &[(u32, Vec<u8>)],
+) -> Result<(), (i32, String)> {
+    let io_err = |what: &str, e: std::io::Error| (EXIT_REFUSED, format!("{what}: {e}"));
+    let root =
+        StdDir::open(root_path, StdOptions::default()).map_err(|e| io_err("open --dir", e))?;
+    let _lock = root
+        .lock("lock")
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                (
+                    EXIT_REFUSED,
+                    format!(
+                        "refusing to format {}: directory is locked by a running process ({e})",
+                        root_path.display()
+                    ),
+                )
+            } else {
+                io_err("lock --dir", e)
+            }
+        })?
+        .ok_or_else(|| {
+            (
+                EXIT_REFUSED,
+                format!(
+                    "refusing to format {}: directory does not support exclusive locking",
+                    root_path.display()
+                ),
+            )
+        })?;
+    for name in [FLEET_BLOCK_NAME, FLEET_BLOCK_TWIN_NAME] {
+        if root
+            .exists(name)
+            .map_err(|e| io_err("check fleet block", e))?
+        {
+            return Err((
+                EXIT_REFUSED,
+                format!(
+                    "refusing to format {}: directory already has {name}",
+                    root_path.display()
+                ),
+            ));
+        }
+    }
+    for p in 0..block.partitions {
+        check_unformatted_on_disk(root_path, p)?;
+    }
+    persist_cli_fleet_pair(&*root, block, None, None)?;
+    for (p, area) in local_areas {
+        write_partition_superblock_in_locked_root(&root, block.cluster_id, *p, store_kind, area)?;
+    }
+    Ok(())
+}
+
+fn check_format_peers_before_disk(
+    client: &HttpClient,
+    peers: &[String],
+    cluster_id: u64,
+    partitions_to_check: &[u32],
+    confirm_unreachable: bool,
+    err: &mut dyn Write,
+) -> Result<Vec<(String, String)>, (i32, String)> {
+    let mut formed_peers: Vec<String> = Vec::new();
+    let mut unreachable_peers: Vec<(String, String)> = Vec::new();
+    let peer_count = u32::try_from(peers.len().max(1)).unwrap_or(u32::MAX);
+    let per_peer_budget = (client.timeout / peer_count)
+        .max(Duration::from_secs(2))
+        .min(client.timeout);
+    for peer_addr in peers {
+        let peer_deadline = Instant::now() + per_peer_budget;
+        for &partition in partitions_to_check {
+            let path = format!("/admin/members/{partition}");
+            match client.request(peer_addr, "GET", &path, None, peer_deadline) {
+                Ok(reply) if matches!(reply.status, 401 | 403) => {
+                    return Err((
+                        EXIT_CREDENTIAL,
+                        format!(
+                            "{peer_addr} GET {path} returned HTTP {}: {}",
+                            reply.status,
+                            extract_error_detail(&reply.body)
+                        ),
+                    ));
+                }
+                Ok(reply) if reply.status == 200 => match parse_json(&reply.body) {
+                    Ok(snap) => {
+                        let peer_cluster = snap.u64_field("cluster");
+                        let state = snap.str_field("state");
+                        let role = snap.str_field("role").unwrap_or("unknown");
+                        match (peer_cluster, state) {
+                            (Some(pc), Some(st))
+                                if pc == cluster_id
+                                    && (st == "active" || st == "retired" || role == "member") =>
+                            {
+                                let peer_node = snap
+                                    .u16_field("node")
+                                    .map_or_else(|| "?".to_string(), |n| n.to_string());
+                                let epoch = snap.u32_field("epoch").unwrap_or(0);
+                                formed_peers.push(format!(
+                                    "{peer_addr} (partition={partition}, node={peer_node}, state={st}, role={role}, epoch={epoch})"
+                                ));
+                                break;
+                            }
+                            (Some(_), Some("empty" | "active" | "retired")) => {}
+                            _ => {
+                                unreachable_peers.push((
+                                    peer_addr.clone(),
+                                    format!(
+                                        "unexpected membership payload (cluster={peer_cluster:?}, \
+                                         state={state:?})"
+                                    ),
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                    Err(why) => {
+                        unreachable_peers
+                            .push((peer_addr.clone(), format!("malformed response: {why}")));
+                        break;
+                    }
+                },
+                Ok(reply) if reply.status == 404 => {}
+                Ok(reply) => {
+                    unreachable_peers.push((
+                        peer_addr.clone(),
+                        format!(
+                            "HTTP {}: {}",
+                            reply.status,
+                            extract_error_detail(&reply.body)
+                        ),
+                    ));
+                    break;
+                }
+                Err(why) => {
+                    unreachable_peers.push((peer_addr.clone(), why));
+                    break;
+                }
+            }
+        }
+    }
+
+    if !formed_peers.is_empty() {
+        let label = match partitions_to_check {
+            [single] => format!("partition {single}"),
+            _ => "fleet".to_string(),
+        };
+        return Err((
+            EXIT_REFUSED,
+            format!(
+                "refusing to format {label} for cluster {cluster_id}: active formed \
+                 group already exists on peer(s): {}",
+                formed_peers.join(", ")
+            ),
+        ));
+    }
+
+    if !unreachable_peers.is_empty() {
+        for (addr, why) in &unreachable_peers {
+            let _ = writeln!(err, "warning: unreachable peer {addr}: {why}");
+        }
+        if !confirm_unreachable {
+            let names: Vec<&str> = unreachable_peers.iter().map(|(a, _)| a.as_str()).collect();
+            return Err((
+                EXIT_REFUSED,
+                format!(
+                    "refusing to format while peer(s) are unreachable: {}; pass \
+                     --confirm-unreachable after verifying no formed group exists",
+                    names.join(", ")
+                ),
+            ));
+        }
+    }
+    Ok(unreachable_peers)
+}
+
 fn cmd_format(
     client: &HttpClient,
     parsed: &OpsArgs,
@@ -1614,9 +2368,13 @@ fn cmd_format(
     if cluster_id == 0 {
         return Err((EXIT_USAGE, "--cluster-id must be non-zero".to_string()));
     }
-    let partition = parsed
-        .partition_opt
-        .ok_or_else(|| (EXIT_USAGE, "format requires --partition <u32>".to_string()))?;
+    if parsed.partition_opt.is_none() && parsed.partitions_opt.is_none() {
+        return Err((
+            EXIT_USAGE,
+            "format requires --partition <u32> (or --partitions <u32> for whole-node fleet format)"
+                .to_string(),
+        ));
+    }
     let node = parsed
         .node_opt
         .ok_or_else(|| (EXIT_USAGE, "format requires --node <u16>".to_string()))?;
@@ -1627,8 +2385,6 @@ fn cmd_format(
                 .to_string(),
         ));
     }
-
-    let area = encode_formation_group_area(node, &parsed.members).map_err(|e| (EXIT_USAGE, e))?;
 
     // Collect explicit `--peer-admin` listeners and any non-self `admin`
     // addresses listed in `--members`, deduplicated preserving operator order.
@@ -1647,133 +2403,205 @@ fn cmd_format(
         }
     }
 
-    // Query every peer BEFORE touching disk using an independent bounded
-    // deadline per peer so a single blackholed peer can never starve live
-    // formed peers. Refuse unconditionally if any peer answers as part of a
-    // formed group with this `cluster_id`.
-    let path = format!("/admin/members/{partition}");
-    let mut formed_peers: Vec<String> = Vec::new();
-    let mut unreachable_peers: Vec<(String, String)> = Vec::new();
-    let peer_count = u32::try_from(peers.len().max(1)).unwrap_or(u32::MAX);
-    let per_peer_budget = (client.timeout / peer_count)
-        .max(Duration::from_secs(2))
-        .min(client.timeout);
-    for peer_addr in &peers {
-        let peer_deadline = Instant::now() + per_peer_budget;
-        match client.request(peer_addr, "GET", &path, None, peer_deadline) {
-            Ok(reply) if matches!(reply.status, 401 | 403) => {
-                return Err((
-                    EXIT_CREDENTIAL,
-                    format!(
-                        "{peer_addr} GET {path} returned HTTP {}: {}",
-                        reply.status,
-                        extract_error_detail(&reply.body)
-                    ),
-                ));
-            }
-            Ok(reply) if reply.status == 200 => match parse_json(&reply.body) {
-                Ok(snap) => {
-                    let peer_cluster = snap.u64_field("cluster");
-                    let state = snap.str_field("state");
-                    let role = snap.str_field("role").unwrap_or("unknown");
-                    match (peer_cluster, state) {
-                        (Some(pc), Some(st))
-                            if pc == cluster_id
-                                && (st == "active" || st == "retired" || role == "member") =>
-                        {
-                            let peer_node = snap
-                                .u16_field("node")
-                                .map_or_else(|| "?".to_string(), |n| n.to_string());
-                            let epoch = snap.u32_field("epoch").unwrap_or(0);
-                            formed_peers.push(format!(
-                                "{peer_addr} (node={peer_node}, state={st}, role={role}, epoch={epoch})"
-                            ));
-                        }
-                        (Some(_), Some("empty" | "active" | "retired")) => {
-                            // Valid snapshot: either unformatted/empty or another cluster.
-                        }
-                        _ => {
-                            unreachable_peers.push((
-                                peer_addr.clone(),
-                                format!(
-                                    "unexpected membership payload (cluster={peer_cluster:?}, \
-                                     state={state:?})"
-                                ),
-                            ));
-                        }
-                    }
-                }
-                Err(why) => {
-                    unreachable_peers
-                        .push((peer_addr.clone(), format!("malformed response: {why}")));
-                }
-            },
-            Ok(reply) if reply.status == 404 => {
-                // Partition not formed or node unformatted: safe to format.
-            }
-            Ok(reply) => {
-                unreachable_peers.push((
-                    peer_addr.clone(),
-                    format!(
-                        "HTTP {}: {}",
-                        reply.status,
-                        extract_error_detail(&reply.body)
-                    ),
-                ));
-            }
-            Err(why) => {
-                unreachable_peers.push((peer_addr.clone(), why));
-            }
+    if let Some(partition) = parsed.partition_opt {
+        let area =
+            encode_formation_group_area(node, &parsed.members).map_err(|e| (EXIT_USAGE, e))?;
+        let fleet_members: Vec<CliFleetMember> = parsed
+            .members
+            .iter()
+            .map(CliFleetMember::from_member_entry)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| (EXIT_USAGE, e))?;
+        if let Some(total) = parsed.partitions_opt
+            && partition >= total
+        {
+            return Err((
+                EXIT_USAGE,
+                format!("--partition {partition} is out of range for --partitions {total}"),
+            ));
         }
+
+        let unreachable_peers = check_format_peers_before_disk(
+            client,
+            &peers,
+            cluster_id,
+            &[partition],
+            parsed.confirm_unreachable,
+            err,
+        )?;
+
+        // Refuse before creating/touching files if storage already holds state.
+        check_unformatted_on_disk(dir, partition)?;
+
+        write_formatted_partition(
+            dir,
+            cluster_id,
+            node,
+            partition,
+            parsed.partitions_opt,
+            parsed.routing_seed,
+            fleet_members,
+            parsed.store_kind,
+            &area,
+        )?;
+
+        if parsed.json {
+            let mut obj = BTreeMap::new();
+            obj.insert("formatted".to_string(), JsonVal::Bool(true));
+            obj.insert("dir".to_string(), JsonVal::Str(dir.display().to_string()));
+            obj.insert("cluster_id".to_string(), JsonVal::Num(cluster_id));
+            obj.insert("partition".to_string(), JsonVal::Num(u64::from(partition)));
+            obj.insert("node".to_string(), JsonVal::Num(u64::from(node)));
+            obj.insert(
+                "members".to_string(),
+                JsonVal::Arr(
+                    parsed
+                        .members
+                        .iter()
+                        .map(MemberEntry::to_json_val)
+                        .collect(),
+                ),
+            );
+            obj.insert(
+                "unreachable_peers".to_string(),
+                JsonVal::Arr(
+                    unreachable_peers
+                        .iter()
+                        .map(|(a, _)| JsonVal::Str(a.clone()))
+                        .collect(),
+                ),
+            );
+            let _ = writeln!(out, "{}", JsonVal::Obj(obj).to_json());
+        } else {
+            let _ = writeln!(
+                out,
+                "formatted {}: cluster={cluster_id} partition={partition} node={node} \
+                 survives={} members=[{}]",
+                dir.display(),
+                survives(parsed.members.len()),
+                format_members_summary(&parsed.members)
+            );
+        }
+        return Ok(());
     }
 
-    if !formed_peers.is_empty() {
+    // Whole-node / empty-node ring format (`--partitions <P> [--replicas <R>]` without `--partition`).
+    let total_partitions = parsed.partitions_opt.expect("checked above");
+    let mut by_id = BTreeMap::new();
+    let mut member_ids = Vec::with_capacity(parsed.members.len());
+    for m in &parsed.members {
+        let fm = CliFleetMember::from_member_entry(m).map_err(|e| (EXIT_USAGE, e))?;
+        if by_id.insert(fm.node_id, fm).is_some() {
+            return Err((
+                EXIT_USAGE,
+                format!("duplicate member node {} in --members", m.node),
+            ));
+        }
+        member_ids.push(m.node);
+    }
+    let replicas = match parsed.replicas_opt {
+        Some(r) => {
+            if r > member_ids.len() {
+                return Err((
+                    EXIT_USAGE,
+                    format!(
+                        "--replicas {r} exceeds number of --members ({})",
+                        member_ids.len()
+                    ),
+                ));
+            }
+            r
+        }
+        None => {
+            let n = member_ids.len();
+            if n >= 3 {
+                3
+            } else if n == 1 {
+                1
+            } else {
+                return Err((
+                    EXIT_USAGE,
+                    format!(
+                        "whole-node format requires at least 3 --members (or 1, or explicit odd --replicas; got {n})"
+                    ),
+                ));
+            }
+        }
+    };
+    let ring_lists = placement_ring(&member_ids, total_partitions, replicas)
+        .map_err(|e| (EXIT_USAGE, format!("ring placement failed: {e}")))?;
+    let mut formation = Vec::with_capacity(ring_lists.len());
+    let mut local_areas = Vec::new();
+    for (idx, list) in ring_lists.into_iter().enumerate() {
+        let p = idx as u32;
+        let part_fms: Vec<CliFleetMember> = list
+            .iter()
+            .map(|id| by_id.get(id).cloned().expect("ring member exists"))
+            .collect();
+        if part_fms.iter().any(|fm| fm.node_id == node) {
+            let entries: Vec<MemberEntry> = part_fms
+                .iter()
+                .map(CliFleetMember::to_member_entry)
+                .collect();
+            let area = encode_formation_group_area(node, &entries).map_err(|e| (EXIT_USAGE, e))?;
+            local_areas.push((p, area));
+        }
+        formation.push(part_fms);
+    }
+
+    let check_parts: Vec<u32> = (0..total_partitions.min(64)).collect();
+    let unreachable_peers = check_format_peers_before_disk(
+        client,
+        &peers,
+        cluster_id,
+        &check_parts,
+        parsed.confirm_unreachable,
+        err,
+    )?;
+
+    if dir.join(FLEET_BLOCK_NAME).exists() || dir.join(FLEET_BLOCK_TWIN_NAME).exists() {
         return Err((
             EXIT_REFUSED,
             format!(
-                "refusing to format partition {partition} for cluster {cluster_id}: active formed \
-                 group already exists on peer(s): {}",
-                formed_peers.join(", ")
+                "refusing to format {}: directory already has a fleet block",
+                dir.display()
             ),
         ));
     }
-
-    if !unreachable_peers.is_empty() {
-        for (addr, why) in &unreachable_peers {
-            let _ = writeln!(err, "warning: unreachable peer {addr}: {why}");
-        }
-        if !parsed.confirm_unreachable {
-            let names: Vec<&str> = unreachable_peers.iter().map(|(a, _)| a.as_str()).collect();
-            return Err((
-                EXIT_REFUSED,
-                format!(
-                    "refusing to format while peer(s) are unreachable: {}; pass \
-                     --confirm-unreachable after verifying no formed group exists",
-                    names.join(", ")
-                ),
-            ));
-        }
+    for p in 0..total_partitions {
+        check_unformatted_on_disk(dir, p)?;
     }
 
-    // Refuse before creating/touching files if storage already holds state.
-    check_unformatted_on_disk(dir, partition)?;
+    let block = CliFleetBlock {
+        generation: 1,
+        cluster_id,
+        node_id: node,
+        partitions: total_partitions,
+        routing_seed: parsed.routing_seed.unwrap_or(RoutingSeed::NONE),
+        partition_rule: PartitionRule::WholeKey,
+        formatted_at_ms: cli_now_wall_ms(),
+        formation,
+    };
+    write_formatted_fleet_node(dir, &block, parsed.store_kind, &local_areas)?;
 
-    write_formatted_partition(dir, cluster_id, partition, parsed.store_kind, &area)?;
-
+    let local_partitions: Vec<u32> = local_areas.iter().map(|(p, _)| *p).collect();
     if parsed.json {
         let mut obj = BTreeMap::new();
         obj.insert("formatted".to_string(), JsonVal::Bool(true));
         obj.insert("dir".to_string(), JsonVal::Str(dir.display().to_string()));
         obj.insert("cluster_id".to_string(), JsonVal::Num(cluster_id));
-        obj.insert("partition".to_string(), JsonVal::Num(u64::from(partition)));
+        obj.insert(
+            "partitions".to_string(),
+            JsonVal::Num(u64::from(total_partitions)),
+        );
+        obj.insert("replicas".to_string(), JsonVal::Num(replicas as u64));
         obj.insert("node".to_string(), JsonVal::Num(u64::from(node)));
         obj.insert(
-            "members".to_string(),
+            "held_partitions".to_string(),
             JsonVal::Arr(
-                parsed
-                    .members
+                local_partitions
                     .iter()
-                    .map(MemberEntry::to_json_val)
+                    .map(|&p| JsonVal::Num(u64::from(p)))
                     .collect(),
             ),
         );
@@ -1790,11 +2618,9 @@ fn cmd_format(
     } else {
         let _ = writeln!(
             out,
-            "formatted {}: cluster={cluster_id} partition={partition} node={node} \
-             survives={} members=[{}]",
-            dir.display(),
-            survives(parsed.members.len()),
-            format_members_summary(&parsed.members)
+            "formatted {}: cluster={cluster_id} partitions={total_partitions} replicas={replicas} \
+             node={node} held_partitions={local_partitions:?}",
+            dir.display()
         );
     }
     Ok(())

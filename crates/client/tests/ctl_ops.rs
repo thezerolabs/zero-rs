@@ -1145,6 +1145,20 @@ fn format_checks_peers_refuses_existing_and_boots_in_runtime() {
     assert!(stdout.contains("\"formatted\":true"), "{stdout}");
     assert!(dir_clean.join("p0000/replica/meta/superblock").exists());
     assert!(dir_clean.join("p0000/replica/meta/superblock.1").exists());
+    assert!(dir_clean.join("fleet.block").exists());
+    assert!(dir_clean.join("fleet.block.1").exists());
+    {
+        let root_dir = zr_io::StdDir::open(&dir_clean, zr_io::StdOptions::default()).unwrap();
+        match zr_runtime::fleet::open_fleet_block(&*root_dir).unwrap() {
+            zr_runtime::fleet::FleetOpen::Formatted { block, repair } => {
+                assert_eq!(repair, None);
+                assert_eq!(block.cluster_id, 701);
+                assert_eq!(block.node_id, 0);
+                assert_eq!(block.partitions, 1);
+            }
+            other => panic!("expected formatted fleet.block, got {other:?}"),
+        }
+    }
 
     // 4. Re-formatting an already-formatted directory is refused!
     let (code, _, stderr) = err_ctl(&[
@@ -1235,6 +1249,68 @@ fn format_checks_peers_refuses_existing_and_boots_in_runtime() {
         other => panic!("expected Active formatted member, got {other:?}"),
     }
     runtime.shutdown();
+
+    // 7. Whole-node / empty-node `zr-ctl format --partitions 2 --replicas 3 --node 3 --routing-seed ...`
+    //    writes `fleet.block` + `fleet.block.1` with zero superblocks and boots as an empty node
+    //    serving formation `NotLeader` routes immediately.
+    let dir_empty = tmp.sub("empty-node-format");
+    let seed_hex: String = SEED.to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    let rich_members = "0,peer=127.0.0.1:17000,client=127.0.0.1:27000;\
+                        1,peer=127.0.0.1:17001,client=127.0.0.1:27001;\
+                        2,peer=127.0.0.1:17002,client=127.0.0.1:27002";
+    let (empty_stdout, _) = ok_ctl(&[
+        "format",
+        "--dir",
+        dir_empty.to_str().unwrap(),
+        "--cluster-id",
+        "702",
+        "--partitions",
+        "2",
+        "--replicas",
+        "3",
+        "--node",
+        "3",
+        "--routing-seed",
+        &seed_hex,
+        "--members",
+        rich_members,
+        "--json",
+    ]);
+    assert!(
+        empty_stdout.contains("\"formatted\":true"),
+        "{empty_stdout}"
+    );
+    assert!(
+        empty_stdout.contains("\"held_partitions\":[]"),
+        "{empty_stdout}"
+    );
+    assert!(dir_empty.join("fleet.block").exists());
+    assert!(dir_empty.join("fleet.block.1").exists());
+    assert!(!dir_empty.join("p0000").exists());
+    assert!(!dir_empty.join("p0001").exists());
+
+    let empty_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let empty_links = Arc::new(TcpLinks::listen(3, empty_listener, LinkConfig::default()).unwrap());
+    let empty_peer_addr = empty_links.local_addr();
+    let empty_cfg = GroupConfig::node(702, 3, SEED).with_peer_address(empty_peer_addr.to_string());
+    let empty_rt = Runtime::builder(Ledger)
+        .partitions(2)
+        .storage(DirStorage::open(&dir_empty).unwrap())
+        .group(empty_cfg, empty_links as Arc<dyn PeerLinks>)
+        .start()
+        .expect("empty formatted node must boot and seed formation routes");
+    let snap = empty_rt
+        .placement_snapshot()
+        .expect("empty formatted node exposes placement snapshot");
+    assert_eq!(snap.cluster_id, 702);
+    assert_eq!(snap.partitions, 2);
+    assert_eq!(snap.entries.len(), 2);
+    assert!(
+        snap.entries
+            .iter()
+            .all(|e| !e.held_locally && e.members.len() == 3)
+    );
+    empty_rt.shutdown();
 }
 
 // ---------------------------------------------------------------------------

@@ -230,6 +230,9 @@ fn run<A: App>(shared: &Shared<A>) {
         .as_ref()
         .map(|wm| wm.poll_interval.max(MIN_TICK));
     let mut next_wm_poll = wm_interval.map(|iv| Instant::now() + iv);
+    let group_ctrl = shared.parts.first().and_then(|p| p.group_control.get());
+    let gossip_tick = group_ctrl
+        .map(|ctrl| Duration::from_nanos(ctrl.gossip_tick_ns()).clamp(MIN_TICK, stall_tick));
     while !shared.workers_stop.load(Ordering::SeqCst) {
         let now = Instant::now();
         for (part, marked) in shared.parts.iter().zip(&mut marked) {
@@ -238,6 +241,10 @@ fn run<A: App>(shared: &Shared<A>) {
             }
         }
         let mut sleep_for = stall_tick;
+        if let (Some(ctrl), Some(gt)) = (group_ctrl, gossip_tick) {
+            ctrl.tick_gossip(shared.clock.now());
+            sleep_for = sleep_for.min(gt);
+        }
         if let (Some(wm), Some(iv), Some(due)) =
             (&shared.storage_watermark, wm_interval, next_wm_poll)
         {
@@ -251,6 +258,14 @@ fn run<A: App>(shared: &Shared<A>) {
             }
         }
         std::thread::park_timeout(sleep_for);
+    }
+    if let Some(ctrl) = group_ctrl
+        && !shared
+            .parts
+            .iter()
+            .any(|p| p.stall.is_busy() || p.left.load(Ordering::Relaxed))
+    {
+        ctrl.flush_hints_on_shutdown(shared.clock.now());
     }
 }
 
