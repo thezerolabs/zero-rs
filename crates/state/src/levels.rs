@@ -2316,6 +2316,21 @@ impl Levels {
         for c in self.inflight_cuts.values() {
             keep.insert(c.target.id);
         }
+        for p in self.uncompleted_pieces.values() {
+            match &p.kind {
+                PieceKind::Merge {
+                    input_runs, inputs, ..
+                } => {
+                    for g in input_runs {
+                        keep.extend(g.files.iter().map(|f| f.id));
+                    }
+                    keep.extend(inputs.iter().map(|f| f.id));
+                }
+                PieceKind::EraseCut { target, .. } => {
+                    keep.insert(target.id);
+                }
+            }
+        }
         for o in self.held_pieces.values() {
             keep.extend(o.written.iter().map(|f| f.id));
             keep.extend(o.moved.iter().map(|f| f.id));
@@ -2338,7 +2353,16 @@ impl Levels {
         let keep = self.retained_files(extra_pinned);
         let mut dead: Vec<FileId> = on_disk
             .into_iter()
-            .filter(|id| !keep.contains(id))
+            .filter(|id| {
+                !keep.contains(id)
+                    && !(id.job() > 0
+                        && u8::try_from(id.job()).is_ok_and(|job| {
+                            self.uncompleted_pieces.contains_key(&Piece {
+                                boundary: id.boundary(),
+                                job,
+                            })
+                        }))
+            })
             .collect();
         dead.sort_unstable();
         dead.dedup();

@@ -40,12 +40,19 @@ use zr_core::{
 };
 use zr_engine::{Core, Engine, EngineConfig, EngineStats, LoadJob, Member, Replica, Residency};
 use zr_io::{Clock, Dir};
+use zr_state::cache::BlockCache;
 use zr_state::checkpoint::{parse_intent_file_name, parse_seal_file_name};
 use zr_state::damage::{LoaderPool, RangeDamage};
 use zr_state::disk::{DiskStoreHealth, DiskVersion, SharedCacheTracker};
-use zr_state::listing::{DamageCheck, DeviceRecord};
-use zr_state::merge::{DeviceActivity, DeviceCounters, effective_device_rate};
-use zr_state::run::Reads;
+use zr_state::format::Settings as StateSettings;
+use zr_state::levels::{PieceOutput, PlannedPiece};
+use zr_state::listing::{DamageCheck, DeviceRecord, Piece};
+use zr_state::merge::{
+    BoundReason, DeviceActivity, DeviceCounters, DeviceStats, MergePool, MergePoolConfig,
+    default_merge_threads, default_merge_threads_max, default_merge_write_rate,
+    effective_device_rate,
+};
+use zr_state::run::{Reads, RunError};
 use zr_state::scrub::{
     CheckpointScrubOutcome, PartitionScrubTarget, RunScrubOutcome, ScrubItemOutcome, ScrubMode,
     ScrubStats, ScrubStep, Scrubber,
@@ -146,12 +153,31 @@ pub(crate) struct DeviceStateScrub {
     active_pass: bool,
 }
 
+pub(crate) struct DeviceMergePool {
+    pool: Arc<MergePool>,
+    explicit_threads: Option<usize>,
+    threads_cap: usize,
+}
+
+pub(crate) struct FlushHoldGuard {
+    pool: Option<Arc<MergePool>>,
+}
+
+impl Drop for FlushHoldGuard {
+    fn drop(&mut self) {
+        if let Some(pool) = &self.pool {
+            pool.end_flush();
+        }
+    }
+}
+
 pub(crate) struct SharedDeviceState {
     bg_active: AtomicBool,
     active_streams: AtomicUsize,
     activity: Mutex<DeviceActivityTable>,
     canonical: Mutex<DeviceRecord>,
     state_scrub: Mutex<Option<DeviceStateScrub>>,
+    merge_pool: Mutex<Option<DeviceMergePool>>,
 }
 
 impl SharedDeviceState {
@@ -163,6 +189,7 @@ impl SharedDeviceState {
             activity: Mutex::new(DeviceActivityTable::default()),
             canonical: Mutex::new(initial),
             state_scrub: Mutex::new(None),
+            merge_pool: Mutex::new(None),
         })
     }
 
@@ -197,7 +224,162 @@ impl SharedDeviceState {
             activity: Mutex::new(DeviceActivityTable::default()),
             canonical: Mutex::new(initial),
             state_scrub: Mutex::new(state_scrub),
+            merge_pool: Mutex::new(None),
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_merge_pool(
+        self: &Arc<Self>,
+        explicit_threads: Option<usize>,
+        shared_cores: Option<zr_io::thread::CoreSet>,
+        piece_bytes: u64,
+        reads: Reads,
+        counters: Arc<DeviceCounters>,
+        adopt_existing: bool,
+    ) -> io::Result<()> {
+        let shared_core_count = shared_cores.map_or_else(
+            || {
+                std::thread::available_parallelism()
+                    .map_or(4, usize::from)
+                    .max(1)
+            },
+            |cs| cs.len().max(1),
+        );
+        let threads_cap = default_merge_threads_max(shared_core_count);
+        let eff = {
+            let canonical = self.lock_io();
+            effective_device_rate(&canonical)
+        };
+        let (threads, bound_reason) = match explicit_threads {
+            Some(t) => (t.max(1), BoundReason::None),
+            None => {
+                let raw = default_merge_threads(eff);
+                if raw > threads_cap {
+                    (threads_cap, BoundReason::Cap)
+                } else {
+                    (raw, BoundReason::DeviceCount)
+                }
+            }
+        };
+        let write_rate_bps = default_merge_write_rate(eff);
+        let weak_dev = Arc::downgrade(self);
+        let pool = MergePool::start_with_piece_callback(
+            MergePoolConfig {
+                threads,
+                bound_reason,
+                piece_bytes: piece_bytes.max(1),
+                write_rate_bps,
+                reads,
+                shared_cores,
+                lower_priority: None,
+                cache: None,
+                clock: Arc::new(zr_io::SystemClock::new()),
+                adopt_existing,
+                executor: None,
+            },
+            Some(counters),
+            Arc::new(move |part, piece, res| {
+                let Some(dev) = weak_dev.upgrade() else {
+                    return;
+                };
+                let Ok(pid) = PartitionId::try_from(part) else {
+                    return;
+                };
+                let (link_opt, follower_opt) = {
+                    let tbl = lock(&dev.activity);
+                    let link = tbl.links.get(&pid).and_then(Weak::upgrade);
+                    let th = tbl.followers.get(&pid).cloned();
+                    (link, th)
+                };
+                if let Some(link) = link_opt {
+                    link.push_completed_piece(piece, res);
+                }
+                if let Some(th) = follower_opt {
+                    th.unpark();
+                }
+            }),
+        )?;
+        *lock(&self.merge_pool) = Some(DeviceMergePool {
+            pool: Arc::new(pool),
+            explicit_threads,
+            threads_cap,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn register_merge_partition(
+        &self,
+        partition: PartitionId,
+        dir: Arc<dyn Dir>,
+        settings: StateSettings,
+        cache: Arc<BlockCache>,
+    ) {
+        let pool = lock(&self.merge_pool).as_ref().map(|m| Arc::clone(&m.pool));
+        if let Some(pool) = pool {
+            pool.register_partition_with_cache(u64::from(partition), dir, settings, Some(cache));
+        }
+    }
+
+    pub(crate) fn enqueue_merge_pieces(&self, partition: PartitionId, pieces: Vec<PlannedPiece>) {
+        if pieces.is_empty() {
+            return;
+        }
+        let pool = lock(&self.merge_pool).as_ref().map(|m| Arc::clone(&m.pool));
+        if let Some(pool) = pool {
+            pool.enqueue(u64::from(partition), pieces);
+        }
+    }
+
+    pub(crate) fn update_merge_partition_state(
+        &self,
+        partition: PartitionId,
+        merge_lowest: Option<(u64, Option<u32>)>,
+        held_bytes: u64,
+    ) {
+        let pool = lock(&self.merge_pool).as_ref().map(|m| Arc::clone(&m.pool));
+        if let Some(pool) = pool {
+            pool.update_partition_state(u64::from(partition), merge_lowest, held_bytes);
+        }
+    }
+
+    pub(crate) fn hold_merge_flush(&self) -> FlushHoldGuard {
+        let pool = lock(&self.merge_pool).as_ref().map(|m| Arc::clone(&m.pool));
+        if let Some(ref p) = pool {
+            p.begin_flush();
+        }
+        FlushHoldGuard { pool }
+    }
+
+    pub(crate) fn sync_merge_pool_rate(&self, eff_bps: u64) {
+        let state = {
+            let guard = lock(&self.merge_pool);
+            guard
+                .as_ref()
+                .map(|m| (Arc::clone(&m.pool), m.explicit_threads, m.threads_cap))
+        };
+        if let Some((pool, explicit_threads, threads_cap)) = state {
+            pool.set_write_rate_bps(default_merge_write_rate(eff_bps));
+            let target = match explicit_threads {
+                Some(t) => t.max(1),
+                None => default_merge_threads(eff_bps).min(threads_cap).max(1),
+            };
+            let _ = pool.set_threads(target);
+        }
+    }
+
+    pub(crate) fn merge_pool_stats(&self) -> Option<DeviceStats> {
+        let pool = lock(&self.merge_pool)
+            .as_ref()
+            .map(|m| Arc::clone(&m.pool))?;
+        Some(pool.stats())
+    }
+
+    pub(crate) fn shutdown_merge_pool(&self) {
+        let taken = lock(&self.merge_pool).take();
+        if let Some(m) = taken {
+            m.pool.stop();
+        }
     }
 
     pub(crate) fn lock_scrubber(&self) -> MutexGuard<'_, Option<DeviceStateScrub>> {
@@ -658,10 +840,13 @@ impl SharedDeviceState {
     }
 
     pub(crate) fn seed_from(&self, local: &mut DeviceRecord, pool: &ViewPool) -> u64 {
-        let mut canonical = self.lock_io();
-        Self::reconcile(&mut canonical, local);
-        let eff = effective_device_rate(&canonical);
+        let eff = {
+            let mut canonical = self.lock_io();
+            Self::reconcile(&mut canonical, local);
+            effective_device_rate(&canonical)
+        };
         let _ = pool.update_device_rate(eff);
+        self.sync_merge_pool_rate(eff);
         eff
     }
 
@@ -714,6 +899,8 @@ pub(crate) struct DiskTablesLink {
     scrub_target: Mutex<Option<(PartitionScrubTarget, u64)>>,
     scrub_pins: Mutex<Option<Arc<Mutex<BTreeSet<FileId>>>>>,
     scrub_notices: Mutex<Vec<StateScrubNotice>>,
+    completed_pieces: Mutex<Vec<(Piece, Result<PieceOutput, RunError>)>>,
+    follower: OnceLock<Thread>,
     stopped: OnceLock<String>,
     loader_read_bytes: AtomicU64,
 }
@@ -743,6 +930,8 @@ impl DiskTablesLink {
             scrub_target: Mutex::new(None),
             scrub_pins: Mutex::new(None),
             scrub_notices: Mutex::new(Vec::new()),
+            completed_pieces: Mutex::new(Vec::new()),
+            follower: OnceLock::new(),
             stopped: OnceLock::new(),
             loader_read_bytes: AtomicU64::new(0),
         })
@@ -904,6 +1093,26 @@ impl DiskTablesLink {
 
     pub(crate) fn take_scrub_notices(&self) -> Vec<StateScrubNotice> {
         std::mem::take(&mut *lock(&self.scrub_notices))
+    }
+
+    pub(crate) fn set_follower_thread(&self, thread: Thread) {
+        let _ = self.follower.set(thread);
+    }
+
+    pub(crate) fn push_completed_piece(&self, piece: Piece, res: Result<PieceOutput, RunError>) {
+        lock(&self.completed_pieces).push((piece, res));
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if let Some(th) = self.follower.get() {
+            th.unpark();
+        }
+    }
+
+    pub(crate) fn take_completed_pieces(&self) -> Vec<(Piece, Result<PieceOutput, RunError>)> {
+        std::mem::take(&mut *lock(&self.completed_pieces))
+    }
+
+    pub(crate) fn has_completed_pieces(&self) -> bool {
+        !lock(&self.completed_pieces).is_empty()
     }
 
     pub(crate) fn set_stopped(&self, reason: String) {

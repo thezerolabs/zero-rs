@@ -2242,3 +2242,322 @@ fn startup_refuses_when_summed_tables_memory_exceeds_max_state_memory_bytes_befo
         );
     }
 }
+
+struct MergeProbeState {
+    merge_writer_threads: std::sync::Mutex<Vec<String>>,
+    pause_first_piece: std::sync::atomic::AtomicBool,
+    entered_tx: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+    release_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl MergeProbeState {
+    fn is_merge_temp_file(name: &str) -> bool {
+        let Some(hex) = name.strip_suffix(".tmp") else {
+            return false;
+        };
+        if hex.len() != 16 {
+            return false;
+        }
+        let Ok(raw) = u64::from_str_radix(hex, 16) else {
+            return false;
+        };
+        FileId::from_u64(raw).is_ok_and(|id| id.job() > 0)
+    }
+
+    fn note_create(&self, name: &str) {
+        if !Self::is_merge_temp_file(name) {
+            return;
+        }
+        let thread_name = thread::current().name().unwrap_or("unnamed").to_string();
+        self.merge_writer_threads.lock().unwrap().push(thread_name);
+        if self
+            .pause_first_piece
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+        }
+    }
+}
+
+struct MergeProbeDir {
+    inner: Arc<dyn zr_io::Dir>,
+    probe: Arc<MergeProbeState>,
+}
+
+impl MergeProbeDir {
+    fn wrap(inner: Arc<dyn zr_io::Dir>, probe: Arc<MergeProbeState>) -> Arc<dyn zr_io::Dir> {
+        Arc::new(MergeProbeDir { inner, probe })
+    }
+}
+
+impl zr_io::Dir for MergeProbeDir {
+    fn list(&self) -> std::io::Result<Vec<String>> {
+        self.inner.list()
+    }
+    fn exists(&self, name: &str) -> std::io::Result<bool> {
+        self.inner.exists(name)
+    }
+    fn open(&self, name: &str) -> std::io::Result<Box<dyn zr_io::File>> {
+        self.inner.open(name)
+    }
+    fn create(&self, name: &str) -> std::io::Result<Box<dyn zr_io::File>> {
+        self.probe.note_create(name);
+        self.inner.create(name)
+    }
+    fn remove(&self, name: &str) -> std::io::Result<()> {
+        self.inner.remove(name)
+    }
+    fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
+        self.inner.rename(from, to)
+    }
+    fn rename_from_subdir(&self, subdir: &str, from: &str, to: &str) -> std::io::Result<()> {
+        self.inner.rename_from_subdir(subdir, from, to)
+    }
+    fn free_bytes(&self) -> Option<u64> {
+        self.inner.free_bytes()
+    }
+    fn sync(&self) -> std::io::Result<()> {
+        self.inner.sync()
+    }
+    fn subdir(&self, name: &str) -> std::io::Result<Arc<dyn zr_io::Dir>> {
+        Ok(MergeProbeDir::wrap(
+            self.inner.subdir(name)?,
+            self.probe.clone(),
+        ))
+    }
+    fn open_subdir(&self, name: &str) -> std::io::Result<Option<Arc<dyn zr_io::Dir>>> {
+        Ok(self
+            .inner
+            .open_subdir(name)?
+            .map(|d| MergeProbeDir::wrap(d, self.probe.clone())))
+    }
+    fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn zr_io::Pending> {
+        self.inner.begin_prepare(name, len)
+    }
+    fn lock(&self, name: &str) -> std::io::Result<Option<zr_io::DirLock>> {
+        self.inner.lock(name)
+    }
+    fn lock_anywhere(
+        &self,
+        name: &str,
+    ) -> std::io::Result<(Option<zr_io::DirLock>, Option<String>)> {
+        self.inner.lock_anywhere(name)
+    }
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
+}
+
+#[test]
+fn two_disk_state_partitions_run_paced_merges_on_pool_threads_without_stalling_reader_publication()
+{
+    // 1. Two `disk_state` partitions share a single follower thread (`follower_threads = 1`)
+    //    and a 2-worker per-device `MergePool` paced to `2 MiB/s` (`stated_device_rate = 4 MiB/s`,
+    //    `merge_write_rate = 0.5 * B = 2 MiB/s`).
+    let (sim_disk, _sim_clock) = fast_sim_disk(0x0351_0001);
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let probe = Arc::new(MergeProbeState {
+        merge_writer_threads: std::sync::Mutex::new(Vec::new()),
+        pause_first_piece: std::sync::atomic::AtomicBool::new(true),
+        entered_tx: std::sync::Mutex::new(Some(entered_tx)),
+        release_rx: std::sync::Mutex::new(Some(release_rx)),
+    });
+    let root = MergeProbeDir::wrap(sim_disk.dir("root"), probe.clone());
+
+    let rt = Runtime::builder(Shelf::new())
+        .partitions(2)
+        .configure(|cfg| {
+            tune_fast_tables(cfg, 8, 512 * 1024);
+            cfg.follower_threads = 1;
+            cfg.follower_idle = Duration::from_millis(2);
+            cfg.disk_state = Some(DiskStoreConfig {
+                settings: Settings {
+                    block_size: 4096,
+                    table_bytes: 128 * 1024,
+                    snapshot_every: 8,
+                    tier_ratio: 2,
+                    piece_bytes: 256 * 1024,
+                    ..Settings::default()
+                },
+                // 4 MiB/s stated device rate -> `default_merge_write_rate` = 2 MiB/s Pacer cap.
+                stated_device_rate: Some(4 << 20),
+                explicit_merge_threads: Some(2),
+                device_measure: DeviceMeasureMode::Never,
+                read_back_through_cache: true,
+                block_cache_bytes: Some(8 << 20),
+                cache_account_bytes: 8 << 20,
+                cache_shards: 2,
+                log_reserve_bytes: 0,
+                ..DiskStoreConfig::default()
+            });
+        })
+        .storage(DirStorage::new(root))
+        .start()
+        .expect("2-partition disk_state runtime starts with MergePool");
+
+    let p0_keys: Vec<Vec<u8>> = (0..24).map(|i| even_key_for_partition(&rt, 0, i)).collect();
+    let p1_keys: Vec<Vec<u8>> = (0..24).map(|i| even_key_for_partition(&rt, 1, i)).collect();
+
+    // 2. Drive two overlapping 8-record checkpoint boundaries on partition 0 so `tier_ratio = 2`
+    //    plans a merge piece on `MergePool`, which pauses mid-create on `entered_rx`.
+    let mut expected = [
+        std::collections::BTreeMap::<Vec<u8>, Vec<u8>>::new(),
+        std::collections::BTreeMap::<Vec<u8>, Vec<u8>>::new(),
+    ];
+    for round in 0..2u64 {
+        for i in 0..8usize {
+            let key = p0_keys[i].clone();
+            let val = patterned_bytes(10_000 + round * 100 + i as u64, 16 * 1024);
+            let _ = send_cmd(
+                &rt,
+                &key,
+                Command::Put {
+                    item: key.clone(),
+                    value: val.clone(),
+                },
+            );
+            expected[0].insert(key, val);
+        }
+    }
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("merge piece started on MergePool worker thread");
+
+    // 3. While the merge piece is actively blocked on its pool thread, write fresh records to
+    //    BOTH partitions and verify cross-thread reader version publication (`reader.wait`)
+    //    completes immediately without stalling behind the in-flight merge piece!
+    let live_k0 = p0_keys[16].clone();
+    let live_v0 = patterned_bytes(77_000, 1024);
+    let (live_lsn0, _) = send_cmd(
+        &rt,
+        &live_k0,
+        Command::Put {
+            item: live_k0.clone(),
+            value: live_v0.clone(),
+        },
+    );
+    expected[0].insert(live_k0.clone(), live_v0.clone());
+
+    let live_k1 = p1_keys[16].clone();
+    let live_v1 = patterned_bytes(88_000, 1024);
+    let (live_lsn1, _) = send_cmd(
+        &rt,
+        &live_k1,
+        Command::Put {
+            item: live_k1.clone(),
+            value: live_v1.clone(),
+        },
+    );
+    expected[1].insert(live_k1.clone(), live_v1.clone());
+
+    let view0 = rt
+        .handle()
+        .reader(0)
+        .expect("p0 reader")
+        .wait(live_lsn0, Duration::from_secs(3))
+        .expect("p0 reader publishes fresh version while merge piece runs on MergePool");
+    let mut got0 = Vec::new();
+    assert!(view0.get(ITEMS, &live_k0, &mut got0).unwrap());
+    assert_eq!(got0, live_v0);
+    drop(view0);
+
+    let view1 = rt
+        .handle()
+        .reader(1)
+        .expect("p1 reader")
+        .wait(live_lsn1, Duration::from_secs(3))
+        .expect("p1 reader publishes fresh version while p0 merge piece runs on MergePool");
+    let mut got1 = Vec::new();
+    assert!(view1.get(ITEMS, &live_k1, &mut got1).unwrap());
+    assert_eq!(got1, live_v1);
+    drop(view1);
+
+    // Release the paused merge piece and time sustained overlapping writes across both partitions
+    // (> 2.5 MiB of merged output across `1 MiB` `PACE_CHUNK_BYTES` reservations at 2 MiB/s).
+    let sustained_start = Instant::now();
+    release_tx.send(()).expect("release paused merge piece");
+
+    let mut last_lsns = [live_lsn0, live_lsn1];
+    for round in 0..6u64 {
+        for (part_idx, keys) in [&p0_keys, &p1_keys].into_iter().enumerate() {
+            for i in 0..8usize {
+                let key = keys[(i + (round as usize * 3)) % 16].clone();
+                let val = patterned_bytes(
+                    200_000 + (part_idx as u64) * 10_000 + round * 100 + i as u64,
+                    20 * 1024,
+                );
+                let (lsn, _) = send_cmd(
+                    &rt,
+                    &key,
+                    Command::Put {
+                        item: key.clone(),
+                        value: val.clone(),
+                    },
+                );
+                last_lsns[part_idx] = lsn;
+                expected[part_idx].insert(key, val);
+            }
+        }
+    }
+
+    wait_until(
+        "both disk_state partitions drain flushes and paced merges",
+        || settled(&rt, 0) && settled(&rt, 1),
+    );
+    let sustained_elapsed = sustained_start.elapsed();
+
+    // 4. Verify every merge piece executed on `state-merge-*` pool threads (never on follower
+    //    or partition threads) and that `MergePool`'s `Pacer` actively rate-limited merge writes.
+    let writer_threads = probe.merge_writer_threads.lock().unwrap().clone();
+    assert!(
+        writer_threads.len() >= 2,
+        "expected merge pieces across sustained writes, saw {writer_threads:?}"
+    );
+    for tname in &writer_threads {
+        assert!(
+            tname.starts_with("state-merge-"),
+            "merge piece ran on non-pool thread {tname:?} (all: {writer_threads:?})"
+        );
+    }
+
+    let pool_stats = rt
+        .disk_store_merge_pool_stats()
+        .expect("merge pool stats present on disk_state runtime");
+    assert_eq!(pool_stats.threads, 2);
+    assert!(
+        pool_stats.pieces_completed >= 2,
+        "expected >= 2 completed merge pieces, got {pool_stats:?}"
+    );
+    assert!(
+        pool_stats.time_split.on_pace_ns > 0,
+        "expected MergePool Pacer to throttle merge write bytes/s, got {pool_stats:?}"
+    );
+    assert!(
+        sustained_elapsed >= Duration::from_millis(400),
+        "sustained merges over > 2 MiB at 2 MiB/s Pacer must take >= 400 ms, took {sustained_elapsed:?} ({pool_stats:?})"
+    );
+    assert!(rt.health().is_ok(), "health ok: {:?}", rt.health());
+
+    for (part_idx, map) in expected.iter().enumerate() {
+        let view = rt
+            .handle()
+            .reader(part_idx as PartitionId)
+            .expect("reader")
+            .wait(last_lsns[part_idx], WAIT_TIMEOUT)
+            .expect("latest view");
+        let mut buf = Vec::new();
+        for (k, v) in map {
+            assert!(view.get(ITEMS, k, &mut buf).unwrap());
+            assert_eq!(&buf, v);
+            assert_eq!(query_item(&rt, k).as_ref(), Some(v));
+        }
+    }
+
+    rt.shutdown();
+}

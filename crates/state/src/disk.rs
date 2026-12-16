@@ -3000,6 +3000,63 @@ impl DiskStore {
         self.pending_pieces.drain(..).collect()
     }
 
+    /// Drains planned merge pieces that are not blocked by [`merge::SweepHold`] and fit above
+    /// `log_reserve_bytes`, returning [`StoreError::Full`] (and incrementing
+    /// `full_piece_refusals`) if the next eligible piece would encroach on `log_reserve_bytes`.
+    pub fn take_dispatchable_pieces(&mut self) -> Result<Vec<PlannedPiece>, StoreError> {
+        self.check_stopped()?;
+        if self.merges_stalled || self.pending_pieces.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _ = self.refresh_disk_free_bytes();
+        let mut out = Vec::new();
+        let mut reserved_need = 0u64;
+        let mut i = 0usize;
+        while i < self.pending_pieces.len() {
+            if self.sweep_hold.blocks(&self.pending_pieces[i]) {
+                i += 1;
+                continue;
+            }
+            let piece_need = self
+                .settings
+                .piece_bytes
+                .min(self.pending_pieces[i].estimated_bytes);
+            let cumulative = reserved_need.saturating_add(piece_need);
+            if !self.has_room_for(cumulative) {
+                if out.is_empty() {
+                    self.full_piece_refusals = self.full_piece_refusals.saturating_add(1);
+                    return Err(StoreError::Full(format!(
+                        "merge piece would consume log_reserve ({})",
+                        self.config.log_reserve_bytes
+                    )));
+                }
+                break;
+            }
+            reserved_need = cumulative;
+            out.push(
+                self.pending_pieces
+                    .remove(i)
+                    .expect("index within pending_pieces"),
+            );
+        }
+        Ok(out)
+    }
+
+    /// Requeues a merge piece that encountered [`RunError::Full`] on an external
+    /// [`merge::MergePool`] and records the `full_piece_refusals` counter.
+    pub fn requeue_piece_on_full(&mut self, piece: PlannedPiece) {
+        self.full_piece_refusals = self.full_piece_refusals.saturating_add(1);
+        let pos = self
+            .pending_pieces
+            .partition_point(|existing| existing.id < piece.id);
+        self.pending_pieces.insert(pos, piece);
+    }
+
+    /// Latches a fatal [`RunError`] returned by an external [`merge::MergePool`] onto this store.
+    pub fn fail_piece_error(&mut self, err: RunError) -> StoreError {
+        self.latch_fatal(run_err_to_store(err))
+    }
+
     /// Runs one paced grouped read-ahead step for the pinned cache half (`<= 64 MiB/s`, index
     /// blocks first then filter parts, newest boundary first).
     pub fn step_prefetch(&mut self, now_ns: Nanos) -> io::Result<PrefetchStep> {
