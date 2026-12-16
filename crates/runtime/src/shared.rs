@@ -966,6 +966,9 @@ pub(crate) struct Shared<A: App> {
     pub(crate) storage_watermark: Option<Arc<RuntimeWatermarkState>>,
     /// Optional cryptographic erasure key store driven per partition.
     pub(crate) erase_key_store: Option<Arc<dyn EraseKeyStore>>,
+    /// Optional fact decryptor shared between live partition observers and
+    /// [`Handle::observer_catch_up`](crate::Handle::observer_catch_up).
+    pub(crate) observer_decryptor: Option<Arc<dyn zr_engine::PayloadDecryptor>>,
 }
 
 /// Gate that pauses log release across all follower threads while one or more

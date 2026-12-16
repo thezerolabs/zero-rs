@@ -299,6 +299,12 @@ const CALLS: &[(&str, &str)] = &[
     ("tick_with_timer_clock", "nothing"),
     ("observer", "reads"),
     ("set_observer", "nothing"),
+    ("observer_decryptor", "reads"),
+    ("set_observer_decryptor", "nothing"),
+    ("observer_default_namespace", "reads"),
+    ("set_observer_default_namespace", "nothing"),
+    ("observer_node_id", "reads"),
+    ("set_observer_node_id", "nothing"),
     ("envelope_at", "reads"),
     ("last_envelope", "reads"),
     ("read_only_fence", "reads"),
@@ -444,6 +450,16 @@ fn every_later_call_is_refused<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)>
     e.set_observer(Some(Arc::new(BoundedObserverTap::new(4))));
     assert!(e.observer().is_none());
     e.set_observer(None);
+    e.set_observer_decryptor(Some(Arc::new(zero_rs_engine::NoopDecryptor)));
+    assert!(e.observer_decryptor().is_none());
+    e.set_observer_decryptor(None);
+    let ns_before = e.observer_default_namespace();
+    e.set_observer_default_namespace(zr_base::NamespaceId::new(77));
+    assert_eq!(e.observer_default_namespace(), ns_before);
+    let node_before = e.observer_node_id();
+    e.set_observer_node_id(Some(999));
+    assert_eq!(e.observer_node_id(), node_before);
+    e.set_observer_node_id(None);
     e.stop_gathering();
     assert!(!e.drop_subscription(&13, b"a"));
     assert!(!e.cut_subscription(&13, b"a"));

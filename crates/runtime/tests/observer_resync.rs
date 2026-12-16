@@ -548,3 +548,199 @@ fn observer_catch_up_skips_erased_and_undecryptable_records_without_wedging_work
     worker.shutdown();
     rt.shutdown();
 }
+
+#[test]
+fn live_and_catch_up_deliver_identical_deltas_across_decryptor_system_and_stamp_records() {
+    use bytes::Bytes;
+    use zero_rs_runtime::{CommittedDelta, StateCatchUpReader, catch_up_all};
+    use zr_core::{Promise, Timestamp};
+    use zr_engine::{Caller, Engine, EngineConfig};
+    use zr_wal::{Wal, WalConfig};
+
+    #[derive(Clone)]
+    struct XorMaskedApp(u8);
+
+    impl App for XorMaskedApp {
+        type State = Vec<Vec<u8>>;
+        type Command = Vec<Vec<u8>>;
+        type Fact = Vec<u8>;
+        type Reply = usize;
+        type Query = ();
+        type Answer = usize;
+        type Rejection = &'static str;
+
+        fn init(&self, _partition: PartitionId) -> Self::State {
+            Vec::new()
+        }
+
+        fn decide(
+            &self,
+            _state: &Self::State,
+            cmd: &Self::Command,
+            _ctx: &DecideCtx<'_>,
+            facts: &mut Vec<Self::Fact>,
+        ) -> Result<Self::Reply, Self::Rejection> {
+            facts.extend(cmd.iter().cloned());
+            Ok(cmd.len())
+        }
+
+        fn apply(&self, state: &mut Self::State, fact: &Self::Fact, _ctx: &mut ApplyCtx<'_>) {
+            state.push(fact.clone());
+        }
+
+        fn query(&self, state: &Self::State, (): &(), _ctx: &QueryCtx<'_>) -> Self::Answer {
+            state.len()
+        }
+
+        fn encode_fact(&self, fact: &Self::Fact, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+            out.extend(fact.iter().map(|b| b ^ self.0));
+        }
+
+        fn decode_fact(
+            &self,
+            bytes: &[u8],
+            _ctx: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<Self::Fact>, CodecError> {
+            Ok(DecodeOutcome::Value(
+                bytes.iter().map(|b| b ^ self.0).collect(),
+            ))
+        }
+
+        fn encode_reply(&self, reply: &usize, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+            out.extend_from_slice(&(*reply as u64).to_le_bytes());
+        }
+
+        fn decode_reply(
+            &self,
+            bytes: &[u8],
+            _ctx: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<usize>, CodecError> {
+            let arr: [u8; 8] = bytes
+                .try_into()
+                .map_err(|_| CodecError::new("bad reply len"))?;
+            Ok(DecodeOutcome::Value(u64::from_le_bytes(arr) as usize))
+        }
+    }
+
+    struct XorDecryptor(u8);
+    impl PayloadDecryptor for XorDecryptor {
+        fn decrypt(
+            &self,
+            _cursor: u64,
+            _namespace_id: NamespaceId,
+            _key: &[u8],
+            ciphertext: &[u8],
+        ) -> Result<Vec<u8>, String> {
+            Ok(ciphertext.iter().map(|b| b ^ self.0).collect())
+        }
+    }
+
+    let clock = SimClock::new(1_700_000_000_000_000_000);
+    let disk = SimDisk::new(27401, clock.clone());
+    disk.set_faults(Faults {
+        latency: (0, 0),
+        ..Faults::default()
+    });
+    let wal = Wal::open(disk.dir("wal"), WalConfig::default()).unwrap();
+    let partition: PartitionId = 3;
+    let default_ns = NamespaceId::new(99);
+    let decryptor: Arc<dyn PayloadDecryptor> = Arc::new(XorDecryptor(0x5A));
+
+    let cfg = EngineConfig {
+        partition,
+        ..EngineConfig::default()
+    };
+    let mut engine: Engine<XorMaskedApp, u64, ()> =
+        Engine::open(Arc::new(XorMaskedApp(0x5A)), (), Box::new(wal), None, cfg).unwrap();
+    let tap = Arc::new(BoundedObserverTap::new(32));
+    engine.set_observer(Some(tap.clone()));
+    engine.set_observer_decryptor(Some(decryptor.clone()));
+    engine.set_observer_default_namespace(default_ns);
+
+    let drive = |engine: &mut Engine<XorMaskedApp, u64, ()>, t_ns: u64| {
+        engine.set_time(Timestamp(t_ns));
+        for _ in 0..32 {
+            engine.tick();
+            while engine.next_outcome().is_some() {}
+            if engine.is_idle() {
+                break;
+            }
+        }
+    };
+
+    // 1. Single-fact command at Lsn(1) (non-enveloped -> exercises fallback HLC node == partition == 3).
+    engine.set_time(Timestamp(1_700_000_001_000_000_000));
+    engine.command_with(
+        1,
+        &Caller::key(b"acct-1"),
+        None,
+        vec![b"deposit:100".to_vec()],
+        Promise::Durable,
+    );
+    drive(&mut engine, 1_700_000_001_000_000_000);
+
+    // 2. System record at Lsn(2) -> omitted by both live and catch-up.
+    engine.set_time(Timestamp(1_700_000_002_000_000_000));
+    let sys_lsn = engine
+        .system(7, &[(b"revoked-token", Timestamp(u64::MAX))])
+        .unwrap();
+    assert_eq!(sys_lsn, Lsn(2));
+    drive(&mut engine, 1_700_000_002_000_000_000);
+
+    // 3. Empty idle stamp record at Lsn(3) -> omitted by both live and catch-up.
+    engine.set_time(Timestamp(1_700_000_003_000_000_000));
+    let stamp_lsn = engine.stamp().unwrap();
+    assert_eq!(stamp_lsn, Lsn(3));
+    drive(&mut engine, 1_700_000_003_000_000_000);
+
+    // 4. Multi-fact command at Lsn(4) -> exercises decrypted multi-fact concatenation in `payload`.
+    engine.set_time(Timestamp(1_700_000_004_000_000_000));
+    engine.command_with(
+        2,
+        &Caller::key(b"acct-2"),
+        None,
+        vec![b"debit:40".to_vec(), b"credit:40".to_vec()],
+        Promise::Durable,
+    );
+    drive(&mut engine, 1_700_000_004_000_000_000);
+
+    let mut live_deltas: Vec<CommittedDelta> = Vec::new();
+    while let Some(ev) = tap.poll() {
+        match ev {
+            ObserverEvent::Delta(d) => live_deltas.push(d),
+            other => panic!("unexpected live event: {other:?}"),
+        }
+    }
+    assert_eq!(live_deltas.len(), 2);
+    assert_eq!(live_deltas[0].cursor, 1);
+    assert_eq!(live_deltas[0].hlc_ts.node_id, u64::from(partition));
+    assert_eq!(
+        live_deltas[0].facts,
+        vec![Bytes::from_static(b"deposit:100")]
+    );
+    assert_eq!(live_deltas[0].payload, Bytes::from_static(b"deposit:100"));
+    assert_eq!(live_deltas[1].cursor, 4);
+    assert_eq!(
+        live_deltas[1].facts,
+        vec![
+            Bytes::from_static(b"debit:40"),
+            Bytes::from_static(b"credit:40"),
+        ]
+    );
+    assert_eq!(
+        live_deltas[1].payload,
+        Bytes::from_static(b"debit:40credit:40")
+    );
+
+    let mut reader = StateCatchUpReader::new(engine.reader().unwrap())
+        .with_partition(partition)
+        .with_default_namespace(default_ns)
+        .with_decryptor(decryptor);
+    let mut caught_up_deltas: Vec<CommittedDelta> = Vec::new();
+    let next = catch_up_all(&mut reader, 1, Some(4), 16, |d| caught_up_deltas.push(d)).unwrap();
+    assert_eq!(next, 5);
+    assert_eq!(
+        live_deltas, caught_up_deltas,
+        "live and caught-up delta streams over the same log range must match identically"
+    );
+}

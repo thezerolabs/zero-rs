@@ -16444,6 +16444,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         release_hold: Arc::default(),
         storage_watermark,
         erase_key_store,
+        observer_decryptor: None,
         cfg,
         system: Arc::new(SystemShared::new(group.fresh_within())),
     });

@@ -85,10 +85,21 @@ impl Records {
         }
     }
 
+    /// The contiguous byte slice of all record payloads currently in the batch.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The `[start..end)` byte range of record `i` within [`Records::as_bytes`].
+    pub fn range(&self, i: usize) -> std::ops::Range<usize> {
+        let start = if i == 0 { 0 } else { self.ends[i - 1] as usize };
+        start..self.ends[i] as usize
+    }
+
     /// The payload of record `i`.
     pub fn get(&self, i: usize) -> &[u8] {
-        let start = if i == 0 { 0 } else { self.ends[i - 1] as usize };
-        &self.bytes[start..self.ends[i] as usize]
+        let range = self.range(i);
+        &self.bytes[range]
     }
 
     /// The payloads in order.

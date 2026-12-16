@@ -92,6 +92,7 @@ pub struct Builder<A: App, H: Hooks<A> = ()> {
     blobs: Option<Box<dyn BlobStore>>,
     clock: Arc<dyn Clock>,
     observer: Option<Arc<dyn WalObserver>>,
+    observer_decryptor: Option<Arc<dyn crate::PayloadDecryptor>>,
     disk_usage_source: Option<Arc<dyn zr_wal::DiskUsageSource>>,
     blob_cache_evictors: Vec<Arc<dyn zr_blob::BlobCacheEvictor>>,
     erase_key_store: Option<Arc<dyn EraseKeyStore>>,
@@ -204,6 +205,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             blobs: self.blobs,
             clock: self.clock,
             observer: self.observer,
+            observer_decryptor: self.observer_decryptor,
             disk_usage_source: self.disk_usage_source,
             blob_cache_evictors: self.blob_cache_evictors,
             erase_key_store: self.erase_key_store,
@@ -317,6 +319,14 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         self
     }
 
+    /// Attaches a [`crate::PayloadDecryptor`] applied uniformly to both live
+    /// committed deltas and [`Handle::observer_catch_up`] /
+    /// [`Handle::observer_driver`] catch-up readers.
+    pub fn observer_decryptor(mut self, decryptor: Arc<dyn crate::PayloadDecryptor>) -> Self {
+        self.observer_decryptor = Some(decryptor);
+        self
+    }
+
     /// Sets [`RuntimeConfig::observer_pin_bytes`]: the maximum WAL bytes per
     /// partition held for registered observer cursors before log release drops
     /// the observer clamp and alerts in [`Health::view_pin_notes`].
@@ -398,6 +408,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             blobs,
             clock,
             observer,
+            observer_decryptor,
             disk_usage_source,
             blob_cache_evictors,
             erase_key_store,
@@ -775,6 +786,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 let pins_for_part = pins.clone();
                 let disk_for_part = disk_ctx.clone();
                 let observer_for_part = observer.clone();
+                let observer_decryptor_for_part = observer_decryptor.clone();
                 let request_queue = cfg.request_queue;
                 let profile = cfg.profile;
                 let bell = cfg.bell;
@@ -805,6 +817,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                                 request_queue,
                                 disk_for_part.as_ref(),
                                 observer_for_part,
+                                observer_decryptor_for_part,
                             )?;
                             let touch_note = touch_local(before, huge_pages);
                             Ok((engine, rx, meta, touch_note))
@@ -896,6 +909,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                     cfg.request_queue,
                     disk_ctx.as_ref(),
                     observer.clone(),
+                    observer_decryptor.clone(),
                 )?;
                 unspawned.push((engine, rx));
                 (meta, None)
@@ -1321,6 +1335,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             release_hold: Arc::default(),
             storage_watermark,
             erase_key_store,
+            observer_decryptor,
             cfg,
             system: Arc::new(SystemShared::new(0)),
         });
@@ -1718,6 +1733,7 @@ fn open_partition_state<A: App, H: Hooks<A>>(
     request_queue: usize,
     disk_ctx: Option<&DiskOpenCtx>,
     observer: Option<Arc<dyn WalObserver>>,
+    observer_decryptor: Option<Arc<dyn crate::PayloadDecryptor>>,
 ) -> Result<OpenedPart<A, H>, RuntimeError> {
     let failed = |error| RuntimeError::Partition { partition, error };
     let log_floor = peek_partition_log_floor(storage, partition, engine_cfg.durability, disk_ctx);
@@ -1899,6 +1915,7 @@ fn open_partition_state<A: App, H: Hooks<A>>(
         let mut engine: Engine<A, Stamped<A>, H> =
             Engine::from_core(engine_core, partition_hooks, log, engine_cfg).map_err(failed)?;
         engine.set_time(swept);
+        engine.set_observer_decryptor(observer_decryptor);
         engine.set_observer(observer);
         if let Some(pins) = pins {
             pins.publish(partition, engine.assigned().next(), engine.now());
@@ -1966,6 +1983,7 @@ fn open_partition_state<A: App, H: Hooks<A>>(
     )
     .map_err(failed)?;
     engine.set_time(swept);
+    engine.set_observer_decryptor(observer_decryptor);
     engine.set_observer(observer);
     if let Some(pins) = pins {
         pins.publish(partition, engine.assigned().next(), engine.now());
@@ -2057,6 +2075,7 @@ impl<A: App> Runtime<A> {
             blobs: None,
             clock: Arc::new(SystemClock::new()),
             observer: None,
+            observer_decryptor: None,
             disk_usage_source: None,
             blob_cache_evictors: Vec::new(),
             erase_key_store: None,
@@ -4679,9 +4698,13 @@ impl<A: App> Handle<A> {
     ) -> Result<StateCatchUpReader, LogError> {
         let reader = self.log_reader(partition)?;
         let handle = self.clone();
-        Ok(StateCatchUpReader::new(reader)
+        let mut catch_up = StateCatchUpReader::new(reader)
             .with_partition(partition)
-            .with_state_version_fn(move || handle.state_version(partition)))
+            .with_state_version_fn(move || handle.state_version(partition));
+        if let Some(ref dec) = self.shared.observer_decryptor {
+            catch_up = catch_up.with_decryptor(Arc::clone(dec));
+        }
+        Ok(catch_up)
     }
 
     /// Constructs a multi-partition [`ObserverCatchUpDriver`] wiring a
