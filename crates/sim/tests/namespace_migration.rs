@@ -1357,11 +1357,14 @@ fn dr_split_brain_fence_read_only_blocks_all_writes_and_timers_allows_reads() {
         })
     );
     assert!(!primary_cell.fence().is_fenced_read_only());
+    assert_eq!(primary_cell.current_lsn(), lsn_before_fence);
 
     // 4. Invoke cluster-wide hard write fence at epoch 5 before DR promotion.
     assert_eq!(primary_cell.fence_read_only(5), Ok(5));
     assert!(primary_cell.fence().is_fenced_read_only());
     assert_eq!(primary_cell.fence().fenced_epoch(), Some(5));
+    let lsn_at_fence = primary_cell.current_lsn();
+    assert_eq!(lsn_at_fence, lsn_before_fence + 1);
 
     // 4a. Live client commands MUST be hard-rejected with FencedReadOnly.
     let write_err = primary_cell
@@ -1444,7 +1447,7 @@ fn dr_split_brain_fence_read_only_blocks_all_writes_and_timers_allows_reads() {
     );
     assert_eq!(
         primary_cell.current_lsn(),
-        lsn_before_fence,
+        lsn_at_fence,
         "zero state mutations may commit while fenced read-only"
     );
 
@@ -2434,4 +2437,328 @@ fn namespace_partition_disk_store_crash_before_checkpoint_preserves_writes_and_f
         .expect("tick_timers at 5_500 after crash");
     assert_eq!(drain_future.fired, 1);
     assert_eq!(fired_future, vec![102]);
+}
+
+#[test]
+fn namespace_ownership_and_read_only_fence_survive_crashes_during_and_after_migration() {
+    use zr_cluster::FenceEpochError;
+    use zr_core::StateStore;
+    use zr_runtime::migrate_namespace;
+
+    let tables = partition_tables();
+    let disk_cfg = sim_disk_config(&tables, 64 << 20, 100_000);
+    let make_ns_cfg = |node_id: u64| NamespacePartitionConfig {
+        data_table: DATA_TABLE,
+        index_table: INDEX_TABLE,
+        timer_wheel: TimerWheelConfig::default(),
+        idem: TtlIdemConfig::default(),
+        hlc_node_id: node_id,
+        initial_epoch: 1,
+    };
+    let open_part = |disk: &SimDisk, clock: &Arc<SimClock>, node_id: u64, wall_ms: u64| {
+        let store = DiskStore::open(
+            disk.dir("part"),
+            disk.dir("dev"),
+            &tables,
+            disk_cfg.clone(),
+            clock.clone(),
+            wall_ms,
+        )
+        .expect("open DiskStore");
+        NamespacePartition::new(make_ns_cfg(node_id), store)
+    };
+    let seal_checkpoint = |part: &mut NamespacePartition<DiskStore>| {
+        part.store_mut().freeze_boundary(true, Vec::new());
+        while part.store_mut().step().expect("step checkpoint") {}
+        assert!(
+            part.store().checkpoint_manager().newest_sealed().is_some(),
+            "checkpoint must be sealed"
+        );
+    };
+
+    let ns_a = NamespaceId::new(3051);
+    let ns_b = NamespaceId::new(3052);
+    let ns_c = NamespaceId::new(3053);
+    let scope = KeyScopeId::new(1);
+
+    // -------------------------------------------------------------------------
+    // Case A: `migrate_namespace` succeeds; `source` seals a checkpoint (drop
+    // persisted in runs) while `target` has NO checkpoint; both crash & restart.
+    // Result: `target` is sole Active owner with 100% of data/indexes/timers/idem,
+    // and `source` remains Dropped with target_hint preserved.
+    // -------------------------------------------------------------------------
+    {
+        let clock = Arc::new(SimClock::new(0));
+        let src_disk = SimDisk::new(30501, (*clock).clone());
+        let dst_disk = SimDisk::new(30502, (*clock).clone());
+        let mut src = open_part(&src_disk, &clock, 1, 1);
+        let mut dst = open_part(&dst_disk, &clock, 2, 1);
+
+        src.put_data(
+            ns_a,
+            scope,
+            b"acct",
+            b"bal-500",
+            Some([0xA1; 32]),
+            b"ok-a",
+            1_000,
+        )
+        .unwrap();
+        src.put_index(ns_a, b"owner:bob", b"acct", None, b"", 1_001)
+            .unwrap();
+        src.schedule_timer(
+            TimerRecord::new(4_000, 11, ns_a, b"t11".to_vec(), b"p11".to_vec()),
+            1_002,
+        )
+        .unwrap();
+
+        let opts = NamespaceMigrationOptions {
+            target_hint: Some("cell-b:7070".into()),
+            now_ms: 1_100,
+            source_sealer: None,
+            source_dir: None,
+            target_sealer: None,
+            target_seal_settings: None,
+            target_dir: None,
+            target_run_boundary: 1,
+        };
+        migrate_namespace(&mut src, &mut dst, ns_a, &opts).unwrap();
+        seal_checkpoint(&mut src);
+        assert_eq!(dst.store().checkpoint_manager().newest_sealed(), None);
+
+        drop(src);
+        drop(dst);
+        src_disk.crash();
+        dst_disk.crash();
+
+        let src_re = open_part(&src_disk, &clock, 1, 2);
+        let mut dst_re = open_part(&dst_disk, &clock, 2, 2);
+        assert_eq!(
+            src_re.fence().namespace_state(ns_a),
+            NamespaceLifecycleState::Dropped
+        );
+        assert!(src_re.dropped_namespaces().is_dropped(ns_a));
+        assert_eq!(
+            dst_re.fence().namespace_state(ns_a),
+            NamespaceLifecycleState::Active
+        );
+        match src_re.get_data(ns_a, scope, b"acct").unwrap_err() {
+            PartitionMigrationError::Fence(WriteFenceRefusal::Namespace(m)) => {
+                assert_eq!(m.target_hint.as_deref(), Some("cell-b:7070"));
+            }
+            other => panic!("expected MovedOrFrozen on dropped source, got {other:?}"),
+        }
+        assert_eq!(
+            dst_re.get_data(ns_a, scope, b"acct").unwrap().as_deref(),
+            Some(b"bal-500".as_slice())
+        );
+        assert_eq!(dst_re.scan_index(ns_a, b"owner:").unwrap().len(), 1);
+        let dup = dst_re
+            .put_data(
+                ns_a,
+                scope,
+                b"acct",
+                b"wrong",
+                Some([0xA1; 32]),
+                b"wrong",
+                1_200,
+            )
+            .unwrap();
+        assert!(dup.duplicate && dup.reply == b"ok-a");
+        let mut fired = Vec::new();
+        dst_re
+            .tick_timers(
+                4_500,
+                || 0,
+                TimerBudgetConfig::default(),
+                |r| fired.push(r.timer_id),
+            )
+            .unwrap();
+        assert_eq!(fired, vec![11]);
+    }
+
+    // -------------------------------------------------------------------------
+    // Case B: `migrate_namespace` succeeds; `target` seals a checkpoint while
+    // `source` has NO checkpoint; `source` crashes & restarts.
+    // Result: `source` recovers `Dropped` (never reverting to `Active`), so two
+    // partitions never accept writes for the same tenant.
+    // -------------------------------------------------------------------------
+    {
+        let clock = Arc::new(SimClock::new(0));
+        let src_disk = SimDisk::new(30503, (*clock).clone());
+        let dst_disk = SimDisk::new(30504, (*clock).clone());
+        let mut src = open_part(&src_disk, &clock, 1, 1);
+        let mut dst = open_part(&dst_disk, &clock, 2, 1);
+
+        src.put_data(ns_b, scope, b"k", b"v1", None, b"", 1_000)
+            .unwrap();
+        let opts = NamespaceMigrationOptions {
+            target_hint: Some("cell-b:7071".into()),
+            now_ms: 1_050,
+            source_sealer: None,
+            source_dir: None,
+            target_sealer: None,
+            target_seal_settings: None,
+            target_dir: None,
+            target_run_boundary: 1,
+        };
+        migrate_namespace(&mut src, &mut dst, ns_b, &opts).unwrap();
+        seal_checkpoint(&mut dst);
+        assert_eq!(src.store().checkpoint_manager().newest_sealed(), None);
+
+        drop(src);
+        src_disk.crash();
+        let mut src_re = open_part(&src_disk, &clock, 1, 2);
+
+        assert_eq!(
+            src_re.fence().namespace_state(ns_b),
+            NamespaceLifecycleState::Dropped
+        );
+        assert!(src_re.dropped_namespaces().is_dropped(ns_b));
+        assert!(
+            src_re
+                .put_data(ns_b, scope, b"k", b"split-brain", None, b"", 1_200)
+                .is_err(),
+            "restarted source must refuse writes to migrated namespace"
+        );
+        assert!(
+            dst.put_data(ns_b, scope, b"k", b"v2", None, b"", 1_200)
+                .is_ok(),
+            "target remains sole Active writer"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Case C: Mid-migration crashes (after `freeze_namespace` before import,
+    // and after `import_namespace` before `drop_namespace`) plus uncheckpointed
+    // cluster-wide `ReadOnlyFence` persistence across crash/restart.
+    // -------------------------------------------------------------------------
+    {
+        let clock = Arc::new(SimClock::new(0));
+        let src_disk = SimDisk::new(30505, (*clock).clone());
+        let dst_disk = SimDisk::new(30506, (*clock).clone());
+        let mut src = open_part(&src_disk, &clock, 1, 1);
+        let mut dst = open_part(&dst_disk, &clock, 2, 1);
+
+        src.put_data(ns_c, scope, b"item", b"val-c", None, b"", 1_000)
+            .unwrap();
+        src.schedule_timer(
+            TimerRecord::new(2_000, 99, ns_c, b"item".to_vec(), b"fire".to_vec()),
+            1_001,
+        )
+        .unwrap();
+
+        // Step 1: Freeze on `src`, then crash before importing onto `dst`.
+        let freeze_lsn = src
+            .freeze_namespace_durable(ns_c, Some("cell-b:7072".into()))
+            .unwrap();
+        drop(src);
+        src_disk.crash();
+
+        let mut src = open_part(&src_disk, &clock, 1, 2);
+        assert_eq!(
+            src.fence().namespace_state(ns_c),
+            NamespaceLifecycleState::Frozen {
+                freeze_lsn,
+                target_hint: Some("cell-b:7072".into()),
+            }
+        );
+        assert!(
+            src.put_data(ns_c, scope, b"item", b"blocked", None, b"", 2_100)
+                .is_err()
+        );
+        let mut fired_on_frozen = 0usize;
+        src.tick_timers(
+            2_500,
+            || 0,
+            TimerBudgetConfig::default(),
+            |_| {
+                fired_on_frozen += 1;
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fired_on_frozen, 0,
+            "frozen timer must stay suppressed after restart"
+        );
+
+        // Step 2: Export from `src` and import onto `dst`, then crash BOTH before `src.drop_namespace`.
+        let snap = src.export_namespace(ns_c, 2_500, None).unwrap();
+        dst.import_namespace(ns_c, &snap, &[], 2_500).unwrap();
+        drop(src);
+        drop(dst);
+        src_disk.crash();
+        dst_disk.crash();
+
+        let mut src = open_part(&src_disk, &clock, 1, 3);
+        let mut dst = open_part(&dst_disk, &clock, 2, 3);
+        // At most one partition is Active (`dst` is Active; `src` is still Frozen, NOT Active!).
+        assert!(matches!(
+            src.fence().namespace_state(ns_c),
+            NamespaceLifecycleState::Frozen { .. }
+        ));
+        assert_eq!(
+            dst.fence().namespace_state(ns_c),
+            NamespaceLifecycleState::Active
+        );
+        assert_eq!(
+            dst.get_data(ns_c, scope, b"item").unwrap().as_deref(),
+            Some(b"val-c".as_slice())
+        );
+
+        // Complete the deferred `drop_namespace` on `src`.
+        src.drop_namespace(ns_c, None).unwrap();
+        assert_eq!(
+            src.fence().namespace_state(ns_c),
+            NamespaceLifecycleState::Dropped
+        );
+
+        // Step 3: Fence `dst` read-only at epoch 7, crash without checkpoint, and restart.
+        assert_eq!(dst.fence_read_only_durable(7).unwrap(), 7);
+        drop(dst);
+        dst_disk.crash();
+
+        let mut dst = open_part(&dst_disk, &clock, 2, 4);
+        assert!(dst.fence().read_only().is_fenced());
+        assert_eq!(dst.fence().read_only().fenced_epoch(), Some(7));
+        assert_eq!(
+            dst.unfence_read_only(7),
+            Err(FenceEpochError::StaleEpoch {
+                requested_epoch: 7,
+                current_epoch: 7,
+            })
+        );
+        assert!(matches!(
+            dst.put_data(ns_c, scope, b"item", b"blocked-ro", None, b"", 3_000),
+            Err(PartitionMigrationError::Fence(WriteFenceRefusal::ReadOnly(
+                FencedReadOnly { fenced_epoch: 7 }
+            )))
+        ));
+        assert_eq!(
+            dst.get_data(ns_c, scope, b"item").unwrap().as_deref(),
+            Some(b"val-c".as_slice())
+        );
+
+        // Unfence at epoch 8, crash again without checkpoint, and verify monotonic epoch 8 persists.
+        assert_eq!(dst.unfence_read_only_durable(8).unwrap(), 8);
+        drop(dst);
+        dst_disk.crash();
+
+        let mut dst = open_part(&dst_disk, &clock, 2, 5);
+        assert!(!dst.fence().read_only().is_fenced());
+        assert_eq!(dst.fence().read_only().current_epoch(), 8);
+        assert_eq!(
+            dst.fence_read_only(7),
+            Err(FenceEpochError::StaleEpoch {
+                requested_epoch: 7,
+                current_epoch: 8,
+            })
+        );
+        dst.put_data(ns_c, scope, b"item", b"val-c2", None, b"", 3_500)
+            .unwrap();
+        assert_eq!(
+            dst.get_data(ns_c, scope, b"item").unwrap().as_deref(),
+            Some(b"val-c2".as_slice())
+        );
+    }
 }
