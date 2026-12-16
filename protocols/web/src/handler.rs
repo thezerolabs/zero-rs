@@ -1853,14 +1853,38 @@ impl GatewayHandler {
             socket.subscriptions.remove(&request);
         }
         let mut actions = Vec::new();
-        socket.session.on_outbound(
-            Outbound {
-                request: local,
-                reply,
-                promised: None,
-            },
-            &mut actions,
-        );
+        let (_, shared_frame) = if !socket.socket.close_sent() {
+            crate::shared_frame::with_shared_push_slot(|| {
+                socket.session.on_outbound(
+                    Outbound {
+                        request: local,
+                        reply,
+                        promised: None,
+                    },
+                    &mut actions,
+                );
+            })
+        } else {
+            socket.session.on_outbound(
+                Outbound {
+                    request: local,
+                    reply,
+                    promised: None,
+                },
+                &mut actions,
+            );
+            ((), None)
+        };
+        if let Some(frame) = shared_frame
+            && actions.is_empty()
+        {
+            out.push(HttpOut::Data {
+                stream,
+                data: Bytes::from_owner(frame),
+            });
+            self.exchanges.insert(stream, Exchange::Socket(socket));
+            return;
+        }
         let mut frames = Vec::new();
         let closed = self.perform(stream, &mut socket, actions, gateway, &mut frames);
         self.settle_socket(stream, socket, frames, closed, gateway, out);

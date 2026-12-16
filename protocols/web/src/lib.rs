@@ -111,3 +111,5 @@ pub use shared_frame::{
     SharedFrame, fanout_shared_frame, fanout_shared_frame_tls_fallback,
     fanout_shared_frame_with_scratch,
 };
+#[doc(hidden)]
+pub use shared_frame::{reset_shared_push_fanout_stats, shared_push_fanout_stats};

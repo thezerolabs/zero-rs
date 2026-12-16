@@ -1822,3 +1822,186 @@ fn a_zr_v2_session_that_sends_a_mark_is_refused_unsupported() {
         );
     }
 }
+
+#[test]
+fn gateway_websocket_subscribers_on_one_key_share_a_single_encoded_shared_frame_allocation() {
+    use zero_rs_web::{
+        GatewayHandler, PlainBinding, reset_shared_push_fanout_stats, shared_push_fanout_stats,
+    };
+    use zr_core::{BlobRef, IdemDomain, Mark, PartitionId, Place};
+    use zr_gateway::{Backend, Checks, ConnState, Gateway, Limits, RequestId};
+
+    #[derive(Default)]
+    struct BroadcastBackend {
+        subs: Vec<(u64, RequestId, Bytes)>,
+    }
+
+    impl Backend for BroadcastBackend {
+        fn partition_of(&self, _key: &[u8]) -> PartitionId {
+            0
+        }
+
+        fn derive_idem(&self, _domain: IdemDomain, _input: &[u8]) -> IdemKey {
+            IdemKey(1)
+        }
+
+        fn route(&mut self, conn: u64, message: Message) -> Result<(), Refusal> {
+            if message.kind == Kind::Subscribe {
+                self.subs.push((conn, message.request, message.key));
+            }
+            Ok(())
+        }
+
+        fn drop_subscription(&mut self, conn: u64, request: RequestId, _key: Bytes) {
+            self.subs.retain(|&(c, r, _)| (c, r) != (conn, request));
+        }
+
+        fn store_blob(
+            &mut self,
+            _conn: u64,
+            _request: RequestId,
+            _tenant: Bytes,
+            _data: Bytes,
+        ) -> Result<(), Refusal> {
+            Ok(())
+        }
+
+        fn load_blob(
+            &mut self,
+            _conn: u64,
+            _request: RequestId,
+            _tenant: Bytes,
+            _blob: BlobRef,
+        ) -> Result<(), Refusal> {
+            Ok(())
+        }
+    }
+
+    let mut gateway = Gateway::new(
+        BroadcastBackend::default(),
+        Checks::new(),
+        Limits::default(),
+    );
+    let router = Arc::new(Router::new().mount(Arc::new(PlainBinding::default())));
+
+    let subscriber_count = 8usize;
+    let mut conns: Vec<(ConnState, GatewayHandler)> = (0..subscriber_count)
+        .map(|i| {
+            let info = ConnInfo::memory((i + 1) as u64);
+            let handler =
+                GatewayHandler::new(Arc::clone(&router), WebLimits::default(), info.clone());
+            (ConnState::new(info), handler)
+        })
+        .collect();
+
+    // Open 8 WebSocket connections through the real Gateway and subscribe each
+    // to `"ticker"` under local request id `1`.
+    for (state, handler) in &mut conns {
+        let mut req = upgrade();
+        req.headers.remove("sec-websocket-protocol");
+        req.headers.push("sec-websocket-protocol", "zr.v3");
+        let mut out = Vec::new();
+        {
+            let mut dispatch = gateway.conn(state);
+            handler.request(1, req, &mut dispatch, &mut out);
+        }
+        assert_eq!(accepted(out, 1).status, 101);
+
+        let sub_wire = wire(&Message::subscribe(1, "ticker"));
+        let mut sub_out = Vec::new();
+        {
+            let mut dispatch = gateway.conn(state);
+            handler.tunnel_data(1, &sub_wire, &mut dispatch, &mut sub_out);
+        }
+        assert!(sub_out.is_empty());
+    }
+    assert_eq!(gateway.backend().subs.len(), subscriber_count);
+
+    // Confirm each subscription via `Gateway::outgoing`.
+    let registered = gateway.backend().subs.clone();
+    for &(conn_id, gw_req, _) in &registered {
+        let idx = (conn_id - 1) as usize;
+        let (state, handler) = &mut conns[idx];
+        let mut sub_reply = Outbound::new(
+            gw_req,
+            Reply::Subscribed {
+                mark: Mark::whole(at(0, 10)),
+            },
+        );
+        assert!(gateway.outgoing(state, &mut sub_reply));
+        let mut out = Vec::new();
+        let mut dispatch = gateway.conn(state);
+        handler.outbound(sub_reply, &mut dispatch, &mut out);
+        assert_eq!(heard(&out, 1).len(), 1);
+    }
+
+    // Reset thread-local fan-out stats, then publish ONE record to `"ticker"`
+    // and deliver it through `Gateway::outgoing` -> `GatewayHandler::outbound`
+    // across all 8 WebSocket connections.
+    reset_shared_push_fanout_stats();
+    let published_topic = Bytes::from_static(b"ticker");
+    let published_body = Bytes::from_static(b"{\"price\":42195,\"seq\":11}");
+    let published_place = Place::index(at(0, 11), 0);
+
+    let mut delivered_frames: Vec<Bytes> = Vec::with_capacity(subscriber_count);
+    for &(conn_id, gw_req, _) in &registered {
+        let idx = (conn_id - 1) as usize;
+        let (state, handler) = &mut conns[idx];
+        let mut push_out = Outbound::new(
+            gw_req,
+            Reply::Push {
+                topic: published_topic.clone(),
+                place: published_place,
+                body: published_body.clone(),
+            },
+        );
+        assert!(gateway.outgoing(state, &mut push_out));
+        let mut out = Vec::new();
+        let mut dispatch = gateway.conn(state);
+        handler.outbound(push_out, &mut dispatch, &mut out);
+        assert_eq!(out.len(), 1, "subscriber {conn_id} must emit one frame");
+        match out.pop().unwrap() {
+            HttpOut::Data { stream: 1, data } => delivered_frames.push(data),
+            other => panic!("expected HttpOut::Data on stream 1, got {other:?}"),
+        }
+    }
+
+    let (encodes, reuses) = shared_push_fanout_stats();
+    assert_eq!(
+        encodes, 1,
+        "published record must be serialized and framed into SharedFrame exactly once"
+    );
+    assert_eq!(
+        reuses,
+        (subscriber_count - 1) as u64,
+        "remaining subscribers must reuse the SharedFrame without re-encoding"
+    );
+
+    let first_ptr = delivered_frames[0].as_ptr();
+    let first_len = delivered_frames[0].len();
+    for (idx, frame_bytes) in delivered_frames.iter().enumerate() {
+        assert_eq!(
+            frame_bytes.as_ptr(),
+            first_ptr,
+            "subscriber {idx} must share the exact same SharedFrame backing allocation"
+        );
+        assert_eq!(frame_bytes.len(), first_len);
+        let events = server_events(frame_bytes);
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            WsEvent::Message { data, binary: true } => {
+                let decoded = codec::decode_outbound(data).expect("valid gateway push");
+                assert_eq!(decoded.request, 1);
+                assert_eq!(
+                    decoded.reply,
+                    Reply::Push {
+                        topic: published_topic.clone(),
+                        place: published_place,
+                        body: published_body.clone(),
+                    }
+                );
+            }
+            other => panic!("expected binary push message, got {other:?}"),
+        }
+    }
+}
