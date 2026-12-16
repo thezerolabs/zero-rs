@@ -36,7 +36,7 @@ use crate::tls;
 use crate::{
     BatchCmd, Client, ClientError, ClientEvent, DEFAULT_KEEPALIVE, DEFAULT_MAX_QUEUED,
     DEFAULT_MAX_QUEUED_BYTES, DEFAULT_MAX_READ_AHEAD, DEFAULT_PONG_WAIT, HELLO_WAIT, PromisedReply,
-    answers, left_until, nonzero, receive_first, timed_out,
+    answers, cluster_mismatch_error, left_until, nonzero, receive_first, timed_out,
 };
 
 /// Initial cooldown after a partition refuses `ATTACH`, before asking again.
@@ -160,6 +160,7 @@ pub struct AffineClient {
     target: DialTarget,
     settings: Settings,
     ordinary: Client,
+    pinned_cluster: Option<u64>,
     affine: bool,
     partitioner: Option<Partitioner>,
     key_rewrite: Option<KeyRewrite>,
@@ -346,6 +347,7 @@ impl AffineClient {
     /// Builds an `AffineClient` from its already-established ordinary
     /// connection, deriving routing metadata from the server's hello.
     fn from_ordinary(target: DialTarget, settings: Settings, ordinary: Client) -> AffineClient {
+        let pinned_cluster = ordinary.cluster_id();
         let partitioner = derive_partitioner(&ordinary);
         let affine = ordinary.supports_affine() && partitioner.is_some();
         let next_request = ordinary.next_request().max(1);
@@ -355,6 +357,7 @@ impl AffineClient {
             target,
             settings,
             ordinary,
+            pinned_cluster,
             affine,
             partitioner,
             key_rewrite: None,
@@ -376,6 +379,25 @@ impl AffineClient {
     /// partition-attached connections are in use.
     pub fn is_affine(&self) -> bool {
         self.affine
+    }
+
+    /// The non-zero fleet `cluster_id` pinned on this client from the server's
+    /// hello or [`AffineClient::with_cluster`], if any.
+    pub fn cluster_id(&self) -> Option<u64> {
+        self.pinned_cluster
+    }
+
+    /// Verifies that the connected server advertised `cluster_id` in its hello
+    /// and pins that fleet identity across all lazily opened partition
+    /// connections and reconnects.
+    ///
+    /// Fails with [`io::ErrorKind::InvalidInput`] if `cluster_id == 0`, or
+    /// [`io::ErrorKind::PermissionDenied`] if the server's hello advertised a
+    /// different `cluster_id` (or none).
+    pub fn with_cluster(mut self, cluster_id: u64) -> io::Result<AffineClient> {
+        self.ordinary = self.ordinary.with_cluster(cluster_id)?;
+        self.pinned_cluster = Some(cluster_id);
+        Ok(self)
     }
 
     /// The number of partitions announced by the server's hello, if any.
@@ -2384,11 +2406,11 @@ impl AffineClient {
         let timeout = self.settings.connect_timeout.unwrap_or(HELLO_WAIT);
         let deadline = Instant::now().checked_add(timeout);
         let config = self.settings.config.clone();
-        match &self.target {
+        let conn = match &self.target {
             DialTarget::Plain(addr) => {
                 let stream = TcpStream::connect_timeout(addr, timeout)?;
                 let hello_wait = deadline.map_or(timeout, left_until);
-                Client::plain(stream, config, hello_wait)
+                Client::plain(stream, config, hello_wait)?
             }
             #[cfg(feature = "tls")]
             DialTarget::Tls {
@@ -2397,8 +2419,21 @@ impl AffineClient {
                 settings,
             } => {
                 let stream = TcpStream::connect_timeout(addr, timeout)?;
-                Client::over_tls(stream, name.clone(), Arc::clone(settings), config, deadline)
+                Client::over_tls(stream, name.clone(), Arc::clone(settings), config, deadline)?
             }
+        };
+        if let Some(expected) = self.pinned_cluster {
+            conn.with_cluster(expected)
+        } else if let Some(unexpected) = conn.cluster_id() {
+            // If the initial ordinary connection advertised no `cluster_id`,
+            // refuse a later socket that suddenly belongs to a formatted fleet.
+            Err(cluster_mismatch_error(
+                Some(self.target.addr()),
+                0,
+                Some(unexpected),
+            ))
+        } else {
+            Ok(conn)
         }
     }
 

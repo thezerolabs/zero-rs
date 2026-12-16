@@ -3307,7 +3307,7 @@ Source root: `crates/wire/src/lib.rs` (128 public items).
 | `frame::PING` | const | — | constant |
 | `frame::PONG` | const | — | constant |
 | `frame::STORE_BLOB` | const | — | constant |
-| `frame::ServerHello` | struct | frozen | fixed value struct (12 pub fields) |
+| `frame::ServerHello` | struct | frozen | fixed value struct (13 pub fields) |
 | `frame::is_skippable` | fn | — | function |
 | `frame::put_attach` | fn | — | function |
 | `frame::put_attached` | fn | — | function |

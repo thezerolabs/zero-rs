@@ -4971,6 +4971,7 @@ fn the_server_speaks_the_lower_of_its_version_and_the_clients_and_says_its_limit
                 routing: None,
                 idle_timeout_ms: Some(60_000),
                 partition_rule: None,
+                cluster_id: None,
             }
         );
     }
@@ -5010,11 +5011,33 @@ fn the_hello_tells_the_partitions_and_the_placement_where_they_are_given() {
                 hello.partitions,
                 hello.routing,
                 hello.idle_timeout_ms,
-                hello.partition_rule
+                hello.partition_rule,
+                hello.cluster_id,
             ),
-            (partitions.map(u64::from), placement, Some(1_500), None),
+            (
+                partitions.map(u64::from),
+                placement,
+                Some(1_500),
+                None,
+                None
+            ),
         );
     }
+
+    let mut rig = Rig::new(config.clone());
+    rig.carrier = WireCarrier::new(config.clone()).with_cluster_id(0x7788_99aa_bbcc_ddee);
+    rig.send(&PREFACE);
+    rig.send(&hello_ping(VERSION, 0));
+    assert_eq!(
+        server_hello(&mut rig).cluster_id,
+        Some(0x7788_99aa_bbcc_ddee)
+    );
+
+    let mut rig_zero = Rig::new(config.clone());
+    rig_zero.carrier = WireCarrier::new(config.clone()).with_cluster_id(0);
+    rig_zero.send(&PREFACE);
+    rig_zero.send(&hello_ping(VERSION, 0));
+    assert_eq!(server_hello(&mut rig_zero).cluster_id, None);
 
     let rule = zr_core::PartitionRule::prefix(0x1F, 2).unwrap();
     assert!(

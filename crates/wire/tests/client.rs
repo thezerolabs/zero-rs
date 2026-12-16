@@ -460,6 +460,30 @@ fn a_servers_hello_tells_the_partitions_how_keys_are_placed_and_the_idle_timeout
     assert_eq!(parsed, prefixed);
     assert_eq!(parsed.effective_partition_rule(), prefix_rule);
 
+    // Field 13 round-trips non-zero cluster_id and rejects zero.
+    let clustered = ServerHello {
+        partitions: Some(8),
+        idle_timeout_ms: Some(60_000),
+        partition_rule: Some(prefix_rule),
+        cluster_id: Some(0x1234_5678_9abc_def0),
+        ..ServerHello::new()
+    };
+    let out = hello_frame(&clustered);
+    assert_eq!(ServerHello::parse(&out[HEADER_LEN..]).unwrap(), clustered);
+    let mut zero_cid_out = vec![0xAA];
+    assert!(
+        frame::put_server_hello(
+            &mut zero_cid_out,
+            &ServerHello {
+                cluster_id: Some(0),
+                ..ServerHello::new()
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(zero_cid_out, vec![0xAA]);
+    assert!(ServerHello::parse(&[2, 3, 0, 0, 0, 13, 1, 0]).is_err());
+
     // Invalid prefix field counts (0, 5, 255), wrong lengths, empty, and unknown tags are rejected.
     for bad in [
         &[2, 3, 0, 0, 0, 12, 0][..],

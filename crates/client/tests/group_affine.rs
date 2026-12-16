@@ -634,6 +634,7 @@ impl MockAffineFleet {
             capabilities: frame::CAPABILITIES | frame::CAP_AFFINE,
             partitions: Some(u64::from(partitions)),
             routing: Some(RoutingHash::Hash64),
+            cluster_id: Some(7),
             ..ServerHello::new()
         };
 
@@ -2064,6 +2065,7 @@ mod tls_tests {
                 capabilities: frame::CAPABILITIES | frame::CAP_AFFINE,
                 partitions: Some(2),
                 routing: Some(RoutingHash::Hash64),
+                cluster_id: Some(7),
                 ..ServerHello::new()
             };
 
@@ -2211,6 +2213,7 @@ mod tls_tests {
             capabilities: frame::CAPABILITIES | frame::CAP_AFFINE,
             partitions: Some(2),
             routing: Some(RoutingHash::Hash64),
+            cluster_id: Some(7),
             ..ServerHello::new()
         };
 

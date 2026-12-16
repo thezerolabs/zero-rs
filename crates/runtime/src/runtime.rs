@@ -1973,6 +1973,15 @@ impl<A: App> Runtime<A> {
         self.admin_handle.clone()
     }
 
+    /// The non-zero fleet identity of a replication group runtime, or `None`
+    /// on a single-node runtime.
+    pub fn cluster_id(&self) -> Option<u64> {
+        self.admin_handle
+            .as_ref()
+            .map(AdminHandle::cluster_id)
+            .filter(|&id| id != 0)
+    }
+
     /// Opens a port for a thread that owns connections. `notify` wakes that
     /// thread when it sleeps and something has arrived for it.
     ///

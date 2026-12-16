@@ -199,9 +199,11 @@ outside `1..=4` is a protocol error.
 | 10 | `routing` | how keys are placed on the partitions, not a `var`: a `u8` scheme, then its key. Scheme 0 has no key: a placement key's partition is its 64-bit FNV-1a hash, followed by MurmurHash3's 64-bit finalizer (`hash64` of `zero-rs-core`), modulo the number of partitions, as in a directory made before routing seeds. Scheme 1 has a 16-byte key: SipHash-1-3 of the placement key under it, with 64 bits of output, modulo the number of partitions |
 | 11 | `idle_timeout` | the server's idle timeout, in milliseconds (section 8.3); a client that is not sent it takes it to be 60 seconds, and sends a `PING` within a third of it |
 | 12 | `partition_rule` | how a routing key is turned into its placement key, not a `var`: tag `0` (1 byte total) for `WholeKey`, or tag `1` followed by `u8` `separator` and `u8` `fields` in `1..=4` (3 bytes total) for `Prefix`. When omitted by an older server, `WholeKey` applies |
+| 13 | `cluster_id` | the non-zero 64-bit fleet identity of a formatted replication group node; omitted (`None`) on standalone or unformatted servers |
 
 A server of this version sends fields 1 to 6, 9 and 11 on every
-connection, in the order of their ids, and fields 10 and 12 only
+connection (plus field 13 when running in a formatted replication group),
+in the order of their ids, and fields 10 and 12 only
 on the listeners its operator names in `tell_routing`, which are none by
 default. Whoever knows the scheme-1 key can choose routing keys that all go
 to one partition, which the routing seed is there to stop; the seed and the

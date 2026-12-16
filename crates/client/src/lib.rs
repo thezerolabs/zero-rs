@@ -1033,6 +1033,9 @@ pub struct Client {
     /// and wait for `ATTACHED` before re-sending requests or resuming
     /// subscriptions.
     attach_to: Option<PartitionId>,
+    /// Fleet identity pinned from the server's hello or [`Client::with_cluster`],
+    /// verified on every reconnect.
+    pinned_cluster: Option<u64>,
 }
 
 impl fmt::Debug for Client {
@@ -1364,6 +1367,7 @@ impl Client {
             lost: BTreeSet::new(),
             promises: PromiseState::default(),
             attach_to: None,
+            pinned_cluster: None,
         };
         client.inbox.set_max_bytes(DEFAULT_MAX_QUEUED_BYTES);
         client.codec.hello().map_err(wire_error)?;
@@ -1374,6 +1378,7 @@ impl Client {
         let answered = client.hello_answer();
         client.read_timeout = None;
         answered?;
+        client.pinned_cluster = client.cluster_id();
         Ok(client)
     }
 
@@ -1434,6 +1439,37 @@ impl Client {
     /// 2+ negotiation.
     pub(crate) fn server_hello(&self) -> Option<&zr_wire::frame::ServerHello> {
         self.codec.server_hello()
+    }
+
+    /// The non-zero fleet `cluster_id` announced in the server's hello, or
+    /// `None` on standalone, unformatted, or protocol version 1 servers.
+    pub fn cluster_id(&self) -> Option<u64> {
+        self.codec.server_hello().and_then(|h| h.cluster_id)
+    }
+
+    /// Verifies that the connected server belongs to `cluster_id` and pins
+    /// that fleet identity across reconnects.
+    ///
+    /// Fails with [`io::ErrorKind::InvalidInput`] if `cluster_id == 0`, or
+    /// [`io::ErrorKind::PermissionDenied`] if the server's hello advertised a
+    /// different `cluster_id` (or none).
+    pub fn with_cluster(mut self, cluster_id: u64) -> io::Result<Client> {
+        if cluster_id == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cluster_id pin must be non-zero",
+            ));
+        }
+        let actual = self.cluster_id();
+        if actual != Some(cluster_id) {
+            return Err(cluster_mismatch_error(
+                self.peer_addr().ok(),
+                cluster_id,
+                actual,
+            ));
+        }
+        self.pinned_cluster = Some(cluster_id);
+        Ok(self)
     }
 
     /// Whether both sides negotiated partition-affine attachment (`CAP_AFFINE`)
@@ -3291,6 +3327,10 @@ impl Client {
                         return Ok(());
                     }
                 },
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                    self.again = None;
+                    return Err(error);
+                }
                 Err(error) => last = format!(": {error}"),
             }
             let left = end.map_or(pause, |end| end.saturating_duration_since(Instant::now()));
@@ -3341,6 +3381,15 @@ impl Client {
                 left_until(deadline),
             )?,
         };
+        if let Some(expected) = self.pinned_cluster
+            && fresh.cluster_id() != Some(expected)
+        {
+            return Err(cluster_mismatch_error(
+                fresh.peer_addr().ok(),
+                expected,
+                fresh.cluster_id(),
+            ));
+        }
         if fresh.failed.is_none()
             && let Some(partition) = self.attach_to
             && fresh.supports_affine()
@@ -4190,6 +4239,23 @@ pub(crate) fn wire_error(error: impl Into<ClientError>) -> io::Error {
         | ClientError::Refused(_) => io::ErrorKind::Other,
     };
     io::Error::new(kind, error)
+}
+
+/// Formats a [`io::ErrorKind::PermissionDenied`] error for a `ServerHello`
+/// `cluster_id` mismatch against a pinned fleet identity.
+pub(crate) fn cluster_mismatch_error(
+    addr: Option<SocketAddr>,
+    expected: u64,
+    actual: Option<u64>,
+) -> io::Error {
+    let actual_text = actual.map_or_else(|| "none".to_string(), |id| id.to_string());
+    let where_text = addr.map_or_else(|| "server".to_string(), |a| format!("server at {a}"));
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "{where_text} reported cluster_id {actual_text}, expected pinned cluster_id {expected}"
+        ),
+    )
 }
 
 /// Whether a connection that ended with `error` was lost, and may be made

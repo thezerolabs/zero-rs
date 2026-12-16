@@ -531,6 +531,7 @@ const FIELD_PARTITIONS: u64 = 9;
 const FIELD_ROUTING: u64 = 10;
 const FIELD_IDLE_TIMEOUT: u64 = 11;
 const FIELD_PARTITION_RULE: u64 = 12;
+const FIELD_CLUSTER_ID: u64 = 13;
 
 /// A server's hello: the body of a [`HELLO`] frame.
 ///
@@ -541,9 +542,10 @@ const FIELD_PARTITION_RULE: u64 = 12;
 /// the partition count for partition-affine clients). Id 9 carries the
 /// number of partitions and id 11 the idle timeout, each as one integer.
 /// Id 10 carries how keys are placed: the scheme's byte and then its key
-/// ([`RoutingHash`]). Id 12 carries the [`PartitionRule`]: tag `0` with no
-/// trailing bytes for [`PartitionRule::WholeKey`], or tag `1`, `separator`,
-/// `fields` (`1..=4`) for [`PartitionRule::Prefix`].
+/// tag `0` with no trailing bytes for [`PartitionRule::WholeKey`], or tag
+/// `1`, `separator`, `fields` (`1..=4`) for [`PartitionRule::Prefix`]. Id 13
+/// carries the non-zero `cluster_id` of a formatted replication group node as
+/// one unsigned LEB128 integer.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ServerHello {
     /// The version the server speaks, 2 or more.
@@ -581,6 +583,9 @@ pub struct ServerHello {
     /// listener tells routing. Absent from servers before partition rules
     /// existed, which use [`PartitionRule::WholeKey`].
     pub partition_rule: Option<PartitionRule>,
+    /// The non-zero fleet identity of a formatted replication group node, or
+    /// `None` on standalone or unformatted servers.
+    pub cluster_id: Option<u64>,
 }
 
 impl ServerHello {
@@ -600,6 +605,7 @@ impl ServerHello {
             routing: None,
             idle_timeout_ms: None,
             partition_rule: None,
+            cluster_id: None,
         }
     }
 
@@ -701,6 +707,24 @@ impl ServerHello {
                     hello.partition_rule = Some(rule);
                     continue;
                 }
+                FIELD_CLUSTER_ID => match get_var(value) {
+                    Some((v, used)) if used == value.len() && v != 0 => {
+                        hello.cluster_id = Some(v);
+                        continue;
+                    }
+                    Some((0, used)) if used == value.len() => {
+                        return Err(FrameError::bad_body(
+                            NAME,
+                            "field 13 cluster_id must be non-zero",
+                        ));
+                    }
+                    _ => {
+                        return Err(FrameError::bad_body(
+                            NAME,
+                            format!("field {id} is not one integer"),
+                        ));
+                    }
+                },
                 // A field of a later version.
                 _ => continue,
             };
@@ -726,9 +750,15 @@ impl Default for ServerHello {
 
 /// Appends a [`HELLO`] frame that carries `hello` to `out`.
 ///
-/// Validates [`ServerHello::partition_rule`] before writing so `out` is left
-/// untouched on error.
+/// Validates [`ServerHello::partition_rule`] and [`ServerHello::cluster_id`]
+/// before writing so `out` is left untouched on error.
 pub fn put_server_hello(out: &mut Vec<u8>, hello: &ServerHello) -> Result<(), FrameError> {
+    if hello.cluster_id == Some(0) {
+        return Err(FrameError::bad_body(
+            "HELLO",
+            "field 13: cluster_id must be non-zero",
+        ));
+    }
     let encoded_rule = hello
         .partition_rule
         .map(|rule| {
@@ -757,6 +787,7 @@ pub fn put_server_hello(out: &mut Vec<u8>, hello: &ServerHello) -> Result<(), Fr
         out.push(len as u8);
         out.extend_from_slice(&bytes[..len]);
     }
+    put_field(out, FIELD_CLUSTER_ID, hello.cluster_id);
     end(out, start, 1 + MAX_HELLO)
 }
 

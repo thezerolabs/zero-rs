@@ -110,6 +110,9 @@ pub(crate) struct Shared {
     pub(crate) inboxes: Box<[CachePadded<Inbox>]>,
     /// The number of partitions, which every native client is told.
     pub(crate) partitions: u32,
+    /// The non-zero fleet identity of a formatted replication group runtime,
+    /// told on every native connection; `None` on single-node runtimes.
+    pub(crate) cluster_id: Option<u64>,
     /// How the runtime places keys, which the native clients of the
     /// listeners in [`ServerConfig::tell_routing`] are told.
     pub(crate) routing_hash: RoutingHash,
@@ -1563,6 +1566,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                 .collect(),
             changes: Mutex::new(0),
             partitions,
+            cluster_id: self.runtime.cluster_id(),
             routing_hash: self.runtime.handle().routing_hash(),
             partition_rule: self.runtime.handle().partition_rule(),
             docks,
