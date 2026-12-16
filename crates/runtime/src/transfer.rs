@@ -24,7 +24,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 use zr_cluster::StorePosition;
 use zr_core::{Nanos, Refusal, RefusalCode};
@@ -896,6 +897,271 @@ struct ActiveSender {
     hold: SweepHold,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingSenderClose {
+    Finish,
+    Cancel,
+}
+
+enum SenderSlot {
+    Idle(Box<ActiveSender>),
+    InUse {
+        total: u64,
+        hold: SweepHold,
+        lease_id: Option<u64>,
+        pending_close: Option<PendingSenderClose>,
+    },
+}
+
+impl SenderSlot {
+    fn is_closing(&self) -> bool {
+        matches!(
+            self,
+            SenderSlot::InUse {
+                pending_close: Some(_),
+                ..
+            }
+        )
+    }
+
+    fn hold(&self) -> &SweepHold {
+        match self {
+            SenderSlot::Idle(active) => &active.hold,
+            SenderSlot::InUse { hold, .. } => hold,
+        }
+    }
+}
+
+enum SenderCheckout {
+    Immediate(ServeOutcome),
+    CheckedOut {
+        active: Box<ActiveSender>,
+        permit: DeviceReadPermit,
+        requested: usize,
+    },
+}
+
+enum ReceiverSlot {
+    None,
+    Idle(Box<TransferReceiver>),
+    InUse,
+}
+
+impl ReceiverSlot {
+    fn as_ref(&self) -> Option<&TransferReceiver> {
+        match self {
+            ReceiverSlot::Idle(recv) => Some(recv),
+            ReceiverSlot::None | ReceiverSlot::InUse => None,
+        }
+    }
+
+    fn as_mut(&mut self) -> Option<&mut TransferReceiver> {
+        match self {
+            ReceiverSlot::Idle(recv) => Some(recv),
+            ReceiverSlot::None | ReceiverSlot::InUse => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct PacerInner {
+    pacer: Option<TransferPacer>,
+    last_pacing_outcome: Option<PacingOutcome>,
+    total_refused_transfer_paced: u64,
+}
+
+#[derive(Default)]
+struct SharedPacerState {
+    active: AtomicBool,
+    inner: Mutex<PacerInner>,
+}
+
+impl SharedPacerState {
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    fn start(
+        &self,
+        plan: PacingPlan,
+        view: u64,
+        start_ns: Nanos,
+        pin_max_ns: Nanos,
+        burst_bytes: u64,
+    ) {
+        let pacer = TransferPacer::start(plan, view, start_ns, pin_max_ns, burst_bytes);
+        let active = pacer.is_active();
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.pacer = Some(pacer);
+        self.active.store(active, Ordering::Release);
+    }
+
+    fn start_from_remote(&self, grant: RemotePacingGrant) {
+        let pacer = TransferPacer::from_remote_grant(
+            grant.plan,
+            grant.view,
+            grant.start_ns,
+            grant.stated_end_ns,
+            grant.pin_max_ns,
+            grant.burst_bytes,
+        );
+        let active = pacer.is_active();
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.pacer = Some(pacer);
+        self.active.store(active, Ordering::Release);
+    }
+
+    fn admit_command(&self, now_ns: Nanos, cmd_bytes: u64) -> NowAdmission {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref mut pacer) = st.pacer else {
+            self.active.store(false, Ordering::Release);
+            return NowAdmission::Admitted;
+        };
+        if pacer.admit(now_ns, cmd_bytes) {
+            if let Some(outcome) = pacer.outcome() {
+                st.last_pacing_outcome = Some(outcome);
+                st.pacer = None;
+                self.active.store(false, Ordering::Release);
+            }
+            NowAdmission::Admitted
+        } else {
+            let paced_rate_bps = pacer.plan().paced_rate_bps;
+            let stated_end_ns = pacer.stated_end_ns();
+            st.total_refused_transfer_paced = st.total_refused_transfer_paced.saturating_add(1);
+            let refused_total = st.total_refused_transfer_paced;
+            NowAdmission::TransferPaced {
+                refused_total,
+                paced_rate_bps,
+                stated_end_ns,
+            }
+        }
+    }
+
+    fn on_view_change(&self, now_ns: Nanos, new_view: u64) -> Option<PacingOutcome> {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let outcome = st
+            .pacer
+            .as_mut()
+            .and_then(|p| p.on_view_change(now_ns, new_view));
+        if let Some(out) = outcome {
+            st.last_pacing_outcome = Some(out);
+            st.pacer = None;
+            self.active.store(false, Ordering::Release);
+        }
+        outcome
+    }
+
+    fn on_store_restart(&self, now_ns: Nanos) -> Option<PacingOutcome> {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pacer = st.pacer.take()?;
+        let out = pacer.on_store_restart(now_ns);
+        st.last_pacing_outcome = Some(out);
+        self.active.store(false, Ordering::Release);
+        Some(out)
+    }
+
+    fn check_pacing_time(&self, now_ns: Nanos) -> Option<PacingOutcome> {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let outcome = st.pacer.as_mut().and_then(|p| p.check_time(now_ns));
+        if let Some(out) = outcome {
+            st.last_pacing_outcome = Some(out);
+            st.pacer = None;
+            self.active.store(false, Ordering::Release);
+        }
+        outcome
+    }
+
+    fn finish_pacing(&self, now_ns: Nanos) -> Option<PacingOutcome> {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pacer = st.pacer.take()?;
+        let out = pacer.finish(now_ns);
+        st.last_pacing_outcome = Some(out);
+        self.active.store(false, Ordering::Release);
+        Some(out)
+    }
+
+    fn refused_transfer_paced(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .total_refused_transfer_paced
+    }
+
+    fn last_pacing_outcome(&self) -> Option<PacingOutcome> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_pacing_outcome
+    }
+}
+
+struct SharedCl5 {
+    inner: Mutex<(u64, Cl5Comparator)>,
+}
+
+impl SharedCl5 {
+    fn new(comp: Cl5Comparator) -> Arc<SharedCl5> {
+        Arc::new(SharedCl5 {
+            inner: Mutex::new((1, comp)),
+        })
+    }
+
+    fn record_local_seal(
+        &self,
+        boundary: u64,
+        seal_hash: [u8; SEAL_HASH_LEN],
+    ) -> (u64, Cl5Comparator, Vec<(u16, Cl5Outcome)>) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0 = guard.0.wrapping_add(1);
+        let out = guard.1.record_local_seal(boundary, seal_hash);
+        (guard.0, guard.1.clone(), out)
+    }
+
+    fn record_local_seal_fast(
+        &self,
+        boundary: u64,
+        seal_hash: [u8; SEAL_HASH_LEN],
+    ) -> Vec<(u16, Cl5Outcome)> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0 = guard.0.wrapping_add(1);
+        guard.1.record_local_seal(boundary, seal_hash)
+    }
+
+    fn observe_peer_fast(&self, peer: u16, pos: &StorePosition) -> Result<Cl5Outcome, FormatError> {
+        let report = store_position_to_report(pos)?;
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0 = guard.0.wrapping_add(1);
+        Ok(guard.1.observe_peer(peer, report))
+    }
+
+    fn observe_peer_with_snapshot(
+        &self,
+        peer: u16,
+        pos: &StorePosition,
+    ) -> Result<(u64, Cl5Comparator, Cl5Outcome), FormatError> {
+        let report = store_position_to_report(pos)?;
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0 = guard.0.wrapping_add(1);
+        let out = guard.1.observe_peer(peer, report);
+        Ok((guard.0, guard.1.clone(), out))
+    }
+
+    fn status(&self) -> Cl5Status {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Cl5Status {
+            mismatch_reports: guard.1.mismatch_reports(),
+            uncompared_reports: guard.1.uncompared_reports(),
+            divergences: guard.1.divergences().to_vec(),
+            uncompared_by_peer: guard.1.uncompared_by_peer().clone(),
+        }
+    }
+
+    fn snapshot_if_newer(&self, known_gen: u64) -> Option<(u64, Cl5Comparator)> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.0 != known_gen).then(|| (guard.0, guard.1.clone()))
+    }
+}
+
 /// Combines active sweep holds from concurrent outbound senders on the same
 /// partition conservatively so no unsent last-level key range is ever unblocked.
 fn combine_sweep_holds<'a>(holds: impl IntoIterator<Item = &'a SweepHold>) -> SweepHold {
@@ -920,13 +1186,12 @@ pub struct PartitionTransferDriver {
     partition: MergePartitionId,
     hub: Arc<DiskTransferHub>,
     next_stream_id: u64,
-    senders: BTreeMap<u64, ActiveSender>,
+    senders: BTreeMap<u64, SenderSlot>,
     store_sweep_hold_dirty: bool,
-    receiver: Option<TransferReceiver>,
-    cl5: Cl5Comparator,
-    pacer: Option<TransferPacer>,
-    last_pacing_outcome: Option<PacingOutcome>,
-    total_refused_transfer_paced: u64,
+    receiver: ReceiverSlot,
+    cl5_shared: Arc<SharedCl5>,
+    cl5_cache: (u64, Cl5Comparator),
+    pacer: Arc<SharedPacerState>,
     wait_tracker: Option<(bool, WhenAbleTracker)>,
     rounds: RoundTracker,
 }
@@ -934,17 +1199,18 @@ pub struct PartitionTransferDriver {
 impl PartitionTransferDriver {
     /// Creates an empty driver for `partition` attached to `hub`.
     pub fn new(partition: MergePartitionId, hub: Arc<DiskTransferHub>) -> PartitionTransferDriver {
+        let cl5 = Cl5Comparator::new();
+        let cl5_shared = SharedCl5::new(cl5.clone());
         PartitionTransferDriver {
             partition,
             hub,
             next_stream_id: 1,
             senders: BTreeMap::new(),
             store_sweep_hold_dirty: false,
-            receiver: None,
-            cl5: Cl5Comparator::new(),
-            pacer: None,
-            last_pacing_outcome: None,
-            total_refused_transfer_paced: 0,
+            receiver: ReceiverSlot::None,
+            cl5_shared,
+            cl5_cache: (1, cl5),
+            pacer: Arc::new(SharedPacerState::default()),
             wait_tracker: None,
             rounds: RoundTracker::new(),
         }
@@ -963,19 +1229,26 @@ impl PartitionTransferDriver {
             .last()
             .map_or(0, |seal| seal.boundary);
         let ring = store.checkpoint_manager().ring().clone();
+        let cl5 = Cl5Comparator::from_ring(ring, latest_boundary);
+        let cl5_shared = SharedCl5::new(cl5.clone());
         PartitionTransferDriver {
             partition,
             hub,
             next_stream_id: 1,
             senders: BTreeMap::new(),
             store_sweep_hold_dirty: false,
-            receiver: None,
-            cl5: Cl5Comparator::from_ring(ring, latest_boundary),
-            pacer: None,
-            last_pacing_outcome: None,
-            total_refused_transfer_paced: 0,
+            receiver: ReceiverSlot::None,
+            cl5_shared,
+            cl5_cache: (1, cl5),
+            pacer: Arc::new(SharedPacerState::default()),
             wait_tracker: None,
             rounds: RoundTracker::new(),
+        }
+    }
+
+    fn refresh_cl5_cache(&mut self) {
+        if let Some(updated) = self.cl5_shared.snapshot_if_newer(self.cl5_cache.0) {
+            self.cl5_cache = updated;
         }
     }
 
@@ -991,12 +1264,15 @@ impl PartitionTransferDriver {
 
     /// Number of currently open outbound transfer senders on this partition.
     pub fn active_sender_count(&self) -> usize {
-        self.senders.len()
+        self.senders
+            .values()
+            .filter(|slot| !slot.is_closing())
+            .count()
     }
 
     /// Whether an inbound checkpoint transfer is currently active on this partition.
     pub fn is_receiving(&self) -> bool {
-        self.receiver.is_some()
+        !matches!(self.receiver, ReceiverSlot::None)
     }
 
     /// Log truncation floor derived from `store`'s oldest kept sealed checkpoint
@@ -1014,7 +1290,12 @@ impl PartitionTransferDriver {
     /// Computes this partition's current aggregate [`SweepHold`] across all
     /// active outbound senders.
     pub fn current_sweep_hold(&self) -> SweepHold {
-        combine_sweep_holds(self.senders.values().map(|s| &s.hold))
+        combine_sweep_holds(
+            self.senders
+                .values()
+                .filter(|slot| !slot.is_closing())
+                .map(SenderSlot::hold),
+        )
     }
 
     /// Whether an auto-removed sender left [`DiskStore::sweep_hold`] out of
@@ -1040,7 +1321,7 @@ impl PartitionTransferDriver {
 
     fn remove_sender_without_store(&mut self, stream_id: u64) {
         if let Some(removed) = self.senders.remove(&stream_id)
-            && removed.hold.is_active()
+            && removed.hold().is_active()
         {
             self.store_sweep_hold_dirty = true;
         }
@@ -1060,10 +1341,11 @@ impl PartitionTransferDriver {
         cfg: SenderConfig,
         round_tx_ns: Option<Nanos>,
     ) -> Result<TransferStreamOffer, TransferDriverError> {
-        let mut sender = store.open_transfer_sender(boundary, cfg)?;
-        if let Some(tx) = round_tx_ns {
-            sender.anchor_round_tx(tx);
-        }
+        let sender = prepare_transfer_sender(store, boundary, cfg, round_tx_ns)?;
+        Ok(self.register_prepared_sender(sender))
+    }
+
+    fn register_prepared_sender(&mut self, sender: TransferSender) -> TransferStreamOffer {
         let stream_id = self.next_stream_id;
         self.next_stream_id = self.next_stream_id.saturating_add(1);
         let offer = TransferStreamOffer {
@@ -1076,17 +1358,20 @@ impl PartitionTransferDriver {
         };
         self.senders.insert(
             stream_id,
-            ActiveSender {
+            SenderSlot::Idle(Box::new(ActiveSender {
                 sender,
                 hold: SweepHold::none(),
-            },
+            })),
         );
-        Ok(offer)
+        offer
     }
 
     /// Read-only access to an active outbound [`TransferSender`].
     pub fn sender(&self, stream_id: u64) -> Option<&TransferSender> {
-        self.senders.get(&stream_id).map(|s| &s.sender)
+        match self.senders.get(&stream_id) {
+            Some(SenderSlot::Idle(s)) => Some(&s.sender),
+            _ => None,
+        }
     }
 
     /// Applies a receiver's [`TransferProgress`] note to an open sender so
@@ -1097,12 +1382,21 @@ impl PartitionTransferDriver {
         progress: &TransferProgress,
         now_ns: Nanos,
     ) -> Result<u64, TransferDriverError> {
-        let res = {
-            let active = self
-                .senders
-                .get_mut(&stream_id)
-                .ok_or(TransferDriverError::UnknownStream(stream_id))?;
-            active.sender.resume_from(progress, now_ns)
+        let res = match self.senders.get_mut(&stream_id) {
+            Some(SenderSlot::Idle(active)) => active.sender.resume_from(progress, now_ns),
+            Some(SenderSlot::InUse {
+                pending_close: None,
+                ..
+            }) => {
+                return Err(TransferDriverError::Sender(SenderError::InvalidRequest(
+                    "sender chunk read in flight",
+                )));
+            }
+            Some(SenderSlot::InUse {
+                pending_close: Some(_),
+                ..
+            })
+            | None => return Err(TransferDriverError::UnknownStream(stream_id)),
         };
         match res {
             Ok(off) => Ok(off),
@@ -1118,22 +1412,43 @@ impl PartitionTransferDriver {
         }
     }
 
-    /// Serves one bounded verified chunk from `stream_id` at `offset`, enforcing
-    /// both the device's chunk concurrency / read-queue byte budget and the
-    /// sender's self-meter.
-    pub fn serve_chunk(
+    fn checkout_sender_for_chunk(
         &mut self,
         stream_id: u64,
         offset: u64,
         max_len: usize,
         now_ns: Nanos,
-    ) -> Result<ServeOutcome, TransferDriverError> {
-        let total = self
-            .senders
-            .get(&stream_id)
-            .ok_or(TransferDriverError::UnknownStream(stream_id))?
-            .sender
-            .total();
+    ) -> Result<SenderCheckout, TransferDriverError> {
+        let total = match self.senders.get(&stream_id) {
+            Some(SenderSlot::Idle(active)) => active.sender.total(),
+            Some(SenderSlot::InUse {
+                total,
+                pending_close: None,
+                ..
+            }) => {
+                if offset > *total {
+                    return Err(TransferDriverError::Sender(
+                        SenderError::OffsetOutOfBounds {
+                            offset,
+                            total: *total,
+                        },
+                    ));
+                }
+                if offset < *total && max_len == 0 {
+                    return Err(TransferDriverError::Sender(SenderError::InvalidRequest(
+                        "max_len must be at least 1",
+                    )));
+                }
+                return Ok(SenderCheckout::Immediate(ServeOutcome::MeterBusy(
+                    MeterGrant::WindowFull,
+                )));
+            }
+            Some(SenderSlot::InUse {
+                pending_close: Some(_),
+                ..
+            })
+            | None => return Err(TransferDriverError::UnknownStream(stream_id)),
+        };
 
         if offset > total {
             return Err(TransferDriverError::Sender(
@@ -1143,16 +1458,15 @@ impl PartitionTransferDriver {
 
         // Fast-path EOF: `read_chunk(total, ...)` performs no disk read and releases pins.
         if offset == total {
-            let res = {
-                let active = self
-                    .senders
-                    .get_mut(&stream_id)
-                    .ok_or(TransferDriverError::UnknownStream(stream_id))?;
-                active.sender.read_chunk(offset, max_len.max(1), now_ns)
+            let res = match self.senders.get_mut(&stream_id) {
+                Some(SenderSlot::Idle(active)) => {
+                    active.sender.read_chunk(offset, max_len.max(1), now_ns)
+                }
+                _ => return Err(TransferDriverError::UnknownStream(stream_id)),
             };
             self.remove_sender_without_store(stream_id);
             return match res {
-                Ok(None | Some(_)) => Ok(ServeOutcome::EndOfStream),
+                Ok(None | Some(_)) => Ok(SenderCheckout::Immediate(ServeOutcome::EndOfStream)),
                 Err(e) => Err(TransferDriverError::Sender(e)),
             };
         }
@@ -1174,42 +1488,79 @@ impl PartitionTransferDriver {
             .min(rem.min(TRANSFER_CHUNK_BYTES as u64) as usize)
             .max(1);
 
-        let mut permit = match self.hub.try_acquire_read_permit(requested as u64) {
+        let permit = match self.hub.try_acquire_read_permit(requested as u64) {
             Ok(p) => p,
-            Err(busy) => return Ok(ServeOutcome::DeviceBusy(busy)),
+            Err(busy) => return Ok(SenderCheckout::Immediate(ServeOutcome::DeviceBusy(busy))),
         };
 
-        let meter_grant = {
-            let active = self
-                .senders
-                .get_mut(&stream_id)
-                .ok_or(TransferDriverError::UnknownStream(stream_id))?;
-            active
+        let meter_grant = match self.senders.get_mut(&stream_id) {
+            Some(SenderSlot::Idle(active)) => active
                 .sender
                 .meter_mut()
-                .try_acquire(now_ns, requested as u64)
+                .try_acquire(now_ns, requested as u64),
+            _ => {
+                permit.release();
+                return Err(TransferDriverError::UnknownStream(stream_id));
+            }
         };
         if meter_grant != MeterGrant::Granted {
             permit.release();
-            return Ok(ServeOutcome::MeterBusy(meter_grant));
+            return Ok(SenderCheckout::Immediate(ServeOutcome::MeterBusy(
+                meter_grant,
+            )));
         }
 
-        let read_res = {
-            let active = self
-                .senders
-                .get_mut(&stream_id)
-                .ok_or(TransferDriverError::UnknownStream(stream_id))?;
-            let res = active.sender.read_chunk(offset, requested, now_ns);
-            let done_bytes = match &res {
-                Ok(Some(chunk)) => chunk.data.len() as u64,
-                _ => 0,
-            };
-            active.sender.meter_mut().complete(now_ns, done_bytes);
-            res
+        let Some(SenderSlot::Idle(active)) = self.senders.remove(&stream_id) else {
+            permit.release();
+            return Err(TransferDriverError::UnknownStream(stream_id));
         };
+        let hold = active.hold.clone();
+        let lease_id = active.sender.lease_id();
+        self.senders.insert(
+            stream_id,
+            SenderSlot::InUse {
+                total,
+                hold,
+                lease_id,
+                pending_close: None,
+            },
+        );
+        Ok(SenderCheckout::CheckedOut {
+            active,
+            permit,
+            requested,
+        })
+    }
+
+    fn checkin_sender_after_chunk(
+        &mut self,
+        stream_id: u64,
+        active: Box<ActiveSender>,
+        mut permit: DeviceReadPermit,
+        read_res: Result<Option<TransferChunk>, SenderError>,
+    ) -> Result<ServeOutcome, TransferDriverError> {
+        let pending_close = match self.senders.remove(&stream_id) {
+            Some(SenderSlot::InUse { pending_close, .. }) => pending_close,
+            Some(other) => {
+                self.senders.insert(stream_id, other);
+                Some(PendingSenderClose::Cancel)
+            }
+            None => Some(PendingSenderClose::Cancel),
+        };
+
+        if let Some(close) = pending_close {
+            permit.release();
+            match close {
+                PendingSenderClose::Finish => active.sender.finish(),
+                PendingSenderClose::Cancel => active.sender.cancel(),
+            }
+            self.sync_hub_sweep_hold();
+            return Err(TransferDriverError::Sender(SenderError::Closed));
+        }
 
         match read_res {
             Ok(Some(chunk)) => {
+                self.senders.insert(stream_id, SenderSlot::Idle(active));
                 permit.shrink_bytes(chunk.data.len() as u64);
                 Ok(ServeOutcome::Chunk(
                     TransferChunkFrame {
@@ -1222,7 +1573,10 @@ impl PartitionTransferDriver {
             }
             Ok(None) => {
                 permit.release();
-                self.remove_sender_without_store(stream_id);
+                if active.hold.is_active() {
+                    self.store_sweep_hold_dirty = true;
+                }
+                self.sync_hub_sweep_hold();
                 Ok(ServeOutcome::EndOfStream)
             }
             Err(err) => {
@@ -1231,9 +1585,37 @@ impl PartitionTransferDriver {
                     err,
                     SenderError::PinExpired | SenderError::PinYielded(_) | SenderError::Closed
                 ) {
-                    self.remove_sender_without_store(stream_id);
+                    if active.hold.is_active() {
+                        self.store_sweep_hold_dirty = true;
+                    }
+                    self.sync_hub_sweep_hold();
+                } else {
+                    self.senders.insert(stream_id, SenderSlot::Idle(active));
                 }
                 Err(TransferDriverError::Sender(err))
+            }
+        }
+    }
+
+    /// Serves one bounded verified chunk from `stream_id` at `offset`, enforcing
+    /// both the device's chunk concurrency / read-queue byte budget and the
+    /// sender's self-meter.
+    pub fn serve_chunk(
+        &mut self,
+        stream_id: u64,
+        offset: u64,
+        max_len: usize,
+        now_ns: Nanos,
+    ) -> Result<ServeOutcome, TransferDriverError> {
+        match self.checkout_sender_for_chunk(stream_id, offset, max_len, now_ns)? {
+            SenderCheckout::Immediate(out) => Ok(out),
+            SenderCheckout::CheckedOut {
+                mut active,
+                permit,
+                requested,
+            } => {
+                let res = read_checked_out_sender_chunk(&mut active, offset, requested, now_ns);
+                self.checkin_sender_after_chunk(stream_id, active, permit, res)
             }
         }
     }
@@ -1251,11 +1633,29 @@ impl PartitionTransferDriver {
         store: &mut DiskStore,
         params: SweepHoldEvalParams<'_>,
     ) -> Result<SweepHoldDecision, TransferDriverError> {
-        if !self.senders.contains_key(&stream_id) {
-            if self.store_sweep_hold_dirty {
-                self.sync_sweep_hold(store);
+        match self.senders.get(&stream_id) {
+            None
+            | Some(SenderSlot::InUse {
+                pending_close: Some(_),
+                ..
+            }) => {
+                if self.store_sweep_hold_dirty {
+                    self.sync_sweep_hold(store);
+                }
+                return Err(TransferDriverError::UnknownStream(stream_id));
             }
-            return Err(TransferDriverError::UnknownStream(stream_id));
+            Some(SenderSlot::InUse { hold, .. }) => {
+                let dec = if hold.is_active() {
+                    SweepHoldDecision::Hold(hold.clone())
+                } else {
+                    SweepHoldDecision::Inactive
+                };
+                if self.store_sweep_hold_dirty {
+                    self.sync_sweep_hold(store);
+                }
+                return Ok(dec);
+            }
+            Some(SenderSlot::Idle(_)) => {}
         }
         let live_and_kept = store.levels().retained_files(&BTreeSet::new());
         let reserves = params
@@ -1263,10 +1663,9 @@ impl PartitionTransferDriver {
             .unwrap_or_else(|| self.hub.reserves_bytes());
         let l0_hard = params.l0_hard.unwrap_or(DEFAULT_L0_HARD);
         let decision = {
-            let active = self
-                .senders
-                .get_mut(&stream_id)
-                .ok_or(TransferDriverError::UnknownStream(stream_id))?;
+            let Some(SenderSlot::Idle(active)) = self.senders.get_mut(&stream_id) else {
+                return Err(TransferDriverError::UnknownStream(stream_id));
+            };
             let dec = active.sender.evaluate_sweep_hold(SenderHoldCheck {
                 now_ns: params.now_ns,
                 live_and_kept: &live_and_kept,
@@ -1296,30 +1695,88 @@ impl PartitionTransferDriver {
     /// sweep holds on `store` and the device hub (also reconciling any pending
     /// store sweep-hold cleanup from an earlier auto-removed sender).
     pub fn finish_sender(&mut self, stream_id: u64, store: &mut DiskStore) -> bool {
-        let Some(active) = self.senders.remove(&stream_id) else {
-            if self.store_sweep_hold_dirty {
+        match self.senders.remove(&stream_id) {
+            Some(SenderSlot::Idle(active)) => {
+                active.sender.finish();
                 self.sync_sweep_hold(store);
+                true
             }
-            return false;
-        };
-        active.sender.finish();
-        self.sync_sweep_hold(store);
-        true
+            Some(SenderSlot::InUse {
+                total,
+                lease_id,
+                pending_close: None,
+                ..
+            }) => {
+                self.senders.insert(
+                    stream_id,
+                    SenderSlot::InUse {
+                        total,
+                        hold: SweepHold::none(),
+                        lease_id,
+                        pending_close: Some(PendingSenderClose::Finish),
+                    },
+                );
+                self.sync_sweep_hold(store);
+                true
+            }
+            Some(slot @ SenderSlot::InUse { .. }) => {
+                self.senders.insert(stream_id, slot);
+                if self.store_sweep_hold_dirty {
+                    self.sync_sweep_hold(store);
+                }
+                false
+            }
+            None => {
+                if self.store_sweep_hold_dirty {
+                    self.sync_sweep_hold(store);
+                }
+                false
+            }
+        }
     }
 
     /// Cancels outbound `stream_id`, releasing its pin and refreshing sweep holds
     /// on `store` and the device hub (also reconciling any pending store
     /// sweep-hold cleanup from an earlier auto-removed sender).
     pub fn cancel_sender(&mut self, stream_id: u64, store: &mut DiskStore) -> bool {
-        let Some(active) = self.senders.remove(&stream_id) else {
-            if self.store_sweep_hold_dirty {
+        match self.senders.remove(&stream_id) {
+            Some(SenderSlot::Idle(active)) => {
+                active.sender.cancel();
                 self.sync_sweep_hold(store);
+                true
             }
-            return false;
-        };
-        active.sender.cancel();
-        self.sync_sweep_hold(store);
-        true
+            Some(SenderSlot::InUse {
+                total,
+                lease_id,
+                pending_close: None,
+                ..
+            }) => {
+                self.senders.insert(
+                    stream_id,
+                    SenderSlot::InUse {
+                        total,
+                        hold: SweepHold::none(),
+                        lease_id,
+                        pending_close: Some(PendingSenderClose::Cancel),
+                    },
+                );
+                self.sync_sweep_hold(store);
+                true
+            }
+            Some(slot @ SenderSlot::InUse { .. }) => {
+                self.senders.insert(stream_id, slot);
+                if self.store_sweep_hold_dirty {
+                    self.sync_sweep_hold(store);
+                }
+                false
+            }
+            None => {
+                if self.store_sweep_hold_dirty {
+                    self.sync_sweep_hold(store);
+                }
+                false
+            }
+        }
     }
 
     /// Expires stale leases in `store`'s [`TransferPinRegistry`] at `now_ns`,
@@ -1330,11 +1787,25 @@ impl PartitionTransferDriver {
         let expired = store.transfer_pins().expire_stale(now_ns);
         if !expired.is_empty() {
             let expired_set: BTreeSet<u64> = expired.iter().copied().collect();
-            self.senders.retain(|_, active| {
-                active
+            self.senders.retain(|_, slot| match slot {
+                SenderSlot::Idle(active) => active
                     .sender
                     .lease_id()
-                    .is_none_or(|id| !expired_set.contains(&id))
+                    .is_none_or(|id| !expired_set.contains(&id)),
+                SenderSlot::InUse {
+                    lease_id,
+                    hold,
+                    pending_close,
+                    ..
+                } => {
+                    if lease_id.is_some_and(|id| expired_set.contains(&id)) {
+                        *hold = SweepHold::none();
+                        if pending_close.is_none() {
+                            *pending_close = Some(PendingSenderClose::Cancel);
+                        }
+                    }
+                    true
+                }
             });
             self.sync_sweep_hold(store);
         } else if self.store_sweep_hold_dirty {
@@ -1355,7 +1826,7 @@ impl PartitionTransferDriver {
         announced_total: u64,
         mut cfg: ReceiverConfig,
     ) -> Result<&TransferProgress, TransferDriverError> {
-        if self.receiver.is_some() {
+        if self.is_receiving() {
             return Err(TransferDriverError::ReceiverAlreadyActive);
         }
         if cfg.pin_registry.is_none() {
@@ -1368,8 +1839,8 @@ impl PartitionTransferDriver {
             cfg,
             Some(self.hub.room_reservation().clone()),
         )?;
-        let inserted = self.receiver.insert(recv);
-        Ok(inserted.progress())
+        self.receiver = ReceiverSlot::Idle(Box::new(recv));
+        Ok(self.receiver.as_ref().expect("just inserted").progress())
     }
 
     /// Resumes an interrupted incoming checkpoint transfer from
@@ -1380,7 +1851,7 @@ impl PartitionTransferDriver {
         store: &DiskStore,
         mut cfg: ReceiverConfig,
     ) -> Result<Option<&TransferProgress>, TransferDriverError> {
-        if self.receiver.is_some() {
+        if self.is_receiving() {
             return Err(TransferDriverError::ReceiverAlreadyActive);
         }
         if cfg.pin_registry.is_none() {
@@ -1395,8 +1866,10 @@ impl PartitionTransferDriver {
         else {
             return Ok(None);
         };
-        let inserted = self.receiver.insert(recv);
-        Ok(Some(inserted.progress()))
+        self.receiver = ReceiverSlot::Idle(Box::new(recv));
+        Ok(Some(
+            self.receiver.as_ref().expect("just inserted").progress(),
+        ))
     }
 
     /// Requests one in-flight chunk window slot from the active receiver's
@@ -1417,7 +1890,7 @@ impl PartitionTransferDriver {
     /// self-meter without crediting bytes (for example when a pull request
     /// timed out or was dropped before any chunk arrived).
     pub fn release_receive_window(&mut self, now_ns: Nanos) {
-        if let Some(ref mut recv) = self.receiver {
+        if let Some(recv) = self.receiver.as_mut() {
             recv.meter_mut().complete(now_ns, 0);
         }
     }
@@ -1439,13 +1912,9 @@ impl PartitionTransferDriver {
             .receiver
             .as_mut()
             .ok_or(TransferDriverError::NoActiveReceiver)?;
-        match recv.write_chunk(offset, data) {
-            Ok(outcome) => {
-                recv.meter_mut().complete(now_ns, data.len() as u64);
-                Ok(outcome)
-            }
+        match write_receiver_chunk(recv, offset, data, now_ns) {
+            Ok(outcome) => Ok(outcome),
             Err(err) => {
-                recv.meter_mut().complete(now_ns, 0);
                 if matches!(
                     err,
                     ReceiverError::FileVerificationFailed { was_held: true, .. }
@@ -1518,10 +1987,8 @@ impl PartitionTransferDriver {
         };
         match res {
             Ok(outcome) => {
-                self.receiver = None;
-                let _ = self
-                    .cl5
-                    .record_local_seal(outcome.boundary, outcome.seal_hash);
+                self.receiver = ReceiverSlot::None;
+                let _ = self.on_local_seal(outcome.boundary, outcome.seal_hash);
                 Ok(outcome)
             }
             Err(err) => {
@@ -1544,8 +2011,13 @@ impl PartitionTransferDriver {
     /// Returns `Ok(true)` if an active receiver was cancelled, `Ok(false)` when
     /// none was active.
     pub fn cancel_receive(&mut self, store: &mut DiskStore) -> Result<bool, TransferDriverError> {
-        let Some(recv) = self.receiver.take() else {
-            return Ok(false);
+        let recv = match std::mem::replace(&mut self.receiver, ReceiverSlot::None) {
+            ReceiverSlot::Idle(recv) => recv,
+            ReceiverSlot::None => return Ok(false),
+            ReceiverSlot::InUse => {
+                self.receiver = ReceiverSlot::InUse;
+                return Err(TransferDriverError::NoActiveReceiver);
+            }
         };
         let res = recv.cancel();
         store.refresh_incoming_pins();
@@ -1564,7 +2036,9 @@ impl PartitionTransferDriver {
         boundary: u64,
         seal_hash: [u8; SEAL_HASH_LEN],
     ) -> Vec<(u16, Cl5Outcome)> {
-        self.cl5.record_local_seal(boundary, seal_hash)
+        let (seq, snap, out) = self.cl5_shared.record_local_seal(boundary, seal_hash);
+        self.cl5_cache = (seq, snap);
+        out
     }
 
     /// Compares a peer acknowledgement [`StorePosition`] against the local
@@ -1574,23 +2048,19 @@ impl PartitionTransferDriver {
         peer: u16,
         pos: &StorePosition,
     ) -> Result<Cl5Outcome, FormatError> {
-        let report = store_position_to_report(pos)?;
-        Ok(self.cl5.observe_peer(peer, report))
+        let (seq, snap, out) = self.cl5_shared.observe_peer_with_snapshot(peer, pos)?;
+        self.cl5_cache = (seq, snap);
+        Ok(out)
     }
 
     /// Point-in-time CL5 comparison summary (divergences and uncompared counts).
     pub fn cl5_status(&self) -> Cl5Status {
-        Cl5Status {
-            mismatch_reports: self.cl5.mismatch_reports(),
-            uncompared_reports: self.cl5.uncompared_reports(),
-            divergences: self.cl5.divergences().to_vec(),
-            uncompared_by_peer: self.cl5.uncompared_by_peer().clone(),
-        }
+        self.cl5_shared.status()
     }
 
     /// Read-only access to the underlying [`Cl5Comparator`].
     pub fn cl5(&self) -> &Cl5Comparator {
-        &self.cl5
+        &self.cl5_cache.1
     }
 
     // -----------------------------------------------------------------------
@@ -1663,104 +2133,57 @@ impl PartitionTransferDriver {
         pin_max_ns: Nanos,
         burst_bytes: u64,
     ) {
-        self.pacer = Some(TransferPacer::start(
-            plan,
-            view,
-            start_ns,
-            pin_max_ns,
-            burst_bytes,
-        ));
+        self.pacer
+            .start(plan, view, start_ns, pin_max_ns, burst_bytes);
     }
 
     /// Starts [`TransferMode::Now`] admission pacing on the primary using a
     /// remote backup source's granted pacing schedule and stated end timestamp.
     pub fn start_now_pacing_from_remote(&mut self, grant: RemotePacingGrant) {
-        self.pacer = Some(TransferPacer::from_remote_grant(
-            grant.plan,
-            grant.view,
-            grant.start_ns,
-            grant.stated_end_ns,
-            grant.pin_max_ns,
-            grant.burst_bytes,
-        ));
+        self.pacer.start_from_remote(grant);
     }
 
     /// Evaluates whether an incoming command writing `cmd_bytes` of log is
     /// admitted at `now_ns` under any active [`TransferMode::Now`] pacer.
     pub fn admit_command(&mut self, now_ns: Nanos, cmd_bytes: u64) -> NowAdmission {
-        let Some(ref mut pacer) = self.pacer else {
-            return NowAdmission::Admitted;
-        };
-        if pacer.admit(now_ns, cmd_bytes) {
-            if let Some(outcome) = pacer.outcome() {
-                self.last_pacing_outcome = Some(outcome);
-                self.pacer = None;
-            }
-            NowAdmission::Admitted
-        } else {
-            self.total_refused_transfer_paced = self.total_refused_transfer_paced.saturating_add(1);
-            NowAdmission::TransferPaced {
-                refused_total: self.total_refused_transfer_paced,
-                paced_rate_bps: pacer.plan().paced_rate_bps,
-                stated_end_ns: pacer.stated_end_ns(),
-            }
-        }
+        self.pacer.admit_command(now_ns, cmd_bytes)
     }
 
     /// Notifies any active `Now` pacer of `new_view`; any view change stops
     /// pacing immediately and returns its terminal [`PacingOutcome`].
     pub fn on_view_change(&mut self, now_ns: Nanos, new_view: u64) -> Option<PacingOutcome> {
-        let outcome = self
-            .pacer
-            .as_mut()
-            .and_then(|p| p.on_view_change(now_ns, new_view));
-        if let Some(out) = outcome {
-            self.last_pacing_outcome = Some(out);
-            self.pacer = None;
-        }
-        outcome
+        self.pacer.on_view_change(now_ns, new_view)
     }
 
     /// Stops any active `Now` pacer because the primary or source store restarted.
     pub fn on_store_restart(&mut self, now_ns: Nanos) -> Option<PacingOutcome> {
-        let mut pacer = self.pacer.take()?;
-        let out = pacer.on_store_restart(now_ns);
-        self.last_pacing_outcome = Some(out);
-        Some(out)
+        self.pacer.on_store_restart(now_ns)
     }
 
     /// Polls stated-time and `transfer_pin_max` expiry on any active `Now` pacer.
     pub fn check_pacing_time(&mut self, now_ns: Nanos) -> Option<PacingOutcome> {
-        let outcome = self.pacer.as_mut().and_then(|p| p.check_time(now_ns));
-        if let Some(out) = outcome {
-            self.last_pacing_outcome = Some(out);
-            self.pacer = None;
-        }
-        outcome
+        self.pacer.check_pacing_time(now_ns)
     }
 
     /// Completes any active `Now` pacer normally after the move installs (and
     /// tail closes when paced).
     pub fn finish_pacing(&mut self, now_ns: Nanos) -> Option<PacingOutcome> {
-        let mut pacer = self.pacer.take()?;
-        let out = pacer.finish(now_ns);
-        self.last_pacing_outcome = Some(out);
-        Some(out)
+        self.pacer.finish_pacing(now_ns)
     }
 
     /// Whether [`TransferMode::Now`] admission pacing is currently active.
     pub fn is_pacing_now(&self) -> bool {
-        self.pacer.as_ref().is_some_and(TransferPacer::is_active)
+        self.pacer.is_active()
     }
 
     /// Cumulative commands refused with [`TRANSFER_PACED_DETAIL`] by this driver.
     pub fn refused_transfer_paced(&self) -> u64 {
-        self.total_refused_transfer_paced
+        self.pacer.refused_transfer_paced()
     }
 
     /// Most recent terminal [`PacingOutcome`], if a `Now` window has ended.
     pub fn last_pacing_outcome(&self) -> Option<PacingOutcome> {
-        self.last_pacing_outcome
+        self.pacer.last_pacing_outcome()
     }
 
     /// Records one lost checkpoint transfer round for retry spacing and
@@ -1797,8 +2220,58 @@ impl PartitionTransferDriver {
 
 impl Drop for PartitionTransferDriver {
     fn drop(&mut self) {
-        if self.senders.values().any(|s| s.hold.is_active()) {
+        if self
+            .senders
+            .values()
+            .any(|s| !s.is_closing() && s.hold().is_active())
+        {
             self.hub.apply_sweep_hold(self.partition, SweepHold::none());
+        }
+    }
+}
+
+fn prepare_transfer_sender(
+    store: &DiskStore,
+    boundary: u64,
+    cfg: SenderConfig,
+    round_tx_ns: Option<Nanos>,
+) -> Result<TransferSender, TransferDriverError> {
+    let mut sender = store.open_transfer_sender(boundary, cfg)?;
+    if let Some(tx) = round_tx_ns {
+        sender.anchor_round_tx(tx);
+    }
+    Ok(sender)
+}
+
+fn read_checked_out_sender_chunk(
+    active: &mut ActiveSender,
+    offset: u64,
+    requested: usize,
+    now_ns: Nanos,
+) -> Result<Option<TransferChunk>, SenderError> {
+    let res = active.sender.read_chunk(offset, requested, now_ns);
+    let done_bytes = match &res {
+        Ok(Some(chunk)) => chunk.data.len() as u64,
+        _ => 0,
+    };
+    active.sender.meter_mut().complete(now_ns, done_bytes);
+    res
+}
+
+fn write_receiver_chunk(
+    recv: &mut TransferReceiver,
+    offset: u64,
+    data: &[u8],
+    now_ns: Nanos,
+) -> Result<ChunkOutcome, ReceiverError> {
+    match recv.write_chunk(offset, data) {
+        Ok(outcome) => {
+            recv.meter_mut().complete(now_ns, data.len() as u64);
+            Ok(outcome)
+        }
+        Err(err) => {
+            recv.meter_mut().complete(now_ns, 0);
+            Err(err)
         }
     }
 }
@@ -1807,22 +2280,52 @@ impl Drop for PartitionTransferDriver {
 // Thread-safe runtime hook handle (`PartitionTransferHandle`)
 // ---------------------------------------------------------------------------
 
+struct TimedDriverGuard<'a> {
+    guard: MutexGuard<'a, PartitionTransferDriver>,
+    acquired_at: Instant,
+    max_hold_ns: &'a AtomicU64,
+}
+
+impl std::ops::Deref for TimedDriverGuard<'_> {
+    type Target = PartitionTransferDriver;
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for TimedDriverGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for TimedDriverGuard<'_> {
+    fn drop(&mut self) {
+        let held_ns = u64::try_from(self.acquired_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let _ = self.max_hold_ns.fetch_max(held_ns, Ordering::Relaxed);
+    }
+}
+
 /// Thread-safe handle attaching a [`PartitionTransferDriver`] to a live
 /// replication-group partition without blocking the command hot path.
 ///
 /// The partition thread checks lock-free atomics (`pacing_active`,
-/// `has_store_pos`, `log_truncation_floor`) on every turn and only touches the
-/// internal mutex when [`TransferMode::Now`] pacing is actively engaged or a
-/// peer [`StorePosition`] arrives in a version-2 `PrepareOk`.
+/// `has_store_pos`, `log_truncation_floor`) on every turn, updates CL5 peer
+/// seal comparisons and `Now` pacing token-bucket admission through dedicated
+/// lightweight locks separate from `driver`, and performs chunk reads,
+/// verifications, staging writes, and installs outside the `driver` mutex.
 pub struct PartitionTransferHandle {
     partition: MergePartitionId,
     hub: Arc<DiskTransferHub>,
     driver: Mutex<PartitionTransferDriver>,
-    pacing_active: AtomicBool,
+    receiver_io: Mutex<()>,
+    cl5: Arc<SharedCl5>,
+    pacer: Arc<SharedPacerState>,
     receiving: AtomicBool,
     has_store_pos: AtomicBool,
     local_store_pos: Mutex<StorePosition>,
     log_truncation_floor: AtomicU64,
+    max_driver_lock_hold_ns: AtomicU64,
 }
 
 impl fmt::Debug for PartitionTransferHandle {
@@ -1843,16 +2346,40 @@ impl PartitionTransferHandle {
         hub: Arc<DiskTransferHub>,
     ) -> Arc<PartitionTransferHandle> {
         let driver = PartitionTransferDriver::new(partition, hub.clone());
+        let cl5 = driver.cl5_shared.clone();
+        let pacer = driver.pacer.clone();
         Arc::new(PartitionTransferHandle {
             partition,
             hub,
             driver: Mutex::new(driver),
-            pacing_active: AtomicBool::new(false),
+            receiver_io: Mutex::new(()),
+            cl5,
+            pacer,
             receiving: AtomicBool::new(false),
             has_store_pos: AtomicBool::new(false),
             local_store_pos: Mutex::new(StorePosition::NONE),
             log_truncation_floor: AtomicU64::new(0),
+            max_driver_lock_hold_ns: AtomicU64::new(0),
         })
+    }
+
+    fn lock_driver(&self) -> TimedDriverGuard<'_> {
+        let guard = self.driver.lock().unwrap_or_else(|e| e.into_inner());
+        TimedDriverGuard {
+            guard,
+            acquired_at: Instant::now(),
+            max_hold_ns: &self.max_driver_lock_hold_ns,
+        }
+    }
+
+    /// Maximum observed hold time in nanoseconds of the internal `driver` mutex.
+    pub fn max_driver_lock_hold_ns(&self) -> u64 {
+        self.max_driver_lock_hold_ns.load(Ordering::Relaxed)
+    }
+
+    /// Resets the observed maximum `driver` mutex hold-time watermark to zero.
+    pub fn reset_max_driver_lock_hold_ns(&self) {
+        self.max_driver_lock_hold_ns.store(0, Ordering::Relaxed);
     }
 
     /// Partition identifier owned by this handle.
@@ -1869,7 +2396,7 @@ impl PartitionTransferHandle {
     /// currently active on this partition.
     #[inline]
     pub fn is_pacing_active(&self) -> bool {
-        self.pacing_active.load(Ordering::Acquire)
+        self.pacer.is_active()
     }
 
     /// Lock-free check whether an incoming checkpoint transfer is currently
@@ -1946,15 +2473,14 @@ impl PartitionTransferHandle {
     /// [`PartitionTransferDriver`] and refreshes all lock-free fast-path
     /// atomics before returning.
     pub fn with_driver<R>(&self, f: impl FnOnce(&mut PartitionTransferDriver) -> R) -> R {
-        let mut drv = self.driver.lock().unwrap_or_else(|e| e.into_inner());
+        let mut drv = self.lock_driver();
+        drv.refresh_cl5_cache();
         let out = f(&mut drv);
         self.sync_atomics(&drv);
         out
     }
 
     fn sync_atomics(&self, drv: &PartitionTransferDriver) {
-        self.pacing_active
-            .store(drv.is_pacing_now(), Ordering::Release);
         let recv = drv.is_receiving();
         let mut pos = self
             .local_store_pos
@@ -1972,7 +2498,7 @@ impl PartitionTransferHandle {
     /// Resets transient pacing, outbound `StorePosition`, and log truncation
     /// floor state when this partition's replica stops or restarts.
     pub fn on_store_restart(&self, now_ns: Nanos) -> Option<PacingOutcome> {
-        let outcome = self.with_driver(|drv| drv.on_store_restart(now_ns));
+        let outcome = self.pacer.on_store_restart(now_ns);
         {
             let mut pos = self
                 .local_store_pos
@@ -1991,7 +2517,7 @@ impl PartitionTransferHandle {
         if !self.is_pacing_active() {
             return NowAdmission::Admitted;
         }
-        self.with_driver(|drv| drv.admit_command(now_ns, cmd_bytes))
+        self.pacer.admit_command(now_ns, cmd_bytes)
     }
 
     /// Notifies any active `Now` pacer of `new_view` (stops pacing immediately
@@ -2000,7 +2526,7 @@ impl PartitionTransferHandle {
         if !self.is_pacing_active() {
             return None;
         }
-        self.with_driver(|drv| drv.on_view_change(now_ns, new_view))
+        self.pacer.on_view_change(now_ns, new_view)
     }
 
     /// Polls stated-time and `transfer_pin_max` expiry on any active `Now` pacer.
@@ -2008,7 +2534,7 @@ impl PartitionTransferHandle {
         if !self.is_pacing_active() {
             return None;
         }
-        self.with_driver(|drv| drv.check_pacing_time(now_ns))
+        self.pacer.check_pacing_time(now_ns)
     }
 
     /// Feeds an inbound peer `PrepareOk` [`StorePosition`] into the partition's
@@ -2018,7 +2544,7 @@ impl PartitionTransferHandle {
         peer: u16,
         pos: &StorePosition,
     ) -> Result<Cl5Outcome, FormatError> {
-        self.with_driver(|drv| drv.on_peer_store_position(peer, pos))
+        self.cl5.observe_peer_fast(peer, pos)
     }
 
     /// Opens an outbound checkpoint transfer sender on `store` at `boundary`
@@ -2030,12 +2556,17 @@ impl PartitionTransferHandle {
         cfg: SenderConfig,
         round_tx_ns: Option<Nanos>,
     ) -> Result<TransferStreamOffer, TransferDriverError> {
-        let offer = self.with_driver(|drv| drv.open_sender(store, boundary, cfg, round_tx_ns))?;
+        let sender = prepare_transfer_sender(store, boundary, cfg, round_tx_ns)?;
+        let offer = {
+            let mut drv = self.lock_driver();
+            drv.register_prepared_sender(sender)
+        };
         self.set_log_truncation_floor(PartitionTransferDriver::log_truncation_floor(store));
         Ok(offer)
     }
 
-    /// Serves one bounded verified chunk from outbound `stream_id`.
+    /// Serves one bounded verified chunk from outbound `stream_id` without
+    /// holding the `driver` mutex across disk reads or block verification.
     pub fn serve_chunk(
         &self,
         stream_id: u64,
@@ -2043,7 +2574,22 @@ impl PartitionTransferHandle {
         max_len: usize,
         now_ns: Nanos,
     ) -> Result<ServeOutcome, TransferDriverError> {
-        self.with_driver(|drv| drv.serve_chunk(stream_id, offset, max_len, now_ns))
+        let checkout = {
+            let mut drv = self.lock_driver();
+            drv.checkout_sender_for_chunk(stream_id, offset, max_len, now_ns)?
+        };
+        match checkout {
+            SenderCheckout::Immediate(out) => Ok(out),
+            SenderCheckout::CheckedOut {
+                mut active,
+                permit,
+                requested,
+            } => {
+                let res = read_checked_out_sender_chunk(&mut active, offset, requested, now_ns);
+                let mut drv = self.lock_driver();
+                drv.checkin_sender_after_chunk(stream_id, active, permit, res)
+            }
+        }
     }
 
     /// Evaluates and propagates [`SweepHold`] updates for outbound `stream_id`
@@ -2073,43 +2619,163 @@ impl PartitionTransferHandle {
         removed
     }
 
-    /// Begins an incoming checkpoint transfer into `store`'s directory.
+    /// Begins an incoming checkpoint transfer into `store`'s directory without
+    /// holding the `driver` mutex across directory creation, sync, or progress
+    /// persistence.
     pub fn begin_receive(
         &self,
         store: &DiskStore,
         announced_total: u64,
-        cfg: ReceiverConfig,
+        mut cfg: ReceiverConfig,
     ) -> Result<TransferProgress, TransferDriverError> {
-        self.with_driver(|drv| drv.begin_receive(store, announced_total, cfg).cloned())
+        let _rx_guard = self.receiver_io.lock().unwrap_or_else(|e| e.into_inner());
+        let room = {
+            let mut drv = self.lock_driver();
+            if drv.is_receiving() {
+                return Err(TransferDriverError::ReceiverAlreadyActive);
+            }
+            drv.receiver = ReceiverSlot::InUse;
+            self.sync_atomics(&drv);
+            drv.hub.room_reservation().clone()
+        };
+        if cfg.pin_registry.is_none() {
+            cfg.pin_registry = Some(store.transfer_pins().clone());
+        }
+        let begin_res = TransferReceiver::begin(
+            store.dir().clone(),
+            store.settings().clone(),
+            announced_total,
+            cfg,
+            Some(room),
+        );
+        let mut drv = self.lock_driver();
+        match begin_res {
+            Ok(recv) => {
+                let progress = recv.progress().clone();
+                drv.receiver = ReceiverSlot::Idle(Box::new(recv));
+                self.sync_atomics(&drv);
+                Ok(progress)
+            }
+            Err(err) => {
+                drv.receiver = ReceiverSlot::None;
+                self.sync_atomics(&drv);
+                Err(TransferDriverError::Receiver(err))
+            }
+        }
     }
 
-    /// Feeds one framed chunk into the active checkpoint receiver.
+    /// Feeds one framed chunk into the active checkpoint receiver without
+    /// holding the `driver` mutex across staging writes, held-file scrubs, or
+    /// whole-run verification.
     pub fn accept_frame(
         &self,
         frame: &TransferChunkFrame,
         now_ns: Nanos,
     ) -> Result<ChunkOutcome, TransferDriverError> {
-        self.with_driver(|drv| drv.accept_frame(frame, now_ns))
+        if frame.partition != self.partition {
+            return Err(TransferDriverError::PartitionMismatch {
+                expected: self.partition,
+                got: frame.partition,
+            });
+        }
+        let _rx_guard = self.receiver_io.lock().unwrap_or_else(|e| e.into_inner());
+        let mut recv = {
+            let mut drv = self.lock_driver();
+            match std::mem::replace(&mut drv.receiver, ReceiverSlot::InUse) {
+                ReceiverSlot::Idle(recv) => recv,
+                other => {
+                    drv.receiver = other;
+                    return Err(TransferDriverError::NoActiveReceiver);
+                }
+            }
+        };
+        let res = write_receiver_chunk(&mut recv, frame.chunk.offset, &frame.chunk.data, now_ns);
+        let mut drv = self.lock_driver();
+        drv.receiver = ReceiverSlot::Idle(recv);
+        if let Err(ref err) = res
+            && matches!(
+                err,
+                ReceiverError::FileVerificationFailed { was_held: true, .. }
+            )
+        {
+            drv.rounds.mark_held_check_failed();
+        }
+        self.sync_atomics(&drv);
+        res.map_err(TransferDriverError::Receiver)
     }
 
     /// Installs the verified staged checkpoint into `store` and refreshes
-    /// `local_store_position` and `log_truncation_floor`.
+    /// `local_store_position` and `log_truncation_floor` without holding the
+    /// `driver` mutex across verification, file promotion, or recovery.
     pub fn install_received(
         &self,
         store: &mut DiskStore,
         clock: &dyn Clock,
         cleanup: InstallCleanup,
     ) -> Result<InstallOutcome, TransferDriverError> {
-        let outcome = self.with_driver(|drv| drv.install_received(store, clock, cleanup))?;
-        self.sync_store_position(store);
-        Ok(outcome)
+        let _rx_guard = self.receiver_io.lock().unwrap_or_else(|e| e.into_inner());
+        let mut recv = {
+            let mut drv = self.lock_driver();
+            match std::mem::replace(&mut drv.receiver, ReceiverSlot::InUse) {
+                ReceiverSlot::Idle(recv) => recv,
+                other => {
+                    drv.receiver = other;
+                    return Err(TransferDriverError::NoActiveReceiver);
+                }
+            }
+        };
+        let res = store.install_received(&mut recv, clock, cleanup);
+        match res {
+            Ok(outcome) => {
+                {
+                    let mut drv = self.lock_driver();
+                    drv.receiver = ReceiverSlot::None;
+                    self.sync_atomics(&drv);
+                }
+                let _ = self
+                    .cl5
+                    .record_local_seal_fast(outcome.boundary, outcome.seal_hash);
+                self.sync_store_position(store);
+                Ok(outcome)
+            }
+            Err(err) => {
+                let mut drv = self.lock_driver();
+                drv.receiver = ReceiverSlot::Idle(recv);
+                if matches!(
+                    err,
+                    ReceiverError::FileVerificationFailed { was_held: true, .. }
+                ) {
+                    drv.rounds.mark_held_check_failed();
+                }
+                self.sync_atomics(&drv);
+                Err(TransferDriverError::Receiver(err))
+            }
+        }
     }
 
-    /// Cancels any active incoming checkpoint transfer.
+    /// Cancels any active incoming checkpoint transfer without holding the
+    /// `driver` mutex across directory unlinking and syncs.
     pub fn cancel_receive(&self, store: &mut DiskStore) -> Result<bool, TransferDriverError> {
-        let cancelled = self.with_driver(|drv| drv.cancel_receive(store))?;
+        let _rx_guard = self.receiver_io.lock().unwrap_or_else(|e| e.into_inner());
+        let recv = {
+            let mut drv = self.lock_driver();
+            match std::mem::replace(&mut drv.receiver, ReceiverSlot::None) {
+                ReceiverSlot::Idle(recv) => {
+                    self.sync_atomics(&drv);
+                    recv
+                }
+                ReceiverSlot::None => return Ok(false),
+                ReceiverSlot::InUse => {
+                    drv.receiver = ReceiverSlot::InUse;
+                    return Err(TransferDriverError::NoActiveReceiver);
+                }
+            }
+        };
+        let res = recv.cancel();
+        store.refresh_incoming_pins();
         self.sync_store_position(store);
-        Ok(cancelled)
+        res?;
+        Ok(true)
     }
 
     /// Records a locally sealed `(boundary, seal_hash)` into the 64-seal ring.
@@ -2118,15 +2784,12 @@ impl PartitionTransferHandle {
         boundary: u64,
         seal_hash: [u8; SEAL_HASH_LEN],
     ) -> Vec<(u16, Cl5Outcome)> {
-        self.with_driver(|drv| drv.on_local_seal(boundary, seal_hash))
+        self.cl5.record_local_seal_fast(boundary, seal_hash)
     }
 
     /// Point-in-time CL5 64-seal peer history comparison summary.
     pub fn cl5_status(&self) -> Cl5Status {
-        self.driver
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .cl5_status()
+        self.cl5.status()
     }
 
     /// Starts [`TransferMode::Now`] pacing on this partition's primary for
@@ -2139,28 +2802,23 @@ impl PartitionTransferHandle {
         pin_max_ns: Nanos,
         burst_bytes: u64,
     ) {
-        self.with_driver(|drv| drv.start_now_pacing(plan, view, start_ns, pin_max_ns, burst_bytes));
+        self.pacer
+            .start(plan, view, start_ns, pin_max_ns, burst_bytes);
     }
 
     /// Completes any active [`TransferMode::Now`] pacer cleanly.
     pub fn finish_pacing(&self, now_ns: Nanos) -> Option<PacingOutcome> {
-        self.with_driver(|drv| drv.finish_pacing(now_ns))
+        self.pacer.finish_pacing(now_ns)
     }
 
     /// Cumulative commands refused with [`TRANSFER_PACED_DETAIL`].
     pub fn refused_transfer_paced(&self) -> u64 {
-        self.driver
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .refused_transfer_paced()
+        self.pacer.refused_transfer_paced()
     }
 
     /// Most recent terminal [`PacingOutcome`], if a `Now` window has ended.
     pub fn last_pacing_outcome(&self) -> Option<PacingOutcome> {
-        self.driver
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .last_pacing_outcome()
+        self.pacer.last_pacing_outcome()
     }
 }
 
@@ -2254,5 +2912,345 @@ mod tests {
         assert_eq!(combine_sweep_holds([&none, &a]), a);
         assert_eq!(combine_sweep_holds([&a, &a]), a);
         assert_eq!(combine_sweep_holds([&a, &b]), SweepHold::all());
+    }
+
+    struct SlowReadFile {
+        inner: Box<dyn zr_io::File>,
+        delay: std::time::Duration,
+        active_delay: Arc<AtomicBool>,
+    }
+
+    impl zr_io::File for SlowReadFile {
+        fn len(&self) -> std::io::Result<u64> {
+            self.inner.len()
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.active_delay.load(Ordering::Relaxed) {
+                std::thread::sleep(self.delay);
+            }
+            self.inner.read_at(offset, buf)
+        }
+        fn read_direct(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.active_delay.load(Ordering::Relaxed) {
+                std::thread::sleep(self.delay);
+            }
+            self.inner.read_direct(offset, buf)
+        }
+        fn write_at(&mut self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+            self.inner.write_at(offset, data)
+        }
+        fn sync(&mut self) -> std::io::Result<()> {
+            self.inner.sync()
+        }
+        fn set_len(&mut self, len: u64) -> std::io::Result<()> {
+            self.inner.set_len(len)
+        }
+        fn begin_write_sync(&mut self, offset: u64, buf: zr_io::IoBuf) -> std::io::Result<()> {
+            self.inner.begin_write_sync(offset, buf)
+        }
+        fn poll_write_sync(&mut self) -> Option<(zr_io::IoBuf, std::io::Result<()>)> {
+            self.inner.poll_write_sync()
+        }
+        fn write_unit(&self) -> usize {
+            self.inner.write_unit()
+        }
+    }
+
+    struct SlowReadDir {
+        inner: Arc<dyn zr_io::Dir>,
+        delay: std::time::Duration,
+        active_delay: Arc<AtomicBool>,
+    }
+
+    impl SlowReadDir {
+        fn wrap(
+            inner: Arc<dyn zr_io::Dir>,
+            delay: std::time::Duration,
+            active_delay: Arc<AtomicBool>,
+        ) -> Arc<dyn zr_io::Dir> {
+            Arc::new(SlowReadDir {
+                inner,
+                delay,
+                active_delay,
+            })
+        }
+    }
+
+    impl zr_io::Dir for SlowReadDir {
+        fn list(&self) -> std::io::Result<Vec<String>> {
+            self.inner.list()
+        }
+        fn exists(&self, name: &str) -> std::io::Result<bool> {
+            self.inner.exists(name)
+        }
+        fn open(&self, name: &str) -> std::io::Result<Box<dyn zr_io::File>> {
+            Ok(Box::new(SlowReadFile {
+                inner: self.inner.open(name)?,
+                delay: self.delay,
+                active_delay: self.active_delay.clone(),
+            }))
+        }
+        fn create(&self, name: &str) -> std::io::Result<Box<dyn zr_io::File>> {
+            Ok(Box::new(SlowReadFile {
+                inner: self.inner.create(name)?,
+                delay: self.delay,
+                active_delay: self.active_delay.clone(),
+            }))
+        }
+        fn remove(&self, name: &str) -> std::io::Result<()> {
+            self.inner.remove(name)
+        }
+        fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn rename_from_subdir(&self, subdir: &str, from: &str, to: &str) -> std::io::Result<()> {
+            self.inner.rename_from_subdir(subdir, from, to)
+        }
+        fn sync(&self) -> std::io::Result<()> {
+            self.inner.sync()
+        }
+        fn subdir(&self, name: &str) -> std::io::Result<Arc<dyn zr_io::Dir>> {
+            Ok(SlowReadDir::wrap(
+                self.inner.subdir(name)?,
+                self.delay,
+                self.active_delay.clone(),
+            ))
+        }
+        fn open_subdir(&self, name: &str) -> std::io::Result<Option<Arc<dyn zr_io::Dir>>> {
+            Ok(self
+                .inner
+                .open_subdir(name)?
+                .map(|d| SlowReadDir::wrap(d, self.delay, self.active_delay.clone())))
+        }
+        fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn zr_io::Pending> {
+            self.inner.begin_prepare(name, len)
+        }
+        fn lock(&self, name: &str) -> std::io::Result<Option<zr_io::DirLock>> {
+            self.inner.lock(name)
+        }
+        fn lock_anywhere(
+            &self,
+            name: &str,
+        ) -> std::io::Result<(Option<zr_io::DirLock>, Option<String>)> {
+            self.inner.lock_anywhere(name)
+        }
+        fn write_unit(&self) -> usize {
+            self.inner.write_unit()
+        }
+    }
+
+    #[test]
+    fn concurrent_chunk_serving_and_receiving_keep_prepare_ok_and_pacing_p99_within_microseconds() {
+        use std::time::Duration;
+        use zr_core::{Lsn, StateStore, TableId, TableSpec};
+        use zr_io::{SimClock, SimDisk};
+        use zr_state::DiskStoreConfig;
+        use zr_state::disk::settings_for_tables;
+        use zr_state::format::{Parity, Settings};
+
+        let tables = vec![TableSpec::records(TableId(1), "records").filter_bits(12)];
+        let settings = settings_for_tables(
+            &tables,
+            Settings {
+                block_size: 4096,
+                table_bytes: 32 * 1024,
+                snapshot_every: 500,
+                tier_ratio: 6,
+                piece_bytes: 16 * 4096,
+                parity: Parity::OneInSixteen,
+                rule_version: 1,
+                tables: Vec::new(),
+            },
+        );
+        let cfg = DiskStoreConfig {
+            settings,
+            stated_device_rate: Some(6_000_000_000),
+            cache_account_bytes: 128 << 20,
+            log_reserve_bytes: 0,
+            ..DiskStoreConfig::default()
+        };
+
+        let clock = Arc::new(SimClock::new(1_000_000_000));
+        let src_disk = SimDisk::new(3040, (*clock).clone());
+        let dst_disk = SimDisk::new(3041, (*clock).clone());
+        let active_delay = Arc::new(AtomicBool::new(false));
+        let read_delay = Duration::from_millis(2);
+        let src_dir = SlowReadDir::wrap(src_disk.dir("part"), read_delay, active_delay.clone());
+        let dst_dir = SlowReadDir::wrap(dst_disk.dir("part"), read_delay, active_delay.clone());
+
+        let mut src_store = DiskStore::open(
+            src_dir,
+            src_disk.dir("dev"),
+            &tables,
+            cfg.clone(),
+            clock.clone(),
+            1,
+        )
+        .unwrap();
+        let dst_store =
+            DiskStore::open(dst_dir, dst_disk.dir("dev"), &tables, cfg, clock.clone(), 2).unwrap();
+
+        for i in 1..=220u64 {
+            if let Some(w) = src_store.record(Lsn(i)) {
+                let key = format!("key-{i:05}");
+                let val = vec![b'v'; 512];
+                w.put(TableId(1), key.as_bytes(), &val);
+            }
+        }
+        let boundary = src_store.freeze_boundary(true, b"snap-304".to_vec());
+        while src_store.step().unwrap() {}
+        let _ = src_store.publish();
+
+        let src_hub = DiskTransferHub::with_ledger(
+            DeviceTransferConfig::default(),
+            Arc::new(DiskRoomLedger::new(1 << 30, 0)),
+        );
+        let dst_hub = DiskTransferHub::with_ledger(
+            DeviceTransferConfig::default(),
+            Arc::new(DiskRoomLedger::new(1 << 30, 0)),
+        );
+        let src_handle = PartitionTransferHandle::new(0, src_hub);
+        let dst_handle = PartitionTransferHandle::new(0, dst_hub.clone());
+
+        let offer = src_handle
+            .open_sender(
+                &src_store,
+                boundary,
+                SenderConfig {
+                    rate_bps: 0,
+                    ..SenderConfig::default()
+                },
+                None,
+            )
+            .unwrap();
+        src_handle.on_local_seal(boundary, offer.seal_hash);
+        src_handle.start_now_pacing(
+            PacingPlan {
+                paced_rate_bps: 100_000_000,
+                body_and_install_ns: 60_000_000_000,
+                tail_ns: 0,
+                total_duration_ns: 60_000_000_000,
+                pace_tail: false,
+                known_u_bps: None,
+            },
+            1,
+            clock.now(),
+            120_000_000_000,
+            64 << 20,
+        );
+        dst_handle
+            .begin_receive(
+                &dst_store,
+                offer.total,
+                dst_hub.default_receiver_config_for(&dst_store),
+            )
+            .unwrap();
+
+        // Arm the 2 ms per-read disk latency and reset driver lock hold watermarks.
+        active_delay.store(true, Ordering::Release);
+        src_handle.reset_max_driver_lock_hold_ns();
+        dst_handle.reset_max_driver_lock_hold_ns();
+
+        let running = Arc::new(AtomicBool::new(true));
+        let started_chunks = Arc::new(AtomicBool::new(false));
+        let bg_running = running.clone();
+        let bg_started = started_chunks.clone();
+        let bg_src = src_handle.clone();
+        let bg_dst = dst_handle.clone();
+        let bg_clock = clock.clone();
+
+        let worker = std::thread::spawn(move || {
+            let mut off = 0u64;
+            let mut served = 0usize;
+            while served < 20 {
+                let target_off = if off >= offer.total { 0 } else { off };
+                bg_started.store(true, Ordering::Release);
+                if let ServeOutcome::Chunk(frame, permit) = bg_src
+                    .serve_chunk(offer.stream_id, target_off, 8192, bg_clock.now())
+                    .unwrap()
+                {
+                    if off < offer.total {
+                        let _ = bg_dst.accept_frame(&frame, bg_clock.now()).unwrap();
+                        off = off.saturating_add(frame.chunk.data.len() as u64);
+                    }
+                    permit.release();
+                    served += 1;
+                }
+            }
+            bg_running.store(false, Ordering::Release);
+            served
+        });
+
+        while !started_chunks.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+
+        let peer_pos = StorePosition {
+            applied: 220,
+            runs_owed: 0,
+            sealed_boundary: boundary,
+            sealed_position: 220,
+            seal_hash: offer.seal_hash,
+            flags: StorePosition::FLAG_HAS_TABLES,
+        };
+        let mut peer_latencies_ns = Vec::with_capacity(4096);
+        let mut admit_latencies_ns = Vec::with_capacity(4096);
+
+        while running.load(Ordering::Acquire) {
+            let t0 = Instant::now();
+            let out = src_handle.on_peer_store_position(1, &peer_pos).unwrap();
+            let dt_peer = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            assert_eq!(out, Cl5Outcome::Match { boundary });
+            peer_latencies_ns.push(dt_peer);
+
+            let t1 = Instant::now();
+            let adm = src_handle.admit_command(clock.now(), 64);
+            let dt_admit = u64::try_from(t1.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            assert_eq!(adm, NowAdmission::Admitted);
+            admit_latencies_ns.push(dt_admit);
+
+            // Also hit `dst_handle.on_peer_store_position` while `accept_frame` writes & verifies.
+            let t2 = Instant::now();
+            let _ = dst_handle.on_peer_store_position(1, &peer_pos).unwrap();
+            let dt_dst_peer = u64::try_from(t2.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            peer_latencies_ns.push(dt_dst_peer);
+
+            std::thread::sleep(Duration::from_micros(25));
+        }
+
+        let served = worker.join().unwrap();
+        assert_eq!(served, 20);
+        assert!(
+            peer_latencies_ns.len() >= 100 && admit_latencies_ns.len() >= 50,
+            "insufficient samples collected: peer={}, admit={}",
+            peer_latencies_ns.len(),
+            admit_latencies_ns.len()
+        );
+
+        peer_latencies_ns.sort_unstable();
+        admit_latencies_ns.sort_unstable();
+        let p99_peer_ns = peer_latencies_ns[(peer_latencies_ns.len() * 99) / 100];
+        let p99_admit_ns = admit_latencies_ns[(admit_latencies_ns.len() * 99) / 100];
+        let src_hold_ns = src_handle.max_driver_lock_hold_ns();
+        let dst_hold_ns = dst_handle.max_driver_lock_hold_ns();
+
+        // Each chunk disk read slept >= 2,000,000 ns (2 ms). Neither p99 nor the maximum
+        // `driver` lock hold time may approach the multi-millisecond disk read duration.
+        assert!(
+            p99_peer_ns < 50_000,
+            "on_peer_store_position p99 {p99_peer_ns} ns exceeded 50 us ceiling"
+        );
+        assert!(
+            p99_admit_ns < 50_000,
+            "admit_command p99 {p99_admit_ns} ns exceeded 50 us ceiling"
+        );
+        assert!(
+            src_hold_ns < 500_000,
+            "sender max driver lock hold {src_hold_ns} ns overlapped 2 ms disk reads"
+        );
+        assert!(
+            dst_hold_ns < 500_000,
+            "receiver max driver lock hold {dst_hold_ns} ns overlapped 2 ms disk reads"
+        );
     }
 }
