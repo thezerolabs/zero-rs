@@ -2770,7 +2770,7 @@ fn seeded_vsr_fence_and_namespace_migration_under_network_and_disk_faults() {
 
     // 1. 3-replica VSR ClusterWorld enforcing `fence_read_only` / `unfence_read_only`
     //    under seeded network packet loss, duplication, and reordering (`NetFaults`).
-    for seed in [0x222_158_1u64, 0x222_158_2] {
+    for seed in [0x0222_1581_u64, 0x0222_1582] {
         let mut cluster_cfg = ClusterConfig::new(seed, 3);
         cluster_cfg.net = NetFaults {
             latency: (50_000, 1_500_000),
@@ -2924,7 +2924,7 @@ fn seeded_vsr_fence_and_namespace_migration_under_network_and_disk_faults() {
     //    migrations: at most one partition is ever `Active` and zero data is lost.
     let tables = partition_tables();
     let disk_cfg = sim_disk_config(&tables, 64 << 20, 100_000);
-    for seed in [0x222_158_3u64, 0x222_158_4] {
+    for seed in [0x0222_1583_u64, 0x0222_1584] {
         let clock = Arc::new(SimClock::new(0));
         let src_disk = SimDisk::new(seed, (*clock).clone());
         let dst_disk = SimDisk::new(seed ^ 0x7777, (*clock).clone());

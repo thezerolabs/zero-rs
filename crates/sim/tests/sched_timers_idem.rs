@@ -1721,7 +1721,7 @@ fn seeded_drr_timer_wheel_and_idempotency_fault_injection_sweeps() {
             fn send(&self, to: u16, version: u16, message: Bytes) -> bool {
                 let roll = self.net.rng.next_u64().unwrap();
                 // 5% packet drop, ~3% packet duplication.
-                if roll % 20 == 0 {
+                if roll.is_multiple_of(20) {
                     return true;
                 }
                 let dup = roll % 33 == 1;
@@ -1754,7 +1754,7 @@ fn seeded_drr_timer_wheel_and_idempotency_fault_injection_sweeps() {
 
         let net = Arc::new(FaultyGroupNet {
             nodes: Mutex::new((0..3).map(|_| LinkNode::Waiting(VecDeque::new())).collect()),
-            rng: SimRng::new(0x222_150_1),
+            rng: SimRng::new(0x0222_1501),
         });
         let group_seed = RoutingSeed::from_bytes([0x50; 16]);
         let drr_cfg = DrrConfig {
@@ -1865,7 +1865,7 @@ fn seeded_drr_timer_wheel_and_idempotency_fault_injection_sweeps() {
     // 2. #151: DiskTimerWheel under seeded write_fail / sync_fail / read_fail +
     //    uncheckpointed crashes — every timer fires strictly once.
     // -------------------------------------------------------------------------
-    for seed in [0x222_151_1u64, 0x222_151_2, 0x222_151_3] {
+    for seed in [0x0222_1511_u64, 0x0222_1512, 0x0222_1513] {
         let rng = SimRng::new(seed);
         let tables = vec![timer_table_spec(TIMER_TABLE_ID)];
         let cfg = sim_disk_config(&tables, 64 << 20, 100_000);
@@ -1925,7 +1925,7 @@ fn seeded_drr_timer_wheel_and_idempotency_fault_injection_sweeps() {
                 }
             }
             assert!(scheduled, "seed {seed}: timer {id} failed to schedule");
-            if (rng.next_u64().unwrap() % 29) == 0 {
+            if rng.next_u64().unwrap().is_multiple_of(29) {
                 drop(store);
                 drop(wheel);
                 disk.crash();
@@ -1955,7 +1955,7 @@ fn seeded_drr_timer_wheel_and_idempotency_fault_injection_sweeps() {
                 },
             ) {
                 Ok(rep) => {
-                    if (rng.next_u64().unwrap() % 7) == 0 {
+                    if rng.next_u64().unwrap().is_multiple_of(7) {
                         drop(store);
                         drop(wheel);
                         disk.crash();
@@ -1992,7 +1992,7 @@ fn seeded_drr_timer_wheel_and_idempotency_fault_injection_sweeps() {
     // 3. #152: EngineTtlIdem under seeded write_fail / sync_fail / read_fail +
     //    uncheckpointed crashes — zero lost acknowledgements or stale replies.
     // -------------------------------------------------------------------------
-    for seed in [0x222_152_1u64, 0x222_152_2, 0x222_152_3] {
+    for seed in [0x0222_1521_u64, 0x0222_1522, 0x0222_1523] {
         let rng = SimRng::new(seed);
         let tables = vec![idem_table_spec(IDEM_TABLE_ID)];
         let disk_cfg = sim_disk_config(&tables, 64 << 20, 100_000);
@@ -2085,7 +2085,7 @@ fn seeded_drr_timer_wheel_and_idempotency_fault_injection_sweeps() {
                 }
             }
             assert!(remembered, "seed {seed}: key {i} failed to remember");
-            if (rng.next_u64().unwrap() % 19) == 0 {
+            if rng.next_u64().unwrap().is_multiple_of(19) {
                 drop(idem);
                 disk.crash();
                 idem = reopen_idem();

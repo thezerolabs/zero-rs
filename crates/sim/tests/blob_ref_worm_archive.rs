@@ -1008,7 +1008,7 @@ fn seeded_blob_ref_and_worm_archive_disk_fault_and_crash_sweep() {
     use zr_io::Faults;
     use zr_wal::{ArchiveReplaySpec, restore_wal_dir_from_archive};
 
-    for seed in [0x222_155_1u64, 0x222_155_2] {
+    for seed in [0x0222_1551_u64, 0x0222_1552] {
         let rng = SimRng::new(seed);
         let clock = SimClock::new(0);
         let disk = SimDisk::new(seed, clock.clone());
@@ -1038,7 +1038,7 @@ fn seeded_blob_ref_and_worm_archive_disk_fault_and_crash_sweep() {
                     Ok(r) => break r,
                     Err(_) => {
                         blob_faults += 1;
-                        if (rng.next_u64().unwrap() % 3) == 0 {
+                        if rng.next_u64().unwrap().is_multiple_of(3) {
                             disk.crash();
                             disk.set_faults(faults.clone());
                             store = ContentAddressedBlobStore::open(disk.dir("faulty_blobs"));

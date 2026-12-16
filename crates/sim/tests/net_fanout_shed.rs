@@ -566,7 +566,7 @@ fn seeded_fanout_and_ingress_shedder_fault_injection_sweep() {
     let payload = r#"{"topic":"orders.book","seq":222,"bid":10125,"ask":10130}"#;
     let frame = SharedFrame::encode_ws_text(payload);
 
-    for seed in [0x222_153_1u64, 0x222_153_2, 0x222_153_3] {
+    for seed in [0x0222_1531_u64, 0x0222_1532, 0x0222_1533] {
         let rng = SimRng::new(seed);
         const N: usize = 1_000;
 
@@ -643,7 +643,7 @@ fn seeded_fanout_and_ingress_shedder_fault_injection_sweep() {
             if op < 7 {
                 if let Ok(permit) = shedder.admit_owned() {
                     assert!(shedder.gate().depth() <= CAP);
-                    if (rng.next_u64().unwrap() % 9) == 0 {
+                    if rng.next_u64().unwrap().is_multiple_of(9) {
                         // Simulate abrupt handler panic while holding permit.
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                             let _held = permit;
