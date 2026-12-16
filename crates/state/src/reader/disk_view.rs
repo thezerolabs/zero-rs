@@ -115,6 +115,10 @@ impl Dir for ExportAwareDir {
         self.primary.link_into(name, subdir, to)
     }
 
+    fn rename_from_subdir(&self, subdir: &str, from: &str, to: &str) -> io::Result<()> {
+        self.primary.rename_from_subdir(subdir, from, to)
+    }
+
     fn sync(&self) -> io::Result<()> {
         self.primary.sync()
     }

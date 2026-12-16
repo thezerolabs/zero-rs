@@ -3104,6 +3104,46 @@ impl Dir for SimDir {
         Ok(())
     }
 
+    fn rename_from_subdir(&self, subdir: &str, from: &str, to: &str) -> io::Result<()> {
+        check_name(subdir)?;
+        check_name(from)?;
+        check_name(to)?;
+        let sub_path = format!("{}/{}", self.path, subdir);
+        let mut d = self.disk.lock();
+        let _ = d.dir_at(&self.path)?;
+        if !d
+            .dirs
+            .get(&sub_path)
+            .is_some_and(|sub| sub.current.contains_key(from))
+        {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        d.stall();
+        if d.call_fails(&self.path, Call::Rename) {
+            return Err(injected(Call::Rename.name()));
+        }
+        let Some(id) = d.dirs.get_mut(&sub_path).and_then(|sub| {
+            let id = sub.current.remove(from)?;
+            sub.ops.push(DirOp::Remove(from.to_string()));
+            Some(id)
+        }) else {
+            return Err(io::ErrorKind::NotFound.into());
+        };
+        let dir = d.dir_at(&self.path)?;
+        let replaced = dir.current.insert(to.to_string(), id);
+        dir.ops.push(DirOp::Create(to.to_string(), id));
+        if let Some(f) = d.files.get_mut(&id) {
+            f.dir = Arc::from(self.path.as_str());
+        }
+        if let Some(old) = replaced.filter(|old| *old != id) {
+            d.unlinked(old);
+        }
+        if to.ends_with(".seg") {
+            d.renamed_in(&self.path, id);
+        }
+        Ok(())
+    }
+
     fn sync(&self) -> io::Result<()> {
         let mut d = self.disk.lock();
         d.stall();

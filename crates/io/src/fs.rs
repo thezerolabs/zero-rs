@@ -70,6 +70,21 @@ pub trait Dir: Send + Sync + 'static {
         ))
     }
 
+    /// Moves the file `from` out of `subdir`, a subdirectory of this
+    /// directory, into this directory as `to`, replacing any file already at
+    /// `to` atomically. Fails if `subdir` or `from` does not exist. The move
+    /// is durable only after both `subdir` and this directory are synced.
+    ///
+    /// The default fails with [`io::ErrorKind::Unsupported`], for a
+    /// directory that cannot move a file out of a subdirectory.
+    fn rename_from_subdir(&self, subdir: &str, from: &str, to: &str) -> io::Result<()> {
+        let _ = (subdir, from, to);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this directory cannot move a file out of a subdirectory",
+        ))
+    }
+
     /// Makes the changes to this directory so far durable: files created,
     /// removed, renamed, or linked into it, and subdirectories created in
     /// it.

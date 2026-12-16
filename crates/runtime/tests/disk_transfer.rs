@@ -354,6 +354,9 @@ impl Dir for CountingFaultDir {
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         self.inner.rename(from, to)
     }
+    fn rename_from_subdir(&self, subdir: &str, from: &str, to: &str) -> io::Result<()> {
+        self.inner.rename_from_subdir(subdir, from, to)
+    }
     fn sync(&self) -> io::Result<()> {
         self.inner.sync()
     }
@@ -585,8 +588,13 @@ fn multi_partition_shared_device_transfer_install_reopen_parity_and_log_floor() 
     assert_eq!(out1.boundary, offer1.boundary);
     assert_eq!(out1.small, b"p1-b1");
 
-    // Both room reservations released, FLAG_RECEIVING cleared, sender pins released.
-    assert_eq!(dst_ledger.available(), initial_avail);
+    // Both room reservations released while installed bytes remain accounted as consumed,
+    // FLAG_RECEIVING cleared, sender pins released.
+    assert_eq!(dst_ledger.total_reserved(), 0);
+    assert_eq!(
+        dst_ledger.available(),
+        initial_avail - offer0.total - offer1.total
+    );
     assert!(!d_drv0.is_receiving());
     assert_eq!(
         d_drv0.store_position_for_ack(&dst_p0).flags & StorePosition::FLAG_RECEIVING,
@@ -757,7 +765,8 @@ fn resumable_transfer_across_partial_chunks_and_source_switch() {
         assert!(stopped_offset >= half && stopped_offset < offer_a.total);
         // Simulate process restart: drop `drv_dst` without cancelling or installing.
     }
-    assert_eq!(dst_ledger.available(), GIB);
+    assert_eq!(dst_ledger.total_reserved(), 0);
+    assert_eq!(dst_ledger.available(), GIB - stopped_offset);
     drv_a.cancel_sender(offer_a.stream_id, &mut store_a);
 
     // Fresh driver resumes from `incoming/progress.note` and switches to Replica B!
@@ -768,7 +777,7 @@ fn resumable_transfer_across_partial_chunks_and_source_switch() {
         .expect("progress note must be resumable")
         .clone();
     assert_eq!(resumed_progress.next_offset, stopped_offset);
-    assert!(dst_ledger.available() < GIB);
+    assert_eq!(dst_ledger.available(), GIB - offer_a.total);
 
     let mut drv_b = PartitionTransferDriver::new(5, hub_b);
     let offer_b = drv_b
@@ -803,7 +812,8 @@ fn resumable_transfer_across_partial_chunks_and_source_switch() {
         .unwrap();
     assert_eq!(out.boundary, b2);
     assert_eq!(out.small, b"b2");
-    assert_eq!(dst_ledger.available(), GIB);
+    assert_eq!(dst_ledger.total_reserved(), 0);
+    assert_eq!(dst_ledger.available(), GIB - offer_b.total);
     drv_b.finish_sender(offer_b.stream_id, &mut store_b);
 
     drop(store_dst);

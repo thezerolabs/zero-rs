@@ -1315,6 +1315,23 @@ pub trait RoomReservation: Send + Sync + 'static {
     /// Free bytes currently unreserved (after subtracting fixed reserves and all
     /// active stream reservations).
     fn available(&self) -> u64;
+
+    /// Records `written_bytes` newly written to disk and `freed_bytes` unlinked
+    /// from disk while updating `stream_id`'s remaining reservation to
+    /// `reserved_bytes` in one atomic step.
+    ///
+    /// The default ignores the disk delta and delegates to
+    /// [`Self::set_reservation`].
+    fn update_usage_and_reservation(
+        &self,
+        stream_id: u64,
+        written_bytes: u64,
+        freed_bytes: u64,
+        reserved_bytes: u64,
+    ) -> Result<(), RoomError> {
+        let _ = (written_bytes, freed_bytes);
+        self.set_reservation(stream_id, reserved_bytes)
+    }
 }
 
 #[derive(Debug)]
@@ -1421,6 +1438,42 @@ impl RoomReservation for DiskRoomLedger {
             .saturating_sub(st.reserves_bytes)
             .saturating_sub(reserved)
     }
+
+    fn update_usage_and_reservation(
+        &self,
+        stream_id: u64,
+        written_bytes: u64,
+        freed_bytes: u64,
+        reserved_bytes: u64,
+    ) -> Result<(), RoomError> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let new_free = st
+            .free_bytes
+            .saturating_add(freed_bytes)
+            .saturating_sub(written_bytes);
+        let others: u64 = st
+            .by_stream
+            .iter()
+            .filter(|&(&id, _)| id != stream_id)
+            .map(|(_, &b)| b)
+            .fold(0u64, u64::saturating_add);
+        let available = new_free
+            .saturating_sub(st.reserves_bytes)
+            .saturating_sub(others);
+        st.free_bytes = new_free;
+        if reserved_bytes > available {
+            return Err(RoomError {
+                requested: reserved_bytes,
+                available,
+            });
+        }
+        if reserved_bytes == 0 {
+            st.by_stream.remove(&stream_id);
+        } else {
+            st.by_stream.insert(stream_id, reserved_bytes);
+        }
+        Ok(())
+    }
 }
 
 struct ActiveRoomLease {
@@ -1430,9 +1483,13 @@ struct ActiveRoomLease {
 }
 
 impl ActiveRoomLease {
-    fn acquire(hook: Arc<dyn RoomReservation>, bytes: u64) -> Result<ActiveRoomLease, RoomError> {
+    fn acquire_with_freed(
+        hook: Arc<dyn RoomReservation>,
+        freed_bytes: u64,
+        bytes: u64,
+    ) -> Result<ActiveRoomLease, RoomError> {
         let stream_id = hook.alloc_stream_id();
-        hook.set_reservation(stream_id, bytes)?;
+        hook.update_usage_and_reservation(stream_id, 0, freed_bytes, bytes)?;
         Ok(ActiveRoomLease {
             hook,
             stream_id,
@@ -1440,13 +1497,47 @@ impl ActiveRoomLease {
         })
     }
 
+    fn acquire(hook: Arc<dyn RoomReservation>, bytes: u64) -> Result<ActiveRoomLease, RoomError> {
+        Self::acquire_with_freed(hook, 0, bytes)
+    }
+
     fn adjust(&mut self, bytes: u64) -> Result<(), RoomError> {
-        self.hook.set_reservation(self.stream_id, bytes)?;
-        self.reserved = bytes;
+        self.update(0, 0, bytes)
+    }
+
+    fn update(
+        &mut self,
+        written_bytes: u64,
+        freed_bytes: u64,
+        reserved_bytes: u64,
+    ) -> Result<(), RoomError> {
+        self.hook.update_usage_and_reservation(
+            self.stream_id,
+            written_bytes,
+            freed_bytes,
+            reserved_bytes,
+        )?;
+        self.reserved = reserved_bytes;
         Ok(())
     }
 
-    fn release(&mut self) {
+    fn record_freed(&mut self, freed_bytes: u64) {
+        if freed_bytes > 0 {
+            let _ = self.hook.update_usage_and_reservation(
+                self.stream_id,
+                0,
+                freed_bytes,
+                self.reserved,
+            );
+        }
+    }
+
+    fn finish_with_freed(&mut self, freed_bytes: u64) {
+        if freed_bytes > 0 {
+            let _ = self
+                .hook
+                .update_usage_and_reservation(self.stream_id, 0, freed_bytes, 0);
+        }
         self.hook.release(self.stream_id);
         self.reserved = 0;
     }
@@ -3881,6 +3972,7 @@ fn parse_zrss_header_len(header: &[u8]) -> Result<(u64, u64), String> {
 pub struct TransferReceiver {
     live_dir: Arc<dyn Dir>,
     incoming: Arc<dyn Dir>,
+    can_rename_from_incoming: bool,
     configured: Settings,
     cfg: ReceiverConfig,
     progress: TransferProgress,
@@ -3942,7 +4034,7 @@ impl TransferReceiver {
         } else {
             announced_total
         };
-        let room_lease = match room {
+        let mut room_lease = match room {
             Some(hook) => Some(
                 ActiveRoomLease::acquire(hook, initial_reserve)
                     .map_err(ReceiverError::InsufficientDiskRoom)?,
@@ -3952,15 +4044,21 @@ impl TransferReceiver {
 
         let incoming = live_dir.subdir(INCOMING_SUBDIR).map_err(classify_init_io)?;
         live_dir.sync().map_err(classify_init_io)?;
+        let can_rename_from_incoming = probe_rename_from_incoming(&*live_dir);
 
         // Clean prior staging metadata and `.part` / `.tmp` files while keeping any
         // completed `.run` files from an earlier round so the new seal can reuse matches.
         let mut removed_any = false;
+        let mut freed_bytes = 0u64;
         for name in incoming.list().map_err(classify_init_io)? {
             let is_completed_run = FileId::parse_file_name(&name).is_some();
             if !is_completed_run {
+                let len = stream_file_len_or_zero(&*incoming, &name);
                 match incoming.remove(&name) {
-                    Ok(()) => removed_any = true,
+                    Ok(()) => {
+                        removed_any = true;
+                        freed_bytes = freed_bytes.saturating_add(len);
+                    }
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => return Err(classify_init_io(e)),
                 }
@@ -3968,6 +4066,9 @@ impl TransferReceiver {
         }
         if removed_any {
             incoming.sync().map_err(classify_init_io)?;
+        }
+        if let Some(ref mut lease) = room_lease {
+            lease.record_freed(freed_bytes);
         }
 
         let progress = TransferProgress {
@@ -3978,6 +4079,7 @@ impl TransferReceiver {
         let mut recv = TransferReceiver {
             live_dir,
             incoming,
+            can_rename_from_incoming,
             configured,
             cfg,
             progress,
@@ -4027,6 +4129,8 @@ impl TransferReceiver {
         let mut intent: Option<Intent> = None;
         let mut layout: Option<StreamLayout> = None;
         let mut dirty = false;
+        let mut freed_on_resume = 0u64;
+        let can_rename_from_incoming = probe_rename_from_incoming(&*live_dir);
 
         if progress.seal_verified {
             match read_bounded(
@@ -4069,8 +4173,10 @@ impl TransferReceiver {
                 }
             }
         } else if progress.seal_received > 0 {
-            let clamped = reconcile_part_file(&*incoming, SEAL_PART_NAME, progress.seal_received)
-                .map_err(classify_init_io)?;
+            let (clamped, freed) =
+                reconcile_part_file(&*incoming, SEAL_PART_NAME, progress.seal_received)
+                    .map_err(classify_init_io)?;
+            freed_on_resume = freed_on_resume.saturating_add(freed);
             if clamped != progress.seal_received {
                 progress.seal_received = clamped;
                 if clamped < FILE_HEADER as u64 {
@@ -4083,14 +4189,27 @@ impl TransferReceiver {
 
         if let Some(ref s) = seal {
             if progress.intent_verified {
-                match read_bounded(
+                let raw_intent = read_bounded(
                     &*incoming,
                     INTENT_STAGED_NAME,
                     MAX_CHECKPOINT_FILE_BYTES,
                     cfg.reads,
                 )
                 .ok()
-                .and_then(|raw| {
+                .or_else(|| {
+                    if progress.installing {
+                        read_bounded(
+                            &*live_dir,
+                            &intent_file_name(s.boundary),
+                            MAX_CHECKPOINT_FILE_BYTES,
+                            cfg.reads,
+                        )
+                        .ok()
+                    } else {
+                        None
+                    }
+                });
+                match raw_intent.and_then(|raw| {
                     let (pos, payload) = listing::read_file(&raw).ok()?;
                     let int = Intent::decode(payload).ok()?;
                     (raw.len() as u64 == progress.intent_len
@@ -4126,9 +4245,10 @@ impl TransferReceiver {
                     }
                 }
             } else if progress.intent_received > 0 {
-                let clamped =
+                let (clamped, freed) =
                     reconcile_part_file(&*incoming, INTENT_PART_NAME, progress.intent_received)
                         .map_err(classify_init_io)?;
+                freed_on_resume = freed_on_resume.saturating_add(freed);
                 if clamped != progress.intent_received {
                     progress.intent_received = clamped;
                     if clamped < FILE_HEADER as u64 {
@@ -4157,15 +4277,20 @@ impl TransferReceiver {
                             progress.partial = None;
                             dirty = true;
                         } else {
-                            let _ = incoming.remove(&p.id.file_name());
+                            let bad_name = p.id.file_name();
+                            let bad_len = stream_file_len_or_zero(&*incoming, &bad_name);
+                            if incoming.remove(&bad_name).is_ok() {
+                                freed_on_resume = freed_on_resume.saturating_add(bad_len);
+                            }
                             incoming.sync().map_err(classify_init_io)?;
                             progress.partial = None;
                             progress.next_offset = seg.offset;
                             dirty = true;
                         }
                     } else {
-                        let clamped = reconcile_part_file(&*incoming, &pname, p.received)
+                        let (clamped, freed) = reconcile_part_file(&*incoming, &pname, p.received)
                             .map_err(classify_init_io)?;
+                        freed_on_resume = freed_on_resume.saturating_add(freed);
                         if clamped == 0 {
                             progress.partial = None;
                             progress.next_offset = seg.offset;
@@ -4205,22 +4330,16 @@ impl TransferReceiver {
             }
         }
 
-        let need_bytes = compute_remaining_unheld_bytes(&progress, seal.as_ref());
-        let reserve_bytes = if !progress.seal_verified && cfg.allow_seal_probe_before_reserve {
-            let target = if progress.seal_len > 0 {
-                progress.seal_len
-            } else {
-                cfg.effective_seal_probe_bytes()
-            };
-            target
-                .saturating_sub(progress.seal_received)
-                .min(need_bytes)
-        } else {
-            need_bytes
-        };
+        let reserve_bytes = compute_required_reservation(
+            &progress,
+            seal.as_ref(),
+            can_rename_from_incoming,
+            cfg.allow_seal_probe_before_reserve,
+            cfg.effective_seal_probe_bytes(),
+        );
         let room_lease = match room {
             Some(hook) => Some(
-                ActiveRoomLease::acquire(hook, reserve_bytes)
+                ActiveRoomLease::acquire_with_freed(hook, freed_on_resume, reserve_bytes)
                     .map_err(ReceiverError::InsufficientDiskRoom)?,
             ),
             None => None,
@@ -4230,6 +4349,7 @@ impl TransferReceiver {
         let mut recv = TransferReceiver {
             live_dir,
             incoming,
+            can_rename_from_incoming,
             configured,
             cfg,
             progress,
@@ -4405,34 +4525,97 @@ impl TransferReceiver {
     }
 
     fn append_part(&mut self, name: &str, at: u64, slice: &[u8]) -> Result<(), ReceiverError> {
+        let mut freed = 0u64;
         if at == 0 {
             if self.handle_io(self.incoming.exists(name))? {
+                freed = stream_file_len_or_zero(&*self.incoming, name);
                 self.handle_io(self.incoming.remove(name))?;
             }
-            let mut f = self.handle_io(self.incoming.create(name))?;
-            self.handle_io(f.write_at(0, slice))?;
-            self.handle_io(f.sync())?;
+            let mut f = match self.handle_io(self.incoming.create(name)) {
+                Ok(f) => f,
+                Err(err) => {
+                    if let Some(ref mut lease) = self.room_lease {
+                        lease.record_freed(freed);
+                    }
+                    return Err(err);
+                }
+            };
+            let res = self
+                .handle_io(f.write_at(0, slice))
+                .and_then(|()| self.handle_io(f.sync()));
             drop(f);
-            self.handle_io(self.incoming.sync())?;
+            if let Err(err) = res {
+                if matches!(err, ReceiverError::StorageFull(_)) {
+                    let _ = self.incoming.remove(name);
+                    let _ = self.incoming.sync();
+                }
+                if let Some(ref mut lease) = self.room_lease {
+                    lease.record_freed(freed);
+                }
+                return Err(err);
+            }
+            if let Err(err) = self.handle_io(self.incoming.sync()) {
+                if matches!(err, ReceiverError::StorageFull(_)) {
+                    let _ = self.incoming.remove(name);
+                    let _ = self.incoming.sync();
+                }
+                if let Some(ref mut lease) = self.room_lease {
+                    lease.record_freed(freed);
+                }
+                return Err(err);
+            }
         } else {
             let mut f = self.handle_io(self.incoming.open(name))?;
-            self.handle_io(f.write_at(at, slice))?;
-            self.handle_io(f.sync())?;
+            let res = self
+                .handle_io(f.write_at(at, slice))
+                .and_then(|()| self.handle_io(f.sync()));
             drop(f);
+            if let Err(err) = res {
+                if matches!(err, ReceiverError::StorageFull(_))
+                    && let Ok(mut pf) = self.incoming.open(name)
+                {
+                    let _ = pf.set_len(at);
+                    let _ = pf.sync();
+                }
+                return Err(err);
+            }
+        }
+        let written = slice.len() as u64;
+        if let Some(ref mut lease) = self.room_lease {
+            let next_res = lease.reserved.saturating_add(freed).saturating_sub(written);
+            let _ = lease.update(written, freed, next_res);
         }
         Ok(())
+    }
+
+    fn required_reservation_for(&self, progress: &TransferProgress) -> u64 {
+        compute_required_reservation(
+            progress,
+            self.seal.as_ref(),
+            self.can_rename_from_incoming,
+            self.cfg.allow_seal_probe_before_reserve,
+            self.cfg.effective_seal_probe_bytes(),
+        )
     }
 
     fn adjust_room_to_remaining(
         &mut self,
         progress: &TransferProgress,
     ) -> Result<(), ReceiverError> {
+        self.adjust_room_with_freed(0, progress)
+    }
+
+    fn adjust_room_with_freed(
+        &mut self,
+        freed_bytes: u64,
+        progress: &TransferProgress,
+    ) -> Result<(), ReceiverError> {
+        let req = self.required_reservation_for(progress);
         let Some(ref mut lease) = self.room_lease else {
             return Ok(());
         };
-        let rem = compute_remaining_unheld_bytes(progress, self.seal.as_ref());
         lease
-            .adjust(rem)
+            .update(0, freed_bytes, req)
             .map_err(ReceiverError::InsufficientDiskRoom)
     }
 
@@ -4534,6 +4717,7 @@ impl TransferReceiver {
             && !self.handle_io(self.incoming.exists(SEAL_PART_NAME))?
             && self.handle_io(self.incoming.exists(SEAL_STAGED_NAME))?;
 
+        let prev_reserved_before_write = self.room_lease.as_ref().map(|l| l.reserved);
         let (take, new_recv) = if already_staged {
             let sf = self.handle_io(self.incoming.open(SEAL_STAGED_NAME))?;
             let slen = self.handle_io(sf.len())?;
@@ -4583,6 +4767,11 @@ impl TransferReceiver {
                                 let mut pf = self.handle_io(self.incoming.open(SEAL_PART_NAME))?;
                                 self.handle_io(pf.set_len(already))?;
                                 self.handle_io(pf.sync())?;
+                            }
+                            if let Some(prev) = prev_reserved_before_write
+                                && let Some(ref mut lease) = self.room_lease
+                            {
+                                let _ = lease.update(0, take as u64, prev);
                             }
                             return Err(ReceiverError::InsufficientDiskRoom(err));
                         }
@@ -4635,10 +4824,11 @@ impl TransferReceiver {
                 seal.settings
                     .compare_allowing_added_tables(&self.configured)
             }) {
-                let _ = self.incoming.remove(source_name);
+                let freed = stream_file_len_or_zero(&*self.incoming, source_name);
+                let removed = self.incoming.remove(source_name).is_ok();
                 let _ = self.incoming.sync();
                 if let Some(ref mut lease) = self.room_lease {
-                    lease.release();
+                    lease.finish_with_freed(if removed { freed } else { 0 });
                 }
                 return Err(ReceiverError::SettingsMismatch(err));
             }
@@ -4688,12 +4878,21 @@ impl TransferReceiver {
             self.seal = Some(seal);
             if let Err(err) = self.adjust_room_to_remaining(&next) {
                 self.seal = None;
-                if !already_staged
-                    && already > 0
-                    && let Ok(mut pf) = self.incoming.open(SEAL_PART_NAME)
-                {
-                    let _ = pf.set_len(already);
-                    let _ = pf.sync();
+                if !already_staged {
+                    if already == 0 {
+                        if self.incoming.exists(SEAL_PART_NAME).unwrap_or(false) {
+                            let _ = self.incoming.remove(SEAL_PART_NAME);
+                            let _ = self.incoming.sync();
+                        }
+                    } else if let Ok(mut pf) = self.incoming.open(SEAL_PART_NAME) {
+                        let _ = pf.set_len(already);
+                        let _ = pf.sync();
+                    }
+                    if let Some(prev) = prev_reserved_before_write
+                        && let Some(ref mut lease) = self.room_lease
+                    {
+                        let _ = lease.update(0, take as u64, prev);
+                    }
                 }
                 return Err(err);
             }
@@ -4715,7 +4914,8 @@ impl TransferReceiver {
             next.seal_received = new_recv;
             next.next_offset = new_recv;
             next.bytes_received = next.bytes_received.saturating_add(take as u64);
-            self.commit_progress(next)?;
+            self.commit_progress(next.clone())?;
+            self.adjust_room_to_remaining(&next)?;
         }
 
         Ok(take)
@@ -4728,10 +4928,16 @@ impl TransferReceiver {
         next: TransferProgress,
     ) -> Result<(), ReceiverError> {
         let existing_names = self.handle_io(self.incoming.list())?;
+        let mut freed_orphans = 0u64;
         for name in existing_names {
             if FileId::parse_file_name(&name).is_some() && !wanted_names.contains(&name) {
+                let len = stream_file_len_or_zero(&*self.incoming, &name);
                 self.handle_io(self.incoming.remove(&name))?;
+                freed_orphans = freed_orphans.saturating_add(len);
             }
+        }
+        if let Some(ref mut lease) = self.room_lease {
+            lease.record_freed(freed_orphans);
         }
         if !already_staged {
             self.handle_io(self.incoming.rename(SEAL_PART_NAME, SEAL_STAGED_NAME))?;
@@ -4747,17 +4953,21 @@ impl TransferReceiver {
         next.seal_verified = false;
         next.next_offset = 0;
         next.bad_files_rejected = next.bad_files_rejected.saturating_add(1);
-        self.commit_progress(next)?;
+        self.commit_progress(next.clone())?;
         let mut removed = false;
+        let mut freed = 0u64;
         for name in [SEAL_PART_NAME, SEAL_STAGED_NAME] {
             if self.handle_io(self.incoming.exists(name))? {
+                let len = stream_file_len_or_zero(&*self.incoming, name);
                 self.handle_io(self.incoming.remove(name))?;
+                freed = freed.saturating_add(len);
                 removed = true;
             }
         }
         if removed {
             self.handle_io(self.incoming.sync())?;
         }
+        let _ = self.adjust_room_with_freed(freed, &next);
         Err(ReceiverError::UntrustedCheckpoint {
             what: "seal",
             retry_offset: 0,
@@ -4890,7 +5100,8 @@ impl TransferReceiver {
             next.intent_received = new_recv;
             next.next_offset = seal_len.saturating_add(new_recv);
             next.bytes_received = next.bytes_received.saturating_add(take as u64);
-            self.commit_progress(next)?;
+            self.commit_progress(next.clone())?;
+            self.adjust_room_to_remaining(&next)?;
             Ok((take, 0))
         }
     }
@@ -4903,17 +5114,21 @@ impl TransferReceiver {
         next.intent_verified = false;
         next.next_offset = retry_offset;
         next.bad_files_rejected = next.bad_files_rejected.saturating_add(1);
-        self.commit_progress(next)?;
+        self.commit_progress(next.clone())?;
         let mut removed = false;
+        let mut freed = 0u64;
         for name in [INTENT_PART_NAME, INTENT_STAGED_NAME] {
             if self.handle_io(self.incoming.exists(name))? {
+                let len = stream_file_len_or_zero(&*self.incoming, name);
                 self.handle_io(self.incoming.remove(name))?;
+                freed = freed.saturating_add(len);
                 removed = true;
             }
         }
         if removed {
             self.handle_io(self.incoming.sync())?;
         }
+        let _ = self.adjust_room_with_freed(freed, &next);
         Err(ReceiverError::UntrustedCheckpoint {
             what: "intent",
             retry_offset,
@@ -4984,11 +5199,14 @@ impl TransferReceiver {
                 next.partial = None;
                 next.next_offset = seg_offset;
                 next.bad_files_rejected = next.bad_files_rejected.saturating_add(1);
-                self.commit_progress(next)?;
+                self.commit_progress(next.clone())?;
+                let mut freed = 0u64;
                 if self.handle_io(self.incoming.exists(&final_name))? {
+                    freed = stream_file_len_or_zero(&*self.incoming, &final_name);
                     self.handle_io(self.incoming.remove(&final_name))?;
                     self.handle_io(self.incoming.sync())?;
                 }
+                let _ = self.adjust_room_with_freed(freed, &next);
                 return Err(ReceiverError::FileVerificationFailed {
                     file: sf.id,
                     was_held: false,
@@ -5017,7 +5235,8 @@ impl TransferReceiver {
             });
             next.next_offset = seg_offset.saturating_add(new_file_off);
             next.bytes_received = next.bytes_received.saturating_add(take as u64);
-            self.commit_progress(next)?;
+            self.commit_progress(next.clone())?;
+            self.adjust_room_to_remaining(&next)?;
             Ok((take, 0))
         }
     }
@@ -5148,11 +5367,13 @@ impl TransferReceiver {
                         next.next_offset = seg.offset;
                         next.bad_files_rejected = next.bad_files_rejected.saturating_add(1);
                         self.commit_progress(next.clone())?;
+                        let mut freed = 0u64;
                         if self.handle_io(self.incoming.exists(&rname))? {
+                            freed = stream_file_len_or_zero(&*self.incoming, &rname);
                             self.handle_io(self.incoming.remove(&rname))?;
                             self.handle_io(self.incoming.sync())?;
                         }
-                        self.adjust_room_to_remaining(&next)?;
+                        self.adjust_room_with_freed(freed, &next)?;
                         return Err(ReceiverError::FileVerificationFailed {
                             file: sf.id,
                             was_held: false,
@@ -5176,29 +5397,34 @@ impl TransferReceiver {
         // 3. Promote every staged run file not already verified in `live_dir` during Step 1.
         let mut files_reused = 0usize;
         let mut files_promoted = 0usize;
+        let mut renamed_runs_from_incoming = false;
+        let mut freed_bytes = 0u64;
         for sf in &seal.files {
             if verified_in_live.contains(&sf.id) {
                 files_reused += 1;
                 continue;
             }
             let name = sf.id.file_name();
-            self.promote_staged_run(&name, sf.len)?;
+            if self.promote_staged_run(&name, sf.len, &mut freed_bytes)? {
+                renamed_runs_from_incoming = true;
+            }
             files_promoted += 1;
         }
         if files_promoted > 0 {
             self.handle_io(self.live_dir.sync())?;
+            if renamed_runs_from_incoming {
+                self.handle_io(self.incoming.sync())?;
+            }
         }
 
-        // 4. Write the companion intent atomically with read-back.
-        let _ = checkpoint::write_intent(&*self.live_dir, &intent, self.cfg.reads)
-            .map_err(|e| self.handle_cp_err(e))?;
+        // 4. Promote or write the companion intent atomically with read-back.
+        self.promote_or_write_intent(&intent, &mut freed_bytes)?;
 
         // Test hook right before the atomic commit point (saving the seal).
         self.handle_io(before_seal())?;
 
-        // 5. COMMIT POINT: write and read back the checkpoint seal atomically.
-        let (seal_name, seal_hash) = checkpoint::write_seal(&*self.live_dir, &seal, self.cfg.reads)
-            .map_err(|e| self.handle_cp_err(e))?;
+        // 5. COMMIT POINT: promote or write and read back the checkpoint seal atomically.
+        let (seal_name, seal_hash) = self.promote_or_write_seal(&seal, &mut freed_bytes)?;
 
         // 6. Clean up `incoming/` staging files and progress note.
         let inc_names = self.handle_io(self.incoming.list())?;
@@ -5232,7 +5458,9 @@ impl TransferReceiver {
                 let old_intent =
                     parse_intent_file_name(name).is_some_and(|b| !keep_boundaries.contains(&b));
                 if (old_seal || old_intent) && self.handle_io(self.live_dir.exists(name))? {
+                    let len = stream_file_len_or_zero(&*self.live_dir, name);
                     self.handle_io(self.live_dir.remove(name))?;
+                    freed_bytes = freed_bytes.saturating_add(len);
                     removed_cp = true;
                 }
             }
@@ -5244,7 +5472,9 @@ impl TransferReceiver {
                     && !keep_runs.contains(&id)
                     && self.handle_io(self.live_dir.exists(name))?
                 {
+                    let len = stream_file_len_or_zero(&*self.live_dir, name);
                     self.handle_io(self.live_dir.remove(name))?;
+                    freed_bytes = freed_bytes.saturating_add(len);
                     removed_runs.push(id);
                 }
             }
@@ -5254,9 +5484,9 @@ impl TransferReceiver {
             }
         }
 
-        // 8. Release reservation and receiver pin lease.
+        // 8. Credit any superseded/replaced bytes and release reservation and pin lease.
         if let Some(ref mut lease) = self.room_lease {
-            lease.release();
+            lease.finish_with_freed(freed_bytes);
         }
         if let Some(lid) = self.pin_lease.take()
             && let Some(ref reg) = self.cfg.pin_registry
@@ -5285,11 +5515,30 @@ impl TransferReceiver {
         })
     }
 
-    /// Streams a verified run file from `incoming/<name>` into
-    /// `live_dir/<name>.xfer.tmp` in bounded 1 MiB chunks, syncs it, reads it
-    /// back to confirm byte equality, and atomically renames
-    /// `<name>.xfer.tmp` -> `<name>`.
-    fn promote_staged_run(&mut self, name: &str, expected_len: u64) -> Result<(), ReceiverError> {
+    /// Moves a verified run file from `incoming/<name>` into `live_dir/<name>`
+    /// via [`Dir::rename_from_subdir`] when supported, falling back to streaming
+    /// `live_dir/<name>.xfer.tmp` in bounded 1 MiB chunks with read-back check,
+    /// rename, sync, and immediate staged unlink when cross-directory rename is
+    /// unsupported.
+    fn promote_staged_run(
+        &mut self,
+        name: &str,
+        expected_len: u64,
+        freed_bytes: &mut u64,
+    ) -> Result<bool, ReceiverError> {
+        let replaced = stream_file_len_or_zero(&*self.live_dir, name);
+        match self
+            .live_dir
+            .rename_from_subdir(INCOMING_SUBDIR, name, name)
+        {
+            Ok(()) => {
+                *freed_bytes = freed_bytes.saturating_add(replaced);
+                return Ok(true);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
+            Err(e) => return self.handle_io(Err(e)),
+        }
+
         let temp = format!("{name}{PROMOTE_TEMP_SUFFIX}");
         if self.handle_io(self.live_dir.exists(&temp))? {
             self.handle_io(self.live_dir.remove(&temp))?;
@@ -5352,7 +5601,96 @@ impl TransferReceiver {
         drop(src);
 
         self.handle_io(self.live_dir.rename(&temp, name))?;
+        self.handle_io(self.live_dir.sync())?;
+        if self.handle_io(self.incoming.exists(name))? {
+            self.handle_io(self.incoming.remove(name))?;
+            self.handle_io(self.incoming.sync())?;
+        }
+        *freed_bytes = freed_bytes.saturating_add(replaced);
+        Ok(false)
+    }
+
+    fn promote_or_write_intent(
+        &mut self,
+        intent: &Intent,
+        freed_bytes: &mut u64,
+    ) -> Result<(), ReceiverError> {
+        let target = intent_file_name(intent.boundary);
+        if self.handle_io(self.incoming.exists(INTENT_STAGED_NAME))? {
+            let replaced = stream_file_len_or_zero(&*self.live_dir, &target);
+            match self
+                .live_dir
+                .rename_from_subdir(INCOMING_SUBDIR, INTENT_STAGED_NAME, &target)
+            {
+                Ok(()) => {
+                    self.handle_io(self.live_dir.sync())?;
+                    self.handle_io(self.incoming.sync())?;
+                    let loaded =
+                        checkpoint::read_intent(&*self.live_dir, intent.boundary, self.cfg.reads)
+                            .map_err(|e| self.handle_cp_err(e))?;
+                    if loaded != *intent {
+                        return Err(self.handle_cp_err(CheckpointError::ReadBack {
+                            name: target,
+                            reason: "promoted intent payload differs from verified intent".into(),
+                        }));
+                    }
+                    *freed_bytes = freed_bytes.saturating_add(replaced);
+                    return Ok(());
+                }
+                Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
+                Err(e) => return self.handle_io(Err(e)),
+            }
+        } else if self.handle_io(self.live_dir.exists(&target))?
+            && let Ok(loaded) =
+                checkpoint::read_intent(&*self.live_dir, intent.boundary, self.cfg.reads)
+            && loaded == *intent
+        {
+            return Ok(());
+        }
+        let replaced = stream_file_len_or_zero(&*self.live_dir, &target);
+        let _ = checkpoint::write_intent(&*self.live_dir, intent, self.cfg.reads)
+            .map_err(|e| self.handle_cp_err(e))?;
+        *freed_bytes = freed_bytes.saturating_add(replaced);
         Ok(())
+    }
+
+    fn promote_or_write_seal(
+        &mut self,
+        seal: &Seal,
+        freed_bytes: &mut u64,
+    ) -> Result<(String, [u8; SEAL_HASH_LEN]), ReceiverError> {
+        let target = seal_file_name(seal.boundary);
+        if self.handle_io(self.incoming.exists(SEAL_STAGED_NAME))? {
+            let replaced = stream_file_len_or_zero(&*self.live_dir, &target);
+            match self
+                .live_dir
+                .rename_from_subdir(INCOMING_SUBDIR, SEAL_STAGED_NAME, &target)
+            {
+                Ok(()) => {
+                    self.handle_io(self.live_dir.sync())?;
+                    self.handle_io(self.incoming.sync())?;
+                    let (loaded, hash) =
+                        checkpoint::read_seal(&*self.live_dir, seal.boundary, self.cfg.reads)
+                            .map_err(|e| self.handle_cp_err(e))?;
+                    if loaded != *seal || hash != self.progress.seal_hash {
+                        return Err(self.handle_cp_err(CheckpointError::ReadBack {
+                            name: target,
+                            reason: "promoted seal payload or hash differs from verified seal"
+                                .into(),
+                        }));
+                    }
+                    *freed_bytes = freed_bytes.saturating_add(replaced);
+                    return Ok((target, hash));
+                }
+                Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
+                Err(e) => return self.handle_io(Err(e)),
+            }
+        }
+        let replaced = stream_file_len_or_zero(&*self.live_dir, &target);
+        let out = checkpoint::write_seal(&*self.live_dir, seal, self.cfg.reads)
+            .map_err(|e| self.handle_cp_err(e))?;
+        *freed_bytes = freed_bytes.saturating_add(replaced);
+        Ok(out)
     }
 
     /// Cancels the transfer, removes all staged files and the progress note from
@@ -5363,9 +5701,14 @@ impl TransferReceiver {
         self.check_not_halted()?;
         let names = self.handle_io(self.incoming.list())?;
         let mut removed = false;
+        let mut freed_bytes = 0u64;
         for name in names {
+            let len = stream_file_len_or_zero(&*self.incoming, &name);
             match self.incoming.remove(&name) {
-                Ok(()) => removed = true,
+                Ok(()) => {
+                    removed = true;
+                    freed_bytes = freed_bytes.saturating_add(len);
+                }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return self.handle_io(Err(e)),
             }
@@ -5392,7 +5735,7 @@ impl TransferReceiver {
             self.handle_io(self.live_dir.sync())?;
         }
         if let Some(ref mut lease) = self.room_lease {
-            lease.release();
+            lease.finish_with_freed(freed_bytes);
         }
         if let Some(lid) = self.pin_lease.take()
             && let Some(ref reg) = self.cfg.pin_registry
@@ -5423,9 +5766,40 @@ fn classify_init_io(err: io::Error) -> ReceiverError {
     }
 }
 
-fn reconcile_part_file(dir: &dyn Dir, name: &str, expected: u64) -> io::Result<u64> {
+fn probe_rename_from_incoming(live_dir: &dyn Dir) -> bool {
+    !matches!(
+        live_dir.rename_from_subdir(INCOMING_SUBDIR, ".zr-probe-absent", ".zr-probe-absent"),
+        Err(ref e) if e.kind() == io::ErrorKind::Unsupported
+    )
+}
+
+fn is_accounted_transfer_file(name: &str) -> bool {
+    name == SEAL_PART_NAME
+        || name == SEAL_STAGED_NAME
+        || name == INTENT_PART_NAME
+        || name == INTENT_STAGED_NAME
+        || FileId::parse_file_name(name).is_some()
+        || name
+            .strip_suffix(".part")
+            .and_then(FileId::parse_file_name)
+            .is_some()
+        || parse_seal_file_name(name).is_some()
+        || parse_intent_file_name(name).is_some()
+}
+
+fn stream_file_len_or_zero(dir: &dyn Dir, name: &str) -> u64 {
+    if !is_accounted_transfer_file(name) {
+        return 0;
+    }
+    if !dir.exists(name).unwrap_or(false) {
+        return 0;
+    }
+    dir.open(name).and_then(|f| f.len()).unwrap_or(0)
+}
+
+fn reconcile_part_file(dir: &dyn Dir, name: &str, expected: u64) -> io::Result<(u64, u64)> {
     if !dir.exists(name)? {
-        return Ok(0);
+        return Ok((0, 0));
     }
     let mut file = dir.open(name)?;
     let len = file.len()?;
@@ -5433,13 +5807,14 @@ fn reconcile_part_file(dir: &dyn Dir, name: &str, expected: u64) -> io::Result<u
         drop(file);
         dir.remove(name)?;
         dir.sync()?;
-        return Ok(0);
+        return Ok((0, len));
     }
     if len > expected {
         file.set_len(expected)?;
         file.sync()?;
+        return Ok((expected, len - expected));
     }
-    Ok(expected)
+    Ok((expected, 0))
 }
 
 fn compute_next_run_offset(layout: &StreamLayout, progress: &TransferProgress) -> (u64, u64) {
@@ -5471,6 +5846,61 @@ fn compute_next_run_offset_from(
         return (seg.offset, skipped);
     }
     (layout.total, skipped)
+}
+
+fn compute_required_reservation(
+    progress: &TransferProgress,
+    seal: Option<&Seal>,
+    can_rename_from_incoming: bool,
+    allow_seal_probe_before_reserve: bool,
+    effective_seal_probe_bytes: u64,
+) -> u64 {
+    let remaining_receive = compute_remaining_unheld_bytes(progress, seal);
+    if !progress.seal_verified && allow_seal_probe_before_reserve {
+        let target = if progress.seal_len > 0 {
+            progress.seal_len
+        } else {
+            effective_seal_probe_bytes
+        };
+        return target
+            .saturating_sub(progress.seal_received)
+            .min(remaining_receive);
+    }
+    if can_rename_from_incoming {
+        return remaining_receive;
+    }
+    let install_copy_budget = compute_install_copy_budget(progress, seal);
+    remaining_receive.saturating_add(install_copy_budget)
+}
+
+fn compute_install_copy_budget(progress: &TransferProgress, seal: Option<&Seal>) -> u64 {
+    let Some(seal) = seal else {
+        return 0;
+    };
+    let runs_sum: u64 = seal
+        .files
+        .iter()
+        .map(|f| f.len)
+        .fold(0u64, u64::saturating_add);
+    let intent_len = if progress.intent_len > 0 {
+        progress.intent_len
+    } else {
+        progress
+            .announced_total
+            .saturating_sub(progress.seal_len)
+            .saturating_sub(runs_sum)
+    };
+    let meta_copy_bytes = progress.seal_len.saturating_add(intent_len);
+    let max_copy_run = seal
+        .files
+        .iter()
+        .filter(|sf| {
+            progress.staged_files.contains(&sf.id) || !progress.held_files.contains(&sf.id)
+        })
+        .map(|sf| sf.len)
+        .max()
+        .unwrap_or(0);
+    max_copy_run.max(meta_copy_bytes)
 }
 
 fn compute_remaining_unheld_bytes(progress: &TransferProgress, seal: Option<&Seal>) -> u64 {
