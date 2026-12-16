@@ -69,6 +69,7 @@
 - `RuntimeConfig::max_state_memory_bytes` (`Builder::max_state_memory_bytes`, `RuntimeConfig::estimated_state_memory_bytes`) now validates summed per-partition table, operand-ring, range-deletion, parked-command, overlay, residency, reader-view, and `disk_state` standby-memtable reservations plus node-wide loader buffers and `BlockCache` memory at the start of `Builder::start`, failing with `RuntimeError::Config` before opening storage or any partition when exceeded, and `docs/STATE_STORE.md` now lists only real configuration fields (`zero-rs-runtime`, D-041-P2B3-14).
 - `TtlIdempotencyStore` now persists hot RAM-ring entries to the underlying `StateStore` immediately at record time (`idem_ram:`, keeping the ring as a hot read cache and cleaning up `idem_ram:` on spillover, expiry, or namespace purge) and reloads both `idem_exp:` spillover and `idem_ram:` ring entries in `recover`, while `NamespacePartition::new` (with `NamespacePartition::into_store`) and `EngineTtlIdem::new` automatically recover persisted idempotency entries and Bloom counts on reopen (`zero-rs-state`, `zero-rs-engine`, `zero-rs-runtime`, `zero-rs-sim`, D-041-P2B3-15).
 - `NamespacePartition::delete_data` and `import_namespace_snapshot` now record durable post-seal deletion tombstones (`encode_ns_data_tombstone_key`, cleared by `put_data` and reclaimed by `drop_namespace` and `DroppedNamespaces`), and `export_namespace_snapshot` now applies both data deletion tombstones over `sealed_runs` and `PrefixMemTable` deletions over `index_table` so keys deleted after sealing never resurrect on export or subsequent target-sealed migrations (`zero-rs-state`, `zero-rs-runtime`, D-041-P2B3-16).
+- `NamespacePartition` now tracks exported snapshot origins and the `wal_tail` truncation floor (`NamespacePartition::wal_tail_truncated_lsn`), and `cutover_namespace_migration` refuses with `PartitionMigrationError::WalTailGap` before freezing or importing whenever `source` restarted since exporting `snapshot` or called `truncate_wal_tail_up_to` past `snapshot.header.cutover_lsn` (`zero-rs-runtime`, D-041-P2B3-17).
 
 #### Breaking API changes
 
@@ -100,6 +101,7 @@
   - `zero-rs-runtime::ObserverCatchUpDriver::delivered_through` and `zero-rs-runtime::ObserverCatchUpDriver::is_catching_up` are no longer `const fn`.
   - `zero-rs-runtime::ObserverDrainStats` gained `delivered_through_by_partition`, `resync_events`, and `skipped_records`, and no longer implements `Copy`.
   - `zero-rs-runtime::ObserverStepOutcome` gained `Resynced` and `SkippedRecord`, and gained `partition` on `zero-rs-runtime::ObserverStepOutcome::Delivered`, `zero-rs-runtime::ObserverStepOutcome::LagEntered` and `zero-rs-runtime::ObserverStepOutcome::CaughtUpBatch`.
+  - `zero-rs-runtime::PartitionMigrationError` gained `WalTailGap`.
   - `zero-rs-runtime::RuntimeConfig` gained `storage_watermark`, `erase_deadline`, `observer_pin_bytes`, and `max_state_memory_bytes`.
 - **`zero-rs-wal`:**
   - `zero-rs-wal::SuperblockState` gained `read_only_fence`.
