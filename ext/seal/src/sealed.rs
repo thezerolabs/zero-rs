@@ -435,6 +435,28 @@ impl<A: App, N: NonceSource> App for Sealed<A, N> {
         }
     }
 
+    fn has_sealed_facts(&self) -> bool {
+        true
+    }
+
+    fn open_fact_bytes(
+        &self,
+        bytes: &[u8],
+        ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Vec<u8>>, CodecError> {
+        match envelope::open_with_context(&self.keys, AadContext::Fact(*ctx), bytes)? {
+            DecodeOutcome::Value(plain) => {
+                if self.inner.has_sealed_facts() {
+                    self.inner.open_fact_bytes(&plain, ctx)
+                } else {
+                    Ok(DecodeOutcome::Value(plain))
+                }
+            }
+            DecodeOutcome::Erased { by } => Ok(DecodeOutcome::Erased { by }),
+            _ => Err(CodecError::new("unsupported decode outcome")),
+        }
+    }
+
     fn encode_reply(&self, reply: &Self::Reply, ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
         let sealed = self.sealing_v2(AadContext::Reply(*ctx), out, |out| {
             self.inner.encode_reply(reply, ctx, out);

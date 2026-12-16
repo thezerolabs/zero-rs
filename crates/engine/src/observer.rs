@@ -21,8 +21,8 @@ use bytes::Bytes;
 use zr_base::{HlcTimestamp, NamespaceId, spsc};
 use zr_core::record::RecordView;
 use zr_core::{
-    CodecError, KeyRange, LogError, LogReader, Lsn, PartitionId, Position, StateVersion,
-    StoreError, TableId,
+    App, CodecCtx, CodecError, DecodeOutcome, KeyRange, LogError, LogReader, Lsn, PartitionId,
+    Position, StateVersion, StoreError, TableId,
 };
 use zr_wal::{
     CausalEnvelope, ENVELOPE_SCHEMA_VER, EnvelopeDecodeError, decode_enveloped_record,
@@ -192,6 +192,18 @@ pub enum ObserverEvent {
 pub trait WalObserver: Send + Sync {
     /// Handles a committed delta or lag notification.
     fn on_event(&self, event: ObserverEvent);
+
+    /// Fast-path overflow check invoked before constructing or decrypting a
+    /// [`CommittedDelta`] on the partition thread.
+    ///
+    /// When the observer is a full or lag-latched bounded ring (such as
+    /// [`BoundedObserverTap`]), it records the dropped `(partition, cursor)`
+    /// immediately and returns `true` so the partition thread skips all fact
+    /// vector allocation and decryption work for dropped records. Defaults to
+    /// `false`.
+    fn try_drop_if_full(&self, _partition: PartitionId, _cursor: u64) -> bool {
+        false
+    }
 }
 
 /// Snapshot of counters and lag status for a [`BoundedObserverTap`] or
@@ -481,6 +493,33 @@ impl WalObserver for BoundedObserverTap {
             }
             ObserverEvent::ResyncRequired { .. } => {}
         }
+    }
+
+    fn try_drop_if_full(&self, partition: PartitionId, cursor: u64) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let ring_full = inner.ring.len() >= inner.capacity;
+        let already_lagged = inner
+            .partitions
+            .get(&partition)
+            .is_some_and(|st| st.missed_from_cursor.is_some());
+        if !already_lagged && !ring_full {
+            return false;
+        }
+        let newly_lagged = {
+            let st = inner.partitions.entry(partition).or_default();
+            st.latest_cursor = st.latest_cursor.max(cursor);
+            if st.missed_from_cursor.is_none() {
+                st.missed_from_cursor = Some(cursor);
+                true
+            } else {
+                false
+            }
+        };
+        if newly_lagged {
+            inner.lagged_queue.push_back(partition);
+        }
+        inner.dropped = inner.dropped.saturating_add(1);
+        true
     }
 }
 
@@ -818,6 +857,63 @@ impl PayloadDecryptor for NoopDecryptor {
         ciphertext: &[u8],
     ) -> Result<Vec<u8>, String> {
         Ok(ciphertext.to_vec())
+    }
+}
+
+/// Internal adapter invoking [`App::open_fact_bytes`] so applications wrapped
+/// in `zero-rs-seal::Sealed` emit plaintext observer deltas on both live and
+/// catch-up paths without introducing an upward dependency on `zero-rs-seal`.
+#[doc(hidden)]
+pub struct AppFactDecryptor<A: App> {
+    app: Arc<A>,
+    partition: PartitionId,
+}
+
+impl<A: App> AppFactDecryptor<A> {
+    /// Creates a fact decryptor backed by `app` for `partition`.
+    pub fn new(app: Arc<A>, partition: PartitionId) -> AppFactDecryptor<A> {
+        AppFactDecryptor { app, partition }
+    }
+}
+
+impl<A: App> PayloadDecryptor for AppFactDecryptor<A> {
+    fn decrypt(
+        &self,
+        cursor: u64,
+        namespace_id: NamespaceId,
+        key: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        match self.decrypt_outcome(cursor, namespace_id, key, ciphertext)? {
+            DecryptOutcome::Plaintext(plain) => Ok(plain),
+            DecryptOutcome::Erased => Err("fact was cryptographically erased".to_string()),
+        }
+    }
+
+    fn decrypt_outcome(
+        &self,
+        cursor: u64,
+        _namespace_id: NamespaceId,
+        key: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<DecryptOutcome, String> {
+        if ciphertext.starts_with(b"ZRE1") {
+            return Ok(DecryptOutcome::Erased);
+        }
+        let ctx = CodecCtx::new(
+            self.partition,
+            key,
+            Position {
+                partition: self.partition,
+                lsn: Lsn(cursor),
+            },
+        );
+        match self.app.open_fact_bytes(ciphertext, &ctx) {
+            Ok(DecodeOutcome::Value(plain)) => Ok(DecryptOutcome::Plaintext(plain)),
+            Ok(DecodeOutcome::Erased { .. }) => Ok(DecryptOutcome::Erased),
+            Ok(_) => Err("unsupported decode outcome".to_string()),
+            Err(err) => Err(err.to_string()),
+        }
     }
 }
 
@@ -1171,6 +1267,19 @@ pub(crate) fn is_observable_record_view(view: &RecordView<'_>) -> bool {
         && view.key.is_empty()
         && view.reply.is_empty()
         && view.fact_count() == 0)
+}
+
+#[inline]
+pub(crate) fn is_observable_record_bytes(raw_record: &[u8], pre_enveloped: bool) -> bool {
+    let inner = if !pre_enveloped && has_envelope_magic(raw_record) {
+        match decode_enveloped_record(raw_record) {
+            Ok((_, rest)) => rest,
+            Err(_) => return false,
+        }
+    } else {
+        raw_record
+    };
+    RecordView::parse(inner).is_ok_and(|view| is_observable_record_view(&view))
 }
 
 fn concat_fact_bytes(facts: &[Bytes]) -> Bytes {

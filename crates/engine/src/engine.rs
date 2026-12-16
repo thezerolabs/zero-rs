@@ -34,8 +34,8 @@ use crate::gather::Gather;
 use crate::idem::Place as IdemPlace;
 use crate::load::{HINT, LoadJob, Residency, Shape};
 use crate::observer::{
-    CausalCommand, CommandMeta, EnvelopeHistory, ObserverEvent, PayloadDecryptor, WalObserver,
-    build_committed_delta,
+    AppFactDecryptor, CausalCommand, CommandMeta, EnvelopeHistory, ObserverEvent, PayloadDecryptor,
+    WalObserver, build_committed_delta, is_observable_record_bytes,
 };
 use crate::park::{NONE, Park, Request};
 use crate::part::{Breach, Breaches, Core, Stamps, TimerOp, Writing};
@@ -1596,6 +1596,10 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         let soft = cfg.max_batch_bytes.min(hard / 2).max(1);
         let gather = Gather::new(log.shares_full_flushes());
         let now = core.at;
+        let default_observer_decryptor = core.app.has_sealed_facts().then(|| {
+            Arc::new(AppFactDecryptor::new(core.app.clone(), cfg.partition))
+                as Arc<dyn PayloadDecryptor>
+        });
         // The engine starts with an empty table at the head, from the
         // tables at the head: R is its first position.
         let tables = (!core.app.tables().is_empty()).then(|| {
@@ -1637,7 +1641,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             pushes: 0,
             commits: VecDeque::new(),
             observer: None,
-            observer_decryptor: None,
+            observer_decryptor: default_observer_decryptor,
             observer_default_namespace: NamespaceId::DEFAULT,
             observer_node_id: None,
             observer_building: Vec::new(),
@@ -1718,11 +1722,22 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// Installs or clears the [`PayloadDecryptor`] applied to live committed
     /// deltas before delivering them to [`Self::observer`], keeping live and
     /// caught-up deltas identical on encrypted logs.
+    ///
+    /// Passing `None` when [`App::has_sealed_facts`] is `true` restores the
+    /// application's built-in [`App::open_fact_bytes`] decryptor so `Sealed`
+    /// applications continue emitting plaintext observer deltas.
     pub fn set_observer_decryptor(&mut self, decryptor: Option<Arc<dyn PayloadDecryptor>>) {
         if decryptor.is_some() && self.is_stopped() {
             return;
         }
-        self.observer_decryptor = decryptor;
+        self.observer_decryptor = decryptor.or_else(|| {
+            self.core.app.has_sealed_facts().then(|| {
+                Arc::new(AppFactDecryptor::new(
+                    self.core.app.clone(),
+                    self.cfg.partition,
+                )) as Arc<dyn PayloadDecryptor>
+            })
+        });
     }
 
     /// Returns the currently installed live [`PayloadDecryptor`], if any.
@@ -5666,8 +5681,17 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                 .front()
                 .is_some_and(|p| p.lsn <= self.durable)
             {
-                if let Some(pending) = self.observer_pending.pop_front()
-                    && let Ok(Some(delta)) = build_committed_delta(
+                if let Some(pending) = self.observer_pending.pop_front() {
+                    if !is_observable_record_bytes(
+                        &pending.record_bytes,
+                        pending.envelope.is_some(),
+                    ) {
+                        continue;
+                    }
+                    if observer.try_drop_if_full(partition, pending.lsn.0) {
+                        continue;
+                    }
+                    if let Ok(Some(delta)) = build_committed_delta(
                         pending.lsn,
                         partition,
                         default_ns,
@@ -5675,9 +5699,9 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
                         pending.record_bytes,
                         pending.envelope,
                         decryptor,
-                    )
-                {
-                    observer.on_event(ObserverEvent::Delta(delta));
+                    ) {
+                        observer.on_event(ObserverEvent::Delta(delta));
+                    }
                 }
             }
         }

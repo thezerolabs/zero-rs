@@ -470,7 +470,7 @@ Source root: `crates/core/src/lib.rs` (181 public items).
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
 | `Admit` | enum | non_exhaustive | `#[non_exhaustive]` enum (3 variants) |
-| `App` | trait | — | trait (8 required, 19 default) |
+| `App` | trait | — | trait (8 required, 21 default) |
 | `ApplyCtx` | struct | non_exhaustive | `#[non_exhaustive]` struct (6 pub fields) |
 | `BlobPin` | enum | frozen | fixed enum (3 variants) |
 | `BlobRef` | struct | frozen | fixed value struct (2 pub fields) |
@@ -712,7 +712,7 @@ Source root: `crates/engine/src/lib.rs` (72 public items).
 | `SystemApplied` | struct | frozen | fixed value struct (4 pub fields) |
 | `SystemTable` | struct | opaque | opaque struct (private fields) |
 | `ViewFollower` | struct | opaque | opaque struct (private fields) |
-| `WalObserver` | trait | — | trait (1 required, 0 default) |
+| `WalObserver` | trait | — | trait (1 required, 1 default) |
 | `WantOutcome` | enum | frozen | fixed enum (3 variants) |
 | `Wanted` | struct | opaque | opaque struct (private fields) |
 | `catch_up_all` | fn | — | function |

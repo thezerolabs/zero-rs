@@ -214,6 +214,28 @@ pub trait App: Send + Sync + Sized + 'static {
         bytes: &[u8],
         ctx: &CodecCtx<'_>,
     ) -> Result<DecodeOutcome<Self::Fact>, CodecError>;
+
+    /// Whether [`App::encode_fact`] seals stored fact bytes (for example when
+    /// wrapped in `zero-rs-seal::Sealed`), requiring [`App::open_fact_bytes`]
+    /// to recover plaintext fact bytes for WAL observers.
+    fn has_sealed_facts(&self) -> bool {
+        false
+    }
+
+    /// Opens a stored fact slice read from the log at `ctx` into the
+    /// application's plaintext encoded fact bytes for WAL observers.
+    ///
+    /// By default, facts in the log are already in plaintext (`bytes.to_vec()`).
+    /// Encryption wrappers such as `zero-rs-seal::Sealed` override this to
+    /// authenticate and decrypt `bytes` into the wrapped application's
+    /// plaintext encoded fact bytes (or [`DecodeOutcome::Erased`]).
+    fn open_fact_bytes(
+        &self,
+        bytes: &[u8],
+        _ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Vec<u8>>, CodecError> {
+        Ok(DecodeOutcome::Value(bytes.to_vec()))
+    }
     /// Encodes a reply for the log at `ctx`, which keeps it so that a repeated
     /// command gets the same reply. Server mode sends clients what
     /// [`App::encode_client_reply`] writes, which by default is the same.
