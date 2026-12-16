@@ -16,7 +16,7 @@ use zr_cluster::{
     DeltaSyncSession, PeerWireCaps, RollingUpgradeState, Versions,
 };
 use zr_core::{Log, Lsn, Nanos, Records, RefusalCode};
-use zr_io::{SimClock, SimDisk};
+use zr_io::{Faults, SimClock, SimDisk};
 use zr_wal::{
     CausalEnvelope, DELTA_WIRE_VER_CURRENT, DELTA_WIRE_VER_MIN, DELTA_WIRE_VER_PREV, DeltaBatch,
     DeltaCursor, DeltaRecord, DeltaScopeFilter, DeltaWireError, LastWriteWinsCompactor,
@@ -140,8 +140,6 @@ fn run_72h_offline_chaos_sync(seed: u64) -> ChaosRunDigest {
     cluster_cfg.versions = |_| Versions::RELEASED;
     let mut cluster = ClusterWorld::new(cluster_cfg);
     cluster.settle(SETTLE).unwrap();
-    let committed_vsr = commit_vsr_batches(&mut cluster, 6);
-    assert!(committed_vsr.0 >= 6);
 
     let hub_upgrade = RollingUpgradeState::new(
         0,
@@ -320,19 +318,11 @@ fn run_72h_offline_chaos_sync(seed: u64) -> ChaosRunDigest {
         .unwrap();
     assert_eq!(replayed_count, total_edge_ops);
 
-    // 3. Build Hub's N VSR DeltaSyncSession (serving all key scopes of ns_primary)
-    //    and generate 1,200 Hub mutations over the same 72 simulated hours.
-    let hub_cfg = DeltaSyncConfig::from_rolling_upgrade(
-        hub_id,
-        &hub_upgrade,
-        DeltaScopeFilter::namespace(ns_primary),
-    )
-    .with_compactor(Arc::new(LastWriteWinsCompactor::new()))
-    .with_max_batch_records(32)
-    .with_max_in_flight(3)
-    .with_retry_interval_us(150_000);
-    let mut hub_session = DeltaSyncSession::with_clock(hub_cfg, hub_clock);
-
+    // 3. Generate 1,200 Hub mutations over the same 72 simulated hours,
+    //    replicate and commit every single one through the 3-node VSR
+    //    `ClusterWorld`, and then populate Hub's `DeltaSyncSession` by reading
+    //    the durable committed batch files directly off a VSR backup replica!
+    let mut hub_writer_clock = hub_clock.clone();
     let mut expected_hub_synced_hw: Option<DeltaCursor> = None;
     let mut max_hub_synced_hlc = HlcTimestamp::ZERO;
     let mut expected_hub_tombstoned_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
@@ -343,6 +333,8 @@ fn run_72h_offline_chaos_sync(seed: u64) -> ChaosRunDigest {
     let mut hub_cold = 0u64;
     let mut hub_iso = 0u64;
     let mut hub_other_ns = 0u64;
+    let mut hub_vsr_batch = Records::new();
+    let mut hub_encode_buf = Vec::with_capacity(256);
 
     for seq in 1..=total_hub_ops {
         let wall_us = base_us + seq * hub_step_us;
@@ -398,7 +390,16 @@ fn run_72h_offline_chaos_sync(seed: u64) -> ChaosRunDigest {
             (ns_primary, scope_synced, key, payload, is_tombstone)
         };
 
-        let rec = hub_session.emit_local_mutation(ns, ks, key, payload, tombstone, idem, wall_us);
+        let hlc_ts = hub_writer_clock.tick(wall_us);
+        let base_cursor = (seq > 1).then_some(seq - 1);
+        let rec = DeltaRecord {
+            envelope: CausalEnvelope::new(ns, hlc_ts, hub_id, seq, idem, base_cursor),
+            key_scope: ks,
+            key,
+            payload,
+            tombstone,
+            wire_ver: DELTA_WIRE_VER_CURRENT,
+        };
         if ns == ns_primary && ks == scope_synced {
             ground_truth.apply(&rec);
             hub_oracle.apply(&rec);
@@ -407,12 +408,66 @@ fn run_72h_offline_chaos_sync(seed: u64) -> ChaosRunDigest {
                 max_hub_synced_hlc = rec.hlc_ts();
             }
         }
+        hub_encode_buf.clear();
+        encode_wal_delta_record(&rec, &mut hub_encode_buf).unwrap();
+        hub_vsr_batch.push(&hub_encode_buf);
+        if hub_vsr_batch.len() >= 30 || seq == total_hub_ops {
+            until(&mut cluster, 5_000 * MS, |w| w.primary().is_some());
+            let primary = cluster.primary().expect("VSR primary");
+            let last = cluster
+                .write_records(primary, &hub_vsr_batch)
+                .expect("commit hub delta batch to VSR cluster");
+            cluster.advance(MS);
+            until(&mut cluster, 5_000 * MS, |w| {
+                (0..3).all(|node| w.replica(node).is_some_and(|r| r.commit() >= last))
+            });
+            hub_vsr_batch.clear();
+        }
     }
     assert_eq!(hub_hot, 600);
     assert_eq!(hub_cold, 200);
     assert_eq!(hub_iso, 200);
     assert_eq!(hub_other_ns, 200);
     assert_eq!(expected_hub_tombstoned_keys.len(), 2);
+
+    // Read all 1,200 VSR-replicated Hub records off a VSR backup replica's
+    // durable `CLUSTER_LOG_DIR` batch files into `hub_session`!
+    let hub_cfg = DeltaSyncConfig::from_rolling_upgrade(
+        hub_id,
+        &hub_upgrade,
+        DeltaScopeFilter::namespace(ns_primary),
+    )
+    .with_compactor(Arc::new(LastWriteWinsCompactor::new()))
+    .with_max_batch_records(32)
+    .with_max_in_flight(3)
+    .with_retry_interval_us(150_000);
+    let mut hub_session = DeltaSyncSession::with_clock(hub_cfg, hub_writer_clock);
+    let vsr_primary = cluster.primary().expect("VSR primary");
+    let vsr_backup = (0..3).find(|&i| i != vsr_primary).expect("VSR backup");
+    let backup_commit = cluster.replica(vsr_backup).unwrap().commit();
+    let mut backup_reader = cluster
+        .open_log_reader(vsr_backup)
+        .expect("open VSR backup log reader");
+    let mut vsr_replayed = 0u64;
+    let mut next_from = Lsn(1);
+    while next_from <= backup_commit {
+        let advanced = backup_reader
+            .read(next_from, 256, &mut |lsn, rec_bytes| {
+                if lsn <= backup_commit {
+                    let rec = decode_wal_delta_record(rec_bytes).expect("valid VSR delta record");
+                    hub_session.restore_committed_record(rec, base_us + OFFLINE_72H_US);
+                    vsr_replayed += 1;
+                }
+                Ok(())
+            })
+            .expect("read VSR backup log");
+        assert!(advanced > next_from, "VSR backup log reader must advance");
+        next_from = advanced;
+    }
+    assert_eq!(
+        vsr_replayed, total_hub_ops,
+        "VSR backup replica log must feed every committed Hub record into hub_session"
+    );
 
     // 4. Reconnect at T0 + 72 hours over a lossy, duplicating, reordering SimNet
     //    with mid-sync disconnects driven by SimRng.
@@ -1385,4 +1440,339 @@ fn small_bounded_dedup_capacity_still_suppresses_ancient_duplicate_batches() {
         "reused 32-byte idempotency_key must be suppressed by bounded dedup set"
     );
     assert_eq!(hub.stats().duplicates_suppressed, sup_before_idem + 1);
+}
+
+#[test]
+fn two_runtime_nodes_sync_engine_causal_commits_end_to_end_to_converged_lww_state_across_crash() {
+    use std::collections::VecDeque;
+    use std::time::Duration;
+    use zr_core::{
+        App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, IdemKey, PartitionId,
+        Promise, QueryCtx,
+    };
+    use zr_engine::{BoundedObserverTap, CausalCommand, Outcome, WalObserver};
+    use zr_runtime::{DeltaSyncBridge, DirStorage, ObserverConfig, Origin, Runtime};
+
+    /// Minimal key-value application emitting raw command bytes as a single
+    /// committed fact so `DeltaSyncBridge`'s default `PUT\0` / `DEL\0` parser
+    /// projects every committed engine record directly into LWW state.
+    struct RawKvApp;
+
+    impl App for RawKvApp {
+        type State = BTreeMap<Vec<u8>, Vec<u8>>;
+        type Command = Vec<u8>;
+        type Fact = Vec<u8>;
+        type Reply = Vec<u8>;
+        type Rejection = String;
+        type Query = ();
+        type Answer = Option<Vec<u8>>;
+
+        fn init(&self, _partition: PartitionId) -> Self::State {
+            BTreeMap::new()
+        }
+
+        fn decide(
+            &self,
+            _state: &Self::State,
+            cmd: &Self::Command,
+            _ctx: &DecideCtx<'_>,
+            facts: &mut Vec<Self::Fact>,
+        ) -> Result<Self::Reply, Self::Rejection> {
+            facts.push(cmd.clone());
+            Ok(b"ok".to_vec())
+        }
+
+        fn apply(&self, state: &mut Self::State, fact: &Self::Fact, ctx: &mut ApplyCtx<'_>) {
+            if fact.starts_with(b"DEL\0") {
+                state.remove(ctx.key);
+            } else if let Some(val) = fact.strip_prefix(b"PUT\0") {
+                state.insert(ctx.key.to_vec(), val.to_vec());
+            } else {
+                state.insert(ctx.key.to_vec(), fact.clone());
+            }
+        }
+
+        fn query(
+            &self,
+            state: &Self::State,
+            _query: &Self::Query,
+            ctx: &QueryCtx<'_>,
+        ) -> Self::Answer {
+            state.get(ctx.key).cloned()
+        }
+
+        fn encode_fact(&self, fact: &Self::Fact, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+            out.extend_from_slice(fact);
+        }
+
+        fn decode_fact(
+            &self,
+            bytes: &[u8],
+            _ctx: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<Self::Fact>, CodecError> {
+            Ok(DecodeOutcome::Value(bytes.to_vec()))
+        }
+
+        fn encode_reply(&self, reply: &Self::Reply, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+            out.extend_from_slice(reply);
+        }
+
+        fn decode_reply(
+            &self,
+            bytes: &[u8],
+            _ctx: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<Self::Reply>, CodecError> {
+            Ok(DecodeOutcome::Value(bytes.to_vec()))
+        }
+    }
+
+    let base_us: u64 = 1_710_000_000_000_000;
+    let rng = SimRng::new(0x270_E2E);
+    let ns = NamespaceId::generate_at(base_us / 1_000, &rng).unwrap();
+    let ks = KeyScopeId::generate(&rng).unwrap();
+    let node_a_id = NodeId::new(101);
+    let node_b_id = NodeId::new(202);
+    let caps = PeerWireCaps::new(
+        DELTA_WIRE_VER_MIN,
+        DELTA_WIRE_VER_CURRENT,
+        DELTA_WIRE_VER_CURRENT,
+    )
+    .unwrap();
+
+    let disk_a = SimDisk::new(0xA11A, SimClock::new(0));
+    let disk_b = SimDisk::new(0xB22B, SimClock::new(0));
+    disk_a.set_faults(Faults {
+        latency: (0, 0),
+        ..Faults::default()
+    });
+    disk_b.set_faults(Faults {
+        latency: (0, 0),
+        ..Faults::default()
+    });
+
+    let tap_a = Arc::new(BoundedObserverTap::new(64));
+    let tap_b = Arc::new(BoundedObserverTap::new(64));
+
+    let rt_a = Runtime::builder(RawKvApp)
+        .storage(DirStorage::new(disk_a.dir("rt-a")))
+        .partitions(1)
+        .observer(Arc::clone(&tap_a) as Arc<dyn WalObserver>)
+        .start()
+        .expect("start rt_a");
+    let rt_b = Runtime::builder(RawKvApp)
+        .storage(DirStorage::new(disk_b.dir("rt-b")))
+        .partitions(1)
+        .observer(Arc::clone(&tap_b) as Arc<dyn WalObserver>)
+        .start()
+        .expect("start rt_b");
+
+    let obs_cfg = ObserverConfig {
+        default_namespace: ns,
+        ..ObserverConfig::default()
+    };
+    let mut bridge_a = rt_a
+        .delta_sync_bridge(
+            Arc::clone(&tap_a),
+            obs_cfg.clone(),
+            DeltaSyncConfig::new(node_a_id, caps, DeltaScopeFilter::scoped(ns, ks)),
+            Some(HlcClock::new(101)),
+            Some(disk_a.dir("cursors-a")),
+            base_us,
+        )
+        .expect("open bridge_a");
+    let mut bridge_b = rt_b
+        .delta_sync_bridge(
+            Arc::clone(&tap_b),
+            obs_cfg.clone(),
+            DeltaSyncConfig::new(node_b_id, caps, DeltaScopeFilter::scoped(ns, ks)),
+            Some(HlcClock::new(202)),
+            Some(disk_b.dir("cursors-b")),
+            base_us,
+        )
+        .expect("open bridge_b");
+
+    // 1. Commit real causal commands through `rt_a` and `rt_b` while offline:
+    //    - `shared-hot`: written at `t + 100` on A (`"from-a-v1"`) and at `t + 500` on B (`"from-b-v2"` -> B wins LWW!)
+    //    - `only-a`: written on A (`"alpha"`)
+    //    - `only-b`: written on B (`"bravo"`)
+    //    - `deleted-by-a`: written on B at `t + 200` (`"temp"`), then tombstoned on A at `t + 900` (`DEL\0` -> A tombstone wins!)
+    let mut hlc_a = HlcClock::new(101);
+    let mut hlc_b = HlcClock::new(202);
+
+    let commit_on = |rt: &Runtime<RawKvApp>,
+                     node: NodeId,
+                     seq: u64,
+                     ts: HlcTimestamp,
+                     key: &[u8],
+                     cmd: &[u8]| {
+        let mut idem32 = [0u8; 32];
+        idem32[..16].copy_from_slice(&node.to_be_bytes());
+        idem32[24..32].copy_from_slice(&seq.to_be_bytes());
+        let env = CausalEnvelope::new(ns, ts, node, seq, idem32, (seq > 1).then_some(seq - 1));
+        let outcome = rt
+            .command_causal(
+                Origin::key(key),
+                Some(IdemKey(
+                    u128::from(seq) ^ (u128::from_be_bytes(node.to_be_bytes()) << 64),
+                )),
+                CausalCommand::new(env, cmd.to_vec()),
+                Some(Promise::Durable),
+            )
+            .wait_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| panic!("causal command wait timed out"));
+        assert!(matches!(outcome, Outcome::Accepted { .. }), "{outcome:?}");
+    };
+
+    commit_on(
+        &rt_a,
+        node_a_id,
+        1,
+        hlc_a.tick(base_us + 100),
+        b"shared-hot",
+        b"PUT\0from-a-v1",
+    );
+    commit_on(
+        &rt_a,
+        node_a_id,
+        2,
+        hlc_a.tick(base_us + 300),
+        b"only-a",
+        b"PUT\0alpha",
+    );
+    commit_on(
+        &rt_a,
+        node_a_id,
+        3,
+        hlc_a.tick(base_us + 900),
+        b"deleted-by-a",
+        b"DEL\0",
+    );
+
+    commit_on(
+        &rt_b,
+        node_b_id,
+        1,
+        hlc_b.tick(base_us + 200),
+        b"deleted-by-a",
+        b"PUT\0temp",
+    );
+    commit_on(
+        &rt_b,
+        node_b_id,
+        2,
+        hlc_b.tick(base_us + 400),
+        b"only-b",
+        b"PUT\0bravo",
+    );
+    commit_on(
+        &rt_b,
+        node_b_id,
+        3,
+        hlc_b.tick(base_us + 500),
+        b"shared-hot",
+        b"PUT\0from-b-v2",
+    );
+
+    assert_eq!(
+        bridge_a
+            .ingest_committed_deltas(64, base_us + 1_000)
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        bridge_b
+            .ingest_committed_deltas(64, base_us + 1_000)
+            .unwrap(),
+        3
+    );
+
+    // Verify spoofed sender frames are rejected at the authenticated transport boundary.
+    let init_a = bridge_a.connect_peer(node_b_id, base_us + 2_000).unwrap();
+    assert!(!init_a.is_empty());
+    let spoof_err = bridge_b
+        .receive_authenticated_frame(NodeId::new(999), &init_a[0].1, base_us + 2_000)
+        .unwrap_err();
+    assert_eq!(spoof_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+    // 2. Pump authenticated `ZRDS` frames until quiescence (initiator A -> responder B).
+    let pump = |ba: &mut DeltaSyncBridge, bb: &mut DeltaSyncBridge, now: u64| {
+        let mut q: VecDeque<(NodeId, NodeId, Vec<u8>)> = VecDeque::new();
+        for (to, bytes) in ba.connect_peer(node_b_id, now).unwrap() {
+            q.push_back((node_a_id, to, bytes));
+        }
+        let mut steps = 0usize;
+        while let Some((from, to, frame)) = q.pop_front() {
+            steps += 1;
+            assert!(steps < 256, "delta sync frame loop must converge");
+            let replies = if to == node_a_id {
+                ba.receive_authenticated_frame(from, &frame, now + steps as u64)
+                    .unwrap()
+            } else {
+                bb.receive_authenticated_frame(from, &frame, now + steps as u64)
+                    .unwrap()
+            };
+            for (next_to, bytes) in replies {
+                q.push_back((to, next_to, bytes));
+            }
+        }
+    };
+
+    pump(&mut bridge_a, &mut bridge_b, base_us + 3_000);
+
+    // 3. Simulate a restart of `bridge_a` from durable `cursors-a` (`delta_cursors.bin`),
+    //    commit one more command on `rt_a` (`seq = 4`), and sync incrementally to `bridge_b`!
+    drop(bridge_a);
+    let mut bridge_a = rt_a
+        .delta_sync_bridge(
+            Arc::clone(&tap_a),
+            obs_cfg,
+            DeltaSyncConfig::new(node_a_id, caps, DeltaScopeFilter::scoped(ns, ks)),
+            Some(HlcClock::new(101)),
+            Some(disk_a.dir("cursors-a")),
+            base_us + 5_000,
+        )
+        .expect("reopen bridge_a from durable cursors");
+    assert_eq!(
+        bridge_a
+            .session()
+            .durable_cursors()
+            .get(&node_b_id)
+            .map(|c| c.origin_seq),
+        Some(3),
+        "reopened bridge_a must restore persisted remote cursor for node_b"
+    );
+    assert_eq!(bridge_a.session().local_origin_seq(), 3);
+
+    commit_on(
+        &rt_a,
+        node_a_id,
+        4,
+        hlc_a.tick(base_us + 6_000),
+        b"post-restart-a",
+        b"PUT\0delta-4",
+    );
+    // Notice `ObserverCatchUpDriver` in `reopened bridge_a` starts at LSN 0 and
+    // catches up records 1..=4 from the WAL while `restore_local_origin_seq(3)`
+    // + `node_b`'s durable cursor deduplicate 1..=3 and transmit record 4 cleanly!
+    assert!(
+        bridge_a
+            .ingest_committed_deltas(64, base_us + 6_500)
+            .unwrap()
+            >= 1
+    );
+    pump(&mut bridge_a, &mut bridge_b, base_us + 7_000);
+
+    let expected: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::from([
+        (b"only-a".to_vec(), b"alpha".to_vec()),
+        (b"only-b".to_vec(), b"bravo".to_vec()),
+        (b"post-restart-a".to_vec(), b"delta-4".to_vec()),
+        (b"shared-hot".to_vec(), b"from-b-v2".to_vec()),
+    ]);
+    assert_eq!(bridge_a.live_keys_in(ns, ks), expected);
+    assert_eq!(bridge_b.live_keys_in(ns, ks), expected);
+    assert_eq!(bridge_a.get_lww(ns, ks, b"deleted-by-a"), None);
+    assert_eq!(bridge_b.get_lww(ns, ks, b"deleted-by-a"), None);
+
+    rt_a.shutdown();
+    rt_b.shutdown();
 }

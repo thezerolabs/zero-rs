@@ -159,6 +159,7 @@ mod blob;
 mod breakdown;
 mod catchup;
 mod config;
+mod delta_sync;
 pub mod dir_tools;
 pub mod drr;
 mod edge;
@@ -220,6 +221,7 @@ pub use config::{
     LATENCY_CALL_SPIN, LATENCY_DISK_SPIN, LATENCY_LINK_SPIN, Profile, RuntimeConfig,
     RuntimeWatermarkConfig,
 };
+pub use delta_sync::DeltaSyncBridge;
 pub use drr::{DrrStats, PartitionDrr, namespace_for_tenant};
 pub use edge::{EdgeEvent, EdgePort, EdgeRelease, Notify, Origin};
 pub use error::{RuntimeError, RuntimeErrorCode, RuntimeErrorRow};
