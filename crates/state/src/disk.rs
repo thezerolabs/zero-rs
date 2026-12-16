@@ -41,6 +41,7 @@ use crate::filter::{self, FilterPart};
 use crate::footer::Footer;
 use crate::format::{FileId, FormatError, Settings, TableSettings};
 use crate::ladder::{self, LadderError, RecoveryOptions, RecoveryStep};
+use crate::ledger::Ledger;
 use crate::levels::{
     AppendedWarning, FileMeta, LevelSlot, Levels, PieceOutput, PlannedPiece, RunList, RunSource,
     merge_spans, spans_cover,
@@ -59,6 +60,7 @@ use crate::transfer::{
     SenderConfig, SenderError, StorePositionReport, TransferPinRegistry, TransferSender,
     load_incoming_pins,
 };
+use crate::tree::{Tree, TreeIter};
 
 /// Re-exported multi-range read limit (`20` ranges per call).
 pub const MAX_READ_RANGES: usize = DAMAGE_MAX_READ_RANGES;
@@ -82,6 +84,14 @@ pub fn encode_key(table: TableId, key: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&table.0.to_be_bytes());
     out.extend_from_slice(key);
     out
+}
+
+/// Encodes `(table, key)` into `out`, clearing `out` first.
+fn encode_key_into(table: TableId, key: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(2 + key.len());
+    out.extend_from_slice(&table.0.to_be_bytes());
+    out.extend_from_slice(key);
 }
 
 /// The runs a range read scans, opened through the version's cache of footers so that reading
@@ -110,7 +120,7 @@ impl RunSource for CachedRunSource<'_> {
 }
 
 /// One memtable's entries a range read has still to lay over the runs' rows.
-type MemHead<'a> = std::iter::Peekable<Box<dyn Iterator<Item = (&'a Vec<u8>, &'a MemEntry)> + 'a>>;
+type MemHead<'a> = std::iter::Peekable<TreeIter<'a>>;
 
 /// Lays a range read's memtables over the rows its scan of the runs gives, key by key in the
 /// order of the scan, and visits the rows in the range until one past the limit.
@@ -133,11 +143,10 @@ impl<'a> Overlay<'a, '_> {
         let reverse = self.reverse;
         let mut best: Option<&'a [u8]> = None;
         for head in &mut self.heads {
-            if let Some(&(k, _)) = head.peek() {
-                let k: &'a [u8] = k;
-                if best.is_none_or(|b| comes_before(reverse, k, b)) {
-                    best = Some(k);
-                }
+            if let Some(&(k, _)) = head.peek()
+                && best.is_none_or(|b| comes_before(reverse, k, b))
+            {
+                best = Some(k);
             }
         }
         best
@@ -165,20 +174,22 @@ impl<'a> Overlay<'a, '_> {
             if spans_cover(cuts, key) {
                 value = None;
             }
-            if head.peek().is_some_and(|&(k, _)| k.as_slice() == key) {
-                let (_, entry) = head.next().expect("peeked");
-                match entry {
-                    MemEntry::Put(v) => value = Some(std::borrow::Cow::Borrowed(v)),
-                    MemEntry::Delete => value = None,
-                    MemEntry::Add(delta) => {
-                        let mut sum = [0i128; 4];
-                        if let Some(old) = &value {
-                            erase::fold_counter(&mut sum, self.lanes, old);
+            if head.peek().is_some_and(|&(k, _)| k == key) {
+                let (_, raw) = head.next().expect("peeked");
+                if let Some(entry) = MemEntryRef::decode(raw) {
+                    match entry {
+                        MemEntryRef::Put(v) => value = Some(std::borrow::Cow::Borrowed(v)),
+                        MemEntryRef::Delete => value = None,
+                        MemEntryRef::Add(delta) => {
+                            let mut sum = [0i128; 4];
+                            if let Some(old) = &value {
+                                erase::fold_counter(&mut sum, self.lanes, old);
+                            }
+                            erase::fold_counter(&mut sum, self.lanes, delta);
+                            value = Some(std::borrow::Cow::Owned(erase::encode_counter(
+                                &sum, self.lanes,
+                            )));
                         }
-                        erase::fold_counter(&mut sum, self.lanes, delta);
-                        value = Some(std::borrow::Cow::Owned(erase::encode_counter(
-                            &sum, self.lanes,
-                        )));
                     }
                 }
             }
@@ -229,40 +240,62 @@ pub fn settings_for_tables(tables: &[TableSpec], mut base: Settings) -> Settings
     base
 }
 
-/// One point entry stored inside an in-memory [`MemTable`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum MemEntry {
-    Put(Vec<u8>),
+const MEM_TAG_PUT: u8 = 1;
+const MEM_TAG_DELETE: u8 = 2;
+const MEM_TAG_ADD: u8 = 3;
+
+/// Borrowed view of one point entry stored inside a [`MemTable`]'s copy-on-write [`Tree`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum MemEntryRef<'a> {
+    Put(&'a [u8]),
     Delete,
-    Add(Vec<u8>),
+    Add(&'a [u8]),
 }
 
-impl MemEntry {
-    fn value_len(&self) -> u64 {
-        match self {
-            MemEntry::Put(v) | MemEntry::Add(v) => v.len() as u64,
-            MemEntry::Delete => 0,
+impl<'a> MemEntryRef<'a> {
+    #[inline]
+    fn decode(raw: &'a [u8]) -> Option<Self> {
+        let (&tag, body) = raw.split_first()?;
+        match tag {
+            MEM_TAG_PUT => Some(Self::Put(body)),
+            MEM_TAG_DELETE => Some(Self::Delete),
+            MEM_TAG_ADD => Some(Self::Add(body)),
+            _ => None,
         }
     }
 }
 
-/// Mutable/snapshotable ordered in-memory table preserving puts, tombstones, counter operands,
-/// and coalesced range deletions.
+/// Mutable/snapshotable ordered in-memory table backed by [`Tree`]'s reference-counted
+/// copy-on-write nodes, preserving puts, tombstones, counter operands, and coalesced range
+/// deletions with `O(1)` structural-sharing snapshots on publish.
 ///
 /// Within one table (as within one run file), each key holds at most one point entry, and any
 /// point entry is newer than any range deletion covering it.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 struct MemTable {
-    entries: BTreeMap<Vec<u8>, MemEntry>,
-    ranges: Vec<(Vec<u8>, Vec<u8>)>,
+    entries: Tree,
+    ranges: Arc<[(Vec<u8>, Vec<u8>)]>,
+    range_logical_bytes: u64,
     logical_bytes: u64,
     first_position: Option<u64>,
     last_position: u64,
 }
 
+impl fmt::Debug for MemTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemTable")
+            .field("entry_count", &self.entries.len())
+            .field("ranges", &self.ranges)
+            .field("logical_bytes", &self.logical_bytes)
+            .field("first_position", &self.first_position)
+            .field("last_position", &self.last_position)
+            .finish()
+    }
+}
+
 impl MemTable {
     fn is_empty(&self) -> bool {
-        self.entries.is_empty() && self.ranges.is_empty()
+        self.entries.len() == 0 && self.ranges.is_empty()
     }
 
     fn note_position(&mut self, lsn: u64) {
@@ -272,91 +305,86 @@ impl MemTable {
         self.last_position = self.last_position.max(lsn);
     }
 
-    fn put(&mut self, ikey: Vec<u8>, value: &[u8]) {
-        let klen = ikey.len() as u64;
-        let vlen = value.len() as u64;
-        if let Some(prev) = self.entries.insert(ikey, MemEntry::Put(value.to_vec())) {
-            self.logical_bytes = self.logical_bytes.saturating_sub(prev.value_len());
-            self.logical_bytes = self.logical_bytes.saturating_add(vlen);
-        } else {
-            self.logical_bytes = self.logical_bytes.saturating_add(klen).saturating_add(vlen);
-        }
+    #[inline]
+    fn recompute_logical_bytes(&mut self) {
+        let entry_bytes = self.entries.bytes().saturating_sub(self.entries.len()) as u64;
+        self.logical_bytes = entry_bytes.saturating_add(self.range_logical_bytes);
     }
 
-    fn delete(&mut self, ikey: Vec<u8>) {
-        let klen = ikey.len() as u64;
-        if let Some(prev) = self.entries.insert(ikey, MemEntry::Delete) {
-            self.logical_bytes = self.logical_bytes.saturating_sub(prev.value_len());
-        } else {
-            self.logical_bytes = self.logical_bytes.saturating_add(klen);
-        }
+    fn put(&mut self, ikey: &[u8], value: &[u8], scratch: &mut Vec<u8>) {
+        scratch.clear();
+        scratch.reserve(1 + value.len());
+        scratch.push(MEM_TAG_PUT);
+        scratch.extend_from_slice(value);
+        let mut ledger = Ledger::default();
+        self.entries.put(ikey, scratch, &mut ledger);
+        self.recompute_logical_bytes();
+    }
+
+    fn delete(&mut self, ikey: &[u8]) {
+        let mut ledger = Ledger::default();
+        self.entries.put(ikey, &[MEM_TAG_DELETE], &mut ledger);
+        self.recompute_logical_bytes();
     }
 
     fn delete_range(&mut self, from: Vec<u8>, to: Vec<u8>) {
         if from >= to {
             return;
         }
-        // Remove existing older point entries covered by `[from, to)` so that only later writes
-        // inside this same table can sit above the range deletion.
-        let covered: Vec<Vec<u8>> = self
-            .entries
-            .range(from.clone()..to.clone())
-            .map(|(k, _)| k.clone())
-            .collect();
-        for k in covered {
-            if let Some(prev) = self.entries.remove(&k) {
-                self.logical_bytes = self
-                    .logical_bytes
-                    .saturating_sub(k.len() as u64)
-                    .saturating_sub(prev.value_len());
-            }
-        }
-        self.logical_bytes = self
-            .logical_bytes
+        // Remove existing older point entries covered by `[from, to)` in O(log N) so that only
+        // later writes inside this same table can sit above the range deletion.
+        let mut ledger = Ledger::default();
+        self.entries.delete_range(&from, &to, &mut ledger);
+        self.range_logical_bytes = self
+            .range_logical_bytes
             .saturating_add(from.len() as u64)
             .saturating_add(to.len() as u64);
-        let mut all = std::mem::take(&mut self.ranges);
+        let mut all: Vec<(Vec<u8>, Vec<u8>)> = self.ranges.iter().cloned().collect();
         all.push((from, to));
-        self.ranges = erase::coalesce(all);
+        self.ranges = Arc::from(erase::coalesce(all));
+        self.recompute_logical_bytes();
     }
 
-    fn add(&mut self, ikey: Vec<u8>, lanes: usize, delta: &[i128]) {
-        let klen = ikey.len() as u64;
-        match self.entries.get_mut(&ikey) {
-            Some(MemEntry::Put(v)) | Some(MemEntry::Add(v)) => {
-                let before = v.len() as u64;
-                counter_add(v, lanes, delta);
-                self.logical_bytes = self
-                    .logical_bytes
-                    .saturating_sub(before)
-                    .saturating_add(v.len() as u64);
-            }
-            Some(slot @ MemEntry::Delete) => {
-                // Delete cleared older layers; adding atop it becomes a Put so older adds are
-                // never folded across the tombstone.
-                let mut v = Vec::with_capacity(lanes * 16);
-                counter_add(&mut v, lanes, delta);
-                self.logical_bytes = self.logical_bytes.saturating_add(v.len() as u64);
-                *slot = MemEntry::Put(v);
-            }
-            None => {
-                let mut v = Vec::with_capacity(lanes * 16);
-                counter_add(&mut v, lanes, delta);
-                self.logical_bytes = self
-                    .logical_bytes
-                    .saturating_add(klen)
-                    .saturating_add(v.len() as u64);
-                self.entries.insert(ikey, MemEntry::Add(v));
-            }
-        }
+    fn add(&mut self, ikey: &[u8], lanes: usize, delta: &[i128], scratch: &mut Vec<u8>) {
+        let (tag, mut buf) = match self.get(ikey) {
+            Some(MemEntryRef::Put(v)) => (MEM_TAG_PUT, v.to_vec()),
+            Some(MemEntryRef::Add(v)) => (MEM_TAG_ADD, v.to_vec()),
+            // Delete cleared older layers; adding atop it becomes a Put so older adds are never
+            // folded across the tombstone.
+            Some(MemEntryRef::Delete) => (MEM_TAG_PUT, Vec::with_capacity(lanes * 16)),
+            None => (MEM_TAG_ADD, Vec::with_capacity(lanes * 16)),
+        };
+        counter_add(&mut buf, lanes, delta);
+        scratch.clear();
+        scratch.reserve(1 + buf.len());
+        scratch.push(tag);
+        scratch.extend_from_slice(&buf);
+        let mut ledger = Ledger::default();
+        self.entries.put(ikey, scratch, &mut ledger);
+        self.recompute_logical_bytes();
     }
 
     fn deletes(&self, ikey: &[u8]) -> bool {
         erase::covers(&self.ranges, ikey)
     }
 
-    fn get(&self, ikey: &[u8]) -> Option<&MemEntry> {
-        self.entries.get(ikey)
+    fn get(&self, ikey: &[u8]) -> Option<MemEntryRef<'_>> {
+        self.entries.get(ikey).and_then(MemEntryRef::decode)
+    }
+
+    fn for_each_entry<E>(
+        &self,
+        mut f: impl FnMut(&[u8], MemEntryRef<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        for (k, raw) in self
+            .entries
+            .iter_range(Bound::Unbounded, Bound::Unbounded, false)
+        {
+            if let Some(entry) = MemEntryRef::decode(raw) {
+                f(k, entry)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -648,20 +676,33 @@ impl DiskVersion {
             return resolved;
         }
         let mut newer_ranges: Vec<&[(Vec<u8>, Vec<u8>)]> = Vec::new();
+        let lo_ref = match &lo {
+            Bound::Included(v) => Bound::Included(v.as_slice()),
+            Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
+            Bound::Unbounded => Bound::Unbounded,
+        };
+        let hi_ref = match &hi {
+            Bound::Included(v) => Bound::Included(v.as_slice()),
+            Bound::Excluded(v) => Bound::Excluded(v.as_slice()),
+            Bound::Unbounded => Bound::Unbounded,
+        };
         for mt in std::iter::once(&self.active).chain(self.frozen.iter()) {
-            for (ikey, entry) in mt.entries.range((lo.clone(), hi.clone())) {
+            for (ikey, raw) in mt.entries.iter_range(lo_ref, hi_ref, false) {
                 if resolved.contains_key(ikey) {
                     continue;
                 }
                 if newer_ranges.iter().any(|r| erase::covers(r, ikey)) {
-                    resolved.insert(ikey.clone(), None);
+                    resolved.insert(ikey.to_vec(), None);
                     continue;
                 }
-                let live_len = match entry {
-                    MemEntry::Put(v) | MemEntry::Add(v) => Some(v.len() as u64),
-                    MemEntry::Delete => None,
+                let Some(entry) = MemEntryRef::decode(raw) else {
+                    continue;
                 };
-                resolved.insert(ikey.clone(), live_len);
+                let live_len = match entry {
+                    MemEntryRef::Put(v) | MemEntryRef::Add(v) => Some(v.len() as u64),
+                    MemEntryRef::Delete => None,
+                };
+                resolved.insert(ikey.to_vec(), live_len);
             }
             if !mt.ranges.is_empty() {
                 newer_ranges.push(&mt.ranges);
@@ -720,14 +761,14 @@ impl DiskVersion {
         // 1. Check active memtable, then frozen memtables newest-to-oldest.
         for mt in std::iter::once(&self.active).chain(self.frozen.iter()) {
             match mt.get(&ikey) {
-                Some(MemEntry::Put(v)) => {
+                Some(MemEntryRef::Put(v)) => {
                     let out = if lanes > 0
                         && let Some(mut sum) = acc
                     {
                         erase::fold_counter(&mut sum, lanes, v);
                         erase::encode_counter(&sum, lanes)
                     } else {
-                        v.clone()
+                        v.to_vec()
                     };
                     return Ok(GroupedLookupOutcome {
                         value: Some(out),
@@ -735,14 +776,14 @@ impl DiskVersion {
                         ..GroupedLookupOutcome::default()
                     });
                 }
-                Some(MemEntry::Delete) => {
+                Some(MemEntryRef::Delete) => {
                     return Ok(GroupedLookupOutcome {
                         value: acc.map(|sum| erase::encode_counter(&sum, lanes)),
                         resolved: true,
                         ..GroupedLookupOutcome::default()
                     });
                 }
-                Some(MemEntry::Add(v)) => {
+                Some(MemEntryRef::Add(v)) => {
                     let sum = acc.get_or_insert([0i128; 4]);
                     if lanes > 0 {
                         erase::fold_counter(sum, lanes, v);
@@ -935,11 +976,11 @@ impl StateVersion for DiskVersion {
         let ikey = encode_key(table, key);
         for mt in std::iter::once(&self.active).chain(self.frozen.iter()) {
             match mt.get(&ikey) {
-                Some(MemEntry::Put(v)) => return Ok(Some(v.as_slice())),
-                Some(MemEntry::Delete) => return Ok(None),
-                Some(MemEntry::Add(v)) => {
+                Some(MemEntryRef::Put(v)) => return Ok(Some(v)),
+                Some(MemEntryRef::Delete) => return Ok(None),
+                Some(MemEntryRef::Add(v)) => {
                     if mt.deletes(&ikey) {
-                        return Ok(Some(v.as_slice()));
+                        return Ok(Some(v));
                     }
                     // Counter operand may fold over older layers; defer to `get()`.
                     return Err(NotLoaded);
@@ -1076,15 +1117,7 @@ impl StateVersion for DiskVersion {
             range,
             heads: layers
                 .iter()
-                .map(|mt| {
-                    let entries = mt.entries.range::<[u8], _>(span);
-                    let entries: Box<dyn Iterator<Item = (&Vec<u8>, &MemEntry)>> = if reverse {
-                        Box::new(entries.rev())
-                    } else {
-                        Box::new(entries)
-                    };
-                    entries.peekable()
-                })
+                .map(|mt| mt.entries.iter_range(span.0, span.1, reverse).peekable())
                 .collect(),
             cuts: layers
                 .iter()
@@ -1864,6 +1897,7 @@ pub struct DiskStore {
     dir: Arc<dyn Dir>,
     device_dir: Arc<dyn Dir>,
     specs: Vec<TableSpec>,
+    tables_arc: Arc<[TableSpec]>,
     recorded: Option<Vec<TableSpec>>,
     settings: Arc<Settings>,
     config: DiskStoreConfig,
@@ -1878,6 +1912,9 @@ pub struct DiskStore {
     active: MemTable,
     active_snap: Arc<MemTable>,
     frozen: VecDeque<FrozenTable>,
+    frozen_snap: Arc<[Arc<MemTable>]>,
+    key_scratch: Vec<u8>,
+    val_scratch: Vec<u8>,
     boundary_bytes: BTreeMap<u64, u64>,
     levels: Levels,
     checkpoints: CheckpointManager,
@@ -2132,14 +2169,15 @@ impl DiskStore {
         let active_snap = Arc::new(MemTable::default());
         let settings_arc = Arc::new(settings);
         let tables_arc: Arc<[TableSpec]> = specs.clone().into();
+        let frozen_snap: Arc<[Arc<MemTable>]> = Arc::from(Vec::<Arc<MemTable>>::new());
         let runs = recovered.levels.installed();
 
         let newest = Arc::new(DiskVersion {
             at: position,
-            tables: tables_arc,
+            tables: tables_arc.clone(),
             settings: settings_arc.clone(),
             active: active_snap.clone(),
-            frozen: Arc::from(Vec::<Arc<MemTable>>::new()),
+            frozen: frozen_snap.clone(),
             runs,
             dir: dir.clone(),
             reads,
@@ -2163,6 +2201,7 @@ impl DiskStore {
             dir,
             device_dir,
             specs,
+            tables_arc,
             recorded: None,
             settings: settings_arc,
             config,
@@ -2177,6 +2216,9 @@ impl DiskStore {
             active: MemTable::default(),
             active_snap,
             frozen: VecDeque::new(),
+            frozen_snap,
+            key_scratch: Vec::new(),
+            val_scratch: Vec::new(),
             boundary_bytes: BTreeMap::new(),
             levels: recovered.levels,
             checkpoints,
@@ -2438,6 +2480,7 @@ impl DiskStore {
             small,
             table: Arc::new(table),
         });
+        self.refresh_frozen_snap();
         self.boundary_bytes.insert(boundary, logical_bytes);
         self.changed = true;
         boundary
@@ -2520,19 +2563,18 @@ impl DiskStore {
                 };
                 let est = (ft.logical_bytes as usize).saturating_add(64 << 10);
                 let mut builder = RunBuilder::with_capacity(spec, &self.settings, est);
-                for (k, entry) in &ft.table.entries {
-                    match entry {
-                        MemEntry::Put(v) => builder.add(Op::Put, k, v),
-                        MemEntry::Delete => builder.add(Op::Delete, k, &[]),
-                        MemEntry::Add(v) => builder.add(Op::Add, k, v),
-                    }
+                ft.table
+                    .for_each_entry(|k, entry| match entry {
+                        MemEntryRef::Put(v) => builder.add(Op::Put, k, v),
+                        MemEntryRef::Delete => builder.add(Op::Delete, k, &[]),
+                        MemEntryRef::Add(v) => builder.add(Op::Add, k, v),
+                    })
                     .map_err(fmt_err_to_store)?;
-                }
-                for (rf, rt) in &ft.table.ranges {
+                for (rf, rt) in ft.table.ranges.iter() {
                     builder.add_range(rf, rt).map_err(fmt_err_to_store)?;
                 }
                 let built = builder.finish().map_err(fmt_err_to_store)?;
-                let ranges = ft.table.ranges.clone();
+                let ranges: Vec<(Vec<u8>, Vec<u8>)> = ft.table.ranges.iter().cloned().collect();
 
                 let expected_len = built.image.len() as u64;
                 let expected_fhash = built.footer_hash();
@@ -2612,6 +2654,7 @@ impl DiskStore {
         let Some(ft) = self.frozen.pop_front() else {
             return Ok(None);
         };
+        self.refresh_frozen_snap();
         let prev_frontier = self.levels.sealed_frontier();
         let file_id = flushed_meta.as_ref().map(|m| m.id);
         if let (Some(fid), Some(footer), Some(layout)) = (file_id, built_footer, built_layout) {
@@ -3111,20 +3154,24 @@ impl DiskStore {
         }
     }
 
-    fn rebuild_newest_version(&mut self) {
-        self.active_snap = Arc::new(self.active.clone());
+    fn refresh_frozen_snap(&mut self) {
         let frozen_vec: Vec<Arc<MemTable>> = self
             .frozen
             .iter()
             .rev()
             .map(|ft| ft.table.clone())
             .collect();
+        self.frozen_snap = Arc::from(frozen_vec);
+    }
+
+    fn rebuild_newest_version(&mut self) {
+        self.active_snap = Arc::new(self.active.clone());
         self.newest = Arc::new(DiskVersion {
             at: self.position,
-            tables: self.specs.clone().into(),
+            tables: self.tables_arc.clone(),
             settings: self.settings.clone(),
             active: self.active_snap.clone(),
-            frozen: Arc::from(frozen_vec),
+            frozen: self.frozen_snap.clone(),
             runs: self.levels.installed(),
             dir: self.dir.clone(),
             reads: self.config.reads(),
@@ -3401,6 +3448,7 @@ impl DiskStore {
         self.record_open = false;
         self.active = MemTable::default();
         self.frozen.clear();
+        self.refresh_frozen_snap();
         self.boundary_bytes.clear();
         self.pending_pieces.clear();
         self.named_staged.clear();
@@ -3495,7 +3543,7 @@ impl DiskStore {
         let runs = self.levels.installed();
         DiskVersion {
             at: Lsn(runs.position),
-            tables: self.specs.clone().into(),
+            tables: self.tables_arc.clone(),
             settings: self.settings.clone(),
             active: Arc::new(MemTable::default()),
             frozen: Arc::from(Vec::new()),
@@ -3661,14 +3709,12 @@ impl DiskStore {
         };
         let est = (self.active.logical_bytes as usize).saturating_add(64 << 10);
         let mut builder = RunBuilder::with_capacity(spec, &self.settings, est);
-        for (k, entry) in &self.active.entries {
-            match entry {
-                MemEntry::Put(v) => builder.add(Op::Put, k, v)?,
-                MemEntry::Delete => builder.add(Op::Delete, k, &[])?,
-                MemEntry::Add(v) => builder.add(Op::Add, k, v)?,
-            }
-        }
-        for (rf, rt) in &self.active.ranges {
+        self.active.for_each_entry(|k, entry| match entry {
+            MemEntryRef::Put(v) => builder.add(Op::Put, k, v),
+            MemEntryRef::Delete => builder.add(Op::Delete, k, &[]),
+            MemEntryRef::Add(v) => builder.add(Op::Add, k, v),
+        })?;
+        for (rf, rt) in self.active.ranges.iter() {
             builder.add_range(rf, rt)?;
         }
         let sealed = builder.finish_sealed(scope, sealer)?;
@@ -3693,13 +3739,16 @@ impl Drop for DiskStore {
 impl StateWrite for DiskStore {
     fn put(&mut self, table: TableId, key: &[u8], value: &[u8]) {
         self.active.note_position(self.position.0);
-        self.active.put(encode_key(table, key), value);
+        encode_key_into(table, key, &mut self.key_scratch);
+        self.active
+            .put(&self.key_scratch, value, &mut self.val_scratch);
         self.changed = true;
     }
 
     fn delete(&mut self, table: TableId, key: &[u8]) {
         self.active.note_position(self.position.0);
-        self.active.delete(encode_key(table, key));
+        encode_key_into(table, key, &mut self.key_scratch);
+        self.active.delete(&self.key_scratch);
         self.changed = true;
     }
 
@@ -3719,7 +3768,9 @@ impl StateWrite for DiskStore {
             return;
         }
         self.active.note_position(self.position.0);
-        self.active.add(encode_key(table, key), width, lanes);
+        encode_key_into(table, key, &mut self.key_scratch);
+        self.active
+            .add(&self.key_scratch, width, lanes, &mut self.val_scratch);
         self.changed = true;
     }
 
@@ -3727,9 +3778,9 @@ impl StateWrite for DiskStore {
         let ikey = encode_key(table, key);
         for mt in std::iter::once(&self.active).chain(self.frozen.iter().rev().map(|f| &*f.table)) {
             match mt.get(&ikey) {
-                Some(MemEntry::Put(v)) => return Some(v.as_slice()),
-                Some(MemEntry::Delete) => return None,
-                Some(MemEntry::Add(v)) if mt.deletes(&ikey) => return Some(v.as_slice()),
+                Some(MemEntryRef::Put(v)) => return Some(v),
+                Some(MemEntryRef::Delete) => return None,
+                Some(MemEntryRef::Add(v)) if mt.deletes(&ikey) => return Some(v),
                 None if mt.deletes(&ikey) => return None,
                 _ => {}
             }
