@@ -278,6 +278,8 @@ pub use promise::{ClientError, ClientEvent, OutboundExt, PromisedReply};
 /// certificate and error types.
 #[cfg(feature = "tls")]
 pub use rustls;
+#[cfg(feature = "tls")]
+pub use tls::TlsSessionCache;
 
 pub use zr_core::placement::MAX_HOPS;
 pub use zr_core::{
@@ -785,7 +787,7 @@ enum Dial {
     Tls {
         addr: SocketAddr,
         name: rustls::pki_types::ServerName<'static>,
-        settings: Arc<rustls::ClientConfig>,
+        settings: Arc<tls::Settings>,
     },
     /// A local Unix-socket shared-memory connection.
     #[cfg(unix)]
@@ -1291,22 +1293,96 @@ impl Client {
         Client::over_tls(stream, name, settings, config, deadline)
     }
 
+    /// Connects to a server over TLS as [`connect_tls`](Client::connect_tls)
+    /// does, sharing `cache` across connections so reconnects resume via
+    /// 256-bit PSK + `X25519` without offering `X25519MLKEM768` (automatically
+    /// falling back to a full `X25519MLKEM768` handshake if the server rejects
+    /// the ticket).
+    #[cfg(feature = "tls")]
+    pub fn connect_tls_with_cache(
+        addr: impl ToSocketAddrs,
+        server_name: &str,
+        roots: rustls::RootCertStore,
+        cache: &TlsSessionCache,
+    ) -> io::Result<Client> {
+        let name = tls::server_name(server_name)?;
+        let settings = tls::settings_with_cache(roots, zr_wire::ALPN, cache.clone())?;
+        let stream = TcpStream::connect(addr)?;
+        Client::over_tls(stream, name, settings, ClientConfig::default(), None)
+    }
+
+    /// Connects to a server over TLS with `timeout` and shared [`TlsSessionCache`],
+    /// as [`connect_tls_timeout`](Client::connect_tls_timeout) and
+    /// [`connect_tls_with_cache`](Client::connect_tls_with_cache) do.
+    #[cfg(feature = "tls")]
+    pub fn connect_tls_timeout_with_cache(
+        addr: &SocketAddr,
+        server_name: &str,
+        roots: rustls::RootCertStore,
+        cache: &TlsSessionCache,
+        timeout: Duration,
+    ) -> io::Result<Client> {
+        let name = tls::server_name(server_name)?;
+        let settings = tls::settings_with_cache(roots, zr_wire::ALPN, cache.clone())?;
+        let deadline = Instant::now().checked_add(timeout);
+        let stream = TcpStream::connect_timeout(addr, timeout)?;
+        Client::over_tls(stream, name, settings, ClientConfig::default(), deadline)
+    }
+
+    /// Returns this client's [`TlsSessionCache`] when connected over TLS, so
+    /// subsequent [`Client::connect_tls_with_cache`] calls can resume its
+    /// cached 256-bit PSK tickets.
+    #[cfg(feature = "tls")]
+    pub fn tls_session_cache(&self) -> Option<TlsSessionCache> {
+        match &self.dial {
+            Some(Dial::Tls { settings, .. }) => settings.cache(),
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(true)` if this TLS connection resumed a cached session,
+    /// `Some(false)` if it performed a full handshake, or `None` on plain TCP
+    /// and shared-memory connections.
+    #[cfg(feature = "tls")]
+    pub fn tls_resumed(&self) -> Option<bool> {
+        match &self.stream {
+            ClientStream::Tcp(s) => s.tls_resumed(),
+            #[cfg(unix)]
+            ClientStream::Shm(_) => None,
+        }
+    }
+
+    /// Returns the TLS key-exchange [`rustls::NamedGroup`] negotiated by the
+    /// current connection's handshake (for example `X25519MLKEM768` on initial
+    /// hybrid PQ handshakes or `X25519` on PSK-DHE resumptions), or `None` on
+    /// non-TLS connections.
+    #[cfg(feature = "tls")]
+    pub fn tls_negotiated_kx_group(&self) -> Option<rustls::NamedGroup> {
+        match &self.stream {
+            ClientStream::Tcp(s) => s.tls_negotiated_kx_group(),
+            #[cfg(unix)]
+            ClientStream::Shm(_) => None,
+        }
+    }
+
     /// Runs the TLS handshake on `stream`, until `deadline` at the latest,
     /// and makes a client of the result.
     #[cfg(feature = "tls")]
     pub(crate) fn over_tls(
         stream: TcpStream,
         name: rustls::pki_types::ServerName<'static>,
-        settings: Arc<rustls::ClientConfig>,
+        settings: Arc<tls::Settings>,
         config: ClientConfig,
         deadline: Option<Instant>,
     ) -> io::Result<Client> {
-        let dial = stream.peer_addr().ok().map(|addr| Dial::Tls {
+        let peer_addr = stream.peer_addr().ok();
+        let dial = peer_addr.map(|addr| Dial::Tls {
             addr,
             name: name.clone(),
             settings: Arc::clone(&settings),
         });
-        let stream = tls::TlsStream::connect(stream, name, settings, deadline)?;
+        let stream =
+            tls::TlsStream::connect_with_fallback(stream, peer_addr, name, settings, deadline)?;
         // What is left of the time the handshake had is what the hello has.
         let hello_wait = deadline.map_or(HELLO_WAIT, left_until);
         Client::over(

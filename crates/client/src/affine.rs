@@ -71,7 +71,7 @@ enum DialTarget {
     Tls {
         addr: SocketAddr,
         name: rustls::pki_types::ServerName<'static>,
-        settings: Arc<rustls::ClientConfig>,
+        settings: Arc<tls::Settings>,
     },
 }
 

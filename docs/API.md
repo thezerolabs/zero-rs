@@ -9,13 +9,13 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Metric | Count |
 |---|---:|
 | Published crates | 32 |
-| Externally visible public items | 3080 |
+| Externally visible public items | 3081 |
 | Public `enum` types | 377 |
 | Public `struct` types with public fields | 641 |
 | Decisions — `non_exhaustive` (enums & public-field structs) | 182 |
 | Decisions — `private-constructor` (public-field structs) | 6 |
 | Decisions — `frozen` (enums & public-field structs) | 830 |
-| Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 441 |
+| Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 442 |
 
 ## Stability Rules
 
@@ -278,7 +278,7 @@ Source root: `crates/blob/src/lib.rs` (29 public items).
 
 ## `zero-rs-client`
 
-Source root: `crates/client/src/lib.rs` (27 public items).
+Source root: `crates/client/src/lib.rs` (28 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -303,6 +303,7 @@ Source root: `crates/client/src/lib.rs` (27 public items).
 | `OutboundExt` | trait | — | trait (2 required, 0 default) |
 | `Pipeline` | struct | opaque | opaque struct (private fields) |
 | `PromisedReply` | struct | frozen | fixed value struct (2 pub fields) |
+| `TlsSessionCache` | struct | opaque | opaque struct (private fields) |
 | `ctl::NO_NODE` | const | — | constant |
 | `ctl::NodeInfo` | struct | frozen | fixed value struct (3 pub fields) |
 | `ctl::NodePartition` | struct | frozen | fixed value struct (2 pub fields) |

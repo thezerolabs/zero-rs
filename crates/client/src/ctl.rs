@@ -499,7 +499,7 @@ enum Link {
     Plain,
     #[cfg(feature = "tls")]
     Tls {
-        settings: Arc<rustls::ClientConfig>,
+        settings: Arc<crate::tls::Settings>,
         name: ServerName<'static>,
     },
 }

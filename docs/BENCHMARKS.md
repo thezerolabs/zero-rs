@@ -1378,16 +1378,35 @@ to 18,690 a second over plain TCP and 3,435 to 4,167 over TLS.
 
 A handshake alone is a connection made and ended as soon as the handshake
 is over and the server's session tickets are read, 20,000 in a run from 4
-threads. A client of zero-rs builds its TLS settings anew for every
-connection and so resumes no session; the resumed handshakes were made
-with the TLS library itself and one store of sessions for all of them.
+threads. In 0.3.x a client of zero-rs built its TLS settings anew for every
+connection and so resumed no session; those earlier classical-ECDHE runs were
+made with the TLS library itself and one store of sessions for all of them.
 The twelve runs alternated, full and resumed, six against each of two
-servers. A resumed handshake cost the server what a full one did, to
-within what the runs can tell: the means differ by 3%, and runs of one
-kind by up to 22%. In TLS 1.3 a resumed handshake still exchanges keys,
-and what it saves this server is one signature with an ECDSA P-256 key. A
-server with an RSA key was not measured. Nine runs earlier in the day gave
-195 to 252 µs in full, six of them, and 193 to 231 µs resumed.
+servers. Under classical ECDHE alone, a resumed handshake cost the server what
+a full one did, to within what the runs could tell: the means differed by 3%,
+and runs of one kind by up to 22%. In TLS 1.3 a resumed handshake still
+exchanges keys, and what it saved a classical-ECDHE server was one signature
+with an ECDSA P-256 key. A server with an RSA key was not measured. Nine runs
+earlier in the day gave 195 to 252 µs in full, six of them, and 193 to 231 µs
+resumed.
+
+Starting in 0.4.1 (D-041-P2B5-7), `Server` defaults to hybrid post-quantum
+`TlsProfile::HybridPq` (`X25519MLKEM768` + `TLS13_AES_256_GCM_SHA384`) with
+stateless 256-bit `Aes256GcmTicketer` tickets, and `zero-rs-client` reuses its
+session cache across in-place reconnects and across connections sharing a
+`TlsSessionCache` (performing a full `X25519MLKEM768` initial handshake and
+switching to X25519 + 256-bit PSK `fast_resume` once a ticket is cached,
+falling back to `X25519MLKEM768` on ticket rejection). Four alternating
+`--release` runs of `zr-bench connections --handshakes 4000 --threads 4` on
+16 December 2026 (Linux x86_64 shared build server, load `4.26–4.76`;
+reference bare-metal NVMe/host validation tracked in `#520`) measured:
+
+| Mode | Resumed | Negotiated key exchange | Wall time (`4,000` handshakes) | Throughput | Server CPU / handshake (total; user / sys) |
+|---|--:|---|--:|--:|--:|
+| `--resume 0` (run 1) | `0 / 4,000` | `X25519MLKEM768` | `2.15 s` | `1,859 / s` | `440.0 µs` (`230.0 / 210.0 µs`) |
+| `--resume 1` (run 1) | `3,996 / 4,000` | `X25519` (+ 256-bit PSK) | `1.69 s` | `2,361 / s` | `352.5 µs` (`170.0 / 182.5 µs`) |
+| `--resume 0` (run 2) | `0 / 4,000` | `X25519MLKEM768` | `2.33 s` | `1,714 / s` | `482.5 µs` (`245.0 / 237.5 µs`) |
+| `--resume 1` (run 2) | `3,996 / 4,000` | `X25519` (+ 256-bit PSK) | `1.56 s` | `2,563 / s` | `335.0 µs` (`155.0 / 180.0 µs`) |
 
 A ping costs the server the same whatever it holds. Every held connection
 sent one in turn, 200,000 to 500,000 in a run from 4 threads, and had its

@@ -64,10 +64,11 @@
 //! With `--handshakes N` the holder holds nothing: it makes N connections
 //! over TLS, each ended as soon as its handshake is over and the session
 //! tickets the server sends after it are read, and prints the server's
-//! processor time for one. They are made as the client of zero-rs makes
-//! them, with new settings and so a new store of sessions for every
-//! connection, which is why none resumes. With `--resume 1` they share one
-//! store, and all but the first resume a session (DX14010).
+//! processor time for one. With `--resume 0` each connection builds fresh
+//! settings and its own session store (`X25519MLKEM768`), so none resumes.
+//! With `--resume 1` they share one `fast_resumption_client_config` session
+//! store (`initial_pq` -> `fast_resume` skipping ML-KEM), and all after the
+//! initial ticket-seeding handshake resume via 256-bit PSK (DX14010).
 //!
 //! # Pings, busy connections and a storm
 //!
@@ -3009,10 +3010,11 @@ fn busy(what: &str, busy: &mut [Held], time: Duration, pid: Option<u32>, watch: 
     failed
 }
 
-/// Builds TLS client settings trusting `roots` and advertising `alpn`, with no
-/// client certificate and no early data.
+/// Builds TLS client settings trusting `roots` and advertising `alpn`, with
+/// hybrid post-quantum `X25519MLKEM768` prioritized first, no client
+/// certificate, and no early data.
 fn tls_settings_alpn(roots: &RootCertStore, alpn: &[u8]) -> io::Result<Arc<rustls::ClientConfig>> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let provider = Arc::new(zr_transport::pq_crypto_provider());
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(io::Error::other)?
@@ -3024,9 +3026,28 @@ fn tls_settings_alpn(roots: &RootCertStore, alpn: &[u8]) -> io::Result<Arc<rustl
 
 /// The settings of a client of TLS made here and not by the client of
 /// zero-rs. They are as its own: they trust `roots`, ask for the native
-/// protocol, offer no certificate and send no early data.
+/// protocol, offer `X25519MLKEM768` first, offer no certificate and send no
+/// early data.
 fn tls_settings(roots: &RootCertStore) -> io::Result<Arc<rustls::ClientConfig>> {
     tls_settings_alpn(roots, ALPN)
+}
+
+struct SharedResumption {
+    initial_pq: Arc<rustls::ClientConfig>,
+    fast_resume: Arc<rustls::ClientConfig>,
+    seeded: std::sync::atomic::AtomicBool,
+}
+
+fn shared_resumption_settings(roots: &RootCertStore) -> io::Result<SharedResumption> {
+    let store = zr_transport::client_session_cache(4096);
+    let (initial_pq, fast_resume) =
+        zr_transport::fast_resumption_client_config(roots.clone(), &[ALPN], store, false)
+            .map_err(io::Error::other)?;
+    Ok(SharedResumption {
+        initial_pq,
+        fast_resume,
+        seeded: std::sync::atomic::AtomicBool::new(false),
+    })
 }
 
 /// Makes one connection to `to` over TLS and ends it once the handshake is
@@ -3091,14 +3112,14 @@ struct Shaken {
 }
 
 /// Makes `count` handshakes one after another with the addresses of `to` in
-/// turn from the one at `first`: with the settings in `shared` if there are
-/// any, and with new settings for each if not.
+/// turn from the one at `first`: with the paired `(initial_pq, fast_resume)`
+/// settings in `shared` if there are any, and with new settings for each if not.
 fn shake(
     to: &[SocketAddr],
     first: usize,
     count: usize,
     roots: &RootCertStore,
-    shared: Option<&Arc<rustls::ClientConfig>>,
+    shared: Option<&SharedResumption>,
     watch: &Watch,
 ) -> Shaken {
     let mut shaken = Shaken::default();
@@ -3108,14 +3129,39 @@ fn shake(
         }
         let at = to[(first + n) % to.len()];
         let done = match shared {
-            Some(settings) => handshake(at, settings),
+            Some(pair) => {
+                if pair.seeded.load(std::sync::atomic::Ordering::Acquire) {
+                    match handshake(at, &pair.fast_resume) {
+                        Ok((true, how)) => Ok((true, how)),
+                        _ => {
+                            let res = handshake(at, &pair.initial_pq);
+                            if res.is_ok() {
+                                pair.seeded
+                                    .store(true, std::sync::atomic::Ordering::Release);
+                            }
+                            res
+                        }
+                    }
+                } else {
+                    let res = handshake(at, &pair.initial_pq);
+                    if res.is_ok() {
+                        pair.seeded
+                            .store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    res
+                }
+            }
             None => tls_settings(roots).and_then(|settings| handshake(at, &settings)),
         };
         match done {
             Ok((resumed, how)) => {
                 shaken.made += 1;
                 shaken.resumed += usize::from(resumed);
-                shaken.how.get_or_insert(how);
+                if resumed || shared.is_none() {
+                    shaken.how.get_or_insert(how);
+                } else if shaken.how.is_none() && count == 1 {
+                    shaken.how = Some(how);
+                }
             }
             Err(e) => {
                 shaken.failed += 1;
@@ -3147,10 +3193,9 @@ pub fn handshakes(options: &HoldOptions) -> Outcome {
         to.join(", "),
         options.threads,
         if options.resume {
-            "they share one store of sessions, so that all but the first resume"
+            "they share one fast-resume store of sessions (initial X25519MLKEM768, then X25519 + 256-bit PSK)"
         } else {
-            "each has settings and a store of sessions of its own, as a client of zero-rs has, \
-             so that none resumes"
+            "each has settings and a store of sessions of its own, so that none resumes"
         }
     );
     let settings = options
@@ -3160,7 +3205,7 @@ pub fn handshakes(options: &HoldOptions) -> Outcome {
         .and_then(roots)
         .and_then(|roots| {
             let shared = if options.resume {
-                Some(tls_settings(&roots)?)
+                Some(shared_resumption_settings(&roots)?)
             } else {
                 None
             };
