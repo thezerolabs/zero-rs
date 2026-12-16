@@ -1006,6 +1006,10 @@ impl Dir for StdDir {
         fs::rename(self.path.join(subdir).join(from), self.path.join(to))
     }
 
+    fn free_bytes(&self) -> Option<u64> {
+        crate::system::free_bytes(&self.path).ok()
+    }
+
     fn sync(&self) -> io::Result<()> {
         sync_dir(&self.path, self.opts.sync)
     }

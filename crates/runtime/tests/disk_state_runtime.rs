@@ -1709,6 +1709,9 @@ impl zr_io::Dir for SyncClockDir {
     fn rename_from_subdir(&self, subdir: &str, from: &str, to: &str) -> std::io::Result<()> {
         self.inner.rename_from_subdir(subdir, from, to)
     }
+    fn free_bytes(&self) -> Option<u64> {
+        self.inner.free_bytes()
+    }
     fn sync(&self) -> std::io::Result<()> {
         self.inner.sync()
     }
@@ -1822,6 +1825,180 @@ fn sustained_merge_backlog_for_over_thirty_windows_keeps_lowered_rate_unset() {
     assert_eq!(persisted.rate, stated_b);
     assert_eq!(persisted.lowered, 0);
     assert_eq!(persisted.lowered_ms, 0);
+
+    rt.shutdown();
+}
+
+#[test]
+fn size_limited_device_refuses_flushes_and_merge_pieces_at_log_reserve_while_wal_keeps_appending() {
+    let (sim_disk, clock) = fast_sim_disk(3480);
+    let log_reserve = 512 * 1024u64;
+    let mut storage = DirStorage::new(sim_disk.dir("root"));
+    storage.segment_size = 256 * 1024;
+
+    let rt = Runtime::builder(Shelf::new())
+        .partitions(1)
+        .clock(Arc::new(clock.clone()))
+        .configure(|cfg| {
+            tune_fast_tables(cfg, 8, 16 * 1024);
+            let mut dcfg = small_disk_config(4 * 1024, 8, 64 * 1024);
+            dcfg.log_reserve_bytes = log_reserve;
+            dcfg.settings.tier_ratio = 2;
+            cfg.disk_state = Some(dcfg);
+        })
+        .storage(storage)
+        .start()
+        .expect("runtime starts");
+
+    // Warm up the first WAL segment, then measure the exact disk footprint of one 8-record L0 flush.
+    let mut seq = 0usize;
+    let warm_key = b"warm-0000".to_vec();
+    let _ = send_cmd(
+        &rt,
+        &warm_key,
+        Command::Put {
+            item: warm_key.clone(),
+            value: patterned_bytes(1, 512),
+        },
+    );
+    let used_before_first_flush = sim_disk.used();
+    for _ in 0..8 {
+        let key = format!("burst1-{seq:05}").into_bytes();
+        seq += 1;
+        let _ = send_cmd(
+            &rt,
+            &key,
+            Command::Put {
+                item: key.clone(),
+                value: patterned_bytes(seq as u64 + 10, 512),
+            },
+        );
+    }
+    wait_until("first L0 checkpoint flush seals", || {
+        rt.disk_store_health(0)
+            .is_some_and(|h| h.sealed_frontier >= 1 && h.frozen_tables == 0 && h.runs_owed == 0)
+    });
+    let one_flush_bytes = sim_disk
+        .used()
+        .saturating_sub(used_before_first_flush)
+        .max(16 * 1024);
+
+    // Cap remaining free room to `log_reserve + one_flush_bytes + 2 KiB`: enough for the second
+    // L0 flush to land and plan a `tier_ratio = 2` merge piece (`~2 * one_flush_bytes`), while
+    // leaving neither enough room above `log_reserve` for that merge piece nor for a third L0 flush.
+    sim_disk.set_room(Some(log_reserve + one_flush_bytes + 2 * 1024));
+
+    for _ in 0..8 {
+        let key = format!("burst2-{seq:05}").into_bytes();
+        seq += 1;
+        let _ = send_cmd(
+            &rt,
+            &key,
+            Command::Put {
+                item: key.clone(),
+                value: patterned_bytes(seq as u64 + 100, 512),
+            },
+        );
+    }
+    wait_until(
+        "second L0 flush lands and planned merge piece is refused with Full + merges_stalled",
+        || {
+            rt.disk_store_full_guard(0)
+                .is_some_and(|(_flushes, pieces, stalled)| pieces >= 1 && stalled)
+        },
+    );
+    assert!(
+        sim_disk.room().unwrap() >= log_reserve.saturating_sub(8 * 1024),
+        "merge piece refusal must leave log_reserve intact (room = {})",
+        sim_disk.room().unwrap()
+    );
+
+    // Freeze a third L0 table so `flush_next` is also refused with `StoreError::Full`.
+    for _ in 0..8 {
+        let key = format!("burst3-{seq:05}").into_bytes();
+        seq += 1;
+        let _ = send_cmd(
+            &rt,
+            &key,
+            Command::Put {
+                item: key.clone(),
+                value: patterned_bytes(seq as u64 + 200, 512),
+            },
+        );
+    }
+    wait_until("third L0 flush is refused with Full", || {
+        rt.disk_store_full_guard(0)
+            .is_some_and(|(flushes, pieces, stalled)| flushes >= 1 && pieces >= 1 && stalled)
+    });
+
+    let health_at_guard = rt.disk_store_health(0).expect("disk store health");
+    assert!(
+        health_at_guard.stopped.is_none(),
+        "StoreError::Full must be retryable refusal, never stopping the replica"
+    );
+    let room_before_wal_tail = sim_disk.room().expect("capped SimDisk room");
+    assert!(
+        room_before_wal_tail >= log_reserve.saturating_sub(16 * 1024),
+        "store must stop before consuming log_reserve (room = {room_before_wal_tail}, reserve = {log_reserve})"
+    );
+
+    // While flushes and merge pieces are paused at `log_reserve`, the WAL keeps appending cleanly.
+    let mut prev_lsn = Lsn::ZERO;
+    let mut wal_keys = Vec::new();
+    for i in 0..12u64 {
+        let key = format!("wal-reserve-{i:04}").into_bytes();
+        let val = patterned_bytes(9_000 + i, 512);
+        let (lsn, _) = send_cmd(
+            &rt,
+            &key,
+            Command::Put {
+                item: key.clone(),
+                value: val.clone(),
+            },
+        );
+        assert!(
+            lsn > prev_lsn,
+            "WAL LSN must advance ({lsn:?} <= {prev_lsn:?})"
+        );
+        prev_lsn = lsn;
+        assert_eq!(query_item(&rt, &key), Some(val.clone()));
+        wal_keys.push((key, val));
+    }
+    assert!(rt.disk_store_health(0).unwrap().stopped.is_none());
+
+    // Restoring device headroom unstalls merges and drains all queued flushes and pieces.
+    sim_disk.set_room(Some(16 << 20));
+    clock.advance(200_000_000);
+    // Nudge standby loop with one final command so it observes the expanded free space immediately.
+    let final_key = b"post-recovery-key".to_vec();
+    let (final_lsn, _) = send_cmd(
+        &rt,
+        &final_key,
+        Command::Put {
+            item: final_key.clone(),
+            value: patterned_bytes(99_999, 256),
+        },
+    );
+    wait_until(
+        "merges unstall and flushes/merges drain after room returns",
+        || {
+            clock.advance(200_000_000);
+            rt.disk_store_full_guard(0)
+                .is_some_and(|(_flushes, _pieces, stalled)| !stalled)
+                && rt.disk_store_health(0).is_some_and(|h| {
+                    h.stopped.is_none() && h.frozen_tables == 0 && h.runs_owed == 0
+                })
+        },
+    );
+    let _ = rt
+        .handle()
+        .reader(0)
+        .expect("reader")
+        .wait(final_lsn, WAIT_TIMEOUT)
+        .expect("caught up after room restored");
+    for (k, expected) in &wal_keys {
+        assert_eq!(query_item(&rt, k), Some(expected.clone()));
+    }
 
     rt.shutdown();
 }

@@ -994,7 +994,7 @@ Source root: `crates/io/src/lib.rs` (334 public items).
 | `AlignedBuf` | struct | opaque | opaque struct (private fields) |
 | `AlignedPool` | struct | opaque | opaque struct (private fields) |
 | `Clock` | trait | — | trait (2 required, 0 default) |
-| `Dir` | trait | — | trait (12 required, 10 default) |
+| `Dir` | trait | — | trait (12 required, 11 default) |
 | `DirLock` | struct | opaque | opaque struct (private fields) |
 | `Doorbell` | struct | opaque | opaque struct (private fields) |
 | `Faults` | struct | frozen | fixed value struct (27 pub fields) |

@@ -2550,6 +2550,13 @@ impl<A: App> Runtime<A> {
         disk_store_health_of(&self.shared, partition)
     }
 
+    /// Cumulative `(flush_refusals, merge_piece_refusals)` refused with
+    /// [`zr_core::StoreError::Full`] to protect `log_reserve_bytes`, plus
+    /// whether inline merge pieces are currently paused on `partition`.
+    pub fn disk_store_full_guard(&self, partition: PartitionId) -> Option<(u64, u64, bool)> {
+        disk_store_full_guard_of(&self.shared, partition)
+    }
+
     /// Shared device-wide reader view pool handle when `disk_state` is active.
     pub fn view_pool(&self) -> Option<Arc<ViewPool>> {
         view_pool_of(&self.shared)
@@ -3112,6 +3119,14 @@ fn disk_store_health_of<A: App>(
 ) -> Option<DiskStoreHealth> {
     let tables = shared.parts.get(partition as usize)?.tables()?;
     tables.disk.as_ref()?.health()
+}
+
+fn disk_store_full_guard_of<A: App>(
+    shared: &Shared<A>,
+    partition: PartitionId,
+) -> Option<(u64, u64, bool)> {
+    let tables = shared.parts.get(partition as usize)?.tables()?;
+    Some(tables.disk.as_ref()?.full_refusals())
 }
 
 fn view_pool_of<A: App>(shared: &Shared<A>) -> Option<Arc<ViewPool>> {
@@ -4356,6 +4371,13 @@ impl<A: App> Handle<A> {
     /// out of range.
     pub fn disk_store_health(&self, partition: PartitionId) -> Option<DiskStoreHealth> {
         disk_store_health_of(&self.shared, partition)
+    }
+
+    /// Cumulative `(flush_refusals, merge_piece_refusals)` refused with
+    /// [`zr_core::StoreError::Full`] to protect `log_reserve_bytes`, plus
+    /// whether inline merge pieces are currently paused on `partition`.
+    pub fn disk_store_full_guard(&self, partition: PartitionId) -> Option<(u64, u64, bool)> {
+        disk_store_full_guard_of(&self.shared, partition)
     }
 
     /// Shared device-wide reader view pool handle when `disk_state` is active.

@@ -1294,9 +1294,11 @@ impl Storage for DirStorage {
     }
 
     fn free_bytes(&self) -> Option<u64> {
-        self.path
-            .as_deref()
-            .and_then(|path| zr_io::system::free_bytes(path).ok())
+        self.root.free_bytes().or_else(|| {
+            self.path
+                .as_deref()
+                .and_then(|path| zr_io::system::free_bytes(path).ok())
+        })
     }
 
     fn filesystem_path(&self) -> Option<&Path> {

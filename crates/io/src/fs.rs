@@ -146,6 +146,14 @@ pub trait Dir: Send + Sync + 'static {
         false
     }
 
+    /// Available free bytes on the device holding this directory, when known.
+    ///
+    /// The default returns `None`, for a directory that does not report free
+    /// space.
+    fn free_bytes(&self) -> Option<u64> {
+        None
+    }
+
     /// This directory as one whose files write past the page cache where
     /// they can (`StdOptions::direct_io`), found by trying: a direct write
     /// is made to a file of its own, which is then removed. Otherwise the

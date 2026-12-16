@@ -1669,7 +1669,9 @@ impl PartitionTransferDriver {
             let dec = active.sender.evaluate_sweep_hold(SenderHoldCheck {
                 now_ns: params.now_ns,
                 live_and_kept: &live_and_kept,
-                disk_free_bytes: params.disk_free_bytes,
+                disk_free_bytes: params
+                    .disk_free_bytes
+                    .or_else(|| store.refresh_disk_free_bytes()),
                 store_reserves_bytes: reserves,
                 conditions: params.conditions,
                 admission_bounded: params.admission_bounded,
@@ -3005,6 +3007,9 @@ mod tests {
         }
         fn rename_from_subdir(&self, subdir: &str, from: &str, to: &str) -> std::io::Result<()> {
             self.inner.rename_from_subdir(subdir, from, to)
+        }
+        fn free_bytes(&self) -> Option<u64> {
+            self.inner.free_bytes()
         }
         fn sync(&self) -> std::io::Result<()> {
             self.inner.sync()

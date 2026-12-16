@@ -987,6 +987,14 @@ impl RingIo {
         }
     }
 
+    fn next_growth_bytes(&self, ring_bytes: u64, chunk_len: usize) -> u64 {
+        let to_end = usize::try_from(ring_bytes - self.cursor).unwrap_or(usize::MAX);
+        let write_len = chunk_len.clamp(1, to_end.max(1)) as u64;
+        self.cursor
+            .saturating_add(write_len)
+            .saturating_sub(self.initialized)
+    }
+
     fn step(
         &mut self,
         dir: &dyn Dir,
@@ -1245,6 +1253,7 @@ pub struct BackgroundMeasure {
     config: MeasureConfig,
     mode: DeviceMeasureMode,
     cap_bytes: u64,
+    log_reserve_bytes: u64,
     quiet_since_ns: Option<Nanos>,
     active: Option<ActiveBgRun>,
     lifted: bool,
@@ -1264,11 +1273,17 @@ impl BackgroundMeasure {
             config,
             mode,
             cap_bytes,
+            log_reserve_bytes: 0,
             quiet_since_ns: None,
             active: None,
             lifted: false,
             cap_reached: false,
         }
+    }
+
+    /// Configures the `log_reserve` floor in bytes that background ring writes must never consume.
+    pub fn set_log_reserve_bytes(&mut self, bytes: u64) {
+        self.log_reserve_bytes = bytes;
     }
 
     /// Whether a background measurement run is currently active.
@@ -1349,12 +1364,27 @@ impl BackgroundMeasure {
         }
 
         let now_ns = clock.now();
+        let rem_cap_preview = self.cap_bytes.saturating_sub(already_written);
+        let max_chunk_preview = usize::try_from(rem_cap_preview)
+            .unwrap_or(usize::MAX)
+            .min(self.config.effective_chunk());
         if self.active.is_none() {
             let since = *self.quiet_since_ns.get_or_insert(now_ns);
             if now_ns.saturating_sub(since) < QUIET_BEFORE_BG_RUN_NS {
                 return Ok(BackgroundStep::WaitingForQuiet);
             }
             self.config.validated()?;
+            let first_grow = (max_chunk_preview as u64)
+                .min(self.config.ring_bytes)
+                .saturating_add(DEVICE_RECORD_FILE_LEN as u64);
+            if let Some(free) = dir.free_bytes()
+                && !free
+                    .checked_sub(first_grow)
+                    .is_some_and(|rem| rem >= self.log_reserve_bytes)
+            {
+                self.quiet_since_ns = None;
+                return Ok(BackgroundStep::WaitingForQuiet);
+            }
             if dir.exists(MEASURE_TEMP_NAME)? {
                 dir.remove(MEASURE_TEMP_NAME)?;
             }
@@ -1388,6 +1418,36 @@ impl BackgroundMeasure {
             return Ok(BackgroundStep::CapReached {
                 bytes_written_total: already_written,
             });
+        }
+
+        if let Some(free) = dir.free_bytes()
+            && let Some(run_state) = self.active.as_ref()
+        {
+            let grow = run_state
+                .ring
+                .next_growth_bytes(self.config.ring_bytes, max_chunk)
+                .saturating_add(DEVICE_RECORD_FILE_LEN as u64);
+            if !free
+                .checked_sub(grow)
+                .is_some_and(|rem| rem >= self.log_reserve_bytes)
+            {
+                self.active = None;
+                self.quiet_since_ns = None;
+                let _ = dir.remove(MEASURE_TEMP_NAME);
+                let _ = dir.sync();
+                if let Some(s) = scrubber {
+                    s.resume_from_background_run();
+                }
+                if dir
+                    .free_bytes()
+                    .is_none_or(|f| f >= DEVICE_RECORD_FILE_LEN as u64)
+                {
+                    let _ = write_device_record(dir, monitor.record(), self.config.reads);
+                }
+                return Ok(BackgroundStep::Abandoned {
+                    bytes_written_total: monitor.record().background_bytes,
+                });
+            }
         }
 
         let Some(run_state) = self.active.as_mut() else {
@@ -1579,5 +1639,129 @@ mod tests {
         assert_eq!(monitor.effective_rate_bps(), 6_000_000_000);
         assert!(monitor.device_rate_low().is_none());
         assert!(monitor.device_rate_binds().is_none());
+    }
+
+    #[test]
+    fn background_measure_respects_log_reserve_bytes_before_creating_or_growing_ring() {
+        use zr_io::{Faults, SimClock, SimDisk};
+
+        let clock = SimClock::new(100);
+        let disk = SimDisk::new(348, clock.clone());
+        disk.set_faults(Faults {
+            latency: (0, 0),
+            ..Faults::default()
+        });
+        let dir = disk.dir("dev");
+        let log_reserve = 512 * 1024u64;
+        let cfg = MeasureConfig {
+            ring_bytes: 256 * 1024,
+            chunk_bytes: 64 * 1024,
+            duration_ms: 100,
+            window_ms: 50,
+            quick: false,
+            reads: crate::run::Reads::Direct,
+            max_background_bytes: None,
+        };
+        let loaded = LoadedDeviceRecord {
+            record: DeviceRecord {
+                rate: 50_000_000,
+                source: RateSource::Measured {
+                    window_ms: 50,
+                    run_ms: 100,
+                },
+                found_ms: 1_700_000_000_000,
+                provisional: true,
+                background_bytes: 0,
+                lowered: 0,
+                lowered_ms: 0,
+            },
+            missing: None,
+        };
+        let mut monitor = DeviceRateMonitor::new(loaded, 0);
+        let mut bg = BackgroundMeasure::new(cfg, DeviceMeasureMode::Background);
+        bg.set_log_reserve_bytes(log_reserve);
+
+        // 1. Free space within `log_reserve + first_chunk`: `measure.tmp` must not be created.
+        disk.set_room(Some(log_reserve + 32 * 1024));
+        let _ = bg
+            .step(
+                BackgroundStepEnv {
+                    dir: &*dir,
+                    clock: &clock,
+                    wall_ms: 1_700_000_000_000,
+                    activity: DeviceActivity::default(),
+                    on_io_bytes: None,
+                },
+                &mut monitor,
+                None,
+            )
+            .unwrap();
+        clock.advance(QUIET_BEFORE_BG_RUN_NS + 1);
+        let step1 = bg
+            .step(
+                BackgroundStepEnv {
+                    dir: &*dir,
+                    clock: &clock,
+                    wall_ms: 1_700_000_060_000,
+                    activity: DeviceActivity::default(),
+                    on_io_bytes: None,
+                },
+                &mut monitor,
+                None,
+            )
+            .unwrap();
+        assert_eq!(step1, BackgroundStep::WaitingForQuiet);
+        assert!(!dir.exists(MEASURE_TEMP_NAME).unwrap());
+        assert_eq!(disk.room().unwrap(), log_reserve + 32 * 1024);
+
+        // 2. Give room for one 64 KiB chunk (+ `device` record) above `log_reserve`, start the run,
+        // and verify the second chunk abandons and deletes `measure.tmp` before touching `log_reserve`.
+        disk.set_room(Some(log_reserve + 96 * 1024));
+        let _ = bg
+            .step(
+                BackgroundStepEnv {
+                    dir: &*dir,
+                    clock: &clock,
+                    wall_ms: 1_700_000_060_000,
+                    activity: DeviceActivity::default(),
+                    on_io_bytes: None,
+                },
+                &mut monitor,
+                None,
+            )
+            .unwrap();
+        clock.advance(QUIET_BEFORE_BG_RUN_NS + 1);
+        let first_chunk = bg
+            .step(
+                BackgroundStepEnv {
+                    dir: &*dir,
+                    clock: &clock,
+                    wall_ms: 1_700_000_120_000,
+                    activity: DeviceActivity::default(),
+                    on_io_bytes: None,
+                },
+                &mut monitor,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(first_chunk, BackgroundStep::Running { .. }));
+        assert!(disk.room().unwrap() >= log_reserve);
+
+        let second_chunk = bg
+            .step(
+                BackgroundStepEnv {
+                    dir: &*dir,
+                    clock: &clock,
+                    wall_ms: 1_700_000_120_010,
+                    activity: DeviceActivity::default(),
+                    on_io_bytes: None,
+                },
+                &mut monitor,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(second_chunk, BackgroundStep::Abandoned { .. }));
+        assert!(!dir.exists(MEASURE_TEMP_NAME).unwrap());
+        assert!(disk.room().unwrap() >= log_reserve);
     }
 }

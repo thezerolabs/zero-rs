@@ -1470,6 +1470,8 @@ pub(crate) struct DiskStandby<A: App> {
     small_buf: Vec<u8>,
     had_transient_note: bool,
     had_sticky_note: bool,
+    last_free_refresh_ns: u64,
+    stalled_piece_free: Option<u64>,
     device: Option<Arc<SharedDeviceState>>,
 }
 
@@ -1522,7 +1524,53 @@ impl<A: App> DiskStandby<A> {
             small_buf: Vec::new(),
             had_transient_note: false,
             had_sticky_note: false,
+            last_free_refresh_ns: start_ns,
+            stalled_piece_free: None,
             device: None,
+        }
+    }
+
+    fn refresh_disk_space_guard(
+        &mut self,
+        link: &DiskTablesLink,
+        tables: &FollowerTables<A>,
+        now_ns: u64,
+        force: bool,
+    ) {
+        const FREE_SPACE_REFRESH_NS: u64 = 100_000_000;
+        if !force
+            && !self.had_transient_note
+            && !self.store.merges_stalled()
+            && now_ns.saturating_sub(self.last_free_refresh_ns) < FREE_SPACE_REFRESH_NS
+        {
+            return;
+        }
+        self.last_free_refresh_ns = now_ns;
+        let free_opt = self.store.refresh_disk_free_bytes();
+        let reserve = self.store.disk_account(1).log_reserve_bytes;
+        if self.store.merges_stalled() {
+            let can_resume = match (free_opt, self.store.next_piece_required_bytes()) {
+                (_, None) => true,
+                (None, Some(_)) => true,
+                (Some(free), Some(need)) => {
+                    free.checked_sub(need).is_some_and(|rem| rem >= reserve)
+                        || self.stalled_piece_free.is_some_and(|prev| free > prev)
+                }
+            };
+            if can_resume {
+                self.store.set_merges_stalled(false);
+                self.stalled_piece_free = None;
+            }
+        }
+        if let Some(free) = free_opt
+            && let Some(need) = self.store.next_piece_required_bytes()
+            && !free.checked_sub(need).is_some_and(|rem| rem >= reserve)
+        {
+            // Release expired transfer/view/export pins and sweep any newly unpinned runs.
+            let _ = self.store.transfer_pins().expire_stale(now_ns);
+            let _ = link.view_pool.enforce(now_ns);
+            self.store.set_reader_pins(tables.collect_disk_pins());
+            let _ = self.store.reclaim_unpinned();
         }
     }
 
@@ -2741,6 +2789,7 @@ impl<A: App> PartFollowers<A> {
                         note_update = Some(Some(format!("pinned cache read-ahead warning: {err}")));
                     }
                     ds.store.set_reader_pins(tables.collect_disk_pins());
+                    ds.refresh_disk_space_guard(&disk_link, tables, now_ns, false);
 
                     if !waits {
                         let reclaim_guard = shared.release_hold.try_enter();
@@ -2783,6 +2832,9 @@ impl<A: App> PartFollowers<A> {
                             match step_res {
                                 Ok(did_work) => {
                                     if did_work {
+                                        ds.refresh_disk_space_guard(
+                                            &disk_link, tables, now_ns, true,
+                                        );
                                         progress = true;
                                         made_clean_progress = true;
                                         ds.dirty_version = true;
@@ -2790,6 +2842,11 @@ impl<A: App> PartFollowers<A> {
                                 }
                                 Err(StoreError::Full(msg)) => {
                                     transient_fail = true;
+                                    if !will_flush && will_piece {
+                                        ds.store.set_merges_stalled(true);
+                                        ds.stalled_piece_free = ds.store.disk_free_bytes();
+                                    }
+                                    ds.refresh_disk_space_guard(&disk_link, tables, now_ns, true);
                                     if !ds.had_sticky_note {
                                         ds.had_transient_note = true;
                                         note_update = Some(Some(msg));
@@ -2879,6 +2936,11 @@ impl<A: App> PartFollowers<A> {
             // When stopping fatally, `latch_disk_stop` publishes `stopped` health
             // strictly after `mark_stopped`, `link.set_stopped`, and `halt.halt()`.
             if stop_reason.is_none() {
+                disk_link.set_guard_counters(
+                    ds.store.full_flush_refusals(),
+                    ds.store.full_piece_refusals(),
+                    ds.store.merges_stalled(),
+                );
                 disk_link.set_health(ds.store.health());
             }
             after = ds.applied();
