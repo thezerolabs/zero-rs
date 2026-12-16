@@ -2962,3 +2962,160 @@ fn full_default_background_run_completes_on_1_to_2_gbps_simulated_device() {
     assert!(!monitor.record().provisional);
     assert_eq!(monitor.record().rate, measured);
 }
+
+#[test]
+fn direct_read_get_in_memory_acquires_zero_mutexes_under_concurrent_merge_and_cache_contention() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+    use zero_rs_state::cache::Class;
+    use zero_rs_state::{forbid_store_locks, store_lock_acquisitions};
+
+    let clock = Arc::new(SimClock::new(0));
+    let disk = SimDisk::new(33501, (*clock).clone());
+    disk.set_faults(zr_io::Faults {
+        sync_fail: (0, 1),
+        write_fail: (0, 1),
+        latency: (0, 0),
+        ..zr_io::Faults::default()
+    });
+    let tables = sample_tables();
+    let mut cfg = base_config(&tables, 16 * 1024, 100_000);
+    cfg.run_merges_in_step = false;
+
+    let mut store = DiskStore::open(
+        disk.dir("part"),
+        disk.dir("device"),
+        &tables,
+        cfg,
+        clock.clone(),
+        1,
+    )
+    .expect("open DiskStore");
+
+    // Populate and flush multiple L0 runs so overlapping runs + planned merge pieces exist.
+    let mut lsn = 0u64;
+    for round in 0..8u64 {
+        for i in 0..120u64 {
+            lsn += 1;
+            let key = format!("present-{round:02}-{i:04}");
+            store
+                .record(Lsn(lsn))
+                .unwrap()
+                .put(TableId(1), key.as_bytes(), &[0x44u8; 96]);
+            let _ = store.end_record(Vec::new());
+        }
+        store.freeze_boundary(false, Vec::new());
+        while store.frozen_count() > 0 {
+            store.flush_next().unwrap();
+        }
+    }
+    let _ = store.publish();
+    let version = store.disk_version();
+    assert!(
+        !version.file_sizes().is_empty(),
+        "expected installed runs with resident filter parts"
+    );
+
+    // Spawn background merge + BlockCache shard-hammering threads sharing the exact same
+    // node-wide `BlockCache` while the partition thread performs lock-free direct reads.
+    let pieces = store.take_planned_pieces();
+    let merge_dir = store.dir().clone();
+    let merge_settings = store.settings().clone();
+    let merge_reads = store.reads();
+    let shared_cache = store.cache().clone();
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let mut workers = Vec::new();
+    if !pieces.is_empty() {
+        let cache_for_merge = shared_cache.clone();
+        workers.push(std::thread::spawn(move || {
+            let mut outputs = Vec::new();
+            let opts = MergeOptions {
+                drop_tombstones: None,
+                counters: None,
+                cache: Some(&cache_for_merge),
+                pacer: None,
+                sleep: None,
+                adopt_existing: false,
+                device_io_ns: None,
+            };
+            for piece in &pieces {
+                outputs.push(
+                    zero_rs_state::merge::execute_piece(
+                        merge_dir.clone(),
+                        piece,
+                        &merge_settings,
+                        merge_reads,
+                        &opts,
+                    )
+                    .expect("concurrent merge piece executes cleanly"),
+                );
+            }
+            outputs
+        }));
+    }
+
+    let mut hammer_threads = Vec::new();
+    for tid in 0..4u32 {
+        let hammer_cache = shared_cache.for_store();
+        let stop_flag = Arc::clone(&stop);
+        hammer_threads.push(std::thread::spawn(move || {
+            let block: Arc<[u8]> = Arc::from(vec![0xa5u8; 4096]);
+            let fid = FileId::new(1, 0, tid).unwrap();
+            let mut slot = 0u32;
+            while !stop_flag.load(Ordering::Relaxed) {
+                let _ = hammer_cache.insert(Class::Data, fid, slot & 255, Arc::clone(&block));
+                let _ = hammer_cache.get(Class::Data, fid, slot & 255);
+                slot = slot.wrapping_add(1);
+            }
+        }));
+    }
+
+    // Partition-thread direct read loop under `forbid_store_locks()`:
+    // ANY `BlockCache` shard `Mutex` or `RunMetaCache` `Mutex` acquisition panics immediately.
+    let stats_before = shared_cache.stats();
+    let locks_before = store_lock_acquisitions();
+    let mut latencies_ns = Vec::with_capacity(20_000);
+    {
+        let _guard = forbid_store_locks();
+        for i in 0..20_000u64 {
+            let probe = format!("present-03-0050-absent-{i:06}");
+            let t0 = Instant::now();
+            let res = version.get_in_memory(TableId(1), probe.as_bytes());
+            latencies_ns.push(t0.elapsed().as_nanos() as u64);
+            // Filter parts are 12 bits/key (~0.2% false-positive rate): either definitively
+            // `Ok(None)` (~99.8%) or `Err(NotLoaded)` on a filter false positive.
+            assert!(matches!(res, Ok(None) | Err(NotLoaded)));
+        }
+    }
+    let locks_after = store_lock_acquisitions();
+    assert_eq!(
+        locks_after, locks_before,
+        "DiskVersion::get_in_memory must acquire 0 Mutexes on the partition thread"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    for h in hammer_threads {
+        h.join().unwrap();
+    }
+    for w in workers {
+        for out in w.join().unwrap() {
+            store.apply_piece_output(out).unwrap();
+        }
+    }
+
+    let stats_after = shared_cache.stats();
+    assert!(
+        stats_after.part_hits > stats_before.part_hits,
+        "lock-free direct reads must still account part_hits ({} -> {})",
+        stats_before.part_hits,
+        stats_after.part_hits
+    );
+
+    latencies_ns.sort_unstable();
+    let p99_ns = latencies_ns[(latencies_ns.len() * 99) / 100];
+    assert!(
+        p99_ns < 250_000,
+        "direct-read p99 under 4-thread shard contention should stay sub-250us even in debug builds, got {p99_ns} ns"
+    );
+}

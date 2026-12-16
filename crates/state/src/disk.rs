@@ -17,8 +17,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::io;
 use std::ops::Bound;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use zr_core::{
     KeyRange, Lsn, Nanos, NotLoaded, StateStore, StateVersion, StateWrite, StoreError, TableId,
@@ -413,13 +413,15 @@ impl RunMetaCache {
         RunMetaCache::default()
     }
 
+    fn lock_runs(&self) -> MutexGuard<'_, HashMap<FileId, Arc<Run>>> {
+        crate::cache::note_store_lock_acquisition();
+        self.runs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Inserts an already-verified [`Run`] handle.
     pub fn insert(&self, run: Arc<Run>) {
         let id = run.footer().id;
-        self.runs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, run);
+        self.lock_runs().insert(id, run);
     }
 
     /// Inserts a [`Run`] built from verified parts.
@@ -429,11 +431,7 @@ impl RunMetaCache {
 
     /// Fetches a cached [`Run`] without performing disk I/O.
     pub fn get(&self, id: FileId) -> Option<Arc<Run>> {
-        self.runs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&id)
-            .cloned()
+        self.lock_runs().get(&id).cloned()
     }
 
     /// Returns cached [`Run`] metadata or opens it from `dir` on a miss.
@@ -461,7 +459,7 @@ impl RunMetaCache {
         if ids.is_empty() {
             return;
         }
-        let mut map = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.lock_runs();
         for id in ids {
             map.remove(id);
         }
@@ -469,7 +467,7 @@ impl RunMetaCache {
 
     /// Computes total filter and index bytes declared by the footers of `live_ids`.
     pub fn declared_bytes_for(&self, live_ids: &BTreeSet<FileId>) -> u64 {
-        let map = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        let map = self.lock_runs();
         let mut total = 0u64;
         for id in live_ids {
             if let Some(run) = map.get(id) {
@@ -484,12 +482,66 @@ impl RunMetaCache {
 
     /// Clones footers for every id in `live_ids` currently cached.
     pub fn footers_for(&self, live_ids: &BTreeSet<FileId>) -> Vec<Footer> {
-        let map = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        let map = self.lock_runs();
         live_ids
             .iter()
             .filter_map(|id| map.get(id).map(|r| r.footer().clone()))
             .collect()
     }
+}
+
+type WeakFilterPart = (u32, Weak<[u8]>, Arc<AtomicBool>);
+
+/// Immutable per-run snapshot carried on [`DiskVersion`] so partition-thread direct reads
+/// ([`DiskVersion::get_in_memory`]) probe verified footers, range deletions, and resident
+/// filter parts without acquiring any [`Mutex`].
+struct DirectRun {
+    run: Arc<Run>,
+    declared_filter_slots: usize,
+    filter_parts: Box<[WeakFilterPart]>,
+}
+
+impl DirectRun {
+    fn from_cache(run: Arc<Run>, cache: &BlockCache) -> Arc<DirectRun> {
+        let footer = run.footer();
+        let mut slots: Vec<u32> = footer.parts.iter().map(|p| p.slot).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        let declared_filter_slots = slots.len();
+        let mut parts = Vec::with_capacity(declared_filter_slots);
+        for slot in slots {
+            if let Some((weak, asked)) = cache.weak_entry(footer.id, slot) {
+                parts.push((slot, weak, asked));
+            }
+        }
+        Arc::new(DirectRun {
+            run,
+            declared_filter_slots,
+            filter_parts: parts.into_boxed_slice(),
+        })
+    }
+
+    fn all_resident(&self) -> bool {
+        self.filter_parts.len() == self.declared_filter_slots
+            && self
+                .filter_parts
+                .iter()
+                .all(|(_, w, _)| w.strong_count() > 0)
+    }
+}
+
+fn build_direct_runs_map(
+    live_ids: &BTreeSet<FileId>,
+    meta_cache: &RunMetaCache,
+    cache: &BlockCache,
+) -> HashMap<FileId, Arc<DirectRun>> {
+    let mut out = HashMap::with_capacity(live_ids.len());
+    for &id in live_ids {
+        if let Some(run) = meta_cache.get(id) {
+            out.insert(id, DirectRun::from_cache(run, cache));
+        }
+    }
+    out
 }
 
 /// Outcome of a grouped point lookup through [`DiskVersion::lookup_grouped`].
@@ -520,6 +572,7 @@ pub struct DiskVersion {
     active: Arc<MemTable>,
     frozen: Arc<[Arc<MemTable>]>,
     runs: Arc<RunList>,
+    direct_runs: Arc<HashMap<FileId, Arc<DirectRun>>>,
     dir: Arc<dyn Dir>,
     reads: Reads,
     cache: Arc<BlockCache>,
@@ -586,6 +639,7 @@ impl DiskVersion {
             active: self.active.clone(),
             frozen: self.frozen.clone(),
             runs: self.runs.clone(),
+            direct_runs: self.direct_runs.clone(),
             dir,
             reads: self.reads,
             cache: self.cache.clone(),
@@ -973,6 +1027,9 @@ impl StateVersion for DiskVersion {
     }
 
     fn get_in_memory(&self, table: TableId, key: &[u8]) -> Result<Option<&[u8]>, NotLoaded> {
+        #[cfg(debug_assertions)]
+        let _no_locks = crate::cache::forbid_store_locks();
+
         let ikey = encode_key(table, key);
         for mt in std::iter::once(&self.active).chain(self.frozen.iter()) {
             match mt.get(&ikey) {
@@ -995,7 +1052,8 @@ impl StateVersion for DiskVersion {
         }
         let hash = filter::key_hash(&ikey);
         for meta in candidates {
-            let run = self.meta_cache.get(meta.id).ok_or(NotLoaded)?;
+            let direct = self.direct_runs.get(&meta.id).ok_or(NotLoaded)?;
+            let run = &direct.run;
             let footer = run.footer();
             let Ok(t_idx) = footer.tables.binary_search_by_key(&table.0, |t| t.table) else {
                 continue;
@@ -1004,7 +1062,7 @@ impl StateVersion for DiskVersion {
             if ikey.as_slice() < tr.first_key.as_slice() || ikey.as_slice() > tr.last_key.as_slice()
             {
                 continue;
-            }
+            };
             if tr.entries == 0 {
                 if run.deletes(&ikey) {
                     return Ok(None);
@@ -1027,10 +1085,25 @@ impl StateVersion for DiskVersion {
                 continue;
             }
             let p = &parts[idx];
-            let part = self
-                .cache
-                .get(Class::Part, footer.id, p.slot)
-                .ok_or(NotLoaded)?;
+            let part = match direct
+                .filter_parts
+                .binary_search_by_key(&p.slot, |(slot, _, _)| *slot)
+                .ok()
+                .and_then(|pos| {
+                    let (_, weak, asked) = &direct.filter_parts[pos];
+                    weak.upgrade().inspect(|_| {
+                        asked.store(true, Ordering::Relaxed);
+                    })
+                }) {
+                Some(bytes) => {
+                    self.cache.note_direct_part_probe(footer.id, p.slot, true);
+                    bytes
+                }
+                None => {
+                    self.cache.note_direct_part_probe(footer.id, p.slot, false);
+                    return Err(NotLoaded);
+                }
+            };
             // A held part whose trailer does not carry the checksum the footer names is not
             // this file's: the load reads it again.
             if block::trailer_crc(&part) != p.crc {
@@ -1931,6 +2004,7 @@ pub struct DiskStore {
     cache: Arc<BlockCache>,
     shared_cache_tracker: Option<(u32, u64, Arc<SharedCacheTracker>)>,
     meta_cache: Arc<RunMetaCache>,
+    direct_runs: Arc<HashMap<FileId, Arc<DirectRun>>>,
     prefetcher: PinnedPrefetcher,
     prefetch_pool: LoaderPool,
     rate_monitor: DeviceRateMonitor,
@@ -2171,6 +2245,11 @@ impl DiskStore {
         let tables_arc: Arc<[TableSpec]> = specs.clone().into();
         let frozen_snap: Arc<[Arc<MemTable>]> = Arc::from(Vec::<Arc<MemTable>>::new());
         let runs = recovered.levels.installed();
+        let direct_runs = Arc::new(build_direct_runs_map(
+            &runs.file_ids(),
+            &meta_cache,
+            &block_cache,
+        ));
 
         let newest = Arc::new(DiskVersion {
             at: position,
@@ -2179,6 +2258,7 @@ impl DiskStore {
             active: active_snap.clone(),
             frozen: frozen_snap.clone(),
             runs,
+            direct_runs: direct_runs.clone(),
             dir: dir.clone(),
             reads,
             cache: block_cache.clone(),
@@ -2235,6 +2315,7 @@ impl DiskStore {
             cache: block_cache,
             shared_cache_tracker: tracked_reg,
             meta_cache,
+            direct_runs,
             prefetcher,
             prefetch_pool,
             rate_monitor,
@@ -2662,6 +2743,7 @@ impl DiskStore {
             if !built_pinned.is_empty() {
                 let _ = self.cache.install(fid, built_pinned);
             }
+            self.upsert_direct_runs(&[fid]);
         }
 
         let flush_res = self
@@ -2811,7 +2893,9 @@ impl DiskStore {
     ) -> Result<PieceStepOutcome, StoreError> {
         let reads = self.config.reads();
         let bs = self.settings.block_size as usize;
+        let mut written_ids = Vec::with_capacity(output.written.len());
         for f in &output.written {
+            written_ids.push(f.id);
             if self.meta_cache.get(f.id).is_none()
                 && let Ok(file) = self.dir.open(&f.id.file_name())
             {
@@ -2821,6 +2905,7 @@ impl DiskStore {
                 }
             }
         }
+        self.upsert_direct_runs(&written_ids);
 
         let prev_frontier = self.levels.sealed_frontier();
         let res = self
@@ -2892,13 +2977,19 @@ impl DiskStore {
     /// Runs one paced grouped read-ahead step for the pinned cache half (`<= 64 MiB/s`, index
     /// blocks first then filter parts, newest boundary first).
     pub fn step_prefetch(&mut self, now_ns: Nanos) -> io::Result<PrefetchStep> {
-        self.prefetcher.step(
+        let step = self.prefetcher.step(
             &*self.dir,
             &self.cache,
             &mut self.prefetch_pool,
             self.config.reads(),
             now_ns,
-        )
+        )?;
+        if matches!(step, PrefetchStep::Loaded { blocks_loaded, .. } if blocks_loaded > 0)
+            && self.refresh_incomplete_direct_runs()
+        {
+            self.rebuild_newest_version();
+        }
+        Ok(step)
     }
 
     /// Rebuilds the background pinned read-ahead queue from the currently installed live files
@@ -3090,6 +3181,7 @@ impl DiskStore {
             self.cache.remove(file, slot..slot.saturating_add(1));
         }
         self.meta_cache.remove_many(&[file]);
+        self.remove_direct_runs(&[file]);
         self.damage_tracker.clear_in_memory(file);
     }
 
@@ -3164,6 +3256,60 @@ impl DiskStore {
         self.frozen_snap = Arc::from(frozen_vec);
     }
 
+    fn upsert_direct_runs(&mut self, ids: &[FileId]) {
+        if ids.is_empty() {
+            return;
+        }
+        let map = Arc::make_mut(&mut self.direct_runs);
+        for &id in ids {
+            if let Some(run) = self.meta_cache.get(id) {
+                map.insert(id, DirectRun::from_cache(run, &self.cache));
+            }
+        }
+    }
+
+    fn remove_direct_runs(&mut self, ids: &[FileId]) {
+        if ids.is_empty() {
+            return;
+        }
+        if ids.iter().any(|id| self.direct_runs.contains_key(id)) {
+            let map = Arc::make_mut(&mut self.direct_runs);
+            for id in ids {
+                map.remove(id);
+            }
+        }
+    }
+
+    fn refresh_incomplete_direct_runs(&mut self) -> bool {
+        let live_ids = self.levels.installed().file_ids();
+        let mut needs_update = Vec::new();
+        for id in live_ids {
+            let incomplete = match self.direct_runs.get(&id) {
+                Some(dr) => !dr.all_resident(),
+                None => true,
+            };
+            if incomplete {
+                needs_update.push(id);
+            }
+        }
+        if needs_update.is_empty() {
+            return false;
+        }
+        let map = Arc::make_mut(&mut self.direct_runs);
+        let mut changed = false;
+        for id in needs_update {
+            if let Some(run) = self.meta_cache.get(id) {
+                let next = DirectRun::from_cache(run, &self.cache);
+                let prev_len = map.get(&id).map_or(0, |d| d.filter_parts.len());
+                if next.filter_parts.len() != prev_len || !map.contains_key(&id) {
+                    changed = true;
+                }
+                map.insert(id, next);
+            }
+        }
+        changed
+    }
+
     fn rebuild_newest_version(&mut self) {
         self.active_snap = Arc::new(self.active.clone());
         self.newest = Arc::new(DiskVersion {
@@ -3173,6 +3319,7 @@ impl DiskStore {
             active: self.active_snap.clone(),
             frozen: self.frozen_snap.clone(),
             runs: self.levels.installed(),
+            direct_runs: self.direct_runs.clone(),
             dir: self.dir.clone(),
             reads: self.config.reads(),
             cache: self.cache.clone(),
@@ -3458,6 +3605,11 @@ impl DiskStore {
         self.repaired_on_open = recovered.repaired_files;
         self.incoming_pinned = load_incoming_pins(&*self.dir, reads);
         let _ = self.update_cache_from_footers();
+        self.direct_runs = Arc::new(build_direct_runs_map(
+            &self.levels.installed().file_ids(),
+            &self.meta_cache,
+            &self.cache,
+        ));
         self.rebuild_newest_version();
         self.schedule_prefetch_for_installed();
         Ok(())
@@ -3548,6 +3700,7 @@ impl DiskStore {
             active: Arc::new(MemTable::default()),
             frozen: Arc::from(Vec::new()),
             runs,
+            direct_runs: self.direct_runs.clone(),
             dir: self.dir.clone(),
             reads: self.config.reads(),
             cache: self.cache.clone(),
@@ -3559,7 +3712,7 @@ impl DiskStore {
     /// index blocks this store's handle holds of them, so that the pinned half keeps its room
     /// for live files. Their data blocks are left to the data clock, which takes blocks not
     /// asked for first.
-    fn forget_runs(&self, ids: &[FileId]) {
+    fn forget_runs(&mut self, ids: &[FileId]) {
         for &id in ids {
             if let Some(run) = self.meta_cache.get(id) {
                 let footer = run.footer();
@@ -3568,6 +3721,7 @@ impl DiskStore {
             }
         }
         self.meta_cache.remove_many(ids);
+        self.remove_direct_runs(ids);
     }
 
     fn pinned_excluding_incoming(&self) -> BTreeSet<FileId> {

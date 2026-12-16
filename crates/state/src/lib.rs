@@ -60,6 +60,8 @@ mod sync;
 mod tree;
 mod version;
 
+#[doc(hidden)]
+pub use cache::{NoStoreLockGuard, forbid_store_locks, store_lock_acquisitions};
 pub use disk::{DiskStore, DiskStoreConfig, DiskVersion};
 pub use format::{FORMAT_VERSION, FileId, FormatError, Parity, Settings, TableSettings};
 pub use idem_store::{
