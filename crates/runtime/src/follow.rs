@@ -1720,6 +1720,9 @@ impl<A: App> DiskStandby<A> {
             let loader_read_bytes = link.take_loader_read_bytes();
             let refused_now = self.store.admission().refused_total();
             let bg_now = link.device.is_bg_active();
+            // Inline per-partition standbys do not own merge-pool threads, so they lack a
+            // real thread-time split and whole-device read/read-back totals. Leave `thread_time`
+            // empty (`VoidNoThreadTime`) and do not persist `L` from inline samples (#303).
             let sample = RateWindowSample {
                 end_ns: now_ns,
                 wall_ms: wall_now_ms(),
@@ -1732,18 +1735,11 @@ impl<A: App> DiskStandby<A> {
                 backlogged: self.window_peak_runs_owed > 2,
                 runs_owed: self.window_peak_runs_owed,
                 commands_refused: refused_now.saturating_sub(self.window_refused_base),
-                thread_time: ThreadTimeSplit {
-                    on_device_ns: self.window_io_ns,
-                    ..ThreadTimeSplit::default()
-                },
+                thread_time: ThreadTimeSplit::default(),
                 piece_waiting_ns: 0,
             };
+            let _ = self.store.rate_monitor_mut().record_window(sample);
             let mut canonical = link.device.lock_io();
-            SharedDeviceState::reconcile(
-                &mut canonical,
-                self.store.rate_monitor_mut().record_mut(),
-            );
-            let _ = self.store.record_rate_window(sample);
             SharedDeviceState::reconcile(
                 &mut canonical,
                 self.store.rate_monitor_mut().record_mut(),
@@ -1751,6 +1747,7 @@ impl<A: App> DiskStandby<A> {
             let eff = effective_device_rate(&canonical);
             let _ = link.view_pool.update_device_rate(eff);
             drop(canonical);
+            let _ = self.window_io_ns;
             self.last_window_ns = now_ns;
             self.window_bytes_moved = 0;
             self.window_io_ns = 0;
