@@ -4815,6 +4815,7 @@ pub(crate) struct StandbyStart<A: App> {
     open: OpenReader,
     point: ReadPoint,
     timer_factory: Option<zr_engine::TimerStoreFactory>,
+    idem_factory: Option<zr_engine::IdemStoreFactory>,
 }
 
 impl<A: App> StandbyStart<A> {
@@ -4870,6 +4871,9 @@ impl<A: App> StandbyStart<A> {
             if let Some(ref factory) = self.timer_factory {
                 let _ = c.set_disk_timer_wheel_factory(Arc::clone(factory));
             }
+            if let Some(ref factory) = self.idem_factory {
+                let _ = c.set_ttl_idempotency_factory(Arc::clone(factory));
+            }
             c
         };
         let can_recover_from_peer = self.point.first() > Lsn(1);
@@ -4877,7 +4881,7 @@ impl<A: App> StandbyStart<A> {
             Some((lsn, bytes)) => {
                 let restored = match current {
                     Some(standby) => standby.restore_core(lsn, &bytes),
-                    None => Core::restore_with_timer_factory(
+                    None => Core::restore_with_aux_factories(
                         self.app.clone(),
                         self.partition,
                         self.idem_entries,
@@ -4885,6 +4889,7 @@ impl<A: App> StandbyStart<A> {
                         lsn,
                         &bytes,
                         self.timer_factory.clone(),
+                        self.idem_factory.clone(),
                     ),
                 };
                 match restored {
@@ -10871,6 +10876,15 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     );
                     let _ = c.set_disk_timer_wheel_factory(factory);
                 }
+                if let Some(idem_cfg) = self.shared.ttl_idempotency {
+                    let factory = crate::runtime::build_idem_store_factory(
+                        self.shared.aux_root_dir.clone(),
+                        self.shared.clock.clone(),
+                        self.id,
+                        idem_cfg,
+                    );
+                    let _ = c.set_ttl_idempotency_factory(factory);
+                }
                 c
             }
             CopyOutcome::Failed(why) => {
@@ -11691,6 +11705,8 @@ pub(crate) struct Start<'a, A: App, H: Hooks<A>> {
     pub(crate) fleet_hints_dir: Option<Arc<dyn Dir>>,
     /// Optional disk-backed durable timer wheel configuration.
     pub(crate) disk_timer_wheel: Option<zr_state::TimerWheelConfig>,
+    /// Optional TTL-bounded Bloom+disk idempotency store configuration.
+    pub(crate) ttl_idempotency: Option<zr_engine::TtlIdemConfig>,
     /// Root directory handle for auxiliary spill stores.
     pub(crate) aux_root_dir: Option<Arc<dyn Dir>>,
 }
@@ -12361,6 +12377,7 @@ fn attach_standby<A: App>(
     inbox: &GroupInbox<A>,
     part: &mut PartFollowers<A>,
     timer_factory: Option<zr_engine::TimerStoreFactory>,
+    idem_factory: Option<zr_engine::IdemStoreFactory>,
 ) -> Result<Lsn, RuntimeError> {
     let failed = |error| RuntimeError::Partition { partition, error };
     if !chosen_boundaries.is_empty() {
@@ -12399,6 +12416,7 @@ fn attach_standby<A: App>(
             open: open.clone(),
             point: point.clone(),
             timer_factory: timer_factory.clone(),
+            idem_factory: idem_factory.clone(),
         };
         let mut standby = begin.start().map_err(failed)?;
         if !chosen_boundaries.is_empty()
@@ -12435,7 +12453,7 @@ fn attach_standby<A: App>(
         if let Some((lsn, bytes)) = snap_store.latest()?
             && lsn >= base
         {
-            let core = Core::restore_with_timer_factory(
+            let core = Core::restore_with_aux_factories(
                 app.clone(),
                 partition,
                 cfg.engine.idem_entries,
@@ -12443,6 +12461,7 @@ fn attach_standby<A: App>(
                 lsn,
                 &bytes,
                 timer_factory,
+                idem_factory,
             )
             .map_err(failed)?
             .with_partition_rule(partition_rule);
@@ -12788,6 +12807,14 @@ impl<A: App> GroupControl<A> {
                     shared.clock.clone(),
                     partition,
                     tw_cfg,
+                )
+            }),
+            shared.ttl_idempotency.map(|idem_cfg| {
+                crate::runtime::build_idem_store_factory(
+                    shared.aux_root_dir.clone(),
+                    shared.clock.clone(),
+                    partition,
+                    idem_cfg,
                 )
             }),
         )?;
@@ -15528,6 +15555,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         fleet_block,
         fleet_hints_dir,
         disk_timer_wheel,
+        ttl_idempotency,
         aux_root_dir,
     } = s;
     for addr in &group.addresses {
@@ -16436,6 +16464,14 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                     tw_cfg,
                 )
             }),
+            ttl_idempotency.map(|idem_cfg| {
+                crate::runtime::build_idem_store_factory(
+                    aux_root_dir.clone(),
+                    clock.clone(),
+                    partition,
+                    idem_cfg,
+                )
+            }),
         )?;
         if let Some(ref mut gate) = erasure_gate {
             let boot_up_to = blob_meta.commit.min(point.get());
@@ -16922,6 +16958,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         erase_key_store,
         observer_decryptor,
         disk_timer_wheel,
+        ttl_idempotency,
         aux_root_dir,
         cfg,
         system: Arc::new(SystemShared::new(group.fresh_within())),

@@ -59,6 +59,17 @@ impl<S: StateStore> EngineTtlIdem<S> {
         now: Timestamp,
     ) -> Result<Option<IdemHit>, StoreError> {
         let key_32 = derive_idem_key_32(idem_key, routing_key, scope);
+        self.lookup_key32(namespace_id, key_32, now)
+    }
+
+    /// Looks up a pre-derived 32-byte idempotency key for `namespace_id` at `now`.
+    #[doc(hidden)]
+    pub fn lookup_key32(
+        &mut self,
+        namespace_id: NamespaceId,
+        key_32: [u8; 32],
+        now: Timestamp,
+    ) -> Result<Option<IdemHit>, StoreError> {
         self.inner
             .get(&mut self.store, namespace_id, key_32, timestamp_to_ms(now))
     }
@@ -161,6 +172,27 @@ impl<S: StateStore> EngineTtlIdem<S> {
                     )
                 }),
         )
+    }
+
+    /// Remembers a batch of pre-derived `(namespace_id, key_32, lsn, reply)`
+    /// entries at `now` using the configured default TTL.
+    #[doc(hidden)]
+    pub fn remember_key32_batch<'a, I>(
+        &mut self,
+        now: Timestamp,
+        entries: I,
+    ) -> Result<usize, StoreError>
+    where
+        I: IntoIterator<Item = (NamespaceId, [u8; 32], Lsn, &'a [u8])>,
+    {
+        self.inner
+            .record_batch(&mut self.store, timestamp_to_ms(now), entries)
+    }
+
+    /// Returns the active [`TtlIdemConfig`].
+    #[inline]
+    pub const fn config(&self) -> TtlIdemConfig {
+        self.inner.config()
     }
 
     /// Reclaims up to `max_entries` expired spillover entries at `now`.

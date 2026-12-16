@@ -2270,8 +2270,52 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         Ok(())
     }
 
-    /// Flushes any staged auxiliary disk-backed timer mutations to the backing
-    /// state store.
+    /// Live entries held in the bounded hot RAM ring when backed by a
+    /// [`crate::TtlIdempotencyStore`], or `None` when using the default
+    /// in-RAM idempotency table.
+    pub fn ttl_idem_ram_len(&self) -> Option<usize> {
+        self.core.ttl_idem_ram_len()
+    }
+
+    /// Spilled idempotency records tracked in `zr-state` when backed by a
+    /// [`crate::TtlIdempotencyStore`], or `None` when using the default
+    /// in-RAM idempotency table.
+    pub fn ttl_idem_spilled_count(&self) -> Option<u64> {
+        self.core.ttl_idem_spilled_count()
+    }
+
+    /// Cumulative lookup, Bloom, spillover, and expiration statistics when
+    /// backed by a [`crate::TtlIdempotencyStore`].
+    pub fn ttl_idem_stats(&self) -> Option<crate::TtlIdemStats> {
+        self.core.ttl_idem_stats()
+    }
+
+    /// Attaches a `zr-state`-backed [`crate::TtlIdempotencyStore`] to this
+    /// engine's partition core so only `config.ram_capacity` hot entries and
+    /// the partitioned counting Bloom filter remain in RAM while older
+    /// unexpired keys spill to `store` and expire at `config.ttl_ms`.
+    pub fn set_ttl_idempotency<S: zr_core::StateStore>(
+        &mut self,
+        store: S,
+        config: crate::TtlIdemConfig,
+    ) {
+        self.check();
+        self.core.set_ttl_idempotency(store, config);
+    }
+
+    /// Attaches a factory opening a `zr-state`-backed [`crate::TtlIdempotencyStore`]
+    /// on this engine's core and on any duplicate/restored core derived from it.
+    #[doc(hidden)]
+    pub fn set_ttl_idempotency_factory(
+        &mut self,
+        factory: crate::IdemStoreFactory,
+    ) -> Result<(), zr_core::StoreError> {
+        self.check();
+        self.core.set_ttl_idempotency_factory(factory)
+    }
+
+    /// Flushes any staged auxiliary disk-backed timer or TTL idempotency
+    /// mutations to the backing state stores.
     pub fn flush_auxiliary_stores(&mut self) {
         self.check();
         self.core.flush_auxiliary_stores();
@@ -2403,10 +2447,28 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// token back when there is no such command.
     fn repeat(&mut self, token: T, key: &[u8], place: IdemPlace, at: Point) -> Option<T> {
         let scope = (!self.scope.is_empty()).then_some(&self.scope[..]);
-        let Some(entry) = self.core.idem.get_at(place, key, scope, self.core.applied) else {
-            return Some(token);
+        let owned_ttl = if self.core.idem.has_ttl_disk() {
+            let Some(found) =
+                self.core
+                    .idem
+                    .lookup_ttl_owned(place, key, scope, self.core.applied, self.now)
+            else {
+                return Some(token);
+            };
+            Some(found)
+        } else {
+            None
         };
-        let lsn = entry.lsn;
+        let (lsn, reply_bytes): (Lsn, &[u8]) = match owned_ttl.as_ref() {
+            Some((lsn, reply)) => (*lsn, reply),
+            None => {
+                let Some(entry) = self.core.idem.get_at(place, key, scope, self.core.applied)
+                else {
+                    return Some(token);
+                };
+                (entry.lsn, &entry.reply)
+            }
+        };
         let position = Position {
             partition: self.cfg.partition,
             lsn,
@@ -2415,7 +2477,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         let (outcome, wait_lsn) = if let Some(erased_at) = self.core.reply_erased_at(key, lsn) {
             (Outcome::ReplyErased { position }, lsn.max(erased_at))
         } else {
-            match self.core.app.decode_reply(&entry.reply, &codec_ctx) {
+            match self.core.app.decode_reply(reply_bytes, &codec_ctx) {
                 Ok(DecodeOutcome::Value(reply)) => (
                     Outcome::Accepted {
                         position,

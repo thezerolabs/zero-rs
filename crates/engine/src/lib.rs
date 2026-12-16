@@ -67,6 +67,8 @@ pub use follow::{
     Follower, Replica, SharedView, SinkFollower, SinkLead, ViewFollower, view_checkpoint, view_get,
     view_scan,
 };
+#[doc(hidden)]
+pub use idem::IdemStoreFactory;
 pub use idem_ttl::{
     CountingBloomFilter, DEFAULT_IDEM_RAM_CAPACITY, DEFAULT_IDEM_TTL_MS, EngineTtlIdem,
     IDEM_EXP_PREFIX, IDEM_KEY_PREFIX, IDEM_TABLE_ID, IdemHit, TtlIdemConfig, TtlIdemStats,

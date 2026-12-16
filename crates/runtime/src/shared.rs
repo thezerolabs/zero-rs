@@ -972,6 +972,9 @@ pub(crate) struct Shared<A: App> {
     /// Optional disk-backed durable timer wheel configuration applied to every
     /// partition core and engine.
     pub(crate) disk_timer_wheel: Option<zr_state::TimerWheelConfig>,
+    /// Optional TTL-bounded Bloom+disk idempotency store configuration applied
+    /// to every partition core and engine.
+    pub(crate) ttl_idempotency: Option<zr_engine::TtlIdemConfig>,
     /// Root directory handle used to open auxiliary spill stores, when available.
     pub(crate) aux_root_dir: Option<Arc<dyn zr_io::Dir>>,
 }
