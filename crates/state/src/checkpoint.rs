@@ -653,6 +653,14 @@ impl CheckpointManager {
         &mut self.ring
     }
 
+    pub(crate) fn is_reclaim_held(&self) -> bool {
+        self.reclaim_held
+    }
+
+    pub(crate) fn set_reclaim_held_flag(&mut self, held: bool) {
+        self.reclaim_held = held;
+    }
+
     pub(crate) fn set_reclaim_held(
         &mut self,
         held: bool,

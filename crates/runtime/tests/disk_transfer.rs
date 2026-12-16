@@ -2089,3 +2089,218 @@ fn corrupt_held_live_file_disables_round_exemption_and_recovers_on_refetch() {
     .unwrap();
     assert_store_matches_oracle(&reopened, &oracle);
 }
+
+#[test]
+fn install_received_on_open_non_empty_store_with_reader_view_reloads_store_and_preserves_view() {
+    use zero_rs_runtime::PartitionTransferHandle;
+    use zr_state::format::FileId;
+
+    let tables = sample_tables();
+    let clock = Arc::new(SimClock::new(800 * SEC_NS));
+    let src_disk = SimDisk::new(3381, (*clock).clone());
+    let dst_disk = SimDisk::new(3382, (*clock).clone());
+    let cfg = test_config(&tables, 24 * 1024, 500);
+
+    // 1. Populate source store across 3 checkpoints so its live runs differ completely
+    //    from the destination's pre-existing runs.
+    let mut src = DiskStore::open(
+        src_disk.dir("part"),
+        src_disk.dir("dev"),
+        &tables,
+        cfg.clone(),
+        clock.clone(),
+        1,
+    )
+    .unwrap();
+    let mut oracle = MemStore::new(&tables);
+    let mut src_lsn = 1u64;
+    let _ = populate_phase(&mut src, &mut oracle, &mut src_lsn, 10, b"src-b1");
+    let _ = populate_phase(&mut src, &mut oracle, &mut src_lsn, 20, b"src-b2");
+    let src_b3 = populate_phase(&mut src, &mut oracle, &mut src_lsn, 30, b"src-b3");
+
+    // 2. Populate an already-open non-empty destination store with distinct keys,
+    //    plus an unsealed active memtable write, and hold an open reader view pinned
+    //    on its pre-install runs!
+    let mut dst = DiskStore::open(
+        dst_disk.dir("part"),
+        dst_disk.dir("dev"),
+        &tables,
+        cfg.clone(),
+        clock.clone(),
+        1,
+    )
+    .unwrap();
+    let mut dst_oracle_old = MemStore::new(&tables);
+    let mut dst_lsn = 1u64;
+    let _ = populate_phase(
+        &mut dst,
+        &mut dst_oracle_old,
+        &mut dst_lsn,
+        91,
+        b"dst-old-1",
+    );
+    if let Some(w) = dst.record(Lsn(dst_lsn)) {
+        w.put(TableId(1), b"dst-old-only", b"before-install");
+    }
+    if let Some(w) = dst_oracle_old.record(Lsn(dst_lsn)) {
+        w.put(TableId(1), b"dst-old-only", b"before-install");
+    }
+    dst_lsn += 1;
+    let _ = dst.freeze_boundary(true, b"dst-old-2".to_vec());
+    drain_store(&mut dst);
+    let _ = dst.publish();
+    let _ = dst_oracle_old.publish();
+
+    let old_view = dst.disk_version();
+    let old_pinned: std::collections::BTreeSet<FileId> = old_view
+        .file_sizes()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert!(!old_pinned.is_empty());
+    dst.set_reader_pins(old_pinned.clone());
+
+    // Also add an unsealed active-memtable mutation that must be wiped by installing
+    // the received checkpoint.
+    if let Some(w) = dst.record(Lsn(dst_lsn)) {
+        w.put(TableId(1), b"dst-unsealed-active", b"stale-active");
+    }
+    let _ = dst.publish();
+
+    // 3. Stream `src_b3` into `dst` via `PartitionTransferHandle` and install with
+    //    `InstallCleanup::PruneSuperseded` WITHOUT dropping or reopening `dst`!
+    let src_ledger = Arc::new(DiskRoomLedger::new(64 * MIB, 0));
+    let dst_ledger = Arc::new(DiskRoomLedger::new(64 * MIB, 0));
+    let src_hub = DiskTransferHub::new(DeviceTransferConfig::default(), src_ledger);
+    let dst_hub = DiskTransferHub::new(DeviceTransferConfig::default(), dst_ledger);
+    let src_handle = PartitionTransferHandle::new(0, src_hub);
+    let dst_handle = PartitionTransferHandle::new(0, dst_hub);
+
+    let offer = src_handle
+        .open_sender(&src, src_b3, SenderConfig::default(), None)
+        .unwrap();
+    let progress = dst_handle
+        .begin_receive(
+            &dst,
+            offer.total,
+            ReceiverConfig {
+                expected_seal_hash: Some(offer.seal_hash),
+                ..ReceiverConfig::default()
+            },
+        )
+        .unwrap();
+    let mut next_offset = progress.next_offset;
+    loop {
+        match src_handle
+            .serve_chunk(offer.stream_id, next_offset, 16 * 1024, clock.now())
+            .unwrap()
+        {
+            ServeOutcome::Chunk(frame, permit) => {
+                let got = dst_handle.accept_frame(&frame, clock.now()).unwrap();
+                permit.release();
+                match got {
+                    ChunkOutcome::NeedOffset {
+                        next_offset: next, ..
+                    } => next_offset = next,
+                    ChunkOutcome::ReadyToInstall => break,
+                }
+            }
+            ServeOutcome::MeterBusy(MeterGrant::WaitRate(wait_ns)) => {
+                clock.advance(wait_ns.max(1));
+            }
+            other => panic!("unexpected serve outcome {other:?}"),
+        }
+    }
+
+    let installed = dst_handle
+        .install_received(&mut dst, &*clock, InstallCleanup::PruneSuperseded)
+        .unwrap();
+    src_handle.finish_sender(offer.stream_id, &mut src);
+
+    assert_eq!(installed.boundary, src_b3);
+    assert_eq!(installed.position, src.position().0);
+    assert_eq!(installed.seal_hash, offer.seal_hash);
+
+    // 4. Verify immediately on the SAME open `dst` store (no reopen!):
+    //    - `PartitionTransferHandle::local_store_position` and `log_truncation_floor`
+    //      reflect the newly installed checkpoint, NOT the pre-install state!
+    let reported = store_position_to_report(&dst_handle.local_store_position()).unwrap();
+    assert_eq!(reported.sealed_boundary, installed.boundary);
+    assert_eq!(reported.sealed_position, installed.position);
+    assert_eq!(reported.seal_hash, installed.seal_hash);
+    assert_eq!(reported.applied, installed.position);
+    assert_eq!(dst_handle.log_truncation_floor(), installed.position);
+
+    //    - Live reads on `dst` match `oracle` (and pre-install keys are gone).
+    assert_store_matches_oracle(&dst, &oracle);
+    let mut val_buf = Vec::new();
+    assert!(
+        !dst.disk_version()
+            .get(TableId(1), b"dst-old-only", &mut val_buf)
+            .unwrap()
+    );
+    assert!(
+        !dst.disk_version()
+            .get(TableId(1), b"dst-unsealed-active", &mut val_buf)
+            .unwrap()
+    );
+
+    //    - The pre-install `old_view` keeps working cleanly because `PruneSuperseded`
+    //      respected `dst`'s reader pins!
+    val_buf.clear();
+    assert!(
+        old_view
+            .get(TableId(1), b"dst-old-only", &mut val_buf)
+            .unwrap()
+    );
+    assert_eq!(val_buf.as_slice(), b"before-install");
+    assert_eq!(
+        dump_table(&*old_view, TableId(1)),
+        dump_table(&*dst_oracle_old.version(), TableId(1))
+    );
+
+    // 5. Write new records and seal new checkpoints through the SAME open `dst` store
+    //    (first while `old_view` is still open, then after closing `old_view`), and
+    //    verify no installed run is ever mistakenly unlinked and old pinned runs are
+    //    reclaimed once `old_view` closes!
+    let mut post_lsn = src_lsn;
+    let _post_b1 = populate_phase(&mut dst, &mut oracle, &mut post_lsn, 40, b"post-install-1");
+    val_buf.clear();
+    assert!(
+        old_view
+            .get(TableId(1), b"dst-old-only", &mut val_buf)
+            .unwrap()
+    );
+    assert_eq!(val_buf.as_slice(), b"before-install");
+
+    // Close the reader view and seal two more checkpoints so older checkpoints evict cleanly.
+    drop(old_view);
+    dst.set_reader_pins(std::collections::BTreeSet::new());
+    let _post_b2 = populate_phase(&mut dst, &mut oracle, &mut post_lsn, 50, b"post-install-2");
+    let _post_b3 = populate_phase(&mut dst, &mut oracle, &mut post_lsn, 60, b"post-install-3");
+    assert_store_matches_oracle(&dst, &oracle);
+
+    for old_id in &old_pinned {
+        assert!(
+            !dst.dir().exists(&old_id.file_name()).unwrap(),
+            "unpinned pre-install run {old_id} must be reclaimed after reader view closes"
+        );
+    }
+
+    // 6. Drop and reopen `dst`: recovery succeeds at the post-install position with
+    //    every run present and exact parity against `oracle`.
+    let final_pos = dst.position();
+    drop(dst);
+    let reopened = DiskStore::open(
+        dst_disk.dir("part"),
+        dst_disk.dir("dev"),
+        &tables,
+        cfg,
+        clock,
+        99,
+    )
+    .unwrap();
+    assert_eq!(reopened.recovered_position(), final_pos);
+    assert_eq!(reopened.recovered_small(), b"post-install-3");
+    assert_store_matches_oracle(&reopened, &oracle);
+}
