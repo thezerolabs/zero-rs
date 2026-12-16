@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bytes::Bytes;
-use zr_base::CachePadded;
+use zr_base::{CachePadded, NamespaceId};
 use zr_cluster::{FenceEpochError, ReadOnlyFence};
 use zr_core::record::{
     GROUP_RECORD_MAX, RecordView, RecordWriter, SYSTEM_KIND_READ_ONLY_FENCE,
@@ -34,8 +34,8 @@ use crate::gather::Gather;
 use crate::idem::Place as IdemPlace;
 use crate::load::{HINT, LoadJob, Residency, Shape};
 use crate::observer::{
-    CausalCommand, CommandMeta, CommittedDelta, EnvelopeHistory, ObserverEvent, WalObserver,
-    delta_from_record_bytes,
+    CausalCommand, CommandMeta, EnvelopeHistory, ObserverEvent, PayloadDecryptor, WalObserver,
+    build_committed_delta,
 };
 use crate::park::{NONE, Park, Request};
 use crate::part::{Breach, Breaches, Core, Stamps, TimerOp, Writing};
@@ -1265,6 +1265,19 @@ impl Flying {
     }
 }
 
+#[derive(Copy, Clone)]
+struct StagedObserverRecord {
+    lsn: Lsn,
+    record_idx: usize,
+    envelope: Option<CausalEnvelope>,
+}
+
+struct PendingObserverRecord {
+    lsn: Lsn,
+    record_bytes: Bytes,
+    envelope: Option<CausalEnvelope>,
+}
+
 /// `T` is the token that says where an outcome goes. The engine hands it
 /// back with the outcome and otherwise only hashes and compares it, to tell
 /// one subscriber from another in constant time.
@@ -1329,10 +1342,21 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     /// Optional non-blocking observer notified once decided records become
     /// durable. `None` incurs zero allocations on the hot path.
     observer: Option<Arc<dyn WalObserver>>,
-    /// Plaintext committed deltas awaiting durability before delivery to
+    /// Optional fact decryptor invoked uniformly on live committed deltas
+    /// (matching [`StateCatchUpReader::with_decryptor`](crate::StateCatchUpReader::with_decryptor)).
+    observer_decryptor: Option<Arc<dyn PayloadDecryptor>>,
+    /// Default namespace assigned to non-enveloped live records.
+    observer_default_namespace: NamespaceId,
+    /// Optional explicit fallback HLC tie-breaker node identifier for
+    /// non-enveloped live records (`None` uses `u64::from(cfg.partition)`).
+    observer_node_id: Option<u64>,
+    /// Zero-copy per-record indices staged into [`Self::building`] while the
+    /// current batch is assembled.
+    observer_building: Vec<StagedObserverRecord>,
+    /// Refcounted batch-buffer slices awaiting durability before delivery to
     /// [`Self::observer`]. Remains empty (zero allocations) when no observer
     /// is installed.
-    observer_pending: VecDeque<CommittedDelta>,
+    observer_pending: VecDeque<PendingObserverRecord>,
     /// Most recent causal envelope attached to an accepted command, if any.
     last_envelope: Option<CausalEnvelope>,
     /// Lazily allocated bounded index of recent per-LSN causal envelopes.
@@ -1613,6 +1637,10 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             pushes: 0,
             commits: VecDeque::new(),
             observer: None,
+            observer_decryptor: None,
+            observer_default_namespace: NamespaceId::DEFAULT,
+            observer_node_id: None,
+            observer_building: Vec::new(),
             observer_pending: VecDeque::new(),
             last_envelope: None,
             envelopes: None,
@@ -1676,6 +1704,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             return;
         }
         if observer.is_none() {
+            self.observer_building.clear();
             self.observer_pending.clear();
         }
         self.observer = observer;
@@ -1684,6 +1713,53 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// Returns the currently installed [`WalObserver`], if any.
     pub fn observer(&self) -> Option<&Arc<dyn WalObserver>> {
         self.observer.as_ref()
+    }
+
+    /// Installs or clears the [`PayloadDecryptor`] applied to live committed
+    /// deltas before delivering them to [`Self::observer`], keeping live and
+    /// caught-up deltas identical on encrypted logs.
+    pub fn set_observer_decryptor(&mut self, decryptor: Option<Arc<dyn PayloadDecryptor>>) {
+        if decryptor.is_some() && self.is_stopped() {
+            return;
+        }
+        self.observer_decryptor = decryptor;
+    }
+
+    /// Returns the currently installed live [`PayloadDecryptor`], if any.
+    pub fn observer_decryptor(&self) -> Option<&Arc<dyn PayloadDecryptor>> {
+        self.observer_decryptor.as_ref()
+    }
+
+    /// Sets the default [`NamespaceId`] assigned to live records lacking a
+    /// [`CausalEnvelope`].
+    pub fn set_observer_default_namespace(&mut self, namespace_id: NamespaceId) {
+        if self.is_stopped() {
+            return;
+        }
+        self.observer_default_namespace = namespace_id;
+    }
+
+    /// Returns the default [`NamespaceId`] assigned to non-enveloped live
+    /// records.
+    pub fn observer_default_namespace(&self) -> NamespaceId {
+        self.observer_default_namespace
+    }
+
+    /// Sets an explicit fallback node identifier for synthesizing
+    /// [`zr_base::HlcTimestamp`]s on non-enveloped live records (`None`
+    /// restores the default `u64::from(self.partition())`).
+    pub fn set_observer_node_id(&mut self, node_id: Option<u64>) {
+        if node_id.is_some() && self.is_stopped() {
+            return;
+        }
+        self.observer_node_id = node_id;
+    }
+
+    /// Active fallback node identifier used when synthesizing
+    /// [`zr_base::HlcTimestamp`]s on non-enveloped live records.
+    pub fn observer_node_id(&self) -> u64 {
+        self.observer_node_id
+            .unwrap_or_else(|| u64::from(self.cfg.partition))
     }
 
     /// Returns the [`CausalEnvelope`] attached to the most recently accepted
@@ -3764,6 +3840,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         }
         self.buf_trim.reset_batch();
         self.building_promise = Promise::Durable;
+        self.flush_observer_building();
         self.change = Some(Change {
             before: std::mem::take(&mut self.building),
             record,
@@ -4434,6 +4511,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     }
 
     fn finish_batch(&mut self, records: usize, batch_bytes: usize) {
+        self.flush_observer_building();
         self.building.clear();
         self.building_promise = Promise::Durable;
         let total = self.buffer_bytes();
@@ -5526,13 +5604,37 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         self.sub_ends = ends;
     }
 
-    fn stage_observer_delta(&mut self, lsn: Lsn, key: &[u8], envelope: Option<CausalEnvelope>) {
+    fn stage_observer_delta(&mut self, lsn: Lsn, _key: &[u8], envelope: Option<CausalEnvelope>) {
         if self.observer.is_none() || self.building.is_empty() {
             return;
         }
-        let record_bytes = self.building.get(self.building.len() - 1);
-        let delta = delta_from_record_bytes(lsn, self.cfg.partition, key, record_bytes, envelope);
-        self.observer_pending.push_back(delta);
+        self.observer_building.push(StagedObserverRecord {
+            lsn,
+            record_idx: self.building.len() - 1,
+            envelope,
+        });
+    }
+
+    fn flush_observer_building(&mut self) {
+        if self.observer_building.is_empty() {
+            return;
+        }
+        if self.observer.is_none() || self.building.is_empty() {
+            self.observer_building.clear();
+            return;
+        }
+        let batch_bytes = Bytes::copy_from_slice(self.building.as_bytes());
+        let len = self.building.len();
+        for staged in self.observer_building.drain(..) {
+            if staged.record_idx < len {
+                let range = self.building.range(staged.record_idx);
+                self.observer_pending.push_back(PendingObserverRecord {
+                    lsn: staged.lsn,
+                    record_bytes: batch_bytes.slice(range),
+                    envelope: staged.envelope,
+                });
+            }
+        }
     }
 
     fn keep_for_hooks(&mut self, lsn: Lsn, key: &[u8]) {
@@ -5553,12 +5655,28 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             }
         }
         if let Some(observer) = &self.observer {
+            let partition = self.cfg.partition;
+            let default_ns = self.observer_default_namespace;
+            let fallback_node_id = self
+                .observer_node_id
+                .unwrap_or_else(|| u64::from(partition));
+            let decryptor = self.observer_decryptor.as_deref();
             while self
                 .observer_pending
                 .front()
-                .is_some_and(|d| d.cursor <= self.durable.0)
+                .is_some_and(|p| p.lsn <= self.durable)
             {
-                if let Some(delta) = self.observer_pending.pop_front() {
+                if let Some(pending) = self.observer_pending.pop_front()
+                    && let Ok(Some(delta)) = build_committed_delta(
+                        pending.lsn,
+                        partition,
+                        default_ns,
+                        fallback_node_id,
+                        pending.record_bytes,
+                        pending.envelope,
+                        decryptor,
+                    )
+                {
                     observer.on_event(ObserverEvent::Delta(delta));
                 }
             }
@@ -5918,6 +6036,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         self.change = None;
         self.gather.end();
         self.commits.clear();
+        self.observer_building.clear();
         self.observer_pending.clear();
         // Every request set aside is refused, and the one whose run was cut
         // short by a panic; a timer's command is dropped. None of them was

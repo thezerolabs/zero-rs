@@ -1057,89 +1057,30 @@ impl ObserverCatchUp for StateCatchUpReader {
             if lsn.0 > limit_cursor {
                 return Ok(());
             }
-            let (envelope, inner) = if has_envelope_magic(raw) {
-                match decode_enveloped_record(raw) {
-                    Ok((env, rest)) => (Some(env), rest),
-                    Err(e) => {
-                        let detail = e.to_string();
-                        visit_err = Some((lsn.0, CatchUpError::Envelope(e)));
-                        return Err(LogError::Corrupt { lsn, detail });
-                    }
-                }
-            } else {
-                (None, raw)
-            };
-            let view = match RecordView::parse(inner) {
-                Ok(v) => v,
-                Err(e) => {
-                    let detail = e.to_string();
-                    visit_err = Some((lsn.0, CatchUpError::Decode(e)));
-                    return Err(LogError::Corrupt { lsn, detail });
-                }
-            };
-            let namespace_id = envelope.map_or(default_ns, |e| e.namespace_id);
-            let hlc_ts = envelope.map_or_else(
-                || HlcTimestamp::new(view.at.0 / 1_000, 0, node_id),
-                |e| e.hlc_ts,
-            );
-            let schema_ver = envelope.map_or(ENVELOPE_SCHEMA_VER, |e| e.schema_ver);
-            let mut facts = Vec::with_capacity(view.fact_count() as usize);
-            let mut saw_erased = false;
-            for raw_fact in view.facts() {
-                match decryptor {
-                    Some(dec) => match dec.decrypt_outcome(lsn.0, namespace_id, view.key, raw_fact)
-                    {
-                        Ok(DecryptOutcome::Plaintext(p)) => facts.push(Bytes::from(p)),
-                        Ok(DecryptOutcome::Erased) => {
-                            saw_erased = true;
-                        }
-                        Err(msg) => {
-                            visit_err = Some((lsn.0, CatchUpError::Decrypt(msg.clone())));
-                            return Err(LogError::Corrupt { lsn, detail: msg });
-                        }
-                    },
-                    None => {
-                        if raw_fact.starts_with(b"ZRE1") {
-                            saw_erased = true;
-                        } else {
-                            facts.push(Bytes::copy_from_slice(raw_fact));
-                        }
-                    }
-                }
-            }
-            if saw_erased && facts.is_empty() {
-                last_seen = lsn.0;
-                return Ok(());
-            }
-            let payload = if decryptor.is_some() || saw_erased {
-                if facts.len() == 1 {
-                    facts[0].clone()
-                } else if facts.is_empty() {
-                    Bytes::new()
-                } else {
-                    let total: usize = facts.iter().map(Bytes::len).sum();
-                    let mut buf = Vec::with_capacity(total);
-                    for f in &facts {
-                        buf.extend_from_slice(f);
-                    }
-                    Bytes::from(buf)
-                }
-            } else {
-                Bytes::copy_from_slice(inner)
-            };
-            deltas.push(CommittedDelta {
+            match build_committed_delta(
+                lsn,
                 partition,
-                cursor: lsn.0,
-                namespace_id,
-                hlc_ts,
-                key: Bytes::copy_from_slice(view.key),
-                facts,
-                payload,
-                schema_ver,
-                envelope,
-            });
-            last_seen = lsn.0;
-            Ok(())
+                default_ns,
+                node_id,
+                Bytes::copy_from_slice(raw),
+                None,
+                decryptor.map(Arc::as_ref),
+            ) {
+                Ok(Some(delta)) => {
+                    deltas.push(delta);
+                    last_seen = lsn.0;
+                    Ok(())
+                }
+                Ok(None) => {
+                    last_seen = lsn.0;
+                    Ok(())
+                }
+                Err(err) => {
+                    let detail = err.to_string();
+                    visit_err = Some((lsn.0, err));
+                    Err(LogError::Corrupt { lsn, detail })
+                }
+            }
         });
 
         if let Some((err_lsn, err)) = visit_err {
@@ -1218,41 +1159,110 @@ pub fn catch_up_all(
     }
 }
 
-/// Builds a [`CommittedDelta`] from a freshly encoded WAL record slice.
-pub(crate) fn delta_from_record_bytes(
-    lsn: Lsn,
-    partition: u32,
-    key: &[u8],
-    record_bytes: &[u8],
-    envelope: Option<CausalEnvelope>,
-) -> CommittedDelta {
-    let (facts, at_ns) = match RecordView::parse(record_bytes) {
-        Ok(view) => {
-            let mut list = Vec::with_capacity(view.fact_count() as usize);
-            for raw in view.facts() {
-                list.push(Bytes::copy_from_slice(raw));
-            }
-            (list, view.at.0)
+/// Returns `true` when `view` is an observable command or fired-timer record
+/// (excluding group, system, incarnation, and empty idle-stamp records).
+#[inline]
+pub(crate) fn is_observable_record_view(view: &RecordView<'_>) -> bool {
+    if view.body.is_some() || view.system.is_some() || view.incarnation.is_some() {
+        return false;
+    }
+    !(view.idem.is_none()
+        && view.timer.is_none()
+        && view.key.is_empty()
+        && view.reply.is_empty()
+        && view.fact_count() == 0)
+}
+
+fn concat_fact_bytes(facts: &[Bytes]) -> Bytes {
+    if facts.len() == 1 {
+        facts[0].clone()
+    } else if facts.is_empty() {
+        Bytes::new()
+    } else {
+        let total: usize = facts.iter().map(Bytes::len).sum();
+        let mut buf = Vec::with_capacity(total);
+        for f in facts {
+            buf.extend_from_slice(f);
         }
-        Err(_) => (Vec::new(), 0),
+        Bytes::from(buf)
+    }
+}
+
+/// Shared delta builder used identically by both live partition commits and
+/// [`StateCatchUpReader`] so record filtering, fact decryption, `payload`
+/// formatting, and fallback [`HlcTimestamp`] synthesis never diverge.
+pub(crate) fn build_committed_delta(
+    lsn: Lsn,
+    partition: PartitionId,
+    default_namespace: NamespaceId,
+    fallback_node_id: u64,
+    raw_record: Bytes,
+    pre_envelope: Option<CausalEnvelope>,
+    decryptor: Option<&dyn PayloadDecryptor>,
+) -> Result<Option<CommittedDelta>, CatchUpError> {
+    let (envelope, inner_bytes) = if pre_envelope.is_some() {
+        (pre_envelope, raw_record)
+    } else if has_envelope_magic(&raw_record) {
+        let (env, rest) = decode_enveloped_record(&raw_record)?;
+        (Some(env), raw_record.slice_ref(rest))
+    } else {
+        (None, raw_record)
     };
-    let namespace_id = envelope.map_or(NamespaceId::DEFAULT, |e| e.namespace_id);
+    let view = RecordView::parse(&inner_bytes)?;
+    if !is_observable_record_view(&view) {
+        return Ok(None);
+    }
+    let namespace_id = envelope.map_or(default_namespace, |e| e.namespace_id);
     let hlc_ts = envelope.map_or_else(
-        || HlcTimestamp::new(at_ns / 1_000, 0, u64::from(partition)),
+        || HlcTimestamp::new(view.at.0 / 1_000, 0, fallback_node_id),
         |e| e.hlc_ts,
     );
     let schema_ver = envelope.map_or(ENVELOPE_SCHEMA_VER, |e| e.schema_ver);
-    CommittedDelta {
+    let fact_count = view.fact_count() as usize;
+    let mut facts = if fact_count == 0 {
+        Vec::new()
+    } else {
+        Vec::with_capacity(fact_count)
+    };
+    let mut saw_erased = false;
+    for raw_fact in view.facts() {
+        match decryptor {
+            Some(dec) => match dec.decrypt_outcome(lsn.0, namespace_id, view.key, raw_fact) {
+                Ok(DecryptOutcome::Plaintext(p)) => facts.push(Bytes::from(p)),
+                Ok(DecryptOutcome::Erased) => {
+                    saw_erased = true;
+                }
+                Err(msg) => return Err(CatchUpError::Decrypt(msg)),
+            },
+            None => {
+                if raw_fact.starts_with(b"ZRE1") {
+                    saw_erased = true;
+                } else {
+                    facts.push(inner_bytes.slice_ref(raw_fact));
+                }
+            }
+        }
+    }
+    if saw_erased && facts.is_empty() {
+        return Ok(None);
+    }
+    let payload = if decryptor.is_some() || saw_erased {
+        concat_fact_bytes(&facts)
+    } else {
+        inner_bytes.clone()
+    };
+    let key = inner_bytes.slice_ref(view.key);
+    Ok(Some(CommittedDelta {
         partition,
         cursor: lsn.0,
         namespace_id,
         hlc_ts,
-        key: Bytes::copy_from_slice(key),
+        key,
         facts,
-        payload: Bytes::copy_from_slice(record_bytes),
+        payload,
         schema_ver,
         envelope,
-    }
+    }))
 }
 
 #[cfg(test)]
