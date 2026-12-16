@@ -1551,7 +1551,7 @@ Source root: `crates/runtime/src/lib.rs` (384 public items).
 | `RunBook` | struct | frozen | fixed value struct (2 pub fields) |
 | `RunEntry` | struct | frozen | fixed value struct (2 pub fields) |
 | `Runtime` | struct | opaque | opaque struct (private fields) |
-| `RuntimeConfig` | struct | frozen | config/options struct (59 pub fields); construct via `Default`/`new` |
+| `RuntimeConfig` | struct | frozen | config/options struct (60 pub fields); construct via `Default`/`new` |
 | `RuntimeError` | enum | frozen | error enum (10 variants) |
 | `RuntimeErrorCode` | enum | frozen | fixed enum (10 variants) |
 | `RuntimeErrorRow` | struct | frozen | fixed value struct (4 pub fields) |

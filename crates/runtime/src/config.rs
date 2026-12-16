@@ -669,6 +669,22 @@ pub struct RuntimeConfig {
     /// Defaults to 24 hours; zero is refused at start with
     /// [`RuntimeError::Config`].
     pub erase_deadline: Duration,
+    /// Optional node-wide memory ceiling in bytes for an application with
+    /// tables.
+    ///
+    /// When `Some(limit)`, [`Builder::start`](crate::Builder::start) sums every
+    /// partition's fixed and configured table reservations
+    /// (`engine.state_table_bytes`, derived counter operand ring,
+    /// `engine.range_slots`, `engine.parked_commands_bytes`, post-breach
+    /// overlay and residency tags, `readers.view_bytes`, and under
+    /// [`disk_state`](Self::disk_state) the active plus `frozen_max` standby
+    /// memtables) together with node-wide loader buffers and the shared
+    /// `BlockCache` (`block_cache_bytes` capped by `cache_account_bytes`), and
+    /// refuses startup with [`RuntimeError::Config`] before opening storage or
+    /// any partition when the sum exceeds `limit`
+    /// ([`estimated_state_memory_bytes`](Self::estimated_state_memory_bytes)).
+    /// `None` (the default) enforces no node-wide sum ceiling.
+    pub max_state_memory_bytes: Option<u64>,
 }
 
 impl Default for RuntimeConfig {
@@ -733,6 +749,7 @@ impl Default for RuntimeConfig {
             priority_admission: None,
             storage_watermark: None,
             erase_deadline: Duration::from_nanos(zr_cluster::DEFAULT_ERASE_DEADLINE),
+            max_state_memory_bytes: None,
         }
     }
 }
@@ -877,11 +894,71 @@ impl RuntimeConfig {
     /// with them and a new engine starts from a copy of the standby at the
     /// head; at least one loader; a floor no longer than the gap; and reader
     /// hold and check durations above zero.
+    /// Summed memory reservation in bytes across all partitions and node-wide
+    /// pools for an application with tables, evaluated against
+    /// [`max_state_memory_bytes`](Self::max_state_memory_bytes) at startup.
+    pub fn estimated_state_memory_bytes(&self) -> u64 {
+        const OVERLAY_AND_RESIDENCY_BYTES: u64 = (8 << 20) + (4 << 20);
+        const OPERAND_SLOT_BYTES: u64 = 64;
+        const RANGE_SLOT_BYTES: u64 = 2048;
+        const LOADER_THREAD_BUFFER_BYTES: u64 = 320 * 1024;
+        const DEFAULT_DISK_BLOCK_CACHE_BYTES: u64 = 1 << 30;
+
+        let parts = u64::from(self.partitions.max(1));
+        let table_arena = self.engine.state_table_bytes as u64;
+        let operand_ring =
+            ((self.engine.pin_bytes as u64) / 512).saturating_mul(OPERAND_SLOT_BYTES);
+        let range_ring = (self.engine.range_slots as u64).saturating_mul(RANGE_SLOT_BYTES);
+        let parked = self.engine.parked_commands_bytes as u64;
+        let reader_views = if self.readers.view_bytes == u64::MAX {
+            0
+        } else {
+            self.readers.view_bytes
+        };
+        let standby_memtables = match &self.disk_state {
+            Some(dc) => {
+                (1u64.saturating_add(dc.frozen_max as u64)).saturating_mul(dc.settings.table_bytes)
+            }
+            None => 0,
+        };
+        let per_part = table_arena
+            .saturating_add(operand_ring)
+            .saturating_add(range_ring)
+            .saturating_add(parked)
+            .saturating_add(OVERLAY_AND_RESIDENCY_BYTES)
+            .saturating_add(reader_views)
+            .saturating_add(standby_memtables);
+
+        let loaders_pool = (self.loaders as u64).saturating_mul(LOADER_THREAD_BUFFER_BYTES);
+        let block_cache = match &self.disk_state {
+            Some(dc) => dc
+                .block_cache_bytes
+                .unwrap_or(DEFAULT_DISK_BLOCK_CACHE_BYTES)
+                .min(dc.cache_account_bytes),
+            None => 0,
+        };
+
+        parts
+            .saturating_mul(per_part)
+            .saturating_add(loaders_pool)
+            .saturating_add(block_cache)
+    }
+
     pub(crate) fn check_tables(&self, tables: bool) -> Result<(), RuntimeError> {
         if !tables {
             return Ok(());
         }
         let bad = |why: &str| Err(RuntimeError::Config(why.to_string()));
+        if let Some(limit) = self.max_state_memory_bytes {
+            let sum = self.estimated_state_memory_bytes();
+            if sum > limit {
+                return Err(RuntimeError::Config(format!(
+                    "summed tables state memory ({sum} bytes across {} partition(s) and node \
+                     pools) exceeds max_state_memory_bytes ({limit} bytes)",
+                    self.partitions
+                )));
+            }
+        }
         if self.snapshot_every == 0 {
             return bad(
                 "an application with tables needs snapshots, which save its store: \

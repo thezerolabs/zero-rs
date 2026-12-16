@@ -135,7 +135,8 @@ node-local `device` record file (never shared in seals):
 - Otherwise, formatting a device's first store directory runs a **10-minute
   unbroken measurement** over a ring of up to 64 GiB (writing 0.2–1.3 TB at
   1–6 GB/s, **E**), recording the lowest 60 s window as `B`.
-- Under `quick_format` (or if the `device` record is missing/corrupt at start),
+- Under `MeasureConfig::quick` (`MeasureConfig::quick_default`, or if the
+  `device` record is missing/corrupt at start),
   the node starts immediately with a **provisional `B <= 1 GB/s`** and
   schedules the 10-minute run in the background during quiet windows (reporting
   `device_record_missing` when absent/damaged, never refusing startup).
@@ -347,8 +348,8 @@ partition thread:
     served locally.
   - *Pinned range deletions:* `range_slots` (default 1,024) tracking
     `delete_range` operations above `R` so covered keys read as absent.
-  - *Counter operand ring:* `operand_slots` (default `pin_bytes / 512` =
-    262,144) tracking blind `add` deltas above `R`.
+  - *Counter operand ring:* derived (`engine.pin_bytes / 512` =
+    262,144 slots) tracking blind `add` deltas above `R`.
 - **Load validity rule.** A record loaded from published version `X` installs
   into the engine table only when `X >= R` and nothing is currently resident for
   that key (loads below `R` are dropped and re-requested; at the start of each
@@ -476,7 +477,7 @@ On the partition thread, each command proceeds as follows:
    `decide` immediately in the same turn. Otherwise, park the command under its
    routing key, call `prefetch` once to batch known hints, and submit load
    requests to the loaders. Loaded entries stay pinned for the parked command
-   inside `parked_bytes` (so dependent multi-key reads never lose earlier keys).
+   inside `engine.parked_commands_bytes` (so dependent multi-key reads never lose earlier keys).
 6. **Turn start.** Install completed loads before advancing `R`. Re-run up to 64
    ready chain heads (oldest first) before new arrivals.
 7. **Run limit.** A command unresolved after **8 runs** is refused `Overloaded`.
@@ -485,10 +486,10 @@ On the partition thread, each command proceeds as follows:
 
 | Bound | Default | On breach |
 |---|---|---|
-| Parked commands per partition (`parked_max`) | 4,096 | Refuse new command `Overloaded` |
-| Parked commands per tenant (`parked_per_tenant`, via `DecideCtx::tenant`) | 1,024 | Refuse new command `Overloaded` |
-| Bytes of parked commands + pinned loads (`parked_bytes`) | 64 MiB | Refuse new command `Overloaded` |
-| Loads in flight per partition (`loads_max`) | 1,024 | Refuse new command `Overloaded` |
+| Parked commands per partition (`engine.parked_commands_max`) | 4,096 | Refuse new command `Overloaded` |
+| Parked commands per tenant (`engine.parked_per_tenant`, via `DecideCtx::tenant`) | 1,024 | Refuse new command `Overloaded` |
+| Bytes of parked commands + pinned loads (`engine.parked_commands_bytes`) | 64 MiB | Refuse new command `Overloaded` |
+| Loads in flight per partition (`engine.loads_max`) | 1,024 | Refuse new command `Overloaded` |
 | Misses recorded in one `decide` run | 256 | Later misses caught on next run |
 | `decide` runs per command | 8 | Refuse command `Overloaded` |
 
@@ -497,10 +498,10 @@ refuses. With tables, `Overloaded` has **six** distinct causes (all immediate,
 never deciding anything, never blocking repeats of already-decided commands):
 
 1. Any parked-command or in-flight-load bound above.
-2. Standby lag exhausting engine `pin_bytes`, `operand_slots`, or `range_slots`.
+2. Standby lag exhausting engine `pin_bytes`, the derived counter operand ring (`pin_bytes / 512`), or `range_slots`.
 3. A command exceeding 8 `decide` runs.
-4. A load exceeding `load_wait_max` (default 2 s; failed reads retry 3 times;
-   checksum failures enter the recovery ladder).
+4. A load exceeding `engine.load_wait_ms` (default 2,000 ms; failed reads retry
+   3 times; checksum failures enter the recovery ladder).
 5. Runs owed (`d` = max of primary's owed runs and the `f`-th best counted
    backup's): unrestricted for `d <= 2`, paced to the slower store's retire rate
    for `2 < d <= l0_max` (4), refused past `l0_max`, or refused when fewer than
@@ -651,8 +652,8 @@ At startup and whenever damage is detected, the first applicable step runs:
 
 When damage is discovered, a small **damage mark** file is persisted so restarts
 know immediately. While active, reads touching other blocks proceed, loads
-touching damaged blocks fail after `load_wait_max`, and merges needing the file
-wait until repaired.
+touching damaged blocks fail after `engine.load_wait_ms`, and merges needing the
+file wait until repaired.
 
 ### 5.4 Log release floor and range-deletion erasure
 
@@ -771,32 +772,37 @@ thread.
 
 ### 7.1 Memory and disk accounts
 
-Every component has an explicit owner and fixed limit. Startup verifies the sum
-across all partitions and node pools fits the configured memory limit and
-refuses otherwise. Direct I/O keeps store blocks out of the OS page cache (no
-double caching), and fixed partition structures are pre-allocated and **touched
-at startup** so the partition thread takes zero minor page faults under load.
+Every component has an explicit owner and fixed limit. When
+`RuntimeConfig::max_state_memory_bytes` (`Builder::max_state_memory_bytes`) is
+set, startup verifies via `RuntimeConfig::estimated_state_memory_bytes` that the
+sum across all partitions and node pools fits the configured memory limit and
+refuses with `RuntimeError::Config` before opening storage or any partition.
+Direct I/O keeps store blocks out of the OS page cache (no double caching), and
+fixed partition structures are pre-allocated and **touched at startup** so the
+partition thread takes zero minor page faults under load.
 
 | Scope & component | Setting / constant | Default | Owner thread |
 |---|---|---|---|
-| **Partition:** engine table arena + indexes | `state_table_bytes` | 256 MiB (reserved) | Partition |
-| **Partition:** pinned portion of engine table | `pin_bytes` | Half of `state_table_bytes` | Partition |
-| **Partition:** counter operand ring | `operand_slots` | `pin_bytes / 512` (262,144, ~16 MiB) | Partition |
-| **Partition:** pinned range deletions | `range_slots` | 1,024 (~2 MiB max) | Partition |
-| **Partition:** parked commands + loads | `parked_bytes` | 64 MiB (reserved) | Partition |
+| **Node ceiling (optional):** summed tables memory cap | `max_state_memory_bytes` | `None` (unchecked unless configured) | Startup check |
+| **Partition:** engine table arena + indexes | `engine.state_table_bytes` | 256 MiB (reserved) | Partition |
+| **Partition:** pinned portion of engine table | `engine.pin_bytes` | 128 MiB (within `state_table_bytes`) | Partition |
+| **Partition:** counter operand ring | Derived (`engine.pin_bytes / 512`) | 262,144 slots (~16 MiB) | Partition |
+| **Partition:** pinned range deletions | `engine.range_slots` | 1,024 (~2 MiB max) | Partition |
+| **Partition:** parked commands + loads | `engine.parked_commands_bytes` | 64 MiB (reserved) | Partition |
 | **Partition:** post-breach overlay (60 s window) | Fixed (1 max record) | 8 MiB + 4,096 entries (reserved) | Partition |
 | **Partition:** residency tags | Fixed | 4 MiB | Partition write / edge read |
-| **Partition:** standby active table | `table_bytes` | 64 MiB logical (~1.5× RAM, **E**) | Follower |
-| **Partition:** frozen tables awaiting flush | `frozen_max` | 2 (`DEFAULT_FROZEN_MAX`) | Follower / checkpoint |
-| **Partition:** reader-held memory beyond head | `view_bytes` | 256 MiB | Readers |
-| **Partition:** preloaded `apply_reads` records | `named_bytes` | 32 MiB | Follower |
-| **Node:** sharded `BlockCache` (16 shards) | `block_cache_bytes` | `max(1 GiB, 2 × declared footer filter + index bytes)` | Loaders / readers |
+| **Partition:** standby active table (`disk_state`) | `disk_state.settings.table_bytes` | 64 MiB logical (~1.5× RAM, **E**) | Follower |
+| **Partition:** frozen tables awaiting flush (`disk_state`) | `disk_state.frozen_max` | 2 (`DEFAULT_FROZEN_MAX`) | Follower / checkpoint |
+| **Partition:** reader-held memory beyond head | `readers.view_bytes` | 256 MiB | Readers |
+| **Partition:** staged `apply_reads` records | Per-record read set (no separate cap) | Bounded by 1 record's reads | Follower |
+| **Node:** sharded `BlockCache` (16 shards, `disk_state`) | `disk_state.block_cache_bytes` / `disk_state.cache_account_bytes` | `1 GiB` (grown up to `2 ×` declared filter + index bytes within `cache_account_bytes`) | Loaders / readers |
 | **Node:** loader pool | `loaders` | 8 threads (~2.5 MiB pooled 16 KiB buffers, **E**) | Loaders |
-| **Device:** merge threads | `merge_threads` | `max(2, ceil(1.2 * min(B, L) / 1 GB/s))` (~260 MiB/thread, **E**; capped by `merge_threads_max`, default half of shared cores) | Merge |
-| **Device:** background scrub | `scrub_rate` | 32 MiB/s (1 scrub/device) | Merge |
+| **Device:** merge threads | `disk_state.explicit_merge_threads` / `default_merge_threads_max` | `max(2, ceil(1.2 * min(B, L) / 1 GB/s))` (~260 MiB/thread, **E**; capped at half of shared cores) | Merge |
+| **Device:** background scrub | `scrub_rate` | 32 MiB/s (1 scrub/device) | Follower / scrub |
 
-Defaults total **~0.9 GiB per partition** (scaled proportionally via
-`state_memory`; minimum practical size ~200 MiB with 16 MiB tables).
+Defaults total **~0.8 GiB per partition** (plus the `1 GiB` shared `BlockCache`
+under `disk_state`; enforce a node-wide cap via `max_state_memory_bytes`, with a
+minimum practical footprint ~200 MiB using 16 MiB tables).
 
 **Disk budget (for live state `V`, **E**):** levels with 15+1 parity
 (`1.17–1.28 V`), superseded runs named by the two kept checkpoints (~1.3 GiB at
