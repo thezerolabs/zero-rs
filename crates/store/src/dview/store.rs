@@ -1469,9 +1469,11 @@ impl Front {
     /// and the journal behind an installed table is let go of.
     fn settle(&mut self) -> Result<(), StoreError> {
         let mut swapped = false;
+        let mut release_guard = None;
         let released = if let Some(seq) = self.owed {
             let (_, mark) = self.back.position();
             if mark.seq >= seq {
+                release_guard = Some(self.shared.begin_journal_release());
                 let version = self.back.version();
                 let freed = {
                     let mut state = self.shared.write();
@@ -1513,6 +1515,7 @@ impl Front {
         if let Some(seq) = released {
             self.journal.release(seq)?;
         }
+        drop(release_guard);
         Ok(())
     }
 
@@ -1723,6 +1726,7 @@ impl Front {
         if !replaced {
             return Ok(false);
         }
+        let release_guard = (seq > 0).then(|| self.shared.begin_journal_release());
         let new_version = self.back.version();
         let freed = {
             let mut state = self.shared.write();
@@ -1749,6 +1753,7 @@ impl Front {
             self.failed = true;
             return Err(e);
         }
+        drop(release_guard);
         self.note_peaks();
         Ok(true)
     }

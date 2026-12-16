@@ -13,6 +13,7 @@ use std::cmp::Ordering;
 use std::iter::Peekable;
 use std::mem;
 use std::ops::Bound;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use zr_core::{Lsn, StoreError, ViewReader};
@@ -107,6 +108,19 @@ pub(crate) struct Shared {
     pin: Mutex<Option<Lsn>>,
     /// Durable count of damage marks cleared via offline full check, read at open.
     marks_cleared: u64,
+    /// Odd while a journal segment release is publishing `back_mark` and
+    /// unlinking released `.jseg` files; incremented again when complete.
+    journal_release_gen: AtomicU64,
+}
+
+pub(crate) struct JournalReleaseGuard<'a>(&'a Shared);
+
+impl Drop for JournalReleaseGuard<'_> {
+    fn drop(&mut self) {
+        self.0
+            .journal_release_gen
+            .fetch_add(1, AtomicOrdering::Release);
+    }
 }
 
 /// What a scan is after.
@@ -321,7 +335,20 @@ impl Shared {
             scan_page_bytes,
             pin: Mutex::new(pin),
             marks_cleared,
+            journal_release_gen: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    pub(crate) fn begin_journal_release(&self) -> JournalReleaseGuard<'_> {
+        self.journal_release_gen
+            .fetch_add(1, AtomicOrdering::AcqRel);
+        JournalReleaseGuard(self)
+    }
+
+    #[inline]
+    pub(crate) fn journal_release_gen(&self) -> u64 {
+        self.journal_release_gen.load(AtomicOrdering::Acquire)
     }
 
     /// Checkpoint position `P` of the newest complete backup, if any.
