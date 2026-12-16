@@ -1417,16 +1417,19 @@ pub(crate) fn check_online(
     // 3. Re-snapshot journal bounds right before scanning so segments released
     //    during Step 2 are never read against a stale `back_mark`.
     let snapshot_journal = || {
+        let rel_gen = shared.journal_release_gen();
         let st = shared.read();
         (
             st.version.journal_mark().unwrap_or(st.back_mark),
             st.journal_seq,
             st.version.position(),
             st.checkpoint,
+            rel_gen,
         )
     };
     let mut retry = 0usize;
-    let (mut check_mark, mut check_durable, mut check_base_pos, fresh_cp) = snapshot_journal();
+    let (mut check_mark, mut check_durable, mut check_base_pos, fresh_cp, mut check_rel_gen) =
+        snapshot_journal();
     checkpoint_snap = checkpoint_snap.max(fresh_cp);
     loop {
         shared.health.refuse()?;
@@ -1455,13 +1458,18 @@ pub(crate) fn check_online(
                 break;
             }
             Err(JournalCheckError::SegmentVanished(seq)) => {
-                let (now_mark, now_durable, now_pos, now_cp) = snapshot_journal();
-                if now_mark.seq > after || now_mark.epoch > epoch {
+                let (now_mark, now_durable, now_pos, now_cp, now_rel_gen) = snapshot_journal();
+                if (check_rel_gen & 1) != 0
+                    || now_rel_gen != check_rel_gen
+                    || now_mark.seq > after
+                    || now_mark.epoch > epoch
+                {
                     if retry < MAX_ONLINE_RACE_RETRIES {
                         retry += 1;
                         check_mark = now_mark;
                         check_durable = now_durable;
                         check_base_pos = now_pos;
+                        check_rel_gen = now_rel_gen;
                         checkpoint_snap = checkpoint_snap.max(now_cp);
                         std::thread::yield_now();
                         continue;
@@ -1503,13 +1511,18 @@ pub(crate) fn check_online(
                 return Err(e);
             }
             Err(JournalCheckError::Damage(damage, reason)) => {
-                let (now_mark, now_durable, now_pos, now_cp) = snapshot_journal();
-                if now_mark.seq > after || now_mark.epoch > epoch {
+                let (now_mark, now_durable, now_pos, now_cp, now_rel_gen) = snapshot_journal();
+                if (check_rel_gen & 1) != 0
+                    || now_rel_gen != check_rel_gen
+                    || now_mark.seq > after
+                    || now_mark.epoch > epoch
+                {
                     if retry < MAX_ONLINE_RACE_RETRIES {
                         retry += 1;
                         check_mark = now_mark;
                         check_durable = now_durable;
                         check_base_pos = now_pos;
+                        check_rel_gen = now_rel_gen;
                         checkpoint_snap = checkpoint_snap.max(now_cp);
                         std::thread::yield_now();
                         continue;

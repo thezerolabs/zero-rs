@@ -2427,10 +2427,10 @@ impl<A: App> PartFollowers<A> {
             slot.deactivate();
         }
         let name = self.others[at].name().to_string();
-        if !already {
-            shared.views_out_of_service.fetch_add(1, Ordering::Relaxed);
-        }
         self.set_note(shared, &name, Some(format!("out of service: {reason}")));
+        if !already {
+            shared.views_out_of_service.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// Starts the standby of a partition of a group again from the newest

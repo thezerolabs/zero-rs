@@ -3608,7 +3608,7 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
         last_dropped,
         follower_lag,
         command_latency: merged_latency(shared).summary(),
-        views_out_of_service: shared.views_out_of_service.load(Ordering::Relaxed),
+        views_out_of_service: shared.views_out_of_service.load(Ordering::Acquire),
         view_pins_dropped: shared.view_pins_dropped.load(Ordering::Relaxed),
         view_marks_cleared: shared.view_marks_cleared.clone(),
         view_pin_notes: shared
