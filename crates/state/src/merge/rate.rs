@@ -184,6 +184,18 @@ impl ThreadTimeSplit {
             .saturating_add(self.on_bounds_ns)
     }
 
+    /// Accounted time spent outside device I/O (computing plus non-device waits).
+    pub fn non_device_ns(&self) -> u64 {
+        self.wait_non_device_ns().saturating_add(self.computing_ns)
+    }
+
+    /// Whether this breakdown carries a real merge-thread split (non-zero total
+    /// time with non-zero non-device time rather than lumping wall time into
+    /// `on_device_ns` alone).
+    pub fn has_thread_split(&self) -> bool {
+        self.total_ns() > 0 && self.non_device_ns() > 0
+    }
+
     /// Accumulates `other` into `self` using saturating addition.
     pub fn add(&mut self, other: ThreadTimeSplit) {
         self.on_device_ns = self.on_device_ns.saturating_add(other.on_device_ns);
@@ -435,7 +447,7 @@ pub enum WindowVerdict {
     VoidHoldOrBackground,
     /// Voided because loader reads exceeded one fifth of the window's device bytes.
     VoidMixedLoaders,
-    /// Voided because merge threads recorded zero accounted time.
+    /// Voided because merge threads recorded zero accounted time or lacked a real thread-time split.
     VoidNoThreadTime,
     /// Voided because combined core, pace, and scheduling-bound wait exceeded the ceiling (10%).
     VoidWaitShareExceeded,
@@ -727,7 +739,7 @@ impl DeviceRateMonitor {
             return WindowVerdict::VoidMixedLoaders;
         }
         let total = u128::from(sample.thread_time.total_ns());
-        if total == 0 {
+        if total == 0 || !sample.thread_time.has_thread_split() {
             return WindowVerdict::VoidNoThreadTime;
         }
         let wait_non_dev = u128::from(sample.thread_time.wait_non_device_ns());
@@ -785,6 +797,7 @@ impl DeviceRateMonitor {
             || sample.duration_ns == 0
             || sample.hold_occurred
             || sample.background_run_occurred
+            || !sample.thread_time.has_thread_split()
         {
             return;
         }
@@ -1510,5 +1523,61 @@ impl DeviceWriteTotals {
     /// reach its rated five-year life at that sustained pace).
     pub fn warns_endurance(bytes_last_day: u64, capacity_bytes: u64, rated_dwpd: f64) -> bool {
         rated_dwpd > 0.0 && Self::drive_writes_per_day(bytes_last_day, capacity_bytes) > rated_dwpd
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_with_only_on_device_ns_filled_is_voided_and_never_lowers_l() {
+        let loaded = LoadedDeviceRecord {
+            record: DeviceRecord {
+                rate: 6_000_000_000,
+                source: RateSource::Stated,
+                found_ms: 1_700_000_000_000,
+                provisional: false,
+                background_bytes: 0,
+                lowered: 0,
+                lowered_ms: 0,
+            },
+            missing: None,
+        };
+        let mut monitor = DeviceRateMonitor::new(loaded, 0);
+
+        // Feed 40 backlogged 60-second windows (> 1 hour) whose `thread_time` only fills
+        // `on_device_ns` (as an inline caller without merge-pool thread-time accounting does).
+        for idx in 1..=70u64 {
+            let end_ns = idx * RATE_WINDOW_NS;
+            let sample = RateWindowSample {
+                end_ns,
+                wall_ms: 1_700_000_000_000 + idx * 60_000,
+                duration_ns: RATE_WINDOW_NS,
+                bytes_moved: 100_000_000 * 60, // 100 MB/s << 6 GB/s stated B
+                loader_read_bytes: 0,
+                scrub_active: false,
+                hold_occurred: false,
+                background_run_occurred: false,
+                backlogged: true,
+                runs_owed: 5,
+                commands_refused: 3,
+                thread_time: ThreadTimeSplit {
+                    on_device_ns: 30_000_000_000,
+                    ..ThreadTimeSplit::default()
+                },
+                piece_waiting_ns: 0,
+            };
+            let upd = monitor.record_window(sample);
+            assert_eq!(upd.verdict, WindowVerdict::VoidNoThreadTime);
+            assert!(!upd.lowered_changed);
+        }
+
+        assert_eq!(monitor.counted_windows_6h(), 0);
+        assert_eq!(monitor.record().lowered, 0);
+        assert_eq!(monitor.record().lowered_ms, 0);
+        assert_eq!(monitor.effective_rate_bps(), 6_000_000_000);
+        assert!(monitor.device_rate_low().is_none());
+        assert!(monitor.device_rate_binds().is_none());
     }
 }

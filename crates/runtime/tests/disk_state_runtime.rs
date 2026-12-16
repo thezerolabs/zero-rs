@@ -1621,3 +1621,207 @@ fn background_measure_stays_idle_or_abandons_when_nonzero_partition_flushes() {
 
     rt.shutdown();
 }
+
+struct SyncClockFile {
+    inner: Box<dyn zr_io::File>,
+    clock: SimClock,
+    sync_advance_ns: u64,
+}
+
+impl zr_io::File for SyncClockFile {
+    fn len(&self) -> std::io::Result<u64> {
+        self.inner.len()
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read_at(offset, buf)
+    }
+    fn read_direct(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read_direct(offset, buf)
+    }
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        self.inner.write_at(offset, data)
+    }
+    fn sync(&mut self) -> std::io::Result<()> {
+        self.clock.advance(self.sync_advance_ns);
+        self.inner.sync()
+    }
+    fn set_len(&mut self, len: u64) -> std::io::Result<()> {
+        self.inner.set_len(len)
+    }
+    fn begin_write_sync(&mut self, offset: u64, buf: zr_io::IoBuf) -> std::io::Result<()> {
+        self.inner.begin_write_sync(offset, buf)
+    }
+    fn poll_write_sync(&mut self) -> Option<(zr_io::IoBuf, std::io::Result<()>)> {
+        self.inner.poll_write_sync()
+    }
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
+}
+
+struct SyncClockDir {
+    inner: Arc<dyn zr_io::Dir>,
+    clock: SimClock,
+    sync_advance_ns: u64,
+}
+
+impl SyncClockDir {
+    fn wrap(
+        inner: Arc<dyn zr_io::Dir>,
+        clock: SimClock,
+        sync_advance_ns: u64,
+    ) -> Arc<dyn zr_io::Dir> {
+        Arc::new(SyncClockDir {
+            inner,
+            clock,
+            sync_advance_ns,
+        })
+    }
+}
+
+impl zr_io::Dir for SyncClockDir {
+    fn list(&self) -> std::io::Result<Vec<String>> {
+        self.inner.list()
+    }
+    fn exists(&self, name: &str) -> std::io::Result<bool> {
+        self.inner.exists(name)
+    }
+    fn open(&self, name: &str) -> std::io::Result<Box<dyn zr_io::File>> {
+        Ok(Box::new(SyncClockFile {
+            inner: self.inner.open(name)?,
+            clock: self.clock.clone(),
+            sync_advance_ns: self.sync_advance_ns,
+        }))
+    }
+    fn create(&self, name: &str) -> std::io::Result<Box<dyn zr_io::File>> {
+        Ok(Box::new(SyncClockFile {
+            inner: self.inner.create(name)?,
+            clock: self.clock.clone(),
+            sync_advance_ns: self.sync_advance_ns,
+        }))
+    }
+    fn remove(&self, name: &str) -> std::io::Result<()> {
+        self.inner.remove(name)
+    }
+    fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
+        self.inner.rename(from, to)
+    }
+    fn rename_from_subdir(&self, subdir: &str, from: &str, to: &str) -> std::io::Result<()> {
+        self.inner.rename_from_subdir(subdir, from, to)
+    }
+    fn sync(&self) -> std::io::Result<()> {
+        self.inner.sync()
+    }
+    fn subdir(&self, name: &str) -> std::io::Result<Arc<dyn zr_io::Dir>> {
+        Ok(SyncClockDir::wrap(
+            self.inner.subdir(name)?,
+            self.clock.clone(),
+            self.sync_advance_ns,
+        ))
+    }
+    fn open_subdir(&self, name: &str) -> std::io::Result<Option<Arc<dyn zr_io::Dir>>> {
+        Ok(self
+            .inner
+            .open_subdir(name)?
+            .map(|d| SyncClockDir::wrap(d, self.clock.clone(), self.sync_advance_ns)))
+    }
+    fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn zr_io::Pending> {
+        self.inner.begin_prepare(name, len)
+    }
+    fn lock(&self, name: &str) -> std::io::Result<Option<zr_io::DirLock>> {
+        self.inner.lock(name)
+    }
+    fn lock_anywhere(
+        &self,
+        name: &str,
+    ) -> std::io::Result<(Option<zr_io::DirLock>, Option<String>)> {
+        self.inner.lock_anywhere(name)
+    }
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
+}
+
+#[test]
+fn sustained_merge_backlog_for_over_thirty_windows_keeps_lowered_rate_unset() {
+    use zr_state::merge::read_device_record;
+    use zr_state::run::Reads;
+
+    let (sim_disk, clock) = fast_sim_disk(3030);
+    let root_dir = SyncClockDir::wrap(sim_disk.dir("root"), clock.clone(), 1_000_000);
+    let stated_b = 6_000_000_000u64;
+
+    let rt = Runtime::builder(Shelf::new())
+        .partitions(1)
+        .clock(Arc::new(clock.clone()))
+        .configure(|cfg| {
+            // `snapshot_every = 2` freezes a checkpoint boundary every 2 records so an
+            // 8-record burst pushes `runs_owed` to 4 (> 2) inside every simulated window.
+            tune_fast_tables(cfg, 2, 16 * 1024);
+            let mut dcfg = small_disk_config(2 * 1024, 2, 64 * 1024);
+            dcfg.stated_device_rate = Some(stated_b);
+            cfg.disk_state = Some(dcfg);
+        })
+        .storage(DirStorage::new(root_dir))
+        .start()
+        .expect("runtime starts");
+
+    let mut seq = 0usize;
+    let mut last_lsn = Lsn::ZERO;
+    // Drive 36 backlogged simulated 2-minute windows (72 simulated minutes > 1-hour L evaluation).
+    for win in 0..36u64 {
+        let prev_sealed = rt.disk_store_health(0).map_or(0, |h| h.sealed_frontier);
+        for _ in 0..8 {
+            let key = format!("backlog-{win:02}-{seq:05}").into_bytes();
+            let val = patterned_bytes(seq as u64 + 1, 256);
+            seq += 1;
+            let (lsn, _) = send_cmd(
+                &rt,
+                &key,
+                Command::Put {
+                    item: key.clone(),
+                    value: val,
+                },
+            );
+            last_lsn = lsn;
+        }
+        // Advance 2 simulated minutes so the follower closes this backlogged window once it steps.
+        clock.advance(120_000_000_000);
+        wait_until(
+            "standby drains burst boundaries across simulated window",
+            || {
+                rt.disk_store_health(0)
+                    .is_some_and(|h| h.sealed_frontier >= prev_sealed + 4 && h.runs_owed == 0)
+            },
+        );
+    }
+
+    let _ = rt
+        .handle()
+        .reader(0)
+        .expect("reader")
+        .wait(last_lsn, WAIT_TIMEOUT)
+        .expect("caught up");
+
+    let health = rt.disk_store_health(0).expect("disk store health");
+    assert_eq!(
+        health.device_record.lowered, 0,
+        "inline standby samples without merge-pool thread-time split must never lower L"
+    );
+    assert_eq!(health.device_record.lowered_ms, 0);
+    assert_eq!(health.effective_rate_bps, stated_b);
+    assert!(health.device_rate_low.is_none());
+
+    let state_dev = sim_disk
+        .dir("root")
+        .open_subdir("state-device")
+        .unwrap()
+        .expect("state-device exists");
+    let persisted =
+        read_device_record(&*state_dev, Reads::Direct).expect("persisted device record");
+    assert_eq!(persisted.rate, stated_b);
+    assert_eq!(persisted.lowered, 0);
+    assert_eq!(persisted.lowered_ms, 0);
+
+    rt.shutdown();
+}
