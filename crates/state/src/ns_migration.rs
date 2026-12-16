@@ -1868,19 +1868,42 @@ pub fn reclaim_dropped_sealed_runs(
     let mut retained = Vec::with_capacity(runs.len());
     let mut removed_any_file = false;
 
-    for (name, image) in std::mem::take(runs) {
-        let on_disk_len = match dir {
-            Some(d) if d.exists(&name)? => d.open(&name)?.len()?,
-            _ => image.bytes.len() as u64,
+    let mut iter = std::mem::take(runs).into_iter();
+    while let Some((name, image)) = iter.next() {
+        let len_res: Result<u64, io::Error> = (|| match dir {
+            Some(d) if d.exists(&name)? => d.open(&name)?.len(),
+            _ => Ok(image.bytes.len() as u64),
+        })();
+        let on_disk_len = match len_res {
+            Ok(len) => len,
+            Err(err) => {
+                retained.push((name, image));
+                retained.extend(iter);
+                *runs = retained;
+                return Err(err);
+            }
         };
         report.bytes_before = report.bytes_before.saturating_add(on_disk_len);
 
         if dropped.is_dropped(image.scope.namespace_id) {
-            if let Some(d) = dir
-                && d.exists(&name)?
-            {
-                d.remove(&name)?;
-                removed_any_file = true;
+            if let Some(d) = dir {
+                let unlink_res: Result<bool, io::Error> = (|| {
+                    if d.exists(&name)? {
+                        d.remove(&name)?;
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
+                })();
+                match unlink_res {
+                    Ok(removed) => removed_any_file |= removed,
+                    Err(err) => {
+                        retained.push((name, image));
+                        retained.extend(iter);
+                        *runs = retained;
+                        return Err(err);
+                    }
+                }
             }
             report.runs_removed += 1;
             report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(on_disk_len);
@@ -1891,11 +1914,11 @@ pub fn reclaim_dropped_sealed_runs(
         }
     }
 
+    *runs = retained;
     if removed_any_file && let Some(d) = dir {
         d.sync()?;
     }
 
-    *runs = retained;
     Ok(report)
 }
 

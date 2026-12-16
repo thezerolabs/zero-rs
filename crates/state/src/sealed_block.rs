@@ -972,10 +972,20 @@ impl SealedRunImage {
         payload.extend_from_slice(&self.bytes);
 
         let mut file = dir.create(&tmp)?;
-        file.write_at(0, &payload)?;
-        file.sync()?;
+        let write_res: Result<(), SealedRunError> = (|| {
+            file.write_at(0, &payload)?;
+            file.sync()?;
+            Ok(())
+        })();
         drop(file);
-        dir.rename(&tmp, name)?;
+        if let Err(err) = write_res {
+            let _ = dir.remove(&tmp);
+            return Err(err);
+        }
+        if let Err(err) = dir.rename(&tmp, name) {
+            let _ = dir.remove(&tmp);
+            return Err(err.into());
+        }
         dir.sync()?;
         Ok(())
     }

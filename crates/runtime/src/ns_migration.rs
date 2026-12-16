@@ -80,6 +80,54 @@ pub struct WriteOutcome {
     pub reply: Vec<u8>,
 }
 
+/// Post-import step at which [`migrate_namespace`],
+/// [`cutover_namespace_migration`], or [`finish_post_import_migration`]
+/// stopped after `target` had already imported the namespace state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PostImportStage {
+    /// Materializing or writing Layer-1 sealed runs on `target` failed.
+    TargetSeal,
+    /// Dropping `namespace_id` on `source` failed.
+    SourceDrop,
+    /// Reclaiming dropped `.srun` files on `source` failed after `source` had
+    /// already dropped `namespace_id`.
+    SourceReclaim,
+}
+
+/// Partial migration state returned in [`PartitionMigrationError::PostImport`]
+/// when a step after `target.import_namespace` fails.
+///
+/// While `drop_report` is `None` (`source` still holds `namespace_id` in
+/// [`NamespaceLifecycleState::Frozen`]), `target` is also held in
+/// [`NamespaceLifecycleState::Frozen`] so two partitions never serve writes for
+/// the same namespace concurrently. Call [`finish_post_import_migration`] to
+/// retry the remaining post-import steps forward (making `target` the sole
+/// `Active` owner), or [`rollback_post_import_migration`] to drop the imported
+/// copy on `target` and unfreeze `source` (making `source` the sole `Active`
+/// owner).
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct PostImportFailure {
+    /// Migrating namespace identifier.
+    pub namespace_id: NamespaceId,
+    /// Source LSN at which `namespace_id` was frozen for cutover.
+    pub freeze_lsn: u64,
+    /// Exported snapshot header imported onto `target`.
+    pub snapshot_header: NamespaceSnapshotHeader,
+    /// Completed target import and WAL delta replay summary.
+    pub import_report: NamespaceImportReport,
+    /// Completed source drop report when `stage == PostImportStage::SourceReclaim`,
+    /// or `None` when `source` has not yet dropped `namespace_id`.
+    pub drop_report: Option<DropNamespaceReport>,
+    /// File names of any Layer-1 sealed runs already materialized on `target`.
+    pub target_sealed_runs: Vec<String>,
+    /// Post-import step that failed.
+    pub stage: PostImportStage,
+    /// Underlying error raised by `stage`.
+    pub cause: Box<PartitionMigrationError>,
+}
+
 /// Errors produced by [`NamespacePartition`] operations or live migration workflows.
 #[derive(Debug)]
 pub enum PartitionMigrationError {
@@ -117,6 +165,13 @@ pub enum PartitionMigrationError {
         /// (for example after a process restart).
         retained_after_lsn: Option<u64>,
     },
+    /// Target import succeeded, but a subsequent post-import step (`TargetSeal`,
+    /// `SourceDrop`, or `SourceReclaim`) failed.
+    ///
+    /// Use [`finish_post_import_migration`] to complete the remaining steps or
+    /// [`rollback_post_import_migration`] (when `drop_report.is_none()`) to
+    /// undo the target import and restore `source` as sole active owner.
+    PostImport(Box<PostImportFailure>),
 }
 
 impl PartitionMigrationError {
@@ -131,7 +186,8 @@ impl PartitionMigrationError {
             | PartitionMigrationError::Store(_)
             | PartitionMigrationError::Io(_)
             | PartitionMigrationError::ClockDrift(_)
-            | PartitionMigrationError::WalTailGap { .. } => None,
+            | PartitionMigrationError::WalTailGap { .. }
+            | PartitionMigrationError::PostImport(_) => None,
         }
     }
 }
@@ -163,6 +219,11 @@ impl fmt::Display for PartitionMigrationError {
             } => write!(
                 f,
                 "cutover WAL tail gap for namespace {namespace_id}: source has no in-memory WAL history from snapshot cutover_lsn={cutover_lsn} (source restarted or did not export this snapshot)"
+            ),
+            PartitionMigrationError::PostImport(failure) => write!(
+                f,
+                "post-import migration failure at {:?} for namespace {}: {}",
+                failure.stage, failure.namespace_id, failure.cause
             ),
         }
     }
@@ -1111,17 +1172,22 @@ impl<S: StateStore> NamespacePartition<S> {
             pos,
         )?;
 
-        let mut names = Vec::with_capacity(images.len());
+        let mut staged = Vec::with_capacity(images.len());
+        let mut names: Vec<String> = Vec::with_capacity(images.len());
         for image in images {
             let name = sealed_run_name(image.scope, image.id);
-            if let Some(d) = dir {
-                image
-                    .write_to_dir(d, &name)
-                    .map_err(NamespaceMigrationError::from)?;
+            if let Some(d) = dir
+                && let Err(err) = image.write_to_dir(d, &name)
+            {
+                for written in &names {
+                    let _ = d.remove(written.as_str());
+                }
+                return Err(NamespaceMigrationError::from(err).into());
             }
-            self.sealed_runs.push((name.clone(), image));
-            names.push(name);
+            names.push(name.clone());
+            staged.push((name, image));
         }
+        self.sealed_runs.extend(staged);
         Ok(names)
     }
 
@@ -1298,29 +1364,18 @@ pub fn cutover_namespace_migration<Src: StateStore, Dst: StateStore>(
         }
     };
 
-    let target_sealed_runs = match (opts.target_sealer, opts.target_seal_settings) {
-        (Some(sealer), Some(settings)) => target.seal_namespace_runs(
-            namespace_id,
-            settings,
-            sealer,
-            opts.target_dir,
-            opts.target_run_boundary,
-        )?,
-        _ => Vec::new(),
-    };
-
-    let drop_report = source.drop_namespace(namespace_id, opts.target_hint.clone())?;
-    let reclaim_report = source.compact_dropped_sealed_runs(opts.source_dir)?;
-
-    Ok(NamespaceMigrationReport {
+    complete_post_import(
+        source,
+        target,
         namespace_id,
         freeze_lsn,
-        snapshot_header: snapshot.header.clone(),
+        snapshot.header.clone(),
         import_report,
-        drop_report,
-        reclaim_report,
-        target_sealed_runs,
-    })
+        None,
+        Vec::new(),
+        PostImportStage::TargetSeal,
+        opts,
+    )
 }
 
 /// Executes a complete single-call migration workflow for `namespace_id`:
@@ -1332,7 +1387,12 @@ pub fn cutover_namespace_migration<Src: StateStore, Dst: StateStore>(
 /// 5. Compaction space reclamation of dropped sealed runs on `source`.
 ///
 /// Any failure before target import completes automatically rolls back the
-/// freeze on `source` via `unfreeze_namespace`.
+/// freeze on `source` via `unfreeze_namespace`. Any failure after target import
+/// completes freezes `target` while `source` remains undropped (so two
+/// partitions are never concurrently `Active`) and returns
+/// [`PartitionMigrationError::PostImport`], which callers can either complete
+/// via [`finish_post_import_migration`] or undo via
+/// [`rollback_post_import_migration`].
 pub fn migrate_namespace<Src: StateStore, Dst: StateStore>(
     source: &mut NamespacePartition<Src>,
     target: &mut NamespacePartition<Dst>,
@@ -1356,26 +1416,203 @@ pub fn migrate_namespace<Src: StateStore, Dst: StateStore>(
         }
     };
 
-    let target_sealed_runs = match (opts.target_sealer, opts.target_seal_settings) {
-        (Some(sealer), Some(settings)) => target.seal_namespace_runs(
+    complete_post_import(
+        source,
+        target,
+        namespace_id,
+        freeze_lsn,
+        snapshot.header,
+        import_report,
+        None,
+        Vec::new(),
+        PostImportStage::TargetSeal,
+        opts,
+    )
+}
+
+/// Retries and completes the remaining post-import steps of a migration that
+/// previously returned [`PartitionMigrationError::PostImport`], leaving
+/// `target` as the sole [`NamespaceLifecycleState::Active`] owner and `source`
+/// [`NamespaceLifecycleState::Dropped`].
+pub fn finish_post_import_migration<Src: StateStore, Dst: StateStore>(
+    source: &mut NamespacePartition<Src>,
+    target: &mut NamespacePartition<Dst>,
+    failure: PostImportFailure,
+    opts: &NamespaceMigrationOptions<'_>,
+) -> Result<NamespaceMigrationReport, PartitionMigrationError> {
+    complete_post_import(
+        source,
+        target,
+        failure.namespace_id,
+        failure.freeze_lsn,
+        failure.snapshot_header,
+        failure.import_report,
+        failure.drop_report,
+        failure.target_sealed_runs,
+        failure.stage,
+        opts,
+    )
+}
+
+/// Undoes a partially completed migration returned in
+/// [`PartitionMigrationError::PostImport`] by dropping and compacting the
+/// imported copy on `target` and unfreezing `source` back to
+/// [`NamespaceLifecycleState::Active`].
+///
+/// Refuses with [`NamespaceFenceError::AlreadyDropped`] if `source` has already
+/// dropped `namespace_id` (`failure.drop_report.is_some()`), so the sole
+/// surviving copy on `target` can never be accidentally destroyed.
+pub fn rollback_post_import_migration<Src: StateStore, Dst: StateStore>(
+    source: &mut NamespacePartition<Src>,
+    target: &mut NamespacePartition<Dst>,
+    failure: &PostImportFailure,
+    target_dir: Option<&dyn Dir>,
+) -> Result<(), PartitionMigrationError> {
+    let namespace_id = failure.namespace_id;
+    if failure.drop_report.is_some()
+        || matches!(
+            source.fence().namespace_state(namespace_id),
+            NamespaceLifecycleState::Dropped
+        )
+    {
+        return Err(NamespaceFenceError::AlreadyDropped { namespace_id }.into());
+    }
+    target.fence.read_only_mut().check_namespace_mutation()?;
+
+    if !matches!(
+        target.fence().namespace_state(namespace_id),
+        NamespaceLifecycleState::Dropped
+    ) {
+        let _ = target.drop_namespace(namespace_id, None)?;
+    }
+    let _ = target.compact_dropped_sealed_runs(target_dir)?;
+
+    if matches!(
+        source.fence().namespace_state(namespace_id),
+        NamespaceLifecycleState::Frozen { .. }
+    ) {
+        source.unfreeze_namespace(namespace_id)?;
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal post-import state machine shared by migrate, cutover, and finish recovery"
+)]
+fn complete_post_import<Src: StateStore, Dst: StateStore>(
+    source: &mut NamespacePartition<Src>,
+    target: &mut NamespacePartition<Dst>,
+    namespace_id: NamespaceId,
+    freeze_lsn: u64,
+    snapshot_header: NamespaceSnapshotHeader,
+    import_report: NamespaceImportReport,
+    mut drop_report: Option<DropNamespaceReport>,
+    mut target_sealed_runs: Vec<String>,
+    start_stage: PostImportStage,
+    opts: &NamespaceMigrationOptions<'_>,
+) -> Result<NamespaceMigrationReport, PartitionMigrationError> {
+    if matches!(start_stage, PostImportStage::TargetSeal)
+        && let (Some(sealer), Some(settings)) = (opts.target_sealer, opts.target_seal_settings)
+    {
+        if matches!(
+            target.fence().namespace_state(namespace_id),
+            NamespaceLifecycleState::Frozen { .. }
+        ) && let Err(err) = target.unfreeze_namespace(namespace_id)
+        {
+            return Err(PartitionMigrationError::PostImport(Box::new(
+                PostImportFailure {
+                    namespace_id,
+                    freeze_lsn,
+                    snapshot_header,
+                    import_report,
+                    drop_report: None,
+                    target_sealed_runs: Vec::new(),
+                    stage: PostImportStage::TargetSeal,
+                    cause: Box::new(err.into()),
+                },
+            )));
+        }
+        match target.seal_namespace_runs(
             namespace_id,
             settings,
             sealer,
             opts.target_dir,
             opts.target_run_boundary,
-        )?,
-        _ => Vec::new(),
+        ) {
+            Ok(names) => target_sealed_runs = names,
+            Err(err) => {
+                let _ = target.freeze_namespace(namespace_id, None);
+                return Err(PartitionMigrationError::PostImport(Box::new(
+                    PostImportFailure {
+                        namespace_id,
+                        freeze_lsn,
+                        snapshot_header,
+                        import_report,
+                        drop_report: None,
+                        target_sealed_runs: Vec::new(),
+                        stage: PostImportStage::TargetSeal,
+                        cause: Box::new(err),
+                    },
+                )));
+            }
+        }
+    }
+
+    let completed_drop = match drop_report.take() {
+        Some(done) => done,
+        None => match source.drop_namespace(namespace_id, opts.target_hint.clone()) {
+            Ok(done) => {
+                if matches!(
+                    target.fence().namespace_state(namespace_id),
+                    NamespaceLifecycleState::Frozen { .. }
+                ) {
+                    target.unfreeze_namespace(namespace_id)?;
+                }
+                done
+            }
+            Err(err) => {
+                let _ = target.freeze_namespace(namespace_id, None);
+                return Err(PartitionMigrationError::PostImport(Box::new(
+                    PostImportFailure {
+                        namespace_id,
+                        freeze_lsn,
+                        snapshot_header,
+                        import_report,
+                        drop_report: None,
+                        target_sealed_runs,
+                        stage: PostImportStage::SourceDrop,
+                        cause: Box::new(err),
+                    },
+                )));
+            }
+        },
     };
 
-    let drop_report = source.drop_namespace(namespace_id, opts.target_hint.clone())?;
-    let reclaim_report = source.compact_dropped_sealed_runs(opts.source_dir)?;
+    let reclaim_report = match source.compact_dropped_sealed_runs(opts.source_dir) {
+        Ok(rep) => rep,
+        Err(err) => {
+            return Err(PartitionMigrationError::PostImport(Box::new(
+                PostImportFailure {
+                    namespace_id,
+                    freeze_lsn,
+                    snapshot_header,
+                    import_report,
+                    drop_report: Some(completed_drop),
+                    target_sealed_runs,
+                    stage: PostImportStage::SourceReclaim,
+                    cause: Box::new(err),
+                },
+            )));
+        }
+    };
 
     Ok(NamespaceMigrationReport {
         namespace_id,
         freeze_lsn,
-        snapshot_header: snapshot.header,
+        snapshot_header,
         import_report,
-        drop_report,
+        drop_report: completed_drop,
         reclaim_report,
         target_sealed_runs,
     })
@@ -2261,7 +2498,7 @@ mod tests {
 
     #[test]
     fn cutover_refuses_when_wal_tail_is_truncated_past_cutover_lsn_and_preserves_writes() {
-        let ns = NamespaceId::new(275_1);
+        let ns = NamespaceId::new(2_751);
         let scope = KeyScopeId::new(1);
 
         // Truncating up to `cutover_lsn` keeps `(cutover_lsn + 1)..` intact and succeeds.
@@ -2353,7 +2590,7 @@ mod tests {
 
     #[test]
     fn cutover_refuses_when_source_restarted_after_export_and_preserves_writes() {
-        let ns = NamespaceId::new(275_2);
+        let ns = NamespaceId::new(2_752);
         let scope = KeyScopeId::new(1);
         let mut src = make_partition(1);
         let cfg = src.config();
@@ -2428,5 +2665,254 @@ mod tests {
                 .as_deref(),
             Some(b"v-after".as_slice())
         );
+    }
+
+    #[test]
+    fn post_import_seal_and_drop_failures_prevent_dual_owners_and_support_rollback_or_finish() {
+        use zr_io::{SimClock, SimDisk};
+
+        let sealer = TestSealer;
+        let settings = Settings {
+            block_size: 4096,
+            tables: vec![TableSettings::records(DATA_TABLE.0)],
+            ..Settings::default()
+        };
+        let ns = NamespaceId::new(306);
+        let scope_a = KeyScopeId::new(1);
+        let scope_b = KeyScopeId::new(2);
+
+        // Case 1: `migrate_namespace` fails writing target `.srun` files (disk full on 2nd scope),
+        // caller rolls back onto `source` (sole Active owner), and a retry after freeing disk succeeds.
+        {
+            let disk = SimDisk::new(3_061, SimClock::new(0));
+            let src_dir = disk.dir("src_sruns");
+            let dst_dir = disk.dir("dst_sruns");
+
+            let mut src = make_partition(1);
+            let mut dst = make_partition(2);
+            src.put_data(ns, scope_a, b"ka", b"va", Some([1u8; 32]), b"ra", 1_000)
+                .unwrap();
+            src.put_data(ns, scope_b, b"kb", b"vb", None, b"", 1_005)
+                .unwrap();
+            src.put_index(ns, b"idx:a", b"ka", None, b"", 1_006)
+                .unwrap();
+            src.schedule_timer(
+                TimerRecord::new(5_000, 11, ns, b"ka".to_vec(), b"t1".to_vec()),
+                1_007,
+            )
+            .unwrap();
+            src.seal_namespace_runs(ns, &settings, &sealer, Some(&*src_dir), 1)
+                .unwrap();
+            assert_eq!(src_dir.list().unwrap().len(), 2);
+
+            // Fail writing into `dst_sruns` on the second `.srun` file (`set_room(Some(0))` fails all;
+            // here `set_room(Some(0))` ensures target sealing fails right after `import_namespace`!).
+            disk.set_room(Some(0));
+
+            let opts = NamespaceMigrationOptions {
+                target_hint: Some("cell-b".into()),
+                now_ms: 1_100,
+                source_sealer: Some(&sealer),
+                source_dir: Some(&*src_dir),
+                target_sealer: Some(&sealer),
+                target_seal_settings: Some(&settings),
+                target_dir: Some(&*dst_dir),
+                target_run_boundary: 2,
+            };
+            let err = migrate_namespace(&mut src, &mut dst, ns, &opts)
+                .expect_err("target seal failure must surface PostImport");
+            let PartitionMigrationError::PostImport(failure) = err else {
+                panic!("expected PostImport error, got {err:?}");
+            };
+            assert_eq!(failure.stage, PostImportStage::TargetSeal);
+            assert!(failure.drop_report.is_none());
+            assert!(dst.sealed_runs().is_empty());
+            assert!(dst_dir.list().unwrap().is_empty());
+
+            // Neither partition is Active while the partial move is unresolved (no split-brain!).
+            assert!(matches!(
+                src.fence().namespace_state(ns),
+                NamespaceLifecycleState::Frozen { .. }
+            ));
+            assert!(matches!(
+                dst.fence().namespace_state(ns),
+                NamespaceLifecycleState::Frozen { .. }
+            ));
+
+            // Undo the move: `src` becomes the sole Active owner, `dst` is Dropped and empty.
+            disk.set_room(None);
+            rollback_post_import_migration(&mut src, &mut dst, &failure, Some(&*dst_dir)).unwrap();
+            assert_eq!(
+                src.fence().namespace_state(ns),
+                NamespaceLifecycleState::Active
+            );
+            assert!(matches!(
+                dst.fence().namespace_state(ns),
+                NamespaceLifecycleState::Dropped
+            ));
+            assert_eq!(
+                src.get_data(ns, scope_a, b"ka").unwrap().as_deref(),
+                Some(b"va".as_slice())
+            );
+            assert_eq!(
+                src.get_data(ns, scope_b, b"kb").unwrap().as_deref(),
+                Some(b"vb".as_slice())
+            );
+            assert!(
+                src.put_data(ns, scope_a, b"ka2", b"va2", None, b"", 1_150)
+                    .is_ok()
+            );
+            assert!(
+                dst.put_data(ns, scope_a, b"bad", b"bad", None, b"", 1_150)
+                    .is_err()
+            );
+
+            // Re-running `migrate_namespace` now succeeds cleanly onto `dst`.
+            let rep = migrate_namespace(&mut src, &mut dst, ns, &opts).unwrap();
+            assert_eq!(rep.target_sealed_runs.len(), 2);
+            assert_eq!(
+                dst.fence().namespace_state(ns),
+                NamespaceLifecycleState::Active
+            );
+            assert!(matches!(
+                src.fence().namespace_state(ns),
+                NamespaceLifecycleState::Dropped
+            ));
+            assert_eq!(
+                dst.get_data(ns, scope_a, b"ka2").unwrap().as_deref(),
+                Some(b"va2".as_slice())
+            );
+        }
+
+        // Case 2: `cutover_namespace_migration` fails mid-sealing (second `.srun` write fails),
+        // cleans up the first `.srun`, and `finish_post_import_migration` completes forward
+        // leaving `dst` as sole Active owner and `src` Dropped.
+        {
+            let disk = SimDisk::new(3_062, SimClock::new(0));
+            let src_dir = disk.dir("src_sruns");
+            let dst_dir = disk.dir("dst_sruns");
+
+            let mut src = make_partition(10);
+            let mut dst = make_partition(20);
+            src.put_data(ns, scope_a, b"k1", b"v1", None, b"", 2_000)
+                .unwrap();
+            src.put_data(ns, scope_b, b"k2", b"v2", None, b"", 2_005)
+                .unwrap();
+            src.seal_namespace_runs(ns, &settings, &sealer, Some(&*src_dir), 1)
+                .unwrap();
+
+            let snap = begin_namespace_migration(&mut src, ns, 2_010, Some(&sealer)).unwrap();
+            src.put_data(ns, scope_a, b"k-delta", b"v-delta", None, b"", 2_020)
+                .unwrap();
+
+            // Leave room for the first `.srun` file only so the second `.srun` write fails
+            // and exercises atomic partial `.srun` cleanup.
+            let one_srun_file_bytes = disk
+                .read_file("src_sruns", &src.sealed_runs()[0].0)
+                .unwrap()
+                .len() as u64;
+            disk.set_room(Some(one_srun_file_bytes + 16));
+
+            let opts = NamespaceMigrationOptions {
+                target_hint: Some("cell-b".into()),
+                now_ms: 2_030,
+                source_sealer: Some(&sealer),
+                source_dir: Some(&*src_dir),
+                target_sealer: Some(&sealer),
+                target_seal_settings: Some(&settings),
+                target_dir: Some(&*dst_dir),
+                target_run_boundary: 3,
+            };
+            let err = cutover_namespace_migration(&mut src, &mut dst, ns, &snap, &[], &opts)
+                .expect_err("second sealed-run write failure must fail target sealing");
+            let PartitionMigrationError::PostImport(failure) = err else {
+                panic!("expected PostImport error, got {err:?}");
+            };
+            assert_eq!(failure.stage, PostImportStage::TargetSeal);
+            assert!(
+                dst_dir.list().unwrap().is_empty(),
+                "partially written target .srun files must be cleaned up on seal failure"
+            );
+            assert!(dst.sealed_runs().is_empty());
+            assert!(matches!(
+                src.fence().namespace_state(ns),
+                NamespaceLifecycleState::Frozen { .. }
+            ));
+            assert!(matches!(
+                dst.fence().namespace_state(ns),
+                NamespaceLifecycleState::Frozen { .. }
+            ));
+
+            // Restore room and finish forward: `dst` becomes sole Active owner and `src` is Dropped.
+            disk.set_room(None);
+            let rep = finish_post_import_migration(&mut src, &mut dst, *failure, &opts).unwrap();
+            assert_eq!(rep.target_sealed_runs.len(), 2);
+            assert_eq!(dst_dir.list().unwrap().len(), 2);
+            assert!(src_dir.list().unwrap().is_empty());
+            assert_eq!(
+                dst.fence().namespace_state(ns),
+                NamespaceLifecycleState::Active
+            );
+            assert!(matches!(
+                src.fence().namespace_state(ns),
+                NamespaceLifecycleState::Dropped
+            ));
+            assert_eq!(
+                dst.get_data(ns, scope_a, b"k-delta").unwrap().as_deref(),
+                Some(b"v-delta".as_slice())
+            );
+        }
+
+        // Case 3: `SourceReclaim` failure after `source` already dropped `ns`:
+        // `target` is already sole Active owner, rollback refuses with `AlreadyDropped`,
+        // and `finish_post_import_migration` retries source `.srun` reclamation cleanly.
+        {
+            let disk = SimDisk::new(3_063, SimClock::new(0));
+            let src_dir = disk.dir("src_sruns");
+            let mut src = make_partition(30);
+            let mut dst = make_partition(40);
+            src.put_data(ns, scope_a, b"kr", b"vr", None, b"", 3_000)
+                .unwrap();
+            src.seal_namespace_runs(ns, &settings, &sealer, Some(&*src_dir), 1)
+                .unwrap();
+            assert_eq!(src_dir.list().unwrap().len(), 1);
+
+            disk.fail_next_removes_in("src_sruns", 1);
+            let opts = NamespaceMigrationOptions {
+                target_hint: Some("cell-b".into()),
+                now_ms: 3_100,
+                source_sealer: Some(&sealer),
+                source_dir: Some(&*src_dir),
+                target_sealer: None,
+                target_seal_settings: None,
+                target_dir: None,
+                target_run_boundary: 1,
+            };
+            let err = migrate_namespace(&mut src, &mut dst, ns, &opts)
+                .expect_err("source .srun unlink failure must surface PostImport(SourceReclaim)");
+            let PartitionMigrationError::PostImport(failure) = err else {
+                panic!("expected PostImport error, got {err:?}");
+            };
+            assert_eq!(failure.stage, PostImportStage::SourceReclaim);
+            assert!(failure.drop_report.is_some());
+            assert_eq!(
+                dst.fence().namespace_state(ns),
+                NamespaceLifecycleState::Active
+            );
+            assert!(matches!(
+                src.fence().namespace_state(ns),
+                NamespaceLifecycleState::Dropped
+            ));
+            assert!(matches!(
+                rollback_post_import_migration(&mut src, &mut dst, &failure, None),
+                Err(PartitionMigrationError::Lifecycle(
+                    NamespaceFenceError::AlreadyDropped { namespace_id }
+                )) if namespace_id == ns
+            ));
+
+            let rep = finish_post_import_migration(&mut src, &mut dst, *failure, &opts).unwrap();
+            assert_eq!(rep.reclaim_report.runs_removed, 1);
+            assert!(src_dir.list().unwrap().is_empty());
+        }
     }
 }
