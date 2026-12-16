@@ -2181,6 +2181,25 @@ impl<A: App> Runtime<A> {
             .spawn_observer_worker(name, tap, downstream, cfg)
     }
 
+    /// Offers a [`zr_engine::CausalCommand`] through [`Handle::command_causal`],
+    /// persisting its [`zr_wal::CausalEnvelope`] alongside the committed WAL
+    /// record.
+    pub fn command_causal(
+        &self,
+        from: Origin,
+        idem: Option<IdemKey>,
+        causal: zr_engine::CausalCommand<A::Command>,
+        promise: Option<Promise>,
+    ) -> Call<Outcome<A>> {
+        self.handle().command_causal(from, idem, causal, promise)
+    }
+
+    /// Reads the persisted [`zr_wal::CausalEnvelope`] of the record at `lsn` on
+    /// `partition`, if retained in the write-ahead log ([`Handle::envelope_at`]).
+    pub fn envelope_at(&self, partition: PartitionId, lsn: Lsn) -> Option<zr_wal::CausalEnvelope> {
+        self.handle().envelope_at(partition, lsn)
+    }
+
     /// Non-blocking administration handle for a replication group runtime, or
     /// `None` on a single-node runtime.
     pub fn admin(&self) -> Option<AdminHandle> {
@@ -4038,6 +4057,31 @@ impl<A: App> Handle<A> {
         command: A::Command,
         promise: Option<Promise>,
     ) -> Call<Outcome<A>> {
+        self.command_inner(from, idem, command, None, promise)
+    }
+
+    /// Offers a [`zr_engine::CausalCommand`], persisting its
+    /// [`zr_wal::CausalEnvelope`] alongside the committed WAL record so live
+    /// observers, catch-up readers, and [`Handle::envelope_at`] preserve causal
+    /// metadata across restarts and past the in-memory cache window.
+    pub fn command_causal(
+        &self,
+        from: Origin,
+        idem: Option<IdemKey>,
+        causal: zr_engine::CausalCommand<A::Command>,
+        promise: Option<Promise>,
+    ) -> Call<Outcome<A>> {
+        self.command_inner(from, idem, causal.command, Some(causal.envelope), promise)
+    }
+
+    fn command_inner(
+        &self,
+        from: Origin,
+        idem: Option<IdemKey>,
+        command: A::Command,
+        causal: Option<zr_wal::CausalEnvelope>,
+        promise: Option<Promise>,
+    ) -> Call<Outcome<A>> {
         let Origin {
             key,
             principal,
@@ -4052,7 +4096,7 @@ impl<A: App> Handle<A> {
             key,
             principal,
             tenant,
-            meta: CommandMeta::new(idem, promise),
+            meta: CommandMeta::with_causal(idem, promise, causal),
             command,
         })
     }
@@ -4846,6 +4890,40 @@ impl<A: App> Handle<A> {
     ) -> Result<ObserverWorker, LogError> {
         let driver = self.observer_driver(tap, downstream, cfg)?;
         ObserverWorker::spawn(name, driver).map_err(LogError::Io)
+    }
+
+    /// Reads the persisted [`zr_wal::CausalEnvelope`] of the record committed at
+    /// `lsn` on `partition`, if retained in the write-ahead log.
+    pub fn envelope_at(&self, partition: PartitionId, lsn: Lsn) -> Option<zr_wal::CausalEnvelope> {
+        if lsn == Lsn::ZERO {
+            return None;
+        }
+        let mut reader = self.log_reader(partition).ok()?;
+        if lsn > reader.last() {
+            return None;
+        }
+        let max_bytes = self
+            .shared
+            .cfg
+            .engine
+            .max_batch_bytes
+            .saturating_mul(2)
+            .max(65_536);
+        let mut found = None;
+        let _ = reader.read(lsn, max_bytes, &mut |got_lsn, raw| {
+            if got_lsn == lsn
+                && zr_wal::has_envelope_magic(raw)
+                && let Ok((env, _)) = zr_wal::decode_enveloped_record(raw)
+            {
+                found = Some(env);
+            }
+            if got_lsn >= lsn {
+                Err(LogError::Stopped)
+            } else {
+                Ok(())
+            }
+        });
+        found
     }
 }
 

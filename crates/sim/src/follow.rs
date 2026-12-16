@@ -10,7 +10,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use zr_core::record::RecordView;
 use zr_core::{
     App, CodecCtx, DecodeOutcome, LogReader, Lsn, PartitionId, Position, Projection, Sink,
     SinkError, StoreError, Timestamp, ViewBatch, ViewRead, ViewStore,
@@ -525,7 +524,7 @@ fn replay<A: App>(
     let upto = (upto.0 as usize).min(written.len());
     for (i, payload) in written[..upto].iter().enumerate() {
         let lsn = Lsn(i as u64 + 1);
-        let record = match RecordView::parse(payload) {
+        let (_, record) = match zr_wal::parse_enveloped_record_view(payload) {
             Ok(record) => record,
             Err(e) => {
                 bad.push((
@@ -645,7 +644,7 @@ fn compare(
             "holds position {lsn}, and no record was written there"
         ));
     };
-    let same = RecordView::parse(payload).is_ok_and(|view| {
+    let same = zr_wal::parse_enveloped_record_view(payload).is_ok_and(|(_, view)| {
         view.at == record.at
             && view.key == record.key
             && view.facts().eq(record.facts.iter().map(Vec::as_slice))

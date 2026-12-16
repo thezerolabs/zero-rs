@@ -347,6 +347,31 @@ pub fn decode_enveloped_record(
     Ok((envelope, &bytes[consumed..]))
 }
 
+/// Strips an optional [`CausalEnvelope`] prefix when `bytes` begins with
+/// [`ENVELOPE_MAGIC`], returning `(Some(envelope), inner_record)` or
+/// `(None, bytes)` for un-enveloped records.
+pub fn unwrap_enveloped_record(
+    bytes: &[u8],
+) -> Result<(Option<CausalEnvelope>, &[u8]), EnvelopeDecodeError> {
+    if has_envelope_magic(bytes) {
+        let (envelope, rest) = decode_enveloped_record(bytes)?;
+        Ok((Some(envelope), rest))
+    } else {
+        Ok((None, bytes))
+    }
+}
+
+/// Unwraps any leading [`CausalEnvelope`] prefix and parses the inner
+/// [`zr_core::record::RecordView`].
+pub fn parse_enveloped_record_view(
+    bytes: &[u8],
+) -> Result<(Option<CausalEnvelope>, zr_core::record::RecordView<'_>), zr_core::CodecError> {
+    let (envelope, inner) =
+        unwrap_enveloped_record(bytes).map_err(|e| zr_core::CodecError::new(e.to_string()))?;
+    let view = zr_core::record::RecordView::parse(inner)?;
+    Ok((envelope, view))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

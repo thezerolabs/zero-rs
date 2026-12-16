@@ -26,7 +26,7 @@ use zr_core::{
 };
 use zr_wal::{
     CausalEnvelope, ENVELOPE_SCHEMA_VER, EnvelopeDecodeError, decode_enveloped_record,
-    has_envelope_magic,
+    has_envelope_magic, parse_enveloped_record_view,
 };
 
 /// Maximum number of recent per-LSN causal envelopes retained in memory on an
@@ -1200,16 +1200,15 @@ pub(crate) fn is_observable_record_view(view: &RecordView<'_>) -> bool {
 }
 
 #[inline]
-pub(crate) fn is_observable_record_bytes(raw_record: &[u8], pre_enveloped: bool) -> bool {
-    let inner = if !pre_enveloped && has_envelope_magic(raw_record) {
-        match decode_enveloped_record(raw_record) {
-            Ok((_, rest)) => rest,
-            Err(_) => return false,
-        }
-    } else {
-        raw_record
-    };
-    RecordView::parse(inner).is_ok_and(|view| is_observable_record_view(&view))
+pub(crate) fn parse_log_record(
+    payload: &[u8],
+) -> Result<(Option<CausalEnvelope>, RecordView<'_>), CodecError> {
+    parse_enveloped_record_view(payload)
+}
+
+#[inline]
+pub(crate) fn is_observable_record_bytes(raw_record: &[u8]) -> bool {
+    parse_enveloped_record_view(raw_record).is_ok_and(|(_, view)| is_observable_record_view(&view))
 }
 
 fn concat_fact_bytes(facts: &[Bytes]) -> Bytes {
@@ -1239,13 +1238,11 @@ pub(crate) fn build_committed_delta(
     pre_envelope: Option<CausalEnvelope>,
     decryptor: Option<&dyn PayloadDecryptor>,
 ) -> Result<Option<CommittedDelta>, CatchUpError> {
-    let (envelope, inner_bytes) = if pre_envelope.is_some() {
-        (pre_envelope, raw_record)
-    } else if has_envelope_magic(&raw_record) {
+    let (envelope, inner_bytes) = if has_envelope_magic(&raw_record) {
         let (env, rest) = decode_enveloped_record(&raw_record)?;
-        (Some(env), raw_record.slice_ref(rest))
+        (pre_envelope.or(Some(env)), raw_record.slice_ref(rest))
     } else {
-        (None, raw_record)
+        (pre_envelope, raw_record)
     };
     let view = RecordView::parse(&inner_bytes)?;
     if !is_observable_record_view(&view) {

@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
-use zr_core::record::RecordView;
 use zr_core::{App, CodecCtx, IdemKey, LogReader, Lsn, Position, RefusalCode, hash64};
 use zr_engine::{Core, EngineConfig, Outcome};
 
@@ -195,8 +194,10 @@ fn position<A: App>(outcome: &Outcome<A>) -> Option<Lsn> {
 /// Whether `record` is the record of a command with this routing key,
 /// idempotency key and stored reply.
 fn is_record_of(record: &[u8], key: &[u8], idem: Option<IdemKey>, reply: &[u8]) -> bool {
-    match RecordView::parse(record) {
-        Ok(view) => view.key == key && view.idem == idem && (idem.is_none() || view.reply == reply),
+    match zr_wal::parse_enveloped_record_view(record) {
+        Ok((_, view)) => {
+            view.key == key && view.idem == idem && (idem.is_none() || view.reply == reply)
+        }
         Err(_) => false,
     }
 }
@@ -314,7 +315,7 @@ impl<A: App> History<A> {
         let mut entries = 0usize;
         let mut bytes = 0usize;
         for record in written.iter() {
-            if let Ok(view) = RecordView::parse(record)
+            if let Ok((_, view)) = zr_wal::parse_enveloped_record_view(record)
                 && view.idem.is_some()
             {
                 entries += 1;

@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use zr_base::crc32c;
 use zr_cluster::{DestroyReason, ErasureAction, ErasureEntry, ErasureGate, ErasurePhase};
-use zr_core::record::RecordView;
 use zr_core::{
     App, CodecCtx, DecodeOutcome, EraseKeyStore, KeyDestroyReason, LogReader, Lsn, Nanos,
     PartitionId, PartitionRule, Position, StoreError,
@@ -158,7 +157,7 @@ impl RuntimeErasureGate {
                 }
                 visited_any = true;
                 last_visited = lsn;
-                if let Ok(view) = RecordView::parse(payload)
+                if let Ok((_, view)) = zr_wal::parse_enveloped_record_view(payload)
                     && view.system.is_none()
                     && view.incarnation.is_none()
                 {

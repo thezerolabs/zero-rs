@@ -328,7 +328,7 @@ where
 
     /// Checks the record at `lsn` and applies it to the reference.
     fn record(&mut self, lsn: Lsn, payload: &[u8]) {
-        let view = match RecordView::parse(payload) {
+        let (_, view) = match zr_wal::parse_enveloped_record_view(payload) {
             Ok(view) => view,
             Err(e) => {
                 self.find(format!("the record at {lsn} does not parse: {e}"));

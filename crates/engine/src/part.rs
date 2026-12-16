@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use zr_base::crc32c;
 use zr_cluster::ReadOnlyFence;
 use zr_core::record::{
-    IncarnationBody, RecordView, SYSTEM_KEY_MAX, SYSTEM_KIND_READ_ONLY_FENCE, SystemBody,
-    VarRefusal, decode_read_only_fence_key, put_var, read_var,
+    IncarnationBody, SYSTEM_KEY_MAX, SYSTEM_KIND_READ_ONLY_FENCE, SystemBody, VarRefusal,
+    decode_read_only_fence_key, put_var, read_var,
 };
 use zr_core::{
     App, ApplyCtx, CodecCtx, CodecError, DecodeOutcome, IdemKey, Lsn, PartitionId, PartitionRule,
@@ -1147,8 +1147,8 @@ impl<A: App> Core<A> {
         target: ApplyTarget<'_>,
     ) -> Result<(), EngineError> {
         self.admit(lsn)?;
-        let view =
-            RecordView::parse(payload).map_err(|error| EngineError::Record { lsn, error })?;
+        let (_, view) = crate::observer::parse_log_record(payload)
+            .map_err(|error| EngineError::Record { lsn, error })?;
         if let Some(body) = &view.system {
             self.pending_erasures
                 .verify_and_consume(self.partition, lsn, &[])?;

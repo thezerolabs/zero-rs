@@ -309,6 +309,7 @@ pub use zr_cluster::{
     plan_leader_transfers, quorum,
 };
 pub use zr_core::{EraseKeyStore, KeyDestroyReason, Promise, SinkEvent, SinkMode};
+pub use zr_engine::CausalCommand;
 pub use zr_engine::{
     DiskTimerWheel, DrainReport, Durability, EngineConfig, EngineStats, MissingBlob, Outcome,
     TimerBudgetConfig, TimerRecord, TimerWheelConfig,
@@ -320,6 +321,7 @@ pub use zr_io::DirLock;
 pub use zr_io::thread::CoreSet;
 /// The settings of a partition's readers, as [`RuntimeConfig::readers`] takes them.
 pub use zr_state::ReaderSettings;
+pub use zr_wal::CausalEnvelope;
 pub use zr_wal::{
     CallbackWatermarkListener, DEFAULT_HYSTERESIS_PCT, DEFAULT_SHED_WATERMARK_PCT,
     DEFAULT_WARN_WATERMARK_PCT, DEFAULT_WATERMARK_RETRY_AFTER_MS, DiskSpaceSample, DiskUsageSource,

@@ -18,7 +18,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use zr_core::record::RecordView;
 use zr_core::{
     App, CodecCtx, CodecError, Committed, DecodeOutcome, LogError, LogReader, Lsn, Nanos,
     PartitionId, Position, Projection, Refusal, Sink, SinkEvent, SnapshotStore, StoreError,
@@ -1262,7 +1261,7 @@ impl<A: App> Follower for ViewFollower<A> {
                 if full {
                     return Ok(());
                 }
-                let view = RecordView::parse(payload)
+                let (_, view) = crate::observer::parse_log_record(payload)
                     .map_err(|error| EngineError::Record { lsn, error })?;
                 // The record's changes are held apart until it is known to fit.
                 record.clear();
@@ -1949,7 +1948,7 @@ impl Follower for SinkFollower {
         let mut batch = Vec::with_capacity(self.ends.len());
         let mut start = 0;
         for &(lsn, end) in &self.ends {
-            let view = RecordView::parse(&self.buf[start..end])
+            let (_, view) = crate::observer::parse_log_record(&self.buf[start..end])
                 .map_err(|error| EngineError::Record { lsn, error })?;
             batch.push(Committed::new(
                 self.partition,

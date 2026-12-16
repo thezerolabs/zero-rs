@@ -10777,13 +10777,14 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                         }
                     }
                 }
-                let (idem, promise) = meta.unpack();
+                let (idem, promise, causal) = meta.unpack();
                 let promise = resolve_command_promise(promise, self.default_promise);
                 let stamped = Stamped::command(to, now);
                 self.mark(&stamped);
                 let caller = Caller::new(&key, &principal, &tenant);
+                let cmd_meta = causal.map(|env| zr_engine::CommandMeta::new(*env));
                 self.member
-                    .command_with(stamped, &caller, idem, command, promise);
+                    .command_with_meta(stamped, &caller, idem, command, cmd_meta, promise);
             }
             Request::Query {
                 to,

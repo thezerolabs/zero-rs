@@ -1185,3 +1185,275 @@ fn sealed_runtime_observer_stalls_past_tap_and_log_trimming_resyncs_from_state_a
     assert_eq!(*owned_collector.0.lock().unwrap(), expected2);
     rt2.shutdown();
 }
+
+#[test]
+fn causal_envelopes_persist_across_restart_past_4096_commands_and_match_live_and_caught_up_deltas()
+{
+    use zero_rs_runtime::{CausalCommand, CausalEnvelope, CommittedDelta, EdgeEvent, Origin};
+    use zr_base::{HlcTimestamp, NamespaceId, NodeId};
+    use zr_engine::{Caller, Engine, EngineConfig};
+    use zr_wal::{Wal, WalConfig, has_envelope_magic};
+
+    #[derive(Default)]
+    struct LiveDeltaMap(Mutex<BTreeMap<u64, CommittedDelta>>);
+    impl WalObserver for LiveDeltaMap {
+        fn on_event(&self, event: ObserverEvent) {
+            if let ObserverEvent::Delta(d) = event {
+                self.0.lock().unwrap().insert(d.cursor, d);
+            }
+        }
+    }
+
+    let disk = SimDisk::new(31001, SimClock::new(0));
+    disk.set_faults(Faults {
+        latency: (0, 0),
+        ..Faults::default()
+    });
+    let live_map = Arc::new(LiveDeltaMap::default());
+
+    let rt = Runtime::builder(TableKvApp::new())
+        .partitions(1)
+        .observer(live_map.clone())
+        .storage(DirStorage::new(disk.dir("causal-rt")).segment_size(65_536))
+        .configure(|c| {
+            // Snapshot periodically while observer_pin_bytes holds WAL segments so
+            // restart replays after a snapshot and still retains earlier causal records.
+            c.snapshot_every = 512;
+            c.observer_pin_bytes = 64 * 1024 * 1024;
+        })
+        .start()
+        .unwrap();
+    let _pin = rt.handle().register_observer_pin(0).unwrap();
+    let h = rt.handle();
+    let mut port = rt.edge(|| {}).unwrap();
+
+    let total_causal = 4_120u64;
+    let mut expected_envs = BTreeMap::new();
+    for seq in 1..=total_causal {
+        let ns = NamespaceId::new(10_000 + u128::from(seq % 17));
+        let env = CausalEnvelope {
+            schema_ver: 1,
+            namespace_id: ns,
+            hlc_ts: HlcTimestamp::new(1_700_000_000_000 + seq * 10, (seq % 7) as u32, 42),
+            origin_node: NodeId::new(0xABCD_0000 + u128::from(seq % 5)),
+            origin_seq: seq,
+            idempotency_key: {
+                let mut k = [0u8; 32];
+                k[..8].copy_from_slice(&seq.to_be_bytes());
+                k
+            },
+            base_cursor: (seq > 1).then_some(seq - 1),
+        };
+        let key = format!("ck-{seq:04}");
+        let value = format!("cv-{seq:04}").into_bytes();
+        let lsn = if seq == 2 {
+            // Exercise EdgePort::command_causal as well as Handle::command_causal.
+            port.command_causal(
+                1,
+                seq,
+                Origin::new(key.as_str(), "alice", "acme"),
+                None,
+                CausalCommand::new(env, PutCmd { value }),
+                None,
+            )
+            .unwrap();
+            port.flush();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut got = None;
+            while Instant::now() < deadline {
+                if let Some(ev) = port.poll() {
+                    match ev {
+                        EdgeEvent::Outcome {
+                            outcome: Outcome::Accepted { position, .. },
+                            ..
+                        } => {
+                            got = Some(position.lsn);
+                            break;
+                        }
+                        _ => panic!("unexpected EdgePort outcome"),
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            got.expect("timed out waiting for EdgePort::command_causal")
+        } else {
+            match h
+                .command_causal(
+                    Origin::new(key.as_str(), "alice", "acme"),
+                    None,
+                    CausalCommand::new(env, PutCmd { value }),
+                    None,
+                )
+                .wait()
+            {
+                Outcome::Accepted { position, .. } => position.lsn,
+                other => panic!("unexpected Handle::command_causal outcome: {other:?}"),
+            }
+        };
+        expected_envs.insert(lsn.0, env);
+    }
+
+    // Also commit one ordinary un-enveloped command and confirm its WAL record stays
+    // raw v1/v2 without `ZREN` envelope magic.
+    let plain_lsn = match h
+        .command(
+            "plain-key",
+            PutCmd {
+                value: b"plain".to_vec(),
+            },
+        )
+        .wait()
+    {
+        Outcome::Accepted { position, .. } => position.lsn,
+        other => panic!("unexpected plain command outcome: {other:?}"),
+    };
+    let mut plain_checked = false;
+    let _ = rt
+        .log_reader(0)
+        .unwrap()
+        .read(plain_lsn, 4096, &mut |lsn, raw| {
+            if lsn == plain_lsn {
+                assert!(
+                    !has_envelope_magic(raw),
+                    "ordinary Engine::command record must remain un-enveloped"
+                );
+                plain_checked = true;
+                return Err(zr_core::LogError::Stopped);
+            }
+            Ok(())
+        });
+    assert!(plain_checked);
+    assert_eq!(rt.envelope_at(0, plain_lsn), None);
+
+    // Check aged-out Lsn(1), EdgePort Lsn(2), mid Lsn(2050), and tail Lsn(4120) before restart.
+    for probe in [1u64, 2, 2_050, total_causal] {
+        let want_env = expected_envs[&probe];
+        assert_eq!(
+            rt.envelope_at(0, Lsn(probe)),
+            Some(want_env),
+            "Runtime::envelope_at before restart mismatch at LSN {probe}"
+        );
+        let live_delta = live_map.0.lock().unwrap().get(&probe).cloned().unwrap();
+        assert_eq!(live_delta.envelope, Some(want_env));
+        assert_eq!(live_delta.namespace_id, want_env.namespace_id);
+        assert_eq!(live_delta.hlc_ts, want_env.hlc_ts);
+    }
+
+    drop(port);
+    rt.shutdown();
+
+    // Restart Runtime on the same storage directory and verify envelope_at + StateCatchUpReader
+    // match every live delta's envelope, namespace_id, and hlc_ts!
+    let rt_reopened = Runtime::builder(TableKvApp::new())
+        .partitions(1)
+        .storage(DirStorage::new(disk.dir("causal-rt")).segment_size(65_536))
+        .configure(|c| {
+            c.snapshot_every = 512;
+        })
+        .start()
+        .unwrap();
+
+    for probe in [1u64, 2, 512, 2_050, 4_119, total_causal] {
+        let want_env = expected_envs[&probe];
+        assert_eq!(
+            rt_reopened.envelope_at(0, Lsn(probe)),
+            Some(want_env),
+            "Runtime::envelope_at after restart mismatch at LSN {probe}"
+        );
+    }
+
+    let mut catch_up = rt_reopened
+        .observer_catch_up(0)
+        .unwrap()
+        .with_default_namespace(NamespaceId::new(999_999));
+    let mut caught_up = BTreeMap::new();
+    let _ = zr_engine::catch_up_all(&mut catch_up, 1, Some(total_causal), 128, |d| {
+        caught_up.insert(d.cursor, d);
+    })
+    .unwrap();
+    assert_eq!(caught_up.len() as u64, total_causal);
+    for (&cursor, &want_env) in &expected_envs {
+        let caught = &caught_up[&cursor];
+        let live = &live_map.0.lock().unwrap()[&cursor];
+        assert_eq!(caught.envelope, Some(want_env));
+        assert_eq!(caught.namespace_id, want_env.namespace_id);
+        assert_eq!(caught.hlc_ts, want_env.hlc_ts);
+        assert_eq!(
+            caught, live,
+            "caught-up delta diverged from live delta at {cursor}"
+        );
+    }
+    rt_reopened.shutdown();
+
+    // Also verify standalone Engine::open + Engine::envelope_at past 4,096 records and across restart.
+    let wal = Wal::open(
+        disk.dir("standalone-causal-wal"),
+        WalConfig {
+            segment_size: 65_536,
+            ..WalConfig::default()
+        },
+    )
+    .unwrap();
+    let mut eng = Engine::open(
+        Arc::new(zr_testkit::ledger::Ledger),
+        (),
+        Box::new(wal),
+        None,
+        EngineConfig::default(),
+    )
+    .unwrap();
+    let mut standalone_envs = BTreeMap::new();
+    for seq in 1..=4_105u64 {
+        let env = CausalEnvelope {
+            schema_ver: 1,
+            namespace_id: NamespaceId::new(700 + u128::from(seq % 11)),
+            hlc_ts: HlcTimestamp::new(5_000_000 + seq, 0, 7),
+            origin_node: NodeId::new(7),
+            origin_seq: seq,
+            idempotency_key: [0u8; 32],
+            base_cursor: None,
+        };
+        eng.set_time(zr_core::Timestamp(1_000_000 + seq));
+        eng.command_causal(
+            seq,
+            &Caller::key(b"acct"),
+            None,
+            CausalCommand::new(env, zr_testkit::ledger::Command::Deposit(1)),
+            zr_core::Promise::Durable,
+        );
+        for _ in 0..32 {
+            eng.tick();
+            while eng.next_outcome().is_some() {}
+            if eng.is_idle() {
+                break;
+            }
+        }
+        standalone_envs.insert(seq, env);
+    }
+    // Lsn(1) has aged out of the 4,096-entry in-memory EnvelopeHistory, so envelope_at(Lsn(1))
+    // exercises the WAL fallback directly!
+    assert_eq!(eng.envelope_at(Lsn(1)), Some(standalone_envs[&1]));
+    assert_eq!(eng.envelope_at(Lsn(4_105)), Some(standalone_envs[&4_105]));
+    drop(eng);
+
+    let wal2 = Wal::open(
+        disk.dir("standalone-causal-wal"),
+        WalConfig {
+            segment_size: 65_536,
+            ..WalConfig::default()
+        },
+    )
+    .unwrap();
+    let eng2: Engine<zr_testkit::ledger::Ledger, u64> = Engine::open(
+        Arc::new(zr_testkit::ledger::Ledger),
+        (),
+        Box::new(wal2),
+        None,
+        EngineConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(eng2.last_envelope(), Some(standalone_envs[&4_105]));
+    assert_eq!(eng2.envelope_at(Lsn(1)), Some(standalone_envs[&1]));
+    assert_eq!(eng2.envelope_at(Lsn(2_048)), Some(standalone_envs[&2_048]));
+    assert_eq!(eng2.envelope_at(Lsn(4_105)), Some(standalone_envs[&4_105]));
+}
