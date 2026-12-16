@@ -4372,6 +4372,80 @@ impl ClusterWorld {
         self.write_with_promise(i, Promise::Durable)
     }
 
+    /// Appends an explicit `records` batch to raw replica `i` under
+    /// [`Promise::Durable`] and tracks it in the world's linearizability
+    /// history.
+    #[doc(hidden)]
+    pub fn write_records(&mut self, i: usize, records: &Records) -> Result<Lsn, Refusal> {
+        if self.served.is_some() || self.blobs.is_some() {
+            return Err(not_raw());
+        }
+        let op = self.next_op;
+        self.next_op += 1;
+        if !self.reachable(i) {
+            return Err(Refusal::new(
+                RefusalCode::Stopped,
+                "the replica cannot be reached",
+            ));
+        }
+        let count = u16::try_from(records.len())
+            .map_err(|_| Refusal::new(RefusalCode::TooLarge, "too many records in batch"))?;
+        let mut digest = 0u32;
+        for rec in records.iter() {
+            digest = crc32c_append(digest, rec);
+        }
+        let invoked = self.history.next();
+        let Some(r) = self.nodes[i].replica.as_mut() else {
+            return Err(Refusal::new(RefusalCode::Stopped, "the replica is down"));
+        };
+        let result = r.submit_with_promise(records, Promise::Durable, &mut self.out);
+        let hash = r.hash_at(r.head());
+        match &result {
+            Ok(last) => {
+                let first = last.0 + 1 - u64::from(count);
+                if let Some(h) = hash {
+                    self.history.engine.insert((first, h), op);
+                }
+                self.mix((op << 16) ^ last.0);
+                self.history.writes.push(Write {
+                    op,
+                    node: i,
+                    first,
+                    last: last.0,
+                    hash: hash.unwrap_or(0),
+                    count: u32::from(count),
+                    digest,
+                    invoked,
+                    acked: None,
+                    promise: Promise::Durable,
+                    mem_acked: None,
+                });
+                let w = self.history.writes.len() - 1;
+                self.history.pending[i].push(w);
+            }
+            Err(_) => {
+                self.history.refused.insert(op);
+            }
+        }
+        self.handle(i, self.now);
+        result
+    }
+
+    /// Opens a [`zr_core::LogReader`] over replica `i`'s durable log store (working
+    /// across both [`LogStore::Batches`] and [`LogStore::Segments`]).
+    #[doc(hidden)]
+    pub fn open_log_reader(
+        &self,
+        i: usize,
+    ) -> Result<Box<dyn zr_core::LogReader>, zr_core::LogError> {
+        let store = self
+            .nodes
+            .get(i)
+            .and_then(|n| n.store.as_ref())
+            .ok_or_else(|| zr_core::LogError::Io(std::io::Error::other("replica store is down")))?;
+        (store.opener())()
+    }
+
     /// Asks replica `i` to append a batch of one to three records under
     /// `promise`. Returns the position of its last record, or why it was
     /// refused. A group that serves an application refuses: its log is its

@@ -50,6 +50,7 @@ transport headers rather than durable files; see [WIRE.md](WIRE.md).)
 | Partition count & rule | `partitions`, `partitions.tmp` | decimal count, optional `seed siphash-1-3 <32 hex>`, and optional `rule prefix <sep_hex> <fields>` | writes and reads the count; refuses extra lines as damage | writes, reads count, seed, and prefix rule | writes, reads count, seed, and prefix rule | `crates/runtime/src/storage.rs` |
 | Run book | `runs`, `runs.tmp` | 1: `ZRUN` | none | writes, reads | writes, reads | `crates/runtime/src/storage.rs` |
 | Learner move & fleet files | `learner.move`, `fleet.block`, `fleet.block.1`, `fleet.hints` | 1: `ZRMOVE\0\x01`, `ZRFLTB01`, `ZRFHNT01` | none | writes, reads (`fleet.*` library API) | writes, reads | `crates/runtime/src/group.rs`, `crates/runtime/src/fleet.rs`, [PLACEMENT.md](PLACEMENT.md) |
+| Causal delta sync cursors | `delta_cursors.bin`, `delta_cursors.tmp` | 1: `ZRDSC001` | none | none | writes, reads | `crates/runtime/src/delta_sync.rs` |
 | Storage lock | `lock`, empty | none: held by an exclusive lock (`flock`) while a runtime's threads run | none | makes, locks | makes, locks | `crates/runtime/src/storage.rs` |
 
 Numbers in file names are decimal and padded with zeros: ten digits for a

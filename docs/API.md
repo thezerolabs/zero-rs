@@ -9,13 +9,13 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Metric | Count |
 |---|---:|
 | Published crates | 32 |
-| Externally visible public items | 3081 |
+| Externally visible public items | 3082 |
 | Public `enum` types | 377 |
 | Public `struct` types with public fields | 641 |
 | Decisions — `non_exhaustive` (enums & public-field structs) | 182 |
 | Decisions — `private-constructor` (public-field structs) | 6 |
 | Decisions — `frozen` (enums & public-field structs) | 830 |
-| Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 442 |
+| Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 443 |
 
 ## Stability Rules
 
@@ -1384,7 +1384,7 @@ Source root: `protocols/mqtt/src/lib.rs` (24 public items).
 
 ## `zero-rs-runtime`
 
-Source root: `crates/runtime/src/lib.rs` (388 public items).
+Source root: `crates/runtime/src/lib.rs` (389 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -1430,6 +1430,7 @@ Source root: `crates/runtime/src/lib.rs` (388 public items).
 | `DEFAULT_VIEW_PIN_BYTES` | const | — | constant |
 | `DEFAULT_WATERMARK_EVICT_TARGET_PCT` | const | — | constant |
 | `DEFAULT_WATERMARK_POLL_INTERVAL` | const | — | constant |
+| `DeltaSyncBridge` | struct | opaque | opaque struct (private fields) |
 | `DeviceBudgetBusy` | enum | frozen | fixed enum (2 variants) |
 | `DeviceReadPermit` | struct | opaque | opaque struct (private fields) |
 | `DeviceTransferConfig` | struct | frozen | config/options struct (7 pub fields); construct via `Default`/`new` |

@@ -2230,6 +2230,22 @@ impl<A: App> Runtime<A> {
             .spawn_observer_worker(name, tap, downstream, cfg)
     }
 
+    /// Opens a [`crate::DeltaSyncBridge`] wired to this runtime's
+    /// [`BoundedObserverTap`] and optional durable `cursor_dir`
+    /// ([`Handle::delta_sync_bridge`]).
+    pub fn delta_sync_bridge(
+        &self,
+        tap: Arc<BoundedObserverTap>,
+        observer_cfg: ObserverConfig,
+        sync_cfg: zr_cluster::delta_sync::DeltaSyncConfig,
+        hlc: Option<zr_base::HlcClock>,
+        cursor_dir: Option<Arc<dyn Dir>>,
+        now_us: u64,
+    ) -> Result<crate::DeltaSyncBridge, LogError> {
+        self.handle()
+            .delta_sync_bridge(tap, observer_cfg, sync_cfg, hlc, cursor_dir, now_us)
+    }
+
     /// Offers a [`zr_engine::CausalCommand`] through [`Handle::command_causal`],
     /// persisting its [`zr_wal::CausalEnvelope`] alongside the committed WAL
     /// record.
@@ -4961,6 +4977,28 @@ impl<A: App> Handle<A> {
             driver = driver.with_pin(partition, pin);
         }
         Ok(driver)
+    }
+
+    /// Opens a [`crate::DeltaSyncBridge`] wired to every partition's
+    /// [`ObserverCatchUpDriver`] and optional durable `cursor_dir`.
+    pub fn delta_sync_bridge(
+        &self,
+        tap: Arc<BoundedObserverTap>,
+        observer_cfg: ObserverConfig,
+        sync_cfg: zr_cluster::delta_sync::DeltaSyncConfig,
+        hlc: Option<zr_base::HlcClock>,
+        cursor_dir: Option<Arc<dyn Dir>>,
+        now_us: u64,
+    ) -> Result<crate::DeltaSyncBridge, LogError> {
+        crate::DeltaSyncBridge::open_for_handle(
+            self,
+            tap,
+            observer_cfg,
+            sync_cfg,
+            hlc,
+            cursor_dir,
+            now_us,
+        )
     }
 
     /// Spawns a background [`ObserverWorker`] wired to every partition's
