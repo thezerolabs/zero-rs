@@ -1491,3 +1491,133 @@ fn shared_cache_tracker_guards_stale_drop_and_replacement() {
     assert_eq!(tracker_b.total_declared(), 0);
     assert_eq!(cache.declared(), 0);
 }
+
+#[test]
+fn background_measure_stays_idle_or_abandons_when_nonzero_partition_flushes() {
+    use zr_state::merge::{MEASURE_TEMP_NAME, MeasureConfig};
+    use zr_state::run::Reads;
+
+    let (sim_disk, clock) = fast_sim_disk(901);
+    let root = sim_disk.dir("root");
+
+    let rt = Runtime::builder(Shelf::new())
+        .partitions(2)
+        .clock(Arc::new(clock.clone()))
+        .configure(|cfg| {
+            tune_fast_tables(cfg, 15, 4 * 1024);
+            cfg.follower_idle = Duration::from_millis(2);
+            cfg.disk_state = Some(DiskStoreConfig {
+                settings: Settings {
+                    block_size: 4096,
+                    table_bytes: 2 * 1024,
+                    snapshot_every: 15,
+                    tier_ratio: 2,
+                    piece_bytes: 64 * 1024,
+                    ..Settings::default()
+                },
+                stated_device_rate: None,
+                device_measure: DeviceMeasureMode::Background,
+                measure_config: MeasureConfig {
+                    ring_bytes: 128 * 1024,
+                    chunk_bytes: 16 * 1024,
+                    duration_ms: 60_000,
+                    window_ms: 10_000,
+                    quick: false,
+                    reads: Reads::ThroughCache,
+                    max_background_bytes: None,
+                },
+                read_back_through_cache: true,
+                block_cache_bytes: None,
+                cache_account_bytes: 32 << 20,
+                cache_shards: 2,
+                log_reserve_bytes: 0,
+                ..DiskStoreConfig::default()
+            });
+        })
+        .storage(DirStorage::new(root.clone()))
+        .start()
+        .expect("2-partition background-measure runtime starts");
+
+    let state_device = root.subdir("state-device").expect("state-device");
+
+    // 1. Keep partition 0 completely idle while partition 1 flushes every 15 simulated
+    //    seconds across 90 simulated seconds (> 60 s quiet threshold). Because partition 1
+    //    shares the device, the background run must NOT start.
+    let mut seq = 0usize;
+    for _ in 0..6 {
+        let prev_written = rt
+            .disk_store_health(1)
+            .map_or(0, |h| h.writes.store_device_bytes_written);
+        for _ in 0..8 {
+            let key = key_for_partition(&rt, 1, "busy", seq);
+            let val = patterned_bytes(80_000 + seq as u64, 512);
+            seq += 1;
+            let _ = send_cmd(
+                &rt,
+                &key,
+                Command::Put {
+                    item: key.clone(),
+                    value: val,
+                },
+            );
+        }
+        wait_until("partition 1 flushes batch", || {
+            rt.disk_store_health(1).is_some_and(|h| {
+                h.writes.store_device_bytes_written > prev_written && h.frozen_tables == 0
+            })
+        });
+        clock.advance(15_000_000_000);
+        thread::sleep(Duration::from_millis(12));
+        let p0_health = rt.disk_store_health(0).expect("p0 health");
+        assert_eq!(
+            p0_health.device_record.background_bytes, 0,
+            "background measurement must not start while partition 1 flushes"
+        );
+        assert!(
+            !state_device.exists(MEASURE_TEMP_NAME).unwrap(),
+            "measure.tmp must not exist while partition 1 flushes"
+        );
+    }
+
+    // 2. Now let BOTH partitions sit genuinely quiet for >= 60 simulated seconds:
+    //    background measurement starts on the shared device.
+    thread::sleep(Duration::from_millis(12));
+    clock.advance(65_000_000_000);
+    wait_until(
+        "background measurement starts during device-wide quiet",
+        || {
+            rt.disk_store_health(0)
+                .is_some_and(|h| h.device_record.background_bytes > 0)
+                && state_device.exists(MEASURE_TEMP_NAME).unwrap_or(false)
+        },
+    );
+
+    // 3. Trigger a flush on partition 1 while the background run is active:
+    //    partition 0 must abandon the active background run immediately and remove measure.tmp.
+    for _ in 0..8 {
+        let key = key_for_partition(&rt, 1, "interrupt", seq);
+        let val = patterned_bytes(90_000 + seq as u64, 512);
+        seq += 1;
+        let _ = send_cmd(
+            &rt,
+            &key,
+            Command::Put {
+                item: key.clone(),
+                value: val,
+            },
+        );
+    }
+    wait_until(
+        "partition 1 flush abandons active background measurement",
+        || !state_device.exists(MEASURE_TEMP_NAME).unwrap_or(true),
+    );
+    assert!(
+        rt.disk_store_health(0)
+            .expect("p0 health")
+            .device_record
+            .provisional,
+        "abandoned background measurement must leave B provisional"
+    );
+
+    rt.shutdown();
+}

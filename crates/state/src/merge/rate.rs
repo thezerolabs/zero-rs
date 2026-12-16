@@ -81,6 +81,20 @@ const DEVICE_RECORD_FILE_LEN: usize = listing::FILE_HEADER + listing::DEVICE_REC
 /// Upper bound on consecutive measurement chunks with zero clock progress before aborting.
 const MAX_STALLED_CLOCK_CHUNKS: u32 = 10_000;
 
+/// Per-second ring write rate used to size the default cumulative background measurement write cap
+/// when [`MeasureConfig::max_background_bytes`] is `None` (5 GB/s of writes, corresponding to
+/// 15 GB/s of 3x `io_bytes` — enough for two full 10-minute attempts at 6 GB/s `B` with headroom).
+const DEFAULT_BG_MAX_WRITE_RATE_BPS: u64 = 5_000_000_000;
+
+fn default_background_cap_bytes(config: &MeasureConfig) -> u64 {
+    let ring_floor = config.ring_bytes.saturating_mul(2);
+    let duration_budget = u128::from(config.duration_ms)
+        .saturating_mul(u128::from(DEFAULT_BG_MAX_WRITE_RATE_BPS))
+        / 1_000;
+    let duration_cap = u64::try_from(duration_budget).unwrap_or(u64::MAX);
+    ring_floor.max(duration_cap)
+}
+
 /// Default per-device `view_pool_bytes`: 30 seconds at the merge write pace (`min(B, L) / 2`),
 /// giving about 14.0 GiB per GB/s (`15_000_000_000` bytes at 1 GB/s, `45_000_000_000` at 3 GB/s,
 /// `90_000_000_000` at 6 GB/s).
@@ -859,7 +873,8 @@ pub struct MeasureConfig {
     /// Read mode (`Direct` or `ThroughCache`).
     pub reads: Reads,
     /// Cap on cumulative bytes written across all background measurement attempts (`None` defaults
-    /// to `2 * ring_bytes`, matching at most twice one full run's bytes when sized to a run).
+    /// to `max(2 * ring_bytes, duration_s * 5 GB/s)`, allowing two full 10-minute runs across the
+    /// 1–6 GB/s `B` range even when `ring_bytes` wraps at 64 GiB).
     pub max_background_bytes: Option<u64>,
 }
 
@@ -921,6 +936,25 @@ fn fill_measure_chunk(buf: &mut [u8], offset: u64) {
     }
 }
 
+/// Stamps a distinct 16-byte tag into every 512-byte sector of a pre-filled `buf` so each
+/// sector across a wrapping 64 GiB measurement ring remains unique without regenerating every word.
+fn stamp_measure_sectors(buf: &mut [u8], offset: u64) {
+    let mut x = (offset.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xa076_1d64_78bd_642f) | 1;
+    for (idx, sector) in buf.chunks_mut(512).enumerate() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let lo = x.to_le_bytes();
+        let hi = (offset.wrapping_add((idx as u64) << 9) ^ x.rotate_left(29)).to_le_bytes();
+        let n_lo = sector.len().min(8);
+        sector[..n_lo].copy_from_slice(&lo[..n_lo]);
+        if sector.len() > 8 {
+            let n_hi = (sector.len() - 8).min(8);
+            sector[8..8 + n_hi].copy_from_slice(&hi[..n_hi]);
+        }
+    }
+}
+
 struct RingIo {
     cursor: u64,
     initialized: u64,
@@ -930,10 +964,12 @@ struct RingIo {
 
 impl RingIo {
     fn new(chunk_len: usize) -> RingIo {
+        let mut write_buf = vec![0u8; chunk_len];
+        fill_measure_chunk(&mut write_buf, 0);
         RingIo {
             cursor: 0,
             initialized: 0,
-            write_buf: vec![0u8; chunk_len],
+            write_buf,
             read_buf: vec![0u8; chunk_len],
         }
     }
@@ -949,7 +985,7 @@ impl RingIo {
         let write_len = chunk_len.clamp(1, to_end.max(1));
         let wl = write_len as u64;
         let at = self.cursor;
-        fill_measure_chunk(&mut self.write_buf[..write_len], at);
+        stamp_measure_sectors(&mut self.write_buf[..write_len], at);
         {
             let mut f = dir.open(MEASURE_TEMP_NAME)?;
             f.write_at(at, &self.write_buf[..write_len])?;
@@ -1205,12 +1241,12 @@ pub struct BackgroundMeasure {
 impl BackgroundMeasure {
     /// Creates a background runner for `config` (forcing `quick = false`) under `mode`.
     /// `cap_bytes` bounds total bytes written across all attempts (`config.max_background_bytes`,
-    /// defaulting to `2 * config.ring_bytes`).
+    /// defaulting to `max(2 * config.ring_bytes, duration_s * 5 GB/s)`).
     pub fn new(mut config: MeasureConfig, mode: DeviceMeasureMode) -> BackgroundMeasure {
         config.quick = false;
         let cap_bytes = config
             .max_background_bytes
-            .unwrap_or_else(|| config.ring_bytes.saturating_mul(2));
+            .unwrap_or_else(|| default_background_cap_bytes(&config));
         BackgroundMeasure {
             config,
             mode,

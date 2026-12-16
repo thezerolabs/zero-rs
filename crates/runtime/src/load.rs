@@ -24,7 +24,7 @@
 //! after the slot, and runs their housekeeping at each of its steps; while
 //! a view is held it wakes for that at least every `view_check`.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{
@@ -43,7 +43,7 @@ use zr_io::{Clock, Dir};
 use zr_state::damage::{LoaderPool, RangeDamage};
 use zr_state::disk::{DiskStoreHealth, DiskVersion, SharedCacheTracker};
 use zr_state::listing::DeviceRecord;
-use zr_state::merge::effective_device_rate;
+use zr_state::merge::{DeviceActivity, effective_device_rate};
 use zr_state::{
     DiskSnapshot, ExportAwareDir, FileId, ReaderSettings, Readers, TablesVersion, ViewPool,
 };
@@ -102,8 +102,29 @@ const MAX_QUEUED_DAMAGE: usize = 256;
 /// [`ViewPool`] above another partition's lowered `L`, and exposes a lock-free
 /// flag so every partition pauses its log scrub while background measurement
 /// runs.
+#[derive(Clone, Copy, Debug, Default)]
+struct PartitionDeviceSlot {
+    flush_active: bool,
+    piece_active: bool,
+    read_back_active: bool,
+    log_bytes: u64,
+    log_since_ns: u64,
+}
+
+#[derive(Default)]
+struct DeviceActivityTable {
+    partitions: BTreeMap<PartitionId, PartitionDeviceSlot>,
+    followers: BTreeMap<PartitionId, Thread>,
+    latched_flush: bool,
+    latched_piece: bool,
+    latched_read_back: bool,
+    latched_stream: bool,
+}
+
 pub(crate) struct SharedDeviceState {
     bg_active: AtomicBool,
+    active_streams: AtomicUsize,
+    activity: Mutex<DeviceActivityTable>,
     canonical: Mutex<DeviceRecord>,
 }
 
@@ -111,6 +132,8 @@ impl SharedDeviceState {
     pub(crate) fn new(initial: DeviceRecord) -> Arc<SharedDeviceState> {
         Arc::new(SharedDeviceState {
             bg_active: AtomicBool::new(false),
+            active_streams: AtomicUsize::new(0),
+            activity: Mutex::new(DeviceActivityTable::default()),
             canonical: Mutex::new(initial),
         })
     }
@@ -125,6 +148,203 @@ impl SharedDeviceState {
 
     pub(crate) fn lock_io(&self) -> MutexGuard<'_, DeviceRecord> {
         lock(&self.canonical)
+    }
+
+    /// Publishes `partition`'s latest flush/merge/log state and registers its
+    /// follower thread handle so active background measurements wake promptly
+    /// when another partition on the shared device starts non-scrub work.
+    pub(crate) fn publish_partition_state(
+        &self,
+        partition: PartitionId,
+        flush_active: bool,
+        piece_active: bool,
+        log_bytes: u64,
+        log_since_ns: u64,
+    ) {
+        let wake_driver = {
+            let mut tbl = lock(&self.activity);
+            tbl.followers
+                .entry(partition)
+                .or_insert_with(std::thread::current);
+            let slot = tbl.partitions.entry(partition).or_default();
+            slot.flush_active = flush_active;
+            slot.piece_active = piece_active;
+            slot.log_bytes = log_bytes;
+            slot.log_since_ns = log_since_ns;
+            if flush_active {
+                tbl.latched_flush = true;
+            }
+            if piece_active {
+                tbl.latched_piece = true;
+            }
+            if self.is_bg_active() && (flush_active || piece_active || log_bytes > 0) {
+                tbl.partitions
+                    .keys()
+                    .next()
+                    .copied()
+                    .filter(|&drv| drv != partition)
+                    .and_then(|drv| tbl.followers.get(&drv).cloned())
+            } else {
+                None
+            }
+        };
+        if let Some(th) = wake_driver {
+            th.unpark();
+        }
+    }
+
+    /// Marks `partition` as actively executing a synchronous `DiskStore::step`
+    /// flush or merge piece (including its direct run read-back).
+    pub(crate) fn begin_partition_store_step(
+        &self,
+        partition: PartitionId,
+        will_flush: bool,
+        will_piece: bool,
+        uses_read_back: bool,
+    ) {
+        let wake_driver = {
+            let mut tbl = lock(&self.activity);
+            tbl.followers
+                .entry(partition)
+                .or_insert_with(std::thread::current);
+            {
+                let slot = tbl.partitions.entry(partition).or_default();
+                if will_flush {
+                    slot.flush_active = true;
+                }
+                if will_piece {
+                    slot.piece_active = true;
+                }
+                if uses_read_back && (will_flush || will_piece) {
+                    slot.read_back_active = true;
+                }
+            }
+            if will_flush {
+                tbl.latched_flush = true;
+            }
+            if will_piece {
+                tbl.latched_piece = true;
+            }
+            if uses_read_back && (will_flush || will_piece) {
+                tbl.latched_read_back = true;
+            }
+            if self.is_bg_active() {
+                tbl.partitions
+                    .keys()
+                    .next()
+                    .copied()
+                    .filter(|&drv| drv != partition)
+                    .and_then(|drv| tbl.followers.get(&drv).cloned())
+            } else {
+                None
+            }
+        };
+        if let Some(th) = wake_driver {
+            th.unpark();
+        }
+    }
+
+    /// Clears `partition`'s in-step markers after `DiskStore::step` returns while
+    /// retaining one-shot latches until the measurement driver observes them.
+    pub(crate) fn end_partition_store_step(
+        &self,
+        partition: PartitionId,
+        flush_active: bool,
+        piece_active: bool,
+        did_flush: bool,
+        did_piece: bool,
+        did_read_back: bool,
+    ) {
+        let mut tbl = lock(&self.activity);
+        let slot = tbl.partitions.entry(partition).or_default();
+        slot.flush_active = flush_active;
+        slot.piece_active = piece_active;
+        slot.read_back_active = false;
+        tbl.latched_flush |= flush_active || did_flush;
+        tbl.latched_piece |= piece_active || did_piece;
+        tbl.latched_read_back |= did_read_back;
+    }
+
+    pub(crate) fn remove_partition(&self, partition: PartitionId) {
+        let mut tbl = lock(&self.activity);
+        tbl.partitions.remove(&partition);
+        tbl.followers.remove(&partition);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn begin_transfer_stream(&self) {
+        self.active_streams.fetch_add(1, Ordering::AcqRel);
+        let wake_driver = {
+            let mut tbl = lock(&self.activity);
+            tbl.latched_stream = true;
+            if self.is_bg_active() {
+                tbl.partitions
+                    .keys()
+                    .next()
+                    .copied()
+                    .and_then(|drv| tbl.followers.get(&drv).cloned())
+            } else {
+                None
+            }
+        };
+        if let Some(th) = wake_driver {
+            th.unpark();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn end_transfer_stream(&self) {
+        let _ = self
+            .active_streams
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                Some(n.saturating_sub(1))
+            });
+    }
+
+    /// Elects the lowest-numbered active partition on this device to drive
+    /// `BackgroundMeasure::step` so `measure.tmp` and `device.tmp` stay
+    /// serialized even if partition `0` is absent on a fleet node.
+    pub(crate) fn is_measure_driver(&self, partition: PartitionId) -> bool {
+        let tbl = lock(&self.activity);
+        tbl.partitions
+            .keys()
+            .next()
+            .is_none_or(|&lowest| lowest == partition)
+    }
+
+    /// Aggregates [`DeviceActivity`] across every partition sharing this device
+    /// and clears one-shot work latches observed since the previous step.
+    pub(crate) fn take_device_activity(&self, now_ns: u64) -> DeviceActivity {
+        let streams = self.active_streams.load(Ordering::Acquire) > 0;
+        let mut tbl = lock(&self.activity);
+        let mut flush_active = std::mem::take(&mut tbl.latched_flush);
+        let mut piece_active = std::mem::take(&mut tbl.latched_piece);
+        let mut read_back_active = std::mem::take(&mut tbl.latched_read_back);
+        let stream_active = streams || std::mem::take(&mut tbl.latched_stream);
+        let mut log_write_rate_bps = 0u64;
+        for slot in tbl.partitions.values() {
+            flush_active |= slot.flush_active;
+            piece_active |= slot.piece_active;
+            read_back_active |= slot.read_back_active;
+            if slot.log_bytes > 0 {
+                let dt = now_ns.saturating_sub(slot.log_since_ns);
+                let part_rate = if dt > 0 {
+                    let scaled =
+                        u128::from(slot.log_bytes).saturating_mul(1_000_000_000) / u128::from(dt);
+                    u64::try_from(scaled).unwrap_or(u64::MAX)
+                } else {
+                    slot.log_bytes.saturating_mul(1_000_000_000)
+                };
+                log_write_rate_bps = log_write_rate_bps.saturating_add(part_rate);
+            }
+        }
+        DeviceActivity {
+            flush_active,
+            piece_active,
+            read_back_active,
+            stream_active,
+            log_write_rate_bps,
+        }
     }
 
     /// Merges `canonical` and `local` in place: adopts any provisional-to-final

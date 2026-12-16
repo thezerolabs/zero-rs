@@ -33,8 +33,7 @@ use zr_io::Dir;
 use zr_state::DiskStore;
 use zr_state::damage::RepairDisposition;
 use zr_state::merge::{
-    BackgroundStep, DeviceActivity, RATE_WINDOW_NS, RateWindowSample, ThreadTimeSplit,
-    effective_device_rate,
+    BackgroundStep, RATE_WINDOW_NS, RateWindowSample, ThreadTimeSplit, effective_device_rate,
 };
 use zr_state::reader::default_export_bytes;
 use zr_store::MemViewStore;
@@ -1471,6 +1470,15 @@ pub(crate) struct DiskStandby<A: App> {
     small_buf: Vec<u8>,
     had_transient_note: bool,
     had_sticky_note: bool,
+    device: Option<Arc<SharedDeviceState>>,
+}
+
+impl<A: App> Drop for DiskStandby<A> {
+    fn drop(&mut self) {
+        if let Some(dev) = &self.device {
+            dev.remove_partition(self.partition);
+        }
+    }
 }
 
 impl<A: App> DiskStandby<A> {
@@ -1514,6 +1522,7 @@ impl<A: App> DiskStandby<A> {
             small_buf: Vec::new(),
             had_transient_note: false,
             had_sticky_note: false,
+            device: None,
         }
     }
 
@@ -1649,26 +1658,22 @@ impl<A: App> DiskStandby<A> {
     }
 
     fn step_rate_and_background(&mut self, link: &DiskTablesLink, now_ns: u64) -> bool {
+        if self.device.is_none() {
+            self.device = Some(Arc::clone(&link.device));
+        }
+        link.device.publish_partition_state(
+            self.partition,
+            self.store.frozen_count() > 0,
+            self.store.pending_piece_count() > 0,
+            self.window_log_bytes,
+            self.window_log_since_ns,
+        );
         let mut bg_progress = false;
-        // Elect partition 0 alone to step background device measurement and
-        // serialize access to `state-device/{measure,device}.tmp` across the node.
-        if self.partition == 0 {
-            let dt_log = now_ns.saturating_sub(self.window_log_since_ns);
-            let log_write_rate_bps = if dt_log > 0 {
-                let scaled = u128::from(self.window_log_bytes).saturating_mul(1_000_000_000)
-                    / u128::from(dt_log);
-                u64::try_from(scaled).unwrap_or(u64::MAX)
-            } else {
-                0
-            };
-            let activity = DeviceActivity {
-                flush_active: self.store.frozen_count() > 0,
-                piece_active: self.store.pending_piece_count() > 0,
-                read_back_active: false,
-                stream_active: false,
-                log_write_rate_bps,
-            };
+        // Elect the lowest active partition on the shared device to step
+        // background device measurement and serialize `state-device/{measure,device}.tmp`.
+        if link.device.is_measure_driver(self.partition) {
             let mut canonical = link.device.lock_io();
+            let activity = link.device.take_device_activity(now_ns);
             SharedDeviceState::reconcile(
                 &mut canonical,
                 self.store.rate_monitor_mut().record_mut(),
@@ -1755,6 +1760,13 @@ impl<A: App> DiskStandby<A> {
             self.window_log_since_ns = now_ns;
             self.window_bg_occurred = bg_now;
             self.window_scrub_active = false;
+            link.device.publish_partition_state(
+                self.partition,
+                self.store.frozen_count() > 0,
+                self.store.pending_piece_count() > 0,
+                0,
+                now_ns,
+            );
         }
         bg_progress
     }
@@ -2738,11 +2750,36 @@ impl<A: App> PartFollowers<A> {
                         if let Err(err) = ds.store.set_reclaim_held(reclaim_guard.is_none()) {
                             stop_reason = Some(format!("disk state store failed: {err}"));
                         } else {
+                            if ds.device.is_none() {
+                                ds.device = Some(Arc::clone(&disk_link.device));
+                            }
+                            let will_flush = ds.store.frozen_count() > 0;
+                            let will_piece = ds.store.pending_piece_count() > 0;
+                            let uses_read_back = !ds.store.health().read_back_through_cache;
+                            if will_flush || will_piece {
+                                disk_link.device.begin_partition_store_step(
+                                    ds.partition,
+                                    will_flush,
+                                    will_piece,
+                                    uses_read_back,
+                                );
+                            }
                             let t0 = shared.clock.now();
                             let w0 = ds.store.store_bytes_written();
                             let step_res = ds.store.step();
                             let t1 = shared.clock.now();
                             let w1 = ds.store.store_bytes_written();
+                            if will_flush || will_piece {
+                                let did_work = matches!(step_res, Ok(true));
+                                disk_link.device.end_partition_store_step(
+                                    ds.partition,
+                                    ds.store.frozen_count() > 0,
+                                    ds.store.pending_piece_count() > 0,
+                                    did_work && will_flush,
+                                    did_work && will_piece,
+                                    did_work && uses_read_back,
+                                );
+                            }
                             ds.window_io_ns = ds.window_io_ns.saturating_add(t1.saturating_sub(t0));
                             ds.window_bytes_moved =
                                 ds.window_bytes_moved.saturating_add(w1.saturating_sub(w0));
