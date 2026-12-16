@@ -29,7 +29,7 @@ use std::ops::Bound;
 use zr_base::{HlcClock, HlcDriftError, HlcTimestamp, KeyScopeId, NamespaceId};
 use zr_cluster::{
     ClusterWriteFence, DEFAULT_DELTA_MAX_CLOCK_DRIFT_US, FenceEpochError, FencedReadOnly,
-    MovedOrFrozen, NamespaceFenceError, NamespaceLifecycleState, WriteFenceRefusal,
+    MovedOrFrozen, NamespaceFenceError, NamespaceLifecycleState, ReadOnlyFence, WriteFenceRefusal,
 };
 use zr_core::{KeyRange, Lsn, Refusal, StateStore, StoreError, TableId};
 use zr_io::Dir;
@@ -51,6 +51,128 @@ use zr_state::timer_wheel::{
     DiskTimerWheel, DrainReport, TimerBudgetConfig, TimerRecord, TimerWheelConfig,
 };
 use zr_wal::CausalEnvelope;
+
+const META_RO_FENCE_KEY: &[u8] = b"__zr_ns_meta__:ro_fence";
+const META_NS_STATE_PREFIX: &[u8] = b"__zr_ns_meta__:ns_state:";
+const META_FORMAT_VERSION: u8 = 1;
+const META_NS_TAG_FROZEN: u8 = 1;
+const META_NS_TAG_DROPPED: u8 = 2;
+
+fn encode_ro_fence_meta(ro: &ReadOnlyFence) -> [u8; 10] {
+    let mut out = [0u8; 10];
+    out[0] = META_FORMAT_VERSION;
+    out[1..9].copy_from_slice(&ro.current_epoch().to_be_bytes());
+    out[9] = u8::from(ro.is_fenced());
+    out
+}
+
+fn decode_ro_fence_meta(bytes: &[u8]) -> Option<(u64, bool)> {
+    if bytes.len() != 10 || bytes[0] != META_FORMAT_VERSION {
+        return None;
+    }
+    let epoch = u64::from_be_bytes(bytes[1..9].try_into().ok()?);
+    let fenced = bytes[9] != 0;
+    Some((epoch, fenced))
+}
+
+fn encode_ns_state_key(namespace_id: NamespaceId) -> [u8; 40] {
+    let mut key = [0u8; 40];
+    key[..META_NS_STATE_PREFIX.len()].copy_from_slice(META_NS_STATE_PREFIX);
+    key[META_NS_STATE_PREFIX.len()..].copy_from_slice(&namespace_id.to_be_bytes());
+    key
+}
+
+fn encode_ns_state_meta(tag: u8, lsn: u64, hint: Option<&str>) -> Vec<u8> {
+    let hint_bytes = hint.map_or(&[][..], str::as_bytes);
+    let mut out = Vec::with_capacity(15 + hint_bytes.len());
+    out.push(META_FORMAT_VERSION);
+    out.push(tag);
+    out.extend_from_slice(&lsn.to_be_bytes());
+    if hint.is_some() {
+        out.push(1);
+        out.extend_from_slice(&(hint_bytes.len() as u32).to_be_bytes());
+        out.extend_from_slice(hint_bytes);
+    } else {
+        out.push(0);
+    }
+    out
+}
+
+fn decode_ns_state_meta(bytes: &[u8]) -> Option<(u8, u64, Option<String>)> {
+    if bytes.len() < 11 || bytes[0] != META_FORMAT_VERSION {
+        return None;
+    }
+    let tag = bytes[1];
+    if tag != META_NS_TAG_FROZEN && tag != META_NS_TAG_DROPPED {
+        return None;
+    }
+    let lsn = u64::from_be_bytes(bytes[2..10].try_into().ok()?);
+    let hint = match bytes[10] {
+        0 if bytes.len() == 11 => None,
+        1 if bytes.len() >= 15 => {
+            let len = u32::from_be_bytes(bytes[11..15].try_into().ok()?) as usize;
+            if bytes.len() != 15 + len {
+                return None;
+            }
+            Some(std::str::from_utf8(&bytes[15..]).ok()?.to_owned())
+        }
+        _ => return None,
+    };
+    Some((tag, lsn, hint))
+}
+
+fn recover_persisted_fences<S: StateStore>(
+    store: &S,
+    data_table: TableId,
+    initial_epoch: u64,
+    fence: &mut ClusterWriteFence,
+    dropped: &mut DroppedNamespaces,
+) {
+    let version = store.version();
+    let mut ro_buf = Vec::new();
+    if let Ok(true) = version.get(data_table, META_RO_FENCE_KEY, &mut ro_buf)
+        && let Some((persisted_epoch, is_fenced)) = decode_ro_fence_meta(&ro_buf)
+    {
+        *fence.read_only_mut() = ReadOnlyFence::from_persisted(persisted_epoch, is_fenced);
+        if initial_epoch > persisted_epoch {
+            let _ = fence.read_only_mut().advance_epoch(initial_epoch);
+        }
+    }
+
+    let mut hi_buf = Vec::new();
+    let hi_bound = if PrefixKey::exclusive_upper_bound(META_NS_STATE_PREFIX, &mut hi_buf) {
+        Bound::Excluded(hi_buf.as_slice())
+    } else {
+        Bound::Unbounded
+    };
+    let _ = version.range(
+        data_table,
+        KeyRange::new(Bound::Included(META_NS_STATE_PREFIX), hi_bound),
+        usize::MAX,
+        &mut |k, v| {
+            let expected_len = META_NS_STATE_PREFIX.len() + NamespaceId::ENCODED_LEN;
+            if k.len() != expected_len || !k.starts_with(META_NS_STATE_PREFIX) {
+                return;
+            }
+            let Some(ns) = NamespaceId::from_slice(&k[META_NS_STATE_PREFIX.len()..]) else {
+                return;
+            };
+            let Some((tag, lsn, hint)) = decode_ns_state_meta(v) else {
+                return;
+            };
+            match tag {
+                META_NS_TAG_FROZEN => {
+                    let _ = fence.namespaces_mut().freeze_namespace(ns, lsn, hint);
+                }
+                META_NS_TAG_DROPPED => {
+                    fence.namespaces_mut().mark_dropped_with_hint(ns, lsn, hint);
+                    dropped.mark_dropped(ns, lsn);
+                }
+                _ => {}
+            }
+        },
+    );
+}
 
 /// Configuration for a sans-IO [`NamespacePartition`] coordinator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -326,19 +448,30 @@ pub struct NamespacePartition<S: StateStore> {
 
 impl<S: StateStore> NamespacePartition<S> {
     /// Creates a new partition coordinator owning `store`, automatically
-    /// recovering any persisted TTL idempotency records and Bloom counts when
-    /// `store` already holds committed state (`position > 0`).
+    /// recovering any persisted read-only fence state, per-namespace
+    /// `Frozen`/`Dropped` ownership metadata, [`DroppedNamespaces`] compaction
+    /// tombstones, and TTL idempotency records when `store` already holds
+    /// committed state.
     pub fn new(config: NamespacePartitionConfig, store: S) -> Self {
         let initial_lsn = store.position().0;
         let mut idem = TtlIdempotencyStore::new(config.idem);
+        let mut fence = ClusterWriteFence::with_epoch(config.initial_epoch);
+        let mut dropped = DroppedNamespaces::new();
+        recover_persisted_fences(
+            &store,
+            config.data_table,
+            config.initial_epoch,
+            &mut fence,
+            &mut dropped,
+        );
         if initial_lsn > 0 {
             let _ = idem.recover(&store, 0);
         }
         Self {
-            fence: ClusterWriteFence::with_epoch(config.initial_epoch),
+            fence,
             timers: DiskTimerWheel::new(config.timer_wheel),
             idem,
-            dropped: DroppedNamespaces::new(),
+            dropped,
             hlc: HlcClock::new(config.hlc_node_id),
             max_clock_drift_us: DEFAULT_DELTA_MAX_CLOCK_DRIFT_US,
             logical_lsn: initial_lsn,
@@ -460,36 +593,165 @@ impl<S: StateStore> NamespacePartition<S> {
 
     /// Hard-fences ALL write paths on this partition (client commands, namespace
     /// mutations, and background durable timer commits) into read-only mode at
-    /// monotonic `epoch`.
+    /// monotonic `epoch`, persisting the fence durably into `store`.
     pub fn fence_read_only(&mut self, epoch: u64) -> Result<u64, FenceEpochError> {
-        self.fence.fence_read_only(epoch)
+        let out = self.fence.fence_read_only(epoch)?;
+        let lsn = self.alloc_lsn();
+        let _ = self.persist_ro_fence_at(lsn);
+        Ok(out)
     }
 
-    /// Clears the cluster-wide read-only fence at a strictly higher `new_epoch`.
+    /// Hard-fences ALL write paths on this partition at monotonic `epoch` and
+    /// propagates any underlying [`StateStore`] persistence failure (rolling back
+    /// the in-memory transition on store error).
+    pub fn fence_read_only_durable(&mut self, epoch: u64) -> Result<u64, PartitionMigrationError> {
+        let prev = self.fence.read_only().clone();
+        let prev_lsn = self.logical_lsn;
+        let out = self.fence.fence_read_only(epoch)?;
+        let lsn = self.alloc_lsn();
+        if let Err(err) = self.persist_ro_fence_at(lsn) {
+            *self.fence.read_only_mut() = prev;
+            self.logical_lsn = prev_lsn;
+            return Err(err.into());
+        }
+        Ok(out)
+    }
+
+    /// Clears the cluster-wide read-only fence at a strictly higher `new_epoch`,
+    /// persisting the new epoch durably into `store`.
     pub fn unfence_read_only(&mut self, new_epoch: u64) -> Result<u64, FenceEpochError> {
-        self.fence.unfence(new_epoch)
+        let prev = self.fence.read_only().clone();
+        let prev_lsn = self.logical_lsn;
+        let out = self.fence.unfence(new_epoch)?;
+        let lsn = self.alloc_lsn();
+        if self.persist_ro_fence_at(lsn).is_err() {
+            *self.fence.read_only_mut() = prev;
+            self.logical_lsn = prev_lsn;
+        }
+        Ok(out)
     }
 
-    /// Freezes `namespace_id` at the current logical LSN so subsequent writes
-    /// and timer commits for `namespace_id` fail with [`MovedOrFrozen`] while
-    /// all other namespaces remain active.
+    /// Clears the cluster-wide read-only fence at a strictly higher `new_epoch`
+    /// and propagates any [`StateStore`] persistence failure without opening writes.
+    pub fn unfence_read_only_durable(
+        &mut self,
+        new_epoch: u64,
+    ) -> Result<u64, PartitionMigrationError> {
+        let prev = self.fence.read_only().clone();
+        let prev_lsn = self.logical_lsn;
+        let out = self.fence.unfence(new_epoch)?;
+        let lsn = self.alloc_lsn();
+        if let Err(err) = self.persist_ro_fence_at(lsn) {
+            *self.fence.read_only_mut() = prev;
+            self.logical_lsn = prev_lsn;
+            return Err(err.into());
+        }
+        Ok(out)
+    }
+
+    /// Freezes `namespace_id` at a durable store LSN so subsequent writes
+    /// and timer commits for `namespace_id` fail with [`MovedOrFrozen`] across
+    /// crashes and restarts while all other namespaces remain active.
     pub fn freeze_namespace(
         &mut self,
         namespace_id: NamespaceId,
         target_hint: Option<String>,
     ) -> Result<u64, NamespaceFenceError> {
-        let freeze_lsn = self.current_lsn();
-        self.fence
-            .freeze_namespace(namespace_id, freeze_lsn, target_hint)?;
+        let prev_lsn = self.logical_lsn;
+        let freeze_lsn = self.alloc_lsn();
+        if let Err(err) = self
+            .fence
+            .freeze_namespace(namespace_id, freeze_lsn, target_hint.clone())
+        {
+            self.logical_lsn = prev_lsn;
+            return Err(err);
+        }
+        let _ = self.persist_ns_state_at(
+            freeze_lsn,
+            namespace_id,
+            Some((META_NS_TAG_FROZEN, freeze_lsn, target_hint.as_deref())),
+        );
         Ok(freeze_lsn)
     }
 
-    /// Unfreezes `namespace_id` back to [`NamespaceLifecycleState::Active`].
+    /// Freezes `namespace_id` durably in `store`, rolling back the in-memory
+    /// freeze and returning any [`StateStore`] persistence error if the freeze
+    /// record cannot be durably committed.
+    pub fn freeze_namespace_durable(
+        &mut self,
+        namespace_id: NamespaceId,
+        target_hint: Option<String>,
+    ) -> Result<u64, PartitionMigrationError> {
+        let prev_lsn = self.logical_lsn;
+        let freeze_lsn = self.alloc_lsn();
+        if let Err(err) = self
+            .fence
+            .freeze_namespace(namespace_id, freeze_lsn, target_hint.clone())
+        {
+            self.logical_lsn = prev_lsn;
+            return Err(err.into());
+        }
+        if let Err(err) = self.persist_ns_state_at(
+            freeze_lsn,
+            namespace_id,
+            Some((META_NS_TAG_FROZEN, freeze_lsn, target_hint.as_deref())),
+        ) {
+            let _ = self.fence.unfreeze_namespace(namespace_id);
+            self.logical_lsn = prev_lsn;
+            return Err(err.into());
+        }
+        Ok(freeze_lsn)
+    }
+
+    /// Unfreezes `namespace_id` back to [`NamespaceLifecycleState::Active`],
+    /// durably clearing its persisted freeze state.
     pub fn unfreeze_namespace(
         &mut self,
         namespace_id: NamespaceId,
     ) -> Result<(), NamespaceFenceError> {
-        self.fence.unfreeze_namespace(namespace_id)
+        let prev_frozen = match self.fence.namespace_state(namespace_id) {
+            NamespaceLifecycleState::Frozen {
+                freeze_lsn,
+                target_hint,
+            } => Some((freeze_lsn, target_hint)),
+            NamespaceLifecycleState::Active | NamespaceLifecycleState::Dropped => None,
+        };
+        self.fence.unfreeze_namespace(namespace_id)?;
+        let prev_lsn = self.logical_lsn;
+        let lsn = self.alloc_lsn();
+        if self.persist_ns_state_at(lsn, namespace_id, None).is_err() {
+            if let Some((flsn, hint)) = prev_frozen {
+                let _ = self.fence.freeze_namespace(namespace_id, flsn, hint);
+            }
+            self.logical_lsn = prev_lsn;
+        }
+        Ok(())
+    }
+
+    /// Unfreezes `namespace_id` durably in `store`, propagating any
+    /// [`StateStore`] error without reopening writes in memory.
+    pub fn unfreeze_namespace_durable(
+        &mut self,
+        namespace_id: NamespaceId,
+    ) -> Result<(), PartitionMigrationError> {
+        let prev_frozen = match self.fence.namespace_state(namespace_id) {
+            NamespaceLifecycleState::Frozen {
+                freeze_lsn,
+                target_hint,
+            } => Some((freeze_lsn, target_hint)),
+            NamespaceLifecycleState::Active | NamespaceLifecycleState::Dropped => None,
+        };
+        self.fence.unfreeze_namespace(namespace_id)?;
+        let prev_lsn = self.logical_lsn;
+        let lsn = self.alloc_lsn();
+        if let Err(err) = self.persist_ns_state_at(lsn, namespace_id, None) {
+            if let Some((flsn, hint)) = prev_frozen {
+                let _ = self.fence.freeze_namespace(namespace_id, flsn, hint);
+            }
+            self.logical_lsn = prev_lsn;
+            return Err(err.into());
+        }
+        Ok(())
     }
 
     /// Registers a sealed run image for its owning namespace (gated by write fences).
@@ -1088,13 +1350,19 @@ impl<S: StateStore> NamespacePartition<S> {
             &mut self.idem,
             now_ms,
         )?;
-        self.fence.namespaces_mut().reactivate(namespace_id);
-        self.dropped.unmark(namespace_id);
-        let _ = self.hlc.observe_unbounded(now_us, stamp);
         self.logical_lsn = self
             .logical_lsn
             .max(self.store.position().0)
             .max(report.highest_lsn);
+        if !self.fence.namespaces().is_active(namespace_id)
+            || self.has_persisted_ns_state(namespace_id)?
+        {
+            let clear_lsn = self.alloc_lsn();
+            self.persist_ns_state_at(clear_lsn, namespace_id, None)?;
+        }
+        self.fence.namespaces_mut().reactivate(namespace_id);
+        self.dropped.unmark(namespace_id);
+        let _ = self.hlc.observe_unbounded(now_us, stamp);
         Ok(report)
     }
 
@@ -1107,9 +1375,25 @@ impl<S: StateStore> NamespacePartition<S> {
         target_hint: Option<String>,
     ) -> Result<DropNamespaceReport, PartitionMigrationError> {
         self.fence.read_only_mut().check_namespace_mutation()?;
-        let drop_lsn = self.current_lsn();
+        let effective_hint = target_hint.or_else(|| {
+            self.fence
+                .namespaces()
+                .check_write(namespace_id)
+                .err()
+                .and_then(|e| e.target_hint)
+        });
+        let prev_lsn = self.logical_lsn;
+        let drop_lsn = self.alloc_lsn();
+        if let Err(err) = self.persist_ns_state_at(
+            drop_lsn,
+            namespace_id,
+            Some((META_NS_TAG_DROPPED, drop_lsn, effective_hint.as_deref())),
+        ) {
+            self.logical_lsn = prev_lsn;
+            return Err(err.into());
+        }
         self.fence
-            .mark_dropped_with_hint(namespace_id, drop_lsn, target_hint);
+            .mark_dropped_with_hint(namespace_id, drop_lsn, effective_hint);
 
         let report = drop_namespace(
             namespace_id,
@@ -1214,6 +1498,49 @@ impl<S: StateStore> NamespacePartition<S> {
             },
         )?;
         Ok(count)
+    }
+
+    fn persist_ro_fence_at(&mut self, lsn: u64) -> Result<(), StoreError> {
+        let encoded = encode_ro_fence_meta(self.fence.read_only());
+        let Some(writer) = self.store.record_durable(Lsn(lsn)) else {
+            return Err(StoreError::Invalid(
+                "state store refused read-only fence record".into(),
+            ));
+        };
+        writer.put(self.config.data_table, META_RO_FENCE_KEY, &encoded);
+        self.store.commit_durable()
+    }
+
+    fn persist_ns_state_at(
+        &mut self,
+        lsn: u64,
+        namespace_id: NamespaceId,
+        entry: Option<(u8, u64, Option<&str>)>,
+    ) -> Result<(), StoreError> {
+        let key = encode_ns_state_key(namespace_id);
+        let Some(writer) = self.store.record_durable(Lsn(lsn)) else {
+            return Err(StoreError::Invalid(
+                "state store refused namespace fence state record".into(),
+            ));
+        };
+        match entry {
+            Some((tag, state_lsn, hint)) => {
+                let encoded = encode_ns_state_meta(tag, state_lsn, hint);
+                writer.put(self.config.data_table, &key, &encoded);
+            }
+            None => {
+                writer.delete(self.config.data_table, &key);
+            }
+        }
+        self.store.commit_durable()
+    }
+
+    fn has_persisted_ns_state(&self, namespace_id: NamespaceId) -> Result<bool, StoreError> {
+        let key = encode_ns_state_key(namespace_id);
+        let mut scratch = Vec::new();
+        self.store
+            .version()
+            .get(self.config.data_table, &key, &mut scratch)
     }
 
     fn alloc_lsn(&mut self) -> u64 {
@@ -1343,7 +1670,7 @@ pub fn cutover_namespace_migration<Src: StateStore, Dst: StateStore>(
     let (freeze_lsn, froze_here) = match source.fence().namespace_state(namespace_id) {
         NamespaceLifecycleState::Frozen { freeze_lsn, .. } => (freeze_lsn, false),
         NamespaceLifecycleState::Active => {
-            let lsn = source.freeze_namespace(namespace_id, opts.target_hint.clone())?;
+            let lsn = source.freeze_namespace_durable(namespace_id, opts.target_hint.clone())?;
             (lsn, true)
         }
         NamespaceLifecycleState::Dropped => {
@@ -1400,7 +1727,7 @@ pub fn migrate_namespace<Src: StateStore, Dst: StateStore>(
     namespace_id: NamespaceId,
     opts: &NamespaceMigrationOptions<'_>,
 ) -> Result<NamespaceMigrationReport, PartitionMigrationError> {
-    let freeze_lsn = source.freeze_namespace(namespace_id, opts.target_hint.clone())?;
+    let freeze_lsn = source.freeze_namespace_durable(namespace_id, opts.target_hint.clone())?;
     let snapshot = match source.export_namespace(namespace_id, opts.now_ms, opts.source_sealer) {
         Ok(snap) => snap,
         Err(err) => {
@@ -1492,7 +1819,7 @@ pub fn rollback_post_import_migration<Src: StateStore, Dst: StateStore>(
         source.fence().namespace_state(namespace_id),
         NamespaceLifecycleState::Frozen { .. }
     ) {
-        source.unfreeze_namespace(namespace_id)?;
+        source.unfreeze_namespace_durable(namespace_id)?;
     }
     Ok(())
 }
@@ -1519,7 +1846,7 @@ fn complete_post_import<Src: StateStore, Dst: StateStore>(
         if matches!(
             target.fence().namespace_state(namespace_id),
             NamespaceLifecycleState::Frozen { .. }
-        ) && let Err(err) = target.unfreeze_namespace(namespace_id)
+        ) && let Err(err) = target.unfreeze_namespace_durable(namespace_id)
         {
             return Err(PartitionMigrationError::PostImport(Box::new(
                 PostImportFailure {
@@ -1530,7 +1857,7 @@ fn complete_post_import<Src: StateStore, Dst: StateStore>(
                     drop_report: None,
                     target_sealed_runs: Vec::new(),
                     stage: PostImportStage::TargetSeal,
-                    cause: Box::new(err.into()),
+                    cause: Box::new(err),
                 },
             )));
         }
@@ -1568,7 +1895,7 @@ fn complete_post_import<Src: StateStore, Dst: StateStore>(
                     target.fence().namespace_state(namespace_id),
                     NamespaceLifecycleState::Frozen { .. }
                 ) {
-                    target.unfreeze_namespace(namespace_id)?;
+                    target.unfreeze_namespace_durable(namespace_id)?;
                 }
                 done
             }
