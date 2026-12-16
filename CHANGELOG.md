@@ -75,6 +75,7 @@
 - Live partition observer deltas and `StateCatchUpReader` catch-up deltas now share a single `build_committed_delta` constructor (`Engine::{set_observer_decryptor, set_observer_default_namespace, set_observer_node_id}`, `Builder::observer_decryptor`, `Records::{as_bytes, range}`), filtering out group, system, incarnation, and empty idle-stamp records identically, decrypting facts and formatting `payload` identically when a `PayloadDecryptor` is installed, and using the same `u64::from(partition)` fallback HLC node (`zero-rs-core`, `zero-rs-engine`, `zero-rs-runtime`, D721).
 - Applications wrapped in `zero-rs-seal::Sealed` now automatically deliver authenticated plaintext fact bytes to both live WAL observers and `Handle::observer_catch_up` / `ObserverCatchUpDriver` via `App::{has_sealed_facts, open_fact_bytes}` and `AppFactDecryptor` without manual decryptor wiring, while `Engine` shares one refcounted batch `Bytes` slice across all live deltas in a batch and checks `WalObserver::try_drop_if_full` before constructing or decrypting deltas when a bounded tap is full (`zero-rs-core`, `zero-rs-seal`, `zero-rs-engine`, `zero-rs-runtime`, D722).
 - Replication-group partition threads (`GroupPart`) now stage inbound requests through `RuntimeConfig::drr` (`PartitionDrr`) and `RuntimeConfig::priority_admission` (`PriorityAdmissionController`, including staged subscription ordering) identically to single-node `Partition` threads instead of draining `rx` strictly in arrival order (`zero-rs-runtime`, D723).
+- `scripts/api-check.py` and `docs/api-baseline-v0.3.1.json` (schema v2) now record and verify `#[derive(...)]` implementations, explicit `impl Trait for Type` blocks, `struct`/`enum`/`trait` generic parameters and `where` clauses, supertrait bounds, and `unsafe trait` qualifiers against the `v0.3.1` baseline (with self-tests covering each break category), and `CHANGELOG.md` now records `zero-rs-gateway::ConnState` losing `Clone` between `v0.2.0` and `0.3.1` (D-041-P2B4-1).
 
 #### Breaking API changes
 
@@ -304,6 +305,7 @@ Every breaking change since `v0.2.0` across published workspace crates (verified
   - `Dispatch` gained the required method `zero-rs-gateway::Dispatch::judge`.
   - `zero-rs-gateway::Message` is now `#[non_exhaustive]`, gained `idem_input`, `after_incarnation`, and `promise`, and changed `zero-rs-gateway::Message.after` from `Option<Position>` to `Option<After>`.
   - `zero-rs-gateway::ConnInfo` gained `verified_name` and `client_certificate`; `zero-rs-gateway::Outbound` gained `promised`; `zero-rs-gateway::testing::Recorder` gained `judged`, `caller`, and `finished`.
+  - `zero-rs-gateway::ConnState` no longer implements `Clone` (connection key slots are charged against a per-gateway budget).
   - `zero-rs-gateway::Kind` gained `WaitDurable` and `Boundaries`.
   - `zero-rs-gateway::Reply` gained `Durable`, `Boundaries`, `Withheld`, and `ReplyErased`, and updated `zero-rs-gateway::Reply::Subscribed` (`mark: Mark`) and `zero-rs-gateway::Reply::Push` (`place: Place`).
 - **`zero-rs-h1` & `zero-rs-h2`:**
@@ -337,7 +339,7 @@ Every breaking change since `v0.2.0` across published workspace crates (verified
   - `zero-rs-server::TlsSettings` gained private fields for file-backed reloading, SNI tables, client/admin roots, and session cache sizing (constructed via its constructor methods).
 - **`zero-rs-sim`:**
   - `zero-rs-sim::SimConfig` gained `direct_align`, `write_unit`, `reuse_segments`, and `writes_in_flight`; `zero-rs-sim::SimError` gained `Unreadable`.
-  - `zero-rs-sim::World::query` now takes `query: A::Query` by value; `zero-rs-sim::World::engine` and `zero-rs-sim::World::engine_mut` now return `Engine<A, u64, H>` reflecting the hooks type parameter `H`.
+  - `zero-rs-sim::World` gained the defaulted hooks type parameter `H: Hooks<A> = ()`; `zero-rs-sim::World::query` now takes `query: A::Query` by value; `zero-rs-sim::World::engine` and `zero-rs-sim::World::engine_mut` now return `Engine<A, u64, H>` reflecting `H`.
 - **`zero-rs-sinks`:**
   - `zero-rs-sinks::JsonlConfig` gained `accept_gaps`.
 - **`zero-rs-smtp`:**
