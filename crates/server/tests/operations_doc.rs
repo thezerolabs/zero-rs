@@ -385,6 +385,10 @@ fn every_health_entry_and_field_is_documented() {
         &health.storage_watermark,
         &health.storage_watermark_evictions,
         &health.storage_watermark_reclaimed_bytes,
+        &health.incarnation_changes,
+        &health.incarnation_changes_auto,
+        &health.incarnation_changes_operator,
+        &health.last_incarnation_changes,
     );
     let runtime_rs = read_workspace(root, "crates/runtime/src/runtime.rs");
     let health_fields = extract_pub_struct_fields(production_source(&runtime_rs), "Health");
@@ -735,8 +739,20 @@ fn every_in_process_stats_field_is_documented() {
         assert_backticked(&doc, field, "Refused field");
     }
 
-    let GroupStats { disk: _, hand: _ } = GroupStats::default();
-    for field in ["disk", "hand"] {
+    let GroupStats {
+        disk: _,
+        hand: _,
+        incarnation_changes: _,
+        incarnation_changes_auto: _,
+        incarnation_changes_operator: _,
+    } = GroupStats::default();
+    for field in [
+        "disk",
+        "hand",
+        "incarnation_changes",
+        "incarnation_changes_auto",
+        "incarnation_changes_operator",
+    ] {
         assert_backticked(&doc, field, "GroupStats field");
     }
 

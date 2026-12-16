@@ -97,6 +97,16 @@ exits `1` for `degraded` or `stopped`.
 | `non_critical_shed` | `storage_watermark` | `u64` | — | External client commands and blob uploads shed with `RefusalCode::Overloaded` at or above `shed_pct`. | Correlate with `zr_storage_watermark_shed_total` and free disk space. |
 | `evictions` | `storage_watermark` | `u64` | — | Cached-blob eviction passes triggered on entering `"warn"` or `"shed"` that reclaimed at least one blob. | Verify registered `BlobCacheEvictor` instances have evictable cache entries. |
 | `reclaimed_bytes` | `storage_watermark` | `u64` | — | Cumulative on-disk bytes reclaimed across triggered cached-blob eviction passes. | Compare against `used_bytes` drop after `"warn"` transitions. |
+| `incarnation_changes` | root | `u64` | No | Total memory-ack incarnation changes decided by partitions on this node as view-change collector since start (`MemoryAcks::On`). | Inspect `last_incarnation_changes` and runtime logs for affected partitions and lost positions above `boundary`. |
+| `incarnation_changes_auto` | root | `u64` | No | Incarnation changes decided automatically (`OnLoss::Automatic`, all `n` members anchored, outside `incarnation_auto_window_ms`). | Correlate with power-loss or simultaneous node-restart events. |
+| `incarnation_changes_operator` | root | `u64` | No | Incarnation changes decided under an operator `accept-loss` quorum (`POST /admin/accept-loss` / `zr-ctl accept-loss`). | Audit operator change logs and reconcile clients above `boundary`. |
+| `last_incarnation_changes` | root | array of objects | No | Oldest-first ring (up to `16` per partition) of decided incarnation changes on this node. | Reconcile application state for any memory-acknowledged writes strictly above `boundary` in the closed incarnation. |
+| `view` | `last_incarnation_changes[]` | `u64` | — | View number in which the new incarnation was decided. | Correlate with view-change logs and `/admin/members/<partition>`. |
+| `incarnation` | `last_incarnation_changes[]` | `u32` | — | Newly opened incarnation number (`>= 1`). | Compare with `MemoryStats::incarnation` and `Handle::boundaries`. |
+| `boundary` | `last_incarnation_changes[]` | `u64` (`Lsn`) | — | Highest durable log position preserved from the closed incarnation (`incarnation - 1`); memory-acknowledged positions above `boundary` may be lost. | Re-read or replay upstream inputs for positions above `boundary`. |
+| `boundary_hash` | `last_incarnation_changes[]` | `u64` | — | Chained log hash at `boundary` (`0` when `boundary == 0`). | Cross-check boundary identity across replicas. |
+| `decided_at` | `last_incarnation_changes[]` | `u64` | — | Wall-clock decision timestamp in milliseconds since the Unix epoch. | Compare against `incarnation_auto_window_ms` and outage timeline. |
+| `cause` | `last_incarnation_changes[]` | `"automatic"`, `"operator"` | — | Whether the new incarnation opened automatically or via an operator `accept-loss` quorum. | Verify expected `OnLoss` policy (`Automatic` vs `Operator`). |
 | `edges` | root | `usize` | No | Number of edge threads the server started with. | Compare against `dead_edges` length and `ServerConfig::edges`. |
 | `udp` | root | array of objects | `degraded` when non-empty | UDP sockets whose reads failed continuously for at least one second with no successful read between. Clears automatically when a read succeeds. | Check socket buffers, interface link state, firewall/ICMP errors, and `zr_edge_udp_read_errors_total`. |
 | `edge` | `udp[]`, `dead_edges[]` | `usize` | — | Zero-based edge thread index. | Correlate with `edge="<id>"` in `/metrics`. |
@@ -151,6 +161,10 @@ Every `pub` field on `zr_runtime::Health` (`#[non_exhaustive]`):
 | `storage_watermark` | `Option<StorageWatermarkStats>` | **Yes** (`degraded` when `level == Shed`) | Yes (`storage_watermark`) | Latest storage capacity watermark level (`Normal`, `Warn`, `Shed`), byte occupancy, and transition/shedding counters when `RuntimeConfig::storage_watermark` is enabled (`None` when disabled). `Shed` marks `is_ok()` `false` while keeping `/healthz` at HTTP `200` `"degraded"`. |
 | `storage_watermark_evictions` | `u64` | No | Yes (`storage_watermark.evictions`) | Cumulative cached-blob eviction passes triggered by `BlobEvictingWatermarkListener` on entering `Warn` or `Shed` that reclaimed at least one cached blob. |
 | `storage_watermark_reclaimed_bytes` | `u64` | No | Yes (`storage_watermark.reclaimed_bytes`) | Cumulative on-disk bytes reclaimed by storage watermark cached-blob eviction passes. |
+| `incarnation_changes` | `u64` | No | Yes (`incarnation_changes`) | Cumulative memory-ack incarnation changes decided by partitions on this node as view-change collector since start. |
+| `incarnation_changes_auto` | `u64` | No | Yes (`incarnation_changes_auto`) | Cumulative automatic memory-ack incarnation changes decided on this node since start. |
+| `incarnation_changes_operator` | `u64` | No | Yes (`incarnation_changes_operator`) | Cumulative operator-waived (`accept_loss`) memory-ack incarnation changes decided on this node since start. |
+| `last_incarnation_changes` | `Vec<IncarnationChange>` | No | Yes (`last_incarnation_changes`) | Up to `16` most recent `IncarnationChange` entries per partition (`partition`, `view`, `incarnation`, `boundary`, `boundary_hash`, `decided_at`, `cause`), each also logged once to `stderr` when decided. |
 
 ### Server `ServerHealth` fields (`Server::health`)
 
@@ -178,7 +192,7 @@ partition and edge latency histogram once so the sum of per-thread
 
 ### Partition Prometheus families
 
-All 28 families carry label `partition="<id>"`.
+All 31 families carry label `partition="<id>"`.
 
 | Metric | Type | Unit | Meaning | Action when elevated |
 |---|---|---|---|---|
@@ -210,6 +224,9 @@ All 28 families carry label `partition="<id>"`.
 | `zr_partition_stalls_total` | counter | writes | Log write-and-sync operations (or replica releases) that waited longer than `stall_after` (counted once each). | Follow [Stalled storage device](#stalled-storage-device). |
 | `zr_partition_resubmits_total` | counter | submissions | Whole `io_uring` submissions re-entered after kernel returned `EAGAIN` or `EBUSY` (up to `4` tries per submission). | Non-zero signals kernel memory pressure or completion-queue saturation on Linux. |
 | `zr_partition_resubmit_pause_microseconds_total` | counter | microseconds | Cumulative sleep time before resubmitting `EAGAIN`-refused `io_uring` submissions (`1 ms` doubling, up to `15 ms` per append). | Correlate with p99 command latency spikes and host memory pressure. |
+| `zr_partition_incarnation_changes_total` | counter | changes | Memory-ack incarnation changes decided by this partition's replica as view-change collector since start (`0` on single-node or `MemoryAcks::Off` partitions). | Inspect `last_incarnation_changes` in `/healthz` (`zr-ctl health`) and runtime logs for `boundary` and lost span. |
+| `zr_partition_incarnation_changes_auto_total` | counter | changes | Incarnation changes decided automatically (`OnLoss::Automatic`, all `n` members anchored, outside `incarnation_auto_window_ms`) by this partition's replica. | Correlate with simultaneous restart or power-loss events. |
+| `zr_partition_incarnation_changes_operator_total` | counter | changes | Incarnation changes decided under an operator `accept-loss` quorum (`POST /admin/accept-loss`) by this partition's replica. | Audit operator loss-waiver invocation and reconcile positions above `boundary`. |
 
 ### Follower lag Prometheus families
 
@@ -424,6 +441,10 @@ Embedded callers access additional counters not emitted on `GET /metrics`:
     `delivered`, `undelivered` (partition inbox full), `woken_by_readers`,
     `disk_given`, `disk_woken`, `disk_done`, `woken_by_disk`, `sleeps` (`0` in
     `Profile::Latency`), `disk_queue`, `disk_wake`, `done_wait`, `wake`.
+  - Incarnation counters (`u64`): `incarnation_changes`,
+    `incarnation_changes_auto`, and `incarnation_changes_operator` (decided by
+    this replica as view-change collector when `MemoryAcks::On` recovers across
+    unsynced memory loss).
 - **`LinkStats`** (`TcpLinks::stats` / `TlsLinks::stats`): `sent`, `received`,
   `dropped`, `stale` (messages dropped after link peer protocol version changed),
   `connects`, `failed`, `refused`, `refused_per_address`, `abandoned`,
@@ -665,9 +686,9 @@ admin listener cannot also appear in `client_auth`.
   `/admin/members/<partition>`, `/admin/commands/<id>`) allow `GET` and `HEAD`
   only (others return `405` with `allow: GET, HEAD`); `/admin/fence`, TLS, and
   token routes allow `GET`, `HEAD`, and `POST` only (`allow: GET, HEAD, POST`);
-  membership, view-rebuild, and `/admin/unfence` mutation routes
-  (`/admin/members/*`, `/admin/views/rebuild`, and `/admin/unfence`) allow
-  `POST` only (`allow: POST`). Every response sets
+  membership, view-rebuild, `/admin/unfence`, and `/admin/accept-loss` mutation
+  routes (`/admin/members/*`, `/admin/views/rebuild`, `/admin/unfence`, and
+  `/admin/accept-loss`) allow `POST` only (`allow: POST`). Every response sets
   `cache-control: no-store`.
 - **No secrets over HTTP**: `/admin/reload-tls` and `/admin/rotate-token-keys`
   enforce a `0`-byte `POST` body limit (`413` on non-empty bodies). Private keys
@@ -704,6 +725,7 @@ admin listener cannot also appear in `client_auth`.
 | `/admin/views/rebuild` | `POST` only; `{"partition":<u32>,"view":"<name>"}` (or `"name"`, mutually exclusive, non-empty) | `16,384` B | — (poll `/admin/commands/<id>`) |
 | `/admin/fence` | `GET`/`HEAD` (no query) or `POST` `{"epoch":<u64>,"partition":<u32>\|null}` (`partition` optional; fences all partitions when omitted) | `16,384` B | `{"fenced":<bool>,"partitions":[{"partition":<u32>,"fenced":<bool>,"current_epoch":<u64>,"fenced_epoch":<u64\|null>,"blocked_client_commands":<u64>,"blocked_namespace_mutations":<u64>,"blocked_timer_commits":<u64>}]}` (poll `/admin/commands/<id>` on `POST`) |
 | `/admin/unfence` | `POST` only; `{"epoch":<u64>,"partition":<u32>\|null}` (requires strictly higher `epoch > current_epoch`; stale epochs return `reason: "stale_epoch"`) | `16,384` B | — (poll `/admin/commands/<id>`) |
+| `/admin/accept-loss` | `POST` only; `{"partition":<u32>}` (arms volatile operator `accept_loss` waiver on a voting member out of normal status for `>= 4 * election_timeout` under `MemoryAcks::On`; returns `durable_head`, `commit`, `incarnation`, and optional `decided` `IncarnationChange`) | `16,384` B | — (poll `/admin/commands/<id>`) |
 | `/admin/reload-tls` | Optional `?client-crls=<path>&peer-crls=<path>` (paths on server host); empty body | `0` B | `{"asked":N,"begun":N,"done":N,"result":"none\|reloaded\|unchanged\|refused","detail":"..."}` |
 | `/admin/rotate-token-keys` | No query; empty body (invokes `ServerBuilder::token_keys_loader`) | `0` B | Optional `?id=N`; `result` is `none`, `pending`, `applied` (`edges`, `checks`, `dead`), or `refused` (`reason`, optional `refusal_code`, `leader`, `unwritten_keys`, `detail`) |
 | `/admin/retire-token-keys` | No query; `{"keys":[<u32>,...]}` (1–256 ids) | `4,096` B | Same token job report schema (with optional `?id=N`) |
@@ -755,6 +777,7 @@ commands require default feature `dir` and reject HTTP/TLS options (exit `2`).
 | `move` | `<partition> <from> <to> [--at <to-admin>] [--from-admin <addr>] [--peer/--client/--admin-addr] [--from-stint <u64>] [--hold <dur>] [--max-moves <n>] [--views <v1,v2>] [--keep] [--keep-learner] [--yes] [--cancel] [--stop-after <step>]` | Runs the idempotent 8-step `MoveStep` workflow (join learner, catch up, seed views/sinks, transfer leadership if needed, register/commit `replace`, forget retired replica). |
 | `rebalance` | `(--plan \| --apply) [--without <node>...] [--node <id=admin>...] [--max-moves <n>] [--hold <dur>] [--keep] [--yes]` | Computes (`--plan`) or executes (`--apply`) deterministic partition moves via `zr_core::placement::plan` to even replica counts and spread primaries without disconnecting the sharing graph. |
 | `rebuild-view` | `<partition> <view> [--timeout <dur>]` | Triggers an online view rebuild on a running node via `POST /admin/views/rebuild` and polls `/admin/commands/<id>` until complete. |
+| `accept-loss` | `<partition> [--peer-admin <addr>...] [--timeout <dur>]` | Waives the `MemoryAcks::On` kept-memory rule across `--addr` (and optional `--peer-admin` peers to satisfy `restart_quorum`) via `POST /admin/accept-loss` and reports `durable_head` and the span of memory-acknowledged positions that may be lost. |
 
 **`zr-ctl` exit statuses:**
 

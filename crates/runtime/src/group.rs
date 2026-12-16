@@ -73,11 +73,11 @@ use zr_cluster::{
     AddressUse, AreaMark, BlobConfig as ClusterBlobConfig, BlobCopier, BlobMembers, BlobMessage,
     BlobOutput, BlobStart, BlobWholeQuestion, Body, Boot, Bounded, ChangeAccepted, ChangeError,
     Config as ReplicaConfig, DEFAULT_INCARNATION_AUTO_WINDOW_MS, DiskDone, DiskOp,
-    FoundIncarnation, GroupArea, GroupRecord, JoinDecision, MAX_AREA_ADDRESSES, MAX_REPLICAS,
-    Member as ClusterMember, MemberAddress, MemberChange, MemberRole, Members, MemoryAcks,
-    MemoryStats, Message, NO_NODE, OnLoss, OpenReader, Output, ReadOnlyFence, ReadOnlyFenceStats,
-    ReadPoint, Replica, Role, StorePosition, TransferStatus, Versions, check_join, retired_notice,
-    valid_address,
+    FoundIncarnation, GroupArea, GroupRecord, IncarnationCause, IncarnationChange, JoinDecision,
+    MAX_AREA_ADDRESSES, MAX_REPLICAS, Member as ClusterMember, MemberAddress, MemberChange,
+    MemberRole, Members, MemoryAcks, MemoryStats, Message, NO_NODE, OnLoss, OpenReader, Output,
+    ReadOnlyFence, ReadOnlyFenceStats, ReadPoint, Replica, Role, StorePosition, TransferStatus,
+    Versions, check_join, retired_notice, valid_address,
 };
 use zr_core::placement::{
     Address as PlacementAddress, Entry as PlacementEntry, Member as PlacementMember, NodeEntry,
@@ -107,9 +107,10 @@ use zr_wal::{
 };
 
 use crate::admin::{
-    ActiveMembers, AdminCommand, AdminHandle, AdminOutcome, AdminQueue, ExpectedChange,
-    ForgetResult, JoinResult, LearnerMove, LearnerMoveInfo, MembershipError, NewGroupResult,
-    PartitionMembers, PartitionSlotState, PublishedNode, RebuildViewResult, run_worker,
+    AcceptLossResult, ActiveMembers, AdminCommand, AdminHandle, AdminOutcome, AdminQueue,
+    ExpectedChange, ForgetResult, JoinResult, LearnerMove, LearnerMoveInfo, MembershipError,
+    NewGroupResult, PartitionMembers, PartitionSlotState, PublishedNode, RebuildViewResult,
+    run_worker,
 };
 use crate::archive::{
     ARCHIVE_CAUSE, ArchiveFollowerConfig, ArchiveFollowerHealth, ArchiveFollowerStats,
@@ -2794,7 +2795,7 @@ enum PartCmd<A: App> {
         reply: std_mpsc::SyncSender<Result<bool, MembershipError>>,
     },
     AcceptLoss {
-        reply: std_mpsc::SyncSender<Result<(), Refusal>>,
+        reply: std_mpsc::SyncSender<Result<AcceptLossResult, Refusal>>,
     },
     BlobWhole {
         epoch: u32,
@@ -3771,6 +3772,8 @@ pub(crate) struct GroupInbox<A: App> {
     published_memory: Mutex<MemoryStats>,
     /// Latest committed incarnation boundaries published by the replica thread.
     boundaries: Mutex<Vec<(u32, Lsn, u64)>>,
+    /// Latest incarnation changes decided by this partition's replica as collector (up to 16).
+    incarnation_changes: Mutex<VecDeque<IncarnationChange>>,
     /// Generation bumped whenever `boundaries` changes.
     boundaries_gen: AtomicU64,
     /// Number of stale snapshots discarded past a committed incarnation boundary.
@@ -3890,6 +3893,7 @@ impl<A: App> GroupInbox<A> {
             published_note: Mutex::new(GroupTimeNote::default()),
             published_memory: Mutex::new(MemoryStats::default()),
             boundaries: Mutex::new(Vec::new()),
+            incarnation_changes: Mutex::new(VecDeque::new()),
             boundaries_gen: AtomicU64::new(0),
             discarded_snapshots: AtomicU64::new(0),
             reset_snapshot_to: AtomicU64::new(u64::MAX),
@@ -4315,6 +4319,55 @@ impl<A: App> GroupInbox<A> {
     /// Latest committed incarnation boundaries published by this partition's replica.
     pub(crate) fn boundaries(&self) -> Vec<(u32, Lsn, u64)> {
         lock(&self.boundaries).clone()
+    }
+
+    fn record_incarnation_changes(&self, changes: &[IncarnationChange]) {
+        const MAX_KEPT_INCARNATIONS: usize = 16;
+        if changes.is_empty() {
+            return;
+        }
+        let part = &self.counts.part;
+        let mut kept = lock(&self.incarnation_changes);
+        for &change in changes {
+            part.incarnation_changes.fetch_add(1, Ordering::Relaxed);
+            let cause_str = match change.cause {
+                IncarnationCause::Automatic => {
+                    part.incarnation_changes_auto
+                        .fetch_add(1, Ordering::Relaxed);
+                    "automatic"
+                }
+                IncarnationCause::Operator => {
+                    part.incarnation_changes_operator
+                        .fetch_add(1, Ordering::Relaxed);
+                    "operator"
+                }
+            };
+            if kept.len() >= MAX_KEPT_INCARNATIONS {
+                kept.pop_front();
+            }
+            kept.push_back(change);
+            eprintln!(
+                "zero-rs-runtime: partition {} entered incarnation {} in view {} at boundary {} \
+                 (positions above {} in incarnation {} may be lost; cause={cause_str}, \
+                 decided_at_ms={})",
+                change.partition,
+                change.incarnation,
+                change.view,
+                change.boundary.0,
+                change.boundary.0,
+                change.incarnation.saturating_sub(1),
+                change.decided_at
+            );
+        }
+    }
+
+    pub(crate) fn incarnation_health(&self) -> (u64, u64, u64, Vec<IncarnationChange>) {
+        let part = &self.counts.part;
+        let total = part.incarnation_changes.load(Ordering::Relaxed);
+        let auto = part.incarnation_changes_auto.load(Ordering::Relaxed);
+        let op = part.incarnation_changes_operator.load(Ordering::Relaxed);
+        let recent = lock(&self.incarnation_changes).iter().copied().collect();
+        (total, auto, op, recent)
     }
 
     /// Increments the count of stale snapshots discarded past an incarnation boundary.
@@ -7533,6 +7586,8 @@ struct GroupPart<A: App, H: Hooks<A>> {
     default_promise: Promise,
     /// Last replicated-memory snapshot published to `inbox`.
     published_memory: MemoryStats,
+    /// Number of entries in `Replica::incarnation_changes()` already logged and counted.
+    logged_incarnations: usize,
     /// Last committed incarnation boundary list published to `inbox`.
     last_committed_boundaries: Vec<(u32, Lsn, u64)>,
     /// Optional lightweight handle to this partition's background archive worker.
@@ -7876,6 +7931,7 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
             last_pub_tick: started,
             default_promise,
             published_memory: MemoryStats::default(),
+            logged_incarnations: 0,
             last_committed_boundaries,
             archive: go.archive,
             transfer: self.transfer,
@@ -8928,7 +8984,21 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 }
                 PartCmd::AcceptLoss { reply } => {
                     let now = self.now();
-                    let result = self.replica.accept_loss(now, &mut self.out);
+                    let prev_len = self.replica.incarnation_changes().len();
+                    let result = self.replica.accept_loss(now, &mut self.out).map(|()| {
+                        let decided = self
+                            .replica
+                            .incarnation_changes()
+                            .get(prev_len..)
+                            .and_then(|s| s.last().copied());
+                        AcceptLossResult {
+                            partition: self.id,
+                            durable_head: self.replica.head(),
+                            commit: self.replica.commit(),
+                            incarnation: self.replica.incarnation(),
+                            decided,
+                        }
+                    });
                     self.after();
                     self.publish_memory(now, true);
                     let _ = reply.send(result);
@@ -9239,6 +9309,16 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     fn sync_peer_versions(&mut self) {
         self.driver
             .sync_peer_versions(&mut self.replica, &*self.links);
+    }
+
+    fn sync_incarnations(&mut self) {
+        let list = self.replica.incarnation_changes();
+        if list.len() <= self.logged_incarnations {
+            return;
+        }
+        self.inbox
+            .record_incarnation_changes(&list[self.logged_incarnations..]);
+        self.logged_incarnations = list.len();
     }
 
     /// Publishes replicated-memory statistics when memory acknowledgements are
@@ -9780,6 +9860,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         if me.leads.load(Ordering::Relaxed) != is_primary {
             me.leads.store(is_primary, Ordering::Release);
         }
+        self.sync_incarnations();
         self.publish_members(summary.publish_force);
         self.publish_memory(self.now(), summary.publish_force);
         if self.member.engine().is_none() {
@@ -13420,11 +13501,11 @@ impl<A: App> GroupControl<A> {
         }
     }
 
-    pub(crate) fn accept_loss(
+    pub(crate) fn accept_loss_detail(
         &self,
         shared: &Arc<Shared<A>>,
         partition: PartitionId,
-    ) -> Result<(), Refusal> {
+    ) -> Result<AcceptLossResult, Refusal> {
         let Some(slot) = self.slots.get(partition as usize) else {
             return Err(Refusal::no_such_position());
         };
@@ -13446,6 +13527,44 @@ impl<A: App> GroupControl<A> {
         reply_rx
             .recv()
             .unwrap_or_else(|_| Err(Refusal::new(RefusalCode::Stopped, "the partition stopped")))
+    }
+
+    pub(crate) fn accept_loss(
+        &self,
+        shared: &Arc<Shared<A>>,
+        partition: PartitionId,
+    ) -> Result<(), Refusal> {
+        self.accept_loss_detail(shared, partition).map(|_| ())
+    }
+
+    fn accept_loss_admin(
+        &self,
+        shared: &Arc<Shared<A>>,
+        partition: PartitionId,
+    ) -> Result<AcceptLossResult, MembershipError> {
+        if (partition as usize) >= self.slots.len() {
+            return Err(MembershipError::UnknownPartition(partition));
+        }
+        {
+            let slot = &self.slots[partition as usize];
+            match &*lock(&slot.state) {
+                SlotState::Started { .. } => {}
+                SlotState::BootFailed { reason } => {
+                    return Err(MembershipError::Failed(reason.clone()));
+                }
+                SlotState::NeverStarted { .. } | SlotState::SpawnFailed => {
+                    return Err(MembershipError::NotHeld(partition));
+                }
+            }
+        }
+        self.accept_loss_detail(shared, partition)
+            .map_err(|r| match r.code {
+                RefusalCode::ShuttingDown => MembershipError::ShuttingDown,
+                RefusalCode::TooEarly => MembershipError::Busy(r.detail),
+                RefusalCode::Forbidden => MembershipError::Invalid(r.detail),
+                RefusalCode::Stopped => MembershipError::Failed(r.detail),
+                _ => MembershipError::Failed(r.detail),
+            })
     }
 
     pub(crate) fn archive_stats(&self, partition: PartitionId) -> Option<ArchiveFollowerStats> {
@@ -13890,6 +14009,9 @@ impl<A: App> GroupControl<A> {
             AdminCommand::UnfenceReadOnly { partition, epoch } => self
                 .fence_control(shared, partition, false, epoch)
                 .map(|partitions| AdminOutcome::UnfencedReadOnly { epoch, partitions }),
+            AdminCommand::AcceptLoss { partition } => self
+                .accept_loss_admin(shared, partition)
+                .map(AdminOutcome::AcceptedLoss),
         }
     }
 
@@ -15095,6 +15217,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                             last_pub_tick: started,
                             default_promise,
                             published_memory: MemoryStats::default(),
+                            logged_incarnations: 0,
                             last_committed_boundaries,
                             archive,
                             transfer,
@@ -15888,6 +16011,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                     last_pub_tick: u.started,
                     default_promise: group.default_promise,
                     published_memory: MemoryStats::default(),
+                    logged_incarnations: 0,
                     last_committed_boundaries,
                     archive,
                     transfer,

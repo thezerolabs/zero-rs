@@ -52,6 +52,7 @@
 - `zr_io::rdma::Memory::map` now requests 2 MiB hugepages explicitly (`MAP_HUGETLB | MAP_HUGE_2MB`) so `Drop::drop`'s `munmap` succeeds cleanly on hosts whose default hugepage size is 1 GiB, falls back to base pages whenever `madvise(MADV_DONTFORK)` fails on a hugepage mapping instead of failing `RdmaMode::On` startup, and tracks failed `munmap` calls in `Memory::unmap_failed_count` (`zero-rs-io`, D-041-P2B2-19).
 - `DiskTimerWheel::drain_due_filtered` now persists a circular skip cursor across ticks across both the RAM prefetch map and saturated-prefetch disk streaming (`filtered_skip_cursor`, wrapping back across `[(0, 0), cursor]` once a sweep reaches `(now_ms, u64::MAX)`), preventing frozen namespaces with thousands of due timers from starving active due timers behind them (`zero-rs-state`, D-041-P2B2-20).
 - `MeasureConfig` now sizes its default background device-measurement write cap by `max(2 * ring_bytes, duration_ms * 5_000_000)` (`3.0 TB` for the 10-minute `full_default`, lifting `B` cleanly on 1–6 GB/s NVMe drives instead of truncating at `0.69 GB/s` under `2 * ring_bytes`), stamps per-512 B sector tags over a pre-filled buffer instead of regenerating every byte per chunk, and aggregates `DeviceActivity` across all partitions sharing `SharedDeviceState` (`take_device_activity`, electing the lowest active partition as sole `is_measure_driver`) (`zero-rs-state`, `zero-rs-runtime`, D-041-P2B2-21).
+- Replicated-memory incarnation changes (`IncarnationChange`) are now logged once by `Runtime` with cause, boundary, and possibly lost span, counted on `MemoryStats`, `GroupStats`, `Health`, `GET /healthz`, and `GET /metrics` (`zr_partition_incarnation_changes_total`, `zr_partition_incarnation_changes_auto_total`, `zr_partition_incarnation_changes_operator_total`), rendered in `zr-ctl health` and `zr-ctl stats`, and waived online via `AdminHandle::accept_loss` (`AcceptLossResult`), `POST /admin/accept-loss`, and `zr-ctl accept-loss` (`zero-rs-cluster`, `zero-rs-runtime`, `zero-rs-server`, `zero-rs-client`, D-041-P2B2-22).
 
 #### Breaking API changes
 
@@ -71,12 +72,13 @@
   - `zero-rs-engine::ObserverEvent` gained `ResyncRequired`, and `zero-rs-engine::ObserverEvent::ObserverLagged` gained `partition`.
 - **`zero-rs-runtime`:**
   - `zero-rs-runtime::ActiveMembers` gained `addresses`, `views_live`, `skipped_views`, and `sinks_live`.
-  - `zero-rs-runtime::AdminCommand` gained `FenceReadOnly` and `UnfenceReadOnly`.
-  - `zero-rs-runtime::AdminOutcome` gained `FencedReadOnly` and `UnfencedReadOnly`.
+  - `zero-rs-runtime::AdminCommand` gained `AcceptLoss`, `FenceReadOnly`, and `UnfenceReadOnly`.
+  - `zero-rs-runtime::AdminOutcome` gained `AcceptedLoss`, `FencedReadOnly`, and `UnfencedReadOnly`.
   - `zero-rs-runtime::ArchiveFollowerHealth` gained `Stalled`.
   - `zero-rs-runtime::Builder::sink` now requires `Send` on its maker closure.
   - `zero-rs-runtime::Builder::view` now requires `Send` on its maker closure.
   - `zero-rs-runtime::GroupConfig` gained `max_moves`.
+  - `zero-rs-runtime::GroupStats` gained `incarnation_changes`, `incarnation_changes_auto`, and `incarnation_changes_operator`.
   - `zero-rs-runtime::MembershipError` gained `Overloaded` and `StaleFenceEpoch`.
   - `zero-rs-runtime::NodePlacementSnapshot` gained `archive_full`.
   - `zero-rs-runtime::ObserverCatchUpDriver::delivered_through` and `zero-rs-runtime::ObserverCatchUpDriver::is_catching_up` are no longer `const fn`.

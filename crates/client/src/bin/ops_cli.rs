@@ -1,5 +1,5 @@
 //! Operational `zr-ctl` commands: `format`, `drain`, `placement`, `move`,
-//! `rebalance`, and `rebuild-view`.
+//! `rebalance`, `rebuild-view`, and `accept-loss`.
 //!
 //! All online commands share the hardened HTTP/1.1 + TLS client and strict JSON
 //! codec from [`crate::members_cli`], use [`zr_core::placement`] directly for
@@ -40,6 +40,7 @@ const OPS_SUBCOMMANDS: &[&str] = &[
     "move",
     "rebalance",
     "rebuild-view",
+    "accept-loss",
 ];
 
 const DEFAULT_MAX_MOVES: usize = 2;
@@ -66,7 +67,7 @@ const STORE_SEGMENTS: u8 = 1;
 
 /// Returns whether `raw_args` invokes one of the operational commands handled
 /// by this module (`format`, `drain`, `placement`, `move`, `rebalance`,
-/// `rebuild-view`).
+/// `rebuild-view`, `accept-loss`).
 pub(crate) fn matches(raw_args: &[OsString]) -> bool {
     find_subcommand(raw_args).is_some()
 }
@@ -565,7 +566,8 @@ fn parse_ops_cli(raw_args: &[OsString]) -> Result<OpsArgs, String> {
 }
 
 /// Runs an operational CLI command (`format`, `drain`, `placement`, `move`,
-/// `rebalance`, or `rebuild-view`) and returns the process exit status.
+/// `rebalance`, `rebuild-view`, or `accept-loss`) and returns the process exit
+/// status.
 pub(crate) fn run(raw_args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let parsed = match parse_ops_cli(raw_args) {
         Ok(p) => p,
@@ -593,6 +595,7 @@ pub(crate) fn run(raw_args: &[OsString], out: &mut dyn Write, err: &mut dyn Writ
         "move" => cmd_move(&client, &parsed, deadline, out),
         "rebalance" => cmd_rebalance(&client, &parsed, deadline, out),
         "rebuild-view" => cmd_rebuild_view(&client, &parsed, deadline, out),
+        "accept-loss" => cmd_accept_loss(&client, &parsed, deadline, out),
         other => Err((EXIT_USAGE, format!("unknown subcommand {other:?}"))),
     };
     match res {
@@ -628,7 +631,11 @@ fn print_help(subcommand: &str, out: &mut dyn Write) {
         "rebuild-view" => {
             "usage: zr-ctl --addr <admin> rebuild-view <partition> <view> [--timeout <dur>] [--json]"
         }
-        _ => "usage: zr-ctl <format|drain|placement|move|rebalance|rebuild-view> ...",
+        "accept-loss" => {
+            "usage: zr-ctl --addr <admin> [--peer-admin <addr>...] accept-loss <partition> \
+             [--timeout <dur>] [--json]"
+        }
+        _ => "usage: zr-ctl <format|drain|placement|move|rebalance|rebuild-view|accept-loss> ...",
     };
     let _ = writeln!(out, "{line}");
 }
@@ -4360,6 +4367,128 @@ fn cmd_rebuild_view(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Command 7: `zr-ctl accept-loss <partition>`
+// ---------------------------------------------------------------------------
+
+fn cmd_accept_loss(
+    client: &HttpClient,
+    parsed: &OpsArgs,
+    deadline: Instant,
+    out: &mut dyn Write,
+) -> Result<(), (i32, String)> {
+    let addr = require_addr(parsed)?;
+    let partition = match parsed.partition_opt {
+        Some(p) => {
+            if !parsed.positionals.is_empty() {
+                return Err((
+                    EXIT_USAGE,
+                    "accept-loss accepts no extra positional arguments when --partition is \
+                     specified"
+                        .to_string(),
+                ));
+            }
+            p
+        }
+        None => {
+            if parsed.positionals.len() > 1 {
+                return Err((
+                    EXIT_USAGE,
+                    "accept-loss accepts at most one positional argument: <partition>".to_string(),
+                ));
+            }
+            parse_u32_pos(&parsed.positionals, 0, "partition")?
+        }
+    };
+
+    let mut targets = vec![addr.to_string()];
+    for extra in &parsed.peer_admins {
+        if !targets.iter().any(|a| a == extra) {
+            targets.push(extra.clone());
+        }
+    }
+
+    let body = format!("{{\"partition\":{partition}}}");
+    let mut target_items = Vec::with_capacity(targets.len());
+    let mut max_durable_head: u64 = 0;
+    let mut max_incarnation: u64 = 0;
+    let mut decided: Option<JsonVal> = None;
+
+    for target_addr in &targets {
+        let res = post_admin_cmd(client, target_addr, "/admin/accept-loss", &body, deadline)?;
+        if res.str_field("status") != Some("done") {
+            let reason = res.str_field("reason").unwrap_or("refused");
+            let detail = res.str_field("detail").unwrap_or("accept-loss refused");
+            return Err((EXIT_REFUSED, format!("{target_addr}: {reason}: {detail}")));
+        }
+        let result = res.get("result").cloned().unwrap_or(JsonVal::Null);
+        let durable_head = result.u64_field("durable_head").unwrap_or(0);
+        let commit = result.u64_field("commit").unwrap_or(0);
+        let incarnation = result.u64_field("incarnation").unwrap_or(0);
+        max_durable_head = max_durable_head.max(durable_head);
+        max_incarnation = max_incarnation.max(incarnation);
+        let node_decided = result.get("decided").cloned().unwrap_or(JsonVal::Null);
+        if node_decided != JsonVal::Null && decided.is_none() {
+            decided = Some(node_decided.clone());
+        }
+        let mut item = BTreeMap::new();
+        item.insert("addr".to_string(), JsonVal::Str(target_addr.clone()));
+        item.insert("durable_head".to_string(), JsonVal::Num(durable_head));
+        item.insert("commit".to_string(), JsonVal::Num(commit));
+        item.insert("incarnation".to_string(), JsonVal::Num(incarnation));
+        item.insert("decided".to_string(), node_decided);
+        target_items.push((target_addr.clone(), durable_head, commit, incarnation, item));
+    }
+
+    if parsed.json {
+        let mut obj = BTreeMap::new();
+        obj.insert("status".to_string(), JsonVal::Str("done".to_string()));
+        obj.insert("partition".to_string(), JsonVal::Num(u64::from(partition)));
+        obj.insert(
+            "max_durable_head".to_string(),
+            JsonVal::Num(max_durable_head),
+        );
+        obj.insert("incarnation".to_string(), JsonVal::Num(max_incarnation));
+        obj.insert("decided".to_string(), decided.unwrap_or(JsonVal::Null));
+        obj.insert(
+            "targets".to_string(),
+            JsonVal::Arr(
+                target_items
+                    .into_iter()
+                    .map(|(_, _, _, _, m)| JsonVal::Obj(m))
+                    .collect(),
+            ),
+        );
+        let _ = writeln!(out, "{}", JsonVal::Obj(obj).to_json());
+    } else {
+        let _ = writeln!(
+            out,
+            "accept-loss: partition {partition} waived on {} node(s) \
+             (highest local durable_head={max_durable_head}; memory-acknowledged positions above \
+             boundary >= {max_durable_head} may be lost)",
+            targets.len()
+        );
+        for (target_addr, durable_head, commit, incarnation, _) in &target_items {
+            let _ = writeln!(
+                out,
+                "  {target_addr}: durable_head={durable_head} commit={commit} incarnation={incarnation}"
+            );
+        }
+        if let Some(dec) = &decided {
+            let view = dec.u64_field("view").unwrap_or(0);
+            let inc = dec.u64_field("incarnation").unwrap_or(max_incarnation);
+            let boundary = dec.u64_field("boundary").unwrap_or(max_durable_head);
+            let cause = dec.str_field("cause").unwrap_or("operator");
+            let _ = writeln!(
+                out,
+                "  decided: partition {partition} entered incarnation {inc} in view {view} at \
+                 boundary {boundary} (positions above {boundary} may be lost; cause={cause})"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4383,6 +4512,7 @@ mod tests {
             &["--addr", "127.0.0.1:8080", "move", "0", "0", "3"][..],
             &["--addr", "127.0.0.1:8080", "rebalance", "--plan"][..],
             &["--addr", "127.0.0.1:8080", "rebuild-view", "0", "balances"][..],
+            &["--addr", "127.0.0.1:8080", "accept-loss", "0"][..],
         ] {
             assert!(matches(&os(cmd)), "must match {cmd:?}");
         }

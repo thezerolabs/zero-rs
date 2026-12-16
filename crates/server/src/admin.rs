@@ -44,8 +44,9 @@ use zr_http::{HttpBinding, HttpRequest, HttpResponse, State, Step};
 use zr_runtime::{
     ActiveMembers, AddressUse, AdminCommand, AdminCommandStatus, AdminHandle, AdminOutcome,
     AdminQueueError, AreaMark, ChangeAccepted, DEFAULT_CHANGE_HOLD, ExpectedChange, GroupRecord,
-    LearnerMove, MAX_CHANGE_HOLD, Member, MemberAddress, MemberChange, MemberRole, Members,
-    PartitionMembers, PartitionSlotState, PlacementSnapshot, ReadOnlyFence, Role, TransferStatus,
+    IncarnationCause, LearnerMove, MAX_CHANGE_HOLD, Member, MemberAddress, MemberChange,
+    MemberRole, Members, PartitionMembers, PartitionSlotState, PlacementSnapshot, ReadOnlyFence,
+    Role, TransferStatus,
 };
 use zr_transport::pki_types::{CertificateDer, DnsName, ServerName, UnixTime};
 use zr_transport::rustls;
@@ -93,6 +94,7 @@ const MEMBER_TRANSFER_LEADERSHIP: &str = "/admin/members/transfer-leadership";
 const VIEW_REBUILD: &str = "/admin/views/rebuild";
 const FENCE: &str = "/admin/fence";
 const UNFENCE: &str = "/admin/unfence";
+const ACCEPT_LOSS: &str = "/admin/accept-loss";
 
 /// Maximum request body size accepted by membership administration POST routes.
 const MAX_MEMBER_BODY: usize = 16_384;
@@ -666,6 +668,7 @@ enum Route {
     ViewRebuild,
     Fence,
     Unfence,
+    AcceptLoss,
 }
 
 fn parse_strict_u32(text: &str) -> Option<u32> {
@@ -707,6 +710,7 @@ impl Route {
             VIEW_REBUILD => Some(Route::ViewRebuild),
             FENCE => Some(Route::Fence),
             UNFENCE => Some(Route::Unfence),
+            ACCEPT_LOSS => Some(Route::AcceptLoss),
             _ => {
                 if let Some(rest) = path.strip_prefix(MEMBERS_PREFIX) {
                     parse_strict_u32(rest).map(Route::Members)
@@ -740,6 +744,7 @@ impl Route {
                 | Route::MemberTransferLeadership
                 | Route::ViewRebuild
                 | Route::Unfence
+                | Route::AcceptLoss
         )
     }
 }
@@ -2620,6 +2625,25 @@ fn parse_member_command(route: Route, body: &[u8]) -> Result<AdminCommand, HttpR
                 Ok(AdminCommand::UnfenceReadOnly { partition, epoch })
             }
         }
+        Route::AcceptLoss => {
+            let mut partition: Option<u32> = None;
+            cursor
+                .parse_object(|field, c| match field {
+                    "partition" => {
+                        if partition.is_some() {
+                            return Err("duplicate field 'partition'");
+                        }
+                        partition = Some(c.parse_u32()?);
+                        Ok(())
+                    }
+                    _ => Err("unknown field in accept-loss request"),
+                })
+                .map_err(bad_json)?;
+            Ok(AdminCommand::AcceptLoss {
+                partition: partition
+                    .ok_or_else(|| bad_json("missing required field 'partition'"))?,
+            })
+        }
         _ => Err(error_response(404, "notfound", "no such resource")),
     }
 }
@@ -3147,6 +3171,34 @@ fn format_command_status(id: u64, status: AdminCommandStatus) -> HttpResponse {
                         let _ = write!(out, "{{\"partition\":{p},\"lsn\":{}}}", lsn.0);
                     }
                     out.push_str("]}");
+                }
+                AdminOutcome::AcceptedLoss(res) => {
+                    let _ = write!(
+                        out,
+                        "{{\"kind\":\"accepted_loss\",\"partition\":{},\"durable_head\":{},\"commit\":{},\"incarnation\":{},\"decided\":",
+                        res.partition, res.durable_head.0, res.commit.0, res.incarnation
+                    );
+                    match res.decided {
+                        Some(c) => {
+                            let cause = match c.cause {
+                                IncarnationCause::Automatic => "automatic",
+                                IncarnationCause::Operator => "operator",
+                            };
+                            let _ = write!(
+                                out,
+                                "{{\"partition\":{},\"view\":{},\"incarnation\":{},\"boundary\":{},\"boundary_hash\":{},\"decided_at\":{},\"cause\":\"{}\"}}",
+                                c.partition,
+                                c.view,
+                                c.incarnation,
+                                c.boundary.0,
+                                c.boundary_hash,
+                                c.decided_at,
+                                cause
+                            );
+                        }
+                        None => out.push_str("null"),
+                    }
+                    out.push('}');
                 }
             }
             out.push('}');

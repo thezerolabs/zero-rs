@@ -444,6 +444,12 @@ pub struct MemoryStats {
     /// Decision time in milliseconds since the Unix epoch of `incarnation`
     /// (`0` when `incarnation == 0`).
     pub incarnation_at: u64,
+    /// Incarnation changes decided by this replica as view-change collector.
+    pub incarnation_changes: u64,
+    /// Incarnation changes decided automatically on this replica.
+    pub incarnation_changes_auto: u64,
+    /// Incarnation changes decided under the operator's `accept_loss` quorum on this replica.
+    pub incarnation_changes_operator: u64,
 }
 
 /// One batch of a replica's log, as the replica sees it.
@@ -7366,6 +7372,9 @@ impl Replica {
             view_waiting_for_kept: self.k_wait_noted,
             incarnation,
             incarnation_at,
+            incarnation_changes: self.counters.incarnation_changes,
+            incarnation_changes_auto: self.counters.incarnation_changes_auto,
+            incarnation_changes_operator: self.counters.incarnation_changes_operator,
         }
     }
 

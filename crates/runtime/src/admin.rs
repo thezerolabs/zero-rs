@@ -16,8 +16,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use zr_cluster::{
-    AddressUse, ChangeAccepted, ChangeError, GroupRecord, JoinError, MemberAddress, MemberChange,
-    MemberRole, Members, MembersInfo, NO_NODE, ReadOnlyFence, Role, TransferError, TransferStatus,
+    AddressUse, ChangeAccepted, ChangeError, GroupRecord, IncarnationChange, JoinError,
+    MemberAddress, MemberChange, MemberRole, Members, MembersInfo, NO_NODE, ReadOnlyFence, Role,
+    TransferError, TransferStatus,
 };
 use zr_core::{Lsn, Nanos, PartitionId};
 
@@ -334,6 +335,24 @@ pub struct RebuildViewResult {
     pub checkpoint: Lsn,
 }
 
+/// Outcome of a successful operator `accept_loss` waiver on this node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AcceptLossResult {
+    /// Partition on which the volatile `accept_loss` waiver was recorded.
+    pub partition: PartitionId,
+    /// Local durable log head (`H`) at the waiver; volatile memory-acknowledged
+    /// positions above the chosen quorum boundary in the closed incarnation may be lost.
+    pub durable_head: Lsn,
+    /// Local durable commit point at the waiver.
+    pub commit: Lsn,
+    /// Replica log incarnation after processing the waiver.
+    pub incarnation: u32,
+    /// Newly decided [`IncarnationChange`] when this replica was the view-change
+    /// collector and immediately formed the new incarnation on this call.
+    pub decided: Option<IncarnationChange>,
+}
+
 /// Why a membership administration operation was refused or failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MembershipError {
@@ -619,6 +638,12 @@ pub enum AdminCommand {
         /// Strictly higher monotonic epoch (`> current_epoch`).
         epoch: u64,
     },
+    /// Record the operator's volatile `accept_loss` waiver on `partition` while
+    /// out of normal status so a `restart_quorum` can open a new incarnation.
+    AcceptLoss {
+        /// Target partition.
+        partition: PartitionId,
+    },
 }
 
 /// Successful completion payload of an [`AdminCommand`].
@@ -659,6 +684,8 @@ pub enum AdminOutcome {
         /// Committed `(partition, lsn)` positions.
         partitions: Vec<(PartitionId, Lsn)>,
     },
+    /// Result of [`AdminCommand::AcceptLoss`].
+    AcceptedLoss(AcceptLossResult),
 }
 
 /// Polling status of an asynchronous command submitted to [`AdminHandle`].
@@ -1178,6 +1205,11 @@ impl AdminHandle {
             partition,
             name: name.into(),
         })
+    }
+
+    /// Convenience helper queuing [`AdminCommand::AcceptLoss`].
+    pub fn accept_loss(&self, partition: PartitionId) -> Result<u64, AdminQueueError> {
+        self.submit(AdminCommand::AcceptLoss { partition })
     }
 
     /// Polls the current status of command `id` without blocking.

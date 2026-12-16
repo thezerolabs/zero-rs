@@ -952,6 +952,12 @@ pub struct GroupStats {
     /// What the replica's threads handed each other, and the wake-ups that
     /// took.
     pub hand: HandOffs,
+    /// Incarnation changes decided by this replica as view-change collector.
+    pub incarnation_changes: u64,
+    /// Incarnation changes decided automatically by this replica as collector.
+    pub incarnation_changes_auto: u64,
+    /// Incarnation changes decided under the operator's `accept_loss` quorum by this replica.
+    pub incarnation_changes_operator: u64,
 }
 
 impl GroupStats {
@@ -959,6 +965,9 @@ impl GroupStats {
     pub fn add(&mut self, other: &GroupStats) {
         self.disk.add(&other.disk);
         self.hand.add(&other.hand);
+        self.incarnation_changes += other.incarnation_changes;
+        self.incarnation_changes_auto += other.incarnation_changes_auto;
+        self.incarnation_changes_operator += other.incarnation_changes_operator;
     }
 
     /// What was counted since `earlier`, an earlier reading of the same
@@ -967,6 +976,15 @@ impl GroupStats {
         GroupStats {
             disk: self.disk.since(&earlier.disk),
             hand: self.hand.since(&earlier.hand),
+            incarnation_changes: self
+                .incarnation_changes
+                .saturating_sub(earlier.incarnation_changes),
+            incarnation_changes_auto: self
+                .incarnation_changes_auto
+                .saturating_sub(earlier.incarnation_changes_auto),
+            incarnation_changes_operator: self
+                .incarnation_changes_operator
+                .saturating_sub(earlier.incarnation_changes_operator),
         }
     }
 }
@@ -1084,6 +1102,9 @@ pub(crate) struct PartCounts {
     pub(crate) disk_done: AtomicU64,
     pub(crate) done_wait: AtomicTimes,
     pub(crate) wake: AtomicTimes,
+    pub(crate) incarnation_changes: AtomicU64,
+    pub(crate) incarnation_changes_auto: AtomicU64,
+    pub(crate) incarnation_changes_operator: AtomicU64,
 }
 
 /// What the disk thread counts beside the calls of its store. Only it
@@ -1192,6 +1213,9 @@ impl AtomicGroupStats {
                 done_wait: part.done_wait.load(),
                 wake: part.wake.load(),
             },
+            incarnation_changes: part.incarnation_changes.load(relaxed),
+            incarnation_changes_auto: part.incarnation_changes_auto.load(relaxed),
+            incarnation_changes_operator: part.incarnation_changes_operator.load(relaxed),
         }
     }
 }
@@ -1607,6 +1631,7 @@ mod tests {
         let of = |disk: DiskStats| GroupStats {
             disk,
             hand: HandOffs::default(),
+            ..GroupStats::default()
         };
         let before = of(a.load());
         let mut sum = before.clone();
@@ -1668,6 +1693,7 @@ mod tests {
         let of = |disk: DiskStats| GroupStats {
             disk,
             hand: HandOffs::default(),
+            ..GroupStats::default()
         };
         let since = of(second.clone()).since(&of(first.clone()));
         assert_eq!(since.disk.append_calls.lists, 1);
