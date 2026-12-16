@@ -5,6 +5,14 @@
 //! [`ContentAddressedBlobStore`]), receive a fixed-size [`BlobRef`]
 //! (`76` bytes encoded), and store only that compact reference in the WAL.
 //!
+//! > **Scope note:** [`ContentAddressedBlobStore`] (`ZROB` envelope,
+//! > `76`-byte [`BlobRef`]) is a standalone library building block for
+//! > embedders that manage `(NamespaceId, KeyScopeId)`-isolated local blob
+//! > directories directly. `zero-rs-runtime` and `zero-rs-server` store
+//! > product blobs in [`crate::FileBlobStore`] (`zr_core::BlobRef`) with
+//! > staging, WAL pin tracking, sweeps, and `RuntimeWatermarkConfig` upload
+//! > shedding (`RefusalCode::Overloaded` at `90%`).
+//!
 //! # On-disk Layout
 //!
 //! [`ContentAddressedBlobStore`] stores each `(NamespaceId, KeyScopeId)` pair

@@ -46,11 +46,12 @@ What each release brought, newest first:
     `HlcClock` and causal WAL envelopes, zero-allocation per-namespace DRR fair
     queuing, disk-backed budgeted `DiskTimerWheel`, TTL-bounded Bloom+disk
     idempotency store, zero-allocation prefix index scanning, non-blocking
-    `WalObserver` taps, two-phase VSR superblock rolling upgrades, off-WAL
-    content-addressed `BlobRef` and WORM archive callbacks, bidirectional causal
-    WAL delta sync (`N-2..=N`), priority catch-up admission and 80%/90% storage
-    watermark back-pressure, and quiesced per-namespace live migration with
-    cluster-wide read-only epoch fencing.
+    `WalObserver` taps, two-phase VSR superblock rolling upgrades, standalone
+    off-WAL content-addressed `BlobRef` store (`zero-rs-blob::off_wal`) and WORM
+    archive callbacks, bidirectional causal WAL delta sync (`N-2..=N`),
+    priority catch-up admission and 80%/90% storage watermark back-pressure, and
+    quiesced per-namespace live migration with cluster-wide read-only epoch
+    fencing.
   - **Zero-idle networking and broadcast fan-out:** Linux `io_uring`
     provided-buffer multishot receive, startup-probed Linux `kTLS` with
     slab-pooled fallback, encode-once `SharedFrame` WebSocket fan-out, and
