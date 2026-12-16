@@ -118,6 +118,7 @@ impl Kinds {
             Kind::Unsubscribe => Kinds::UNSUBSCRIBE,
             Kind::WaitDurable => Kinds::WAIT_DURABLE,
             Kind::Boundaries => Kinds::BOUNDARIES,
+            _ => Kinds(0),
         }
     }
 
@@ -508,6 +509,7 @@ mod tests {
             Kind::Unsubscribe => 4,
             Kind::WaitDurable => 5,
             Kind::Boundaries => 6,
+            _ => panic!("unhandled Kind in KINDS"),
         }
     }
 

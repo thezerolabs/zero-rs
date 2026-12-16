@@ -1198,6 +1198,7 @@ fn delivery_bytes(delivery: &Delivery) -> usize {
             | Reply::Durable { .. }
             | Reply::Withheld { .. }
             | Reply::ReplyErased { .. } => 0,
+            _ => 0,
         },
     };
     edge_turn::FRAME_HEADER_FLOOR.saturating_add(payload)

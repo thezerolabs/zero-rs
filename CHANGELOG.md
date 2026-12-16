@@ -76,6 +76,7 @@
 - Applications wrapped in `zero-rs-seal::Sealed` now automatically deliver authenticated plaintext fact bytes to both live WAL observers and `Handle::observer_catch_up` / `ObserverCatchUpDriver` via `App::{has_sealed_facts, open_fact_bytes}` and `AppFactDecryptor` without manual decryptor wiring, while `Engine` shares one refcounted batch `Bytes` slice across all live deltas in a batch and checks `WalObserver::try_drop_if_full` before constructing or decrypting deltas when a bounded tap is full (`zero-rs-core`, `zero-rs-seal`, `zero-rs-engine`, `zero-rs-runtime`, D722).
 - Replication-group partition threads (`GroupPart`) now stage inbound requests through `RuntimeConfig::drr` (`PartitionDrr`) and `RuntimeConfig::priority_admission` (`PriorityAdmissionController`, including staged subscription ordering) identically to single-node `Partition` threads instead of draining `rx` strictly in arrival order (`zero-rs-runtime`, D723).
 - `scripts/api-check.py` and `docs/api-baseline-v0.3.1.json` (schema v2) now record and verify `#[derive(...)]` implementations, explicit `impl Trait for Type` blocks, `struct`/`enum`/`trait` generic parameters and `where` clauses, supertrait bounds, and `unsafe trait` qualifiers against the `v0.3.1` baseline (with self-tests covering each break category), and `CHANGELOG.md` now records `zero-rs-gateway::ConnState` losing `Clone` between `v0.2.0` and `0.3.1` (D-041-P2B4-1).
+- Evolving subsystem error, protocol, and event enums (`zero-rs-client::ClientError`, `zero-rs-cluster::BlobDone`, `zero-rs-core::{LogError, StoreError}`, `zero-rs-engine::{EngineError, ObserverEvent}`, `zero-rs-gateway::{Kind, Reply}`, `zero-rs-runtime::{AdminCommand, AdminOutcome, ArchiveFollowerHealth, MembershipError, ObserverStepOutcome, PartitionMigrationError, RuntimeError}`, and `zero-rs-wire::ClientError`) now carry `#[non_exhaustive]`, and `scripts/api-check.py` fails whenever an enum marked `frozen` in `docs/API.md` gains variants relative to the baseline release (`zero-rs-client`, `zero-rs-cluster`, `zero-rs-core`, `zero-rs-engine`, `zero-rs-gateway`, `zero-rs-runtime`, `zero-rs-wire`, D-041-P2B4-2).
 
 #### Breaking API changes
 
@@ -84,34 +85,40 @@
 - **`zero-rs-auth`:**
   - `zero-rs-auth::Kinds::ALL` now includes `Kinds::WAIT_DURABLE` and `Kinds::BOUNDARIES`.
 - **`zero-rs-client`:**
-  - `zero-rs-client::ClientError` gained `Refused`, and `zero-rs-client::ClientError::NotCaughtUp` gained `retry_after_ms`.
+  - `zero-rs-client::ClientError` is now `#[non_exhaustive]`, gained `Refused`, and `zero-rs-client::ClientError::NotCaughtUp` gained `retry_after_ms`.
 - **`zero-rs-cluster`:**
   - `zero-rs-cluster::BlobCounters` gained `damaged_local`.
-  - `zero-rs-cluster::BlobDone` gained `Corrupt`.
+  - `zero-rs-cluster::BlobDone` is now `#[non_exhaustive]` and gained `Corrupt`.
 - **`zero-rs-core`:**
-  - `zero-rs-core::StoreError` gained `NotHeld`.
+  - `zero-rs-core::LogError` is now `#[non_exhaustive]`.
+  - `zero-rs-core::StoreError` is now `#[non_exhaustive]` and gained `NotHeld`.
 - **`zero-rs-engine`:**
   - `zero-rs-engine::CommittedDelta` gained `partition`.
-  - `zero-rs-engine::ObserverEvent` gained `ResyncRequired`, and `zero-rs-engine::ObserverEvent::ObserverLagged` gained `partition`.
+  - `zero-rs-engine::EngineError` is now `#[non_exhaustive]`.
+  - `zero-rs-engine::ObserverEvent` is now `#[non_exhaustive]`, gained `ResyncRequired`, and `zero-rs-engine::ObserverEvent::ObserverLagged` gained `partition`.
+- **`zero-rs-gateway`:**
+  - `zero-rs-gateway::Kind` and `zero-rs-gateway::Reply` are now `#[non_exhaustive]`.
 - **`zero-rs-runtime`:**
   - `zero-rs-runtime::ActiveMembers` gained `addresses`, `views_live`, `skipped_views`, and `sinks_live`.
-  - `zero-rs-runtime::AdminCommand` gained `AcceptLoss`, `FenceReadOnly`, and `UnfenceReadOnly`.
-  - `zero-rs-runtime::AdminOutcome` gained `AcceptedLoss`, `FencedReadOnly`, and `UnfencedReadOnly`.
-  - `zero-rs-runtime::ArchiveFollowerHealth` gained `Stalled`.
+  - `zero-rs-runtime::AdminCommand` is now `#[non_exhaustive]` and gained `AcceptLoss`, `FenceReadOnly`, and `UnfenceReadOnly`.
+  - `zero-rs-runtime::AdminOutcome` is now `#[non_exhaustive]` and gained `AcceptedLoss`, `FencedReadOnly`, and `UnfencedReadOnly`.
+  - `zero-rs-runtime::ArchiveFollowerHealth` is now `#[non_exhaustive]` and gained `Stalled`.
   - `zero-rs-runtime::Builder::sink` now requires `Send` on its maker closure.
   - `zero-rs-runtime::Builder::view` now requires `Send` on its maker closure.
   - `zero-rs-runtime::GroupConfig` gained `max_moves`.
   - `zero-rs-runtime::GroupStats` gained `incarnation_changes`, `incarnation_changes_auto`, and `incarnation_changes_operator`.
-  - `zero-rs-runtime::MembershipError` gained `Overloaded` and `StaleFenceEpoch`.
+  - `zero-rs-runtime::MembershipError` is now `#[non_exhaustive]` and gained `Overloaded` and `StaleFenceEpoch`.
   - `zero-rs-runtime::NodePlacementSnapshot` gained `archive_full`.
   - `zero-rs-runtime::ObserverCatchUpDriver::delivered_through` and `zero-rs-runtime::ObserverCatchUpDriver::is_catching_up` are no longer `const fn`.
   - `zero-rs-runtime::ObserverDrainStats` gained `delivered_through_by_partition`, `resync_events`, and `skipped_records`, and no longer implements `Copy`.
-  - `zero-rs-runtime::ObserverStepOutcome` gained `Resynced` and `SkippedRecord`, and gained `partition` on `zero-rs-runtime::ObserverStepOutcome::Delivered`, `zero-rs-runtime::ObserverStepOutcome::LagEntered` and `zero-rs-runtime::ObserverStepOutcome::CaughtUpBatch`.
-  - `zero-rs-runtime::PartitionMigrationError` gained `WalTailGap` and `PostImport`.
+  - `zero-rs-runtime::ObserverStepOutcome` is now `#[non_exhaustive]`, gained `Resynced` and `SkippedRecord`, and gained `partition` on `zero-rs-runtime::ObserverStepOutcome::Delivered`, `zero-rs-runtime::ObserverStepOutcome::LagEntered` and `zero-rs-runtime::ObserverStepOutcome::CaughtUpBatch`.
+  - `zero-rs-runtime::PartitionMigrationError` is now `#[non_exhaustive]` and gained `WalTailGap` and `PostImport`.
   - `zero-rs-runtime::RuntimeConfig` gained `storage_watermark`, `erase_deadline`, `observer_pin_bytes`, and `max_state_memory_bytes`.
+  - `zero-rs-runtime::RuntimeError` is now `#[non_exhaustive]`.
 - **`zero-rs-wal`:**
   - `zero-rs-wal::SuperblockState` gained `read_only_fence`.
 - **`zero-rs-wire`:**
+  - `zero-rs-wire::ClientError` is now `#[non_exhaustive]`.
   - `zero-rs-wire::frame::ServerHello` gained `cluster_id`.
 
 ### Documentation

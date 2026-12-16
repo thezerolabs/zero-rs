@@ -355,6 +355,7 @@ pub struct AcceptLossResult {
 
 /// Why a membership administration operation was refused or failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MembershipError {
     /// Partition index is outside `0..partitions`.
     UnknownPartition(PartitionId),
@@ -556,6 +557,7 @@ impl std::error::Error for MembershipError {}
 /// Asynchronous administration command submitted to the runtime's
 /// `zr-rt-admin` thread.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AdminCommand {
     /// Join this node as a learner of `partition` using `record` and durable
     /// `move_for`.
@@ -648,6 +650,7 @@ pub enum AdminCommand {
 
 /// Successful completion payload of an [`AdminCommand`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AdminOutcome {
     /// Result of [`AdminCommand::Join`].
     Joined(JoinResult),

@@ -202,6 +202,7 @@ impl ArchiveFollowerConfig {
 
 /// Health state of a partition's runtime archive follower.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ArchiveFollowerHealth {
     /// Local archive usage is strictly below 80% of `archive_local_max` and
     /// no I/O error has latched the archive stopped.
@@ -1968,5 +1969,6 @@ fn map_log_error(err: LogError) -> ArchiveError {
         LogError::SteppedDown { view, .. } => {
             ArchiveError::Stopped(format!("replica stepped down in view {view}"))
         }
+        other => ArchiveError::Stopped(other.to_string()),
     }
 }

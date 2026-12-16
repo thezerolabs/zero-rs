@@ -3200,6 +3200,7 @@ fn format_command_status(id: u64, status: AdminCommandStatus) -> HttpResponse {
                     }
                     out.push('}');
                 }
+                _ => out.push_str("{\"kind\":\"unknown\"}"),
             }
             out.push('}');
             HttpResponse::json(200, out)

@@ -214,6 +214,7 @@ impl WalObserver for BootstrappingDownstream {
                         .unwrap_or_else(PoisonError::into_inner) = Some(pos);
                 }
             }
+            _ => {}
         }
     }
 }

@@ -122,6 +122,7 @@ pub(crate) fn weight(outbound: &Outbound) -> usize {
         | Reply::Durable { .. }
         | Reply::Withheld { .. }
         | Reply::ReplyErased { .. } => 0,
+        _ => 0,
     };
     ITEM + carried
 }

@@ -342,6 +342,7 @@ impl PlainBinding {
             | Reply::Withheld { .. } => {
                 error_response(500, "internal", "the reply does not fit the request")
             }
+            _ => error_response(500, "internal", "the reply does not fit the request"),
         }
     }
 }

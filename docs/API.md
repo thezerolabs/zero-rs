@@ -12,18 +12,18 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Externally visible public items | 3073 |
 | Public `enum` types | 377 |
 | Public `struct` types with public fields | 639 |
-| Decisions — `non_exhaustive` (enums & public-field structs) | 164 |
+| Decisions — `non_exhaustive` (enums & public-field structs) | 180 |
 | Decisions — `private-constructor` (public-field structs) | 6 |
-| Decisions — `frozen` (enums & public-field structs) | 846 |
+| Decisions — `frozen` (enums & public-field structs) | 830 |
 | Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 440 |
 
 ## Stability Rules
 
 Every public `enum` and every public `struct` with one or more public fields carries one of three explicit stability decisions enforced in CI by `scripts/api-check.py` (invoked by `scripts/gate.sh api`):
 
-- **`non_exhaustive`**: The type carries `#[non_exhaustive]` in source. New fields or variants may be added in minor releases without breaking external callers. This is the rule for evolving statistics, report, summary, counter, configuration, and protocol/error types (including `zero-rs-cluster::Body`, `zero-rs-cluster::Message`, `zero-rs-core::Refusal`, `zero-rs-core::RefusalCode`, `zero-rs-engine::Outcome`, `zero-rs-gateway::Message`, and `zero-rs-runtime::Health`).
+- **`non_exhaustive`**: The type carries `#[non_exhaustive]` in source. New fields or variants may be added in minor releases without breaking external callers. This is the rule for evolving statistics, report, summary, counter, configuration, and protocol/error types (including `zero-rs-client::ClientError`, `zero-rs-cluster::{BlobDone, Body, Message}`, `zero-rs-core::{LogError, Refusal, RefusalCode, StoreError}`, `zero-rs-engine::{EngineError, ObserverEvent, Outcome}`, `zero-rs-gateway::{Kind, Message, Reply}`, `zero-rs-runtime::{AdminCommand, AdminOutcome, ArchiveFollowerHealth, Health, MembershipError, ObserverStepOutcome, PartitionMigrationError, RuntimeError}`, and `zero-rs-wire::ClientError`).
 - **`private-constructor`**: The struct mixes public and private fields and is constructed via constructors or builder methods. External struct literals and exhaustive destructuring are forbidden by the compiler, so new fields can be added safely.
-- **`frozen`**: The struct's fields or enum's variants are constructible or exhaustively matchable as written. Used for small fixed value types (`Lsn`, `Position`, `Mark`, `Place`, `BlobRef`, etc.), fixed small enumerations, and configuration/statistics structs that still have external struct-literal or exhaustive-destructuring callers prior to `1.0.0`.
+- **`frozen`**: The struct's fields or enum's variants are constructible or exhaustively matchable as written. Used for small fixed value types (`Lsn`, `Position`, `Mark`, `Place`, `BlobRef`, etc.), fixed small enumerations (including closed fixed-format parse/codec error enums whose variants correspond directly to a fixed binary header or finite state set), and configuration/statistics structs that still have external struct-literal or exhaustive-destructuring callers prior to `1.0.0`. `scripts/api-check.py` fails whenever an enum marked `frozen` gains a variant relative to the baseline release: any enum that grows variants must transition to `non_exhaustive`.
 - **`opaque` / `unit`**: Structs with no public fields (private-only handles/engines/codecs or zero-sized marker structs); adding private fields never breaks external callers.
 
 ### Test-Only and Feature-Gated Items
@@ -283,7 +283,7 @@ Source root: `crates/client/src/lib.rs` (27 public items).
 | `AffinePipeline` | struct | opaque | opaque struct (private fields) |
 | `BatchCmd` | struct | frozen | fixed value struct (4 pub fields) |
 | `Client` | struct | opaque | opaque struct (private fields) |
-| `ClientError` | enum | frozen | error enum (10 variants) |
+| `ClientError` | enum | non_exhaustive | `#[non_exhaustive]` error enum (10 variants) |
 | `ClientEvent` | enum | frozen | fixed enum (1 variant) |
 | `DEFAULT_ATTACH_BACKOFF` | const | — | constant |
 | `DEFAULT_CONNECT_TIMEOUT` | const | — | constant |
@@ -322,7 +322,7 @@ Source root: `crates/cluster/src/lib.rs` (149 public items).
 | `BlobConfig` | struct | frozen | config/options struct (19 pub fields); construct via `Default`/`new` |
 | `BlobCopier` | struct | opaque | opaque struct (private fields) |
 | `BlobCounters` | struct | frozen | stats/report struct (18 pub fields); read via field access |
-| `BlobDone` | enum | frozen | fixed enum (10 variants) |
+| `BlobDone` | enum | non_exhaustive | `#[non_exhaustive]` enum (10 variants) |
 | `BlobMembers` | struct | opaque | opaque struct (private fields) |
 | `BlobMessage` | struct | frozen | fixed value struct (8 pub fields) |
 | `BlobName` | struct | frozen | fixed value struct (2 pub fields) |
@@ -496,7 +496,7 @@ Source root: `crates/core/src/lib.rs` (181 public items).
 | `KeyRange` | struct | opaque | opaque struct (private fields) |
 | `Log` | trait | — | trait (7 required, 17 default) |
 | `LogAnchor` | struct | frozen | fixed value struct (3 pub fields) |
-| `LogError` | enum | frozen | error enum (6 variants) |
+| `LogError` | enum | non_exhaustive | `#[non_exhaustive]` error enum (6 variants) |
 | `LogHalt` | struct | opaque | opaque struct (private fields) |
 | `LogReader` | trait | — | trait (3 required, 4 default) |
 | `LogReaderFactory` | type | — | type alias |
@@ -543,7 +543,7 @@ Source root: `crates/core/src/lib.rs` (181 public items).
 | `SnapshotStore` | trait | — | trait (2 required, 2 default) |
 | `StateRead` | trait | — | trait (4 required, 0 default) |
 | `StateWrite` | trait | — | trait (6 required, 0 default) |
-| `StoreError` | enum | frozen | error enum (6 variants) |
+| `StoreError` | enum | non_exhaustive | `#[non_exhaustive]` error enum (6 variants) |
 | `Submitted` | enum | frozen | fixed enum (2 variants) |
 | `SubscriptionEnd` | struct | non_exhaustive | `#[non_exhaustive]` struct (3 pub fields) |
 | `TableId` | struct | frozen | newtype/tuple value (1 pub field) |
@@ -678,7 +678,7 @@ Source root: `crates/engine/src/lib.rs` (72 public items).
 | `Durability` | enum | frozen | fixed enum (2 variants) |
 | `Engine` | struct | opaque | opaque struct (private fields) |
 | `EngineConfig` | struct | frozen | config/options struct (33 pub fields); construct via `Default`/`new` |
-| `EngineError` | enum | frozen | error enum (8 variants) |
+| `EngineError` | enum | non_exhaustive | `#[non_exhaustive]` error enum (8 variants) |
 | `EngineStats` | struct | frozen | stats/report struct (40 pub fields); read via field access |
 | `EngineTtlIdem` | struct | opaque | opaque struct (private fields) |
 | `Follower` | trait | — | trait (3 required, 13 default) |
@@ -690,7 +690,7 @@ Source root: `crates/engine/src/lib.rs` (72 public items).
 | `MissingBlob` | struct | frozen | fixed value struct (3 pub fields) |
 | `NoopDecryptor` | struct | unit | unit struct |
 | `ObserverCatchUp` | trait | — | trait (2 required, 3 default) |
-| `ObserverEvent` | enum | frozen | fixed enum (3 variants) |
+| `ObserverEvent` | enum | non_exhaustive | `#[non_exhaustive]` enum (3 variants) |
 | `ObserverReceiver` | struct | opaque | opaque struct (private fields) |
 | `ObserverSender` | struct | opaque | opaque struct (private fields) |
 | `ObserverTapStats` | struct | frozen | stats/report struct (9 pub fields); read via field access |
@@ -764,7 +764,7 @@ Source root: `crates/gateway/src/lib.rs` (87 public items).
 | `Hold` | struct | non_exhaustive | `#[non_exhaustive]` struct (2 pub fields) |
 | `IdemInput` | struct | frozen | fixed value struct (2 pub fields) |
 | `Judged` | struct | non_exhaustive | `#[non_exhaustive]` struct (2 pub fields) |
-| `Kind` | enum | frozen | fixed enum (7 variants) |
+| `Kind` | enum | non_exhaustive | `#[non_exhaustive]` enum (7 variants) |
 | `Limits` | struct | frozen | config/options struct (7 pub fields); construct via `Default`/`new` |
 | `Lineup` | struct | non_exhaustive | `#[non_exhaustive]` struct (3 pub fields) |
 | `MAX_KEY_PREFIX` | const | — | constant |
@@ -773,7 +773,7 @@ Source root: `crates/gateway/src/lib.rs` (87 public items).
 | `Pace` | struct | opaque | opaque struct (private fields) |
 | `Read` | enum | frozen | fixed enum (3 variants) |
 | `Refused` | struct | frozen | fixed value struct (3 pub fields) |
-| `Reply` | enum | frozen | fixed enum (15 variants) |
+| `Reply` | enum | non_exhaustive | `#[non_exhaustive]` enum (15 variants) |
 | `RequestId` | type | — | type alias |
 | `RetireKey` | struct | non_exhaustive | `#[non_exhaustive]` struct (1 pub field) |
 | `Revocation` | struct | non_exhaustive | `#[non_exhaustive]` struct (2 pub fields) |
@@ -1390,17 +1390,17 @@ Source root: `crates/runtime/src/lib.rs` (388 public items).
 | `ARCHIVE_CAUSE` | const | — | constant |
 | `AcceptLossResult` | struct | non_exhaustive | `#[non_exhaustive]` struct (5 pub fields) |
 | `ActiveMembers` | struct | frozen | fixed value struct (14 pub fields) |
-| `AdminCommand` | enum | frozen | fixed enum (11 variants) |
+| `AdminCommand` | enum | non_exhaustive | `#[non_exhaustive]` enum (11 variants) |
 | `AdminCommandStatus` | enum | frozen | fixed enum (5 variants) |
 | `AdminHandle` | struct | opaque | opaque struct (private fields) |
 | `AdminNodeSnapshot` | struct | frozen | fixed value struct (3 pub fields) |
-| `AdminOutcome` | enum | frozen | fixed enum (11 variants) |
+| `AdminOutcome` | enum | non_exhaustive | `#[non_exhaustive]` enum (11 variants) |
 | `AdminQueueError` | enum | frozen | error enum (2 variants) |
 | `AdmissionClass` | enum | frozen | fixed enum (2 variants) |
 | `AdmissionShedError` | struct | frozen | fixed value struct (3 pub fields) |
 | `AdmissionShedReason` | enum | frozen | fixed enum (3 variants) |
 | `ArchiveFollowerConfig` | struct | non_exhaustive | `#[non_exhaustive]` struct (7 pub fields) |
-| `ArchiveFollowerHealth` | enum | frozen | fixed enum (5 variants) |
+| `ArchiveFollowerHealth` | enum | non_exhaustive | `#[non_exhaustive]` enum (5 variants) |
 | `ArchiveFollowerStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (13 pub fields) |
 | `ArchivePeerContext` | struct | frozen | fixed value struct (5 pub fields) |
 | `ArchiveRole` | enum | frozen | fixed enum (2 variants) |
@@ -1491,7 +1491,7 @@ Source root: `crates/runtime/src/lib.rs` (388 public items).
 | `MAX_ARCHIVE_CHUNK_BYTES` | const | — | constant |
 | `MAX_REPAIR_SEGMENT_BYTES` | const | — | constant |
 | `MAX_RUN_BOOK` | const | — | constant |
-| `MembershipError` | enum | frozen | error enum (15 variants) |
+| `MembershipError` | enum | non_exhaustive | `#[non_exhaustive]` error enum (15 variants) |
 | `ModeDecision` | enum | frozen | fixed enum (5 variants) |
 | `NamespaceMigrationOptions` | struct | frozen | config/options struct (8 pub fields); construct via `Default`/`new` |
 | `NamespaceMigrationReport` | struct | frozen | stats/report struct (7 pub fields); read via field access |
@@ -1507,7 +1507,7 @@ Source root: `crates/runtime/src/lib.rs` (388 public items).
 | `ObserverConfig` | struct | frozen | config/options struct (4 pub fields); construct via `Default`/`new` |
 | `ObserverCursorPin` | struct | opaque | opaque struct (private fields) |
 | `ObserverDrainStats` | struct | frozen | stats/report struct (7 pub fields); read via field access |
-| `ObserverStepOutcome` | enum | frozen | fixed enum (6 variants) |
+| `ObserverStepOutcome` | enum | non_exhaustive | `#[non_exhaustive]` enum (6 variants) |
 | `ObserverWorker` | struct | opaque | opaque struct (private fields) |
 | `Origin` | struct | non_exhaustive | `#[non_exhaustive]` struct (3 pub fields) |
 | `OwnedIngressPermit` | struct | opaque | opaque struct (private fields) |
@@ -1515,7 +1515,7 @@ Source root: `crates/runtime/src/lib.rs` (388 public items).
 | `PartitionBlobCounters` | struct | frozen | stats/report struct (4 pub fields); read via field access |
 | `PartitionDrr` | struct | opaque | opaque struct (private fields) |
 | `PartitionMembers` | struct | frozen | fixed value struct (4 pub fields) |
-| `PartitionMigrationError` | enum | frozen | error enum (9 variants) |
+| `PartitionMigrationError` | enum | non_exhaustive | `#[non_exhaustive]` error enum (9 variants) |
 | `PartitionPlacementSnapshot` | struct | frozen | fixed value struct (9 pub fields) |
 | `PartitionSlotState` | enum | frozen | fixed enum (3 variants) |
 | `PartitionStats` | struct | frozen | stats/report struct (13 pub fields); read via field access |
@@ -1554,7 +1554,7 @@ Source root: `crates/runtime/src/lib.rs` (388 public items).
 | `RunEntry` | struct | frozen | fixed value struct (2 pub fields) |
 | `Runtime` | struct | opaque | opaque struct (private fields) |
 | `RuntimeConfig` | struct | frozen | config/options struct (60 pub fields); construct via `Default`/`new` |
-| `RuntimeError` | enum | frozen | error enum (10 variants) |
+| `RuntimeError` | enum | non_exhaustive | `#[non_exhaustive]` error enum (10 variants) |
 | `RuntimeErrorCode` | enum | frozen | fixed enum (10 variants) |
 | `RuntimeErrorRow` | struct | frozen | fixed value struct (4 pub fields) |
 | `RuntimeWatermarkConfig` | struct | frozen | config/options struct (6 pub fields); construct via `Default`/`new` |
@@ -3218,7 +3218,7 @@ Source root: `crates/wire/src/lib.rs` (128 public items).
 | `CausalEnvelope` | struct | frozen | fixed value struct (7 pub fields) |
 | `ClientCodec` | struct | opaque | opaque struct (private fields) |
 | `ClientConfig` | struct | frozen | config/options struct (2 pub fields); construct via `Default`/`new` |
-| `ClientError` | enum | frozen | error enum (7 variants) |
+| `ClientError` | enum | non_exhaustive | `#[non_exhaustive]` error enum (7 variants) |
 | `ClientEvent` | enum | frozen | fixed enum (3 variants) |
 | `ClientFrame` | enum | frozen | fixed enum (6 variants) |
 | `CryptoError` | enum | non_exhaustive | `#[non_exhaustive]` enum (5 variants) |

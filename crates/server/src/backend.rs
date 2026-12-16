@@ -285,6 +285,10 @@ impl<A: App> Backend for EdgeBackend<A> {
                 port.boundaries(conn, request, tenant, pos.partition, after_incarnation)
                     .map(|()| is_resident.then_some(pos.partition))
             }
+            _ => Err(Refusal::new(
+                RefusalCode::Unsupported,
+                "unsupported request kind",
+            )),
         };
         #[cfg(feature = "latency-breakdown")]
         if res.is_err() {

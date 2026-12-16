@@ -2535,7 +2535,9 @@ def parse_api_doc(
     return crates_seen, entries, summary, errors
 
 
-def check_api_doc(ws: Dict[str, CrateApi], doc_text: str) -> List[str]:
+def check_api_doc(
+    ws: Dict[str, CrateApi], doc_text: str, base_ws: Optional[Dict[str, CrateApi]] = None
+) -> List[str]:
     crates_seen, entries, summary, errors = parse_api_doc(doc_text)
 
     # Cross-check summary table counts when a ## Summary table is present
@@ -2591,6 +2593,18 @@ def check_api_doc(ws: Dict[str, CrateApi], doc_text: str) -> List[str]:
                         f"docs/API.md:{entry.line_no}: `{cname}::{pname}` is marked `frozen` in "
                         f"docs/API.md but carries `#[non_exhaustive]` in {it.file_rel}"
                     )
+                elif entry.decision == "frozen" and it.kind == "enum" and base_ws is not None:
+                    base_c = base_ws.get(cname)
+                    oit = base_c.all_paths.get(path) if base_c is not None else None
+                    if oit is not None and oit.kind == "enum":
+                        old_vnames = {ov.name for ov in oit.variants}
+                        added_v = [v.name for v in it.variants if v.name not in old_vnames]
+                        if added_v:
+                            errors.append(
+                                f"docs/API.md:{entry.line_no}: `{cname}::{pname}` is marked `frozen` "
+                                f"in docs/API.md but gained variant(s) {added_v} since the baseline; "
+                                f"evolving enums must carry `#[non_exhaustive]` (`non_exhaustive`)"
+                            )
             elif it.kind == "struct":
                 if entry.decision not in NON_FIELD_STRUCT_DECISIONS and entry.decision != "private-constructor":
                     errors.append(
@@ -2910,6 +2924,19 @@ impl Config {
         )
         assert not check_changelog(breaks, cl_ok)
 
+        # 7. A `frozen` enum in docs/API.md that gained variants since `base_ws` must fail check_api_doc
+        v3_lib = v1_lib.replace(
+            "pub enum Color {\n    Red,\n    Blue,\n}",
+            "pub enum Color {\n    Red,\n    Blue,\n    Green,\n}",
+        )
+        with open(os.path.join(tmp, "crates", "alpha", "src", "lib.rs"), "w", encoding="utf-8") as f:
+            f.write(v3_lib)
+        grew_ws = load_workspace(WorktreeProvider(tmp))
+        frozen_grew_errs = check_api_doc(grew_ws, doc_valid, base_ws=rt_ws)
+        assert any(
+            "Color" in e and "gained variant(s)" in e and "frozen" in e for e in frozen_grew_errs
+        ), f"expected frozen-enum-gained-variant error, got {frozen_grew_errs}"
+
         # TOML fallback must not let `[[bin]]` / array-of-tables headers overwrite `[package]`.
         toml_fb = _parse_toml_fallback(
             '[package]\nname = "zero-rs-client"\nversion = "0.2.0"\n\n'
@@ -2917,7 +2944,7 @@ impl Config {
         )
         assert toml_fb == {"package": {"name": "zero-rs-client"}}, toml_fb
 
-    print("api-check: self-test passed (13 negative/edge checks + 5 positive checks)")
+    print("api-check: self-test passed (14 negative/edge checks + 5 positive checks)")
     return 0
 
 
@@ -3033,7 +3060,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         errors.append("docs/API.md: file is missing")
     else:
         with open(api_doc_path, "r", encoding="utf-8") as f:
-            errors.extend(check_api_doc(head_ws, f.read()))
+            errors.extend(check_api_doc(head_ws, f.read(), base_ws=base_ws))
 
     if not os.path.isfile(changelog_path):
         errors.append("CHANGELOG.md: file is missing")

@@ -130,6 +130,7 @@ pub struct PostImportFailure {
 
 /// Errors produced by [`NamespacePartition`] operations or live migration workflows.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum PartitionMigrationError {
     /// Refused by the cluster-wide read-only fence or per-namespace freeze/drop fence.
     Fence(WriteFenceRefusal),
