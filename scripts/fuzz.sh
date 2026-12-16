@@ -28,7 +28,8 @@
 #
 # A run ends with one line per target: the inputs run, the time and the limits. Every input that
 # crashed, timed out, ran out of memory or leaked is then printed in base64, so that it can be
-# taken from the log, and the exit status is 1.
+# taken from the log, and the exit status is 1. A target that runs 0 inputs, or fewer than
+# <inputs> when <inputs> is given and greater than 0, also sets the exit status to 1.
 #
 # Needs the pinned nightly and cargo-fuzz:
 #   rustup toolchain install nightly-2026-11-29
@@ -77,6 +78,10 @@ limits() {
 
 # build [<target>]: builds the target, or all of them, with debug assertions and overflow checks.
 build() {
+  if [ -n "${FUZZ_BIN_OVERRIDE:-}" ]; then
+    bin="$FUZZ_BIN_OVERRIDE"
+    return
+  fi
   (cd "$root" && cargo "+$nightly" fuzz build --debug-assertions --target-dir "$work/build" "$@")
   bin="$work/build/$(rustc "+$nightly" -vV | sed -n 's/^host: //p')/release"
 }
@@ -137,6 +142,13 @@ fuzz() {
       base64 "$f"
       echo "-----END $(basename "$f")-----"
     done
+    status=1
+  fi
+  if [ "$ran" -le 0 ]; then
+    echo "fuzz: $t: ran 0 inputs" >&2
+    status=1
+  elif [ "$inputs" -gt 0 ] && [ "$ran" -lt "$inputs" ]; then
+    echo "fuzz: $t: ran $ran inputs, fewer than requested $inputs" >&2
     status=1
   fi
 }
@@ -232,6 +244,33 @@ case "$what" in
         "; with seeds:" $seeded >&2
       exit 1
     fi
+    # Verify that `run` fails when any target executes 0 inputs or fewer than `<inputs>`.
+    st="$work/floor-self-test"
+    rm -rf "$st"
+    mkdir -p "$st/bin"
+    for t in $all; do
+      cat > "$st/bin/$t" <<'STUB'
+#!/bin/sh
+echo "stat::number_of_executed_units: ${FAKE_RAN:-0}" > fuzz-0.log
+STUB
+      chmod +x "$st/bin/$t"
+    done
+    if FAKE_RAN=0 FUZZ_WORK="$st/w0" FUZZ_JOBS=1 FUZZ_BIN_OVERRIDE="$st/bin" \
+      "$0" run fuzz_wire_frame 1 0 > /dev/null 2>&1; then
+      echo "fuzz: self-test failed: 0 executed units exited 0" >&2
+      exit 1
+    fi
+    if FAKE_RAN=999999 FUZZ_WORK="$st/w1" FUZZ_JOBS=1 FUZZ_BIN_OVERRIDE="$st/bin" \
+      "$0" run all 1 1000000 > /dev/null 2>&1; then
+      echo "fuzz: self-test failed: fewer than 1000000 inputs exited 0" >&2
+      exit 1
+    fi
+    if ! FAKE_RAN=1000000 FUZZ_WORK="$st/w2" FUZZ_JOBS=1 FUZZ_BIN_OVERRIDE="$st/bin" \
+      "$0" run all 1 1000000 > /dev/null 2>&1; then
+      echo "fuzz: self-test failed: 1000000 inputs exited non-zero" >&2
+      exit 1
+    fi
+    rm -rf "$st"
     ;;
   *)
     echo "usage: scripts/fuzz.sh run [<target>[,<target>...]|all] [<seconds>] [<inputs>]" >&2

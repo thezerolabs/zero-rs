@@ -320,6 +320,35 @@ def durable_row_problems(text):
     return found
 
 
+def fuzz_doc_problems(root, readme_text):
+    fuzz_dir = os.path.join(root, "fuzz", "fuzz_targets")
+    if not os.path.isdir(fuzz_dir):
+        return []
+    targets = sorted(f[:-3] for f in os.listdir(fuzz_dir) if f.endswith(".rs"))
+    if not targets:
+        return []
+    found = []
+    fuzz_count = len(targets)
+    if f"{fuzz_count} fuzz targets" not in readme_text:
+        found.append(f"README.md does not state the current `{fuzz_count} fuzz targets` count")
+    dec_path = os.path.join(root, "docs", "DECISIONS.md")
+    dec_text = open(dec_path, encoding="utf-8").read() if os.path.isfile(dec_path) else ""
+    if dec_text:
+        for target in targets:
+            if target not in dec_text:
+                found.append(f"docs/DECISIONS.md does not name fuzz target `{target}`")
+    if re.search(r"each verified past\s+1(?:M|,000,000)\s+inputs", readme_text):
+        for target in targets:
+            m = re.search(rf"`{re.escape(target)}`\s+([\d,]+)", dec_text)
+            ran = int(m.group(1).replace(",", "")) if m else 0
+            if ran < 1_000_000:
+                found.append(
+                    f"README.md claims every fuzz target is verified past 1M inputs, "
+                    f"but docs/DECISIONS.md lacks a >= 1,000,000 run record for `{target}`"
+                )
+    return found
+
+
 def state_store_problems(root):
     st_path = os.path.join(root, "docs", "STATE_STORE.md")
     if not os.path.isfile(st_path):
@@ -368,6 +397,7 @@ def problems(root, require_fresh_bench=False):
     found.extend(formats_problems(root))
     found.extend(guarantees_problems(root))
     found.extend(state_store_problems(root))
+    found.extend(fuzz_doc_problems(root, text))
     return found
 
 
@@ -458,6 +488,19 @@ def self_test():
             "Comparative benchmarks against `redb` have not yet been run (#517).\n"
         )
         assert state_store_problems(tmp) == []
+        os.makedirs(os.path.join(tmp, "fuzz", "fuzz_targets"), exist_ok=True)
+        for ft in ("fuzz_alpha", "fuzz_beta"):
+            open(os.path.join(tmp, "fuzz", "fuzz_targets", f"{ft}.rs"), "w", encoding="utf-8").write("")
+        open(os.path.join(tmp, "docs", "DECISIONS.md"), "w", encoding="utf-8").write(
+            "| D1 | `fuzz_alpha` 1,100,000 | ok |\n"
+        )
+        f_errs = fuzz_doc_problems(tmp, "2 fuzz targets (each verified past 1M inputs)\n")
+        assert any("does not name fuzz target `fuzz_beta`" in e for e in f_errs), f"got {f_errs}"
+        assert any("lacks a >= 1,000,000 run record for `fuzz_beta`" in e for e in f_errs), f"got {f_errs}"
+        open(os.path.join(tmp, "docs", "DECISIONS.md"), "w", encoding="utf-8").write(
+            "| D1 | `fuzz_alpha` 1,100,000; `fuzz_beta` (seed-checked) | ok |\n"
+        )
+        assert fuzz_doc_problems(tmp, "2 fuzz targets (seed-checked on every gate)\n") == []
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return 0
