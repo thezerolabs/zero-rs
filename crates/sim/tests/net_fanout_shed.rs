@@ -219,6 +219,11 @@ fn shared_frame_fanout_to_10000_subscribers_encodes_and_allocates_once() {
     }
 }
 
+/// A unit-level model of the shedder against a queue this test drains
+/// itself: its latency bound follows from the model's own drain loop. The
+/// shipped server at five times its capacity is measured in
+/// `crates/server/tests/ingress_shed.rs`
+/// (`server_at_five_times_saturation_bounds_queue_depth_latency_and_sheds_the_rest`, #218).
 #[test]
 fn ingress_5x_saturation_bounds_queue_depth_latency_and_sheds_503_retry_after() {
     const MAX_DEPTH: usize = 64;
