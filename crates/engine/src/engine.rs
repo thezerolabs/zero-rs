@@ -2253,6 +2253,9 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         config: zr_state::TimerWheelConfig,
     ) {
         self.check();
+        if self.stopped.is_some() || self.is_poisoned() {
+            return;
+        }
         self.core.set_disk_timer_wheel(store, config);
         self.core.timers.prepare_due(self.now);
     }
@@ -2265,6 +2268,9 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         factory: crate::TimerStoreFactory,
     ) -> Result<(), zr_core::StoreError> {
         self.check();
+        if self.stopped.is_some() || self.is_poisoned() {
+            return Ok(());
+        }
         self.core.set_disk_timer_wheel_factory(factory)?;
         self.core.timers.prepare_due(self.now);
         Ok(())
@@ -2300,6 +2306,9 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         config: crate::TtlIdemConfig,
     ) {
         self.check();
+        if self.stopped.is_some() || self.is_poisoned() {
+            return;
+        }
         self.core.set_ttl_idempotency(store, config);
     }
 
@@ -2311,6 +2320,9 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         factory: crate::IdemStoreFactory,
     ) -> Result<(), zr_core::StoreError> {
         self.check();
+        if self.stopped.is_some() || self.is_poisoned() {
+            return Ok(());
+        }
         self.core.set_ttl_idempotency_factory(factory)
     }
 
@@ -2318,6 +2330,9 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
     /// mutations to the backing state stores.
     pub fn flush_auxiliary_stores(&mut self) {
         self.check();
+        if self.stopped.is_some() || self.is_poisoned() {
+            return;
+        }
         self.core.flush_auxiliary_stores();
     }
 

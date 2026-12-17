@@ -195,7 +195,8 @@ pub fn decide_ktls_probe(
 /// Probes whether Linux `kTLS` (`>= 6.1`) offload is available on the running
 /// host, automatically selecting [`TlsDataPath::SlabPooledFallback`] otherwise.
 pub fn probe_ktls_support() -> KtlsProbeResult {
-    probe_ktls_os()
+    static PROBE: std::sync::OnceLock<KtlsProbeResult> = std::sync::OnceLock::new();
+    PROBE.get_or_init(probe_ktls_os).clone()
 }
 
 #[cfg(not(target_os = "linux"))]

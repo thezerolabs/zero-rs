@@ -940,11 +940,15 @@ impl GatewayHandler {
         }
     }
 
-    fn remove_exchange(&mut self, stream: u64) -> Option<Exchange> {
-        let removed = self.exchanges.remove(&stream);
+    fn reclaim_exchanges_if_empty(&mut self) {
         if self.exchanges.is_empty() {
             self.exchanges = BTreeMap::new();
         }
+    }
+
+    fn remove_exchange(&mut self, stream: u64) -> Option<Exchange> {
+        let removed = self.exchanges.remove(&stream);
+        self.reclaim_exchanges_if_empty();
         removed
     }
 
@@ -1919,6 +1923,7 @@ impl GatewayHandler {
         let mut frames = Vec::new();
         let closed = self.perform(stream, &mut socket, actions, gateway, &mut frames);
         self.settle_socket(stream, socket, frames, closed, gateway, out);
+        self.reclaim_exchanges_if_empty();
     }
 
     /// Carries out what a WebSocket session asked for. Frames for the client
@@ -2367,7 +2372,7 @@ impl HttpHandler for GatewayHandler {
         gateway: &mut dyn Dispatch,
         out: &mut Vec<HttpOut>,
     ) {
-        let mut socket = match self.remove_exchange(stream) {
+        let mut socket = match self.exchanges.remove(&stream) {
             Some(Exchange::Socket(socket)) => socket,
             Some(other) => {
                 self.exchanges.insert(stream, other);
@@ -2410,6 +2415,7 @@ impl HttpHandler for GatewayHandler {
             closed = true;
         }
         self.settle_socket(stream, socket, frames, closed, gateway, out);
+        self.reclaim_exchanges_if_empty();
     }
 
     fn stream_closed(&mut self, stream: u64, gateway: &mut dyn Dispatch) {
@@ -2436,7 +2442,7 @@ impl HttpHandler for GatewayHandler {
             return;
         };
         let stream = route.stream;
-        match self.remove_exchange(stream) {
+        match self.exchanges.remove(&stream) {
             None => {
                 self.remove_request(request);
             }
@@ -2458,6 +2464,7 @@ impl HttpHandler for GatewayHandler {
                 );
             }
         }
+        self.reclaim_exchanges_if_empty();
     }
 
     fn tick(&mut self, now: Nanos, gateway: &mut dyn Dispatch, out: &mut Vec<HttpOut>) {

@@ -3990,21 +3990,7 @@ mod runtime_vsr_migration {
         )
         .expect("unfreeze rollback");
 
-        // Schedule a pending durable bonus timer on `ns_move` (800 ms out so it is still unfired
-        // at freeze time and must migrate and fire once on Cluster B) and a quick bonus timer on
-        // `ns_stay_1` (5 ms out so it fires on Cluster A).
-        next_idem += 1;
-        cluster_a
-            .exec_app_cmd(
-                "ns0001/acct-0",
-                next_idem,
-                TenantCmd::ScheduleBonus {
-                    timer_id: 7001,
-                    delay_ns: 800 * MS,
-                    amount: 777,
-                },
-            )
-            .expect("schedule migrating durable timer");
+        // Schedule a quick bonus timer on `ns_stay_1` (5 ms out so it fires on Cluster A).
         next_idem += 1;
         cluster_a
             .exec_app_cmd(
@@ -4028,6 +4014,22 @@ mod runtime_vsr_migration {
             .expect("post-primary-crash deposit on Cluster A");
         *expected_move.get_mut("acct-3").unwrap() += 55;
         cluster_a.restart_node(crash_a1);
+
+        // Schedule a pending durable bonus timer on `ns_move` right before freezing (4 s out so
+        // heavy parallel test host load cannot fire it before freeze, while it still fires well
+        // within PATIENCE after migrating to Cluster B).
+        next_idem += 1;
+        cluster_a
+            .exec_app_cmd(
+                "ns0001/acct-0",
+                next_idem,
+                TenantCmd::ScheduleBonus {
+                    timer_id: 7001,
+                    delay_ns: 4_000 * MS,
+                    amount: 777,
+                },
+            )
+            .expect("schedule migrating durable timer");
 
         // 3. Freeze `ns_move` on Cluster A and export its linearizable image under message loss,
         //    crashing a backup of Cluster A right between freeze and export while sibling

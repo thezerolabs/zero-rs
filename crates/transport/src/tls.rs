@@ -2584,6 +2584,10 @@ impl ByteLink for KtlsLink {
             self.inner.feed_eof();
         }
     }
+
+    fn set_async_recv_slack(&mut self, bytes: usize) {
+        self.inner.set_async_recv_slack(bytes);
+    }
 }
 
 impl Connection for KtlsLink {

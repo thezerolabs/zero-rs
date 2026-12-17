@@ -18,7 +18,7 @@ use zr_testkit::MemLog;
 
 use zero_rs_engine::{
     BoundedObserverTap, Caller, CaughtUp, CausalCommand, CausalEnvelope, CommandMeta, Core, Engine,
-    EngineConfig, Outcome, POISONED,
+    EngineConfig, Outcome, POISONED, TtlIdemConfig,
 };
 
 /// The command [`Moody`] cannot decide.
@@ -311,6 +311,15 @@ const CALLS: &[(&str, &str)] = &[
     ("sync_read_only_fence", "nothing"),
     ("fence_read_only", "refused"),
     ("unfence_read_only", "refused"),
+    ("timer_prefetched_len", "reads"),
+    ("set_disk_timer_wheel", "nothing"),
+    ("set_disk_timer_wheel_factory", "nothing"),
+    ("ttl_idem_ram_len", "reads"),
+    ("ttl_idem_spilled_count", "reads"),
+    ("ttl_idem_stats", "reads"),
+    ("set_ttl_idempotency", "nothing"),
+    ("set_ttl_idempotency_factory", "nothing"),
+    ("flush_auxiliary_stores", "nothing"),
 ];
 
 /// Makes every call a driver can make on `e`, in which the application has
@@ -460,6 +469,31 @@ fn every_later_call_is_refused<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)>
     e.set_observer_node_id(Some(999));
     assert_eq!(e.observer_node_id(), node_before);
     e.set_observer_node_id(None);
+    let prefetched_before = e.timer_prefetched_len();
+    e.set_disk_timer_wheel(
+        zr_state::MemStore::new(&[]),
+        zr_state::TimerWheelConfig::default(),
+    );
+    e.set_disk_timer_wheel_factory(Arc::new(|| {
+        Ok((
+            Box::new(zr_state::MemStore::new(&[])),
+            zr_state::TimerWheelConfig::default(),
+        ))
+    }))
+    .unwrap();
+    assert_eq!(e.timer_prefetched_len(), prefetched_before);
+    e.set_ttl_idempotency(zr_state::MemStore::new(&[]), TtlIdemConfig::default());
+    e.set_ttl_idempotency_factory(Arc::new(|| {
+        Ok((
+            Box::new(zr_state::MemStore::new(&[])),
+            TtlIdemConfig::default(),
+        ))
+    }))
+    .unwrap();
+    assert!(e.ttl_idem_ram_len().is_none());
+    assert!(e.ttl_idem_spilled_count().is_none());
+    assert!(e.ttl_idem_stats().is_none());
+    e.flush_auxiliary_stores();
     e.stop_gathering();
     assert!(!e.drop_subscription(&13, b"a"));
     assert!(!e.cut_subscription(&13, b"a"));

@@ -229,6 +229,10 @@ impl ByteLink for TcpLink {
         !self.closed && !self.recv_eof && self.recv.len() >= self.limits.recv
     }
 
+    fn set_async_recv_slack(&mut self, bytes: usize) {
+        self.hard_recv = self.limits.hard_recv().saturating_add(bytes);
+    }
+
     fn buffered(&mut self) -> usize {
         self.recv.len() + self.send.len()
     }

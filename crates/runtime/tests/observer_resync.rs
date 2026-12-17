@@ -1059,10 +1059,17 @@ fn sealed_runtime_observer_stalls_past_tap_and_log_trimming_resyncs_from_state_a
     );
 
     // Confirm retained WAL records on disk are AEAD-sealed ciphertext.
+    // Retry if a concurrent WAL segment trim advances `first()` between
+    // `first()` and `read()`.
     let mut raw_reader = rt.log_reader(0).unwrap();
     let mut saw_sealed_record = false;
-    let _ = raw_reader
-        .read(first_retained, 65_536, &mut |_lsn, raw_rec| {
+    for _ in 0..8 {
+        let first_now = raw_reader.first().unwrap();
+        assert!(
+            first_now.0 > 3,
+            "WAL must trim past missed_from_cursor=3 once observer_pin_bytes is exceeded (first={first_now})"
+        );
+        match raw_reader.read(first_now, 65_536, &mut |_lsn, raw_rec| {
             let view = RecordView::parse(raw_rec).unwrap();
             if view.fact_count() > 0 {
                 let raw_fact = view.facts().next().unwrap();
@@ -1071,8 +1078,12 @@ fn sealed_runtime_observer_stalls_past_tap_and_log_trimming_resyncs_from_state_a
                 saw_sealed_record = true;
             }
             Ok(())
-        })
-        .unwrap();
+        }) {
+            Ok(_) => break,
+            Err(zr_core::LogError::OutOfRange(_)) => continue,
+            Err(err) => panic!("unexpected WAL read error: {err}"),
+        }
+    }
     assert!(saw_sealed_record);
 
     // Spawn worker to recover across StateVersion bootstrap + KeyRingPayloadDecryptor WAL tail replay.

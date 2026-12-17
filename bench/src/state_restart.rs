@@ -14,7 +14,7 @@
 //! checkpoint covers the full `ratio × cache` dataset. When `--tail-records N`
 //! (`N > 0`) is requested, Phase 1b reopens with `snapshot_on_shutdown = false`
 //! and appends `N` additional WAL commands without sealing a newer checkpoint.
-//! Phase 2 constructs a fresh [`Runtime`] with a cold [`BlockCache`](zr_state::BlockCache)
+//! Phase 2 constructs a fresh [`Runtime`] with a cold [`BlockCache`](zr_state::cache::BlockCache)
 //! and cold engine table cache and measures:
 //! - `open_and_replay_ms`: `Runtime::start()` (`DiskStore::open` checkpoint
 //!   footer checks + post-checkpoint WAL tail replay), and

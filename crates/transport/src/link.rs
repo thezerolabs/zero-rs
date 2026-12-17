@@ -254,6 +254,12 @@ pub trait ByteLink: Connection {
     /// Records that the peer sent an inbound `kTLS` `close_notify` alert
     /// record (`TLS_RECORD_TYPE_ALERT`, `[_, 0]`).
     fn note_ktls_peer_close_notify(&mut self) {}
+
+    /// Grants extra hard-overrun headroom to accommodate in-flight asynchronous
+    /// multishot receive completions queued by the kernel before a link disarms
+    /// at [`ByteLink::read_paused`].
+    #[doc(hidden)]
+    fn set_async_recv_slack(&mut self, _bytes: usize) {}
 }
 
 /// Buffer limits of a byte link.

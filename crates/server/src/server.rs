@@ -1404,11 +1404,17 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                         zr_transport::DEFAULT_TICKET_LIFETIME_SECS,
                     ),
                 };
+            // QUIC 0-RTT early data requires rustls's stateful single-use
+            // ticket store so replayed 0-RTT tickets are rejected on second
+            // take (`Aes256GcmTicketer` intentionally sets
+            // `max_early_data_size = 0`). Keep stateless 256-bit tickets on
+            // HTTPS, SMTPS, and 0-RTT-disabled HTTP/3 listeners.
+            let use_stateless = stateless_tickets && !(early && session_cache_size > 0);
             let resumption = zr_transport::TlsSessionResumptionConfig {
-                stateless_tickets,
+                stateless_tickets: use_stateless,
                 server_cache_size: session_cache_size,
                 ticket_lifetime_secs,
-                early_data: early && (stateless_tickets || session_cache_size > 0),
+                early_data: early && (use_stateless || session_cache_size > 0),
                 ..zr_transport::TlsSessionResumptionConfig::default()
             };
             let built = zr_transport::server_config_from_with_resumption(
