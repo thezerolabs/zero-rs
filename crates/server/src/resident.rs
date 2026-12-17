@@ -523,6 +523,12 @@ mod tests {
             tls: Vec::new().into(),
             routers: Vec::new().into(),
             edge_stats: Arc::from([CachePadded::new(EdgeBlock::default())]),
+            io_offload_stats: Arc::from([CachePadded::default()]),
+            enable_ktls: false,
+            ktls_probe: zr_io::ktls::probe_ktls_support(),
+            enable_uring_recv: false,
+            multishot_recv_support: zr_io::uring_buf_ring::probe_multishot_recv_support(),
+            uring_buf_ring: zr_io::uring_buf_ring::BufRingConfig::default(),
             #[cfg(feature = "latency-breakdown")]
             edge_breakdown: Arc::from([
                 CachePadded::new(zr_runtime::AtomicLatencyBreakdown::new()),
@@ -657,6 +663,12 @@ mod tests {
             tls: Vec::new().into(),
             routers: Vec::new().into(),
             edge_stats: Arc::from([CachePadded::new(EdgeBlock::default())]),
+            io_offload_stats: Arc::from([CachePadded::default()]),
+            enable_ktls: false,
+            ktls_probe: zr_io::ktls::probe_ktls_support(),
+            enable_uring_recv: false,
+            multishot_recv_support: zr_io::uring_buf_ring::probe_multishot_recv_support(),
+            uring_buf_ring: zr_io::uring_buf_ring::BufRingConfig::default(),
             #[cfg(feature = "latency-breakdown")]
             edge_breakdown: Arc::from([
                 CachePadded::new(zr_runtime::AtomicLatencyBreakdown::new()),

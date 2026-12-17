@@ -149,6 +149,8 @@ impl rustls::client::ClientSessionStore for TrackingSessionStore {
     }
 }
 
+type CachedSettingsEntry = (Vec<u8>, Vec<u8>, Arc<Settings>);
+
 /// Reusable client-side TLS 1.3 PSK session cache and paired `(initial_pq,
 /// fast_resume)` configuration cache across [`crate::Client`] connections.
 ///
@@ -162,7 +164,7 @@ impl rustls::client::ClientSessionStore for TrackingSessionStore {
 #[derive(Clone)]
 pub struct TlsSessionCache {
     store: Arc<TrackingSessionStore>,
-    configs: Arc<Mutex<Vec<(Vec<u8>, Vec<u8>, Arc<Settings>)>>>,
+    configs: Arc<Mutex<Vec<CachedSettingsEntry>>>,
 }
 
 impl Default for TlsSessionCache {

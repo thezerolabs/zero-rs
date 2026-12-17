@@ -47,8 +47,12 @@ use crate::metrics::MetricsBinding;
 use crate::peer::PeerTls;
 use crate::resident::ServerResident;
 use crate::revokes::{self, KIND_RETIRE, KIND_REVOKE, Revokes};
-use crate::stats::{EdgeBlock, EdgeStats};
+use crate::stats::{EdgeBlock, EdgeIoOffloadBlock, EdgeIoOffloadStats, EdgeStats};
 use crate::steer::Steer;
+
+/// Default per-edge `io_uring` provided-buffer count (`128` × `4 KiB` = `512 KiB`
+/// shared across all connections on one edge thread).
+pub(crate) const DEFAULT_SERVER_URING_BUF_COUNT: u16 = 128;
 
 /// What every edge thread of a server shares.
 pub(crate) struct Shared {
@@ -71,6 +75,19 @@ pub(crate) struct Shared {
     pub(crate) routers: Box<[Arc<Router>]>,
     /// What each edge last published of its counters, by edge.
     pub(crate) edge_stats: Arc<[CachePadded<EdgeBlock>]>,
+    /// Per-edge `kTLS`, `io_uring` multishot receive, and `TlsBufferSlab`
+    /// counters, by edge.
+    pub(crate) io_offload_stats: Arc<[CachePadded<EdgeIoOffloadBlock>]>,
+    /// Whether post-handshake Linux `kTLS` offload is enabled when probed.
+    pub(crate) enable_ktls: bool,
+    /// Startup Linux `kTLS` (`>= 6.1`) capability probe outcome.
+    pub(crate) ktls_probe: zr_io::ktls::KtlsProbeResult,
+    /// Whether `io_uring` provided-buffer multishot receive is enabled when probed.
+    pub(crate) enable_uring_recv: bool,
+    /// Startup `io_uring` `PROVIDE_BUFFERS` + `RECV_MULTISHOT` probe outcome.
+    pub(crate) multishot_recv_support: zr_io::uring_buf_ring::MultishotRecvSupport,
+    /// Per-edge provided-buffer group configuration for `UringRecvRing`.
+    pub(crate) uring_buf_ring: zr_io::uring_buf_ring::BufRingConfig,
     /// Per-edge nine-stamp request latency breakdown collector.
     #[cfg(feature = "latency-breakdown")]
     pub(crate) edge_breakdown: Arc<[CachePadded<AtomicLatencyBreakdown>]>,
@@ -449,6 +466,18 @@ impl Shared {
         self.inboxes.iter().filter(|inbox| !inbox.closed()).count()
     }
 
+    /// Whether post-handshake Linux `kTLS` (`>= 6.1`) offload is active.
+    pub(crate) fn use_ktls(&self) -> bool {
+        self.enable_ktls && self.ktls_probe.is_ktls_available()
+    }
+
+    /// Whether per-edge `io_uring` provided-buffer multishot receive is active.
+    pub(crate) fn use_uring_recv(&self) -> bool {
+        self.enable_uring_recv
+            && self.config.buffer_pool == 0
+            && self.multishot_recv_support.is_supported()
+    }
+
     /// Sends `changes` in order to every edge's checks and waits up to
     /// [`CHANGE_WAIT`] in total for every running edge to take them in.
     pub(crate) fn deliver(
@@ -743,6 +772,9 @@ pub struct ServerBuilder<'r, A: App> {
     peer: Option<PeerTls>,
     token_keys_loader: Option<KeyLoader>,
     admin_runtime: Option<Arc<dyn AdminRuntime>>,
+    enable_ktls: bool,
+    enable_uring_recv: bool,
+    uring_buf_ring: zr_io::uring_buf_ring::BufRingConfig,
 }
 
 impl<'r, A: App> ServerBuilder<'r, A> {
@@ -961,6 +993,36 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         self
     }
 
+    /// Enables or disables post-handshake Linux `kTLS` (`>= 6.1`) offload when
+    /// [`zr_io::ktls::probe_ktls_support`] reports
+    /// [`zr_io::ktls::TlsDataPath::KernelTls`] (enabled by default).
+    ///
+    /// When disabled or unavailable, TLS connections use user-space `rustls`
+    /// backed by thread-local [`zr_io::ktls::TlsBufferSlab`] scratch buffers
+    /// that are drained before idle poll waits.
+    pub fn ktls(mut self, enabled: bool) -> Self {
+        self.enable_ktls = enabled;
+        self
+    }
+
+    /// Enables or disables per-edge Linux `io_uring` provided-buffer multishot
+    /// receive (`PROVIDE_BUFFERS` + `RECV_MULTISHOT`) when
+    /// [`zr_io::uring_buf_ring::probe_multishot_recv_support`] reports
+    /// [`zr_io::uring_buf_ring::MultishotRecvSupport::Supported`] and
+    /// [`ServerConfig::buffer_pool`] is `0` (enabled by default).
+    pub fn uring_recv(mut self, enabled: bool) -> Self {
+        self.enable_uring_recv = enabled;
+        self
+    }
+
+    /// Configures the per-edge `io_uring` provided-buffer group used when
+    /// [`ServerBuilder::uring_recv`] is active (defaults to `128` buffers of
+    /// `4,096` bytes each in group `0`).
+    pub fn uring_buf_ring(mut self, config: zr_io::uring_buf_ring::BufRingConfig) -> Self {
+        self.uring_buf_ring = config;
+        self
+    }
+
     /// Binds every listener and starts the edge threads.
     ///
     /// On Linux, checks the process's `Max open files` soft limit from
@@ -969,6 +1031,11 @@ impl<'r, A: App> ServerBuilder<'r, A> {
     /// count) when it is below what the configuration allows the server to
     /// hold. Other systems are not checked.
     pub fn start(mut self) -> Result<Server, ServerError> {
+        if self.enable_uring_recv {
+            self.uring_buf_ring
+                .validate()
+                .map_err(|e| ServerError::Config(format!("invalid uring_buf_ring: {e}")))?;
+        }
         let mut config = self.config.clone();
         config.check_limits()?;
         let profile = config.edge_profile(self.runtime.config(), zr_io::thread::can_pin())?;
@@ -1360,6 +1427,10 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         }
         let edge_stats: Arc<[CachePadded<EdgeBlock>]> =
             (0..config.edges).map(|_| CachePadded::default()).collect();
+        let io_offload_stats: Arc<[CachePadded<EdgeIoOffloadBlock>]> =
+            (0..config.edges).map(|_| CachePadded::default()).collect();
+        let ktls_probe = zr_io::ktls::probe_ktls_support();
+        let multishot_recv_support = zr_io::uring_buf_ring::probe_multishot_recv_support();
         let edge_health: Arc<[Mutex<EdgeHealth>]> =
             (0..config.edges).map(|_| Mutex::default()).collect();
         let resident_health: Arc<[Mutex<Option<String>>]> = if config.attach_to_partitions {
@@ -1600,6 +1671,12 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             tls,
             routers,
             edge_stats,
+            io_offload_stats,
+            enable_ktls: self.enable_ktls,
+            ktls_probe,
+            enable_uring_recv: self.enable_uring_recv,
+            multishot_recv_support,
+            uring_buf_ring: self.uring_buf_ring,
             #[cfg(feature = "latency-breakdown")]
             edge_breakdown,
             stop: AtomicBool::new(false),
@@ -2024,6 +2101,13 @@ impl Server {
             peer: None,
             token_keys_loader: None,
             admin_runtime: None,
+            enable_ktls: true,
+            enable_uring_recv: true,
+            uring_buf_ring: zr_io::uring_buf_ring::BufRingConfig::new(
+                0,
+                DEFAULT_SERVER_URING_BUF_COUNT,
+                zr_io::uring_buf_ring::DEFAULT_BUF_SIZE,
+            ),
         }
     }
 
@@ -2240,6 +2324,27 @@ impl Server {
             .edge_stats
             .iter()
             .map(|block| block.load().stats())
+            .collect()
+    }
+
+    /// Startup Linux `kTLS` (`>= 6.1`) capability probe outcome for this server.
+    pub fn ktls_probe(&self) -> &zr_io::ktls::KtlsProbeResult {
+        &self.shared.ktls_probe
+    }
+
+    /// Startup `io_uring` `PROVIDE_BUFFERS` + `RECV_MULTISHOT` capability probe
+    /// outcome for this server.
+    pub fn multishot_recv_support(&self) -> &zr_io::uring_buf_ring::MultishotRecvSupport {
+        &self.shared.multishot_recv_support
+    }
+
+    /// Per-edge Linux `kTLS`, `io_uring` provided-buffer multishot receive, and
+    /// `TlsBufferSlab` counters, in the order of the edge threads.
+    pub fn io_offload_stats(&self) -> Vec<EdgeIoOffloadStats> {
+        self.shared
+            .io_offload_stats
+            .iter()
+            .map(|block| block.load())
             .collect()
     }
 

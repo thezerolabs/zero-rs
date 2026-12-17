@@ -259,6 +259,12 @@ impl<H: HttpHandler> H1Carrier<H> {
                 Phase::Handling | Phase::Done => false,
             };
             if !again && self.charge_held(conn, gateway, now) {
+                if self.phase == Phase::Tunnel {
+                    self.scratch = Vec::new();
+                    if self.out.is_empty() {
+                        self.out = VecDeque::new();
+                    }
+                }
                 return;
             }
         }
@@ -714,6 +720,7 @@ impl<H: HttpHandler> H1Carrier<H> {
         if !self.inbuf.is_empty() {
             // Bytes that arrived behind the request that opened the tunnel.
             let early = self.inbuf.split();
+            self.inbuf = BytesMut::new();
             self.tunnel_in(&early, conn, gateway, now);
             return true;
         }
@@ -984,6 +991,9 @@ impl<H: HttpHandler> H1Carrier<H> {
         self.exchange.close = true;
         self.phase = Phase::Tunnel;
         self.bounded = true;
+        if self.inbuf.is_empty() {
+            self.inbuf = BytesMut::new();
+        }
     }
 
     /// Queues a response of the carrier's own, for a request it turns down,

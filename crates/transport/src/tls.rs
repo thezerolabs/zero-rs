@@ -679,6 +679,7 @@ pub fn server_config_with_session_cache(
         .with_single_cert(cert_chain, key)
         .map_err(config_error)?;
     config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    config.enable_secret_extraction = true;
     apply_session_cache(&mut config, session_cache_size, early_data);
     Ok(Arc::new(config))
 }
@@ -801,6 +802,7 @@ pub fn mutual_server_config(
         .with_single_cert(cert_chain, key)
         .map_err(config_error)?;
     config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    config.enable_secret_extraction = true;
     config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     config.send_tls13_tickets = 0;
     Ok(Arc::new(config))
@@ -839,6 +841,7 @@ pub fn mutual_client_config(
         .with_client_auth_cert(cert_chain, key)
         .map_err(config_error)?;
     config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    config.enable_secret_extraction = true;
     config.resumption = rustls::client::Resumption::disabled();
     Ok(Arc::new(config))
 }
@@ -1403,6 +1406,7 @@ pub fn server_config_from_with_session_cache(
     };
     let mut config = builder.with_cert_resolver(certs);
     config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    config.enable_secret_extraction = true;
     if asks {
         apply_session_cache(&mut config, 0, false);
     } else {
@@ -1674,6 +1678,7 @@ pub fn mutual_client_config_from(
         .with_custom_certificate_verifier(roots)
         .with_client_cert_resolver(identity);
     config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    config.enable_secret_extraction = true;
     config.resumption = Resumption::disabled();
     Ok(Arc::new(config))
 }
@@ -1765,6 +1770,7 @@ fn single_cert_with_resumption(
             .with_single_cert(cert_chain, key)
             .map_err(config_error)?;
     config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    config.enable_secret_extraction = true;
     apply_resumption_config(&mut config, resumption, keys)?;
     Ok(Arc::new(config))
 }
@@ -1861,6 +1867,7 @@ fn reloadable_with_resumption(
     };
     let mut config = builder.with_cert_resolver(certs);
     config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    config.enable_secret_extraction = true;
     if asks {
         apply_session_cache(&mut config, 0, false);
     } else {
@@ -1893,6 +1900,7 @@ pub fn client_config_with_resumption(
     config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
     config.resumption = Resumption::store(session_store);
     config.enable_early_data = early_data;
+    config.enable_secret_extraction = true;
     Ok(Arc::new(config))
 }
 
@@ -1948,6 +1956,7 @@ pub fn fast_resumption_client_config(
     initial.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
     initial.resumption = Resumption::store(Arc::clone(&session_store));
     initial.enable_early_data = early_data;
+    initial.enable_secret_extraction = true;
 
     let shared_creds = Arc::clone(&initial.client_auth_cert_resolver);
 
@@ -1966,6 +1975,7 @@ pub fn fast_resumption_client_config(
     resume.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
     resume.resumption = Resumption::store(session_store);
     resume.enable_early_data = early_data;
+    resume.enable_secret_extraction = true;
 
     Ok((Arc::new(initial), Arc::new(resume)))
 }
@@ -1983,6 +1993,7 @@ fn provider() -> Arc<CryptoProvider> {
 fn tune_client(mut config: rustls::ClientConfig, alpn: &[&[u8]]) -> rustls::ClientConfig {
     config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
     config.enable_early_data = true;
+    config.enable_secret_extraction = true;
     config
 }
 
@@ -2078,10 +2089,18 @@ impl ServerCertVerifier for AcceptAnyCertificate {
 ///   connection ends without one, so the peer sees a failure. TLS cannot
 ///   carry the code or the reason.
 pub struct TlsLink {
-    tls: Tls,
+    tls: Option<Tls>,
 }
 
 impl TlsLink {
+    fn inner(&self) -> &Tls {
+        self.tls.as_ref().expect("TlsLink active")
+    }
+
+    fn inner_mut(&mut self) -> &mut Tls {
+        self.tls.as_mut().expect("TlsLink active")
+    }
+
     /// A server-side link with the default buffer limits.
     ///
     /// `info` describes the connection: its number, the peer's address and
@@ -2105,39 +2124,69 @@ impl TlsLink {
         info: ConnInfo,
         limits: LinkLimits,
     ) -> Result<TlsLink, TransportError> {
+        let can_extract = config.enable_secret_extraction;
         let conn = rustls::ServerConnection::new(config).map_err(config_error)?;
-        Ok(TlsLink {
-            tls: Tls::new(rustls::Connection::Server(conn), info, limits, MAX_FRAGMENT),
-        })
+        let mut tls = Tls::new(rustls::Connection::Server(conn), info, limits, MAX_FRAGMENT);
+        tls.secret_extraction_enabled = can_extract;
+        Ok(TlsLink { tls: Some(tls) })
     }
 
     /// Whether the handshake resumed an earlier session instead of doing a
     /// full handshake. Known once the client's first message has been read.
     pub fn is_resumed(&self) -> bool {
-        self.tls.is_resumed()
+        self.inner().is_resumed()
     }
 
     /// The key-exchange group negotiated during the handshake, such as
     /// [`NamedGroup::X25519MLKEM768`], once the handshake has completed.
     pub fn negotiated_key_exchange_group(&self) -> Option<NamedGroup> {
-        self.tls.negotiated_key_exchange_group()
+        self.inner().negotiated_key_exchange_group()
     }
 
     /// The cipher suite negotiated during the handshake once known.
     pub fn negotiated_cipher_suite(&self) -> Option<CipherSuite> {
-        self.tls.negotiated_cipher_suite()
+        self.inner().negotiated_cipher_suite()
     }
 
     /// The TLS protocol version negotiated during the handshake once known.
     pub fn protocol_version(&self) -> Option<ProtocolVersion> {
-        self.tls.protocol_version()
+        self.inner().protocol_version()
     }
 
     /// Releases idle wrapper queue capacity and shrinks `rustls`'s inbound
     /// deframer buffer back to its 4 KiB floor when the connection sits at a
     /// complete TLS record boundary with no unread data buffered.
     pub fn reclaim_idle(&mut self) {
-        self.tls.reclaim_idle();
+        self.inner_mut().reclaim_idle();
+    }
+
+    /// Whether this connection has finished its TLS 1.3 handshake, flushed all
+    /// pending TLS records (including `NewSessionTicket` flights), sits on an
+    /// exact record boundary, and can extract directional traffic secrets for
+    /// kernel `kTLS` offload.
+    pub fn can_extract_ktls(&self) -> bool {
+        self.tls.as_ref().is_some_and(Tls::can_extract_ktls)
+    }
+
+    /// Consumes this user-space `TlsLink` once [`Self::can_extract_ktls`] is
+    /// `true`, returning directional `(tx_keys, rx_keys)` for
+    /// [`zr_io::ktls::install_ktls`] together with a zero-idle-buffer
+    /// [`KtlsLink`] replacement.
+    #[allow(clippy::result_large_err)]
+    pub fn into_ktls(
+        mut self,
+        limits: LinkLimits,
+        pooled: bool,
+        pool: &mut crate::pool::BlockPool,
+    ) -> Result<KtlsExtracted, TlsLink> {
+        if !self.can_extract_ktls() {
+            return Err(self);
+        }
+        let Some(tls) = self.tls.take() else {
+            return Err(self);
+        };
+        tls.into_ktls(limits, pooled, pool)
+            .ok_or(TlsLink { tls: None })
     }
 }
 
@@ -2157,10 +2206,18 @@ impl TlsLink {
 ///   down, the link sends the same bytes again once the handshake has
 ///   finished; the carrier does not have to.
 pub struct TlsClientLink {
-    tls: Tls,
+    tls: Option<Tls>,
 }
 
 impl TlsClientLink {
+    fn inner(&self) -> &Tls {
+        self.tls.as_ref().expect("TlsClientLink active")
+    }
+
+    fn inner_mut(&mut self) -> &mut Tls {
+        self.tls.as_mut().expect("TlsClientLink active")
+    }
+
     /// A client-side link with the default buffer limits.
     ///
     /// `server_name` is the DNS name or IP address the server's certificate
@@ -2190,42 +2247,45 @@ impl TlsClientLink {
             None => MAX_FRAGMENT,
         };
         let resume_only = is_resume_only(config.crypto_provider());
+        let can_extract = config.enable_secret_extraction;
         let conn = rustls::ClientConnection::new(config, name).map_err(config_error)?;
         info.server_name = server_name.to_string();
         let mut tls = Tls::new(rustls::Connection::Client(conn), info, limits, fragment);
         tls.resume_only = resume_only;
-        Ok(TlsClientLink { tls })
+        tls.secret_extraction_enabled = can_extract;
+        Ok(TlsClientLink { tls: Some(tls) })
     }
 
     /// Whether the handshake resumed an earlier session instead of doing a
     /// full handshake. Known once the server's answer has been read.
     pub fn is_resumed(&self) -> bool {
-        self.tls.is_resumed()
+        self.inner().is_resumed()
     }
 
     /// The key-exchange group negotiated during the handshake, such as
     /// [`NamedGroup::X25519MLKEM768`], once the handshake has completed.
     pub fn negotiated_key_exchange_group(&self) -> Option<NamedGroup> {
-        self.tls.negotiated_key_exchange_group()
+        self.inner().negotiated_key_exchange_group()
     }
 
     /// The cipher suite negotiated during the handshake once known.
     pub fn negotiated_cipher_suite(&self) -> Option<CipherSuite> {
-        self.tls.negotiated_cipher_suite()
+        self.inner().negotiated_cipher_suite()
     }
 
     /// The TLS protocol version negotiated during the handshake once known.
     pub fn protocol_version(&self) -> Option<ProtocolVersion> {
-        self.tls.protocol_version()
+        self.inner().protocol_version()
     }
 
     /// Whether the server took the early data this link sent. Known once the
     /// server's answer has been read; false before that, and false if the
     /// link sent none.
     pub fn early_data_accepted(&self) -> bool {
-        match &self.tls.conn {
+        let tls = self.inner();
+        match &tls.conn {
             rustls::Connection::Client(client) => {
-                self.tls.early_sent > 0 && client.is_early_data_accepted()
+                tls.early_sent > 0 && client.is_early_data_accepted()
             }
             rustls::Connection::Server(_) => false,
         }
@@ -2235,7 +2295,355 @@ impl TlsClientLink {
     /// deframer buffer back to its 4 KiB floor when the connection sits at a
     /// complete TLS record boundary with no unread data buffered.
     pub fn reclaim_idle(&mut self) {
-        self.tls.reclaim_idle();
+        self.inner_mut().reclaim_idle();
+    }
+
+    /// Whether this client connection can extract TLS 1.3 traffic keys for
+    /// kernel `kTLS` offload.
+    pub fn can_extract_ktls(&self) -> bool {
+        self.tls.as_ref().is_some_and(Tls::can_extract_ktls)
+    }
+
+    /// Consumes this user-space `TlsClientLink` once [`Self::can_extract_ktls`]
+    /// is `true`, returning directional `(tx_keys, rx_keys)` and a replacement
+    /// [`KtlsLink`].
+    #[allow(clippy::result_large_err)]
+    pub fn into_ktls(
+        mut self,
+        limits: LinkLimits,
+        pooled: bool,
+        pool: &mut crate::pool::BlockPool,
+    ) -> Result<KtlsExtracted, TlsClientLink> {
+        if !self.can_extract_ktls() {
+            return Err(self);
+        }
+        let Some(tls) = self.tls.take() else {
+            return Err(self);
+        };
+        tls.into_ktls(limits, pooled, pool)
+            .ok_or(TlsClientLink { tls: None })
+    }
+}
+
+/// Extracted directional TLS 1.3 traffic keys and zero-idle-buffer replacement
+/// [`KtlsLink`] produced when handing a completed handshake off to Linux
+/// `kTLS`.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct KtlsExtracted {
+    /// Replacement [`ByteLink`] preserving handshake identity (`ConnInfo`,
+    /// `VerifiedName`, and peer certificate chain) with zero user-space TLS
+    /// record state.
+    pub link: KtlsLink,
+    /// Outbound (`TLS_TX`) traffic keys and initial record sequence number.
+    pub tx_keys: zr_io::ktls::KtlsTrafficKeys,
+    /// Inbound (`TLS_RX`) traffic keys and initial record sequence number.
+    pub rx_keys: zr_io::ktls::KtlsTrafficKeys,
+}
+
+/// Post-handshake kernel-offloaded TLS [`ByteLink`].
+///
+/// Once directional traffic secrets have been installed on the kernel socket
+/// via [`zr_io::ktls::install_ktls`], the entire `rustls` state machine and its
+/// internal record buffers are dropped. `KtlsLink` delegates plaintext queueing
+/// to [`crate::TcpLink`] (sharing the edge's [`crate::BlockPool`] when pooled
+/// so an idle connection holds zero heap buffer bytes) while preserving
+/// `Transport::Tls` metadata, verified peer certificates, and TLS `close_notify`
+/// alert framing.
+#[derive(Debug)]
+pub struct KtlsLink {
+    inner: crate::TcpLink,
+    verified_name: Option<VerifiedName>,
+    client_chain: Option<Box<[CertificateDer<'static>]>>,
+    peer_closed_tls: bool,
+    close_notify_pending: bool,
+    close_notify_sent: bool,
+}
+
+impl KtlsLink {
+    fn new(
+        info: ConnInfo,
+        limits: LinkLimits,
+        pooled: bool,
+        verified_name: Option<VerifiedName>,
+        client_chain: Option<Box<[CertificateDer<'static>]>>,
+    ) -> KtlsLink {
+        KtlsLink {
+            inner: crate::TcpLink::new_with_transport(info, limits, pooled),
+            verified_name,
+            client_chain,
+            peer_closed_tls: false,
+            close_notify_pending: false,
+            close_notify_sent: false,
+        }
+    }
+}
+
+impl ByteLink for KtlsLink {
+    fn feed(&mut self, data: &[u8], now: Nanos) {
+        if self.peer_closed_tls {
+            return;
+        }
+        self.inner.feed(data, now);
+    }
+
+    fn feed_eof(&mut self) {
+        if self.peer_closed_tls {
+            if !self.close_notify_sent {
+                self.close_notify_pending = true;
+            }
+            self.inner.shut_peer_clean();
+        } else {
+            self.close_notify_pending = false;
+            self.inner
+                .shut_failed("connection ended without a TLS close");
+        }
+    }
+
+    fn fail(&mut self, reason: &str) {
+        self.close_notify_pending = false;
+        self.inner.fail(reason);
+    }
+
+    fn take_output(&mut self, out: &mut Vec<u8>, max: usize) -> usize {
+        let n = self.inner.take_output(out, max);
+        if !self.inner.has_output() {
+            self.inner.reclaim_idle();
+        }
+        n
+    }
+
+    fn has_output(&self) -> bool {
+        self.inner.has_output()
+    }
+
+    fn wants_shutdown(&self) -> bool {
+        !self.close_notify_pending && self.inner.wants_shutdown()
+    }
+
+    fn read_paused(&self) -> bool {
+        self.inner.read_paused()
+    }
+
+    fn buffered(&mut self) -> usize {
+        self.inner.buffered()
+    }
+
+    fn wants_write_shutdown(&self) -> bool {
+        false
+    }
+
+    fn client_chain(&self) -> Option<&[CertificateDer<'static>]> {
+        self.client_chain.as_deref()
+    }
+
+    fn is_pooled(&self) -> bool {
+        self.inner.is_pooled()
+    }
+
+    fn recv_tail_room(&self, pool: &crate::pool::BlockPool) -> usize {
+        if self.peer_closed_tls {
+            return 0;
+        }
+        self.inner.recv_tail_room(pool)
+    }
+
+    fn recv_spare<'a>(&self, pool: &'a mut crate::pool::BlockPool) -> Option<&'a mut [u8]> {
+        if self.peer_closed_tls {
+            return None;
+        }
+        self.inner.recv_spare(pool)
+    }
+
+    fn commit_recv(&mut self, n: usize, now: Nanos, pool: &mut crate::pool::BlockPool) {
+        if self.peer_closed_tls {
+            return;
+        }
+        self.inner.commit_recv(n, now, pool);
+    }
+
+    fn push_recv_block(
+        &mut self,
+        block: crate::pool::BlockId,
+        len: usize,
+        now: Nanos,
+        pool: &mut crate::pool::BlockPool,
+    ) {
+        if self.peer_closed_tls {
+            pool.release(block);
+            return;
+        }
+        self.inner.push_recv_block(block, len, now, pool);
+    }
+
+    fn feed_pooled(&mut self, data: &[u8], now: Nanos, pool: &mut crate::pool::BlockPool) -> usize {
+        if self.peer_closed_tls {
+            return 0;
+        }
+        self.inner.feed_pooled(data, now, pool)
+    }
+
+    fn read_pooled(
+        &mut self,
+        stream: StreamId,
+        buf: &mut [u8],
+        pool: &mut crate::pool::BlockPool,
+    ) -> Result<Read, StreamError> {
+        let res = self.inner.read_pooled(stream, buf, pool);
+        if self.inner.buffered() == 0 {
+            self.inner.reclaim_idle();
+        }
+        res
+    }
+
+    fn write_pooled(
+        &mut self,
+        stream: StreamId,
+        data: &[u8],
+        pool: &mut crate::pool::BlockPool,
+    ) -> Result<usize, StreamError> {
+        self.inner.write_pooled(stream, data, pool)
+    }
+
+    fn can_write_stream(&self) -> bool {
+        self.inner.can_write_stream()
+    }
+
+    fn peek_output_pooled<'a>(&self, pool: &'a crate::pool::BlockPool) -> &'a [u8] {
+        self.inner.peek_output_pooled(pool)
+    }
+
+    fn advance_output_pooled(&mut self, n: usize, pool: &mut crate::pool::BlockPool) {
+        self.inner.advance_output_pooled(n, pool);
+        if !self.inner.has_output() {
+            self.inner.reclaim_idle();
+        }
+    }
+
+    fn take_output_into(&mut self, dst: &mut [u8]) -> usize {
+        let n = self.inner.take_output_into(dst);
+        if !self.inner.has_output() {
+            self.inner.reclaim_idle();
+        }
+        n
+    }
+
+    fn write_output(
+        &mut self,
+        writer: &mut dyn io::Write,
+        pool: &mut crate::pool::BlockPool,
+    ) -> io::Result<usize> {
+        let res = self.inner.write_output(writer, pool);
+        if !self.inner.has_output() {
+            self.inner.reclaim_idle();
+        }
+        res
+    }
+
+    fn pool_write_blocked(&self) -> bool {
+        self.inner.pool_write_blocked()
+    }
+
+    fn notify_pool_writable(&mut self) {
+        self.inner.notify_pool_writable();
+    }
+
+    fn fail_pooled(&mut self, reason: &str, pool: &mut crate::pool::BlockPool) {
+        self.close_notify_pending = false;
+        self.inner.fail_pooled(reason, pool);
+    }
+
+    fn release_pooled(&mut self, pool: &mut crate::pool::BlockPool) {
+        self.inner.release_pooled(pool);
+    }
+
+    fn unpooled_buffered(&mut self) -> usize {
+        self.inner.unpooled_buffered()
+    }
+
+    fn reclaim_idle(&mut self) {
+        self.inner.reclaim_idle();
+    }
+
+    fn is_ktls(&self) -> bool {
+        true
+    }
+
+    fn needs_ktls_close_notify(&self) -> bool {
+        !self.inner.has_output() && self.close_notify_pending && !self.close_notify_sent
+    }
+
+    fn mark_ktls_close_notify_sent(&mut self) {
+        self.close_notify_pending = false;
+        self.close_notify_sent = true;
+    }
+
+    fn note_ktls_peer_close_notify(&mut self) {
+        if !self.peer_closed_tls {
+            self.peer_closed_tls = true;
+            self.inner.feed_eof();
+        }
+    }
+}
+
+impl Connection for KtlsLink {
+    fn info(&self) -> &ConnInfo {
+        self.inner.info()
+    }
+
+    fn is_multi_stream(&self) -> bool {
+        false
+    }
+
+    fn in_early_data(&self) -> bool {
+        false
+    }
+
+    fn poll_event(&mut self) -> Option<ConnEvent> {
+        self.inner.poll_event()
+    }
+
+    fn open(&mut self, kind: StreamKind) -> Result<StreamId, StreamError> {
+        self.inner.open(kind)
+    }
+
+    fn read(&mut self, stream: StreamId, buf: &mut [u8]) -> Result<Read, StreamError> {
+        let res = self.inner.read(stream, buf);
+        if self.inner.buffered() == 0 {
+            self.inner.reclaim_idle();
+        }
+        res
+    }
+
+    fn write(&mut self, stream: StreamId, data: &[u8]) -> Result<usize, StreamError> {
+        self.inner.write(stream, data)
+    }
+
+    fn finish(&mut self, stream: StreamId) -> Result<(), StreamError> {
+        self.inner.finish(stream)?;
+        if !self.close_notify_sent {
+            self.close_notify_pending = true;
+        }
+        Ok(())
+    }
+
+    fn reset(&mut self, stream: StreamId, code: u64) {
+        self.close_notify_pending = false;
+        self.inner.reset(stream, code);
+    }
+
+    fn stop(&mut self, stream: StreamId, code: u64) {
+        self.close_notify_pending = false;
+        self.inner.stop(stream, code);
+    }
+
+    fn close(&mut self, code: u64, reason: &[u8]) {
+        self.close_notify_pending = code == 0 && !self.close_notify_sent;
+        self.inner.close(code, reason);
+    }
+
+    fn verified_name(&self) -> Option<VerifiedName> {
+        self.verified_name.clone()
     }
 }
 
@@ -2243,23 +2651,23 @@ macro_rules! tls_link {
     ($link:ident) => {
         impl ByteLink for $link {
             fn feed(&mut self, data: &[u8], _now: Nanos) {
-                self.tls.feed(data);
+                self.inner_mut().feed(data);
             }
 
             fn feed_eof(&mut self) {
-                self.tls.feed_eof();
+                self.inner_mut().feed_eof();
             }
 
             fn fail(&mut self, reason: &str) {
-                self.tls.fail(reason);
+                self.inner_mut().fail(reason);
             }
 
             fn take_output(&mut self, out: &mut Vec<u8>, max: usize) -> usize {
-                self.tls.take_output(out, max)
+                self.inner_mut().take_output(out, max)
             }
 
             fn take_output_into(&mut self, dst: &mut [u8]) -> usize {
-                self.tls.take_output_into(dst)
+                self.inner_mut().take_output_into(dst)
             }
 
             fn write_output(
@@ -2267,37 +2675,63 @@ macro_rules! tls_link {
                 writer: &mut dyn io::Write,
                 _pool: &mut crate::pool::BlockPool,
             ) -> io::Result<usize> {
-                self.tls.write_output(writer)
+                self.inner_mut().write_output(writer)
             }
 
             fn has_output(&self) -> bool {
-                self.tls.has_output()
+                self.inner().has_output()
             }
 
             fn wants_shutdown(&self) -> bool {
-                self.tls.wants_shutdown()
+                self.inner().wants_shutdown()
             }
 
             fn read_paused(&self) -> bool {
-                self.tls.read_paused()
+                self.inner().read_paused()
             }
 
             fn buffered(&mut self) -> usize {
-                self.tls.buffered()
+                self.inner_mut().buffered()
             }
 
             fn client_chain(&self) -> Option<&[CertificateDer<'static>]> {
-                self.tls.client_chain()
+                self.inner().client_chain()
             }
 
             fn reclaim_idle(&mut self) {
-                self.tls.reclaim_idle();
+                self.inner_mut().reclaim_idle();
+            }
+
+            fn can_extract_ktls(&self) -> bool {
+                self.tls.as_ref().is_some_and(Tls::can_extract_ktls)
+            }
+
+            fn extract_ktls(
+                &mut self,
+                limits: LinkLimits,
+                pooled: bool,
+                pool: &mut crate::pool::BlockPool,
+            ) -> Option<(
+                Box<dyn ByteLink + Send>,
+                zr_io::ktls::KtlsTrafficKeys,
+                zr_io::ktls::KtlsTrafficKeys,
+            )> {
+                if !self.can_extract_ktls() {
+                    return None;
+                }
+                let tls = self.tls.take()?;
+                let extracted = tls.into_ktls(limits, pooled, pool)?;
+                Some((
+                    Box::new(extracted.link),
+                    extracted.tx_keys,
+                    extracted.rx_keys,
+                ))
             }
         }
 
         impl Connection for $link {
             fn info(&self) -> &ConnInfo {
-                &self.tls.info
+                &self.inner().info
             }
 
             fn is_multi_stream(&self) -> bool {
@@ -2305,56 +2739,64 @@ macro_rules! tls_link {
             }
 
             fn in_early_data(&self) -> bool {
-                self.tls.early_accepted && !self.tls.connected
+                let tls = self.inner();
+                tls.early_accepted && !tls.connected
             }
 
             fn poll_event(&mut self) -> Option<ConnEvent> {
-                self.tls.sig.poll()
+                self.inner_mut().sig.poll()
             }
 
             fn open(&mut self, _kind: StreamKind) -> Result<StreamId, StreamError> {
-                if self.tls.closed {
+                if self.inner().closed {
                     return Err(StreamError::Closed);
                 }
                 Err(StreamError::Unsupported)
             }
 
             fn read(&mut self, stream: StreamId, buf: &mut [u8]) -> Result<Read, StreamError> {
-                self.tls.read(stream, buf)
+                self.inner_mut().read(stream, buf)
             }
 
             fn write(&mut self, stream: StreamId, data: &[u8]) -> Result<usize, StreamError> {
-                self.tls.write(stream, data)
+                self.inner_mut().write(stream, data)
             }
 
             fn finish(&mut self, stream: StreamId) -> Result<(), StreamError> {
-                self.tls.finish(stream)
+                self.inner_mut().finish(stream)
             }
 
             fn reset(&mut self, _stream: StreamId, code: u64) {
-                self.tls.close(code);
+                self.inner_mut().close(code);
             }
 
             fn stop(&mut self, _stream: StreamId, code: u64) {
-                self.tls.close(code);
+                self.inner_mut().close(code);
             }
 
             fn close(&mut self, code: u64, _reason: &[u8]) {
-                self.tls.close(code);
+                self.inner_mut().close(code);
             }
 
             fn verified_name(&self) -> Option<VerifiedName> {
-                self.tls.verified_name()
+                self.inner().verified_name()
             }
         }
 
         impl fmt::Debug for $link {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.debug_struct(stringify!($link))
-                    .field("info", &self.tls.info)
-                    .field("connected", &self.tls.connected)
-                    .field("closed", &self.tls.closed)
-                    .finish_non_exhaustive()
+                match &self.tls {
+                    Some(tls) => f
+                        .debug_struct(stringify!($link))
+                        .field("info", &tls.info)
+                        .field("connected", &tls.connected)
+                        .field("closed", &tls.closed)
+                        .finish_non_exhaustive(),
+                    None => f
+                        .debug_struct(stringify!($link))
+                        .field("extracted", &true)
+                        .finish_non_exhaustive(),
+                }
             }
         }
     };
@@ -2499,6 +2941,51 @@ struct Tls {
     /// A client on a resume-only configuration: a full handshake is refused
     /// (see [`fast_resumption_client_config`]).
     resume_only: bool,
+    /// Whether `rustls` secret extraction was enabled on this connection's
+    /// configuration.
+    secret_extraction_enabled: bool,
+}
+
+fn convert_traffic_secret(
+    seq: u64,
+    secret: rustls::ConnectionTrafficSecrets,
+) -> Option<zr_io::ktls::KtlsTrafficKeys> {
+    use zr_io::ktls::{
+        KtlsAes128GcmKeys, KtlsAes256GcmKeys, KtlsChaCha20Poly1305Keys, KtlsTrafficKeys,
+    };
+    let rec_seq = seq.to_be_bytes();
+    match secret {
+        rustls::ConnectionTrafficSecrets::Aes128Gcm { key, iv } => {
+            let key_bytes: [u8; 16] = key.as_ref().try_into().ok()?;
+            let iv_full: [u8; 12] = iv.as_ref().try_into().ok()?;
+            let mut salt = [0u8; 4];
+            let mut iv_tail = [0u8; 8];
+            salt.copy_from_slice(&iv_full[..4]);
+            iv_tail.copy_from_slice(&iv_full[4..]);
+            Some(KtlsTrafficKeys::Aes128Gcm(KtlsAes128GcmKeys::tls13(
+                key_bytes, iv_tail, salt, rec_seq,
+            )))
+        }
+        rustls::ConnectionTrafficSecrets::Aes256Gcm { key, iv } => {
+            let key_bytes: [u8; 32] = key.as_ref().try_into().ok()?;
+            let iv_full: [u8; 12] = iv.as_ref().try_into().ok()?;
+            let mut salt = [0u8; 4];
+            let mut iv_tail = [0u8; 8];
+            salt.copy_from_slice(&iv_full[..4]);
+            iv_tail.copy_from_slice(&iv_full[4..]);
+            Some(KtlsTrafficKeys::Aes256Gcm(KtlsAes256GcmKeys::tls13(
+                key_bytes, iv_tail, salt, rec_seq,
+            )))
+        }
+        rustls::ConnectionTrafficSecrets::Chacha20Poly1305 { key, iv } => {
+            let key_bytes: [u8; 32] = key.as_ref().try_into().ok()?;
+            let iv_full: [u8; 12] = iv.as_ref().try_into().ok()?;
+            Some(KtlsTrafficKeys::ChaCha20Poly1305(
+                KtlsChaCha20Poly1305Keys::tls13(key_bytes, iv_full, rec_seq),
+            ))
+        }
+        _ => None,
+    }
 }
 
 impl Tls {
@@ -2536,7 +3023,76 @@ impl Tls {
             broken: false,
             mute: false,
             resume_only: false,
+            secret_extraction_enabled: false,
         }
+    }
+
+    fn can_extract_ktls(&self) -> bool {
+        self.secret_extraction_enabled
+            && self.connected
+            && !self.closed
+            && !self.broken
+            && !self.peer_finished
+            && !self.eof
+            && !self.finished
+            && !self.notify_deferred
+            && !self.mute
+            && self.early_state == EarlyOut::Idle
+            && self.early_out.is_empty()
+            && self.inbox.is_empty()
+            && self.early.is_empty()
+            && !self.early_pending
+            && self.wire.at_record_boundary()
+            && !self.conn.wants_write()
+            && self.protocol_version() == Some(ProtocolVersion::TLSv1_3)
+            && matches!(
+                self.negotiated_cipher_suite(),
+                Some(
+                    CipherSuite::TLS13_AES_256_GCM_SHA384
+                        | CipherSuite::TLS13_AES_128_GCM_SHA256
+                        | CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+                )
+            )
+    }
+
+    fn into_ktls(
+        mut self,
+        limits: LinkLimits,
+        pooled: bool,
+        pool: &mut crate::pool::BlockPool,
+    ) -> Option<KtlsExtracted> {
+        if !self.can_extract_ktls() {
+            return None;
+        }
+        let verified_name = self.verified_name();
+        let client_chain = self.client_chain().map(|c| c.to_vec().into_boxed_slice());
+        // Drain any already-decrypted plaintext buffered in rustls using the
+        // thread-local TLS slab scratch buffer before consuming `self.conn`.
+        let mut pending = Vec::new();
+        {
+            let mut scratch = zr_io::ktls::checkout_thread_tls_buf();
+            scratch.resize(zr_io::ktls::DEFAULT_TLS_SLAB_BUF_CAP, 0);
+            loop {
+                match self.conn.reader().read(scratch.as_mut_slice()) {
+                    Ok(n) if n > 0 => pending.extend_from_slice(&scratch[..n]),
+                    _ => break,
+                }
+            }
+        }
+        let secrets = self.conn.dangerous_extract_secrets().ok()?;
+        let tx_keys = convert_traffic_secret(secrets.tx.0, secrets.tx.1)?;
+        let rx_keys = convert_traffic_secret(secrets.rx.0, secrets.rx.1)?;
+        let mut link = KtlsLink::new(self.info, limits, pooled, verified_name, client_chain);
+        link.inner.set_signals(self.sig);
+        if !pending.is_empty() {
+            let _ = link.feed_pooled(&pending, 0, pool);
+            pending.fill(0);
+        }
+        Some(KtlsExtracted {
+            link,
+            tx_keys,
+            rx_keys,
+        })
     }
 
     fn is_resumed(&self) -> bool {
@@ -2841,7 +3397,8 @@ impl Tls {
             return;
         };
         self.early_accepted = true;
-        let mut chunk = [0u8; 4096];
+        let mut chunk = zr_io::ktls::checkout_thread_tls_buf();
+        chunk.resize(zr_io::ktls::DEFAULT_TLS_SLAB_BUF_CAP, 0);
         loop {
             let room = self.limits.recv.saturating_sub(self.early.len());
             if room == 0 {
@@ -2849,7 +3406,7 @@ impl Tls {
                 return;
             }
             let want = room.min(chunk.len());
-            match reader.read(&mut chunk[..want]) {
+            match reader.read(&mut chunk.as_mut_slice()[..want]) {
                 Ok(n) if n > 0 => self.early.push(&chunk[..n]),
                 _ => {
                     self.early_pending = false;
@@ -4369,8 +4926,8 @@ mod tests {
         carry(&mut client, &mut server);
         server.reclaim_idle();
         client.reclaim_idle();
-        assert!(!server.tls.wire.deframer_grown);
-        assert!(!client.tls.wire.deframer_grown);
+        assert!(!server.inner().wire.deframer_grown);
+        assert!(!client.inner().wire.deframer_grown);
 
         // Feed half of a 16 KiB+ ciphertext record, invoke reclaim_idle mid-record,
         // then feed the rest and confirm exact plaintext delivery.
@@ -4382,11 +4939,11 @@ mod tests {
 
         let split = 7_000;
         server.feed(&wire[..split], 0);
-        assert!(!server.tls.wire.at_record_boundary());
-        assert!(server.tls.wire.deframer_grown);
+        assert!(!server.inner().wire.at_record_boundary());
+        assert!(server.inner().wire.deframer_grown);
         server.reclaim_idle();
         // Mid-record reclaim must stay deferred until the record finishes.
-        assert!(server.tls.wire.deframer_grown);
+        assert!(server.inner().wire.deframer_grown);
 
         server.feed(&wire[split..], 0);
         let mut received = Vec::with_capacity(payload.len());
@@ -4396,11 +4953,11 @@ mod tests {
         }
         assert_eq!(received, payload);
         assert_eq!(server.buffered(), 0);
-        assert!(server.tls.wire.at_record_boundary());
-        assert!(server.tls.wire.deframer_grown);
+        assert!(server.inner().wire.at_record_boundary());
+        assert!(server.inner().wire.deframer_grown);
 
         server.reclaim_idle();
-        assert!(!server.tls.wire.deframer_grown);
+        assert!(!server.inner().wire.deframer_grown);
 
         // Subsequent small record does not re-mark deframer_grown.
         assert_eq!(client.write(StreamId::SINGLE, b"ping"), Ok(4));
@@ -4408,7 +4965,7 @@ mod tests {
         let mut small = [0u8; 16];
         assert_eq!(server.read(StreamId::SINGLE, &mut small), Ok(Read::Data(4)));
         assert_eq!(&small[..4], b"ping");
-        assert!(!server.tls.wire.deframer_grown);
+        assert!(!server.inner().wire.deframer_grown);
     }
 
     #[test]

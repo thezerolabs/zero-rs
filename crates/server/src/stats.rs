@@ -457,6 +457,79 @@ pub struct ProtocolStats {
     pub requests: u64,
 }
 
+/// Per-edge Linux `kTLS` offload, `io_uring` provided-buffer multishot receive,
+/// and `TlsBufferSlab` fallback counters published at the end of each turn.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EdgeIoOffloadStats {
+    /// Cumulative TLS 1.3 connections upgraded from user-space `rustls` to
+    /// kernel `kTLS` (`SOL_TLS` `TLS_TX` + `TLS_RX`) on this edge.
+    pub ktls_offloaded: u64,
+    /// Open connections currently running over kernel `kTLS` on this edge.
+    pub ktls_active: u64,
+    /// Open connections currently armed with `io_uring` multishot receive
+    /// (`IORING_RECV_MULTISHOT` + `IOSQE_BUFFER_SELECT`) on this edge.
+    pub uring_armed: u64,
+    /// Cumulative `ProvidedBufPool` buffer leases delivered by `io_uring`
+    /// multishot receive completions on this edge.
+    pub uring_leases_total: u64,
+    /// Cumulative buffer slots replenished back to the kernel via
+    /// `IORING_OP_PROVIDE_BUFFERS` on this edge.
+    pub uring_replenishes_total: u64,
+    /// Cumulative `TlsBufferSlab` buffer checkouts satisfied by reusing a
+    /// pooled record buffer on this edge thread.
+    pub tls_slab_reuses: u64,
+    /// Idle record buffers currently retained in this edge thread's
+    /// `TlsBufferSlab` (`0` once drained before idle sleep).
+    pub tls_slab_pooled: u64,
+}
+
+/// Atomic publication block for one edge thread's [`EdgeIoOffloadStats`].
+#[derive(Default)]
+pub(crate) struct EdgeIoOffloadBlock {
+    ktls_offloaded: AtomicU64,
+    ktls_active: AtomicU64,
+    uring_armed: AtomicU64,
+    uring_leases_total: AtomicU64,
+    uring_replenishes_total: AtomicU64,
+    tls_slab_reuses: AtomicU64,
+    tls_slab_pooled: AtomicU64,
+}
+
+impl EdgeIoOffloadBlock {
+    pub(crate) fn store(&self, stats: &EdgeIoOffloadStats) {
+        let r = Ordering::Relaxed;
+        self.ktls_offloaded.store(stats.ktls_offloaded, r);
+        self.ktls_active.store(stats.ktls_active, r);
+        self.uring_armed.store(stats.uring_armed, r);
+        self.uring_leases_total.store(stats.uring_leases_total, r);
+        self.uring_replenishes_total
+            .store(stats.uring_replenishes_total, r);
+        self.tls_slab_reuses.store(stats.tls_slab_reuses, r);
+        self.tls_slab_pooled.store(stats.tls_slab_pooled, r);
+    }
+
+    pub(crate) fn load(&self) -> EdgeIoOffloadStats {
+        let r = Ordering::Relaxed;
+        EdgeIoOffloadStats {
+            ktls_offloaded: self.ktls_offloaded.load(r),
+            ktls_active: self.ktls_active.load(r),
+            uring_armed: self.uring_armed.load(r),
+            uring_leases_total: self.uring_leases_total.load(r),
+            uring_replenishes_total: self.uring_replenishes_total.load(r),
+            tls_slab_reuses: self.tls_slab_reuses.load(r),
+            tls_slab_pooled: self.tls_slab_pooled.load(r),
+        }
+    }
+
+    pub(crate) fn died(&self) {
+        let r = Ordering::Relaxed;
+        self.ktls_active.store(0, r);
+        self.uring_armed.store(0, r);
+        self.tls_slab_pooled.store(0, r);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

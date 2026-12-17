@@ -722,6 +722,20 @@ impl std::fmt::Debug for BufLease {
     }
 }
 
+/// Returns `true` when `err` is `-ECANCELED` from an explicit `io_uring`
+/// `ASYNC_CANCEL` operation.
+pub fn is_uring_canceled_error(err: &io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        err.raw_os_error() == Some(libc::ECANCELED)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = err;
+        false
+    }
+}
+
 /// One event produced by a `RECV_MULTISHOT` completion on [`UringRecvRing`].
 #[derive(Debug)]
 pub enum RecvCompletion {
@@ -893,6 +907,48 @@ impl UringRecvRing {
         &self.pool
     }
 
+    /// Returns the raw `io_uring` file descriptor on Linux so an `epoll` /
+    /// `mio::Poll` event loop can wake on completion queue readiness without
+    /// spinning (`None` on non-Linux targets).
+    #[cfg(target_os = "linux")]
+    pub fn raw_fd(&self) -> Option<RawFd> {
+        Some(std::os::unix::io::AsRawFd::as_raw_fd(&self.ring))
+    }
+
+    /// Returns the raw `io_uring` file descriptor (`None` on non-Linux targets).
+    #[cfg(not(target_os = "linux"))]
+    pub fn raw_fd(&self) -> Option<RawFd> {
+        None
+    }
+
+    /// Number of currently armed multishot receives whose final (`!more`)
+    /// completion has not yet been reaped.
+    #[cfg(target_os = "linux")]
+    pub fn armed_count(&self) -> usize {
+        self.armed
+    }
+
+    /// Number of currently armed multishot receives (`0` on non-Linux targets).
+    #[cfg(not(target_os = "linux"))]
+    pub fn armed_count(&self) -> usize {
+        0
+    }
+
+    /// Reaps any ready CQEs without blocking and returns `true` when at least
+    /// one [`RecvCompletion`] is buffered for [`Self::poll_completions`].
+    #[cfg(target_os = "linux")]
+    pub fn has_pending_completions(&mut self) -> bool {
+        self.reap_cqes();
+        !self.pending_events.is_empty()
+    }
+
+    /// Returns `true` when at least one completion is buffered (`false` on
+    /// non-Linux targets).
+    #[cfg(not(target_os = "linux"))]
+    pub fn has_pending_completions(&mut self) -> bool {
+        false
+    }
+
     /// Arms a multishot receive (`IORING_OP_RECV` with `IORING_RECV_MULTISHOT`
     /// and `IOSQE_BUFFER_SELECT`) for socket descriptor `fd` tagged with
     /// `conn_tag`.
@@ -996,6 +1052,85 @@ impl UringRecvRing {
     /// Requests cancellation of an armed multishot receive (unsupported on non-Linux).
     #[cfg(not(target_os = "linux"))]
     pub fn cancel_recv(&mut self, _conn_tag: u64) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "io_uring provided-buffer multishot receive requires Linux",
+        ))
+    }
+
+    /// Cancels an armed multishot receive for `conn_tag` and waits (up to 1s)
+    /// until its final (`!more`) completion has been reaped, discarding any
+    /// completions for `conn_tag` while preserving completions for all other
+    /// connections so the caller may safely close `conn_tag`'s socket fd.
+    #[cfg(target_os = "linux")]
+    pub fn cancel_and_drain_conn(&mut self, conn_tag: u64) -> io::Result<()> {
+        if conn_tag & INTERNAL_TAG_BIT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "conn_tag must not set INTERNAL_TAG_BIT",
+            ));
+        }
+        let drain_matching = |pending: &mut VecDeque<RecvCompletion>| -> bool {
+            let mut saw_end = false;
+            let mut kept = VecDeque::with_capacity(pending.len());
+            while let Some(ev) = pending.pop_front() {
+                let (tag, more) = match &ev {
+                    RecvCompletion::Data { conn_tag, more, .. }
+                    | RecvCompletion::Eof { conn_tag, more }
+                    | RecvCompletion::NoBuffers { conn_tag, more }
+                    | RecvCompletion::Error { conn_tag, more, .. } => (*conn_tag, *more),
+                };
+                if tag == conn_tag {
+                    if !more {
+                        saw_end = true;
+                    }
+                    drop(ev);
+                } else {
+                    kept.push_back(ev);
+                }
+            }
+            *pending = kept;
+            saw_end
+        };
+
+        self.reap_cqes();
+        if drain_matching(&mut self.pending_events) || self.armed == 0 {
+            let _ = self.replenish();
+            return Ok(());
+        }
+        self.cancel_recv(conn_tag)?;
+        let deadline = Instant::now() + DRAIN_BOUND;
+        loop {
+            self.reap_cqes();
+            if drain_matching(&mut self.pending_events) || self.armed == 0 {
+                let _ = self.replenish();
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                let _ = self.replenish();
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out waiting for cancelled multishot receive completion",
+                ));
+            }
+            let tick = types::Timespec::from((deadline - now).min(DRAIN_TICK));
+            let args = types::SubmitArgs::new().timespec(&tick);
+            match self.ring.submitter().submit_with_args(1, &args) {
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::ETIME | libc::EINTR | libc::EAGAIN | libc::EBUSY)
+                    ) => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Cancels and drains an armed multishot receive (unsupported on non-Linux).
+    #[cfg(not(target_os = "linux"))]
+    pub fn cancel_and_drain_conn(&mut self, _conn_tag: u64) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "io_uring provided-buffer multishot receive requires Linux",
@@ -1110,8 +1245,21 @@ impl UringRecvRing {
     /// Replenishes any dropped leases and collects completed multishot receive
     /// events. When `wait` is `true` and no events are buffered yet, blocks
     /// until at least one completion arrives.
-    #[cfg(target_os = "linux")]
     pub fn poll_completions(&mut self, wait: bool) -> io::Result<Vec<RecvCompletion>> {
+        let mut out = Vec::new();
+        let _ = self.poll_completions_into(wait, &mut out)?;
+        Ok(out)
+    }
+
+    /// Replenishes any dropped leases and appends completed multishot receive
+    /// events into caller-owned `out` without allocating a fresh vector each
+    /// turn. Returns the number of events appended.
+    #[cfg(target_os = "linux")]
+    pub fn poll_completions_into(
+        &mut self,
+        wait: bool,
+        out: &mut Vec<RecvCompletion>,
+    ) -> io::Result<usize> {
         let _ = self.replenish()?;
         self.reap_cqes();
         if wait {
@@ -1120,12 +1268,19 @@ impl UringRecvRing {
                 self.reap_cqes();
             }
         }
-        Ok(self.pending_events.drain(..).collect())
+        let n = self.pending_events.len();
+        out.extend(self.pending_events.drain(..));
+        Ok(n)
     }
 
-    /// Collects completed multishot receive events (unsupported on non-Linux).
+    /// Appends completed multishot receive events into `out` (unsupported on
+    /// non-Linux).
     #[cfg(not(target_os = "linux"))]
-    pub fn poll_completions(&mut self, _wait: bool) -> io::Result<Vec<RecvCompletion>> {
+    pub fn poll_completions_into(
+        &mut self,
+        _wait: bool,
+        _out: &mut Vec<RecvCompletion>,
+    ) -> io::Result<usize> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "io_uring provided-buffer multishot receive requires Linux",

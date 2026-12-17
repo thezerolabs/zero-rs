@@ -9,13 +9,13 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Metric | Count |
 |---|---:|
 | Published crates | 32 |
-| Externally visible public items | 3092 |
-| Public `enum` types | 379 |
-| Public `struct` types with public fields | 641 |
-| Decisions — `non_exhaustive` (enums & public-field structs) | 184 |
+| Externally visible public items | 3110 |
+| Public `enum` types | 380 |
+| Public `struct` types with public fields | 643 |
+| Decisions — `non_exhaustive` (enums & public-field structs) | 187 |
 | Decisions — `private-constructor` (public-field structs) | 6 |
 | Decisions — `frozen` (enums & public-field structs) | 830 |
-| Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 447 |
+| Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 450 |
 
 ## Stability Rules
 
@@ -988,7 +988,7 @@ Source root: `protocols/http/src/lib.rs` (25 public items).
 
 ## `zero-rs-io`
 
-Source root: `crates/io/src/lib.rs` (334 public items).
+Source root: `crates/io/src/lib.rs` (349 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -1025,14 +1025,24 @@ Source root: `crates/io/src/lib.rs` (334 public items).
 | `ktls::DEFAULT_TLS_SLAB_BUF_CAP` | const | — | constant |
 | `ktls::DEFAULT_TLS_SLAB_MAX_POOLED` | const | — | constant |
 | `ktls::DEFAULT_TLS_SLAB_MAX_RETAINED_CAP` | const | — | constant |
+| `ktls::KtlsAes128GcmKeys` | struct | opaque | opaque struct (private fields) |
 | `ktls::KtlsAes256GcmKeys` | struct | opaque | opaque struct (private fields) |
+| `ktls::KtlsChaCha20Poly1305Keys` | struct | opaque | opaque struct (private fields) |
 | `ktls::KtlsProbeResult` | struct | frozen | fixed value struct (5 pub fields) |
+| `ktls::KtlsTrafficKeys` | enum | non_exhaustive | `#[non_exhaustive]` enum (3 variants) |
 | `ktls::KtlsVersion` | enum | frozen | fixed enum (2 variants) |
 | `ktls::MIN_KTLS_KERNEL_VERSION` | const | — | constant |
 | `ktls::TLS_1_2_VERSION` | const | — | constant |
 | `ktls::TLS_1_3_VERSION` | const | — | constant |
+| `ktls::TLS_CIPHER_AES_GCM_128` | const | — | constant |
 | `ktls::TLS_CIPHER_AES_GCM_256` | const | — | constant |
+| `ktls::TLS_CIPHER_CHACHA20_POLY1305` | const | — | constant |
+| `ktls::TLS_GET_RECORD_TYPE` | const | — | constant |
+| `ktls::TLS_RECORD_TYPE_ALERT` | const | — | constant |
+| `ktls::TLS_RECORD_TYPE_APPLICATION_DATA` | const | — | constant |
+| `ktls::TLS_RECORD_TYPE_HANDSHAKE` | const | — | constant |
 | `ktls::TLS_RX` | const | — | constant |
+| `ktls::TLS_SET_RECORD_TYPE` | const | — | constant |
 | `ktls::TLS_TX` | const | — | constant |
 | `ktls::TlsBufGuard` | struct | opaque | opaque struct (private fields) |
 | `ktls::TlsBufferSlab` | struct | opaque | opaque struct (private fields) |
@@ -1042,10 +1052,14 @@ Source root: `crates/io/src/lib.rs` (334 public items).
 | `ktls::checkout_thread_tls_buf` | fn | — | function |
 | `ktls::decide_ktls_probe` | fn | — | function |
 | `ktls::drain_thread_tls_slab` | fn | — | function |
+| `ktls::install_ktls` | fn | — | function |
 | `ktls::install_ktls_aes256_gcm` | fn | — | function |
+| `ktls::is_ktls_control_record_error` | fn | — | function |
 | `ktls::parse_linux_kernel_version` | fn | — | function |
 | `ktls::probe_ktls_support` | fn | — | function |
 | `ktls::proc_modules_has_tls` | fn | — | function |
+| `ktls::recv_ktls_control_record` | fn | — | function |
+| `ktls::send_ktls_close_notify` | fn | — | function |
 | `ktls::thread_tls_slab_stats` | fn | — | function |
 | `mem::CAP_IPC_LOCK` | const | — | constant |
 | `mem::HUGE_PAGE` | const | — | constant |
@@ -1326,6 +1340,7 @@ Source root: `crates/io/src/lib.rs` (334 public items).
 | `uring_buf_ring::ProvidedBufPoolStats` | struct | frozen | stats/report struct (11 pub fields); read via field access |
 | `uring_buf_ring::RecvCompletion` | enum | frozen | fixed enum (4 variants) |
 | `uring_buf_ring::UringRecvRing` | struct | opaque | opaque struct (private fields) |
+| `uring_buf_ring::is_uring_canceled_error` | fn | — | function |
 | `uring_buf_ring::probe_multishot_recv_support` | fn | — | function |
 
 ## `zero-rs-jmap`
@@ -1877,7 +1892,7 @@ Source root: `ext/seal/src/lib.rs` (87 public items).
 
 ## `zero-rs-server`
 
-Source root: `crates/server/src/lib.rs` (29 public items).
+Source root: `crates/server/src/lib.rs` (30 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -1886,6 +1901,7 @@ Source root: `crates/server/src/lib.rs` (29 public items).
 | `ChangeError` | enum | non_exhaustive | `#[non_exhaustive]` enum (5 variants) |
 | `EdgeFailure` | enum | frozen | fixed enum (2 variants) |
 | `EdgeIngressShedder` | struct | opaque | opaque struct (private fields) |
+| `EdgeIoOffloadStats` | struct | non_exhaustive | `#[non_exhaustive]` struct (7 pub fields) |
 | `EdgeStats` | struct | frozen | stats/report struct (14 pub fields); read via field access |
 | `Listener` | struct | frozen | fixed value struct (2 pub fields) |
 | `OVERLOADED_DETAIL` | const | — | constant |
@@ -2904,7 +2920,7 @@ Source root: `crates/testkit/src/lib.rs` (47 public items).
 
 ## `zero-rs-transport`
 
-Source root: `crates/transport/src/lib.rs` (58 public items).
+Source root: `crates/transport/src/lib.rs` (60 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -2912,7 +2928,7 @@ Source root: `crates/transport/src/lib.rs` (58 public items).
 | `BLOCK_SIZE` | const | — | constant |
 | `BlockId` | struct | opaque | opaque struct (private fields) |
 | `BlockPool` | struct | opaque | opaque struct (private fields) |
-| `ByteLink` | trait | — | trait (9 required, 20 default) |
+| `ByteLink` | trait | — | trait (9 required, 26 default) |
 | `CertTable` | struct | opaque | opaque struct (private fields) |
 | `ClientAuth` | enum | frozen | fixed enum (2 variants) |
 | `ClientCerts` | struct | opaque | opaque struct (private fields) |
@@ -2921,6 +2937,8 @@ Source root: `crates/transport/src/lib.rs` (58 public items).
 | `DEFAULT_CLIENT_SESSION_CACHE_SIZE` | const | — | constant |
 | `DEFAULT_SESSION_CACHE_SIZE` | const | — | constant |
 | `DEFAULT_TICKET_LIFETIME_SECS` | const | — | constant |
+| `KtlsExtracted` | struct | non_exhaustive | `#[non_exhaustive]` struct (3 pub fields) |
+| `KtlsLink` | struct | opaque | opaque struct (private fields) |
 | `LONGEST_DATAGRAM` | const | — | constant |
 | `LinkLimits` | struct | frozen | config/options struct (2 pub fields); construct via `Default`/`new` |
 | `MAX_BLOCKS` | const | — | constant |

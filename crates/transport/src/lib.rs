@@ -77,9 +77,9 @@ pub use tcp::TcpLink;
 pub use tls::{
     Aes256GcmTicketer, CertTable, ClientAuth, ClientCerts, ClientIdentity, Crls,
     DEFAULT_CLIENT_SESSION_CACHE_SIZE, DEFAULT_SESSION_CACHE_SIZE, DEFAULT_TICKET_LIFETIME_SECS,
-    MAX_SESSION_CACHE_SIZE, ServerCerts, ServerRoots, TlsClientLink, TlsLink, TlsProfile,
-    TlsSessionResumptionConfig, certificate_dns_names, check_crls, classical_crypto_provider,
-    client_config, client_config_with_resumption, client_session_cache,
+    KtlsExtracted, KtlsLink, MAX_SESSION_CACHE_SIZE, ServerCerts, ServerRoots, TlsClientLink,
+    TlsLink, TlsProfile, TlsSessionResumptionConfig, certificate_dns_names, check_crls,
+    classical_crypto_provider, client_config, client_config_with_resumption, client_session_cache,
     fast_resumption_client_config, insecure_client_config, mutual_client_config,
     mutual_client_config_from, mutual_server_config, mutual_verifiers, pq_crypto_provider,
     server_config, server_config_from, server_config_from_with_resumption,

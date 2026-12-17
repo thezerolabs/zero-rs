@@ -474,6 +474,13 @@ load `8.49 → 25.81`, range `6.36–27.91`).
 | `Engine` `1,000,000` keys (CI, `crates/engine/tests/ttl_idem.rs`) | `Engine` + `DiskStore` spillover (`ram_cap = 2,048`, `4 MiB` CountingBloom, `8 MiB` `table_bytes`, `4 MiB` `BlockCache`, `idem_entries = 64`) | `997,952` spilled across `95` `.run` files (`877.70 MiB` on disk, `17.50 s`) | `~4.2 MiB` | CountingBloom + `DiskStore` filter fast path | `~5.8 MiB` -> `72.34 MiB` (`200k`) -> **`102.33 MiB`** (`1M`) | **`105.41 MiB`** (`12.0%` of on-disk) |
 | `Engine` `10,000,000` keys (`#[ignore]`, `--release`, `crates/engine/tests/ttl_idem.rs`) | `Engine` + `DiskStore` spillover (`ram_cap = 4,096`, `64 MiB` CountingBloom, `16 MiB` `table_bytes`, `16 MiB` `BlockCache`, `idem_entries = 64`) | `9,995,904` spilled across `733` `.run` files (`13,813.27 MiB` = `13.49 GiB` on disk, `411.08 s`) | `~64.5 MiB` | CountingBloom + `DiskStore` filter fast path | `~5.8 MiB` -> `240.32 MiB` (`2M`) -> **`515.85 MiB`** (`10M`) | **`535.00 MiB`** (`~54 B/key`, `< 3.9%` of on-disk) |
 
+**Idle Linux `kTLS` + `io_uring` `UringRecvRing` TLS 1.3 (`X25519MLKEM768`) + WebSocket server per-connection memory across `1,000` live connections (`crates/server/tests/ktls_uring_ws.rs`, external helper client process so server heap and `/proc/self/status` `VmRSS` measure server memory alone, Linux `6.8.0-151-generic` on the 12-vCPU KVM host, D-041-P2B5-15):**
+
+| profile | `ktls_active` / `uring_armed` / `tls_slab_pooled` | server heap delta (`1,000` conns) | server heap / conn | server `VmRSS` delta (`1,000` conns) | server `VmRSS` / conn | target (`< 4–8 KiB/conn`) |
+|---|---|---|---|---|---|---|
+| `--release` (`opt-level = 3`, thin LTO) | `1,000` / `1,000` / `0` (`128 × 4 KiB` shared `ProvidedBufPool`) | `2,922,944 B` (`31,077,022 -> 33,999,966 B`) | **`2,922 B`** (`2.85 KiB`) | `3,188 KiB` (`43,264 -> 46,452 KiB`) | **`3,264 B`** (`3.19 KiB`) | **met** (`< 4 KiB`) |
+| `test` (`opt-level = 1`, debug) | `1,000` / `1,000` / `0` (`128 × 4 KiB` shared `ProvidedBufPool`) | `2,931,104 B` (`31,077,236 -> 34,008,340 B`) | **`2,931 B`** (`2.86 KiB`) | `3,196 KiB` (`50,696 -> 53,892 KiB`) | **`3,272 B`** (`3.20 KiB`) | **met** (`< 4 KiB`) |
+
 **Single-host fleet smoke (`node --placement ring:3` + `drive`, in memory, NO SCALE CLAIM):**
 
 Running 3, 6, and 9 nodes plus `drive` simultaneously on one 12-vCPU shared KVM
