@@ -7,8 +7,10 @@
 #   readme  scripts/readme-check.py: README.md names the workspace's release, and its links work
 #           on crates.io, which shows it as the zero-rs crate's README
 #   api     docs/API.md covers every published public item and CHANGELOG.md lists every break
-#   clippy  no lint, in any target, with every feature
-#   test    the tests of the whole workspace, with every feature
+#   clippy  no lint, in any target, with every feature, and for zero-rs-runtime and zero-rs-server
+#           with their default features too
+#   test    the tests of the whole workspace, with every feature, then those of zero-rs-runtime and
+#           zero-rs-server with their default features
 #   doc     the documentation builds with no warning
 #   fuzz    scripts/fuzz.sh check: the fuzz workspace's lints and tests, and every seed run once
 #   msrv    the tests of the whole workspace, with every feature, under the toolchain that is the
@@ -17,6 +19,8 @@
 #           the tests again.
 #   deny    cargo deny check with deny.toml, for the workspace and for the fuzz workspace: the
 #           advisories, the yanked versions, the licences, the banned crates and the sources
+#   loom    the loom models of zero-rs-base, zero-rs-state and zero-rs-runtime compile (the
+#           nightly runs them)
 #
 #   scripts/gate.sh [<step>...]
 #       Runs the steps named. With none named, runs those of GATE_STEPS, or all of them in the
@@ -28,7 +32,9 @@
 # that says so and the last lines of the step's output: a test that hangs shows there.
 #
 # When every step has run the gate prints one line for each step with its exit code, a line
-# "gate: tests: binaries N passed M failed F ignored I" summed over the test step's log, and
+# "gate: tests: binaries N passed M failed F ignored I" summed over the test step's log, a line
+# "gate: tests: self-skipped K" counting the tests that passed after printing that they skipped
+# themselves (no device, no io_uring, no /dev/shm), and
 # then "gate: passed" or "gate: FAILED:" with the names of the steps that failed. The exit is 0
 # only when all steps passed.
 #
@@ -57,7 +63,7 @@
 set -u
 root="$(cd "$(dirname "$0")/.." && pwd)"
 logs="${GATE_LOGS:-$root/target/gate}"
-steps="lock fmt readme api clippy test doc fuzz msrv deny"
+steps="lock fmt readme api clippy test doc fuzz msrv deny loom"
 limit="${GATE_TEST_LIMIT:-2700}"
 
 # raise_open_files: on Linux, raise the soft open-files limit to at least 524288 when the hard
@@ -131,7 +137,10 @@ step_api() {
 }
 
 step_clippy() {
-  cargo clippy --workspace --all-targets --all-features -- -D warnings
+  cargo clippy --workspace --all-targets --all-features -- -D warnings &&
+    # The crates with code under cfg(not(feature = ...)) are linted as built by default too, so
+    # the request path an application gets without features is linted (issue #191).
+    cargo clippy -p zero-rs-runtime -p zero-rs-server --all-targets -- -D warnings
 }
 
 # run_tests [env-args...]: runs the workspace test suite using cargo-nextest when installed
@@ -141,7 +150,7 @@ run_tests() {
   if [ "${GATE_USE_CARGO_TEST:-0}" != 1 ] && command -v cargo-nextest > /dev/null 2>&1; then
     _rt_rc=0
     limited "$@" cargo nextest run --workspace --all-features --no-fail-fast --color=never \
-      --status-level=fail --final-status-level=slow || _rt_rc=$?
+      --status-level=fail --final-status-level=slow --success-output=final || _rt_rc=$?
     limited "$@" cargo test --workspace --all-features --doc --no-fail-fast || _rt_rc=$?
     return "$_rt_rc"
   fi
@@ -149,7 +158,26 @@ run_tests() {
 }
 
 step_test() {
-  run_tests env
+  _st_rc=0
+  run_tests env || _st_rc=$?
+  # The default build of the crates with code under cfg(not(feature = ...)) is tested too: it is
+  # the request path an application gets without features (issue #191).
+  if [ "${GATE_USE_CARGO_TEST:-0}" != 1 ] && command -v cargo-nextest > /dev/null 2>&1; then
+    limited cargo nextest run -p zero-rs-runtime -p zero-rs-server --no-fail-fast --color=never \
+      --status-level=fail --final-status-level=slow --success-output=final || _st_rc=$?
+  else
+    limited cargo test -p zero-rs-runtime -p zero-rs-server --no-fail-fast || _st_rc=$?
+  fi
+  return "$_st_rc"
+}
+
+# step_loom: the loom models of zero-rs-base, zero-rs-state and zero-rs-runtime still compile.
+# The nightly runs them (scripts/nightly.sh loom, loom-state, loom-runtime); this step only builds
+# them, into a directory of their own, so that a model that stops compiling fails the commit that
+# broke it (issue #221).
+step_loom() {
+  RUSTFLAGS="--cfg loom" cargo test -p zero-rs-base -p zero-rs-state -p zero-rs-runtime --lib \
+    --release --no-run --target-dir target/loom
 }
 
 step_doc() {
@@ -288,6 +316,13 @@ tests() {
   ' "$1"
 }
 
+# self_skipped <log>: how many tests that passed said they skipped themselves (a test that finds no
+# device, no io_uring or no /dev/shm prints a line starting "skipped" and passes), so that a run
+# where they did not run is told apart from one where they ran (issue #191).
+self_skipped() {
+  printf 'gate: tests: self-skipped %d\n' "$(grep -cE '^[[:space:]]*skipped( [^:]*)?: ' "$1" || true)"
+}
+
 [ "$#" -gt 0 ] || set -- ${GATE_STEPS:-$steps}
 for step in "$@"; do
   case " $steps " in
@@ -308,7 +343,8 @@ for step in "$@"; do
   run "$step"
   report="$report gate: summary: $step exit $code
 "
-  [ "$step" = test ] && tests "$logs/test.log" > "$logs/test.counts"
+  [ "$step" = test ] && tests "$logs/test.log" > "$logs/test.counts" &&
+    self_skipped "$logs/test.log" >> "$logs/test.counts"
 done
 [ -s "$logs/test.counts" ] && cat "$logs/test.counts"
 printf '%s' "$report" | sed 's/^ //'

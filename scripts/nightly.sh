@@ -23,6 +23,18 @@
 #                           settings, of which the gate runs 30 (default 300, all there are)
 #   NIGHTLY_HOPS_REQUESTS   the requests of the count of a group client's hops, of which the gate
 #                           sends 200 (default 1000)
+#   NIGHTLY_FAULT_SEEDS     the seeds of each every-fault, writes-in-flight and failing-calls test
+#                           (default 2000); the first NIGHTLY_FAULT_SEEDS x the day of the year
+#                           are skipped (ZR_SIM_SKIP), so each night runs seeds of its own
+#                           (issue #230)
+#
+# The membership step runs the chaos plans with online membership changes at
+# NIGHTLY_CLUSTER_SEEDS each (issue #229). The segments step runs the group plans on
+# segment-backed replica logs with production's defaults, four reused segments and grouped
+# appends (ZR_SIM_SEG_REUSE, ZR_SIM_SEG_GROUP; issue #223). The damage step runs the group chaos
+# plans with damaged disks, damaged snapshots and reconfiguration at NIGHTLY_CLUSTER_SEEDS (issue
+# #227). The loom-state and loom-runtime steps run the models of zero-rs-state and
+# zero-rs-runtime as loom runs zero-rs-base's (issue #221).
 #
 # The dview and hops steps are the full sets of two tests whose gate runs a part. They keep the
 # debug assertions and overflow checks of the gate's build. dview builds the workspace's crates at
@@ -53,15 +65,24 @@ cluster_seeds="${NIGHTLY_CLUSTER_SEEDS:-240}"
 loom_bound="${NIGHTLY_LOOM_BOUND:-3}"
 dview_seeds="${NIGHTLY_DVIEW_SEEDS:-300}"
 hops_requests="${NIGHTLY_HOPS_REQUESTS:-1000}"
+fault_seeds="${NIGHTLY_FAULT_SEEDS:-2000}"
+day_of_year="$(date -u +%j | sed 's/^0*//')"
+fault_skip=$((${day_of_year:-0} * fault_seeds))
 
 steps() {
   cat << 'EOF'
 miri     scripts/miri.sh
 loom     RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS="$loom_bound" cargo test -p zero-rs-base --lib --release --target-dir target/loom -- model::
+loom-state  RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS="$loom_bound" cargo test -p zero-rs-state --lib --release --target-dir target/loom -- model::
+loom-runtime  RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS="$loom_bound" cargo test -p zero-rs-runtime --lib --release --target-dir target/loom -- model::
 fuzz     FUZZ_JOBS="$fuzz_jobs" scripts/fuzz.sh run all "$fuzz_seconds"
 soak     ZR_SIM_SEEDS="$soak_seeds" ZR_SIM_STEPS="$soak_steps" cargo test -p zero-rs-sim --release --test soak -- --nocapture
 cluster  ZR_SIM_SEEDS="$cluster_seeds" cargo test -p zero-rs-sim --release --test cluster -- --nocapture
 served   ZR_SIM_SEEDS="$cluster_seeds" cargo test -p zero-rs-sim --release --test served -- --nocapture
+membership  ZR_SIM_SEEDS="$cluster_seeds" cargo test -p zero-rs-sim --release --test cluster_membership -- --nocapture
+segments ZR_SIM_SEEDS="$cluster_seeds" ZR_SIM_SEG_REUSE=4 ZR_SIM_SEG_GROUP=1 cargo test -p zero-rs-sim --release --test cluster_membership --test cluster -- --nocapture segments
+faults   ZR_SIM_SEEDS="$fault_seeds" ZR_SIM_SKIP="$fault_skip" cargo test -p zero-rs-sim --release --test every_fault --test writes_in_flight --test failing_calls -- --nocapture
+damage   ZR_SIM_SEEDS="$cluster_seeds" cargo test -p zero-rs-sim --release --test cluster_transfer_and_damage -- --nocapture
 dview    ZR_SIM_SEEDS="$dview_seeds" CARGO_PROFILE_TEST_OPT_LEVEL=1 cargo test -p zero-rs-store --test dview_faults
 hops     ZR_GROUP_HOPS_REQUESTS="$hops_requests" cargo test -p zero-rs-server --test group_hops -- --nocapture
 conformance  scripts/conformance/run.sh selftest && scripts/conformance/run.sh

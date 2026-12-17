@@ -6,7 +6,8 @@
 //! engine goes on or stops, and what it acknowledged is there after any
 //! crash.
 //!
-//! `ZR_SIM_SEED` runs one seed alone.
+//! `ZR_SIM_SEED` runs one seed alone, and `ZR_SIM_SEEDS` sets how many seeds the
+//! chance test runs (the nightly runs thousands; issue #230).
 
 mod common;
 
@@ -106,7 +107,7 @@ fn recovered(world: &mut World<Ledger>, load: &mut Load, crash: bool) {
 
 #[test]
 fn calls_that_fail_by_chance_and_disks_that_fill_up_break_no_rule() {
-    let all = seeds(12_000, SEEDS);
+    let all = soak_seeds(12_000, SEEDS);
     let count = all.len() as u64;
     let runs = each(all, |seed| {
         // The world starts on a sound disk. The faults begin with the load.
