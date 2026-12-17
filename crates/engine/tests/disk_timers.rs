@@ -279,16 +279,18 @@ impl App for TimerStormApp {
     }
 }
 
+type ReplicaStream = Arc<Mutex<VecDeque<(Lsn, Vec<u8>)>>>;
+
 /// Streaming WAL log that forwards every appended `(Lsn, Vec<u8>)` record to a
 /// replica queue without retaining historical records in memory.
 struct StreamingReplicationLog {
     last: u64,
     flying: Option<u64>,
-    replica_stream: Arc<Mutex<VecDeque<(Lsn, Vec<u8>)>>>,
+    replica_stream: ReplicaStream,
 }
 
 impl StreamingReplicationLog {
-    fn new(replica_stream: Arc<Mutex<VecDeque<(Lsn, Vec<u8>)>>>) -> Self {
+    fn new(replica_stream: ReplicaStream) -> Self {
         Self {
             last: 0,
             flying: None,
@@ -445,12 +447,14 @@ fn engine_schedules_500k_timers_with_bounded_ram_and_fires_all_once_on_primary_a
     let replica_stream = Arc::new(Mutex::new(VecDeque::new()));
     let log = Box::new(StreamingReplicationLog::new(Arc::clone(&replica_stream)));
 
-    let mut cfg = EngineConfig::default();
-    cfg.partition = 0;
-    cfg.max_timers = TOTAL_TIMERS as usize;
-    cfg.timer_burst = 1_024;
-    cfg.idem_entries = 1_024;
-    cfg.idem_bytes = 256 * 1024;
+    let cfg = EngineConfig {
+        partition: 0,
+        max_timers: TOTAL_TIMERS as usize,
+        timer_burst: 1_024,
+        idem_entries: 1_024,
+        idem_bytes: 256 * 1024,
+        ..EngineConfig::default()
+    };
 
     let primary_core = Core::new(Arc::clone(&app), 0, cfg.idem_entries, cfg.idem_bytes)
         .with_disk_timer_wheel(primary_store, wheel_cfg);
@@ -459,8 +463,7 @@ fn engine_schedules_500k_timers_with_bounded_ram_and_fires_all_once_on_primary_a
     let mut replica = Core::new(Arc::clone(&app), 0, 1_024, 256 * 1024)
         .with_disk_timer_wheel(replica_store, wheel_cfg);
 
-    let drain_to_replica = |stream: &Arc<Mutex<VecDeque<(Lsn, Vec<u8>)>>>,
-                            replica: &mut Core<TimerStormApp>| {
+    let drain_to_replica = |stream: &ReplicaStream, replica: &mut Core<TimerStormApp>| {
         let mut q = stream.lock().unwrap_or_else(PoisonError::into_inner);
         while let Some((lsn, bytes)) = q.pop_front() {
             replica
@@ -599,8 +602,10 @@ fn disk_timer_wheel_engine_preserves_sub_ms_order_cancel_and_streaming_snapshot_
     let replica_stream = Arc::new(Mutex::new(VecDeque::new()));
     let log = Box::new(StreamingReplicationLog::new(Arc::clone(&replica_stream)));
 
-    let mut cfg = EngineConfig::default();
-    cfg.max_timers = 4_096;
+    let cfg = EngineConfig {
+        max_timers: 4_096,
+        ..EngineConfig::default()
+    };
     let primary_core = Core::new(Arc::clone(&app), 0, cfg.idem_entries, cfg.idem_bytes)
         .with_disk_timer_wheel(open_timer_disk_store(&root, "snap-p"), wheel_cfg);
     let mut engine: Engine<TimerStormApp, u64> =

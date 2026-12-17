@@ -731,3 +731,832 @@ fn withholding_one_of_ten_scopes_isolates_fault_while_nine_scopes_run_at_full_th
     assert_eq!(retry_batch.compacted.len(), 1);
     assert_eq!(retry_batch.compacted[0].1.output_key_gen, 2);
 }
+
+mod runtime_sim {
+    use std::sync::{Arc, RwLock};
+    use std::time::{Duration, Instant};
+
+    use zr_base::{Entropy, KeyScopeId, NamespaceId, SimRng};
+    use zr_core::{
+        App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, Lsn, PartitionId, QueryCtx,
+        ReadSet, SnapshotCtx, TableId, TableSpec,
+    };
+    use zr_engine::Outcome;
+    use zr_io::{Faults, SimClock, SimDisk};
+    use zr_runtime::{DirStorage, Runtime};
+    use zr_seal::{
+        ALG_AES_256_GCM, DURABLE_SALT_FILE, DirSaltStore, MULTI_SCOPE_KEY_LEN, MultiScopeKeyRing,
+        MultiScopeReadError, MultiScopeSealed, SaltLookup, SaltResolver, SealOpenError,
+    };
+    use zr_state::DiskStoreConfig;
+    use zr_state::merge::DeviceMeasureMode;
+    use zr_state::sealed_block::{BlockScope, SetAside};
+
+    const APP_TABLE: TableId = TableId(1);
+    const WAIT: Duration = Duration::from_secs(10);
+
+    #[derive(Clone, Debug)]
+    enum SealedSimCmd {
+        Put {
+            record_id: u64,
+            key: Vec<u8>,
+            value: Vec<u8>,
+        },
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct SealedSimFact {
+        record_id: u64,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    }
+
+    #[derive(Clone, Debug)]
+    struct SealedSimQuery {
+        key: Vec<u8>,
+    }
+
+    #[derive(Clone)]
+    struct RawTableApp {
+        tables: Arc<[TableSpec]>,
+        keys: Arc<RwLock<MultiScopeKeyRing<SimRng>>>,
+        salts: Arc<DirSaltStore>,
+    }
+
+    impl App for RawTableApp {
+        type Command = SealedSimCmd;
+        type Query = SealedSimQuery;
+        type Fact = SealedSimFact;
+        type Reply = u64;
+        type Answer = Result<Option<Vec<u8>>, SealOpenError>;
+        type Rejection = String;
+        type State = u64;
+
+        fn tables(&self) -> &[TableSpec] {
+            &self.tables
+        }
+
+        fn init(&self, _partition: PartitionId) -> u64 {
+            0
+        }
+
+        fn prefetch(&self, cmd: &SealedSimCmd, _key: &[u8], reads: &mut ReadSet) {
+            match cmd {
+                SealedSimCmd::Put { key, .. } => reads.key(APP_TABLE, key),
+            }
+        }
+
+        fn prefetch_query(&self, query: &SealedSimQuery, _key: &[u8], reads: &mut ReadSet) {
+            reads.key(APP_TABLE, &query.key);
+        }
+
+        fn decide(
+            &self,
+            state: &u64,
+            command: &SealedSimCmd,
+            _ctx: &DecideCtx<'_>,
+            facts: &mut Vec<SealedSimFact>,
+        ) -> Result<u64, String> {
+            match command {
+                SealedSimCmd::Put {
+                    record_id,
+                    key,
+                    value,
+                } => {
+                    facts.push(SealedSimFact {
+                        record_id: *record_id,
+                        key: key.clone(),
+                        value: value.clone(),
+                    });
+                    Ok(state + 1)
+                }
+            }
+        }
+
+        fn apply(&self, state: &mut u64, fact: &SealedSimFact, ctx: &mut ApplyCtx<'_>) {
+            *state = state.saturating_add(1);
+            ctx.store.put(APP_TABLE, &fact.key, &fact.value);
+        }
+
+        fn query(
+            &self,
+            _state: &u64,
+            query: &SealedSimQuery,
+            ctx: &QueryCtx<'_>,
+        ) -> Result<Option<Vec<u8>>, SealOpenError> {
+            let Ok(opt) = ctx.store.get(APP_TABLE, &query.key) else {
+                return Ok(None);
+            };
+            let Some(raw) = opt else {
+                return Ok(None);
+            };
+            let aad = zr_state::disk::encode_key(APP_TABLE, &query.key);
+            let ring = self.keys.read().unwrap_or_else(|e| e.into_inner());
+            ring.open_record(None, &aad, raw, &*self.salts).map(Some)
+        }
+
+        fn encode_fact(&self, fact: &SealedSimFact, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+            out.extend_from_slice(&fact.record_id.to_le_bytes());
+            out.extend_from_slice(&(fact.key.len() as u32).to_le_bytes());
+            out.extend_from_slice(&fact.key);
+            out.extend_from_slice(&(fact.value.len() as u32).to_le_bytes());
+            out.extend_from_slice(&fact.value);
+        }
+
+        fn decode_fact(
+            &self,
+            bytes: &[u8],
+            _ctx: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<SealedSimFact>, CodecError> {
+            if bytes.len() < 16 {
+                return Err(CodecError::new("truncated fact header"));
+            }
+            let record_id = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+            let klen = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+            if bytes.len() < 16 + klen {
+                return Err(CodecError::new("truncated fact key"));
+            }
+            let key = bytes[12..12 + klen].to_vec();
+            let vlen = u32::from_le_bytes(bytes[12 + klen..16 + klen].try_into().unwrap()) as usize;
+            if bytes.len() != 16 + klen + vlen {
+                return Err(CodecError::new("fact length mismatch"));
+            }
+            let value = bytes[16 + klen..].to_vec();
+            Ok(DecodeOutcome::Value(SealedSimFact {
+                record_id,
+                key,
+                value,
+            }))
+        }
+
+        fn encode_reply(&self, reply: &u64, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+            out.extend_from_slice(&reply.to_le_bytes());
+        }
+
+        fn decode_reply(
+            &self,
+            bytes: &[u8],
+            _ctx: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<u64>, CodecError> {
+            let arr: [u8; 8] = bytes
+                .try_into()
+                .map_err(|_| CodecError::new("reply length"))?;
+            Ok(DecodeOutcome::Value(u64::from_le_bytes(arr)))
+        }
+
+        fn snapshot(&self, state: &u64, _ctx: SnapshotCtx, out: &mut Vec<u8>) -> bool {
+            out.extend_from_slice(&state.to_le_bytes());
+            true
+        }
+
+        fn restore(&self, bytes: &[u8], _ctx: SnapshotCtx) -> Result<u64, CodecError> {
+            let arr: [u8; 8] = bytes
+                .try_into()
+                .map_err(|_| CodecError::new("snapshot length"))?;
+            Ok(u64::from_le_bytes(arr))
+        }
+    }
+
+    fn routing_token(ns: NamespaceId, scope: KeyScopeId) -> Vec<u8> {
+        let mut out = Vec::with_capacity(32);
+        out.extend_from_slice(&ns.to_be_bytes());
+        out.extend_from_slice(&scope.to_be_bytes());
+        out
+    }
+
+    fn record_id_for_key(user_key: &[u8]) -> u64 {
+        // Deterministic stable 64-bit record id from the user key suffix.
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &b in user_key {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        if h == 0 { 1 } else { h }
+    }
+
+    fn build_sealed_app(
+        keys: Arc<RwLock<MultiScopeKeyRing<SimRng>>>,
+        salts: Arc<DirSaltStore>,
+        default_scope: BlockScope,
+    ) -> Arc<MultiScopeSealed<RawTableApp, DirSaltStore, SimRng>> {
+        let raw = RawTableApp {
+            tables: Arc::from([TableSpec::records(APP_TABLE, "app")]),
+            keys: Arc::clone(&keys),
+            salts: Arc::clone(&salts),
+        };
+        Arc::new(
+            MultiScopeSealed::new(raw, keys, salts, default_scope)
+                .with_table_record_fn(|_table, user_key, routing_scope| {
+                    (routing_scope, record_id_for_key(user_key))
+                })
+                .with_fact_record_id_fn(|fact: &SealedSimFact| fact.record_id)
+                .with_withheld_rejection_fn(|aside| format!("withheld: {aside:?}")),
+        )
+    }
+
+    fn disk_cfg() -> DiskStoreConfig {
+        let mut dcfg = DiskStoreConfig {
+            stated_device_rate: Some(500 << 20),
+            device_measure: DeviceMeasureMode::Never,
+            block_cache_bytes: Some(4 << 20),
+            cache_account_bytes: 8 << 20,
+            cache_shards: 4,
+            read_back_through_cache: true,
+            explicit_merge_threads: Some(2),
+            ..DiskStoreConfig::default()
+        };
+        dcfg.settings.block_size = 4096;
+        dcfg.settings.table_bytes = 2048;
+        dcfg.settings.snapshot_every = 20;
+        dcfg.settings.tier_ratio = 2;
+        dcfg
+    }
+
+    fn start_sealed_runtime(
+        disk: &SimDisk,
+        clock: &SimClock,
+        app: Arc<MultiScopeSealed<RawTableApp, DirSaltStore, SimRng>>,
+        block_scope: BlockScope,
+    ) -> Runtime<MultiScopeSealed<RawTableApp, DirSaltStore, SimRng>> {
+        let sealing = app.disk_sealing(block_scope);
+        let storage = DirStorage::new(disk.dir("rt"));
+        Runtime::builder(app)
+            .storage(storage)
+            .clock(Arc::new(clock.clone()))
+            .partitions(1)
+            .configure(|cfg| {
+                cfg.snapshot_every = 20;
+                cfg.snapshot_on_shutdown = false;
+                cfg.disk_state = Some(disk_cfg());
+                cfg.publish_gap = Duration::from_millis(1);
+                cfg.publish_floor = Duration::from_micros(200);
+                // Keep Engine's hot table cache tiny so cold keys also exercise DiskStore loads.
+                cfg.engine.state_table_bytes = 1024;
+            })
+            .disk_state_sealing(sealing)
+            .start()
+            .expect("start sealed disk_state Runtime")
+    }
+
+    #[derive(Default, Debug)]
+    struct DiskScanSummary {
+        run_files: usize,
+        intent_files: usize,
+        seal_files: usize,
+        wal_seg_files: usize,
+    }
+
+    fn scan_sim_disk_for_plaintext(disk: &SimDisk, forbidden: &[&[u8]]) -> DiskScanSummary {
+        let mut summary = DiskScanSummary::default();
+        for dir_path in [
+            "rt",
+            "rt/state-device",
+            "rt/p0000",
+            "rt/p0000/log",
+            "rt/p0000/snap",
+            "rt/p0000/state",
+            "rt/p0000/state/exports",
+            "salts",
+        ] {
+            let dir = disk.dir(dir_path);
+            let mut names = dir.list().expect("list SimDisk dir");
+            names.sort();
+            for name in names {
+                let full = format!("{dir_path}/{name}");
+                let Ok(file) = dir.open(&name) else {
+                    continue;
+                };
+                let len = usize::try_from(file.len().expect("file len")).expect("usize len");
+                let mut bytes = vec![0u8; len];
+                if len > 0 {
+                    let n = file.read_at(0, &mut bytes).expect("read raw file");
+                    bytes.truncate(n);
+                }
+                if name.ends_with(".run") {
+                    summary.run_files += 1;
+                } else if name.ends_with(".intent") {
+                    summary.intent_files += 1;
+                } else if name.ends_with(".seal") {
+                    summary.seal_files += 1;
+                } else if name.ends_with(".seg") {
+                    summary.wal_seg_files += 1;
+                }
+                for &needle in forbidden {
+                    assert!(
+                        !super::contains_subslice(&bytes, needle),
+                        "plaintext byte sequence {:?} leaked on SimDisk inside {full}",
+                        String::from_utf8_lossy(needle)
+                    );
+                }
+            }
+        }
+        summary
+    }
+
+    #[test]
+    fn runtime_disk_state_sealing_crash_restart_no_plaintext_withheld_and_record_erased() {
+        let master_rng = SimRng::new(0x0352_5EA1);
+        let key_rng = master_rng.fork();
+        let salt_rng = master_rng.fork();
+        let ring_rng = master_rng.fork();
+
+        let clock = SimClock::new(1_700_000_000_000_000_000);
+        let disk = SimDisk::new(0x0352_D15C, clock.clone());
+        disk.set_faults(Faults {
+            latency: (0, 0),
+            ..Faults::default()
+        });
+
+        let part_ns = NamespaceId::generate(&key_rng).unwrap();
+        let part_ks = KeyScopeId::generate(&key_rng).unwrap();
+        let part_block_scope = BlockScope::new(part_ns, part_ks);
+
+        let ns_a = NamespaceId::generate(&key_rng).unwrap();
+        let ks_a = KeyScopeId::generate(&key_rng).unwrap();
+        let ns_b = NamespaceId::generate(&key_rng).unwrap();
+        let ks_b = KeyScopeId::generate(&key_rng).unwrap();
+        let ns_c = NamespaceId::generate(&key_rng).unwrap();
+        let ks_c = KeyScopeId::generate(&key_rng).unwrap();
+
+        let part_k1 = key_rng.array::<MULTI_SCOPE_KEY_LEN>().unwrap();
+        let a_k1 = key_rng.array::<MULTI_SCOPE_KEY_LEN>().unwrap();
+        let a_k2 = key_rng.array::<MULTI_SCOPE_KEY_LEN>().unwrap();
+        let b_k1 = key_rng.array::<MULTI_SCOPE_KEY_LEN>().unwrap();
+        let c_k1 = key_rng.array::<MULTI_SCOPE_KEY_LEN>().unwrap();
+
+        let make_ring = |withhold_c: bool, rotated_a: bool| {
+            let mut ring = MultiScopeKeyRing::with_entropy(ring_rng.fork());
+            ring.insert_aes256_key(part_ns, part_ks, 1, &part_k1)
+                .unwrap();
+            ring.insert_aes256_key(ns_a, ks_a, 1, &a_k1).unwrap();
+            if rotated_a {
+                ring.rotate_key(ns_a, ks_a, ALG_AES_256_GCM, &a_k2).unwrap();
+                ring.raise_floor(ns_a, ks_a, 2).unwrap();
+            }
+            ring.insert_aes256_key(ns_b, ks_b, 1, &b_k1).unwrap();
+            ring.insert_aes256_key(ns_c, ks_c, 1, &c_k1).unwrap();
+            if withhold_c {
+                ring.revoke_or_withhold(ns_c, ks_c);
+            }
+            Arc::new(RwLock::new(ring))
+        };
+
+        let salts = Arc::new(DirSaltStore::open(disk.dir("salts")).expect("open DirSaltStore"));
+        let keys = make_ring(false, false);
+        let app = build_sealed_app(Arc::clone(&keys), Arc::clone(&salts), part_block_scope);
+
+        let rt = start_sealed_runtime(&disk, &clock, Arc::clone(&app), part_block_scope);
+        let handle = rt.handle();
+
+        let route_a = routing_token(ns_a, ks_a);
+        let route_b = routing_token(ns_b, ks_b);
+        let route_c = routing_token(ns_c, ks_c);
+
+        // 1. Write records across all three scopes, forcing L0 run flushes and checkpoints.
+        let mut last_lsn = Lsn::ZERO;
+        for i in 0..24usize {
+            let k = format!("secret-table-key-alpha-{i:02}").into_bytes();
+            let v = format!("secret-table-val-alpha-{i:02}-{}", "A".repeat(96)).into_bytes();
+            let rec_id = record_id_for_key(&k);
+            salts.provision(ns_a, ks_a, rec_id, &salt_rng).unwrap();
+            match handle
+                .command(
+                    route_a.clone(),
+                    SealedSimCmd::Put {
+                        record_id: rec_id,
+                        key: k,
+                        value: v,
+                    },
+                )
+                .wait_timeout(WAIT)
+                .unwrap_or_else(|_| panic!("alpha command timeout"))
+            {
+                Outcome::Accepted { position, .. } => last_lsn = position.lsn,
+                other => panic!("unexpected alpha outcome: {other:?}"),
+            }
+        }
+
+        let mut erased_key_b = Vec::new();
+        let mut erased_rec_id_b = 0u64;
+        let mut erased_raw_salt = [0u8; 32];
+        for i in 0..8usize {
+            let k = format!("secret-table-key-bravo-{i:02}").into_bytes();
+            let v = format!("secret-table-val-bravo-{i:02}-{}", "B".repeat(96)).into_bytes();
+            let rec_id = record_id_for_key(&k);
+            salts.provision(ns_b, ks_b, rec_id, &salt_rng).unwrap();
+            if i == 0 {
+                erased_key_b = k.clone();
+                erased_rec_id_b = rec_id;
+                let SaltLookup::Present(raw) = salts.resolve_salt(ns_b, ks_b, rec_id) else {
+                    panic!("expected active provisioned salt");
+                };
+                erased_raw_salt = raw;
+            }
+            match handle
+                .command(
+                    route_b.clone(),
+                    SealedSimCmd::Put {
+                        record_id: rec_id,
+                        key: k,
+                        value: v,
+                    },
+                )
+                .wait_timeout(WAIT)
+                .unwrap_or_else(|_| panic!("bravo command timeout"))
+            {
+                Outcome::Accepted { position, .. } => last_lsn = position.lsn,
+                other => panic!("unexpected bravo outcome: {other:?}"),
+            }
+        }
+
+        for i in 0..4usize {
+            let k = format!("secret-table-key-charlie-{i:02}").into_bytes();
+            let v = format!("secret-table-val-charlie-{i:02}-{}", "C".repeat(80)).into_bytes();
+            let rec_id = record_id_for_key(&k);
+            salts.provision(ns_c, ks_c, rec_id, &salt_rng).unwrap();
+            match handle
+                .command(
+                    route_c.clone(),
+                    SealedSimCmd::Put {
+                        record_id: rec_id,
+                        key: k,
+                        value: v,
+                    },
+                )
+                .wait_timeout(WAIT)
+                .unwrap_or_else(|_| panic!("charlie command timeout"))
+            {
+                Outcome::Accepted { position, .. } => last_lsn = position.lsn,
+                other => panic!("unexpected charlie outcome: {other:?}"),
+            }
+        }
+
+        // Rotate alpha to key gen 2 + raise floor and write more alpha rows so compaction runs.
+        {
+            let mut ring = keys.write().unwrap_or_else(|e| e.into_inner());
+            let g2 = ring.rotate_key(ns_a, ks_a, ALG_AES_256_GCM, &a_k2).unwrap();
+            assert_eq!(g2, 2);
+            ring.raise_floor(ns_a, ks_a, 2).unwrap();
+        }
+        for i in 24..36usize {
+            let k = format!("secret-table-key-alpha-{i:02}").into_bytes();
+            let v = format!("secret-table-val-alpha-{i:02}-{}", "R".repeat(96)).into_bytes();
+            let rec_id = record_id_for_key(&k);
+            salts.provision(ns_a, ks_a, rec_id, &salt_rng).unwrap();
+            match handle
+                .command(
+                    route_a.clone(),
+                    SealedSimCmd::Put {
+                        record_id: rec_id,
+                        key: k,
+                        value: v,
+                    },
+                )
+                .wait_timeout(WAIT)
+                .unwrap_or_else(|_| panic!("alpha gen2 command timeout"))
+            {
+                Outcome::Accepted { position, .. } => last_lsn = position.lsn,
+                other => panic!("unexpected alpha gen2 outcome: {other:?}"),
+            }
+        }
+
+        // Wait until DiskStore standby catches up to `last_lsn` and seals at least one run/checkpoint.
+        let reader = handle.reader(0).expect("partition 0 reader");
+        let _ = reader
+            .wait(last_lsn, Duration::from_secs(5))
+            .expect("reader caught up to last_lsn");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if rt
+                .disk_store_health(0)
+                .is_some_and(|h| h.floor >= 16 && h.frozen_tables == 0 && h.runs_owed == 0)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let health = rt.disk_store_health(0).expect("disk store health");
+        assert!(
+            health.sealed_frontier >= 1 && health.floor >= 16,
+            "expected sealed checkpoint and runs on SimDisk, got {health:?}"
+        );
+
+        // Append one uncheckpointed charlie WAL record after the checkpoint so post-crash WAL
+        // replay also exercises withheld-scope isolation.
+        {
+            let k = b"secret-table-key-charlie-tail".to_vec();
+            let v = b"secret-table-val-charlie-tail".to_vec();
+            let rec_id = record_id_for_key(&k);
+            salts.provision(ns_c, ks_c, rec_id, &salt_rng).unwrap();
+            match handle
+                .command(
+                    route_c.clone(),
+                    SealedSimCmd::Put {
+                        record_id: rec_id,
+                        key: k,
+                        value: v,
+                    },
+                )
+                .wait_timeout(WAIT)
+                .unwrap_or_else(|_| panic!("charlie tail command"))
+            {
+                Outcome::Accepted { .. } => {}
+                other => panic!("unexpected charlie tail outcome: {other:?}"),
+            }
+        }
+
+        // 2. Wipe bravo record 0's sub_salt durably on SimDisk.
+        assert!(salts.erase(ns_b, ks_b, erased_rec_id_b).unwrap());
+        assert_eq!(
+            salts.resolve_salt(ns_b, ks_b, erased_rec_id_b),
+            SaltLookup::Erased
+        );
+        let raw_salt_file = disk
+            .read_file("salts", DURABLE_SALT_FILE)
+            .expect("salts.zrs exists on SimDisk");
+        assert!(
+            !super::contains_subslice(&raw_salt_file, &erased_raw_salt),
+            "wiped 32-byte sub_salt must not remain anywhere in salts.zrs"
+        );
+
+        // 3. Withhold charlie and verify only charlie's work is set aside while alpha & bravo
+        //    continue reading and writing normally.
+        {
+            let mut ring = keys.write().unwrap_or_else(|e| e.into_inner());
+            ring.revoke_or_withhold(ns_c, ks_c);
+        }
+        let withheld_key = b"secret-table-key-charlie-blocked".to_vec();
+        let withheld_rec = record_id_for_key(&withheld_key);
+        salts
+            .provision(ns_c, ks_c, withheld_rec, &salt_rng)
+            .unwrap();
+        let rejected = handle
+            .command(
+                route_c.clone(),
+                SealedSimCmd::Put {
+                    record_id: withheld_rec,
+                    key: withheld_key,
+                    value: b"secret-table-val-charlie-blocked".to_vec(),
+                },
+            )
+            .wait_timeout(WAIT)
+            .unwrap_or_else(|_| panic!("withheld command response"));
+        assert!(
+            matches!(rejected, Outcome::Rejected(_)),
+            "withheld scope command must be isolated, got {rejected:?}"
+        );
+        let asides = rt.disk_store_set_aside(0).expect("set aside list");
+        assert!(
+            asides.iter().all(|a| matches!(
+                a,
+                SetAside::Withheld {
+                    namespace_id,
+                    key_scope,
+                    ..
+                } if *namespace_id == ns_c && *key_scope == ks_c
+            )) && !asides.is_empty(),
+            "only withheld charlie scope should be set aside, got {asides:?}"
+        );
+
+        // Sibling alpha write still succeeds immediately while charlie is withheld.
+        let live_alpha_key = b"secret-table-key-alpha-live".to_vec();
+        let live_alpha_val = b"secret-table-val-alpha-live".to_vec();
+        let live_alpha_rec = record_id_for_key(&live_alpha_key);
+        salts
+            .provision(ns_a, ks_a, live_alpha_rec, &salt_rng)
+            .unwrap();
+        match handle
+            .command(
+                route_a.clone(),
+                SealedSimCmd::Put {
+                    record_id: live_alpha_rec,
+                    key: live_alpha_key.clone(),
+                    value: live_alpha_val.clone(),
+                },
+            )
+            .wait_timeout(WAIT)
+            .unwrap_or_else(|_| panic!("live alpha command"))
+        {
+            Outcome::Accepted { position, .. } => last_lsn = position.lsn,
+            other => panic!("expected live alpha Accepted, got {other:?}"),
+        }
+
+        // Wait for reader to catch up and verify RecordErased surfaces on BOTH product read paths:
+        // (a) Engine QueryCtx path (`handle.query`) and (b) DiskStore reader View (`handle.reader`).
+        let view = reader
+            .wait(last_lsn, Duration::from_secs(5))
+            .expect("reader caught up after live alpha write");
+        match handle
+            .query(
+                route_b.clone(),
+                SealedSimQuery {
+                    key: erased_key_b.clone(),
+                },
+            )
+            .wait_timeout(WAIT)
+            .unwrap_or_else(|_| panic!("query erased bravo key"))
+        {
+            Outcome::Answer { answer, .. } => assert_eq!(
+                answer,
+                Err(SealOpenError::RecordErased {
+                    namespace_id: ns_b,
+                    key_scope: ks_b,
+                    record_id: erased_rec_id_b,
+                })
+            ),
+            other => panic!("unexpected query outcome: {other:?}"),
+        }
+        assert_eq!(
+            app.read_view(&view, APP_TABLE, &erased_key_b),
+            Err(MultiScopeReadError::Seal(SealOpenError::RecordErased {
+                namespace_id: ns_b,
+                key_scope: ks_b,
+                record_id: erased_rec_id_b,
+            }))
+        );
+        // Sibling bravo record 1 and alpha record 0 read back cleanly.
+        let bravo_k1 = b"secret-table-key-bravo-01".to_vec();
+        let expected_b1 = format!("secret-table-val-bravo-01-{}", "B".repeat(96)).into_bytes();
+        assert_eq!(
+            app.read_view(&view, APP_TABLE, &bravo_k1),
+            Ok(Some(expected_b1.clone()))
+        );
+        drop(view);
+
+        // 4. Scan SimDisk before crash: zero plaintext keys or values in any .run, .intent,
+        //    .seal, or .seg file.
+        let forbidden: &[&[u8]] = &[b"secret-table-key-", b"secret-table-val-", &erased_raw_salt];
+        let pre_crash_scan = scan_sim_disk_for_plaintext(&disk, forbidden);
+        assert!(
+            pre_crash_scan.run_files >= 1
+                && pre_crash_scan.intent_files >= 1
+                && pre_crash_scan.seal_files >= 1
+                && pre_crash_scan.wal_seg_files >= 1,
+            "expected .run, .intent, .seal, and .seg files on SimDisk before crash: {pre_crash_scan:?}"
+        );
+
+        // 5. Simulate an abrupt power-cut crash on SimDisk (removing any clean `closed` marker
+        //    and discarding unsynced writes via `disk.crash()`), then reopen DirSaltStore and
+        //    Runtime from the crashed SimDisk with charlie still withheld.
+        rt.shutdown();
+        let _ = disk.dir("rt/p0000/log").remove("closed");
+        disk.dir("rt/p0000/log").sync().unwrap();
+        disk.crash();
+        assert!(
+            !disk
+                .durable_names("rt/p0000/log")
+                .contains(&"closed".to_string()),
+            "crashed WAL must recover without a clean closed marker"
+        );
+
+        let post_crash_scan = scan_sim_disk_for_plaintext(&disk, forbidden);
+        assert!(
+            post_crash_scan.run_files >= 1 && post_crash_scan.wal_seg_files >= 1,
+            "expected .run and .seg files after SimDisk::crash(): {post_crash_scan:?}"
+        );
+
+        let salts2 = Arc::new(
+            DirSaltStore::open(disk.dir("salts")).expect("reopen DirSaltStore after crash"),
+        );
+        assert_eq!(
+            salts2.resolve_salt(ns_b, ks_b, erased_rec_id_b),
+            SaltLookup::Erased
+        );
+        let keys2 = make_ring(true, true);
+        let app2 = build_sealed_app(Arc::clone(&keys2), Arc::clone(&salts2), part_block_scope);
+
+        let rt2 = start_sealed_runtime(&disk, &clock, Arc::clone(&app2), part_block_scope);
+        let handle2 = rt2.handle();
+        let reader2 = handle2.reader(0).expect("partition 0 reader after restart");
+        let view2 = reader2
+            .wait(last_lsn, Duration::from_secs(5))
+            .expect("reader caught up after crash recovery");
+
+        // 6. Verify surviving records, withheld-scope isolation, and RecordErased after restart.
+        for &idx in &[0usize, 15, 30] {
+            let k = format!("secret-table-key-alpha-{idx:02}").into_bytes();
+            let fill = if idx < 24 { "A" } else { "R" };
+            let expected =
+                format!("secret-table-val-alpha-{idx:02}-{}", fill.repeat(96)).into_bytes();
+            match handle2
+                .query(route_a.clone(), SealedSimQuery { key: k.clone() })
+                .wait_timeout(WAIT)
+                .unwrap_or_else(|_| panic!("post-crash alpha query"))
+            {
+                Outcome::Answer { answer, .. } => assert_eq!(answer, Ok(Some(expected.clone()))),
+                other => panic!("unexpected post-crash alpha query outcome: {other:?}"),
+            }
+            assert_eq!(app2.read_view(&view2, APP_TABLE, &k), Ok(Some(expected)));
+        }
+        assert_eq!(
+            app2.read_view(&view2, APP_TABLE, &live_alpha_key),
+            Ok(Some(live_alpha_val))
+        );
+        assert_eq!(
+            app2.read_view(&view2, APP_TABLE, &bravo_k1),
+            Ok(Some(expected_b1))
+        );
+
+        // Wiped salt still surfaces as RecordErased on both product read paths after restart.
+        match handle2
+            .query(
+                route_b,
+                SealedSimQuery {
+                    key: erased_key_b.clone(),
+                },
+            )
+            .wait_timeout(WAIT)
+            .unwrap_or_else(|_| panic!("post-crash erased query"))
+        {
+            Outcome::Answer { answer, .. } => assert_eq!(
+                answer,
+                Err(SealOpenError::RecordErased {
+                    namespace_id: ns_b,
+                    key_scope: ks_b,
+                    record_id: erased_rec_id_b,
+                })
+            ),
+            other => panic!("unexpected post-crash erased query outcome: {other:?}"),
+        }
+        assert_eq!(
+            app2.read_view(&view2, APP_TABLE, &erased_key_b),
+            Err(MultiScopeReadError::Seal(SealOpenError::RecordErased {
+                namespace_id: ns_b,
+                key_scope: ks_b,
+                record_id: erased_rec_id_b,
+            }))
+        );
+        drop(view2);
+
+        // Withheld charlie scope remains isolated in SetAside::Withheld after WAL replay/restart,
+        // post-restart charlie commands remain rejected without stalling alpha, and post-restart
+        // alpha writes continue succeeding and leaving zero plaintext on disk.
+        let replay_asides = rt2
+            .disk_store_set_aside(0)
+            .expect("post-crash replay set aside");
+        assert!(
+            replay_asides.iter().all(|a| matches!(
+                a,
+                SetAside::Withheld {
+                    namespace_id,
+                    key_scope,
+                    ..
+                } if *namespace_id == ns_c && *key_scope == ks_c
+            )) && !replay_asides.is_empty(),
+            "post-crash WAL replay set-aside must contain only withheld charlie scope: {replay_asides:?}"
+        );
+        let post_c_key = b"secret-table-key-charlie-post-crash".to_vec();
+        let post_c_rec = record_id_for_key(&post_c_key);
+        salts2.provision(ns_c, ks_c, post_c_rec, &salt_rng).unwrap();
+        let post_c_out = handle2
+            .command(
+                route_c,
+                SealedSimCmd::Put {
+                    record_id: post_c_rec,
+                    key: post_c_key,
+                    value: b"secret-table-val-charlie-post-crash".to_vec(),
+                },
+            )
+            .wait_timeout(WAIT)
+            .unwrap_or_else(|_| panic!("post-crash withheld charlie command"));
+        assert!(
+            matches!(post_c_out, Outcome::Rejected(_)),
+            "post-crash withheld charlie command must be rejected, got {post_c_out:?}"
+        );
+
+        let post_key = b"secret-table-key-alpha-post-crash".to_vec();
+        let post_val = b"secret-table-val-alpha-post-crash".to_vec();
+        let post_rec = record_id_for_key(&post_key);
+        salts2.provision(ns_a, ks_a, post_rec, &salt_rng).unwrap();
+        assert!(matches!(
+            handle2
+                .command(
+                    route_a,
+                    SealedSimCmd::Put {
+                        record_id: post_rec,
+                        key: post_key,
+                        value: post_val,
+                    },
+                )
+                .wait_timeout(WAIT)
+                .unwrap_or_else(|_| panic!("post-crash alpha write")),
+            Outcome::Accepted { .. }
+        ));
+        let post_asides = rt2.disk_store_set_aside(0).expect("post-crash set aside");
+        assert!(
+            post_asides.iter().all(|a| matches!(
+                a,
+                SetAside::Withheld {
+                    namespace_id,
+                    key_scope,
+                    ..
+                } if *namespace_id == ns_c && *key_scope == ks_c
+            )) && !post_asides.is_empty(),
+            "post-crash set-aside must contain only withheld charlie scope: {post_asides:?}"
+        );
+
+        let final_scan = scan_sim_disk_for_plaintext(&disk, forbidden);
+        assert!(final_scan.run_files >= 1 && final_scan.wal_seg_files >= 1);
+        rt2.shutdown();
+    }
+}

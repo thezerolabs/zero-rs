@@ -314,10 +314,17 @@ impl SharedDeviceState {
         dir: Arc<dyn Dir>,
         settings: StateSettings,
         cache: Arc<BlockCache>,
+        sealing: Option<zr_state::DiskStoreSealing>,
     ) {
         let pool = lock(&self.merge_pool).as_ref().map(|m| Arc::clone(&m.pool));
         if let Some(pool) = pool {
-            pool.register_partition_with_cache(u64::from(partition), dir, settings, Some(cache));
+            pool.register_partition_with_sealing(
+                u64::from(partition),
+                dir,
+                settings,
+                Some(cache),
+                sealing,
+            );
         }
     }
 
@@ -903,6 +910,7 @@ pub(crate) struct DiskTablesLink {
     follower: OnceLock<Thread>,
     stopped: OnceLock<String>,
     loader_read_bytes: AtomicU64,
+    sealing: Option<zr_state::DiskStoreSealing>,
 }
 
 impl DiskTablesLink {
@@ -913,6 +921,7 @@ impl DiskTablesLink {
         cache_tracker: Arc<SharedCacheTracker>,
         device: Arc<SharedDeviceState>,
         initial_health: DiskStoreHealth,
+        sealing: Option<zr_state::DiskStoreSealing>,
     ) -> Arc<DiskTablesLink> {
         Arc::new(DiskTablesLink {
             view_dir,
@@ -934,6 +943,7 @@ impl DiskTablesLink {
             follower: OnceLock::new(),
             stopped: OnceLock::new(),
             loader_read_bytes: AtomicU64::new(0),
+            sealing,
         })
     }
 
@@ -1125,6 +1135,12 @@ impl DiskTablesLink {
 
     pub(crate) fn take_loader_read_bytes(&self) -> u64 {
         self.loader_read_bytes.swap(0, Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_aside(&self) -> Vec<zr_state::SetAside> {
+        self.sealing
+            .as_ref()
+            .map_or_else(Vec::new, zr_state::DiskStoreSealing::set_aside)
     }
 }
 
@@ -2836,6 +2852,7 @@ pub(crate) fn link_disk<A: App>(
     cache_tracker: Arc<SharedCacheTracker>,
     device: Arc<SharedDeviceState>,
     initial_health: DiskStoreHealth,
+    sealing: Option<zr_state::DiskStoreSealing>,
     cfg: &TablesConfig,
 ) -> (Link<A>, Arc<ExportAwareDir>, Arc<DiskVersion>) {
     let readers = Readers::new(cfg.readers.clone(), cfg.clock.clone());
@@ -2860,6 +2877,7 @@ pub(crate) fn link_disk<A: App>(
         cache_tracker,
         device.clone(),
         initial_health,
+        sealing,
     );
     device.register_link(partition, &disk_link);
     let head_dyn: Arc<dyn StateVersion> = head_ver.clone();

@@ -27,10 +27,11 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use zr_base::{KeyScopeId, NamespaceId};
-use zr_io::Dir;
+use zr_io::{Dir, DirLock, File, IoBuf, Pending, Ready};
 
 use crate::block::{BlockKind, DataBlock, Op};
 use crate::cache::BlockCache;
@@ -1497,6 +1498,796 @@ pub fn compact_scopes_with_set_aside(
         compacted,
         set_aside,
     })
+}
+
+/// Layer-2 per-value hook invoked during streaming [`crate::DiskStore`] merge compaction.
+///
+/// Allows `zero-rs-seal` (or any caller) to lazily re-encrypt Layer-2 per-record values onto
+/// an active key generation, emit compact canonical erased-record markers when a record's
+/// `sub_salt` was wiped, or defer withheld scopes into [`SetAside::Withheld`] without loading
+/// entire run files into memory.
+pub trait ValueCompactionHook: Send + Sync {
+    /// Inspects or transforms a live `Op::Put` `(internal_key, value)` entry during streaming
+    /// merge compaction.
+    fn compact_value(
+        &self,
+        internal_key: &[u8],
+        value: &[u8],
+    ) -> Result<ValueCompaction, SealedRunError>;
+
+    /// Returns `true` when single-file non-overlapping compactions should rewrite rather than
+    /// trivially move input files so Layer-2 values can be re-encrypted or compacted into
+    /// erased markers.
+    fn forces_rewrite(&self) -> bool {
+        false
+    }
+}
+
+/// Two-layer whole-block and value-compaction sealing configuration for [`crate::DiskStore`].
+#[derive(Clone)]
+pub struct DiskStoreSealing {
+    pub(crate) scope: BlockScope,
+    pub(crate) sealer: Arc<dyn BlockSealer>,
+    pub(crate) value_hook: Option<Arc<dyn ValueCompactionHook>>,
+    pub(crate) set_aside: Arc<Mutex<Vec<SetAside>>>,
+    raw_dir: Arc<Mutex<Option<Weak<dyn Dir>>>>,
+}
+
+impl fmt::Debug for DiskStoreSealing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DiskStoreSealing")
+            .field("scope", &self.scope)
+            .field("has_value_hook", &self.value_hook.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DiskStoreSealing {
+    /// Creates a whole-block sealing configuration for [`crate::DiskStore`] encrypting every
+    /// run file, checkpoint intent, and standalone journal frame under `scope` with `sealer`.
+    pub fn new(scope: BlockScope, sealer: Arc<dyn BlockSealer>) -> DiskStoreSealing {
+        DiskStoreSealing {
+            scope,
+            sealer,
+            value_hook: None,
+            set_aside: Arc::new(Mutex::new(Vec::new())),
+            raw_dir: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Attaches a Layer-2 [`ValueCompactionHook`] invoked on every live `Op::Put` entry during
+    /// streaming merge compaction.
+    pub fn with_value_hook(mut self, hook: Arc<dyn ValueCompactionHook>) -> DiskStoreSealing {
+        self.value_hook = Some(hook);
+        self
+    }
+
+    /// Shares an existing set-aside accumulator (for example with an outer application wrapper)
+    /// so withheld-scope events from WAL replay, live writes, flushes, and background compactions
+    /// are collected together.
+    pub fn with_shared_set_aside(
+        mut self,
+        set_aside: Arc<Mutex<Vec<SetAside>>>,
+    ) -> DiskStoreSealing {
+        self.set_aside = set_aside;
+        self
+    }
+
+    /// Two-level `(namespace_id, key_scope)` used for Layer-1 block encryption.
+    #[inline]
+    pub fn scope(&self) -> BlockScope {
+        self.scope
+    }
+
+    /// Configured [`BlockSealer`].
+    #[inline]
+    pub fn sealer(&self) -> &Arc<dyn BlockSealer> {
+        &self.sealer
+    }
+
+    /// Optional Layer-2 [`ValueCompactionHook`].
+    #[inline]
+    pub fn value_hook(&self) -> Option<&dyn ValueCompactionHook> {
+        self.value_hook.as_deref()
+    }
+
+    /// Shared set-aside mutex handle.
+    pub fn shared_set_aside(&self) -> Arc<Mutex<Vec<SetAside>>> {
+        Arc::clone(&self.set_aside)
+    }
+
+    /// Records a [`SetAside`] item if an identical entry is not already queued.
+    pub fn record_set_aside(&self, aside: SetAside) {
+        let mut guard = self.set_aside.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.contains(&aside) {
+            guard.push(aside);
+        }
+    }
+
+    /// Returns a snapshot of currently recorded [`SetAside`] entries without draining them.
+    pub fn set_aside(&self) -> Vec<SetAside> {
+        self.set_aside
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Drains and returns all recorded [`SetAside`] entries.
+    pub fn take_set_aside(&self) -> Vec<SetAside> {
+        std::mem::take(&mut *self.set_aside.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Clears all recorded [`SetAside`] entries.
+    pub fn clear_set_aside(&self) {
+        self.set_aside
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    pub(crate) fn with_fresh_raw_dir(&self) -> DiskStoreSealing {
+        DiskStoreSealing {
+            scope: self.scope,
+            sealer: Arc::clone(&self.sealer),
+            value_hook: self.value_hook.clone(),
+            set_aside: Arc::clone(&self.set_aside),
+            raw_dir: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub(crate) fn wrap_dir(&self, raw: Arc<dyn Dir>, plain_block_size: usize) -> Arc<dyn Dir> {
+        *self.raw_dir.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&raw));
+        Arc::new(SealedStateDir {
+            inner: raw,
+            plain_bs: plain_block_size,
+            sealing: self.clone(),
+        })
+    }
+
+    pub(crate) fn file_needs_reencrypt(&self, id: FileId) -> bool {
+        if self
+            .value_hook
+            .as_ref()
+            .is_some_and(|hook| hook.forces_rewrite())
+        {
+            return true;
+        }
+        let raw_opt = self
+            .raw_dir
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade);
+        let Some(raw) = raw_opt else {
+            return false;
+        };
+        let Ok(file) = raw.open(&id.file_name()) else {
+            return false;
+        };
+        let mut hdr_buf = [0u8; SEALED_HEADER_LEN];
+        let Ok(n) = file.read_at(0, &mut hdr_buf) else {
+            return false;
+        };
+        if n < SEALED_HEADER_LEN {
+            return false;
+        }
+        let Ok((hdr, _)) = BlockSealHeader::decode_framed(&hdr_buf) else {
+            return false;
+        };
+        if self.sealer.needs_reencrypt(&hdr) {
+            return true;
+        }
+        self.sealer
+            .active_gen(hdr.scope())
+            .is_ok_and(|ag| ag != hdr.key_gen)
+    }
+
+    pub(crate) fn seal_blob(
+        &self,
+        context: BlockContext,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, BlockSealError> {
+        match self.sealer.seal_block(self.scope, context, plaintext) {
+            Ok(sealed) => Ok(sealed),
+            Err(err) => {
+                if let Some(aside) = err.as_set_aside() {
+                    self.record_set_aside(aside);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn open_blob(
+        &self,
+        context: BlockContext,
+        sealed: &[u8],
+        out: &mut [u8],
+    ) -> Result<BlockSealHeader, BlockSealError> {
+        match self.sealer.open_block(context, sealed, out) {
+            Ok(header) => {
+                let found = header.scope();
+                if found == self.scope {
+                    Ok(header)
+                } else {
+                    out.fill(0);
+                    Err(BlockSealError::ScopeMismatch {
+                        expected: self.scope,
+                        found,
+                    })
+                }
+            }
+            Err(err) => {
+                if let Some(aside) = err.as_set_aside() {
+                    self.record_set_aside(aside);
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SealedStateFileKind {
+    Run(FileId),
+    Intent(FileId),
+}
+
+fn parse_16_lower_hex(s: &str) -> Option<u64> {
+    if s.len() != 16
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return None;
+    }
+    u64::from_str_radix(s, 16).ok()
+}
+
+fn classify_state_file(name: &str) -> Option<SealedStateFileKind> {
+    if let Some(hex) = name
+        .strip_suffix(".run.xfer.tmp")
+        .or_else(|| name.strip_suffix(".run.part"))
+        .or_else(|| name.strip_suffix(".run"))
+        .or_else(|| name.strip_suffix(".tmp"))
+        && let Some(raw) = parse_16_lower_hex(hex)
+        && let Ok(id) = FileId::from_u64(raw)
+    {
+        return Some(SealedStateFileKind::Run(id));
+    }
+    if let Some(rest) = name.strip_prefix("cp-")
+        && let Some(hex) = rest
+            .strip_suffix(".intent.xfer.tmp")
+            .or_else(|| rest.strip_suffix(".intent.tmp"))
+            .or_else(|| rest.strip_suffix(".intent"))
+        && let Some(boundary) = parse_16_lower_hex(hex)
+        && let Ok(id) = FileId::new(boundary, 0, 0)
+    {
+        return Some(SealedStateFileKind::Intent(id));
+    }
+    None
+}
+
+fn seal_err_to_io(err: BlockSealError) -> io::Error {
+    let kind = match err {
+        BlockSealError::KeyWithheld { .. } => io::ErrorKind::PermissionDenied,
+        _ => io::ErrorKind::InvalidData,
+    };
+    io::Error::new(kind, err.to_string())
+}
+
+struct SealedStateDir {
+    inner: Arc<dyn Dir>,
+    plain_bs: usize,
+    sealing: DiskStoreSealing,
+}
+
+impl SealedStateDir {
+    fn wrap_file(&self, name: &str, file: Box<dyn File>) -> Box<dyn File> {
+        match classify_state_file(name) {
+            Some(SealedStateFileKind::Run(run_id)) => Box::new(SealedRunFile {
+                inner: file,
+                run_id,
+                plain_bs: self.plain_bs,
+                sealing: self.sealing.clone(),
+                pending_sync: None,
+            }),
+            Some(SealedStateFileKind::Intent(intent_id)) => Box::new(SealedAtomicFile {
+                inner: file,
+                ctx: BlockContext::for_run_slot(intent_id, u32::MAX),
+                sealing: self.sealing.clone(),
+                pending_sync: None,
+            }),
+            None => file,
+        }
+    }
+}
+
+impl Dir for SealedStateDir {
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.inner.list()
+    }
+
+    fn exists(&self, name: &str) -> io::Result<bool> {
+        self.inner.exists(name)
+    }
+
+    fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+        let f = self.inner.open(name)?;
+        Ok(self.wrap_file(name, f))
+    }
+
+    fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+        let f = self.inner.create(name)?;
+        Ok(self.wrap_file(name, f))
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.inner.remove(name)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.inner.rename(from, to)
+    }
+
+    fn link_into(&self, name: &str, subdir: &str, to: &str) -> io::Result<()> {
+        self.inner.link_into(name, subdir, to)
+    }
+
+    fn rename_from_subdir(&self, subdir: &str, from: &str, to: &str) -> io::Result<()> {
+        self.inner.rename_from_subdir(subdir, from, to)
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        self.inner.sync()
+    }
+
+    fn begin_sync(&self) -> Box<dyn Pending> {
+        self.inner.begin_sync()
+    }
+
+    fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+        let sub = self.inner.subdir(name)?;
+        Ok(Arc::new(SealedStateDir {
+            inner: sub,
+            plain_bs: self.plain_bs,
+            sealing: self.sealing.clone(),
+        }))
+    }
+
+    fn open_subdir(&self, name: &str) -> io::Result<Option<Arc<dyn Dir>>> {
+        let sub = self.inner.open_subdir(name)?;
+        Ok(sub.map(|inner| {
+            Arc::new(SealedStateDir {
+                inner,
+                plain_bs: self.plain_bs,
+                sealing: self.sealing.clone(),
+            }) as Arc<dyn Dir>
+        }))
+    }
+
+    fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+        if classify_state_file(name).is_some() && len > 0 {
+            let res = self.create(name).and_then(|mut f| {
+                if len > 0 {
+                    let zeros = vec![0u8; usize::try_from(len).unwrap_or(0)];
+                    f.write_at(0, &zeros)?;
+                }
+                f.sync()?;
+                self.inner.sync()
+            });
+            return Box::new(Ready(Some(res)));
+        }
+        self.inner.begin_prepare(name, len)
+    }
+
+    fn shares_full_flushes(&self) -> bool {
+        self.inner.shares_full_flushes()
+    }
+
+    fn free_bytes(&self) -> Option<u64> {
+        self.inner.free_bytes()
+    }
+
+    fn lock(&self, name: &str) -> io::Result<Option<DirLock>> {
+        self.inner.lock(name)
+    }
+
+    fn lock_anywhere(&self, name: &str) -> io::Result<(Option<DirLock>, Option<String>)> {
+        self.inner.lock_anywhere(name)
+    }
+
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
+}
+
+struct SealedRunFile {
+    inner: Box<dyn File>,
+    run_id: FileId,
+    plain_bs: usize,
+    sealing: DiskStoreSealing,
+    pending_sync: Option<(IoBuf, io::Result<()>)>,
+}
+
+impl SealedRunFile {
+    #[inline]
+    fn sealed_bs(&self) -> usize {
+        self.plain_bs + SEALED_BLOCK_OVERHEAD
+    }
+
+    fn read_slots(&self, offset: u64, buf: &mut [u8], direct: bool) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let bs = self.plain_bs;
+        let bs_u64 = bs as u64;
+        let sbs = self.sealed_bs();
+        let sbs_u64 = sbs as u64;
+        let phys_len = self.inner.len()?;
+        if phys_len == 0 {
+            return Ok(0);
+        }
+        if !phys_len.is_multiple_of(sbs_u64) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "sealed run file length is not an integral number of sealed blocks",
+            ));
+        }
+        let total_slots = phys_len / sbs_u64;
+        let logical_len = total_slots.saturating_mul(bs_u64);
+        if offset >= logical_len {
+            return Ok(0);
+        }
+
+        // Fast block-aligned path used by FileBlocks, grouped part reads, footer reads, and
+        // streaming merge cursors: reads only the requested physical slots into a local buffer.
+        if offset.is_multiple_of(bs_u64) && buf.len().is_multiple_of(bs) {
+            let first_slot_u64 = offset / bs_u64;
+            let avail_slots = usize::try_from(total_slots - first_slot_u64).unwrap_or(usize::MAX);
+            let want_slots = (buf.len() / bs).min(avail_slots);
+            if want_slots == 0 {
+                return Ok(0);
+            }
+            let first_slot = u32::try_from(first_slot_u64).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "sealed run slot overflow")
+            })?;
+            let phys_off = first_slot_u64 * sbs_u64;
+            let mut sbuf = vec![0u8; want_slots * sbs];
+            let mut done = 0usize;
+            while done < sbuf.len() {
+                let n = if direct {
+                    self.inner
+                        .read_direct(phys_off + done as u64, &mut sbuf[done..])?
+                } else {
+                    self.inner
+                        .read_at(phys_off + done as u64, &mut sbuf[done..])?
+                };
+                if n == 0 {
+                    break;
+                }
+                done += n;
+            }
+            let got_slots = done / sbs;
+            for i in 0..got_slots {
+                let cur_slot = first_slot.checked_add(i as u32).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "sealed run slot overflow")
+                })?;
+                let ctx = BlockContext::for_run_slot(self.run_id, cur_slot);
+                self.sealing
+                    .open_blob(
+                        ctx,
+                        &sbuf[i * sbs..(i + 1) * sbs],
+                        &mut buf[i * bs..(i + 1) * bs],
+                    )
+                    .map_err(seal_err_to_io)?;
+            }
+            return Ok(got_slots * bs);
+        }
+
+        // General unaligned slice path (e.g. arbitrary transfer chunk sizes).
+        let max_take = usize::try_from(logical_len - offset)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        let end_off = offset + max_take as u64;
+        let first_slot_u64 = offset / bs_u64;
+        let last_slot_u64 = (end_off - 1) / bs_u64;
+        let mut sbuf = vec![0u8; sbs];
+        let mut pbuf = vec![0u8; bs];
+        let mut written = 0usize;
+        for slot_u64 in first_slot_u64..=last_slot_u64 {
+            let slot = u32::try_from(slot_u64).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "sealed run slot overflow")
+            })?;
+            let phys_off = slot_u64 * sbs_u64;
+            let mut done = 0usize;
+            while done < sbs {
+                let n = if direct {
+                    self.inner
+                        .read_direct(phys_off + done as u64, &mut sbuf[done..])?
+                } else {
+                    self.inner
+                        .read_at(phys_off + done as u64, &mut sbuf[done..])?
+                };
+                if n == 0 {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                }
+                done += n;
+            }
+            let ctx = BlockContext::for_run_slot(self.run_id, slot);
+            self.sealing
+                .open_blob(ctx, &sbuf, &mut pbuf)
+                .map_err(seal_err_to_io)?;
+            let slot_start = slot_u64 * bs_u64;
+            let from = usize::try_from(offset.saturating_sub(slot_start)).unwrap_or(0);
+            let to = usize::try_from((end_off - slot_start).min(bs_u64)).unwrap_or(bs);
+            let take = to - from;
+            buf[written..written + take].copy_from_slice(&pbuf[from..to]);
+            written += take;
+        }
+        pbuf.fill(0);
+        Ok(written)
+    }
+}
+
+impl File for SealedRunFile {
+    fn len(&self) -> io::Result<u64> {
+        let phys_len = self.inner.len()?;
+        if phys_len == 0 {
+            return Ok(0);
+        }
+        let sbs_u64 = self.sealed_bs() as u64;
+        if !phys_len.is_multiple_of(sbs_u64) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "sealed run file length is not an integral number of sealed blocks",
+            ));
+        }
+        Ok((phys_len / sbs_u64) * (self.plain_bs as u64))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.read_slots(offset, buf, false)
+    }
+
+    fn read_direct(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let _ = self.inner.direct_read_align()?;
+        self.read_slots(offset, buf, true)
+    }
+
+    fn direct_read_align(&self) -> io::Result<usize> {
+        self.inner.direct_read_align().map(|_| self.plain_bs)
+    }
+
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let bs = self.plain_bs;
+        let bs_u64 = bs as u64;
+        if !offset.is_multiple_of(bs_u64) || !data.len().is_multiple_of(bs) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sealed run writes must align to logical block boundaries",
+            ));
+        }
+        let first_slot = u32::try_from(offset / bs_u64)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "sealed run slot overflow"))?;
+        let count = data.len() / bs;
+        let sbs = self.sealed_bs();
+        let mut out = Vec::with_capacity(count * sbs);
+        for i in 0..count {
+            let slot = first_slot.checked_add(i as u32).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "sealed run slot overflow")
+            })?;
+            let ctx = BlockContext::for_run_slot(self.run_id, slot);
+            let sealed = self
+                .sealing
+                .seal_blob(ctx, &data[i * bs..(i + 1) * bs])
+                .map_err(seal_err_to_io)?;
+            debug_assert_eq!(sealed.len(), sbs);
+            out.extend_from_slice(&sealed);
+        }
+        let phys_off = u64::from(first_slot) * (sbs as u64);
+        self.inner.write_at(phys_off, &out)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.inner.sync()
+    }
+
+    fn set_len(&mut self, len: u64) -> io::Result<()> {
+        let bs_u64 = self.plain_bs as u64;
+        if !len.is_multiple_of(bs_u64) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sealed run truncation length must align to logical block size",
+            ));
+        }
+        let slots = len / bs_u64;
+        self.inner.set_len(slots * (self.sealed_bs() as u64))
+    }
+
+    fn begin_write_sync(&mut self, offset: u64, buf: IoBuf) -> io::Result<()> {
+        if self.pending_sync.is_some() {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+        let res = self.write_at(offset, &buf).and_then(|()| self.sync());
+        self.pending_sync = Some((buf, res));
+        Ok(())
+    }
+
+    fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
+        self.pending_sync.take()
+    }
+
+    fn wait_write_sync(&mut self, _timeout: Duration) {}
+
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
+}
+
+struct SealedAtomicFile {
+    inner: Box<dyn File>,
+    ctx: BlockContext,
+    sealing: DiskStoreSealing,
+    pending_sync: Option<(IoBuf, io::Result<()>)>,
+}
+
+impl SealedAtomicFile {
+    fn read_plain(&self, direct: bool) -> io::Result<Vec<u8>> {
+        let phys_len = self.inner.len()?;
+        if phys_len == 0 {
+            return Ok(Vec::new());
+        }
+        let phys_usize = usize::try_from(phys_len).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "sealed metadata file too large")
+        })?;
+        if phys_usize < SEALED_BLOCK_OVERHEAD {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "sealed metadata file shorter than header overhead",
+            ));
+        }
+        let mut raw = vec![0u8; phys_usize];
+        let mut done = 0usize;
+        while done < raw.len() {
+            let n = if direct {
+                self.inner.read_direct(done as u64, &mut raw[done..])?
+            } else {
+                self.inner.read_at(done as u64, &mut raw[done..])?
+            };
+            if n == 0 {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+            }
+            done += n;
+        }
+        let mut plain = vec![0u8; phys_usize - SEALED_BLOCK_OVERHEAD];
+        self.sealing
+            .open_blob(self.ctx, &raw, &mut plain)
+            .map_err(seal_err_to_io)?;
+        Ok(plain)
+    }
+}
+
+impl File for SealedAtomicFile {
+    fn len(&self) -> io::Result<u64> {
+        let phys_len = self.inner.len()?;
+        if phys_len == 0 {
+            return Ok(0);
+        }
+        phys_len
+            .checked_sub(SEALED_BLOCK_OVERHEAD as u64)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "sealed metadata file shorter than header overhead",
+                )
+            })
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut plain = self.read_plain(false)?;
+        let off = usize::try_from(offset).unwrap_or(usize::MAX);
+        if off >= plain.len() {
+            plain.fill(0);
+            return Ok(0);
+        }
+        let take = (plain.len() - off).min(buf.len());
+        buf[..take].copy_from_slice(&plain[off..off + take]);
+        plain.fill(0);
+        Ok(take)
+    }
+
+    fn read_direct(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let _ = self.inner.direct_read_align()?;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut plain = self.read_plain(true)?;
+        let off = usize::try_from(offset).unwrap_or(usize::MAX);
+        if off >= plain.len() {
+            plain.fill(0);
+            return Ok(0);
+        }
+        let take = (plain.len() - off).min(buf.len());
+        buf[..take].copy_from_slice(&plain[off..off + take]);
+        plain.fill(0);
+        Ok(take)
+    }
+
+    fn direct_read_align(&self) -> io::Result<usize> {
+        self.inner.direct_read_align()
+    }
+
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        let mut plain = if offset == 0 && self.inner.len()? == 0 {
+            data.to_vec()
+        } else {
+            let mut cur = self.read_plain(false)?;
+            let off = usize::try_from(offset)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset overflow"))?;
+            let end = off
+                .checked_add(data.len())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "length overflow"))?;
+            if end > cur.len() {
+                cur.resize(end, 0);
+            }
+            cur[off..end].copy_from_slice(data);
+            cur
+        };
+        let sealed = self
+            .sealing
+            .seal_blob(self.ctx, &plain)
+            .map_err(seal_err_to_io)?;
+        plain.fill(0);
+        self.inner.set_len(0)?;
+        self.inner.write_at(0, &sealed)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.inner.sync()
+    }
+
+    fn set_len(&mut self, len: u64) -> io::Result<()> {
+        if len == 0 {
+            return self.inner.set_len(0);
+        }
+        let mut cur = self.read_plain(false)?;
+        let n = usize::try_from(len)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "length overflow"))?;
+        cur.resize(n, 0);
+        let sealed = self
+            .sealing
+            .seal_blob(self.ctx, &cur)
+            .map_err(seal_err_to_io)?;
+        cur.fill(0);
+        self.inner.set_len(0)?;
+        self.inner.write_at(0, &sealed)
+    }
+
+    fn begin_write_sync(&mut self, offset: u64, buf: IoBuf) -> io::Result<()> {
+        if self.pending_sync.is_some() {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+        let res = self.write_at(offset, &buf).and_then(|()| self.sync());
+        self.pending_sync = Some((buf, res));
+        Ok(())
+    }
+
+    fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
+        self.pending_sync.take()
+    }
+
+    fn wait_write_sync(&mut self, _timeout: Duration) {}
+
+    fn write_unit(&self) -> usize {
+        self.inner.write_unit()
+    }
 }
 
 #[cfg(test)]

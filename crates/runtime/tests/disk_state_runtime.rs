@@ -2411,8 +2411,8 @@ fn two_disk_state_partitions_run_paced_merges_on_pool_threads_without_stalling_r
         std::collections::BTreeMap::<Vec<u8>, Vec<u8>>::new(),
     ];
     for round in 0..2u64 {
-        for i in 0..8usize {
-            let key = p0_keys[i].clone();
+        for (i, p0_key) in p0_keys.iter().enumerate().take(8) {
+            let key = p0_key.clone();
             let val = patterned_bytes(10_000 + round * 100 + i as u64, 16 * 1024);
             let _ = send_cmd(
                 &rt,

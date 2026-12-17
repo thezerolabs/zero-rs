@@ -87,6 +87,9 @@ fn default_parse_committed_delta(
     Some((scope, delta.key.to_vec(), body.to_vec(), false))
 }
 
+type LwwKey = (NamespaceId, KeyScopeId, Vec<u8>);
+type LwwValue = (LwwRank, Option<Vec<u8>>);
+
 /// Runtime bridge connecting a node's [`WalObserver`] commit stream
 /// ([`ObserverCatchUpDriver`]) to a [`DeltaSyncSession`], durable cursor
 /// storage (`delta_cursors.bin`), authenticated `ZRDS` peer framing, and a
@@ -99,7 +102,7 @@ pub struct DeltaSyncBridge {
     default_key_scope: KeyScopeId,
     next_fallback_seq: u64,
     parser: Option<DeltaFactParser>,
-    lww_entries: BTreeMap<(NamespaceId, KeyScopeId, Vec<u8>), (LwwRank, Option<Vec<u8>>)>,
+    lww_entries: BTreeMap<LwwKey, LwwValue>,
 }
 
 impl std::fmt::Debug for DeltaSyncBridge {

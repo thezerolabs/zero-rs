@@ -105,6 +105,7 @@ pub struct Builder<A: App, H: Hooks<A> = ()> {
     wal_archive_callback: Option<crate::storage::WalArchiveCallbackMaker>,
     disk_timer_wheel: Option<zr_state::TimerWheelConfig>,
     ttl_idempotency: Option<zr_engine::TtlIdemConfig>,
+    disk_state_sealing: Option<zr_state::DiskStoreSealing>,
     group: Option<GroupSetup<H>>,
 }
 
@@ -222,6 +223,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             wal_archive_callback: self.wal_archive_callback,
             disk_timer_wheel: self.disk_timer_wheel,
             ttl_idempotency: self.ttl_idempotency,
+            disk_state_sealing: self.disk_state_sealing,
             group: self.group.map(|g| GroupSetup {
                 cfg: g.cfg,
                 links: g.links,
@@ -444,6 +446,13 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         self
     }
 
+    /// Configures two-layer whole-block encryption and optional Layer-2 value
+    /// compaction on every single-node `disk_state` partition's [`zr_state::DiskStore`].
+    pub fn disk_state_sealing(mut self, sealing: zr_state::DiskStoreSealing) -> Self {
+        self.disk_state_sealing = Some(sealing);
+        self
+    }
+
     /// Opens every partition, replays what has to be replayed, and starts
     /// the threads.
     pub fn start(self) -> Result<Runtime<A>, RuntimeError> {
@@ -475,6 +484,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             wal_archive_callback,
             disk_timer_wheel,
             ttl_idempotency,
+            disk_state_sealing,
             group,
         } = self;
         let bad = |why: &str| Err(RuntimeError::Config(why.to_string()));
@@ -831,6 +841,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                     counters,
                     clock: clock.clone(),
                     wall_ms,
+                    sealing: disk_state_sealing,
                 }),
                 Some(pool),
             )
@@ -1126,11 +1137,13 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 };
                 let _ =
                     dev_state.seed_from(opened_disk.store.rate_monitor_mut().record_mut(), &pool);
+                let part_sealing = opened_disk.store.sealing().cloned();
                 dev_state.register_merge_partition(
                     partition,
                     opened_disk.store.dir().clone(),
                     opened_disk.store.settings().clone(),
                     Arc::clone(opened_disk.store.cache()),
+                    part_sealing.clone(),
                 );
                 let head_disk = opened_disk.store.disk_version();
                 let cp_disk = (!opened_disk.store.levels().kept_seals().is_empty())
@@ -1150,6 +1163,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                     opened_disk.cache_tracker,
                     dev_state,
                     initial_health,
+                    part_sealing,
                     &link_cfg,
                 );
                 let pid = u64::from(partition);
@@ -1773,6 +1787,7 @@ struct DiskOpenCtx {
     counters: Arc<DeviceCounters>,
     clock: Arc<dyn Clock>,
     wall_ms: u64,
+    sealing: Option<zr_state::DiskStoreSealing>,
 }
 
 /// Recovered disk-backed standby state returned by `open_partition_state`.
@@ -2070,8 +2085,8 @@ fn open_partition_state<A: App, H: Hooks<A>>(
         dcfg.stated_device_rate = dctx.stated_device_rate;
         dcfg.in_group = false;
         dcfg.run_merges_in_step = false;
-        let mut disk_store = DiskStore::open_with_shared_tracked(
-            state_dir.clone(),
+        let mut disk_store = DiskStore::open_with_shared_tracked_and_sealing(
+            state_dir,
             dctx.device_dir.clone(),
             app.tables(),
             dcfg,
@@ -2081,8 +2096,10 @@ fn open_partition_state<A: App, H: Hooks<A>>(
             dctx.counters.clone(),
             partition,
             dctx.cache_tracker.clone(),
+            dctx.sealing.clone(),
         )
         .map_err(|e| refused(disk_open_error(e)))?;
+        let state_dir = disk_store.dir().clone();
         let cp_lsn = disk_store.recovered_position();
         if let Some(damage) = &kept
             && !damage.covered(cp_lsn)
@@ -2445,6 +2462,7 @@ impl<A: App> Runtime<A> {
             wal_archive_callback: None,
             disk_timer_wheel: None,
             ttl_idempotency: None,
+            disk_state_sealing: None,
             group: None,
         }
     }
@@ -3060,6 +3078,13 @@ impl<A: App> Runtime<A> {
         disk_store_health_of(&self.shared, partition)
     }
 
+    /// Withheld-scope [`zr_state::SetAside`] items recorded on `partition`'s
+    /// disk-backed state store, or `None` when `disk_state` is disabled or
+    /// `partition` is out of range.
+    pub fn disk_store_set_aside(&self, partition: PartitionId) -> Option<Vec<zr_state::SetAside>> {
+        disk_store_set_aside_of(&self.shared, partition)
+    }
+
     /// Cumulative `(flush_refusals, merge_piece_refusals)` refused with
     /// [`zr_core::StoreError::Full`] to protect `log_reserve_bytes`, plus
     /// whether inline merge pieces are currently paused on `partition`.
@@ -3655,6 +3680,14 @@ fn disk_store_health_of<A: App>(
 ) -> Option<DiskStoreHealth> {
     let tables = shared.parts.get(partition as usize)?.tables()?;
     tables.disk.as_ref()?.health()
+}
+
+fn disk_store_set_aside_of<A: App>(
+    shared: &Shared<A>,
+    partition: PartitionId,
+) -> Option<Vec<zr_state::SetAside>> {
+    let tables = shared.parts.get(partition as usize)?.tables()?;
+    Some(tables.disk.as_ref()?.set_aside())
 }
 
 fn disk_store_full_guard_of<A: App>(
@@ -4952,6 +4985,13 @@ impl<A: App> Handle<A> {
     /// out of range.
     pub fn disk_store_health(&self, partition: PartitionId) -> Option<DiskStoreHealth> {
         disk_store_health_of(&self.shared, partition)
+    }
+
+    /// Withheld-scope [`zr_state::SetAside`] items recorded on `partition`'s
+    /// disk-backed state store, or `None` when `disk_state` is disabled or
+    /// `partition` is out of range.
+    pub fn disk_store_set_aside(&self, partition: PartitionId) -> Option<Vec<zr_state::SetAside>> {
+        disk_store_set_aside_of(&self.shared, partition)
     }
 
     /// Cumulative `(flush_refusals, merge_piece_refusals)` refused with

@@ -56,6 +56,7 @@ use crate::merge::{
 use crate::parity::Layout;
 use crate::run::{Blocks, FileBlocks, Found, Reads, Run, RunBuilder, RunError, RunSpec, RunWriter};
 use crate::scrub::Scrubber;
+use crate::sealed_block::{BlockContext, BlockSealError, DiskStoreSealing, SEALED_BLOCK_OVERHEAD};
 use crate::transfer::{
     SenderConfig, SenderError, StorePositionReport, TransferPinRegistry, TransferSender,
     load_incoming_pins,
@@ -85,6 +86,14 @@ const JNL_OP_PUT: u8 = 1;
 const JNL_OP_DELETE: u8 = 2;
 const JNL_OP_DELETE_RANGE: u8 = 3;
 const JNL_OP_ADD: u8 = 4;
+
+fn journal_block_context(lsn: u64) -> BlockContext {
+    let boundary = (lsn & crate::format::BOUNDARY_MAX).max(1);
+    let fid = FileId::new(boundary, crate::format::JOB_MAX, crate::format::INDEX_MAX)
+        .expect("valid standalone journal FileId");
+    let slot = (lsn as u32) ^ ((lsn >> 32) as u32);
+    BlockContext::for_run_slot(fid, slot)
+}
 
 /// Encodes `(table, key)` into the store's unified key space (2-byte big-endian table id prefix).
 pub fn encode_key(table: TableId, key: &[u8]) -> Vec<u8> {
@@ -2037,6 +2046,7 @@ pub struct DiskStore {
     journal_body_buf: Vec<u8>,
     journal_frame_buf: Vec<u8>,
     journal_file: Option<(Box<dyn zr_io::File>, u64)>,
+    sealing: Option<DiskStoreSealing>,
     newest: Arc<DiskVersion>,
 }
 
@@ -2051,13 +2061,27 @@ impl DiskStore {
         clock: Arc<dyn Clock>,
         wall_ms: u64,
     ) -> Result<DiskStore, DiskOpenError> {
+        Self::open_with_sealing(dir, device_dir, tables, config, clock, wall_ms, None)
+    }
+
+    /// Opens or recovers a partition store in `dir` with an optional two-layer
+    /// [`DiskStoreSealing`] configuration, allocating a private [`BlockCache`].
+    pub fn open_with_sealing(
+        dir: Arc<dyn Dir>,
+        device_dir: Arc<dyn Dir>,
+        tables: &[TableSpec],
+        config: DiskStoreConfig,
+        clock: Arc<dyn Clock>,
+        wall_ms: u64,
+        sealing: Option<DiskStoreSealing>,
+    ) -> Result<DiskStore, DiskOpenError> {
         let initial_limit = config
             .block_cache_bytes
             .unwrap_or(cache::DEFAULT_LEAST)
             .min(config.cache_account_bytes);
         let block_cache = Arc::new(BlockCache::new(initial_limit, config.cache_shards));
         let counters = Arc::new(DeviceCounters::default());
-        Self::open_with_shared(
+        Self::open_with_shared_inner(
             dir,
             device_dir,
             tables,
@@ -2066,6 +2090,8 @@ impl DiskStore {
             wall_ms,
             block_cache,
             counters,
+            None,
+            sealing,
         )
     }
 
@@ -2096,6 +2122,7 @@ impl DiskStore {
             block_cache,
             counters,
             None,
+            None,
         )
     }
 
@@ -2122,6 +2149,41 @@ impl DiskStore {
         partition: u32,
         cache_tracker: Arc<SharedCacheTracker>,
     ) -> Result<DiskStore, DiskOpenError> {
+        Self::open_with_shared_tracked_and_sealing(
+            dir,
+            device_dir,
+            tables,
+            config,
+            clock,
+            wall_ms,
+            block_cache,
+            counters,
+            partition,
+            cache_tracker,
+            None,
+        )
+    }
+
+    /// Opens or recovers a partition store sharing an existing node-wide [`BlockCache`],
+    /// [`SharedCacheTracker`], and device-wide [`DeviceCounters`] with an optional two-layer
+    /// [`DiskStoreSealing`] configuration.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "explicit dependency injection for multi-partition runtime callers"
+    )]
+    pub fn open_with_shared_tracked_and_sealing(
+        dir: Arc<dyn Dir>,
+        device_dir: Arc<dyn Dir>,
+        tables: &[TableSpec],
+        config: DiskStoreConfig,
+        clock: Arc<dyn Clock>,
+        wall_ms: u64,
+        block_cache: Arc<BlockCache>,
+        counters: Arc<DeviceCounters>,
+        partition: u32,
+        cache_tracker: Arc<SharedCacheTracker>,
+        sealing: Option<DiskStoreSealing>,
+    ) -> Result<DiskStore, DiskOpenError> {
         Self::open_with_shared_inner(
             dir,
             device_dir,
@@ -2132,6 +2194,7 @@ impl DiskStore {
             block_cache,
             counters,
             Some((partition, cache_tracker)),
+            sealing,
         )
     }
 
@@ -2149,6 +2212,7 @@ impl DiskStore {
         block_cache: Arc<BlockCache>,
         counters: Arc<DeviceCounters>,
         shared_cache_tracker: Option<(u32, Arc<SharedCacheTracker>)>,
+        sealing: Option<DiskStoreSealing>,
     ) -> Result<DiskStore, DiskOpenError> {
         // A handle of its own on the cache: the ids of its files repeat in the other stores
         // that share it, so its blocks are held under this handle's identity.
@@ -2159,6 +2223,11 @@ impl DiskStore {
             settings_for_tables(&specs, config.settings.clone())
         } else {
             config.settings.clone()
+        };
+        let sealing = sealing.map(|s| s.with_fresh_raw_dir());
+        let dir = match &sealing {
+            Some(s) => s.wrap_dir(dir, settings.block_size as usize),
+            None => dir,
         };
         config.settings = settings.clone();
         config.measure_config.reads = config.reads();
@@ -2354,6 +2423,7 @@ impl DiskStore {
             journal_body_buf: Vec::new(),
             journal_frame_buf: Vec::new(),
             journal_file: None,
+            sealing,
             newest,
         };
         store
@@ -2632,6 +2702,11 @@ impl DiskStore {
         self.check_stopped()?;
         match self.flush_next_inner() {
             Ok(outcome) => Ok(outcome),
+            Err(StoreError::Io(ref io_err))
+                if self.sealing.is_some() && io_err.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                Err(StoreError::Invalid(io_err.to_string()))
+            }
             Err(err) => Err(self.latch_fatal(err)),
         }
     }
@@ -2861,18 +2936,25 @@ impl DiskStore {
             adopt_existing: self.config.adopt_existing,
             device_io_ns: None,
         };
-        let output = match merge::execute_piece(
+        let output = match merge::execute_piece_with_sealing(
             self.dir.clone(),
             &piece,
             &self.settings,
             self.config.reads(),
             &opts,
+            self.sealing.as_ref(),
         ) {
             Ok(out) => out,
             Err(RunError::Full(err)) => {
                 self.full_piece_refusals = self.full_piece_refusals.saturating_add(1);
                 self.pending_pieces.insert(idx, piece);
                 return Err(StoreError::Full(err.to_string()));
+            }
+            Err(RunError::Io(ref io_err))
+                if self.sealing.is_some() && io_err.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                self.pending_pieces.insert(idx, piece);
+                return Err(StoreError::Invalid(io_err.to_string()));
             }
             Err(err) => return Err(self.latch_fatal(run_err_to_store(err))),
         };
@@ -3781,6 +3863,25 @@ impl DiskStore {
         &self.dir
     }
 
+    /// Configured two-layer [`DiskStoreSealing`], if any.
+    pub fn sealing(&self) -> Option<&DiskStoreSealing> {
+        self.sealing.as_ref()
+    }
+
+    /// Snapshot of currently recorded [`crate::sealed_block::SetAside`] items on this store.
+    pub fn set_aside(&self) -> Vec<crate::sealed_block::SetAside> {
+        self.sealing
+            .as_ref()
+            .map_or_else(Vec::new, DiskStoreSealing::set_aside)
+    }
+
+    /// Drains and returns all recorded [`crate::sealed_block::SetAside`] items on this store.
+    pub fn take_set_aside(&self) -> Vec<crate::sealed_block::SetAside> {
+        self.sealing
+            .as_ref()
+            .map_or_else(Vec::new, DiskStoreSealing::take_set_aside)
+    }
+
     /// Returns an immutable disk-only [`DiskVersion`] over the currently installed
     /// [`RunList`] (with empty in-memory tables), suitable for publishing as a
     /// checkpoint snapshot to [`Readers::publish_checkpoint`](crate::reader::Readers::publish_checkpoint).
@@ -3930,6 +4031,40 @@ impl DiskStore {
             }
 
             if lsn > self.position.0 {
+                let mut plain_body_buf = Vec::new();
+                let body: &[u8] = if let Some(ref sealing) = self.sealing {
+                    if body.len() < SEALED_BLOCK_OVERHEAD {
+                        return Err(LadderError::Unrecoverable {
+                            boundary: 0,
+                            file: None,
+                            block: 0,
+                            reason: format!(
+                                "sealed standalone journal batch at LSN {lsn} shorter than overhead"
+                            ),
+                        });
+                    }
+                    plain_body_buf.resize(body.len() - SEALED_BLOCK_OVERHEAD, 0);
+                    match sealing.open_blob(journal_block_context(lsn), body, &mut plain_body_buf) {
+                        Ok(_) => plain_body_buf.as_slice(),
+                        Err(BlockSealError::KeyWithheld { .. }) => {
+                            off = frame_end;
+                            last_good_end = frame_end;
+                            continue;
+                        }
+                        Err(err) => {
+                            return Err(LadderError::Unrecoverable {
+                                boundary: 0,
+                                file: None,
+                                block: 0,
+                                reason: format!(
+                                    "sealed standalone journal batch at LSN {lsn} failed open: {err}"
+                                ),
+                            });
+                        }
+                    }
+                } else {
+                    body
+                };
                 let Some(writer) = self.record(Lsn(lsn)) else {
                     return Err(LadderError::Unrecoverable {
                         boundary: 0,
@@ -4408,6 +4543,21 @@ impl StateStore for DiskStore {
             }
         };
         if was_journaling {
+            if let Some(ref sealing) = self.sealing {
+                let ctx = journal_block_context(self.position.0);
+                let sealed = match sealing.seal_blob(ctx, &self.journal_body_buf) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        self.journal_body_buf.fill(0);
+                        self.journal_body_buf.clear();
+                        self.journal_op_count = 0;
+                        restore_rollback(self, rollback);
+                        return Err(StoreError::Invalid(err.to_string()));
+                    }
+                };
+                self.journal_body_buf.fill(0);
+                self.journal_body_buf = sealed;
+            }
             let body_len = match u32::try_from(self.journal_body_buf.len()) {
                 Ok(n) => n,
                 Err(_) => {

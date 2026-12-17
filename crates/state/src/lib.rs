@@ -101,9 +101,10 @@ pub use reader::{
 };
 pub use sealed_block::{
     BatchCompactionReport, BlockContext, BlockScope, BlockSealError, BlockSealHeader, BlockSealer,
-    SEALED_BLOCK_OVERHEAD, ScopeCompactionJob, SealedBlocks, SealedCompactionOptions,
-    SealedCompactionOutcome, SealedRun, SealedRunError, SealedRunImage, SetAside, ValueCompaction,
-    compact_scopes_with_set_aside, compact_sealed_runs, compact_sealed_runs_with,
+    DiskStoreSealing, SEALED_BLOCK_OVERHEAD, ScopeCompactionJob, SealedBlocks,
+    SealedCompactionOptions, SealedCompactionOutcome, SealedRun, SealedRunError, SealedRunImage,
+    SetAside, ValueCompaction, ValueCompactionHook, compact_scopes_with_set_aside,
+    compact_sealed_runs, compact_sealed_runs_with,
 };
 pub use timer_wheel::{
     DEFAULT_MAX_PREFETCH_ENTRIES, DEFAULT_PREFETCH_WINDOW_MS, DEFAULT_TIMER_BUDGET_US,
@@ -113,3 +114,5 @@ pub use timer_wheel::{
     encode_timer_id_key, encode_timer_key, timer_table_spec,
 };
 pub use version::Version;
+#[doc(hidden)]
+pub use zr_io::Dir as IoDir;

@@ -266,11 +266,14 @@ fn run_engine_ttl_idem_case(
         bloom_slice_counters,
     };
 
-    let mut cfg = EngineConfig::default();
-    cfg.partition = 0;
-    cfg.max_waiting = (CHUNK as usize) + 64;
-    cfg.idem_entries = 64; // Tiny legacy limit proves Engine uses TtlIdempotencyStore, not in-RAM IdemTable!
-    cfg.idem_bytes = 64 * 1024;
+    let cfg = EngineConfig {
+        partition: 0,
+        max_waiting: (CHUNK as usize) + 64,
+        // Tiny legacy limit proves Engine uses TtlIdempotencyStore, not in-RAM IdemTable.
+        idem_entries: 64,
+        idem_bytes: 64 * 1024,
+        ..EngineConfig::default()
+    };
 
     let core = Core::new(Arc::new(CounterApp), 0, cfg.idem_entries, cfg.idem_bytes)
         .with_ttl_idempotency(store, idem_cfg);

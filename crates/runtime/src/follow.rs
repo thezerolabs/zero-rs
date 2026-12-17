@@ -1478,6 +1478,7 @@ pub(crate) struct DiskStandby<A: App> {
     last_free_refresh_ns: u64,
     stalled_piece_free: Option<u64>,
     dispatched_pieces: BTreeMap<Piece, PlannedPiece>,
+    withheld_pieces: Vec<(PlannedPiece, Instant)>,
     device: Option<Arc<SharedDeviceState>>,
 }
 
@@ -1533,12 +1534,15 @@ impl<A: App> DiskStandby<A> {
             last_free_refresh_ns: start_ns,
             stalled_piece_free: None,
             dispatched_pieces: BTreeMap::new(),
+            withheld_pieces: Vec::new(),
             device: None,
         }
     }
 
     fn pieces_busy(&self) -> bool {
-        !self.dispatched_pieces.is_empty() || self.store.pending_piece_count() > 0
+        !self.dispatched_pieces.is_empty()
+            || !self.withheld_pieces.is_empty()
+            || self.store.pending_piece_count() > 0
     }
 
     fn dispatch_merge_pieces(&mut self, link: &DiskTablesLink) -> Result<bool, StoreError> {
@@ -2931,6 +2935,28 @@ impl<A: App> PartFollowers<A> {
                                             note_update = Some(Some(err.to_string()));
                                         }
                                     }
+                                    Err(RunError::Io(ref io_err))
+                                        if ds.store.sealing().is_some()
+                                            && io_err.kind()
+                                                == std::io::ErrorKind::PermissionDenied =>
+                                    {
+                                        if let Some(p) = planned {
+                                            ds.withheld_pieces
+                                                .push((p, now + Duration::from_millis(50)));
+                                        }
+                                        let merge_lowest = merge_id.map(|mid| {
+                                            (mid, ds.store.levels().lowest_uninstalled_seq(mid))
+                                        });
+                                        disk_link.device.update_merge_partition_state(
+                                            ds.partition,
+                                            merge_lowest,
+                                            ds.store.levels().held_bytes(),
+                                        );
+                                        if !ds.had_sticky_note {
+                                            ds.had_transient_note = true;
+                                            note_update = Some(Some(io_err.to_string()));
+                                        }
+                                    }
                                     Err(err) => {
                                         let store_err = ds.store.fail_piece_error(err);
                                         stop_reason =
@@ -2994,11 +3020,33 @@ impl<A: App> PartFollowers<A> {
                                             note_update = Some(Some(msg));
                                         }
                                     }
+                                    Err(StoreError::Io(ref io_err))
+                                        if ds.store.sealing().is_some()
+                                            && io_err.kind()
+                                                == std::io::ErrorKind::PermissionDenied =>
+                                    {
+                                        transient_fail = true;
+                                        if !ds.had_sticky_note {
+                                            ds.had_transient_note = true;
+                                            note_update = Some(Some(io_err.to_string()));
+                                        }
+                                    }
                                     Err(err) => {
                                         stop_reason =
                                             Some(format!("disk state store failed: {err}"));
                                     }
                                 }
+                            }
+                            if !ds.withheld_pieces.is_empty() {
+                                let mut remaining = Vec::with_capacity(ds.withheld_pieces.len());
+                                for (piece, retry_at) in ds.withheld_pieces.drain(..) {
+                                    if now >= retry_at {
+                                        ds.store.requeue_piece_on_full(piece);
+                                    } else {
+                                        remaining.push((piece, retry_at));
+                                    }
+                                }
+                                ds.withheld_pieces = remaining;
                             }
                             if stop_reason.is_none() && !ds.store.merges_stalled() {
                                 match ds.dispatch_merge_pieces(&disk_link) {
