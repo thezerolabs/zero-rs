@@ -1,7 +1,64 @@
 # Releasing
 
 What must hold before a release is tagged, beyond a green build and test
-run on every platform the release names.
+run on every platform the release names, and the steps that publish it.
+
+## Release procedure
+
+The workspace is 32 crates published together at one version, each
+requiring its siblings at that exact version (`[workspace.dependencies]`).
+A release is made from one commit on `develop`, and every step below is run
+on that exact commit.
+
+1. **Version commit.** Move `[workspace.package] version` and every sibling
+   `version` in `[workspace.dependencies]` to the new version, give
+   `CHANGELOG.md` a `## <version> — <date>` section, and update the README
+   (see "The README" below). `Cargo.lock` follows (`cargo metadata`).
+2. **Gate.** `./scripts/gate.sh` passes with every step on the version
+   commit.
+3. **Nightly on the exact commit.** `./scripts/nightly.sh` (fuzz, soak,
+   Miri, loom and the long simulator runs) passes on the version commit,
+   and the run's id (CI run URL or the host and start time of a local run)
+   is written in the release's checklist entry in its pull request (issue
+   #316). A feature is never released in a nightly-free window after it
+   first compiled.
+4. **Conformance on the release's own history.** Run
+   `CONFORMANCE_REQUIRE=all scripts/conformance/run.sh` on the version
+   commit and commit its `scripts/conformance/results/*.txt` with the
+   release, so every results file names a commit that is an ancestor of the
+   tag with no change to `protocols/*/src`, `crates/server/src` or
+   `crates/transport/src` after it (issue #242). A missing conformance tool
+   fails the run under `CONFORMANCE_REQUIRE=all`.
+5. **Offline release check.** `scripts/release-check.sh <version>` passes:
+   workspace and sibling versions, the CHANGELOG section, and the
+   conformance ancestry above.
+6. **Advisories at the tag.** `cargo deny check` (and
+   `cargo deny --manifest-path fuzz/Cargo.toml check`) passes online, with
+   a freshly downloaded advisory database, on the version commit.
+7. **Signed tag.** `git tag -s v<version> -m "zero-rs <version>"` on the
+   version commit, then `git tag -v v<version>` verifies and
+   `scripts/release-check.sh <version> v<version>` passes, which also checks
+   the signature.
+8. **Publish in dependency order.** `cargo publish --workspace` publishes
+   every crate in dependency order and resumes past crates already
+   published. Publishing one at a time, the order is: `zero-rs-base`,
+   `zero-rs-core`, `zero-rs-gateway`, `zero-rs-io`, `zero-rs-archive`,
+   `zero-rs-auth`, `zero-rs-blob`, `zero-rs-http`, `zero-rs-mqtt`,
+   `zero-rs-sinks`, `zero-rs-smtp`, `zero-rs-state`, `zero-rs-tenancy`,
+   `zero-rs-testkit`, `zero-rs-wal`, `zero-rs-wire`, `zero-rs-cluster`,
+   `zero-rs-hcodec`, `zero-rs-jmap`, `zero-rs-seal`, `zero-rs-transport`,
+   `zero-rs-web`, `zero-rs-engine`, `zero-rs-h1`, `zero-rs-h2`, `zero-rs-h3`,
+   `zero-rs-store`, `zero-rs-runtime`, `zero-rs-client`, `zero-rs-server`,
+   `zero-rs-sim`, `zero-rs`. A crate that fails is fixed by a new patch
+   version, never by re-publishing; resume with the crates after the last
+   one published.
+9. **Every crate exists.** Confirm each of the 32 crates is on crates.io at
+   the version (`cargo search <name>` or the crates.io API), push the tag,
+   and fast-forward the release branch to it.
+
+Sibling requirements are exact in effect: each crate names its siblings at
+the workspace version, the public API check (`scripts/api-check.py`) covers
+every published crate, and crates are only ever published together.
 
 ## The versions of the peer protocol
 
@@ -9,11 +66,12 @@ The peer protocol, the messages replicas send each other, is versioned on
 its own (WIRE.md, section 11). Before a release is tagged:
 
 1. `Versions::RELEASED` in `crates/cluster/src/message.rs` names the
-   versions the release speaks unless told otherwise. Before 0.3.0 is
-   tagged it is versions 2 to 2: version 2 is the first that changes a
-   message, and a node of 0.3.0 speaks it alone, since no node before it
-   says a hello (WIRE.md, section 11.4, rule 7). A later release that adds
-   a version keeps the one before it in `RELEASED` (rule 3).
+   versions the release speaks unless told otherwise. It is the newest
+   version alone (`NEWEST`) while no released node speaks an older one in
+   a hello: 0.3.0 was the first release to say its versions, at version 2
+   (WIRE.md, section 11.4, rule 7). A release that adds a version keeps the
+   one before it in `RELEASED` (rule 3), so a group is upgraded one node at
+   a time.
 2. Every version in `Versions::KNOWN` has a test in `message.rs` that
    writes out the bytes of every message at that version, as version 1
    has, and no release changes those bytes (rule 1). A message that needs
