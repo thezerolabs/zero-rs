@@ -46,9 +46,9 @@ use crate::run::{
     Blocks, FileBlocks, OwnedEntry, Reads, Run, RunBuilder, RunError, RunSpec, RunWriter,
 };
 pub use crate::sealed_block::{
-    BatchCompactionReport, ScopeCompactionJob, SealedCompactionOptions, SealedCompactionOutcome,
-    SetAside, ValueCompaction, compact_scopes_with_set_aside, compact_sealed_runs,
-    compact_sealed_runs_with,
+    BatchCompactionReport, DiskStoreSealing, ScopeCompactionJob, SealedCompactionOptions,
+    SealedCompactionOutcome, SetAside, ValueCompaction, ValueCompactionHook,
+    compact_scopes_with_set_aside, compact_sealed_runs, compact_sealed_runs_with,
 };
 
 /// Chunk size used for write pacing (1 MiB).
@@ -1327,6 +1327,19 @@ pub fn execute_piece(
     reads: Reads,
     opts: &MergeOptions<'_>,
 ) -> Result<PieceOutput, RunError> {
+    execute_piece_with_sealing(dir, piece, settings, reads, opts, None)
+}
+
+/// Executes a single [`PlannedPiece`] against `dir` with an optional two-layer
+/// [`DiskStoreSealing`] context for lazy re-encryption and [`SetAside::Withheld`] isolation.
+pub fn execute_piece_with_sealing(
+    dir: Arc<dyn Dir>,
+    piece: &PlannedPiece,
+    settings: &Settings,
+    reads: Reads,
+    opts: &MergeOptions<'_>,
+    sealing: Option<&DiskStoreSealing>,
+) -> Result<PieceOutput, RunError> {
     match &piece.kind {
         PieceKind::EraseCut {
             target,
@@ -1367,6 +1380,7 @@ pub fn execute_piece(
             settings,
             reads,
             opts,
+            sealing,
         ),
     }
 }
@@ -1480,11 +1494,17 @@ fn execute_merge_piece(
     settings: &Settings,
     reads: Reads,
     opts: &MergeOptions<'_>,
+    sealing: Option<&DiskStoreSealing>,
 ) -> Result<PieceOutput, RunError> {
     let drop_tombstones = opts.drop_tombstones.unwrap_or(bottommost);
     let erased_clean = erase::coalesce(erased.to_vec());
-    let (moved_raw, to_merge) =
-        rule::partition_moved_inputs(inputs, range, dst_level, drop_tombstones, &erased_clean);
+    let force_reencrypt =
+        sealing.is_some_and(|s| inputs.iter().any(|f| s.file_needs_reencrypt(f.id)));
+    let (moved_raw, to_merge) = if force_reencrypt {
+        (Vec::new(), inputs.to_vec())
+    } else {
+        rule::partition_moved_inputs(inputs, range, dst_level, drop_tombstones, &erased_clean)
+    };
     let moved: Vec<FileMeta> = moved_raw
         .into_iter()
         .map(|f| f.at_level(dst_level))
@@ -1699,7 +1719,33 @@ fn execute_merge_piece(
                 e.1 += cancelled;
             }
             if let Some((op, val)) = resolved {
-                emitter.push_entry(op, &key, &val)?;
+                if op == Op::Put
+                    && let Some(s) = sealing
+                    && let Some(hook) = s.value_hook()
+                {
+                    match hook.compact_value(&key, &val) {
+                        Ok(ValueCompaction::Keep(new_val)) => {
+                            emitter.push_entry(Op::Put, &key, &new_val)?;
+                        }
+                        Ok(ValueCompaction::PreserveErased(marker)) => {
+                            emitter.push_entry(Op::Put, &key, &marker)?;
+                        }
+                        Ok(ValueCompaction::Drop) => {}
+                        Err(err) => {
+                            if let Some(aside) = err.as_set_aside() {
+                                s.record_set_aside(aside);
+                                emitter.push_entry(Op::Put, &key, &val)?;
+                            } else {
+                                return Err(RunError::Io(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    err.to_string(),
+                                )));
+                            }
+                        }
+                    }
+                } else {
+                    emitter.push_entry(op, &key, &val)?;
+                }
             }
         }
 
@@ -2138,6 +2184,7 @@ struct PartitionEntry {
     dir: Arc<dyn Dir>,
     settings: Settings,
     cache: Option<Arc<BlockCache>>,
+    sealing: Option<DiskStoreSealing>,
 }
 
 struct PoolInner {
@@ -2216,6 +2263,8 @@ struct WorkerSlot {
     done: Arc<AtomicBool>,
 }
 
+type PieceCompleteFn = Arc<dyn Fn(PartitionId, Piece, Result<PieceOutput, RunError>) + Send + Sync>;
+
 #[derive(Clone)]
 struct WorkerContext {
     inner: Arc<Mutex<PoolInner>>,
@@ -2229,11 +2278,11 @@ struct WorkerContext {
     expected_cores: Option<CoreSet>,
     lower_priority: Option<PriorityFn>,
     executor: ExecuteFn,
+    has_custom_executor: bool,
     started: Arc<AtomicUsize>,
     reads: Reads,
     adopt_existing: bool,
-    on_piece_complete:
-        Option<Arc<dyn Fn(PartitionId, Piece, Result<PieceOutput, RunError>) + Send + Sync>>,
+    on_piece_complete: Option<PieceCompleteFn>,
 }
 
 fn worker_body(ctx: WorkerContext, done_flag: Arc<AtomicBool>) {
@@ -2275,10 +2324,15 @@ fn worker_body(ctx: WorkerContext, done_flag: Arc<AtomicBool>) {
                 if st.busy < st.scheduler.threads()
                     && let Some((part, piece)) = st.scheduler.pop_next(now)
                 {
-                    let Some((dir, settings, part_cache)) = st
-                        .partitions
-                        .get(&part)
-                        .map(|e| (e.dir.clone(), e.settings.clone(), e.cache.clone()))
+                    let Some((dir, settings, part_cache, part_sealing)) =
+                        st.partitions.get(&part).map(|e| {
+                            (
+                                e.dir.clone(),
+                                e.settings.clone(),
+                                e.cache.clone(),
+                                e.sealing.clone(),
+                            )
+                        })
                     else {
                         st.scheduler.discard_inflight(part, piece.id);
                         if !st.scheduler.has_work() && st.busy == 0 {
@@ -2290,7 +2344,7 @@ fn worker_body(ctx: WorkerContext, done_flag: Arc<AtomicBool>) {
                     if st.busy > st.peak_busy {
                         st.peak_busy = st.busy;
                     }
-                    break (part, piece, dir, settings, part_cache);
+                    break (part, piece, dir, settings, part_cache, part_sealing);
                 }
                 if !st.scheduler.queued.is_empty()
                     && let Some(rem_ns) = st.scheduler.active_view_hold_remaining(now)
@@ -2308,7 +2362,7 @@ fn worker_body(ctx: WorkerContext, done_flag: Arc<AtomicBool>) {
         };
 
         // Lock is NOT held across any read, write, sync, or piece execution.
-        let (part, piece, dir, settings, part_cache) = job;
+        let (part, piece, dir, settings, part_cache, part_sealing) = job;
         let pid = piece.id;
         let piece_start_ns = ctx.clock.now();
         let sched_before = read_thread_schedstat();
@@ -2348,7 +2402,18 @@ fn worker_body(ctx: WorkerContext, done_flag: Arc<AtomicBool>) {
             adopt_existing: ctx.adopt_existing,
             device_io_ns: Some(&device_io_ns),
         };
-        let res = (ctx.executor)(dir, &piece, &settings, ctx.reads, &opts);
+        let res = if !ctx.has_custom_executor && part_sealing.is_some() {
+            execute_piece_with_sealing(
+                dir,
+                &piece,
+                &settings,
+                ctx.reads,
+                &opts,
+                part_sealing.as_ref(),
+            )
+        } else {
+            (ctx.executor)(dir, &piece, &settings, ctx.reads, &opts)
+        };
         let sched_after = read_thread_schedstat();
         let piece_end_ns = ctx.clock.now();
         let wall_ns = piece_end_ns.saturating_sub(piece_start_ns);
@@ -2432,6 +2497,10 @@ impl MergePool {
 
     /// Spawns a merge pool sharing `counters` (if provided) and reporting the
     /// exact [`Piece`] identifier alongside every completed or failed piece.
+    #[allow(
+        clippy::type_complexity,
+        reason = "matches CompleteFn callback signature on the MergePool constructor"
+    )]
     pub fn start_with_piece_callback(
         config: MergePoolConfig,
         counters: Option<Arc<DeviceCounters>>,
@@ -2453,9 +2522,7 @@ impl MergePool {
         config: MergePoolConfig,
         on_complete: CompleteFn,
         shared_counters: Option<Arc<DeviceCounters>>,
-        on_piece_complete: Option<
-            Arc<dyn Fn(PartitionId, Piece, Result<PieceOutput, RunError>) + Send + Sync>,
-        >,
+        on_piece_complete: Option<PieceCompleteFn>,
         mut spawn_fn: F,
     ) -> io::Result<MergePool>
     where
@@ -2491,6 +2558,7 @@ impl MergePool {
         let pacer = Arc::new(Mutex::new(Pacer::new(config.write_rate_bps)));
         let started = Arc::new(AtomicUsize::new(0));
         let expected_cores = config.shared_cores.or_else(zr_io::thread::unpinned_kept_on);
+        let has_custom_executor = config.executor.is_some();
         let executor: ExecuteFn = config.executor.unwrap_or_else(|| Arc::new(execute_piece));
 
         let ctx = WorkerContext {
@@ -2505,6 +2573,7 @@ impl MergePool {
             expected_cores,
             lower_priority: config.lower_priority.clone(),
             executor,
+            has_custom_executor,
             started: started.clone(),
             reads: config.reads,
             adopt_existing: config.adopt_existing,
@@ -2574,6 +2643,19 @@ impl MergePool {
         settings: Settings,
         cache: Option<Arc<BlockCache>>,
     ) {
+        self.register_partition_with_sealing(id, dir, settings, cache, None);
+    }
+
+    /// Registers a partition's directory, settings, store-scoped [`BlockCache`],
+    /// and optional two-layer [`DiskStoreSealing`] hook with the pool.
+    pub fn register_partition_with_sealing(
+        &self,
+        id: PartitionId,
+        dir: Arc<dyn Dir>,
+        settings: Settings,
+        cache: Option<Arc<BlockCache>>,
+        sealing: Option<DiskStoreSealing>,
+    ) {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.partitions.insert(
             id,
@@ -2581,6 +2663,7 @@ impl MergePool {
                 dir,
                 settings,
                 cache,
+                sealing,
             },
         );
     }

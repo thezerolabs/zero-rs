@@ -9,13 +9,13 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Metric | Count |
 |---|---:|
 | Published crates | 32 |
-| Externally visible public items | 3082 |
-| Public `enum` types | 377 |
+| Externally visible public items | 3092 |
+| Public `enum` types | 379 |
 | Public `struct` types with public fields | 641 |
-| Decisions — `non_exhaustive` (enums & public-field structs) | 182 |
+| Decisions — `non_exhaustive` (enums & public-field structs) | 184 |
 | Decisions — `private-constructor` (public-field structs) | 6 |
 | Decisions — `frozen` (enums & public-field structs) | 830 |
-| Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 443 |
+| Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 447 |
 
 ## Stability Rules
 
@@ -1783,7 +1783,7 @@ Source root: `crates/runtime/src/lib.rs` (389 public items).
 
 ## `zero-rs-seal`
 
-Source root: `ext/seal/src/lib.rs` (80 public items).
+Source root: `ext/seal/src/lib.rs` (87 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -1791,6 +1791,9 @@ Source root: `ext/seal/src/lib.rs` (80 public items).
 | `Algorithm` | enum | frozen | fixed enum (2 variants) |
 | `ContextError` | enum | non_exhaustive | `#[non_exhaustive]` enum (2 variants) |
 | `CounterNonces` | struct | opaque | opaque struct (private fields) |
+| `DURABLE_SALT_FILE` | const | — | constant |
+| `DURABLE_SALT_MAGIC` | const | — | constant |
+| `DirSaltStore` | struct | opaque | opaque struct (private fields) |
 | `ERASED_MARKER_LEN` | const | — | constant |
 | `ERASED_MARKER_MAGIC` | const | — | constant |
 | `ERASED_MARKER_VERSION` | const | — | constant |
@@ -1811,6 +1814,9 @@ Source root: `ext/seal/src/lib.rs` (80 public items).
 | `MULTI_SCOPE_KEY_LEN` | const | — | constant |
 | `MultiScopeKeyError` | enum | non_exhaustive | `#[non_exhaustive]` enum (9 variants) |
 | `MultiScopeKeyRing` | struct | opaque | opaque struct (private fields) |
+| `MultiScopeReadError` | enum | non_exhaustive | `#[non_exhaustive]` enum (2 variants) |
+| `MultiScopeSealed` | struct | opaque | opaque struct (private fields) |
+| `MultiScopeValueCompactor` | struct | opaque | opaque struct (private fields) |
 | `NONCE_LEN` | const | — | constant |
 | `NoSaltResolver` | struct | unit | unit struct |
 | `NonceSource` | trait | — | trait (1 required, 0 default) |
@@ -1834,6 +1840,7 @@ Source root: `ext/seal/src/lib.rs` (80 public items).
 | `SealOpenError` | enum | non_exhaustive | `#[non_exhaustive]` enum (10 variants) |
 | `SealV2Error` | enum | non_exhaustive | `#[non_exhaustive]` enum (5 variants) |
 | `Sealed` | struct | opaque | opaque struct (private fields) |
+| `SealedFact` | enum | non_exhaustive | `#[non_exhaustive]` enum (3 variants) |
 | `SeedError` | struct | unit | unit struct |
 | `Tombstone` | struct | non_exhaustive | `#[non_exhaustive]` struct (2 pub fields) |
 | `TombstoneError` | enum | non_exhaustive | `#[non_exhaustive]` enum (3 variants) |
@@ -2015,7 +2022,7 @@ Source root: `protocols/smtp/src/lib.rs` (6 public items).
 
 ## `zero-rs-state`
 
-Source root: `crates/state/src/lib.rs` (556 public items).
+Source root: `crates/state/src/lib.rs` (559 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -2038,6 +2045,7 @@ Source root: `crates/state/src/lib.rs` (556 public items).
 | `DecryptingBlocks` | struct | opaque | opaque struct (private fields) |
 | `DiskStore` | struct | opaque | opaque struct (private fields) |
 | `DiskStoreConfig` | struct | frozen | config/options struct (18 pub fields); construct via `Default`/`new` |
+| `DiskStoreSealing` | struct | opaque | opaque struct (private fields) |
 | `DiskTimerWheel` | struct | opaque | opaque struct (private fields) |
 | `DiskVersion` | struct | opaque | opaque struct (private fields) |
 | `DrainReport` | struct | frozen | stats/report struct (4 pub fields); read via field access |
@@ -2111,6 +2119,7 @@ Source root: `crates/state/src/lib.rs` (556 public items).
 | `TtlIdemStats` | struct | frozen | stats/report struct (8 pub fields); read via field access |
 | `TtlIdempotencyStore` | struct | opaque | opaque struct (private fields) |
 | `ValueCompaction` | enum | frozen | fixed enum (3 variants) |
+| `ValueCompactionHook` | trait | — | trait (1 required, 1 default) |
 | `Version` | struct | opaque | opaque struct (private fields) |
 | `View` | struct | opaque | opaque struct (private fields) |
 | `WalDeltaEntry` | struct | frozen | fixed value struct (7 pub fields) |
@@ -2401,6 +2410,7 @@ Source root: `crates/state/src/lib.rs` (556 public items).
 | `merge::default_view_pool_bytes` | fn | — | function |
 | `merge::effective_device_rate` | fn | — | function |
 | `merge::execute_piece` | fn | — | function |
+| `merge::execute_piece_with_sealing` | fn | — | function |
 | `merge::format_device` | fn | — | function |
 | `merge::inspect_adoption` | fn | — | function |
 | `merge::load_or_recover_device_record` | fn | — | function |

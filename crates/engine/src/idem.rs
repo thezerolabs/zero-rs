@@ -756,7 +756,7 @@ impl IdemTable {
     ) {
         let mut dt = DiskTtlIdem::new(store, config, factory);
         if !self.map.is_empty() || !self.waiting.is_empty() {
-            let existing: Vec<(IdemKey, Option<Vec<u8>>, Vec<u8>, Lsn, Vec<u8>)> = self
+            let existing: Vec<_> = self
                 .entries()
                 .map(|(k, e)| {
                     (

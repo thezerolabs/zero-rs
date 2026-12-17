@@ -68,12 +68,14 @@ pub use keys::{
     References, RetireError, SealKey, Tombstone, TombstoneError,
 };
 pub use multi_scope::{
-    ALG_AES_256_GCM, ALG_CHACHA20_POLY1305, ALG_RESERVED_START, ERASED_MARKER_LEN,
-    ERASED_MARKER_MAGIC, ERASED_MARKER_VERSION, InMemorySaltStore, MULTI_SCOPE_KEY_LEN,
-    MultiScopeKeyError, MultiScopeKeyRing, NoSaltResolver, OpenedRecord, RECORD_HEADER_LEN,
-    RECORD_NONCE_LEN, RECORD_OVERHEAD, RECORD_TAG_LEN, RecordInspection, SEALED_FRAME_MAGIC,
-    SEALED_FRAME_PREFIX_LEN, SEALED_FRAME_VERSION, SUB_SALT_LEN, SaltLookup, SaltResolver,
-    SealOpenError, SealedFrameError, SealedFrameHeader, SetAside, WalReplayReport, WalSealedEntry,
+    ALG_AES_256_GCM, ALG_CHACHA20_POLY1305, ALG_RESERVED_START, DURABLE_SALT_FILE,
+    DURABLE_SALT_MAGIC, DirSaltStore, ERASED_MARKER_LEN, ERASED_MARKER_MAGIC,
+    ERASED_MARKER_VERSION, InMemorySaltStore, MULTI_SCOPE_KEY_LEN, MultiScopeKeyError,
+    MultiScopeKeyRing, MultiScopeReadError, MultiScopeSealed, MultiScopeValueCompactor,
+    NoSaltResolver, OpenedRecord, RECORD_HEADER_LEN, RECORD_NONCE_LEN, RECORD_OVERHEAD,
+    RECORD_TAG_LEN, RecordInspection, SEALED_FRAME_MAGIC, SEALED_FRAME_PREFIX_LEN,
+    SEALED_FRAME_VERSION, SUB_SALT_LEN, SaltLookup, SaltResolver, SealOpenError, SealedFact,
+    SealedFrameError, SealedFrameHeader, SetAside, WalReplayReport, WalSealedEntry,
     decode_erased_marker, encode_erased_marker, is_erased_marker,
 };
 pub use nonce::{CounterNonces, NONCE_LEN, NonceSource, SeedError};

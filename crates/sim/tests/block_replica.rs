@@ -274,19 +274,18 @@ fn three_replicas_on_sim_block_device_block_store_survive_rotation_release_torn_
 
     // 2. Save snapshot floor at LSN 6 on all 3 nodes and release log segments
     //    below LSN 6 across `BlockStore`.
-    for idx in 0..3usize {
-        let r = nodes[idx].replica.as_mut().unwrap();
+    for node in &mut nodes {
+        let r = node.replica.as_mut().unwrap();
         r.snapshot_saved(Lsn(6));
     }
     step_cluster(&mut nodes, &mut now, 10);
-    for idx in 0..3usize {
+    for node in &mut nodes {
         let mut outs = Vec::new();
-        nodes[idx]
-            .replica
+        node.replica
             .as_mut()
             .unwrap()
             .release(now, Lsn(6), &mut outs);
-        nodes[idx].drain_outputs(now, outs, &mut net);
+        node.drain_outputs(now, outs, &mut net);
     }
     step_cluster(&mut nodes, &mut now, 20);
     assert!(nodes[0].store.as_ref().unwrap().base_lsn() >= Lsn(2));

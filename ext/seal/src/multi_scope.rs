@@ -38,18 +38,24 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Arc, RwLock};
+use std::io;
+use std::sync::{Arc, Mutex, RwLock};
 
 use aws_lc_rs::{aead, hkdf};
 use zr_base::wipe::Wiped;
-use zr_base::{Entropy, EntropyError, KeyScopeId, NamespaceId, OsEntropy};
+use zr_base::{Entropy, EntropyError, KeyScopeId, NamespaceId, OsEntropy, crc32c};
+use zr_core::{
+    Admit, App, ApplyCtx, BlobRef, CodecCtx, CodecError, DecideCtx, DecodeOutcome, Lsn,
+    PartitionId, Position, Publish, QueryCtx, ReadSet, SnapshotCtx, StateRead, StateWrite, TableId,
+    TableSpec, Timer, TimerPlan, hash64,
+};
 use zr_state::format::Settings;
 use zr_state::run::RunSpec;
 pub use zr_state::sealed_block::SetAside;
 use zr_state::sealed_block::{
-    BlockContext, BlockScope, BlockSealError, BlockSealHeader, BlockSealer, SEALED_BLOCK_OVERHEAD,
-    SealedCompactionOptions, SealedCompactionOutcome, SealedRunError, SealedRunImage,
-    ValueCompaction, compact_sealed_runs_with,
+    BlockContext, BlockScope, BlockSealError, BlockSealHeader, BlockSealer, DiskStoreSealing,
+    SEALED_BLOCK_OVERHEAD, SealedCompactionOptions, SealedCompactionOutcome, SealedRunError,
+    SealedRunImage, ValueCompaction, ValueCompactionHook, compact_sealed_runs_with,
 };
 pub use zr_wire::sealed_frame::{
     ALG_AES_256_GCM, ALG_CHACHA20_POLY1305, ALG_RESERVED_START, SEALED_FRAME_MAGIC,
@@ -423,6 +429,369 @@ impl SaltResolver for InMemorySaltStore {
 impl fmt::Debug for InMemorySaltStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("InMemorySaltStore")
+            .field("active", &self.active_count())
+            .field("erased", &self.erased_count())
+            .finish()
+    }
+}
+
+/// Eight-byte magic header of a durable per-record salt store file (`salts.zrs`).
+pub const DURABLE_SALT_MAGIC: [u8; 8] = *b"ZRSSALT1";
+
+/// Canonical file name used by [`DirSaltStore`] inside its backing directory.
+pub const DURABLE_SALT_FILE: &str = "salts.zrs";
+
+const DURABLE_SALT_TMP: &str = "salts.zrs.tmp";
+const DURABLE_SALT_VERSION: u32 = 1;
+const SALT_STATE_PRESENT: u8 = 1;
+const SALT_STATE_ERASED: u8 = 2;
+
+/// Crash-atomic directory-backed [`SaltResolver`] persisting active 32-byte per-record salts
+/// and [`SaltLookup::Erased`] tombstones in `salts.zrs` (`ZRSSALT1`).
+///
+/// Erasing a salt wipes its in-memory [`Wiped`] buffer and atomically rewrites and syncs
+/// `salts.zrs` without the erased 32-byte salt bytes so wiped salt material never survives on
+/// disk or across restarts.
+pub struct DirSaltStore {
+    dir: Arc<dyn zr_state::IoDir>,
+    slots: RwLock<BTreeMap<(NamespaceId, KeyScopeId, u64), SaltSlot>>,
+}
+
+impl DirSaltStore {
+    /// Opens or recovers a durable salt store in `dir`.
+    pub fn open(dir: Arc<dyn zr_state::IoDir>) -> io::Result<DirSaltStore> {
+        if dir.exists(DURABLE_SALT_TMP)? {
+            let _ = dir.remove(DURABLE_SALT_TMP);
+            let _ = dir.sync();
+        }
+        let mut slots = BTreeMap::new();
+        if dir.exists(DURABLE_SALT_FILE)? {
+            let file = dir.open(DURABLE_SALT_FILE)?;
+            let len = usize::try_from(file.len()?).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "salt store file too large")
+            })?;
+            let mut raw = vec![0u8; len];
+            let mut done = 0usize;
+            while done < len {
+                let n = file.read_at(done as u64, &mut raw[done..])?;
+                if n == 0 {
+                    raw.fill(0);
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                }
+                done += n;
+            }
+            let decode_res = Self::decode_into(&raw, &mut slots);
+            raw.fill(0);
+            decode_res?;
+        }
+        Ok(DirSaltStore {
+            dir,
+            slots: RwLock::new(slots),
+        })
+    }
+
+    fn decode_into(
+        raw: &[u8],
+        out: &mut BTreeMap<(NamespaceId, KeyScopeId, u64), SaltSlot>,
+    ) -> io::Result<()> {
+        if raw.len() < 16 + 4 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "durable salt store truncated",
+            ));
+        }
+        if raw[0..8] != DURABLE_SALT_MAGIC {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid durable salt store magic",
+            ));
+        }
+        let body = &raw[..raw.len() - 4];
+        let stored_crc = u32::from_le_bytes([
+            raw[raw.len() - 4],
+            raw[raw.len() - 3],
+            raw[raw.len() - 2],
+            raw[raw.len() - 1],
+        ]);
+        if crc32c(body) != stored_crc {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "durable salt store checksum mismatch",
+            ));
+        }
+        let version = u32::from_le_bytes([body[8], body[9], body[10], body[11]]);
+        if version != DURABLE_SALT_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported durable salt store version {version}"),
+            ));
+        }
+        let count = u32::from_le_bytes([body[12], body[13], body[14], body[15]]) as usize;
+        let mut off = 16usize;
+        for _ in 0..count {
+            if off + 41 > body.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "durable salt store entry truncated",
+                ));
+            }
+            let mut ns = [0u8; 16];
+            ns.copy_from_slice(&body[off..off + 16]);
+            let mut sc = [0u8; 16];
+            sc.copy_from_slice(&body[off + 16..off + 32]);
+            let rid = u64::from_be_bytes([
+                body[off + 32],
+                body[off + 33],
+                body[off + 34],
+                body[off + 35],
+                body[off + 36],
+                body[off + 37],
+                body[off + 38],
+                body[off + 39],
+            ]);
+            let state = body[off + 40];
+            off += 41;
+            let key = (
+                NamespaceId::from_be_bytes(ns),
+                KeyScopeId::from_be_bytes(sc),
+                rid,
+            );
+            match state {
+                SALT_STATE_PRESENT => {
+                    if off + SUB_SALT_LEN > body.len() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "durable salt store active salt truncated",
+                        ));
+                    }
+                    let mut salt = [0u8; SUB_SALT_LEN];
+                    salt.copy_from_slice(&body[off..off + SUB_SALT_LEN]);
+                    off += SUB_SALT_LEN;
+                    out.insert(key, SaltSlot::Present(Box::new(Wiped::new(salt))));
+                }
+                SALT_STATE_ERASED => {
+                    out.insert(key, SaltSlot::Erased);
+                }
+                other => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid durable salt slot state {other}"),
+                    ));
+                }
+            }
+        }
+        if off != body.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "trailing bytes in durable salt store",
+            ));
+        }
+        Ok(())
+    }
+
+    fn persist_locked(
+        &self,
+        slots: &BTreeMap<(NamespaceId, KeyScopeId, u64), SaltSlot>,
+    ) -> io::Result<()> {
+        let count = u32::try_from(slots.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "durable salt count overflow")
+        })?;
+        let mut buf = Vec::with_capacity(20 + slots.len() * (41 + SUB_SALT_LEN));
+        buf.extend_from_slice(&DURABLE_SALT_MAGIC);
+        buf.extend_from_slice(&DURABLE_SALT_VERSION.to_le_bytes());
+        buf.extend_from_slice(&count.to_le_bytes());
+        for (&(ns, sc, rid), slot) in slots {
+            buf.extend_from_slice(&ns.to_be_bytes());
+            buf.extend_from_slice(&sc.to_be_bytes());
+            buf.extend_from_slice(&rid.to_be_bytes());
+            match slot {
+                SaltSlot::Present(salt) => {
+                    buf.push(SALT_STATE_PRESENT);
+                    let bytes: &[u8; SUB_SALT_LEN] = salt;
+                    buf.extend_from_slice(bytes);
+                }
+                SaltSlot::Erased => {
+                    buf.push(SALT_STATE_ERASED);
+                }
+            }
+        }
+        let crc = crc32c(&buf);
+        buf.extend_from_slice(&crc.to_le_bytes());
+
+        if self.dir.exists(DURABLE_SALT_TMP)? {
+            self.dir.remove(DURABLE_SALT_TMP)?;
+        }
+        let mut file = match self.dir.create(DURABLE_SALT_TMP) {
+            Ok(f) => f,
+            Err(err) => {
+                buf.fill(0);
+                return Err(err);
+            }
+        };
+        let write_res = file.write_at(0, &buf).and_then(|()| file.sync());
+        buf.fill(0);
+        drop(file);
+        if let Err(err) = write_res {
+            let _ = self.dir.remove(DURABLE_SALT_TMP);
+            return Err(err);
+        }
+        if let Err(err) = self.dir.rename(DURABLE_SALT_TMP, DURABLE_SALT_FILE) {
+            let _ = self.dir.remove(DURABLE_SALT_TMP);
+            return Err(err);
+        }
+        self.dir.sync()
+    }
+
+    /// Generates and durably persists a fresh 32-byte salt for
+    /// `(namespace_id, key_scope, record_id)` drawn from `entropy`.
+    pub fn provision<E: Entropy + ?Sized>(
+        &self,
+        namespace_id: NamespaceId,
+        key_scope: KeyScopeId,
+        record_id: u64,
+        entropy: &E,
+    ) -> io::Result<()> {
+        let mut salt = Wiped::new([0u8; SUB_SALT_LEN]);
+        entropy
+            .fill_bytes(salt.as_mut_slice())
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        let mut raw = [0u8; SUB_SALT_LEN];
+        raw.copy_from_slice(salt.as_slice());
+        self.insert(namespace_id, key_scope, record_id, raw)
+    }
+
+    /// Inserts and durably persists an explicit 32-byte salt for
+    /// `(namespace_id, key_scope, record_id)`.
+    pub fn insert(
+        &self,
+        namespace_id: NamespaceId,
+        key_scope: KeyScopeId,
+        record_id: u64,
+        mut salt: [u8; SUB_SALT_LEN],
+    ) -> io::Result<()> {
+        let mut guard = self.slots.write().unwrap_or_else(|e| e.into_inner());
+        let prev = guard.insert(
+            (namespace_id, key_scope, record_id),
+            SaltSlot::Present(Box::new(Wiped::new(salt))),
+        );
+        salt.fill(0);
+        if let Err(err) = self.persist_locked(&guard) {
+            match prev {
+                Some(old) => {
+                    guard.insert((namespace_id, key_scope, record_id), old);
+                }
+                None => {
+                    guard.remove(&(namespace_id, key_scope, record_id));
+                }
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Cryptographically erases `(namespace_id, key_scope, record_id)` by wiping its 32-byte
+    /// salt in RAM and atomically rewriting `salts.zrs` on disk with an [`SaltLookup::Erased`]
+    /// tombstone. Returns `Ok(true)` if an active salt was wiped.
+    pub fn erase(
+        &self,
+        namespace_id: NamespaceId,
+        key_scope: KeyScopeId,
+        record_id: u64,
+    ) -> io::Result<bool> {
+        let mut guard = self.slots.write().unwrap_or_else(|e| e.into_inner());
+        let was_present = matches!(
+            guard.get(&(namespace_id, key_scope, record_id)),
+            Some(SaltSlot::Present(_))
+        );
+        let prev = guard.insert((namespace_id, key_scope, record_id), SaltSlot::Erased);
+        if let Err(err) = self.persist_locked(&guard) {
+            match prev {
+                Some(old) => {
+                    guard.insert((namespace_id, key_scope, record_id), old);
+                }
+                None => {
+                    guard.remove(&(namespace_id, key_scope, record_id));
+                }
+            }
+            return Err(err);
+        }
+        Ok(was_present)
+    }
+
+    /// Cryptographically erases every provisioned record salt belonging to
+    /// `(namespace_id, key_scope)` and syncs the wiped state to disk.
+    pub fn erase_scope(
+        &self,
+        namespace_id: NamespaceId,
+        key_scope: KeyScopeId,
+    ) -> io::Result<usize> {
+        let mut guard = self.slots.write().unwrap_or_else(|e| e.into_inner());
+        let mut wiped = 0usize;
+        for (&(ns, sc, _), slot) in guard.iter_mut() {
+            if ns == namespace_id && sc == key_scope && matches!(slot, SaltSlot::Present(_)) {
+                *slot = SaltSlot::Erased;
+                wiped += 1;
+            }
+        }
+        self.persist_locked(&guard)?;
+        Ok(wiped)
+    }
+
+    /// Returns `true` if `(namespace_id, key_scope, record_id)` is marked erased.
+    pub fn is_erased(
+        &self,
+        namespace_id: NamespaceId,
+        key_scope: KeyScopeId,
+        record_id: u64,
+    ) -> bool {
+        let guard = self.slots.read().unwrap_or_else(|e| e.into_inner());
+        matches!(
+            guard.get(&(namespace_id, key_scope, record_id)),
+            Some(SaltSlot::Erased)
+        )
+    }
+
+    /// Number of active (non-erased) per-record salts currently held.
+    pub fn active_count(&self) -> usize {
+        let guard = self.slots.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .values()
+            .filter(|s| matches!(s, SaltSlot::Present(_)))
+            .count()
+    }
+
+    /// Number of erased per-record salt tombstones recorded.
+    pub fn erased_count(&self) -> usize {
+        let guard = self.slots.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .values()
+            .filter(|s| matches!(s, SaltSlot::Erased))
+            .count()
+    }
+}
+
+impl SaltResolver for DirSaltStore {
+    fn resolve_salt(
+        &self,
+        namespace_id: NamespaceId,
+        key_scope: KeyScopeId,
+        record_id: u64,
+    ) -> SaltLookup {
+        let guard = self.slots.read().unwrap_or_else(|e| e.into_inner());
+        match guard.get(&(namespace_id, key_scope, record_id)) {
+            Some(SaltSlot::Present(salt)) => {
+                let bytes: &[u8; SUB_SALT_LEN] = salt;
+                SaltLookup::Present(*bytes)
+            }
+            Some(SaltSlot::Erased) => SaltLookup::Erased,
+            None => SaltLookup::NoSalt,
+        }
+    }
+}
+
+impl fmt::Debug for DirSaltStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DirSaltStore")
             .field("active", &self.active_count())
             .field("erased", &self.erased_count())
             .finish()
@@ -1929,6 +2298,894 @@ impl<E: Entropy> fmt::Debug for MultiScopeKeyRing<E> {
         f.debug_struct("MultiScopeKeyRing")
             .field("scopes", &summary)
             .finish_non_exhaustive()
+    }
+}
+
+type CompactorAadFn = Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
+
+/// Streaming Layer-2 [`ValueCompactionHook`] backed by [`MultiScopeKeyRing`] and a
+/// [`SaltResolver`], lazily re-encrypting Layer-2 record values onto active key generations,
+/// converting wiped `sub_salt`s into compact 45-byte `ZRE1` markers, and reporting withheld
+/// scopes via [`BlockSealError::KeyWithheld`] (`SetAside::Withheld`).
+pub struct MultiScopeValueCompactor<S = DirSaltStore, E: Entropy = OsEntropy> {
+    keys: Arc<RwLock<MultiScopeKeyRing<E>>>,
+    salts: Arc<S>,
+    aad_fn: CompactorAadFn,
+}
+
+impl<S, E: Entropy> fmt::Debug for MultiScopeValueCompactor<S, E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MultiScopeValueCompactor")
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S, E> MultiScopeValueCompactor<S, E>
+where
+    S: SaltResolver + Send + Sync + 'static,
+    E: Entropy + Send + Sync + 'static,
+{
+    /// Creates a Layer-2 compaction hook authenticating each table value against its canonical
+    /// `zr-state` internal key (`2-byte big-endian TableId || user_key`).
+    pub fn new(keys: Arc<RwLock<MultiScopeKeyRing<E>>>, salts: Arc<S>) -> Self {
+        MultiScopeValueCompactor {
+            keys,
+            salts,
+            aad_fn: Arc::new(<[u8]>::to_vec),
+        }
+    }
+
+    /// Overrides how Layer-2 extra AAD is derived from a `zr-state` internal key.
+    pub fn with_value_aad_fn(
+        mut self,
+        f: impl Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static,
+    ) -> Self {
+        self.aad_fn = Arc::new(f);
+        self
+    }
+}
+
+impl<S, E> ValueCompactionHook for MultiScopeValueCompactor<S, E>
+where
+    S: SaltResolver + Send + Sync + 'static,
+    E: Entropy + Send + Sync + 'static,
+{
+    fn compact_value(
+        &self,
+        internal_key: &[u8],
+        value: &[u8],
+    ) -> Result<ValueCompaction, SealedRunError> {
+        let aad = (self.aad_fn)(internal_key);
+        let ring = self.keys.read().unwrap_or_else(|e| e.into_inner());
+        match ring.inspect_record(value) {
+            Ok(RecordInspection::ErasedMarker {
+                namespace_id,
+                key_scope,
+                record_id,
+            }) => Ok(ValueCompaction::PreserveErased(
+                encode_erased_marker(namespace_id, key_scope, record_id).to_vec(),
+            )),
+            Ok(RecordInspection::Sealed {
+                header, record_id, ..
+            }) => {
+                let active = ring.active_gen(header.namespace_id, header.key_scope);
+                match ring.open_record_with_header(Some(record_id), &aad, value, &*self.salts) {
+                    Ok(mut opened) => {
+                        if ring.needs_reencrypt(&opened.header)
+                            || active.is_some_and(|a| a != opened.header.key_gen)
+                        {
+                            let resealed = ring
+                                .seal_record(
+                                    opened.header.namespace_id,
+                                    opened.header.key_scope,
+                                    opened.record_id,
+                                    &aad,
+                                    &opened.plaintext,
+                                    &*self.salts,
+                                )
+                                .map_err(seal_open_to_run_err)?;
+                            opened.plaintext.fill(0);
+                            Ok(ValueCompaction::Keep(resealed))
+                        } else {
+                            opened.plaintext.fill(0);
+                            Ok(ValueCompaction::Keep(value.to_vec()))
+                        }
+                    }
+                    Err(SealOpenError::RecordErased {
+                        namespace_id,
+                        key_scope,
+                        record_id,
+                    }) => Ok(ValueCompaction::PreserveErased(
+                        encode_erased_marker(namespace_id, key_scope, record_id).to_vec(),
+                    )),
+                    Err(other) => Err(seal_open_to_run_err(other)),
+                }
+            }
+            Err(other) => Err(seal_open_to_run_err(other)),
+        }
+    }
+
+    fn forces_rewrite(&self) -> bool {
+        true
+    }
+}
+
+/// Internal fact wrapper emitted by [`MultiScopeSealed`] so WAL replay preserves typed
+/// [`SealOpenError::RecordErased`] and [`SetAside::Withheld`] isolation without halting healthy
+/// scopes on the same partition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SealedFact<F> {
+    /// Decrypted inner application fact.
+    Live(F),
+    /// WAL fact whose per-record `sub_salt` was wiped (`SealOpenError::RecordErased`).
+    Erased {
+        /// 128-bit namespace identifier.
+        namespace_id: NamespaceId,
+        /// 128-bit key-scope identifier.
+        key_scope: KeyScopeId,
+        /// 64-bit record identifier.
+        record_id: u64,
+    },
+    /// WAL fact whose scope key was withheld during replay (`SetAside::Withheld`).
+    Withheld {
+        /// 128-bit namespace identifier.
+        namespace_id: NamespaceId,
+        /// 128-bit key-scope identifier.
+        key_scope: KeyScopeId,
+        /// Key generation on the sealed frame.
+        key_gen: u32,
+    },
+}
+
+/// Error returned when reading a Layer-2 sealed table entry through a `zr-state` [`zr_state::View`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MultiScopeReadError {
+    /// Underlying `zr-state` reader error (`Expired`, `Behind`, `Table`, `Failed`, etc.).
+    Read(zr_state::ReadError),
+    /// Layer-2 decryption, withholding, or cryptographic erasure (`SealOpenError::RecordErased`).
+    Seal(SealOpenError),
+}
+
+impl From<zr_state::ReadError> for MultiScopeReadError {
+    fn from(err: zr_state::ReadError) -> MultiScopeReadError {
+        MultiScopeReadError::Read(err)
+    }
+}
+
+impl From<SealOpenError> for MultiScopeReadError {
+    fn from(err: SealOpenError) -> MultiScopeReadError {
+        MultiScopeReadError::Seal(err)
+    }
+}
+
+impl fmt::Display for MultiScopeReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MultiScopeReadError::Read(e) => write!(f, "{e}"),
+            MultiScopeReadError::Seal(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for MultiScopeReadError {}
+
+type ScopeOfKeyFn = Arc<dyn Fn(&[u8]) -> BlockScope + Send + Sync>;
+type TableRecordFn = Arc<dyn Fn(TableId, &[u8], BlockScope) -> (BlockScope, u64) + Send + Sync>;
+type FactRecordIdFn<F> = Arc<dyn Fn(&F) -> u64 + Send + Sync>;
+type WithheldRejectionFn<R> = Arc<dyn Fn(SetAside) -> R + Send + Sync>;
+
+/// Two-layer multi-scope application wrapper connecting [`MultiScopeKeyRing`] and a
+/// [`SaltResolver`] (such as [`DirSaltStore`]) to `Engine`, `Runtime`, WAL fact/reply/snapshot
+/// persistence, and `DiskStore` table rows.
+///
+/// * **WAL layer:** `encode_fact`, `decode_fact`, `encode_reply`, `decode_reply`, `snapshot`,
+///   and `restore` encrypt and authenticate stored bytes via [`MultiScopeKeyRing::seal_record`]
+///   / [`MultiScopeKeyRing::open_record`].
+/// * **Table layer:** `apply` wraps [`ApplyCtx::store`] so every `StateWrite::put` stores a
+///   Layer-2 per-record sealed payload (authenticated against `encode_key(table, user_key)`),
+///   while [`Self::disk_sealing`] wires Layer-1 whole-block encryption and
+///   [`MultiScopeValueCompactor`] into [`zr_state::DiskStore`].
+/// * **Scope withholding & typed erasure:** withheld scopes record [`SetAside::Withheld`]
+///   without blocking sibling scopes on the same partition, and wiped `sub_salt`s surface as
+///   [`SealOpenError::RecordErased`] across WAL replay, compaction, [`Self::read_table`], and
+///   [`Self::read_view`].
+pub struct MultiScopeSealed<A: App, S = DirSaltStore, E: Entropy = OsEntropy> {
+    inner: A,
+    keys: Arc<RwLock<MultiScopeKeyRing<E>>>,
+    salts: Arc<S>,
+    default_scope: BlockScope,
+    scope_of: ScopeOfKeyFn,
+    table_record_of: TableRecordFn,
+    fact_record_id: Option<FactRecordIdFn<A::Fact>>,
+    on_withheld: Option<WithheldRejectionFn<A::Rejection>>,
+    set_aside: Arc<Mutex<Vec<SetAside>>>,
+    erased_replayed: Arc<Mutex<Vec<SealOpenError>>>,
+}
+
+impl<A: App, S, E: Entropy> Clone for MultiScopeSealed<A, S, E>
+where
+    A: Clone,
+{
+    fn clone(&self) -> Self {
+        MultiScopeSealed {
+            inner: self.inner.clone(),
+            keys: Arc::clone(&self.keys),
+            salts: Arc::clone(&self.salts),
+            default_scope: self.default_scope,
+            scope_of: Arc::clone(&self.scope_of),
+            table_record_of: Arc::clone(&self.table_record_of),
+            fact_record_id: self.fact_record_id.clone(),
+            on_withheld: self.on_withheld.clone(),
+            set_aside: Arc::clone(&self.set_aside),
+            erased_replayed: Arc::clone(&self.erased_replayed),
+        }
+    }
+}
+
+impl<A: App + fmt::Debug, S, E: Entropy> fmt::Debug for MultiScopeSealed<A, S, E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MultiScopeSealed")
+            .field("inner", &self.inner)
+            .field("default_scope", &self.default_scope)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<A, S, E> MultiScopeSealed<A, S, E>
+where
+    A: App,
+    S: SaltResolver + Send + Sync + 'static,
+    E: Entropy + Send + Sync + 'static,
+{
+    /// Wraps `inner` with shared `keys` and `salts`.
+    ///
+    /// By default, routing keys beginning with a 32-byte `(NamespaceId, KeyScopeId)` header that
+    /// is registered in `keys` select that scope (otherwise falling back to `default_scope`), and
+    /// table rows derive `(routing_scope, hash64(user_key))`.
+    pub fn new(
+        inner: A,
+        keys: Arc<RwLock<MultiScopeKeyRing<E>>>,
+        salts: Arc<S>,
+        default_scope: BlockScope,
+    ) -> Self {
+        let keys_for_scope = Arc::clone(&keys);
+        let scope_of: ScopeOfKeyFn = Arc::new(move |routing_key: &[u8]| {
+            if routing_key.len() >= 32 {
+                let mut ns_b = [0u8; 16];
+                let mut sc_b = [0u8; 16];
+                ns_b.copy_from_slice(&routing_key[0..16]);
+                sc_b.copy_from_slice(&routing_key[16..32]);
+                let ns = NamespaceId::from_be_bytes(ns_b);
+                let sc = KeyScopeId::from_be_bytes(sc_b);
+                let ring = keys_for_scope.read().unwrap_or_else(|e| e.into_inner());
+                if ring.is_withheld(ns, sc) || ring.active_gen(ns, sc).is_some() {
+                    return BlockScope::new(ns, sc);
+                }
+            }
+            default_scope
+        });
+        let table_record_of: TableRecordFn =
+            Arc::new(|_table, user_key, routing_scope| (routing_scope, hash64(user_key)));
+        MultiScopeSealed {
+            inner,
+            keys,
+            salts,
+            default_scope,
+            scope_of,
+            table_record_of,
+            fact_record_id: None,
+            on_withheld: None,
+            set_aside: Arc::new(Mutex::new(Vec::new())),
+            erased_replayed: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Overrides how `(NamespaceId, KeyScopeId)` is resolved from a command or query routing key.
+    pub fn with_scope_fn(
+        mut self,
+        f: impl Fn(&[u8]) -> BlockScope + Send + Sync + 'static,
+    ) -> Self {
+        self.scope_of = Arc::new(f);
+        self
+    }
+
+    /// Overrides how `(BlockScope, record_id)` is resolved for `(table, user_key, routing_scope)`.
+    pub fn with_table_record_fn(
+        mut self,
+        f: impl Fn(TableId, &[u8], BlockScope) -> (BlockScope, u64) + Send + Sync + 'static,
+    ) -> Self {
+        self.table_record_of = Arc::new(f);
+        self
+    }
+
+    /// Binds WAL fact sealing to a per-fact `record_id` in `SaltResolver` so wiping a record's
+    /// `sub_salt` also marks uncheckpointed WAL facts for that `record_id` as
+    /// [`SealOpenError::RecordErased`] during replay.
+    pub fn with_fact_record_id_fn(
+        mut self,
+        f: impl Fn(&A::Fact) -> u64 + Send + Sync + 'static,
+    ) -> Self {
+        self.fact_record_id = Some(Arc::new(f));
+        self
+    }
+
+    /// Supplies a rejection builder invoked in [`App::decide`] when the command's resolved scope
+    /// is currently withheld in [`MultiScopeKeyRing`], recording [`SetAside::Withheld`] and
+    /// rejecting only that scope's command without affecting other scopes on the partition.
+    pub fn with_withheld_rejection_fn(
+        mut self,
+        f: impl Fn(SetAside) -> A::Rejection + Send + Sync + 'static,
+    ) -> Self {
+        self.on_withheld = Some(Arc::new(f));
+        self
+    }
+
+    /// Reference to the wrapped application.
+    pub fn inner(&self) -> &A {
+        &self.inner
+    }
+
+    /// Shared key ring handle.
+    pub fn keys(&self) -> &Arc<RwLock<MultiScopeKeyRing<E>>> {
+        &self.keys
+    }
+
+    /// Shared salt resolver handle.
+    pub fn salts(&self) -> &Arc<S> {
+        &self.salts
+    }
+
+    /// Builds a [`DiskStoreSealing`] pre-wired with this application's key ring, salt resolver,
+    /// [`MultiScopeValueCompactor`], and shared [`SetAside`] accumulator, encrypting Layer-1
+    /// `DiskStore` blocks under `block_scope`.
+    pub fn disk_sealing(&self, block_scope: BlockScope) -> DiskStoreSealing {
+        let compactor = Arc::new(MultiScopeValueCompactor::new(
+            Arc::clone(&self.keys),
+            Arc::clone(&self.salts),
+        ));
+        DiskStoreSealing::new(block_scope, Arc::clone(&self.keys) as Arc<dyn BlockSealer>)
+            .with_value_hook(compactor)
+            .with_shared_set_aside(Arc::clone(&self.set_aside))
+    }
+
+    fn record_set_aside(&self, aside: SetAside) {
+        let mut guard = self.set_aside.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.contains(&aside) {
+            guard.push(aside);
+        }
+    }
+
+    /// Snapshot of currently recorded [`SetAside`] entries across live decisions, WAL replay,
+    /// flushes, and background compactions.
+    pub fn set_aside(&self) -> Vec<SetAside> {
+        self.set_aside
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Drains and returns all recorded [`SetAside`] entries.
+    pub fn take_set_aside(&self) -> Vec<SetAside> {
+        std::mem::take(&mut *self.set_aside.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Snapshot of [`SealOpenError::RecordErased`] records encountered during WAL replay.
+    pub fn erased_replayed(&self) -> Vec<SealOpenError> {
+        self.erased_replayed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Opens a raw Layer-2 sealed table value (or compacted `ZRE1` erased marker) stored under
+    /// `(table, user_key)`, returning typed [`SealOpenError::RecordErased`] when its `sub_salt`
+    /// was wiped and recording [`SetAside::Withheld`] when its scope is withheld.
+    pub fn open_table_value(
+        &self,
+        table: TableId,
+        user_key: &[u8],
+        raw_value: &[u8],
+    ) -> Result<Vec<u8>, SealOpenError> {
+        let aad = zr_state::disk::encode_key(table, user_key);
+        let ring = self.keys.read().unwrap_or_else(|e| e.into_inner());
+        match ring.open_record(None, &aad, raw_value, &*self.salts) {
+            Ok(plain) => Ok(plain),
+            Err(err) => {
+                if let Some(aside) = err.as_set_aside() {
+                    self.record_set_aside(aside);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Reads and decrypts `(table, user_key)` from a [`StateRead`] handle (such as
+    /// [`QueryCtx::store`] or [`DecideCtx::store`]), propagating [`zr_core::NotLoaded`] when a
+    /// cold key is not yet resident in the engine cache and surfacing wiped `sub_salt`s as
+    /// [`SealOpenError::RecordErased`] and withheld scopes as [`SealOpenError::KeyWithheld`].
+    pub fn read_table(
+        &self,
+        store: &dyn StateRead,
+        table: TableId,
+        user_key: &[u8],
+    ) -> Result<Option<Result<Vec<u8>, SealOpenError>>, zr_core::NotLoaded> {
+        let Some(raw) = store.get(table, user_key)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.open_table_value(table, user_key, raw)))
+    }
+
+    /// Reads and decrypts `(table, user_key)` through an off-core `zr-state` [`zr_state::View`]
+    /// (from `zr_runtime::Handle::reader`), surfacing wiped `sub_salt`s as
+    /// `MultiScopeReadError::Seal(SealOpenError::RecordErased { .. })`.
+    pub fn read_view(
+        &self,
+        view: &zr_state::View,
+        table: TableId,
+        user_key: &[u8],
+    ) -> Result<Option<Vec<u8>>, MultiScopeReadError> {
+        let mut raw = Vec::new();
+        if !view.get(table, user_key, &mut raw)? {
+            return Ok(None);
+        }
+        self.open_table_value(table, user_key, &raw)
+            .map(Some)
+            .map_err(MultiScopeReadError::Seal)
+    }
+
+    fn wal_aad(tag: &[u8], ctx: &CodecCtx<'_>) -> Vec<u8> {
+        let pos: Position = ctx.position();
+        let key = ctx.key();
+        let mut aad = Vec::with_capacity(tag.len() + 4 + 8 + 4 + key.len());
+        aad.extend_from_slice(tag);
+        aad.extend_from_slice(&pos.partition.to_be_bytes());
+        aad.extend_from_slice(&pos.lsn.0.to_be_bytes());
+        aad.extend_from_slice(&(key.len() as u32).to_be_bytes());
+        aad.extend_from_slice(key);
+        aad
+    }
+
+    fn snapshot_aad(ctx: SnapshotCtx) -> [u8; 20] {
+        let mut aad = [0u8; 20];
+        aad[0..8].copy_from_slice(b"snapshot");
+        aad[8..12].copy_from_slice(&ctx.partition().to_be_bytes());
+        aad[12..20].copy_from_slice(&ctx.lsn().0.to_be_bytes());
+        aad
+    }
+}
+
+struct SealingStateWrite<'a, S, E: Entropy> {
+    inner: &'a mut dyn StateWrite,
+    keys: &'a RwLock<MultiScopeKeyRing<E>>,
+    salts: &'a S,
+    routing_scope: BlockScope,
+    table_record_of: &'a TableRecordFn,
+    set_aside: &'a Mutex<Vec<SetAside>>,
+}
+
+impl<S, E> StateWrite for SealingStateWrite<'_, S, E>
+where
+    S: SaltResolver,
+    E: Entropy,
+{
+    fn put(&mut self, table: TableId, key: &[u8], value: &[u8]) {
+        let (scope, record_id) = (self.table_record_of)(table, key, self.routing_scope);
+        let aad = zr_state::disk::encode_key(table, key);
+        let ring = self.keys.read().unwrap_or_else(|e| e.into_inner());
+        match ring.seal_record(
+            scope.namespace_id,
+            scope.key_scope,
+            record_id,
+            &aad,
+            value,
+            self.salts,
+        ) {
+            Ok(sealed) => self.inner.put(table, key, &sealed),
+            Err(SealOpenError::RecordErased {
+                namespace_id,
+                key_scope,
+                record_id,
+            }) => {
+                let marker = encode_erased_marker(namespace_id, key_scope, record_id);
+                self.inner.put(table, key, &marker);
+            }
+            Err(err) => {
+                if let Some(aside) = err.as_set_aside() {
+                    let mut guard = self.set_aside.lock().unwrap_or_else(|e| e.into_inner());
+                    if !guard.contains(&aside) {
+                        guard.push(aside);
+                    }
+                    return;
+                }
+                panic!("MultiScopeSealed table value could not be sealed: {err}");
+            }
+        }
+    }
+
+    fn delete(&mut self, table: TableId, key: &[u8]) {
+        self.inner.delete(table, key);
+    }
+
+    fn delete_range(&mut self, table: TableId, from: &[u8], to: &[u8]) {
+        self.inner.delete_range(table, from, to);
+    }
+
+    fn add(&mut self, table: TableId, key: &[u8], lanes: &[i128]) {
+        self.inner.add(table, key, lanes);
+    }
+
+    fn named(&self, table: TableId, key: &[u8]) -> Option<&[u8]> {
+        self.inner.named(table, key)
+    }
+
+    fn boundary(&mut self) {
+        self.inner.boundary();
+    }
+}
+
+impl<A, S, E> App for MultiScopeSealed<A, S, E>
+where
+    A: App,
+    S: SaltResolver + Send + Sync + 'static,
+    E: Entropy + Send + Sync + 'static,
+{
+    type Command = A::Command;
+    type Query = A::Query;
+    type Fact = SealedFact<A::Fact>;
+    type Reply = A::Reply;
+    type Answer = A::Answer;
+    type Rejection = A::Rejection;
+    type State = A::State;
+
+    fn init(&self, partition: PartitionId) -> Self::State {
+        self.inner.init(partition)
+    }
+
+    fn decide(
+        &self,
+        state: &Self::State,
+        command: &Self::Command,
+        ctx: &DecideCtx<'_>,
+        facts: &mut Vec<Self::Fact>,
+    ) -> Result<Self::Reply, Self::Rejection> {
+        let scope = (self.scope_of)(ctx.key);
+        {
+            let ring = self.keys.read().unwrap_or_else(|e| e.into_inner());
+            if let Err(err) = BlockSealer::active_gen(&*ring, scope)
+                && let Some(aside) = err.as_set_aside()
+            {
+                self.record_set_aside(aside.clone());
+                if let Some(ref make_rej) = self.on_withheld {
+                    return Err(make_rej(aside));
+                }
+            }
+        }
+        let mut inner_facts = Vec::new();
+        let reply = self.inner.decide(state, command, ctx, &mut inner_facts)?;
+        facts.extend(inner_facts.into_iter().map(SealedFact::Live));
+        Ok(reply)
+    }
+
+    fn apply(&self, state: &mut Self::State, fact: &Self::Fact, ctx: &mut ApplyCtx<'_>) {
+        let SealedFact::Live(inner_fact) = fact else {
+            return;
+        };
+        let routing_scope = (self.scope_of)(ctx.key);
+        let mut sub_ends = Vec::new();
+        {
+            let mut writer = SealingStateWrite {
+                inner: ctx.store,
+                keys: &self.keys,
+                salts: &*self.salts,
+                routing_scope,
+                table_record_of: &self.table_record_of,
+                set_aside: &self.set_aside,
+            };
+            let mut wrapped = ApplyCtx::new(ctx.lsn, ctx.at, ctx.key, ctx.replay, ctx.timers)
+                .with_store(&mut writer)
+                .with_subscription_ends(&mut sub_ends);
+            self.inner.apply(state, inner_fact, &mut wrapped);
+        }
+        for end in sub_ends {
+            match end.caller {
+                Some(ref caller) => {
+                    ctx.end_subscriptions_for(&end.placement_key, caller, end.refusal);
+                }
+                None => {
+                    ctx.end_subscriptions(&end.placement_key, end.refusal);
+                }
+            }
+        }
+    }
+
+    fn query(&self, state: &Self::State, query: &Self::Query, ctx: &QueryCtx<'_>) -> Self::Answer {
+        self.inner.query(state, query, ctx)
+    }
+
+    fn publish(&self, key: &[u8], fact: &Self::Fact, out: &mut Publish<'_>) {
+        if let SealedFact::Live(inner) = fact {
+            self.inner.publish(key, inner, out);
+        }
+    }
+
+    fn on_timer(&self, state: &Self::State, timer: &Timer) -> Option<Self::Command> {
+        self.inner.on_timer(state, timer)
+    }
+
+    const TRACKS_BLOBS: bool = A::TRACKS_BLOBS;
+
+    fn blob_refs(&self, fact: &Self::Fact, out: &mut Vec<BlobRef>) {
+        if let SealedFact::Live(inner) = fact {
+            self.inner.blob_refs(inner, out);
+        }
+    }
+
+    fn tables(&self) -> &[TableSpec] {
+        self.inner.tables()
+    }
+
+    fn prefetch(&self, command: &Self::Command, key: &[u8], reads: &mut ReadSet) {
+        self.inner.prefetch(command, key, reads);
+    }
+
+    fn route_key(&self, placement_key: &[u8]) -> Option<PartitionId> {
+        self.inner.route_key(placement_key)
+    }
+
+    fn admit(
+        &self,
+        state: &Self::State,
+        key: &[u8],
+        caller: &[u8],
+        after: Option<Lsn>,
+        store: &dyn StateRead,
+    ) -> Admit {
+        self.inner.admit(state, key, caller, after, store)
+    }
+
+    fn prefetch_query(&self, query: &Self::Query, key: &[u8], reads: &mut ReadSet) {
+        self.inner.prefetch_query(query, key, reads);
+    }
+
+    fn prefetch_admit(&self, key: &[u8], caller: &[u8], reads: &mut ReadSet) {
+        self.inner.prefetch_admit(key, caller, reads);
+    }
+
+    fn apply_reads(&self, fact: &Self::Fact, reads: &mut ReadSet) {
+        if let SealedFact::Live(inner) = fact {
+            self.inner.apply_reads(inner, reads);
+        }
+    }
+
+    fn apply_timers(&self, fact: &Self::Fact, key: &[u8], timers: &mut TimerPlan) {
+        if let SealedFact::Live(inner) = fact {
+            self.inner.apply_timers(inner, key, timers);
+        }
+    }
+
+    fn encode_fact(&self, fact: &Self::Fact, ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        let SealedFact::Live(inner) = fact else {
+            panic!("synthetic non-live SealedFact must never be encoded into the log");
+        };
+        let scope = (self.scope_of)(ctx.key());
+        let mut plain = Vec::new();
+        self.inner.encode_fact(inner, ctx, &mut plain);
+        let aad = Self::wal_aad(b"fact", ctx);
+        let ring = self.keys.read().unwrap_or_else(|e| e.into_inner());
+        let sealed = match &self.fact_record_id {
+            Some(rid_fn) => ring.seal_record(
+                scope.namespace_id,
+                scope.key_scope,
+                rid_fn(inner),
+                &aad,
+                &plain,
+                &*self.salts,
+            ),
+            None => ring.seal_record(
+                scope.namespace_id,
+                scope.key_scope,
+                0,
+                &aad,
+                &plain,
+                &NoSaltResolver,
+            ),
+        };
+        plain.fill(0);
+        match sealed {
+            Ok(bytes) => out.extend_from_slice(&bytes),
+            Err(err) => panic!("MultiScopeSealed fact could not be sealed: {err}"),
+        }
+    }
+
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Self::Fact>, CodecError> {
+        let aad = Self::wal_aad(b"fact", ctx);
+        let ring = self.keys.read().unwrap_or_else(|e| e.into_inner());
+        let opened = if self.fact_record_id.is_some() {
+            ring.open_record_with_header(None, &aad, bytes, &*self.salts)
+        } else {
+            ring.open_record_with_header(Some(0), &aad, bytes, &NoSaltResolver)
+        };
+        match opened {
+            Ok(mut rec) => {
+                let res = self.inner.decode_fact(&rec.plaintext, ctx);
+                rec.plaintext.fill(0);
+                match res? {
+                    DecodeOutcome::Value(f) => Ok(DecodeOutcome::Value(SealedFact::Live(f))),
+                    DecodeOutcome::Erased { by } => Ok(DecodeOutcome::Erased { by }),
+                    _ => Err(CodecError::new("unsupported decode outcome")),
+                }
+            }
+            Err(
+                err @ SealOpenError::RecordErased {
+                    namespace_id,
+                    key_scope,
+                    record_id,
+                },
+            ) => {
+                self.erased_replayed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(err);
+                Ok(DecodeOutcome::Value(SealedFact::Erased {
+                    namespace_id,
+                    key_scope,
+                    record_id,
+                }))
+            }
+            Err(SealOpenError::KeyWithheld {
+                namespace_id,
+                key_scope,
+                key_gen,
+            }) => {
+                self.record_set_aside(SetAside::Withheld {
+                    namespace_id,
+                    key_scope,
+                    key_gen,
+                });
+                Ok(DecodeOutcome::Value(SealedFact::Withheld {
+                    namespace_id,
+                    key_scope,
+                    key_gen,
+                }))
+            }
+            Err(other) => Err(CodecError::new(other.to_string())),
+        }
+    }
+
+    fn has_sealed_facts(&self) -> bool {
+        true
+    }
+
+    fn open_fact_bytes(
+        &self,
+        bytes: &[u8],
+        ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Vec<u8>>, CodecError> {
+        let aad = Self::wal_aad(b"fact", ctx);
+        let ring = self.keys.read().unwrap_or_else(|e| e.into_inner());
+        let opened = if self.fact_record_id.is_some() {
+            ring.open_record_with_header(None, &aad, bytes, &*self.salts)
+        } else {
+            ring.open_record_with_header(Some(0), &aad, bytes, &NoSaltResolver)
+        };
+        match opened {
+            Ok(rec) => {
+                if self.inner.has_sealed_facts() {
+                    self.inner.open_fact_bytes(&rec.plaintext, ctx)
+                } else {
+                    Ok(DecodeOutcome::Value(rec.plaintext))
+                }
+            }
+            Err(SealOpenError::RecordErased { .. }) => Ok(DecodeOutcome::Value(Vec::new())),
+            Err(other) => Err(CodecError::new(other.to_string())),
+        }
+    }
+
+    fn encode_reply(&self, reply: &Self::Reply, ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        let scope = (self.scope_of)(ctx.key());
+        let mut plain = Vec::new();
+        self.inner.encode_reply(reply, ctx, &mut plain);
+        let aad = Self::wal_aad(b"reply", ctx);
+        let ring = self.keys.read().unwrap_or_else(|e| e.into_inner());
+        let res = ring.seal_record(
+            scope.namespace_id,
+            scope.key_scope,
+            0,
+            &aad,
+            &plain,
+            &NoSaltResolver,
+        );
+        plain.fill(0);
+        match res {
+            Ok(bytes) => out.extend_from_slice(&bytes),
+            Err(err) => panic!("MultiScopeSealed reply could not be sealed: {err}"),
+        }
+    }
+
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Self::Reply>, CodecError> {
+        let aad = Self::wal_aad(b"reply", ctx);
+        let ring = self.keys.read().unwrap_or_else(|e| e.into_inner());
+        match ring.open_record_with_header(Some(0), &aad, bytes, &NoSaltResolver) {
+            Ok(mut rec) => {
+                let res = self.inner.decode_reply(&rec.plaintext, ctx);
+                rec.plaintext.fill(0);
+                res
+            }
+            Err(other) => Err(CodecError::new(other.to_string())),
+        }
+    }
+
+    fn snapshot(&self, state: &Self::State, ctx: SnapshotCtx, out: &mut Vec<u8>) -> bool {
+        let mut plain = Vec::new();
+        if !self.inner.snapshot(state, ctx, &mut plain) {
+            return false;
+        }
+        let aad = Self::snapshot_aad(ctx);
+        let ring = self.keys.read().unwrap_or_else(|e| e.into_inner());
+        let res = ring.seal_record(
+            self.default_scope.namespace_id,
+            self.default_scope.key_scope,
+            0,
+            &aad,
+            &plain,
+            &NoSaltResolver,
+        );
+        plain.fill(0);
+        match res {
+            Ok(bytes) => {
+                out.extend_from_slice(&bytes);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn restore(&self, bytes: &[u8], ctx: SnapshotCtx) -> Result<Self::State, CodecError> {
+        let aad = Self::snapshot_aad(ctx);
+        let ring = self.keys.read().unwrap_or_else(|e| e.into_inner());
+        let mut rec = ring
+            .open_record_with_header(Some(0), &aad, bytes, &NoSaltResolver)
+            .map_err(|e| CodecError::new(e.to_string()))?;
+        let res = self.inner.restore(&rec.plaintext, ctx);
+        rec.plaintext.fill(0);
+        res
+    }
+
+    fn erases<'a>(&self, fact: &'a Self::Fact) -> Option<&'a [u8]> {
+        match fact {
+            SealedFact::Live(inner) => self.inner.erases(inner),
+            _ => None,
+        }
+    }
+
+    fn decode_command(&self, name: &str, payload: &[u8]) -> Result<Self::Command, CodecError> {
+        self.inner.decode_command(name, payload)
+    }
+
+    fn decode_query(&self, name: &str, payload: &[u8]) -> Result<Self::Query, CodecError> {
+        self.inner.decode_query(name, payload)
+    }
+
+    fn encode_client_reply(&self, reply: &Self::Reply, out: &mut Vec<u8>) {
+        self.inner.encode_client_reply(reply, out);
+    }
+
+    fn encode_answer(&self, answer: &Self::Answer, out: &mut Vec<u8>) {
+        self.inner.encode_answer(answer, out);
+    }
+
+    fn encode_rejection(&self, rejection: &Self::Rejection, out: &mut Vec<u8>) {
+        self.inner.encode_rejection(rejection, out);
     }
 }
 
