@@ -740,6 +740,15 @@ datacenter NVMe hardware** (see [TODO.md](../TODO.md)).
 | Active & frozen memory tables | `64 MiB` per flush table (bounded by `frozen_max`, plus engine hot table) | `derived` | Reserve `2–4 × 64 MiB` per actively written partition for burst absorption while flushes write and read back. |
 | Cross-thread reader pinning (`ViewPool`) | Bounded explicitly by birth-stamp version budget | `derived` | Long-lived snapshots/scans pin superseded versions until dropped; cap scan duration or budget extra RAM for concurrent readers. |
 
+**`DiskViewStore` figures are per view, and add up.** Views run their own
+storage engine (`zero-rs-store`'s `dview`, D761), not `zero-rs-state`: each
+`DiskViewStore` has its own block cache (`256 MiB` by default), its own
+memory tables, and its own merges, sharing neither the node's `BlockCache`
+nor the device merge budget of the disk-backed state store. A node with `V`
+views on `P` partitions budgets `V × P ×` (view cache + view memory tables)
+for views on top of the state store's figures, and sizes each view's
+`DiskViewConfig` cache accordingly (issue #330).
+
 ### Disk space and I/O overhead (`DiskStore`)
 
 Under lazy levelling (`T = 6`, `64 MiB` last-level pieces, 15+1 XOR parity =

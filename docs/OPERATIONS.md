@@ -16,10 +16,20 @@ Everything on this page describes what the code does. Numeric decision labels
 
 | Surface | Where served | Authentication | Blocking behavior |
 |---|---|---|---|
+| Application listeners: commands, queries, subscriptions, signals, blobs | Every listener given to `ServerBuilder::listen` and its variants (HTTP, HTTPS, HTTP/3, native, MQTT, SMTP, SMTPS, shared memory) | None unless checks are installed with `ServerBuilder::checks` (for example `TokenAuth`); `Server::builder` starts with an empty lineup that admits every caller | Non-blocking on the edge; commands and queries are queued to their partition |
 | `GET /healthz` | Every HTTP, HTTPS, and HTTP/3 listener | None (redacts blob names, worker panic strings, and peer addresses) | Non-blocking; reads last-published runtime and edge health |
 | `GET /metrics` | Only `ServerConfig::metrics_listeners` (none by default; D454) | None by default; bind to a private listener | Non-blocking; reads last-published atomics and snapshots each latency histogram once per scrape |
 | `/admin/*` | Only `ServerConfig::admin_listeners` (none by default) | `ServerConfig::admin_token` (`Authorization: Bearer`) or HTTPS client cert chaining to `admin_roots`; `POST` also requires `x-zr-admin` | Validates on edge, queues async job to `zr-admin`, returns `202 Accepted` at once |
 | `zr-ctl` | Standalone CLI (`zero-rs-client`, features `tls` and `dir` enabled by default) | `--token-file` or `--tls --roots ... --cert ... --key ...` for `/admin/*` | HTTP/1.1 with `--timeout` (default `5 s`), or local filesystem streaming in 64 KiB buffers |
+
+**A server is open until checks are installed.** A server built without
+`ServerBuilder::checks` authenticates nobody: whoever reaches one of its
+listeners can send commands, queries, signals and subscriptions, store and
+read blobs, and read `/healthz`, without a credential. Bind such a server to
+loopback only. Before binding an address other hosts can reach, install an
+authenticating check (`TokenAuth` of `zero-rs-auth`, or a check of your own
+in `Slot::Authenticate`), and keep `/metrics` and `/admin/*` on listeners of
+their own.
 
 ---
 
@@ -861,13 +871,13 @@ superblock open refused while `superblock.unsynced` exists (cannot write
 **Procedure:**
 
 1. Inspect disk usage by component (`df -h`, `df -i`, `du -sh`):
-   - **Single-node WAL (`p<NNNN>/log/*.seg`, `*.pool`)**: check whether
+   - **Single-node WAL (`p<NNNN>/log/*.seg`)**: check whether
      `snapshot_every` is `0` (disables retention), whether a `ReleaseHold` is
-     stuck open during a backup, whether pooled `.pool` segments (`reuse_segments`)
-     hold reserve space, or whether a view, uncapped sink, or `blob_pins`
+     stuck open during a backup, or whether a view, uncapped sink, or `blob_pins`
      follower is holding release back (`zr-ctl --json health` -> `follower_lag`;
-     D48). Remember format-5 WAL batches are padded to the filesystem write unit
-     (4 KiB–64 KiB; D501, D502).
+     D48). The runtime leaves `WalConfig::reuse_segments` at `0`, so its
+     single-node log keeps no pooled `.pool` spares. Remember format-5 WAL
+     batches are padded to the filesystem write unit (4 KiB–64 KiB; D501, D502).
    - **Replica store (`p<NNNN>/replica/batches/*.frame`, `spare.part`, `snap/received.part`)**:
      check whether a view or sink lags behind, or whether `max_batches` is sized
      for disk capacity (must be at least `2 * snapshot_every`; D487).
@@ -895,8 +905,8 @@ superblock open refused while `superblock.unsynced` exists (cannot write
    - If the node kept running (for example, only a follower or sweep failed),
      confirm `followers` clears, `sweep_error` returns to `null`, and
      `zr_follower_lag_bytes` decreases as retention releases old segments.
-5. Re-evaluate disk sizing, alert thresholds, `snapshot_every`, `reuse_segments`,
-   and per-sink `max_follower_lag_bytes`.
+5. Re-evaluate disk sizing, alert thresholds, `snapshot_every`, replica
+   `with_reuse_segments`, and per-sink `max_follower_lag_bytes`.
 
 ### Partition archive full or refusing writes
 
@@ -1539,6 +1549,19 @@ All directory tools stream files in bounded 64 KiB buffers, reject symlinks and
 path traversal (`..`, absolute paths, backslashes, NUL bytes), and require the
 default `dir` feature on `zr-ctl`.
 
+**Limit for replication groups.** A directory backup of a replica restores that
+replica's files, not the group's agreement. A restored replica comes back
+unanchored and recovers from the others (D311): it needs `f + 1` live replicas
+that answer, one of them the primary. So directory backups can bring back up to
+`f` lost replicas of a group, but **not a group that lost more than `f`
+replicas**, and not the only member of a one-member group whose superblock is
+untrusted: no supported command yet anchors a restored replica as the source
+of truth or forms a new group seeded from it (issue #260). To survive the loss
+of a majority, keep the partition's history outside the group as well: the
+segment archive and its second copy (`GroupConfig::with_archive`,
+`with_archive_second_copy`), or an application-level export, from which a
+new group is formed and its state reloaded.
+
 #### 1. Verify a stopped directory (strictly read-only)
 
 ```sh
@@ -1554,7 +1577,8 @@ zr-ctl verify --blobs /var/lib/zero-rs/blobs \
 `chmod 0555/0444` directories, never writes, creates, locks, truncates, or
 repairs any file. Checks `partitions` metadata (printing routing fingerprint,
 never the raw seed), single-node WAL segments (formats `1`, `2`, `3`, and `5`
-kind `0`/`1`, pooled `.pool` spares, headers, batch padding, trailing zeros,
+kind `0`/`1`, pooled `.pool` spares of a log opened with reuse outside the
+runtime, headers, batch padding, trailing zeros,
 chain links, `closed`, `settle`, blank prepared above gap), snapshots (`.snap`,
 `.tmp`, `.unsynced`), disk-backed table stores (`p<NNNN>/state` checkpoint
 `.seal`/`.intent` companion pairs, sealed and unsealed `.run` files, `.tmp`, and

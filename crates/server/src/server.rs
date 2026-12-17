@@ -946,8 +946,15 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         self
     }
 
-    /// Sets how the check slots of each serving thread are filled. It is called
-    /// once per edge thread (`0..edges`) and, when
+    /// Sets how the check slots of each serving thread are filled. Until it
+    /// (or [`ServerBuilder::checks_with_total`]) is called the lineup is
+    /// [`Checks::new`], which has no check: the server is open, and admits
+    /// every caller that reaches a listener to its commands, queries,
+    /// subscriptions and blobs without a credential. Install an
+    /// authenticating check (for example `TokenAuth` of `zero-rs-auth`)
+    /// before listening on an address that is not loopback.
+    ///
+    /// It is called once per edge thread (`0..edges`) and, when
     /// [`ServerConfig::attach_to_partitions`] is enabled, once per partition
     /// resident (`edges..edges + partitions`), because every serving thread
     /// keeps its own checks and their state.
@@ -2130,6 +2137,11 @@ pub struct Server {
 
 impl Server {
     /// Starts setting up a server over `runtime`.
+    ///
+    /// The server it sets up has no checks: it is open, and admits every
+    /// caller that reaches one of its listeners, until checks are installed
+    /// with [`ServerBuilder::checks`] (for example `TokenAuth` of
+    /// `zero-rs-auth`). Listen on loopback only until they are.
     pub fn builder<A: App>(runtime: &Runtime<A>) -> ServerBuilder<'_, A> {
         ServerBuilder {
             runtime,

@@ -56,6 +56,12 @@ pub struct WalConfig {
     /// keyed magic and refusing the open until cleared. Single-region damage (a
     /// field alone, the magic alone, or another live segment's header of either
     /// kind) and all damage after a close in order stay refused.
+    ///
+    /// The runtime's single-node partition log (`zero-rs-runtime`'s
+    /// `DirStorage`) leaves this at `0`: no runtime setting turns it on, so a
+    /// runtime's `p<NNNN>/log` directory holds no `.pool` spares. Only a
+    /// program that opens a [`Wal`] itself can enable it. Replica logs pool
+    /// their segments separately (`GroupConfig::with_reuse_segments`, `.rpool`).
     pub reuse_segments: usize,
     /// Maximum number of asynchronous write-and-syncs kept in flight at once,
     /// from `1` to [`MAX_WRITES_IN_FLIGHT`] (`16`). Defaults to `1`.

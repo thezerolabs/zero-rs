@@ -647,7 +647,8 @@ pub struct Checks {
 }
 
 impl Checks {
-    /// No checks: every message passes.
+    /// No checks: every message passes. This is the lineup of a server that
+    /// was given none, so such a server admits every caller.
     pub fn new() -> Checks {
         Checks::default()
     }
