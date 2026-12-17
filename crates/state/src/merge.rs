@@ -2191,6 +2191,9 @@ struct PoolInner {
     scheduler: DeviceScheduler,
     partitions: HashMap<PartitionId, PartitionEntry>,
     busy: usize,
+    /// Pieces whose slot was released (`busy` decremented) but whose
+    /// completion callback has not yet returned; `wait_idle` waits for these.
+    callbacks_pending: usize,
     live_workers: usize,
     next_worker_id: usize,
     peak_busy: usize,
@@ -2335,7 +2338,7 @@ fn worker_body(ctx: WorkerContext, done_flag: Arc<AtomicBool>) {
                         })
                     else {
                         st.scheduler.discard_inflight(part, piece.id);
-                        if !st.scheduler.has_work() && st.busy == 0 {
+                        if !st.scheduler.has_work() && st.busy == 0 && st.callbacks_pending == 0 {
                             ctx.idle.notify_all();
                         }
                         continue;
@@ -2441,6 +2444,7 @@ fn worker_body(ctx: WorkerContext, done_flag: Arc<AtomicBool>) {
                 computing_ns,
             });
             st.busy = st.busy.saturating_sub(1);
+            st.callbacks_pending += 1;
             st.pieces_completed += 1;
             if piece_ok {
                 st.scheduler.mark_finished(part, pid);
@@ -2461,9 +2465,10 @@ fn worker_body(ctx: WorkerContext, done_flag: Arc<AtomicBool>) {
         } else {
             (ctx.on_complete)(part, res);
         }
-        let st = ctx.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = ctx.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.callbacks_pending = st.callbacks_pending.saturating_sub(1);
         ctx.wake.notify_all();
-        if !st.scheduler.has_work() && st.busy == 0 {
+        if !st.scheduler.has_work() && st.busy == 0 && st.callbacks_pending == 0 {
             ctx.idle.notify_all();
         }
         drop(st);
@@ -2534,6 +2539,7 @@ impl MergePool {
             scheduler: DeviceScheduler::new(threads, config.piece_bytes),
             partitions: HashMap::new(),
             busy: 0,
+            callbacks_pending: 0,
             live_workers: 0,
             next_worker_id: threads,
             peak_busy: 0,
@@ -2914,7 +2920,7 @@ impl MergePool {
     pub fn wait_idle(&self, timeout: Duration) -> bool {
         let deadline = std::time::Instant::now() + timeout;
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        while st.scheduler.has_work() || st.busy > 0 {
+        while st.scheduler.has_work() || st.busy > 0 || st.callbacks_pending > 0 {
             let now = std::time::Instant::now();
             if now >= deadline {
                 return false;
