@@ -97,6 +97,9 @@ impl HoldGate {
 #[derive(Clone)]
 struct BlockingApp {
     hold: Arc<HoldGate>,
+    /// How long each command takes to decide: a fixed service time for the
+    /// saturation test (`#218`), zero elsewhere.
+    service: Duration,
 }
 
 impl App for BlockingApp {
@@ -121,6 +124,9 @@ impl App for BlockingApp {
     ) -> Result<Self::Reply, Self::Rejection> {
         if should_hold {
             self.hold.enter_and_wait();
+        }
+        if !self.service.is_zero() {
+            thread::sleep(self.service);
         }
         let cur = state.get(ctx.key).copied().unwrap_or(0);
         facts.push(add);
@@ -320,6 +326,7 @@ fn server_ingress_cap_sheds_http_503_ws_1013_and_native_overloaded_then_recovers
     let hold = HoldGate::new();
     let runtime = Runtime::builder(BlockingApp {
         hold: Arc::clone(&hold),
+        service: Duration::ZERO,
     })
     .partitions(2)
     .memory()
@@ -458,6 +465,7 @@ fn runtime_priority_admission_gates_and_storage_watermark_shed_and_recover() {
 
     let runtime = Runtime::builder(BlockingApp {
         hold: Arc::clone(&hold),
+        service: Duration::ZERO,
     })
     .partitions(1)
     .priority_admission(PriorityAdmissionConfig {
@@ -541,5 +549,119 @@ fn runtime_priority_admission_gates_and_storage_watermark_shed_and_recover() {
     ));
 
     drop(handle);
+    runtime.shutdown();
+}
+
+/// `#218`: a live `Server` with `ingress_cap` driven at five times what its
+/// one partition can serve keeps its queue at the cap, refuses the excess at
+/// once with `Overloaded` and the configured retry hint, answers everything
+/// it admits, and keeps the latency of what it admits bounded by the queue
+/// it holds rather than by the offered load.
+#[test]
+fn server_at_five_times_saturation_bounds_queue_depth_latency_and_sheds_the_rest() {
+    const CAP: usize = 8;
+    const RETRY_MS: u32 = 40;
+    const SERVICE: Duration = Duration::from_millis(2);
+    // Five closed-loop clients for every place in the queue: five times the
+    // concurrency the cap admits.
+    const CLIENTS: usize = 5 * CAP;
+    const RUN: Duration = Duration::from_secs(2);
+
+    let runtime = Runtime::builder(BlockingApp {
+        hold: HoldGate::new(),
+        service: SERVICE,
+    })
+    .partitions(1)
+    .memory()
+    .start()
+    .expect("start runtime");
+    let server = Server::builder(&runtime)
+        .configure(|c| c.edges = 2)
+        .ingress_cap(IngressCapConfig::new(CAP, RETRY_MS))
+        .listen(Protocol::Native, "127.0.0.1:0".parse().unwrap())
+        .start()
+        .expect("start server");
+    let addr = server.addr(Protocol::Native).expect("native addr");
+
+    #[derive(Default)]
+    struct Seen {
+        accepted: u64,
+        refused: u64,
+        latencies: Vec<Duration>,
+        wrong: Vec<String>,
+    }
+    let stop_at = Instant::now() + RUN;
+    let workers: Vec<_> = (0..CLIENTS)
+        .map(|i| {
+            thread::spawn(move || {
+                let mut seen = Seen::default();
+                let mut client = Client::connect(addr).expect("connect native");
+                let key = format!("k-{i}");
+                while Instant::now() < stop_at {
+                    let began = Instant::now();
+                    match client.command("add", key.clone(), "1") {
+                        Ok(ClientReply::Accepted { .. }) => {
+                            seen.accepted += 1;
+                            seen.latencies.push(began.elapsed());
+                        }
+                        Ok(ClientReply::Refused(refusal)) => {
+                            if refusal.code != RefusalCode::Overloaded
+                                || refusal.retry_after_ms != RETRY_MS
+                                || refusal.detail != OVERLOADED_DETAIL
+                            {
+                                seen.wrong.push(format!("{refusal:?}"));
+                            }
+                            seen.refused += 1;
+                            // A well-behaved client backs off a little.
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        other => seen.wrong.push(format!("{other:?}")),
+                    }
+                }
+                seen
+            })
+        })
+        .collect();
+    let mut all = Seen::default();
+    for w in workers {
+        let seen = w.join().expect("client thread");
+        all.accepted += seen.accepted;
+        all.refused += seen.refused;
+        all.latencies.extend(seen.latencies);
+        all.wrong.extend(seen.wrong);
+    }
+
+    assert!(all.wrong.is_empty(), "unexpected outcomes: {:?}", all.wrong);
+    assert!(all.accepted > 0, "nothing was admitted");
+    assert!(
+        all.refused > 0,
+        "five times the cap's concurrency must be shed in part"
+    );
+
+    wait_for("ingress depth drains back to 0", || {
+        server.ingress_stats().is_some_and(|st| st.depth == 0)
+    });
+    let stats = server.ingress_stats().expect("ingress_stats");
+    // The queue never held more than the cap, however much was offered.
+    assert!(stats.high_water <= CAP, "{stats:?}");
+    assert_eq!(stats.cap, CAP);
+    // Every admitted request finished, and every request was either
+    // admitted or shed: none waited without a bound.
+    assert_eq!(stats.admitted_total, stats.completed_total, "{stats:?}");
+    assert_eq!(stats.admitted_total, all.accepted, "{stats:?}");
+    assert_eq!(stats.shed_total, all.refused, "{stats:?}");
+
+    // What was admitted waited behind at most the cap's worth of service:
+    // `CAP * SERVICE` = 16 ms of queue. The bound is wide for a busy shared
+    // host and an unoptimised build, yet far below what an unbounded queue
+    // fed 5x would reach over the run.
+    all.latencies.sort_unstable();
+    let p99 = all.latencies[(all.latencies.len() * 99 / 100).min(all.latencies.len() - 1)];
+    assert!(
+        p99 <= Duration::from_millis(500),
+        "p99 of admitted requests was {p99:?} with a {CAP}-deep cap"
+    );
+
+    drop(server);
     runtime.shutdown();
 }
