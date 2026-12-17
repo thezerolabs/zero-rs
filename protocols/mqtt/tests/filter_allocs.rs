@@ -87,29 +87,43 @@ fn unlimited() -> Decoder {
     Decoder::new(usize::MAX)
 }
 
+/// The fewest allocations of three decodes of `bytes` with a fresh decoder
+/// from `make`, and the outcome. The allocator counts every thread of the
+/// process, so the test harness's own threads may allocate during one
+/// measurement under load; the decoder's own count is the least seen.
+fn fewest(make: fn() -> Decoder, bytes: &[u8]) -> (u64, Outcome) {
+    let (mut least, outcome) = decode(make(), bytes);
+    for _ in 0..2 {
+        let (count, again) = decode(make(), bytes);
+        assert_eq!(again, outcome);
+        least = least.min(count);
+    }
+    (least, outcome)
+}
+
 #[test]
 fn filters_past_the_limit_are_not_built() {
     for packet in [subscribe, unsubscribe] {
         // As many as are allowed are decoded, every one.
-        let (at_limit, outcome) = decode(limited(), &packet(LIMIT));
+        let (at_limit, outcome) = fewest(limited, &packet(LIMIT));
         assert_eq!(outcome, Ok(LIMIT));
 
         // One too many is refused, and so are ten thousand, for exactly
         // what the one too many cost: the list of filters stopped growing
         // at the limit, however many more the packet held.
-        let (one_over, outcome) = decode(limited(), &packet(LIMIT + 1));
+        let (one_over, outcome) = fewest(limited, &packet(LIMIT + 1));
         assert_eq!(outcome, Err(DecodeError::TooManyFilters));
-        let (far_over, outcome) = decode(limited(), &packet(10_000));
+        let (far_over, outcome) = fewest(limited, &packet(10_000));
         assert_eq!(outcome, Err(DecodeError::TooManyFilters));
         assert_eq!(far_over, one_over);
         assert_eq!(far_over, at_limit);
 
         // The count can tell the two apart: a decoder with no limit builds
         // all ten thousand, and its list grows several times more.
-        let (all, outcome) = decode(unlimited(), &packet(10_000));
+        let (all, outcome) = fewest(unlimited, &packet(10_000));
         assert_eq!(outcome, Ok(10_000));
         assert!(all > far_over, "{all} against {far_over}");
-        let (few, outcome) = decode(unlimited(), &packet(LIMIT + 1));
+        let (few, outcome) = fewest(unlimited, &packet(LIMIT + 1));
         assert_eq!(outcome, Ok(LIMIT + 1));
         assert!(all > few, "{all} against {few}");
     }
