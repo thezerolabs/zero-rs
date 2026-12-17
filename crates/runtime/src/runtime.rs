@@ -106,6 +106,8 @@ pub struct Builder<A: App, H: Hooks<A> = ()> {
     disk_timer_wheel: Option<zr_state::TimerWheelConfig>,
     ttl_idempotency: Option<zr_engine::TtlIdemConfig>,
     disk_state_sealing: Option<zr_state::DiskStoreSealing>,
+    priority_online_gate: Option<Arc<crate::ingress::IngressGate>>,
+    priority_background_gate: Option<Arc<crate::ingress::IngressGate>>,
     group: Option<GroupSetup<H>>,
 }
 
@@ -155,6 +157,20 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
     /// partition tick whenever live online requests are active.
     pub fn priority_admission(mut self, priority_admission: PriorityAdmissionConfig) -> Self {
         self.cfg.priority_admission = Some(priority_admission);
+        self
+    }
+
+    /// Attaches shared lock-free [`IngressGate`](crate::IngressGate)s to each
+    /// partition's [`PriorityAdmissionController`](crate::PriorityAdmissionController)
+    /// for online and/or background catch-up traffic when
+    /// [`Builder::priority_admission`] is enabled.
+    pub fn priority_admission_gates(
+        mut self,
+        online_gate: Option<Arc<crate::ingress::IngressGate>>,
+        background_gate: Option<Arc<crate::ingress::IngressGate>>,
+    ) -> Self {
+        self.priority_online_gate = online_gate;
+        self.priority_background_gate = background_gate;
         self
     }
 
@@ -224,6 +240,8 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             disk_timer_wheel: self.disk_timer_wheel,
             ttl_idempotency: self.ttl_idempotency,
             disk_state_sealing: self.disk_state_sealing,
+            priority_online_gate: self.priority_online_gate,
+            priority_background_gate: self.priority_background_gate,
             group: self.group.map(|g| GroupSetup {
                 cfg: g.cfg,
                 links: g.links,
@@ -485,6 +503,8 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             disk_timer_wheel,
             ttl_idempotency,
             disk_state_sealing,
+            priority_online_gate,
+            priority_background_gate,
             group,
         } = self;
         let bad = |why: &str| Err(RuntimeError::Config(why.to_string()));
@@ -734,6 +754,8 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 lease,
                 notes: &mut notes,
                 storage_watermark,
+                priority_online_gate,
+                priority_background_gate,
                 erase_key_store,
                 observer_decryptor,
                 storage_root_path,
@@ -1513,6 +1535,8 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             peer_drops: PeerDrops::default(),
             release_hold: Arc::default(),
             storage_watermark,
+            priority_online_gate,
+            priority_background_gate,
             erase_key_store,
             observer_decryptor,
             disk_timer_wheel,
@@ -2463,6 +2487,8 @@ impl<A: App> Runtime<A> {
             disk_timer_wheel: None,
             ttl_idempotency: None,
             disk_state_sealing: None,
+            priority_online_gate: None,
+            priority_background_gate: None,
             group: None,
         }
     }

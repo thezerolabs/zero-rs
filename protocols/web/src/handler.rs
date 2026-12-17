@@ -1955,6 +1955,14 @@ impl GatewayHandler {
                     let Err(refusal) = self.submit_for(stream, socket, message, gateway) else {
                         continue;
                     };
+                    if refusal.code == RefusalCode::Overloaded
+                        && refusal.detail == "ingress queue overloaded"
+                    {
+                        socket
+                            .socket
+                            .close(ws::close::TRY_AGAIN_LATER, "overloaded", frames);
+                        return true;
+                    }
                     refusals += 1;
                     if refusals > MAX_REFUSALS {
                         let reason = "too many refused requests";

@@ -88,6 +88,9 @@ pub(crate) struct Shared {
     pub(crate) multishot_recv_support: zr_io::uring_buf_ring::MultishotRecvSupport,
     /// Per-edge provided-buffer group configuration for `UringRecvRing`.
     pub(crate) uring_buf_ring: zr_io::uring_buf_ring::BufRingConfig,
+    /// Optional server-wide hard ingress queue-depth shedder shared across
+    /// edge threads and partition residents.
+    pub(crate) ingress_shedder: Option<crate::ingress_shed::EdgeIngressShedder>,
     /// Per-edge nine-stamp request latency breakdown collector.
     #[cfg(feature = "latency-breakdown")]
     pub(crate) edge_breakdown: Arc<[CachePadded<AtomicLatencyBreakdown>]>,
@@ -775,6 +778,7 @@ pub struct ServerBuilder<'r, A: App> {
     enable_ktls: bool,
     enable_uring_recv: bool,
     uring_buf_ring: zr_io::uring_buf_ring::BufRingConfig,
+    ingress_shedder: Option<crate::ingress_shed::EdgeIngressShedder>,
 }
 
 impl<'r, A: App> ServerBuilder<'r, A> {
@@ -1020,6 +1024,33 @@ impl<'r, A: App> ServerBuilder<'r, A> {
     /// `4,096` bytes each in group `0`).
     pub fn uring_buf_ring(mut self, config: zr_io::uring_buf_ring::BufRingConfig) -> Self {
         self.uring_buf_ring = config;
+        self
+    }
+
+    /// Configures a server-wide lock-free [`EdgeIngressShedder`](crate::EdgeIngressShedder)
+    /// enforcing `config` (`max_depth` and `retry_after_ms`) across all edge
+    /// threads and partition residents.
+    ///
+    /// When concurrent in-flight requests admitted across the server reach
+    /// [`IngressCapConfig::max_depth`](zr_runtime::IngressCapConfig::max_depth),
+    /// excess requests shed immediately:
+    /// * HTTP/1.1, HTTP/2, and HTTP/3 requests receive `503 Service Unavailable`
+    ///   with `Retry-After` and `Zr-Retry-After-Ms` headers and
+    ///   [`OVERLOADED_JSON_BODY`](crate::OVERLOADED_JSON_BODY).
+    /// * Upgraded WebSocket connections submitting new requests close with RFC
+    ///   6455 code `1013` (`Try Again Later`) and reason `"overloaded"`.
+    /// * Native (`zr1`) requests receive [`RefusalCode::Overloaded`] carrying
+    ///   `retry_after_ms` and [`OVERLOADED_DETAIL`](crate::OVERLOADED_DETAIL).
+    pub fn ingress_cap(mut self, config: zr_runtime::IngressCapConfig) -> Self {
+        self.ingress_shedder = Some(crate::ingress_shed::EdgeIngressShedder::new(config));
+        self
+    }
+
+    /// Attaches a pre-constructed [`EdgeIngressShedder`](crate::EdgeIngressShedder)
+    /// (for example, wrapping a shared [`zr_runtime::IngressGate`]) across all
+    /// edge threads and partition residents.
+    pub fn ingress_shedder(mut self, shedder: crate::ingress_shed::EdgeIngressShedder) -> Self {
+        self.ingress_shedder = Some(shedder);
         self
     }
 
@@ -1677,6 +1708,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             enable_uring_recv: self.enable_uring_recv,
             multishot_recv_support,
             uring_buf_ring: self.uring_buf_ring,
+            ingress_shedder: self.ingress_shedder,
             #[cfg(feature = "latency-breakdown")]
             edge_breakdown,
             stop: AtomicBool::new(false),
@@ -2108,6 +2140,7 @@ impl Server {
                 DEFAULT_SERVER_URING_BUF_COUNT,
                 zr_io::uring_buf_ring::DEFAULT_BUF_SIZE,
             ),
+            ingress_shedder: None,
         }
     }
 
@@ -2150,6 +2183,23 @@ impl Server {
     /// them (`replies`).
     pub fn memory_refused(&self) -> Refused {
         self.shared.budget.refused()
+    }
+
+    /// Returns a reference to the server-wide [`EdgeIngressShedder`](crate::EdgeIngressShedder)
+    /// when configured via [`ServerBuilder::ingress_cap`] or
+    /// [`ServerBuilder::ingress_shedder`], or `None` when disabled.
+    pub fn ingress_shedder(&self) -> Option<&crate::ingress_shed::EdgeIngressShedder> {
+        self.shared.ingress_shedder.as_ref()
+    }
+
+    /// Snapshot of server-wide ingress depth and overload-shedding counters when
+    /// [`ServerBuilder::ingress_cap`] or [`ServerBuilder::ingress_shedder`] is
+    /// configured, or `None` when disabled.
+    pub fn ingress_stats(&self) -> Option<zr_runtime::IngressStats> {
+        self.shared
+            .ingress_shedder
+            .as_ref()
+            .map(crate::ingress_shed::EdgeIngressShedder::stats)
     }
 
     /// How the server's own threads are doing: which edge threads have

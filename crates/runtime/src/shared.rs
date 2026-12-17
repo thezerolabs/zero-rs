@@ -964,6 +964,12 @@ pub(crate) struct Shared<A: App> {
     /// Optional storage capacity watermark monitor and cached-blob eviction
     /// listeners polled periodically on `zr-watch`.
     pub(crate) storage_watermark: Option<Arc<RuntimeWatermarkState>>,
+    /// Optional shared [`IngressGate`] attached to each partition's online
+    /// [`PriorityAdmissionController`] queue.
+    pub(crate) priority_online_gate: Option<Arc<crate::ingress::IngressGate>>,
+    /// Optional shared [`IngressGate`] attached to each partition's background
+    /// catch-up [`PriorityAdmissionController`] queue.
+    pub(crate) priority_background_gate: Option<Arc<crate::ingress::IngressGate>>,
     /// Optional cryptographic erasure key store driven per partition.
     pub(crate) erase_key_store: Option<Arc<dyn EraseKeyStore>>,
     /// Optional fact decryptor shared between live partition observers and

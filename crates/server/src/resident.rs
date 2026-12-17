@@ -529,6 +529,7 @@ mod tests {
             enable_uring_recv: false,
             multishot_recv_support: zr_io::uring_buf_ring::probe_multishot_recv_support(),
             uring_buf_ring: zr_io::uring_buf_ring::BufRingConfig::default(),
+            ingress_shedder: None,
             #[cfg(feature = "latency-breakdown")]
             edge_breakdown: Arc::from([
                 CachePadded::new(zr_runtime::AtomicLatencyBreakdown::new()),
@@ -669,6 +670,7 @@ mod tests {
             enable_uring_recv: false,
             multishot_recv_support: zr_io::uring_buf_ring::probe_multishot_recv_support(),
             uring_buf_ring: zr_io::uring_buf_ring::BufRingConfig::default(),
+            ingress_shedder: None,
             #[cfg(feature = "latency-breakdown")]
             edge_breakdown: Arc::from([
                 CachePadded::new(zr_runtime::AtomicLatencyBreakdown::new()),
