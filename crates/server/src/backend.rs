@@ -1,5 +1,6 @@
 //! The gateway's backend in a server: an edge port of the runtime.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -13,9 +14,15 @@ use zr_gateway::message::Promised;
 use zr_gateway::{Backend, Kind, Message, Outbound, Reply, RequestId, codec};
 #[cfg(feature = "latency-breakdown")]
 use zr_runtime::RequestStamps;
-use zr_runtime::{EdgeEvent, EdgePort, EdgeRelease, Origin, Outcome};
+use zr_runtime::{EdgeEvent, EdgePort, EdgeRelease, Origin, Outcome, OwnedIngressPermit};
 
 use crate::dock::{Dock, PlaceGuard, ReserveError};
+use crate::ingress_shed::{EdgeIngressShedder, overloaded_refusal};
+
+enum PermitSlot {
+    One(OwnedIngressPermit),
+    Many(Vec<OwnedIngressPermit>),
+}
 
 /// Decodes admitted messages on the serving core (an edge thread, or a
 /// partition thread when running as a resident) and queues them on its port.
@@ -24,6 +31,11 @@ pub(crate) struct EdgeBackend<A: App> {
     /// Per-partition docks shared with every edge thread when
     /// `attach_to_partitions` is enabled; `None` on residents or when off.
     pub(crate) docks: Option<Arc<[Arc<Dock>]>>,
+    /// Optional server-wide hard ingress queue-depth shedder.
+    ingress_shedder: Option<EdgeIngressShedder>,
+    /// Active RAII ingress permits held while admitted requests are in flight
+    /// on `port`, keyed by `(conn, request, is_blob)`.
+    ingress_permits: HashMap<(u64, RequestId, bool), PermitSlot>,
     /// Whether the connection currently being driven may advertise
     /// `CAP_AFFINE` in its native hello.
     pub(crate) allow_attach: bool,
@@ -44,11 +56,18 @@ pub(crate) struct EdgeBackend<A: App> {
 }
 
 impl<A: App> EdgeBackend<A> {
-    /// Wraps `port` with optional per-partition attach `docks`.
-    pub(crate) fn new(port: EdgePort<A>, docks: Option<Arc<[Arc<Dock>]>>) -> EdgeBackend<A> {
+    /// Wraps `port` with optional per-partition attach `docks` and optional
+    /// server-wide `ingress_shedder`.
+    pub(crate) fn new(
+        port: EdgePort<A>,
+        docks: Option<Arc<[Arc<Dock>]>>,
+        ingress_shedder: Option<EdgeIngressShedder>,
+    ) -> EdgeBackend<A> {
         EdgeBackend {
             port: Some(port),
             docks,
+            ingress_shedder,
+            ingress_permits: HashMap::new(),
             allow_attach: false,
             can_attach_conn: false,
             draining: false,
@@ -62,6 +81,7 @@ impl<A: App> EdgeBackend<A> {
     /// Takes ownership of the underlying port during clean resident shutdown
     /// so it can be returned to the runtime's reusable pool.
     pub(crate) fn take_port(&mut self) -> Option<EdgePort<A>> {
+        self.ingress_permits.clear();
         self.port.take()
     }
 
@@ -75,7 +95,11 @@ impl<A: App> EdgeBackend<A> {
     /// Pops the next outcome and optional release metadata from the port.
     #[cfg(not(feature = "latency-breakdown"))]
     pub(crate) fn poll_released(&mut self) -> Option<(EdgeEvent<A>, Option<EdgeRelease>)> {
-        self.port.as_mut().and_then(EdgePort::poll_released)
+        let item = self.port.as_mut().and_then(EdgePort::poll_released);
+        if let Some((event, _)) = &item {
+            self.release_ingress_permit_for_event(event);
+        }
+        item
     }
 
     /// Pops the next outcome, optional release metadata, and per-request
@@ -84,7 +108,72 @@ impl<A: App> EdgeBackend<A> {
     pub(crate) fn poll_released_stamped(
         &mut self,
     ) -> Option<(EdgeEvent<A>, Option<EdgeRelease>, Option<RequestStamps>)> {
-        self.port.as_mut().and_then(EdgePort::poll_released_stamped)
+        let item = self.port.as_mut().and_then(EdgePort::poll_released_stamped);
+        if let Some((event, _, _)) = &item {
+            self.release_ingress_permit_for_event(event);
+        }
+        item
+    }
+
+    #[inline]
+    fn acquire_ingress_permit(&self) -> Result<Option<OwnedIngressPermit>, Refusal> {
+        match &self.ingress_shedder {
+            Some(shedder) => shedder.admit_owned().map(Some).map_err(overloaded_refusal),
+            None => Ok(None),
+        }
+    }
+
+    #[inline]
+    fn track_ingress_permit(
+        &mut self,
+        conn: u64,
+        request: RequestId,
+        is_blob: bool,
+        permit: Option<OwnedIngressPermit>,
+    ) {
+        let Some(permit) = permit else { return };
+        match self.ingress_permits.remove(&(conn, request, is_blob)) {
+            None => {
+                self.ingress_permits
+                    .insert((conn, request, is_blob), PermitSlot::One(permit));
+            }
+            Some(PermitSlot::One(first)) => {
+                self.ingress_permits.insert(
+                    (conn, request, is_blob),
+                    PermitSlot::Many(vec![first, permit]),
+                );
+            }
+            Some(PermitSlot::Many(mut list)) => {
+                list.push(permit);
+                self.ingress_permits
+                    .insert((conn, request, is_blob), PermitSlot::Many(list));
+            }
+        }
+    }
+
+    #[inline]
+    fn release_ingress_permit_for_event(&mut self, event: &EdgeEvent<A>) {
+        if self.ingress_permits.is_empty() || !event.is_answer() {
+            return;
+        }
+        let (conn, request) = event.target();
+        let is_blob = !matches!(event, EdgeEvent::Outcome { .. });
+        if let Some(slot) = self.ingress_permits.remove(&(conn, request, is_blob)) {
+            match slot {
+                PermitSlot::One(_dropped) => {}
+                PermitSlot::Many(mut list) => {
+                    let _dropped = list.pop();
+                    if list.len() == 1 {
+                        let only = list.pop().expect("len == 1");
+                        self.ingress_permits
+                            .insert((conn, request, is_blob), PermitSlot::One(only));
+                    } else if !list.is_empty() {
+                        self.ingress_permits
+                            .insert((conn, request, is_blob), PermitSlot::Many(list));
+                    }
+                }
+            }
+        }
     }
 
     /// Number of held subscription drops/unsubscribes waiting at the port.
@@ -187,6 +276,11 @@ impl<A: App> Backend for EdgeBackend<A> {
             background_catch_up,
             ..
         } = message;
+        let permit = if kind != Kind::Unsubscribe {
+            self.acquire_ingress_permit()?
+        } else {
+            None
+        };
         #[cfg(feature = "latency-breakdown")]
         let current_read_at = self.current_read_at;
         let Some(port) = &mut self.port else {
@@ -302,6 +396,7 @@ impl<A: App> Backend for EdgeBackend<A> {
             port.clear_next_stamps();
         }
         let target = res?;
+        self.track_ingress_permit(conn, request, false, permit);
         if let Some(target) = target {
             self.note_route_partition(target);
         }
@@ -313,6 +408,7 @@ impl<A: App> Backend for EdgeBackend<A> {
             return self.route(conn, message);
         }
         codec::check_promised(&message).map_err(codec_refusal)?;
+        let permit = self.acquire_ingress_permit()?;
         let Message {
             request,
             key,
@@ -350,6 +446,7 @@ impl<A: App> Backend for EdgeBackend<A> {
             port.clear_next_stamps();
         }
         res?;
+        self.track_ingress_permit(conn, request, false, permit);
         if let Some(target) = target {
             self.note_route_partition(target);
         }
@@ -371,6 +468,7 @@ impl<A: App> Backend for EdgeBackend<A> {
         tenant: Bytes,
         data: Bytes,
     ) -> Result<(), Refusal> {
+        let permit = self.acquire_ingress_permit()?;
         let Some(port) = &mut self.port else {
             return Err(port_closed_refusal());
         };
@@ -380,7 +478,9 @@ impl<A: App> Backend for EdgeBackend<A> {
                 "blob frames are not allowed on an attached connection",
             ));
         }
-        port.store_blob_for(conn, request, tenant, data)
+        port.store_blob_for(conn, request, tenant, data)?;
+        self.track_ingress_permit(conn, request, true, permit);
+        Ok(())
     }
 
     fn load_blob(
@@ -390,6 +490,7 @@ impl<A: App> Backend for EdgeBackend<A> {
         tenant: Bytes,
         blob: BlobRef,
     ) -> Result<(), Refusal> {
+        let permit = self.acquire_ingress_permit()?;
         let Some(port) = &mut self.port else {
             return Err(port_closed_refusal());
         };
@@ -399,7 +500,9 @@ impl<A: App> Backend for EdgeBackend<A> {
                 "blob frames are not allowed on an attached connection",
             ));
         }
-        port.load_blob_for(conn, request, tenant, blob)
+        port.load_blob_for(conn, request, tenant, blob)?;
+        self.track_ingress_permit(conn, request, true, permit);
+        Ok(())
     }
 
     fn attach(&mut self, conn: u64, partition: PartitionId) -> Result<(), Refusal> {

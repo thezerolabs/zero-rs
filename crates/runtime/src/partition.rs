@@ -18,11 +18,13 @@ use zr_engine::{Caller, Engine, EngineStats, Outcome};
 
 #[cfg(feature = "latency-breakdown")]
 use crate::breakdown::stamp_now;
-use crate::config::{Profile, RuntimeConfig};
+use crate::config::Profile;
 use crate::drr::{PartitionDrr, request_namespace};
 use crate::edge::{EdgeEvent, EdgeRelease};
 use crate::load::PartitionTables;
-use crate::priority_admission::{PriorityAdmissionController, TickCursor, request_admission_class};
+use crate::priority_admission::{
+    PriorityAdmissionController, TickCursor, request_admission_class, request_write_criticality,
+};
 use crate::request::{Request, Stamped, Token};
 use crate::resident::{
     DoneSignal, IDLE_POLL_EVERY, PollMode, Resident, ResidentClose, ResidentExit,
@@ -167,16 +169,29 @@ pub(crate) type StagingQueues<A> = (
 );
 
 /// Builds the optional per-partition DRR fair queue or priority admission
-/// controller configured on `cfg`.
-pub(crate) fn build_staging_queues<A: App>(cfg: &RuntimeConfig) -> StagingQueues<A> {
+/// controller configured on `shared`.
+pub(crate) fn build_staging_queues<A: App>(shared: &Shared<A>) -> StagingQueues<A> {
+    let cfg = &shared.cfg;
+    let attach = |mut ctrl: PriorityAdmissionController<Request<A>>| {
+        if let Some(gate) = &shared.priority_online_gate {
+            ctrl = ctrl.with_online_gate(Arc::clone(gate));
+        }
+        if let Some(gate) = &shared.priority_background_gate {
+            ctrl = ctrl.with_background_gate(Arc::clone(gate));
+        }
+        if let Some(wm) = &shared.storage_watermark {
+            ctrl = ctrl.with_storage_watermark(Arc::clone(&wm.monitor));
+        }
+        ctrl
+    };
     match (cfg.priority_admission, cfg.drr) {
         (Some(pa_cfg), Some(drr_cfg)) => (
             None,
-            Some(PriorityAdmissionController::with_drr(
+            Some(attach(PriorityAdmissionController::with_drr(
                 pa_cfg, drr_cfg, drr_cfg,
-            )),
+            ))),
         ),
-        (Some(pa_cfg), None) => (None, Some(PriorityAdmissionController::new(pa_cfg))),
+        (Some(pa_cfg), None) => (None, Some(attach(PriorityAdmissionController::new(pa_cfg)))),
         (None, Some(drr_cfg)) => {
             let cap = drr_cfg
                 .max_namespaces
@@ -218,7 +233,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         shared.parts[id as usize]
             .fence
             .publish(engine.read_only_fence());
-        let (drr, priority_admission) = build_staging_queues(&shared.cfg);
+        let (drr, priority_admission) = build_staging_queues(&shared);
         Partition {
             id,
             shared,
@@ -856,11 +871,12 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                     };
                     let ns = request_namespace(&request);
                     let class = request_admission_class(&request);
+                    let crit = request_write_criticality(&request);
                     let admit_res = self
                         .priority_admission
                         .as_mut()
                         .expect("priority_admission checked Some")
-                        .admit_tagged(class, ns, request);
+                        .admit_with_criticality(class, crit, ns, 0, request);
                     match admit_res {
                         Ok(()) => self.staged(subscribe),
                         Err(err) => {

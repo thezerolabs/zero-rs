@@ -991,6 +991,22 @@ pub(crate) fn request_admission_class<A: App>(request: &Request<A>) -> Admission
     }
 }
 
+/// Classifies whether an intake [`Request`] is a client write that should shed
+/// at the `90%` storage watermark (`NonCritical`) or a read/control operation
+/// that must remain open (`Critical`).
+#[inline]
+pub(crate) fn request_write_criticality<A: App>(request: &Request<A>) -> WriteCriticality {
+    match request {
+        Request::Command { .. } | Request::Signal { .. } => WriteCriticality::NonCritical,
+        Request::Query { .. }
+        | Request::Subscribe { .. }
+        | Request::Unsubscribe { .. }
+        | Request::WaitDurable { .. }
+        | Request::Boundaries { .. }
+        | Request::Drop { .. } => WriteCriticality::Critical,
+    }
+}
+
 /// [`StorageWatermarkListener`] bridge that automatically triggers cached blob
 /// eviction via a [`BlobCacheEvictor`] whenever storage transitions into
 /// [`StorageWatermarkLevel::Warn`] or [`StorageWatermarkLevel::Shed`].

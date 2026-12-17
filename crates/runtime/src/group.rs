@@ -145,7 +145,9 @@ use crate::partition::{
     StagedSubscribe, begin_priority_admission_tick, build_staging_queues, guarded,
     resolve_command_promise, resolve_read_point,
 };
-use crate::priority_admission::{PriorityAdmissionController, request_admission_class};
+use crate::priority_admission::{
+    PriorityAdmissionController, request_admission_class, request_write_criticality,
+};
 use crate::request::{Request, Stamped, Token};
 use crate::resident::{
     DoneSignal, IDLE_POLL_EVERY, PollMode, Resident, ResidentClose, ResidentExit,
@@ -8480,7 +8482,7 @@ impl<A: App, H: Hooks<A>> PartShell<A, H> {
             pins.set_active(self.id, true);
         }
         let next_placement_check_at = started.saturating_add(self.gossip.digest_interval());
-        let (drr, priority_admission) = build_staging_queues(&self.shared.cfg);
+        let (drr, priority_admission) = build_staging_queues(&self.shared);
         let mut part = GroupPart {
             id: self.id,
             shared: self.shared,
@@ -10155,11 +10157,12 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 };
                 let ns = request_namespace(&request);
                 let class = request_admission_class(&request);
+                let crit = request_write_criticality(&request);
                 let admit_res = self
                     .priority_admission
                     .as_mut()
                     .expect("priority_admission checked Some")
-                    .admit_tagged(class, ns, request);
+                    .admit_with_criticality(class, crit, ns, 0, request);
                 match admit_res {
                     Ok(()) => self.staged(subscribe),
                     Err(err) => {
@@ -11693,6 +11696,10 @@ pub(crate) struct Start<'a, A: App, H: Hooks<A>> {
     pub(crate) notes: &'a mut Notes,
     /// Optional storage capacity watermark monitor and cached-blob evictors.
     pub(crate) storage_watermark: Option<Arc<RuntimeWatermarkState>>,
+    /// Optional shared [`IngressGate`] for online [`PriorityAdmissionController`] queues.
+    pub(crate) priority_online_gate: Option<Arc<crate::ingress::IngressGate>>,
+    /// Optional shared [`IngressGate`] for background [`PriorityAdmissionController`] queues.
+    pub(crate) priority_background_gate: Option<Arc<crate::ingress::IngressGate>>,
     /// Optional cryptographic erasure key store driven per partition.
     pub(crate) erase_key_store: Option<Arc<dyn zr_core::EraseKeyStore>>,
     /// Optional explicit observer payload decryptor.
@@ -15549,6 +15556,8 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         lease,
         notes,
         storage_watermark,
+        priority_online_gate,
+        priority_background_gate,
         erase_key_store,
         observer_decryptor,
         storage_root_path,
@@ -16209,7 +16218,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                         let last_committed_boundaries = replica.committed_boundaries();
                         let next_placement_check_at =
                             started.saturating_add(gossip_digest_interval);
-                        let (drr, priority_admission) = build_staging_queues(&shared.cfg);
+                        let (drr, priority_admission) = build_staging_queues(&shared);
                         let part = GroupPart {
                             id: partition,
                             shared,
@@ -16955,6 +16964,8 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
         peer_drops: PeerDrops::default(),
         release_hold: Arc::default(),
         storage_watermark,
+        priority_online_gate,
+        priority_background_gate,
         erase_key_store,
         observer_decryptor,
         disk_timer_wheel,
@@ -17064,7 +17075,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<'_, A, H>) -> Result<Runtime<A
                 }
                 let last_commit = u.replica.commit();
                 let last_committed_boundaries = u.replica.committed_boundaries();
-                let (drr, priority_admission) = build_staging_queues(&shared.cfg);
+                let (drr, priority_admission) = build_staging_queues(&shared);
                 let part = GroupPart {
                     id,
                     shared: shared.clone(),

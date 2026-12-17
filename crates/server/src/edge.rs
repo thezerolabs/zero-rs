@@ -1320,7 +1320,7 @@ impl<A: App> Edge<A> {
         let app = port.app().clone();
         let docks = shared.docks.clone();
         let gateway = Gateway::new(
-            EdgeBackend::new(port, docks),
+            EdgeBackend::new(port, docks, shared.ingress_shedder.clone()),
             checks,
             shared.config.limits.clone(),
         )
@@ -1450,7 +1450,7 @@ impl<A: App> Edge<A> {
     ) -> Edge<A> {
         let app = port.app().clone();
         let gateway = Gateway::new(
-            EdgeBackend::new(port, None),
+            EdgeBackend::new(port, None, shared.ingress_shedder.clone()),
             checks,
             shared.config.limits.clone(),
         )
@@ -6561,6 +6561,7 @@ pub mod edge_turn {
                 enable_uring_recv: false,
                 multishot_recv_support: zr_io::uring_buf_ring::probe_multishot_recv_support(),
                 uring_buf_ring: zr_io::uring_buf_ring::BufRingConfig::default(),
+                ingress_shedder: None,
                 #[cfg(feature = "latency-breakdown")]
                 edge_breakdown: vec![CachePadded::new(AtomicLatencyBreakdown::new())].into(),
                 stop: AtomicBool::new(false),
