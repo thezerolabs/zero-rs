@@ -3509,3 +3509,491 @@ fn capped_dir_and_ledger_install_past_half_disk_consume_written_bytes_and_reserv
     assert_store_parity(&reopened_fb, &oracle, &src);
     sender_fb.finish();
 }
+
+// ---------------------------------------------------------------------------
+// #339: the receiver's trust anchor
+// ---------------------------------------------------------------------------
+
+/// A source store holding one sealed checkpoint built from `phase`, on a
+/// disk of its own.
+fn source_at_phase(
+    seed: u64,
+    phase: u64,
+    clock: &Arc<SimClock>,
+) -> (SimDisk, DiskStore, MemStore, u64) {
+    let tables = sample_tables();
+    let disk = SimDisk::new(seed, (**clock).clone());
+    let mut store = DiskStore::open(
+        disk.dir("part"),
+        disk.dir("dev"),
+        &tables,
+        test_config(&tables, 64 * 1024, 500),
+        clock.clone(),
+        1_000,
+    )
+    .unwrap();
+    let mut oracle = MemStore::new(&tables);
+    let mut lsn = 1u64;
+    let boundary = populate_phase(&mut store, &mut oracle, &mut lsn, phase, b"anchor");
+    (disk, store, oracle, boundary)
+}
+
+#[test]
+fn a_well_formed_seal_of_another_checkpoint_is_refused_before_any_run_is_staged() {
+    let clock = Arc::new(SimClock::new(SEC_NS));
+    let (_a_disk, src_a, _, b_a) = source_at_phase(70, 0, &clock);
+    let (_b_disk, src_b, _, b_b) = source_at_phase(71, 3, &clock);
+    let mut s_a = src_a
+        .open_transfer_sender(b_a, SenderConfig::default())
+        .unwrap();
+    let s_b = src_b
+        .open_transfer_sender(b_b, SenderConfig::default())
+        .unwrap();
+    assert_ne!(s_a.seal_hash(), s_b.seal_hash());
+
+    // The group agreed on `b`'s checkpoint; `a` serves a seal that is well
+    // formed and self-consistent, but of other content.
+    let dst_disk = SimDisk::new(72, (*clock).clone());
+    let mut recv = TransferReceiver::begin(
+        dst_disk.dir("part"),
+        src_a.settings().clone(),
+        s_a.total(),
+        ReceiverConfig {
+            expected_seal_hash: Some(s_b.seal_hash()),
+            ..ReceiverConfig::default()
+        },
+        None,
+    )
+    .unwrap();
+    let seal_len = s_a.layout().seal_len as usize;
+    let chunk = s_a.read_chunk(0, seal_len, clock.now()).unwrap().unwrap();
+    let err = recv.write_chunk(0, &chunk.data).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ReceiverError::UntrustedCheckpoint {
+                what: "seal",
+                retry_offset: 0,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(!recv.progress().seal_verified);
+    assert!(recv.progress().staged_files.is_empty());
+    assert!(recv.progress().held_files.is_empty());
+    let incoming = dst_disk.dir("part").subdir(INCOMING_SUBDIR).unwrap();
+    assert!(
+        incoming
+            .list()
+            .unwrap()
+            .iter()
+            .all(|name| FileId::parse_file_name(name).is_none()),
+        "no run may be staged for a refused seal"
+    );
+}
+
+#[test]
+fn a_progress_note_is_not_resumed_for_an_offer_with_another_seal_hash_and_an_equal_total() {
+    let clock = Arc::new(SimClock::new(SEC_NS));
+    let (_a_disk, src_a, _, b_a) = source_at_phase(73, 0, &clock);
+    let mut s_a = src_a
+        .open_transfer_sender(b_a, SenderConfig::default())
+        .unwrap();
+    let total = s_a.total();
+    let seal_len = s_a.layout().seal_len;
+    let other = [0xA5u8; SEAL_HASH_LEN];
+    assert_ne!(other, s_a.seal_hash());
+    let dst_disk = SimDisk::new(74, (*clock).clone());
+
+    // (1) An interrupted stream left a note whose seal is not verified yet.
+    {
+        let mut recv = TransferReceiver::begin(
+            dst_disk.dir("part"),
+            src_a.settings().clone(),
+            total,
+            ReceiverConfig::default(),
+            None,
+        )
+        .unwrap();
+        let half = (seal_len / 2) as usize;
+        let chunk = s_a.read_chunk(0, half, clock.now()).unwrap().unwrap();
+        recv.write_chunk(0, &chunk.data).unwrap();
+        assert!(recv.progress().seal_received > 0);
+        assert!(!recv.progress().seal_verified);
+    }
+    // An offer of another checkpoint with the same total starts afresh.
+    let fresh = TransferReceiver::begin(
+        dst_disk.dir("part"),
+        src_a.settings().clone(),
+        total,
+        ReceiverConfig {
+            expected_seal_hash: Some(other),
+            ..ReceiverConfig::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(fresh.progress().seal_received, 0);
+    assert_eq!(fresh.next_offset(), 0);
+    drop(fresh);
+
+    // (2) A note whose seal verified is not resumed by `resume` either when
+    // the expected hash names another checkpoint.
+    {
+        let mut recv = TransferReceiver::begin(
+            dst_disk.dir("part"),
+            src_a.settings().clone(),
+            total,
+            ReceiverConfig::default(),
+            None,
+        )
+        .unwrap();
+        let chunk = s_a
+            .read_chunk(0, seal_len as usize, clock.now())
+            .unwrap()
+            .unwrap();
+        recv.write_chunk(0, &chunk.data).unwrap();
+        assert!(recv.progress().seal_verified);
+    }
+    let resumed = TransferReceiver::resume(
+        dst_disk.dir("part"),
+        src_a.settings().clone(),
+        ReceiverConfig {
+            expected_seal_hash: Some(other),
+            ..ReceiverConfig::default()
+        },
+        None,
+    )
+    .unwrap()
+    .expect("the note is there");
+    assert!(!resumed.progress().seal_verified);
+    assert_eq!(resumed.next_offset(), 0);
+    drop(resumed);
+
+    // With the right anchor the verified note resumes past the seal.
+    {
+        let mut recv = TransferReceiver::begin(
+            dst_disk.dir("part"),
+            src_a.settings().clone(),
+            total,
+            ReceiverConfig::default(),
+            None,
+        )
+        .unwrap();
+        let chunk = s_a
+            .read_chunk(0, seal_len as usize, clock.now())
+            .unwrap()
+            .unwrap();
+        recv.write_chunk(0, &chunk.data).unwrap();
+    }
+    let resumed = TransferReceiver::begin(
+        dst_disk.dir("part"),
+        src_a.settings().clone(),
+        total,
+        ReceiverConfig {
+            expected_seal_hash: Some(s_a.seal_hash()),
+            ..ReceiverConfig::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert!(resumed.progress().seal_verified);
+    assert_eq!(resumed.next_offset(), seal_len);
+}
+
+#[test]
+fn a_chunk_naming_another_checkpoint_is_refused_and_changes_nothing() {
+    let clock = Arc::new(SimClock::new(SEC_NS));
+    let (_a_disk, src_a, oracle, b_a) = source_at_phase(75, 1, &clock);
+    let mut s_a = src_a
+        .open_transfer_sender(b_a, SenderConfig::default())
+        .unwrap();
+    let dst_disk = SimDisk::new(76, (*clock).clone());
+    let mut recv = TransferReceiver::begin(
+        dst_disk.dir("part"),
+        src_a.settings().clone(),
+        s_a.total(),
+        ReceiverConfig {
+            expected_seal_hash: Some(s_a.seal_hash()),
+            ..ReceiverConfig::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(recv.trust_anchor(), Some(s_a.seal_hash()));
+
+    let first = s_a.read_chunk(0, 16_384, clock.now()).unwrap().unwrap();
+    let refused = |recv: &mut TransferReceiver, chunk: &zero_rs_state::transfer::TransferChunk| {
+        let before = recv.next_offset();
+        let err = recv.write_transfer_chunk(chunk).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ReceiverError::UntrustedCheckpoint { what: "chunk", .. }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(recv.next_offset(), before);
+    };
+    let mut other_hash = first.clone();
+    other_hash.seal_hash[0] ^= 0x01;
+    refused(&mut recv, &other_hash);
+    let mut other_total = first.clone();
+    other_total.total += 4096;
+    refused(&mut recv, &other_total);
+    assert_eq!(recv.progress().seal_received, 0);
+
+    // The true chunks go through, and once the seal verified, a chunk that
+    // names another boundary or position is refused too.
+    let mut chunk = first;
+    loop {
+        if recv.progress().seal_verified {
+            let mut moved = chunk.clone();
+            moved.boundary += 1;
+            refused(&mut recv, &moved);
+            let mut shifted = chunk.clone();
+            shifted.position += 1;
+            refused(&mut recv, &shifted);
+        }
+        match recv.write_transfer_chunk(&chunk).unwrap() {
+            ChunkOutcome::ReadyToInstall => break,
+            ChunkOutcome::NeedOffset { next_offset, .. } => {
+                chunk = s_a
+                    .read_chunk(next_offset, 16_384, clock.now())
+                    .unwrap()
+                    .unwrap();
+            }
+        }
+    }
+    recv.install(&*clock, InstallCleanup::PruneSuperseded)
+        .unwrap();
+    let tables = sample_tables();
+    let reopened = DiskStore::open(
+        dst_disk.dir("part"),
+        dst_disk.dir("dev"),
+        &tables,
+        test_config(&tables, 64 * 1024, 500),
+        clock.clone(),
+        2_000,
+    )
+    .unwrap();
+    assert_store_parity(&reopened, &oracle, &src_a);
+}
+
+#[test]
+fn a_file_that_keeps_failing_verification_halts_the_receiver() {
+    let clock = Arc::new(SimClock::new(SEC_NS));
+    let (_a_disk, src_a, _, b_a) = source_at_phase(77, 2, &clock);
+    let mut s_a = src_a
+        .open_transfer_sender(b_a, SenderConfig::default())
+        .unwrap();
+    let layout = s_a.layout().clone();
+    let full = collect_full_stream(&mut s_a, 16_384, clock.now());
+    let dst_disk = SimDisk::new(78, (*clock).clone());
+    let mut recv = TransferReceiver::begin(
+        dst_disk.dir("part"),
+        src_a.settings().clone(),
+        layout.total,
+        ReceiverConfig {
+            expected_seal_hash: Some(s_a.seal_hash()),
+            ..ReceiverConfig::default()
+        },
+        None,
+    )
+    .unwrap();
+    let runs_start = layout.runs_start();
+    recv.write_chunk(0, &full[..runs_start as usize]).unwrap();
+    let seg = layout.run_segments()[0].clone();
+    let file = seg.as_run().unwrap().id;
+    let mut tampered = full[seg.offset as usize..seg.end() as usize].to_vec();
+    tampered[100] ^= 0x80;
+
+    // A source that keeps serving the same bad file is re-asked for it a
+    // bounded number of times, then the receiver halts.
+    let mut failures = 0u32;
+    loop {
+        assert!(failures < 64, "the receiver never halted");
+        let err = recv.write_chunk(seg.offset, &tampered).unwrap_err();
+        match err {
+            ReceiverError::FileVerificationFailed { file: f, .. } => {
+                assert_eq!(f, file);
+                failures += 1;
+                if recv.is_halted() {
+                    break;
+                }
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert!(failures > 1, "one failure alone must not halt");
+    assert!(matches!(
+        recv.write_chunk(seg.offset, &full[seg.offset as usize..seg.end() as usize]),
+        Err(ReceiverError::Halted(_))
+    ));
+    assert!(
+        recv.halted_reason()
+            .unwrap()
+            .contains("failed verification")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #340: pin time bounds enforced without a caller expiring them
+// ---------------------------------------------------------------------------
+
+/// Builds a source with checkpoint `b1`, opens a sender on it with
+/// `pin_max_ns`, reads one chunk, holds sweeps for its lease, then lets
+/// `idle_ns` pass with no further call and seals three newer checkpoints.
+/// Returns how many of `b1`'s run files are still on disk, the store's sweep
+/// hold afterwards, and the active transfer leases.
+fn idle_sender_then_newer_checkpoints(
+    seed: u64,
+    pin_max_ns: u64,
+    idle_ns: u64,
+) -> (usize, SweepHold, usize) {
+    let tables = sample_tables();
+    let clock = Arc::new(SimClock::new(100 * SEC_NS));
+    let disk = SimDisk::new(seed, (*clock).clone());
+    let mut src = DiskStore::open(
+        disk.dir("part"),
+        disk.dir("dev"),
+        &tables,
+        test_config(&tables, 64 * 1024, 500),
+        clock.clone(),
+        1_000,
+    )
+    .unwrap();
+    let mut oracle = MemStore::new(&tables);
+    let mut lsn = 1u64;
+    let b1 = populate_phase(&mut src, &mut oracle, &mut lsn, 0, b"pin-b1");
+    let mut snd = src
+        .open_transfer_sender(
+            b1,
+            SenderConfig {
+                transfer_hold_ns: pin_max_ns,
+                transfer_pin_max_ns: pin_max_ns,
+                ..SenderConfig::default()
+            },
+        )
+        .unwrap();
+    snd.read_chunk(0, 4096, clock.now()).unwrap().unwrap();
+    let lease = snd.lease_id().expect("an open sender holds a lease");
+    let b1_files: Vec<FileId> = snd.seal().files.iter().map(|f| f.id).collect();
+    src.set_sweep_hold_for_leases(SweepHold::all(), BTreeSet::from([lease]));
+
+    clock.advance(idle_ns);
+    for phase in 1..=3 {
+        let _ = populate_phase(&mut src, &mut oracle, &mut lsn, phase, b"pin-next");
+    }
+    src.reclaim_unpinned().unwrap();
+    let present = b1_files
+        .iter()
+        .filter(|id| disk.dir("part").exists(&id.file_name()).unwrap())
+        .count();
+    let hold = src.sweep_hold().clone();
+    let leases = src.transfer_pins().active_leases();
+    drop(snd);
+    (present, hold, leases)
+}
+
+#[test]
+fn a_sender_idle_past_transfer_pin_max_loses_its_pins_and_sweep_hold_on_the_next_checkpoint() {
+    // Control: the lease is still inside its bound, so `b1`'s files and the
+    // sweep hold stay.
+    let (kept, kept_hold, kept_leases) =
+        idle_sender_then_newer_checkpoints(80, 10_000 * SEC_NS, 400 * SEC_NS);
+    assert_eq!(kept_leases, 1);
+    assert_eq!(kept_hold, SweepHold::all());
+
+    // The same history with a 300 s `transfer_pin_max` and 400 s of
+    // silence: no call expires anything, yet the next checkpoint drops the
+    // lapsed pin, clears the hold, and reclaims what only the pin kept.
+    let (left, hold, leases) = idle_sender_then_newer_checkpoints(80, 300 * SEC_NS, 400 * SEC_NS);
+    assert_eq!(leases, 0, "the lapsed lease must be dropped");
+    assert_eq!(hold, SweepHold::none(), "the sweep hold must be cleared");
+    assert!(
+        left < kept,
+        "superseded files held only by the lapsed pin must be reclaimed ({left} left, {kept} kept)"
+    );
+}
+
+#[test]
+fn a_receiver_idle_past_transfer_hold_loses_its_pin_and_halts() {
+    let tables = sample_tables();
+    let clock = Arc::new(SimClock::new(100 * SEC_NS));
+    let (_src_disk, src, _, b1) = source_at_phase(81, 0, &clock);
+    let dst_disk = SimDisk::new(82, (*clock).clone());
+    let cfg = test_config(&tables, 64 * 1024, 500);
+
+    // `dst` already holds `b1`.
+    {
+        let mut s1 = src
+            .open_transfer_sender(b1, SenderConfig::default())
+            .unwrap();
+        let mut r1 = TransferReceiver::begin(
+            dst_disk.dir("part"),
+            src.settings().clone(),
+            s1.total(),
+            ReceiverConfig::default(),
+            None,
+        )
+        .unwrap();
+        transfer_all(&mut s1, &mut r1, 16_384, &clock);
+        r1.install(&*clock, InstallCleanup::PruneSuperseded)
+            .unwrap();
+    }
+    let mut dst = DiskStore::open(
+        dst_disk.dir("part"),
+        dst_disk.dir("dev"),
+        &tables,
+        cfg,
+        clock.clone(),
+        2_000,
+    )
+    .unwrap();
+
+    // A receiver of the same checkpoint holds every live file under one
+    // idle lease of `dst`'s registry.
+    let mut s1 = src
+        .open_transfer_sender(b1, SenderConfig::default())
+        .unwrap();
+    let layout = s1.layout().clone();
+    let head = collect_full_stream(&mut s1, 16_384, clock.now());
+    let mut recv = TransferReceiver::begin(
+        dst_disk.dir("part"),
+        src.settings().clone(),
+        layout.total,
+        ReceiverConfig {
+            expected_seal_hash: Some(s1.seal_hash()),
+            pin_registry: Some(dst.transfer_pins().clone()),
+            ..ReceiverConfig::default()
+        },
+        None,
+    )
+    .unwrap();
+    let _ = recv
+        .write_chunk(0, &head[..layout.runs_start() as usize])
+        .unwrap();
+    assert!(!recv.progress().held_files.is_empty());
+    assert_eq!(dst.transfer_pins().active_leases(), 1);
+
+    // Inside `transfer_hold` a reclamation leaves the lease alone.
+    clock.advance(DEFAULT_TRANSFER_HOLD_NS / 2);
+    dst.reclaim_unpinned().unwrap();
+    assert_eq!(dst.transfer_pins().active_leases(), 1);
+
+    // Idle past it, with no call on the receiver, the next reclamation
+    // drops the lease, and the receiver halts rather than trust files it no
+    // longer pins.
+    clock.advance(DEFAULT_TRANSFER_HOLD_NS);
+    dst.reclaim_unpinned().unwrap();
+    assert_eq!(dst.transfer_pins().active_leases(), 0);
+    let err = recv
+        .install(&*clock, InstallCleanup::PruneSuperseded)
+        .unwrap_err();
+    assert!(
+        matches!(err, ReceiverError::Halted(ref why) if why.contains("lapsed")),
+        "{err:?}"
+    );
+}

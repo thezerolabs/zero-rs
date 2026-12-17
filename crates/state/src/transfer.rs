@@ -1997,21 +1997,87 @@ struct PinLease {
     files: BTreeMap<FileId, u64>,
     lease_deadline_ns: Nanos,
     pin_max_deadline_ns: Nanos,
+    /// For a lease taken by [`TransferPinRegistry::acquire_idle`]: how long
+    /// it lives past its last use, renewed by every
+    /// [`TransferPinRegistry::replace_files`] (#340).
+    idle_ns: Option<Nanos>,
 }
 
 /// Thread-safe registry tracking active checkpoint transfer pin leases and
 /// incoming receiver held-file pins so checkpoint reclamation never unlinks
 /// files while a transfer depends on them.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct TransferPinRegistry {
     next_id: AtomicU64,
     leases: Mutex<BTreeMap<u64, PinLease>>,
+    /// The clock idle leases are timed against (#340); `None` for a
+    /// registry made with [`TransferPinRegistry::new`], whose idle leases
+    /// then never lapse.
+    clock: Option<Arc<dyn Clock>>,
+}
+
+impl fmt::Debug for TransferPinRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TransferPinRegistry")
+            .field("next_id", &self.next_id)
+            .field("leases", &self.leases)
+            .field("clock", &self.clock.is_some())
+            .finish()
+    }
 }
 
 impl TransferPinRegistry {
     /// Creates an empty transfer pin registry.
     pub fn new() -> TransferPinRegistry {
         TransferPinRegistry::default()
+    }
+
+    /// Creates an empty transfer pin registry whose idle leases
+    /// ([`Self::acquire_idle`]) lapse against `clock` (#340).
+    pub fn with_clock(clock: Arc<dyn Clock>) -> TransferPinRegistry {
+        TransferPinRegistry {
+            clock: Some(clock),
+            ..TransferPinRegistry::default()
+        }
+    }
+
+    /// Registers a pin lease protecting `files` that lapses once it has not
+    /// been renewed by [`Self::replace_files`] for `idle_ns`, and in any case
+    /// `pin_max_ns` after it was taken, timed by this registry's clock. With
+    /// no clock ([`Self::new`]) the lease never lapses (#340).
+    pub fn acquire_idle(
+        &self,
+        boundary: u64,
+        files: BTreeMap<FileId, u64>,
+        idle_ns: Nanos,
+        pin_max_ns: Nanos,
+    ) -> u64 {
+        let (deadline, pin_max) = match &self.clock {
+            Some(clock) => {
+                let now = clock.now();
+                let pin_max = now.saturating_add(pin_max_ns);
+                (now.saturating_add(idle_ns).min(pin_max), pin_max)
+            }
+            None => (Nanos::MAX, Nanos::MAX),
+        };
+        let id = self.acquire(boundary, files, deadline, pin_max);
+        let mut map = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(lease) = map.get_mut(&id) {
+            lease.idle_ns = self.clock.as_ref().map(|_| idle_ns);
+        }
+        id
+    }
+
+    /// Inserts every [`FileId`] pinned by a lease that has not lapsed at
+    /// `now_ns` into `out`: a lease past its deadline or its pin-max bound
+    /// pins nothing, whether or not it has been removed yet (#340).
+    pub fn extend_pinned_live(&self, now_ns: Nanos, out: &mut BTreeSet<FileId>) {
+        let map = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+        for lease in map.values() {
+            if now_ns < lease.lease_deadline_ns && now_ns < lease.pin_max_deadline_ns {
+                out.extend(lease.files.keys().copied());
+            }
+        }
     }
 
     /// Registers a new pin lease protecting `files` (id -> byte len) and returns its lease id.
@@ -2031,16 +2097,22 @@ impl TransferPinRegistry {
                 files,
                 lease_deadline_ns,
                 pin_max_deadline_ns,
+                idle_ns: None,
             },
         );
         id
     }
 
     /// Replaces the file set held by an existing lease (used by receiver `incoming/` notes).
+    /// An idle lease ([`Self::acquire_idle`]) is renewed for another idle period.
     pub fn replace_files(&self, lease_id: u64, files: BTreeMap<FileId, u64>) {
+        let now = self.clock.as_ref().map(|c| c.now());
         let mut map = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(lease) = map.get_mut(&lease_id) {
             lease.files = files;
+            if let (Some(idle), Some(now)) = (lease.idle_ns, now) {
+                lease.lease_deadline_ns = now.saturating_add(idle).min(lease.pin_max_deadline_ns);
+            }
         }
     }
 
@@ -3983,7 +4055,19 @@ pub struct TransferReceiver {
     pin_lease: Option<u64>,
     meter: TransferMeter,
     failed: Option<String>,
+    /// Verification failures seen per staged file in this receiver's life,
+    /// keyed by file name (`seal` and `intent` for the two metadata files).
+    /// Reaching [`MAX_FILE_VERIFICATION_FAILURES`] halts the receiver (#339).
+    file_failures: BTreeMap<String, u32>,
 }
+
+/// How many times one file of a checkpoint stream may fail verification
+/// before the receiver halts instead of re-fetching it again (#339).
+const MAX_FILE_VERIFICATION_FAILURES: u32 = 8;
+
+/// Why a receiver halts once its idle pin lease lapsed (#340).
+const RECEIVER_PIN_LAPSED: &str =
+    "the receiver's pin on its held files lapsed after it sat idle past transfer_hold";
 
 impl TransferReceiver {
     /// Starts (or resumes, if `incoming/progress.note` matches) receiving a
@@ -4013,8 +4097,11 @@ impl TransferReceiver {
         if let Ok(Some(existing)) = load_progress(&*live_dir, cfg.reads) {
             let same_total = existing.announced_total == announced_total;
             let same_hash = match cfg.expected_seal_hash {
-                Some(want) if existing.seal_verified => existing.seal_hash == want,
-                _ => true,
+                // A note whose seal is not verified yet cannot show which
+                // checkpoint it belongs to: start fresh rather than resume a
+                // stream of another checkpoint of equal size (#339).
+                Some(want) => existing.seal_verified && existing.seal_hash == want,
+                None => true,
             };
             if same_total
                 && same_hash
@@ -4090,6 +4177,7 @@ impl TransferReceiver {
             pin_lease: None,
             meter,
             failed: None,
+            file_failures: BTreeMap::new(),
         };
         let snap = recv.progress.clone();
         recv.save_progress_value(&snap)?;
@@ -4148,8 +4236,9 @@ impl TransferReceiver {
                     && s.boundary == progress.boundary
                     && s.position == pos
                     && s.position == progress.position
-                    && h == progress.seal_hash)
-                    .then_some(s)
+                    && h == progress.seal_hash
+                    && cfg.expected_seal_hash.is_none_or(|want| want == h))
+                .then_some(s)
             }) {
                 Some(s) => {
                     rule::check_version(s.settings.rule_version)
@@ -4360,6 +4449,7 @@ impl TransferReceiver {
             pin_lease: None,
             meter,
             failed: None,
+            file_failures: BTreeMap::new(),
         };
         recv.sync_pin_registry();
         if dirty {
@@ -4433,6 +4523,81 @@ impl TransferReceiver {
             return Err(ReceiverError::Halted(why.clone()));
         }
         Ok(())
+    }
+
+    /// Counts one more verification failure of `file`, and halts the
+    /// receiver once that file has failed [`MAX_FILE_VERIFICATION_FAILURES`]
+    /// times, so a source that keeps serving a bad file is not fetched from
+    /// forever (#339). The current call still returns its own error.
+    fn note_verification_failure(&mut self, file: &str) {
+        let count = self.file_failures.entry(file.to_string()).or_insert(0);
+        *count = count.saturating_add(1);
+        if *count >= MAX_FILE_VERIFICATION_FAILURES && self.failed.is_none() {
+            self.failed = Some(format!(
+                "{file} failed verification {count} times; halting instead of fetching it again"
+            ));
+        }
+    }
+
+    /// The seal hash every chunk of this stream must carry: the expected
+    /// hash given in [`ReceiverConfig::expected_seal_hash`], or once the seal
+    /// has verified, the hash of that seal.
+    pub fn trust_anchor(&self) -> Option<[u8; SEAL_HASH_LEN]> {
+        self.cfg.expected_seal_hash.or(self
+            .progress
+            .seal_verified
+            .then_some(self.progress.seal_hash))
+    }
+
+    /// Consumes a whole [`TransferChunk`] as served by a
+    /// [`TransferSender`], checking its stream identity before any byte is
+    /// written: its `seal_hash` must equal [`Self::trust_anchor`] when one is
+    /// known, its `total` the announced total, and once the seal has
+    /// verified, its `boundary` and `position` those of the seal. A chunk of
+    /// another checkpoint is refused with
+    /// [`ReceiverError::UntrustedCheckpoint`] (`what = "chunk"`) and changes
+    /// nothing (#339). Otherwise behaves as [`Self::write_chunk`].
+    pub fn write_transfer_chunk(
+        &mut self,
+        chunk: &TransferChunk,
+    ) -> Result<ChunkOutcome, ReceiverError> {
+        self.check_alive()?;
+        let refuse = |reason: String, next: u64| ReceiverError::UntrustedCheckpoint {
+            what: "chunk",
+            retry_offset: next,
+            reason,
+        };
+        let next = self.progress.next_offset;
+        if chunk.total != self.progress.announced_total {
+            return Err(refuse(
+                format!(
+                    "chunk announces stream total {} but this stream has {}",
+                    chunk.total, self.progress.announced_total
+                ),
+                next,
+            ));
+        }
+        if let Some(want) = self.trust_anchor()
+            && chunk.seal_hash != want
+        {
+            return Err(refuse(
+                "chunk carries the seal hash of another checkpoint".into(),
+                next,
+            ));
+        }
+        if self.progress.seal_verified
+            && (chunk.boundary != self.progress.boundary
+                || chunk.position != self.progress.position)
+        {
+            return Err(refuse(
+                format!(
+                    "chunk names checkpoint {}@{} but the verified seal is {}@{}",
+                    chunk.boundary, chunk.position, self.progress.boundary, self.progress.position
+                ),
+                next,
+            ));
+        }
+        self.write_chunk(chunk.offset, &chunk.data)
     }
 
     /// Classifies a write, sync, create, rename, remove, or set_len I/O error:
@@ -4516,12 +4681,40 @@ impl TransferReceiver {
             return;
         }
         match self.pin_lease {
-            Some(lid) => reg.replace_files(lid, map),
+            Some(lid) if reg.is_lease_active(lid) => reg.replace_files(lid, map),
+            Some(_) => {
+                // The lease lapsed while this receiver sat idle past
+                // `DEFAULT_TRANSFER_HOLD_NS`: its held files may already be
+                // gone, so it stops rather than re-pin them (#340).
+                self.pin_lease = None;
+                if self.failed.is_none() {
+                    self.failed = Some(RECEIVER_PIN_LAPSED.to_string());
+                }
+            }
             None => {
-                let lid = reg.acquire(self.progress.boundary, map, u64::MAX, u64::MAX);
+                let lid = reg.acquire_idle(
+                    self.progress.boundary,
+                    map,
+                    DEFAULT_TRANSFER_HOLD_NS,
+                    Nanos::MAX,
+                );
                 self.pin_lease = Some(lid);
             }
         }
+    }
+
+    /// Halts the receiver once its idle pin lease has lapsed (#340), and
+    /// otherwise as [`Self::check_not_halted`].
+    fn check_alive(&mut self) -> Result<(), ReceiverError> {
+        if let (Some(lid), Some(reg)) = (self.pin_lease, self.cfg.pin_registry.as_ref())
+            && !reg.is_lease_active(lid)
+        {
+            self.pin_lease = None;
+            if self.failed.is_none() {
+                self.failed = Some(RECEIVER_PIN_LAPSED.to_string());
+            }
+        }
+        self.check_not_halted()
     }
 
     fn append_part(&mut self, name: &str, at: u64, slice: &[u8]) -> Result<(), ReceiverError> {
@@ -4626,7 +4819,7 @@ impl TransferReceiver {
     /// each completed seal/intent/run before marking it held, and lowers the
     /// disk-room reservation as held and verified files are accounted for.
     pub fn write_chunk(&mut self, offset: u64, data: &[u8]) -> Result<ChunkOutcome, ReceiverError> {
-        self.check_not_halted()?;
+        self.check_alive()?;
         if data.len() > TRANSFER_CHUNK_BYTES {
             return Err(ReceiverError::ChunkTooLarge {
                 len: data.len(),
@@ -4954,6 +5147,7 @@ impl TransferReceiver {
         next.next_offset = 0;
         next.bad_files_rejected = next.bad_files_rejected.saturating_add(1);
         self.commit_progress(next.clone())?;
+        self.note_verification_failure("the seal");
         let mut removed = false;
         let mut freed = 0u64;
         for name in [SEAL_PART_NAME, SEAL_STAGED_NAME] {
@@ -5115,6 +5309,7 @@ impl TransferReceiver {
         next.next_offset = retry_offset;
         next.bad_files_rejected = next.bad_files_rejected.saturating_add(1);
         self.commit_progress(next.clone())?;
+        self.note_verification_failure("the intent");
         let mut removed = false;
         let mut freed = 0u64;
         for name in [INTENT_PART_NAME, INTENT_STAGED_NAME] {
@@ -5200,6 +5395,7 @@ impl TransferReceiver {
                 next.next_offset = seg_offset;
                 next.bad_files_rejected = next.bad_files_rejected.saturating_add(1);
                 self.commit_progress(next.clone())?;
+                self.note_verification_failure(&final_name);
                 let mut freed = 0u64;
                 if self.handle_io(self.incoming.exists(&final_name))? {
                     freed = stream_file_len_or_zero(&*self.incoming, &final_name);
@@ -5290,7 +5486,7 @@ impl TransferReceiver {
         extra_keep_runs: &BTreeSet<FileId>,
         before_seal: impl FnOnce() -> io::Result<()>,
     ) -> Result<InstallOutcome, ReceiverError> {
-        self.check_not_halted()?;
+        self.check_alive()?;
         if !self.is_ready_to_install() {
             return Err(ReceiverError::Incomplete {
                 next_offset: self.progress.next_offset,
@@ -5349,6 +5545,7 @@ impl TransferReceiver {
                         next.next_offset = seg.offset;
                         next.bad_files_rejected = next.bad_files_rejected.saturating_add(1);
                         self.commit_progress(next.clone())?;
+                        self.note_verification_failure(&rname);
                         self.adjust_room_to_remaining(&next)?;
                         return Err(ReceiverError::FileVerificationFailed {
                             file: sf.id,
@@ -5367,6 +5564,7 @@ impl TransferReceiver {
                         next.next_offset = seg.offset;
                         next.bad_files_rejected = next.bad_files_rejected.saturating_add(1);
                         self.commit_progress(next.clone())?;
+                        self.note_verification_failure(&rname);
                         let mut freed = 0u64;
                         if self.handle_io(self.incoming.exists(&rname))? {
                             freed = stream_file_len_or_zero(&*self.incoming, &rname);

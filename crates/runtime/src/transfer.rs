@@ -498,6 +498,22 @@ impl DiskTransferHub {
         self.default_receiver_config(store_reads(store), Some(store.transfer_pins().clone()))
     }
 
+    /// Builds a [`ReceiverConfig`] for receiving the stream announced by
+    /// `offer` into `store`: as [`Self::default_receiver_config_for`], with
+    /// [`ReceiverConfig::expected_seal_hash`] set to the offer's seal hash so
+    /// the receiver refuses a seal or chunk of any other checkpoint and never
+    /// resumes a progress note of another stream of equal size (#339).
+    pub fn receiver_config_for_offer(
+        &self,
+        store: &DiskStore,
+        offer: &TransferStreamOffer,
+    ) -> ReceiverConfig {
+        ReceiverConfig {
+            expected_seal_hash: Some(offer.seal_hash),
+            ..self.default_receiver_config_for(store)
+        }
+    }
+
     /// Attempts to acquire one device transfer read permit for `bytes`.
     ///
     /// Enforces both [`Self::chunk_limit`] and [`Self::read_queue_budget_bytes`].
@@ -930,6 +946,13 @@ impl SenderSlot {
             SenderSlot::InUse { hold, .. } => hold,
         }
     }
+
+    fn lease_id(&self) -> Option<u64> {
+        match self {
+            SenderSlot::Idle(active) => active.sender.lease_id(),
+            SenderSlot::InUse { lease_id, .. } => *lease_id,
+        }
+    }
 }
 
 enum SenderCheckout {
@@ -1309,7 +1332,15 @@ impl PartitionTransferDriver {
     /// partition's aggregate [`SweepHold`].
     pub fn sync_sweep_hold(&mut self, store: &mut DiskStore) {
         let hold = self.current_sweep_hold();
-        store.set_sweep_hold(hold.clone());
+        // The hold lives only as long as the pins of the senders that set
+        // it: once they lapse, the store clears it on its own (#340).
+        let leases: BTreeSet<u64> = self
+            .senders
+            .values()
+            .filter(|slot| !slot.is_closing() && slot.hold().is_active())
+            .filter_map(SenderSlot::lease_id)
+            .collect();
+        store.set_sweep_hold_for_leases(hold.clone(), leases);
         self.hub.apply_sweep_hold(self.partition, hold);
         self.store_sweep_hold_dirty = false;
     }
@@ -1941,7 +1972,22 @@ impl PartitionTransferDriver {
                 got: frame.partition,
             });
         }
-        self.accept_chunk(frame.chunk.offset, &frame.chunk.data, now_ns)
+        let recv = self
+            .receiver
+            .as_mut()
+            .ok_or(TransferDriverError::NoActiveReceiver)?;
+        match write_receiver_frame_chunk(recv, &frame.chunk, now_ns) {
+            Ok(outcome) => Ok(outcome),
+            Err(err) => {
+                if matches!(
+                    err,
+                    ReceiverError::FileVerificationFailed { was_held: true, .. }
+                ) {
+                    self.rounds.mark_held_check_failed();
+                }
+                Err(TransferDriverError::Receiver(err))
+            }
+        }
     }
 
     /// Read-only access to the active [`TransferReceiver`], if any.
@@ -2266,16 +2312,32 @@ fn write_receiver_chunk(
     data: &[u8],
     now_ns: Nanos,
 ) -> Result<ChunkOutcome, ReceiverError> {
-    match recv.write_chunk(offset, data) {
-        Ok(outcome) => {
-            recv.meter_mut().complete(now_ns, data.len() as u64);
-            Ok(outcome)
-        }
-        Err(err) => {
-            recv.meter_mut().complete(now_ns, 0);
-            Err(err)
-        }
-    }
+    let res = recv.write_chunk(offset, data);
+    complete_receiver_meter(recv, &res, data.len(), now_ns);
+    res
+}
+
+/// Feeds a whole served [`TransferChunk`] through
+/// [`TransferReceiver::write_transfer_chunk`], which refuses a chunk whose
+/// seal hash, total, boundary or position is not this stream's (#339).
+fn write_receiver_frame_chunk(
+    recv: &mut TransferReceiver,
+    chunk: &TransferChunk,
+    now_ns: Nanos,
+) -> Result<ChunkOutcome, ReceiverError> {
+    let res = recv.write_transfer_chunk(chunk);
+    complete_receiver_meter(recv, &res, chunk.data.len(), now_ns);
+    res
+}
+
+fn complete_receiver_meter(
+    recv: &mut TransferReceiver,
+    res: &Result<ChunkOutcome, ReceiverError>,
+    len: usize,
+    now_ns: Nanos,
+) {
+    let done = if res.is_ok() { len as u64 } else { 0 };
+    recv.meter_mut().complete(now_ns, done);
 }
 
 // ---------------------------------------------------------------------------
@@ -2691,7 +2753,7 @@ impl PartitionTransferHandle {
                 }
             }
         };
-        let res = write_receiver_chunk(&mut recv, frame.chunk.offset, &frame.chunk.data, now_ns);
+        let res = write_receiver_frame_chunk(&mut recv, &frame.chunk, now_ns);
         let mut drv = self.lock_driver();
         drv.receiver = ReceiverSlot::Idle(recv);
         if let Err(ref err) = res

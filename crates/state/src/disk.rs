@@ -2011,6 +2011,11 @@ pub struct DiskStore {
     pending_pieces: VecDeque<PlannedPiece>,
     merges_stalled: bool,
     sweep_hold: SweepHold,
+    /// Transfer pin leases backing `sweep_hold` when set by
+    /// [`DiskStore::set_sweep_hold_for_leases`]; once every one has lapsed
+    /// the hold is cleared on its own (#340). Empty for a hold set by
+    /// [`DiskStore::set_sweep_hold`], which stays until replaced.
+    sweep_hold_leases: BTreeSet<u64>,
     extra_pinned: BTreeSet<FileId>,
     reader_pinned: BTreeSet<FileId>,
     incoming_pinned: BTreeSet<FileId>,
@@ -2349,7 +2354,7 @@ impl DiskStore {
         });
 
         let incoming_pinned = load_incoming_pins(&*dir, reads);
-        let transfer_pins = Arc::new(TransferPinRegistry::new());
+        let transfer_pins = Arc::new(TransferPinRegistry::with_clock(clock.clone()));
         let admission = AdmissionController::new(config.l0_max, settings_arc.table_bytes, start_ns);
         let write_totals = DeviceWriteTotals {
             store_device_bytes_written: 0,
@@ -2388,6 +2393,7 @@ impl DiskStore {
             pending_pieces: VecDeque::new(),
             merges_stalled: false,
             sweep_hold: SweepHold::none(),
+            sweep_hold_leases: BTreeSet::new(),
             extra_pinned: BTreeSet::new(),
             reader_pinned: BTreeSet::new(),
             incoming_pinned,
@@ -2519,7 +2525,10 @@ impl DiskStore {
         if self.is_stopped() || self.checkpoints.is_reclaim_held() {
             return Ok(Vec::new());
         }
-        let pinned = self.all_pinned();
+        let pinned = {
+            self.expire_transfer_pins();
+            self.all_pinned()
+        };
         let removed = self
             .checkpoints
             .sweep_unheld(&*self.dir, &self.levels, &pinned)?;
@@ -2534,6 +2543,36 @@ impl DiskStore {
     /// [`DiskStore::run_next_piece`] and [`StateStore::step`].
     pub fn set_sweep_hold(&mut self, hold: SweepHold) {
         self.sweep_hold = hold;
+        self.sweep_hold_leases.clear();
+    }
+
+    /// Sets the last-level sweep hold for a checkpoint transfer whose
+    /// sources pin their files under `leases`. The hold is cleared on its own
+    /// at the next reclamation once every one of those leases has lapsed
+    /// (`transfer_hold` without a read, or `transfer_pin_max`), so a stalled
+    /// peer cannot hold sweeps past the documented bound (#340). An empty
+    /// `leases` behaves as [`Self::set_sweep_hold`].
+    #[doc(hidden)]
+    pub fn set_sweep_hold_for_leases(&mut self, hold: SweepHold, leases: BTreeSet<u64>) {
+        self.sweep_hold = hold;
+        self.sweep_hold_leases = leases;
+    }
+
+    /// Drops every transfer pin lease that has lapsed at the store's clock,
+    /// and clears a lease-backed sweep hold none of whose leases is left
+    /// (#340). Runs before each reclamation, so pins and holds are bounded
+    /// by time with no caller having to expire them.
+    fn expire_transfer_pins(&mut self) {
+        self.transfer_pins.expire_stale(self.clock.now());
+        if !self.sweep_hold_leases.is_empty()
+            && self
+                .sweep_hold_leases
+                .iter()
+                .all(|&lease| !self.transfer_pins.is_lease_active(lease))
+        {
+            self.sweep_hold = SweepHold::none();
+            self.sweep_hold_leases.clear();
+        }
     }
 
     /// Current last-level sweep hold applied to inline merges.
@@ -2872,6 +2911,7 @@ impl DiskStore {
         };
 
         let mut seals_counted = Vec::with_capacity(flush_res.newly_sealed.len());
+        self.expire_transfer_pins();
         let pinned = self.all_pinned();
         for seal in flush_res.newly_sealed {
             let counted = self
@@ -3034,6 +3074,7 @@ impl DiskStore {
             intents_written.push(name);
         }
         let mut seals_counted = Vec::with_capacity(res.newly_sealed.len());
+        self.expire_transfer_pins();
         let pinned = self.all_pinned();
         for seal in res.newly_sealed {
             let counted = self
@@ -3645,6 +3686,7 @@ impl DiskStore {
         if self.is_stopped() {
             return Ok(());
         }
+        self.expire_transfer_pins();
         let pinned = self.all_pinned();
         match self
             .checkpoints
@@ -4216,7 +4258,8 @@ impl DiskStore {
         if let Ok(guard) = self.scrub_pinned.lock() {
             combined.extend(guard.iter().copied());
         }
-        self.transfer_pins.extend_pinned(&mut combined);
+        self.transfer_pins
+            .extend_pinned_live(self.clock.now(), &mut combined);
         combined
     }
 
