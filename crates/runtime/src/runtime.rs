@@ -691,7 +691,11 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             threads => threads,
         };
         if group.is_some() && cfg.disk_state.is_some() {
-            return bad("disk_state is not yet supported in a replication group");
+            return bad(
+                "disk_state is not yet supported in a replication group: the checkpoint stream \
+                 transfer a lagging backup needs is a preview library API with no runtime \
+                 caller yet (issue #173)",
+            );
         }
         if group.is_some() && observer_worker.is_some() {
             return bad("observer_worker is supported on single-node runtimes only");

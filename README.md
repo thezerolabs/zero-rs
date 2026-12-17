@@ -55,7 +55,9 @@ What each release brought, newest first:
   - **Zero-idle networking and broadcast fan-out:** Linux `io_uring`
     provided-buffer multishot receive, startup-probed Linux `kTLS` with
     slab-pooled fallback, encode-once `SharedFrame` WebSocket fan-out, and
-    lock-free hard ingress overload shedding (`503`/`Retry-After`/`1013`).
+    opt-in lock-free hard ingress overload shedding (`ServerBuilder::ingress_cap`:
+    `503`/`Retry-After`/`1013`) on top of the always-on bounded partition
+    queues.
   - **Replicated consensus groups:** Viewstamped Replication with protocol-aware
     recovery (`zero-rs-cluster`), segment-backed and layout-2 batch-file replica
     logs, direct-send peer links, replicated blob stores, and opt-in
@@ -68,8 +70,10 @@ What each release brought, newest first:
   - **Disk-backed state store and durable views:** partition state larger than
     memory via `App::tables` and `zero-rs-state` (`DiskStore` lazy-levelling
     with 15+1 parity, direct read-back, `ViewPool` readers, batched `io_uring`
-    multi-range reads, and streaming catch-up transfers), plus `DiskViewStore`
-    for views larger than memory and online/offline view rebuilds.
+    multi-range reads, and a preview checkpoint stream transfer library:
+    replication groups do not yet accept the disk-backed store, issue 173),
+    plus `DiskViewStore` for views larger than memory and online/offline view
+    rebuilds.
   - **Multi-scope sealing, cryptographic erasure, and continuous archive:**
     two-layer block sealing (`MultiScopeKeyRing`, `BlockSealer`, `SaltResolver`,
     lazy `raise_floor` compaction re-encryption, and isolated scope

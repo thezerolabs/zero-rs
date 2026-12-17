@@ -892,6 +892,15 @@ a standalone sorted-run backend (`RunBack`). Backing `DiskViewStore` directly by
 
 ## 9. Snapshots, resumable catch-up, and cluster changes
 
+> **Preview (issue #173, D759).** Everything this section describes exists
+> as library code in `zr_state::transfer` and `zr_runtime::transfer` and is
+> tested there, but no runtime path drives it yet: replication groups refuse
+> `disk_state` at start, so no replica catches up through a checkpoint
+> stream, and the `PrepareOk` store positions of §9.4 stay empty unless an
+> embedder sets them. Within the library, the receiver trusts only the seal
+> hash it is given (D757), and transfer pins and sweep holds lapse at their
+> documented bounds with no caller expiring them (D758).
+
 ### 9.1 Streaming sealed checkpoints
 
 `App::snapshot` and `App::restore` remain unchanged and cover `App::State` (the

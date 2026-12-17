@@ -749,7 +749,9 @@ merges; [STATE_STORE.md](STATE_STORE.md) §1.2):
 - **Peak disk space:** **`1.17–1.28×`** live logical state size per replica
   (`estimated`, including 15+1 parity and active merge working files) plus WAL
   segments retained between checkpoints (`snapshot_every`, default `100,000`
-  records) and any pinned `SweepHold` during streaming catch-up transfers. Add
+  records) and any pinned `SweepHold` during streaming catch-up transfers (a
+  preview library path no runtime drives yet, issue #173; a transfer pin and
+  its sweep hold lapse after `transfer_hold` idle or `transfer_pin_max`). Add
   at least `25%` free filesystem headroom on top of peak disk space.
 - **Sustained write amplification (`100 GiB` full store, uniform overwrite):**
   - Logical write amplification `W = 11` (`derived`: `1` WAL + `1` flush + `9`

@@ -804,6 +804,11 @@ impl GroupConfig {
 
     /// Attaches a shared per-device [`DiskTransferHub`] to every partition of
     /// this replication group.
+    ///
+    /// Preview (issue #173, D759): groups do not yet accept `disk_state`, so
+    /// the runtime opens no transfer senders or receivers through the hub. It
+    /// compares peers' `PrepareOk` store positions and paces `Now` moves, but
+    /// the local store position stays empty unless the embedder sets it.
     pub fn with_transfer_hub(mut self, hub: Arc<DiskTransferHub>) -> Self {
         self.transfer_hub = Some(hub);
         self
