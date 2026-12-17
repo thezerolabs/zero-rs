@@ -1875,14 +1875,43 @@ pub fn retired_notice(
     })
 }
 
+/// Why a change is refused on a group formed with the address-less shorthand
+/// (issue #252).
+const SHORTHAND_GROUP_CANNOT_CHANGE: &str = "this group was formed with the address-less \
+     shorthand (GroupConfig::new without with_formation_members), so its members have no peer \
+     link addresses and no member can be added, removed, replaced or re-addressed; form the group \
+     with GroupConfig::with_formation_members naming every member's peer address";
+
 /// Validates and applies `change` to `current` as a single step for primary
 /// `me`, returning either `Ok(None)` when `current` already satisfies `change`
 /// or `Ok(Some(next_members))` when a new epoch entry is needed.
+///
+/// A group whose current members carry no peer link address (formed with the
+/// shorthand) cannot change at all: the refusal names that cause and the
+/// remedy.
 pub(crate) fn plan_member_change(
     current: &Members,
     me: u16,
     change: &MemberChange,
 ) -> Result<Option<Members>, ChangeError> {
+    let changes_list = match change {
+        MemberChange::Add(member) => current.position_of(member.node, member.stint).is_none(),
+        MemberChange::Remove { node, stint } => current.position_of(*node, *stint).is_some(),
+        MemberChange::Replace {
+            old_node,
+            old_stint,
+            ..
+        } => current.position_of(*old_node, *old_stint).is_some(),
+        MemberChange::NewAddress { .. } => true,
+    };
+    if changes_list
+        && current
+            .as_slice()
+            .iter()
+            .any(|m| !m.addresses.iter().any(|a| a.use_kind == AddressUse::Peer))
+    {
+        return Err(ChangeError::InvalidAddress(SHORTHAND_GROUP_CANNOT_CHANGE));
+    }
     match change {
         MemberChange::Add(member) => {
             member
@@ -2000,6 +2029,47 @@ pub(crate) fn plan_member_change(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shorthand_group_refuses_every_change_naming_the_cause_and_the_remedy() {
+        let current = Members::formation(3).unwrap();
+        let addressed = |node: u16| Member {
+            node,
+            stint: 7,
+            addresses: vec![MemberAddress {
+                use_kind: AddressUse::Peer,
+                address: format!("10.0.0.{node}:7000"),
+            }],
+        };
+        let changes = [
+            MemberChange::Add(addressed(3)),
+            MemberChange::Remove { node: 2, stint: 0 },
+            MemberChange::Replace {
+                old_node: 2,
+                old_stint: 0,
+                new: addressed(4),
+            },
+            MemberChange::NewAddress {
+                node: 1,
+                stint: 0,
+                addresses: addressed(1).addresses,
+            },
+        ];
+        for change in &changes {
+            match plan_member_change(&current, 0, change) {
+                Err(ChangeError::InvalidAddress(why)) => {
+                    assert!(why.contains("address-less shorthand"), "{why}");
+                    assert!(why.contains("with_formation_members"), "{why}");
+                }
+                other => panic!("{change:?} on a shorthand group gave {other:?}"),
+            }
+        }
+        // A change already in effect is still answered as done.
+        assert!(matches!(
+            plan_member_change(&current, 0, &MemberChange::Remove { node: 9, stint: 1 }),
+            Ok(None)
+        ));
+    }
 
     #[test]
     fn quorum_and_recovery_quorum_cover_odd_and_even_sizes() {

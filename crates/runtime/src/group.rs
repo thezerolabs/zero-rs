@@ -397,6 +397,14 @@ fn as_is(_: &mut ReplicaConfig) {}
 impl GroupConfig {
     /// Replica `me` of the group `cluster_id` of `replicas` replicas, whose
     /// keys are placed with `routing_seed`, with the usual settings.
+    ///
+    /// This is the address-less formation shorthand: members `0..replicas`
+    /// with no peer link addresses in the group's record. Such a group can
+    /// never add, remove, replace or re-address a member; every
+    /// [`Runtime::change`](crate::Runtime::change) is refused naming that
+    /// cause (issue #252). To keep membership changes open, form the group
+    /// with [`Self::with_formation_members`], giving every member its
+    /// [`AddressUse::Peer`](zr_cluster::AddressUse::Peer) address.
     pub fn new(cluster_id: u64, me: u16, replicas: u16, routing_seed: RoutingSeed) -> GroupConfig {
         GroupConfig {
             cluster_id,
