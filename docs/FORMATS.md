@@ -51,6 +51,7 @@ transport headers rather than durable files; see [WIRE.md](WIRE.md).)
 | Run book | `runs`, `runs.tmp` | 1: `ZRUN` | none | writes, reads | writes, reads | `crates/runtime/src/storage.rs` |
 | Learner move & fleet files | `learner.move`, `fleet.block`, `fleet.block.1`, `fleet.hints` | 1: `ZRMOVE\0\x01`, `ZRFLTB01`, `ZRFHNT01` | none | writes, reads (`fleet.*` library API) | writes, reads | `crates/runtime/src/group.rs`, `crates/runtime/src/fleet.rs`, [PLACEMENT.md](PLACEMENT.md) |
 | Causal delta sync cursors | `delta_cursors.bin`, `delta_cursors.tmp` | 1: `ZRDSC001` | none | none | writes, reads | `crates/runtime/src/delta_sync.rs` |
+| Runtime namespace migration envelopes | `NamespaceMigrating` snapshot/record payloads; `RuntimeNamespaceImage` export frames | 1: snapshot `ZRNS0001`, image `ZRNSIMG1`, fact `ZRNF`, reply `ZRNR` | none | none | writes, reads | `crates/runtime/src/ns_migration.rs` |
 | Engine disk timer record payload | `timer:<fire_ms><id>` value envelope in `aux/p<NNNN>-timers-*` | 1: `ZRET0001` | none | none | writes, reads (falls back to raw `TimerRecord` payload when absent) | `crates/engine/src/timers.rs` |
 | Storage lock | `lock`, empty | none: held by an exclusive lock (`flock`) while a runtime's threads run | none | makes, locks | makes, locks | `crates/runtime/src/storage.rs` |
 

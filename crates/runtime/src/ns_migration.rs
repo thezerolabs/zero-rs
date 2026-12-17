@@ -21,17 +21,29 @@
 //!   migrations (`freeze_namespace` -> export snapshot + final WAL delta ->
 //!   `import_namespace` on target -> `drop_namespace` on source -> compact).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 use std::ops::Bound;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use zr_base::{HlcClock, HlcDriftError, HlcTimestamp, KeyScopeId, NamespaceId};
+use zr_base::{HlcClock, HlcDriftError, HlcTimestamp, KeyScopeId, NamespaceId, crc32c};
 use zr_cluster::{
     ClusterWriteFence, DEFAULT_DELTA_MAX_CLOCK_DRIFT_US, FenceEpochError, FencedReadOnly,
-    MovedOrFrozen, NamespaceFenceError, NamespaceLifecycleState, ReadOnlyFence, WriteFenceRefusal,
+    MovedOrFrozen, NamespaceFenceError, NamespaceFenceTable, NamespaceLifecycleState,
+    ReadOnlyFence, WriteFenceRefusal,
 };
-use zr_core::{KeyRange, Lsn, Refusal, StateStore, StoreError, TableId};
+use zr_core::{
+    Admit, App, ApplyCtx, BlobRef, CodecCtx, CodecError, DecideCtx, DecodeOutcome, IdemKey,
+    KeyRange, Lsn, PartitionId, Position, Publish, QueryCtx, ReadSet, Refusal, RefusalCode,
+    SnapshotCtx, StateRead, StateStore, StoreError, TableId, TableSpec, Timer, TimerOps, TimerPlan,
+    Timestamp, hash64, limits as state_limits,
+};
+use zr_engine::Outcome;
+
+use crate::edge::Origin;
+use crate::runtime::Handle;
 use zr_io::Dir;
 use zr_state::format::{FileId, Settings};
 use zr_state::idem_store::{IdemHit, TtlIdemConfig, TtlIdempotencyStore};
@@ -2017,6 +2029,2035 @@ fn sealed_run_scope(name: &str) -> Option<BlockScope> {
         NamespaceId::new(hex(namespace, 32)?),
         KeyScopeId::new(hex(key_scope, 32)?),
     ))
+}
+
+// ============================================================================
+// Replicated Engine & Runtime VSR Namespace Migration (`#311`)
+// ============================================================================
+
+const RUNTIME_NS_IMAGE_MAGIC: [u8; 8] = *b"ZRNSIMG1";
+const RUNTIME_NS_IMAGE_VERSION: u32 = 1;
+
+const RUNTIME_NS_SNAP_MAGIC: [u8; 8] = *b"ZRNS0001";
+const RUNTIME_NS_SNAP_VERSION: u32 = 1;
+
+const RUNTIME_NS_FACT_MAGIC: [u8; 4] = *b"ZRNF";
+const RUNTIME_NS_REPLY_MAGIC: [u8; 4] = *b"ZRNR";
+
+/// Defines how an [`App`] maps per-[`NamespaceId`] ownership onto [`Engine`](zr_engine::Engine)
+/// routing keys, in-memory [`App::State`], [`App::tables`], and durable [`Timer`]s so
+/// [`NamespaceMigrating`] can execute `freeze`, `export`, `import`, and `drop` as replicated
+/// commands and linearizable queries of a partition's VSR group.
+pub trait NamespaceStateSlice: App {
+    /// Maps a command or query routing `key` (and optional `tenant`) to its owning [`NamespaceId`].
+    fn namespace_for_key(&self, key: &[u8], tenant: &[u8]) -> NamespaceId;
+
+    /// Maps a durable [`Timer`] to its owning [`NamespaceId`].
+    fn namespace_for_timer(&self, timer: &Timer) -> NamespaceId {
+        self.namespace_for_key(&timer.key, b"")
+    }
+
+    /// Serializes the in-memory [`App::State`] slice owned by `namespace_id` into `out`.
+    fn export_namespace_state(
+        &self,
+        state: &Self::State,
+        namespace_id: NamespaceId,
+        out: &mut Vec<u8>,
+    );
+
+    /// Validates an exported `app_state` byte slice before committing a replicated
+    /// `ImportNamespace` record, without mutating partition state.
+    fn validate_namespace_state(
+        &self,
+        namespace_id: NamespaceId,
+        bytes: &[u8],
+    ) -> Result<(), CodecError>;
+
+    /// Atomically installs a validated `app_state` slice for `namespace_id` into `state`.
+    fn import_namespace_state(
+        &self,
+        state: &mut Self::State,
+        namespace_id: NamespaceId,
+        bytes: &[u8],
+    ) -> Result<(), CodecError>;
+
+    /// Removes all in-memory [`App::State`] entries owned by `namespace_id` from `state`.
+    fn drop_namespace_state(&self, state: &mut Self::State, namespace_id: NamespaceId);
+
+    /// Optional `(TableId, key_prefix)` prefixes owned by `namespace_id` in [`App::tables`].
+    ///
+    /// Every declared prefix is automatically scanned during `ExportNamespace`, written during
+    /// `ImportNamespace`, and range-deleted during `DropNamespace`.
+    fn namespace_table_prefixes(&self, _namespace_id: NamespaceId) -> Vec<(TableId, Vec<u8>)> {
+        Vec::new()
+    }
+}
+
+/// One exported `(table, key, value)` row inside a [`RuntimeNamespaceImage`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RuntimeNamespaceTableRow {
+    ///Owning kernel table identifier.
+    pub table: TableId,
+    /// Full encoded table key.
+    pub key: Vec<u8>,
+    /// Encoded table value bytes.
+    pub value: Vec<u8>,
+}
+
+impl RuntimeNamespaceTableRow {
+    /// Creates an exported table row entry.
+    #[must_use]
+    pub fn new(table: TableId, key: Vec<u8>, value: Vec<u8>) -> Self {
+        Self { table, key, value }
+    }
+}
+
+/// CRC-32C-verified per-[`NamespaceId`] state, table, and pending-timer image (`ZRNSIMG1`)
+/// exported from a frozen source VSR partition and replicated onto a target VSR partition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RuntimeNamespaceImage {
+    /// Migrating namespace identifier.
+    pub namespace_id: NamespaceId,
+    /// Source partition identifier from which the image was exported.
+    pub source_partition: PartitionId,
+    /// Source partition log position at which the frozen export was read.
+    pub cutover_lsn: Lsn,
+    /// Serialized [`App::State`] slice produced by [`NamespaceStateSlice::export_namespace_state`].
+    pub app_state: Vec<u8>,
+    /// Exported [`App::tables`] rows belonging to `namespace_id`.
+    pub table_rows: Vec<RuntimeNamespaceTableRow>,
+    /// Unfired durable [`Timer`]s belonging to `namespace_id` held at freeze time.
+    pub timers: Vec<Timer>,
+}
+
+impl RuntimeNamespaceImage {
+    /// Constructs a [`RuntimeNamespaceImage`].
+    #[must_use]
+    pub fn new(
+        namespace_id: NamespaceId,
+        source_partition: PartitionId,
+        cutover_lsn: Lsn,
+        app_state: Vec<u8>,
+        table_rows: Vec<RuntimeNamespaceTableRow>,
+        timers: Vec<Timer>,
+    ) -> Self {
+        Self {
+            namespace_id,
+            source_partition,
+            cutover_lsn,
+            app_state,
+            table_rows,
+            timers,
+        }
+    }
+
+    /// Encodes this image into a CRC-32C-authenticated `ZRNSIMG1` envelope.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64 + self.app_state.len());
+        out.extend_from_slice(&RUNTIME_NS_IMAGE_MAGIC);
+        out.extend_from_slice(&RUNTIME_NS_IMAGE_VERSION.to_le_bytes());
+        out.extend_from_slice(&self.namespace_id.to_be_bytes());
+        out.extend_from_slice(&self.source_partition.to_le_bytes());
+        out.extend_from_slice(&self.cutover_lsn.0.to_le_bytes());
+        put_bytes(&mut out, &self.app_state);
+        out.extend_from_slice(&(self.table_rows.len() as u32).to_le_bytes());
+        for row in &self.table_rows {
+            out.extend_from_slice(&row.table.0.to_le_bytes());
+            put_bytes(&mut out, &row.key);
+            put_bytes(&mut out, &row.value);
+        }
+        out.extend_from_slice(&(self.timers.len() as u32).to_le_bytes());
+        for timer in &self.timers {
+            encode_timer(&mut out, timer);
+        }
+        let crc = crc32c(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    /// Decodes and verifies a CRC-32C-authenticated `ZRNSIMG1` envelope.
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        if bytes.len() < 8 + 4 + 16 + 4 + 8 + 4 + 4 + 4 + 4 {
+            return Err(CodecError::new("RuntimeNamespaceImage truncated"));
+        }
+        if bytes[..8] != RUNTIME_NS_IMAGE_MAGIC {
+            return Err(CodecError::new("RuntimeNamespaceImage magic mismatch"));
+        }
+        let body = &bytes[..bytes.len() - 4];
+        let expected_crc = u32::from_le_bytes(
+            bytes[bytes.len() - 4..]
+                .try_into()
+                .map_err(|_| CodecError::new("RuntimeNamespaceImage crc slice"))?,
+        );
+        if crc32c(body) != expected_crc {
+            return Err(CodecError::new("RuntimeNamespaceImage checksum mismatch"));
+        }
+        let mut cur = &body[8..];
+        let version = take_u32(&mut cur)?;
+        if version != RUNTIME_NS_IMAGE_VERSION {
+            return Err(CodecError::new(format!(
+                "unsupported RuntimeNamespaceImage version {version}"
+            )));
+        }
+        let namespace_id = take_namespace_id(&mut cur)?;
+        let source_partition = take_u32(&mut cur)?;
+        let cutover_lsn = Lsn(take_u64(&mut cur)?);
+        let app_state = take_bytes(&mut cur)?;
+        let row_count = take_u32(&mut cur)? as usize;
+        let mut table_rows = Vec::with_capacity(row_count.min(4096));
+        for _ in 0..row_count {
+            let table = TableId(take_u16(&mut cur)?);
+            let key = take_bytes(&mut cur)?;
+            let value = take_bytes(&mut cur)?;
+            table_rows.push(RuntimeNamespaceTableRow { table, key, value });
+        }
+        let timer_count = take_u32(&mut cur)? as usize;
+        let mut timers = Vec::with_capacity(timer_count.min(4096));
+        for _ in 0..timer_count {
+            timers.push(decode_timer(&mut cur)?);
+        }
+        if !cur.is_empty() {
+            return Err(CodecError::new("RuntimeNamespaceImage trailing bytes"));
+        }
+        Ok(Self {
+            namespace_id,
+            source_partition,
+            cutover_lsn,
+            app_state,
+            table_rows,
+            timers,
+        })
+    }
+}
+
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn put_opt_str(out: &mut Vec<u8>, val: Option<&str>) {
+    match val {
+        Some(s) => {
+            out.push(1);
+            put_bytes(out, s.as_bytes());
+        }
+        None => out.push(0),
+    }
+}
+
+fn take_u8(cur: &mut &[u8]) -> Result<u8, CodecError> {
+    let (&b, rest) = cur
+        .split_first()
+        .ok_or_else(|| CodecError::new("unexpected EOF reading u8"))?;
+    *cur = rest;
+    Ok(b)
+}
+
+fn take_u16(cur: &mut &[u8]) -> Result<u16, CodecError> {
+    if cur.len() < 2 {
+        return Err(CodecError::new("unexpected EOF reading u16"));
+    }
+    let v = u16::from_le_bytes([cur[0], cur[1]]);
+    *cur = &cur[2..];
+    Ok(v)
+}
+
+fn take_u32(cur: &mut &[u8]) -> Result<u32, CodecError> {
+    if cur.len() < 4 {
+        return Err(CodecError::new("unexpected EOF reading u32"));
+    }
+    let v = u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]);
+    *cur = &cur[4..];
+    Ok(v)
+}
+
+fn take_u64(cur: &mut &[u8]) -> Result<u64, CodecError> {
+    if cur.len() < 8 {
+        return Err(CodecError::new("unexpected EOF reading u64"));
+    }
+    let v = u64::from_le_bytes([
+        cur[0], cur[1], cur[2], cur[3], cur[4], cur[5], cur[6], cur[7],
+    ]);
+    *cur = &cur[8..];
+    Ok(v)
+}
+
+fn take_namespace_id(cur: &mut &[u8]) -> Result<NamespaceId, CodecError> {
+    if cur.len() < 16 {
+        return Err(CodecError::new("unexpected EOF reading NamespaceId"));
+    }
+    let ns = NamespaceId::from_slice(&cur[..16])
+        .ok_or_else(|| CodecError::new("invalid NamespaceId slice"))?;
+    *cur = &cur[16..];
+    Ok(ns)
+}
+
+fn take_bytes(cur: &mut &[u8]) -> Result<Vec<u8>, CodecError> {
+    let len = take_u32(cur)? as usize;
+    if cur.len() < len {
+        return Err(CodecError::new("unexpected EOF reading byte slice"));
+    }
+    let out = cur[..len].to_vec();
+    *cur = &cur[len..];
+    Ok(out)
+}
+
+fn take_opt_string(cur: &mut &[u8]) -> Result<Option<String>, CodecError> {
+    match take_u8(cur)? {
+        0 => Ok(None),
+        1 => {
+            let raw = take_bytes(cur)?;
+            let s = std::str::from_utf8(&raw)
+                .map_err(|_| CodecError::new("invalid UTF-8 in optional string"))?;
+            Ok(Some(s.to_owned()))
+        }
+        other => Err(CodecError::new(format!("invalid option tag {other}"))),
+    }
+}
+
+fn encode_timer(out: &mut Vec<u8>, timer: &Timer) {
+    out.extend_from_slice(&timer.id.to_le_bytes());
+    out.extend_from_slice(&timer.due.0.to_le_bytes());
+    put_bytes(out, &timer.key);
+    put_bytes(out, &timer.payload);
+}
+
+fn decode_timer(cur: &mut &[u8]) -> Result<Timer, CodecError> {
+    let id = take_u64(cur)?;
+    let due = Timestamp(take_u64(cur)?);
+    let key = take_bytes(cur)?;
+    let payload = take_bytes(cur)?;
+    Ok(Timer::new(id, due, key, payload))
+}
+
+/// Commands accepted by a [`NamespaceMigrating`] partition state machine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RuntimeMigrationCommand<C> {
+    /// Application command gated by the partition's replicated [`NamespaceFenceTable`].
+    App(C),
+    /// Internal wrapper emitted by [`App::on_timer`] when a due timer fires on an active namespace.
+    TimerFired {
+        /// Identifier of the due timer consumed by `Engine`.
+        timer_id: u64,
+        /// Inner command produced by [`App::on_timer`].
+        command: C,
+    },
+    /// Internal wrapper emitted by [`App::on_timer`] when the inner application drops a due timer.
+    TimerDropped {
+        /// Identifier of the due timer consumed by `Engine`.
+        timer_id: u64,
+    },
+    /// Replicated VSR command freezing `namespace_id` for quiesced export and cutover.
+    FreezeNamespace {
+        /// Target namespace to freeze.
+        namespace_id: NamespaceId,
+        /// Optional destination hint attached to [`MovedOrFrozen`] / [`RefusalCode::Moved`].
+        target_hint: Option<String>,
+    },
+    /// Replicated VSR command rolling back a frozen namespace to [`NamespaceLifecycleState::Active`].
+    UnfreezeNamespace {
+        /// Frozen namespace to reactivate.
+        namespace_id: NamespaceId,
+    },
+    /// Replicated VSR command atomically installing an exported [`RuntimeNamespaceImage`].
+    ImportNamespace {
+        /// Exported per-namespace state, table rows, and pending timers.
+        image: RuntimeNamespaceImage,
+    },
+    /// Replicated VSR command dropping a frozen namespace and deleting its state and table rows.
+    DropNamespace {
+        /// Frozen namespace to drop after target import succeeds.
+        namespace_id: NamespaceId,
+        /// Optional destination hint retained for subsequent [`MovedOrFrozen`] refusals.
+        target_hint: Option<String>,
+    },
+}
+
+/// Linearizable queries accepted by a [`NamespaceMigrating`] partition state machine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RuntimeMigrationQuery<Q> {
+    /// Application query gated by [`NamespaceFenceTable::check_read`].
+    App(Q),
+    /// Returns the replicated [`NamespaceLifecycleState`] of `namespace_id`.
+    NamespaceStatus {
+        /// Namespace to inspect.
+        namespace_id: NamespaceId,
+    },
+    /// Exports a quiesced [`RuntimeNamespaceImage`] for a frozen `namespace_id`.
+    ExportNamespace {
+        /// Frozen namespace to export.
+        namespace_id: NamespaceId,
+    },
+}
+
+/// Replicated WAL facts committed by [`NamespaceMigrating`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RuntimeMigrationFact<F> {
+    /// Inner application fact.
+    App(F),
+    /// Records that `Engine` consumed due timer `timer_id`.
+    TimerConsumed {
+        /// Fired or dropped timer identifier.
+        timer_id: u64,
+    },
+    /// Replicated `Active -> Frozen` transition parking any unfired timers for `namespace_id`.
+    NamespaceFrozen {
+        /// Frozen namespace identifier.
+        namespace_id: NamespaceId,
+        /// Committed freeze log sequence number.
+        freeze_lsn: Lsn,
+        /// Optional destination cluster or endpoint hint.
+        target_hint: Option<String>,
+        /// Unfired durable timers parked out of `Engine` while frozen.
+        held_timers: Vec<Timer>,
+    },
+    /// Replicated `Frozen -> Active` rollback restoring parked timers.
+    NamespaceUnfrozen {
+        /// Unfrozen namespace identifier.
+        namespace_id: NamespaceId,
+        /// Parked durable timers re-armed on rollback.
+        restore_timers: Vec<Timer>,
+    },
+    /// Replicated atomic namespace import on the target partition.
+    NamespaceImported {
+        /// Validated namespace image installed at this LSN.
+        image: RuntimeNamespaceImage,
+    },
+    /// Replicated `Frozen -> Dropped` transition on the source partition.
+    NamespaceDropped {
+        /// Dropped namespace identifier.
+        namespace_id: NamespaceId,
+        /// Committed drop log sequence number.
+        drop_lsn: Lsn,
+        /// Optional destination cluster or endpoint hint retained for [`MovedOrFrozen`].
+        target_hint: Option<String>,
+    },
+}
+
+/// Replies produced by [`NamespaceMigrating`] commands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RuntimeMigrationReply<R> {
+    /// Inner application command reply.
+    App(R),
+    /// Acknowledgement of an internal timer consumption record.
+    TimerHandled {
+        /// Consumed timer identifier.
+        timer_id: u64,
+    },
+    /// Confirmation that `namespace_id` is durably frozen at `freeze_lsn`.
+    Frozen {
+        /// Frozen namespace identifier.
+        namespace_id: NamespaceId,
+        /// Source log sequence number at which writes and timers were frozen.
+        freeze_lsn: Lsn,
+        /// Destination hint recorded on the freeze entry.
+        target_hint: Option<String>,
+    },
+    /// Confirmation that `namespace_id` returned to [`NamespaceLifecycleState::Active`].
+    Unfrozen {
+        /// Reactivated namespace identifier.
+        namespace_id: NamespaceId,
+    },
+    /// Confirmation that `namespace_id` was durably imported onto the target partition.
+    Imported {
+        /// Imported namespace identifier.
+        namespace_id: NamespaceId,
+        /// Target partition LSN at which the import committed.
+        import_lsn: Lsn,
+        /// Number of [`App::tables`] rows installed.
+        table_rows: usize,
+        /// Number of durable [`Timer`]s armed on the target partition.
+        timers: usize,
+    },
+    /// Confirmation that `namespace_id` was durably dropped from the source partition.
+    Dropped {
+        /// Dropped namespace identifier.
+        namespace_id: NamespaceId,
+        /// Source partition LSN at which the drop committed.
+        drop_lsn: Lsn,
+    },
+}
+
+/// Query answers produced by [`NamespaceMigrating`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RuntimeMigrationAnswer<A> {
+    /// Inner application query answer.
+    App(A),
+    /// Returned when an application query targets a [`NamespaceLifecycleState::Dropped`] namespace.
+    Moved(MovedOrFrozen),
+    /// Current replicated [`NamespaceLifecycleState`] of `namespace_id`.
+    Status {
+        /// Inspected namespace identifier.
+        namespace_id: NamespaceId,
+        /// Replicated lifecycle state.
+        state: NamespaceLifecycleState,
+    },
+    /// Quiesced per-namespace export image.
+    Exported(RuntimeNamespaceImage),
+    /// Lifecycle error refusing `ExportNamespace` (for example when not frozen).
+    ExportRefused(NamespaceFenceError),
+}
+
+/// Command rejections produced by [`NamespaceMigrating`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RuntimeMigrationRejection<E> {
+    /// Inner application rejection.
+    App(E),
+    /// Command refused because `namespace_id` is frozen or has moved (`RefusalCode::Moved`).
+    MovedOrFrozen(MovedOrFrozen),
+    /// Invalid namespace lifecycle transition.
+    Fence(NamespaceFenceError),
+    /// Validation failure on an `ImportNamespace` image or per-record table limit.
+    InvalidImage(String),
+}
+
+impl<E> RuntimeMigrationRejection<E> {
+    /// Converts a [`MovedOrFrozen`] rejection into a canonical [`Refusal`] with
+    /// [`RefusalCode::Moved`] and any destination `target_hint`, returning `None` for
+    /// application or lifecycle rejections.
+    #[must_use]
+    pub fn to_refusal(&self) -> Option<Refusal> {
+        match self {
+            RuntimeMigrationRejection::MovedOrFrozen(moved) => Some(moved.to_refusal()),
+            RuntimeMigrationRejection::App(_)
+            | RuntimeMigrationRejection::Fence(_)
+            | RuntimeMigrationRejection::InvalidImage(_) => None,
+        }
+    }
+}
+
+/// Replicated partition state maintained by [`NamespaceMigrating`].
+#[derive(Clone, Debug)]
+pub struct NamespaceMigratingState<S> {
+    app: S,
+    fences: NamespaceFenceTable,
+    active_timers: BTreeMap<u64, Timer>,
+    frozen_timers: BTreeMap<NamespaceId, Vec<Timer>>,
+    imported_cuts: BTreeMap<NamespaceId, (PartitionId, Lsn)>,
+}
+
+impl<S> NamespaceMigratingState<S> {
+    /// Borrows the inner application's partition state.
+    pub fn app(&self) -> &S {
+        &self.app
+    }
+
+    /// Borrows the replicated [`NamespaceFenceTable`].
+    pub fn fences(&self) -> &NamespaceFenceTable {
+        &self.fences
+    }
+
+    /// Number of currently armed durable timers tracked on active namespaces.
+    #[must_use]
+    pub fn active_timer_count(&self) -> usize {
+        self.active_timers.len()
+    }
+
+    /// Parked durable timers held for a currently frozen `namespace_id`.
+    #[must_use]
+    pub fn frozen_timers(&self, namespace_id: NamespaceId) -> &[Timer] {
+        self.frozen_timers
+            .get(&namespace_id)
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
+struct TrackingTimerOps<'a> {
+    inner: &'a mut dyn TimerOps,
+    tracked: &'a mut BTreeMap<u64, Timer>,
+}
+
+impl TimerOps for TrackingTimerOps<'_> {
+    fn set(&mut self, timer: Timer) {
+        self.tracked.insert(timer.id, timer.clone());
+        self.inner.set(timer);
+    }
+
+    fn cancel(&mut self, id: u64) -> bool {
+        self.tracked.remove(&id);
+        self.inner.cancel(id)
+    }
+}
+
+/// [`App`] wrapper integrating [`NamespaceFenceTable`] and quiesced per-[`NamespaceId`]
+/// `freeze`, `export`, `import`, and `drop` directly into [`Engine`](zr_engine::Engine) and
+/// replicated VSR [`Runtime`](crate::Runtime) partition groups.
+#[derive(Clone, Debug)]
+pub struct NamespaceMigrating<A> {
+    inner: A,
+}
+
+impl<A> NamespaceMigrating<A> {
+    /// Wraps `inner` with replicated VSR namespace fencing and live migration commands.
+    #[must_use]
+    pub const fn new(inner: A) -> Self {
+        Self { inner }
+    }
+
+    /// Borrows the wrapped application.
+    pub const fn inner(&self) -> &A {
+        &self.inner
+    }
+
+    /// Unwraps and returns the inner application.
+    #[must_use]
+    pub fn into_inner(self) -> A {
+        self.inner
+    }
+}
+
+impl<A: NamespaceStateSlice> NamespaceMigrating<A> {
+    fn collect_namespace_tables(
+        &self,
+        namespace_id: NamespaceId,
+        store: &dyn StateRead,
+    ) -> Result<Vec<RuntimeNamespaceTableRow>, zr_core::NotLoaded> {
+        let prefixes = self.inner.namespace_table_prefixes(namespace_id);
+        let mut rows = Vec::new();
+        for (table, prefix) in prefixes {
+            let mut hi_buf = Vec::new();
+            let has_hi = PrefixKey::exclusive_upper_bound(&prefix, &mut hi_buf);
+            let mut cursor: Option<Vec<u8>> = None;
+            loop {
+                let start = match cursor.as_deref() {
+                    Some(last) => Bound::Excluded(last),
+                    None => Bound::Included(prefix.as_slice()),
+                };
+                let end = if has_hi {
+                    Bound::Excluded(hi_buf.as_slice())
+                } else {
+                    Bound::Unbounded
+                };
+                let mut last_seen: Option<Vec<u8>> = None;
+                let done = store.range(
+                    table,
+                    KeyRange::new(start, end),
+                    state_limits::RANGE_RECORDS,
+                    &mut |k, v| {
+                        if k.starts_with(&prefix) {
+                            last_seen = Some(k.to_vec());
+                            rows.push(RuntimeNamespaceTableRow {
+                                table,
+                                key: k.to_vec(),
+                                value: v.to_vec(),
+                            });
+                        }
+                    },
+                )?;
+                if done {
+                    break;
+                }
+                match last_seen {
+                    Some(last) => cursor = Some(last),
+                    None => break,
+                }
+            }
+        }
+        Ok(rows)
+    }
+}
+
+impl<A: NamespaceStateSlice> App for NamespaceMigrating<A> {
+    type Command = RuntimeMigrationCommand<A::Command>;
+    type Query = RuntimeMigrationQuery<A::Query>;
+    type Fact = RuntimeMigrationFact<A::Fact>;
+    type Reply = RuntimeMigrationReply<A::Reply>;
+    type Answer = RuntimeMigrationAnswer<A::Answer>;
+    type Rejection = RuntimeMigrationRejection<A::Rejection>;
+    type State = NamespaceMigratingState<A::State>;
+
+    const TRACKS_BLOBS: bool = A::TRACKS_BLOBS;
+
+    fn init(&self, partition: PartitionId) -> Self::State {
+        NamespaceMigratingState {
+            app: self.inner.init(partition),
+            fences: NamespaceFenceTable::new(),
+            active_timers: BTreeMap::new(),
+            frozen_timers: BTreeMap::new(),
+            imported_cuts: BTreeMap::new(),
+        }
+    }
+
+    fn decide(
+        &self,
+        state: &Self::State,
+        command: &Self::Command,
+        ctx: &DecideCtx<'_>,
+        facts: &mut Vec<Self::Fact>,
+    ) -> Result<Self::Reply, Self::Rejection> {
+        match command {
+            RuntimeMigrationCommand::App(cmd) => {
+                let ns = self.inner.namespace_for_key(ctx.key, ctx.tenant);
+                if let Err(moved) = state.fences.check_write(ns) {
+                    return Err(RuntimeMigrationRejection::MovedOrFrozen(moved));
+                }
+                let mut inner_facts = Vec::new();
+                match self.inner.decide(&state.app, cmd, ctx, &mut inner_facts) {
+                    Ok(reply) => {
+                        facts.extend(inner_facts.into_iter().map(RuntimeMigrationFact::App));
+                        Ok(RuntimeMigrationReply::App(reply))
+                    }
+                    Err(rej) => Err(RuntimeMigrationRejection::App(rej)),
+                }
+            }
+            RuntimeMigrationCommand::TimerFired { timer_id, command } => {
+                let ns = self.inner.namespace_for_key(ctx.key, ctx.tenant);
+                facts.push(RuntimeMigrationFact::TimerConsumed {
+                    timer_id: *timer_id,
+                });
+                if state.fences.is_active(ns) {
+                    let mut inner_facts = Vec::new();
+                    if self
+                        .inner
+                        .decide(&state.app, command, ctx, &mut inner_facts)
+                        .is_ok()
+                    {
+                        facts.extend(inner_facts.into_iter().map(RuntimeMigrationFact::App));
+                    }
+                }
+                Ok(RuntimeMigrationReply::TimerHandled {
+                    timer_id: *timer_id,
+                })
+            }
+            RuntimeMigrationCommand::TimerDropped { timer_id } => {
+                facts.push(RuntimeMigrationFact::TimerConsumed {
+                    timer_id: *timer_id,
+                });
+                Ok(RuntimeMigrationReply::TimerHandled {
+                    timer_id: *timer_id,
+                })
+            }
+            RuntimeMigrationCommand::FreezeNamespace {
+                namespace_id,
+                target_hint,
+            } => match state.fences.state(*namespace_id) {
+                NamespaceLifecycleState::Dropped => Err(RuntimeMigrationRejection::Fence(
+                    NamespaceFenceError::AlreadyDropped {
+                        namespace_id: *namespace_id,
+                    },
+                )),
+                NamespaceLifecycleState::Frozen {
+                    freeze_lsn,
+                    target_hint: existing_hint,
+                } => {
+                    if &existing_hint == target_hint {
+                        Ok(RuntimeMigrationReply::Frozen {
+                            namespace_id: *namespace_id,
+                            freeze_lsn: Lsn(freeze_lsn),
+                            target_hint: existing_hint,
+                        })
+                    } else {
+                        Err(RuntimeMigrationRejection::Fence(
+                            NamespaceFenceError::AlreadyFrozen {
+                                namespace_id: *namespace_id,
+                                freeze_lsn,
+                            },
+                        ))
+                    }
+                }
+                NamespaceLifecycleState::Active => {
+                    let held_timers: Vec<Timer> = state
+                        .active_timers
+                        .values()
+                        .filter(|t| self.inner.namespace_for_timer(t) == *namespace_id)
+                        .cloned()
+                        .collect();
+                    facts.push(RuntimeMigrationFact::NamespaceFrozen {
+                        namespace_id: *namespace_id,
+                        freeze_lsn: ctx.lsn,
+                        target_hint: target_hint.clone(),
+                        held_timers,
+                    });
+                    Ok(RuntimeMigrationReply::Frozen {
+                        namespace_id: *namespace_id,
+                        freeze_lsn: ctx.lsn,
+                        target_hint: target_hint.clone(),
+                    })
+                }
+            },
+            RuntimeMigrationCommand::UnfreezeNamespace { namespace_id } => {
+                match state.fences.state(*namespace_id) {
+                    NamespaceLifecycleState::Frozen { .. } => {
+                        let restore_timers = state
+                            .frozen_timers
+                            .get(namespace_id)
+                            .cloned()
+                            .unwrap_or_default();
+                        facts.push(RuntimeMigrationFact::NamespaceUnfrozen {
+                            namespace_id: *namespace_id,
+                            restore_timers,
+                        });
+                        Ok(RuntimeMigrationReply::Unfrozen {
+                            namespace_id: *namespace_id,
+                        })
+                    }
+                    NamespaceLifecycleState::Dropped => Err(RuntimeMigrationRejection::Fence(
+                        NamespaceFenceError::AlreadyDropped {
+                            namespace_id: *namespace_id,
+                        },
+                    )),
+                    NamespaceLifecycleState::Active => Err(RuntimeMigrationRejection::Fence(
+                        NamespaceFenceError::NotFrozen {
+                            namespace_id: *namespace_id,
+                        },
+                    )),
+                }
+            }
+            RuntimeMigrationCommand::ImportNamespace { image } => {
+                let ns = image.namespace_id;
+                if state.fences.is_active(ns)
+                    && state.imported_cuts.get(&ns)
+                        == Some(&(image.source_partition, image.cutover_lsn))
+                {
+                    return Ok(RuntimeMigrationReply::Imported {
+                        namespace_id: ns,
+                        import_lsn: ctx.lsn,
+                        table_rows: image.table_rows.len(),
+                        timers: image.timers.len(),
+                    });
+                }
+                if let NamespaceLifecycleState::Frozen { freeze_lsn, .. } = state.fences.state(ns) {
+                    return Err(RuntimeMigrationRejection::Fence(
+                        NamespaceFenceError::AlreadyFrozen {
+                            namespace_id: ns,
+                            freeze_lsn,
+                        },
+                    ));
+                }
+                if image.table_rows.len() > state_limits::RECORD_ENTRIES {
+                    return Err(RuntimeMigrationRejection::InvalidImage(format!(
+                        "import table row count {} exceeds RECORD_ENTRIES ({})",
+                        image.table_rows.len(),
+                        state_limits::RECORD_ENTRIES
+                    )));
+                }
+                let mut total_kv_bytes = 0usize;
+                for row in &image.table_rows {
+                    if row.key.len() > state_limits::KEY_BYTES
+                        || row.value.len() > state_limits::VALUE_BYTES
+                    {
+                        return Err(RuntimeMigrationRejection::InvalidImage(
+                            "import table row exceeds key or value size limit".into(),
+                        ));
+                    }
+                    total_kv_bytes = total_kv_bytes
+                        .saturating_add(row.key.len())
+                        .saturating_add(row.value.len());
+                }
+                if total_kv_bytes > state_limits::RECORD_BYTES {
+                    return Err(RuntimeMigrationRejection::InvalidImage(format!(
+                        "import table bytes {total_kv_bytes} exceeds RECORD_BYTES ({})",
+                        state_limits::RECORD_BYTES
+                    )));
+                }
+                self.inner
+                    .validate_namespace_state(ns, &image.app_state)
+                    .map_err(|e| RuntimeMigrationRejection::InvalidImage(e.to_string()))?;
+                facts.push(RuntimeMigrationFact::NamespaceImported {
+                    image: image.clone(),
+                });
+                Ok(RuntimeMigrationReply::Imported {
+                    namespace_id: ns,
+                    import_lsn: ctx.lsn,
+                    table_rows: image.table_rows.len(),
+                    timers: image.timers.len(),
+                })
+            }
+            RuntimeMigrationCommand::DropNamespace {
+                namespace_id,
+                target_hint,
+            } => match state.fences.state(*namespace_id) {
+                NamespaceLifecycleState::Dropped => Ok(RuntimeMigrationReply::Dropped {
+                    namespace_id: *namespace_id,
+                    drop_lsn: ctx.lsn,
+                }),
+                NamespaceLifecycleState::Active => Err(RuntimeMigrationRejection::Fence(
+                    NamespaceFenceError::NotFrozen {
+                        namespace_id: *namespace_id,
+                    },
+                )),
+                NamespaceLifecycleState::Frozen { .. } => {
+                    let prefixes = self.inner.namespace_table_prefixes(*namespace_id);
+                    if prefixes.len() > state_limits::RECORD_RANGE_DELETIONS {
+                        return Err(RuntimeMigrationRejection::InvalidImage(format!(
+                            "drop table prefix count {} exceeds RECORD_RANGE_DELETIONS ({})",
+                            prefixes.len(),
+                            state_limits::RECORD_RANGE_DELETIONS
+                        )));
+                    }
+                    facts.push(RuntimeMigrationFact::NamespaceDropped {
+                        namespace_id: *namespace_id,
+                        drop_lsn: ctx.lsn,
+                        target_hint: target_hint.clone(),
+                    });
+                    Ok(RuntimeMigrationReply::Dropped {
+                        namespace_id: *namespace_id,
+                        drop_lsn: ctx.lsn,
+                    })
+                }
+            },
+        }
+    }
+
+    fn apply(&self, state: &mut Self::State, fact: &Self::Fact, ctx: &mut ApplyCtx<'_>) {
+        match fact {
+            RuntimeMigrationFact::App(inner_fact) => {
+                let mut tracking = TrackingTimerOps {
+                    inner: ctx.timers,
+                    tracked: &mut state.active_timers,
+                };
+                let mut sub_ends = Vec::new();
+                {
+                    let mut inner_ctx =
+                        ApplyCtx::new(ctx.lsn, ctx.at, ctx.key, ctx.replay, &mut tracking)
+                            .with_store(ctx.store)
+                            .with_subscription_ends(&mut sub_ends);
+                    self.inner.apply(&mut state.app, inner_fact, &mut inner_ctx);
+                }
+                for end in sub_ends {
+                    match end.caller {
+                        Some(caller) => {
+                            ctx.end_subscriptions_for(&end.placement_key, &caller, end.refusal);
+                        }
+                        None => {
+                            ctx.end_subscriptions(&end.placement_key, end.refusal);
+                        }
+                    }
+                }
+            }
+            RuntimeMigrationFact::TimerConsumed { timer_id } => {
+                state.active_timers.remove(timer_id);
+            }
+            RuntimeMigrationFact::NamespaceFrozen {
+                namespace_id,
+                freeze_lsn,
+                target_hint,
+                held_timers,
+            } => {
+                for timer in held_timers {
+                    state.active_timers.remove(&timer.id);
+                    let _ = ctx.timers.cancel(timer.id);
+                }
+                state
+                    .frozen_timers
+                    .insert(*namespace_id, held_timers.clone());
+                let _ =
+                    state
+                        .fences
+                        .freeze_namespace(*namespace_id, freeze_lsn.0, target_hint.clone());
+            }
+            RuntimeMigrationFact::NamespaceUnfrozen {
+                namespace_id,
+                restore_timers,
+            } => {
+                let _ = state.fences.unfreeze_namespace(*namespace_id);
+                state.frozen_timers.remove(namespace_id);
+                for timer in restore_timers {
+                    state.active_timers.insert(timer.id, timer.clone());
+                    ctx.timers.set(timer.clone());
+                }
+            }
+            RuntimeMigrationFact::NamespaceImported { image } => {
+                let ns = image.namespace_id;
+                state.fences.reactivate(ns);
+                state.frozen_timers.remove(&ns);
+                self.inner.drop_namespace_state(&mut state.app, ns);
+                self.inner
+                    .import_namespace_state(&mut state.app, ns, &image.app_state)
+                    .expect("ImportNamespace app_state validated in decide");
+                for row in &image.table_rows {
+                    ctx.store.put(row.table, &row.key, &row.value);
+                }
+                for timer in &image.timers {
+                    state.active_timers.insert(timer.id, timer.clone());
+                    ctx.timers.set(timer.clone());
+                }
+                state
+                    .imported_cuts
+                    .insert(ns, (image.source_partition, image.cutover_lsn));
+            }
+            RuntimeMigrationFact::NamespaceDropped {
+                namespace_id,
+                drop_lsn,
+                target_hint,
+            } => {
+                self.inner
+                    .drop_namespace_state(&mut state.app, *namespace_id);
+                for (table, prefix) in self.inner.namespace_table_prefixes(*namespace_id) {
+                    let mut hi_buf = Vec::new();
+                    if PrefixKey::exclusive_upper_bound(&prefix, &mut hi_buf) {
+                        ctx.store.delete_range(table, &prefix, &hi_buf);
+                    }
+                }
+                state.frozen_timers.remove(namespace_id);
+                state
+                    .active_timers
+                    .retain(|_, t| self.inner.namespace_for_timer(t) != *namespace_id);
+                state
+                    .fences
+                    .mark_dropped_with_hint(*namespace_id, drop_lsn.0, target_hint.clone());
+                state.imported_cuts.remove(namespace_id);
+            }
+        }
+    }
+
+    fn query(&self, state: &Self::State, query: &Self::Query, ctx: &QueryCtx<'_>) -> Self::Answer {
+        match query {
+            RuntimeMigrationQuery::App(q) => {
+                let ns = self.inner.namespace_for_key(ctx.key, ctx.tenant);
+                if let Err(moved) = state.fences.check_read(ns) {
+                    return RuntimeMigrationAnswer::Moved(moved);
+                }
+                RuntimeMigrationAnswer::App(self.inner.query(&state.app, q, ctx))
+            }
+            RuntimeMigrationQuery::NamespaceStatus { namespace_id } => {
+                RuntimeMigrationAnswer::Status {
+                    namespace_id: *namespace_id,
+                    state: state.fences.state(*namespace_id),
+                }
+            }
+            RuntimeMigrationQuery::ExportNamespace { namespace_id } => {
+                if state.fences.is_dropped(*namespace_id) {
+                    return RuntimeMigrationAnswer::ExportRefused(
+                        NamespaceFenceError::AlreadyDropped {
+                            namespace_id: *namespace_id,
+                        },
+                    );
+                }
+                if !state.fences.is_frozen(*namespace_id) {
+                    return RuntimeMigrationAnswer::ExportRefused(NamespaceFenceError::NotFrozen {
+                        namespace_id: *namespace_id,
+                    });
+                }
+                let Ok(table_rows) = self.collect_namespace_tables(*namespace_id, ctx.store) else {
+                    // `ctx.store` recorded a `NotLoaded` miss; `Engine` discards this return
+                    // value, loads the missing table range, and re-runs `query`.
+                    return RuntimeMigrationAnswer::Status {
+                        namespace_id: *namespace_id,
+                        state: state.fences.state(*namespace_id),
+                    };
+                };
+                let mut app_state = Vec::new();
+                self.inner
+                    .export_namespace_state(&state.app, *namespace_id, &mut app_state);
+                let timers = state
+                    .frozen_timers
+                    .get(namespace_id)
+                    .cloned()
+                    .unwrap_or_default();
+                RuntimeMigrationAnswer::Exported(RuntimeNamespaceImage::new(
+                    *namespace_id,
+                    ctx.partition,
+                    ctx.lsn,
+                    app_state,
+                    table_rows,
+                    timers,
+                ))
+            }
+        }
+    }
+
+    fn publish(&self, key: &[u8], fact: &Self::Fact, out: &mut Publish<'_>) {
+        if let RuntimeMigrationFact::App(inner) = fact {
+            self.inner.publish(key, inner, out);
+        }
+    }
+
+    fn on_timer(&self, state: &Self::State, timer: &Timer) -> Option<Self::Command> {
+        let ns = self.inner.namespace_for_timer(timer);
+        if !state.fences.is_active(ns) {
+            return None;
+        }
+        match self.inner.on_timer(&state.app, timer) {
+            Some(command) => Some(RuntimeMigrationCommand::TimerFired {
+                timer_id: timer.id,
+                command,
+            }),
+            None => Some(RuntimeMigrationCommand::TimerDropped { timer_id: timer.id }),
+        }
+    }
+
+    fn route_key(&self, placement_key: &[u8]) -> Option<PartitionId> {
+        self.inner.route_key(placement_key)
+    }
+
+    fn admit(
+        &self,
+        state: &Self::State,
+        key: &[u8],
+        caller: &[u8],
+        after: Option<Lsn>,
+        store: &dyn StateRead,
+    ) -> Admit {
+        let ns = self.inner.namespace_for_key(key, b"");
+        if let Err(moved) = state.fences.check_read(ns) {
+            return Admit::Refuse(moved.to_refusal());
+        }
+        self.inner.admit(&state.app, key, caller, after, store)
+    }
+
+    fn blob_refs(&self, fact: &Self::Fact, out: &mut Vec<BlobRef>) {
+        if let RuntimeMigrationFact::App(inner) = fact {
+            self.inner.blob_refs(inner, out);
+        }
+    }
+
+    fn has_sealed_facts(&self) -> bool {
+        self.inner.has_sealed_facts()
+    }
+
+    fn open_fact_bytes(
+        &self,
+        bytes: &[u8],
+        ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Vec<u8>>, CodecError> {
+        if bytes.len() < 5 || bytes[..4] != RUNTIME_NS_FACT_MAGIC {
+            return Err(CodecError::new("RuntimeMigrationFact magic mismatch"));
+        }
+        if bytes[4] == 0 {
+            self.inner.open_fact_bytes(&bytes[5..], ctx)
+        } else {
+            Ok(DecodeOutcome::Value(bytes.to_vec()))
+        }
+    }
+
+    fn encode_fact(&self, fact: &Self::Fact, ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        out.extend_from_slice(&RUNTIME_NS_FACT_MAGIC);
+        match fact {
+            RuntimeMigrationFact::App(inner) => {
+                out.push(0);
+                self.inner.encode_fact(inner, ctx, out);
+            }
+            RuntimeMigrationFact::TimerConsumed { timer_id } => {
+                out.push(1);
+                out.extend_from_slice(&timer_id.to_le_bytes());
+            }
+            RuntimeMigrationFact::NamespaceFrozen {
+                namespace_id,
+                freeze_lsn,
+                target_hint,
+                held_timers,
+            } => {
+                out.push(2);
+                out.extend_from_slice(&namespace_id.to_be_bytes());
+                out.extend_from_slice(&freeze_lsn.0.to_le_bytes());
+                put_opt_str(out, target_hint.as_deref());
+                out.extend_from_slice(&(held_timers.len() as u32).to_le_bytes());
+                for timer in held_timers {
+                    encode_timer(out, timer);
+                }
+            }
+            RuntimeMigrationFact::NamespaceUnfrozen {
+                namespace_id,
+                restore_timers,
+            } => {
+                out.push(3);
+                out.extend_from_slice(&namespace_id.to_be_bytes());
+                out.extend_from_slice(&(restore_timers.len() as u32).to_le_bytes());
+                for timer in restore_timers {
+                    encode_timer(out, timer);
+                }
+            }
+            RuntimeMigrationFact::NamespaceImported { image } => {
+                out.push(4);
+                let encoded = image.encode();
+                put_bytes(out, &encoded);
+            }
+            RuntimeMigrationFact::NamespaceDropped {
+                namespace_id,
+                drop_lsn,
+                target_hint,
+            } => {
+                out.push(5);
+                out.extend_from_slice(&namespace_id.to_be_bytes());
+                out.extend_from_slice(&drop_lsn.0.to_le_bytes());
+                put_opt_str(out, target_hint.as_deref());
+            }
+        }
+    }
+
+    fn decode_fact(
+        &self,
+        bytes: &[u8],
+        ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Self::Fact>, CodecError> {
+        if bytes.len() < 5 || bytes[..4] != RUNTIME_NS_FACT_MAGIC {
+            return Err(CodecError::new("RuntimeMigrationFact magic mismatch"));
+        }
+        let tag = bytes[4];
+        let mut cur = &bytes[5..];
+        match tag {
+            0 => Ok(self
+                .inner
+                .decode_fact(cur, ctx)?
+                .map(RuntimeMigrationFact::App)),
+            1 => {
+                let timer_id = take_u64(&mut cur)?;
+                if !cur.is_empty() {
+                    return Err(CodecError::new("trailing bytes in TimerConsumed fact"));
+                }
+                Ok(DecodeOutcome::Value(RuntimeMigrationFact::TimerConsumed {
+                    timer_id,
+                }))
+            }
+            2 => {
+                let namespace_id = take_namespace_id(&mut cur)?;
+                let freeze_lsn = Lsn(take_u64(&mut cur)?);
+                let target_hint = take_opt_string(&mut cur)?;
+                let count = take_u32(&mut cur)? as usize;
+                let mut held_timers = Vec::with_capacity(count.min(4096));
+                for _ in 0..count {
+                    held_timers.push(decode_timer(&mut cur)?);
+                }
+                if !cur.is_empty() {
+                    return Err(CodecError::new("trailing bytes in NamespaceFrozen fact"));
+                }
+                Ok(DecodeOutcome::Value(
+                    RuntimeMigrationFact::NamespaceFrozen {
+                        namespace_id,
+                        freeze_lsn,
+                        target_hint,
+                        held_timers,
+                    },
+                ))
+            }
+            3 => {
+                let namespace_id = take_namespace_id(&mut cur)?;
+                let count = take_u32(&mut cur)? as usize;
+                let mut restore_timers = Vec::with_capacity(count.min(4096));
+                for _ in 0..count {
+                    restore_timers.push(decode_timer(&mut cur)?);
+                }
+                if !cur.is_empty() {
+                    return Err(CodecError::new("trailing bytes in NamespaceUnfrozen fact"));
+                }
+                Ok(DecodeOutcome::Value(
+                    RuntimeMigrationFact::NamespaceUnfrozen {
+                        namespace_id,
+                        restore_timers,
+                    },
+                ))
+            }
+            4 => {
+                let raw = take_bytes(&mut cur)?;
+                if !cur.is_empty() {
+                    return Err(CodecError::new("trailing bytes in NamespaceImported fact"));
+                }
+                let image = RuntimeNamespaceImage::decode(&raw)?;
+                Ok(DecodeOutcome::Value(
+                    RuntimeMigrationFact::NamespaceImported { image },
+                ))
+            }
+            5 => {
+                let namespace_id = take_namespace_id(&mut cur)?;
+                let drop_lsn = Lsn(take_u64(&mut cur)?);
+                let target_hint = take_opt_string(&mut cur)?;
+                if !cur.is_empty() {
+                    return Err(CodecError::new("trailing bytes in NamespaceDropped fact"));
+                }
+                Ok(DecodeOutcome::Value(
+                    RuntimeMigrationFact::NamespaceDropped {
+                        namespace_id,
+                        drop_lsn,
+                        target_hint,
+                    },
+                ))
+            }
+            other => Err(CodecError::new(format!(
+                "unknown RuntimeMigrationFact tag {other}"
+            ))),
+        }
+    }
+
+    fn encode_reply(&self, reply: &Self::Reply, ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+        out.extend_from_slice(&RUNTIME_NS_REPLY_MAGIC);
+        match reply {
+            RuntimeMigrationReply::App(inner) => {
+                out.push(0);
+                self.inner.encode_reply(inner, ctx, out);
+            }
+            RuntimeMigrationReply::TimerHandled { timer_id } => {
+                out.push(1);
+                out.extend_from_slice(&timer_id.to_le_bytes());
+            }
+            RuntimeMigrationReply::Frozen {
+                namespace_id,
+                freeze_lsn,
+                target_hint,
+            } => {
+                out.push(2);
+                out.extend_from_slice(&namespace_id.to_be_bytes());
+                out.extend_from_slice(&freeze_lsn.0.to_le_bytes());
+                put_opt_str(out, target_hint.as_deref());
+            }
+            RuntimeMigrationReply::Unfrozen { namespace_id } => {
+                out.push(3);
+                out.extend_from_slice(&namespace_id.to_be_bytes());
+            }
+            RuntimeMigrationReply::Imported {
+                namespace_id,
+                import_lsn,
+                table_rows,
+                timers,
+            } => {
+                out.push(4);
+                out.extend_from_slice(&namespace_id.to_be_bytes());
+                out.extend_from_slice(&import_lsn.0.to_le_bytes());
+                out.extend_from_slice(&(*table_rows as u32).to_le_bytes());
+                out.extend_from_slice(&(*timers as u32).to_le_bytes());
+            }
+            RuntimeMigrationReply::Dropped {
+                namespace_id,
+                drop_lsn,
+            } => {
+                out.push(5);
+                out.extend_from_slice(&namespace_id.to_be_bytes());
+                out.extend_from_slice(&drop_lsn.0.to_le_bytes());
+            }
+        }
+    }
+
+    fn decode_reply(
+        &self,
+        bytes: &[u8],
+        ctx: &CodecCtx<'_>,
+    ) -> Result<DecodeOutcome<Self::Reply>, CodecError> {
+        if bytes.len() < 5 || bytes[..4] != RUNTIME_NS_REPLY_MAGIC {
+            return Err(CodecError::new("RuntimeMigrationReply magic mismatch"));
+        }
+        let tag = bytes[4];
+        let mut cur = &bytes[5..];
+        match tag {
+            0 => Ok(self
+                .inner
+                .decode_reply(cur, ctx)?
+                .map(RuntimeMigrationReply::App)),
+            1 => {
+                let timer_id = take_u64(&mut cur)?;
+                Ok(DecodeOutcome::Value(RuntimeMigrationReply::TimerHandled {
+                    timer_id,
+                }))
+            }
+            2 => {
+                let namespace_id = take_namespace_id(&mut cur)?;
+                let freeze_lsn = Lsn(take_u64(&mut cur)?);
+                let target_hint = take_opt_string(&mut cur)?;
+                Ok(DecodeOutcome::Value(RuntimeMigrationReply::Frozen {
+                    namespace_id,
+                    freeze_lsn,
+                    target_hint,
+                }))
+            }
+            3 => {
+                let namespace_id = take_namespace_id(&mut cur)?;
+                Ok(DecodeOutcome::Value(RuntimeMigrationReply::Unfrozen {
+                    namespace_id,
+                }))
+            }
+            4 => {
+                let namespace_id = take_namespace_id(&mut cur)?;
+                let import_lsn = Lsn(take_u64(&mut cur)?);
+                let table_rows = take_u32(&mut cur)? as usize;
+                let timers = take_u32(&mut cur)? as usize;
+                Ok(DecodeOutcome::Value(RuntimeMigrationReply::Imported {
+                    namespace_id,
+                    import_lsn,
+                    table_rows,
+                    timers,
+                }))
+            }
+            5 => {
+                let namespace_id = take_namespace_id(&mut cur)?;
+                let drop_lsn = Lsn(take_u64(&mut cur)?);
+                Ok(DecodeOutcome::Value(RuntimeMigrationReply::Dropped {
+                    namespace_id,
+                    drop_lsn,
+                }))
+            }
+            other => Err(CodecError::new(format!(
+                "unknown RuntimeMigrationReply tag {other}"
+            ))),
+        }
+    }
+
+    fn snapshot(&self, state: &Self::State, ctx: SnapshotCtx, out: &mut Vec<u8>) -> bool {
+        let mut inner_bytes = Vec::new();
+        if !self.inner.snapshot(&state.app, ctx, &mut inner_bytes) {
+            out.clear();
+            return false;
+        }
+        out.clear();
+        out.extend_from_slice(&RUNTIME_NS_SNAP_MAGIC);
+        out.extend_from_slice(&RUNTIME_NS_SNAP_VERSION.to_le_bytes());
+
+        let frozen = state.fences.frozen_namespaces();
+        out.extend_from_slice(&(frozen.len() as u32).to_le_bytes());
+        for (ns, freeze_lsn, hint) in &frozen {
+            out.extend_from_slice(&ns.to_be_bytes());
+            out.extend_from_slice(&freeze_lsn.to_le_bytes());
+            put_opt_str(out, hint.as_deref());
+        }
+
+        let dropped = state.fences.dropped_namespaces();
+        out.extend_from_slice(&(dropped.len() as u32).to_le_bytes());
+        for ns in &dropped {
+            let info = state
+                .fences
+                .check_write(*ns)
+                .err()
+                .unwrap_or_else(|| MovedOrFrozen::new(*ns, 0, None));
+            out.extend_from_slice(&ns.to_be_bytes());
+            out.extend_from_slice(&info.freeze_lsn.to_le_bytes());
+            put_opt_str(out, info.target_hint.as_deref());
+        }
+
+        out.extend_from_slice(&(state.active_timers.len() as u32).to_le_bytes());
+        for timer in state.active_timers.values() {
+            encode_timer(out, timer);
+        }
+
+        out.extend_from_slice(&(state.frozen_timers.len() as u32).to_le_bytes());
+        for (ns, timers) in &state.frozen_timers {
+            out.extend_from_slice(&ns.to_be_bytes());
+            out.extend_from_slice(&(timers.len() as u32).to_le_bytes());
+            for timer in timers {
+                encode_timer(out, timer);
+            }
+        }
+
+        out.extend_from_slice(&(state.imported_cuts.len() as u32).to_le_bytes());
+        for (ns, (part, lsn)) in &state.imported_cuts {
+            out.extend_from_slice(&ns.to_be_bytes());
+            out.extend_from_slice(&part.to_le_bytes());
+            out.extend_from_slice(&lsn.0.to_le_bytes());
+        }
+
+        put_bytes(out, &inner_bytes);
+        let crc = crc32c(out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        true
+    }
+
+    fn restore(&self, bytes: &[u8], ctx: SnapshotCtx) -> Result<Self::State, CodecError> {
+        if bytes.len() < 8 + 4 + 20 + 4 {
+            return Err(CodecError::new("NamespaceMigrating snapshot truncated"));
+        }
+        if bytes[..8] != RUNTIME_NS_SNAP_MAGIC {
+            return Err(CodecError::new(
+                "NamespaceMigrating snapshot magic mismatch",
+            ));
+        }
+        let body = &bytes[..bytes.len() - 4];
+        let expected_crc = u32::from_le_bytes(
+            bytes[bytes.len() - 4..]
+                .try_into()
+                .map_err(|_| CodecError::new("NamespaceMigrating snapshot crc"))?,
+        );
+        if crc32c(body) != expected_crc {
+            return Err(CodecError::new(
+                "NamespaceMigrating snapshot checksum mismatch",
+            ));
+        }
+        let mut cur = &body[8..];
+        let version = take_u32(&mut cur)?;
+        if version != RUNTIME_NS_SNAP_VERSION {
+            return Err(CodecError::new(format!(
+                "unsupported NamespaceMigrating snapshot version {version}"
+            )));
+        }
+        let mut fences = NamespaceFenceTable::new();
+        let frozen_len = take_u32(&mut cur)? as usize;
+        for _ in 0..frozen_len {
+            let ns = take_namespace_id(&mut cur)?;
+            let freeze_lsn = take_u64(&mut cur)?;
+            let hint = take_opt_string(&mut cur)?;
+            let _ = fences.freeze_namespace(ns, freeze_lsn, hint);
+        }
+        let dropped_len = take_u32(&mut cur)? as usize;
+        for _ in 0..dropped_len {
+            let ns = take_namespace_id(&mut cur)?;
+            let drop_lsn = take_u64(&mut cur)?;
+            let hint = take_opt_string(&mut cur)?;
+            fences.mark_dropped_with_hint(ns, drop_lsn, hint);
+        }
+        let active_len = take_u32(&mut cur)? as usize;
+        let mut active_timers = BTreeMap::new();
+        for _ in 0..active_len {
+            let t = decode_timer(&mut cur)?;
+            active_timers.insert(t.id, t);
+        }
+        let frozen_timers_len = take_u32(&mut cur)? as usize;
+        let mut frozen_timers = BTreeMap::new();
+        for _ in 0..frozen_timers_len {
+            let ns = take_namespace_id(&mut cur)?;
+            let count = take_u32(&mut cur)? as usize;
+            let mut list = Vec::with_capacity(count.min(4096));
+            for _ in 0..count {
+                list.push(decode_timer(&mut cur)?);
+            }
+            frozen_timers.insert(ns, list);
+        }
+        let imported_len = take_u32(&mut cur)? as usize;
+        let mut imported_cuts = BTreeMap::new();
+        for _ in 0..imported_len {
+            let ns = take_namespace_id(&mut cur)?;
+            let part = take_u32(&mut cur)?;
+            let lsn = Lsn(take_u64(&mut cur)?);
+            imported_cuts.insert(ns, (part, lsn));
+        }
+        let inner_bytes = take_bytes(&mut cur)?;
+        if !cur.is_empty() {
+            return Err(CodecError::new(
+                "trailing bytes in NamespaceMigrating snapshot",
+            ));
+        }
+        let app = self.inner.restore(&inner_bytes, ctx)?;
+        Ok(NamespaceMigratingState {
+            app,
+            fences,
+            active_timers,
+            frozen_timers,
+            imported_cuts,
+        })
+    }
+
+    fn erases<'a>(&self, fact: &'a Self::Fact) -> Option<&'a [u8]> {
+        match fact {
+            RuntimeMigrationFact::App(inner) => self.inner.erases(inner),
+            _ => None,
+        }
+    }
+
+    fn tables(&self) -> &[TableSpec] {
+        self.inner.tables()
+    }
+
+    fn prefetch(&self, command: &Self::Command, key: &[u8], reads: &mut ReadSet) {
+        match command {
+            RuntimeMigrationCommand::App(cmd)
+            | RuntimeMigrationCommand::TimerFired { command: cmd, .. } => {
+                self.inner.prefetch(cmd, key, reads);
+            }
+            _ => {}
+        }
+    }
+
+    fn prefetch_query(&self, query: &Self::Query, key: &[u8], reads: &mut ReadSet) {
+        match query {
+            RuntimeMigrationQuery::App(q) => self.inner.prefetch_query(q, key, reads),
+            RuntimeMigrationQuery::ExportNamespace { namespace_id } => {
+                for (table, prefix) in self.inner.namespace_table_prefixes(*namespace_id) {
+                    let mut hi_buf = Vec::new();
+                    let end = if PrefixKey::exclusive_upper_bound(&prefix, &mut hi_buf) {
+                        Bound::Excluded(hi_buf.as_slice())
+                    } else {
+                        Bound::Unbounded
+                    };
+                    reads.range(table, KeyRange::new(Bound::Included(&prefix), end));
+                }
+            }
+            RuntimeMigrationQuery::NamespaceStatus { .. } => {}
+        }
+    }
+
+    fn prefetch_admit(&self, key: &[u8], caller: &[u8], reads: &mut ReadSet) {
+        self.inner.prefetch_admit(key, caller, reads);
+    }
+
+    fn apply_reads(&self, fact: &Self::Fact, reads: &mut ReadSet) {
+        if let RuntimeMigrationFact::App(inner) = fact {
+            self.inner.apply_reads(inner, reads);
+        }
+    }
+
+    fn apply_timers(&self, fact: &Self::Fact, key: &[u8], timers: &mut TimerPlan) {
+        match fact {
+            RuntimeMigrationFact::App(inner) => self.inner.apply_timers(inner, key, timers),
+            RuntimeMigrationFact::NamespaceFrozen { held_timers, .. } => {
+                for timer in held_timers {
+                    timers.cancel(timer.id);
+                }
+            }
+            RuntimeMigrationFact::NamespaceUnfrozen { restore_timers, .. } => {
+                for timer in restore_timers {
+                    timers.set(timer.id, timer.key.len(), timer.payload.len());
+                }
+            }
+            RuntimeMigrationFact::NamespaceImported { image } => {
+                for timer in &image.timers {
+                    timers.set(timer.id, timer.key.len(), timer.payload.len());
+                }
+            }
+            RuntimeMigrationFact::TimerConsumed { .. }
+            | RuntimeMigrationFact::NamespaceDropped { .. } => {}
+        }
+    }
+}
+
+/// Summary of a completed replicated VSR [`migrate_runtime_namespace`] cutover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RuntimeNamespaceMigrationReport {
+    /// Migrated namespace identifier.
+    pub namespace_id: NamespaceId,
+    /// Source VSR partition identifier.
+    pub source_partition: PartitionId,
+    /// Committed source LSN at which `FreezeNamespace` took effect.
+    pub freeze_lsn: Lsn,
+    /// Committed source LSN at which `ExportNamespace` read the quiesced image.
+    pub export_lsn: Lsn,
+    /// Target VSR partition identifier.
+    pub target_partition: PartitionId,
+    /// Committed target LSN at which `ImportNamespace` installed the image.
+    pub import_lsn: Lsn,
+    /// Committed source LSN at which `DropNamespace` completed cutover.
+    pub drop_lsn: Lsn,
+    /// Number of [`App::tables`] rows migrated onto the target VSR group.
+    pub table_rows: usize,
+    /// Number of unfired durable [`Timer`]s migrated onto the target VSR group.
+    pub timers: usize,
+}
+
+/// Errors returned by replicated VSR runtime namespace migration helpers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RuntimeNamespaceMigrationError {
+    /// Source or target [`Handle`] slice was empty.
+    NoHandles,
+    /// Timed out retrying across VSR leader elections, crashes, or message loss.
+    TimedOut {
+        /// Migration stage that timed out (`"freeze"`, `"export"`, `"import"`, `"drop"`, `"unfreeze"`).
+        stage: &'static str,
+        /// Last refusal observed before timeout, if any.
+        last_refusal: Option<Refusal>,
+    },
+    /// Non-retryable [`Refusal`] returned by a partition (for example `ReadOnlyFence`).
+    Refused {
+        /// Migration stage that was refused.
+        stage: &'static str,
+        /// Underlying refusal.
+        refusal: Refusal,
+    },
+    /// Invalid namespace lifecycle transition.
+    Fence {
+        /// Migration stage that failed a lifecycle check.
+        stage: &'static str,
+        /// Lifecycle error.
+        error: NamespaceFenceError,
+    },
+    /// `ImportNamespace` or `DropNamespace` rejected the namespace image.
+    InvalidImage(String),
+    /// Unexpected reply or answer variant.
+    Protocol(&'static str),
+}
+
+impl fmt::Display for RuntimeNamespaceMigrationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RuntimeNamespaceMigrationError::NoHandles => {
+                f.write_str("no runtime handles supplied for VSR namespace migration")
+            }
+            RuntimeNamespaceMigrationError::TimedOut {
+                stage,
+                last_refusal,
+            } => write!(
+                f,
+                "runtime VSR namespace migration timed out at stage {stage:?} (last_refusal={last_refusal:?})"
+            ),
+            RuntimeNamespaceMigrationError::Refused { stage, refusal } => write!(
+                f,
+                "runtime VSR namespace migration refused at stage {stage:?}: {refusal}"
+            ),
+            RuntimeNamespaceMigrationError::Fence { stage, error } => write!(
+                f,
+                "runtime VSR namespace migration fence error at stage {stage:?}: {error}"
+            ),
+            RuntimeNamespaceMigrationError::InvalidImage(why) => {
+                write!(f, "invalid runtime namespace migration image: {why}")
+            }
+            RuntimeNamespaceMigrationError::Protocol(why) => {
+                write!(f, "unexpected runtime namespace migration outcome: {why}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RuntimeNamespaceMigrationError {}
+
+fn is_retryable_vsr_refusal(code: RefusalCode) -> bool {
+    matches!(
+        code,
+        RefusalCode::NotLeader
+            | RefusalCode::Overloaded
+            | RefusalCode::Stopped
+            | RefusalCode::ShuttingDown
+            | RefusalCode::NotCaughtUp
+    )
+}
+
+fn derive_migration_idem(nonce: u64, namespace_id: NamespaceId, step_tag: u64) -> IdemKey {
+    let mut buf = [0u8; 33];
+    buf[..8].copy_from_slice(&nonce.to_le_bytes());
+    buf[8..24].copy_from_slice(&namespace_id.to_be_bytes());
+    buf[24..32].copy_from_slice(&step_tag.to_le_bytes());
+    buf[32] = 1;
+    let lo = u128::from(hash64(&buf));
+    buf[32] = 2;
+    let hi = u128::from(hash64(&buf));
+    IdemKey((hi << 64) | lo)
+}
+
+fn submit_replicated_migration_cmd<A: NamespaceStateSlice>(
+    nodes: &[Handle<NamespaceMigrating<A>>],
+    routing_key: &[u8],
+    idem: IdemKey,
+    make_command: impl Fn() -> RuntimeMigrationCommand<A::Command>,
+    stage: &'static str,
+    timeout: Duration,
+) -> Result<(Position, RuntimeMigrationReply<A::Reply>), RuntimeNamespaceMigrationError> {
+    if nodes.is_empty() {
+        return Err(RuntimeNamespaceMigrationError::NoHandles);
+    }
+    let deadline = Instant::now() + timeout;
+    let mut at = 0usize;
+    loop {
+        let out = nodes[at]
+            .command_from(
+                Origin::key(routing_key.to_vec()),
+                Some(idem),
+                make_command(),
+            )
+            .wait();
+        match out {
+            Outcome::Accepted {
+                position, reply, ..
+            } => return Ok((position, reply)),
+            Outcome::Rejected(RuntimeMigrationRejection::Fence(error)) => {
+                return Err(RuntimeNamespaceMigrationError::Fence { stage, error });
+            }
+            Outcome::Rejected(RuntimeMigrationRejection::InvalidImage(why)) => {
+                return Err(RuntimeNamespaceMigrationError::InvalidImage(why));
+            }
+            Outcome::Rejected(RuntimeMigrationRejection::MovedOrFrozen(moved)) => {
+                return Err(RuntimeNamespaceMigrationError::Refused {
+                    stage,
+                    refusal: moved.to_refusal(),
+                });
+            }
+            Outcome::Rejected(RuntimeMigrationRejection::App(_)) => {
+                return Err(RuntimeNamespaceMigrationError::Protocol(
+                    "unexpected inner App rejection for migration control command",
+                ));
+            }
+            Outcome::Refused(refusal) if is_retryable_vsr_refusal(refusal.code) => {
+                if refusal.code == RefusalCode::NotLeader
+                    && let Some(leader) = refusal.leader
+                    && usize::from(leader) < nodes.len()
+                {
+                    at = usize::from(leader);
+                } else {
+                    at = (at + 1) % nodes.len();
+                }
+                if Instant::now() >= deadline {
+                    return Err(RuntimeNamespaceMigrationError::TimedOut {
+                        stage,
+                        last_refusal: Some(refusal),
+                    });
+                }
+            }
+            Outcome::Refused(refusal) => {
+                return Err(RuntimeNamespaceMigrationError::Refused { stage, refusal });
+            }
+            Outcome::Answer { .. } => {
+                return Err(RuntimeNamespaceMigrationError::Protocol(
+                    "unexpected Answer outcome for migration command",
+                ));
+            }
+            _ => {
+                return Err(RuntimeNamespaceMigrationError::Protocol(
+                    "unexpected Outcome variant for migration command",
+                ));
+            }
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Commits a replicated `FreezeNamespace` command across the VSR partition group in `nodes`.
+pub fn freeze_runtime_namespace<A: NamespaceStateSlice>(
+    nodes: &[Handle<NamespaceMigrating<A>>],
+    routing_key: &[u8],
+    namespace_id: NamespaceId,
+    target_hint: Option<String>,
+    idem: IdemKey,
+    timeout: Duration,
+) -> Result<(PartitionId, Lsn), RuntimeNamespaceMigrationError> {
+    let (pos, reply) = submit_replicated_migration_cmd(
+        nodes,
+        routing_key,
+        idem,
+        || RuntimeMigrationCommand::FreezeNamespace {
+            namespace_id,
+            target_hint: target_hint.clone(),
+        },
+        "freeze",
+        timeout,
+    )?;
+    match reply {
+        RuntimeMigrationReply::Frozen { freeze_lsn, .. } => Ok((pos.partition, freeze_lsn)),
+        _ => Err(RuntimeNamespaceMigrationError::Protocol(
+            "expected Frozen reply",
+        )),
+    }
+}
+
+/// Commits a replicated `UnfreezeNamespace` rollback command across the VSR partition group in `nodes`.
+pub fn unfreeze_runtime_namespace<A: NamespaceStateSlice>(
+    nodes: &[Handle<NamespaceMigrating<A>>],
+    routing_key: &[u8],
+    namespace_id: NamespaceId,
+    idem: IdemKey,
+    timeout: Duration,
+) -> Result<PartitionId, RuntimeNamespaceMigrationError> {
+    let (pos, reply) = submit_replicated_migration_cmd(
+        nodes,
+        routing_key,
+        idem,
+        || RuntimeMigrationCommand::UnfreezeNamespace { namespace_id },
+        "unfreeze",
+        timeout,
+    )?;
+    match reply {
+        RuntimeMigrationReply::Unfrozen { .. } => Ok(pos.partition),
+        _ => Err(RuntimeNamespaceMigrationError::Protocol(
+            "expected Unfrozen reply",
+        )),
+    }
+}
+
+/// Reads a linearizable [`RuntimeNamespaceImage`] at or after `(source_partition, min_lsn)`
+/// from a frozen VSR partition group in `nodes`.
+pub fn export_runtime_namespace<A: NamespaceStateSlice>(
+    nodes: &[Handle<NamespaceMigrating<A>>],
+    routing_key: &[u8],
+    namespace_id: NamespaceId,
+    source_partition: PartitionId,
+    min_lsn: Lsn,
+    timeout: Duration,
+) -> Result<RuntimeNamespaceImage, RuntimeNamespaceMigrationError> {
+    if nodes.is_empty() {
+        return Err(RuntimeNamespaceMigrationError::NoHandles);
+    }
+    let deadline = Instant::now() + timeout;
+    let mut at = 0usize;
+    let after = Position {
+        partition: source_partition,
+        lsn: min_lsn,
+    };
+    loop {
+        let out = nodes[at]
+            .query_after(
+                routing_key.to_vec(),
+                after,
+                RuntimeMigrationQuery::ExportNamespace { namespace_id },
+            )
+            .wait();
+        match out {
+            Outcome::Answer {
+                answer: RuntimeMigrationAnswer::Exported(image),
+                ..
+            } => return Ok(image),
+            Outcome::Answer {
+                answer: RuntimeMigrationAnswer::ExportRefused(error),
+                ..
+            } => {
+                return Err(RuntimeNamespaceMigrationError::Fence {
+                    stage: "export",
+                    error,
+                });
+            }
+            Outcome::Answer { .. } => {
+                return Err(RuntimeNamespaceMigrationError::Protocol(
+                    "expected Exported answer",
+                ));
+            }
+            Outcome::Refused(refusal)
+                if is_retryable_vsr_refusal(refusal.code)
+                    || refusal.code == RefusalCode::BadMessage =>
+            {
+                // Note: `query_after` returns `BadMessage` ("no such position") on a newly
+                // promoted primary whose engine is still catching up to `min_lsn`.
+                if refusal.code == RefusalCode::NotLeader
+                    && let Some(leader) = refusal.leader
+                    && usize::from(leader) < nodes.len()
+                {
+                    at = usize::from(leader);
+                } else {
+                    at = (at + 1) % nodes.len();
+                }
+                if Instant::now() >= deadline {
+                    return Err(RuntimeNamespaceMigrationError::TimedOut {
+                        stage: "export",
+                        last_refusal: Some(refusal),
+                    });
+                }
+            }
+            Outcome::Refused(refusal) => {
+                return Err(RuntimeNamespaceMigrationError::Refused {
+                    stage: "export",
+                    refusal,
+                });
+            }
+            Outcome::Accepted { .. } | Outcome::Rejected(_) => {
+                return Err(RuntimeNamespaceMigrationError::Protocol(
+                    "unexpected command outcome for export query",
+                ));
+            }
+            _ => {
+                return Err(RuntimeNamespaceMigrationError::Protocol(
+                    "unexpected Outcome variant for export query",
+                ));
+            }
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Commits a replicated `ImportNamespace` command installing `image` onto the target VSR group.
+pub fn import_runtime_namespace<A: NamespaceStateSlice>(
+    nodes: &[Handle<NamespaceMigrating<A>>],
+    routing_key: &[u8],
+    image: RuntimeNamespaceImage,
+    idem: IdemKey,
+    timeout: Duration,
+) -> Result<(PartitionId, Lsn), RuntimeNamespaceMigrationError> {
+    let (pos, reply) = submit_replicated_migration_cmd(
+        nodes,
+        routing_key,
+        idem,
+        || RuntimeMigrationCommand::ImportNamespace {
+            image: image.clone(),
+        },
+        "import",
+        timeout,
+    )?;
+    match reply {
+        RuntimeMigrationReply::Imported { import_lsn, .. } => Ok((pos.partition, import_lsn)),
+        _ => Err(RuntimeNamespaceMigrationError::Protocol(
+            "expected Imported reply",
+        )),
+    }
+}
+
+/// Commits a replicated `DropNamespace` command on the source VSR group after target import.
+pub fn drop_runtime_namespace<A: NamespaceStateSlice>(
+    nodes: &[Handle<NamespaceMigrating<A>>],
+    routing_key: &[u8],
+    namespace_id: NamespaceId,
+    target_hint: Option<String>,
+    idem: IdemKey,
+    timeout: Duration,
+) -> Result<(PartitionId, Lsn), RuntimeNamespaceMigrationError> {
+    let (pos, reply) = submit_replicated_migration_cmd(
+        nodes,
+        routing_key,
+        idem,
+        || RuntimeMigrationCommand::DropNamespace {
+            namespace_id,
+            target_hint: target_hint.clone(),
+        },
+        "drop",
+        timeout,
+    )?;
+    match reply {
+        RuntimeMigrationReply::Dropped { drop_lsn, .. } => Ok((pos.partition, drop_lsn)),
+        _ => Err(RuntimeNamespaceMigrationError::Protocol(
+            "expected Dropped reply",
+        )),
+    }
+}
+
+/// Executes a complete fault-tolerant per-[`NamespaceId`] live migration between two VSR
+/// [`Runtime`](crate::Runtime) partition groups (`FreezeNamespace` on source -> linearizable
+/// `ExportNamespace` -> `ImportNamespace` on target -> `DropNamespace` on source), using
+/// deterministic [`IdemKey`]s and retrying automatically across crashes, leader failovers, and
+/// message loss.
+pub fn migrate_runtime_namespace<A: NamespaceStateSlice>(
+    source_nodes: &[Handle<NamespaceMigrating<A>>],
+    target_nodes: &[Handle<NamespaceMigrating<A>>],
+    routing_key: &[u8],
+    namespace_id: NamespaceId,
+    target_hint: Option<String>,
+    migration_nonce: u64,
+    timeout: Duration,
+) -> Result<RuntimeNamespaceMigrationReport, RuntimeNamespaceMigrationError> {
+    let freeze_idem = derive_migration_idem(migration_nonce, namespace_id, 1);
+    let import_idem = derive_migration_idem(migration_nonce, namespace_id, 2);
+    let drop_idem = derive_migration_idem(migration_nonce, namespace_id, 3);
+
+    let (source_partition, freeze_lsn) = freeze_runtime_namespace(
+        source_nodes,
+        routing_key,
+        namespace_id,
+        target_hint.clone(),
+        freeze_idem,
+        timeout,
+    )?;
+
+    let image = export_runtime_namespace(
+        source_nodes,
+        routing_key,
+        namespace_id,
+        source_partition,
+        freeze_lsn,
+        timeout,
+    )?;
+    let export_lsn = image.cutover_lsn;
+    let table_rows = image.table_rows.len();
+    let timers = image.timers.len();
+
+    // Round-trip through the CRC-32C `ZRNSIMG1` wire envelope before crossing VSR groups.
+    let wire_bytes = image.encode();
+    let verified_image = RuntimeNamespaceImage::decode(&wire_bytes)
+        .map_err(|e| RuntimeNamespaceMigrationError::InvalidImage(e.to_string()))?;
+
+    let (target_partition, import_lsn) = import_runtime_namespace(
+        target_nodes,
+        routing_key,
+        verified_image,
+        import_idem,
+        timeout,
+    )?;
+
+    let (_drop_part, drop_lsn) = drop_runtime_namespace(
+        source_nodes,
+        routing_key,
+        namespace_id,
+        target_hint,
+        drop_idem,
+        timeout,
+    )?;
+
+    Ok(RuntimeNamespaceMigrationReport {
+        namespace_id,
+        source_partition,
+        freeze_lsn,
+        export_lsn,
+        target_partition,
+        import_lsn,
+        drop_lsn,
+        table_rows,
+        timers,
+    })
 }
 
 #[cfg(test)]
