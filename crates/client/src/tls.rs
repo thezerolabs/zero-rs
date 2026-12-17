@@ -209,7 +209,7 @@ impl TlsSessionCache {
                 return Ok(Arc::clone(existing));
             }
         }
-        let built = build_settings(roots, alpn, None, Some(self.clone()))?;
+        let built = build_settings(roots, alpn, None, Some(self.clone()), true)?;
         let mut guard = self.configs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, _, existing)) = guard.iter().find(|(r_fp, a, _)| *r_fp == fp && a == alpn) {
             return Ok(Arc::clone(existing));
@@ -290,7 +290,7 @@ fn classical_resume_provider() -> CryptoProvider {
 /// out before the handshake ends can be sent again by someone else, and a
 /// client's first bytes carry its credential (DX11403).
 pub(crate) fn settings(roots: RootCertStore, alpn: &[u8]) -> io::Result<Arc<Settings>> {
-    settings_with_cache(roots, alpn, TlsSessionCache::new())
+    build_settings(roots, alpn, None, Some(TlsSessionCache::new()), false)
 }
 
 /// Builds or reuses paired TLS settings backed by `cache`.
@@ -314,7 +314,7 @@ pub(crate) fn settings_as(
     identity: Option<Identity>,
 ) -> io::Result<Arc<Settings>> {
     let cache = identity.is_none().then(TlsSessionCache::new);
-    build_settings(roots, alpn, identity, cache)
+    build_settings(roots, alpn, identity, cache, false)
 }
 
 fn build_settings(
@@ -322,18 +322,21 @@ fn build_settings(
     alpn: &[u8],
     identity: Option<Identity>,
     cache: Option<TlsSessionCache>,
+    enable_fast_resume: bool,
 ) -> io::Result<Arc<Settings>> {
     let custom_default = CryptoProvider::get_default().cloned();
     let initial_provider = custom_default
         .clone()
         .unwrap_or_else(|| Arc::new(pq_provider()));
 
-    if let (false, None, None, Some(session_cache)) = (
-        roots.is_empty(),
-        identity.as_ref(),
-        custom_default.as_ref(),
-        &cache,
-    ) {
+    if enable_fast_resume
+        && let (false, None, None, Some(session_cache)) = (
+            roots.is_empty(),
+            identity.as_ref(),
+            custom_default.as_ref(),
+            &cache,
+        )
+    {
         let roots_arc = Arc::new(roots);
         let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> =
             rustls::client::WebPkiServerVerifier::builder_with_provider(

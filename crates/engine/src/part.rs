@@ -565,14 +565,14 @@ impl<A: App> Core<A> {
 
     /// Live entries held in the bounded hot RAM ring when backed by a
     /// [`crate::TtlIdempotencyStore`], or `None` when using the default
-    /// in-RAM [`IdemTable`].
+    /// in-RAM `IdemTable`.
     pub fn ttl_idem_ram_len(&self) -> Option<usize> {
         self.idem.ttl_ram_len()
     }
 
     /// Spilled idempotency records tracked in `zr-state` when backed by a
     /// [`crate::TtlIdempotencyStore`], or `None` when using the default
-    /// in-RAM [`IdemTable`].
+    /// in-RAM `IdemTable`.
     pub fn ttl_idem_spilled_count(&self) -> Option<u64> {
         self.idem.ttl_spilled_count()
     }

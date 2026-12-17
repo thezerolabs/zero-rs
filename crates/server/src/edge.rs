@@ -2290,12 +2290,79 @@ impl<A: App> Edge<A> {
         (conn_uring_tag(cur) == conn_tag).then_some(cur)
     }
 
-    fn disarm_uring_for_conn(&mut self, id: u64) {
+    fn disarm_uring_for_conn(&mut self, id: u64, discard: bool, queue_if_data: bool, now: Nanos) {
         if !self.uring_armed.remove(&id) {
             return;
         }
+        if discard {
+            if let Some(uring) = self.uring_recv.as_mut() {
+                let _ = uring.cancel_and_drain_conn(conn_uring_tag(id));
+            }
+            return;
+        }
+        let mut collected = Vec::new();
         if let Some(uring) = self.uring_recv.as_mut() {
-            let _ = uring.cancel_and_drain_conn(conn_uring_tag(id));
+            let _ = uring.cancel_and_collect_conn(conn_uring_tag(id), &mut collected);
+        }
+        for ev in collected {
+            match ev {
+                zr_io::uring_buf_ring::RecvCompletion::Data { lease, .. } => {
+                    self.uring_leases_total += 1;
+                    if let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) {
+                        let data = lease.as_slice();
+                        #[cfg(feature = "latency-breakdown")]
+                        if !data.is_empty() {
+                            self.last_read_at.insert(id, stamp_now());
+                        }
+                        conn.feed_uring_data(data, now, &mut self.pool);
+                        if queue_if_data && !conn.queued {
+                            conn.queued = true;
+                            self.ready.push_back(id);
+                        }
+                    }
+                    drop(lease);
+                }
+                zr_io::uring_buf_ring::RecvCompletion::Eof { .. } => {
+                    if let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) {
+                        conn.feed_uring_eof();
+                        if queue_if_data && !conn.queued {
+                            conn.queued = true;
+                            self.ready.push_back(id);
+                        }
+                    }
+                }
+                zr_io::uring_buf_ring::RecvCompletion::NoBuffers { .. } => {}
+                zr_io::uring_buf_ring::RecvCompletion::Error { error, .. } => {
+                    if !zr_io::uring_buf_ring::is_uring_canceled_error(&error) {
+                        if zr_io::ktls::is_ktls_control_record_error(&error)
+                            && self
+                                .conns
+                                .get(id)
+                                .is_some_and(|e| matches!(e, Entry::Tcp(c) if c.link.is_ktls()))
+                        {
+                            if let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) {
+                                let _ = conn.drain_ktls_control(&mut self.buf, &mut self.pool, now);
+                                if queue_if_data && !conn.queued {
+                                    conn.queued = true;
+                                    self.ready.push_back(id);
+                                }
+                            }
+                        } else if let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) {
+                            conn.feed_uring_error(&error.to_string(), &mut self.pool);
+                            if queue_if_data && !conn.queued {
+                                conn.queued = true;
+                                self.ready.push_back(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(uring) = self.uring_recv.as_mut()
+            && let Ok(rep) = uring.replenish()
+            && rep > 0
+        {
+            self.uring_replenishes_total += rep as u64;
         }
         if let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) {
             let _ = self.poll.registry().reregister(
@@ -2311,6 +2378,11 @@ impl<A: App> Edge<A> {
         if self.resident_partition.is_some() {
             return;
         }
+        let async_slack = if self.uring_recv.is_some() {
+            self.shared.uring_buf_ring.total_bytes().unwrap_or(0)
+        } else {
+            0
+        };
         let mut upgraded_with_buffered = false;
         let mut should_disarm = false;
         let mut can_arm = false;
@@ -2323,6 +2395,9 @@ impl<A: App> Edge<A> {
             if self.shared.use_ktls() && !conn.link.is_ktls() {
                 let pooled = self.pool.is_enabled() && !attachable_native;
                 if conn.try_upgrade_ktls(self.shared.config.link, pooled, &mut self.pool) {
+                    if async_slack > 0 {
+                        conn.link.set_async_recv_slack(async_slack);
+                    }
                     self.ktls_conns.insert(id);
                     self.ktls_offloaded_total += 1;
                     if conn.link.buffered() > 0 {
@@ -2341,7 +2416,11 @@ impl<A: App> Edge<A> {
                 if paused_or_closing {
                     should_disarm = true;
                 }
-            } else if self.uring_recv.is_some() && !paused_or_closing {
+            } else if self.uring_recv.is_some()
+                && !paused_or_closing
+                && !conn.readable
+                && !conn.queued
+            {
                 let tls_ready = conn.link.info().transport != Transport::Tls
                     || conn.link.is_ktls()
                     || !self.shared.use_ktls();
@@ -2355,7 +2434,7 @@ impl<A: App> Edge<A> {
             }
         }
         if should_disarm {
-            self.disarm_uring_for_conn(id);
+            self.disarm_uring_for_conn(id, false, true, now);
             return;
         }
         if can_arm {
@@ -2430,6 +2509,14 @@ impl<A: App> Edge<A> {
                             }
                             conn.feed_uring_data(data, now, &mut self.pool);
                             report.bytes_read = report.bytes_read.saturating_add(n);
+                            if more
+                                && (conn.link.read_paused()
+                                    || conn.closing
+                                    || conn.read_eof()
+                                    || conn.link.wants_shutdown())
+                            {
+                                rearm.push(id);
+                            }
                             if !conn.queued {
                                 conn.queued = true;
                                 self.ready.push_back(id);
@@ -2501,6 +2588,11 @@ impl<A: App> Edge<A> {
                 }
             }
         }
+        for &id in &rearm {
+            if self.uring_armed.contains(&id) {
+                self.maybe_offload_and_arm(id, now);
+            }
+        }
         if let Some(uring) = self.uring_recv.as_mut() {
             if let Ok(rep) = uring.replenish()
                 && rep > 0
@@ -2512,7 +2604,9 @@ impl<A: App> Edge<A> {
             }
         }
         for id in rearm.drain(..) {
-            self.maybe_offload_and_arm(id, now);
+            if !self.uring_armed.contains(&id) {
+                self.maybe_offload_and_arm(id, now);
+            }
         }
         self.uring_events = events;
         self.uring_rearm = rearm;
@@ -2761,7 +2855,7 @@ impl<A: App> Edge<A> {
         // stay unpooled so no edge BlockPool block can cross threads.
         let pooled = self.pool.is_enabled()
             && !(self.shared.config.attach_to_partitions && protocol == Protocol::Native);
-        let link: Box<dyn ByteLink + Send> = if tls {
+        let mut link: Box<dyn ByteLink + Send> = if tls {
             let config = self.shared.tls[i].clone()?;
             Box::new(TlsLink::with_limits(config, info, limits).ok()?)
         } else if pooled {
@@ -2769,6 +2863,9 @@ impl<A: App> Edge<A> {
         } else {
             Box::new(TcpLink::with_limits(info, limits))
         };
+        if self.uring_recv.is_some() {
+            link.set_async_recv_slack(self.shared.uring_buf_ring.total_bytes().unwrap_or(0));
+        }
         let mut label = None;
         let phase = match protocol {
             Protocol::Http => Phase::Sniff(Vec::new()),
@@ -4291,7 +4388,7 @@ impl<A: App> Edge<A> {
         if !matches!(self.conns.get(id), Some(Entry::Tcp(_))) {
             return;
         }
-        self.disarm_uring_for_conn(id);
+        self.disarm_uring_for_conn(id, false, false, now);
         self.ktls_conns.remove(&id);
         let Some(Entry::Tcp(mut conn)) = self.conns.remove(id) else {
             return;
@@ -4681,11 +4778,11 @@ impl<A: App> Edge<A> {
         }
     }
 
-    fn drop_conn(&mut self, id: u64, _now: Nanos) {
+    fn drop_conn(&mut self, id: u64, now: Nanos) {
         if !matches!(self.conns.get(id), Some(Entry::Tcp(_))) {
             return;
         }
-        self.disarm_uring_for_conn(id);
+        self.disarm_uring_for_conn(id, true, false, now);
         self.ktls_conns.remove(&id);
         let Some(Entry::Tcp(mut conn)) = self.conns.remove(id) else {
             return;

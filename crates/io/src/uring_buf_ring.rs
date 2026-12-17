@@ -173,7 +173,21 @@ impl MultishotRecvSupport {
 ///
 /// On non-Linux targets, this returns [`MultishotRecvSupport::Unsupported`].
 pub fn probe_multishot_recv_support() -> MultishotRecvSupport {
-    probe_multishot_recv_os()
+    static PROBE: std::sync::OnceLock<MultishotRecvSupport> = std::sync::OnceLock::new();
+    PROBE
+        .get_or_init(|| {
+            // Run the ephemeral io_uring probe on a short-lived helper thread
+            // so Linux `io_ring_exit_work` teardown (`TWA_SIGNAL` /
+            // `TIF_NOTIFY_SIGNAL`) never interrupts blocking socket syscalls
+            // with `EINTR` on the calling thread.
+            std::thread::Builder::new()
+                .name("zr-uring-probe".into())
+                .spawn(probe_multishot_recv_os)
+                .ok()
+                .and_then(|h| h.join().ok())
+                .unwrap_or_else(probe_multishot_recv_os)
+        })
+        .clone()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -303,8 +317,14 @@ fn probe_multishot_recv_os() -> MultishotRecvSupport {
         };
     }
 
-    match ring.completion().next() {
+    let first_cqe = ring.completion().next();
+    match first_cqe {
         Some(cqe) if cqe.result() == 1 && cqueue::buffer_select(cqe.flags()) == Some(0) => {
+            if cqueue::more(cqe.flags()) {
+                let _ = ring.submit_and_wait(1);
+                let mut cq = ring.completion();
+                while cq.next().is_some() {}
+            }
             MultishotRecvSupport::Supported
         }
         Some(cqe) if cqe.result() == -libc::EINVAL => MultishotRecvSupport::Unsupported {
@@ -1131,6 +1151,99 @@ impl UringRecvRing {
     /// Cancels and drains an armed multishot receive (unsupported on non-Linux).
     #[cfg(not(target_os = "linux"))]
     pub fn cancel_and_drain_conn(&mut self, _conn_tag: u64) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "io_uring provided-buffer multishot receive requires Linux",
+        ))
+    }
+
+    /// Cancels an armed multishot receive for `conn_tag` on a live connection
+    /// and waits (up to 1s) until its final (`!more`) completion has been
+    /// reaped, appending any non-cancelled completions for `conn_tag` to `out`
+    /// so no already-received socket bytes are lost across a disarm.
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    pub fn cancel_and_collect_conn(
+        &mut self,
+        conn_tag: u64,
+        out: &mut Vec<RecvCompletion>,
+    ) -> io::Result<()> {
+        if conn_tag & INTERNAL_TAG_BIT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "conn_tag must not set INTERNAL_TAG_BIT",
+            ));
+        }
+        let collect_matching = |pending: &mut VecDeque<RecvCompletion>,
+                                dst: &mut Vec<RecvCompletion>|
+         -> bool {
+            let mut saw_end = false;
+            let mut kept = VecDeque::with_capacity(pending.len());
+            while let Some(ev) = pending.pop_front() {
+                let (tag, more) = match &ev {
+                    RecvCompletion::Data { conn_tag, more, .. }
+                    | RecvCompletion::Eof { conn_tag, more }
+                    | RecvCompletion::NoBuffers { conn_tag, more }
+                    | RecvCompletion::Error { conn_tag, more, .. } => (*conn_tag, *more),
+                };
+                if tag == conn_tag {
+                    if !more {
+                        saw_end = true;
+                    }
+                    if matches!(&ev, RecvCompletion::Error { error, .. } if is_uring_canceled_error(error))
+                    {
+                        drop(ev);
+                    } else {
+                        dst.push(ev);
+                    }
+                } else {
+                    kept.push_back(ev);
+                }
+            }
+            *pending = kept;
+            saw_end
+        };
+
+        self.reap_cqes();
+        if collect_matching(&mut self.pending_events, out) || self.armed == 0 {
+            return Ok(());
+        }
+        self.cancel_recv(conn_tag)?;
+        let deadline = Instant::now() + DRAIN_BOUND;
+        loop {
+            self.reap_cqes();
+            if collect_matching(&mut self.pending_events, out) || self.armed == 0 {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out waiting for cancelled multishot receive completion",
+                ));
+            }
+            let tick = types::Timespec::from((deadline - now).min(DRAIN_TICK));
+            let args = types::SubmitArgs::new().timespec(&tick);
+            match self.ring.submitter().submit_with_args(1, &args) {
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::ETIME | libc::EINTR | libc::EAGAIN | libc::EBUSY)
+                    ) => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Cancels and collects an armed multishot receive (unsupported on non-Linux).
+    #[cfg(not(target_os = "linux"))]
+    #[doc(hidden)]
+    pub fn cancel_and_collect_conn(
+        &mut self,
+        _conn_tag: u64,
+        _out: &mut Vec<RecvCompletion>,
+    ) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "io_uring provided-buffer multishot receive requires Linux",
