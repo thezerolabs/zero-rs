@@ -3060,3 +3060,1242 @@ fn seeded_vsr_fence_and_namespace_migration_under_network_and_disk_faults() {
         }
     }
 }
+
+mod runtime_vsr_migration {
+    use std::collections::{BTreeMap, VecDeque};
+    use std::io;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex, MutexGuard};
+    use std::time::{Duration, Instant};
+
+    use bytes::Bytes;
+    use zr_base::{Entropy, NamespaceId, SimRng};
+    use zr_cluster::NamespaceLifecycleState;
+    use zr_core::{
+        App, ApplyCtx, CodecCtx, CodecError, DecideCtx, DecodeOutcome, IdemKey, Lsn, PartitionId,
+        QueryCtx, RefusalCode, RoutingSeed, SnapshotCtx, TableId, TableSpec, Timer, TimerPlan,
+        Timestamp,
+    };
+    use zr_io::{Faults, SimClock, SimDisk};
+    use zr_runtime::{
+        DirStorage, GroupConfig, Handle, Inbound, NamespaceMigrating, NamespaceStateSlice, Origin,
+        Outcome, PeerLinks, ReplicaConfig, Runtime, RuntimeConfig, RuntimeMigrationAnswer,
+        RuntimeMigrationCommand, RuntimeMigrationQuery, RuntimeMigrationRejection,
+        RuntimeMigrationReply, drop_runtime_namespace, export_runtime_namespace,
+        freeze_runtime_namespace, import_runtime_namespace, migrate_runtime_namespace,
+        unfreeze_runtime_namespace,
+    };
+
+    const VSR_TABLE: TableId = TableId(1);
+    const MS: u64 = 1_000_000;
+    const PATIENCE: Duration = Duration::from_secs(20);
+
+    fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+        m.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn parse_ns_and_account(key: &[u8]) -> (NamespaceId, String) {
+        let text = std::str::from_utf8(key).unwrap_or("ns0000/default");
+        if let Some(rest) = text.strip_prefix("ns")
+            && let Some((digits, acct)) = rest.split_once('/')
+            && let Ok(n) = digits.parse::<u128>()
+            && n > 0
+        {
+            return (NamespaceId::new(n), acct.to_owned());
+        }
+        (NamespaceId::new(u128::MAX), text.to_owned())
+    }
+
+    fn table_prefix_for_ns(ns: NamespaceId) -> Vec<u8> {
+        let mut p = Vec::with_capacity(19);
+        p.extend_from_slice(b"ns:");
+        p.extend_from_slice(&ns.to_be_bytes());
+        p
+    }
+
+    fn table_key_for(ns: NamespaceId, acct: &str) -> Vec<u8> {
+        let mut k = table_prefix_for_ns(ns);
+        k.extend_from_slice(acct.as_bytes());
+        k
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum TenantCmd {
+        Deposit(u64),
+        ScheduleBonus {
+            timer_id: u64,
+            delay_ns: u64,
+            amount: u64,
+        },
+        ApplyTimerBonus(u64),
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum TenantQuery {
+        Balance,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum TenantFact {
+        Deposited(u64),
+        BonusScheduled {
+            timer_id: u64,
+            delay_ns: u64,
+            amount: u64,
+        },
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    struct TenantState {
+        by_ns: BTreeMap<NamespaceId, BTreeMap<String, u64>>,
+    }
+
+    #[derive(Clone, Debug)]
+    struct VsrTenantApp {
+        tables: Vec<TableSpec>,
+    }
+
+    impl VsrTenantApp {
+        fn new() -> Self {
+            Self {
+                tables: vec![TableSpec::records(VSR_TABLE, "ns_balances").filter_bits(10)],
+            }
+        }
+    }
+
+    impl App for VsrTenantApp {
+        type Command = TenantCmd;
+        type Query = TenantQuery;
+        type Fact = TenantFact;
+        type Reply = u64;
+        type Answer = (u64, Option<u64>);
+        type Rejection = String;
+        type State = TenantState;
+
+        fn init(&self, _partition: PartitionId) -> Self::State {
+            TenantState::default()
+        }
+
+        fn tables(&self) -> &[TableSpec] {
+            &self.tables
+        }
+
+        fn decide(
+            &self,
+            state: &Self::State,
+            command: &Self::Command,
+            ctx: &DecideCtx<'_>,
+            facts: &mut Vec<Self::Fact>,
+        ) -> Result<Self::Reply, Self::Rejection> {
+            let (ns, acct) = parse_ns_and_account(ctx.key);
+            let cur = state
+                .by_ns
+                .get(&ns)
+                .and_then(|m| m.get(&acct))
+                .copied()
+                .unwrap_or(0);
+            match *command {
+                TenantCmd::Deposit(amount) | TenantCmd::ApplyTimerBonus(amount) => {
+                    facts.push(TenantFact::Deposited(amount));
+                    Ok(cur + amount)
+                }
+                TenantCmd::ScheduleBonus {
+                    timer_id,
+                    delay_ns,
+                    amount,
+                } => {
+                    facts.push(TenantFact::BonusScheduled {
+                        timer_id,
+                        delay_ns,
+                        amount,
+                    });
+                    Ok(cur)
+                }
+            }
+        }
+
+        fn apply(&self, state: &mut Self::State, fact: &Self::Fact, ctx: &mut ApplyCtx<'_>) {
+            let (ns, acct) = parse_ns_and_account(ctx.key);
+            match *fact {
+                TenantFact::Deposited(amount) => {
+                    let entry = state
+                        .by_ns
+                        .entry(ns)
+                        .or_default()
+                        .entry(acct.clone())
+                        .or_insert(0);
+                    *entry += amount;
+                    let tkey = table_key_for(ns, &acct);
+                    ctx.store.put(VSR_TABLE, &tkey, &entry.to_be_bytes());
+                }
+                TenantFact::BonusScheduled {
+                    timer_id,
+                    delay_ns,
+                    amount,
+                } => {
+                    let due = Timestamp(ctx.at.0.saturating_add(delay_ns));
+                    ctx.timers.set(Timer::new(
+                        timer_id,
+                        due,
+                        ctx.key.to_vec(),
+                        amount.to_le_bytes().to_vec(),
+                    ));
+                }
+            }
+        }
+
+        fn apply_timers(&self, fact: &Self::Fact, key: &[u8], timers: &mut TimerPlan) {
+            if let TenantFact::BonusScheduled { timer_id, .. } = *fact {
+                timers.set(timer_id, key.len(), 8);
+            }
+        }
+
+        fn on_timer(&self, _state: &Self::State, timer: &Timer) -> Option<Self::Command> {
+            if timer.payload.len() == 8 {
+                let amount = u64::from_le_bytes(timer.payload[..8].try_into().ok()?);
+                Some(TenantCmd::ApplyTimerBonus(amount))
+            } else {
+                None
+            }
+        }
+
+        fn query(
+            &self,
+            state: &Self::State,
+            _query: &Self::Query,
+            ctx: &QueryCtx<'_>,
+        ) -> Self::Answer {
+            let (ns, acct) = parse_ns_and_account(ctx.key);
+            let mem_bal = state
+                .by_ns
+                .get(&ns)
+                .and_then(|m| m.get(&acct))
+                .copied()
+                .unwrap_or(0);
+            let tkey = table_key_for(ns, &acct);
+            let table_bal = match ctx.store.get(VSR_TABLE, &tkey) {
+                Ok(Some(raw)) if raw.len() == 8 => {
+                    Some(u64::from_be_bytes(raw.try_into().unwrap()))
+                }
+                Ok(_) => None,
+                Err(_not_loaded) => None,
+            };
+            (mem_bal, table_bal)
+        }
+
+        fn prefetch_query(&self, _query: &Self::Query, key: &[u8], reads: &mut zr_core::ReadSet) {
+            let (ns, acct) = parse_ns_and_account(key);
+            reads.key(VSR_TABLE, &table_key_for(ns, &acct));
+        }
+
+        fn encode_fact(&self, fact: &Self::Fact, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+            match *fact {
+                TenantFact::Deposited(amount) => {
+                    out.push(1);
+                    out.extend_from_slice(&amount.to_le_bytes());
+                }
+                TenantFact::BonusScheduled {
+                    timer_id,
+                    delay_ns,
+                    amount,
+                } => {
+                    out.push(2);
+                    out.extend_from_slice(&timer_id.to_le_bytes());
+                    out.extend_from_slice(&delay_ns.to_le_bytes());
+                    out.extend_from_slice(&amount.to_le_bytes());
+                }
+            }
+        }
+
+        fn decode_fact(
+            &self,
+            bytes: &[u8],
+            _ctx: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<Self::Fact>, CodecError> {
+            match bytes.first().copied() {
+                Some(1) if bytes.len() == 9 => {
+                    let amount = u64::from_le_bytes(bytes[1..9].try_into().unwrap());
+                    Ok(DecodeOutcome::Value(TenantFact::Deposited(amount)))
+                }
+                Some(2) if bytes.len() == 25 => {
+                    let timer_id = u64::from_le_bytes(bytes[1..9].try_into().unwrap());
+                    let delay_ns = u64::from_le_bytes(bytes[9..17].try_into().unwrap());
+                    let amount = u64::from_le_bytes(bytes[17..25].try_into().unwrap());
+                    Ok(DecodeOutcome::Value(TenantFact::BonusScheduled {
+                        timer_id,
+                        delay_ns,
+                        amount,
+                    }))
+                }
+                _ => Err(CodecError::new("corrupt TenantFact")),
+            }
+        }
+
+        fn encode_reply(&self, reply: &Self::Reply, _ctx: &CodecCtx<'_>, out: &mut Vec<u8>) {
+            out.extend_from_slice(&reply.to_le_bytes());
+        }
+
+        fn decode_reply(
+            &self,
+            bytes: &[u8],
+            _ctx: &CodecCtx<'_>,
+        ) -> Result<DecodeOutcome<Self::Reply>, CodecError> {
+            if bytes.len() != 8 {
+                return Err(CodecError::new("corrupt TenantReply"));
+            }
+            Ok(DecodeOutcome::Value(u64::from_le_bytes(
+                bytes.try_into().unwrap(),
+            )))
+        }
+
+        fn snapshot(&self, state: &Self::State, _ctx: SnapshotCtx, out: &mut Vec<u8>) -> bool {
+            out.clear();
+            out.extend_from_slice(&(state.by_ns.len() as u32).to_le_bytes());
+            for (ns, accounts) in &state.by_ns {
+                out.extend_from_slice(&ns.to_be_bytes());
+                out.extend_from_slice(&(accounts.len() as u32).to_le_bytes());
+                for (acct, bal) in accounts {
+                    out.extend_from_slice(&(acct.len() as u32).to_le_bytes());
+                    out.extend_from_slice(acct.as_bytes());
+                    out.extend_from_slice(&bal.to_le_bytes());
+                }
+            }
+            true
+        }
+
+        fn restore(&self, bytes: &[u8], _ctx: SnapshotCtx) -> Result<Self::State, CodecError> {
+            if bytes.len() < 4 {
+                return Err(CodecError::new("truncated TenantState snapshot"));
+            }
+            let ns_count = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+            let mut off = 4usize;
+            let mut by_ns = BTreeMap::new();
+            for _ in 0..ns_count {
+                if off + 20 > bytes.len() {
+                    return Err(CodecError::new("truncated ns header"));
+                }
+                let ns = NamespaceId::from_slice(&bytes[off..off + 16])
+                    .ok_or_else(|| CodecError::new("invalid ns"))?;
+                off += 16;
+                let acct_count =
+                    u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+                off += 4;
+                let mut map = BTreeMap::new();
+                for _ in 0..acct_count {
+                    if off + 4 > bytes.len() {
+                        return Err(CodecError::new("truncated acct len"));
+                    }
+                    let alen = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+                    off += 4;
+                    if off + alen + 8 > bytes.len() {
+                        return Err(CodecError::new("truncated acct entry"));
+                    }
+                    let acct = std::str::from_utf8(&bytes[off..off + alen])
+                        .map_err(|_| CodecError::new("invalid utf8 acct"))?
+                        .to_owned();
+                    off += alen;
+                    let bal = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+                    off += 8;
+                    map.insert(acct, bal);
+                }
+                by_ns.insert(ns, map);
+            }
+            if off != bytes.len() {
+                return Err(CodecError::new("trailing TenantState snapshot bytes"));
+            }
+            Ok(TenantState { by_ns })
+        }
+    }
+
+    impl NamespaceStateSlice for VsrTenantApp {
+        fn namespace_for_key(&self, key: &[u8], _tenant: &[u8]) -> NamespaceId {
+            parse_ns_and_account(key).0
+        }
+
+        fn export_namespace_state(
+            &self,
+            state: &Self::State,
+            namespace_id: NamespaceId,
+            out: &mut Vec<u8>,
+        ) {
+            out.clear();
+            let Some(accounts) = state.by_ns.get(&namespace_id) else {
+                out.extend_from_slice(&0u32.to_le_bytes());
+                return;
+            };
+            out.extend_from_slice(&(accounts.len() as u32).to_le_bytes());
+            for (acct, bal) in accounts {
+                out.extend_from_slice(&(acct.len() as u32).to_le_bytes());
+                out.extend_from_slice(acct.as_bytes());
+                out.extend_from_slice(&bal.to_le_bytes());
+            }
+        }
+
+        fn validate_namespace_state(
+            &self,
+            _namespace_id: NamespaceId,
+            bytes: &[u8],
+        ) -> Result<(), CodecError> {
+            let _ = decode_ns_accounts(bytes)?;
+            Ok(())
+        }
+
+        fn import_namespace_state(
+            &self,
+            state: &mut Self::State,
+            namespace_id: NamespaceId,
+            bytes: &[u8],
+        ) -> Result<(), CodecError> {
+            let map = decode_ns_accounts(bytes)?;
+            if map.is_empty() {
+                state.by_ns.remove(&namespace_id);
+            } else {
+                state.by_ns.insert(namespace_id, map);
+            }
+            Ok(())
+        }
+
+        fn drop_namespace_state(&self, state: &mut Self::State, namespace_id: NamespaceId) {
+            state.by_ns.remove(&namespace_id);
+        }
+
+        fn namespace_table_prefixes(&self, namespace_id: NamespaceId) -> Vec<(TableId, Vec<u8>)> {
+            vec![(VSR_TABLE, table_prefix_for_ns(namespace_id))]
+        }
+    }
+
+    fn decode_ns_accounts(bytes: &[u8]) -> Result<BTreeMap<String, u64>, CodecError> {
+        if bytes.len() < 4 {
+            return Err(CodecError::new("truncated namespace slice"));
+        }
+        let count = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+        let mut off = 4usize;
+        let mut out = BTreeMap::new();
+        for _ in 0..count {
+            if off + 4 > bytes.len() {
+                return Err(CodecError::new("truncated account len"));
+            }
+            let len = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+            off += 4;
+            if off + len + 8 > bytes.len() {
+                return Err(CodecError::new("truncated account entry"));
+            }
+            let acct = std::str::from_utf8(&bytes[off..off + len])
+                .map_err(|_| CodecError::new("invalid utf8 account"))?
+                .to_owned();
+            off += len;
+            let bal = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+            off += 8;
+            out.insert(acct, bal);
+        }
+        if off != bytes.len() {
+            return Err(CodecError::new("trailing bytes in namespace slice"));
+        }
+        Ok(out)
+    }
+
+    enum PeerSlot {
+        Waiting(VecDeque<(u16, Bytes)>),
+        Running(Arc<dyn Inbound>),
+        Stopped,
+    }
+
+    struct LossyNet {
+        nodes: Mutex<Vec<PeerSlot>>,
+        cut: Mutex<Vec<bool>>,
+        rng: Mutex<SimRng>,
+        drop_pct: AtomicU32,
+        dropped_packets: AtomicU32,
+    }
+
+    impl LossyNet {
+        fn new(n: usize, seed: u64, drop_pct: u32) -> Arc<Self> {
+            Arc::new(Self {
+                nodes: Mutex::new((0..n).map(|_| PeerSlot::Waiting(VecDeque::new())).collect()),
+                cut: Mutex::new(vec![false; n]),
+                rng: Mutex::new(SimRng::new(seed)),
+                drop_pct: AtomicU32::new(drop_pct),
+                dropped_packets: AtomicU32::new(0),
+            })
+        }
+
+        fn links(self: &Arc<Self>, me: u16) -> Arc<dyn PeerLinks> {
+            Arc::new(LossyLinks {
+                me,
+                net: Arc::clone(self),
+            })
+        }
+
+        fn set_drop_pct(&self, pct: u32) {
+            self.drop_pct.store(pct, Ordering::SeqCst);
+        }
+
+        fn dropped_count(&self) -> u32 {
+            self.dropped_packets.load(Ordering::SeqCst)
+        }
+
+        fn cut(&self, node: usize, isolated: bool) {
+            lock(&self.cut)[node] = isolated;
+        }
+
+        fn prepare_restart(&self, node: usize) {
+            lock(&self.nodes)[node] = PeerSlot::Waiting(VecDeque::new());
+            lock(&self.cut)[node] = false;
+        }
+    }
+
+    struct LossyLinks {
+        me: u16,
+        net: Arc<LossyNet>,
+    }
+
+    impl PeerLinks for LossyLinks {
+        fn start(&self, inbound: Arc<dyn Inbound>) -> io::Result<()> {
+            let waiting = {
+                let mut nodes = lock(&self.net.nodes);
+                let slot = &mut nodes[usize::from(self.me)];
+                match std::mem::replace(slot, PeerSlot::Running(inbound.clone())) {
+                    PeerSlot::Waiting(waiting) => waiting,
+                    PeerSlot::Stopped => VecDeque::new(),
+                    PeerSlot::Running(_) => return Err(io::Error::other("started twice")),
+                }
+            };
+            for (version, msg) in waiting {
+                inbound.deliver(version, msg);
+            }
+            Ok(())
+        }
+
+        fn cluster(&self, _cluster_id: u64) -> Result<(), u64> {
+            Ok(())
+        }
+
+        fn send(&self, to: u16, version: u16, message: Bytes) -> bool {
+            {
+                let cut = lock(&self.net.cut);
+                if cut[usize::from(self.me)] || cut.get(usize::from(to)).is_none_or(|&c| c) {
+                    return false;
+                }
+            }
+            let pct = self.net.drop_pct.load(Ordering::Relaxed);
+            if pct > 0 {
+                let roll = lock(&self.net.rng).next_u64().unwrap() % 100;
+                if roll < u64::from(pct) {
+                    self.net.dropped_packets.fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
+            }
+            let inbound = {
+                let mut nodes = lock(&self.net.nodes);
+                match nodes.get_mut(usize::from(to)) {
+                    Some(PeerSlot::Running(inbound)) => inbound.clone(),
+                    Some(PeerSlot::Waiting(waiting)) if waiting.len() < 4096 => {
+                        waiting.push_back((version, message));
+                        return true;
+                    }
+                    _ => return false,
+                }
+            };
+            inbound.deliver(version, message);
+            true
+        }
+
+        fn stop(&self) {
+            lock(&self.net.nodes)[usize::from(self.me)] = PeerSlot::Stopped;
+        }
+    }
+
+    fn tune_fast_vsr(c: &mut ReplicaConfig) {
+        c.heartbeat = 20 * MS;
+        c.election_timeout = 180 * MS;
+        c.request_timeout = 15 * MS;
+    }
+
+    type MigratingTenantApp = NamespaceMigrating<VsrTenantApp>;
+
+    struct VsrClusterRig {
+        cluster_id: u64,
+        seed: RoutingSeed,
+        net: Arc<LossyNet>,
+        disks: Vec<SimDisk>,
+        nodes: Vec<Option<Runtime<MigratingTenantApp>>>,
+    }
+
+    impl VsrClusterRig {
+        fn start(
+            cluster_id: u64,
+            seed_base: u64,
+            routing_seed: RoutingSeed,
+            drop_pct: u32,
+        ) -> Self {
+            let net = LossyNet::new(3, seed_base ^ 0x9E37_79B9, drop_pct);
+            let mut disks = Vec::with_capacity(3);
+            let mut nodes = Vec::with_capacity(3);
+            for me in 0..3u16 {
+                let disk = SimDisk::new(seed_base + u64::from(me), SimClock::new(0));
+                disk.set_faults(Faults {
+                    latency: (0, 0),
+                    ..Faults::default()
+                });
+                let rt = Self::boot_replica(cluster_id, me, routing_seed, true, &disk, &net);
+                disks.push(disk);
+                nodes.push(Some(rt));
+            }
+            Self {
+                cluster_id,
+                seed: routing_seed,
+                net,
+                disks,
+                nodes,
+            }
+        }
+
+        fn boot_replica(
+            cluster_id: u64,
+            me: u16,
+            routing_seed: RoutingSeed,
+            new_group: bool,
+            disk: &SimDisk,
+            net: &Arc<LossyNet>,
+        ) -> Runtime<MigratingTenantApp> {
+            let mut gcfg = GroupConfig::new(cluster_id, me, 3, routing_seed);
+            gcfg.new_group = new_group;
+            gcfg.tune = tune_fast_vsr;
+            Runtime::builder(NamespaceMigrating::new(VsrTenantApp::new()))
+                .partitions(1)
+                .configure(|c: &mut RuntimeConfig| {
+                    c.snapshot_every = 8;
+                })
+                .storage(DirStorage::new(disk.dir("node")))
+                .group(gcfg, net.links(me))
+                .start()
+                .expect("start VSR replica runtime")
+        }
+
+        fn handles(&self) -> Vec<Handle<MigratingTenantApp>> {
+            self.nodes
+                .iter()
+                .filter_map(|n| n.as_ref().map(Runtime::handle))
+                .collect()
+        }
+
+        fn crash_node(&mut self, idx: usize) {
+            self.net.cut(idx, true);
+            self.disks[idx].set_faults(Faults {
+                write_fail: (1, 1),
+                sync_fail: (1, 1),
+                latency: (0, 0),
+                ..Faults::default()
+            });
+            if let Some(rt) = self.nodes[idx].take() {
+                rt.shutdown();
+            }
+            self.disks[idx].crash();
+        }
+
+        fn restart_node(&mut self, idx: usize) {
+            assert!(self.nodes[idx].is_none(), "node {idx} still running");
+            self.disks[idx].set_faults(Faults {
+                latency: (0, 0),
+                ..Faults::default()
+            });
+            self.net.prepare_restart(idx);
+            let rt = Self::boot_replica(
+                self.cluster_id,
+                idx as u16,
+                self.seed,
+                false,
+                &self.disks[idx],
+                &self.net,
+            );
+            self.nodes[idx] = Some(rt);
+        }
+
+        fn primary_index(&self) -> Option<usize> {
+            for (idx, node) in self.nodes.iter().enumerate() {
+                let Some(rt) = node else { continue };
+                match rt
+                    .handle()
+                    .query(
+                        b"ns0000/probe".to_vec(),
+                        RuntimeMigrationQuery::NamespaceStatus {
+                            namespace_id: NamespaceId::new(1),
+                        },
+                    )
+                    .wait()
+                {
+                    Outcome::Answer { .. } => return Some(idx),
+                    Outcome::Refused(refusal)
+                        if refusal.code == RefusalCode::NotLeader
+                            && let Some(leader) = refusal.leader =>
+                    {
+                        let leader_idx = usize::from(leader);
+                        if self.nodes.get(leader_idx).is_some_and(Option::is_some) {
+                            return Some(leader_idx);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+
+        fn node_reader_get(&self, node_idx: usize, table: TableId, key: &[u8]) -> Option<Vec<u8>> {
+            let reader = self.nodes[node_idx]
+                .as_ref()?
+                .handle()
+                .reader(0)
+                .expect("partition 0 reader");
+            let view = reader.view().ok()?;
+            let mut buf = Vec::new();
+            if view.get(table, key, &mut buf).ok()? {
+                Some(buf)
+            } else {
+                None
+            }
+        }
+
+        fn exec_app_cmd(
+            &self,
+            key: &str,
+            idem: u128,
+            cmd: TenantCmd,
+        ) -> Result<u64, RuntimeMigrationRejection<String>> {
+            let deadline = Instant::now() + PATIENCE;
+            let mut at = 0usize;
+            loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out executing {cmd:?} on key {key} in cluster {}",
+                    self.cluster_id
+                );
+                let alive: Vec<_> = self
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, n)| n.as_ref().map(|rt| (i, rt.handle())))
+                    .collect();
+                let (_, handle) = &alive[at % alive.len()];
+                match handle
+                    .command_from(
+                        Origin::key(key),
+                        Some(IdemKey(idem)),
+                        RuntimeMigrationCommand::App(cmd.clone()),
+                    )
+                    .wait()
+                {
+                    Outcome::Accepted {
+                        reply: RuntimeMigrationReply::App(v),
+                        ..
+                    } => return Ok(v),
+                    Outcome::Rejected(rej) => return Err(rej),
+                    Outcome::Refused(refusal)
+                        if matches!(
+                            refusal.code,
+                            RefusalCode::NotLeader
+                                | RefusalCode::Overloaded
+                                | RefusalCode::Stopped
+                                | RefusalCode::ShuttingDown
+                        ) =>
+                    {
+                        if refusal.code == RefusalCode::NotLeader
+                            && let Some(leader) = refusal.leader
+                            && let Some(pos) = alive
+                                .iter()
+                                .position(|(orig_idx, _)| *orig_idx == usize::from(leader))
+                        {
+                            at = pos;
+                        } else {
+                            at = (at + 1) % alive.len();
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    other => panic!("unexpected app command outcome: {other:?}"),
+                }
+            }
+        }
+
+        fn query_app(&self, key: &str) -> RuntimeMigrationAnswer<(u64, Option<u64>)> {
+            let deadline = Instant::now() + PATIENCE;
+            let mut at = 0usize;
+            loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out querying {key} in cluster {}",
+                    self.cluster_id
+                );
+                let alive: Vec<_> = self
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, n)| n.as_ref().map(|rt| (i, rt.handle())))
+                    .collect();
+                let (_, handle) = &alive[at % alive.len()];
+                match handle
+                    .query(key, RuntimeMigrationQuery::App(TenantQuery::Balance))
+                    .wait()
+                {
+                    Outcome::Answer { answer, .. } => return answer,
+                    Outcome::Refused(refusal)
+                        if matches!(
+                            refusal.code,
+                            RefusalCode::NotLeader
+                                | RefusalCode::Overloaded
+                                | RefusalCode::Stopped
+                                | RefusalCode::ShuttingDown
+                        ) =>
+                    {
+                        if refusal.code == RefusalCode::NotLeader
+                            && let Some(leader) = refusal.leader
+                            && let Some(pos) = alive
+                                .iter()
+                                .position(|(orig_idx, _)| *orig_idx == usize::from(leader))
+                        {
+                            at = pos;
+                        } else {
+                            at = (at + 1) % alive.len();
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    other => panic!("unexpected query outcome: {other:?}"),
+                }
+            }
+        }
+
+        fn query_status(&self, key: &str, ns: NamespaceId) -> NamespaceLifecycleState {
+            let deadline = Instant::now() + PATIENCE;
+            let mut at = 0usize;
+            loop {
+                assert!(Instant::now() < deadline, "timed out querying status");
+                let alive = self.handles();
+                match alive[at % alive.len()]
+                    .query(
+                        key,
+                        RuntimeMigrationQuery::NamespaceStatus { namespace_id: ns },
+                    )
+                    .wait()
+                {
+                    Outcome::Answer {
+                        answer: RuntimeMigrationAnswer::Status { state, .. },
+                        ..
+                    } => return state,
+                    Outcome::Refused(_) => {
+                        at = (at + 1) % alive.len();
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    other => panic!("unexpected status outcome: {other:?}"),
+                }
+            }
+        }
+
+        fn shutdown_all(mut self) {
+            self.net.set_drop_pct(0);
+            for idx in 0..self.nodes.len() {
+                self.disks[idx].set_faults(Faults {
+                    latency: (0, 0),
+                    ..Faults::default()
+                });
+                if let Some(rt) = self.nodes[idx].take() {
+                    rt.shutdown();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_vsr_groups_migrate_namespace_under_crashes_and_message_loss() {
+        let mut cluster_a =
+            VsrClusterRig::start(31_101, 0x311A_0000, RoutingSeed::from_bytes([0xA1; 16]), 12);
+        let mut cluster_b =
+            VsrClusterRig::start(31_102, 0x311B_0000, RoutingSeed::from_bytes([0xB2; 16]), 12);
+
+        let ns_move = NamespaceId::new(1);
+        let ns_stay_1 = NamespaceId::new(2);
+        let ns_stay_2 = NamespaceId::new(3);
+
+        let mut expected_move = BTreeMap::<String, u64>::new();
+        let mut expected_stay_1 = BTreeMap::<String, u64>::new();
+        let mut expected_stay_2 = BTreeMap::<String, u64>::new();
+        let mut next_idem = 100u128;
+
+        // 1. Populate moving and staying namespaces on Cluster A while VSR drops 12% of peer messages.
+        for acct_idx in 0..4u64 {
+            let acct = format!("acct-{acct_idx}");
+            let amt_move = (acct_idx + 1) * 100;
+            next_idem += 1;
+            let got = cluster_a
+                .exec_app_cmd(
+                    &format!("ns0001/{acct}"),
+                    next_idem,
+                    TenantCmd::Deposit(amt_move),
+                )
+                .expect("deposit ns_move");
+            *expected_move.entry(acct.clone()).or_insert(0) += amt_move;
+            assert_eq!(got, expected_move[&acct]);
+
+            let amt_s1 = (acct_idx + 1) * 50;
+            next_idem += 1;
+            let got_s1 = cluster_a
+                .exec_app_cmd(
+                    &format!("ns0002/{acct}"),
+                    next_idem,
+                    TenantCmd::Deposit(amt_s1),
+                )
+                .expect("deposit ns_stay_1");
+            *expected_stay_1.entry(acct.clone()).or_insert(0) += amt_s1;
+            assert_eq!(got_s1, expected_stay_1[&acct]);
+
+            let amt_s2 = (acct_idx + 1) * 25;
+            next_idem += 1;
+            let got_s2 = cluster_a
+                .exec_app_cmd(
+                    &format!("ns0003/{acct}"),
+                    next_idem,
+                    TenantCmd::Deposit(amt_s2),
+                )
+                .expect("deposit ns_stay_2");
+            *expected_stay_2.entry(acct.clone()).or_insert(0) += amt_s2;
+            assert_eq!(got_s2, expected_stay_2[&acct]);
+        }
+
+        // Verify freeze -> unfreeze rollback restores writes cleanly before the real cutover.
+        let handles_a = cluster_a.handles();
+        let (_p, _flsn) = freeze_runtime_namespace(
+            &handles_a,
+            b"ns0001/acct-0",
+            ns_move,
+            Some("cluster-b".into()),
+            IdemKey(900_001),
+            PATIENCE,
+        )
+        .expect("initial freeze for rollback check");
+        let frozen_err = cluster_a
+            .exec_app_cmd("ns0001/acct-0", 900_002, TenantCmd::Deposit(1))
+            .expect_err("frozen namespace must refuse writes");
+        let moved_refusal = frozen_err.to_refusal().expect("MovedOrFrozen refusal");
+        assert_eq!(moved_refusal.code, RefusalCode::Moved);
+        assert_eq!(
+            moved_refusal
+                .route
+                .as_deref()
+                .and_then(|r| r.address.as_deref()),
+            Some("cluster-b")
+        );
+        unfreeze_runtime_namespace(
+            &handles_a,
+            b"ns0001/acct-0",
+            ns_move,
+            IdemKey(900_003),
+            PATIENCE,
+        )
+        .expect("unfreeze rollback");
+
+        // Schedule a pending durable bonus timer on `ns_move` (800 ms out so it is still unfired
+        // at freeze time and must migrate and fire once on Cluster B) and a quick bonus timer on
+        // `ns_stay_1` (5 ms out so it fires on Cluster A).
+        next_idem += 1;
+        cluster_a
+            .exec_app_cmd(
+                "ns0001/acct-0",
+                next_idem,
+                TenantCmd::ScheduleBonus {
+                    timer_id: 7001,
+                    delay_ns: 800 * MS,
+                    amount: 777,
+                },
+            )
+            .expect("schedule migrating durable timer");
+        next_idem += 1;
+        cluster_a
+            .exec_app_cmd(
+                "ns0002/acct-0",
+                next_idem,
+                TenantCmd::ScheduleBonus {
+                    timer_id: 7002,
+                    delay_ns: 5 * MS,
+                    amount: 333,
+                },
+            )
+            .expect("schedule staying durable timer");
+
+        // 2. Crash Cluster A's primary (unclean power cut + SimDisk::crash) while packets drop,
+        //    forcing a VSR election on Cluster A, then commit one more write on the new primary.
+        let crash_a1 = cluster_a.primary_index().unwrap_or(0);
+        cluster_a.crash_node(crash_a1);
+        next_idem += 1;
+        cluster_a
+            .exec_app_cmd("ns0001/acct-3", next_idem, TenantCmd::Deposit(55))
+            .expect("post-primary-crash deposit on Cluster A");
+        *expected_move.get_mut("acct-3").unwrap() += 55;
+        cluster_a.restart_node(crash_a1);
+
+        // 3. Freeze `ns_move` on Cluster A and export its linearizable image under message loss,
+        //    crashing a backup of Cluster A right between freeze and export while sibling
+        //    namespaces keep committing on Cluster A.
+        let handles_a = cluster_a.handles();
+        let (src_part, freeze_lsn) = freeze_runtime_namespace(
+            &handles_a,
+            b"ns0001/acct-0",
+            ns_move,
+            Some("cluster-b".into()),
+            IdemKey(910_001),
+            PATIENCE,
+        )
+        .expect("freeze ns_move on Cluster A");
+        assert!(freeze_lsn > Lsn::ZERO);
+
+        // Sibling namespaces stay completely unblocked while `ns_move` is frozen!
+        next_idem += 1;
+        cluster_a
+            .exec_app_cmd("ns0002/acct-1", next_idem, TenantCmd::Deposit(88))
+            .expect("staying namespace write while ns_move is frozen");
+        *expected_stay_1.get_mut("acct-1").unwrap() += 88;
+
+        let crash_a2 = (crash_a1 + 1) % 3;
+        cluster_a.crash_node(crash_a2);
+        let export_handles_a = cluster_a.handles();
+        let exported = export_runtime_namespace(
+            &export_handles_a,
+            b"ns0001/acct-0",
+            ns_move,
+            src_part,
+            freeze_lsn,
+            PATIENCE,
+        )
+        .expect("linearizable export from surviving quorum of Cluster A");
+        assert!(exported.cutover_lsn >= freeze_lsn);
+        assert_eq!(exported.table_rows.len(), 4);
+        assert_eq!(exported.timers.len(), 1, "unfired timer 7001 must export");
+        cluster_a.restart_node(crash_a2);
+
+        // 4. Crash Cluster B's primary right before importing `exported` under 12% message loss,
+        //    import onto Cluster B's surviving quorum, restart the crashed node, then crash
+        //    Cluster B's NEW primary after import to prove VSR recovery of the imported state!
+        // Warm Cluster B so a primary is elected before crashing it.
+        next_idem += 1;
+        cluster_b
+            .exec_app_cmd("ns0099/warmup", next_idem, TenantCmd::Deposit(1))
+            .expect("warmup Cluster B");
+        let crash_b1 = cluster_b.primary_index().unwrap_or(0);
+        cluster_b.crash_node(crash_b1);
+
+        let wire_image = zr_runtime::RuntimeNamespaceImage::decode(&exported.encode())
+            .expect("CRC-32C ZRNSIMG1 wire round-trip");
+        let import_handles_b = cluster_b.handles();
+        let (_dst_part, import_lsn) = import_runtime_namespace(
+            &import_handles_b,
+            b"ns0001/acct-0",
+            wire_image,
+            IdemKey(910_002),
+            PATIENCE,
+        )
+        .expect("replicated ImportNamespace on Cluster B under crash + message loss");
+        assert!(import_lsn > Lsn::ZERO);
+        cluster_b.restart_node(crash_b1);
+
+        // Complete DropNamespace on Cluster A.
+        let drop_handles_a = cluster_a.handles();
+        let (_drop_part, drop_lsn) = drop_runtime_namespace(
+            &drop_handles_a,
+            b"ns0001/acct-0",
+            ns_move,
+            Some("cluster-b".into()),
+            IdemKey(910_003),
+            PATIENCE,
+        )
+        .expect("replicated DropNamespace on Cluster A");
+        assert!(drop_lsn > freeze_lsn);
+
+        // Crash Cluster B's active primary AFTER import and force standby promotion (`ZRNS0001`
+        // snapshot duplication + restore) on Cluster B!
+        let crash_b2 = cluster_b.primary_index().unwrap_or((crash_b1 + 1) % 3);
+        cluster_b.crash_node(crash_b2);
+
+        // Post-migration write to `ns_move` on Cluster B's promoted primary!
+        next_idem += 1;
+        cluster_b
+            .exec_app_cmd("ns0001/acct-2", next_idem, TenantCmd::Deposit(222))
+            .expect("post-migration write on Cluster B after primary crash");
+        *expected_move.get_mut("acct-2").unwrap() += 222;
+        cluster_b.restart_node(crash_b2);
+
+        // Ensure packet loss actually dropped VSR traffic during the migration!
+        assert!(
+            cluster_a.net.dropped_count() > 0 && cluster_b.net.dropped_count() > 0,
+            "seeded lossy peer network must drop VSR messages on both groups (a={}, b={})",
+            cluster_a.net.dropped_count(),
+            cluster_b.net.dropped_count()
+        );
+
+        // 5. Heal message loss, wait for both durable timers (`7002` on Cluster A for `ns_stay_1`
+        //    and migrated `7001` on Cluster B for `ns_move`) to fire once, and verify all state
+        //    read through both Runtimes (`Handle::query` AND `Handle::reader`).
+        cluster_a.net.set_drop_pct(0);
+        cluster_b.net.set_drop_pct(0);
+        *expected_stay_1.get_mut("acct-0").unwrap() += 333;
+        *expected_move.get_mut("acct-0").unwrap() += 777;
+
+        let timer_deadline = Instant::now() + PATIENCE;
+        loop {
+            let b_ans = cluster_b.query_app("ns0001/acct-0");
+            let a_ans = cluster_a.query_app("ns0002/acct-0");
+            if b_ans
+                == RuntimeMigrationAnswer::App((
+                    expected_move["acct-0"],
+                    Some(expected_move["acct-0"]),
+                ))
+                && a_ans
+                    == RuntimeMigrationAnswer::App((
+                        expected_stay_1["acct-0"],
+                        Some(expected_stay_1["acct-0"]),
+                    ))
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < timer_deadline,
+                "timed out waiting for migrated and staying timers to fire: b={b_ans:?}, a={a_ans:?}"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        // Verify Cluster A: `ns_move` is Dropped (`Moved` with `target_hint = "cluster-b"` on both
+        // writes and queries, and `Handle::reader(0)` sees zero table rows for `ns_move`), while
+        // `ns_stay_1` and `ns_stay_2` match every acknowledged write in both `query` and `reader`.
+        assert_eq!(
+            cluster_a.query_status("ns0001/acct-0", ns_move),
+            NamespaceLifecycleState::Dropped
+        );
+        match cluster_a.query_app("ns0001/acct-0") {
+            RuntimeMigrationAnswer::Moved(moved) => {
+                assert_eq!(moved.namespace_id, ns_move);
+                assert_eq!(moved.target_hint.as_deref(), Some("cluster-b"));
+                assert_eq!(moved.to_refusal().code, RefusalCode::Moved);
+            }
+            other => panic!("expected Moved answer on Cluster A after drop, got {other:?}"),
+        }
+        let late_write_err = cluster_a
+            .exec_app_cmd("ns0001/acct-0", 999_999, TenantCmd::Deposit(1))
+            .expect_err("dropped namespace on Cluster A must refuse late writes");
+        assert_eq!(
+            late_write_err.to_refusal().unwrap().code,
+            RefusalCode::Moved
+        );
+
+        let a_primary = cluster_a.primary_index().expect("Cluster A primary");
+        for acct_idx in 0..4u64 {
+            let acct = format!("acct-{acct_idx}");
+            assert_eq!(
+                cluster_a.node_reader_get(a_primary, VSR_TABLE, &table_key_for(ns_move, &acct)),
+                None,
+                "Cluster A table row for dropped ns_move/{acct} must be deleted"
+            );
+
+            let want_s1 = expected_stay_1[&acct];
+            assert_eq!(
+                cluster_a.query_app(&format!("ns0002/{acct}")),
+                RuntimeMigrationAnswer::App((want_s1, Some(want_s1)))
+            );
+            assert_eq!(
+                cluster_a
+                    .node_reader_get(a_primary, VSR_TABLE, &table_key_for(ns_stay_1, &acct))
+                    .as_deref(),
+                Some(want_s1.to_be_bytes().as_slice())
+            );
+
+            let want_s2 = expected_stay_2[&acct];
+            assert_eq!(
+                cluster_a.query_app(&format!("ns0003/{acct}")),
+                RuntimeMigrationAnswer::App((want_s2, Some(want_s2)))
+            );
+            assert_eq!(
+                cluster_a
+                    .node_reader_get(a_primary, VSR_TABLE, &table_key_for(ns_stay_2, &acct))
+                    .as_deref(),
+                Some(want_s2.to_be_bytes().as_slice())
+            );
+        }
+
+        // Verify Cluster B: `ns_move` is Active and every account's balance matches in both
+        // linearizable `Handle::query` and `Handle::reader(0)` across all 3 caught-up replicas!
+        assert_eq!(
+            cluster_b.query_status("ns0001/acct-0", ns_move),
+            NamespaceLifecycleState::Active
+        );
+        for acct_idx in 0..4u64 {
+            let acct = format!("acct-{acct_idx}");
+            let want = expected_move[&acct];
+            assert_eq!(
+                cluster_b.query_app(&format!("ns0001/{acct}")),
+                RuntimeMigrationAnswer::App((want, Some(want)))
+            );
+        }
+
+        // Wait for all 3 replicas of Cluster B (including restarted replicas) to catch up their
+        // table readers and verify every replica's `Handle::reader(0)` serves the migrated rows!
+        let catchup_deadline = Instant::now() + PATIENCE;
+        for node_idx in 0..3 {
+            loop {
+                let all_match = (0..4u64).all(|acct_idx| {
+                    let acct = format!("acct-{acct_idx}");
+                    let want = expected_move[&acct];
+                    cluster_b
+                        .node_reader_get(node_idx, VSR_TABLE, &table_key_for(ns_move, &acct))
+                        .as_deref()
+                        == Some(want.to_be_bytes().as_slice())
+                });
+                if all_match {
+                    break;
+                }
+                assert!(
+                    Instant::now() < catchup_deadline,
+                    "Cluster B replica {node_idx} did not catch up migrated table rows"
+                );
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+
+        // 6. Also exercise the end-to-end `migrate_runtime_namespace` coordinator directly on
+        //    `ns_stay_2` (`NamespaceId(3)`) under renewed 10% VSR packet loss!
+        cluster_a.net.set_drop_pct(10);
+        cluster_b.net.set_drop_pct(10);
+        let report = migrate_runtime_namespace(
+            &cluster_a.handles(),
+            &cluster_b.handles(),
+            b"ns0003/acct-0",
+            ns_stay_2,
+            Some("cluster-b".into()),
+            0x3333_4444_5555_6666,
+            PATIENCE,
+        )
+        .expect("end-to-end migrate_runtime_namespace coordinator");
+        assert_eq!(report.namespace_id, ns_stay_2);
+        assert_eq!(report.table_rows, 4);
+        assert_eq!(report.timers, 0);
+        assert!(report.export_lsn >= report.freeze_lsn);
+        assert!(report.drop_lsn > report.freeze_lsn);
+        assert!(report.import_lsn > Lsn::ZERO);
+
+        cluster_a.net.set_drop_pct(0);
+        cluster_b.net.set_drop_pct(0);
+        assert_eq!(
+            cluster_a.query_status("ns0003/acct-0", ns_stay_2),
+            NamespaceLifecycleState::Dropped
+        );
+        assert_eq!(
+            cluster_b.query_status("ns0003/acct-0", ns_stay_2),
+            NamespaceLifecycleState::Active
+        );
+        for acct_idx in 0..4u64 {
+            let acct = format!("acct-{acct_idx}");
+            let want_s2 = expected_stay_2[&acct];
+            assert_eq!(
+                cluster_b.query_app(&format!("ns0003/{acct}")),
+                RuntimeMigrationAnswer::App((want_s2, Some(want_s2)))
+            );
+        }
+
+        cluster_a.shutdown_all();
+        cluster_b.shutdown_all();
+    }
+}

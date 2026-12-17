@@ -9,13 +9,13 @@ Unpublished workspace crates (`zero-rs-bench` and `zero-rs-fuzz`, both marked `p
 | Metric | Count |
 |---|---:|
 | Published crates | 32 |
-| Externally visible public items | 3110 |
-| Public `enum` types | 380 |
-| Public `struct` types with public fields | 643 |
-| Decisions — `non_exhaustive` (enums & public-field structs) | 187 |
+| Externally visible public items | 3129 |
+| Public `enum` types | 387 |
+| Public `struct` types with public fields | 646 |
+| Decisions — `non_exhaustive` (enums & public-field structs) | 197 |
 | Decisions — `private-constructor` (public-field structs) | 6 |
 | Decisions — `frozen` (enums & public-field structs) | 830 |
-| Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 450 |
+| Opaque / unit structs (no public fields; 1 also `#[non_exhaustive]`) | 452 |
 
 ## Stability Rules
 
@@ -1399,7 +1399,7 @@ Source root: `protocols/mqtt/src/lib.rs` (24 public items).
 
 ## `zero-rs-runtime`
 
-Source root: `crates/runtime/src/lib.rs` (389 public items).
+Source root: `crates/runtime/src/lib.rs` (408 public items).
 
 | Item | Kind | Decision | Notes |
 |---|---|---|---|
@@ -1510,10 +1510,13 @@ Source root: `crates/runtime/src/lib.rs` (389 public items).
 | `MAX_RUN_BOOK` | const | — | constant |
 | `MembershipError` | enum | non_exhaustive | `#[non_exhaustive]` error enum (15 variants) |
 | `ModeDecision` | enum | frozen | fixed enum (5 variants) |
+| `NamespaceMigrating` | struct | opaque | opaque struct (private fields) |
+| `NamespaceMigratingState` | struct | opaque | opaque struct (private fields) |
 | `NamespaceMigrationOptions` | struct | frozen | config/options struct (8 pub fields); construct via `Default`/`new` |
 | `NamespaceMigrationReport` | struct | frozen | stats/report struct (7 pub fields); read via field access |
 | `NamespacePartition` | struct | opaque | opaque struct (private fields) |
 | `NamespacePartitionConfig` | struct | frozen | config/options struct (6 pub fields); construct via `Default`/`new` |
+| `NamespaceStateSlice` | trait | — | trait (5 required, 2 default) |
 | `NewGroupResult` | struct | frozen | fixed value struct (4 pub fields) |
 | `Next` | struct | opaque | opaque struct (private fields) |
 | `NodePartitionRole` | struct | frozen | fixed value struct (2 pub fields) |
@@ -1575,6 +1578,16 @@ Source root: `crates/runtime/src/lib.rs` (389 public items).
 | `RuntimeError` | enum | non_exhaustive | `#[non_exhaustive]` error enum (10 variants) |
 | `RuntimeErrorCode` | enum | frozen | fixed enum (10 variants) |
 | `RuntimeErrorRow` | struct | frozen | fixed value struct (4 pub fields) |
+| `RuntimeMigrationAnswer` | enum | non_exhaustive | `#[non_exhaustive]` enum (5 variants) |
+| `RuntimeMigrationCommand` | enum | non_exhaustive | `#[non_exhaustive]` enum (7 variants) |
+| `RuntimeMigrationFact` | enum | non_exhaustive | `#[non_exhaustive]` enum (6 variants) |
+| `RuntimeMigrationQuery` | enum | non_exhaustive | `#[non_exhaustive]` enum (3 variants) |
+| `RuntimeMigrationRejection` | enum | non_exhaustive | `#[non_exhaustive]` enum (4 variants) |
+| `RuntimeMigrationReply` | enum | non_exhaustive | `#[non_exhaustive]` enum (6 variants) |
+| `RuntimeNamespaceImage` | struct | non_exhaustive | `#[non_exhaustive]` struct (6 pub fields) |
+| `RuntimeNamespaceMigrationError` | enum | non_exhaustive | `#[non_exhaustive]` error enum (6 variants) |
+| `RuntimeNamespaceMigrationReport` | struct | non_exhaustive | `#[non_exhaustive]` struct (9 pub fields) |
+| `RuntimeNamespaceTableRow` | struct | non_exhaustive | `#[non_exhaustive]` struct (3 pub fields) |
 | `RuntimeWatermarkConfig` | struct | frozen | config/options struct (6 pub fields); construct via `Default`/`new` |
 | `STEP_COUNT` | const | — | constant; `cfg(feature = "latency-breakdown")` |
 | `STEP_NAMES` | const | — | constant; `cfg(feature = "latency-breakdown")` |
@@ -1627,6 +1640,8 @@ Source root: `crates/runtime/src/lib.rs` (389 public items).
 | `draw_routing_seed` | fn | — | function |
 | `draw_run_nonce` | fn | — | function |
 | `draw_run_nonce_from` | fn | — | function |
+| `drop_runtime_namespace` | fn | — | function |
+| `export_runtime_namespace` | fn | — | function |
 | `finish_post_import_migration` | fn | — | function |
 | `fleet::FLEET_BLOCK_MAGIC` | const | — | constant |
 | `fleet::FLEET_BLOCK_NAME` | const | — | constant |
@@ -1649,12 +1664,15 @@ Source root: `crates/runtime/src/lib.rs` (389 public items).
 | `fleet::save_fleet_hints` | fn | — | function |
 | `fleet::seed_placement_table` | fn | — | function |
 | `fleet::write_fleet_block` | fn | — | function |
+| `freeze_runtime_namespace` | fn | — | function |
 | `gossip::DEFAULT_HINT_FLUSH_INTERVAL_NS` | const | — | constant |
 | `gossip::DEFAULT_MAX_NODES` | const | — | constant |
 | `gossip::DEFAULT_PUSH_MAX_PAYLOAD_BYTES` | const | — | constant |
 | `gossip::DEFAULT_TABLE_INTERVAL_NS` | const | — | constant |
 | `gossip::build_unheld_refusal` | fn | — | function |
+| `import_runtime_namespace` | fn | — | function |
 | `migrate_namespace` | fn | — | function |
+| `migrate_runtime_namespace` | fn | — | function |
 | `namespace_for_tenant` | fn | — | function |
 | `rdma::AcceptFrame` | struct | frozen | fixed value struct (8 pub fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
 | `rdma::AskWord` | struct | opaque | opaque struct (private fields); `cfg(all(target_os = "linux", target_env = "gnu"))` |
@@ -1769,6 +1787,7 @@ Source root: `crates/runtime/src/lib.rs` (389 public items).
 | `transfer::report_to_store_position` | fn | — | function |
 | `transfer::store_position_to_report` | fn | — | function |
 | `transfer::store_reads` | fn | — | function |
+| `unfreeze_runtime_namespace` | fn | — | function |
 | `view_tools::CheckLogOutcome` | enum | frozen | fixed enum (4 variants) |
 | `view_tools::LogKind` | enum | frozen | fixed enum (3 variants) |
 | `view_tools::LogSource` | struct | frozen | fixed value struct (4 pub fields) |

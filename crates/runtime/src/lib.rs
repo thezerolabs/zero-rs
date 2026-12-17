@@ -245,11 +245,16 @@ pub use links::{
     LinkStream, PeerLinks, RdmaConfig, RdmaMode, RdmaPoll, TcpLinks, Unanswered,
 };
 pub use ns_migration::{
-    NamespaceMigrationOptions, NamespaceMigrationReport, NamespacePartition,
-    NamespacePartitionConfig, PartitionMigrationError, PostImportFailure, PostImportStage,
-    WriteOutcome, begin_namespace_migration, cutover_namespace_migration,
-    finish_post_import_migration, migrate_namespace, rollback_post_import_migration,
-    wal_delta_from_envelope,
+    NamespaceMigrating, NamespaceMigratingState, NamespaceMigrationOptions,
+    NamespaceMigrationReport, NamespacePartition, NamespacePartitionConfig, NamespaceStateSlice,
+    PartitionMigrationError, PostImportFailure, PostImportStage, RuntimeMigrationAnswer,
+    RuntimeMigrationCommand, RuntimeMigrationFact, RuntimeMigrationQuery,
+    RuntimeMigrationRejection, RuntimeMigrationReply, RuntimeNamespaceImage,
+    RuntimeNamespaceMigrationError, RuntimeNamespaceMigrationReport, RuntimeNamespaceTableRow,
+    WriteOutcome, begin_namespace_migration, cutover_namespace_migration, drop_runtime_namespace,
+    export_runtime_namespace, finish_post_import_migration, freeze_runtime_namespace,
+    import_runtime_namespace, migrate_namespace, migrate_runtime_namespace,
+    rollback_post_import_migration, unfreeze_runtime_namespace, wal_delta_from_envelope,
 };
 pub use observer::{
     BoundedObserverTap, CatchUpBatch, CatchUpError, CommittedDelta,
