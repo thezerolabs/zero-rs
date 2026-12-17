@@ -183,9 +183,9 @@ zero-rs = { version = "0.4", features = ["server"] }
 
 ```rust
 let server = Server::builder(&runtime)
-    .listen(Protocol::Http, "0.0.0.0:8080".parse()?)
-    .listen(Protocol::Https, "0.0.0.0:8443".parse()?)
-    .listen(Protocol::Native, "0.0.0.0:7070".parse()?)
+    .listen(Protocol::Http, "127.0.0.1:8080".parse()?)
+    .listen(Protocol::Https, "127.0.0.1:8443".parse()?)
+    .listen(Protocol::Native, "127.0.0.1:7070".parse()?)
     .tls(TlsSettings::from_pem_files("cert.pem", "key.pem")?)
     .configure(|c| c.edges = 4)
     .start()?;
@@ -194,6 +194,14 @@ let server = Server::builder(&runtime)
 `configure` also sets the server's limits, among them `max_connections` for
 each edge thread and `memory_budget`, one budget shared by every connection
 for what it holds for its client (1 GiB by default).
+
+A server admits every caller until checks are installed with
+`ServerBuilder::checks`: without them, whoever reaches a listener can send
+commands, queries and subscriptions and store and read blobs, with no
+credential. The example therefore listens on loopback. Install an
+authenticating check, such as `TokenAuth` of the `auth` feature, before
+listening on an address other hosts can reach (see the table of surfaces in
+[OPERATIONS.md](https://github.com/thezerolabs/zero-rs/blob/develop/docs/OPERATIONS.md#operational-surfaces-at-a-glance)).
 
 With the plain binding, an application that decodes command and query names
 can be used over HTTP straight away:

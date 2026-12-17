@@ -277,6 +277,30 @@ fn follower_kind_doc_name(kind: FollowerKind) -> &'static str {
     }
 }
 
+/// `#192`: a server built without `ServerBuilder::checks` admits every
+/// caller, and the table of surfaces says so for the application's listeners.
+#[test]
+fn the_surfaces_table_says_application_listeners_are_open_until_checks_are_installed() {
+    let Some(root) = workspace_root() else {
+        return;
+    };
+    let server = read_workspace(root, "crates/server/src/server.rs");
+    assert!(
+        production_source(&server).contains("checks: Box::new(|_, _| Checks::new()),"),
+        "Server::builder no longer starts with the empty lineup; update docs/OPERATIONS.md and this test"
+    );
+    let doc = read_doc(root);
+    let row = doc
+        .lines()
+        .find(|line| line.starts_with("| Application listeners"))
+        .expect("docs/OPERATIONS.md's surfaces table has a row for the application's listeners");
+    assert!(
+        row.contains("None unless checks are installed"),
+        "the application listeners row must say they authenticate nobody until checks are installed: {row}"
+    );
+    assert!(doc.contains("**A server is open until checks are installed.**"));
+}
+
 #[test]
 fn every_refusal_code_and_startup_error_code_is_documented() {
     let Some(root) = workspace_root() else {
