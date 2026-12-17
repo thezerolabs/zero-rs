@@ -593,8 +593,11 @@ pub struct RuntimeConfig {
     /// identity of its own ([`zr_state::cache::BlockCache::for_store`]): the partitions' run
     /// files have ids that repeat, and each finds only its own blocks.
     ///
-    /// Replication groups with `disk_state` set are refused at start until
-    /// checkpoint stream transfer is wired.
+    /// Replication groups with `disk_state` set are refused at start: the
+    /// checkpoint stream transfer a lagging backup would catch up through
+    /// (`zr_state::transfer`, [`crate::DiskTransferHub`],
+    /// [`crate::PartitionTransferDriver`]) is a preview library API that no
+    /// runtime path drives yet (issue #173, D759).
     pub disk_state: Option<DiskStoreConfig>,
     /// Optional explicit device-wide `view_pool_bytes` ceiling when
     /// [`disk_state`](Self::disk_state) is enabled.
