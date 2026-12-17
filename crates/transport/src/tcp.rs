@@ -112,19 +112,50 @@ impl TcpLink {
     /// it.
     pub fn pooled(mut info: ConnInfo, limits: LinkLimits) -> TcpLink {
         info.transport = Transport::Tcp;
+        Self::new_inner(info, limits, true)
+    }
+
+    pub(crate) fn new_with_transport(info: ConnInfo, limits: LinkLimits, pooled: bool) -> TcpLink {
+        Self::new_inner(info, limits, pooled)
+    }
+
+    fn new_inner(info: ConnInfo, limits: LinkLimits, pooled: bool) -> TcpLink {
         let limits = limits.usable();
+        let (recv, send) = if pooled {
+            (
+                Queue::Pooled(BlockChain::new()),
+                Queue::Pooled(BlockChain::new()),
+            )
+        } else {
+            (Queue::Heap(ByteQueue::new()), Queue::Heap(ByteQueue::new()))
+        };
         TcpLink {
             info,
             limits,
             hard_recv: limits.hard_recv(),
             sig: Signals::new(),
-            recv: Queue::Pooled(BlockChain::new()),
-            send: Queue::Pooled(BlockChain::new()),
+            recv,
+            send,
             recv_eof: false,
             send_fin: false,
             closed: false,
             pool_write_blocked: false,
         }
+    }
+
+    pub(crate) fn shut_peer_clean(&mut self) {
+        self.shut(CloseReason::Peer {
+            code: 0,
+            reason: bytes::Bytes::new(),
+        });
+    }
+
+    pub(crate) fn shut_failed(&mut self, reason: &str) {
+        self.shut(CloseReason::Failed(reason.to_string()));
+    }
+
+    pub(crate) fn set_signals(&mut self, sig: Signals) {
+        self.sig = sig;
     }
 
     fn shut(&mut self, reason: CloseReason) {
@@ -463,6 +494,19 @@ impl ByteLink for TcpLink {
             0
         } else {
             self.buffered()
+        }
+    }
+
+    fn reclaim_idle(&mut self) {
+        if let Queue::Heap(recv) = &mut self.recv
+            && recv.is_empty()
+        {
+            recv.clear();
+        }
+        if let Queue::Heap(send) = &mut self.send
+            && send.is_empty()
+        {
+            send.clear();
         }
     }
 }

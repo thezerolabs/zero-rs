@@ -557,8 +557,8 @@ struct Socket {
 
 /// One open exchange.
 enum Exchange {
-    Call(Call),
-    Events(Events),
+    Call(Box<Call>),
+    Events(Box<Events>),
     Socket(Box<Socket>),
 }
 
@@ -933,6 +933,29 @@ impl GatewayHandler {
         Ok(request)
     }
 
+    fn remove_request(&mut self, request: RequestId) {
+        self.requests.remove(&request);
+        if self.requests.is_empty() {
+            self.requests = BTreeMap::new();
+        }
+    }
+
+    fn remove_exchange(&mut self, stream: u64) -> Option<Exchange> {
+        let removed = self.exchanges.remove(&stream);
+        if self.exchanges.is_empty() {
+            self.exchanges = BTreeMap::new();
+        }
+        removed
+    }
+
+    fn remove_admitted(&mut self, stream: u64) -> Option<Admitted> {
+        let removed = self.admitted.remove(&stream);
+        if self.admitted.is_empty() {
+            self.admitted = BTreeMap::new();
+        }
+        removed
+    }
+
     /// Counts one more event stream or WebSocket.
     fn long_lived_opened(&mut self) {
         self.long_lived += 1;
@@ -1005,7 +1028,7 @@ impl GatewayHandler {
                         match submitted {
                             Ok(()) => Ok((request, subscription)),
                             Err(refusal) => {
-                                self.requests.remove(&request);
+                                self.remove_request(request);
                                 Err(refusal)
                             }
                         }
@@ -1053,7 +1076,7 @@ impl GatewayHandler {
                         match stored {
                             Ok(()) => Ok((request, None)),
                             Err(refusal) => {
-                                self.requests.remove(&request);
+                                self.remove_request(request);
                                 Err(refusal)
                             }
                         }
@@ -1087,7 +1110,7 @@ impl GatewayHandler {
                         match gateway.load_blob(ask, blob) {
                             Ok(()) => Ok((request, None)),
                             Err(refusal) => {
-                                self.requests.remove(&request);
+                                self.remove_request(request);
                                 Err(refusal)
                             }
                         }
@@ -1105,7 +1128,8 @@ impl GatewayHandler {
                         origin,
                         subscription,
                     };
-                    self.exchanges.insert(stream, Exchange::Call(call));
+                    self.exchanges
+                        .insert(stream, Exchange::Call(Box::new(call)));
                     return;
                 }
                 Err(refusal) => step = binding.resume(state, Reply::Refused(refusal)),
@@ -1227,7 +1251,8 @@ impl GatewayHandler {
                 self.ping_at = Some(0);
             }
         }
-        self.exchanges.insert(stream, Exchange::Events(events));
+        self.exchanges
+            .insert(stream, Exchange::Events(Box::new(events)));
         self.long_lived_opened();
     }
 
@@ -1236,12 +1261,12 @@ impl GatewayHandler {
     fn end_feeds(&mut self, feeds: &[Feed], gateway: &mut dyn Dispatch) {
         for feed in feeds {
             if let Some(ending) = feed.ending {
-                self.requests.remove(&ending);
+                self.remove_request(ending);
             }
             let Some(request) = feed.request else {
                 continue;
             };
-            self.requests.remove(&request);
+            self.remove_request(request);
             if feed.held {
                 end_subscription(gateway, &feed.subscription, request);
             }
@@ -1274,7 +1299,7 @@ impl GatewayHandler {
         gateway: &mut dyn Dispatch,
     ) -> Result<(), Refusal> {
         if let Some(request) = feed.request.take() {
-            self.requests.remove(&request);
+            self.remove_request(request);
         }
         let request = self.reserve(stream)?;
         let mut message = Message::subscribe(request, feed.subscription.key.clone())
@@ -1310,7 +1335,7 @@ impl GatewayHandler {
             if feed.held && end_subscription(gateway, &feed.subscription, request) {
                 feed.ending = Some(request);
             } else {
-                self.requests.remove(&request);
+                self.remove_request(request);
             }
         }
         feed.held = false;
@@ -1411,7 +1436,7 @@ impl GatewayHandler {
     fn call_reply(
         &mut self,
         stream: u64,
-        call: Call,
+        call: Box<Call>,
         outbound: Outbound,
         gateway: &mut dyn Dispatch,
         out: &mut Vec<HttpOut>,
@@ -1421,7 +1446,7 @@ impl GatewayHandler {
             reply,
             promised,
         } = outbound;
-        self.requests.remove(&request);
+        self.remove_request(request);
         if call.request != request {
             self.exchanges.insert(stream, Exchange::Call(call));
             return;
@@ -1432,7 +1457,7 @@ impl GatewayHandler {
             origin,
             subscription,
             ..
-        } = call;
+        } = *call;
         if let Some(subscription) = subscription.filter(|_| !reply.is_final()) {
             // A step that is answered once cannot keep a subscription open.
             end_subscription(gateway, &subscription, request);
@@ -1452,7 +1477,7 @@ impl GatewayHandler {
     fn events_reply(
         &mut self,
         stream: u64,
-        mut events: Events,
+        mut events: Box<Events>,
         outbound: Outbound,
         gateway: &mut dyn Dispatch,
         out: &mut Vec<HttpOut>,
@@ -1479,7 +1504,7 @@ impl GatewayHandler {
                 reply,
                 Reply::Unsubscribed | Reply::Lagged { .. } | Reply::Refused(_)
             ) {
-                self.requests.remove(&request);
+                self.remove_request(request);
                 events.feeds[index].ending = None;
                 over = self.again(&mut events, index, gateway).is_err();
             }
@@ -1769,7 +1794,7 @@ impl GatewayHandler {
     /// the stream ends if one cannot be.
     fn settle_events(
         &mut self,
-        mut events: Events,
+        mut events: Box<Events>,
         data: Vec<u8>,
         settled: Settled,
         gateway: &mut dyn Dispatch,
@@ -1848,9 +1873,15 @@ impl GatewayHandler {
         out: &mut Vec<HttpOut>,
     ) {
         if reply.is_final() {
-            self.requests.remove(&request);
+            self.remove_request(request);
             socket.open.remove(&local);
+            if socket.open.is_empty() {
+                socket.open = BTreeMap::new();
+            }
             socket.subscriptions.remove(&request);
+            if socket.subscriptions.is_empty() {
+                socket.subscriptions = BTreeMap::new();
+            }
         }
         let mut actions = Vec::new();
         let (_, shared_frame) = if !socket.socket.close_sent() {
@@ -2068,7 +2099,7 @@ impl GatewayHandler {
             }
         }
         for request in socket.open.values() {
-            self.requests.remove(request);
+            self.remove_request(*request);
         }
         self.long_lived_closed();
         self.add_to_tally(|t| &t.requests, ended);
@@ -2156,7 +2187,7 @@ impl GatewayHandler {
     /// that head's request: one whose fingerprint differs is checked and
     /// routed anew.
     fn admitted(&mut self, stream: u64, request: &HttpRequest) -> Option<Admitted> {
-        let admitted = self.admitted.remove(&stream)?;
+        let admitted = self.remove_admitted(stream)?;
         (admitted.print == fingerprint(self.key, request)).then_some(admitted)
     }
 
@@ -2186,7 +2217,7 @@ impl HttpHandler for GatewayHandler {
         head: &HttpRequest,
         gateway: &mut dyn Dispatch,
     ) -> Option<HttpResponse> {
-        self.admitted.remove(&stream);
+        self.remove_admitted(stream);
         if head.method.as_ref() == b"CONNECT" || !head.protocol.is_empty() {
             return None;
         }
@@ -2328,7 +2359,7 @@ impl HttpHandler for GatewayHandler {
         gateway: &mut dyn Dispatch,
         out: &mut Vec<HttpOut>,
     ) {
-        let mut socket = match self.exchanges.remove(&stream) {
+        let mut socket = match self.remove_exchange(stream) {
             Some(Exchange::Socket(socket)) => socket,
             Some(other) => {
                 self.exchanges.insert(stream, other);
@@ -2374,11 +2405,11 @@ impl HttpHandler for GatewayHandler {
     }
 
     fn stream_closed(&mut self, stream: u64, gateway: &mut dyn Dispatch) {
-        self.admitted.remove(&stream);
-        match self.exchanges.remove(&stream) {
+        self.remove_admitted(stream);
+        match self.remove_exchange(stream) {
             None => {}
             Some(Exchange::Call(call)) => {
-                self.requests.remove(&call.request);
+                self.remove_request(call.request);
                 if let Some(subscription) = &call.subscription {
                     end_subscription(gateway, subscription, call.request);
                 }
@@ -2397,9 +2428,9 @@ impl HttpHandler for GatewayHandler {
             return;
         };
         let stream = route.stream;
-        match self.exchanges.remove(&stream) {
+        match self.remove_exchange(stream) {
             None => {
-                self.requests.remove(&request);
+                self.remove_request(request);
             }
             Some(Exchange::Call(call)) => {
                 self.call_reply(stream, call, outbound, gateway, out);
@@ -2471,7 +2502,7 @@ impl HttpHandler for GatewayHandler {
                 }
             }
             for stream in silent {
-                if let Some(Exchange::Socket(mut socket)) = self.exchanges.remove(&stream) {
+                if let Some(Exchange::Socket(mut socket)) = self.remove_exchange(stream) {
                     let mut frames = Vec::new();
                     socket
                         .socket

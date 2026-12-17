@@ -213,6 +213,47 @@ pub trait ByteLink: Connection {
     /// Releases idle internal buffer capacity once the link has no unread
     /// input or pending output waiting to flush.
     fn reclaim_idle(&mut self) {}
+
+    /// Whether this link runs over a kernel-offloaded `kTLS` socket.
+    fn is_ktls(&self) -> bool {
+        false
+    }
+
+    /// Whether this TLS link has completed its TLS 1.3 handshake, flushed all
+    /// pending handshake/ticket records, sits on a clean record boundary, and
+    /// can extract directional traffic keys for kernel `kTLS` installation.
+    fn can_extract_ktls(&self) -> bool {
+        false
+    }
+
+    /// Extracts directional `(tx_keys, rx_keys)` and returns a replacement
+    /// [`ByteLink`] backed by kernel `kTLS` (using `pool` when `pooled` is
+    /// `true`), dropping the user-space TLS state machine.
+    fn extract_ktls(
+        &mut self,
+        _limits: LinkLimits,
+        _pooled: bool,
+        _pool: &mut BlockPool,
+    ) -> Option<(
+        Box<dyn ByteLink + Send>,
+        zr_io::ktls::KtlsTrafficKeys,
+        zr_io::ktls::KtlsTrafficKeys,
+    )> {
+        None
+    }
+
+    /// Whether a `kTLS` link has flushed all application data and owes a
+    /// kernel-framed TLS `close_notify` alert record before socket close.
+    fn needs_ktls_close_notify(&self) -> bool {
+        false
+    }
+
+    /// Marks the outbound `kTLS` `close_notify` alert record as sent.
+    fn mark_ktls_close_notify_sent(&mut self) {}
+
+    /// Records that the peer sent an inbound `kTLS` `close_notify` alert
+    /// record (`TLS_RECORD_TYPE_ALERT`, `[_, 0]`).
+    fn note_ktls_peer_close_notify(&mut self) {}
 }
 
 /// Buffer limits of a byte link.
@@ -263,7 +304,7 @@ pub(crate) const OVERRUN: &str = "receive buffer overrun";
 /// Events are flags, not a queue, so they take the same memory however busy
 /// the connection is. They are handed out in a fixed order: connected,
 /// readable, writable, closed.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Signals {
     connected: bool,
     readable: bool,

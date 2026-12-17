@@ -35,8 +35,31 @@ pub const TLS_TX: i32 = 1;
 /// Linux `<linux/tls.h>` socket option for installing receive crypto state.
 pub const TLS_RX: i32 = 2;
 
+/// Linux `<linux/tls.h>` control-message type (`cmsg_type`) setting the TLS
+/// outer/inner content type on `sendmsg`.
+pub const TLS_SET_RECORD_TYPE: i32 = 1;
+
+/// Linux `<linux/tls.h>` control-message type (`cmsg_type`) reporting the TLS
+/// content type on `recvmsg`.
+pub const TLS_GET_RECORD_TYPE: i32 = 2;
+
+/// TLS record content type for alerts (`close_notify`, etc.).
+pub const TLS_RECORD_TYPE_ALERT: u8 = 21;
+
+/// TLS record content type for handshake / post-handshake messages.
+pub const TLS_RECORD_TYPE_HANDSHAKE: u8 = 22;
+
+/// TLS record content type for application data.
+pub const TLS_RECORD_TYPE_APPLICATION_DATA: u8 = 23;
+
+/// Linux `<linux/tls.h>` cipher identifier for AES-128-GCM.
+pub const TLS_CIPHER_AES_GCM_128: u16 = 51;
+
 /// Linux `<linux/tls.h>` cipher identifier for AES-256-GCM.
 pub const TLS_CIPHER_AES_GCM_256: u16 = 52;
+
+/// Linux `<linux/tls.h>` cipher identifier for ChaCha20-Poly1305.
+pub const TLS_CIPHER_CHACHA20_POLY1305: u16 = 54;
 
 /// TLS 1.2 wire version constant (`0x0303`) used by `<linux/tls.h>`.
 pub const TLS_1_2_VERSION: u16 = 0x0303;
@@ -275,6 +298,186 @@ pub enum KtlsVersion {
     Tls13 = TLS_1_3_VERSION,
 }
 
+/// Raw secret bytes for AES-128-GCM kTLS installation, wrapped in [`Wiped`].
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[derive(Copy, Clone)]
+struct Aes128GcmSecret {
+    iv: [u8; 8],
+    key: [u8; 16],
+    salt: [u8; 4],
+    rec_seq: [u8; 8],
+}
+
+/// Directional AES-128-GCM traffic keys for Linux `kTLS` offload
+/// (`tls12_crypto_info_aes_gcm_128`).
+///
+/// Secret key material is stored inside [`zr_base::wipe::Wiped`] so it is
+/// overwritten with zeros when dropped, and [`fmt::Debug`] never prints key
+/// bytes.
+#[derive(Clone)]
+pub struct KtlsAes128GcmKeys {
+    version: KtlsVersion,
+    secret: Wiped<Aes128GcmSecret>,
+}
+
+impl KtlsAes128GcmKeys {
+    /// Builds directional AES-128-GCM kTLS keys from explicit `iv` (8 B),
+    /// `key` (16 B), `salt` (4 B), and initial record sequence `rec_seq` (8 B,
+    /// big-endian).
+    pub const fn new(
+        version: KtlsVersion,
+        key: [u8; 16],
+        iv: [u8; 8],
+        salt: [u8; 4],
+        rec_seq: [u8; 8],
+    ) -> KtlsAes128GcmKeys {
+        KtlsAes128GcmKeys {
+            version,
+            secret: Wiped::new(Aes128GcmSecret {
+                iv,
+                key,
+                salt,
+                rec_seq,
+            }),
+        }
+    }
+
+    /// Convenience constructor for TLS 1.3 AES-128-GCM keys.
+    pub const fn tls13(
+        key: [u8; 16],
+        iv: [u8; 8],
+        salt: [u8; 4],
+        rec_seq: [u8; 8],
+    ) -> KtlsAes128GcmKeys {
+        KtlsAes128GcmKeys::new(KtlsVersion::Tls13, key, iv, salt, rec_seq)
+    }
+
+    /// Convenience constructor for TLS 1.2 AES-128-GCM keys.
+    pub const fn tls12(
+        key: [u8; 16],
+        iv: [u8; 8],
+        salt: [u8; 4],
+        rec_seq: [u8; 8],
+    ) -> KtlsAes128GcmKeys {
+        KtlsAes128GcmKeys::new(KtlsVersion::Tls12, key, iv, salt, rec_seq)
+    }
+
+    /// Returns the TLS protocol version configured for these keys.
+    pub const fn version(&self) -> KtlsVersion {
+        self.version
+    }
+
+    /// Returns the initial 8-byte record sequence number.
+    pub fn rec_seq(&self) -> [u8; 8] {
+        self.secret.rec_seq
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn to_uapi(&self) -> Tls12CryptoInfoAesGcm128 {
+        Tls12CryptoInfoAesGcm128 {
+            info: TlsCryptoInfo {
+                version: self.version as u16,
+                cipher_type: TLS_CIPHER_AES_GCM_128,
+            },
+            iv: self.secret.iv,
+            key: self.secret.key,
+            salt: self.secret.salt,
+            rec_seq: self.secret.rec_seq,
+        }
+    }
+}
+
+impl fmt::Debug for KtlsAes128GcmKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KtlsAes128GcmKeys")
+            .field("version", &self.version)
+            .field("rec_seq", &self.secret.rec_seq)
+            .field("secret", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Raw secret bytes for ChaCha20-Poly1305 kTLS installation, wrapped in [`Wiped`].
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[derive(Copy, Clone)]
+struct ChaCha20Poly1305Secret {
+    iv: [u8; 12],
+    key: [u8; 32],
+    rec_seq: [u8; 8],
+}
+
+/// Directional ChaCha20-Poly1305 traffic keys for Linux `kTLS` offload
+/// (`tls12_crypto_info_chacha_poly`).
+///
+/// Secret key material is stored inside [`zr_base::wipe::Wiped`] so it is
+/// overwritten with zeros when dropped, and [`fmt::Debug`] never prints key
+/// bytes.
+#[derive(Clone)]
+pub struct KtlsChaCha20Poly1305Keys {
+    version: KtlsVersion,
+    secret: Wiped<ChaCha20Poly1305Secret>,
+}
+
+impl KtlsChaCha20Poly1305Keys {
+    /// Builds directional ChaCha20-Poly1305 kTLS keys from explicit `iv` (12 B),
+    /// `key` (32 B), and initial record sequence `rec_seq` (8 B, big-endian).
+    pub const fn new(
+        version: KtlsVersion,
+        key: [u8; 32],
+        iv: [u8; 12],
+        rec_seq: [u8; 8],
+    ) -> KtlsChaCha20Poly1305Keys {
+        KtlsChaCha20Poly1305Keys {
+            version,
+            secret: Wiped::new(ChaCha20Poly1305Secret { iv, key, rec_seq }),
+        }
+    }
+
+    /// Convenience constructor for TLS 1.3 ChaCha20-Poly1305 keys.
+    pub const fn tls13(key: [u8; 32], iv: [u8; 12], rec_seq: [u8; 8]) -> KtlsChaCha20Poly1305Keys {
+        KtlsChaCha20Poly1305Keys::new(KtlsVersion::Tls13, key, iv, rec_seq)
+    }
+
+    /// Convenience constructor for TLS 1.2 ChaCha20-Poly1305 keys.
+    pub const fn tls12(key: [u8; 32], iv: [u8; 12], rec_seq: [u8; 8]) -> KtlsChaCha20Poly1305Keys {
+        KtlsChaCha20Poly1305Keys::new(KtlsVersion::Tls12, key, iv, rec_seq)
+    }
+
+    /// Returns the TLS protocol version configured for these keys.
+    pub const fn version(&self) -> KtlsVersion {
+        self.version
+    }
+
+    /// Returns the initial 8-byte record sequence number.
+    pub fn rec_seq(&self) -> [u8; 8] {
+        self.secret.rec_seq
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn to_uapi(&self) -> Tls12CryptoInfoChaCha20Poly1305 {
+        Tls12CryptoInfoChaCha20Poly1305 {
+            info: TlsCryptoInfo {
+                version: self.version as u16,
+                cipher_type: TLS_CIPHER_CHACHA20_POLY1305,
+            },
+            iv: self.secret.iv,
+            key: self.secret.key,
+            salt: [],
+            rec_seq: self.secret.rec_seq,
+        }
+    }
+}
+
+impl fmt::Debug for KtlsChaCha20Poly1305Keys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KtlsChaCha20Poly1305Keys")
+            .field("version", &self.version)
+            .field("rec_seq", &self.secret.rec_seq)
+            .field("secret", &"<redacted>")
+            .finish()
+    }
+}
+
 /// Raw secret bytes for AES-256-GCM kTLS installation, wrapped in [`Wiped`].
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 #[derive(Copy, Clone)]
@@ -374,6 +577,47 @@ impl fmt::Debug for KtlsAes256GcmKeys {
     }
 }
 
+/// Cipher-suite-agnostic directional traffic keys for Linux `kTLS` offload.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum KtlsTrafficKeys {
+    /// AES-128-GCM (`TLS_CIPHER_AES_GCM_128`).
+    Aes128Gcm(KtlsAes128GcmKeys),
+    /// AES-256-GCM (`TLS_CIPHER_AES_GCM_256`).
+    Aes256Gcm(KtlsAes256GcmKeys),
+    /// ChaCha20-Poly1305 (`TLS_CIPHER_CHACHA20_POLY1305`).
+    ChaCha20Poly1305(KtlsChaCha20Poly1305Keys),
+}
+
+impl KtlsTrafficKeys {
+    /// Returns the TLS protocol version configured for these keys.
+    pub const fn version(&self) -> KtlsVersion {
+        match self {
+            KtlsTrafficKeys::Aes128Gcm(k) => k.version(),
+            KtlsTrafficKeys::Aes256Gcm(k) => k.version(),
+            KtlsTrafficKeys::ChaCha20Poly1305(k) => k.version(),
+        }
+    }
+
+    /// Returns the `<linux/tls.h>` `cipher_type` identifier.
+    pub const fn cipher_type(&self) -> u16 {
+        match self {
+            KtlsTrafficKeys::Aes128Gcm(_) => TLS_CIPHER_AES_GCM_128,
+            KtlsTrafficKeys::Aes256Gcm(_) => TLS_CIPHER_AES_GCM_256,
+            KtlsTrafficKeys::ChaCha20Poly1305(_) => TLS_CIPHER_CHACHA20_POLY1305,
+        }
+    }
+
+    /// Returns the initial 8-byte record sequence number.
+    pub fn rec_seq(&self) -> [u8; 8] {
+        match self {
+            KtlsTrafficKeys::Aes128Gcm(k) => k.rec_seq(),
+            KtlsTrafficKeys::Aes256Gcm(k) => k.rec_seq(),
+            KtlsTrafficKeys::ChaCha20Poly1305(k) => k.rec_seq(),
+        }
+    }
+}
+
 /// Linux UAPI `struct tls_crypto_info` from `<linux/tls.h>`.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 #[repr(C)]
@@ -381,6 +625,18 @@ impl fmt::Debug for KtlsAes256GcmKeys {
 struct TlsCryptoInfo {
     version: u16,
     cipher_type: u16,
+}
+
+/// Linux UAPI `struct tls12_crypto_info_aes_gcm_128` from `<linux/tls.h>`.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct Tls12CryptoInfoAesGcm128 {
+    info: TlsCryptoInfo,
+    iv: [u8; 8],
+    key: [u8; 16],
+    salt: [u8; 4],
+    rec_seq: [u8; 8],
 }
 
 /// Linux UAPI `struct tls12_crypto_info_aes_gcm_256` from `<linux/tls.h>`.
@@ -395,33 +651,107 @@ struct Tls12CryptoInfoAesGcm256 {
     rec_seq: [u8; 8],
 }
 
+/// Linux UAPI `struct tls12_crypto_info_chacha_poly` from `<linux/tls.h>`.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct Tls12CryptoInfoChaCha20Poly1305 {
+    info: TlsCryptoInfo,
+    iv: [u8; 12],
+    key: [u8; 32],
+    salt: [u8; 0],
+    rec_seq: [u8; 8],
+}
+
 // Compile-time verification against Linux `<linux/tls.h>` ABI layout.
 const _: () = assert!(std::mem::size_of::<TlsCryptoInfo>() == 4);
+const _: () = assert!(std::mem::size_of::<Tls12CryptoInfoAesGcm128>() == 40);
+const _: () = assert!(std::mem::offset_of!(Tls12CryptoInfoAesGcm128, info) == 0);
+const _: () = assert!(std::mem::offset_of!(Tls12CryptoInfoAesGcm128, iv) == 4);
+const _: () = assert!(std::mem::offset_of!(Tls12CryptoInfoAesGcm128, key) == 12);
+const _: () = assert!(std::mem::offset_of!(Tls12CryptoInfoAesGcm128, salt) == 28);
+const _: () = assert!(std::mem::offset_of!(Tls12CryptoInfoAesGcm128, rec_seq) == 32);
 const _: () = assert!(std::mem::size_of::<Tls12CryptoInfoAesGcm256>() == 56);
 const _: () = assert!(std::mem::offset_of!(Tls12CryptoInfoAesGcm256, info) == 0);
 const _: () = assert!(std::mem::offset_of!(Tls12CryptoInfoAesGcm256, iv) == 4);
 const _: () = assert!(std::mem::offset_of!(Tls12CryptoInfoAesGcm256, key) == 12);
 const _: () = assert!(std::mem::offset_of!(Tls12CryptoInfoAesGcm256, salt) == 44);
 const _: () = assert!(std::mem::offset_of!(Tls12CryptoInfoAesGcm256, rec_seq) == 48);
+const _: () = assert!(std::mem::size_of::<Tls12CryptoInfoChaCha20Poly1305>() == 56);
+const _: () = assert!(std::mem::offset_of!(Tls12CryptoInfoChaCha20Poly1305, info) == 0);
+const _: () = assert!(std::mem::offset_of!(Tls12CryptoInfoChaCha20Poly1305, iv) == 4);
+const _: () = assert!(std::mem::offset_of!(Tls12CryptoInfoChaCha20Poly1305, key) == 16);
+const _: () = assert!(std::mem::offset_of!(Tls12CryptoInfoChaCha20Poly1305, salt) == 48);
+const _: () = assert!(std::mem::offset_of!(Tls12CryptoInfoChaCha20Poly1305, rec_seq) == 48);
 
-/// Installs Linux kernel TLS (`kTLS`) AES-256-GCM offload for both transmit
-/// (`TLS_TX`) and receive (`TLS_RX`) directions on an established TCP socket
-/// `fd`.
-///
-/// Performs:
-/// 1. `setsockopt(fd, SOL_TCP, TCP_ULP, "tls\0", 4)`
-/// 2. `setsockopt(fd, SOL_TLS, TLS_TX, &tx_crypto_info, 56)`
-/// 3. `setsockopt(fd, SOL_TLS, TLS_RX, &rx_crypto_info, 56)`
-///
-/// The temporary UAPI crypto structs are wrapped in [`Wiped`] so secret bytes
-/// on the stack are overwritten with zeros before returning.
-///
-/// Returns [`io::ErrorKind::Unsupported`] on non-Linux platforms.
 #[cfg(target_os = "linux")]
-pub fn install_ktls_aes256_gcm(
+fn set_ktls_direction(fd: RawFd, direction: i32, keys: &KtlsTrafficKeys) -> io::Result<()> {
+    let rc = match keys {
+        KtlsTrafficKeys::Aes128Gcm(k) => {
+            let info = Wiped::new(k.to_uapi());
+            let optlen = std::mem::size_of::<Tls12CryptoInfoAesGcm128>() as libc::socklen_t;
+            // SAFETY: `info` holds a valid, initialized `#[repr(C)]`
+            // `tls12_crypto_info_aes_gcm_128` (40 B) alive across `setsockopt`.
+            unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_TLS,
+                    direction as libc::c_int,
+                    (&raw const *info).cast::<libc::c_void>(),
+                    optlen,
+                )
+            }
+        }
+        KtlsTrafficKeys::Aes256Gcm(k) => {
+            let info = Wiped::new(k.to_uapi());
+            let optlen = std::mem::size_of::<Tls12CryptoInfoAesGcm256>() as libc::socklen_t;
+            // SAFETY: `info` holds a valid, initialized `#[repr(C)]`
+            // `tls12_crypto_info_aes_gcm_256` (56 B) alive across `setsockopt`.
+            unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_TLS,
+                    direction as libc::c_int,
+                    (&raw const *info).cast::<libc::c_void>(),
+                    optlen,
+                )
+            }
+        }
+        KtlsTrafficKeys::ChaCha20Poly1305(k) => {
+            let info = Wiped::new(k.to_uapi());
+            let optlen = std::mem::size_of::<Tls12CryptoInfoChaCha20Poly1305>() as libc::socklen_t;
+            // SAFETY: `info` holds a valid, initialized `#[repr(C)]`
+            // `tls12_crypto_info_chacha_poly` (56 B) alive across `setsockopt`.
+            unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_TLS,
+                    direction as libc::c_int,
+                    (&raw const *info).cast::<libc::c_void>(),
+                    optlen,
+                )
+            }
+        }
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Installs Linux kernel TLS (`kTLS`) offload for both transmit (`TLS_TX`) and
+/// receive (`TLS_RX`) directions on an established TCP socket `fd` for any
+/// supported cipher suite (`AES-128-GCM`, `AES-256-GCM`, or
+/// `ChaCha20-Poly1305`).
+///
+/// Temporary UAPI crypto structs are wrapped in [`Wiped`] so secret bytes on
+/// the stack are overwritten with zeros before returning. Returns
+/// [`io::ErrorKind::Unsupported`] on non-Linux platforms.
+#[cfg(target_os = "linux")]
+pub fn install_ktls(
     fd: RawFd,
-    tx_keys: &KtlsAes256GcmKeys,
-    rx_keys: &KtlsAes256GcmKeys,
+    tx_keys: &KtlsTrafficKeys,
+    rx_keys: &KtlsTrafficKeys,
 ) -> io::Result<()> {
     if fd < 0 {
         return Err(io::Error::new(
@@ -445,60 +775,189 @@ pub fn install_ktls_aes256_gcm(
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
-
-    let tx_info = Wiped::new(tx_keys.to_uapi());
-    let optlen = std::mem::size_of::<Tls12CryptoInfoAesGcm256>() as libc::socklen_t;
-    // SAFETY: `tx_info` holds a valid, initialized `#[repr(C)]`
-    // `tls12_crypto_info_aes_gcm_256` matching `<linux/tls.h>` layout (56 bytes)
-    // and stays alive across the `setsockopt(SOL_TLS, TLS_TX)` call; `Wiped`
-    // wipes the stack copy on drop.
-    let rc_tx = unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_TLS,
-            TLS_TX as libc::c_int,
-            (&raw const *tx_info).cast::<libc::c_void>(),
-            optlen,
-        )
-    };
-    if rc_tx != 0 {
-        return Err(io::Error::last_os_error());
-    }
-
-    let rx_info = Wiped::new(rx_keys.to_uapi());
-    // SAFETY: `rx_info` holds a valid, initialized `#[repr(C)]`
-    // `tls12_crypto_info_aes_gcm_256` matching `<linux/tls.h>` layout (56 bytes)
-    // and stays alive across the `setsockopt(SOL_TLS, TLS_RX)` call; `Wiped`
-    // wipes the stack copy on drop.
-    let rc_rx = unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_TLS,
-            TLS_RX as libc::c_int,
-            (&raw const *rx_info).cast::<libc::c_void>(),
-            optlen,
-        )
-    };
-    if rc_rx != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    set_ktls_direction(fd, TLS_TX, tx_keys)?;
+    set_ktls_direction(fd, TLS_RX, rx_keys)?;
     Ok(())
 }
 
-/// Installs Linux kernel TLS (`kTLS`) AES-256-GCM offload.
+/// Installs Linux kernel TLS (`kTLS`) offload.
 ///
 /// Always returns [`io::ErrorKind::Unsupported`] on non-Linux platforms so
 /// callers activate [`TlsDataPath::SlabPooledFallback`].
 #[cfg(not(target_os = "linux"))]
-pub fn install_ktls_aes256_gcm(
+pub fn install_ktls(
     _fd: RawFd,
-    _tx_keys: &KtlsAes256GcmKeys,
-    _rx_keys: &KtlsAes256GcmKeys,
+    _tx_keys: &KtlsTrafficKeys,
+    _rx_keys: &KtlsTrafficKeys,
 ) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "Linux kTLS offload requires Linux >= 6.1",
     ))
+}
+
+/// Sends a non-blocking TLS `close_notify` alert record (`content_type = 21`,
+/// `[1, 0]`) over an active Linux `kTLS` socket using `SOL_TLS`
+/// `TLS_SET_RECORD_TYPE`.
+#[cfg(target_os = "linux")]
+pub fn send_ktls_close_notify(fd: RawFd) -> io::Result<()> {
+    if fd < 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid socket file descriptor for kTLS close_notify",
+        ));
+    }
+    let mut alert = [1u8, 0u8];
+    let mut iov = libc::iovec {
+        iov_base: alert.as_mut_ptr().cast::<libc::c_void>(),
+        iov_len: alert.len(),
+    };
+    let mut cmsg_buf = [0u64; 4];
+    // SAFETY: `CMSG_SPACE(1)` is a pure size macro; `4 * 8 = 32` bytes exceeds
+    // `CMSG_SPACE(1)` (24 bytes on 64-bit Linux).
+    let cmsg_space = unsafe { libc::CMSG_SPACE(1) } as usize;
+    debug_assert!(cmsg_space <= std::mem::size_of_val(&cmsg_buf));
+    // SAFETY: zero-initialized `msghdr` with valid `iov` and `cmsg_buf` pointers
+    // borrowed exclusively across this function.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
+    msg.msg_controllen = cmsg_space as _;
+    // SAFETY: `msg` points to `cmsg_buf`, which has at least `CMSG_SPACE(1)`
+    // bytes aligned to `u64`.
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        if cmsg.is_null() {
+            return Err(io::Error::other("failed to construct kTLS control header"));
+        }
+        (*cmsg).cmsg_level = libc::SOL_TLS;
+        (*cmsg).cmsg_type = TLS_SET_RECORD_TYPE;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(1) as _;
+        *libc::CMSG_DATA(cmsg) = TLS_RECORD_TYPE_ALERT;
+    }
+    // SAFETY: `fd` is a valid non-negative descriptor and `msg` references live
+    // stack buffers `alert` and `cmsg_buf`.
+    let sent = unsafe { libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) };
+    if sent < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if sent == 0 {
+        return Err(io::Error::from(io::ErrorKind::WriteZero));
+    }
+    Ok(())
+}
+
+/// Sends a TLS `close_notify` alert record over a Linux `kTLS` socket
+/// (unsupported on non-Linux platforms).
+#[cfg(not(target_os = "linux"))]
+pub fn send_ktls_close_notify(_fd: RawFd) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Linux kTLS offload requires Linux >= 6.1",
+    ))
+}
+
+/// Reads one decrypted record and its TLS content type (`TLS_GET_RECORD_TYPE`)
+/// from a Linux `kTLS` socket via `recvmsg(MSG_DONTWAIT)`.
+///
+/// Used when `read(2)` or `IORING_OP_RECV` reports `-EIO` because a
+/// non-application-data record (such as a peer `close_notify` alert or a TLS
+/// 1.3 post-handshake message) arrived at the head of the receive queue.
+#[cfg(target_os = "linux")]
+pub fn recv_ktls_control_record(fd: RawFd, buf: &mut [u8]) -> io::Result<(u8, usize)> {
+    if fd < 0 || buf.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid fd or empty buffer for kTLS control record receive",
+        ));
+    }
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast::<libc::c_void>(),
+        iov_len: buf.len(),
+    };
+    let mut cmsg_buf = [0u64; 8];
+    // SAFETY: zero-initialized `msghdr` pointing to live `buf` and `cmsg_buf`.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
+    msg.msg_controllen = std::mem::size_of_val(&cmsg_buf) as _;
+    // SAFETY: `fd` is validated non-negative and `msg` buffers outlive `recvmsg`.
+    let got = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_DONTWAIT) };
+    if got < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut record_type = TLS_RECORD_TYPE_APPLICATION_DATA;
+    // SAFETY: `recvmsg` updated `msg.msg_controllen` within `cmsg_buf` bounds;
+    // standard `CMSG_FIRSTHDR` / `CMSG_NXTHDR` traversal reads at most 1 byte
+    // once `cmsg_len >= CMSG_LEN(1)` is verified.
+    unsafe {
+        let min_len = libc::CMSG_LEN(1) as usize;
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_TLS
+                && (*cmsg).cmsg_type == TLS_GET_RECORD_TYPE
+                && ((*cmsg).cmsg_len as usize) >= min_len
+            {
+                record_type = *libc::CMSG_DATA(cmsg);
+                break;
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+    }
+    Ok((record_type, got as usize))
+}
+
+/// Reads one decrypted record and its TLS content type from a Linux `kTLS`
+/// socket (unsupported on non-Linux platforms).
+#[cfg(not(target_os = "linux"))]
+pub fn recv_ktls_control_record(_fd: RawFd, _buf: &mut [u8]) -> io::Result<(u8, usize)> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Linux kTLS offload requires Linux >= 6.1",
+    ))
+}
+
+/// Returns `true` when `err` is the `-EIO` completion Linux `kTLS` returns on a
+/// plain `read(2)` / `IORING_OP_RECV` to indicate that a non-application-data
+/// TLS record (`close_notify` alert or post-handshake control record) sits at
+/// the head of the socket receive queue.
+pub fn is_ktls_control_record_error(err: &io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        err.raw_os_error() == Some(libc::EIO)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+/// Installs Linux kernel TLS (`kTLS`) AES-256-GCM offload for both transmit
+/// (`TLS_TX`) and receive (`TLS_RX`) directions on an established TCP socket
+/// `fd`.
+///
+/// Performs:
+/// 1. `setsockopt(fd, SOL_TCP, TCP_ULP, "tls\0", 4)`
+/// 2. `setsockopt(fd, SOL_TLS, TLS_TX, &tx_crypto_info, 56)`
+/// 3. `setsockopt(fd, SOL_TLS, TLS_RX, &rx_crypto_info, 56)`
+///
+/// The temporary UAPI crypto structs are wrapped in [`Wiped`] so secret bytes
+/// on the stack are overwritten with zeros before returning.
+///
+/// Returns [`io::ErrorKind::Unsupported`] on non-Linux platforms.
+pub fn install_ktls_aes256_gcm(
+    fd: RawFd,
+    tx_keys: &KtlsAes256GcmKeys,
+    rx_keys: &KtlsAes256GcmKeys,
+) -> io::Result<()> {
+    install_ktls(
+        fd,
+        &KtlsTrafficKeys::Aes256Gcm(tx_keys.clone()),
+        &KtlsTrafficKeys::Aes256Gcm(rx_keys.clone()),
+    )
 }
 
 /// Configuration for [`TlsBufferSlab`].
@@ -926,6 +1385,44 @@ mod tests {
         let mut got_reply = vec![0u8; reply.len()];
         client.read_exact(&mut got_reply).expect("kTLS client read");
         assert_eq!(got_reply, reply);
+
+        // Verify close_notify alert send + control record receive across kTLS.
+        send_ktls_close_notify(client.as_raw_fd()).expect("send kTLS close_notify");
+        server.set_nonblocking(true).unwrap();
+        let mut ctrl = [0u8; 16];
+        let (rtype, rlen) =
+            recv_ktls_control_record(server.as_raw_fd(), &mut ctrl).expect("recv close_notify");
+        assert_eq!(rtype, TLS_RECORD_TYPE_ALERT);
+        assert_eq!(&ctrl[..rlen], &[1, 0]);
+
+        // Also verify AES-128-GCM and ChaCha20-Poly1305 kTLS installation & roundtrip.
+        for (tx, rx) in [
+            (
+                KtlsTrafficKeys::Aes128Gcm(KtlsAes128GcmKeys::tls13(
+                    [0x71; 16], [0x72; 8], [0x73; 4], [0; 8],
+                )),
+                KtlsTrafficKeys::Aes128Gcm(KtlsAes128GcmKeys::tls13(
+                    [0x81; 16], [0x82; 8], [0x83; 4], [0; 8],
+                )),
+            ),
+            (
+                KtlsTrafficKeys::ChaCha20Poly1305(KtlsChaCha20Poly1305Keys::tls13(
+                    [0x91; 32], [0x92; 12], [0; 8],
+                )),
+                KtlsTrafficKeys::ChaCha20Poly1305(KtlsChaCha20Poly1305Keys::tls13(
+                    [0xA1; 32], [0xA2; 12], [0; 8],
+                )),
+            ),
+        ] {
+            let mut c = TcpStream::connect(addr).expect("connect suite");
+            let (mut s, _) = listener.accept().expect("accept suite");
+            install_ktls(c.as_raw_fd(), &tx, &rx).expect("install client suite");
+            install_ktls(s.as_raw_fd(), &rx, &tx).expect("install server suite");
+            c.write_all(b"suite-ok").expect("write suite");
+            let mut out = [0u8; 8];
+            s.read_exact(&mut out).expect("read suite");
+            assert_eq!(&out, b"suite-ok");
+        }
     }
 
     #[test]

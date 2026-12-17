@@ -5,13 +5,14 @@ use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::mem;
 use std::net::Shutdown;
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
 
 use mio::net::TcpStream;
 use zr_core::Nanos;
 use zr_gateway::{
     Budget, Carrier, Charge, ConnEvent, ConnInfo, ConnState, Connection, Read as StreamRead,
-    StreamError, StreamId, StreamKind,
+    StreamError, StreamId, StreamKind, Transport,
 };
 use zr_transport::{BLOCK_SIZE, BlockId, BlockPool, ByteLink, LinkLimits, TlsLink, rustls};
 
@@ -599,17 +600,31 @@ impl Conn {
         };
         let mut total = 0;
         if !pool.is_enabled() {
+            let use_tls_slab = !matches!(self.phase, Phase::Sniff(_))
+                && self.link.info().transport == Transport::Tls
+                && !self.link.is_ktls();
+            let mut tls_slab_buf = if use_tls_slab {
+                let mut g = zr_io::ktls::checkout_thread_tls_buf();
+                g.resize(zr_io::ktls::DEFAULT_TLS_SLAB_BUF_CAP, 0);
+                Some(g)
+            } else {
+                None
+            };
             while self.readable && !self.read_eof() && budget > 0 {
                 let sniffing = matches!(self.phase, Phase::Sniff(_));
                 if !sniffing && self.link.read_paused() {
                     break;
                 }
-                let limit = buf.len().min(budget);
+                let scratch: &mut [u8] = match tls_slab_buf.as_mut() {
+                    Some(g) if !sniffing => g.as_mut_slice(),
+                    _ => buf,
+                };
+                let limit = scratch.len().min(budget);
                 if limit == 0 {
                     break;
                 }
                 self.read_calls += 1;
-                match self.socket.read(&mut buf[..limit]) {
+                match self.socket.read(&mut scratch[..limit]) {
                     Ok(0) => {
                         self.flags |= FLAG_READ_EOF;
                         self.readable = false;
@@ -625,14 +640,14 @@ impl Conn {
                         }
                         match &mut self.phase {
                             Phase::Sniff(sniffed) => {
-                                sniffed.extend_from_slice(&buf[..n]);
+                                sniffed.extend_from_slice(&scratch[..n]);
                                 // The decision needs four bytes; stop there so
                                 // the link is fed within its limits.
                                 if sniffed.len() >= 4 {
                                     break;
                                 }
                             }
-                            _ => self.link.feed(&buf[..n], now),
+                            _ => self.link.feed(&scratch[..n], now),
                         }
                         if single_call {
                             break;
@@ -640,6 +655,16 @@ impl Conn {
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.readable = false,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e)
+                        if self.link.is_ktls() && zr_io::ktls::is_ktls_control_record_error(&e) =>
+                    {
+                        let got = self.drain_ktls_control(buf, pool, now);
+                        total += got;
+                        budget = budget.saturating_sub(got);
+                        if single_call {
+                            break;
+                        }
+                    }
                     Err(e) => {
                         self.readable = false;
                         self.flags |= FLAG_READ_EOF;
@@ -721,6 +746,17 @@ impl Conn {
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.readable = false,
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e)
+                            if self.link.is_ktls()
+                                && zr_io::ktls::is_ktls_control_record_error(&e) =>
+                        {
+                            let got = self.drain_ktls_control(buf, pool, now);
+                            total += got;
+                            budget = budget.saturating_sub(got);
+                            if single_call {
+                                break;
+                            }
+                        }
                         Err(e) => {
                             self.readable = false;
                             self.flags |= FLAG_READ_EOF;
@@ -758,6 +794,18 @@ impl Conn {
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => {
                             pool.release(block);
                         }
+                        Err(e)
+                            if self.link.is_ktls()
+                                && zr_io::ktls::is_ktls_control_record_error(&e) =>
+                        {
+                            pool.release(block);
+                            let got = self.drain_ktls_control(buf, pool, now);
+                            total += got;
+                            budget = budget.saturating_sub(got);
+                            if single_call {
+                                break;
+                            }
+                        }
                         Err(e) => {
                             pool.release(block);
                             self.readable = false;
@@ -773,12 +821,24 @@ impl Conn {
             if !pool.has_free() {
                 break;
             }
-            let limit = BLOCK_SIZE.min(budget).min(buf.len());
+            let use_tls_slab = self.link.info().transport == Transport::Tls && !self.link.is_ktls();
+            let mut tls_slab_buf = if use_tls_slab {
+                let mut g = zr_io::ktls::checkout_thread_tls_buf();
+                g.resize(zr_io::ktls::DEFAULT_TLS_SLAB_BUF_CAP, 0);
+                Some(g)
+            } else {
+                None
+            };
+            let scratch: &mut [u8] = match tls_slab_buf.as_mut() {
+                Some(g) => g.as_mut_slice(),
+                None => buf,
+            };
+            let limit = BLOCK_SIZE.min(budget).min(scratch.len());
             if limit == 0 {
                 break;
             }
             self.read_calls += 1;
-            match self.socket.read(&mut buf[..limit]) {
+            match self.socket.read(&mut scratch[..limit]) {
                 Ok(0) => {
                     self.flags |= FLAG_READ_EOF;
                     self.readable = false;
@@ -790,13 +850,22 @@ impl Conn {
                     if n < limit && !self.read_closed() {
                         self.readable = false;
                     }
-                    self.link.feed(&buf[..n], now);
+                    self.link.feed(&scratch[..n], now);
                     if single_call {
                         break;
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.readable = false,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if self.link.is_ktls() && zr_io::ktls::is_ktls_control_record_error(&e) => {
+                    drop(tls_slab_buf);
+                    let got = self.drain_ktls_control(buf, pool, now);
+                    total += got;
+                    budget = budget.saturating_sub(got);
+                    if single_call {
+                        break;
+                    }
+                }
                 Err(e) => {
                     self.readable = false;
                     self.flags |= FLAG_READ_EOF;
@@ -941,6 +1010,32 @@ impl Conn {
                 }
             }
         }
+        if !failed
+            && self.writable
+            && self.out_remaining() == 0
+            && !self.link.has_output()
+            && self.link.needs_ktls_close_notify()
+        {
+            loop {
+                self.write_calls += 1;
+                match zr_io::ktls::send_ktls_close_notify(self.socket.as_raw_fd()) {
+                    Ok(()) => {
+                        self.link.mark_ktls_close_notify_sent();
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        self.writable = false;
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => {
+                        self.link.fail_pooled(&e.to_string(), pool);
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+        }
         if self.flags & FLAG_WRITE_SHUT == 0 && self.flushed() && self.link.wants_write_shutdown() {
             self.flags |= FLAG_WRITE_SHUT;
             let _ = self.socket.shutdown(Shutdown::Write);
@@ -1047,7 +1142,150 @@ impl Conn {
 
     /// Whether everything handed to the socket has been written.
     pub(crate) fn flushed(&self) -> bool {
-        self.out_remaining() == 0 && !self.link.has_output()
+        self.out_remaining() == 0 && !self.link.has_output() && !self.link.needs_ktls_close_notify()
+    }
+
+    /// Extracts directional TLS 1.3 traffic secrets from a completed user-space
+    /// `TlsLink` once all handshake and ticket records have flushed, installs
+    /// kernel `kTLS` (`SOL_TLS` `TLS_TX` + `TLS_RX`) on `self.socket`, and
+    /// swaps `self.link` to a zero-idle-buffer `KtlsLink`.
+    pub(crate) fn try_upgrade_ktls(
+        &mut self,
+        limits: LinkLimits,
+        pooled: bool,
+        pool: &mut BlockPool,
+    ) -> bool {
+        if self.closing
+            || !self.flushed()
+            || !matches!(self.phase, Phase::Running(_))
+            || self.link.is_ktls()
+            || !self.link.can_extract_ktls()
+        {
+            return false;
+        }
+        let Some((ktls_link, tx_keys, rx_keys)) = self.link.extract_ktls(limits, pooled, pool)
+        else {
+            return false;
+        };
+        self.out.release(pool);
+        self.link = ktls_link;
+        if let Err(e) = zr_io::ktls::install_ktls(self.socket.as_raw_fd(), &tx_keys, &rx_keys) {
+            self.readable = false;
+            self.flags |= FLAG_READ_EOF;
+            self.link.fail_pooled(&e.to_string(), pool);
+            return false;
+        }
+        true
+    }
+
+    /// Drains a non-application-data TLS record (or queued record) from an
+    /// active Linux `kTLS` socket after `read(2)` or `IORING_OP_RECV` reported
+    /// `-EIO`. Returns any application-data bytes read during the drain.
+    pub(crate) fn drain_ktls_control(
+        &mut self,
+        buf: &mut [u8],
+        pool: &mut BlockPool,
+        now: Nanos,
+    ) -> usize {
+        loop {
+            self.read_calls += 1;
+            match zr_io::ktls::recv_ktls_control_record(self.socket.as_raw_fd(), buf) {
+                Ok((_, 0)) => {
+                    self.flags |= FLAG_READ_EOF;
+                    self.readable = false;
+                    self.link.feed_eof();
+                    return 0;
+                }
+                Ok((zr_io::ktls::TLS_RECORD_TYPE_ALERT, n)) => {
+                    if n >= 2 && buf[1] == 0 {
+                        self.flags |= FLAG_READ_EOF;
+                        self.readable = false;
+                        self.link.note_ktls_peer_close_notify();
+                    } else {
+                        let code = buf.get(1).copied().unwrap_or(0);
+                        self.flags |= FLAG_READ_EOF;
+                        self.readable = false;
+                        self.link
+                            .fail_pooled(&format!("peer sent TLS alert {code}"), pool);
+                    }
+                    return 0;
+                }
+                Ok((zr_io::ktls::TLS_RECORD_TYPE_HANDSHAKE, _)) => {
+                    // Post-handshake control message consumed; return so the
+                    // caller can continue reading or re-arm multishot receive.
+                    return 0;
+                }
+                Ok((zr_io::ktls::TLS_RECORD_TYPE_APPLICATION_DATA, n)) => {
+                    self.feed_uring_data(&buf[..n], now, pool);
+                    return n;
+                }
+                Ok((other, _)) => {
+                    self.flags |= FLAG_READ_EOF;
+                    self.readable = false;
+                    self.link.fail_pooled(
+                        &format!("unexpected kTLS record content type {other}"),
+                        pool,
+                    );
+                    return 0;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.readable = false;
+                    return 0;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    self.flags |= FLAG_READ_EOF;
+                    self.readable = false;
+                    self.link.fail_pooled(&e.to_string(), pool);
+                    return 0;
+                }
+            }
+        }
+    }
+
+    /// Feeds inbound bytes delivered by an `io_uring` `RECV_MULTISHOT`
+    /// provided-buffer completion into this connection's link.
+    pub(crate) fn feed_uring_data(&mut self, data: &[u8], now: Nanos, pool: &mut BlockPool) {
+        if data.is_empty() || self.read_eof() {
+            return;
+        }
+        match &mut self.phase {
+            Phase::Sniff(sniffed) => sniffed.extend_from_slice(data),
+            _ => {
+                if pool.is_enabled() && self.link.is_pooled() {
+                    let pushed = self.link.feed_pooled(data, now, pool);
+                    if pushed < data.len() {
+                        self.readable = false;
+                        self.flags |= FLAG_READ_EOF;
+                        self.link.fail_pooled(
+                            "edge buffer pool exhausted during multishot receive",
+                            pool,
+                        );
+                    }
+                } else {
+                    self.link.feed(data, now);
+                }
+            }
+        }
+    }
+
+    /// Marks peer EOF delivered by an `io_uring` `RECV_MULTISHOT` completion.
+    pub(crate) fn feed_uring_eof(&mut self) {
+        if self.read_eof() {
+            return;
+        }
+        self.flags |= FLAG_READ_EOF;
+        self.readable = false;
+        if !matches!(self.phase, Phase::Sniff(_)) {
+            self.link.feed_eof();
+        }
+    }
+
+    /// Fails the connection on a non-recoverable `io_uring` receive error.
+    pub(crate) fn feed_uring_error(&mut self, reason: &str, pool: &mut BlockPool) {
+        self.flags |= FLAG_READ_EOF;
+        self.readable = false;
+        self.link.fail_pooled(reason, pool);
     }
 
     /// Whether the connection can be dropped now.

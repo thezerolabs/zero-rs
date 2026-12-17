@@ -64,7 +64,7 @@ use crate::dock::{DockedConn, PlaceGuard, ResidentBlock, ReturnQueue, ReturnTick
 use crate::door::{Full, Source, Sources};
 use crate::server::{Change, Shared};
 use crate::share::{FrameAllowance, Sharing};
-use crate::stats::{EdgeBlock, EdgeCounts, Label, Mark};
+use crate::stats::{EdgeBlock, EdgeCounts, EdgeIoOffloadStats, Label, Mark};
 use crate::steer::{Arrival, Steer};
 use crate::udp::{Reads, Turn};
 
@@ -120,6 +120,17 @@ pub(crate) fn listener_token(i: usize) -> Token {
 /// The poll token of the optional Unix-domain shared-memory listener.
 pub(crate) fn shm_listener_token(listeners: usize) -> Token {
     Token(usize::MAX - 1 - listeners)
+}
+
+/// The poll token of the optional `io_uring` multishot receive ring.
+pub(crate) fn uring_recv_token(listeners: usize) -> Token {
+    Token(usize::MAX - 2 - listeners)
+}
+
+/// Clears `INTERNAL_TAG_BIT` from a connection key so it is always a valid
+/// caller tag for [`zr_io::uring_buf_ring::UringRecvRing::arm_recv_multishot`].
+fn conn_uring_tag(id: u64) -> u64 {
+    id & !zr_io::uring_buf_ring::INTERNAL_TAG_BIT
 }
 
 /// The poll token of the TCP connection `id`: its slot in the edge's table.
@@ -1053,6 +1064,28 @@ pub(crate) struct Edge<A: App> {
     /// Per-connection dock place guards held by a partition resident, kept in
     /// a side table so `size_of::<Conn>()` stays unchanged.
     attached_guards: HashMap<u64, PlaceGuard>,
+    /// Optional per-edge `io_uring` multishot provided-buffer receive ring.
+    uring_recv: Option<zr_io::uring_buf_ring::UringRecvRing>,
+    /// Whether `uring_recv` has signalled readable or holds buffered CQEs.
+    uring_ready: bool,
+    /// Open connection ids currently armed on `uring_recv` (kept in a side set
+    /// so `size_of::<Conn>()` stays unchanged).
+    uring_armed: HashSet<u64>,
+    /// Reusable batch scratch for `UringRecvRing::poll_completions`.
+    uring_events: Vec<zr_io::uring_buf_ring::RecvCompletion>,
+    /// Reusable scratch list of connection ids whose multishot receive ended
+    /// and may be re-armed once buffers are replenished.
+    uring_rearm: Vec<u64>,
+    /// Open connection ids currently running over kernel `kTLS`.
+    ktls_conns: HashSet<u64>,
+    /// Cumulative connections upgraded to kernel `kTLS` on this edge.
+    ktls_offloaded_total: u64,
+    /// Cumulative `ProvidedBufPool` leases delivered on this edge.
+    uring_leases_total: u64,
+    /// Cumulative buffer slots replenished to `UringRecvRing` on this edge.
+    uring_replenishes_total: u64,
+    /// Last `EdgeIoOffloadStats` snapshot published by this edge.
+    published_io_offload: EdgeIoOffloadStats,
 }
 
 /// The body of an edge thread: runs the edge until the server stops, and
@@ -1087,6 +1120,7 @@ pub(crate) fn guarded<A: App>(parts: EdgeParts<A>, wakers: Arc<[Arc<Waker>]>) {
     // This is still the edge's own thread, the only one that stores into
     // its block of counts.
     shared.edge_stats[index].died();
+    shared.io_offload_stats[index].died();
     {
         // The panic may have come while the edge held this lock. What is
         // written here replaces whatever it left.
@@ -1302,6 +1336,32 @@ impl<A: App> Edge<A> {
         let sources = Sources::new(shared.config.max_connections_per_address);
         let trusted_at = shared.certificates.trusted();
         let quic_finished = (0..quic.len()).map(|_| Vec::new()).collect();
+        let uring_recv = if shared.use_uring_recv() && listeners.iter().any(Option::is_some) {
+            match zr_io::uring_buf_ring::UringRecvRing::new(
+                shared.uring_buf_ring,
+                zr_io::uring_buf_ring::DEFAULT_RECV_SQ_ENTRIES,
+            ) {
+                Ok(ring) => {
+                    if let Some(raw_fd) = ring.raw_fd()
+                        && poll
+                            .registry()
+                            .register(
+                                &mut SourceFd(&raw_fd),
+                                uring_recv_token(listeners.len()),
+                                Interest::READABLE,
+                            )
+                            .is_ok()
+                    {
+                        Some(ring)
+                    } else {
+                        None
+                    }
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
         let edge = Edge {
             poll,
             listeners,
@@ -1364,6 +1424,16 @@ impl<A: App> Edge<A> {
             returned_scratch: Vec::new(),
             lent: 0,
             attached_guards: HashMap::new(),
+            uring_recv,
+            uring_ready: false,
+            uring_armed: HashSet::new(),
+            uring_events: Vec::new(),
+            uring_rearm: Vec::new(),
+            ktls_conns: HashSet::new(),
+            ktls_offloaded_total: 0,
+            uring_leases_total: 0,
+            uring_replenishes_total: 0,
+            published_io_offload: EdgeIoOffloadStats::default(),
         };
         (edge, memory)
     }
@@ -1449,6 +1519,16 @@ impl<A: App> Edge<A> {
             returned_scratch: Vec::new(),
             lent: 0,
             attached_guards: HashMap::new(),
+            uring_recv: None,
+            uring_ready: false,
+            uring_armed: HashSet::new(),
+            uring_events: Vec::new(),
+            uring_rearm: Vec::new(),
+            ktls_conns: HashSet::new(),
+            ktls_offloaded_total: 0,
+            uring_leases_total: 0,
+            uring_replenishes_total: 0,
+            published_io_offload: EdgeIoOffloadStats::default(),
         }
     }
 
@@ -1551,6 +1631,7 @@ impl<A: App> Edge<A> {
             || self.shm_accepting
             || !self.shm_spin.is_empty()
             || self.returns.has_pending()
+            || self.uring_ready
     }
 
     fn has_more_at(&self, now: Nanos) -> bool {
@@ -1580,18 +1661,25 @@ impl<A: App> Edge<A> {
                 self.shm_accepting = true;
                 continue;
             }
+            if self.is_uring_recv(token) {
+                self.uring_ready = true;
+                continue;
+            }
             // A token carries only a slot number. The slot's present
             // connection is the one the event is for: a connection's
             // socket leaves the poll before its slot is emptied.
             let Some(id) = token_conn(&self.conns, token) else {
                 continue;
             };
+            let armed_uring = self.uring_armed.contains(&id);
             match self.conns.get_mut(id) {
                 Some(Entry::Tcp(conn)) => {
-                    if event.is_readable() || event.is_read_closed() || event.is_error() {
+                    if !armed_uring
+                        && (event.is_readable() || event.is_read_closed() || event.is_error())
+                    {
                         conn.readable = true;
                     }
-                    if event.is_read_closed() || event.is_error() {
+                    if !armed_uring && (event.is_read_closed() || event.is_error()) {
                         conn.mark_read_closed();
                     }
                     if event.is_writable() || event.is_write_closed() || event.is_error() {
@@ -1728,6 +1816,9 @@ impl<A: App> Edge<A> {
             self.end_lapsed(now);
         }
         self.dispatch_events(events, false);
+        if self.uring_recv.is_some() {
+            self.drain_uring_recv(now, &mut report);
+        }
         self.accept_ready(now, ACCEPT_BURST);
         let mut no_write_budget = None;
         self.deliver_outcomes(now, None, &mut no_write_budget, &mut report);
@@ -1763,6 +1854,9 @@ impl<A: App> Edge<A> {
         }
         let now = self.now();
         self.gateway.set_time(now, self.shared.clock.wall());
+        if self.uring_recv.is_some() {
+            self.drain_uring_recv(now, &mut report);
+        }
         if self.shared.inboxes[self.index].waiting() {
             self.take_changes();
         }
@@ -1819,6 +1913,9 @@ impl<A: App> Edge<A> {
         }
         let now = self.now();
         self.gateway.set_time(now, self.shared.clock.wall());
+        if self.uring_recv.is_some() {
+            self.drain_uring_recv(now, &mut report);
+        }
         if self.shared.inboxes[self.index].waiting() {
             self.take_changes();
             worked = true;
@@ -1940,6 +2037,13 @@ impl<A: App> Edge<A> {
             let raw_fd = listener.as_raw_fd();
             let _ = self.poll.registry().deregister(&mut SourceFd(&raw_fd));
         }
+        if let Some(ring) = self.uring_recv.take() {
+            if let Some(raw_fd) = ring.raw_fd() {
+                let _ = self.poll.registry().deregister(&mut SourceFd(&raw_fd));
+            }
+            drop(ring);
+        }
+        zr_io::ktls::drain_thread_tls_slab();
         if self.resident_partition.is_none() {
             self.returns.close();
         }
@@ -1964,11 +2068,22 @@ impl<A: App> Edge<A> {
                     break;
                 }
             }
+            if self
+                .uring_recv
+                .as_mut()
+                .is_some_and(zr_io::uring_buf_ring::UringRecvRing::has_pending_completions)
+            {
+                self.uring_ready = true;
+            }
             let wait = if self.has_queued_work() || never_sleeps {
                 Some(Duration::ZERO)
             } else {
                 Some(self.wait(now))
             };
+            if wait != Some(Duration::ZERO) {
+                zr_io::ktls::drain_thread_tls_slab();
+                self.publish_io_offload();
+            }
             // The requests of the turn that has ended wake their partitions
             // now, with one fence for all of them, whether or not the edge
             // goes on at once (D265).
@@ -2020,6 +2135,7 @@ impl<A: App> Edge<A> {
             self.shared.edge_stats[self.index].store(&counts);
             self.published = counts;
         }
+        self.publish_io_offload();
         // The UDP sockets whose reads keep failing, written only when the
         // list changes (DX11107).
         let told = self.failing.iter().map(|(at, error)| (*at, error.as_str()));
@@ -2142,6 +2258,264 @@ impl<A: App> Edge<A> {
 
     fn is_shm_listener(&self, token: Token) -> bool {
         self.shm_listener.is_some() && token == shm_listener_token(self.listeners.len())
+    }
+
+    fn is_uring_recv(&self, token: Token) -> bool {
+        self.uring_recv.is_some() && token == uring_recv_token(self.listeners.len())
+    }
+
+    fn publish_io_offload(&mut self) {
+        if self.resident_partition.is_some() {
+            return;
+        }
+        let slab = zr_io::ktls::thread_tls_slab_stats();
+        let stats = EdgeIoOffloadStats {
+            ktls_offloaded: self.ktls_offloaded_total,
+            ktls_active: self.ktls_conns.len() as u64,
+            uring_armed: self.uring_armed.len() as u64,
+            uring_leases_total: self.uring_leases_total,
+            uring_replenishes_total: self.uring_replenishes_total,
+            tls_slab_reuses: slab.reuses,
+            tls_slab_pooled: slab.pooled as u64,
+        };
+        if stats != self.published_io_offload {
+            self.shared.io_offload_stats[self.index].store(&stats);
+            self.published_io_offload = stats;
+        }
+    }
+
+    fn uring_tag_conn(&self, conn_tag: u64) -> Option<u64> {
+        let slot = u32::try_from(conn_tag & 0xffff_ffff).ok()?;
+        let cur = self.conns.key_at(slot)?;
+        (conn_uring_tag(cur) == conn_tag).then_some(cur)
+    }
+
+    fn disarm_uring_for_conn(&mut self, id: u64) {
+        if !self.uring_armed.remove(&id) {
+            return;
+        }
+        if let Some(uring) = self.uring_recv.as_mut() {
+            let _ = uring.cancel_and_drain_conn(conn_uring_tag(id));
+        }
+        if let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) {
+            let _ = self.poll.registry().reregister(
+                &mut conn.socket,
+                conn_token(id),
+                Interest::READABLE | Interest::WRITABLE,
+            );
+            conn.readable = true;
+        }
+    }
+
+    fn maybe_offload_and_arm(&mut self, id: u64, now: Nanos) {
+        if self.resident_partition.is_some() {
+            return;
+        }
+        let mut upgraded_with_buffered = false;
+        let mut should_disarm = false;
+        let mut can_arm = false;
+        if let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) {
+            if conn.is_over(now) {
+                return;
+            }
+            let attachable_native =
+                self.shared.config.attach_to_partitions && conn.label == Some(Label::Zr1);
+            if self.shared.use_ktls() && !conn.link.is_ktls() {
+                let pooled = self.pool.is_enabled() && !attachable_native;
+                if conn.try_upgrade_ktls(self.shared.config.link, pooled, &mut self.pool) {
+                    self.ktls_conns.insert(id);
+                    self.ktls_offloaded_total += 1;
+                    if conn.link.buffered() > 0 {
+                        upgraded_with_buffered = true;
+                    }
+                }
+            }
+            let paused_or_closing = conn.closing
+                || conn.read_eof()
+                || conn.link.wants_shutdown()
+                || conn.link.read_paused()
+                || !matches!(conn.phase, Phase::Running(_))
+                || !matches!(conn.upgrade, Upgrade::No)
+                || attachable_native;
+            if self.uring_armed.contains(&id) {
+                if paused_or_closing {
+                    should_disarm = true;
+                }
+            } else if self.uring_recv.is_some() && !paused_or_closing {
+                let tls_ready = conn.link.info().transport != Transport::Tls
+                    || conn.link.is_ktls()
+                    || !self.shared.use_ktls();
+                if tls_ready {
+                    can_arm = true;
+                }
+            }
+            if upgraded_with_buffered && !conn.queued {
+                conn.queued = true;
+                self.ready.push_back(id);
+            }
+        }
+        if should_disarm {
+            self.disarm_uring_for_conn(id);
+            return;
+        }
+        if can_arm {
+            let Some(uring) = self.uring_recv.as_mut() else {
+                return;
+            };
+            let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) else {
+                return;
+            };
+            if self
+                .poll
+                .registry()
+                .reregister(&mut conn.socket, conn_token(id), Interest::WRITABLE)
+                .is_err()
+            {
+                return;
+            }
+            conn.readable = false;
+            match uring.arm_recv_multishot(conn.socket.as_raw_fd(), conn_uring_tag(id)) {
+                Ok(()) => {
+                    self.uring_armed.insert(id);
+                    if uring.has_pending_completions() {
+                        self.uring_ready = true;
+                    }
+                }
+                Err(_) => {
+                    let _ = self.poll.registry().reregister(
+                        &mut conn.socket,
+                        conn_token(id),
+                        Interest::READABLE | Interest::WRITABLE,
+                    );
+                    conn.readable = true;
+                }
+            }
+        }
+    }
+
+    fn drain_uring_recv(&mut self, now: Nanos, report: &mut edge_turn::TurnReport) {
+        use zr_io::uring_buf_ring::RecvCompletion;
+
+        self.uring_ready = false;
+        let mut events = std::mem::take(&mut self.uring_events);
+        events.clear();
+        let mut rearm = std::mem::take(&mut self.uring_rearm);
+        rearm.clear();
+        if let Some(uring) = self.uring_recv.as_mut() {
+            let _ = uring.poll_completions_into(false, &mut events);
+        } else {
+            self.uring_events = events;
+            self.uring_rearm = rearm;
+            return;
+        }
+        for ev in events.drain(..) {
+            match ev {
+                RecvCompletion::Data {
+                    conn_tag,
+                    lease,
+                    more,
+                } => {
+                    self.uring_leases_total += 1;
+                    if let Some(id) = self.uring_tag_conn(conn_tag) {
+                        if !more {
+                            self.uring_armed.remove(&id);
+                            rearm.push(id);
+                        }
+                        if let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) {
+                            let data = lease.as_slice();
+                            let n = data.len();
+                            #[cfg(feature = "latency-breakdown")]
+                            if n > 0 {
+                                self.last_read_at.insert(id, stamp_now());
+                            }
+                            conn.feed_uring_data(data, now, &mut self.pool);
+                            report.bytes_read = report.bytes_read.saturating_add(n);
+                            if !conn.queued {
+                                conn.queued = true;
+                                self.ready.push_back(id);
+                            }
+                        }
+                    }
+                    drop(lease);
+                }
+                RecvCompletion::Eof { conn_tag, more } => {
+                    if let Some(id) = self.uring_tag_conn(conn_tag) {
+                        if !more {
+                            self.uring_armed.remove(&id);
+                        }
+                        if let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) {
+                            conn.feed_uring_eof();
+                            if !conn.queued {
+                                conn.queued = true;
+                                self.ready.push_back(id);
+                            }
+                        }
+                    }
+                }
+                RecvCompletion::NoBuffers { conn_tag, more } => {
+                    if !more && let Some(id) = self.uring_tag_conn(conn_tag) {
+                        self.uring_armed.remove(&id);
+                        rearm.push(id);
+                    }
+                }
+                RecvCompletion::Error {
+                    conn_tag,
+                    error,
+                    more,
+                } => {
+                    if let Some(id) = self.uring_tag_conn(conn_tag) {
+                        if !more {
+                            self.uring_armed.remove(&id);
+                        }
+                        if zr_io::uring_buf_ring::is_uring_canceled_error(&error) {
+                            continue;
+                        }
+                        if zr_io::ktls::is_ktls_control_record_error(&error)
+                            && self
+                                .conns
+                                .get(id)
+                                .is_some_and(|e| matches!(e, Entry::Tcp(c) if c.link.is_ktls()))
+                        {
+                            if let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) {
+                                let got =
+                                    conn.drain_ktls_control(&mut self.buf, &mut self.pool, now);
+                                report.bytes_read = report.bytes_read.saturating_add(got);
+                                if !conn.queued {
+                                    conn.queued = true;
+                                    self.ready.push_back(id);
+                                }
+                                if !more && !conn.read_eof() && !conn.link.wants_shutdown() {
+                                    rearm.push(id);
+                                }
+                            }
+                            continue;
+                        }
+                        if let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) {
+                            conn.feed_uring_error(&error.to_string(), &mut self.pool);
+                            if !conn.queued {
+                                conn.queued = true;
+                                self.ready.push_back(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(uring) = self.uring_recv.as_mut() {
+            if let Ok(rep) = uring.replenish()
+                && rep > 0
+            {
+                self.uring_replenishes_total += rep as u64;
+            }
+            if uring.has_pending_completions() {
+                self.uring_ready = true;
+            }
+        }
+        for id in rearm.drain(..) {
+            self.maybe_offload_and_arm(id, now);
+        }
+        self.uring_events = events;
+        self.uring_rearm = rearm;
     }
 
     fn accept_shm_listener(&mut self, now: Nanos, most: usize) -> bool {
@@ -3304,6 +3678,7 @@ impl<A: App> Edge<A> {
             }
             self.pool_write_waiters.push_back(id);
         }
+        self.maybe_offload_and_arm(id, now);
     }
 
     /// Wakes deferred TCP connections in FIFO order (outbound writers before
@@ -3887,6 +4262,7 @@ impl<A: App> Edge<A> {
                 self.ready.push_back(id);
             }
         }
+        self.maybe_offload_and_arm(id, now);
     }
 
     /// Detaches an established native TCP/TLS connection from this edge and
@@ -3915,6 +4291,8 @@ impl<A: App> Edge<A> {
         if !matches!(self.conns.get(id), Some(Entry::Tcp(_))) {
             return;
         }
+        self.disarm_uring_for_conn(id);
+        self.ktls_conns.remove(&id);
         let Some(Entry::Tcp(mut conn)) = self.conns.remove(id) else {
             return;
         };
@@ -4307,6 +4685,8 @@ impl<A: App> Edge<A> {
         if !matches!(self.conns.get(id), Some(Entry::Tcp(_))) {
             return;
         }
+        self.disarm_uring_for_conn(id);
+        self.ktls_conns.remove(&id);
         let Some(Entry::Tcp(mut conn)) = self.conns.remove(id) else {
             return;
         };
@@ -6175,6 +6555,12 @@ pub mod edge_turn {
                 tls: vec![tls].into(),
                 routers: vec![router].into(),
                 edge_stats: vec![CachePadded::new(EdgeBlock::default())].into(),
+                io_offload_stats: vec![CachePadded::default()].into(),
+                enable_ktls: false,
+                ktls_probe: zr_io::ktls::probe_ktls_support(),
+                enable_uring_recv: false,
+                multishot_recv_support: zr_io::uring_buf_ring::probe_multishot_recv_support(),
+                uring_buf_ring: zr_io::uring_buf_ring::BufRingConfig::default(),
                 #[cfg(feature = "latency-breakdown")]
                 edge_breakdown: vec![CachePadded::new(AtomicLatencyBreakdown::new())].into(),
                 stop: AtomicBool::new(false),
