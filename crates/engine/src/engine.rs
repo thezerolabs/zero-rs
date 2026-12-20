@@ -34,8 +34,9 @@ use crate::gather::Gather;
 use crate::idem::Place as IdemPlace;
 use crate::load::{HINT, LoadJob, Residency, Shape};
 use crate::observer::{
-    AppFactDecryptor, CausalCommand, CommandMeta, EnvelopeHistory, ObserverEvent, PayloadDecryptor,
-    WalObserver, build_committed_delta, is_observable_record_bytes,
+    AppFactDecryptor, BoundObserverProducer, CausalCommand, CommandMeta, EnvelopeHistory,
+    ObserverEvent, ObserverSender, PayloadDecryptor, RawCommittedRecord, WalObserver,
+    build_committed_delta, is_live_observable_record,
 };
 use crate::park::{NONE, Park, Request};
 use crate::part::{Breach, Breaches, Core, Stamps, TimerOp, Writing};
@@ -1342,6 +1343,9 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     /// Optional non-blocking observer notified once decided records become
     /// durable. `None` incurs zero allocations on the hot path.
     observer: Option<Arc<dyn WalObserver>>,
+    /// Exclusive lock-free per-partition producer bound onto this `Engine`
+    /// when supported by [`Self::observer`].
+    observer_producer: Option<BoundObserverProducer>,
     /// Optional fact decryptor invoked uniformly on live committed deltas
     /// (matching [`StateCatchUpReader::with_decryptor`](crate::StateCatchUpReader::with_decryptor)).
     observer_decryptor: Option<Arc<dyn PayloadDecryptor>>,
@@ -1649,6 +1653,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             pushes: 0,
             commits: VecDeque::new(),
             observer: None,
+            observer_producer: None,
             observer_decryptor: default_observer_decryptor,
             observer_default_namespace: NamespaceId::DEFAULT,
             observer_node_id: None,
@@ -1715,11 +1720,23 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         if observer.is_some() && self.is_stopped() {
             return;
         }
+        // Return any previously bound exclusive producer before replacing.
+        self.observer_producer = None;
         if observer.is_none() {
             self.observer_building.clear();
             self.observer_pending.clear();
         }
+        self.observer_producer = observer
+            .as_ref()
+            .and_then(|obs| obs.bind_partition_producer(self.cfg.partition));
         self.observer = observer;
+    }
+
+    /// Installs or clears an [`ObserverSender`] from
+    /// [`observer_channel`](crate::observer_channel) directly on this engine,
+    /// binding its lock-free SPSC producer onto the partition commit thread.
+    pub fn set_observer_sender(&mut self, sender: Option<ObserverSender>) {
+        self.set_observer(sender.map(ObserverSender::into_observer));
     }
 
     /// Returns the currently installed [`WalObserver`], if any.
@@ -5832,27 +5849,53 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
             let fallback_node_id = self
                 .observer_node_id
                 .unwrap_or_else(|| u64::from(partition));
-            let decryptor = self.observer_decryptor.as_deref();
+            let has_decryptor = self.observer_decryptor.is_some();
             while self
                 .observer_pending
                 .front()
                 .is_some_and(|p| p.lsn <= self.durable)
             {
                 if let Some(pending) = self.observer_pending.pop_front() {
-                    if !is_observable_record_bytes(&pending.record_bytes) {
+                    if !is_live_observable_record(&pending.record_bytes, has_decryptor) {
+                        continue;
+                    }
+                    if let Some(producer) = &mut self.observer_producer {
+                        let raw = RawCommittedRecord {
+                            partition,
+                            lsn: pending.lsn,
+                            default_namespace: default_ns,
+                            fallback_node_id,
+                            record_bytes: pending.record_bytes,
+                            envelope: pending.envelope,
+                            decryptor: self.observer_decryptor.clone(),
+                        };
+                        let _ = producer.push_raw(raw);
                         continue;
                     }
                     if observer.try_drop_if_full(partition, pending.lsn.0) {
                         continue;
                     }
-                    if let Ok(Some(delta)) = build_committed_delta(
-                        pending.lsn,
+                    let raw = RawCommittedRecord {
                         partition,
-                        default_ns,
+                        lsn: pending.lsn,
+                        default_namespace: default_ns,
                         fallback_node_id,
-                        pending.record_bytes,
-                        pending.envelope,
-                        decryptor,
+                        record_bytes: pending.record_bytes,
+                        envelope: pending.envelope,
+                        decryptor: self.observer_decryptor.clone(),
+                    };
+                    let raw = match observer.try_push_raw(raw) {
+                        Ok(_) => continue,
+                        Err(raw) => raw,
+                    };
+                    if let Ok(Some(delta)) = build_committed_delta(
+                        raw.lsn,
+                        raw.partition,
+                        raw.default_namespace,
+                        raw.fallback_node_id,
+                        raw.record_bytes,
+                        raw.envelope,
+                        raw.decryptor.as_deref(),
                     ) {
                         observer.on_event(ObserverEvent::Delta(delta));
                     }
@@ -6219,6 +6262,7 @@ impl<A: App, T: Clone + Eq + Hash, H: Hooks<A>> Engine<A, T, H> {
         self.commits.clear();
         self.observer_building.clear();
         self.observer_pending.clear();
+        self.observer_producer = None;
         // Every request set aside is refused, and the one whose run was cut
         // short by a panic; a timer's command is dropped. None of them was
         // decided, so the refusal reveals nothing.

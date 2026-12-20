@@ -525,6 +525,7 @@ fn end_to_end_worm_pitr_dr_with_off_wal_blob_refs() {
     );
 
     // Every rotated segment was automatically archived by WalArchiveCallback.
+    primary_wal.flush_archive().unwrap();
     let rotated_seqs = worm_sink.list_sequences().unwrap();
     assert_eq!(rotated_seqs.len(), primary_wal.segments() - 1);
     for (idx, &seq) in rotated_seqs.iter().enumerate() {
@@ -687,6 +688,7 @@ fn worm_archive_rotation_with_reused_segments_and_multi_flight() {
         }
     }
 
+    wal.flush_archive().unwrap();
     wal.archive_active_segment().unwrap();
     let archived = worm_sink.all_segments().unwrap();
     assert!(
@@ -704,29 +706,35 @@ fn worm_archive_rotation_with_reused_segments_and_multi_flight() {
 }
 
 #[test]
-fn callback_failure_halts_wal_rotation_cleanly() {
-    struct FailOnSeq {
-        fail_seq: u64,
-        calls: AtomicU64,
+fn sink_failure_keeps_wal_running_retains_unshipped_segments_and_recovers_in_order() {
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+
+    struct FlakySink {
+        down: AtomicBool,
+        failed_attempts: AtomicU64,
+        shipped: Mutex<Vec<u64>>,
     }
 
-    impl WalArchiveCallback for FailOnSeq {
+    impl WalArchiveCallback for FlakySink {
         fn on_segment_sealed(&self, segment: SealedWalSegment) -> Result<(), ArchiveHookError> {
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            if segment.segment_seq == self.fail_seq {
+            if self.down.load(Ordering::Acquire) {
+                self.failed_attempts.fetch_add(1, Ordering::Relaxed);
                 return Err(ArchiveHookError::Sink(
                     "simulated WORM upload outage".to_string(),
                 ));
             }
+            self.shipped.lock().unwrap().push(segment.segment_seq);
             Ok(())
         }
     }
 
     let clock = SimClock::new(0);
     let disk = SimDisk::new(501, clock.clone());
-    let callback = Arc::new(FailOnSeq {
-        fail_seq: 2,
-        calls: AtomicU64::new(0),
+    let callback = Arc::new(FlakySink {
+        down: AtomicBool::new(true),
+        failed_attempts: AtomicU64::new(0),
+        shipped: Mutex::new(Vec::new()),
     });
 
     let mut wal = Wal::open(
@@ -739,24 +747,80 @@ fn callback_failure_halts_wal_rotation_cleanly() {
     .unwrap()
     .with_archive_callback(callback.clone());
 
-    let mut halted_err = None;
-    for i in 0u8..30 {
-        match append_durable(&mut wal, &clock, &[&[i; 900]]) {
-            Ok(_) => {}
-            Err(err) => {
-                halted_err = Some(err);
-                break;
-            }
+    for i in 0u8..20 {
+        append_durable(&mut wal, &clock, &[&[i; 900]]).unwrap();
+    }
+    let segs_before_recovery = wal.segments();
+    assert!(
+        segs_before_recovery >= 5,
+        "expected multiple rolls while sink is down, got {segs_before_recovery}"
+    );
+    assert!(!wal.is_stopped());
+
+    // Flushing while the sink is down reports the sink error without halting the WAL.
+    assert!(matches!(wal.flush_archive(), Err(LogError::Io(_))));
+    assert!(!wal.is_stopped());
+    assert!(callback.failed_attempts.load(Ordering::Relaxed) >= 1);
+    assert!(wal.last_archive_error().is_some());
+    assert_eq!(wal.archive_shipped_seq(), 0);
+
+    // release_before must retain every unshipped closed segment (including through WalReader).
+    let durable = wal.last();
+    wal.release_before(durable).unwrap();
+    assert_eq!(wal.segments(), segs_before_recovery);
+    let mut reader = wal.reader().unwrap();
+    reader.release_before(durable).unwrap();
+    assert_eq!(wal.segments(), segs_before_recovery);
+
+    // Sink recovers: flush_archive delivers every closed segment in ascending order.
+    callback.down.store(false, Ordering::Release);
+    wal.flush_archive().unwrap();
+    assert!(wal.last_archive_error().is_none());
+    let expected_closed: Vec<u64> = (1..segs_before_recovery as u64).collect();
+    assert_eq!(*callback.shipped.lock().unwrap(), expected_closed);
+    assert_eq!(wal.archive_shipped_seq(), (segs_before_recovery - 1) as u64);
+
+    // Once shipped, release_before reclaims all closed segments cleanly.
+    wal.release_before(durable).unwrap();
+    assert_eq!(wal.segments(), 1);
+    assert!(!wal.is_stopped());
+}
+
+#[test]
+fn close_with_failing_archive_sink_does_not_halt_or_advance_mark() {
+    struct AlwaysFail;
+
+    impl WalArchiveCallback for AlwaysFail {
+        fn on_segment_sealed(&self, _segment: SealedWalSegment) -> Result<(), ArchiveHookError> {
+            Err(ArchiveHookError::Sink("sink unreachable".to_string()))
         }
     }
 
-    assert!(matches!(halted_err, Some(LogError::Io(_))));
-    assert!(wal.is_stopped());
-    assert_eq!(callback.calls.load(Ordering::Relaxed), 2);
-    assert!(matches!(
-        append_durable(&mut wal, &clock, &[b"after-stop"]),
-        Err(LogError::Stopped)
-    ));
+    let clock = SimClock::new(0);
+    let disk = SimDisk::new(502, clock.clone());
+    disk.set_write_unit(1);
+    let cfg = WalConfig {
+        segment_size: 4096,
+        ..WalConfig::default()
+    };
+    let mut wal = Wal::open(disk.dir("wal"), cfg.clone())
+        .unwrap()
+        .with_archive_callback(Arc::new(AlwaysFail));
+
+    append_durable(&mut wal, &clock, &[&[0x11; 512]]).unwrap();
+    wal.close().unwrap();
+    assert!(!wal.is_stopped());
+    assert!(wal.last_archive_error().is_some());
+    assert_eq!(wal.archive_shipped_seq(), 0);
+    assert!(!disk.dir("wal").exists("archived").unwrap());
+    drop(wal);
+
+    // Reopening appends into segment 1 because ArchivedMark was not advanced.
+    let mut wal = Wal::open(disk.dir("wal"), cfg).unwrap();
+    assert_eq!(wal.segments(), 1);
+    append_durable(&mut wal, &clock, &[&[0x22; 128]]).unwrap();
+    assert_eq!(wal.segments(), 1);
+    wal.close().unwrap();
 }
 
 #[test]

@@ -299,6 +299,7 @@ const CALLS: &[(&str, &str)] = &[
     ("tick_with_timer_clock", "nothing"),
     ("observer", "reads"),
     ("set_observer", "nothing"),
+    ("set_observer_sender", "nothing"),
     ("observer_decryptor", "reads"),
     ("set_observer_decryptor", "nothing"),
     ("observer_default_namespace", "reads"),
@@ -459,6 +460,10 @@ fn every_later_call_is_refused<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)>
     e.set_observer(Some(Arc::new(BoundedObserverTap::new(4))));
     assert!(e.observer().is_none());
     e.set_observer(None);
+    let (obs_tx, _obs_rx) = zero_rs_engine::observer_channel(4);
+    e.set_observer_sender(Some(obs_tx));
+    assert!(e.observer().is_none());
+    e.set_observer_sender(None);
     e.set_observer_decryptor(Some(Arc::new(zero_rs_engine::NoopDecryptor)));
     assert!(e.observer_decryptor().is_none());
     e.set_observer_decryptor(None);

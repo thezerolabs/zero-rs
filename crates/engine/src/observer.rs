@@ -14,8 +14,8 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use bytes::Bytes;
 use zr_base::{HlcTimestamp, NamespaceId, spsc};
@@ -205,6 +205,142 @@ pub trait WalObserver: Send + Sync {
     fn try_drop_if_full(&self, _partition: PartitionId, _cursor: u64) -> bool {
         false
     }
+
+    /// Binds an exclusive lock-free per-partition producer onto the owning
+    /// partition thread when supported by this observer.
+    #[doc(hidden)]
+    fn bind_partition_producer(&self, _partition: PartitionId) -> Option<BoundObserverProducer> {
+        None
+    }
+
+    /// Attempts to enqueue a raw committed record slice without building or
+    /// decrypting a [`CommittedDelta`] on the partition thread.
+    ///
+    /// Returns `Ok(true)` if queued, `Ok(false)` if dropped due to capacity or
+    /// lag, or `Err(raw)` when the observer does not support deferred raw
+    /// entries.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    fn try_push_raw(&self, raw: RawCommittedRecord) -> Result<bool, RawCommittedRecord> {
+        Err(raw)
+    }
+}
+
+/// Zero-copy slice of a committed batch buffer deferred to the observer
+/// consumer thread for [`build_committed_delta`] decoding and decryption.
+#[doc(hidden)]
+pub struct RawCommittedRecord {
+    pub(crate) partition: PartitionId,
+    pub(crate) lsn: Lsn,
+    pub(crate) default_namespace: NamespaceId,
+    pub(crate) fallback_node_id: u64,
+    pub(crate) record_bytes: Bytes,
+    pub(crate) envelope: Option<CausalEnvelope>,
+    pub(crate) decryptor: Option<Arc<dyn PayloadDecryptor>>,
+}
+
+impl RawCommittedRecord {
+    fn decode(self) -> Result<Option<CommittedDelta>, CatchUpError> {
+        build_committed_delta(
+            self.lsn,
+            self.partition,
+            self.default_namespace,
+            self.fallback_node_id,
+            self.record_bytes,
+            self.envelope,
+            self.decryptor.as_deref(),
+        )
+    }
+}
+
+pub(crate) enum TapEntry {
+    Delta(CommittedDelta),
+    Raw(RawCommittedRecord),
+}
+
+impl TapEntry {
+    #[inline]
+    fn partition(&self) -> PartitionId {
+        match self {
+            TapEntry::Delta(d) => d.partition,
+            TapEntry::Raw(r) => r.partition,
+        }
+    }
+
+    #[inline]
+    fn cursor(&self) -> u64 {
+        match self {
+            TapEntry::Delta(d) => d.cursor,
+            TapEntry::Raw(r) => r.lsn.0,
+        }
+    }
+
+    fn into_delta(self) -> Option<CommittedDelta> {
+        match self {
+            TapEntry::Delta(d) => Some(d),
+            TapEntry::Raw(r) => r.decode().ok().flatten(),
+        }
+    }
+}
+
+/// Exclusive per-partition SPSC producer bound directly onto an
+/// [`Engine`](crate::Engine) so commits push without acquiring any `Mutex`.
+#[doc(hidden)]
+pub struct BoundObserverProducer(BoundObserverProducerInner);
+
+enum BoundObserverProducerInner {
+    Tap {
+        shared: Arc<TapShared>,
+        shard: Arc<TapShard>,
+        tx: Option<spsc::Producer<TicketedEntry>>,
+    },
+    Channel {
+        shared: Arc<SpscShared>,
+        tx_slot: Arc<Mutex<Option<spsc::Producer<TapEntry>>>>,
+        tx: Option<spsc::Producer<TapEntry>>,
+    },
+}
+
+impl BoundObserverProducer {
+    #[inline]
+    pub(crate) fn push_raw(&mut self, raw: RawCommittedRecord) -> bool {
+        match &mut self.0 {
+            BoundObserverProducerInner::Tap { shared, shard, tx } => {
+                if let Some(producer) = tx.as_mut() {
+                    push_tap_entry(shared, shard, Some(producer), TapEntry::Raw(raw))
+                } else {
+                    false
+                }
+            }
+            BoundObserverProducerInner::Channel { shared, tx, .. } => {
+                if let Some(producer) = tx.as_mut() {
+                    push_spsc_entry(producer, shared, TapEntry::Raw(raw))
+                } else {
+                    false
+                }
+            }
+        }
+    }
+}
+
+impl Drop for BoundObserverProducer {
+    fn drop(&mut self) {
+        match &mut self.0 {
+            BoundObserverProducerInner::Tap { shard, tx, .. } => {
+                if let Some(producer) = tx.take() {
+                    *shard
+                        .fallback_tx
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(producer);
+                }
+            }
+            BoundObserverProducerInner::Channel { tx_slot, tx, .. } => {
+                if let Some(producer) = tx.take() {
+                    *tx_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(producer);
+                }
+            }
+        }
+    }
 }
 
 /// Snapshot of counters and lag status for a [`BoundedObserverTap`] or
@@ -231,67 +367,398 @@ pub struct ObserverTapStats {
     pub latest_cursor: u64,
 }
 
-#[derive(Default)]
-struct PartitionTapState {
-    missed_from_cursor: Option<u64>,
-    latest_cursor: u64,
-    buffered: usize,
+const LOW_SHARD_COUNT: usize = 64;
+
+struct TicketedEntry {
+    ticket: u64,
+    entry: TapEntry,
 }
 
-struct RingInner {
-    ring: VecDeque<CommittedDelta>,
-    capacity: usize,
-    partitions: BTreeMap<PartitionId, PartitionTapState>,
-    lagged_queue: VecDeque<PartitionId>,
-    last_polled_lag: bool,
-    enqueued: u64,
-    delivered: u64,
-    dropped: u64,
-    lag_events: u64,
+struct TapShard {
+    partition: PartitionId,
+    /// `0` when no lag is latched; otherwise the first dropped cursor (`>= 1`).
+    missed_from_cursor: AtomicU64,
+    /// Highest committed cursor observed for this partition.
+    latest_cursor: AtomicU64,
+    /// Entries currently buffered for this partition across its SPSC ring and
+    /// unowned fallback queue.
+    buffered: AtomicUsize,
+    enqueued: AtomicU64,
+    dropped: AtomicU64,
+    /// Holds the exclusive SPSC producer when not bound directly to an `Engine`.
+    fallback_tx: Mutex<Option<spsc::Producer<TicketedEntry>>>,
+    /// Secondary queue used only if direct `push_delta` races with a bound `Engine`.
+    unowned_len: AtomicUsize,
+    unowned: Mutex<VecDeque<TicketedEntry>>,
 }
 
-impl RingInner {
-    fn take_ready_lag(&mut self) -> Option<ObserverEvent> {
-        let idx = self.lagged_queue.iter().position(|p| {
-            self.partitions
-                .get(p)
-                .is_some_and(|st| st.buffered == 0 && st.missed_from_cursor.is_some())
-        })?;
-        let partition = self.lagged_queue.remove(idx)?;
-        let st = self.partitions.get_mut(&partition)?;
-        let missed_from_cursor = st.missed_from_cursor.take()?;
-        let current_cursor = st.latest_cursor.max(missed_from_cursor);
-        self.lag_events = self.lag_events.saturating_add(1);
-        Some(ObserverEvent::ObserverLagged {
+impl TapShard {
+    fn new(partition: PartitionId, tx: spsc::Producer<TicketedEntry>) -> Self {
+        TapShard {
             partition,
-            missed_from_cursor,
-            current_cursor,
-        })
+            missed_from_cursor: AtomicU64::new(0),
+            latest_cursor: AtomicU64::new(0),
+            buffered: AtomicUsize::new(0),
+            enqueued: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            fallback_tx: Mutex::new(Some(tx)),
+            unowned_len: AtomicUsize::new(0),
+            unowned: Mutex::new(VecDeque::new()),
+        }
     }
 
-    fn pop_ring_delta(&mut self) -> Option<ObserverEvent> {
-        let delta = self.ring.pop_front()?;
-        if let Some(st) = self.partitions.get_mut(&delta.partition) {
-            st.buffered = st.buffered.saturating_sub(1);
+    fn push_unowned(&self, item: TicketedEntry) {
+        let mut q = self.unowned.lock().unwrap_or_else(PoisonError::into_inner);
+        q.push_back(item);
+        self.unowned_len.fetch_add(1, Ordering::Release);
+    }
+
+    fn pop_unowned(&self) -> Option<TicketedEntry> {
+        if self.unowned_len.load(Ordering::Acquire) == 0 {
+            return None;
         }
-        self.delivered = self.delivered.saturating_add(1);
-        Some(ObserverEvent::Delta(delta))
+        let mut q = self.unowned.lock().unwrap_or_else(PoisonError::into_inner);
+        let item = q.pop_front()?;
+        self.unowned_len.fetch_sub(1, Ordering::Release);
+        Some(item)
     }
 }
 
-/// Non-blocking, fixed-capacity ring tap implementing [`WalObserver`].
+struct TapShared {
+    capacity: usize,
+    queued: AtomicUsize,
+    ticket: AtomicU64,
+    enqueued: AtomicU64,
+    delivered: AtomicU64,
+    dropped: AtomicU64,
+    lag_events: AtomicU64,
+    low_mask: AtomicU64,
+    low_shards: [OnceLock<Arc<TapShard>>; LOW_SHARD_COUNT],
+    high_count: AtomicUsize,
+    high_shards: RwLock<BTreeMap<PartitionId, Arc<TapShard>>>,
+    has_new_shards: AtomicBool,
+    new_shards: Mutex<Vec<(Arc<TapShard>, spsc::Consumer<TicketedEntry>)>>,
+}
+
+impl TapShared {
+    fn new(capacity: usize) -> Self {
+        TapShared {
+            capacity,
+            queued: AtomicUsize::new(0),
+            ticket: AtomicU64::new(0),
+            enqueued: AtomicU64::new(0),
+            delivered: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            lag_events: AtomicU64::new(0),
+            low_mask: AtomicU64::new(0),
+            low_shards: std::array::from_fn(|_| OnceLock::new()),
+            high_count: AtomicUsize::new(0),
+            high_shards: RwLock::new(BTreeMap::new()),
+            has_new_shards: AtomicBool::new(false),
+            new_shards: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[inline]
+    fn try_get_shard(&self, partition: PartitionId) -> Option<Arc<TapShard>> {
+        if (partition as usize) < LOW_SHARD_COUNT {
+            self.low_shards[partition as usize].get().cloned()
+        } else if self.high_count.load(Ordering::Acquire) == 0 {
+            None
+        } else {
+            self.high_shards
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&partition)
+                .cloned()
+        }
+    }
+
+    #[inline]
+    fn shard(&self, partition: PartitionId) -> Arc<TapShard> {
+        if let Some(existing) = self.try_get_shard(partition) {
+            return existing;
+        }
+        let mut pending = self
+            .new_shards
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = self.try_get_shard(partition) {
+            return existing;
+        }
+        let (tx, rx) = spsc::channel::<TicketedEntry>(self.capacity);
+        let shard = Arc::new(TapShard::new(partition, tx));
+        pending.push((Arc::clone(&shard), rx));
+        self.has_new_shards.store(true, Ordering::Release);
+        if (partition as usize) < LOW_SHARD_COUNT {
+            let _ = self.low_shards[partition as usize].set(Arc::clone(&shard));
+            self.low_mask.fetch_or(1u64 << partition, Ordering::Release);
+        } else {
+            self.high_shards
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(partition, Arc::clone(&shard));
+            self.high_count.fetch_add(1, Ordering::Release);
+        }
+        shard
+    }
+
+    fn visit_shards(&self, mut f: impl FnMut(&TapShard)) {
+        let mut mask = self.low_mask.load(Ordering::Acquire);
+        while mask != 0 {
+            let bit = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(shard) = self.low_shards[bit].get() {
+                f(shard);
+            }
+        }
+        if self.high_count.load(Ordering::Acquire) > 0 {
+            let high = self
+                .high_shards
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            for shard in high.values() {
+                f(shard);
+            }
+        }
+    }
+}
+
+#[inline]
+fn latch_lag(slot: &AtomicU64, cursor: u64) {
+    let mut cur = slot.load(Ordering::SeqCst);
+    loop {
+        if cur != 0 && cur <= cursor {
+            return;
+        }
+        match slot.compare_exchange_weak(cur, cursor, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+#[inline]
+fn push_tap_entry(
+    shared: &TapShared,
+    shard: &TapShard,
+    tx_opt: Option<&mut spsc::Producer<TicketedEntry>>,
+    entry: TapEntry,
+) -> bool {
+    let cursor = entry.cursor().max(1);
+    shard.latest_cursor.fetch_max(cursor, Ordering::SeqCst);
+    if shard.missed_from_cursor.load(Ordering::SeqCst) != 0 {
+        shard.dropped.fetch_add(1, Ordering::Relaxed);
+        shared.dropped.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    let mut cur_queued = shared.queued.load(Ordering::Acquire);
+    let reserved = loop {
+        if cur_queued >= shared.capacity {
+            break false;
+        }
+        match shared.queued.compare_exchange_weak(
+            cur_queued,
+            cur_queued + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break true,
+            Err(actual) => cur_queued = actual,
+        }
+    };
+    if !reserved {
+        latch_lag(&shard.missed_from_cursor, cursor);
+        shard.dropped.fetch_add(1, Ordering::Relaxed);
+        shared.dropped.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    let ticket = shared.ticket.fetch_add(1, Ordering::AcqRel);
+    shard.buffered.fetch_add(1, Ordering::Release);
+    let item = TicketedEntry { ticket, entry };
+    let pushed = if let Some(tx) = tx_opt {
+        tx.push(item)
+    } else {
+        shard.push_unowned(item);
+        Ok(())
+    };
+    match pushed {
+        Ok(()) => {
+            shard.enqueued.fetch_add(1, Ordering::Relaxed);
+            shared.enqueued.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        Err(_) => {
+            shard.buffered.fetch_sub(1, Ordering::Release);
+            shared.queued.fetch_sub(1, Ordering::Release);
+            latch_lag(&shard.missed_from_cursor, cursor);
+            shard.dropped.fetch_add(1, Ordering::Relaxed);
+            shared.dropped.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+}
+
+struct ConsumerShard {
+    shard: Arc<TapShard>,
+    rx: spsc::Consumer<TicketedEntry>,
+    rx_head: Option<TicketedEntry>,
+    unowned_head: Option<TicketedEntry>,
+    /// Highest `current_cursor` covered by an emitted `ObserverLagged` event.
+    last_lag_end: u64,
+}
+
+impl ConsumerShard {
+    fn refill(&mut self) {
+        if self.rx_head.is_none() {
+            self.rx_head = self.rx.pop();
+        }
+        if self.unowned_head.is_none() {
+            self.unowned_head = self.shard.pop_unowned();
+        }
+    }
+
+    fn peek_ticket(&mut self) -> Option<u64> {
+        self.refill();
+        match (&self.rx_head, &self.unowned_head) {
+            (Some(a), Some(b)) => Some(a.ticket.min(b.ticket)),
+            (Some(a), None) => Some(a.ticket),
+            (None, Some(b)) => Some(b.ticket),
+            (None, None) => None,
+        }
+    }
+
+    fn pop_next(&mut self, shared: &TapShared) -> Option<TicketedEntry> {
+        self.refill();
+        let take_rx = match (&self.rx_head, &self.unowned_head) {
+            (Some(a), Some(b)) => a.ticket <= b.ticket,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => return None,
+        };
+        let item = if take_rx {
+            self.rx_head.take()
+        } else {
+            self.unowned_head.take()
+        };
+        if item.is_some() {
+            self.shard.buffered.fetch_sub(1, Ordering::Release);
+            shared.queued.fetch_sub(1, Ordering::Release);
+        }
+        item
+    }
+
+    fn is_drained(&mut self) -> bool {
+        self.refill();
+        self.rx_head.is_none()
+            && self.unowned_head.is_none()
+            && self.shard.buffered.load(Ordering::Acquire) == 0
+    }
+}
+
+struct ConsumerState {
+    shards: Vec<ConsumerShard>,
+    last_polled_lag: bool,
+    next_lag_idx: usize,
+}
+
+impl ConsumerState {
+    fn load_new_shards(&mut self, shared: &TapShared) {
+        if !shared.has_new_shards.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let mut pending = shared
+            .new_shards
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (shard, rx) in pending.drain(..) {
+            self.shards.push(ConsumerShard {
+                shard,
+                rx,
+                rx_head: None,
+                unowned_head: None,
+                last_lag_end: 0,
+            });
+        }
+    }
+
+    fn has_buffered_delta(&mut self) -> bool {
+        self.shards.iter_mut().any(|cs| cs.peek_ticket().is_some())
+    }
+
+    fn take_ready_lag(&mut self, shared: &TapShared) -> Option<ObserverEvent> {
+        let len = self.shards.len();
+        if len == 0 {
+            return None;
+        }
+        let start = self.next_lag_idx % len;
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            let cs = &mut self.shards[idx];
+            if !cs.is_drained() {
+                continue;
+            }
+            let missed = cs.shard.missed_from_cursor.load(Ordering::SeqCst);
+            if missed == 0 {
+                continue;
+            }
+            // Clear the latch before reading `latest_cursor` under `SeqCst` so
+            // no dropped cursor can escape the reported `[missed, current]` range.
+            cs.shard.missed_from_cursor.store(0, Ordering::SeqCst);
+            let current_cursor = cs.shard.latest_cursor.load(Ordering::SeqCst).max(missed);
+            cs.last_lag_end = cs.last_lag_end.max(current_cursor);
+            shared.lag_events.fetch_add(1, Ordering::Relaxed);
+            self.next_lag_idx = (idx + 1) % len;
+            return Some(ObserverEvent::ObserverLagged {
+                partition: cs.shard.partition,
+                missed_from_cursor: missed,
+                current_cursor,
+            });
+        }
+        None
+    }
+
+    fn pop_next_delta(&mut self, shared: &TapShared) -> Option<ObserverEvent> {
+        loop {
+            let mut best_idx = None;
+            let mut best_ticket = u64::MAX;
+            for (idx, cs) in self.shards.iter_mut().enumerate() {
+                if let Some(ticket) = cs.peek_ticket()
+                    && (best_idx.is_none() || ticket < best_ticket)
+                {
+                    best_idx = Some(idx);
+                    best_ticket = ticket;
+                }
+            }
+            let idx = best_idx?;
+            let cs = &mut self.shards[idx];
+            let item = cs.pop_next(shared)?;
+            let cursor = item.entry.cursor();
+            if cursor <= cs.last_lag_end {
+                continue;
+            }
+            let Some(delta) = item.entry.into_delta() else {
+                continue;
+            };
+            shared.delivered.fetch_add(1, Ordering::Relaxed);
+            return Some(ObserverEvent::Delta(delta));
+        }
+    }
+}
+
+/// Non-blocking, fixed-capacity lock-free sharded SPSC tap implementing
+/// [`WalObserver`].
 ///
-/// On commit, the hot partition calls [`WalObserver::on_event`] (or
-/// [`BoundedObserverTap::push_delta`]) in O(1) without ever blocking on a slow
-/// or stalled consumer. When full, excess deltas are dropped immediately,
-/// `missed_from_cursor` is latched per partition, and subsequent live pushes
-/// for that lagged partition stay dropped until the consumer drains that
-/// partition's contiguous buffered prefix and receives
-/// [`ObserverEvent::ObserverLagged`] — guaranteeing zero unannounced gaps per
-/// partition while allowing non-lagged partitions to continue enqueuing as
-/// ring space frees, with zero backpressure on WAL/VSR commits.
+/// Each partition pushes into its own `zr_base::spsc` shard with a shared
+/// atomic capacity budget and monotonic global ticket ordering, deferring
+/// [`CommittedDelta`] vector allocation and decryption to [`Self::poll`].
+/// When full, excess entries are dropped immediately and `missed_from_cursor`
+/// is latched per partition until that partition's buffered prefix drains and
+/// [`ObserverEvent::ObserverLagged`] is emitted, guaranteeing zero unannounced
+/// gaps per partition while healthy partitions keep flowing.
 pub struct BoundedObserverTap {
-    inner: Mutex<RingInner>,
+    shared: Arc<TapShared>,
+    consumer: Mutex<ConsumerState>,
 }
 
 impl BoundedObserverTap {
@@ -299,53 +766,29 @@ impl BoundedObserverTap {
     pub fn new(capacity: usize) -> BoundedObserverTap {
         let cap = capacity.max(1);
         BoundedObserverTap {
-            inner: Mutex::new(RingInner {
-                ring: VecDeque::with_capacity(cap),
-                capacity: cap,
-                partitions: BTreeMap::new(),
-                lagged_queue: VecDeque::new(),
+            shared: Arc::new(TapShared::new(cap)),
+            consumer: Mutex::new(ConsumerState {
+                shards: Vec::new(),
                 last_polled_lag: false,
-                enqueued: 0,
-                delivered: 0,
-                dropped: 0,
-                lag_events: 0,
+                next_lag_idx: 0,
             }),
         }
     }
 
-    /// Pushes `delta` into the bounded ring in O(1) without blocking on any
+    fn push_entry_unbound(&self, entry: TapEntry) -> bool {
+        let shard = self.shared.shard(entry.partition());
+        let mut guard = shard
+            .fallback_tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        push_tap_entry(&self.shared, &shard, guard.as_mut(), entry)
+    }
+
+    /// Pushes `delta` into the bounded tap in O(1) without blocking on any
     /// consumer work. Returns `true` if queued, or `false` if dropped due to
     /// ring capacity or an active lag latch on `delta.partition`.
     pub fn push_delta(&self, delta: CommittedDelta) -> bool {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let ring_full = inner.ring.len() >= inner.capacity;
-        let partition = delta.partition;
-        let cursor = delta.cursor;
-        let already_lagged = {
-            let st = inner.partitions.entry(partition).or_default();
-            st.latest_cursor = st.latest_cursor.max(cursor);
-            if st.missed_from_cursor.is_some() {
-                true
-            } else if ring_full {
-                st.missed_from_cursor = Some(cursor);
-                false
-            } else {
-                st.buffered += 1;
-                false
-            }
-        };
-        if already_lagged {
-            inner.dropped = inner.dropped.saturating_add(1);
-            return false;
-        }
-        if ring_full {
-            inner.lagged_queue.push_back(partition);
-            inner.dropped = inner.dropped.saturating_add(1);
-            return false;
-        }
-        inner.ring.push_back(delta);
-        inner.enqueued = inner.enqueued.saturating_add(1);
-        true
+        self.push_entry_unbound(TapEntry::Delta(delta))
     }
 
     /// Polls the next [`ObserverEvent`] without blocking.
@@ -355,19 +798,24 @@ impl BoundedObserverTap {
     /// alternating ready lag notices with buffered deltas from other partitions
     /// so neither live drainage nor lag recovery can starve.
     pub fn poll(&self) -> Option<ObserverEvent> {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if inner.ring.is_empty() {
-            inner.last_polled_lag = false;
-            return inner.take_ready_lag();
+        let mut consumer = self.consumer.lock().unwrap_or_else(PoisonError::into_inner);
+        consumer.load_new_shards(&self.shared);
+        loop {
+            if !consumer.has_buffered_delta() {
+                consumer.last_polled_lag = false;
+                return consumer.take_ready_lag(&self.shared);
+            }
+            if !consumer.last_polled_lag
+                && let Some(lag) = consumer.take_ready_lag(&self.shared)
+            {
+                consumer.last_polled_lag = true;
+                return Some(lag);
+            }
+            consumer.last_polled_lag = false;
+            if let Some(ev) = consumer.pop_next_delta(&self.shared) {
+                return Some(ev);
+            }
         }
-        if !inner.last_polled_lag
-            && let Some(lag) = inner.take_ready_lag()
-        {
-            inner.last_polled_lag = true;
-            return Some(lag);
-        }
-        inner.last_polled_lag = false;
-        inner.pop_ring_delta()
     }
 
     /// Drains up to `max` available events into `out`, returning how many were
@@ -386,80 +834,69 @@ impl BoundedObserverTap {
 
     /// Fixed ring capacity in deltas.
     pub fn capacity(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .capacity
+        self.shared.capacity
     }
 
-    /// Number of deltas currently buffered in the ring.
+    /// Number of deltas currently buffered across all partition shards.
     pub fn len(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .ring
-            .len()
+        self.shared.queued.load(Ordering::Acquire)
     }
 
     /// Returns `true` when no deltas are buffered and no lag notice is pending.
     pub fn is_empty(&self) -> bool {
-        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        inner.ring.is_empty() && inner.lagged_queue.is_empty()
+        self.len() == 0 && !self.is_lagged()
     }
 
     /// Returns `true` when lag is currently latched for at least one partition.
     pub fn is_lagged(&self) -> bool {
-        !self
-            .inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .lagged_queue
-            .is_empty()
+        let mut lagged = false;
+        self.shared.visit_shards(|shard| {
+            if shard.missed_from_cursor.load(Ordering::Acquire) != 0 {
+                lagged = true;
+            }
+        });
+        lagged
     }
 
     /// Returns `true` when lag is currently latched for `partition`.
     pub fn is_partition_lagged(&self, partition: PartitionId) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .partitions
-            .get(&partition)
-            .is_some_and(|st| st.missed_from_cursor.is_some())
+        self.shared
+            .try_get_shard(partition)
+            .is_some_and(|shard| shard.missed_from_cursor.load(Ordering::Acquire) != 0)
     }
 
     /// Returns the highest committed cursor observed so far for `partition`, or
     /// `0` if no event for `partition` has been observed yet.
     pub fn partition_latest_cursor(&self, partition: PartitionId) -> u64 {
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .partitions
-            .get(&partition)
-            .map_or(0, |st| st.latest_cursor)
+        self.shared
+            .try_get_shard(partition)
+            .map_or(0, |shard| shard.latest_cursor.load(Ordering::Acquire))
     }
 
-    /// Returns a snapshot of ring counters and lag state.
+    /// Returns a lock-free snapshot of ring counters and lag state.
     pub fn stats(&self) -> ObserverTapStats {
-        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let missed_from_cursor = inner
-            .partitions
-            .values()
-            .filter_map(|st| st.missed_from_cursor)
-            .min();
-        let latest_cursor = inner
-            .partitions
-            .values()
-            .map(|st| st.latest_cursor)
-            .max()
-            .unwrap_or(0);
+        let mut missed_from_cursor: Option<u64> = None;
+        let mut latest_cursor = 0u64;
+        let mut lagged = false;
+        self.shared.visit_shards(|shard| {
+            latest_cursor = latest_cursor.max(shard.latest_cursor.load(Ordering::Acquire));
+            let missed = shard.missed_from_cursor.load(Ordering::Acquire);
+            if missed != 0 {
+                lagged = true;
+                missed_from_cursor = Some(match missed_from_cursor {
+                    Some(prev) => prev.min(missed),
+                    None => missed,
+                });
+            }
+        });
         ObserverTapStats {
-            enqueued: inner.enqueued,
-            delivered: inner.delivered,
-            dropped: inner.dropped,
-            lag_events: inner.lag_events,
-            queued: inner.ring.len(),
-            capacity: inner.capacity,
-            lagged: !inner.lagged_queue.is_empty(),
+            enqueued: self.shared.enqueued.load(Ordering::Relaxed),
+            delivered: self.shared.delivered.load(Ordering::Relaxed),
+            dropped: self.shared.dropped.load(Ordering::Relaxed),
+            lag_events: self.shared.lag_events.load(Ordering::Relaxed),
+            queued: self.shared.queued.load(Ordering::Acquire),
+            capacity: self.shared.capacity,
+            lagged,
             missed_from_cursor,
             latest_cursor,
         }
@@ -477,50 +914,47 @@ impl WalObserver for BoundedObserverTap {
                 missed_from_cursor,
                 current_cursor,
             } => {
-                let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-                let was_lagged = {
-                    let st = inner.partitions.entry(partition).or_default();
-                    st.latest_cursor = st.latest_cursor.max(current_cursor);
-                    let had_lag = st.missed_from_cursor.is_some();
-                    st.missed_from_cursor = Some(match st.missed_from_cursor {
-                        Some(prev) => prev.min(missed_from_cursor),
-                        None => missed_from_cursor,
-                    });
-                    had_lag
-                };
-                if !was_lagged {
-                    inner.lagged_queue.push_back(partition);
-                }
+                let shard = self.shared.shard(partition);
+                shard
+                    .latest_cursor
+                    .fetch_max(current_cursor.max(1), Ordering::SeqCst);
+                latch_lag(&shard.missed_from_cursor, missed_from_cursor.max(1));
             }
             ObserverEvent::ResyncRequired { .. } => {}
         }
     }
 
     fn try_drop_if_full(&self, partition: PartitionId, cursor: u64) -> bool {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let ring_full = inner.ring.len() >= inner.capacity;
-        let already_lagged = inner
-            .partitions
-            .get(&partition)
-            .is_some_and(|st| st.missed_from_cursor.is_some());
-        if !already_lagged && !ring_full {
+        let shard = self.shared.shard(partition);
+        let c = cursor.max(1);
+        let already_lagged = shard.missed_from_cursor.load(Ordering::SeqCst) != 0;
+        let full = self.shared.queued.load(Ordering::Acquire) >= self.shared.capacity;
+        if !already_lagged && !full {
             return false;
         }
-        let newly_lagged = {
-            let st = inner.partitions.entry(partition).or_default();
-            st.latest_cursor = st.latest_cursor.max(cursor);
-            if st.missed_from_cursor.is_none() {
-                st.missed_from_cursor = Some(cursor);
-                true
-            } else {
-                false
-            }
-        };
-        if newly_lagged {
-            inner.lagged_queue.push_back(partition);
-        }
-        inner.dropped = inner.dropped.saturating_add(1);
+        shard.latest_cursor.fetch_max(c, Ordering::SeqCst);
+        latch_lag(&shard.missed_from_cursor, c);
+        shard.dropped.fetch_add(1, Ordering::Relaxed);
+        self.shared.dropped.fetch_add(1, Ordering::Relaxed);
         true
+    }
+
+    fn bind_partition_producer(&self, partition: PartitionId) -> Option<BoundObserverProducer> {
+        let shard = self.shared.shard(partition);
+        let tx = shard
+            .fallback_tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()?;
+        Some(BoundObserverProducer(BoundObserverProducerInner::Tap {
+            shared: Arc::clone(&self.shared),
+            shard,
+            tx: Some(tx),
+        }))
+    }
+
+    fn try_push_raw(&self, raw: RawCommittedRecord) -> Result<bool, RawCommittedRecord> {
+        Ok(self.push_entry_unbound(TapEntry::Raw(raw)))
     }
 }
 
@@ -528,6 +962,7 @@ impl WalObserver for BoundedObserverTap {
 /// channel built on [`zr_base::spsc`].
 struct SpscShared {
     capacity: usize,
+    queued: AtomicUsize,
     /// `0` when no lag is latched; otherwise the first dropped cursor (`>= 1`).
     lagged_from: AtomicU64,
     lagged_partition: AtomicU32,
@@ -555,15 +990,117 @@ impl SpscShared {
     }
 }
 
+#[inline]
+fn push_spsc_entry(
+    tx: &mut spsc::Producer<TapEntry>,
+    shared: &SpscShared,
+    entry: TapEntry,
+) -> bool {
+    let cursor = entry.cursor().max(1);
+    let partition = entry.partition();
+    shared.latest_cursor.fetch_max(cursor, Ordering::SeqCst);
+    if shared.lagged_from.load(Ordering::SeqCst) != 0 {
+        shared.dropped.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    shared.queued.fetch_add(1, Ordering::Release);
+    match tx.push(entry) {
+        Ok(()) => {
+            shared.enqueued.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        Err(_) => {
+            shared.queued.fetch_sub(1, Ordering::Release);
+            shared.lagged_partition.store(partition, Ordering::SeqCst);
+            shared.lagged_from.store(cursor, Ordering::SeqCst);
+            shared.dropped.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+}
+
+struct ObserverChannelAdapter {
+    tx_slot: Arc<Mutex<Option<spsc::Producer<TapEntry>>>>,
+    shared: Arc<SpscShared>,
+}
+
+impl WalObserver for ObserverChannelAdapter {
+    fn on_event(&self, event: ObserverEvent) {
+        match event {
+            ObserverEvent::Delta(delta) => {
+                if let Some(tx) = self
+                    .tx_slot
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_mut()
+                {
+                    let _ = push_spsc_entry(tx, &self.shared, TapEntry::Delta(delta));
+                }
+            }
+            ObserverEvent::ObserverLagged {
+                partition,
+                missed_from_cursor,
+                current_cursor,
+            } => {
+                self.shared
+                    .latest_cursor
+                    .fetch_max(current_cursor.max(1), Ordering::SeqCst);
+                self.shared
+                    .lagged_partition
+                    .store(partition, Ordering::SeqCst);
+                latch_lag(&self.shared.lagged_from, missed_from_cursor.max(1));
+            }
+            ObserverEvent::ResyncRequired { .. } => {}
+        }
+    }
+
+    fn try_drop_if_full(&self, partition: PartitionId, cursor: u64) -> bool {
+        let c = cursor.max(1);
+        let already_lagged = self.shared.lagged_from.load(Ordering::SeqCst) != 0;
+        let full = self.shared.queued.load(Ordering::Acquire) >= self.shared.capacity;
+        if !already_lagged && !full {
+            return false;
+        }
+        self.shared.latest_cursor.fetch_max(c, Ordering::SeqCst);
+        self.shared
+            .lagged_partition
+            .store(partition, Ordering::SeqCst);
+        latch_lag(&self.shared.lagged_from, c);
+        self.shared.dropped.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    fn bind_partition_producer(&self, _partition: PartitionId) -> Option<BoundObserverProducer> {
+        let tx = self
+            .tx_slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()?;
+        Some(BoundObserverProducer(BoundObserverProducerInner::Channel {
+            shared: Arc::clone(&self.shared),
+            tx_slot: Arc::clone(&self.tx_slot),
+            tx: Some(tx),
+        }))
+    }
+
+    fn try_push_raw(&self, raw: RawCommittedRecord) -> Result<bool, RawCommittedRecord> {
+        let mut guard = self.tx_slot.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(tx) = guard.as_mut() else {
+            return Ok(false);
+        };
+        Ok(push_spsc_entry(tx, &self.shared, TapEntry::Raw(raw)))
+    }
+}
+
 /// Lock-free single-producer handle backed by [`zr_base::spsc::Producer`].
 pub struct ObserverSender {
-    tx: spsc::Producer<CommittedDelta>,
+    tx: spsc::Producer<TapEntry>,
     shared: Arc<SpscShared>,
 }
 
 /// Lock-free single-consumer handle backed by [`zr_base::spsc::Consumer`].
 pub struct ObserverReceiver {
-    rx: spsc::Consumer<CommittedDelta>,
+    rx: spsc::Consumer<TapEntry>,
     shared: Arc<SpscShared>,
     /// Highest `current_cursor` already covered per partition by a reported
     /// [`ObserverEvent::ObserverLagged`], preventing duplicate live delivery
@@ -575,10 +1112,11 @@ pub struct ObserverReceiver {
 /// [`zr_base::spsc::channel`]. The effective capacity is rounded up to a power
 /// of two (at least 2).
 pub fn observer_channel(capacity: usize) -> (ObserverSender, ObserverReceiver) {
-    let (tx, rx) = spsc::channel::<CommittedDelta>(capacity);
+    let (tx, rx) = spsc::channel::<TapEntry>(capacity);
     let cap = tx.capacity();
     let shared = Arc::new(SpscShared {
         capacity: cap,
+        queued: AtomicUsize::new(0),
         lagged_from: AtomicU64::new(0),
         lagged_partition: AtomicU32::new(0),
         latest_cursor: AtomicU64::new(0),
@@ -606,29 +1144,17 @@ impl ObserverSender {
     /// Returns `true` when queued, or `false` when dropped because the ring is
     /// full or lag is currently latched.
     pub fn push(&mut self, delta: CommittedDelta) -> bool {
-        let cursor = delta.cursor.max(1);
-        let partition = delta.partition;
-        self.shared
-            .latest_cursor
-            .fetch_max(cursor, Ordering::SeqCst);
-        if self.shared.lagged_from.load(Ordering::SeqCst) != 0 {
-            self.shared.dropped.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-        match self.tx.push(delta) {
-            Ok(()) => {
-                self.shared.enqueued.fetch_add(1, Ordering::Relaxed);
-                true
-            }
-            Err(_) => {
-                self.shared
-                    .lagged_partition
-                    .store(partition, Ordering::SeqCst);
-                self.shared.lagged_from.store(cursor, Ordering::SeqCst);
-                self.shared.dropped.fetch_add(1, Ordering::Relaxed);
-                false
-            }
-        }
+        push_spsc_entry(&mut self.tx, &self.shared, TapEntry::Delta(delta))
+    }
+
+    /// Converts this single-producer sender into a [`WalObserver`] suitable for
+    /// installing directly on an [`Engine`](crate::Engine) (with deferred
+    /// zero-allocation raw pushes and exclusive producer binding).
+    pub fn into_observer(self) -> Arc<dyn WalObserver> {
+        Arc::new(ObserverChannelAdapter {
+            tx_slot: Arc::new(Mutex::new(Some(self.tx))),
+            shared: self.shared,
+        })
     }
 
     /// Ring capacity in deltas.
@@ -650,15 +1176,17 @@ impl ObserverSender {
 impl ObserverReceiver {
     /// Polls the next [`ObserverEvent`] from the lock-free SPSC channel.
     pub fn poll(&mut self) -> Option<ObserverEvent> {
-        while let Some(delta) = self.rx.pop() {
-            let last_end = self
-                .last_lag_end
-                .get(&delta.partition)
-                .copied()
-                .unwrap_or(0);
-            if delta.cursor <= last_end {
+        while let Some(entry) = self.rx.pop() {
+            self.shared.queued.fetch_sub(1, Ordering::Release);
+            let partition = entry.partition();
+            let cursor = entry.cursor();
+            let last_end = self.last_lag_end.get(&partition).copied().unwrap_or(0);
+            if cursor <= last_end {
                 continue;
             }
+            let Some(delta) = entry.into_delta() else {
+                continue;
+            };
             self.shared.delivered.fetch_add(1, Ordering::Relaxed);
             return Some(ObserverEvent::Delta(delta));
         }
@@ -667,15 +1195,17 @@ impl ObserverReceiver {
             return None;
         }
         // Drain any items published before the producer latched `lagged_from`.
-        while let Some(delta) = self.rx.pop() {
-            let last_end = self
-                .last_lag_end
-                .get(&delta.partition)
-                .copied()
-                .unwrap_or(0);
-            if delta.cursor <= last_end {
+        while let Some(entry) = self.rx.pop() {
+            self.shared.queued.fetch_sub(1, Ordering::Release);
+            let partition = entry.partition();
+            let cursor = entry.cursor();
+            let last_end = self.last_lag_end.get(&partition).copied().unwrap_or(0);
+            if cursor <= last_end {
                 continue;
             }
+            let Some(delta) = entry.into_delta() else {
+                continue;
+            };
             self.shared.delivered.fetch_add(1, Ordering::Relaxed);
             return Some(ObserverEvent::Delta(delta));
         }
@@ -714,9 +1244,8 @@ impl ObserverReceiver {
 
     /// Returns a snapshot of channel counters.
     pub fn stats(&self) -> ObserverTapStats {
-        let enq = self.shared.enqueued.load(Ordering::Relaxed);
-        let del = self.shared.delivered.load(Ordering::Relaxed);
-        self.shared.snapshot(enq.saturating_sub(del) as usize)
+        self.shared
+            .snapshot(self.shared.queued.load(Ordering::Acquire))
     }
 }
 
@@ -1207,8 +1736,17 @@ pub(crate) fn parse_log_record(
 }
 
 #[inline]
-pub(crate) fn is_observable_record_bytes(raw_record: &[u8]) -> bool {
-    parse_enveloped_record_view(raw_record).is_ok_and(|(_, view)| is_observable_record_view(&view))
+pub(crate) fn is_live_observable_record(raw_record: &[u8], has_decryptor: bool) -> bool {
+    let Ok((_, view)) = parse_enveloped_record_view(raw_record) else {
+        return false;
+    };
+    if !is_observable_record_view(&view) {
+        return false;
+    }
+    if !has_decryptor && view.fact_count() > 0 && view.facts().all(|f| f.starts_with(b"ZRE1")) {
+        return false;
+    }
+    true
 }
 
 fn concat_fact_bytes(facts: &[Bytes]) -> Bytes {
