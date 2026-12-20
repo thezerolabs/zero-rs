@@ -2492,3 +2492,58 @@ fn concurrent_joins_to_one_node_enforce_max_moves_and_allow_idempotent_rejoin() 
         panic!("worker threads still hold Runtime Arc");
     }
 }
+
+#[test]
+fn shorthand_formed_three_node_group_refuses_member_change_naming_cause_and_remedy() {
+    let root = TempDir::new("shorthand-refuses-change");
+    let cluster_id = 0x5100_0252;
+    let listeners: Vec<TcpListener> = (0..3).map(|_| bind_ephemeral()).collect();
+    let addrs: Vec<SocketAddr> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+
+    let mut nodes: Vec<Option<Runtime<Ledger>>> = Vec::new();
+    for (me, listener) in listeners.into_iter().enumerate() {
+        let dir = root.sub(&format!("n{me}"));
+        let links = Arc::new(
+            TcpLinks::new(me as u16, listener, addrs.clone(), LinkConfig::default()).unwrap(),
+        );
+        let mut cfg = GroupConfig::new(cluster_id, me as u16, 3, SEED);
+        cfg.new_group = true;
+        cfg.tune = quick;
+        let rt = Runtime::builder(Ledger)
+            .partitions(1)
+            .storage(DirStorage::open(&dir).unwrap())
+            .group(cfg, links)
+            .start()
+            .unwrap();
+        nodes.push(Some(rt));
+    }
+
+    let (_, primary) = find_primary(&nodes);
+    let replacement = peer_member(3, 1, "127.0.0.1:19999".parse().unwrap());
+    let err = primary
+        .change(
+            0,
+            MemberChange::Replace {
+                old_node: 2,
+                old_stint: 0,
+                new: replacement,
+            },
+            DEFAULT_CHANGE_HOLD,
+        )
+        .expect_err("shorthand-formed group must refuse member replacement");
+    let text = err.to_string();
+    assert!(
+        text.contains("address-less shorthand"),
+        "expected shorthand cause in refusal, got: {text}"
+    );
+    assert!(
+        text.contains("with_formation_members"),
+        "expected remedy in refusal, got: {text}"
+    );
+
+    for slot in &mut nodes {
+        if let Some(rt) = slot.take() {
+            rt.shutdown();
+        }
+    }
+}

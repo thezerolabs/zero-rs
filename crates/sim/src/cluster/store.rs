@@ -45,22 +45,26 @@ const SEG_REUSE_SETTING: &str = "ZR_SIM_SEG_REUSE";
 /// Optional setting enabling stepped grouped appends (`0`/`1`, default off).
 const SEG_GROUP_SETTING: &str = "ZR_SIM_SEG_GROUP";
 
-fn segment_env_options() -> io::Result<(usize, bool)> {
+fn segment_env_overrides() -> io::Result<(Option<usize>, Option<bool>)> {
     let reuse = match std::env::var_os(SEG_REUSE_SETTING) {
-        None => 0,
-        Some(value) => value
-            .to_str()
-            .and_then(|s| s.parse::<usize>().ok())
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("{SEG_REUSE_SETTING} is {value:?}, expected a non-negative integer"),
-                )
-            })?,
+        None => None,
+        Some(value) => Some(
+            value
+                .to_str()
+                .and_then(|s| s.parse::<usize>().ok())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "{SEG_REUSE_SETTING} is {value:?}, expected a non-negative integer"
+                        ),
+                    )
+                })?,
+        ),
     };
     let group = match std::env::var_os(SEG_GROUP_SETTING) {
-        None => false,
-        Some(value) => match value.to_str() {
+        None => None,
+        Some(value) => Some(match value.to_str() {
             Some("1" | "true" | "on") => true,
             Some("0" | "false" | "off") => false,
             _ => {
@@ -69,7 +73,7 @@ fn segment_env_options() -> io::Result<(usize, bool)> {
                     format!("{SEG_GROUP_SETTING} is {value:?}, expected 1/true/on or 0/false/off"),
                 ));
             }
-        },
+        }),
     };
     Ok((reuse, group))
 }
@@ -103,6 +107,16 @@ pub enum LogStore {
     /// Segments of this shape, made ahead and written in place. The shape
     /// is the same at every start of every replica of the group.
     Segments(Shape),
+    /// Segments of `shape` with explicit pooled segment reuse and stepped
+    /// grouped appends.
+    SegmentsWith {
+        /// Segment unit size, segment length, secret and cluster id.
+        shape: Shape,
+        /// Number of pooled `.rpool` spares kept across releases.
+        reuse_segments: usize,
+        /// Whether contiguous appends are grouped into one step.
+        group_appends: bool,
+    },
 }
 
 impl LogStore {
@@ -124,9 +138,12 @@ impl LogStore {
     }
 
     /// Segments of a shape drawn from `seed`: units of 4096 or 8192 bytes,
-    /// 8 to 128 units to a segment, and a secret of the seed's. Every
-    /// choice is drawn apart from the group's others, so a seed runs as it
-    /// does on the other store until the stores differ.
+    /// 8 to 128 units to a segment, a secret of the seed's, pooled segment
+    /// reuse (`0`, `2`, or `4`), and stepped grouped appends (`false` or
+    /// `true`). Environment settings `ZR_SIM_SEG_REUSE` and `ZR_SIM_SEG_GROUP`
+    /// override those two choices when set. Every choice is drawn apart from
+    /// the group's others, so a seed runs as it does on the other store until
+    /// the stores differ.
     pub fn segments(seed: u64) -> LogStore {
         let mut rng = Rng::new(seed ^ 0x5e67_e275_70be_d0c5);
         let unit = [4096, 4096, 8192][rng.below(3) as usize];
@@ -134,22 +151,69 @@ impl LogStore {
         let secret = LogSecret::new(rng.next_u64());
         let shape = Shape::new(unit, units, secret, SIM_CLUSTER)
             .expect("every shape drawn here is one the store of segments takes");
-        LogStore::Segments(shape)
+        let drawn_reuse = [0, 2, 4][rng.below(3) as usize];
+        let drawn_group = rng.below(2) == 1;
+        let (reuse_override, group_override) = segment_env_overrides().unwrap_or((None, None));
+        LogStore::SegmentsWith {
+            shape,
+            reuse_segments: reuse_override.unwrap_or(drawn_reuse),
+            group_appends: group_override.unwrap_or(drawn_group),
+        }
+    }
+
+    /// The segment shape, if this store keeps its log in segments.
+    pub fn shape(self) -> Option<Shape> {
+        match self {
+            LogStore::Batches => None,
+            LogStore::Segments(shape) | LogStore::SegmentsWith { shape, .. } => Some(shape),
+        }
+    }
+
+    /// Effective `(reuse_segments, group_appends)` options for a segment store.
+    pub(crate) fn segment_options(self) -> io::Result<(usize, bool)> {
+        let (reuse_override, group_override) = segment_env_overrides()?;
+        match self {
+            LogStore::Batches => Ok((0, false)),
+            LogStore::Segments(_) => {
+                Ok((reuse_override.unwrap_or(0), group_override.unwrap_or(false)))
+            }
+            LogStore::SegmentsWith {
+                reuse_segments,
+                group_appends,
+                ..
+            } => Ok((
+                reuse_override.unwrap_or(reuse_segments),
+                group_override.unwrap_or(group_appends),
+            )),
+        }
+    }
+
+    /// Short description of the store and its effective options for failure
+    /// reports.
+    pub(crate) fn summary(self) -> String {
+        match self.shape() {
+            None => "store batches".to_string(),
+            Some(shape) => {
+                let (reuse, group) = self.segment_options().unwrap_or((0, false));
+                format!(
+                    "store segments(unit={}, units={}, reuse={reuse}, group_appends={group})",
+                    shape.unit(),
+                    shape.segment_units()
+                )
+            }
+        }
     }
 
     /// The largest batch the store takes, in bytes, if it takes fewer than
     /// a replica might send: a frame and what goes with it must fit a
     /// segment.
     pub fn max_batch_bytes(self) -> Option<usize> {
-        match self {
-            LogStore::Batches => None,
-            LogStore::Segments(shape) => {
-                // The segment's header, the mark at the head of the write,
-                // and the three units kept free after every frame.
-                let units = shape.segment_units().saturating_sub(5) as usize;
-                Some(units * shape.unit())
-            }
-        }
+        self.shape().map(|shape| {
+            // The segment's header, the mark at the head of the write,
+            // and the three units kept free after every frame.
+            let units = shape.segment_units().saturating_sub(5) as usize;
+            units * shape.unit()
+        })
     }
 }
 
@@ -282,7 +346,9 @@ impl ReplicaStore {
         let (log, meta) = (disk.dir(CLUSTER_LOG_DIR), disk.dir(CLUSTER_META_DIR));
         match store {
             LogStore::Batches => BatchStore::format(&*log, meta, cluster_id, partition),
-            LogStore::Segments(_) => SegmentStore::format(&*log, meta, cluster_id, partition),
+            LogStore::Segments(_) | LogStore::SegmentsWith { .. } => {
+                SegmentStore::format(&*log, meta, cluster_id, partition)
+            }
         }
     }
 
@@ -305,7 +371,7 @@ impl ReplicaStore {
                 }
                 StoreKind::BatchFiles
             }
-            LogStore::Segments(_) => {
+            LogStore::Segments(_) | LogStore::SegmentsWith { .. } => {
                 if log.list()?.iter().any(|name| segment_of(name).is_some()) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -352,8 +418,8 @@ impl ReplicaStore {
                 };
                 (inner, boot, stats)
             }
-            LogStore::Segments(shape) => {
-                let (reuse_segments, group_appends) = segment_env_options()?;
+            LogStore::Segments(shape) | LogStore::SegmentsWith { shape, .. } => {
+                let (reuse_segments, group_appends) = store.segment_options()?;
                 let mut config = SegmentConfig {
                     reuse_segments,
                     data_sync_writes: true,
@@ -1110,7 +1176,9 @@ pub(crate) fn firsts_on(disk: &SimDisk, store: LogStore) -> Vec<u64> {
             .iter()
             .filter_map(|name| batch_of(name))
             .collect(),
-        LogStore::Segments(shape) => frames_on(disk, shape).iter().map(|f| f.first).collect(),
+        LogStore::Segments(shape) | LogStore::SegmentsWith { shape, .. } => {
+            frames_on(disk, shape).iter().map(|f| f.first).collect()
+        }
     };
     firsts.sort_unstable();
     firsts.dedup();
@@ -1125,7 +1193,7 @@ pub(crate) fn file_len(disk: &SimDisk, store: LogStore, first: u64) -> u64 {
         LogStore::Batches => disk
             .read_file(CLUSTER_LOG_DIR, &batch_file(first))
             .map_or(0, |b| b.len() as u64),
-        LogStore::Segments(shape) => frames_on(disk, shape)
+        LogStore::Segments(shape) | LogStore::SegmentsWith { shape, .. } => frames_on(disk, shape)
             .iter()
             .find(|f| f.first == first)
             .map_or(0, |f| BATCH_AT + (f.body_end - f.at)),
@@ -1147,7 +1215,7 @@ pub(crate) fn batches_on(disk: &SimDisk, store: LogStore) -> Vec<(u64, Result<Ve
                 (first, Ok(frame))
             })
             .collect(),
-        LogStore::Segments(shape) => {
+        LogStore::Segments(shape) | LogStore::SegmentsWith { shape, .. } => {
             let mut out = Vec::new();
             let mut file: Option<(u64, Vec<u8>)> = None;
             for f in frames_on(disk, shape) {
@@ -1185,7 +1253,7 @@ pub(crate) fn place_of(
     first: u64,
     offset: u64,
 ) -> Option<(String, u64)> {
-    let LogStore::Segments(shape) = store else {
+    let Some(shape) = store.shape() else {
         return Some((batch_file(first), offset));
     };
     let f = frames_on(disk, shape)
@@ -1886,6 +1954,59 @@ mod tests {
                     "seed {seed}: acknowledged batch {expected} missing after crash (acked={acked}, present={present:?})"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn cluster_failure_first_line_names_store_and_effective_options() {
+        let mut saw_reuse = false;
+        let mut saw_group = false;
+        for seed in 0..64u64 {
+            if let LogStore::SegmentsWith {
+                reuse_segments,
+                group_appends,
+                ..
+            } = LogStore::segments(seed)
+            {
+                saw_reuse |= reuse_segments > 0;
+                saw_group |= group_appends;
+            }
+        }
+        assert!(saw_reuse, "LogStore::segments should draw non-zero reuse");
+        assert!(saw_group, "LogStore::segments should draw grouped appends");
+
+        let shape = Shape::new(4096, 32, LogSecret::new(9), SIM_CLUSTER).unwrap();
+        for (store, want) in [
+            (LogStore::Batches, "store batches"),
+            (
+                LogStore::SegmentsWith {
+                    shape,
+                    reuse_segments: 4,
+                    group_appends: true,
+                },
+                "store segments(unit=4096, units=32, reuse=4, group_appends=true)",
+            ),
+        ] {
+            let report = crate::ClusterReport {
+                replicas: 3,
+                ..Default::default()
+            };
+            let failure = crate::ClusterFailure {
+                seed: 42,
+                violations: Vec::new(),
+                tail: format!("store: {}\nline 1\n", store.summary()),
+                report,
+            };
+            let rendered = failure.to_string();
+            let first = rendered.lines().next().unwrap();
+            assert!(
+                first.contains(want),
+                "expected {want:?} on first line of ClusterFailure, got: {first:?}"
+            );
+            assert!(
+                !rendered.contains("\nstore: "),
+                "store prefix should not repeat in transcript tail: {rendered}"
+            );
         }
     }
 }

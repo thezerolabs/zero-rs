@@ -732,6 +732,22 @@ impl ClusterFailure {
 
 impl fmt::Display for ClusterFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(after) = self.tail.strip_prefix("store: ")
+            && let Some((store_info, rest_tail)) = after.split_once('\n')
+        {
+            writeln!(
+                f,
+                "seed {}, {} replicas, {store_info}: {} rule violation(s)",
+                self.seed,
+                self.report.replicas,
+                self.violations.len()
+            )?;
+            for v in &self.violations {
+                writeln!(f, "  {v}")?;
+            }
+            writeln!(f, "--- the last lines of the transcript ---")?;
+            return f.write_str(rest_tail);
+        }
         writeln!(
             f,
             "seed {}, {} replicas: {} rule violation(s)",
@@ -3529,7 +3545,7 @@ impl ClusterWorld {
                     }
                     LogStore::Batches => {}
                     // The store reports runs as one by itself.
-                    LogStore::Segments(_) => {
+                    LogStore::Segments(_) | LogStore::SegmentsWith { .. } => {
                         self.report.runs_joined += store::joined(&boot, &self.archive);
                         self.report.runs_across_commit += store::across_commit(&boot);
                     }
@@ -4341,9 +4357,9 @@ impl ClusterWorld {
     /// and not part of the crate's API, as the parts it returns are not.
     #[doc(hidden)]
     pub fn segment_parts(&self, i: usize) -> Vec<(u64, Vec<Part>)> {
-        match self.cfg.store {
-            LogStore::Batches => Vec::new(),
-            LogStore::Segments(shape) => store::parts_on(&self.nodes[i].disk, shape),
+        match self.cfg.store.shape() {
+            None => Vec::new(),
+            Some(shape) => store::parts_on(&self.nodes[i].disk, shape),
         }
     }
 
@@ -5090,7 +5106,7 @@ impl ClusterWorld {
             Err(Box::new(ClusterFailure {
                 seed: self.cfg.seed,
                 violations: self.history.violations.clone(),
-                tail: self.tail(120),
+                tail: format!("store: {}\n{}", self.cfg.store.summary(), self.tail(120)),
                 report,
             }))
         }
@@ -5263,7 +5279,7 @@ impl ClusterWorld {
         if self.rng.chance(plan.corrupt.0, plan.corrupt.1)
             && let Some(i) = self.pick(&damaged)
         {
-            if let LogStore::Segments(shape) = self.cfg.store {
+            if let Some(shape) = self.cfg.store.shape() {
                 self.damage_segments(i, shape);
             } else {
                 let files = self.batch_files(i);
