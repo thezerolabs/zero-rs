@@ -411,6 +411,10 @@ impl<S: ViewStore> ViewStore for Hasty<S> {
         }
         Ok(())
     }
+
+    fn step(&mut self) -> Result<u64, StoreError> {
+        self.inner.step()
+    }
 }
 
 #[test]

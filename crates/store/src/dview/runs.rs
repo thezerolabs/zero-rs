@@ -1109,7 +1109,7 @@ impl Back for RunBack {
                 next_run: 1,
                 flush: None,
                 merge: None,
-                picker: LevelPicker::new(settings.level_policy()),
+                picker: LevelPicker::new(settings.level_policy(), settings.l0_stop),
                 old_versions: Vec::new(),
                 pending_unlinks: BTreeSet::new(),
                 stopped: false,
@@ -1273,7 +1273,7 @@ impl Back for RunBack {
             next_run,
             flush: None,
             merge: None,
-            picker: LevelPicker::new(settings.level_policy()),
+            picker: LevelPicker::new(settings.level_policy(), settings.l0_stop),
             old_versions: Vec::new(),
             pending_unlinks: BTreeSet::new(),
             stopped: false,
@@ -1404,7 +1404,12 @@ impl Back for RunBack {
     }
 
     fn ready(&self) -> bool {
-        !self.stopped && self.flush.is_none() && self.l0_count() < self.settings.l0_stop
+        !self.stopped
+            && self.flush.is_none()
+            && self.l0_count() < self.settings.l0_stop
+            && !self
+                .picker
+                .has_lower_over_hard(self.version.levels(), self.settings.l0_stop)
     }
 
     fn wait(&mut self) -> Result<(), BackError> {
@@ -1414,7 +1419,14 @@ impl Back for RunBack {
         while self.flush.is_some() {
             let _ = self.step_flush(&mut ctx)?;
         }
-        while self.l0_count() >= self.settings.l0_stop {
+        while self.merge.is_some() {
+            let _ = self.step_merge(&mut ctx)?;
+        }
+        while self.l0_count() >= self.settings.l0_stop
+            || self
+                .picker
+                .has_lower_over_hard(self.version.levels(), self.settings.l0_stop)
+        {
             if self.merge.is_some() {
                 // Keep strictly one merge job at a time: finish the active one first.
                 while self.merge.is_some() {
@@ -1422,7 +1434,11 @@ impl Back for RunBack {
                 }
                 continue;
             }
-            let Some(plan) = self.picker.pick(self.version.levels(), true) else {
+            let plan = self
+                .picker
+                .pick_over_hard(self.version.levels(), self.settings.l0_stop)
+                .or_else(|| self.picker.pick(self.version.levels(), true));
+            let Some(plan) = plan else {
                 break;
             };
             match plan {
@@ -1740,7 +1756,7 @@ impl Back for RunBack {
 
         self.commit_manifest(new_manifest, &written_runs)?;
         self.installs += 1;
-        self.picker = LevelPicker::new(self.settings.level_policy());
+        self.picker = LevelPicker::new(self.settings.level_policy(), self.settings.l0_stop);
         Ok(true)
     }
 }

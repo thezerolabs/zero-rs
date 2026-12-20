@@ -462,7 +462,11 @@ open it after that. A JSON Lines sink ends every batch on the unit, with
 spaces before the last line feed, so a crash in a batch leaves every
 acknowledged line whole (D504). The log is kept from
 the snapshot before the newest one, and never released past the slowest view
-or sink. A damaged newest snapshot can still be rebuilt from the one before
+or sink unless a lag cap is configured (`RuntimeConfig::max_follower_lag_bytes` /
+`default_sink_lag_bytes` cuts a lagging sink; `RuntimeConfig::max_view_lag_bytes` /
+`default_view_lag_bytes` puts a lagging or failing view out of service so the log
+can advance and the view can be rebuilt later). A damaged newest snapshot can
+still be rebuilt from the one before
 it (D48). In a replication group, a view or a sink that a snapshot from a
 peer skipped past is the exception (a view can be rebuilt online from a peer
 with `Runtime::rebuild_view` or `zr-ctl rebuild-view`, whereas a sink cannot):

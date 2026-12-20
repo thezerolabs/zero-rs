@@ -2515,3 +2515,88 @@ fn randomized_multi_level_model_and_determinism() {
     };
     assert_eq!(run_once(), run_once(), "merges must be deterministic");
 }
+
+#[test]
+fn commit_only_via_view_store_bounds_l1_and_owed_work_under_sustained_random_batches() {
+    fn commit_only(view: &mut dyn ViewStore, batch: &ViewBatch, lsn: Lsn) {
+        view.commit(batch, lsn).expect("commit via ViewStore");
+    }
+
+    let disk = SimDisk::new(784, SimClock::new(0));
+    let cfg = DiskViewConfig {
+        table_bytes: 1 << 20,
+        run_bytes: 1 << 20,
+        max_batch_bytes: 2 << 20,
+        journal_segment_bytes: 4 << 20,
+        block_bytes: 4096,
+        level0_runs: 2,
+        level_ratio: 2,
+        l0_stop: 4,
+        pace: DEFAULT_PACE,
+        step_bytes: 64 << 10,
+        step_cap_bytes: 32 << 20,
+        ..small_merge_config()
+    };
+    let target_l1 = (cfg.level0_runs as u64) * cfg.run_bytes;
+    let hard_l1 = target_l1
+        .saturating_mul(3)
+        .max((cfg.l0_stop as u64).saturating_mul(cfg.run_bytes));
+    let max_l1_allowed = hard_l1.saturating_add(2 * cfg.run_bytes);
+    let max_owed_allowed = 64u64 << 20;
+
+    let mut store = open_store(&disk, &cfg);
+    let mut rng = Rng::new(0x0784_5eed);
+    let mut peak_l1 = 0u64;
+    let mut peak_owed = 0u64;
+    let mut sample_keys = Vec::new();
+
+    for lsn in 1..=40u64 {
+        let mut batch = ViewBatch::new();
+        for idx in 0..264u32 {
+            let mut key = [0u8; 16];
+            rng.fill(&mut key);
+            let mut val = vec![0u8; 4000];
+            val[0..4].copy_from_slice(&lsn.to_le_bytes()[0..4]);
+            val[4..8].copy_from_slice(&idx.to_le_bytes());
+            if idx == 0 {
+                sample_keys.push((key.to_vec(), val.clone()));
+            }
+            batch.put(key.to_vec(), val);
+        }
+        commit_only(&mut store, &batch, Lsn(lsn));
+        let st = store.stats();
+        peak_l1 = peak_l1.max(st.level_bytes[1]);
+        peak_owed = peak_owed.max(st.owed_bytes);
+        assert!(
+            st.level_bytes[1] <= max_l1_allowed,
+            "commit {lsn}: level_bytes[1]={} exceeded bound {max_l1_allowed} (target_l1={target_l1}, hard_l1={hard_l1})",
+            st.level_bytes[1]
+        );
+        assert!(
+            st.owed_bytes <= max_owed_allowed,
+            "commit {lsn}: owed_bytes={} exceeded bound {max_owed_allowed}",
+            st.owed_bytes
+        );
+    }
+
+    let final_st = store.stats();
+    assert!(
+        final_st.installs >= 30,
+        "expected dozens of L0 flushes, got {}",
+        final_st.installs
+    );
+    assert!(final_st.merges > 0, "expected rewriting merges");
+    assert!(
+        final_st.level_runs[2..].iter().any(|&c| c > 0),
+        "expected data to drain past L1 into deeper levels: {:?}",
+        final_st.level_runs
+    );
+    assert!(
+        peak_l1 <= max_l1_allowed && peak_owed <= max_owed_allowed,
+        "peak_l1={peak_l1}, peak_owed={peak_owed}"
+    );
+    for (k, v) in sample_keys {
+        assert_eq!(store.get(&k).expect("get"), Some(v));
+    }
+    assert_no_orphans(&disk, "d784 commit-only sustained random batches");
+}

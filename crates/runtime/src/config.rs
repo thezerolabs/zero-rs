@@ -541,6 +541,26 @@ pub struct RuntimeConfig {
     /// whose reader cannot measure held bytes is refused at start with
     /// [`RuntimeError::Config`].
     pub max_follower_lag_bytes: BTreeMap<String, u64>,
+    /// Maximum bytes of log storage a named view may hold back before it is
+    /// marked out of service, stops holding the log back, and refuses reads
+    /// until rebuilt. Empty (no cap for any view unless
+    /// [`default_view_lag_bytes`](Self::default_view_lag_bytes) is set) by
+    /// default; see also [`Builder::view_cap`](crate::Builder::view_cap).
+    ///
+    /// A cap of zero, a cap naming an unknown view, or a cap over a log
+    /// whose reader cannot measure held bytes is refused at start with
+    /// [`RuntimeError::Config`].
+    pub max_view_lag_bytes: BTreeMap<String, u64>,
+    /// Default lag cap in bytes applied to any view absent from
+    /// [`max_view_lag_bytes`](Self::max_view_lag_bytes). `None` by default;
+    /// `Some(0)` or use over a log whose reader cannot measure held bytes is
+    /// refused at start with [`RuntimeError::Config`].
+    pub default_view_lag_bytes: Option<u64>,
+    /// Default lag cap in bytes applied to any sink absent from
+    /// [`max_follower_lag_bytes`](Self::max_follower_lag_bytes). `None` by
+    /// default; `Some(0)` or use over a log whose reader cannot measure held
+    /// bytes is refused at start with [`RuntimeError::Config`].
+    pub default_sink_lag_bytes: Option<u64>,
     /// Delivery mode for named sinks in a replication group. Sinks absent from
     /// this map default to [`SinkMode::Every`]; see also
     /// [`Builder::sink_mode`](crate::Builder::sink_mode).
@@ -738,6 +758,9 @@ impl Default for RuntimeConfig {
             stall_after: Duration::from_secs(2),
             follower_slow_after: Duration::from_secs(30),
             max_follower_lag_bytes: BTreeMap::new(),
+            max_view_lag_bytes: BTreeMap::new(),
+            default_view_lag_bytes: None,
+            default_sink_lag_bytes: None,
             sink_modes: BTreeMap::new(),
             sink_poll: Duration::from_secs(1),
             disk_spin: Duration::ZERO,
@@ -870,7 +893,7 @@ impl RuntimeConfig {
         Ok(())
     }
 
-    /// Checks that every configured sink lag cap is more than zero.
+    /// Checks that every configured sink and view lag cap is more than zero.
     pub(crate) fn check_follower_caps(&self) -> Result<(), RuntimeError> {
         for (name, &bytes) in &self.max_follower_lag_bytes {
             if bytes == 0 {
@@ -879,7 +902,48 @@ impl RuntimeConfig {
                 )));
             }
         }
+        for (name, &bytes) in &self.max_view_lag_bytes {
+            if bytes == 0 {
+                return Err(RuntimeError::Config(format!(
+                    "max_view_lag_bytes for view {name:?} must be more than zero"
+                )));
+            }
+        }
+        if self.default_view_lag_bytes == Some(0) {
+            return Err(RuntimeError::Config(
+                "default_view_lag_bytes must be more than zero".to_string(),
+            ));
+        }
+        if self.default_sink_lag_bytes == Some(0) {
+            return Err(RuntimeError::Config(
+                "default_sink_lag_bytes must be more than zero".to_string(),
+            ));
+        }
         Ok(())
+    }
+
+    /// Returns the effective lag cap in bytes for sink `name`.
+    pub(crate) fn effective_sink_cap(&self, name: &str) -> Option<u64> {
+        self.max_follower_lag_bytes
+            .get(name)
+            .copied()
+            .or(self.default_sink_lag_bytes)
+    }
+
+    /// Returns the effective lag cap in bytes for view `name`.
+    pub(crate) fn effective_view_cap(&self, name: &str) -> Option<u64> {
+        self.max_view_lag_bytes
+            .get(name)
+            .copied()
+            .or(self.default_view_lag_bytes)
+    }
+
+    /// Whether any explicit or default sink or view lag cap is configured.
+    pub(crate) fn has_any_lag_cap(&self) -> bool {
+        !self.max_follower_lag_bytes.is_empty()
+            || self.default_sink_lag_bytes.is_some()
+            || !self.max_view_lag_bytes.is_empty()
+            || self.default_view_lag_bytes.is_some()
     }
 
     /// Checks that [`sink_poll`](Self::sink_poll) is more than zero.

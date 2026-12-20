@@ -2731,3 +2731,261 @@ mod group_resident {
         }
     }
 }
+
+#[test]
+fn peer_view_transfer_resets_deadline_per_page_and_fails_fast_over_limit() {
+    #[derive(Clone)]
+    struct BigView;
+    impl Projection<Ledger> for BigView {
+        fn name(&self) -> &str {
+            "bigview"
+        }
+        fn project(
+            &mut self,
+            _lsn: Lsn,
+            _at: Timestamp,
+            key: &[u8],
+            fact: &Fact,
+            out: &mut ViewBatch,
+        ) {
+            match fact {
+                Fact::Padded { .. } => {
+                    let val = vec![b'v'; 24 * 1024];
+                    for i in 0..20u32 {
+                        out.put(
+                            format!("{}-{}", String::from_utf8_lossy(key), i).into_bytes(),
+                            val.clone(),
+                        );
+                    }
+                }
+                Fact::Deposited(amount) => {
+                    out.put(
+                        format!("acct/{}", String::from_utf8_lossy(key)).into_bytes(),
+                        format!("{amount}").into_bytes(),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Part A: Delayed-page link double taking > 2 s total across pages while
+    // keeping each inter-page gap below the 2 s per-page progress timeout.
+    struct DelayViewReplyLinks {
+        inner: Arc<dyn PeerLinks>,
+        delay: Duration,
+        page_seq: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl PeerLinks for DelayViewReplyLinks {
+        fn start(&self, inbound: Arc<dyn Inbound>) -> io::Result<()> {
+            self.inner.start(inbound)
+        }
+        fn cluster(&self, cluster_id: u64) -> Result<(), u64> {
+            self.inner.cluster(cluster_id)
+        }
+        fn send(&self, to: u16, version: u16, message: Bytes) -> bool {
+            if message.first() == Some(&97) && message.get(23) == Some(&0) {
+                let idx = self
+                    .page_seq
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx > 0 {
+                    std::thread::sleep(self.delay);
+                }
+            }
+            self.inner.send(to, version, message)
+        }
+        fn version(&self, node: u16) -> u16 {
+            self.inner.version(node)
+        }
+        fn versions(&self, out: &mut [u16]) {
+            self.inner.versions(out);
+        }
+        fn peer(&self, node: u16, address: Option<&str>) {
+            self.inner.peer(node, address);
+        }
+        fn stop(&self) {
+            self.inner.stop();
+        }
+    }
+
+    let net = Net::new(3);
+    let disks: Vec<SimDisk> = (0..3).map(|_| fast_disk()).collect();
+    let nodes: Vec<Runtime<Ledger>> = (0..3u16)
+        .map(|me| {
+            let mut gcfg = GroupConfig::new(3141, me, 3, GROUP_SEED);
+            gcfg.new_group = true;
+            gcfg.tune = |c| {
+                quick(c);
+                c.max_batches = 32;
+                c.release_step = 4;
+            };
+            let links: Arc<dyn PeerLinks> = Arc::new(DelayViewReplyLinks {
+                inner: net.links(me),
+                delay: Duration::from_millis(900),
+                page_seq: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            });
+            Runtime::builder(Ledger)
+                .partitions(1)
+                .storage(DirStorage::new(disks[usize::from(me)].dir("node")))
+                .configure(|c| {
+                    c.snapshot_every = 8;
+                    c.snapshot_on_shutdown = false;
+                    c.scrub_rate = 0;
+                })
+                .view(|_| Ok((Box::new(BigView), Box::new(MemViewStore::new()))))
+                .group(gcfg, links)
+                .start()
+                .unwrap()
+        })
+        .collect();
+
+    // Commit two padded commands producing 40 * 24 KiB (~960 KiB, 4 pages of
+    // <= 256 KiB each; 3 inter-page delays * 900 ms = ~2.7 s total, < 2 s per page).
+    let (primary, p_lsn) = pad_group(&nodes, "big", 64);
+    let target = (primary + 2) % 3;
+    let healthy = (target + 1) % 3;
+    wait_for("all views reach big pad", || {
+        nodes.iter().all(|rt| {
+            rt.handle()
+                .view("bigview")
+                .and_then(|v| v.checkpoint(0).ok())
+                .is_some_and(|cp| cp >= p_lsn)
+        })
+    });
+    let (_, p2_lsn) = pad_group(&nodes, "big2", 64);
+    wait_for("all views reach big2", || {
+        nodes.iter().all(|rt| {
+            rt.handle()
+                .view("bigview")
+                .and_then(|v| v.checkpoint(0).ok())
+                .is_some_and(|cp| cp >= p2_lsn)
+        })
+    });
+    let deposit_live = |rts: &[Runtime<Ledger>], skip: usize, key: &str, amount: u64| {
+        let deadline = Instant::now() + SETTLE;
+        let mut at = (skip + 1) % rts.len();
+        loop {
+            assert!(Instant::now() < deadline, "no live node accepted deposit");
+            if at == skip {
+                at = (at + 1) % rts.len();
+                continue;
+            }
+            match answered(rts[at].handle().command(key, Command::Deposit(amount))) {
+                Outcome::Accepted { position, .. } => return position.lsn,
+                Outcome::Refused(refusal) => {
+                    at = refusal
+                        .leader
+                        .map(usize::from)
+                        .filter(|&i| i < rts.len() && i != skip)
+                        .unwrap_or_else(|| (at + 1) % rts.len());
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                other => panic!("expected Accepted for deposit({key}, {amount}), got {other:?}"),
+            }
+        }
+    };
+
+    net.cut(target, true);
+    for i in 0..36u64 {
+        let _ = deposit_live(&nodes, target, &format!("d{i}"), i + 1);
+    }
+    wait_for("quorum releases past big2", || {
+        batch_firsts(&disks[healthy])
+            .first()
+            .is_some_and(|&f| f > p2_lsn.0 + 1)
+    });
+    net.cut(target, false);
+    wait_for("target skips past log base", || {
+        nodes[target].health().views_out_of_service >= 1
+    });
+    let began_a = Instant::now();
+    let rebuilt = nodes[target]
+        .rebuild_view(0, "bigview")
+        .expect("delayed multi-page transfer making progress must succeed");
+    assert!(
+        began_a.elapsed() >= Duration::from_secs(2),
+        "expected delayed transfer to exceed single 2 s wall-clock deadline: {:?}",
+        began_a.elapsed()
+    );
+    assert!(rebuilt.checkpoint >= p2_lsn);
+    for rt in nodes {
+        rt.shutdown();
+    }
+
+    // Part B: View exceeding `with_view_transfer_max_bytes` fails immediately
+    // with an explicit limit error pointing to the config setter and zr-ctl.
+    let net2 = Net::new(3);
+    let disks2: Vec<SimDisk> = (0..3).map(|_| fast_disk()).collect();
+    let cap = 4096usize;
+    let nodes2: Vec<Runtime<Ledger>> = (0..3u16)
+        .map(|me| {
+            let mut gcfg =
+                GroupConfig::new(3142, me, 3, GROUP_SEED).with_view_transfer_max_bytes(cap);
+            gcfg.new_group = true;
+            gcfg.tune = |c| {
+                quick(c);
+                c.max_batches = 32;
+                c.release_step = 4;
+            };
+            Runtime::builder(Ledger)
+                .partitions(1)
+                .storage(DirStorage::new(disks2[usize::from(me)].dir("node")))
+                .configure(|c| {
+                    c.snapshot_every = 8;
+                    c.snapshot_on_shutdown = false;
+                    c.scrub_rate = 0;
+                })
+                .view(|_| Ok((Box::new(BigView), Box::new(MemViewStore::new()))))
+                .group(gcfg, net2.links(me))
+                .start()
+                .unwrap()
+        })
+        .collect();
+    let (primary2, big_lsn) = pad_group(&nodes2, "over", 64);
+    let target2 = (primary2 + 2) % 3;
+    let healthy2 = (target2 + 1) % 3;
+    wait_for("all views reach over pad", || {
+        nodes2.iter().all(|rt| {
+            rt.handle()
+                .view("bigview")
+                .and_then(|v| v.checkpoint(0).ok())
+                .is_some_and(|cp| cp >= big_lsn)
+        })
+    });
+    net2.cut(target2, true);
+    for i in 0..36u64 {
+        let _ = deposit_live(&nodes2, target2, &format!("o{i}"), i + 1);
+    }
+    wait_for("quorum releases past over pad (cap test)", || {
+        batch_firsts(&disks2[healthy2])
+            .first()
+            .is_some_and(|&f| f > big_lsn.0 + 1)
+    });
+    net2.cut(target2, false);
+    wait_for("target2 skips past log base (cap test)", || {
+        nodes2[target2].health().views_out_of_service >= 1
+    });
+    let began = Instant::now();
+    let err = nodes2[target2]
+        .rebuild_view(0, "bigview")
+        .expect_err("view over transfer cap must fail");
+    let elapsed = began.elapsed();
+    let msg = err.to_string();
+    assert!(
+        matches!(err, MembershipError::Invalid(_)),
+        "expected Invalid for TOO_LARGE, got {err:?}"
+    );
+    assert!(
+        msg.contains(&cap.to_string())
+            && msg.contains("with_view_transfer_max_bytes")
+            && msg.contains("zr-ctl view restore"),
+        "unexpected error message: {msg}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "TOO_LARGE must fail fast without retrying 3 rounds: {elapsed:?}"
+    );
+    for rt in nodes2 {
+        rt.shutdown();
+    }
+}

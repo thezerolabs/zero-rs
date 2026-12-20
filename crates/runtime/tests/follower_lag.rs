@@ -1025,3 +1025,103 @@ fn a_capped_failing_sink_in_a_replication_group_is_cut_and_releases_batch_files(
     assert!(lag.bytes.is_some());
     runtime.shutdown();
 }
+
+#[test]
+fn capped_failing_view_is_isolated_and_releases_log() {
+    let d = disk();
+    let runtime = Runtime::builder(Ledger)
+        .partitions(1)
+        .storage(DirStorage::new(d.dir("node")).segment_size(SEGMENT))
+        .configure(|cfg| {
+            cfg.snapshot_every = 2;
+            cfg.snapshot_on_shutdown = false;
+            cfg.follower_idle = Duration::from_millis(1);
+            cfg.scrub_rate = 0;
+        })
+        .view(|_| {
+            Ok((
+                Box::new(CountView {
+                    name: "vfail".to_string(),
+                    fail: Arc::new(AtomicBool::new(true)),
+                }),
+                Box::new(MemViewStore::new()),
+            ))
+        })
+        .view_cap("vfail", 2 * SEGMENT)
+        .start()
+        .unwrap();
+    let handle = runtime.handle();
+    let view = handle.view("vfail").unwrap();
+
+    for _ in 0..16 {
+        pad(&handle, "k", 2048);
+    }
+    wait_for(
+        "capped view isolated out of service and segment 1 released",
+        || {
+            let h = handle.health();
+            h.views_out_of_service == 1
+                && h.followers.iter().any(|(p, name, msg)| {
+                    *p == 0 && name == "vfail" && msg.contains("out of service:")
+                })
+                && headed_segments(&d).first().is_some_and(|s| s.1 > 1)
+        },
+    );
+    let h = handle.health();
+    assert!(!h.is_ok());
+    assert!(matches!(view.get(0, b"k"), Err(StoreError::Corrupt(_))));
+    assert!(matches!(
+        view.scan(0, b"", |_, _| true),
+        Err(StoreError::Corrupt(_))
+    ));
+    runtime.shutdown();
+}
+
+#[test]
+fn retention_warning_fires_before_cap_and_clears_on_catch_up() {
+    let sink = ControlledSink::new("warn_sink", 0, true);
+    let sink_ctrl = sink.clone();
+    let cap = 2000u64;
+    let runtime = Runtime::builder(Ledger)
+        .partitions(1)
+        .storage(MemStorage {
+            log: MemLog::new(),
+            unmeasured: false,
+        })
+        .configure(|cfg| {
+            cfg.snapshot_every = 0;
+            cfg.follower_slow_after = Duration::from_secs(30);
+            cfg.follower_idle = Duration::from_millis(1);
+            cfg.scrub_rate = 0;
+        })
+        .sink(move |_| Box::new(sink.clone()))
+        .sink_cap("warn_sink", cap)
+        .start()
+        .unwrap();
+    let handle = runtime.handle();
+
+    // One padded command whose serialized payload lies between 50% and 100% of cap.
+    pad(&handle, "k", 1200);
+    wait_for("retention warning for warn_sink", || {
+        handle
+            .health()
+            .log_retention_warnings
+            .iter()
+            .any(|(p, msg)| *p == 0 && msg.contains("warn_sink") && msg.contains("50%"))
+    });
+    let h = handle.health();
+    let lag = find_lag(&h.follower_lag, FollowerKind::Sink, "warn_sink").unwrap();
+    assert!(!lag.cut, "warning must fire before hitting cap: {lag:?}");
+    assert!(
+        !h.log_retention_warnings.is_empty(),
+        "expected non-fatal retention warning"
+    );
+
+    // Let the sink catch up; the warning clears automatically.
+    sink_ctrl.fail.store(false, Ordering::Release);
+    wait_for("retention warning cleared after catch-up", || {
+        handle.health().log_retention_warnings.is_empty()
+    });
+    assert!(handle.health().is_ok());
+    runtime.shutdown();
+}

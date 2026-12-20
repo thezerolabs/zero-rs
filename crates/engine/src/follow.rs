@@ -889,6 +889,9 @@ pub struct ViewFollower<A: App> {
     /// up: none until it is first told, so that what another follower told
     /// the same store is not taken for this one's.
     catching_up: Option<bool>,
+    /// Remaining owed background maintenance bytes returned by the last
+    /// `ViewStore::step` call, reset to `0` when a batch is taken.
+    last_owed: u64,
 }
 
 /// How many records past a step a view follower must find in the log to
@@ -1000,6 +1003,7 @@ impl<A: App> ViewFollower<A> {
             limit: 1024,
             slack: 4096,
             catching_up: None,
+            last_owed: 0,
         }
     }
 
@@ -1040,6 +1044,25 @@ impl<A: App> ViewFollower<A> {
         let reader = self.reader.as_mut();
         lock(&self.store).serve(&mut |pos| reader.anchor(pos).ok().flatten())?;
         Ok(())
+    }
+
+    /// Runs one bounded background maintenance slice on the store when no
+    /// batch is in flight, reporting whether owed work remains and moved.
+    fn step_store(&mut self) -> Result<bool, EngineError> {
+        if self.in_flight() {
+            return Ok(false);
+        }
+        let prev_owed = self.last_owed;
+        let stepped = lock(&self.store).step();
+        let owed = match stepped {
+            Ok(owed) => owed,
+            Err(e) => {
+                self.fall_back();
+                return Err(e.into());
+            }
+        };
+        self.last_owed = owed;
+        Ok(owed > 0 && owed != prev_owed)
     }
 
     /// Takes in what the store has made durable: the batches in flight it
@@ -1091,6 +1114,7 @@ impl<A: App> ViewFollower<A> {
         self.record.clear();
         self.held = None;
         self.draining = false;
+        self.last_owed = 0;
         if lost {
             self.at = self.stored;
         }
@@ -1131,6 +1155,7 @@ impl<A: App> ViewFollower<A> {
                 // could take in a commit made by something else since, and
                 // the next step would take it for this follower's.
                 self.commits = count.and_then(|count| count.checked_add(1));
+                self.last_owed = 0;
                 Ok(Handed::Taken)
             }
             Ok(Some(Submitted::Full(batch))) => Ok(Handed::Full(batch)),
@@ -1353,11 +1378,13 @@ impl<A: App> Follower for ViewFollower<A> {
             }
         };
         if taken == 0 && next == from {
-            // Caught up: what is held back goes out, and any pending online
-            // backup request is served even when no new records arrived.
+            // Caught up: what is held back goes out, any owed background
+            // maintenance advances a slice, and any pending online backup
+            // request is served even when no new records arrived.
             self.catch_up(false)?;
+            let stepped_more = self.step_store()?;
             self.serve_store()?;
-            return Ok(progress);
+            return Ok(progress || stepped_more);
         }
         // A step that stopped at the bound read records it did not take.
         let last = if full { last_taken } else { Lsn(next.0 - 1) };
@@ -1428,6 +1455,9 @@ impl<A: App> Follower for ViewFollower<A> {
         // gave back stays as it is: the store sent what it held then.
         if self.refused.is_none() && behind < self.max as u64 {
             self.catch_up(false)?;
+        }
+        if !full && taken < self.limit && !self.in_flight() {
+            let _ = self.step_store()?;
         }
         self.serve_store()?;
         Ok(true)

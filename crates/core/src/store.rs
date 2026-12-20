@@ -377,6 +377,13 @@ pub trait ViewStore: Send + 'static {
         let _ = anchor;
         Ok(())
     }
+
+    /// Performs one bounded slice of background maintenance owed by the store
+    /// (such as incremental LSM merges, frozen-table handoff, or journal preparation)
+    /// and returns an estimate of remaining owed work in bytes (`0` when caught up).
+    fn step(&mut self) -> Result<u64, StoreError> {
+        Ok(0)
+    }
 }
 
 /// What became of a batch handed to [`ViewStore::submit`].

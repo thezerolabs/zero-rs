@@ -1881,6 +1881,10 @@ impl ViewStore for DiskViewStore {
             Err(_) => Ok(()),
         }
     }
+
+    fn step(&mut self) -> Result<u64, StoreError> {
+        DiskViewStore::step(self)
+    }
 }
 
 #[cfg(test)]
