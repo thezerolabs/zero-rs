@@ -114,6 +114,7 @@ const OPERATOR_HEADER: &str = "x-zr-admin";
 /// the lists.
 const CLIENT_CRLS: &str = "client-crls";
 const PEER_CRLS: &str = "peer-crls";
+const ADMIN_CRLS: &str = "admin-crls";
 
 /// The most reloads that may wait for the admin thread with files of their
 /// own; past it a request is answered `503`. Requests for the same files
@@ -756,6 +757,7 @@ impl Route {
 struct Job {
     client_crls: Option<PathBuf>,
     peer_crls: Option<PathBuf>,
+    admin_crls: Option<PathBuf>,
 }
 
 /// What a token admin route asks `zr-admin` to execute.
@@ -948,21 +950,33 @@ impl Certificates {
     }
 
     /// Reads again every file the settings in use were read from, with the
-    /// client lists read from `client_crls` and the links' lists from
-    /// `peer_crls` instead where they are given, and swaps in what they
-    /// hold: all of it, or nothing if one part fails. See
+    /// client lists read from `client_crls`, the links' lists from
+    /// `peer_crls`, and the admin lists from `admin_crls` instead where they
+    /// are given, and swaps in what they hold: all of it, or nothing if one
+    /// part fails. See
     /// [`Server::reload_tls_files`](crate::Server::reload_tls_files).
     pub(crate) fn reload_files(
         &self,
         client_crls: Option<&Path>,
         peer_crls: Option<&Path>,
+        admin_crls: Option<&Path>,
     ) -> Result<bool, ServerError> {
         let mut now = self.now();
-        let mut built = match (&now.tls, client_crls) {
-            (Some(tls), _) => {
+        let mut built = match (&now.tls, client_crls, admin_crls) {
+            (Some(tls), _, _) => {
                 let mut tls = tls.clone();
                 if let Some(crls) = client_crls {
                     tls.set_client_crls_file(crls)?;
+                }
+                if let Some(crls) = admin_crls {
+                    if self.admin.is_none() || !tls.has_admin_roots() {
+                        return Err(ServerError::Config(
+                            "the server has no admin roots, so it has no admin revocation lists \
+                             to read: give them with_admin_roots()"
+                                .into(),
+                        ));
+                    }
+                    tls.set_admin_crls_file(crls)?;
                 }
                 if tls.has_files() {
                     let again = tls.read_again()?;
@@ -971,14 +985,21 @@ impl Certificates {
                     Built::default()
                 }
             }
-            (None, Some(_)) => {
+            (None, Some(_), _) => {
                 return Err(ServerError::Config(
                     "the server was started without a certificate, so it has no client \
                      revocation lists to read"
                         .into(),
                 ));
             }
-            (None, None) => Built::default(),
+            (None, None, Some(_)) => {
+                return Err(ServerError::Config(
+                    "the server was started without a certificate, so it has no admin \
+                     revocation lists to read"
+                        .into(),
+                ));
+            }
+            (None, None, None) => Built::default(),
         };
         match (&self.peer, peer_crls) {
             (Some(_), _) => built.peer = self.linked_peer()?.read_again(peer_crls)?,
@@ -1325,10 +1346,11 @@ impl Admin {
             };
             match work {
                 Work::Tls(number, job) => {
-                    let outcome = match self
-                        .certificates
-                        .reload_files(job.client_crls.as_deref(), job.peer_crls.as_deref())
-                    {
+                    let outcome = match self.certificates.reload_files(
+                        job.client_crls.as_deref(),
+                        job.peer_crls.as_deref(),
+                        job.admin_crls.as_deref(),
+                    ) {
                         Ok(true) => Outcome::Reloaded,
                         Ok(false) => Outcome::Unchanged,
                         Err(e) => Outcome::Refused(e.to_string()),
@@ -1603,6 +1625,7 @@ fn job_of(request: &HttpRequest) -> Result<Job, HttpResponse> {
     Ok(Job {
         client_crls: path(CLIENT_CRLS)?,
         peer_crls: path(PEER_CRLS)?,
+        admin_crls: path(ADMIN_CRLS)?,
     })
 }
 

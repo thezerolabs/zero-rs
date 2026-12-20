@@ -385,6 +385,48 @@ impl TlsSettings {
         Ok(self)
     }
 
+    /// Looks up the certificate of each client on the operator's HTTPS
+    /// listeners on the revocation lists `crls` of the admin roots'
+    /// authorities, and refuses it at the handshake if it is on one. With
+    /// lists, a client whose authority has none among them is refused too,
+    /// since whether its certificate was revoked cannot be told; only the
+    /// client's own certificate is looked up. Each list must be issued by one
+    /// of the admin roots and signed with its key, and once there are lists,
+    /// every root must have one; a list past the date it gives for the next
+    /// one is refused unless [`TlsSettings::allow_stale_admin_crls`] allows
+    /// it. These replace any lists given before.
+    pub fn with_admin_crls(
+        mut self,
+        crls: Vec<CertificateRevocationListDer<'static>>,
+    ) -> TlsSettings {
+        self.admin.crls = crls;
+        self.admin.crls_file = None;
+        self
+    }
+
+    /// The same as [`TlsSettings::with_admin_crls`], with the lists read from
+    /// a PEM file, which a reload reads again.
+    pub fn with_admin_crls_from_pem_file(
+        mut self,
+        crls: impl AsRef<Path>,
+    ) -> Result<TlsSettings, ServerError> {
+        let crls = crls.as_ref();
+        self.admin.crls = read_crls(crls)?;
+        self.admin.crls_file = Some(crls.to_path_buf());
+        Ok(self)
+    }
+
+    /// Takes an admin revocation list past the date it gives for its next
+    /// update, which is refused by default: a server does not start with
+    /// one, a reload to one is refused, and a handshake checked against one
+    /// that has gone past it since is refused, so that lists no longer kept
+    /// fresh fail closed. With `allow` such a list is taken, and the
+    /// certificates on it are still refused.
+    pub fn allow_stale_admin_crls(mut self, allow: bool) -> TlsSettings {
+        self.admin.allow_stale = allow;
+        self
+    }
+
     /// A self-signed certificate for the given names, made now. For tests and
     /// local development only: clients must be told to accept it.
     pub fn self_signed(names: &[&str]) -> Result<TlsSettings, ServerError> {
@@ -404,6 +446,7 @@ impl TlsSettings {
             || self.clients.roots_file.is_some()
             || self.clients.crls_file.is_some()
             || self.admin.roots_file.is_some()
+            || self.admin.crls_file.is_some()
     }
 
     /// The same settings with every part that was read from files read
@@ -426,6 +469,9 @@ impl TlsSettings {
         }
         if let Some(roots) = &self.admin.roots_file {
             again.admin.roots = read_roots(roots)?;
+        }
+        if let Some(crls) = &self.admin.crls_file {
+            again.admin.crls = read_crls(crls)?;
         }
         Ok(again)
     }
@@ -468,7 +514,7 @@ impl TlsSettings {
         if self.admin.roots.is_empty() {
             return Ok(None);
         }
-        ClientCerts::new(self.admin.roots.clone(), Crls::default())
+        ClientCerts::new(self.admin.roots.clone(), self.admin.crls())
             .map(Some)
             .map_err(|e| ServerError::Tls(format!("the admin roots: {e}")))
     }
@@ -478,6 +524,14 @@ impl TlsSettings {
     pub(crate) fn set_client_crls_file(&mut self, crls: &Path) -> Result<(), ServerError> {
         self.clients.crls = read_crls(crls)?;
         self.clients.crls_file = Some(crls.to_path_buf());
+        Ok(())
+    }
+
+    /// The files the admin lists are read from, which a reload reads
+    /// again, in place of the lists given before.
+    pub(crate) fn set_admin_crls_file(&mut self, crls: &Path) -> Result<(), ServerError> {
+        self.admin.crls = read_crls(crls)?;
+        self.admin.crls_file = Some(crls.to_path_buf());
         Ok(())
     }
 
@@ -981,7 +1035,10 @@ pub struct ServerConfig {
     ///   gone too;
     /// * the key of each subscription, for as long as it lasts;
     /// * output waiting for clients that read slowly, on every protocol;
-    /// * the buffers of TCP and shared-memory links, as below;
+    /// * the buffers of TCP and shared-memory links, as below, and the
+    ///   mapping of each accepted shared-memory connection
+    ///   (`2 * shm_ring_bytes + 4096` bytes, held directly against the budget
+    ///   until the connection ends);
     /// * each edge's [`ServerConfig::buffer_pool`], charged whole as the
     ///   server starts.
     ///
@@ -1225,8 +1282,9 @@ pub struct ServerConfig {
     /// `403`. A server with admin listeners and neither a token nor admin
     /// roots on an HTTPS one does not start, and an admin listener cannot be
     /// one of [`ServerConfig::client_auth`]. A `POST` to `/admin/reload-tls`
-    /// may name new files for the revocation lists, `?client-crls=<path>` and
-    /// `?peer-crls=<path>`, paths on the server, read with the rest. A `GET`
+    /// may name new files for the revocation lists, `?client-crls=<path>`,
+    /// `?peer-crls=<path>`, and `?admin-crls=<path>`, paths on the server, read
+    /// with the rest. A `GET`
     /// tells why the last reload was refused, file names included. Name a
     /// listener only the operator can reach all the same. See also
     /// [`ServerBuilder::listen_with_admin`](crate::ServerBuilder::listen_with_admin).
@@ -1302,8 +1360,10 @@ pub struct ServerConfig {
     pub shm_path: Option<PathBuf>,
     /// Per-ring byte capacity (`c2s` and `s2c`) for shared-memory connections
     /// accepted on [`ServerConfig::shm_path`]. Must be a power of two in
-    /// `4 KiB..=64 MiB`. Defaults to [`ServerConfig::DEFAULT_SHM_RING_BYTES`]
-    /// (256 KiB).
+    /// `4 KiB..=64 MiB`. Each accepted shared-memory connection charges its
+    /// mapping (`2 * shm_ring_bytes + 4096` bytes) directly against
+    /// [`ServerConfig::memory_budget`] until the connection ends. Defaults to
+    /// [`ServerConfig::DEFAULT_SHM_RING_BYTES`] (256 KiB).
     pub shm_ring_bytes: usize,
     /// Maximum single-frame payload bytes for shared-memory rings accepted on
     /// [`ServerConfig::shm_path`]. Must be in `1..=shm_ring_bytes - 4`.

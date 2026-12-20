@@ -2353,7 +2353,7 @@ impl Server {
     /// [`ServerConfig::admin_listeners`], asks for the same, done on the
     /// server's admin thread.
     pub fn reload_tls_files(&self) -> Result<bool, ServerError> {
-        self.certificates.reload_files(None, None)
+        self.certificates.reload_files(None, None, None)
     }
 
     /// Why the last few connections closed by a reload were closed, oldest

@@ -713,3 +713,75 @@ fn shm_enforces_uid_policy_symlink_safety_invalid_handshake_and_slowloris_timeou
     hs_server.shutdown();
     rt.shutdown();
 }
+
+#[test]
+fn shm_charges_mapping_bytes_to_server_memory_budget() {
+    let dir = TempDir::new("mapping-budget");
+    let sock = dir.socket("mapping-budget.sock");
+    let ring_bytes = 8192usize;
+    let mapping_bytes = HEADER_SIZE + 2 * ring_bytes;
+    let memory_budget = 2 * mapping_bytes + 4096;
+
+    let rt = runtime(1);
+    let server = Server::builder(&rt)
+        .listen_shm(&sock)
+        .configure(|c| {
+            c.edges = 1;
+            c.max_connections = 64;
+            c.memory_budget = memory_budget;
+            c.shm_ring_bytes = ring_bytes;
+            c.shm_max_frame = 2048;
+        })
+        .start()
+        .unwrap();
+
+    let mut c1 = Client::connect_shm(&sock).unwrap();
+    let mut c2 = Client::connect_shm(&sock).unwrap();
+    c1.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    c2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    assert!(matches!(
+        c1.command("deposit", "m1", "1").unwrap(),
+        Reply::Accepted { .. }
+    ));
+    assert!(matches!(
+        c2.command("deposit", "m2", "2").unwrap(),
+        Reply::Accepted { .. }
+    ));
+    wait_for("two SHM mappings charged", || {
+        total_open_connections(&server) == 2 && server.memory_held() == 2 * mapping_bytes
+    });
+    assert!(server.memory_held() <= memory_budget);
+
+    // Third connection cannot fit its mapping in the remaining 4 KiB budget.
+    assert!(
+        Client::connect_shm_timeout(&sock, Duration::from_secs(2)).is_err(),
+        "third SHM client must be refused when mapping_bytes exceeds memory_budget"
+    );
+    wait_for("closed_at_limit recorded for mapping budget", || {
+        server.edge_stats()[0].closed_at_limit >= 1
+    });
+    assert!(server.memory_held() <= memory_budget);
+
+    // Dropping one SHM client frees its mapping charge so another can connect.
+    drop(c1);
+    wait_for("one SHM mapping released", || {
+        total_open_connections(&server) == 1 && server.memory_held() == mapping_bytes
+    });
+    let mut c3 = Client::connect_shm(&sock).unwrap();
+    c3.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    assert!(matches!(
+        c3.command("deposit", "m3", "3").unwrap(),
+        Reply::Accepted { .. }
+    ));
+    wait_for("replacement SHM mapping charged", || {
+        total_open_connections(&server) == 2 && server.memory_held() == 2 * mapping_bytes
+    });
+
+    drop(c2);
+    drop(c3);
+    wait_for("all SHM mappings released", || {
+        total_open_connections(&server) == 0 && server.memory_held() == 0
+    });
+    server.shutdown();
+    rt.shutdown();
+}
