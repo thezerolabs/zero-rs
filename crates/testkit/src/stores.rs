@@ -494,6 +494,10 @@ impl ViewStore for Agreed {
     ) -> Result<(), StoreError> {
         self.store.serve(anchor)
     }
+
+    fn step(&mut self) -> Result<u64, StoreError> {
+        self.store.step()
+    }
 }
 
 /// A view store that passes everything on to the store inside it, and
@@ -677,6 +681,10 @@ impl ViewStore for CommitHook {
         anchor: &mut dyn FnMut(Lsn) -> Option<zr_core::LogAnchor>,
     ) -> Result<(), StoreError> {
         self.inner.serve(anchor)
+    }
+
+    fn step(&mut self) -> Result<u64, StoreError> {
+        self.inner.step()
     }
 }
 

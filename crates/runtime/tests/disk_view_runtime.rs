@@ -1092,7 +1092,7 @@ fn single_node_online_backup_anchor_format1_and_released_batch() {
     // any file in the receiver directory changes.
     let tip_sub = disk
         .dir("view_acc")
-        .open_subdir(online_tip.dir_name.as_deref().expect("dir_name"))
+        .open_subdir(offline.dir_name.as_deref().expect("dir_name"))
         .unwrap()
         .expect("tip subdir");
     let recv_dir = disk.dir("peer_recv");
@@ -1155,4 +1155,193 @@ fn single_node_online_backup_anchor_format1_and_released_batch() {
     assert_eq!(f1_reader.last(), Lsn(1));
     assert_eq!(f1_reader.anchor(Lsn(1)).unwrap(), None);
     assert_eq!(f1_reader.anchor(Lsn::ZERO).unwrap(), None);
+}
+
+#[test]
+fn idle_disk_view_drains_owed_bytes_without_further_commits() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use zr_core::{LogAnchor, Submitted, ViewReader, ViewStore};
+
+    struct TrackedDiskViewStore {
+        inner: DiskViewStore,
+        owed: Arc<AtomicU64>,
+        saw_nonzero: Arc<AtomicBool>,
+        steps_after_commit: Arc<AtomicU64>,
+        commits_done: Arc<AtomicBool>,
+    }
+
+    impl ViewStore for TrackedDiskViewStore {
+        fn checkpoint(&self) -> Lsn {
+            self.inner.checkpoint()
+        }
+        fn commit(&mut self, batch: &ViewBatch, checkpoint: Lsn) -> Result<(), StoreError> {
+            self.inner.commit(batch, checkpoint)?;
+            let o = self.inner.stats().owed_bytes;
+            self.owed.store(o, Ordering::Release);
+            if o > 0 {
+                self.saw_nonzero.store(true, Ordering::Release);
+            }
+            Ok(())
+        }
+        fn submit(&mut self, batch: ViewBatch, checkpoint: Lsn) -> Result<Submitted, StoreError> {
+            self.inner.submit(batch, checkpoint)
+        }
+        fn poll_durable(&mut self) -> Result<Lsn, StoreError> {
+            self.inner.poll_durable()
+        }
+        fn wait_durable(&mut self, timeout: Duration) {
+            self.inner.wait_durable(timeout)
+        }
+        fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+            self.inner.get(key)
+        }
+        fn scan(
+            &self,
+            prefix: &[u8],
+            visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+        ) -> Result<(), StoreError> {
+            self.inner.scan(prefix, visit)
+        }
+        fn reader(&self) -> Option<Arc<dyn ViewReader>> {
+            self.inner.reader()
+        }
+        fn set_catching_up(&mut self, catching_up: bool) -> Result<(), StoreError> {
+            self.inner.set_catching_up(catching_up)
+        }
+        fn damage(&self) -> Option<String> {
+            self.inner.damage()
+        }
+        fn pin(&self) -> Option<Lsn> {
+            self.inner.pin()
+        }
+        fn marks_cleared(&self) -> u64 {
+            self.inner.marks_cleared()
+        }
+        fn isolates_behind(&self) -> bool {
+            self.inner.isolates_behind()
+        }
+        fn is_durable(&self) -> bool {
+            self.inner.is_durable()
+        }
+        fn replace_all(
+            &mut self,
+            entries: &[(Vec<u8>, Vec<u8>)],
+            checkpoint: Lsn,
+        ) -> Result<bool, StoreError> {
+            self.inner.replace_all(entries, checkpoint)
+        }
+        fn serve(
+            &mut self,
+            anchor: &mut dyn FnMut(Lsn) -> Option<LogAnchor>,
+        ) -> Result<(), StoreError> {
+            <DiskViewStore as ViewStore>::serve(&mut self.inner, anchor)
+        }
+        fn step(&mut self) -> Result<u64, StoreError> {
+            let rem = self.inner.step()?;
+            self.owed.store(rem, Ordering::Release);
+            if rem > 0 {
+                self.saw_nonzero.store(true, Ordering::Release);
+            }
+            if self.commits_done.load(Ordering::Acquire) {
+                self.steps_after_commit.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(rem)
+        }
+    }
+
+    struct FanoutView;
+    impl Projection<Ledger> for FanoutView {
+        fn name(&self) -> &str {
+            "fanout"
+        }
+        fn project(
+            &mut self,
+            lsn: Lsn,
+            _at: Timestamp,
+            _key: &[u8],
+            _fact: &Fact,
+            out: &mut ViewBatch,
+        ) {
+            for i in 0..8u32 {
+                let mut key = [0u8; 12];
+                key[0..8].copy_from_slice(&lsn.0.wrapping_mul(2_654_435_761).to_le_bytes());
+                key[8..12].copy_from_slice(&i.to_le_bytes());
+                let val = vec![(lsn.0 as u8).wrapping_add(i as u8); 1500];
+                out.put(key.to_vec(), val);
+            }
+        }
+    }
+
+    let (disk, _clock) = sim_disk(332);
+    let mut cfg = small_disk_cfg(4096, 332, "fanout", 0);
+    cfg.level0_runs = 2;
+    cfg.l0_stop = 8;
+    cfg.run_bytes = 4 * 4096;
+    cfg.table_bytes = 2 * 4096;
+    cfg.max_batch_bytes = 64 << 10;
+
+    let owed = Arc::new(AtomicU64::new(0));
+    let saw_nonzero = Arc::new(AtomicBool::new(false));
+    let steps_after_commit = Arc::new(AtomicU64::new(0));
+    let commits_done = Arc::new(AtomicBool::new(false));
+
+    let owed_c = Arc::clone(&owed);
+    let nonzero_c = Arc::clone(&saw_nonzero);
+    let steps_c = Arc::clone(&steps_after_commit);
+    let done_c = Arc::clone(&commits_done);
+    let view_dir = disk.dir("view");
+
+    let rt = Runtime::builder(Ledger)
+        .partitions(1)
+        .configure(|c| {
+            c.snapshot_every = 0;
+            c.snapshot_on_shutdown = false;
+            c.follower_idle = Duration::from_millis(1);
+            c.scrub_rate = 0;
+        })
+        .storage(DirStorage::new(disk.dir("data")).segment_size(64 << 10))
+        .view(move |_| {
+            let inner = DiskViewStore::open_runs(view_dir.clone(), cfg.clone())?;
+            Ok((
+                Box::new(FanoutView),
+                Box::new(TrackedDiskViewStore {
+                    inner,
+                    owed: owed_c.clone(),
+                    saw_nonzero: nonzero_c.clone(),
+                    steps_after_commit: steps_c.clone(),
+                    commits_done: done_c.clone(),
+                }),
+            ))
+        })
+        .start()
+        .expect("start");
+
+    let view = rt.handle().view("fanout").unwrap();
+    for i in 1..=24u64 {
+        let last = accept_deposit(&rt, &format!("u{i}"), i);
+        // Let each commit land as its own table (> table_bytes) so multiple
+        // L0 runs accumulate and accrue real compaction debt (`owed_bytes > 0`)
+        // instead of coalescing into a single oversized ViewBatch.
+        let deadline = Instant::now() + PATIENCE;
+        while view.checkpoint(0).unwrap() < last {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for view commit {i} ({last}); health={:?}",
+                rt.health()
+            );
+            std::thread::yield_now();
+        }
+    }
+    commits_done.store(true, Ordering::Release);
+
+    // Wait while idle (zero further commits) until `step()` drains `owed_bytes` to 0.
+    wait_for("idle disk view drains owed_bytes to zero", || {
+        owed.load(Ordering::Acquire) == 0 && steps_after_commit.load(Ordering::Acquire) >= 1
+    });
+    assert!(
+        saw_nonzero.load(Ordering::Acquire),
+        "expected workload to accrue owed_bytes > 0 before idle drain"
+    );
+    assert_eq!(owed.load(Ordering::Acquire), 0);
+    rt.shutdown();
 }

@@ -65,7 +65,10 @@ impl Pacer {
         if still_owed == 0 {
             self.carried = 0;
         } else {
-            self.carried = self.carried.saturating_sub(spent);
+            let cap = still_owed
+                .saturating_mul(2)
+                .max((64u64 * 1024 * 1024).saturating_mul(u64::from(DEFAULT_PACE)));
+            self.carried = self.carried.saturating_sub(spent).min(cap);
         }
     }
 
@@ -238,7 +241,14 @@ mod tests {
         assert_eq!(pacer.credit_commit(u64::MAX), u64::MAX);
         assert_eq!(pacer.credit_commit(u64::MAX), u64::MAX);
         pacer.record_work(10, 1);
-        assert_eq!(pacer.carried(), u64::MAX - 10);
+        let carried_floor = (64u64 * 1024 * 1024) * u64::from(DEFAULT_PACE);
+        assert_eq!(pacer.carried(), carried_floor);
+        let huge_owed = carried_floor.saturating_mul(2);
+        let _ = pacer.credit_commit(u64::MAX);
+        pacer.record_work(0, huge_owed);
+        assert_eq!(pacer.carried(), huge_owed.saturating_mul(2));
+        pacer.record_work(0, 0);
+        assert_eq!(pacer.carried(), 0);
 
         let mut sb = StepBudget::new(16384, 32768);
         sb.add_read(8192);

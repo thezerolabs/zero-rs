@@ -118,6 +118,23 @@ impl LevelPolicy {
         }
         Some(target.max(1))
     }
+
+    /// Hard maximum byte size for level `level` (`1 <= level < MAX_LEVELS - 1`).
+    ///
+    /// Level 1 allows at least `l0_stop * run_bytes` (or `3 * target_bytes(1)`,
+    /// whichever is larger) so a full level-0 flush can always land before
+    /// forcing lower-level draining. Levels `2..MAX_LEVELS - 1` cap at
+    /// `2 * target_bytes(level)`. Returns `None` for level `0` and for the
+    /// unbounded bottommost level (`MAX_LEVELS - 1`).
+    pub(crate) fn hard_bytes(&self, level: u8, l0_stop: usize) -> Option<u64> {
+        let target = self.target_bytes(level)?;
+        if level == 1 {
+            let l0_floor = (l0_stop as u64).saturating_mul(self.run_bytes);
+            Some(target.saturating_mul(3).max(l0_floor))
+        } else {
+            Some(target.saturating_mul(2))
+        }
+    }
 }
 
 /// One deterministic merge job selected from a fixed version of levels.
@@ -150,6 +167,7 @@ pub(crate) enum MergePlan {
 #[derive(Debug)]
 pub(crate) struct LevelPicker {
     policy: LevelPolicy,
+    l0_stop: usize,
     /// Last `last_key` picked per level `1..MAX_LEVELS`, updated only after
     /// the chosen job's manifest is durable so retries pick the same run.
     cursors: Vec<Option<Vec<u8>>>,
@@ -157,9 +175,10 @@ pub(crate) struct LevelPicker {
 
 impl LevelPicker {
     /// Creates a new picker starting every round-robin cursor at the lowest key.
-    pub(crate) fn new(policy: LevelPolicy) -> Self {
+    pub(crate) fn new(policy: LevelPolicy, l0_stop: usize) -> Self {
         Self {
             policy,
+            l0_stop,
             cursors: vec![None; usize::from(MAX_LEVELS)],
         }
     }
@@ -174,17 +193,80 @@ impl LevelPicker {
         }
     }
 
+    /// Returns the level in `1..MAX_LEVELS - 1` with the largest
+    /// `bytes / hard_bytes` overflow ratio strictly above `1.0`, if any.
+    fn find_over_hard(&self, levels: &[Vec<Arc<LazyRun>>], l0_stop: usize) -> Option<u8> {
+        let mut best: Option<(u8, u64, u64)> = None;
+        for level in 1..(MAX_LEVELS - 1) {
+            let Some(runs) = levels.get(usize::from(level)) else {
+                break;
+            };
+            if runs.is_empty() {
+                continue;
+            }
+            let Some(hard) = self.policy.hard_bytes(level, l0_stop) else {
+                continue;
+            };
+            let bytes = level_bytes(runs);
+            if bytes <= hard {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some((_, best_bytes, best_hard)) => {
+                    u128::from(bytes) * u128::from(best_hard)
+                        > u128::from(best_bytes) * u128::from(hard)
+                }
+            };
+            if better {
+                best = Some((level, bytes, hard));
+            }
+        }
+        best.map(|(level, _, _)| level)
+    }
+
+    /// Returns whether any level in `1..MAX_LEVELS - 1` exceeds its hard byte bound.
+    pub(crate) fn has_lower_over_hard(&self, levels: &[Vec<Arc<LazyRun>>], l0_stop: usize) -> bool {
+        self.find_over_hard(levels, l0_stop).is_some()
+    }
+
+    /// Selects a merge job from the level in `1..MAX_LEVELS - 1` most over its
+    /// hard byte bound, or `None` when every lower level is within its bound.
+    pub(crate) fn pick_over_hard(
+        &self,
+        levels: &[Vec<Arc<LazyRun>>],
+        l0_stop: usize,
+    ) -> Option<MergePlan> {
+        let source = self.find_over_hard(levels, l0_stop)?;
+        self.pick_lower(levels, source)
+    }
+
     /// Selects the next single merge job for `levels`, or `None` if every
     /// level is within its target.
     ///
     /// When `force_l0` is `true` (used during blocking waits at `l0_stop`),
     /// any non-empty level 0 produces a level-0 -> level-1 plan regardless of
-    /// `level0_runs`.
+    /// `level0_runs`. Otherwise, zero-I/O level-0 trivial promotions run first,
+    /// followed by any lower level over its hard byte bound before rewriting
+    /// level-0 merges so sustained level-0 flushes cannot starve level 1+.
     pub(crate) fn pick(&self, levels: &[Vec<Arc<LazyRun>>], force_l0: bool) -> Option<MergePlan> {
         let l0 = levels.first()?;
         let l1 = levels.get(1)?;
-        if !l0.is_empty() && (force_l0 || l0.len() >= self.policy.level0_runs) {
-            return self.pick_l0(levels, l0, l1);
+        if force_l0 {
+            if !l0.is_empty() {
+                return self.pick_l0(levels, l0, l1);
+            }
+        } else {
+            let l0_ready = !l0.is_empty() && l0.len() >= self.policy.level0_runs;
+            if l0_ready && let Some(plan) = self.pick_l0_move(l0, l1) {
+                return Some(plan);
+            }
+            if let Some(plan) = self.pick_over_hard(levels, self.l0_stop) {
+                return Some(plan);
+            }
+            if l0_ready {
+                return self.pick_l0_rewrite(levels, l0, l1);
+            }
         }
 
         // Among levels `1..MAX_LEVELS - 1` strictly over target, pick the one
@@ -234,12 +316,7 @@ impl LevelPicker {
         }
     }
 
-    fn pick_l0(
-        &self,
-        levels: &[Vec<Arc<LazyRun>>],
-        l0: &[Arc<LazyRun>],
-        l1: &[Arc<LazyRun>],
-    ) -> Option<MergePlan> {
+    fn pick_l0_move(&self, l0: &[Arc<LazyRun>], l1: &[Arc<LazyRun>]) -> Option<MergePlan> {
         // Check oldest-first for a run eligible for manifest-only promotion.
         for (idx, run) in l0.iter().enumerate() {
             if can_move_l0_run(l0, l1, idx) {
@@ -251,7 +328,15 @@ impl LevelPicker {
                 });
             }
         }
+        None
+    }
 
+    fn pick_l0_rewrite(
+        &self,
+        levels: &[Vec<Arc<LazyRun>>],
+        l0: &[Arc<LazyRun>],
+        l1: &[Arc<LazyRun>],
+    ) -> Option<MergePlan> {
         // No single level-0 run can move cleanly: rewriting-merge all current
         // level-0 runs with every level-1 run overlapping their bounding range
         // so outputs remain strictly disjoint from all retained level-1 runs.
@@ -276,6 +361,16 @@ impl LevelPicker {
             drop_deletes,
             cursor_key: None,
         })
+    }
+
+    fn pick_l0(
+        &self,
+        levels: &[Vec<Arc<LazyRun>>],
+        l0: &[Arc<LazyRun>],
+        l1: &[Arc<LazyRun>],
+    ) -> Option<MergePlan> {
+        self.pick_l0_move(l0, l1)
+            .or_else(|| self.pick_l0_rewrite(levels, l0, l1))
     }
 
     fn pick_lower(&self, levels: &[Vec<Arc<LazyRun>>], source: u8) -> Option<MergePlan> {
@@ -405,11 +500,14 @@ mod tests {
         levels[1].push(fake_run(&dir, 4, 1, 5, b"e", b"f"));
         levels[1].push(fake_run(&dir, 5, 1, 5, b"x", b"z"));
 
-        let picker = LevelPicker::new(LevelPolicy {
-            level0_runs: 2,
-            level_ratio: 2,
-            run_bytes: 16384,
-        });
+        let picker = LevelPicker::new(
+            LevelPolicy {
+                level0_runs: 2,
+                level_ratio: 2,
+                run_bytes: 16384,
+            },
+            12,
+        );
         match picker.pick(&levels, false) {
             Some(MergePlan::Rewrite {
                 source,
@@ -450,11 +548,14 @@ mod tests {
         levels[1].push(fake_run(&dir, 2, 1, 5, b"d", b"e"));
         levels[1].push(fake_run(&dir, 3, 1, 5, b"g", b"h"));
 
-        let mut picker = LevelPicker::new(LevelPolicy {
-            level0_runs: 2,
-            level_ratio: 2,
-            run_bytes: 16384,
-        });
+        let mut picker = LevelPicker::new(
+            LevelPolicy {
+                level0_runs: 2,
+                level_ratio: 2,
+                run_bytes: 16384,
+            },
+            12,
+        );
         let mut picked_ids = Vec::new();
         for _ in 0..4 {
             match picker.pick(&levels, false) {
@@ -504,5 +605,55 @@ mod tests {
         };
         assert_eq!(huge.target_bytes(1), Some(u64::MAX));
         assert_eq!(huge.target_bytes(6), Some(u64::MAX));
+        assert_eq!(huge.hard_bytes(1, usize::MAX), Some(u64::MAX));
+        assert_eq!(huge.hard_bytes(6, usize::MAX), Some(u64::MAX));
+        assert_eq!(defaults.hard_bytes(0, 12), None);
+        assert_eq!(defaults.hard_bytes(1, 12), Some(3 * (256 << 20)));
+        assert_eq!(defaults.hard_bytes(1, 20), Some(20 * (64 << 20)));
+        assert_eq!(defaults.hard_bytes(2, 12), Some(2 * (2560 << 20)));
+        assert_eq!(defaults.hard_bytes(MAX_LEVELS - 1, 12), None);
+    }
+
+    #[test]
+    fn hard_bound_preempts_l0_rewrite_while_keeping_trivial_l0_moves() {
+        let disk = SimDisk::new(4, SimClock::new(0));
+        let dir = disk.dir("v");
+        let mut levels = empty_levels();
+        // L1 target = 2 * 16 KiB = 32 KiB; hard = max(96 KiB, 2 * 16 KiB) = 96 KiB (24 units).
+        // Put 25 units (100 KiB) in L1 and two overlapping runs in L0.
+        levels[0].push(fake_run(&dir, 1, 0, 2, b"b", b"c"));
+        levels[0].push(fake_run(&dir, 2, 0, 2, b"b", b"d"));
+        levels[1].push(fake_run(&dir, 10, 1, 25, b"a", b"e"));
+
+        let picker = LevelPicker::new(
+            LevelPolicy {
+                level0_runs: 2,
+                level_ratio: 2,
+                run_bytes: 16384,
+            },
+            2,
+        );
+        assert!(picker.has_lower_over_hard(&levels, 2));
+        match picker.pick(&levels, false) {
+            Some(MergePlan::Move {
+                source: 1,
+                target: 2,
+                run,
+                ..
+            }) => assert_eq!(run.run(), 10),
+            _ => panic!("expected L1->L2 hard-bound move to preempt L0 rewrite"),
+        }
+
+        // A disjoint L0 run eligible for zero-I/O manifest move still runs first.
+        levels[0].push(fake_run(&dir, 3, 0, 2, b"x", b"z"));
+        match picker.pick(&levels, false) {
+            Some(MergePlan::Move {
+                source: 0,
+                target: 1,
+                run,
+                ..
+            }) => assert_eq!(run.run(), 3),
+            _ => panic!("expected zero-I/O L0 move ahead of lower-level work"),
+        }
     }
 }

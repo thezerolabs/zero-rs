@@ -183,6 +183,10 @@ impl ViewStore for OutOfServiceView {
     ) -> Result<(), StoreError> {
         Err(StoreError::Corrupt(self.reason.clone()))
     }
+
+    fn step(&mut self) -> Result<u64, StoreError> {
+        Err(StoreError::Corrupt(self.reason.clone()))
+    }
 }
 
 /// Startup state accumulated while opening each partition's registered views.
@@ -425,14 +429,13 @@ impl RebuildableViewCell {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Visits the entries of this view store in key order under its lock, a
-    /// point-in-time read, until `visit` returns `false`; refuses if the view
-    /// is damaged or out of service. Returns the view's checkpoint, or `None`,
-    /// having read nothing, if it is below `min_checkpoint`.
-    pub(crate) fn scan_atomic(
+    /// Like [`Self::scan_atomic`], passing the point-in-time checkpoint to each
+    /// visitor call so callers can stream pages directly from the scan loop.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn scan_atomic_with_checkpoint(
         &self,
         min_checkpoint: Lsn,
-        visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+        visit: &mut dyn FnMut(Lsn, &[u8], &[u8]) -> bool,
     ) -> Result<Option<Lsn>, StoreError> {
         let _swap = self.lock_swap_read();
         if let Some(reason) = self.forced_refusal() {
@@ -452,7 +455,7 @@ impl RebuildableViewCell {
         if checkpoint < min_checkpoint {
             return Ok(None);
         }
-        store.scan(b"", visit)?;
+        store.scan(b"", &mut |k, v| visit(checkpoint, k, v))?;
         Ok(Some(checkpoint))
     }
 
@@ -686,6 +689,13 @@ impl ViewStore for RebuildableViewStore {
     ) -> Result<(), StoreError> {
         self.cell.lock_store().serve(anchor)
     }
+
+    fn step(&mut self) -> Result<u64, StoreError> {
+        if let Some(reason) = self.cell.forced_refusal() {
+            return Err(StoreError::Corrupt(reason));
+        }
+        self.cell.lock_store().step()
+    }
 }
 
 /// Cloneable projection handle allowing a rebuilt [`ViewFollower`] to reuse
@@ -786,15 +796,18 @@ impl<A: App> ViewMeta<A> {
 /// * A store with `damage()` goes directly out of service without checking `Behind`.
 /// * When `last` is `Some(last)` (single-node partitions), refuses a checkpoint `at > last`
 ///   with [`EngineError::Snapshot`].
-/// * An unmarked disk view (`isolates_behind()`) whose checkpoint is behind `first`
-///   goes out of service wrapped in [`OutOfServiceView`] instead of failing startup.
+/// * An unmarked disk view (`isolates_behind()`) or a lag-capped view whose
+///   checkpoint is behind `first` goes out of service wrapped in
+///   [`OutOfServiceView`] instead of failing startup.
 /// * Any other view behind `first` fails startup with [`RuntimeError::Behind`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn open_view(
     partition: PartitionId,
     name: &str,
     store: Box<dyn ViewStore>,
     first: Lsn,
     last: Option<Lsn>,
+    capped: bool,
     start: &mut OpenedViewsStart,
     part_has_pin_capable: &mut bool,
 ) -> Result<(SharedView, Arc<RebuildableViewCell>, bool), RuntimeError> {
@@ -834,7 +847,7 @@ pub(crate) fn open_view(
         });
     }
     if at.next() < first {
-        if isolates {
+        if isolates || capped {
             let reason = format!(
                 "view {name:?} of partition {partition} is at position {at}, behind the start of \
                  the log at position {first}; restore from a backup or peer, or drop the view"
@@ -1227,12 +1240,29 @@ pub(crate) struct FollowerLagTable {
     can_measure_bytes: bool,
     reader: Mutex<Box<dyn LogReader>>,
     slots: Vec<FollowerSlot>,
+    retention_warnings: Mutex<Vec<String>>,
 }
 
 impl FollowerLagTable {
     /// Whether this partition's log reader reports held bytes.
     pub(crate) fn can_measure_bytes(&self) -> bool {
         self.can_measure_bytes
+    }
+
+    /// Replaces the current non-fatal log retention warnings for this partition.
+    pub(crate) fn set_retention_warnings(&self, warnings: Vec<String>) {
+        *self
+            .retention_warnings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = warnings;
+    }
+
+    /// Returns a snapshot of this partition's active log retention warnings.
+    pub(crate) fn retention_warnings(&self) -> Vec<String> {
+        self.retention_warnings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Returns `(reader.last(), held_bytes(from))` under the lag reader lock.
@@ -1258,6 +1288,7 @@ impl FollowerLagTable {
         for slot in &self.slots {
             slot.deactivate();
         }
+        self.set_retention_warnings(Vec::new());
     }
 
     /// Evaluates view and non-leader-only sink liveness against `commit` and
@@ -1871,7 +1902,7 @@ pub(crate) struct PartFollowers<A: App> {
     kinds: Vec<FollowerKind>,
     /// Whether each entry in `others` is a `SinkMode::LeaderOnly` sink.
     leader_only: Vec<bool>,
-    /// Optional lag byte cap for each entry in `others` (sinks only).
+    /// Optional lag byte cap for each entry in `others` (sinks and views).
     caps: Vec<Option<u64>>,
     /// Health note recorded when an entry in `others` was cut at its cap.
     cut_notes: Vec<Option<String>>,
@@ -1885,6 +1916,16 @@ pub(crate) struct PartFollowers<A: App> {
     checked_pins: Vec<Option<CheckedPin>>,
     /// Replication-group batch cap for view backup pins (`max_batches - 2 * snapshot_every`).
     pub(crate) group_pin_cap: Option<GroupPinCap>,
+    /// Optional directory handle queried for `free_bytes()` when computing
+    /// non-fatal log retention warnings.
+    pub(crate) log_free_dir: Option<Arc<dyn Dir>>,
+    /// Configured `ReplicaConfig::max_batches` in group mode for non-fatal log
+    /// retention warnings.
+    pub(crate) max_batches: Option<u64>,
+    /// Last set of retention warnings published to `self.lag`.
+    last_retention_warnings: Vec<String>,
+    /// Cached `(checked_at, free_bytes)` sample to avoid querying statfs on every round.
+    last_free_sample: Option<(Instant, Option<u64>)>,
     /// Shared lag table read by `health()` and `stats_snapshot()`.
     lag: Option<Arc<FollowerLagTable>>,
     /// Index of `replica` in `lag.slots`, if present.
@@ -1946,6 +1987,9 @@ pub(crate) struct PartFollowers<A: App> {
     /// Per-view metadata kept so an out-of-service or skipped view can be
     /// reseeded and restarted online.
     view_meta: Vec<ViewMeta<A>>,
+    /// Per-view cells kept for all views (including single-node views without
+    /// `view_meta`) so isolating a view at runtime also refuses direct reads.
+    view_cells: Vec<(usize, Arc<RebuildableViewCell>)>,
     /// Single-node per-partition cryptographic erasure gate and dedicated log
     /// reader, present when `Builder::erase_key_store` is configured on a
     /// single-node runtime.
@@ -1973,6 +2017,10 @@ impl<A: App> PartFollowers<A> {
             dropped_pins: Vec::new(),
             checked_pins: Vec::new(),
             group_pin_cap: None,
+            log_free_dir: None,
+            max_batches: None,
+            last_retention_warnings: Vec::new(),
+            last_free_sample: None,
             lag: None,
             replica_slot: None,
             other_slots: Vec::new(),
@@ -1995,6 +2043,7 @@ impl<A: App> PartFollowers<A> {
             sink_lead: None,
             initial_snapshot: Lsn::ZERO,
             view_meta: Vec::new(),
+            view_cells: Vec::new(),
             erasure_gate: None,
             dropped_observer_pins: BTreeMap::new(),
         }
@@ -2021,10 +2070,12 @@ impl<A: App> PartFollowers<A> {
     }
 
     /// Registers a view follower, marking it already out of service when
-    /// startup found a damage mark or isolated a behind disk view.
+    /// startup found a damage mark or isolated a behind disk or capped view.
     pub(crate) fn push_view(
         &mut self,
         follower: Box<dyn Follower>,
+        cell: Arc<RebuildableViewCell>,
+        cap: Option<u64>,
         out_of_service: bool,
         meta: Option<ViewMeta<A>>,
     ) {
@@ -2032,12 +2083,13 @@ impl<A: App> PartFollowers<A> {
         self.others.push(follower);
         self.kinds.push(FollowerKind::View);
         self.leader_only.push(false);
-        self.caps.push(None);
+        self.caps.push(cap);
         self.cut_notes.push(None);
         self.out_of_service.push(out_of_service);
         self.dropped_pins.push(None);
         self.checked_pins.push(None);
         self.waits.push(Backoff::default());
+        self.view_cells.push((at, cell));
         if let Some(mut meta) = meta {
             meta.at = at;
             self.view_meta.push(meta);
@@ -2200,6 +2252,7 @@ impl<A: App> PartFollowers<A> {
                 now_stamp,
             );
             if self.out_of_service.get(at).copied().unwrap_or(false) {
+                slot.set_cut(true);
                 slot.deactivate();
             }
             slots.push(slot);
@@ -2211,6 +2264,7 @@ impl<A: App> PartFollowers<A> {
             can_measure_bytes,
             reader: Mutex::new(reader),
             slots,
+            retention_warnings: Mutex::new(Vec::new()),
         });
         self.lag = Some(table.clone());
         table
@@ -2456,7 +2510,10 @@ impl<A: App> PartFollowers<A> {
         }
         let already = self.out_of_service[at];
         self.out_of_service[at] = true;
-        if let Some(meta) = self.view_meta.iter().find(|m| m.at == at) {
+        if let Some((_, cell)) = self.view_cells.iter().find(|(idx, _)| *idx == at) {
+            cell.set_out_of_service(true);
+            cell.set_forced_refusal(Some(reason.clone()));
+        } else if let Some(meta) = self.view_meta.iter().find(|m| m.at == at) {
             meta.cell.set_out_of_service(true);
             meta.cell.set_forced_refusal(Some(reason.clone()));
         }
@@ -2467,6 +2524,7 @@ impl<A: App> PartFollowers<A> {
             *cut_note = None;
         }
         if let Some(slot) = self.other_slot(at) {
+            slot.set_cut(true);
             slot.deactivate();
         }
         let name = self.others[at].name().to_string();
@@ -3499,6 +3557,7 @@ impl<A: App> PartFollowers<A> {
             }
         }
         self.check_caps(shared);
+        self.check_retention_warnings(shared, now);
         self.release(shared);
         progress
     }
@@ -3557,17 +3616,21 @@ impl<A: App> PartFollowers<A> {
         moved
     }
 
-    /// Cuts any sink whose held bytes in the log have passed its configured
-    /// lag cap so it stops holding the log back and is reported failing at
-    /// once, even while waiting on its retry timer.
+    /// Cuts any sink or isolates any view whose held bytes in the log have
+    /// passed its configured lag cap so it stops holding the log back and is
+    /// reported failing at once, even while waiting on its retry timer.
     fn check_caps(&mut self, shared: &Shared<A>) {
         if self.left_at_shutdown(shared) {
             return;
         }
         for at in 0..self.others.len() {
+            if self.out_of_service.get(at).copied().unwrap_or(false) {
+                continue;
+            }
             let Some(cap) = self.caps.get(at).copied().flatten() else {
                 continue;
             };
+            let is_view = self.kinds.get(at).copied() == Some(FollowerKind::View);
             let follower = &mut self.others[at];
             if follower.is_cut() {
                 continue;
@@ -3581,21 +3644,126 @@ impl<A: App> PartFollowers<A> {
                 continue;
             };
             if held > cap {
-                follower.cut();
-                let name = follower.name().to_string();
-                let msg = format!(
-                    "lagged past max_follower_lag_bytes ({held} > {cap} bytes) at position \
-                     {settled}; stopped holding the log"
-                );
-                if self.cut_notes.len() <= at {
-                    self.cut_notes.resize(at + 1, None);
+                if is_view {
+                    self.mark_out_of_service(
+                        shared,
+                        at,
+                        format!(
+                            "lagged past view lag cap ({held} > {cap} bytes) at position \
+                             {settled}; rebuild the view"
+                        ),
+                    );
+                } else {
+                    follower.cut();
+                    let name = follower.name().to_string();
+                    let msg = format!(
+                        "lagged past max_follower_lag_bytes ({held} > {cap} bytes) at position \
+                         {settled}; stopped holding the log"
+                    );
+                    if self.cut_notes.len() <= at {
+                        self.cut_notes.resize(at + 1, None);
+                    }
+                    self.cut_notes[at] = Some(msg.clone());
+                    if let Some(slot) = self.other_slot(at) {
+                        slot.set_cut(true);
+                    }
+                    self.set_note(shared, &name, Some(msg));
                 }
-                self.cut_notes[at] = Some(msg.clone());
-                if let Some(slot) = self.other_slot(at) {
-                    slot.set_cut(true);
-                }
-                self.set_note(shared, &name, Some(msg));
             }
+        }
+    }
+
+    fn sampled_free_bytes(&mut self, now: Instant) -> Option<u64> {
+        const SAMPLE_EVERY: Duration = Duration::from_millis(250);
+        if let Some((at, val)) = self.last_free_sample
+            && now.saturating_duration_since(at) < SAMPLE_EVERY
+        {
+            return val;
+        }
+        let val = self.log_free_dir.as_ref().and_then(|dir| dir.free_bytes());
+        self.last_free_sample = Some((now, val));
+        val
+    }
+
+    /// Evaluates non-fatal log retention warnings (`>= 50%` of lag cap,
+    /// `max_batches` in group mode, or filesystem `free_bytes`) for active
+    /// followers and clears them automatically once lag drops.
+    fn check_retention_warnings(&mut self, shared: &Shared<A>, now: Instant) {
+        if self.left_at_shutdown(shared) {
+            return;
+        }
+        let mut warnings: Vec<String> = Vec::new();
+        let inbox_batches = self.max_batches.and_then(|limit| {
+            let count = shared.parts[self.partition as usize]
+                .group
+                .get()
+                .map_or(0, |inbox| inbox.log_batches());
+            (limit > 0 && count >= limit.div_ceil(2)).then_some((count, limit))
+        });
+        let mut need_free_check = false;
+        let mut free_bytes: Option<u64> = None;
+
+        for at in 0..self.others.len() {
+            if self.out_of_service.get(at).copied().unwrap_or(false) {
+                continue;
+            }
+            let (name, held) = {
+                let follower = &self.others[at];
+                if follower.is_cut() || follower.is_dormant() {
+                    continue;
+                }
+                let settled = follower.settled();
+                let from = settled.next();
+                if follower.log_last().is_some_and(|last| from > last) {
+                    continue;
+                }
+                (follower.name().to_string(), follower.held_bytes(from))
+            };
+            if let (Some(cap), Some(held_bytes)) = (self.caps.get(at).copied().flatten(), held)
+                && held_bytes >= cap.div_ceil(2)
+            {
+                warnings.push(format!(
+                    "{name}: held log bytes ({held_bytes}) reached >= 50% of lag cap ({cap} bytes)"
+                ));
+            }
+            if let Some((count, limit)) = inbox_batches {
+                warnings.push(format!(
+                    "{name}: replica log holds {count} batches (>= 50% of max_batches {limit})"
+                ));
+            }
+            if let Some(held_bytes) = held
+                && held_bytes > 0
+                && self.log_free_dir.is_some()
+            {
+                if !need_free_check {
+                    need_free_check = true;
+                    free_bytes = self.sampled_free_bytes(now);
+                }
+                if let Some(free) = free_bytes
+                    && held_bytes >= free.div_ceil(2)
+                {
+                    warnings.push(format!(
+                        "{name}: held log bytes ({held_bytes}) reached >= 50% of free disk space \
+                         ({free} bytes)"
+                    ));
+                }
+            }
+        }
+        if let Some(replica) = &self.replica {
+            let from = replica.settled().next();
+            if from <= replica.last()
+                && let Some((count, limit)) = inbox_batches
+            {
+                warnings.push(format!(
+                    "{SNAPSHOTS}: replica log holds {count} batches (>= 50% of max_batches {limit})"
+                ));
+            }
+        }
+        if warnings != self.last_retention_warnings {
+            if let Some(table) = &self.lag {
+                table.set_retention_warnings(warnings.clone());
+            }
+            self.last_retention_warnings = warnings;
         }
     }
 

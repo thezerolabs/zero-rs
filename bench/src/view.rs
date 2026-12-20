@@ -1030,6 +1030,10 @@ impl ViewStore for Timed {
     ) -> Result<(), StoreError> {
         self.inner.serve(anchor)
     }
+
+    fn step(&mut self) -> Result<u64, StoreError> {
+        self.inner.step()
+    }
 }
 
 /// Opens the view store named `kind`, in `dir` where it keeps files.
