@@ -25,7 +25,7 @@
 
 use std::task::{Wake, Waker};
 
-use loom::sync::atomic::{AtomicU8, AtomicUsize, Ordering, fence};
+use loom::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering, fence};
 use loom::sync::{Arc, Mutex};
 use loom::thread;
 
@@ -379,14 +379,18 @@ const AWAKE: u8 = 0;
 const PARKED: u8 = 1;
 /// It sleeps where only its bell wakes it.
 const IN_RING: u8 = 2;
+/// It sleeps in its resident's poller (or in a ring watching that poller's
+/// descriptor without a bell), where its resident waker wakes it.
+const IN_POLL: u8 = 3;
 
-/// What a sender does after it has queued, given how the consumer says it
-/// sleeps. The bell of a thread that sleeps in its log is the unpark here:
-/// one sender takes the thread out of that sleep, and only that one rings.
-fn wake(sleeping: &AtomicU8, consumer: &thread::Thread, fenced: bool) {
-    if fenced {
-        fence(Ordering::SeqCst);
-    }
+/// Wakes a sleeping consumer without issuing the `SeqCst` fence: only for a
+/// caller that already issued one fence after queueing a batch (mirroring
+/// `PartShared::wake_if_sleeping`).
+fn wake_if_sleeping(
+    sleeping: &AtomicU8,
+    consumer: &thread::Thread,
+    resident_waker: Option<&Mutex<Option<Arc<AtomicBool>>>>,
+) {
     match sleeping.load(Ordering::Relaxed) {
         PARKED => consumer.unpark(),
         IN_RING
@@ -396,30 +400,76 @@ fn wake(sleeping: &AtomicU8, consumer: &thread::Thread, fenced: bool) {
         {
             consumer.unpark();
         }
+        IN_POLL
+            if sleeping
+                .compare_exchange(IN_POLL, AWAKE, Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok() =>
+        {
+            if let Some(slot) = resident_waker {
+                let waker = slot.lock().unwrap().clone();
+                if let Some(pending) = waker {
+                    pending.store(true, Ordering::Release);
+                }
+            }
+            consumer.unpark();
+        }
         _ => {}
     }
+}
+
+/// What a sender does after it has queued, given how the consumer says it
+/// sleeps. The bell of a thread that sleeps in its log (or the resident waker
+/// of a thread that sleeps in its poller) is signaled by the one sender that
+/// takes the thread out of that sleep; the others see it awake.
+fn wake(
+    sleeping: &AtomicU8,
+    consumer: &thread::Thread,
+    resident_waker: Option<&Mutex<Option<Arc<AtomicBool>>>>,
+    fenced: bool,
+) {
+    if fenced {
+        fence(Ordering::SeqCst);
+    }
+    wake_if_sleeping(sleeping, consumer, resident_waker);
 }
 
 /// What the consumer does when it has found nothing to do. The sleep has no
 /// time limit here, so a wake-up that is lost leaves the thread asleep for
 /// good, and loom reports the deadlock.
-fn sleep_until_woken<T>(sleeping: &AtomicU8, rx: &mpsc::Receiver<T>, how: u8, fenced: bool) {
+fn sleep_until_woken<T>(
+    sleeping: &AtomicU8,
+    rx: &mpsc::Receiver<T>,
+    waker_pending: Option<&AtomicBool>,
+    how: u8,
+    fenced: bool,
+) {
     sleeping.store(how, Ordering::SeqCst);
     if fenced {
         fence(Ordering::SeqCst);
     }
-    if rx.is_empty() {
+    let woken = waker_pending.is_some_and(|pending| pending.swap(false, Ordering::AcqRel));
+    if rx.is_empty() && !woken {
         thread::park();
+        if let Some(pending) = waker_pending {
+            pending.store(false, Ordering::Release);
+        }
     }
     sleeping.store(AWAKE, Ordering::SeqCst);
 }
 
 /// Two senders each queue one request and wake the consumer, which sleeps
 /// in the way `how` whenever it finds its queue empty, until it has both.
+/// When `how == IN_POLL`, sender 0 uses `wake` and sender 1 exercises the
+/// batch-fence path (`fence(SeqCst)` followed by `wake_if_sleeping`) when
+/// `fenced` is true.
 fn two_senders_and_a_consumer_that_sleeps(how: u8, fenced: bool) {
     check(move || {
         let (tx, mut rx) = mpsc::channel(2);
         let sleeping = Arc::new(AtomicU8::new(AWAKE));
+        let waker_pending = (how == IN_POLL).then(|| Arc::new(AtomicBool::new(false)));
+        let resident_waker = waker_pending
+            .as_ref()
+            .map(|pending| Arc::new(Mutex::new(Some(pending.clone()))));
         // The consumer is the thread of the model itself, and it waits for
         // nothing but its sleep: it joins no sender. A sender's unpark can
         // come after the sleep it was meant for, and loom would let it end
@@ -429,9 +479,17 @@ fn two_senders_and_a_consumer_that_sleeps(how: u8, fenced: bool) {
             let tx = tx.clone();
             let sleeping = sleeping.clone();
             let consumer = consumer.clone();
+            let resident_waker = resident_waker.clone();
             thread::spawn(move || {
                 assert!(tx.push(counted(n)).is_ok(), "the queue has room for both");
-                wake(&sleeping, &consumer, fenced);
+                if how == IN_POLL && n == 1 {
+                    if fenced {
+                        fence(Ordering::SeqCst);
+                    }
+                    wake_if_sleeping(&sleeping, &consumer, resident_waker.as_deref());
+                } else {
+                    wake(&sleeping, &consumer, resident_waker.as_deref(), fenced);
+                }
             });
         }
         drop(tx);
@@ -441,7 +499,7 @@ fn two_senders_and_a_consumer_that_sleeps(how: u8, fenced: bool) {
                 got += 1;
             }
             if got < 2 {
-                sleep_until_woken(&sleeping, &rx, how, fenced);
+                sleep_until_woken(&sleeping, &rx, waker_pending.as_deref(), how, fenced);
             }
         }
     });
@@ -457,6 +515,11 @@ fn a_consumer_asleep_in_its_log_is_always_woken_for_a_request() {
     two_senders_and_a_consumer_that_sleeps(IN_RING, true);
 }
 
+#[test]
+fn a_consumer_asleep_in_its_poller_is_always_woken_for_a_request() {
+    two_senders_and_a_consumer_that_sleeps(IN_POLL, true);
+}
+
 /// The same steps without the two fences, and nothing else changed: the
 /// consumer can then miss the request while the sender misses the sleep.
 /// This is what shows that the two models above can fail.
@@ -464,6 +527,14 @@ fn a_consumer_asleep_in_its_log_is_always_woken_for_a_request() {
 #[should_panic(expected = "deadlock")]
 fn without_the_fences_a_request_can_be_left_with_a_sleeping_consumer() {
     two_senders_and_a_consumer_that_sleeps(PARKED, false);
+}
+
+/// The same `IN_POLL` steps without the fences: dropping them allows a lost
+/// wake-up and deadlock, proving the third-arm model catches the bug.
+#[test]
+#[should_panic(expected = "deadlock")]
+fn without_the_fences_a_poller_consumer_can_miss_a_request() {
+    two_senders_and_a_consumer_that_sleeps(IN_POLL, false);
 }
 
 // ---- the queue of one producer

@@ -2555,4 +2555,31 @@ mod tests {
         let part2 = PartShared::new(tx2, Stall::new());
         assert_eq!(part2.closed(&down_false).code, RefusalCode::ShuttingDown);
     }
+
+    #[test]
+    fn partition_sleep_states_match_base_loom_model() {
+        let shared_src = include_str!("shared.rs");
+        let model_src = include_str!("../../base/src/model.rs");
+        let mut states = Vec::new();
+        for line in shared_src.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("pub(crate) const ")
+                && let Some((name, val)) = rest.split_once(": u8 = ")
+                && let Some(val) = val.strip_suffix(';')
+            {
+                states.push((name.trim(), val.trim()));
+            }
+        }
+        assert!(
+            states.len() >= 4,
+            "expected at least 4 partition sleep-state constants, found {states:?}"
+        );
+        for (name, val) in states {
+            let expected = format!("const {name}: u8 = {val};");
+            assert!(
+                model_src.contains(&expected),
+                "crates/base/src/model.rs is missing `{expected}` to match crates/runtime/src/shared.rs"
+            );
+        }
+    }
 }
