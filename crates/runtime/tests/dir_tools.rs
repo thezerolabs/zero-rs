@@ -2687,3 +2687,216 @@ fn verify_dir_checks_disk_view_clean_corrupt_and_marked_without_writing() {
     );
     assert_eq!(fs::read(&mark_path).unwrap(), before);
 }
+
+#[test]
+fn live_runtime_backup_during_group_commits_and_snapshot_install_verifies() {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use zero_rs_runtime::{GroupConfig, Inbound, PeerLinks, ReplicaConfig, Role};
+    use zr_core::RoutingSeed;
+
+    enum Slot {
+        Waiting(VecDeque<(u16, bytes::Bytes)>),
+        Running(Arc<dyn Inbound>),
+        Stopped,
+    }
+    struct Mesh {
+        slots: Mutex<Vec<Slot>>,
+        cut: Mutex<Vec<bool>>,
+    }
+    struct MeshLink {
+        me: u16,
+        mesh: Arc<Mesh>,
+    }
+    impl PeerLinks for MeshLink {
+        fn start(&self, inbound: Arc<dyn Inbound>) -> std::io::Result<()> {
+            let waiting = {
+                let mut slots = self.mesh.slots.lock().unwrap();
+                let Slot::Waiting(w) = std::mem::replace(
+                    &mut slots[usize::from(self.me)],
+                    Slot::Running(inbound.clone()),
+                ) else {
+                    return Err(std::io::Error::other("started twice"));
+                };
+                w
+            };
+            for (v, m) in waiting {
+                inbound.deliver(v, m);
+            }
+            Ok(())
+        }
+        fn cluster(&self, _cluster_id: u64) -> Result<(), u64> {
+            Ok(())
+        }
+        fn send(&self, to: u16, version: u16, message: bytes::Bytes) -> bool {
+            {
+                let cut = self.mesh.cut.lock().unwrap();
+                if cut[usize::from(self.me)] || cut[usize::from(to)] {
+                    return false;
+                }
+            }
+            let target = {
+                let mut slots = self.mesh.slots.lock().unwrap();
+                match &mut slots[usize::from(to)] {
+                    Slot::Running(i) => i.clone(),
+                    Slot::Waiting(w) if w.len() < 4096 => {
+                        w.push_back((version, message));
+                        return true;
+                    }
+                    _ => return false,
+                }
+            };
+            target.deliver(version, message);
+            true
+        }
+        fn stop(&self) {
+            self.mesh.slots.lock().unwrap()[usize::from(self.me)] = Slot::Stopped;
+        }
+    }
+
+    let tmp = TempDir::new("live-group-backup-287");
+    let mesh = Arc::new(Mesh {
+        slots: Mutex::new((0..3).map(|_| Slot::Waiting(VecDeque::new())).collect()),
+        cut: Mutex::new(vec![false; 3]),
+    });
+    let dirs: Vec<PathBuf> = (0..3).map(|i| tmp.path().join(format!("n{i}"))).collect();
+    for d in &dirs {
+        fs::create_dir_all(d).unwrap();
+    }
+    let seed = RoutingSeed::from_bytes([0x28; 16]);
+    let tune = |c: &mut ReplicaConfig| {
+        c.heartbeat = 20_000_000;
+        c.election_timeout = 300_000_000;
+        c.request_timeout = 50_000_000;
+        c.max_batches = 64;
+        c.release_step = 2;
+    };
+    let nodes: Vec<Runtime<Ledger>> = (0..3u16)
+        .map(|me| {
+            let mut gcfg = GroupConfig::new(287, me, 3, seed)
+                .with_segments()
+                .with_segment_bytes(256 * 1024);
+            gcfg.new_group = true;
+            gcfg.tune = tune;
+            let links: Arc<dyn PeerLinks> = Arc::new(MeshLink {
+                me,
+                mesh: mesh.clone(),
+            });
+            Runtime::builder(Ledger)
+                .partitions(1)
+                .storage(DirStorage::open(&dirs[usize::from(me)]).unwrap())
+                .configure(|c| {
+                    c.snapshot_every = 4;
+                    c.snapshot_on_shutdown = false;
+                    c.scrub_rate = 0;
+                })
+                .group(gcfg, links)
+                .start()
+                .unwrap()
+        })
+        .collect();
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let primary = loop {
+        assert!(Instant::now() < deadline, "no primary elected");
+        if let Some(p) = (0..3).find(|&i| {
+            nodes[i]
+                .members(0)
+                .ok()
+                .and_then(|pm| pm.active().cloned())
+                .is_some_and(|a| a.consensus_role == Role::Primary)
+        }) {
+            break p;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let lagging = (primary + 2) % 3;
+    let helper = (primary + 1) % 3;
+
+    // Seed initial data, isolate `lagging`, and push quorum past multiple
+    // snapshots so `lagging` must install a snapshot upon reconnect.
+    for i in 0..4u64 {
+        assert!(matches!(
+            nodes[primary]
+                .handle()
+                .command(format!("init-{i}"), Command::Pad(2048))
+                .wait(),
+            Outcome::Accepted { .. }
+        ));
+    }
+    mesh.cut.lock().unwrap()[lagging] = true;
+    for i in 0..24u64 {
+        assert!(matches!(
+            nodes[primary]
+                .handle()
+                .command(format!("k-{i}"), Command::Pad(4096))
+                .wait(),
+            Outcome::Accepted { .. }
+        ));
+    }
+    let dl = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < dl {
+        let adv = nodes[primary]
+            .members(0)
+            .ok()
+            .and_then(|pm| pm.active().cloned())
+            .is_some_and(|a| a.held >= 20);
+        if adv
+            && nodes[helper]
+                .members(0)
+                .ok()
+                .and_then(|pm| pm.active().cloned())
+                .is_some_and(|a| a.held >= 20)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Reconnect `lagging` so it installs a snapshot while the primary keeps
+    // committing concurrently with `Runtime::backup`.
+    mesh.cut.lock().unwrap()[lagging] = false;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = stop.clone();
+    let h_primary = nodes[primary].handle();
+    let writer = std::thread::spawn(move || {
+        let mut seq = 0u64;
+        while !stop_c.load(Ordering::Acquire) {
+            let _ = h_primary
+                .command(format!("live-{seq}"), Command::Pad(4096))
+                .wait();
+            seq += 1;
+        }
+    });
+    let bak_primary = tmp.path().join("bak-primary");
+    nodes[primary]
+        .backup(&dirs[primary], &bak_primary, &BackupOptions::default())
+        .expect("live backup on primary during commits must succeed");
+    let bak_lagging = tmp.path().join("bak-lagging");
+    let catch_dl = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < catch_dl {
+        if nodes[lagging]
+            .members(0)
+            .ok()
+            .and_then(|pm| pm.active().cloned())
+            .is_some_and(|a| a.held >= 24)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    nodes[lagging]
+        .backup(&dirs[lagging], &bak_lagging, &BackupOptions::default())
+        .expect("live backup on lagging replica after snapshot install must succeed");
+    stop.store(true, Ordering::Release);
+    writer.join().unwrap();
+
+    let vr_p = verify_dir(&bak_primary, &VerifyOptions::default()).unwrap();
+    assert!(vr_p.is_clean(), "{}", vr_p.render_text());
+    let vr_l = verify_dir(&bak_lagging, &VerifyOptions::default()).unwrap();
+    assert!(vr_l.is_clean(), "{}", vr_l.render_text());
+
+    for rt in nodes {
+        rt.shutdown();
+    }
+}

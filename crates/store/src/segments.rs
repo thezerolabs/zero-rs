@@ -1913,6 +1913,13 @@ impl AppendGroup {
     }
 }
 
+struct RetiredSegs {
+    beyond: Vec<u64>,
+    removed: Vec<Seg>,
+    hidden: u64,
+    leftovers: u64,
+}
+
 /// One replica's store, while the replica runs.
 pub struct SegmentStore {
     disk: Disk,
@@ -1973,6 +1980,14 @@ pub struct SegmentStore {
     park: Park,
     /// The parked batch currently being moved back into the segments.
     tidy: Option<Tidy>,
+    /// Segment sequence numbers logically released whose files remain on disk
+    /// until [`Self::flush_deferred_release`] or a subsequent normal release
+    /// removes or recycles them.
+    deferred_unlink_segs: Vec<u64>,
+    /// Park entry start positions logically released whose files remain on disk
+    /// until [`Self::flush_deferred_release`] or a subsequent normal release
+    /// removes them.
+    deferred_unlink_park: Vec<u64>,
 }
 
 impl SegmentStore {
@@ -2547,6 +2562,8 @@ impl SegmentStore {
             beyond: classed.beyond.iter().map(|i| scans[*i].seq).collect(),
             park: Park::default(),
             tidy: None,
+            deferred_unlink_segs: Vec::new(),
+            deferred_unlink_park: Vec::new(),
         };
         store.publish();
 
@@ -4001,11 +4018,134 @@ impl SegmentStore {
 
     /// The sequence number of the segment the next one to be made gets.
     fn next_seq(&self) -> u64 {
+        let deferred_floor = self
+            .deferred_unlink_segs
+            .iter()
+            .copied()
+            .max()
+            .map_or(0, |s| s.saturating_add(1));
         match (self.segs.last(), self.disk.spare.seq()) {
-            (Some(seg), _) => seg.seq.saturating_add(1),
-            (None, Some(seq)) => seq,
-            (None, None) => self.fresh_from,
+            (Some(seg), _) => seg.seq.saturating_add(1).max(deferred_floor),
+            (None, Some(seq)) if seq >= deferred_floor => seq,
+            _ => self.fresh_from.max(deferred_floor),
         }
+    }
+
+    /// Whether any logically released segment or park files are awaiting
+    /// physical removal via [`Self::flush_deferred_release`].
+    pub fn has_deferred_release(&self) -> bool {
+        !self.deferred_unlink_segs.is_empty() || !self.deferred_unlink_park.is_empty()
+    }
+
+    /// Advances the store's logical release floor to `upto` without unlinking
+    /// or renaming retired segment or park files on disk yet.
+    ///
+    /// Retired files remain intact until [`Self::flush_deferred_release`] (or a
+    /// subsequent normal release) runs. Any segment rolled while deferred files
+    /// remain pending is assigned a sequence number strictly above them so it
+    /// never collides with deferred files on disk.
+    pub fn defer_release(&mut self, upto: Lsn) -> io::Result<()> {
+        if self.stopped {
+            return Err(io::Error::other(
+                self.stop_error
+                    .clone()
+                    .unwrap_or_else(|| "store is stopped".to_owned()),
+            ));
+        }
+        let new_base = self.base.max(upto.0);
+        let hidden_dup = self
+            .last_seg_batch()
+            .is_some_and(|b| b.first <= new_base && self.is_hidden_tail(b.first));
+        self.held.push(Held::Below { upto: upto.0 });
+        let retired = self.retire_logical(upto.0);
+        for seq in retired
+            .beyond
+            .into_iter()
+            .chain(retired.removed.iter().map(|seg| seg.seq))
+        {
+            self.fresh_from = self.fresh_from.max(seq.saturating_add(1));
+            self.deferred_unlink_segs.push(seq);
+        }
+        let base = self.base;
+        let mut park_hidden = 0u64;
+        if !self.park.entries.is_empty() {
+            let entries: Vec<(u64, park::Parked)> =
+                self.park.entries.iter().map(|(&k, &v)| (k, v)).collect();
+            let ends_of: Vec<Option<u64>> = (0..entries.len())
+                .map(|i| match entries[i].1.header {
+                    Some(h) => Some(h.last().0),
+                    None => entries.get(i + 1).map(|(next, _)| next.saturating_sub(1)),
+                })
+                .collect();
+            if self.base_hash.is_none() {
+                self.base_hash = entries.iter().find_map(|(_, p)| {
+                    p.header
+                        .filter(|h| h.last().0 == base)
+                        .map(|h| batch_header_hash_for(&h, p.mark))
+                });
+            }
+            // Leave a headerless parked run spanning `base` in memory so a later
+            // normal release can rename it instead of unlinking live positions.
+            let span_from = entries
+                .iter()
+                .rposition(|(first, _)| *first <= base)
+                .filter(|&i| {
+                    entries[i].1.header.is_none() && ends_of[i].is_none_or(|end| end > base)
+                })
+                .map(|i| entries[i].0);
+            let gone: Vec<u64> = self
+                .park
+                .entries
+                .range(..=base)
+                .map(|(&k, _)| k)
+                .filter(|k| Some(*k) != span_from)
+                .collect();
+            if !gone.is_empty() {
+                for &first in &gone {
+                    self.park.entries.remove(&first);
+                }
+                self.deferred_unlink_park.extend(gone.iter().copied());
+                self.publish_park();
+                park_hidden = (gone.len() as u64).saturating_sub(u64::from(hidden_dup));
+            }
+        }
+        self.stats.released += retired.hidden + park_hidden;
+        Ok(())
+    }
+
+    /// Physically removes (or returns to the reuse pool, respecting
+    /// [`SegmentConfig::reuse_segments`]) all segment and park files retired by
+    /// earlier [`Self::defer_release`] calls and syncs their directories.
+    pub fn flush_deferred_release(&mut self) -> io::Result<()> {
+        if !self.has_deferred_release() {
+            return Ok(());
+        }
+        if self.stopped {
+            return Err(io::Error::other(
+                self.stop_error
+                    .clone()
+                    .unwrap_or_else(|| "store is stopped".to_owned()),
+            ));
+        }
+        let mut segs = std::mem::take(&mut self.deferred_unlink_segs);
+        let mut park = std::mem::take(&mut self.deferred_unlink_park);
+        segs.sort_unstable();
+        segs.dedup();
+        park.sort_unstable();
+        park.dedup();
+        let mut planned_pool = self.disk.pool.len();
+        let mut ios = self.release_seg_ios(&segs, self.disk.reuse_segments > 0, &mut planned_pool);
+        ios.extend(park::remove_ios(park));
+        let mut done = 0u64;
+        if let Err(err) = self.disk.carry(&ios, &mut done, None) {
+            self.record_stop_error(&err);
+            if !self.stopped {
+                self.stats.failed += 1;
+                self.stopped = true;
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Whether `first`, which no batch the store holds starts at, lies
@@ -4526,9 +4666,36 @@ impl SegmentStore {
         let hidden_dup = self
             .last_seg_batch()
             .is_some_and(|b| b.first <= new_base && self.is_hidden_tail(b.first));
-        let (mut ios, hidden, _) = self.release(upto, self.disk.reuse_segments > 0);
+        let mut deferred_segs = std::mem::take(&mut self.deferred_unlink_segs);
+        let mut deferred_park = std::mem::take(&mut self.deferred_unlink_park);
+        deferred_segs.sort_unstable();
+        deferred_segs.dedup();
+        let retired = self.retire_logical(upto);
+        let hidden = retired.hidden;
+        let can_pool = self.disk.reuse_segments > 0 && retired.beyond.is_empty();
+        let mut planned_pool = self.disk.pool.len();
+        let mut ios = Vec::new();
+        if !deferred_segs.is_empty() {
+            ios.extend(self.release_seg_ios(&deferred_segs, can_pool, &mut planned_pool));
+        }
+        if !retired.beyond.is_empty() {
+            let seqs: Vec<u64> = retired
+                .beyond
+                .into_iter()
+                .chain(retired.removed.iter().map(|seg| seg.seq))
+                .collect();
+            ios.extend(self.release_seg_ios(&seqs, false, &mut planned_pool));
+        } else {
+            let seqs: Vec<u64> = retired.removed.iter().map(|seg| seg.seq).collect();
+            ios.extend(self.release_seg_ios(&seqs, can_pool, &mut planned_pool));
+        }
         let base = self.base;
         if self.park.entries.is_empty() {
+            if !deferred_park.is_empty() {
+                deferred_park.sort_unstable();
+                deferred_park.dedup();
+                ios.extend(park::remove_ios(deferred_park));
+            }
             self.stats.released += hidden;
             return ios;
         }
@@ -4573,8 +4740,13 @@ impl SegmentStore {
             for first in &gone {
                 self.park.entries.remove(first);
             }
-            ios.extend(park::remove_ios(gone));
             changed = true;
+        }
+        deferred_park.extend(gone);
+        if !deferred_park.is_empty() {
+            deferred_park.sort_unstable();
+            deferred_park.dedup();
+            ios.extend(park::remove_ios(deferred_park));
         }
         if changed {
             self.publish_park();
@@ -5675,7 +5847,7 @@ impl SegmentStore {
     /// Returns the removals, how many batches it hid, and how many batches
     /// the segments it removes hold. A start and a cut call it too, with
     /// the position already released.
-    fn release(&mut self, upto: u64, allow_pool: bool) -> (Vec<Io>, u64, u64) {
+    fn retire_logical(&mut self, upto: u64) -> RetiredSegs {
         let old = self.base;
         let base = old.max(upto);
         if base > old {
@@ -5731,44 +5903,6 @@ impl SegmentStore {
         } else {
             Vec::new()
         };
-        let mut ios = Vec::new();
-        if allow_pool && beyond.is_empty() && self.disk.reuse_segments > 0 {
-            let mut planned_pool = self.disk.pool.len();
-            let mut unlink_seqs = Vec::new();
-            for seg in &removed {
-                if planned_pool < self.disk.reuse_segments && !self.disk.pool.contains(&seg.seq) {
-                    // Rename lowest-first with a directory sync before zeroing
-                    // in place so written-through extents remain allocated and
-                    // every crash state leaves a contiguous `.rseg` suffix.
-                    ios.push(Io::PoolRename { seq: seg.seq });
-                    ios.push(Io::PoolZero { seq: seg.seq });
-                    planned_pool += 1;
-                } else {
-                    ios.push(Io::SetLen {
-                        seq: seg.seq,
-                        units: 0,
-                        spare: false,
-                    });
-                    unlink_seqs.push(seg.seq);
-                }
-            }
-            if !unlink_seqs.is_empty() {
-                ios.push(Io::Remove { seqs: unlink_seqs });
-            }
-        } else {
-            let seqs: Vec<u64> = beyond
-                .into_iter()
-                .chain(removed.iter().map(|seg| seg.seq))
-                .collect();
-            ios.extend(seqs.iter().map(|&seq| Io::SetLen {
-                seq,
-                units: 0,
-                spare: false,
-            }));
-            if !seqs.is_empty() {
-                ios.push(Io::Remove { seqs });
-            }
-        }
         let leftovers = removed.iter().map(|seg| seg.batches.len() as u64).sum();
         if all {
             (self.last, self.hash, self.open, self.tail) = (None, None, false, None);
@@ -5778,7 +5912,69 @@ impl SegmentStore {
         } else if all {
             self.publish_end();
         }
-        (ios, hidden, leftovers)
+        RetiredSegs {
+            beyond,
+            removed,
+            hidden,
+            leftovers,
+        }
+    }
+
+    fn release_seg_ios(
+        &self,
+        seg_seqs: &[u64],
+        allow_pool: bool,
+        planned_pool: &mut usize,
+    ) -> Vec<Io> {
+        let mut ios = Vec::new();
+        if allow_pool && self.disk.reuse_segments > 0 {
+            let mut unlink_seqs = Vec::new();
+            for &seq in seg_seqs {
+                if *planned_pool < self.disk.reuse_segments && !self.disk.pool.contains(&seq) {
+                    // Rename lowest-first with a directory sync before zeroing
+                    // in place so written-through extents remain allocated and
+                    // every crash state leaves a contiguous `.rseg` suffix.
+                    ios.push(Io::PoolRename { seq });
+                    ios.push(Io::PoolZero { seq });
+                    *planned_pool += 1;
+                } else {
+                    ios.push(Io::SetLen {
+                        seq,
+                        units: 0,
+                        spare: false,
+                    });
+                    unlink_seqs.push(seq);
+                }
+            }
+            if !unlink_seqs.is_empty() {
+                ios.push(Io::Remove { seqs: unlink_seqs });
+            }
+        } else {
+            ios.extend(seg_seqs.iter().map(|&seq| Io::SetLen {
+                seq,
+                units: 0,
+                spare: false,
+            }));
+            if !seg_seqs.is_empty() {
+                ios.push(Io::Remove {
+                    seqs: seg_seqs.to_vec(),
+                });
+            }
+        }
+        ios
+    }
+
+    fn release(&mut self, upto: u64, allow_pool: bool) -> (Vec<Io>, u64, u64) {
+        let retired = self.retire_logical(upto);
+        let can_pool = allow_pool && retired.beyond.is_empty();
+        let mut planned_pool = self.disk.pool.len();
+        let seqs: Vec<u64> = retired
+            .beyond
+            .into_iter()
+            .chain(retired.removed.iter().map(|seg| seg.seq))
+            .collect();
+        let ios = self.release_seg_ios(&seqs, can_pool, &mut planned_pool);
+        (ios, retired.hidden, retired.leftovers)
     }
 
     /// A batch without a header that starts at or before `upto` and holds
@@ -16495,5 +16691,96 @@ mod tests {
             vec![(1, true, true), (2, false, false), (4, true, true)]
         );
         assert_eq!(store.last, Some(4));
+    }
+
+    #[test]
+    fn defer_release_keeps_old_segments_until_flush_and_avoids_seq_collision() {
+        let disk = formatted(1771);
+        let (mut store, _, _) = boot_n(&disk, 64);
+        let shape = store.disk.shape;
+        let mut prev_hash = 0u64;
+        for i in 1..=10u64 {
+            let payload = format!("batch-{i}");
+            let (f, h) = frame(i, prev_hash, payload.as_bytes());
+            prev_hash = h;
+            assert_eq!(
+                store.run(DiskOp::Append { first: i, frame: f }),
+                DiskDone::Done
+            );
+        }
+        let old_seqs: Vec<u64> = store.segs.iter().map(|s| s.seq).collect();
+        let old_segs: Vec<String> = old_seqs.iter().map(|&seq| segment_file(seq)).collect();
+        assert!(!old_segs.is_empty());
+
+        store.defer_release(Lsn(100)).unwrap();
+        assert!(store.has_deferred_release());
+        assert_eq!(store.base, 100);
+        assert_eq!(store.last, None);
+        let after_defer: Vec<String> = disk
+            .dir(LOG)
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|name| segment_of(name).is_some())
+            .collect();
+        for name in &old_segs {
+            assert!(
+                after_defer.contains(name),
+                "deferred segment {name} was removed early: {after_defer:?}"
+            );
+        }
+
+        let (f101, _) = frame(101, 0, b"after-defer");
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 101,
+                frame: f101.clone(),
+            }),
+            DiskDone::Done
+        );
+        let with_new: Vec<String> = disk
+            .dir(LOG)
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|name| segment_of(name).is_some())
+            .collect();
+        for name in &old_segs {
+            assert!(with_new.contains(name), "old segment {name} overwritten");
+        }
+        assert!(
+            store
+                .segs
+                .iter()
+                .all(|seg| old_seqs.iter().all(|&old| seg.seq > old)),
+            "expected fresh segment seq strictly above deferred {old_seqs:?}, got {:?}",
+            store.segs.iter().map(|s| s.seq).collect::<Vec<_>>()
+        );
+
+        store.flush_deferred_release().unwrap();
+        assert!(!store.has_deferred_release());
+        let after_flush: Vec<String> = disk
+            .dir(LOG)
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|name| segment_of(name).is_some())
+            .collect();
+        for name in &old_segs {
+            assert!(
+                !after_flush.contains(name),
+                "deferred segment {name} still present after flush: {after_flush:?}"
+            );
+        }
+        assert_eq!(
+            store.run(DiskOp::Read { first: 101 }),
+            DiskDone::Read(Some(f101.clone()))
+        );
+        let mut reader = store.reader();
+        assert_eq!(reader.batch(101).unwrap().unwrap().first.0, 101);
+        assert_eq!(
+            replica_frame_batch(&reader.frame, shape.layout).as_deref(),
+            Some(&f101[..])
+        );
     }
 }

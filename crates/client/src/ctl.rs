@@ -1237,6 +1237,30 @@ fn describe(report: &Json, status: &str, out: &mut String) {
             number_at(stalled, "waited_ms")
         );
     }
+    for missing in report
+        .get("without_primary")
+        .and_then(Json::as_array)
+        .unwrap_or_default()
+    {
+        let _ = writeln!(
+            out,
+            "  partition {} has been without a primary for {} ms",
+            number_at(missing, "partition"),
+            number_at(missing, "without_primary_ms")
+        );
+    }
+    for entry in report
+        .get("log_retention_warnings")
+        .and_then(Json::as_array)
+        .unwrap_or_default()
+    {
+        let _ = writeln!(
+            out,
+            "  partition {} log retention warning: {}",
+            number_at(entry, "partition"),
+            text_at(entry, "warning")
+        );
+    }
     for failing in report
         .get("followers")
         .and_then(Json::as_array)
@@ -3520,6 +3544,23 @@ mod tests {
             "degraded: 3 partitions\n\
              \x20 partition 1 is stalled: its write has waited 2345 ms\n\
              \x20 partition 2 is stalled: its write has waited 7 ms\n"
+        );
+    }
+
+    #[test]
+    fn a_health_report_describes_without_primary_and_log_retention_warnings() {
+        let text = r#"{"status":"degraded","partitions":2,"stopped":[],"stalled":[],
+            "without_primary":[{"partition":0,"without_primary_ms":950}],
+            "log_retention_warnings":[{"partition":1,"warning":"log retention is tight"}],
+            "followers":[]}"#;
+        let report = Json::parse(text).unwrap();
+        let mut out = String::new();
+        describe(&report, "degraded", &mut out);
+        assert_eq!(
+            out,
+            "degraded: 2 partitions\n\
+             \x20 partition 0 has been without a primary for 950 ms\n\
+             \x20 partition 1 log retention warning: log retention is tight\n"
         );
     }
 

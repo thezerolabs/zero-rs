@@ -7126,6 +7126,57 @@ impl Replica {
         self.left_normal_at
     }
 
+    /// Returns the monotonic timestamp since which this replica has lacked a
+    /// live primary (including backups stuck in `Status::Normal` Pre-Vote
+    /// loops after majority loss), or `None` when stopped, retired, or acting
+    /// as primary.
+    #[doc(hidden)]
+    pub fn without_primary_since(&self) -> Option<Nanos> {
+        if self.status == Status::Stopped || self.member_role == MemberRole::Retired {
+            return None;
+        }
+        if self.idle {
+            return Some(
+                self.left_normal_at
+                    .map_or(self.last_heard, |t| t.min(self.last_heard)),
+            );
+        }
+        match self.status {
+            Status::Stopped => None,
+            Status::Normal => (!self.is_primary()).then_some(self.last_heard),
+            Status::Crossing if self.adopting.as_ref().is_some_and(|a| a.stay_primary) => None,
+            Status::ViewChange | Status::Recovering | Status::Crossing => Some(
+                self.left_normal_at
+                    .map_or(self.last_heard, |t| t.min(self.last_heard)),
+            ),
+        }
+    }
+
+    /// Returns the highest commit LSN known from either local commit or the
+    /// primary's latest hint in the current view.
+    #[doc(hidden)]
+    pub fn primary_commit_hint(&self) -> Lsn {
+        Lsn(self.primary_commit.max(self.commit))
+    }
+
+    /// Replaces `out` with `(node, durable_ack_lsn)` for every voting member
+    /// when this replica is the primary; clears `out` otherwise.
+    #[doc(hidden)]
+    pub fn member_acks(&self, out: &mut Vec<(u16, Lsn)>) {
+        out.clear();
+        if !self.is_primary() {
+            return;
+        }
+        for (j, m) in self.members.iter().enumerate() {
+            let ack = if Some(j) == self.me_pos {
+                self.held
+            } else {
+                self.acks[j]
+            };
+            out.push((m.node, Lsn(ack)));
+        }
+    }
+
     /// Records the operator's volatile word to waive the memory view-change
     /// k-rule in the current stall.
     ///
@@ -16774,5 +16825,107 @@ mod tests {
             )),
             "clearing disk_stalled must flush deferred superblock: {out:?}"
         );
+    }
+
+    #[test]
+    fn without_primary_since_reports_lone_backup_and_stepped_down_primary() {
+        let make = |replica: u16, seed: u64| {
+            let cfg = Config::new(CLUSTER, 0, replica, 3, seed);
+            let boot = Boot {
+                superblock: Some(SuperblockState {
+                    cluster_id: CLUSTER,
+                    view: 0,
+                    voted_view: 0,
+                    ..SuperblockState::default()
+                }),
+                area: None,
+                batches: Vec::new(),
+                repairs: true,
+            };
+            let mut out = Vec::new();
+            let r = Replica::new(cfg, boot, 0, &mut out).expect("3-replica start");
+            (r, out)
+        };
+
+        // 1. Primary in view 1 reports None while normal and lists all 3 voting acks.
+        let (mut p, mut out) = make(1, 41);
+        out.clear();
+        p.start_view_change(10, 1, &mut out);
+        out.clear();
+        p.disk_done(11, DiskDone::Done, &mut out);
+        out.clear();
+        p.receive(
+            12,
+            message(
+                0,
+                1,
+                Body::DoViewChange {
+                    log_view: 0,
+                    commit: 0,
+                    head: 0,
+                    head_hash: 0,
+                    whole: true,
+                    flags: 0,
+                    q_rec: 0,
+                    incarnation: 0,
+                    incarnation_at: 0,
+                },
+            ),
+            &mut out,
+        );
+        out.clear();
+        p.disk_done(13, DiskDone::Done, &mut out);
+        assert_eq!(p.role(), Role::Primary);
+        assert_eq!(p.without_primary_since(), None);
+        assert_eq!(p.primary_commit_hint(), Lsn(0));
+        let mut acks = Vec::new();
+        p.member_acks(&mut acks);
+        assert_eq!(acks, vec![(0, Lsn(0)), (1, Lsn(0)), (2, Lsn(0))]);
+
+        // 2. Two peers stop; lone surviving backup hears a Commit at t=10 then
+        //    stays in Status::Normal running Pre-Vote without hearing again.
+        let (mut b, mut bout) = make(2, 42);
+        let election = b.cfg.election_timeout;
+        b.receive(
+            10,
+            message(
+                0,
+                0,
+                Body::Commit {
+                    commit: 5,
+                    commit_mem: 5,
+                    head: 5,
+                    round: 1,
+                },
+            ),
+            &mut bout,
+        );
+        assert_eq!(b.role(), Role::Backup);
+        assert_eq!(b.without_primary_since(), Some(10));
+        assert_eq!(b.primary_commit_hint(), Lsn(5));
+        b.member_acks(&mut acks);
+        assert!(acks.is_empty());
+        b.tick(10 + 2 * election, &mut bout);
+        assert!(b.asking.is_some(), "lone backup enters Pre-Vote");
+        assert_eq!(b.status, Status::Normal);
+        assert_eq!(b.without_primary_since(), Some(10));
+
+        // 3. Stepped-down primary in Status::ViewChange reports left_normal_at.min(last_heard).
+        out.clear();
+        p.start_view_change(20, 2, &mut out);
+        assert_eq!(p.role(), Role::ViewChange);
+        let expected = p
+            .left_normal_at
+            .map_or(p.last_heard, |t| t.min(p.last_heard));
+        assert_eq!(p.without_primary_since(), Some(expected));
+        assert!(p.without_primary_since().is_some_and(|t| t <= 20));
+        p.member_acks(&mut acks);
+        assert!(acks.is_empty());
+
+        // Stopped and retired replicas report None.
+        p.status = Status::Stopped;
+        assert_eq!(p.without_primary_since(), None);
+        b.member_role = MemberRole::Retired;
+        assert_eq!(b.without_primary_since(), None);
     }
 }

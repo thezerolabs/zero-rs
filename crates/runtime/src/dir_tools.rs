@@ -2850,6 +2850,9 @@ fn backup_replica_partition(
                 .filter_map(|n| segment_of(&n).map(|s| (s, n)))
                 .collect();
             segs.sort_unstable();
+            if live && !segs.is_empty() {
+                segs = filter_live_segments(&*bdir, segs, &sb_state)?;
+            }
             for (_, name) in segs {
                 let rel = format!("{pname}/replica/batches/{name}");
                 files.push(copy_file_hashed(src, &rel, dst, &rel, buf)?);
@@ -2876,6 +2879,9 @@ fn backup_replica_partition(
                             Err(e) => return Err(e),
                         }
                     } else if let Some(first) = batch_of(&name) {
+                        if live && first <= sb_state.base.0 {
+                            continue;
+                        }
                         let entry = match copy_file_hashed(src, &rel, dst, &rel, buf) {
                             Ok(entry) => entry,
                             Err(e) if live && e.kind() == io::ErrorKind::NotFound => continue,
@@ -2912,6 +2918,160 @@ fn backup_replica_partition(
             })
         }
     }
+}
+
+/// Drops leading `.rseg` segments whose batches are already strictly below
+/// `sb.base` (or end at `sb.base` with a superseded chain hash while newer
+/// segments exist above `sb.base`) so a live backup taken while physical
+/// segment unlinks are deferred under `ReleaseHold` passes `verify_segments`.
+fn filter_live_segments(
+    bdir: &dyn Dir,
+    segs: Vec<(u64, String)>,
+    sb: &SuperblockState,
+) -> io::Result<Vec<(u64, String)>> {
+    use zr_wal::segments::{ItemKind, Layout, MIN_SEGMENT_UNITS, ReplicaSegment, scan_segment};
+
+    if sb.base.0 == 0 {
+        return Ok(segs);
+    }
+    let mut layout_info: Option<(Layout, u32, u64)> = None;
+    for &(seq, ref name) in &segs {
+        let file = match bdir.open(name) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let len = file.len()?;
+        if len < 64 {
+            continue;
+        }
+        let mut head = [0u8; 64];
+        if !read_exact_file(&*file, 0, &mut head)? || head.iter().all(|&b| b == 0) {
+            continue;
+        }
+        let Some((hdr, unit, secret)) = ReplicaSegment::inspect(&head) else {
+            continue;
+        };
+        if hdr.seq != seq || len < u64::from(unit) || !hdr.size.is_multiple_of(u64::from(unit)) {
+            continue;
+        }
+        let Some(layout) = Layout::new(unit, secret) else {
+            continue;
+        };
+        let Ok(seg_units) = u32::try_from(hdr.size / u64::from(unit)) else {
+            continue;
+        };
+        if seg_units < MIN_SEGMENT_UNITS {
+            continue;
+        }
+        let mut first_unit = vec![0u8; unit as usize];
+        if !read_exact_file(&*file, 0, &mut first_unit)? {
+            continue;
+        }
+        if ReplicaSegment::decode(&first_unit, layout).is_some_and(|d| d.seq == seq) {
+            layout_info = Some((layout, seg_units, hdr.size));
+            break;
+        }
+    }
+    let Some((layout, seg_units, seg_bytes)) = layout_info else {
+        return Ok(segs);
+    };
+
+    struct SegSummary {
+        max_last: Option<u64>,
+        superseded_base: bool,
+        has_above_base: bool,
+    }
+
+    let mut summaries = Vec::with_capacity(segs.len());
+    let mut any_above_base = false;
+    for &(seq, ref name) in &segs {
+        let file = match bdir.open(name) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                summaries.push(SegSummary {
+                    max_last: None,
+                    superseded_base: false,
+                    has_above_base: false,
+                });
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let len = file.len()?.min(seg_bytes);
+        let Ok(scan) = scan_segment(layout, seg_units, seq, len, 0, |at, dst| {
+            if !read_exact_file(&*file, at, dst)? {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+            }
+            Ok(())
+        }) else {
+            return Ok(segs);
+        };
+        let mut max_last: Option<u64> = None;
+        let mut superseded_base = false;
+        let mut has_above_base = false;
+        for item in &scan.items {
+            if let ItemKind::Frame {
+                header,
+                mark,
+                whole: true,
+            } = &item.kind
+            {
+                let Some(last) = header
+                    .count
+                    .checked_sub(1)
+                    .and_then(|d| header.first.0.checked_add(u64::from(d)))
+                else {
+                    return Ok(segs);
+                };
+                max_last = Some(max_last.map_or(last, |prev| prev.max(last)));
+                if last > sb.base.0 {
+                    has_above_base = true;
+                } else if last == sb.base.0 {
+                    let hash = zr_wal::batch::batch_header_hash_for(header, *mark);
+                    if hash != sb.base_chain_hash {
+                        superseded_base = true;
+                    }
+                }
+            }
+        }
+        any_above_base |= has_above_base;
+        summaries.push(SegSummary {
+            max_last,
+            superseded_base,
+            has_above_base,
+        });
+    }
+
+    let mut drop_prefix = 0usize;
+    for summary in &summaries {
+        let Some(max_last) = summary.max_last else {
+            break;
+        };
+        if max_last < sb.base.0
+            || (max_last == sb.base.0
+                && !summary.has_above_base
+                && summary.superseded_base
+                && any_above_base)
+        {
+            drop_prefix += 1;
+        } else {
+            break;
+        }
+    }
+    Ok(segs.into_iter().skip(drop_prefix).collect())
+}
+
+fn read_exact_file(file: &dyn zr_io::File, offset: u64, buf: &mut [u8]) -> io::Result<bool> {
+    let mut read = 0usize;
+    while read < buf.len() {
+        match file.read_at(offset.saturating_add(read as u64), &mut buf[read..]) {
+            Ok(0) => return Ok(false),
+            Ok(n) => read += n,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
 }
 
 fn backup_blobs(

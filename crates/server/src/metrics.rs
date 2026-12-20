@@ -14,7 +14,8 @@ use zr_core::PartitionId;
 use zr_gateway::{Budget, ConnInfo, GatewayStats, Refused, Reply};
 use zr_http::{HttpBinding, HttpRequest, HttpResponse, State, Step};
 use zr_runtime::{
-    ArchiveFollowerStats, FollowerLag, PartitionStats, StorageWatermarkLevel, StorageWatermarkStats,
+    ArchiveFollowerStats, FollowerLag, GroupPartitionMetrics, PartitionStats,
+    StorageWatermarkLevel, StorageWatermarkStats,
 };
 
 use crate::admin::Certificates;
@@ -26,12 +27,14 @@ pub(crate) const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8"
 type PartitionsFn = Box<dyn Fn() -> (Vec<PartitionStats>, Latency) + Send + Sync>;
 type WatermarkFn = Box<dyn Fn() -> Option<(StorageWatermarkStats, u64, u64)> + Send + Sync>;
 type ArchivesFn = Box<dyn Fn() -> Vec<(PartitionId, ArchiveFollowerStats, bool)> + Send + Sync>;
+type GroupFn = Arc<dyn Fn() -> Vec<GroupPartitionMetrics> + Send + Sync>;
 
 /// Answers `GET /metrics`.
 pub(crate) struct MetricsBinding {
     partitions: PartitionsFn,
     watermark: WatermarkFn,
     archives: ArchivesFn,
+    group: GroupFn,
     edges: Arc<[CachePadded<EdgeBlock>]>,
     budget: Budget,
     /// The certificates in use, for when they and their lists end.
@@ -43,6 +46,7 @@ impl MetricsBinding {
         partitions: impl Fn() -> (Vec<PartitionStats>, Latency) + Send + Sync + 'static,
         watermark: impl Fn() -> Option<(StorageWatermarkStats, u64, u64)> + Send + Sync + 'static,
         archives: impl Fn() -> Vec<(PartitionId, ArchiveFollowerStats, bool)> + Send + Sync + 'static,
+        group: GroupFn,
         edges: Arc<[CachePadded<EdgeBlock>]>,
         budget: Budget,
         certificates: Arc<Certificates>,
@@ -51,6 +55,7 @@ impl MetricsBinding {
             partitions: Box::new(partitions),
             watermark: Box::new(watermark),
             archives: Box::new(archives),
+            group,
             edges,
             budget,
             certificates,
@@ -333,6 +338,96 @@ pub(crate) fn render_archive(
     }
 }
 
+/// Numeric encoding of [`GroupPartitionMetrics::role`] for `zr_group_role`.
+fn group_role_code(role: &str) -> u64 {
+    match role {
+        "stopped" => 0,
+        "recovering" => 1,
+        "view_change" => 2,
+        "backup" => 3,
+        "primary" => 4,
+        _ => 0,
+    }
+}
+
+/// Writes per-partition replication group gauges when active group partitions
+/// are present.
+pub(crate) fn render_group(out: &mut String, group: &[GroupPartitionMetrics]) {
+    if group.is_empty() {
+        return;
+    }
+    header(
+        out,
+        "zr_group_role",
+        GAUGE,
+        "Current consensus role for this group partition (0 stopped, 1 recovering, 2 view_change, 3 backup, 4 primary).",
+    );
+    for g in group {
+        let _ = writeln!(
+            out,
+            "zr_group_role{{partition=\"{}\"}} {}",
+            g.partition,
+            group_role_code(g.role)
+        );
+    }
+    header(
+        out,
+        "zr_group_view",
+        GAUGE,
+        "Current consensus view for this group partition.",
+    );
+    for g in group {
+        let _ = writeln!(
+            out,
+            "zr_group_view{{partition=\"{}\"}} {}",
+            g.partition, g.view
+        );
+    }
+    header(
+        out,
+        "zr_group_commit_lsn",
+        GAUGE,
+        "Current committed log position for this group partition.",
+    );
+    for g in group {
+        let _ = writeln!(
+            out,
+            "zr_group_commit_lsn{{partition=\"{}\"}} {}",
+            g.partition, g.commit_lsn
+        );
+    }
+    header(
+        out,
+        "zr_group_replica_lag_records",
+        GAUGE,
+        "Records this replica trails the primary's commit hint by (0 on primary).",
+    );
+    for g in group {
+        let _ = writeln!(
+            out,
+            "zr_group_replica_lag_records{{partition=\"{}\"}} {}",
+            g.partition, g.replica_lag_records
+        );
+    }
+    if group.iter().any(|g| !g.member_acks.is_empty()) {
+        header(
+            out,
+            "zr_group_member_ack_lsn",
+            GAUGE,
+            "Latest durable log position acknowledged by each voting member as observed by the primary.",
+        );
+        for g in group {
+            for &(member, lsn) in &g.member_acks {
+                let _ = writeln!(
+                    out,
+                    "zr_group_member_ack_lsn{{partition=\"{}\",member=\"{member}\"}} {lsn}",
+                    g.partition
+                );
+            }
+        }
+    }
+}
+
 impl HttpBinding for MetricsBinding {
     fn matches(&self, head: &HttpRequest) -> bool {
         head.path_str() == "/metrics"
@@ -378,6 +473,7 @@ impl HttpBinding for MetricsBinding {
         render_tls(&mut text, &self.tls_times());
         render_storage_watermark(&mut text, (self.watermark)());
         render_archive(&mut text, &(self.archives)());
+        render_group(&mut text, &(self.group)());
         Step::Respond(
             HttpResponse::new(200)
                 .header("content-type", CONTENT_TYPE)
@@ -1435,5 +1531,62 @@ mod tests {
             1_200
         );
         assert_eq!(sample(&out, "zr_archive_overloaded{partition=\"1\"}"), 0);
+    }
+
+    #[test]
+    fn render_group_emits_families_only_when_present() {
+        let mut empty = String::new();
+        render_group(&mut empty, &[]);
+        assert!(empty.is_empty());
+
+        let backup = GroupPartitionMetrics {
+            partition: 0,
+            role: "backup",
+            view: 3,
+            commit_lsn: 41,
+            held_lsn: 39,
+            replica_lag_records: 2,
+            member_acks: Vec::new(),
+        };
+        let mut backup_out = String::new();
+        render_group(&mut backup_out, std::slice::from_ref(&backup));
+        assert_eq!(sample(&backup_out, "zr_group_role{partition=\"0\"}"), 3);
+        assert_eq!(sample(&backup_out, "zr_group_view{partition=\"0\"}"), 3);
+        assert_eq!(
+            sample(&backup_out, "zr_group_commit_lsn{partition=\"0\"}"),
+            41
+        );
+        assert_eq!(
+            sample(&backup_out, "zr_group_replica_lag_records{partition=\"0\"}"),
+            2
+        );
+        assert!(!backup_out.contains("zr_group_member_ack_lsn"));
+
+        let primary = GroupPartitionMetrics {
+            partition: 1,
+            role: "primary",
+            view: 5,
+            commit_lsn: 99,
+            held_lsn: 99,
+            replica_lag_records: 0,
+            member_acks: vec![(0, 99), (1, 98), (2, 97)],
+        };
+        let mut out = String::new();
+        render_group(&mut out, &[backup, primary]);
+        assert_eq!(sample(&out, "zr_group_role{partition=\"1\"}"), 4);
+        assert_eq!(
+            sample(
+                &out,
+                "zr_group_member_ack_lsn{partition=\"1\",member=\"0\"}"
+            ),
+            99
+        );
+        assert_eq!(
+            sample(
+                &out,
+                "zr_group_member_ack_lsn{partition=\"1\",member=\"2\"}"
+            ),
+            97
+        );
     }
 }

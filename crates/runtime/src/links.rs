@@ -16,11 +16,14 @@
 //! them, they are plain TCP, the choice for a network the group trusts
 //! (D351).
 //!
-//! Nothing a link holds grows without limit. Each peer has a queue of a set
-//! number of messages, and a message that finds it full is dropped, as a
-//! network may drop it: the protocol sends again what matters. A peer that
-//! cannot be reached is tried again after a pause that doubles, up to
-//! [`LinkConfig::max_backoff`], and what is sent to it meanwhile is dropped.
+//! Nothing a link holds grows without limit. Each peer has a queue bounded by
+//! both a set number of messages ([`LinkConfig::queue`]) and, for the protocol
+//! class, a set number of bytes ([`LinkConfig::protocol_max_bytes`]); control
+//! and bulk classes have their own count and byte bounds. A message that finds
+//! its queue full is dropped, as a network may drop it: the protocol sends
+//! again what matters. A peer that cannot be reached is tried again after a
+//! pause that doubles, up to [`LinkConfig::max_backoff`], and what is sent to
+//! it meanwhile is dropped.
 //!
 //! Every connection between two nodes opens with a hello, each way: the
 //! node that dials sends its own, and the node that takes the connection
@@ -486,11 +489,23 @@ pub struct RdmaConfig {
     pub poll: RdmaPoll,
 }
 
+/// Default byte cap on one peer's outbound protocol class queue (64 MiB).
+pub const DEFAULT_PROTOCOL_MAX_BYTES: usize = 64 * 1024 * 1024;
+
 /// The limits of [`TcpLinks`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinkConfig {
-    /// How many messages wait for one peer before more are dropped.
+    /// How many messages wait for one peer before more are dropped. The
+    /// protocol class is also bounded in total buffered bytes by
+    /// [`protocol_max_bytes`](Self::protocol_max_bytes); control and bulk
+    /// classes carry their own fixed count and byte bounds.
     pub queue: usize,
+    /// The most buffered bytes allowed in one peer's outbound protocol class
+    /// queue before more protocol messages are dropped and counted in
+    /// [`LinkStats::dropped`]. Defaults to `DEFAULT_PROTOCOL_MAX_BYTES`
+    /// (64 MiB) and must be at least [`max_message`](Self::max_message):
+    /// [`TcpLinks::new`] refuses smaller values.
+    pub protocol_max_bytes: usize,
     /// The longest message taken from a peer. A peer that sends a longer
     /// one has its connection closed. It must be less than 2^31, since a
     /// length with bit 31 set is that of a frame of the node:
@@ -621,6 +636,7 @@ impl Default for LinkConfig {
     fn default() -> LinkConfig {
         LinkConfig {
             queue: 4096,
+            protocol_max_bytes: DEFAULT_PROTOCOL_MAX_BYTES,
             max_message: 4 << 20,
             max_inbound: 64,
             max_backoff: Duration::from_secs(1),
@@ -677,9 +693,10 @@ impl LinkConfig {
     /// Refuses settings under which one address could hold all the room
     /// there is for connections not yet proven: `max_inbound` no more than
     /// `max_unproven_per_address`. The error names both. Refuses too a
-    /// `max_message` that a length with bit 31 set could reach, versions
-    /// this build cannot encode, and a non-zero `keep_alive` shorter than
-    /// one millisecond or past `u64::MAX` milliseconds.
+    /// `max_message` that a length with bit 31 set could reach, a
+    /// `protocol_max_bytes` smaller than `max_message`, versions this build
+    /// cannot encode, and a non-zero `keep_alive` shorter than one millisecond
+    /// or past `u64::MAX` milliseconds.
     fn check(&self) -> io::Result<()> {
         if self.max_message >= NODE_FRAME as usize {
             return Err(io::Error::new(
@@ -688,6 +705,15 @@ impl LinkConfig {
                     "max_message ({}) must be less than 2^31: a length with bit 31 set is that \
                      of a frame of the node",
                     self.max_message
+                ),
+            ));
+        }
+        if self.protocol_max_bytes < self.max_message {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "protocol_max_bytes ({}) must be at least max_message ({})",
+                    self.protocol_max_bytes, self.max_message
                 ),
             ));
         }
@@ -1480,9 +1506,8 @@ const fn class_index_of_tag(tag: u8) -> usize {
     #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
     {
         match tag {
-            7 | 8 | 9 | 14 | 18 | 20 | 21 | 22 | 23 | 64 | 65 | 66 | 68 | 69 | 70 | 96 => {
-                CLASS_CONTROL
-            }
+            7 | 8 | 9 | 14 | 18 | 20 | 21 | 22 | 23 | 64 | 65 | 66 | 68 | 69 | 70 | 96 | 98
+            | 99 => CLASS_CONTROL,
             10 | 13 | 19 | 67 | 97 => CLASS_BULK,
             _ => CLASS_PROTOCOL,
         }
@@ -1516,10 +1541,11 @@ const fn lane_of_class(class: usize) -> Lane {
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn class_limits_for(cap: usize) -> ClassLimits {
+fn class_limits_for(cap: usize, protocol_bytes: usize) -> ClassLimits {
     let cap = cap.max(1);
     ClassLimits {
         protocol_messages: cap,
+        protocol_bytes,
         control_messages: cap.min(MAX_NON_PROTOCOL_MSGS),
         control_bytes: CONTROL_MAX_BYTES,
         bulk_messages: cap.min(MAX_NON_PROTOCOL_MSGS),
@@ -1629,8 +1655,8 @@ struct OutQueue {
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 impl OutQueue {
-    fn new(cap: usize) -> OutQueue {
-        let limits = class_limits_for(cap);
+    fn new(cap: usize, proto_max_bytes: usize) -> OutQueue {
+        let limits = class_limits_for(cap, proto_max_bytes);
         let wake = Arc::new(Wake::new());
         let counters = Arc::new(AtomicCounters::new());
         OutQueue {
@@ -1899,6 +1925,7 @@ impl PortableBulk {
 #[derive(Default)]
 struct QueueBuf {
     protocol: VecDeque<PortableItem>,
+    protocol_bytes: usize,
     control: VecDeque<PortableItem>,
     control_bytes: usize,
     bulk: PortableBulk,
@@ -1924,7 +1951,11 @@ impl QueueBuf {
                 Some(item)
             }
             CLASS_BULK => self.bulk.pop(),
-            _ => self.protocol.pop_front(),
+            _ => {
+                let item = self.protocol.pop_front()?;
+                self.protocol_bytes = self.protocol_bytes.saturating_sub(item.bytes.len());
+                Some(item)
+            }
         }
     }
 
@@ -1944,12 +1975,13 @@ struct OutQueue {
     counts: [AtomicUsize; NUM_CLASSES],
     rung: AtomicBool,
     proto_cap: usize,
+    proto_max_bytes: usize,
     other_cap: usize,
 }
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 impl OutQueue {
-    fn new(cap: usize) -> OutQueue {
+    fn new(cap: usize, proto_max_bytes: usize) -> OutQueue {
         let proto_cap = cap.max(1);
         OutQueue {
             inner: Mutex::new(QueueBuf::default()),
@@ -1961,6 +1993,7 @@ impl OutQueue {
             ],
             rung: AtomicBool::new(false),
             proto_cap,
+            proto_max_bytes,
             other_cap: proto_cap.min(MAX_NON_PROTOCOL_MSGS),
         }
     }
@@ -2009,9 +2042,13 @@ impl OutQueue {
             }
             CLASS_BULK => buf.bulk.push(item, self.other_cap, BULK_MAX_BYTES),
             _ => {
-                if buf.protocol.len() >= self.proto_cap {
+                let next = buf.protocol_bytes.checked_add(item.bytes.len());
+                if buf.protocol.len() >= self.proto_cap
+                    || next.is_none_or(|b| b > self.proto_max_bytes)
+                {
                     false
                 } else {
+                    buf.protocol_bytes = next.unwrap_or(buf.protocol_bytes);
                     buf.protocol.push_back(item);
                     true
                 }
@@ -2313,9 +2350,14 @@ struct PeerOut {
 }
 
 impl PeerOut {
-    fn new(cap: usize, stop: Arc<AtomicBool>, target_gen: Arc<AtomicU64>) -> PeerOut {
+    fn new(
+        cap: usize,
+        proto_max_bytes: usize,
+        stop: Arc<AtomicBool>,
+        target_gen: Arc<AtomicU64>,
+    ) -> PeerOut {
         PeerOut {
-            queue: OutQueue::new(cap),
+            queue: OutQueue::new(cap, proto_max_bytes),
             writer: Mutex::new(WriteSlot::default()),
             route: [
                 AtomicU8::new(TRANSPORT_TCP),
@@ -2844,6 +2886,7 @@ struct RecordUpdate {
 struct PeerLimits {
     max_peers: usize,
     queue: usize,
+    protocol_max_bytes: usize,
     default_version: u16,
 }
 
@@ -2890,6 +2933,7 @@ impl PeerTable {
         let target_gen = Arc::new(AtomicU64::new(0));
         let out = Arc::new(PeerOut::new(
             self.limits.queue.max(1),
+            self.limits.protocol_max_bytes,
             stop.clone(),
             target_gen.clone(),
         ));
@@ -3866,6 +3910,7 @@ impl TcpLinks {
         let limits = PeerLimits {
             max_peers: cfg.max_peers,
             queue: cfg.queue.max(1),
+            protocol_max_bytes: cfg.protocol_max_bytes,
             default_version,
         };
         Ok(TcpLinks {
@@ -4445,7 +4490,7 @@ impl PeerLinks for TcpLinks {
                 failure_bound,
                 tls: self.security.is_some(),
                 keys,
-                class_limits: class_limits_for(self.cfg.queue),
+                class_limits: class_limits_for(self.cfg.queue, self.cfg.protocol_max_bytes),
                 initial_peers,
                 inbound,
                 provider: self.rdma_provider.clone(),
@@ -7818,6 +7863,13 @@ mod tests {
             ),
             (
                 LinkConfig {
+                    protocol_max_bytes: (4 << 20) - 1,
+                    ..LinkConfig::default()
+                },
+                "protocol_max_bytes",
+            ),
+            (
+                LinkConfig {
                     versions: past,
                     ..LinkConfig::default()
                 },
@@ -7833,6 +7885,7 @@ mod tests {
         assert!(
             made(LinkConfig {
                 max_message: (1 << 31) - 1,
+                protocol_max_bytes: (1 << 31) - 1,
                 versions: Versions::KNOWN,
                 ..LinkConfig::default()
             })
@@ -8349,6 +8402,7 @@ mod tests {
             limits: PeerLimits {
                 max_peers: 3,
                 queue: 4,
+                protocol_max_bytes: DEFAULT_PROTOCOL_MAX_BYTES,
                 default_version: AT,
             },
             ..PeerTable::default()
@@ -8457,6 +8511,7 @@ mod tests {
             limits: PeerLimits {
                 max_peers: 8,
                 queue: 4,
+                protocol_max_bytes: DEFAULT_PROTOCOL_MAX_BYTES,
                 default_version: AT,
             },
             ..PeerTable::default()
@@ -8531,6 +8586,7 @@ mod tests {
                 limits: PeerLimits {
                     max_peers: 8,
                     queue: 4,
+                    protocol_max_bytes: DEFAULT_PROTOCOL_MAX_BYTES,
                     default_version: AT,
                 },
                 ..PeerTable::default()
@@ -8883,7 +8939,7 @@ mod tests {
         let state = State::default();
         let stop = Arc::new(AtomicBool::new(false));
         let tgen = Arc::new(AtomicU64::new(0));
-        let out = PeerOut::new(4, stop, tgen);
+        let out = PeerOut::new(4, DEFAULT_PROTOCOL_MAX_BYTES, stop, tgen);
         let wire = Arc::new(Mutex::new(Vec::new()));
         let flush_calls = Arc::new(AtomicU64::new(0));
         lock(&out.writer).conn = Some(mock_out_conn(Box::new(FlushStallStream {
@@ -8984,6 +9040,7 @@ mod tests {
         let bstate = State::default();
         let bout = PeerOut::new(
             4,
+            DEFAULT_PROTOCOL_MAX_BYTES,
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicU64::new(0)),
         );
@@ -9012,6 +9069,7 @@ mod tests {
         let pstate = State::default();
         let pout = Arc::new(PeerOut::new(
             4,
+            DEFAULT_PROTOCOL_MAX_BYTES,
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicU64::new(0)),
         ));
@@ -9272,7 +9330,7 @@ mod tests {
 
     #[test]
     fn out_queue_spin_zero_parks_and_nonzero_spin_wakes_promptly_on_stop() {
-        let queue = Arc::new(OutQueue::new(4));
+        let queue = Arc::new(OutQueue::new(4, DEFAULT_PROTOCOL_MAX_BYTES));
         let never = || false;
         // spin == 0 parks on timeout and wakes immediately on ring().
         assert_eq!(
@@ -9397,7 +9455,7 @@ mod tests {
         // 1. Aged 1 MiB bulk backlog (31 frames, all > CLASS_FLOOR_WAIT old)
         //    must NEVER starve protocol heartbeats, even when every write turn
         //    advances by more than CLASS_FLOOR_WAIT (simulating a slow link).
-        let queue = OutQueue::new(64);
+        let queue = OutQueue::new(64, DEFAULT_PROTOCOL_MAX_BYTES);
         let bulk_1mib = tagged(bulk_tag, 1024 * 1024);
         for _ in 0..31 {
             assert!(queue.try_push((AT, bulk_1mib.clone())));
@@ -9426,7 +9484,7 @@ mod tests {
         //    and bulk are granted their rescue floors once starved for
         //    CLASS_FLOOR_WAIT, after which protocol immediately regains priority
         //    even if further aged control/bulk frames remain queued.
-        let flooded = OutQueue::new(512);
+        let flooded = OutQueue::new(512, DEFAULT_PROTOCOL_MAX_BYTES);
         let proto_chunk = tagged(proto_tag, 16 * 1024);
         let ctrl_chunk = tagged(ctrl_tag, CONTROL_FLOOR_BYTES);
         let bulk_chunk = tagged(bulk_tag, 1024 * 1024);
@@ -9562,5 +9620,64 @@ mod tests {
         assert!(!la.state.has_peer(1));
         assert!(!la.state.has_peer(2));
         la.stop();
+    }
+
+    #[test]
+    fn protocol_queue_enforces_byte_cap_and_counts_every_dropped_message() {
+        let a = TcpListener::bind("127.0.0.1:0").unwrap();
+        let b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peers = vec![a.local_addr().unwrap(), b.local_addr().unwrap()];
+        let cfg = LinkConfig {
+            queue: 4096,
+            max_message: 4 << 20,
+            protocol_max_bytes: 4 << 20,
+            direct_send: false,
+            ..LinkConfig::default()
+        };
+        // Leave links unstarted so peer 1's outbound queue stays unconsumed.
+        let links = TcpLinks::new(0, a, peers, cfg).unwrap();
+        let mut raw = vec![0u8; 1 << 20];
+        raw[0] = 1; // Prepare (CLASS_PROTOCOL)
+        let msg = Bytes::from(raw);
+        let mut accepted = 0usize;
+        let mut refused = 0u64;
+        for _ in 0..7 {
+            if links.send(1, AT, msg.clone()) {
+                accepted += 1;
+            } else {
+                refused += 1;
+            }
+        }
+        assert_eq!((accepted, refused), (4, 3));
+        assert_eq!(links.stats().dropped, 3);
+        let out = read_lock(&links.state.peers)
+            .entries
+            .get(&1)
+            .unwrap()
+            .out
+            .clone();
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        assert!(lock(&out.queue.inner).protocol_bytes <= 4 << 20);
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        assert!(out.queue.inner.bytes(Lane::Protocol) <= 4 << 20);
+
+        let mut popped = 0usize;
+        let _ = out.queue.pop_gather(|_, _| popped += 1);
+        assert!(popped >= 1);
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        assert_eq!(
+            lock(&out.queue.inner).protocol_bytes,
+            (4 - popped) * (1 << 20)
+        );
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        assert_eq!(
+            out.queue.inner.bytes(Lane::Protocol),
+            (4 - popped) * (1 << 20)
+        );
+        for _ in 0..popped {
+            assert!(links.send(1, AT, msg.clone()));
+        }
+        assert!(!links.send(1, AT, msg));
+        assert_eq!(links.stats().dropped, 4);
     }
 }
