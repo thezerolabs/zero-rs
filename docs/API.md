@@ -1971,7 +1971,7 @@ Source root: `crates/sim/src/lib.rs` (69 public items).
 | `Failure` | struct | frozen | fixed value struct (4 pub fields) |
 | `Followers` | struct | opaque | opaque struct (private fields) |
 | `LOG_DIR` | const | — | constant |
-| `LogStore` | enum | non_exhaustive | `#[non_exhaustive]` enum (2 variants) |
+| `LogStore` | enum | non_exhaustive | `#[non_exhaustive]` enum (3 variants) |
 | `NetFaults` | struct | frozen | fixed value struct (5 pub fields) |
 | `NetStats` | struct | frozen | stats/report struct (7 pub fields); read via field access |
 | `OracleStats` | struct | frozen | stats/report struct (9 pub fields); read via field access |

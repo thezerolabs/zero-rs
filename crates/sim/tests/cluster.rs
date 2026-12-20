@@ -240,7 +240,7 @@ fn chaos(
     let mode = group(base, replicas).replica(0).query_mode;
     let reached = match group(base, replicas).store {
         LogStore::Batches => reached.batches,
-        LogStore::Segments(_) => reached.segments,
+        LogStore::Segments(_) | LogStore::SegmentsWith { .. } => reached.segments,
         other => panic!("the chaos names no counts for the store {other:?}"),
     };
     for name in reached {
@@ -1388,7 +1388,7 @@ fn run_of_lost_headers(seed: u64, replicas: u16, store: LogStore) -> u64 {
             }
             0
         }
-        LogStore::Segments(shape) => {
+        LogStore::Segments(shape) | LogStore::SegmentsWith { shape, .. } => {
             let joined = if at + len == files.len() {
                 &run[..len - 1]
             } else {
@@ -1435,8 +1435,10 @@ fn run_of_lost_headers(seed: u64, replicas: u16, store: LogStore) -> u64 {
         // reported with a header, where the count of runs joined does not
         // look: each batch of the run before the last that follows another
         // of the run in one segment is reported joined to it, and split.
-        LogStore::Segments(_) if at + len == files.len() => joined + pairs,
-        LogStore::Segments(_) => joined,
+        LogStore::Segments(_) | LogStore::SegmentsWith { .. } if at + len == files.len() => {
+            joined + pairs
+        }
+        LogStore::Segments(_) | LogStore::SegmentsWith { .. } => joined,
         other => panic!("no headers are lost on the store {other:?}"),
     };
     assert_eq!(
@@ -1638,7 +1640,7 @@ fn lose_run_on_segments(
 fn primary_with_a_run_on_segments(seed: u64, replicas: u16) {
     let mut cfg = calm_on_segments(seed, replicas, 128);
     cfg.tune = |c| c.commit_every = 1;
-    let LogStore::Segments(shape) = cfg.store else {
+    let Some(shape) = cfg.store.shape() else {
         panic!("seed {seed}: the group is not on segments");
     };
     let mut world = started(cfg);
@@ -1814,7 +1816,7 @@ fn a_cluster_replica_whose_first_segment_lost_its_header_and_its_first_batch_sta
 #[test]
 fn prints_the_store_a_new_group_keeps() {
     let store = ClusterConfig::new(7, 3).store;
-    println!("segments {}", matches!(store, LogStore::Segments(_)));
+    println!("segments {}", store.shape().is_some());
 }
 
 #[test]
@@ -2906,7 +2908,7 @@ fn released_backup(seed: u64) -> (ClusterWorld, usize) {
     let mut world = releasing(seed, 3, 0);
     let p = world.primary().expect("settled group has a primary");
     let b = (p + 1) % 3;
-    let on_segments = matches!(world.config().store, LogStore::Segments(_));
+    let on_segments = world.config().store.shape().is_some();
     for _ in 0..8 {
         commit_writes(&mut world, p, 32);
         settle(&mut world);
@@ -3116,7 +3118,7 @@ fn a_replica_on_segments_repairs_a_middle_gap_and_chain_break_preserving_later_b
         let seed = if chain_break { 89_305 } else { 89_302 };
         let mut cfg = calm_on_segments(seed, 3, 16);
         cfg.tune = |c| c.commit_every = 1;
-        let LogStore::Segments(shape) = cfg.store else {
+        let Some(shape) = cfg.store.shape() else {
             unreachable!()
         };
         let mut world = started(cfg);

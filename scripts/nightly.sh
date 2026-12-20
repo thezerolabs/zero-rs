@@ -83,7 +83,7 @@ soak     ZR_SIM_SEEDS="$soak_seeds" ZR_SIM_STEPS="$soak_steps" cargo test -p zer
 cluster  ZR_SIM_SEEDS="$cluster_seeds" cargo test -p zero-rs-sim --release --test cluster -- --nocapture
 served   ZR_SIM_SEEDS="$cluster_seeds" cargo test -p zero-rs-sim --release --test served -- --nocapture
 membership  ZR_SIM_SEEDS="$cluster_seeds" cargo test -p zero-rs-sim --release --test cluster_membership -- --nocapture
-segments ZR_SIM_SEEDS="$cluster_seeds" ZR_SIM_SEG_REUSE=4 ZR_SIM_SEG_GROUP=1 cargo test -p zero-rs-sim --release --test cluster_membership --test cluster -- --nocapture segments
+segments ZR_SIM_STORE=segments ZR_SIM_SEEDS="$cluster_seeds" ZR_SIM_SEG_REUSE=4 ZR_SIM_SEG_GROUP=1 cargo test -p zero-rs-sim --release --test cluster --test cluster_membership -- --nocapture
 faults   ZR_SIM_SEEDS="$fault_seeds" ZR_SIM_SKIP="$fault_skip" cargo test -p zero-rs-sim --release --test every_fault --test writes_in_flight --test failing_calls -- --nocapture
 damage   ZR_SIM_SEEDS="$cluster_seeds" cargo test -p zero-rs-sim --release --test cluster_transfer_and_damage -- --nocapture
 dview    ZR_SIM_SEEDS="$dview_seeds" CARGO_PROFILE_TEST_OPT_LEVEL=1 cargo test -p zero-rs-store --test dview_faults
