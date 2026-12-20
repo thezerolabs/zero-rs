@@ -387,6 +387,14 @@ pub const ARCHIVE_MANIFEST: Target = Target {
     time: millis(100, 20),
 };
 
+/// RDMA kind-5 node-level control frames and connection-binding probe payloads.
+pub const CONTROL_FRAME: Target = Target {
+    name: "fuzz_control_frame",
+    run: targets::control_frame::run,
+    seeds: targets::control_frame::seeds,
+    time: millis(100, 10),
+};
+
 /// Every target.
 pub const TARGETS: &[Target] = &[
     GATEWAY_CODEC,
@@ -428,4 +436,5 @@ pub const TARGETS: &[Target] = &[
     SHM_RING,
     ARCHIVE_SEGMENT,
     ARCHIVE_MANIFEST,
+    CONTROL_FRAME,
 ];

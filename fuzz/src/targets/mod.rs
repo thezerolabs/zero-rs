@@ -5,6 +5,7 @@ pub mod archive_segment;
 pub mod auth_token;
 pub mod blob_message;
 pub mod cluster_message;
+pub mod control_frame;
 pub mod gateway_codec;
 pub mod h1;
 pub mod h1_diff;

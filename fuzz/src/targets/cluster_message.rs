@@ -10,8 +10,16 @@
 //! lengths it depends on are checked against the bytes there.
 
 use bytes::Bytes;
-use zr_cluster::{Body, GroupRecord, MarkedHeader, Members, Message, StorePosition, Versions};
-use zr_core::{Lsn, Records};
+use zr_cluster::{
+    AddressUse, Body, ChangeKind, EntryBody, GroupRecord, MarkedHeader, Member, MemberAddress,
+    Members, Message, StorePosition, Versions, encode_group_entry_batch,
+    encode_incarnation_entry_batch, parse_incarnation_batch_body, parse_marked_batch_body,
+};
+use zr_core::placement::{
+    Address, Digest, Entries, Entry, Member as PlacementMember, Table, USE_CLIENT, USE_PEER,
+};
+use zr_core::record::IncarnationBody;
+use zr_core::{Lsn, Records, Timestamp};
 use zr_wal::batch::{check_batch, encode_batch};
 
 use crate::input::Script;
@@ -23,6 +31,104 @@ const DECODE_ALLOCATIONS: Linear = Linear {
     base: 4,
     per_unit: 0,
 };
+
+/// Checks carried payload decoders outside envelope allocation counting so
+/// `DECODE_ALLOCATIONS` stays strictly scoped to `Message::decode_at`.
+fn check_carried_payloads(message: &Message) {
+    match &message.body {
+        Body::GossipPush { payload } | Body::GossipDiff { payload } => {
+            if let Ok(entries) = Entries::decode(payload) {
+                let again = entries.encode();
+                assert_eq!(
+                    Entries::decode(&again).expect("re-encoded gossip entries decode"),
+                    entries
+                );
+            }
+        }
+        Body::GossipDigest {
+            digest, partitions, ..
+        } => {
+            // `Message::decode_at` already validated `check_gossip_digest_wire`
+            // (partitions in 1..=MAX_PARTITIONS and `digest.len() == digest_len(partitions)`
+            // <= GOSSIP_MAX_PAYLOAD_BYTES).
+            let decoded = Digest::decode(digest, *partitions)
+                .expect("check_gossip_digest_wire accepted digest");
+            let again = decoded.encode();
+            assert_eq!(
+                Digest::decode(&again, *partitions).expect("re-encoded gossip digest decodes"),
+                decoded
+            );
+        }
+        Body::Prepare { frame, .. }
+        | Body::Repair {
+            frame: Some(frame), ..
+        } => {
+            let _ = parse_marked_batch_body(frame);
+            let _ = parse_incarnation_batch_body(frame);
+        }
+        Body::Epoch { record } => {
+            let rec = GroupRecord::decode(record).expect("check_wire accepted record");
+            let mut again = Vec::with_capacity(record.len());
+            rec.encode(&mut again);
+            assert_eq!(
+                again,
+                record.as_ref(),
+                "GroupRecord does not re-encode identically"
+            );
+        }
+        _ => {}
+    }
+}
+
+/// Dispatches raw bytes directly to each carried payload decoder so the fuzzer
+/// can mutate payload bytes without outer envelope framing friction.
+fn fuzz_raw_payload(data: &[u8]) {
+    let Some((&tag, rest)) = data.split_first() else {
+        return;
+    };
+    match tag % 5 {
+        0 => {
+            if let Ok(entries) = Entries::decode(rest) {
+                let again = entries.encode();
+                assert_eq!(
+                    Entries::decode(&again).expect("re-encoded raw entries decode"),
+                    entries
+                );
+            }
+        }
+        1 => {
+            if rest.len() >= 4 {
+                let raw_partitions = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
+                let partitions = raw_partitions.min(4096);
+                let digest_bytes = &rest[4..];
+                if let Ok(decoded) = Digest::decode(digest_bytes, partitions) {
+                    let again = decoded.encode();
+                    assert_eq!(
+                        Digest::decode(&again, partitions).expect("re-encoded raw digest decodes"),
+                        decoded
+                    );
+                }
+            }
+        }
+        2 => {
+            let _ = parse_marked_batch_body(rest);
+        }
+        3 => {
+            let _ = parse_incarnation_batch_body(rest);
+        }
+        _ => {
+            if GroupRecord::check_wire(rest).is_ok() {
+                let rec = GroupRecord::decode(rest).expect("check_wire accepted raw record");
+                let mut again = Vec::with_capacity(rest.len());
+                rec.encode(&mut again);
+                assert_eq!(
+                    again, rest,
+                    "raw GroupRecord does not re-encode identically"
+                );
+            }
+        }
+    }
+}
 
 /// Runs one input at every known peer protocol version.
 pub fn run(data: &[u8]) {
@@ -64,7 +170,9 @@ pub fn run(data: &[u8]) {
             Message::decode_at(version, &Bytes::from(long)).is_err(),
             "{message:?} decodes with a byte after it at version {version}"
         );
+        check_carried_payloads(&message);
     }
+    fuzz_raw_payload(data);
 }
 
 /// The bytes a message carries as they came.
@@ -367,6 +475,155 @@ pub fn seeds() -> Vec<Vec<u8>> {
     bad_gossip_diff.truncate(39);
     bad_gossip_diff[35..39].fill(0);
     seeds.push(bad_gossip_diff);
+
+    // Valid payload seeds appended after index 47 so existing index assertions
+    // remain stable.
+    let valid_members = {
+        let make = |node: u16, stint: u64, peer: &str, client: &str| {
+            Member::new(
+                node,
+                stint,
+                vec![
+                    MemberAddress::new(AddressUse::Peer, peer).expect("valid peer address"),
+                    MemberAddress::new(AddressUse::Client, client).expect("valid client address"),
+                ],
+            )
+            .expect("valid member")
+        };
+        Members::from_vec(vec![
+            make(0, 1, "node0:7100", "node0:8100"),
+            make(1, 2, "node1:7101", "node1:8101"),
+            make(2, 3, "node2:7102", "node2:8102"),
+        ])
+        .expect("valid 3-member group")
+    };
+    let valid_entries_bytes = {
+        let mut table = Table::new(16).expect("valid table");
+        let entry = Entry::new(
+            3,
+            2,
+            1,
+            Some(5),
+            Some(0),
+            vec![
+                PlacementMember::new(
+                    0,
+                    1,
+                    vec![
+                        Address::new(USE_PEER, "node0:7100").expect("peer addr"),
+                        Address::new(USE_CLIENT, "node0:8100").expect("client addr"),
+                    ],
+                )
+                .expect("placement member"),
+            ],
+        )
+        .expect("valid placement entry");
+        let _ = table.merge(entry, zr_core::placement::Source::Own);
+        let empty = Table::new(16).expect("valid empty table").digest(0);
+        table.answer(&empty).encode()
+    };
+    let valid_digest_bytes = {
+        let mut table = Table::new(16).expect("valid table");
+        let entry = Entry::new(
+            1,
+            1,
+            0,
+            Some(1),
+            Some(0),
+            vec![
+                PlacementMember::new(
+                    0,
+                    0,
+                    vec![Address::new(USE_PEER, "node0:7100").expect("peer addr")],
+                )
+                .expect("placement member"),
+            ],
+        )
+        .expect("valid entry");
+        let _ = table.merge(entry, zr_core::placement::Source::Own);
+        table.digest(1).encode()
+    };
+    let valid_epoch_bytes = GroupRecord {
+        epoch: 1,
+        q: 10,
+        hash: 0x0102_0304_0506_0708,
+        first_view: 3,
+        members: valid_members.clone(),
+    }
+    .to_bytes();
+    let marked_frame = {
+        let mut out = Vec::new();
+        let body = EntryBody {
+            kind: ChangeKind::Add,
+            epoch: 1,
+            first_view: 5,
+            members: valid_members,
+        };
+        encode_group_entry_batch(&mut out, 10, 4, 0xaaaa, Timestamp(1_700_000_000), &body)
+            .expect("marked batch encodes");
+        out
+    };
+    let incarnation_frame = {
+        let mut out = Vec::new();
+        let body = IncarnationBody {
+            incarnation: 1,
+            boundary: Lsn(9),
+            hash: 0xbbbb,
+            decided_at: 1_700_000_000_123,
+        };
+        encode_incarnation_entry_batch(&mut out, 10, 4, 0xbbbb, Timestamp(1_700_000_000), body)
+            .expect("incarnation batch encodes");
+        out
+    };
+    for body in [
+        Body::GossipPush {
+            payload: Bytes::from(valid_entries_bytes.clone()),
+        },
+        Body::GossipDigest {
+            partitions: 16,
+            digest: Bytes::from(valid_digest_bytes.clone()),
+        },
+        Body::Epoch {
+            record: valid_epoch_bytes.clone(),
+        },
+        Body::Prepare {
+            commit: 9,
+            commit_mem: 9,
+            want: 0,
+            frame: Bytes::from(marked_frame.clone()),
+        },
+        Body::Prepare {
+            commit: 9,
+            commit_mem: 9,
+            want: 0,
+            frame: Bytes::from(incarnation_frame.clone()),
+        },
+    ] {
+        let message = Message::new(0x5eed, 3, 1, 2, body);
+        let mut bytes = Vec::new();
+        message
+            .encode_at(version, &mut bytes)
+            .expect("valid payload seed encodes");
+        seeds.push(bytes);
+    }
+    // Direct raw-payload seeds using tags 250..=254 (mod 5 == 0..=4) so all
+    // five raw decoder branches are covered immediately.
+    let mut raw_entries = vec![250u8];
+    raw_entries.extend_from_slice(&valid_entries_bytes);
+    seeds.push(raw_entries);
+    let mut raw_digest = vec![251u8];
+    raw_digest.extend_from_slice(&16u32.to_le_bytes());
+    raw_digest.extend_from_slice(&valid_digest_bytes);
+    seeds.push(raw_digest);
+    let mut raw_marked = vec![252u8];
+    raw_marked.extend_from_slice(&marked_frame);
+    seeds.push(raw_marked);
+    let mut raw_inc = vec![253u8];
+    raw_inc.extend_from_slice(&incarnation_frame);
+    seeds.push(raw_inc);
+    let mut raw_epoch = vec![254u8];
+    raw_epoch.extend_from_slice(&valid_epoch_bytes);
+    seeds.push(raw_epoch);
     seeds
 }
 
@@ -427,5 +684,59 @@ mod tests {
             refused(47),
             zr_cluster::DecodeError::Malformed("a GossipDiff with empty payload")
         );
+    }
+
+    #[test]
+    fn valid_payload_seeds_decode_through_inner_decoders() {
+        let version = Versions::RELEASED.highest();
+        let corpus = seeds();
+        assert_eq!(corpus.len(), 58);
+
+        let decode_ok = |idx: usize| {
+            Message::decode_at(version, &Bytes::from(corpus[idx].clone())).expect("valid seed")
+        };
+        match decode_ok(48).body {
+            Body::GossipPush { payload } => {
+                let entries = Entries::decode(&payload).expect("valid Entries");
+                assert_eq!(entries.entries().len(), 1);
+            }
+            other => panic!("expected GossipPush, got {other:?}"),
+        }
+        match decode_ok(49).body {
+            Body::GossipDigest {
+                partitions, digest, ..
+            } => {
+                let d = Digest::decode(&digest, partitions).expect("valid Digest");
+                assert_eq!(d.partitions(), 16);
+                assert_eq!(d.resume(), 1);
+            }
+            other => panic!("expected GossipDigest, got {other:?}"),
+        }
+        match decode_ok(50).body {
+            Body::Epoch { record } => {
+                let rec = GroupRecord::decode(&record).expect("valid GroupRecord");
+                assert_eq!(rec.epoch, 1);
+                assert_eq!(rec.members.len(), 3);
+            }
+            other => panic!("expected Epoch, got {other:?}"),
+        }
+        match decode_ok(51).body {
+            Body::Prepare { frame, .. } => {
+                let (_, _, entry) = parse_marked_batch_body(&frame).expect("valid marked Prepare");
+                assert_eq!(entry.epoch, 1);
+            }
+            other => panic!("expected marked Prepare, got {other:?}"),
+        }
+        match decode_ok(52).body {
+            Body::Prepare { frame, .. } => {
+                let (_, _, inc) =
+                    parse_incarnation_batch_body(&frame).expect("valid incarnation Prepare");
+                assert_eq!(inc.incarnation, 1);
+            }
+            other => panic!("expected incarnation Prepare, got {other:?}"),
+        }
+        for seed in &corpus {
+            run(seed);
+        }
     }
 }
